@@ -41,9 +41,12 @@ SQLITE_URL="${SQLITE_URL:-https://sqlite.org/${SQLITE_YEAR}/sqlite-amalgamation-
 
 CACERT_URL="${CACERT_URL:-https://curl.se/ca/cacert.pem}"
 
-# M2-M4 dependencies (fetched with --all)
+# QuickJS-NG & libgrapheme
 QUICKJS_VER="${QUICKJS_VER:-v0.18.0}"
 QUICKJS_URL="${QUICKJS_URL:-https://github.com/quickjs-ng/quickjs/archive/refs/tags/${QUICKJS_VER}.tar.gz}"
+
+LIBGRAPHEME_VER="${LIBGRAPHEME_VER:-2.0.2}"
+LIBGRAPHEME_URL="${LIBGRAPHEME_URL:-https://dl.suckless.org/libgrapheme/libgrapheme-${LIBGRAPHEME_VER}.tar.gz}"
 
 mkdir -p "$TP_DIR" "$CACHE_DIR" "$CERT_DIR"
 
@@ -176,7 +179,33 @@ else
   echo "==> Ready: quickjs-ng"
 fi
 
-# 7. Mozilla CA bundle
+# 7. libgrapheme (Unicode grapheme cluster segmentation for TUI)
+if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/libgrapheme/grapheme.h" ]]; then
+  download "$LIBGRAPHEME_URL" "$CACHE_DIR/libgrapheme-${LIBGRAPHEME_VER}.tar.gz"
+  rm -rf "$TP_DIR/libgrapheme"
+  mkdir -p "$TP_DIR/libgrapheme"
+  echo "==> Extracting libgrapheme ${LIBGRAPHEME_VER}..."
+  tar -xzf "$CACHE_DIR/libgrapheme-${LIBGRAPHEME_VER}.tar.gz" --strip-components=1 -C "$TP_DIR/libgrapheme"
+else
+  echo "==> Ready: libgrapheme"
+fi
+
+# Generate libgrapheme's Unicode 15 grapheme cluster table (gen/character.h) once using cosmocc
+if [[ "$FORCE" -eq 1 || ! -s "$TP_DIR/libgrapheme/gen/character.h" ]]; then
+  echo "==> Generating libgrapheme/gen/character.h..."
+  (
+    cd "$TP_DIR/libgrapheme"
+    "$TP_DIR/cosmocc/bin/x86_64-unknown-cosmo-cc" -O2 -o gen/character_gen.com gen/character.c gen/util.c
+    if [[ -f /proc/sys/fs/binfmt_misc/WSLInterop && ! -f /proc/sys/fs/binfmt_misc/APE ]]; then
+      "$TP_DIR/cosmocc/bin/ape-x86_64.elf" ./gen/character_gen.com > gen/character.h
+    else
+      ./gen/character_gen.com > gen/character.h
+    fi
+    rm -f gen/character_gen.com gen/character_gen.com.dbg
+  )
+fi
+
+# 8. Mozilla CA bundle
 if [[ "$FORCE" -eq 1 || ! -s "$CERT_DIR/cacert.pem" ]]; then
   download "$CACERT_URL" "$CERT_DIR/cacert.pem"
 else

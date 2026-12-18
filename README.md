@@ -2,9 +2,10 @@
 
 **The shape-shifting universal agent harness.**
 
-Proteus is a batteries-included CLI/TUI AI agent harness compiled into a single, zero-dependency **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan) (`cosmoc++`). The exact same **~6.6 MB** binary runs natively across **Linux, macOS (Apple Silicon ARM64 + Intel x86_64), Windows, FreeBSD, OpenBSD, and NetBSD**.
+Proteus is a batteries-included CLI/TUI AI agent harness compiled into a single, zero-dependency **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan) (`cosmoc++`). The exact same **~7.2 MB** binary runs natively across **Linux, macOS (Apple Silicon ARM64 + Intel x86_64), Windows, FreeBSD, OpenBSD, and NetBSD**.
 
-## Current Status — Milestone 3 Ready (`0.3.0-m3`, ~6.6 MB fat APE)
+## Current Status — v0.4.0 (All 4 v1 Milestones Complete!)
+* **OpenCode-style Alternate-Screen TUI:** Double-buffered cell-grid diffing wrapped in **DEC Mode 2026 synchronized output**, 24-bit Truecolor themes (`/zip/themes/default.json`), **Unicode 15 `libgrapheme`** grapheme/emoji/CJK width support, **Kitty keyboard protocol** (`Shift+Enter` newline vs `Enter` submit) + VT fallback, bracketed paste, SGR 1006 mouse wheel scrolling & click-to-expand cards, incremental Markdown + custom state-machine syntax highlighter + inline red/green unified diffs, toggleable right sidebar (`Ctrl+B`), `@file`/`/cmd` autocomplete, and modal dialogs (**Slash Command Palette `Ctrl+P`**, **Permission Approval**, **MCP Elicitation Form**, **Session Switcher**).
 * **3-layer `/zip/` overlay & self-packing (`pack`):** Skills (`SKILL.md`), prompts, themes, hooks, `config.json`, `mcp.json`, and Mozilla `cacert.pem` resolve across `/zip/` -> `~/.proteus/` -> `./.proteus/`. Mint customized standalone `.com` builds with `proteus.com pack` — zero recompilation required.
 * **Multi-provider streaming & tool calling:** Embedded `mbedTLS 3.6` HTTPS/SSE client supporting **Anthropic Messages**, **OpenAI Chat & Responses** (OpenAI, OpenRouter, Ollama, `llamafile`), and **Gemini**.
 * **Pure-C++ coding tools:** `read`, `write`, `edit` (with unified diffs), `glob` (`.gitignore`-aware), `grep` (literal + POSIX ERE regex), `web_fetch`, and piped cross-OS `shell` with timeouts and background task handles (`shell_status`, `shell_output`, `shell_kill`).
@@ -27,9 +28,25 @@ chmod +x ./proteus.com
 # Verify native Apple Silicon (macos/aarch64) or Intel (macos/x86_64), /zip/ mount, certs, skills, and hooks
 ./proteus.com --info
 ./proteus.com --probe-https https://example.com
+
+# Launch the interactive OpenCode-style TUI!
+ANTHROPIC_API_KEY=... ./proteus.com --provider anthropic
 ```
 
 *(Note: on older zsh versions if `./proteus.com` gives an exec-format warning, run `sh ./proteus.com ...`.)*
+
+### TUI Keyboard & Mouse Controls
+| Shortcut | Action |
+|---|---|
+| `Enter` | Submit prompt / accept autocomplete or modal item |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in multi-line composer |
+| `/` or `Ctrl+P` | Slash command autocomplete / fuzzy Command Palette |
+| `@` | Workspace `@file` autocomplete |
+| `Ctrl+B` | Toggle right context sidebar (auto-hidden on narrow terminals) |
+| `Ctrl+O` or Click card header | Expand / collapse Tool, Code Mode, Diff, and Reasoning cards |
+| Mouse Wheel / `PgUp` / `PgDn` / `Alt+↑/↓` | Scroll transcript |
+| `Esc` / `Ctrl+C` | Cancel streaming turn / dismiss modal / exit |
+| `Y` / `S` / `A` / `N` (in Permission Modal) | Allow Once / Allow Session / Allow Always / Deny |
 
 ### Mint a Self-Contained Pleroma Edition Binary (Zero Recompile!)
 
@@ -43,7 +60,7 @@ chmod +x ./proteus.com
 ./proteus-pleroma.com --info
 ./proteus-pleroma.com auth pleroma
 ./proteus-pleroma.com mcp tools pleroma
-ANTHROPIC_API_KEY=... ./proteus-pleroma.com --provider anthropic --chat
+ANTHROPIC_API_KEY=... ./proteus-pleroma.com --provider anthropic
 ```
 
 ### Example In-Process TypeScript Hook (`hooks/pleroma-guard.ts`)
@@ -84,10 +101,10 @@ export default function (agent: any) {
 ## Building from Source (WSL2 / Linux / macOS)
 
 ```bash
-make fetch            # Fetch cosmocc 4.0.2 + mbedTLS, SQLite3, QuickJS-NG, yyjson, miniz, cacert.pem
+make fetch            # Fetch cosmocc 4.0.2 + mbedTLS, SQLite3, QuickJS-NG, libgrapheme, yyjson, miniz, cacert.pem
 make -j8 dev          # Fast single-arch x86_64 dev build (build/proteus-dev.com)
-make test             # Run all 14 unit + integration tests
+make test             # Run all 18 unit + integration tests
 make -j8 release      # Full fat x86_64 + aarch64 APE release build (build/proteus.com)
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design spec and Milestone 4 roadmap (OpenCode-style alternate-screen TUI).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design specification.

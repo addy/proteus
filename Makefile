@@ -21,6 +21,7 @@ INCLUDES    := \
 	-Ithird_party/miniz \
 	-Ithird_party/sqlite \
 	-Ithird_party/quickjs-ng \
+	-Ithird_party/libgrapheme \
 	-Ithird_party/mbedtls/include \
 	-Ithird_party/mbedtls/library \
 	-Ithird_party/mbedtls/3rdparty/everest/include \
@@ -37,8 +38,9 @@ COMMON_WARN := -Wall -Wextra -Wno-unused-parameter
 C_FLAGS     := -mcosmo -std=c11 -O2 $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
 CXX_FLAGS   := -mcosmo -std=c++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
 
-DEV_CFLAGS   := $(C_FLAGS) -g
-DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g
+DEV_CFLAGS   := $(C_FLAGS) -g -ffunction-sections -fdata-sections
+DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g -ffunction-sections -fdata-sections
+DEV_LDFLAGS  := -Wl,--gc-sections
 
 REL_CFLAGS   := -mcosmo -std=c11 -Os -ffunction-sections -fdata-sections $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
 REL_CXXFLAGS := $(CXX_FLAGS) -Os -ffunction-sections -fdata-sections
@@ -53,6 +55,10 @@ QJS_SRC     := \
 	third_party/quickjs-ng/libregexp.c \
 	third_party/quickjs-ng/libunicode.c \
 	third_party/quickjs-ng/quickjs.c
+GRAPHEME_SRC := \
+	third_party/libgrapheme/src/character.c \
+	third_party/libgrapheme/src/utf8.c \
+	third_party/libgrapheme/src/util.c
 MBEDTLS_SRC := $(wildcard third_party/mbedtls/library/*.c) \
 	third_party/mbedtls/3rdparty/everest/library/everest.c \
 	third_party/mbedtls/3rdparty/everest/library/x25519.c \
@@ -60,7 +66,7 @@ MBEDTLS_SRC := $(wildcard third_party/mbedtls/library/*.c) \
 	third_party/mbedtls/3rdparty/p256-m/p256-m_driver_entrypoints.c \
 	third_party/mbedtls/3rdparty/p256-m/p256-m/p256-m.c
 
-TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(MBEDTLS_SRC)
+TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(GRAPHEME_SRC) $(MBEDTLS_SRC)
 
 # Proteus C++ sources (library vs entrypoints)
 LIB_SRCS    := \
@@ -76,7 +82,10 @@ LIB_SRCS    := \
 	src/js/code_mode.cpp \
 	src/pack/pack.cpp \
 	src/llm/provider.cpp \
-	src/core/agent_loop.cpp
+	src/core/agent_loop.cpp \
+	src/tui/terminal.cpp \
+	src/tui/markdown.cpp \
+	src/tui/tui_app.cpp
 
 MAIN_SRC    := src/main.cpp
 TEST_SRC    := tests/test_main.cpp
@@ -118,7 +127,7 @@ $(DEV_DIR)/libdeps.a: $(DEV_TP_OBJS)
 
 $(BUILD_DIR)/proteus-dev.com: $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a
 	@mkdir -p $(dir $@)
-	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
+	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_LDFLAGS) $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 	@echo "==> Built dev APE: $@"
 
@@ -157,7 +166,7 @@ APE_RUN := $(shell if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ] && [ ! -f /proc
 # --- Tests ---
 $(BUILD_DIR)/proteus-tests.com: $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a
 	@mkdir -p $(dir $@)
-	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
+	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_LDFLAGS) $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 
 test: $(BUILD_DIR)/proteus-tests.com

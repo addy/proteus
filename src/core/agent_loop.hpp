@@ -39,6 +39,7 @@ struct AgentCallbacks {
     std::function<void(const ToolCall&)> on_tool_start;
     std::function<void(const ToolCall&, const ToolExecutionResult&)> on_tool_end;
     std::function<void(const StreamEvent&)> on_raw_event;
+    std::function<bool()> should_cancel;
 };
 
 struct TurnSummary {
@@ -76,12 +77,14 @@ public:
                         const std::string& parent_session_id = "");
     void close_session();
 
+    const AgentConfig& config() const { return cfg_; }
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
 
     // Builds MCP handlers wired to this AgentLoop's LLM provider, PermissionEngine, and HookEngine.
     McpClient::SamplingHandler make_mcp_sampling_handler();
-    McpClient::ElicitationHandler make_mcp_elicitation_handler();
+    McpClient::ElicitationHandler make_mcp_elicitation_handler(
+        McpClient::ElicitationHandler ui_prompt = nullptr);
 
     // Runs a full agentic turn (PrePrompt -> streaming LLM -> governed tools/Code Mode -> TurnEnd).
     Result<TurnSummary> run_turn(const std::string& user_prompt, const AgentCallbacks& cbs);

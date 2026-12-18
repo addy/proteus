@@ -290,8 +290,9 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
     };
 }
 
-McpClient::ElicitationHandler AgentLoop::make_mcp_elicitation_handler() {
-    return [this](const McpElicitationRequest& ereq) -> McpElicitationResponse {
+McpClient::ElicitationHandler AgentLoop::make_mcp_elicitation_handler(
+    McpClient::ElicitationHandler ui_prompt) {
+    return [this, prompt_fn = std::move(ui_prompt)](const McpElicitationRequest& ereq) -> McpElicitationResponse {
         if (hooks_) {
             std::string payload = make_hook_payload(
                 session_id_, "mcp_elicitation:" + ereq.server_name,
@@ -302,6 +303,7 @@ McpClient::ElicitationHandler AgentLoop::make_mcp_elicitation_handler() {
                 return McpElicitationResponse{"decline", "{}"};
             }
         }
+        if (prompt_fn) return prompt_fn(ereq);
         return default_cli_elicitation_prompt(ereq);
     };
 }
@@ -758,6 +760,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         std::string stream_err;
 
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
+            if (cbs.should_cancel && cbs.should_cancel()) return false;
             if (cbs.on_raw_event) cbs.on_raw_event(ev);
 
             switch (ev.kind) {
@@ -805,6 +808,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
             return true;
         });
 
+        if (cbs.should_cancel && cbs.should_cancel()) {
+            return Result<TurnSummary>::Err("Cancelled by user");
+        }
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message, st.error->code);
         if (!stream_err.empty()) return Result<TurnSummary>::Err("Provider error: " + stream_err);
 
@@ -826,6 +832,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         Message tool_msg;
         tool_msg.role = Role::Tool;
         for (const auto& tc : assistant_msg.tool_calls) {
+            if (cbs.should_cancel && cbs.should_cancel()) {
+                return Result<TurnSummary>::Err("Cancelled by user");
+            }
             if (cbs.on_tool_start) cbs.on_tool_start(tc);
             ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json);
             if (cbs.on_tool_end) cbs.on_tool_end(tc, tr);

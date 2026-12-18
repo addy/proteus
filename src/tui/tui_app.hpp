@@ -1,0 +1,276 @@
+#pragma once
+
+#include "core/agent_loop.hpp"
+#include "hooks/hooks.hpp"
+#include "mcp/mcp_client.hpp"
+#include "overlay/overlay.hpp"
+#include "security/permissions.hpp"
+#include "store/store.hpp"
+#include "tools/tools.hpp"
+#include "tui/markdown.hpp"
+#include "tui/terminal.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace proteus::tui {
+
+struct TuiContext {
+    std::string version = "0.4.0";
+    AgentLoop* agent = nullptr;
+    const OverlayFS* overlay = nullptr;
+    Store* store = nullptr;
+    PermissionEngine* permissions = nullptr;
+    ShellTaskManager* shell_tasks = nullptr;
+    McpManager* mcp = nullptr;
+    HookEngine* hooks = nullptr;
+};
+
+struct TranscriptItem {
+    enum class Kind {
+        User,
+        Assistant,
+        ToolCard,
+        Notice,
+    };
+
+    Kind kind = Kind::Notice;
+    std::string text;
+    std::string reasoning;
+    std::string tool_id;
+    std::string tool_name;
+    std::string tool_args;
+    std::string tool_output;
+    std::string diff_preview;
+    std::string decision_label;
+    bool running = false;
+    bool is_error = false;
+    bool expanded = false;
+};
+
+struct PaletteEntry {
+    std::string command;      // e.g. "/compact"
+    std::string category;     // "built-in", "plugin", "mcp"
+    std::string description;
+};
+
+struct ElicitationField {
+    std::string key;
+    std::string label;
+    std::string description;
+    std::string type = "string";  // "string", "number", "integer", "boolean", "enum"
+    std::vector<std::string> enum_values;
+    bool required = false;
+    std::string value;
+    bool bool_val = false;
+    size_t enum_idx = 0;
+};
+
+class TuiApp {
+public:
+    explicit TuiApp(TuiContext ctx);
+    ~TuiApp();
+
+    TuiApp(const TuiApp&) = delete;
+    TuiApp& operator=(const TuiApp&) = delete;
+
+    // Runs the full interactive alternate-screen TUI until exit.
+    int run();
+
+    // Headless-testable rendering & event dispatch API.
+    void render_frame(CellBuffer& buf, int cols, int rows);
+    bool handle_event(const InputEvent& ev);
+
+    // State inspection & test helpers.
+    void sync_from_session();
+    void add_notice(std::string text, bool is_error = false);
+    void add_user_item(std::string text);
+    void add_assistant_item(std::string text, std::string reasoning = "");
+    void add_tool_item(std::string id, std::string name, std::string args, ToolExecutionResult res);
+
+    void open_slash_palette();
+    void open_session_switcher();
+    void open_permission_preview(const PermissionRequest& req);
+    void open_elicitation_preview(const McpElicitationRequest& req);
+    void close_modal();
+
+    bool sidebar_visible() const { return show_sidebar_; }
+    bool has_modal() const { return modal_kind_ != ModalKind::None; }
+    const std::string& composer_text() const { return composer_; }
+    const std::vector<TranscriptItem>& items() const { return items_; }
+
+private:
+    enum class ModalKind {
+        None,
+        SlashPalette,
+        Permission,
+        Elicitation,
+        SessionSwitcher,
+    };
+
+    struct UiEvent {
+        enum class Kind {
+            TextDelta,
+            ReasoningDelta,
+            ToolStart,
+            ToolEnd,
+            UsageDelta,
+            TurnDone,
+            TurnError,
+            CompactDone,
+            CompactError,
+            RequestPermission,
+            RequestElicitation,
+        };
+        Kind kind = Kind::TextDelta;
+        std::string text;
+        ToolCall tool_call;
+        ToolExecutionResult tool_result;
+        int64_t tokens_in = 0;
+        int64_t tokens_out = 0;
+        size_t compact_before = 0;
+        size_t compact_after = 0;
+    };
+
+    struct PendingPermission {
+        PermissionRequest req;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool answered = false;
+        ApprovalResult result;
+    };
+
+    struct PendingElicitation {
+        McpElicitationRequest req;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool answered = false;
+        McpElicitationResponse result;
+    };
+
+    struct CardHitbox {
+        int screen_y = 0;
+        size_t item_index = 0;
+    };
+
+    struct AutocompleteItem {
+        std::string insert_text;
+        std::string display;
+        std::string hint;
+    };
+
+    // Thread-safe hooks called from background worker / MCP threads
+    ApprovalResult request_permission_blocking(const PermissionRequest& req);
+    McpElicitationResponse request_elicitation_blocking(const McpElicitationRequest& req);
+
+    // Worker lifecycle
+    void start_turn_worker(std::string prompt);
+    void start_compact_worker(std::string focus);
+    void join_worker();
+    void push_ui_event(UiEvent ev);
+    void drain_ui_events();
+
+    // Slash commands & completions
+    std::vector<PaletteEntry> collect_palette_entries() const;
+    void execute_slash_command(const std::string& raw_cmd);
+    void refresh_workspace_files();
+    void update_autocomplete();
+    bool accept_autocomplete();
+
+    // Input handlers
+    bool handle_modal_event(const InputEvent& ev);
+    bool handle_composer_event(const InputEvent& ev);
+    void submit_composer();
+    void resolve_permission(UserApproval choice);
+    void resolve_elicitation(const std::string& action);
+
+    // Rendering helpers
+    void draw_header(CellBuffer& buf, Rect r);
+    void draw_transcript(CellBuffer& buf, Rect r);
+    void draw_sidebar(CellBuffer& buf, Rect r);
+    void draw_composer(CellBuffer& buf, Rect r);
+    void draw_autocomplete_popup(CellBuffer& buf, Rect composer_rect);
+    void draw_status_bar(CellBuffer& buf, Rect r);
+    void draw_modal(CellBuffer& buf, int cols, int rows);
+
+    void build_transcript_lines(int content_w,
+                                std::vector<StyledLine>& lines_out,
+                                std::vector<int>& card_line_idx_out,
+                                std::vector<size_t>& card_item_idx_out) const;
+
+    static std::vector<ElicitationField> parse_elicitation_schema(const std::string& schema_json);
+    static std::string serialize_elicitation_fields(const std::vector<ElicitationField>& fields);
+
+    TuiContext ctx_;
+    Theme theme_;
+    TerminalSession term_;
+    DiffRenderer renderer_;
+
+    int last_cols_ = 100;
+    int last_rows_ = 30;
+    bool running_ = true;
+    bool show_sidebar_ = true;
+    bool all_expanded_ = false;
+    bool follow_tail_ = true;
+    int scroll_offset_ = 0;  // lines scrolled UP from bottom when !follow_tail_
+    int last_transcript_h_ = 10;
+    int last_total_lines_ = 0;
+    uint32_t spinner_tick_ = 0;
+
+    int64_t total_tokens_in_ = 0;
+    int64_t total_tokens_out_ = 0;
+    std::string transient_status_;
+
+    // Transcript & hitboxes
+    std::vector<TranscriptItem> items_;
+    std::vector<CardHitbox> card_hitboxes_;
+    Rect last_transcript_rect_{};
+
+    // Multi-line composer state
+    std::string composer_;
+    size_t cursor_ = 0;
+    std::vector<std::string> history_;
+    int history_idx_ = -1;
+    std::vector<std::string> workspace_files_;
+    bool workspace_files_loaded_ = false;
+
+    // Inline @file / /cmd autocomplete popup
+    bool ac_open_ = false;
+    size_t ac_token_start_ = 0;
+    int ac_selected_ = 0;
+    std::vector<AutocompleteItem> ac_items_;
+
+    // Modal stack state
+    ModalKind modal_kind_ = ModalKind::None;
+    std::string palette_query_;
+    int palette_selected_ = 0;
+    std::vector<SessionRecord> session_list_;
+    int session_selected_ = 0;
+
+    // Permission modal state
+    PermissionRequest active_perm_req_;
+    int perm_selected_ = 0;  // 0=Once, 1=Session, 2=Always, 3=Deny
+    std::shared_ptr<PendingPermission> pending_perm_;
+
+    // Elicitation modal state
+    McpElicitationRequest active_elicit_req_;
+    std::vector<ElicitationField> elicit_fields_;
+    int elicit_focus_ = 0;
+    std::shared_ptr<PendingElicitation> pending_elicit_;
+
+    // Background worker & event queue
+    std::atomic<bool> busy_{false};
+    std::atomic<bool> cancel_requested_{false};
+    std::thread worker_;
+    std::mutex ev_mu_;
+    std::deque<UiEvent> ev_queue_;
+    std::mutex modal_bridge_mu_;
+};
+
+}  // namespace proteus::tui

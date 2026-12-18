@@ -10,6 +10,7 @@
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/tui_app.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +22,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0-m3";
+constexpr const char* kVersion = "0.4.0";
 
 std::string get_cwd_str() {
     char buf[4096]{};
@@ -41,6 +42,8 @@ void print_usage() {
         stdout,
         "Proteus %s — Universal APE Agent Harness\n\n"
         "Usage:\n"
+        "  proteus.com [opts]                           Launch OpenCode-style interactive TUI (default on TTY)\n"
+        "  proteus.com --tui [opts]                     Explicitly launch alternate-screen TUI\n"
         "  proteus.com --info                           Show platform, /zip/ overlay, certs, skills, hooks, MCPs\n"
         "  proteus.com --skills                         List merged skills across /zip/, user, and project\n"
         "  proteus.com --show-skill <name>              Print a skill's full content and metadata\n"
@@ -48,7 +51,7 @@ void print_usage() {
         "  proteus.com --audit <session_id>             Show tool & Code Mode audit log for a session\n"
         "  proteus.com --probe-https <url>              Verify TLS (mbedTLS + /zip/certs/cacert.pem)\n"
         "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
-        "  proteus.com --chat [opts]                    Interactive multi-turn CLI session (/compact, /status, plugins)\n"
+        "  proteus.com --chat [opts]                    Lightweight line-mode REPL (/compact, /status, plugins)\n"
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
         "  proteus.com mcp <list|tools|resources|read-resource|prompts|call> ...\n"
         "  proteus.com auth <server> | auth logout <server>\n\n"
@@ -159,6 +162,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
     std::fprintf(stdout, "  /zip/ VFS:    %s\n", plat.has_zip_fs ? "mounted" : "not mounted");
     std::fprintf(stdout, "  Sandbox:      %s\n", proteus::os_sandbox_label(sandbox_enabled));
     std::fprintf(stdout, "  Code Mode:    QuickJS-NG (TS type-stripping, ephemeral sandbox)\n");
+    std::fprintf(stdout, "  TUI Engine:   Alternate-screen (DEC 2026 sync, Truecolor, libgrapheme, Kitty keys)\n");
     std::fprintf(stdout, "  SQLite DB:    %s\n", db_path.c_str());
     std::fprintf(stdout, "  Layers:\n");
     std::fprintf(stdout, "    [zip]       %s\n", overlay.zip_root().c_str());
@@ -496,6 +500,7 @@ int main(int argc, char** argv) {
     bool show_reasoning = false;
     bool has_print = false;
     bool chat_mode = false;
+    bool tui_mode = false;
     bool no_tools = false;
     bool no_mcp = false;
     bool yolo = false;
@@ -552,6 +557,8 @@ int main(int argc, char** argv) {
             prompt = need_val(i, "--print");
         } else if (arg == "--chat") {
             chat_mode = true;
+        } else if (arg == "--tui") {
+            tui_mode = true;
         } else if (arg == "--provider") {
             provider_arg = need_val(i, "--provider");
         } else if (arg == "--model") {
@@ -696,9 +703,13 @@ int main(int argc, char** argv) {
         return cmd_auth_subcommand(positional, mcp, store);
     }
 
-    if (!has_print && !chat_mode) {
-        print_usage();
-        return 0;
+    if (!has_print && !chat_mode && !tui_mode) {
+        if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+            tui_mode = true;
+        } else {
+            print_usage();
+            return 0;
+        }
     }
 
     // Resolve LLM provider configuration
@@ -751,18 +762,37 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::vector<std::string> mcp_errs;
     if (!no_mcp && !mcp.configs().empty()) {
         mcp.set_sampling_handler(agent.make_mcp_sampling_handler());
         mcp.set_elicitation_handler(agent.make_mcp_elicitation_handler());
-        std::vector<std::string> mcp_errs;
         auto connected = mcp.connect_all(&mcp_errs);
-        for (const auto& e : mcp_errs) {
-            std::fprintf(stderr, "[mcp warn] %s\n", e.c_str());
+        if (!tui_mode) {
+            for (const auto& e : mcp_errs) {
+                std::fprintf(stderr, "[mcp warn] %s\n", e.c_str());
+            }
+            if (chat_mode && !connected.empty()) {
+                std::fprintf(stderr, "[mcp] Connected %zu server(s), %zu tool(s) ready for Code Mode.\n",
+                             connected.size(), mcp.all_tools().size());
+            }
         }
-        if (chat_mode && !connected.empty()) {
-            std::fprintf(stderr, "[mcp] Connected %zu server(s), %zu tool(s) ready for Code Mode.\n",
-                         connected.size(), mcp.all_tools().size());
-        }
+    }
+
+    if (tui_mode) {
+        proteus::tui::TuiContext tctx;
+        tctx.version = kVersion;
+        tctx.agent = &agent;
+        tctx.overlay = &overlay;
+        tctx.store = &store;
+        tctx.permissions = &perms;
+        tctx.shell_tasks = &shell_tasks;
+        tctx.mcp = no_mcp ? nullptr : &mcp;
+        tctx.hooks = &hooks;
+
+        proteus::tui::TuiApp app(tctx);
+        for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
+        for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
+        return app.run();
     }
 
     bool jsonl = (output_format == "jsonl");

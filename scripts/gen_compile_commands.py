@@ -12,6 +12,7 @@ INCLUDES = [
     "-Ithird_party/miniz",
     "-Ithird_party/sqlite",
     "-Ithird_party/quickjs-ng",
+    "-Ithird_party/libgrapheme",
     "-Ithird_party/mbedtls/include",
     "-Ithird_party/mbedtls/library",
 ]

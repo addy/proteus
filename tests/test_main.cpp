@@ -12,6 +12,9 @@
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/markdown.hpp"
+#include "tui/terminal.hpp"
+#include "tui/tui_app.hpp"
 
 #include "yyjson.h"
 
@@ -1140,6 +1143,290 @@ void test_pack_subcommand_roundtrip() {
     EXPECT_TRUE(exec_res.output.find("/zip/certs/cacert.pem") != std::string::npos);
 }
 
+// --- 13. Milestone 4: libgrapheme Width, CellBuffer & DEC Mode 2026 DiffRenderer ---
+
+static std::string buffer_row_text(const proteus::tui::CellBuffer& buf, int y) {
+    std::string out;
+    for (int x = 0; x < buf.cols(); ++x) {
+        const auto& c = buf.at(x, y);
+        if (!c.continuation) out += c.text;
+    }
+    return out;
+}
+
+static bool buffer_contains(const proteus::tui::CellBuffer& buf, std::string_view needle) {
+    for (int y = 0; y < buf.rows(); ++y) {
+        if (buffer_row_text(buf, y).find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+void test_tui_grapheme_and_cell_diff() {
+    using namespace proteus::tui;
+
+    // ASCII, combining acute accent (e + U+0301 -> 1 grapheme, width 1), CJK (width 4), Emoji ZWJ family (1 grapheme, width 2)
+    auto g_comb = split_graphemes("e\xCC\x81");
+    EXPECT_EQ(g_comb.size(), static_cast<size_t>(1));
+    EXPECT_EQ(static_cast<int>(g_comb[0].width), 1);
+
+    EXPECT_EQ(display_width("hello"), 5);
+    EXPECT_EQ(display_width("\xE6\x97\xA5\xE6\x9C\xAC"), 4);  // 日本
+
+    // 👨‍👩‍👧‍👦 (ZWJ family sequence)
+    const char* zwj_family = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6";
+    auto g_zwj = split_graphemes(zwj_family);
+    EXPECT_EQ(g_zwj.size(), static_cast<size_t>(1));
+    EXPECT_EQ(static_cast<int>(g_zwj[0].width), 2);
+    EXPECT_EQ(display_width(zwj_family), 2);
+
+    std::string trunc = truncate_display("abcdefghij", 6);
+    EXPECT_TRUE(display_width(trunc) <= 6);
+
+    // CellBuffer wide-char placement + overwrite safety + rounded box
+    Theme th;
+    CellBuffer buf(40, 10);
+    buf.clear(make_style(th.fg, th.bg));
+    buf.draw_box(Rect{0, 0, 40, 10}, make_style(th.border, th.bg), make_style(th.fg, th.bg), true, "Proteus");
+    EXPECT_EQ(buf.at(0, 0).text, std::string("╭"));
+    EXPECT_EQ(buf.at(39, 9).text, std::string("╯"));
+
+    buf.put_text(2, 2, 20, "\xE6\x97\xA5" "A", make_style(th.accent, th.bg));
+    EXPECT_EQ(static_cast<int>(buf.at(2, 2).width), 2);
+    EXPECT_TRUE(buf.at(3, 2).continuation);
+    EXPECT_EQ(buf.at(4, 2).text, std::string("A"));
+
+    // Overwriting the continuation half clears the lead wide cell cleanly
+    buf.set_cell(3, 2, "X", 1, make_style(th.fg, th.bg));
+    EXPECT_EQ(buf.at(2, 2).text, std::string(" "));
+    EXPECT_EQ(buf.at(3, 2).text, std::string("X"));
+
+    // DEC Mode 2026 DiffRenderer: full frame vs minimal 1-cell update vs identical frame
+    DiffRenderer dr;
+    std::string full_frame = dr.render(buf);
+    EXPECT_TRUE(full_frame.starts_with("\x1b[?2026h"));
+    EXPECT_TRUE(full_frame.ends_with("\x1b[?2026l"));
+    EXPECT_TRUE(full_frame.find("38;2;") != std::string::npos);
+
+    // Identical frame emits zero bytes!
+    std::string noop_frame = dr.render(buf);
+    EXPECT_TRUE(noop_frame.empty());
+
+    // Single cell mutation emits tiny synchronized delta
+    buf.set_cell(10, 5, "Z", 1, make_style(th.success, th.bg, kAttrBold));
+    std::string delta_frame = dr.render(buf);
+    EXPECT_TRUE(delta_frame.starts_with("\x1b[?2026h"));
+    EXPECT_TRUE(delta_frame.ends_with("\x1b[?2026l"));
+    EXPECT_TRUE(delta_frame.find("Z") != std::string::npos);
+    EXPECT_TRUE(delta_frame.size() < full_frame.size() / 4);
+}
+
+// --- 14. Milestone 4: Kitty Keyboard Protocol, Bracketed Paste & SGR 1006 Mouse Parser ---
+
+void test_tui_input_parser() {
+    using namespace proteus::tui;
+
+    InputParser parser;
+    std::vector<InputEvent> evs;
+
+    // Kitty Shift+Enter (`CSI 13;2u`), plain Enter (`CSI 13u`), Ctrl+B (`CSI 98;5u`), BackTab (`CSI Z`)
+    parser.feed("\x1b[13;2u\x1b[13u\x1b[98;5u\x1b[Z", evs);
+    EXPECT_EQ(evs.size(), static_cast<size_t>(4));
+    EXPECT_EQ(evs[0].key, KeyCode::Enter);
+    EXPECT_TRUE((evs[0].mods & kModShift) != 0);
+    EXPECT_EQ(evs[1].key, KeyCode::Enter);
+    EXPECT_EQ(static_cast<int>(evs[1].mods), 0);
+    EXPECT_EQ(evs[2].key, KeyCode::Char);
+    EXPECT_EQ(evs[2].text, std::string("b"));
+    EXPECT_TRUE((evs[2].mods & kModCtrl) != 0);
+    EXPECT_EQ(evs[3].key, KeyCode::BackTab);
+
+    // Bracketed paste delivered across two separate reads
+    evs.clear();
+    parser.feed("\x1b[200~hello\nwo", evs);
+    EXPECT_TRUE(evs.empty());
+    parser.feed("rld!\x1b[201~", evs);
+    EXPECT_EQ(evs.size(), static_cast<size_t>(1));
+    EXPECT_EQ(evs[0].kind, InputEvent::Kind::Paste);
+    EXPECT_EQ(evs[0].text, std::string("hello\nworld!"));
+
+    // SGR 1006 Mouse wheel up + left click press/release
+    evs.clear();
+    parser.feed("\x1b[<64;12;5M\x1b[<0;8;4M\x1b[<0;8;4m", evs);
+    EXPECT_EQ(evs.size(), static_cast<size_t>(3));
+    EXPECT_EQ(evs[0].kind, InputEvent::Kind::Mouse);
+    EXPECT_EQ(evs[0].mouse_kind, MouseKind::WheelUp);
+    EXPECT_EQ(evs[0].mouse_x, 11);
+    EXPECT_EQ(evs[0].mouse_y, 4);
+    EXPECT_EQ(evs[1].mouse_kind, MouseKind::Press);
+    EXPECT_EQ(evs[1].mouse_button, 0);
+    EXPECT_EQ(evs[2].mouse_kind, MouseKind::Release);
+
+    // Lone trailing ESC stays pending until flush_pending_escape()
+    evs.clear();
+    parser.feed("\x1b", evs);
+    EXPECT_TRUE(evs.empty());
+    EXPECT_TRUE(parser.has_pending_escape());
+    parser.flush_pending_escape(evs);
+    EXPECT_EQ(evs.size(), static_cast<size_t>(1));
+    EXPECT_EQ(evs[0].key, KeyCode::Escape);
+}
+
+// --- 15. Milestone 4: Incremental Markdown, Syntax Lexer & Colored Unified Diff ---
+
+void test_tui_markdown_and_highlighter() {
+    using namespace proteus::tui;
+
+    Theme th;
+    std::string md =
+        "# Heading One\n"
+        "> Quoted note with **bold** and `code`\n"
+        "- Bullet item one\n"
+        "```ts\n"
+        "const x: number = 42; // comment\n"
+        "async function run() {\n";  // intentionally unclosed streaming fence!
+
+    auto lines = render_markdown(md, 60, th, th.bg);
+    EXPECT_TRUE(lines.size() >= 6);
+
+    bool found_kw_color = false;
+    bool found_comment_color = false;
+    for (const auto& ln : lines) {
+        for (const auto& sp : ln.spans) {
+            if (sp.text == "const" && sp.style.fg == th.syn_keyword) found_kw_color = true;
+            if (sp.text.find("// comment") != std::string::npos && sp.style.fg == th.syn_comment) {
+                found_comment_color = true;
+            }
+        }
+    }
+    EXPECT_TRUE(found_kw_color);
+    EXPECT_TRUE(found_comment_color);
+
+    // Unified diff coloring
+    auto dlines = render_unified_diff(
+        "--- a/foo.cpp\n+++ b/foo.cpp\n@@ -1,2 +1,2 @@\n-old_val\n+new_val\n", 50, th);
+    EXPECT_TRUE(dlines.size() >= 5);
+    bool has_del_bg = false, has_add_bg = false;
+    for (const auto& ln : dlines) {
+        if (ln.has_line_bg && ln.line_bg == th.diff_del_bg) has_del_bg = true;
+        if (ln.has_line_bg && ln.line_bg == th.diff_add_bg) has_add_bg = true;
+    }
+    EXPECT_TRUE(has_del_bg);
+    EXPECT_TRUE(has_add_bg);
+}
+
+// --- 16. Milestone 4: Headless TuiApp Full-Frame, Sidebar, Composer & Modal Stack ---
+
+void test_tui_headless_frame_render() {
+    using namespace proteus::tui;
+
+    auto overlay = proteus::OverlayFS::create_default();
+    proteus::PermissionEngine perms;
+    perms.set_yolo(false);
+    proteus::HookEngine hooks;
+    EXPECT_TRUE(hooks.load_js_plugin_source(
+        "tui-status",
+        R"JS(
+        export default function(agent) {
+          agent.setStatusSlot("pleroma", "connected");
+          agent.registerCommand("deploy", "Deploy helper", (ui) => ui.notify("deployed!"));
+        }
+        )JS").ok());
+
+    TuiContext ctx;
+    ctx.version = "0.4.0";
+    ctx.overlay = &overlay;
+    ctx.permissions = &perms;
+    ctx.hooks = &hooks;
+
+    TuiApp app(ctx);
+    CellBuffer buf(120, 36);
+
+    // 1. Welcome state with sidebar & plugin status slot
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "PROTEUS"));
+    EXPECT_TRUE(buffer_contains(buf, "SKILLS"));
+    EXPECT_TRUE(buffer_contains(buf, "pleroma: connected"));
+
+    // 2. Rich transcript (User + Assistant Markdown/Reasoning + Tool diff card + Code Mode card)
+    app.add_user_item("Inspect main.cpp and run a quick check.");
+    app.add_assistant_item("Here is a **summary** with `code_exec`:\n```cpp\nint main() { return 0; }\n```",
+                           "Checking workspace layout first.");
+    app.add_tool_item("tc_1", "edit", R"({"path":"src/main.cpp"})",
+                      proteus::ToolExecutionResult{"Edited src/main.cpp", false,
+                                                   "@@ -1,1 +1,1 @@\n-old\n+new\n", "allow"});
+    app.add_tool_item("tc_2", "code_exec", R"({"code":"const n = 1 + 2;\nreturn n;"})",
+                      proteus::ToolExecutionResult{"3", false, "", "allow"});
+
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "Inspect main.cpp"));
+    EXPECT_TRUE(buffer_contains(buf, "edit"));
+    EXPECT_TRUE(buffer_contains(buf, "code_exec"));
+
+    // 3. Narrow terminal auto-hides sidebar cleanly without crashing
+    CellBuffer narrow(80, 24);
+    app.render_frame(narrow, 80, 24);
+    EXPECT_TRUE(buffer_contains(narrow, "PROTEUS"));
+    EXPECT_TRUE(!buffer_contains(narrow, "MCP SERVERS"));
+
+    // 4. Composer typing + Shift+Enter newline + Ctrl+B toggle sidebar
+    InputEvent k_a; k_a.kind = InputEvent::Kind::Key; k_a.key = KeyCode::Char; k_a.text = "h";
+    InputEvent k_b; k_b.kind = InputEvent::Kind::Key; k_b.key = KeyCode::Char; k_b.text = "i";
+    InputEvent k_nl; k_nl.kind = InputEvent::Kind::Key; k_nl.key = KeyCode::Enter; k_nl.mods = kModShift;
+    InputEvent k_c; k_c.kind = InputEvent::Kind::Key; k_c.key = KeyCode::Char; k_c.text = "!";
+    EXPECT_TRUE(app.handle_event(k_a));
+    EXPECT_TRUE(app.handle_event(k_b));
+    EXPECT_TRUE(app.handle_event(k_nl));
+    EXPECT_TRUE(app.handle_event(k_c));
+    EXPECT_EQ(app.composer_text(), std::string("hi\n!"));
+
+    InputEvent ctrl_b; ctrl_b.kind = InputEvent::Kind::Key; ctrl_b.key = KeyCode::Char;
+    ctrl_b.mods = kModCtrl; ctrl_b.text = "b";
+    EXPECT_TRUE(app.sidebar_visible());
+    EXPECT_TRUE(app.handle_event(ctrl_b));
+    EXPECT_TRUE(!app.sidebar_visible());
+
+    // 5. Slash Command Palette modal (Ctrl+P -> filter -> Enter runs plugin /deploy!)
+    InputEvent ctrl_p; ctrl_p.kind = InputEvent::Kind::Key; ctrl_p.key = KeyCode::Char;
+    ctrl_p.mods = kModCtrl; ctrl_p.text = "p";
+    EXPECT_TRUE(app.handle_event(ctrl_p));
+    EXPECT_TRUE(app.has_modal());
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "Command Palette"));
+    EXPECT_TRUE(buffer_contains(buf, "/deploy"));
+
+    InputEvent esc; esc.kind = InputEvent::Kind::Key; esc.key = KeyCode::Escape;
+    EXPECT_TRUE(app.handle_event(esc));
+    EXPECT_TRUE(!app.has_modal());
+
+    // 6. Permission Approval modal renders diff & closes on 'y'
+    app.open_permission_preview(proteus::PermissionRequest{
+        "edit", "src/app.cpp", "Apply patch to src/app.cpp", "@@ -1 +1 @@\n-bad\n+good"});
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "Permission Approval"));
+    EXPECT_TRUE(buffer_contains(buf, "[Y] Once"));
+    InputEvent ky; ky.kind = InputEvent::Kind::Key; ky.key = KeyCode::Char; ky.text = "y";
+    EXPECT_TRUE(app.handle_event(ky));
+    EXPECT_TRUE(!app.has_modal());
+
+    // 7. MCP Elicitation dynamic form modal renders fields & accepts on Enter
+    app.open_elicitation_preview(proteus::McpElicitationRequest{
+        "pleroma",
+        "Confirm visibility for new post",
+        R"JSON({"type":"object","properties":{"visibility":{"type":"string","enum":["public","unlisted"]},"confirm":{"type":"boolean","default":true}},"required":["visibility"]})JSON",
+    });
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "MCP Elicitation (pleroma)"));
+    EXPECT_TRUE(buffer_contains(buf, "visibility"));
+    EXPECT_TRUE(app.handle_event(esc));
+    EXPECT_TRUE(!app.has_modal());
+
+    // Verify DiffRenderer produces valid DEC 2026 frame for full TuiApp screen
+    DiffRenderer dr;
+    std::string ansi = dr.render(buf);
+    EXPECT_TRUE(ansi.starts_with("\x1b[?2026h"));
+    EXPECT_TRUE(ansi.ends_with("\x1b[?2026l"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1150,7 +1437,7 @@ int main(int argc, char** argv) {
     auto plat = proteus::get_platform_info();
     g_self_exe = !plat.exe_path.empty() ? plat.exe_path : (argc > 0 ? argv[0] : "");
 
-    std::fprintf(stdout, "Running Proteus Milestone 3 tests on %s/%s...\n",
+    std::fprintf(stdout, "Running Proteus Milestone 4 tests on %s/%s...\n",
                  plat.os_name.c_str(), plat.arch_name.c_str());
 
     run_test("zip_vfs_assets", test_zip_vfs_assets);
@@ -1167,6 +1454,10 @@ int main(int argc, char** argv) {
     run_test("dual_hook_engine", test_dual_hook_engine);
     run_test("compact_and_inprocess_subagent", test_compact_and_inprocess_subagent);
     run_test("pack_subcommand_roundtrip", test_pack_subcommand_roundtrip);
+    run_test("tui_grapheme_and_cell_diff", test_tui_grapheme_and_cell_diff);
+    run_test("tui_input_parser", test_tui_input_parser);
+    run_test("tui_markdown_and_highlighter", test_tui_markdown_and_highlighter);
+    run_test("tui_headless_frame_render", test_tui_headless_frame_render);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
