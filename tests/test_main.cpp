@@ -2376,6 +2376,157 @@ void test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect() {
     close(srv_fd);
 }
 
+// --- 25. Pleroma Integration: Hook Wire Format, Explicit Session ID, Effort Config, Strict MCP ---
+
+void test_pleroma_hooks_sessions_effort_and_strict_mcp() {
+    std::string dir = make_temp_dir("proteus_pleroma_integ");
+
+    // 1. Config default_effort and provider effort merge across layers
+    write_file_str(dir + "/config.json", R"JSON({
+        "default_provider": "copilot",
+        "default_effort": "medium",
+        "providers": {
+            "copilot": {
+                "model": "gemini-4-neon",
+                "effort": "high"
+            }
+        }
+    })JSON");
+    proteus::OverlayFS ov("/zip", dir, "");
+    auto cfg = ov.load_config();
+    EXPECT_TRUE(cfg.ok());
+    EXPECT_EQ(cfg.value->default_effort, std::string("medium"));
+    EXPECT_EQ(cfg.value->providers["copilot"].effort, std::string("high"));
+
+    // 2. Explicit session ID creation & resume (create_if_missing)
+    proteus::Store store;
+    EXPECT_TRUE(store.open(dir + "/state.db").ok());
+    proteus::PermissionEngine perms(&store);
+    perms.set_yolo(true);
+    proteus::ShellTaskManager shell_tasks;
+    proteus::HttpClient http;
+    proteus::HookEngine hooks;
+
+    proteus::AgentConfig acfg;
+    acfg.provider = proteus::ProviderKind::OpenAIChat;
+    acfg.model = "gemini-4-neon";
+    acfg.workspace_dir = dir;
+    acfg.disabled_tools = {"subagent"};
+
+    const std::string custom_uuid = "11111111-2222-4333-8444-555555555555";
+    {
+        proteus::AgentLoop loop(acfg, &http, &ov, &store, &perms, &shell_tasks, nullptr, &hooks);
+        // Without create_if_missing, unknown session fails
+        EXPECT_TRUE(!loop.init_session(custom_uuid, "", false).ok());
+        // With create_if_missing, creates exact UUID in SQLite
+        EXPECT_TRUE(loop.init_session(custom_uuid, "", true).ok());
+        EXPECT_EQ(loop.session_id(), custom_uuid);
+    }
+    {
+        auto rec = store.get_session(custom_uuid);
+        EXPECT_TRUE(rec.ok());
+        EXPECT_EQ(rec.value->id, custom_uuid);
+    }
+
+    // 3. --disable-tool blocks subagent execution
+    {
+        proteus::AgentLoop loop(acfg, &http, &ov, &store, &perms, &shell_tasks, nullptr, &hooks);
+        EXPECT_TRUE(loop.init_session(custom_uuid, "", false).ok());
+        auto res = loop.dispatch_tool_governed("subagent", R"JSON({"prompt":"hi"})JSON");
+        EXPECT_TRUE(res.is_error);
+        EXPECT_TRUE(res.output.find("disabled") != std::string::npos);
+    }
+
+    // 4. Explicit hooks.json with Claude/Copilot/Pleroma flat JSON wire format (permissionDecision + additionalContext)
+    std::string hooks_path = dir + "/pleroma-hooks.json";
+    write_file_str(hooks_path, R"JSON({
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "shell",
+                    "command": "cat >/dev/null; printf '{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by pleroma\"}'",
+                    "timeoutMs": 5000,
+                    "failClosed": true
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "*",
+                    "command": "cat >/dev/null; printf '{\"additionalContext\":\"mail: hello from archon\"}'",
+                    "timeoutMs": 5000,
+                    "failClosed": false
+                }
+            ],
+            "PrePrompt": [
+                {
+                    "matcher": "*",
+                    "command": "cat >/dev/null; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"wake: unread mail\"}}'",
+                    "timeoutMs": 5000,
+                    "failClosed": false
+                }
+            ]
+        }
+    })JSON");
+
+    proteus::HookEngine phooks;
+    EXPECT_TRUE(phooks.load_hooks_json_explicit(hooks_path).ok());
+    {
+        auto pre_deny = phooks.fire(proteus::HookEvent::PreToolUse, R"JSON({"tool_name":"shell","tool_input":{"command":"git push"}})JSON", "shell");
+        EXPECT_EQ(static_cast<int>(pre_deny.action), static_cast<int>(proteus::HookAction::Deny));
+        EXPECT_EQ(pre_deny.reason, std::string("blocked by pleroma"));
+
+        auto pre_prompt = phooks.fire(proteus::HookEvent::PrePrompt, R"JSON({"prompt":"📬 1 new message"})JSON", "PrePrompt");
+        EXPECT_EQ(pre_prompt.extra_context, std::string("wake: unread mail"));
+
+        // Verify PostToolUse additionalContext appends to tool output in AgentLoop
+        write_file_str(dir + "/sample.txt", "hello world\n");
+        proteus::AgentLoop loop(acfg, &http, &ov, &store, &perms, &shell_tasks, nullptr, &phooks);
+        EXPECT_TRUE(loop.init_session(custom_uuid, "", false).ok());
+        auto sh_res = loop.dispatch_tool_governed("shell", R"JSON({"command":"echo hi"})JSON");
+        EXPECT_TRUE(sh_res.is_error);
+        EXPECT_TRUE(sh_res.output.find("blocked by pleroma") != std::string::npos);
+
+        auto rd_res = loop.dispatch_tool_governed("read", R"JSON({"path":"sample.txt"})JSON");
+        EXPECT_TRUE(!rd_res.is_error);
+        EXPECT_TRUE(rd_res.output.find("mail: hello from archon") != std::string::npos);
+    }
+
+    // 5. Plugin agent.env() exposes PLEROMA_AGENT but redacts secrets like PLEROMA_TOKEN
+    setenv("PLEROMA_AGENT", "test-archon", 1);
+    setenv("PLEROMA_TOKEN", "super-secret-token", 1);
+    {
+        proteus::HookEngine eh;
+        auto st = eh.load_js_plugin_source("env-test", R"JS(
+            export default function(agent) {
+                agent.setStatusSlot("agent", agent.env("PLEROMA_AGENT"));
+                agent.setStatusSlot("tok", agent.env("PLEROMA_TOKEN"));
+            }
+        )JS");
+        EXPECT_TRUE(st.ok());
+        auto slots = eh.status_slots();
+        EXPECT_EQ(slots["agent"], std::string("test-archon"));
+        EXPECT_EQ(slots["tok"], std::string(""));
+    }
+    unsetenv("PLEROMA_AGENT");
+    unsetenv("PLEROMA_TOKEN");
+
+    // 6. Strict MCP config skips user layer and loads only explicit path
+    write_file_str(dir + "/mcp.json", R"JSON({"mcpServers":{"user_srv":{"url":"https://example.com/mcp"}}})JSON");
+    std::string explicit_mcp = dir + "/strict-mcp.json";
+    write_file_str(explicit_mcp, R"JSON({"mcpServers":{"pleroma":{"command":"pleroma","args":["mcp"]}}})JSON");
+    {
+        auto merged = proteus::load_mcp_configs(ov, explicit_mcp, false);
+        EXPECT_TRUE(merged.ok());
+        EXPECT_TRUE(merged.value->count("user_srv") == 1);
+        EXPECT_TRUE(merged.value->count("pleroma") == 1);
+
+        auto strict = proteus::load_mcp_configs(ov, explicit_mcp, true);
+        EXPECT_TRUE(strict.ok());
+        EXPECT_TRUE(strict.value->count("user_srv") == 0);
+        EXPECT_TRUE(strict.value->count("pleroma") == 1);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2414,6 +2565,8 @@ int main(int argc, char** argv) {
     run_test("http_keepalive_and_grep_fast_path", test_http_keepalive_and_grep_fast_path);
     run_test("mcp_oauth_rfc8414_cimd_and_nonblocking_connect",
              test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect);
+    run_test("pleroma_hooks_sessions_effort_and_strict_mcp",
+             test_pleroma_hooks_sessions_effort_and_strict_mcp);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

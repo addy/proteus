@@ -138,20 +138,31 @@ void apply_hook_decision_json(const std::string& json, HookOutcome& out) {
         return;
     }
 
-    auto jstr = [&](const char* k) -> std::string {
-        yyjson_val* v = yyjson_obj_get(root, k);
+    auto jstr_obj = [](yyjson_val* obj, const char* k) -> std::string {
+        if (!obj || !yyjson_is_obj(obj)) return "";
+        yyjson_val* v = yyjson_obj_get(obj, k);
         return yyjson_is_str(v) ? yyjson_get_str(v) : "";
+    };
+    yyjson_val* hso = yyjson_obj_get(root, "hookSpecificOutput");
+    if (hso && !yyjson_is_obj(hso)) hso = nullptr;
+
+    auto jstr = [&](const char* k) -> std::string {
+        std::string v = jstr_obj(root, k);
+        if (v.empty() && hso) v = jstr_obj(hso, k);
+        return v;
     };
 
     std::string dec = to_lower(jstr("decision"));
+    if (dec.empty()) dec = to_lower(jstr("permissionDecision"));
+    std::string reason = jstr("reason");
+    if (reason.empty()) reason = jstr("permissionDecisionReason");
+
     if (dec == "deny" || dec == "block") {
         out.action = HookAction::Deny;
-        std::string r = jstr("reason");
-        if (!r.empty()) out.reason = r;
+        if (!reason.empty()) out.reason = reason;
     } else if (dec == "ask" && out.action != HookAction::Deny) {
         out.action = HookAction::Ask;
-        std::string r = jstr("reason");
-        if (!r.empty()) out.reason = r;
+        if (!reason.empty()) out.reason = reason;
     } else if (dec == "allow" && out.action == HookAction::Continue) {
         out.action = HookAction::Allow;
     }
@@ -180,10 +191,12 @@ void apply_hook_decision_json(const std::string& json, HookOutcome& out) {
             }
         }
     }
-    std::string ec = jstr("extraContext");
-    if (!ec.empty()) {
-        if (!out.extra_context.empty()) out.extra_context.push_back('\n');
-        out.extra_context += ec;
+    for (const char* key : {"extraContext", "additionalContext"}) {
+        std::string ec = jstr(key);
+        if (!ec.empty()) {
+            if (!out.extra_context.empty()) out.extra_context.push_back('\n');
+            out.extra_context += ec;
+        }
     }
 
     yyjson_doc_free(doc);
@@ -231,6 +244,9 @@ globalThis.__proteus_create_agent = function(pluginName) {
     },
     setStatusSlot(key, text) {
       __plugin_set_status_slot(String(key), String(text));
+    },
+    env(name) {
+      return __plugin_get_env(String(name));
     },
     log(...args) {
       __plugin_log(String(pluginName), args.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" "));
@@ -316,6 +332,20 @@ static JSValue js_plugin_set_status_slot(JSContext* ctx, JSValueConst, int argc,
         impl->status_slots[js_to_str(ctx, argv[0])] = js_to_str(ctx, argv[1]);
     }
     return JS_UNDEFINED;
+}
+
+static JSValue js_plugin_get_env(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    std::string name = js_to_str(ctx, argv[0]);
+    std::string lo = to_lower(name);
+    if (lo.empty() || lo.find("key") != std::string::npos ||
+        lo.find("token") != std::string::npos || lo.find("secret") != std::string::npos ||
+        lo.find("password") != std::string::npos || lo.find("passwd") != std::string::npos ||
+        lo.find("credential") != std::string::npos || lo.find("auth") != std::string::npos) {
+        return JS_NewString(ctx, "");
+    }
+    const char* v = std::getenv(name.c_str());
+    return JS_NewString(ctx, v ? v : "");
 }
 
 static JSValue js_plugin_register_tool(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -442,6 +472,8 @@ Status HookEngine::ensure_js_runtime_locked() {
     JSValue g = JS_GetGlobalObject(impl_->ctx);
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_set_status_slot",
                       JS_NewCFunction(impl_->ctx, js_plugin_set_status_slot, "__plugin_set_status_slot", 2));
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_get_env",
+                      JS_NewCFunction(impl_->ctx, js_plugin_get_env, "__plugin_get_env", 1));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_tool",
                       JS_NewCFunction(impl_->ctx, js_plugin_register_tool, "__plugin_register_tool", 3));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_command",
@@ -502,6 +534,16 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
 void HookEngine::add_shell_hook(ShellHookSpec spec) {
     std::lock_guard<std::mutex> lk(mu_);
     shell_hooks_.push_back(std::move(spec));
+}
+
+Status HookEngine::load_hooks_json_explicit(const std::string& path) {
+    auto raw = OverlayFS::read_raw_file(path);
+    if (!raw.ok()) return Status::Err(raw.error->message);
+    yyjson_doc* check = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
+    if (!check) return Status::Err("Invalid hooks JSON: " + path);
+    yyjson_doc_free(check);
+    load_hooks_json_file(path, Layer::Explicit);
+    return Status::Ok();
 }
 
 void HookEngine::load_hooks_json_file(const std::string& path, Layer layer) {

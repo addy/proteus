@@ -210,13 +210,16 @@ static std::string build_jsonrpc_error(const std::string& id_json,
 
 Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const OverlayFS& overlay,
-    const std::string& explicit_mcp_json) {
+    const std::string& explicit_mcp_json,
+    bool strict_explicit) {
     std::map<std::string, McpServerConfig> out;
-    const std::string* roots[] = {&overlay.zip_root(), &overlay.user_root(), &overlay.project_root()};
-    for (const std::string* r : roots) {
-        if (r->empty()) continue;
-        if (auto raw = OverlayFS::read_raw_file(join_path(*r, "mcp.json")); raw.ok()) {
-            merge_mcp_json(*raw.value, out);
+    if (!strict_explicit) {
+        const std::string* roots[] = {&overlay.zip_root(), &overlay.user_root(), &overlay.project_root()};
+        for (const std::string* r : roots) {
+            if (r->empty()) continue;
+            if (auto raw = OverlayFS::read_raw_file(join_path(*r, "mcp.json")); raw.ok()) {
+                merge_mcp_json(*raw.value, out);
+            }
         }
     }
     if (!explicit_mcp_json.empty()) {
@@ -1079,8 +1082,10 @@ void McpManager::set_elicitation_handler(McpClient::ElicitationHandler h) {
     }
 }
 
-Status McpManager::load_configs(const OverlayFS& overlay, const std::string& explicit_mcp_json) {
-    auto res = load_mcp_configs(overlay, explicit_mcp_json);
+Status McpManager::load_configs(const OverlayFS& overlay,
+                                const std::string& explicit_mcp_json,
+                                bool strict_explicit) {
+    auto res = load_mcp_configs(overlay, explicit_mcp_json, strict_explicit);
     if (!res.ok()) return Status::Err(res.error->message);
     std::lock_guard<std::mutex> lk(mu_);
     configs_ = std::move(*res.value);

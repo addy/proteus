@@ -105,9 +105,11 @@ struct McpElicitationResponse {
 };
 
 // Loads & merges mcp.json across /zip/ -> user -> project -> optional explicit path.
+// When strict_explicit is true, skips /zip/, user, and project layers and loads only explicit_mcp_json.
 Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const OverlayFS& overlay,
-    const std::string& explicit_mcp_json = "");
+    const std::string& explicit_mcp_json = "",
+    bool strict_explicit = false);
 
 class McpClient {
 public:
@@ -222,7 +224,9 @@ public:
     void set_sampling_handler(McpClient::SamplingHandler h);
     void set_elicitation_handler(McpClient::ElicitationHandler h);
 
-    Status load_configs(const OverlayFS& overlay, const std::string& explicit_mcp_json = "");
+    Status load_configs(const OverlayFS& overlay,
+                        const std::string& explicit_mcp_json = "",
+                        bool strict_explicit = false);
     void add_server_config(McpServerConfig cfg);
     const std::map<std::string, McpServerConfig>& configs() const { return configs_; }
 

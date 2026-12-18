@@ -98,6 +98,9 @@ public:
     // Runs the full interactive alternate-screen TUI until exit.
     int run();
 
+    // Sets an initial user prompt to auto-submit once TUI initializes (and MCPs connect).
+    void set_initial_prompt(std::string prompt) { initial_prompt_ = std::move(prompt); }
+
     // Headless-testable rendering & event dispatch API.
     void render_frame(CellBuffer& buf, int cols, int rows);
     bool handle_event(const InputEvent& ev);
@@ -294,6 +297,9 @@ private:
     int64_t total_tokens_in_ = 0;
     int64_t total_tokens_out_ = 0;
     std::string transient_status_;
+    std::string initial_prompt_;
+    bool initial_prompt_waiting_mcp_ = false;
+    int64_t initial_prompt_wait_start_ms_ = 0;
 
     // Transcript & hitboxes
     std::vector<TranscriptItem> items_;

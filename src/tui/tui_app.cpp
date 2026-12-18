@@ -298,7 +298,9 @@ void TuiApp::add_tool_item(std::string id, std::string name, std::string args, T
 }
 
 int TuiApp::run() {
-    auto st = term_.enter("proteus");
+    const char* pleroma_agent = std::getenv("PLEROMA_AGENT");
+    bool in_pleroma = (pleroma_agent && *pleroma_agent);
+    auto st = term_.enter(in_pleroma ? "" : "proteus");
     if (!st.ok()) {
         std::fprintf(stderr, "TUI error: %s\n", st.error->message.c_str());
         return 1;
@@ -371,6 +373,30 @@ int TuiApp::run() {
     last_spinner_ms_ = unix_now_ms();
     last_render_ms_ = 0;
 
+    if (!initial_prompt_.empty()) {
+        term_.set_program_status("working");
+        bool has_enabled_mcp = false;
+        if (ctx_.mcp) {
+            for (const auto& [_, cfg] : ctx_.mcp->configs()) {
+                if (!cfg.disabled) {
+                    has_enabled_mcp = true;
+                    break;
+                }
+            }
+        }
+        if (has_enabled_mcp) {
+            initial_prompt_waiting_mcp_ = true;
+            initial_prompt_wait_start_ms_ = unix_now_ms();
+            transient_status_ = "Connecting MCP…";
+        } else {
+            std::string p = std::move(initial_prompt_);
+            initial_prompt_.clear();
+            start_turn_worker(std::move(p));
+        }
+    } else {
+        term_.set_program_status("idle");
+    }
+
     while (running_) {
         bool had_ui = false;
         bool had_non_delta = false;
@@ -390,8 +416,37 @@ int TuiApp::run() {
             dirty_frame_ = true;
         }
 
+        if (!initial_prompt_.empty() && initial_prompt_waiting_mcp_ && !busy_.load()) {
+            bool any_connecting = false;
+            bool stdio_connecting = false;
+            if (ctx_.mcp) {
+                auto snap = ctx_.mcp->status_snapshot();
+                for (const auto& [name, cfg] : ctx_.mcp->configs()) {
+                    if (cfg.disabled) continue;
+                    auto it = snap.find(name);
+                    bool pending = (it == snap.end() ||
+                                    it->second.state == McpServerState::Connecting ||
+                                    it->second.state == McpServerState::Disconnected);
+                    if (pending) {
+                        any_connecting = true;
+                        if (cfg.transport == McpTransportKind::Stdio) {
+                            stdio_connecting = true;
+                        }
+                    }
+                }
+            }
+            int64_t elapsed = unix_now_ms() - initial_prompt_wait_start_ms_;
+            if (!any_connecting || (!stdio_connecting && elapsed >= 2500) || elapsed >= 3500) {
+                initial_prompt_waiting_mcp_ = false;
+                std::string p = std::move(initial_prompt_);
+                initial_prompt_.clear();
+                start_turn_worker(std::move(p));
+                dirty_frame_ = true;
+            }
+        }
+
         int64_t now_ms = unix_now_ms();
-        bool animating = busy_.load() || mcp_auth_busy_.load();
+        bool animating = busy_.load() || mcp_auth_busy_.load() || initial_prompt_waiting_mcp_;
         if (animating && (now_ms - last_spinner_ms_) >= 80) {
             ++spinner_tick_;
             last_spinner_ms_ = now_ms;
@@ -546,6 +601,9 @@ void TuiApp::resolve_permission(UserApproval choice, std::string feedback) {
     perm_dock_opened_ms_ = 0;
     perm_deny_typing_ = false;
     perm_deny_feedback_.clear();
+    if (term_.active()) {
+        term_.set_program_status(busy_.load() ? "working" : "idle");
+    }
 }
 
 void TuiApp::resolve_elicitation(const std::string& action) {
@@ -567,6 +625,9 @@ void TuiApp::resolve_elicitation(const std::string& action) {
         p->cv.notify_all();
     }
     if (modal_kind_ == ModalKind::Elicitation) modal_kind_ = ModalKind::None;
+    if (term_.active()) {
+        term_.set_program_status(busy_.load() ? "working" : "idle");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +673,7 @@ void TuiApp::start_turn_worker(std::string prompt) {
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Thinking…";
+    if (term_.active()) term_.set_program_status("working");
 
     add_user_item(prompt);
     TranscriptItem asst;
@@ -670,6 +732,7 @@ void TuiApp::start_compact_worker(std::string focus) {
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Compacting session…";
+    if (term_.active()) term_.set_program_status("working");
 
     worker_ = std::thread([this, f = std::move(focus)]() {
         auto res = ctx_.agent->compact(f, true);
@@ -726,6 +789,7 @@ void TuiApp::start_mcp_auth_worker(std::string server_name) {
     picker_query_.clear();
     ac_open_ = false;
     mcp_auth_busy_.store(true);
+    if (term_.active()) term_.set_program_status("blocked", "auth");
 
     mcp_auth_worker_ = std::thread([this, gen, srv = std::move(server_name), cfg = std::move(cfg)]() {
         OAuthConfig ocfg = cfg.oauth;
@@ -880,6 +944,8 @@ void TuiApp::drain_ui_events() {
                 steer_requested_ = false;
                 if (!queued_messages_.empty()) {
                     launch_next_queued_turn();
+                } else if (term_.active()) {
+                    term_.set_program_status("idle");
                 }
                 break;
             case UiEvent::Kind::TurnError:
@@ -894,8 +960,10 @@ void TuiApp::drain_ui_events() {
                     steer_requested_ = false;
                     if (ev.text == "Cancelled by user") {
                         add_notice("Turn cancelled.");
+                        if (term_.active()) term_.set_program_status("idle");
                     } else {
                         add_notice("Error: " + ev.text, true);
+                        if (term_.active()) term_.set_program_status("error");
                     }
                     // Restore any unsent queued prompt back to composer so input isn't lost.
                     if (!queued_messages_.empty() && composer_.empty()) {
@@ -916,17 +984,20 @@ void TuiApp::drain_ui_events() {
                 sync_from_session();
                 add_notice("Compacted session: " + std::to_string(ev.compact_before) + " → " +
                            std::to_string(ev.compact_after) + " messages.");
+                if (term_.active()) term_.set_program_status("idle");
                 break;
             case UiEvent::Kind::CompactError:
                 busy_.store(false);
                 transient_status_.clear();
                 add_notice("Compact failed: " + ev.text, true);
+                if (term_.active()) term_.set_program_status("idle");
                 break;
             case UiEvent::Kind::RequestPermission: {
                 std::lock_guard<std::mutex> lk(modal_bridge_mu_);
                 if (pending_perm_) {
                     open_permission_preview(pending_perm_->req);
                     perm_dock_opened_ms_ = unix_now_ms();
+                    if (term_.active()) term_.set_program_status("blocked", "permission");
                 }
                 break;
             }
@@ -934,6 +1005,7 @@ void TuiApp::drain_ui_events() {
                 std::lock_guard<std::mutex> lk(modal_bridge_mu_);
                 if (pending_elicit_) {
                     open_elicitation_preview(pending_elicit_->req);
+                    if (term_.active()) term_.set_program_status("blocked", "question");
                 }
                 break;
             }
@@ -993,6 +1065,7 @@ void TuiApp::drain_ui_events() {
                     add_notice(ev.text, ev.is_error);
                 }
                 if (active_wait) {
+                    if (term_.active()) term_.set_program_status(busy_.load() ? "working" : "idle");
                     std::string srv = mcp_picker_server_;
                     if (ev.is_error) {
                         open_mcp_action_picker(srv);
@@ -2235,6 +2308,7 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
             std::string srv = mcp_picker_server_;
             mcp_auth_cancel_.store(true);
             mcp_auth_gen_.fetch_add(1);
+            if (term_.active()) term_.set_program_status(busy_.load() ? "working" : "idle");
             open_mcp_picker(mcp_picker_auth_only_);
             for (size_t i = 0; i < picker_options_.size(); ++i) {
                 if (picker_options_[i].id == srv) {

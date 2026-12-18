@@ -90,6 +90,7 @@ public:
                                  const std::string& display_path = "<inline>",
                                  Layer layer = Layer::Explicit);
     void add_shell_hook(ShellHookSpec spec);
+    Status load_hooks_json_explicit(const std::string& path);
 
     // Fires a lifecycle event across all matching JS plugins and shell hooks.
     // Short-circuits immediately on Deny.

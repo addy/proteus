@@ -75,11 +75,18 @@ void print_usage() {
         "  --aws-profile <profile>    --aws-region <region>      --enterprise <domain>\n"
         "  --header <Key:Value>       Extra HTTP header for LLM requests (repeatable)\n"
         "  --system <prompt>          --max-tokens <n>           --max-turns <n>\n"
+        "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
-        "  --session <id>             Resume an existing SQLite session\n"
+        "  -i, --initial-prompt <p>   Launch interactive TUI and auto-submit an initial prompt\n"
+        "  -C, --cwd <dir>            Change working directory before launching\n"
+        "  --session <id>             Resume an existing SQLite session (alias: --resume)\n"
+        "  --session-id <id>          Start or resume a SQLite session with an explicit ID\n"
         "  --db <path>                Override SQLite DB path (default: ~/.proteus/state.db)\n"
         "  --mcp-config <path>        Load additional mcp.json file\n"
+        "  --strict-mcp-config        Load only --mcp-config (ignore user/project/zip mcp.json)\n"
+        "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
+        "  --disable-tool <name>      Disable a built-in tool such as subagent (repeatable)\n"
         "  --no-tools / --no-mcp      Disable tools or skip MCP connection\n"
         "  --no-feedback              Disable post-edit syntax checks, read ledger & result folding\n"
         "  --no-instructions          Disable AGENTS.md / CLAUDE.md discovery\n"
@@ -165,6 +172,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
              const std::string& ca_override,
              const std::string& db_path,
              const std::string& mcp_cfg_path,
+             bool strict_mcp,
              bool sandbox_enabled) {
     auto plat = proteus::get_platform_info();
     if (isatty(STDOUT_FILENO)) {
@@ -249,7 +257,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
         }
     }
 
-    auto mcps = proteus::load_mcp_configs(overlay, mcp_cfg_path);
+    auto mcps = proteus::load_mcp_configs(overlay, mcp_cfg_path, strict_mcp);
     if (mcps.ok()) {
         std::fprintf(stdout, "  MCP Servers:  %zu configured\n", mcps.value->size());
         for (const auto& [name, m] : *mcps.value) {
@@ -265,7 +273,13 @@ int cmd_info(const proteus::OverlayFS& overlay,
 
     auto cfg = overlay.load_config();
     if (cfg.ok()) {
-        std::fprintf(stdout, "  Providers (default: %s):\n", cfg.value->default_provider.c_str());
+        if (!cfg.value->default_effort.empty()) {
+            std::fprintf(stdout, "  Providers (default: %s, effort: %s):\n",
+                         cfg.value->default_provider.c_str(),
+                         cfg.value->default_effort.c_str());
+        } else {
+            std::fprintf(stdout, "  Providers (default: %s):\n", cfg.value->default_provider.c_str());
+        }
         for (const auto& [name, p] : cfg.value->providers) {
             std::string canon = proteus::canonical_provider_name(name);
             if (canon == "bedrock-mantle" || p.auth_mode == "aws_sigv4") {
@@ -639,6 +653,7 @@ int main(int argc, char** argv) {
     bool no_mcp = false;
     bool no_feedback = false;
     bool no_instructions = false;
+    bool strict_mcp = false;
     bool yolo = false;
     bool sandbox = false;
     std::string mode_arg;
@@ -648,6 +663,8 @@ int main(int argc, char** argv) {
     std::string audit_session_id;
     std::string probe_url;
     std::string prompt;
+    std::string initial_prompt;
+    std::string cwd_arg;
     std::string provider_arg;
     std::string model_arg;
     std::string base_url_arg;
@@ -658,10 +675,14 @@ int main(int argc, char** argv) {
     std::string enterprise_arg;
     std::map<std::string, std::string> cli_headers;
     std::string system_arg;
+    std::vector<std::string> append_system_files;
+    std::vector<std::string> hooks_config_paths;
+    std::vector<std::string> disabled_tools;
     std::string ca_override;
     std::string db_override;
     std::string mcp_cfg_path;
     std::string resume_session_id;
+    std::string explicit_session_id;
     std::string output_format = "text";
     int max_tokens = 16384;
     int max_turns = 25;
@@ -698,6 +719,10 @@ int main(int argc, char** argv) {
         } else if (arg == "-p" || arg == "--print") {
             has_print = true;
             prompt = need_val(i, "--print");
+        } else if (arg == "-i" || arg == "--initial-prompt") {
+            initial_prompt = need_val(i, "--initial-prompt");
+        } else if (arg == "-C" || arg == "--cwd") {
+            cwd_arg = need_val(i, "--cwd");
         } else if (arg == "--chat") {
             chat_mode = true;
         } else if (arg == "--tui") {
@@ -729,6 +754,8 @@ int main(int argc, char** argv) {
                 proteus::trim(spec.substr(colon + 1));
         } else if (arg == "--system") {
             system_arg = need_val(i, "--system");
+        } else if (arg == "--append-system-prompt-file") {
+            append_system_files.emplace_back(need_val(i, "--append-system-prompt-file"));
         } else if (arg == "--max-tokens") {
             max_tokens = std::atoi(need_val(i, "--max-tokens"));
         } else if (arg == "--max-turns") {
@@ -737,12 +764,20 @@ int main(int argc, char** argv) {
             effort_arg = need_val(i, "--effort");
         } else if (arg == "--mode") {
             mode_arg = need_val(i, "--mode");
-        } else if (arg == "--session") {
+        } else if (arg == "--session" || arg == "--resume") {
             resume_session_id = need_val(i, "--session");
+        } else if (arg == "--session-id") {
+            explicit_session_id = need_val(i, "--session-id");
         } else if (arg == "--db") {
             db_override = need_val(i, "--db");
         } else if (arg == "--mcp-config") {
             mcp_cfg_path = need_val(i, "--mcp-config");
+        } else if (arg == "--strict-mcp-config") {
+            strict_mcp = true;
+        } else if (arg == "--hooks-config") {
+            hooks_config_paths.emplace_back(need_val(i, "--hooks-config"));
+        } else if (arg == "--disable-tool") {
+            disabled_tools.emplace_back(need_val(i, "--disable-tool"));
         } else if (arg == "--ca-bundle") {
             ca_override = need_val(i, "--ca-bundle");
         } else if (arg == "--output-format") {
@@ -777,6 +812,13 @@ int main(int argc, char** argv) {
         std::fprintf(stdout, "proteus %s (%s/%s)\n",
                      kVersion, plat.os_name.c_str(), plat.arch_name.c_str());
         return 0;
+    }
+
+    if (!cwd_arg.empty()) {
+        if (chdir(cwd_arg.c_str()) != 0) {
+            std::fprintf(stderr, "Error: cannot chdir to %s\n", cwd_arg.c_str());
+            return 2;
+        }
     }
 
     auto overlay = proteus::OverlayFS::create_default();
@@ -823,12 +865,19 @@ int main(int argc, char** argv) {
     perms.set_non_interactive(!isatty(STDIN_FILENO));
 
     proteus::McpManager mcp(&http, &store, &perms);
-    if (auto st = mcp.load_configs(overlay, mcp_cfg_path); !st.ok()) {
+    if (auto st = mcp.load_configs(overlay, mcp_cfg_path, strict_mcp); !st.ok()) {
         std::fprintf(stderr, "Error loading MCP config: %s\n", st.error->message.c_str());
         return 1;
     }
 
     proteus::HookEngine hooks(&mcp);
+    for (const auto& hpath : hooks_config_paths) {
+        if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
+            std::fprintf(stderr, "Error loading hooks config (%s): %s\n",
+                         hpath.c_str(), st.error->message.c_str());
+            return 1;
+        }
+    }
     std::vector<std::string> hook_warns;
     (void)hooks.load_from_overlay(overlay, &hook_warns);
     for (const auto& w : hook_warns) {
@@ -837,7 +886,7 @@ int main(int argc, char** argv) {
 
     if (show_info) {
         return cmd_info(overlay, hooks, store.is_open() ? &store : nullptr,
-                        ca_override, db_path, mcp_cfg_path, sandbox);
+                        ca_override, db_path, mcp_cfg_path, strict_mcp, sandbox);
     }
     if (list_skills || !show_skill_name.empty()) {
         return cmd_skills(overlay, show_skill_name);
@@ -891,7 +940,7 @@ int main(int argc, char** argv) {
     }
 
     if (!has_print && !chat_mode && !tui_mode) {
-        if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        if (!initial_prompt.empty() || (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
             tui_mode = true;
         } else {
             print_usage();
@@ -966,9 +1015,14 @@ int main(int argc, char** argv) {
         acfg.base_url = "https://bedrock-mantle." + aws_region_arg + ".api.aws/openai/v1";
     }
     acfg.workspace_dir = workspace;
-    acfg.reasoning_effort = effort_arg;
+    std::string eff_effort = !effort_arg.empty() ? effort_arg
+                             : (!pcfg.effort.empty() ? pcfg.effort : cfg.default_effort);
+    eff_effort = proteus::to_lower(proteus::trim(eff_effort));
+    if (eff_effort == "default" || eff_effort == "none") eff_effort.clear();
+    acfg.reasoning_effort = eff_effort;
     acfg.max_tokens = max_tokens;
     acfg.max_turns = max_turns;
+    acfg.disabled_tools = disabled_tools;
     acfg.enable_tools = !no_tools;
     acfg.enable_feedback = !no_feedback;
     acfg.enable_instructions = !no_instructions;
@@ -985,11 +1039,25 @@ int main(int argc, char** argv) {
     } else if (auto sys = overlay.read_overlay_file("prompts/system.md"); sys.ok()) {
         acfg.system_prompt = std::move(sys.value->content);
     }
+    for (const auto& spath : append_system_files) {
+        auto raw = proteus::OverlayFS::read_raw_file(spath);
+        if (!raw.ok()) {
+            std::fprintf(stderr, "Error reading --append-system-prompt-file (%s): %s\n",
+                         spath.c_str(), raw.error->message.c_str());
+            return 1;
+        }
+        if (!raw.value->empty()) {
+            if (!acfg.system_prompt.empty()) acfg.system_prompt += "\n\n";
+            acfg.system_prompt += *raw.value;
+        }
+    }
 
     proteus::ShellTaskManager shell_tasks;
     proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shell_tasks,
                              no_mcp ? nullptr : &mcp, &hooks);
-    if (auto st = agent.init_session(resume_session_id); !st.ok()) {
+    const std::string target_session = !explicit_session_id.empty() ? explicit_session_id : resume_session_id;
+    const bool create_session_if_missing = !explicit_session_id.empty();
+    if (auto st = agent.init_session(target_session, "", create_session_if_missing); !st.ok()) {
         std::fprintf(stderr, "Error initializing session: %s\n", st.error->message.c_str());
         return 1;
     }
@@ -1030,6 +1098,9 @@ int main(int argc, char** argv) {
         tctx.hooks = &hooks;
 
         proteus::tui::TuiApp app(tctx);
+        if (!initial_prompt.empty()) {
+            app.set_initial_prompt(std::move(initial_prompt));
+        }
         for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
         for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
         return app.run();
@@ -1088,7 +1159,9 @@ int main(int argc, char** argv) {
     }
 
     // Interactive CLI chat mode (--chat)
-    if (isatty(STDOUT_FILENO)) {
+    const char* pleroma_agent = std::getenv("PLEROMA_AGENT");
+    bool chat_push_title = isatty(STDOUT_FILENO) && !(pleroma_agent && *pleroma_agent);
+    if (chat_push_title) {
         std::fputs("\x1b[22;0t\x1b]0;proteus\x07", stdout);
         std::fflush(stdout);
     }
@@ -1182,7 +1255,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
     }
-    if (isatty(STDOUT_FILENO)) {
+    if (chat_push_title) {
         std::fputs("\x1b]0;\x07\x1b[23;0t", stdout);
         std::fflush(stdout);
     }

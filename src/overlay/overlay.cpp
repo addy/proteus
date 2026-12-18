@@ -357,6 +357,9 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
         if (yyjson_val* dp = yyjson_obj_get(root, "default_provider"); yyjson_is_str(dp)) {
             cfg.default_provider = yyjson_get_str(dp);
         }
+        if (yyjson_val* de = yyjson_obj_get(root, "default_effort"); yyjson_is_str(de)) {
+            cfg.default_effort = yyjson_get_str(de);
+        }
         if (yyjson_val* providers = yyjson_obj_get(root, "providers"); yyjson_is_obj(providers)) {
             size_t idx = 0, max = 0;
             yyjson_val* key = nullptr;
@@ -369,6 +372,8 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                     pcfg.base_url = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "model"); yyjson_is_str(v))
                     pcfg.model = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "effort"); yyjson_is_str(v))
+                    pcfg.effort = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key_env"); yyjson_is_str(v))
                     pcfg.api_key_env = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key"); yyjson_is_str(v))

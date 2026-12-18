@@ -46,6 +46,7 @@ struct Skill {
 struct ProviderConfig {
     std::string base_url;
     std::string model;
+    std::string effort;             // Optional default reasoning effort for this provider
     std::string api_key_env;
     std::string api_key;
     std::string api_mode;           // "chat", "responses", "anthropic", or "auto"
@@ -59,6 +60,7 @@ struct ProviderConfig {
 
 struct AppConfig {
     std::string default_provider = "openai";
+    std::string default_effort;
     std::map<std::string, ProviderConfig> providers;
 };
 

@@ -90,7 +90,8 @@ public:
                                          const std::string& provider,
                                          const std::string& model,
                                          const std::string& title = "",
-                                         const std::string& parent_session_id = "");
+                                         const std::string& parent_session_id = "",
+                                         const std::string& explicit_id = "");
     Result<SessionRecord> get_session(const std::string& session_id);
     Result<std::vector<SessionRecord>> list_sessions(int limit = 25);
     Status update_session_title(const std::string& session_id, const std::string& title);

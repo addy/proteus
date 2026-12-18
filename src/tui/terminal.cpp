@@ -1202,6 +1202,18 @@ void TerminalSession::set_title(std::string_view title) const {
     write_all(seq);
 }
 
+void TerminalSession::set_program_status(std::string_view state, std::string_view kind) const {
+    if (state.empty()) return;
+    std::string seq = "\x1b]7501;state=";
+    seq.append(state.data(), state.size());
+    if (!kind.empty()) {
+        seq += ":kind=";
+        seq.append(kind.data(), kind.size());
+    }
+    seq += ":app=proteus\x1b\\";
+    write_all(seq);
+}
+
 Status TerminalSession::enter(std::string_view title) {
     if (active_) return Status::Ok();
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
@@ -1245,10 +1257,14 @@ Status TerminalSession::enter(std::string_view title) {
     sa.sa_flags = 0;
     sigaction(SIGWINCH, &sa, nullptr);
 
-    // Push title, enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode.
-    write_all("\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u");
-    if (!title.empty()) {
+    // Enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode.
+    // Only push/set terminal title when caller requested one (lets multiplexers like Pleroma/Rex keep theirs).
+    title_pushed_ = !title.empty();
+    if (title_pushed_) {
+        write_all("\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u");
         set_title(title);
+    } else {
+        write_all("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u");
     }
     active_ = true;
     return Status::Ok();
@@ -1261,14 +1277,20 @@ void TerminalSession::leave() {
     g_wake_write_fd.store(-1, std::memory_order_relaxed);
     signal(SIGWINCH, SIG_DFL);
 
-    // Free any Kitty graphics image placements/data before leaving alternate screen.
+    // Clear Rex OSC 7501 program status and free Kitty graphics before leaving alt screen.
+    set_program_status("clear");
     if (caps_.kitty_graphics) {
         write_all("\x1b_Ga=d,d=A,q=2\x1b\\");
     }
 
     // Pop Kitty keyboard mode, disable mouse, disable bracketed paste, reset SGR, show cursor,
-    // exit alt screen, and restore previous terminal title.
-    write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t");
+    // exit alt screen, and restore previous terminal title if we pushed one.
+    if (title_pushed_) {
+        write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t");
+        title_pushed_ = false;
+    } else {
+        write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l");
+    }
 
     if (saved_termios_) {
         auto* orig = static_cast<termios*>(saved_termios_);

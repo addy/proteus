@@ -39,7 +39,8 @@ struct AgentConfig {
     int max_turns = 25;
     int subagent_depth = 0;
     int max_subagent_depth = 2;
-    std::vector<std::string> allowed_tools;  // empty => all tools enabled
+    std::vector<std::string> allowed_tools;   // empty => all tools enabled
+    std::vector<std::string> disabled_tools;  // explicitly blocked tools (e.g. "subagent")
     bool enable_tools = true;
     bool enable_feedback = true;
     bool enable_instructions = true;
@@ -90,8 +91,10 @@ public:
     ~AgentLoop();
 
     // Starts a fresh SQLite session (with optional parent_session_id) or resumes an existing one.
+    // When create_if_missing is true and resume_session_id is provided, creates a session with that exact ID if absent.
     Status init_session(const std::string& resume_session_id = "",
-                        const std::string& parent_session_id = "");
+                        const std::string& parent_session_id = "",
+                        bool create_if_missing = false);
     void close_session();
 
     const AgentConfig& config() const { return cfg_; }

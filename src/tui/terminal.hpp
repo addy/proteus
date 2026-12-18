@@ -304,6 +304,7 @@ public:
     void leave();
     bool active() const { return active_; }
     void set_title(std::string_view title) const;
+    void set_program_status(std::string_view state, std::string_view kind = "") const;
 
     // Non-blocking startup probe (DA1-terminated, ~2 ms typical, bounded at timeout_ms).
     void probe_capabilities(int timeout_ms = 80);
@@ -322,6 +323,7 @@ public:
 
 private:
     bool active_ = false;
+    bool title_pushed_ = false;
     int wake_fds_[2] = {-1, -1};
     InputParser parser_;
     TerminalCapabilities caps_;

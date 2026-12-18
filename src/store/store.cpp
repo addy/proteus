@@ -217,12 +217,13 @@ Result<SessionRecord> Store::create_session(const std::string& workspace_path,
                                             const std::string& provider,
                                             const std::string& model,
                                             const std::string& title,
-                                            const std::string& parent_session_id) {
+                                            const std::string& parent_session_id,
+                                            const std::string& explicit_id) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Result<SessionRecord>::Err("Store not open");
 
     SessionRecord rec;
-    rec.id = generate_id("ses");
+    rec.id = explicit_id.empty() ? generate_id("ses") : explicit_id;
     rec.parent_session_id = parent_session_id;
     rec.workspace_path = workspace_path;
     rec.title = title;

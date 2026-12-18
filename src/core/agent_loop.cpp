@@ -58,22 +58,34 @@ static std::string make_hook_payload(const std::string& session_id,
                                      const std::string& args_json,
                                      const std::string& output = "",
                                      bool is_error = false,
-                                     const std::string& parent_call_id = "") {
+                                     const std::string& parent_call_id = "",
+                                     const std::string& cwd = "",
+                                     bool stop_hook_active = false,
+                                     const std::string& prompt_text = "") {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "sessionId", session_id.c_str());
-    if (!tool_name.empty()) yyjson_mut_obj_add_str(doc, root, "tool", tool_name.c_str());
+    yyjson_mut_obj_add_str(doc, root, "session_id", session_id.c_str());
+    if (!cwd.empty()) yyjson_mut_obj_add_str(doc, root, "cwd", cwd.c_str());
+    if (!tool_name.empty()) {
+        yyjson_mut_obj_add_str(doc, root, "tool", tool_name.c_str());
+        yyjson_mut_obj_add_str(doc, root, "tool_name", tool_name.c_str());
+    }
     if (!args_json.empty()) {
         yyjson_mut_obj_add_str(doc, root, "args", args_json.c_str());
         if (yyjson_doc* ad = yyjson_read(args_json.c_str(), args_json.size(), 0)) {
             yyjson_mut_val* cp = yyjson_val_mut_copy(doc, yyjson_doc_get_root(ad));
             if (cp) yyjson_mut_obj_add_val(doc, root, "input", cp);
+            yyjson_mut_val* cp2 = yyjson_val_mut_copy(doc, yyjson_doc_get_root(ad));
+            if (cp2) yyjson_mut_obj_add_val(doc, root, "tool_input", cp2);
             yyjson_doc_free(ad);
         }
     }
+    if (!prompt_text.empty()) yyjson_mut_obj_add_str(doc, root, "prompt", prompt_text.c_str());
     if (!output.empty()) yyjson_mut_obj_add_str(doc, root, "output", output.c_str());
     if (is_error) yyjson_mut_obj_add_bool(doc, root, "isError", true);
+    if (stop_hook_active) yyjson_mut_obj_add_bool(doc, root, "stop_hook_active", true);
     if (!parent_call_id.empty())
         yyjson_mut_obj_add_str(doc, root, "parentCallId", parent_call_id.c_str());
     std::string out = serialize_mut(doc);
@@ -236,7 +248,8 @@ AgentLoop::AgentLoop(AgentConfig cfg,
 AgentLoop::~AgentLoop() { close_session(); }
 
 Status AgentLoop::init_session(const std::string& resume_session_id,
-                               const std::string& parent_session_id) {
+                               const std::string& parent_session_id,
+                               bool create_if_missing) {
     messages_.clear();
     last_msg_id_.clear();
     session_extra_context_.clear();
@@ -258,16 +271,25 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         session_id_ = resume_session_id.empty() ? generate_id("ses") : resume_session_id;
     } else if (!resume_session_id.empty()) {
         auto s = store_->get_session(resume_session_id);
-        if (!s.ok()) return Status::Err(s.error->message);
-        session_id_ = s.value->id;
+        if (!s.ok()) {
+            if (!create_if_missing) return Status::Err(s.error->message);
+            auto created = store_->create_session(cfg_.workspace_dir,
+                                                  cfg_.provider_label(),
+                                                  cfg_.model, "", parent_session_id,
+                                                  resume_session_id);
+            if (!created.ok()) return Status::Err(created.error->message);
+            session_id_ = created.value->id;
+        } else {
+            session_id_ = s.value->id;
 
-        auto rows = store_->load_messages(session_id_);
-        if (!rows.ok()) return Status::Err(rows.error->message);
-        for (const auto& r : *rows.value) {
-            auto m = deserialize_message_json(r.role, r.content_json);
-            if (m.ok()) {
-                messages_.push_back(std::move(*m.value));
-                last_msg_id_ = r.id;
+            auto rows = store_->load_messages(session_id_);
+            if (!rows.ok()) return Status::Err(rows.error->message);
+            for (const auto& r : *rows.value) {
+                auto m = deserialize_message_json(r.role, r.content_json);
+                if (m.ok()) {
+                    messages_.push_back(std::move(*m.value));
+                    last_msg_id_ = r.id;
+                }
             }
         }
     } else {
@@ -286,7 +308,8 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
 
     session_started_ = true;
     if (hooks_) {
-        std::string payload = make_hook_payload(session_id_, "", "{}");
+        std::string payload = make_hook_payload(session_id_, "", "{}", "", false, "",
+                                                cfg_.workspace_dir);
         auto out = hooks_->fire(HookEvent::SessionStart, payload, "SessionStart");
         if (!out.extra_context.empty()) {
             session_extra_context_ = out.extra_context;
@@ -530,6 +553,17 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
         }
     }
 
+    if (!cfg_.disabled_tools.empty()) {
+        std::vector<ToolSpec> filtered;
+        for (auto& s : specs) {
+            if (std::find(cfg_.disabled_tools.begin(), cfg_.disabled_tools.end(), s.name) ==
+                cfg_.disabled_tools.end()) {
+                filtered.push_back(std::move(s));
+            }
+        }
+        specs = std::move(filtered);
+    }
+
     if (!cfg_.allowed_tools.empty()) {
         std::vector<ToolSpec> filtered;
         for (auto& s : specs) {
@@ -623,12 +657,32 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     std::string effective_args = args_json.empty() ? "{}" : args_json;
     std::string hook_name = canonical_hook_tool_name(tool_name);
 
+    if (!cfg_.disabled_tools.empty() &&
+        (std::find(cfg_.disabled_tools.begin(), cfg_.disabled_tools.end(), tool_name) !=
+             cfg_.disabled_tools.end() ||
+         std::find(cfg_.disabled_tools.begin(), cfg_.disabled_tools.end(), hook_name) !=
+             cfg_.disabled_tools.end())) {
+        return {"Tool '" + tool_name + "' is disabled.", true, "", "deny"};
+    }
+
+    // Resolve effective cwd for shell tool so PreToolUse / PostToolUse hooks inspect the real execution dir.
+    std::string hook_cwd = cfg_.workspace_dir;
+    if (tool_name == "shell") {
+        if (yyjson_doc* sd = yyjson_read(effective_args.c_str(), effective_args.size(), 0)) {
+            std::string arg_cwd = j_str(yyjson_doc_get_root(sd), "cwd");
+            yyjson_doc_free(sd);
+            if (!arg_cwd.empty()) {
+                hook_cwd = resolve_workspace_path(cfg_.workspace_dir, arg_cwd);
+            }
+        }
+    }
+
     // 1. PreToolUse hooks (in-process JS plugins + external shell hooks)
     bool force_ask = false;
     std::string force_ask_reason;
     if (hooks_) {
         std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
-                                                "", false, parent_call_id);
+                                                "", false, parent_call_id, hook_cwd);
         auto ho = hooks_->fire(HookEvent::PreToolUse, payload, hook_name);
         if (ho.updated_input.has_value()) {
             effective_args = *ho.updated_input;
@@ -658,10 +712,14 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     auto apply_post_hook = [&](ToolExecutionResult res) {
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
-                                                    res.output, res.is_error, parent_call_id);
+                                                    res.output, res.is_error, parent_call_id, hook_cwd);
             auto ho = hooks_->fire(HookEvent::PostToolUse, payload, hook_name);
             if (ho.updated_output.has_value()) {
                 res.output = *ho.updated_output;
+            }
+            if (!ho.extra_context.empty()) {
+                if (!res.output.empty()) res.output += "\n\n";
+                res.output += ho.extra_context;
             }
         }
         return res;
@@ -920,14 +978,20 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
 
     std::string effective_prompt = user_prompt;
     if (hooks_) {
-        std::string payload = make_hook_payload(session_id_, "prompt",
-                                                "{\"prompt\":" + serialize_message_json(Message{Role::User, effective_prompt, {}, {}}) + "}");
+        std::string payload = make_hook_payload(
+            session_id_, "prompt",
+            "{\"prompt\":" + serialize_message_json(Message{Role::User, effective_prompt, {}, {}}) + "}",
+            "", false, "", cfg_.workspace_dir, false, effective_prompt);
         auto ho = hooks_->fire(HookEvent::PrePrompt, payload, "PrePrompt");
         if (ho.action == HookAction::Deny) {
             return Result<TurnSummary>::Err("Prompt blocked by PrePrompt hook: " + ho.reason);
         }
         if (ho.updated_input.has_value() && !ho.updated_input->empty()) {
             effective_prompt = *ho.updated_input;
+        }
+        if (!ho.extra_context.empty()) {
+            if (!effective_prompt.empty()) effective_prompt += "\n\n";
+            effective_prompt += ho.extra_context;
         }
     }
 
@@ -945,6 +1009,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
     auto tools = collect_tools();
     std::string sys_prompt = build_effective_system_prompt();
     TurnSummary summary;
+    int stop_blocks = 0;
 
     for (int turn = 0; turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
@@ -1050,8 +1115,19 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         if (assistant_msg.tool_calls.empty()) {
             summary.final_text = assistant_msg.text;
             if (hooks_) {
-                std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text);
-                (void)hooks_->fire(HookEvent::TurnEnd, payload, "TurnEnd");
+                std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text,
+                                                        false, "", cfg_.workspace_dir,
+                                                        stop_blocks > 0);
+                auto ho = hooks_->fire(HookEvent::TurnEnd, payload, "TurnEnd");
+                if (ho.action == HookAction::Deny && !ho.reason.empty() && stop_blocks < 2) {
+                    ++stop_blocks;
+                    Message cont;
+                    cont.role = Role::User;
+                    cont.text = ho.reason;
+                    messages_.push_back(cont);
+                    persist_message(cont);
+                    continue;
+                }
             }
             return Result<TurnSummary>::Ok(std::move(summary));
         }
