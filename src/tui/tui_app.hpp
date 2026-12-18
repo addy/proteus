@@ -145,6 +145,7 @@ private:
         Mode,
         Mcp,
         McpAction,
+        McpAuthWait,
     };
 
     struct PickerOption {
@@ -171,6 +172,8 @@ private:
             RequestElicitation,
             ModelsLoaded,
             McpUpdated,
+            McpAuthUrl,
+            McpAuthDone,
             Notice,
         };
         Kind kind = Kind::TextDelta;
@@ -343,6 +346,8 @@ private:
     std::string mcp_picker_server_;
     bool mcp_picker_auth_only_ = false;
     std::string mcp_auth_target_;
+    std::string mcp_auth_url_;
+    std::string mcp_auth_status_;
 
     // Elicitation modal state
     McpElicitationRequest active_elicit_req_;
@@ -355,6 +360,8 @@ private:
     std::atomic<bool> cancel_requested_{false};
     std::thread worker_;
     std::atomic<bool> mcp_auth_busy_{false};
+    std::atomic<bool> mcp_auth_cancel_{false};
+    std::atomic<uint64_t> mcp_auth_gen_{0};
     std::thread mcp_auth_worker_;
     std::mutex ev_mu_;
     std::deque<UiEvent> ev_queue_;

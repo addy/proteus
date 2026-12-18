@@ -190,7 +190,9 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
 
 TuiApp::~TuiApp() {
     cancel_requested_.store(true);
+    mcp_auth_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
+    mcp_auth_gen_.fetch_add(1);
     // Unblock any pending dock/modal bridges before joining worker threads
     resolve_permission(UserApproval::Deny);
     resolve_elicitation("cancel");
@@ -316,11 +318,11 @@ int TuiApp::run() {
             }));
     }
     if (ctx_.mcp) {
-        // Route any interactive OAuth URL through TUI notices + OS browser instead of stderr.
+        // Route any interactive OAuth URL into the TUI auth wait dock + OS browser (never stderr).
         ctx_.mcp->oauth().set_authorize_handler([this](const std::string& auth_url) {
             UiEvent ev;
-            ev.kind = UiEvent::Kind::Notice;
-            ev.text = "Opening browser for MCP OAuth:\n  " + auth_url;
+            ev.kind = UiEvent::Kind::McpAuthUrl;
+            ev.text = auth_url;
             push_ui_event(std::move(ev));
             launch_browser_url(auth_url);
         });
@@ -363,7 +365,8 @@ int TuiApp::run() {
         }
 
         int64_t now_ms = unix_now_ms();
-        if (busy_.load() && (now_ms - last_spinner_ms_) >= 80) {
+        bool animating = busy_.load() || mcp_auth_busy_.load();
+        if (animating && (now_ms - last_spinner_ms_) >= 80) {
             ++spinner_tick_;
             last_spinner_ms_ = now_ms;
             dirty_frame_ = true;
@@ -385,7 +388,7 @@ int TuiApp::run() {
 
         std::vector<InputEvent> events;
         int wait_ms = dirty_frame_ ? std::max(1, static_cast<int>(12 - (unix_now_ms() - last_render_ms_)))
-                                   : (busy_.load() ? 80 : 250);
+                                   : (animating ? 80 : 250);
         (void)term_.poll_events(wait_ms, events);
         for (const auto& ev : events) {
             dirty_frame_ = true;
@@ -397,7 +400,9 @@ int TuiApp::run() {
     }
 
     cancel_requested_.store(true);
+    mcp_auth_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
+    mcp_auth_gen_.fetch_add(1);
     resolve_permission(UserApproval::Deny);
     resolve_elicitation("cancel");
     if (ctx_.mcp) ctx_.mcp->shutdown();
@@ -619,8 +624,12 @@ void TuiApp::join_mcp_auth_worker() {
 void TuiApp::start_mcp_auth_worker(std::string server_name) {
     if (!ctx_.mcp) return;
     if (mcp_auth_busy_.load()) {
-        add_notice("An MCP authentication is already in progress.", true);
-        return;
+        if (mcp_auth_cancel_.load()) {
+            join_mcp_auth_worker();
+        } else {
+            add_notice("An MCP authentication is already in progress.", true);
+            return;
+        }
     }
     auto it = ctx_.mcp->configs().find(server_name);
     if (it == ctx_.mcp->configs().end()) {
@@ -634,20 +643,34 @@ void TuiApp::start_mcp_auth_worker(std::string server_name) {
 
     join_mcp_auth_worker();
     McpServerConfig cfg = it->second;
+    uint64_t gen = mcp_auth_gen_.fetch_add(1) + 1;
+    mcp_auth_cancel_.store(false);
     mcp_auth_target_ = server_name;
+    mcp_picker_server_ = server_name;
+    mcp_auth_url_.clear();
+    mcp_auth_status_ = "Discovering OAuth endpoints…";
+    picker_kind_ = PickerKind::McpAuthWait;
+    picker_title_ = "MCP · " + server_name;
+    picker_query_.clear();
+    ac_open_ = false;
     mcp_auth_busy_.store(true);
-    add_notice("Starting OAuth login for MCP server '" + server_name + "'…");
 
-    mcp_auth_worker_ = std::thread([this, srv = std::move(server_name), cfg = std::move(cfg)]() {
+    mcp_auth_worker_ = std::thread([this, gen, srv = std::move(server_name), cfg = std::move(cfg)]() {
         OAuthConfig ocfg = cfg.oauth;
         if (ocfg.extra_headers.empty() && !cfg.headers.empty()) {
             ocfg.extra_headers = cfg.headers;
         }
-        ocfg.cancel_flag = &cancel_requested_;
+        ocfg.cancel_flag = &mcp_auth_cancel_;
         auto auth_res = ctx_.mcp->oauth().authenticate(srv, cfg.url, "", ocfg);
+        bool cancelled = mcp_auth_cancel_.load() || cancel_requested_.load();
+
         UiEvent ev;
-        ev.kind = UiEvent::Kind::Notice;
-        if (!auth_res.ok()) {
+        ev.kind = UiEvent::Kind::McpAuthDone;
+        ev.fetch_gen = gen;
+        if (cancelled) {
+            ev.is_error = false;
+            ev.text.clear();
+        } else if (!auth_res.ok()) {
             ev.is_error = true;
             ev.text = "MCP OAuth failed for '" + srv + "': " + auth_res.error->message;
         } else {
@@ -880,6 +903,39 @@ void TuiApp::drain_ui_events() {
                     refresh_mcp_picker_options();
                 } else if (picker_kind_ == PickerKind::McpAction && !mcp_picker_server_.empty()) {
                     open_mcp_action_picker(mcp_picker_server_);
+                }
+                break;
+            }
+            case UiEvent::Kind::McpAuthUrl: {
+                mcp_auth_url_ = std::move(ev.text);
+                mcp_auth_status_ = "Waiting for browser authorization…";
+                if (picker_kind_ != PickerKind::McpAuthWait) {
+                    add_notice("Opening browser for MCP OAuth:\n  " + mcp_auth_url_);
+                }
+                break;
+            }
+            case UiEvent::Kind::McpAuthDone: {
+                bool active_wait = (picker_kind_ == PickerKind::McpAuthWait) &&
+                                   (ev.fetch_gen == mcp_auth_gen_.load());
+                if (!ev.text.empty()) {
+                    add_notice(ev.text, ev.is_error);
+                }
+                if (active_wait) {
+                    std::string srv = mcp_picker_server_;
+                    if (ev.is_error) {
+                        open_mcp_action_picker(srv);
+                        std::string short_err = ev.text;
+                        if (short_err.size() > 64) short_err = short_err.substr(0, 61) + "…";
+                        picker_loading_note_ = short_err + "  ·  Esc back";
+                    } else {
+                        open_mcp_picker(mcp_picker_auth_only_);
+                        for (size_t i = 0; i < picker_options_.size(); ++i) {
+                            if (picker_options_[i].id == srv) {
+                                picker_selected_ = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -1242,6 +1298,17 @@ void TuiApp::open_mcp_action_picker(const std::string& server_name) {
 void TuiApp::close_modal() {
     if (perm_dock_active_) {
         resolve_permission(UserApproval::Deny);
+    } else if (picker_kind_ == PickerKind::McpAuthWait) {
+        std::string srv = mcp_picker_server_;
+        mcp_auth_cancel_.store(true);
+        mcp_auth_gen_.fetch_add(1);
+        open_mcp_picker(mcp_picker_auth_only_);
+        for (size_t i = 0; i < picker_options_.size(); ++i) {
+            if (picker_options_[i].id == srv) {
+                picker_selected_ = static_cast<int>(i);
+                break;
+            }
+        }
     } else if (picker_kind_ != PickerKind::None) {
         picker_kind_ = PickerKind::None;
         models_fetch_gen_.fetch_add(1);
@@ -2091,6 +2158,22 @@ bool TuiApp::handle_permission_dock_event(const InputEvent& ev) {
 bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
     if (ev.kind != InputEvent::Kind::Key) return true;
 
+    if (picker_kind_ == PickerKind::McpAuthWait) {
+        if (ev.key == KeyCode::Escape) {
+            std::string srv = mcp_picker_server_;
+            mcp_auth_cancel_.store(true);
+            mcp_auth_gen_.fetch_add(1);
+            open_mcp_picker(mcp_picker_auth_only_);
+            for (size_t i = 0; i < picker_options_.size(); ++i) {
+                if (picker_options_[i].id == srv) {
+                    picker_selected_ = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
     std::vector<PickerOption> filtered;
     for (const auto& o : picker_options_) {
         if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) {
@@ -2164,13 +2247,6 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
                 }
                 if (chosen == "auth") {
                     start_mcp_auth_worker(srv);
-                    open_mcp_picker(mcp_picker_auth_only_);
-                    for (size_t i = 0; i < picker_options_.size(); ++i) {
-                        if (picker_options_[i].id == srv) {
-                            picker_selected_ = static_cast<int>(i);
-                            break;
-                        }
-                    }
                     return true;
                 }
                 if (chosen == "reconnect") {
@@ -2443,6 +2519,9 @@ int TuiApp::compute_permission_dock_height(int width, int max_h) const {
 }
 
 int TuiApp::compute_picker_dock_height(int max_h) const {
+    if (picker_kind_ == PickerKind::McpAuthWait) {
+        return std::clamp(6, 5, std::max(5, max_h));
+    }
     int count = 0;
     for (const auto& o : picker_options_) {
         if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) ++count;
@@ -3214,6 +3293,36 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
     int w = std::max(8, r.w - 4);
     int y = r.y + 1;
     int y_end = r.y + r.h - 1;
+
+    if (picker_kind_ == PickerKind::McpAuthWait) {
+        if (y < y_end) {
+            buf.put_text(x, y++, w, "◆ " + picker_title_,
+                         make_style(theme_.accent, theme_.panel_bg, kAttrBold));
+        }
+        if (y < y_end - 1) {
+            static constexpr const char* kFrames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+            const char* sp = kFrames[spinner_tick_ % 10];
+            std::string status = mcp_auth_status_.empty() ? "Waiting for browser authorization…"
+                                                          : mcp_auth_status_;
+            int sw = buf.put_text(x, y, 3, std::string(sp) + " ",
+                                  make_style(theme_.warning, theme_.panel_bg, kAttrBold));
+            buf.put_text(x + sw, y++, std::max(1, w - sw), truncate_display(status, std::max(1, w - sw)),
+                         make_style(theme_.fg, theme_.panel_bg));
+        }
+        if (y < y_end - 1) {
+            std::string sub = mcp_auth_url_.empty()
+                                  ? "Opening your default browser…"
+                                  : mcp_auth_url_;
+            buf.put_text(x + 2, y++, std::max(1, w - 2), truncate_display(sub, std::max(1, w - 2)),
+                         make_style(theme_.muted, theme_.panel_bg));
+        }
+        if (y_end - 1 >= r.y + 1) {
+            buf.put_text(x, y_end - 1, w,
+                         truncate_display("Complete sign-in in your browser  ·  Esc cancel", w),
+                         make_style(theme_.muted, theme_.panel_bg));
+        }
+        return;
+    }
 
     if (y < y_end) {
         int tw = buf.put_text(x, y, w, "◆ " + picker_title_,

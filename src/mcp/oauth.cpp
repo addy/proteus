@@ -354,7 +354,7 @@ struct LoopbackServer {
                 pfds[nfds].events = POLLIN;
                 ++nfds;
             }
-            int rc = poll(pfds, nfds, static_cast<int>(rem > 200 ? 200 : rem));
+            int rc = poll(pfds, nfds, static_cast<int>(rem > 50 ? 50 : rem));
             if (rc <= 0) continue;
 
             int listen_fd = -1;
