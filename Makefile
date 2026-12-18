@@ -226,7 +226,7 @@ else
 endif
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 
-test: $(BUILD_DIR)/proteus-tests.com
+test: $(BUILD_DIR)/proteus-dev.com $(BUILD_DIR)/proteus-tests.com
 	$(APE_RUN) ./$(BUILD_DIR)/proteus-tests.com
 
 install: $(BUILD_DIR)/proteus.com
