@@ -1,0 +1,917 @@
+#include "hooks/hooks.hpp"
+
+#include "js/ts_stripper.hpp"
+#include "quickjs.h"
+#include "security/permissions.hpp"
+#include "store/store.hpp"
+#include "yyjson.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
+
+extern char** environ;
+
+namespace proteus {
+
+const char* hook_event_name(HookEvent ev) {
+    switch (ev) {
+        case HookEvent::SessionStart:   return "SessionStart";
+        case HookEvent::SessionEnd:     return "SessionEnd";
+        case HookEvent::PrePrompt:      return "PrePrompt";
+        case HookEvent::PreToolUse:     return "PreToolUse";
+        case HookEvent::PostToolUse:    return "PostToolUse";
+        case HookEvent::PreCompact:     return "PreCompact";
+        case HookEvent::TurnEnd:        return "TurnEnd";
+        case HookEvent::McpSampling:    return "McpSampling";
+        case HookEvent::McpElicitation: return "McpElicitation";
+        case HookEvent::SubagentStart:  return "SubagentStart";
+        case HookEvent::SubagentEnd:    return "SubagentEnd";
+    }
+    return "Unknown";
+}
+
+Result<HookEvent> parse_hook_event(std::string_view name) {
+    std::string s = trim(name);
+    if (s == "SessionStart")   return Result<HookEvent>::Ok(HookEvent::SessionStart);
+    if (s == "SessionEnd")     return Result<HookEvent>::Ok(HookEvent::SessionEnd);
+    if (s == "PrePrompt")      return Result<HookEvent>::Ok(HookEvent::PrePrompt);
+    if (s == "PreToolUse")     return Result<HookEvent>::Ok(HookEvent::PreToolUse);
+    if (s == "PostToolUse")    return Result<HookEvent>::Ok(HookEvent::PostToolUse);
+    if (s == "PreCompact")     return Result<HookEvent>::Ok(HookEvent::PreCompact);
+    if (s == "TurnEnd")        return Result<HookEvent>::Ok(HookEvent::TurnEnd);
+    if (s == "McpSampling")    return Result<HookEvent>::Ok(HookEvent::McpSampling);
+    if (s == "McpElicitation") return Result<HookEvent>::Ok(HookEvent::McpElicitation);
+    if (s == "SubagentStart")  return Result<HookEvent>::Ok(HookEvent::SubagentStart);
+    if (s == "SubagentEnd")    return Result<HookEvent>::Ok(HookEvent::SubagentEnd);
+    return Result<HookEvent>::Err("Unknown hook event: " + s);
+}
+
+struct HookEngine::Impl {
+    JSRuntime* rt = nullptr;
+    JSContext* ctx = nullptr;
+    McpManager* mcp = nullptr;
+    std::string current_plugin;
+    int64_t deadline_ms = 0;
+
+    std::map<std::string, std::string> status_slots;
+    std::vector<ToolSpec> plugin_tools;
+    std::vector<PluginCommandInfo> plugin_commands;
+    std::string last_ui_notify;
+};
+
+namespace {
+
+std::string js_to_str(JSContext* ctx, JSValueConst v) {
+    if (JS_IsUndefined(v) || JS_IsNull(v)) return "";
+    if (JS_IsString(v)) {
+        const char* s = JS_ToCString(ctx, v);
+        std::string out = s ? s : "";
+        if (s) JS_FreeCString(ctx, s);
+        return out;
+    }
+    JSValue j = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+    if (!JS_IsException(j) && JS_IsString(j)) {
+        const char* s = JS_ToCString(ctx, j);
+        std::string out = s ? s : "";
+        if (s) JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, j);
+        return out;
+    }
+    if (JS_IsException(j)) JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, j);
+    const char* s = JS_ToCString(ctx, v);
+    std::string out = s ? s : "";
+    if (s) JS_FreeCString(ctx, s);
+    return out;
+}
+
+std::string js_exc_str(JSContext* ctx) {
+    JSValue exc = JS_GetException(ctx);
+    std::string msg = js_to_str(ctx, exc);
+    JS_FreeValue(ctx, exc);
+    return msg;
+}
+
+int plugin_interrupt_cb(JSContext* /*ctx*/, void* opaque) {
+    auto* deadline = static_cast<int64_t*>(opaque);
+    if (deadline && *deadline > 0 && unix_now_ms() >= *deadline) return 1;
+    return 0;
+}
+
+bool matcher_matches(std::string_view matcher, std::string_view subject) {
+    if (matcher.empty() || matcher == "*") return true;
+    size_t pos = 0;
+    while (pos <= matcher.size()) {
+        size_t bar = matcher.find('|', pos);
+        std::string_view part = (bar == std::string_view::npos)
+                                    ? matcher.substr(pos)
+                                    : matcher.substr(pos, bar - pos);
+        std::string p = trim(part);
+        if (!p.empty() && glob_match(p, subject)) return true;
+        if (bar == std::string_view::npos) break;
+        pos = bar + 1;
+    }
+    return false;
+}
+
+void apply_hook_decision_json(const std::string& json, HookOutcome& out) {
+    if (json.empty()) return;
+    yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
+    if (!doc) return;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return;
+    }
+
+    auto jstr = [&](const char* k) -> std::string {
+        yyjson_val* v = yyjson_obj_get(root, k);
+        return yyjson_is_str(v) ? yyjson_get_str(v) : "";
+    };
+
+    std::string dec = to_lower(jstr("decision"));
+    if (dec == "deny" || dec == "block") {
+        out.action = HookAction::Deny;
+        std::string r = jstr("reason");
+        if (!r.empty()) out.reason = r;
+    } else if (dec == "ask" && out.action != HookAction::Deny) {
+        out.action = HookAction::Ask;
+        std::string r = jstr("reason");
+        if (!r.empty()) out.reason = r;
+    } else if (dec == "allow" && out.action == HookAction::Continue) {
+        out.action = HookAction::Allow;
+    }
+
+    if (yyjson_val* ui = yyjson_obj_get(root, "updatedInput"); ui != nullptr) {
+        if (yyjson_is_str(ui)) {
+            out.updated_input = yyjson_get_str(ui);
+        } else {
+            size_t len = 0;
+            char* raw = yyjson_val_write(ui, 0, &len);
+            if (raw) {
+                out.updated_input = std::string(raw, len);
+                std::free(raw);
+            }
+        }
+    }
+    if (yyjson_val* uo = yyjson_obj_get(root, "updatedOutput"); uo != nullptr) {
+        if (yyjson_is_str(uo)) {
+            out.updated_output = yyjson_get_str(uo);
+        } else {
+            size_t len = 0;
+            char* raw = yyjson_val_write(uo, 0, &len);
+            if (raw) {
+                out.updated_output = std::string(raw, len);
+                std::free(raw);
+            }
+        }
+    }
+    std::string ec = jstr("extraContext");
+    if (!ec.empty()) {
+        if (!out.extra_context.empty()) out.extra_context.push_back('\n');
+        out.extra_context += ec;
+    }
+
+    yyjson_doc_free(doc);
+}
+
+bool is_windows_host() {
+#ifdef __COSMOPOLITAN__
+    return IsWindows();
+#elif defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+constexpr const char* kPluginRuntimeBootstrap = R"JS(
+globalThis.__proteus_hooks = {};
+globalThis.__proteus_tools = {};
+globalThis.__proteus_commands = {};
+
+globalThis.__proteus_create_agent = function(pluginName) {
+  return {
+    pluginName,
+    on(eventName, fn) {
+      if (!globalThis.__proteus_hooks[eventName]) globalThis.__proteus_hooks[eventName] = [];
+      globalThis.__proteus_hooks[eventName].push({ plugin: pluginName, fn });
+    },
+    registerTool(spec) {
+      if (!spec || !spec.name || typeof spec.execute !== "function") {
+        throw new Error("registerTool requires {name, description, inputSchema, execute}");
+      }
+      globalThis.__proteus_tools[spec.name] = spec.execute;
+      __plugin_register_tool(
+        String(spec.name),
+        String(spec.description ?? ""),
+        JSON.stringify(spec.inputSchema ?? { type: "object", properties: {} })
+      );
+    },
+    registerCommand(name, description, fn) {
+      if (!name || typeof fn !== "function") {
+        throw new Error("registerCommand requires (name, description, fn)");
+      }
+      globalThis.__proteus_commands[name] = fn;
+      __plugin_register_command(String(name), String(description ?? ""), String(pluginName));
+    },
+    setStatusSlot(key, text) {
+      __plugin_set_status_slot(String(key), String(text));
+    },
+    log(...args) {
+      __plugin_log(String(pluginName), args.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" "));
+    },
+    mcp: {
+      call: async (server, tool, args) => {
+        const res = __plugin_mcp_call(String(server), String(tool), JSON.stringify(args ?? {}));
+        try { return JSON.parse(res); } catch { return res; }
+      }
+    }
+  };
+};
+
+globalThis.__proteus_fire = async function(eventName, payloadJson) {
+  const list = globalThis.__proteus_hooks[eventName];
+  if (!list || list.length === 0) return "{}";
+  let ctx = {};
+  try { ctx = JSON.parse(payloadJson || "{}"); } catch {}
+  let combined = {};
+  for (const h of list) {
+    const res = await h.fn(ctx);
+    if (!res || typeof res !== "object") continue;
+    if (res.updatedInput !== undefined) {
+      combined.updatedInput = res.updatedInput;
+      ctx.args = typeof res.updatedInput === "string" ? res.updatedInput : JSON.stringify(res.updatedInput);
+      try { ctx.input = typeof res.updatedInput === "string" ? JSON.parse(res.updatedInput) : res.updatedInput; } catch {}
+    }
+    if (res.updatedOutput !== undefined) {
+      combined.updatedOutput = res.updatedOutput;
+      ctx.output = res.updatedOutput;
+    }
+    if (res.extraContext) {
+      combined.extraContext = combined.extraContext
+        ? (combined.extraContext + "\n" + res.extraContext)
+        : String(res.extraContext);
+    }
+    if (res.decision) {
+      const d = String(res.decision).toLowerCase();
+      if (d === "deny" || d === "block") {
+        combined.decision = "deny";
+        combined.reason = String(res.reason ?? ("Blocked by plugin " + h.plugin));
+        return JSON.stringify(combined);
+      }
+      if (d === "ask") {
+        combined.decision = "ask";
+        combined.reason = String(res.reason ?? ("Confirmation requested by plugin " + h.plugin));
+      } else if (d === "allow" && !combined.decision) {
+        combined.decision = "allow";
+      }
+    }
+  }
+  return JSON.stringify(combined);
+};
+
+globalThis.__proteus_exec_tool = async function(name, argsJson) {
+  const fn = globalThis.__proteus_tools[name];
+  if (!fn) throw new Error("Unknown plugin tool: " + name);
+  const args = JSON.parse(argsJson || "{}");
+  const res = await fn(args);
+  return typeof res === "string" ? res : JSON.stringify(res ?? null);
+};
+
+globalThis.__proteus_exec_cmd = async function(name, argText) {
+  const fn = globalThis.__proteus_commands[name];
+  if (!fn) throw new Error("Unknown plugin command: " + name);
+  const ui = {
+    notify(msg) { __plugin_ui_notify(String(msg)); }
+  };
+  const res = await fn(ui, String(argText ?? ""));
+  if (res !== undefined && res !== null) {
+    return typeof res === "string" ? res : JSON.stringify(res);
+  }
+  return "";
+};
+)JS";
+
+}  // namespace
+
+// Native C bindings for Plugin QuickJS runtime
+static JSValue js_plugin_set_status_slot(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
+    if (impl && argc >= 2) {
+        impl->status_slots[js_to_str(ctx, argv[0])] = js_to_str(ctx, argv[1]);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_plugin_register_tool(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
+    if (impl && argc >= 3) {
+        ToolSpec spec{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]), js_to_str(ctx, argv[2])};
+        bool replaced = false;
+        for (auto& existing : impl->plugin_tools) {
+            if (existing.name == spec.name) {
+                existing = spec;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) impl->plugin_tools.push_back(std::move(spec));
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_plugin_register_command(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
+    if (impl && argc >= 3) {
+        PluginCommandInfo ci{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]),
+                             js_to_str(ctx, argv[2])};
+        bool replaced = false;
+        for (auto& existing : impl->plugin_commands) {
+            if (existing.name == ci.name) {
+                existing = ci;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) impl->plugin_commands.push_back(std::move(ci));
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_plugin_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc >= 2) {
+        std::fprintf(stderr, "[plugin:%s] %s\n",
+                     js_to_str(ctx, argv[0]).c_str(), js_to_str(ctx, argv[1]).c_str());
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_plugin_ui_notify(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
+    if (impl && argc >= 1) {
+        if (!impl->last_ui_notify.empty()) impl->last_ui_notify.push_back('\n');
+        impl->last_ui_notify += js_to_str(ctx, argv[0]);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
+    if (!impl || !impl->mcp || argc < 2) {
+        return JS_ThrowInternalError(ctx, "MCP unavailable in plugin");
+    }
+    std::string srv = js_to_str(ctx, argv[0]);
+    std::string tool = js_to_str(ctx, argv[1]);
+    std::string args = (argc >= 3) ? js_to_str(ctx, argv[2]) : "{}";
+    McpClient* c = impl->mcp->get_client(srv);
+    if (!c) return JS_ThrowInternalError(ctx, "MCP server not connected: %s", srv.c_str());
+    auto res = c->call_tool(tool, args);
+    if (!res.ok()) return JS_ThrowInternalError(ctx, "%s", res.error->message.c_str());
+    return JS_NewStringLen(ctx, res.value->data(), res.value->size());
+}
+
+static Result<std::string> pump_and_extract_promise(JSRuntime* rt, JSContext* ctx, JSValue promise) {
+    if (JS_IsException(promise)) {
+        return Result<std::string>::Err(js_exc_str(ctx));
+    }
+    while (true) {
+        JSContext* jctx = nullptr;
+        int rc = JS_ExecutePendingJob(rt, &jctx);
+        if (rc == 0) break;
+        if (rc < 0) {
+            return Result<std::string>::Err(js_exc_str(jctx ? jctx : ctx));
+        }
+    }
+    JSPromiseStateEnum st = JS_PromiseState(ctx, promise);
+    if (st == JS_PROMISE_REJECTED) {
+        JSValue r = JS_PromiseResult(ctx, promise);
+        std::string err = js_to_str(ctx, r);
+        JS_FreeValue(ctx, r);
+        return Result<std::string>::Err(err);
+    }
+    if (st == JS_PROMISE_FULFILLED) {
+        JSValue r = JS_PromiseResult(ctx, promise);
+        std::string out = js_to_str(ctx, r);
+        JS_FreeValue(ctx, r);
+        return Result<std::string>::Ok(std::move(out));
+    }
+    return Result<std::string>::Ok(js_to_str(ctx, promise));
+}
+
+HookEngine::HookEngine(McpManager* mcp) : mcp_(mcp) {}
+
+HookEngine::~HookEngine() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (impl_) {
+        if (impl_->ctx) JS_FreeContext(impl_->ctx);
+        if (impl_->rt) JS_FreeRuntime(impl_->rt);
+        delete impl_;
+        impl_ = nullptr;
+    }
+}
+
+Status HookEngine::ensure_js_runtime_locked() {
+    if (impl_ && impl_->ctx) return Status::Ok();
+    impl_ = new Impl();
+    impl_->mcp = mcp_;
+    impl_->rt = JS_NewRuntime();
+    if (!impl_->rt) return Status::Err("Failed to create plugin QuickJS runtime");
+    JS_SetMemoryLimit(impl_->rt, 64 * 1024 * 1024);
+    JS_SetMaxStackSize(impl_->rt, 1 * 1024 * 1024);
+    JS_SetInterruptHandler(impl_->rt, plugin_interrupt_cb, &impl_->deadline_ms);
+
+    impl_->ctx = JS_NewContext(impl_->rt);
+    if (!impl_->ctx) return Status::Err("Failed to create plugin QuickJS context");
+    JS_SetContextOpaque(impl_->ctx, impl_);
+
+    JSValue g = JS_GetGlobalObject(impl_->ctx);
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_set_status_slot",
+                      JS_NewCFunction(impl_->ctx, js_plugin_set_status_slot, "__plugin_set_status_slot", 2));
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_tool",
+                      JS_NewCFunction(impl_->ctx, js_plugin_register_tool, "__plugin_register_tool", 3));
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_command",
+                      JS_NewCFunction(impl_->ctx, js_plugin_register_command, "__plugin_register_command", 3));
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_log",
+                      JS_NewCFunction(impl_->ctx, js_plugin_log, "__plugin_log", 2));
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_ui_notify",
+                      JS_NewCFunction(impl_->ctx, js_plugin_ui_notify, "__plugin_ui_notify", 1));
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_mcp_call",
+                      JS_NewCFunction(impl_->ctx, js_plugin_mcp_call, "__plugin_mcp_call", 3));
+    JS_FreeValue(impl_->ctx, g);
+
+    JSValue boot = JS_Eval(impl_->ctx, kPluginRuntimeBootstrap, std::strlen(kPluginRuntimeBootstrap),
+                           "<plugin_bootstrap>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(boot)) {
+        std::string err = js_exc_str(impl_->ctx);
+        JS_FreeValue(impl_->ctx, boot);
+        return Status::Err("Plugin runtime bootstrap error: " + err);
+    }
+    JS_FreeValue(impl_->ctx, boot);
+    return Status::Ok();
+}
+
+Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
+                                         const std::string& source_code,
+                                         const std::string& display_path,
+                                         Layer layer) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto st = ensure_js_runtime_locked();
+    if (!st.ok()) return st;
+
+    impl_->current_plugin = plugin_name;
+    impl_->deadline_ms = unix_now_ms() + 10000;
+
+    std::string js = rewrite_export_default(strip_typescript_types(source_code),
+                                            "globalThis.__proteus_default");
+    std::string wrapper =
+        "globalThis.__proteus_default = undefined;\n"
+        "(() => {\n" + js + "\n})();\n"
+        "if (typeof globalThis.__proteus_default === 'function') {\n"
+        "  globalThis.__proteus_default(globalThis.__proteus_create_agent(" +
+        ("\"" + plugin_name + "\"") + "));\n"
+        "}\n";
+
+    JSValue v = JS_Eval(impl_->ctx, wrapper.c_str(), wrapper.size(), display_path.c_str(),
+                        JS_EVAL_TYPE_GLOBAL);
+    impl_->deadline_ms = 0;
+    if (JS_IsException(v)) {
+        std::string err = js_exc_str(impl_->ctx);
+        JS_FreeValue(impl_->ctx, v);
+        return Status::Err("Plugin '" + plugin_name + "' load error: " + err);
+    }
+    JS_FreeValue(impl_->ctx, v);
+    plugins_.push_back({plugin_name, display_path, layer});
+    return Status::Ok();
+}
+
+void HookEngine::add_shell_hook(ShellHookSpec spec) {
+    std::lock_guard<std::mutex> lk(mu_);
+    shell_hooks_.push_back(std::move(spec));
+}
+
+void HookEngine::load_hooks_json_file(const std::string& path, Layer layer) {
+    auto raw = OverlayFS::read_raw_file(path);
+    if (!raw.ok()) return;
+    yyjson_doc* doc = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
+    if (!doc) return;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* hooks_obj = yyjson_obj_get(root, "hooks");
+    if (!yyjson_is_obj(hooks_obj)) hooks_obj = root;
+
+    if (yyjson_is_obj(hooks_obj)) {
+        size_t i = 0, m = 0;
+        yyjson_val* k = nullptr;
+        yyjson_val* arr = nullptr;
+        yyjson_obj_foreach(hooks_obj, i, m, k, arr) {
+            if (!yyjson_is_str(k) || !yyjson_is_arr(arr)) continue;
+            auto ev_res = parse_hook_event(yyjson_get_str(k));
+            if (!ev_res.ok()) continue;
+
+            size_t ai = 0, am = 0;
+            yyjson_val* entry = nullptr;
+            yyjson_arr_foreach(arr, ai, am, entry) {
+                if (!yyjson_is_obj(entry)) continue;
+                yyjson_val* cmd_v = yyjson_obj_get(entry, "command");
+                if (!yyjson_is_str(cmd_v)) continue;
+                ShellHookSpec spec;
+                spec.event = *ev_res.value;
+                spec.command = yyjson_get_str(cmd_v);
+                if (yyjson_val* mv = yyjson_obj_get(entry, "matcher"); yyjson_is_str(mv))
+                    spec.matcher = yyjson_get_str(mv);
+                if (yyjson_val* tv = yyjson_obj_get(entry, "timeoutMs"); yyjson_is_int(tv))
+                    spec.timeout_ms = static_cast<int>(yyjson_get_sint(tv));
+                if (yyjson_val* fc = yyjson_obj_get(entry, "failClosed"); yyjson_is_bool(fc))
+                    spec.fail_closed = yyjson_get_bool(fc);
+                spec.layer = layer;
+                add_shell_hook(std::move(spec));
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+}
+
+Status HookEngine::load_from_overlay(const OverlayFS& overlay,
+                                     std::vector<std::string>* warnings_out) {
+    struct LayerRoot {
+        const std::string* root;
+        Layer layer;
+    };
+    // Project -> User -> Zip execution order!
+    const LayerRoot layers[] = {
+        {&overlay.project_root(), Layer::Project},
+        {&overlay.user_root(),    Layer::User},
+        {&overlay.zip_root(),     Layer::Zip},
+    };
+
+    for (const auto& lr : layers) {
+        if (lr.root->empty()) continue;
+
+        // 1. Load external hooks.json if present
+        load_hooks_json_file(join_path(*lr.root, "hooks.json"), lr.layer);
+
+        // 2. Scan hooks/*.js and hooks/*.ts
+        std::string hdir = join_path(*lr.root, "hooks");
+        DIR* dir = opendir(hdir.c_str());
+        if (!dir) continue;
+        std::vector<std::string> files;
+        while (struct dirent* ent = readdir(dir)) {
+            std::string fn(ent->d_name);
+            if (fn.ends_with(".js") || fn.ends_with(".ts")) {
+                files.push_back(std::move(fn));
+            }
+        }
+        closedir(dir);
+        std::sort(files.begin(), files.end());
+
+        for (const auto& fn : files) {
+            std::string full = join_path(hdir, fn);
+            auto raw = OverlayFS::read_raw_file(full);
+            if (!raw.ok()) continue;
+            std::string pname = fn.substr(0, fn.rfind('.'));
+            auto st = load_js_plugin_source(pname, *raw.value, full, lr.layer);
+            if (!st.ok() && warnings_out) {
+                warnings_out->push_back(st.error->message);
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
+                                       const std::string& payload_json) const {
+    HookOutcome out;
+    int in_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1};
+    int err_pipe[2]{-1, -1};
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        if (spec.fail_closed) {
+            out.action = HookAction::Deny;
+            out.reason = "Fail-closed hook failed to create pipes";
+        }
+        return out;
+    }
+
+    std::vector<std::string> argv_s;
+    if (is_windows_host()) {
+        argv_s = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", spec.command};
+    } else {
+        argv_s = {"/bin/sh", "-c", spec.command};
+    }
+    std::vector<char*> argv;
+    for (auto& s : argv_s) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, in_pipe[1]);
+    posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
+    posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
+    posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, in_pipe[0]);
+    posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
+    posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
+
+    pid_t pid = -1;
+    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    if (rc != 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        if (spec.fail_closed) {
+            out.action = HookAction::Deny;
+            out.reason = "Fail-closed hook spawn failed: " + std::string(std::strerror(rc));
+        }
+        return out;
+    }
+
+    // Write payload JSON to stdin and close stdin so the hook sees EOF.
+    size_t sent = 0;
+    while (sent < payload_json.size()) {
+        ssize_t n = write(in_pipe[1], payload_json.data() + sent, payload_json.size() - sent);
+        if (n > 0) sent += static_cast<size_t>(n);
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(in_pipe[1]);
+
+    fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+
+    int64_t deadline = unix_now_ms() + (spec.timeout_ms > 0 ? spec.timeout_ms : 10000);
+    bool timed_out = false;
+    bool out_open = true, err_open = true;
+    std::string stdout_buf, stderr_buf;
+    char buf[2048];
+
+    while (out_open || err_open) {
+        int64_t rem = deadline - unix_now_ms();
+        if (rem <= 0) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        struct pollfd pfds[2]{};
+        nfds_t nfds = 0;
+        int out_idx = -1, err_idx = -1;
+        if (out_open) { out_idx = nfds; pfds[nfds++] = {out_pipe[0], POLLIN, 0}; }
+        if (err_open) { err_idx = nfds; pfds[nfds++] = {err_pipe[0], POLLIN, 0}; }
+        int prc = poll(pfds, nfds, static_cast<int>(rem > 200 ? 200 : rem));
+        if (prc > 0) {
+            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP))) {
+                ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+                if (n > 0) stdout_buf.append(buf, static_cast<size_t>(n));
+                else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                    out_open = false;
+            }
+            if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP))) {
+                ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+                if (n > 0) stderr_buf.append(buf, static_cast<size_t>(n));
+                else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                    err_open = false;
+            }
+        }
+    }
+
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+    if (timed_out) {
+        if (spec.fail_closed) {
+            out.action = HookAction::Deny;
+            out.reason = "Fail-closed hook timed out (" + spec.command + ")";
+        }
+        return out;
+    }
+
+    // Claude Code / Agy convention: exit code 2 blocks with stderr reason.
+    if (exit_code == 2) {
+        out.action = HookAction::Deny;
+        out.reason = trim(stderr_buf).empty() ? "Blocked by shell hook (exit 2)" : trim(stderr_buf);
+        return out;
+    }
+
+    if (exit_code != 0) {
+        if (spec.fail_closed) {
+            out.action = HookAction::Deny;
+            out.reason = "Fail-closed hook failed with exit " + std::to_string(exit_code) +
+                         (trim(stderr_buf).empty() ? "" : (": " + trim(stderr_buf)));
+        }
+        return out;
+    }
+
+    std::string trimmed_out = trim(stdout_buf);
+    if (!trimmed_out.empty()) {
+        yyjson_doc* check = yyjson_read(trimmed_out.c_str(), trimmed_out.size(), 0);
+        if (!check) {
+            if (spec.fail_closed) {
+                out.action = HookAction::Deny;
+                out.reason = "Fail-closed hook returned invalid JSON";
+            }
+            return out;
+        }
+        yyjson_doc_free(check);
+        apply_hook_decision_json(trimmed_out, out);
+    }
+    return out;
+}
+
+HookOutcome HookEngine::fire(HookEvent ev,
+                             const std::string& payload_json,
+                             const std::string& match_subject) {
+    HookOutcome combined;
+    std::string cur_payload = payload_json;
+    const char* ev_name = hook_event_name(ev);
+
+    // 1. Run in-process QuickJS-NG plugin hooks
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (impl_ && impl_->ctx) {
+            impl_->deadline_ms = unix_now_ms() + 10000;
+            JSValue g = JS_GetGlobalObject(impl_->ctx);
+            JSValue fire_fn = JS_GetPropertyStr(impl_->ctx, g, "__proteus_fire");
+            JSValue args[2] = {
+                JS_NewString(impl_->ctx, ev_name),
+                JS_NewStringLen(impl_->ctx, cur_payload.data(), cur_payload.size()),
+            };
+            JSValue prom = JS_Call(impl_->ctx, fire_fn, g, 2, args);
+            JS_FreeValue(impl_->ctx, args[0]);
+            JS_FreeValue(impl_->ctx, args[1]);
+            JS_FreeValue(impl_->ctx, fire_fn);
+            JS_FreeValue(impl_->ctx, g);
+
+            auto res = pump_and_extract_promise(impl_->rt, impl_->ctx, prom);
+            JS_FreeValue(impl_->ctx, prom);
+            impl_->deadline_ms = 0;
+
+            if (res.ok()) {
+                apply_hook_decision_json(*res.value, combined);
+                if (combined.action == HookAction::Deny) return combined;
+            }
+        }
+    }
+
+    // 2. Run matching external shell JSON hooks
+    std::vector<ShellHookSpec> matching;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& s : shell_hooks_) {
+            if (s.event == ev && matcher_matches(s.matcher, match_subject)) {
+                matching.push_back(s);
+            }
+        }
+    }
+
+    for (const auto& spec : matching) {
+        HookOutcome sh = run_shell_hook(spec, cur_payload);
+        if (sh.updated_input.has_value()) combined.updated_input = sh.updated_input;
+        if (sh.updated_output.has_value()) combined.updated_output = sh.updated_output;
+        if (!sh.extra_context.empty()) {
+            if (!combined.extra_context.empty()) combined.extra_context.push_back('\n');
+            combined.extra_context += sh.extra_context;
+        }
+        if (sh.action == HookAction::Deny) {
+            combined.action = HookAction::Deny;
+            combined.reason = sh.reason;
+            return combined;
+        }
+        if (sh.action == HookAction::Ask && combined.action != HookAction::Deny) {
+            combined.action = HookAction::Ask;
+            combined.reason = sh.reason;
+        } else if (sh.action == HookAction::Allow && combined.action == HookAction::Continue) {
+            combined.action = HookAction::Allow;
+        }
+    }
+
+    return combined;
+}
+
+std::vector<ToolSpec> HookEngine::plugin_tool_specs() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return impl_ ? impl_->plugin_tools : std::vector<ToolSpec>{};
+}
+
+bool HookEngine::has_plugin_tool(const std::string& name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!impl_) return false;
+    for (const auto& t : impl_->plugin_tools) {
+        if (t.name == name) return true;
+    }
+    return false;
+}
+
+ToolExecutionResult HookEngine::execute_plugin_tool(const std::string& name,
+                                                    const std::string& args_json) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!impl_ || !impl_->ctx) return {"Error: plugin runtime not initialized", true, "", "allow"};
+
+    impl_->deadline_ms = unix_now_ms() + 30000;
+    JSValue g = JS_GetGlobalObject(impl_->ctx);
+    JSValue fn = JS_GetPropertyStr(impl_->ctx, g, "__proteus_exec_tool");
+    JSValue args[2] = {
+        JS_NewString(impl_->ctx, name.c_str()),
+        JS_NewStringLen(impl_->ctx, args_json.data(), args_json.size()),
+    };
+    JSValue prom = JS_Call(impl_->ctx, fn, g, 2, args);
+    JS_FreeValue(impl_->ctx, args[0]);
+    JS_FreeValue(impl_->ctx, args[1]);
+    JS_FreeValue(impl_->ctx, fn);
+    JS_FreeValue(impl_->ctx, g);
+
+    auto res = pump_and_extract_promise(impl_->rt, impl_->ctx, prom);
+    JS_FreeValue(impl_->ctx, prom);
+    impl_->deadline_ms = 0;
+
+    if (!res.ok()) return {"Plugin tool error: " + res.error->message, true, "", "allow"};
+    return {std::move(*res.value), false, "", "allow"};
+}
+
+std::vector<PluginCommandInfo> HookEngine::plugin_commands() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return impl_ ? impl_->plugin_commands : std::vector<PluginCommandInfo>{};
+}
+
+bool HookEngine::has_plugin_command(const std::string& name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!impl_) return false;
+    for (const auto& c : impl_->plugin_commands) {
+        if (c.name == name) return true;
+    }
+    return false;
+}
+
+Result<std::string> HookEngine::invoke_plugin_command(const std::string& name,
+                                                      const std::string& arg_text) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!impl_ || !impl_->ctx) return Result<std::string>::Err("Plugin runtime not initialized");
+
+    impl_->last_ui_notify.clear();
+    impl_->deadline_ms = unix_now_ms() + 30000;
+    JSValue g = JS_GetGlobalObject(impl_->ctx);
+    JSValue fn = JS_GetPropertyStr(impl_->ctx, g, "__proteus_exec_cmd");
+    JSValue args[2] = {
+        JS_NewString(impl_->ctx, name.c_str()),
+        JS_NewStringLen(impl_->ctx, arg_text.data(), arg_text.size()),
+    };
+    JSValue prom = JS_Call(impl_->ctx, fn, g, 2, args);
+    JS_FreeValue(impl_->ctx, args[0]);
+    JS_FreeValue(impl_->ctx, args[1]);
+    JS_FreeValue(impl_->ctx, fn);
+    JS_FreeValue(impl_->ctx, g);
+
+    auto res = pump_and_extract_promise(impl_->rt, impl_->ctx, prom);
+    JS_FreeValue(impl_->ctx, prom);
+    impl_->deadline_ms = 0;
+
+    if (!res.ok()) return res;
+    std::string out = impl_->last_ui_notify;
+    if (!res.value->empty()) {
+        if (!out.empty()) out.push_back('\n');
+        out += *res.value;
+    }
+    return Result<std::string>::Ok(std::move(out));
+}
+
+std::map<std::string, std::string> HookEngine::status_slots() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return impl_ ? impl_->status_slots : std::map<std::string, std::string>{};
+}
+
+std::vector<LoadedPluginInfo> HookEngine::loaded_plugins() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return plugins_;
+}
+
+size_t HookEngine::shell_hook_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return shell_hooks_.size();
+}
+
+}  // namespace proteus

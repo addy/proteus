@@ -1,9 +1,12 @@
 #include "core/agent_loop.hpp"
 #include "core/result.hpp"
+#include "hooks/hooks.hpp"
+#include "js/code_mode.hpp"
 #include "llm/provider.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
+#include "pack/pack.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
@@ -18,7 +21,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.2.0-m2";
+constexpr const char* kVersion = "0.3.0-m3";
 
 std::string get_cwd_str() {
     char buf[4096]{};
@@ -38,32 +41,35 @@ void print_usage() {
         stdout,
         "Proteus %s — Universal APE Agent Harness\n\n"
         "Usage:\n"
-        "  proteus.com --info                           Show platform, /zip/ overlay, certs, skills, MCPs\n"
+        "  proteus.com --info                           Show platform, /zip/ overlay, certs, skills, hooks, MCPs\n"
         "  proteus.com --skills                         List merged skills across /zip/, user, and project\n"
         "  proteus.com --show-skill <name>              Print a skill's full content and metadata\n"
         "  proteus.com --sessions                       List saved SQLite sessions\n"
-        "  proteus.com --audit <session_id>             Show tool audit log for a session\n"
+        "  proteus.com --audit <session_id>             Show tool & Code Mode audit log for a session\n"
         "  proteus.com --probe-https <url>              Verify TLS (mbedTLS + /zip/certs/cacert.pem)\n"
-        "  proteus.com --print <prompt | -> [opts]      Run agentic turn (with tools + MCPs)\n"
-        "  proteus.com --chat [opts]                    Interactive multi-turn CLI session\n"
-        "  proteus.com mcp list                         List configured MCP servers\n"
-        "  proteus.com mcp tools [server]               Connect and list MCP tools\n"
-        "  proteus.com mcp resources [server]           Connect and list MCP resources\n"
-        "  proteus.com mcp read-resource <srv> <uri>    Read an MCP resource\n"
-        "  proteus.com mcp prompts [server]             Connect and list MCP prompts\n"
-        "  proteus.com mcp call <srv> <tool> [json]     Invoke an MCP tool directly\n"
-        "  proteus.com auth <server>                    Run OAuth 2.1 DCR+PKCE auth for an MCP server\n"
-        "  proteus.com auth logout <server>             Clear stored OAuth token for an MCP server\n\n"
-        "Options:\n"
+        "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
+        "  proteus.com --chat [opts]                    Interactive multi-turn CLI session (/compact, /status, plugins)\n"
+        "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
+        "  proteus.com mcp <list|tools|resources|read-resource|prompts|call> ...\n"
+        "  proteus.com auth <server> | auth logout <server>\n\n"
+        "Pack options:\n"
+        "  --source <ape>             Source APE binary (defaults to running proteus.com)\n"
+        "  --add-skill <dir|SKILL.md> Bundle a skill into /zip/skills/ (repeatable)\n"
+        "  --add-hook <file>          Bundle a .js/.ts plugin or hooks.json into /zip/ (repeatable)\n"
+        "  --add-mcp <mcp.json>       Bundle default /zip/mcp.json\n"
+        "  --set-prompt <system.md>   Override bundled /zip/prompts/system.md\n"
+        "  --set-config <config.json> Override bundled /zip/config.json\n"
+        "  --add-file <src:dest>      Bundle an arbitrary file into /zip/<dest> (repeatable)\n"
+        "  -o, --output <out.com>     Output standalone APE path\n\n"
+        "Agent options:\n"
         "  --provider <anthropic|openai|openai-responses|gemini>\n"
         "  --model <model>            --base-url <url>           --api-key <key>\n"
         "  --system <prompt>          --max-tokens <n>           --max-turns <n>\n"
         "  --session <id>             Resume an existing SQLite session\n"
         "  --db <path>                Override SQLite DB path (default: ~/.proteus/state.db)\n"
         "  --mcp-config <path>        Load additional mcp.json file\n"
-        "  --no-tools                 Disable tool calling (pure LLM streaming)\n"
-        "  --no-mcp                   Skip connecting MCP servers during --print/--chat\n"
-        "  --yolo                     Auto-approve Ask permissions (explicit Deny still blocks)\n"
+        "  --no-tools / --no-mcp      Disable tools or skip MCP connection\n"
+        "  --yolo                     Auto-approve Ask permissions (explicit Deny & Deny hooks still block)\n"
         "  --sandbox                  Enable opt-in OS sandbox (pledge/unveil on Linux/OpenBSD)\n"
         "  --ca-bundle <path>         Override CA bundle (default: /zip/certs/cacert.pem)\n"
         "  --insecure                 Skip TLS cert verification (local dev only)\n"
@@ -84,7 +90,63 @@ std::string read_stdin_all() {
     return out;
 }
 
+int cmd_pack(int argc, char** argv) {
+    proteus::PackOptions opts;
+    auto need = [&](int& i, const char* flag) -> std::string {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Error: %s requires a value\n", flag);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+    for (int i = 2; i < argc; ++i) {
+        std::string_view a(argv[i]);
+        if (a == "-o" || a == "--output") opts.output_path = need(i, "-o");
+        else if (a == "--source") opts.source_ape_path = need(i, "--source");
+        else if (a == "--add-skill") opts.add_skills.push_back(need(i, "--add-skill"));
+        else if (a == "--add-hook") opts.add_hooks.push_back(need(i, "--add-hook"));
+        else if (a == "--add-mcp") opts.add_mcp_json = need(i, "--add-mcp");
+        else if (a == "--set-prompt") opts.set_prompt_md = need(i, "--set-prompt");
+        else if (a == "--set-config") opts.set_config_json = need(i, "--set-config");
+        else if (a == "--add-file") {
+            std::string spec = need(i, "--add-file");
+            // Split on last ':' (safe for Windows drive letters like C:\foo:bar/baz)
+            size_t colon = spec.rfind(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
+                std::fprintf(stderr, "Error: --add-file expects <local_path>:<zip_dest_path>\n");
+                return 2;
+            }
+            opts.extra_files.emplace_back(spec.substr(0, colon), spec.substr(colon + 1));
+        } else if (a == "-h" || a == "--help") {
+            print_usage();
+            return 0;
+        } else {
+            std::fprintf(stderr, "Unknown pack option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    auto res = proteus::pack_ape_binary(opts);
+    if (!res.ok()) {
+        std::fprintf(stderr, "Pack failed: %s\n", res.error->message.c_str());
+        return 1;
+    }
+    std::fprintf(stdout,
+                 "Packed standalone APE: %s\n"
+                 "  APE prefix:   %zu bytes\n"
+                 "  Preserved:    %zu existing /zip/ entries\n"
+                 "  Added/updated:%zu /zip/ entries\n"
+                 "  Total size:   %zu bytes\n",
+                 res.value->output_path.c_str(),
+                 res.value->ape_prefix_bytes,
+                 res.value->preserved_entries,
+                 res.value->added_entries,
+                 res.value->total_output_bytes);
+    return 0;
+}
+
 int cmd_info(const proteus::OverlayFS& overlay,
+             const proteus::HookEngine& hooks,
              const std::string& ca_override,
              const std::string& db_path,
              const std::string& mcp_cfg_path,
@@ -96,6 +158,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
                  plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str());
     std::fprintf(stdout, "  /zip/ VFS:    %s\n", plat.has_zip_fs ? "mounted" : "not mounted");
     std::fprintf(stdout, "  Sandbox:      %s\n", proteus::os_sandbox_label(sandbox_enabled));
+    std::fprintf(stdout, "  Code Mode:    QuickJS-NG (TS type-stripping, ephemeral sandbox)\n");
     std::fprintf(stdout, "  SQLite DB:    %s\n", db_path.c_str());
     std::fprintf(stdout, "  Layers:\n");
     std::fprintf(stdout, "    [zip]       %s\n", overlay.zip_root().c_str());
@@ -131,13 +194,29 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      s.description.c_str());
     }
 
+    auto plugins = hooks.loaded_plugins();
+    std::fprintf(stdout, "  Hooks/Plugins:%zu JS/TS plugin(s), %zu shell hook(s)\n",
+                 plugins.size(), hooks.shell_hook_count());
+    for (const auto& p : plugins) {
+        std::fprintf(stdout, "    - %-18s [%s] %s\n",
+                     p.name.c_str(), proteus::layer_name(p.layer), p.path.c_str());
+    }
+    auto slots = hooks.status_slots();
+    if (!slots.empty()) {
+        std::fprintf(stdout, "  Status Slots:\n");
+        for (const auto& [k, v] : slots) {
+            std::fprintf(stdout, "    - %s: %s\n", k.c_str(), v.c_str());
+        }
+    }
+
     auto mcps = proteus::load_mcp_configs(overlay, mcp_cfg_path);
     if (mcps.ok()) {
         std::fprintf(stdout, "  MCP Servers:  %zu configured\n", mcps.value->size());
         for (const auto& [name, m] : *mcps.value) {
-            std::fprintf(stdout, "    - %-18s [%s] %s%s\n",
+            std::fprintf(stdout, "    - %-18s [%-5s %s] %s%s\n",
                          name.c_str(),
                          m.transport == proteus::McpTransportKind::Stdio ? "stdio" : "http",
+                         m.expose.c_str(),
                          m.transport == proteus::McpTransportKind::Stdio ? m.command.c_str()
                                                                          : m.url.c_str(),
                          m.disabled ? " (disabled)" : "");
@@ -239,12 +318,14 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
             return 0;
         }
         for (const auto& [name, cfg] : mcp.configs()) {
-            auto tok = store.is_open() ? store.load_oauth_token(name)
-                                       : proteus::Result<std::optional<proteus::OAuthTokenRecord>>::Ok(std::nullopt);
+            auto tok = store.is_open()
+                           ? store.load_oauth_token(name)
+                           : proteus::Result<std::optional<proteus::OAuthTokenRecord>>::Ok(std::nullopt);
             bool has_tok = tok.ok() && tok.value->has_value();
-            std::fprintf(stdout, "%-18s [%-5s] %s%s%s\n",
+            std::fprintf(stdout, "%-18s [%-5s %-8s] %s%s%s\n",
                          name.c_str(),
                          cfg.transport == proteus::McpTransportKind::Stdio ? "stdio" : "http",
+                         cfg.expose.c_str(),
                          cfg.transport == proteus::McpTransportKind::Stdio ? cfg.command.c_str()
                                                                            : cfg.url.c_str(),
                          has_tok ? " (oauth: cached)" : "",
@@ -402,6 +483,11 @@ int cmd_auth_subcommand(const std::vector<std::string>& pos,
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Dedicated fast path for `proteus.com pack ...` (has its own flags like -o / --add-skill).
+    if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) {
+        return cmd_pack(argc, argv);
+    }
+
     bool show_info = false;
     bool list_skills = false;
     bool list_sessions = false;
@@ -522,13 +608,6 @@ int main(int argc, char** argv) {
     std::string db_path = db_override.empty() ? default_db_path(overlay) : db_override;
     std::string workspace = get_cwd_str();
 
-    if (show_info) {
-        return cmd_info(overlay, ca_override, db_path, mcp_cfg_path, sandbox);
-    }
-    if (list_skills || !show_skill_name.empty()) {
-        return cmd_skills(overlay, show_skill_name);
-    }
-
     proteus::HttpClient http;
     if (!insecure) {
         if (auto ca = overlay.load_ca_bundle(ca_override); ca.ok()) {
@@ -541,9 +620,38 @@ int main(int argc, char** argv) {
     }
 
     proteus::Store store;
-    if (auto st = store.open(db_path); !st.ok()) {
-        std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
-                     db_path.c_str(), st.error->message.c_str());
+    if (!show_info && !list_skills && show_skill_name.empty()) {
+        if (auto st = store.open(db_path); !st.ok()) {
+            std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
+                         db_path.c_str(), st.error->message.c_str());
+        }
+    }
+
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(workspace);
+    (void)perms.load_from_store();
+    perms.set_yolo(yolo);
+    perms.set_sandbox_enabled(sandbox);
+    perms.set_non_interactive(!isatty(STDIN_FILENO));
+
+    proteus::McpManager mcp(&http, &store, &perms);
+    if (auto st = mcp.load_configs(overlay, mcp_cfg_path); !st.ok()) {
+        std::fprintf(stderr, "Error loading MCP config: %s\n", st.error->message.c_str());
+        return 1;
+    }
+
+    proteus::HookEngine hooks(&mcp);
+    std::vector<std::string> hook_warns;
+    (void)hooks.load_from_overlay(overlay, &hook_warns);
+    for (const auto& w : hook_warns) {
+        std::fprintf(stderr, "[hook warn] %s\n", w.c_str());
+    }
+
+    if (show_info) {
+        return cmd_info(overlay, hooks, ca_override, db_path, mcp_cfg_path, sandbox);
+    }
+    if (list_skills || !show_skill_name.empty()) {
+        return cmd_skills(overlay, show_skill_name);
     }
 
     if (list_sessions) {
@@ -570,27 +678,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         for (const auto& a : *res.value) {
-            std::fprintf(stdout, "[%-13s] %-28s %4lldms %s %s\n",
+            std::fprintf(stdout, "[%-13s] %-28s %4lldms %s%s %s\n",
                          a.decision.c_str(),
                          a.tool_name.c_str(),
                          static_cast<long long>(a.duration_ms),
                          a.is_error ? "ERR" : "OK ",
+                         a.parent_call_id.empty() ? "" : (" (via " + a.parent_call_id + ")").c_str(),
                          a.args_json.c_str());
         }
         return 0;
-    }
-
-    proteus::PermissionEngine perms(&store);
-    perms.load_defaults(workspace);
-    (void)perms.load_from_store();
-    perms.set_yolo(yolo);
-    perms.set_sandbox_enabled(sandbox);
-    perms.set_non_interactive(!isatty(STDIN_FILENO));
-
-    proteus::McpManager mcp(&http, &store, &perms);
-    if (auto st = mcp.load_configs(overlay, mcp_cfg_path); !st.ok()) {
-        std::fprintf(stderr, "Error loading MCP config: %s\n", st.error->message.c_str());
-        return 1;
     }
 
     if (!positional.empty() && positional[0] == "mcp") {
@@ -649,7 +745,7 @@ int main(int argc, char** argv) {
 
     proteus::ShellTaskManager shell_tasks;
     proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shell_tasks,
-                             no_mcp ? nullptr : &mcp);
+                             no_mcp ? nullptr : &mcp, &hooks);
     if (auto st = agent.init_session(resume_session_id); !st.ok()) {
         std::fprintf(stderr, "Error initializing session: %s\n", st.error->message.c_str());
         return 1;
@@ -657,13 +753,14 @@ int main(int argc, char** argv) {
 
     if (!no_mcp && !mcp.configs().empty()) {
         mcp.set_sampling_handler(agent.make_mcp_sampling_handler());
+        mcp.set_elicitation_handler(agent.make_mcp_elicitation_handler());
         std::vector<std::string> mcp_errs;
         auto connected = mcp.connect_all(&mcp_errs);
         for (const auto& e : mcp_errs) {
             std::fprintf(stderr, "[mcp warn] %s\n", e.c_str());
         }
         if (chat_mode && !connected.empty()) {
-            std::fprintf(stderr, "[mcp] Connected %zu server(s), %zu tool(s) ready.\n",
+            std::fprintf(stderr, "[mcp] Connected %zu server(s), %zu tool(s) ready for Code Mode.\n",
                          connected.size(), mcp.all_tools().size());
         }
     }
@@ -724,7 +821,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
                  kVersion, agent.session_id().c_str(),
                  proteus::provider_kind_name(acfg.provider), acfg.model.c_str());
-    std::fprintf(stderr, "Type a prompt, or /exit to quit.\n");
+    std::fprintf(stderr, "Commands: /compact, /status, /hooks, /exit");
+    for (const auto& pc : hooks.plugin_commands()) {
+        std::fprintf(stderr, ", /%s", pc.name.c_str());
+    }
+    std::fprintf(stderr, "\n");
 
     char line[8192];
     while (true) {
@@ -734,11 +835,46 @@ int main(int argc, char** argv) {
         std::string input = proteus::trim(line);
         if (input.empty()) continue;
         if (input == "/exit" || input == "/quit") break;
-        if (input == "/session") {
+        if (input == "/status" || input == "/session") {
             std::fprintf(stderr, "session: %s (%zu messages)\n",
                          agent.session_id().c_str(), agent.messages().size());
+            for (const auto& [k, v] : hooks.status_slots()) {
+                std::fprintf(stderr, "  slot[%s]: %s\n", k.c_str(), v.c_str());
+            }
             continue;
         }
+        if (input == "/hooks") {
+            std::fprintf(stderr, "%zu JS/TS plugin(s), %zu shell hook(s)\n",
+                         hooks.loaded_plugins().size(), hooks.shell_hook_count());
+            for (const auto& p : hooks.loaded_plugins()) {
+                std::fprintf(stderr, "  [%s] %s (%s)\n",
+                             proteus::layer_name(p.layer), p.name.c_str(), p.path.c_str());
+            }
+            continue;
+        }
+        if (input == "/compact" || input.starts_with("/compact ")) {
+            std::string focus = input.size() > 9 ? proteus::trim(input.substr(9)) : "";
+            auto cres = agent.compact(focus, true);
+            if (!cres.ok()) {
+                std::fprintf(stderr, "Compact error: %s\n", cres.error->message.c_str());
+            } else {
+                std::fprintf(stderr, "Compacted %zu -> %zu messages.\n",
+                             cres.value->messages_before, cres.value->messages_after);
+            }
+            continue;
+        }
+        if (input[0] == '/') {
+            size_t sp = input.find(' ');
+            std::string cmd_name = (sp == std::string::npos) ? input.substr(1) : input.substr(1, sp - 1);
+            std::string cmd_arg = (sp == std::string::npos) ? "" : proteus::trim(input.substr(sp + 1));
+            if (hooks.has_plugin_command(cmd_name)) {
+                auto pres = hooks.invoke_plugin_command(cmd_name, cmd_arg);
+                if (!pres.ok()) std::fprintf(stderr, "Command error: %s\n", pres.error->message.c_str());
+                else if (!pres.value->empty()) std::fprintf(stderr, "%s\n", pres.value->c_str());
+                continue;
+            }
+        }
+
         auto res = agent.run_turn(input, make_callbacks());
         if (!res.ok()) {
             std::fprintf(stderr, "\nError: %s\n", res.error->message.c_str());

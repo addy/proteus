@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "hooks/hooks.hpp"
+#include "js/code_mode.hpp"
 #include "llm/provider.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
@@ -24,6 +26,9 @@ struct AgentConfig {
     std::string workspace_dir;
     int max_tokens = 4096;
     int max_turns = 25;
+    int subagent_depth = 0;
+    int max_subagent_depth = 2;
+    std::vector<std::string> allowed_tools;  // empty => all tools enabled
     bool enable_tools = true;
     bool insecure_skip_verify = false;
 };
@@ -44,6 +49,12 @@ struct TurnSummary {
     int64_t total_output_tokens = 0;
 };
 
+struct CompactSummary {
+    size_t messages_before = 0;
+    size_t messages_after = 0;
+    std::string summary_text;
+};
+
 // Serialization helpers for SQLite message persistence.
 std::string serialize_message_json(const Message& msg);
 Result<Message> deserialize_message_json(const std::string& role_str, const std::string& json);
@@ -56,22 +67,38 @@ public:
               Store* store,
               PermissionEngine* permissions,
               ShellTaskManager* shell_tasks,
-              McpManager* mcp);
+              McpManager* mcp,
+              HookEngine* hooks = nullptr);
+    ~AgentLoop();
 
-    // Starts a fresh SQLite session or resumes an existing one by session_id.
-    Status init_session(const std::string& resume_session_id = "");
+    // Starts a fresh SQLite session (with optional parent_session_id) or resumes an existing one.
+    Status init_session(const std::string& resume_session_id = "",
+                        const std::string& parent_session_id = "");
+    void close_session();
+
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
 
-    // Builds an MCP sampling handler backed by this AgentLoop's LLM provider + PermissionEngine.
+    // Builds MCP handlers wired to this AgentLoop's LLM provider, PermissionEngine, and HookEngine.
     McpClient::SamplingHandler make_mcp_sampling_handler();
+    McpClient::ElicitationHandler make_mcp_elicitation_handler();
 
-    // Runs a full agentic turn (streaming LLM -> tool calls -> repeat until completion).
+    // Runs a full agentic turn (PrePrompt -> streaming LLM -> governed tools/Code Mode -> TurnEnd).
     Result<TurnSummary> run_turn(const std::string& user_prompt, const AgentCallbacks& cbs);
+
+    // Compacts older conversation turns, firing PreCompact hooks to preserve invariants.
+    Result<CompactSummary> compact(const std::string& extra_instructions = "",
+                                   bool use_llm = true);
+
+    // Public single-tool governed execution (used by direct tool calls AND Code Mode scripts).
+    ToolExecutionResult dispatch_tool_governed(const std::string& tool_name,
+                                               const std::string& args_json,
+                                               const std::string& parent_call_id = "");
 
 private:
     std::vector<ToolSpec> collect_tools() const;
-    ToolExecutionResult dispatch_tool(const ToolCall& tc);
+    std::string build_effective_system_prompt() const;
+    ToolExecutionResult run_subagent_tool(const std::string& args_json);
     void persist_message(const Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
 
     AgentConfig cfg_;
@@ -81,9 +108,12 @@ private:
     PermissionEngine* permissions_ = nullptr;
     ShellTaskManager* shell_tasks_ = nullptr;
     McpManager* mcp_ = nullptr;
+    HookEngine* hooks_ = nullptr;
 
     std::string session_id_;
     std::string last_msg_id_;
+    std::string session_extra_context_;
+    bool session_started_ = false;
     std::vector<Message> messages_;
 };
 

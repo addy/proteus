@@ -11,6 +11,7 @@ INCLUDES = [
     "-Ithird_party/yyjson/src",
     "-Ithird_party/miniz",
     "-Ithird_party/sqlite",
+    "-Ithird_party/quickjs-ng",
     "-Ithird_party/mbedtls/include",
     "-Ithird_party/mbedtls/library",
 ]

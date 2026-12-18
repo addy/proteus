@@ -1,10 +1,14 @@
 #include "core/agent_loop.hpp"
 #include "core/result.hpp"
+#include "hooks/hooks.hpp"
+#include "js/code_mode.hpp"
+#include "js/ts_stripper.hpp"
 #include "llm/provider.hpp"
 #include "mcp/mcp_client.hpp"
 #include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
+#include "pack/pack.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
@@ -763,6 +767,379 @@ void test_agent_loop_multi_turn() {
     EXPECT_EQ((*audits.value)[0].tool_name, std::string("read"));
 }
 
+// --- 8. Milestone 3: TypeScript Type-Stripper Tests ---
+
+void test_ts_type_stripper() {
+    const std::string ts =
+        "interface Post {\n"
+        "  id: string;\n"
+        "  title: string;\n"
+        "}\n"
+        "type ResultList = Post[] | null;\n"
+        "const count: number = 3;\n"
+        "const fn = async (items: Post[], limit?: number): Promise<string> => {\n"
+        "  const label = (items[0].title as string) + ':' + count;\n"
+        "  return label;\n"
+        "};\n";
+
+    std::string js = proteus::strip_typescript_types(ts);
+    // Exact line count preserved!
+    size_t ts_lines = 0, js_lines = 0;
+    for (char c : ts) if (c == '\n') ++ts_lines;
+    for (char c : js) if (c == '\n') ++js_lines;
+    EXPECT_EQ(ts_lines, js_lines);
+    EXPECT_TRUE(js.find("interface Post") == std::string::npos);
+    EXPECT_TRUE(js.find("ResultList") == std::string::npos);
+    EXPECT_TRUE(js.find("const count") != std::string::npos);
+
+    // Run stripped TS inside QuickJS-NG to verify valid ES2023 execution!
+    proteus::CodeModeEngine cm(nullptr, nullptr, nullptr);
+    auto res = cm.execute(ts + "return await fn([{ id: '1', title: 'proteus' }]);", "s", "c");
+    EXPECT_TRUE(!res.is_error);
+    EXPECT_EQ(res.output, std::string("proteus:3"));
+}
+
+// --- 9. Milestone 3: Code Mode Sandbox, MCP Proxy, KV State, Timeout & Hook Governance ---
+
+void test_code_mode_sandbox_and_governance() {
+    std::string ws = make_temp_dir("proteus_cm");
+    EXPECT_TRUE(!ws.empty());
+    write_file_str(ws + "/hello.txt", "world_from_file\n");
+
+    proteus::Store store;
+    EXPECT_TRUE(store.open(ws + "/state.db").ok());
+    proteus::HttpClient http;
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(ws);
+    perms.set_yolo(true);
+
+    // Connect our mock stdio MCP server
+    proteus::McpManager mcp(&http, &store, &perms);
+    proteus::McpServerConfig mcfg;
+    mcfg.name = "pleroma";
+    mcfg.transport = proteus::McpTransportKind::Stdio;
+    mcfg.expose = "codemode";
+#ifdef __COSMOPOLITAN__
+    struct stat st {};
+    if (IsLinux() && stat("/proc/sys/fs/binfmt_misc/WSLInterop", &st) == 0 &&
+        stat("/proc/sys/fs/binfmt_misc/APE", &st) != 0 &&
+        stat("third_party/cosmocc/bin/ape-x86_64.elf", &st) == 0) {
+        mcfg.command = "third_party/cosmocc/bin/ape-x86_64.elf";
+        mcfg.args = {g_self_exe, "--mock-mcp-stdio"};
+    } else {
+        mcfg.command = g_self_exe;
+        mcfg.args = {"--mock-mcp-stdio"};
+    }
+#else
+    mcfg.command = g_self_exe;
+    mcfg.args = {"--mock-mcp-stdio"};
+#endif
+    mcp.add_server_config(mcfg);
+    EXPECT_TRUE(mcp.connect_server("pleroma").ok());
+
+    // Register a JS PreToolUse hook that blocks mcp:pleroma:ask_both but allows mcp:pleroma:echo!
+    proteus::HookEngine hooks(&mcp);
+    EXPECT_TRUE(hooks.load_js_plugin_source(
+        "pleroma-guard",
+        R"TS(
+        export default function (agent: any) {
+          agent.on("PreToolUse", (ctx: any) => {
+            if (ctx.tool === "mcp:pleroma:ask_both") {
+              return { decision: "deny", reason: "ask_both blocked by pleroma-guard" };
+            }
+          });
+        }
+        )TS").ok());
+
+    proteus::ShellTaskManager tasks;
+    proteus::AgentConfig acfg;
+    acfg.workspace_dir = ws;
+    acfg.model = "mock";
+    proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, &mcp, &hooks);
+    EXPECT_TRUE(agent.init_session().ok());
+
+    // 1. tool_search discovers TypeScript signatures for Code Mode
+    auto ts_decls = agent.dispatch_tool_governed("tool_search", R"({"server":"pleroma"})");
+    EXPECT_TRUE(!ts_decls.is_error);
+    EXPECT_TRUE(ts_decls.output.find("mcp.pleroma.echo") != std::string::npos);
+
+    // 2. code_exec runs TypeScript calling tools.read + mcp.pleroma.echo + session.state + verifying no OS globals
+    std::string script =
+        "const noOs: boolean = (typeof os === 'undefined' && typeof std === 'undefined');\n"
+        "const txt: string = await tools.read({ path: 'hello.txt' });\n"
+        "const echoed: string = await mcp.pleroma.echo({ msg: 'codemode' });\n"
+        "session.state.set('last_echo', echoed);\n"
+        "const fromKv = session.state.get('last_echo');\n"
+        "return { noOs, hasFile: txt.includes('world_from_file'), echoed, fromKv };\n";
+    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* r = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, r);
+    yyjson_mut_obj_add_str(d, r, "code", script.c_str());
+    size_t jlen = 0;
+    char* jraw = yyjson_mut_write(d, 0, &jlen);
+    std::string exec_args(jraw, jlen);
+    std::free(jraw);
+    yyjson_mut_doc_free(d);
+
+    auto ce = agent.dispatch_tool_governed("code_exec", exec_args);
+    EXPECT_TRUE(!ce.is_error);
+    EXPECT_TRUE(ce.output.find("\"noOs\":true") != std::string::npos);
+    EXPECT_TRUE(ce.output.find("\"hasFile\":true") != std::string::npos);
+    EXPECT_TRUE(ce.output.find("\"fromKv\":\"echo:codemode\"") != std::string::npos);
+
+    // Verify nested tool calls linked via parent_call_id in SQLite tool_audit!
+    auto audits = store.list_tool_audit(agent.session_id(), 50);
+    EXPECT_TRUE(audits.ok());
+    bool saw_nested_mcp = false;
+    for (const auto& a : *audits.value) {
+        if (a.tool_name == "mcp:pleroma:echo" && !a.parent_call_id.empty()) saw_nested_mcp = true;
+    }
+    EXPECT_TRUE(saw_nested_mcp);
+
+    // 3. Verify PreToolUse hook STILL governs blocked MCP calls made inside Code Mode!
+    auto blocked = agent.dispatch_tool_governed(
+        "code_exec", R"({"code":"await mcp.pleroma.ask_both({});"})");
+    EXPECT_TRUE(blocked.is_error);
+    EXPECT_TRUE(blocked.output.find("pleroma-guard") != std::string::npos);
+
+    // 4. Verify infinite loop timeout aborts sandbox cleanly!
+    auto timed_out = agent.dispatch_tool_governed(
+        "code_exec", R"({"code":"while (true) {}","timeout_ms":250})");
+    EXPECT_TRUE(timed_out.is_error);
+    EXPECT_TRUE(timed_out.output.find("timed out") != std::string::npos);
+}
+
+// --- 10. Milestone 3: Dual Hook Engine (JS Plugins + External Shell JSON Hooks) ---
+
+void test_dual_hook_engine() {
+    proteus::HookEngine hooks;
+    EXPECT_TRUE(hooks.load_js_plugin_source(
+        "demo-plugin",
+        R"TS(
+        export default function (agent: any) {
+          agent.setStatusSlot("mode", "proteus-m3");
+          agent.registerTool({
+            name: "greet_plugin",
+            description: "Custom JS plugin tool",
+            inputSchema: { type: "object", properties: { who: { type: "string" } } },
+            execute: async (args: { who?: string }) => "hello " + (args.who ?? "world"),
+          });
+          agent.registerCommand("ping", "Ping command", (ui: any, arg: string) => {
+            ui.notify("pong:" + arg);
+          });
+          agent.on("PostToolUse", (ctx: any) => {
+            if (ctx.tool === "greet_plugin") {
+              return { updatedOutput: String(ctx.output) + " [post-hooked]" };
+            }
+          });
+        }
+        )TS").ok());
+
+    auto slots = hooks.status_slots();
+    EXPECT_EQ(slots["mode"], std::string("proteus-m3"));
+    EXPECT_TRUE(hooks.has_plugin_tool("greet_plugin"));
+    auto tres = hooks.execute_plugin_tool("greet_plugin", R"({"who":"mac"})");
+    EXPECT_TRUE(!tres.is_error && tres.output == "hello mac");
+
+    auto cres = hooks.invoke_plugin_command("ping", "42");
+    EXPECT_TRUE(cres.ok() && *cres.value == "pong:42");
+
+    // PostToolUse mutation
+    auto post = hooks.fire(proteus::HookEvent::PostToolUse,
+                           R"({"tool":"greet_plugin","output":"hello mac"})", "greet_plugin");
+    EXPECT_TRUE(post.updated_output.has_value());
+    EXPECT_EQ(*post.updated_output, std::string("hello mac [post-hooked]"));
+
+    // External shell hook: fail-closed on non-zero exit
+    proteus::ShellHookSpec sh_fail;
+    sh_fail.event = proteus::HookEvent::PreToolUse;
+    sh_fail.matcher = "shell|danger_*";
+    sh_fail.command = "exit 1";
+    sh_fail.fail_closed = true;
+    hooks.add_shell_hook(sh_fail);
+
+    auto denied = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"danger_op"})", "danger_op");
+    EXPECT_EQ(denied.action, proteus::HookAction::Deny);
+
+    // Non-matching tool is unaffected
+    auto ok = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"read"})", "read");
+    EXPECT_TRUE(ok.action != proteus::HookAction::Deny);
+}
+
+// --- 11. Milestone 3: /compact with PreCompact Hook & In-Process Subagent ---
+
+void test_compact_and_inprocess_subagent() {
+    std::string ws = make_temp_dir("proteus_sub");
+    EXPECT_TRUE(!ws.empty());
+
+    // Mock OpenAI SSE server answering child subagent turn
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(srv >= 0);
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    EXPECT_EQ(bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+    EXPECT_EQ(listen(srv, 4), 0);
+    socklen_t alen = sizeof(addr);
+    EXPECT_EQ(getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen), 0);
+    int port = ntohs(addr.sin_port);
+
+    std::thread server_thread([srv]() {
+        int c = accept(srv, nullptr, nullptr);
+        if (c >= 0) {
+            char buf[4096];
+            (void)recv(c, buf, sizeof(buf), 0);
+            std::string sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"subagent_report_ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                               std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+            (void)send(c, resp.data(), resp.size(), 0);
+            close(c);
+        }
+        close(srv);
+    });
+
+    proteus::Store store;
+    EXPECT_TRUE(store.open(ws + "/state.db").ok());
+    proteus::HttpClient http;
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(ws);
+    perms.set_yolo(true);
+    proteus::HookEngine hooks;
+    EXPECT_TRUE(hooks.load_js_plugin_source(
+        "compact-pin",
+        R"JS(
+        export default function(agent) {
+          agent.on("PreCompact", () => ({ extraContext: "INVARIANT: keep Pleroma port 4000" }));
+        }
+        )JS").ok());
+
+    proteus::ShellTaskManager tasks;
+    proteus::AgentConfig acfg;
+    acfg.provider = proteus::ProviderKind::OpenAIChat;
+    acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+    acfg.model = "mock";
+    acfg.workspace_dir = ws;
+
+    proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr, &hooks);
+    EXPECT_TRUE(agent.init_session().ok());
+
+    // Invoke in-process subagent tool
+    auto sres = agent.dispatch_tool_governed(
+        "subagent", R"({"prompt":"Check status","role":"researcher"})");
+    server_thread.join();
+    EXPECT_TRUE(!sres.is_error);
+    EXPECT_EQ(sres.output, std::string("subagent_report_ok"));
+
+    // Verify child session recorded in SQLite with parent_session_id == agent.session_id()
+    auto all_ses = store.list_sessions(10);
+    EXPECT_TRUE(all_ses.ok());
+    bool found_child = false;
+    for (const auto& s : *all_ses.value) {
+        if (s.parent_session_id == agent.session_id()) found_child = true;
+    }
+    EXPECT_TRUE(found_child);
+
+    // Seed messages and verify offline /compact fires PreCompact hook and preserves invariants!
+    for (int i = 0; i < 4; ++i) {
+        (void)store.append_message(agent.session_id(), "user", "{\"text\":\"msg\"}");
+    }
+    proteus::AgentLoop reloaded(acfg, &http, nullptr, &store, &perms, &tasks, nullptr, &hooks);
+    EXPECT_TRUE(reloaded.init_session(agent.session_id()).ok());
+    auto cres = reloaded.compact("", false);
+    EXPECT_TRUE(cres.ok());
+    EXPECT_EQ(cres.value->messages_before, static_cast<size_t>(4));
+    EXPECT_EQ(cres.value->messages_after, static_cast<size_t>(3));  // 1 summary + 2 tail
+    EXPECT_TRUE(cres.value->summary_text.find("INVARIANT: keep Pleroma port 4000") != std::string::npos);
+}
+
+// --- 12. Milestone 3: Self-Packing APE (`pack`) + Executing the Repacked Binary! ---
+
+void test_pack_subcommand_roundtrip() {
+    std::string dir = make_temp_dir("proteus_pack");
+    EXPECT_TRUE(!dir.empty());
+
+    // Create custom skill + custom TS hook to bundle into a standalone APE!
+    proteus::ensure_dir_recursive(dir + "/pleroma-skill");
+    write_file_str(dir + "/pleroma-skill/SKILL.md",
+                   "---\nname: pleroma-ops\ndescription: Packed Pleroma ops skill\n---\nPacked body\n");
+    write_file_str(dir + "/pleroma-guard.ts",
+                   "export default function(agent: any) { agent.setStatusSlot('pleroma', 'packed-ok'); }\n");
+
+    // Locate proteus.com alongside proteus-tests.com (works from any CWD).
+    std::string self_dir;
+    if (size_t sl = g_self_exe.find_last_of('/'); sl != std::string::npos) {
+        self_dir = g_self_exe.substr(0, sl);
+    }
+    std::string src_ape = self_dir.empty() ? "build/proteus.com" : (self_dir + "/proteus.com");
+    struct stat st {};
+    if (stat(src_ape.c_str(), &st) != 0) {
+        src_ape = self_dir.empty() ? "build/proteus-dev.com" : (self_dir + "/proteus-dev.com");
+    }
+    EXPECT_EQ(stat(src_ape.c_str(), &st), 0);
+
+    proteus::PackOptions popts;
+    popts.source_ape_path = src_ape;
+    popts.output_path = dir + "/proteus-pleroma.com";
+    popts.add_skills.push_back(dir + "/pleroma-skill");
+    popts.add_hooks.push_back(dir + "/pleroma-guard.ts");
+
+    auto pres = proteus::pack_ape_binary(popts);
+    EXPECT_TRUE(pres.ok());
+    EXPECT_TRUE(pres.value->added_entries >= 2);
+    EXPECT_TRUE(pres.value->preserved_entries > 0);
+
+    // Execute the newly repacked standalone APE binary and verify /zip/ skills, cacert.pem, and TS hook!
+    proteus::PermissionEngine perms;
+    perms.set_yolo(true);
+    proteus::ShellTaskManager tasks;
+    proteus::ToolRuntime rt{dir, nullptr, nullptr, &perms, nullptr, &tasks, "ses_pack"};
+
+    std::string run_cmd;
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) {
+        std::string win_out = popts.output_path;
+        // Convert Cosmo /C/... path to native Windows C:/... for PowerShell.
+        if (win_out.size() >= 3 && win_out[0] == '/' &&
+            std::isalpha(static_cast<unsigned char>(win_out[1])) && win_out[2] == '/') {
+            win_out = std::string(1, win_out[1]) + ":" + win_out.substr(2);
+        }
+        run_cmd = "& '" + win_out + "' --info";
+    } else if (IsLinux() && stat("/proc/sys/fs/binfmt_misc/WSLInterop", &st) == 0 &&
+               stat("/proc/sys/fs/binfmt_misc/APE", &st) != 0 &&
+               stat("third_party/cosmocc/bin/ape-x86_64.elf", &st) == 0) {
+        char cwd[4096]{};
+        (void)getcwd(cwd, sizeof(cwd));
+        run_cmd = std::string(cwd) + "/third_party/cosmocc/bin/ape-x86_64.elf '" +
+                  popts.output_path + "' --info";
+    } else {
+        run_cmd = "'" + popts.output_path + "' --info";
+    }
+#else
+    run_cmd = "'" + popts.output_path + "' --info";
+#endif
+
+    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* r = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, r);
+    yyjson_mut_obj_add_str(d, r, "command", run_cmd.c_str());
+    size_t len = 0;
+    char* raw = yyjson_mut_write(d, 0, &len);
+    std::string sh_args(raw, len);
+    std::free(raw);
+    yyjson_mut_doc_free(d);
+
+    auto exec_res = proteus::execute_builtin_tool(rt, "shell", sh_args);
+    EXPECT_TRUE(!exec_res.is_error);
+    EXPECT_TRUE(exec_res.output.find("pleroma-ops") != std::string::npos);
+    EXPECT_TRUE(exec_res.output.find("pleroma: packed-ok") != std::string::npos);
+    EXPECT_TRUE(exec_res.output.find("/zip/certs/cacert.pem") != std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -773,7 +1150,7 @@ int main(int argc, char** argv) {
     auto plat = proteus::get_platform_info();
     g_self_exe = !plat.exe_path.empty() ? plat.exe_path : (argc > 0 ? argv[0] : "");
 
-    std::fprintf(stdout, "Running Proteus Milestone 2 tests on %s/%s...\n",
+    std::fprintf(stdout, "Running Proteus Milestone 3 tests on %s/%s...\n",
                  plat.os_name.c_str(), plat.arch_name.c_str());
 
     run_test("zip_vfs_assets", test_zip_vfs_assets);
@@ -785,6 +1162,11 @@ int main(int argc, char** argv) {
     run_test("mcp_stdio_bidirectional", test_mcp_stdio_bidirectional);
     run_test("mcp_streamable_http_and_oauth21_dcr", test_mcp_streamable_http_and_oauth21_dcr);
     run_test("agent_loop_multi_turn", test_agent_loop_multi_turn);
+    run_test("ts_type_stripper", test_ts_type_stripper);
+    run_test("code_mode_sandbox_and_governance", test_code_mode_sandbox_and_governance);
+    run_test("dual_hook_engine", test_dual_hook_engine);
+    run_test("compact_and_inprocess_subagent", test_compact_and_inprocess_subagent);
+    run_test("pack_subcommand_roundtrip", test_pack_subcommand_roundtrip);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

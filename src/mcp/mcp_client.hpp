@@ -37,7 +37,7 @@ struct McpServerConfig {
     std::map<std::string, std::string> headers;
     // General options
     bool disabled = false;
-    std::string expose = "direct";  // "direct", "codemode", "both"
+    std::string expose = "codemode";  // "direct", "codemode", "both"
     OAuthConfig oauth;
 };
 

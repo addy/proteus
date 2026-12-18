@@ -2,14 +2,16 @@
 
 **The shape-shifting universal agent harness.**
 
-Proteus is a batteries-included CLI/TUI AI agent harness compiled into a single, zero-dependency **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan) (`cosmoc++`). The exact same binary runs natively across **Linux, macOS (Apple Silicon ARM64 + Intel x86_64), Windows, FreeBSD, OpenBSD, and NetBSD**.
+Proteus is a batteries-included CLI/TUI AI agent harness compiled into a single, zero-dependency **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan) (`cosmoc++`). The exact same **~6.6 MB** binary runs natively across **Linux, macOS (Apple Silicon ARM64 + Intel x86_64), Windows, FreeBSD, OpenBSD, and NetBSD**.
 
-## Current Status — Milestone 2 Ready (`0.2.0-m2`, ~4.95 MB fat APE)
-* **3-layer `/zip/` overlay:** Skills (`SKILL.md`), prompts, themes, `config.json`, `mcp.json`, and Mozilla `cacert.pem` resolve across `/zip/` -> `~/.proteus/` -> `./.proteus/`.
+## Current Status — Milestone 3 Ready (`0.3.0-m3`, ~6.6 MB fat APE)
+* **3-layer `/zip/` overlay & self-packing (`pack`):** Skills (`SKILL.md`), prompts, themes, hooks, `config.json`, `mcp.json`, and Mozilla `cacert.pem` resolve across `/zip/` -> `~/.proteus/` -> `./.proteus/`. Mint customized standalone `.com` builds with `proteus.com pack` — zero recompilation required.
 * **Multi-provider streaming & tool calling:** Embedded `mbedTLS 3.6` HTTPS/SSE client supporting **Anthropic Messages**, **OpenAI Chat & Responses** (OpenAI, OpenRouter, Ollama, `llamafile`), and **Gemini**.
 * **Pure-C++ coding tools:** `read`, `write`, `edit` (with unified diffs), `glob` (`.gitignore`-aware), `grep` (literal + POSIX ERE regex), `web_fetch`, and piped cross-OS `shell` with timeouts and background task handles (`shell_status`, `shell_output`, `shell_kill`).
-* **SQLite persistence & permissions:** Resumable sessions (`--session`), full tool audit logs (`--audit`), `allow`/`ask`/`deny` rule engine (`--yolo` supported, explicit `deny` still enforced), and opt-in `pledge`/`unveil` OS sandboxing on Linux/OpenBSD.
+* **Embedded QuickJS-NG Code Mode (`code_exec` + `tool_search`):** Fresh ephemeral sandbox per call (64 MiB cap, timeout interrupt, zero OS/FS globals), newline-preserving TypeScript type-stripping, dynamic `tools.*` & `mcp.<server>.<tool>(...)` proxies, SQLite-backed `session.state`, and full `PreToolUse`/permission/audit governance on every nested call.
+* **Dual Lifecycle Hooks & Plugins:** In-process QuickJS-NG JS/TS plugins (`hooks/*.js`, `hooks/*.ts` supporting `SessionStart`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`/`End`, `registerTool`, `registerCommand`, `setStatusSlot`) **plus** external shell-command JSON hooks (`hooks.json` with `failClosed`).
 * **Full bidirectional MCP v1:** `stdio` + `Streamable HTTP` (SSE), **OAuth 2.1 Dynamic Client Registration (RFC 7591) + PKCE S256 + loopback browser auth**, tools/resources/prompts, and server-initiated `sampling/createMessage` + `elicitation/create`.
+* **SQLite persistence, `/compact` & in-process `subagent`:** Resumable sessions (`--session`), full nested tool/Code Mode audit trails (`--audit`), `/compact` with `PreCompact` pinned invariants, and worker-thread child agent loops (`subagent`).
 
 ---
 
@@ -22,73 +24,70 @@ Copy the single `build/proteus.com` file onto your Mac, then run:
 xattr -d com.apple.quarantine ./proteus.com 2>/dev/null || true
 chmod +x ./proteus.com
 
-# Verify native Apple Silicon (macos/aarch64) or Intel (macos/x86_64), /zip/ mount, certs, and skills
+# Verify native Apple Silicon (macos/aarch64) or Intel (macos/x86_64), /zip/ mount, certs, skills, and hooks
 ./proteus.com --info
 ./proteus.com --probe-https https://example.com
 ```
 
-*(Note: on older zsh versions if `./proteus.com` gives an exec-format warning, run `sh ./proteus.com ...` — or upgrade to zsh 5.9+.)*
+*(Note: on older zsh versions if `./proteus.com` gives an exec-format warning, run `sh ./proteus.com ...`.)*
 
-### Testing against an MCP server (e.g. Pleroma)
+### Mint a Self-Contained Pleroma Edition Binary (Zero Recompile!)
 
-Create `~/.proteus/mcp.json` (or `./.proteus/mcp.json`, or pass `--mcp-config ./pleroma-mcp.json`):
+```bash
+./proteus.com pack \
+  --add-skill ./pleroma-skill \
+  --add-mcp ./pleroma-mcp.json \
+  --add-hook ./pleroma-guard.ts \
+  -o proteus-pleroma.com
+
+./proteus-pleroma.com --info
+./proteus-pleroma.com auth pleroma
+./proteus-pleroma.com mcp tools pleroma
+ANTHROPIC_API_KEY=... ./proteus-pleroma.com --provider anthropic --chat
+```
+
+### Example In-Process TypeScript Hook (`hooks/pleroma-guard.ts`)
+
+```ts
+export default function (agent: any) {
+  agent.setStatusSlot("pleroma", "ready");
+
+  agent.on("PreToolUse", (ctx: any) => {
+    if (ctx.tool === "mcp:pleroma:delete_post") {
+      return { decision: "ask", reason: "Confirm destructive Pleroma deletion" };
+    }
+  });
+
+  agent.registerCommand("pleroma-ping", "Check Pleroma MCP health", async (ui: any) => {
+    const res = await agent.mcp.call("pleroma", "status", {});
+    ui.notify(`Pleroma: ${JSON.stringify(res)}`);
+  });
+}
+```
+
+### Example `mcp.json` (`~/.proteus/mcp.json`, `./.proteus/mcp.json`, or `--mcp-config`)
 
 ```json
 {
   "mcpServers": {
     "pleroma": {
-      "url": "https://your-pleroma-mcp.example.com/mcp"
-    },
-    "local-stdio-example": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
+      "url": "https://your-pleroma-mcp.example.com/mcp",
+      "expose": "codemode"
     }
   }
 }
 ```
-
-Then inspect, authenticate (OAuth 2.1 DCR + PKCE opens your Mac browser automatically), and call tools:
-
-```bash
-# List configured servers
-./proteus.com mcp list
-
-# Run OAuth 2.1 browser auth explicitly (or let `mcp tools` trigger it on 401 automatically)
-./proteus.com auth pleroma
-
-# List MCP tools, resources, and prompts
-./proteus.com mcp tools pleroma
-./proteus.com mcp resources pleroma
-./proteus.com mcp prompts pleroma
-
-# Direct smoke-test call (no LLM tokens needed)
-./proteus.com mcp call pleroma <tool_name> '{"arg":"value"}' --yolo
-
-# Start an interactive agentic session with built-in tools + Pleroma MCPs
-ANTHROPIC_API_KEY=... ./proteus.com --provider anthropic --chat
-OPENAI_API_KEY=...    ./proteus.com --provider openai --chat
-GEMINI_API_KEY=...    ./proteus.com --provider gemini --chat
-
-# Or headless single-turn agentic run + inspect saved sessions / audit logs
-ANTHROPIC_API_KEY=... ./proteus.com --provider anthropic --yolo --print "Inspect the repo and check Pleroma status"
-./proteus.com --sessions
-./proteus.com --audit <session_id>
-```
+*(`"expose"` defaults to `"codemode"` — discovered via `tool_search` and called via `code_exec` `mcp.pleroma.*` to save context tokens. Set `"expose": "direct"` or `"both"` to also inject direct tool schemas.)*
 
 ---
 
 ## Building from Source (WSL2 / Linux / macOS)
 
 ```bash
-# 1. Fetch pinned cosmocc 4.0.2 & C dependencies (mbedTLS, SQLite3, yyjson, miniz, cacert.pem)
-make fetch
-
-# 2. Fast single-arch x86_64 dev build + tests
-make -j8 dev
-make test
-
-# 3. Full fat x86_64 + aarch64 APE release build (build/proteus.com)
-make -j8 release
+make fetch            # Fetch cosmocc 4.0.2 + mbedTLS, SQLite3, QuickJS-NG, yyjson, miniz, cacert.pem
+make -j8 dev          # Fast single-arch x86_64 dev build (build/proteus-dev.com)
+make test             # Run all 14 unit + integration tests
+make -j8 release      # Full fat x86_64 + aarch64 APE release build (build/proteus.com)
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architecture spec and Milestone 3–4 roadmap (QuickJS-NG Code Mode, dual JS/shell lifecycle hooks, `pack` subcommand, and OpenCode-style alternate-screen TUI).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design spec and Milestone 4 roadmap (OpenCode-style alternate-screen TUI).

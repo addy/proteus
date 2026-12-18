@@ -145,6 +145,7 @@ void PermissionEngine::load_defaults(const std::string& workspace_dir) {
     rules_.push_back({PermissionEffect::Allow, "grep", "", "default"});
     rules_.push_back({PermissionEffect::Allow, "shell_status", "", "default"});
     rules_.push_back({PermissionEffect::Allow, "shell_output", "", "default"});
+    rules_.push_back({PermissionEffect::Allow, "tool_search", "", "default"});
 }
 
 Status PermissionEngine::load_from_store() {

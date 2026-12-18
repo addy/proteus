@@ -20,6 +20,7 @@ INCLUDES    := \
 	-Ithird_party/yyjson/src \
 	-Ithird_party/miniz \
 	-Ithird_party/sqlite \
+	-Ithird_party/quickjs-ng \
 	-Ithird_party/mbedtls/include \
 	-Ithird_party/mbedtls/library \
 	-Ithird_party/mbedtls/3rdparty/everest/include \
@@ -31,14 +32,15 @@ INCLUDES    := \
 
 MBED_DEF    := -DMBEDTLS_USER_CONFIG_FILE='"net/proteus_mbedtls_user_config.h"'
 SQLITE_DEF  := -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_ENABLE_FTS5=1
+QJS_DEF     := -D_GNU_SOURCE -DQUICKJS_NG_BUILD
 COMMON_WARN := -Wall -Wextra -Wno-unused-parameter
-C_FLAGS     := -mcosmo -std=c11 -O2 $(MBED_DEF) $(SQLITE_DEF) $(INCLUDES)
-CXX_FLAGS   := -mcosmo -std=c++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(MBED_DEF) $(SQLITE_DEF) $(INCLUDES)
+C_FLAGS     := -mcosmo -std=c11 -O2 $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
+CXX_FLAGS   := -mcosmo -std=c++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
 
 DEV_CFLAGS   := $(C_FLAGS) -g
 DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g
 
-REL_CFLAGS   := -mcosmo -std=c11 -Os -ffunction-sections -fdata-sections $(MBED_DEF) $(SQLITE_DEF) $(INCLUDES)
+REL_CFLAGS   := -mcosmo -std=c11 -Os -ffunction-sections -fdata-sections $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
 REL_CXXFLAGS := $(CXX_FLAGS) -Os -ffunction-sections -fdata-sections
 REL_LDFLAGS  := -s -Wl,--gc-sections
 
@@ -46,6 +48,11 @@ REL_LDFLAGS  := -s -Wl,--gc-sections
 YYJSON_SRC  := third_party/yyjson/src/yyjson.c
 MINIZ_SRC   := third_party/miniz/miniz.c
 SQLITE_SRC  := third_party/sqlite/sqlite3.c
+QJS_SRC     := \
+	third_party/quickjs-ng/dtoa.c \
+	third_party/quickjs-ng/libregexp.c \
+	third_party/quickjs-ng/libunicode.c \
+	third_party/quickjs-ng/quickjs.c
 MBEDTLS_SRC := $(wildcard third_party/mbedtls/library/*.c) \
 	third_party/mbedtls/3rdparty/everest/library/everest.c \
 	third_party/mbedtls/3rdparty/everest/library/x25519.c \
@@ -53,7 +60,7 @@ MBEDTLS_SRC := $(wildcard third_party/mbedtls/library/*.c) \
 	third_party/mbedtls/3rdparty/p256-m/p256-m_driver_entrypoints.c \
 	third_party/mbedtls/3rdparty/p256-m/p256-m/p256-m.c
 
-TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(MBEDTLS_SRC)
+TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(MBEDTLS_SRC)
 
 # Proteus C++ sources (library vs entrypoints)
 LIB_SRCS    := \
@@ -64,6 +71,10 @@ LIB_SRCS    := \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
 	src/mcp/mcp_client.cpp \
+	src/js/ts_stripper.cpp \
+	src/hooks/hooks.cpp \
+	src/js/code_mode.cpp \
+	src/pack/pack.cpp \
 	src/llm/provider.cpp \
 	src/core/agent_loop.cpp
 

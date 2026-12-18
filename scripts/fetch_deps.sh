@@ -165,24 +165,22 @@ else
   echo "==> Ready: sqlite3"
 fi
 
-# 6. Mozilla CA bundle
+# 6. QuickJS-NG (Code Mode sandbox + in-process JS/TS plugins)
+if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/quickjs-ng/quickjs.c" ]]; then
+  download "$QUICKJS_URL" "$CACHE_DIR/quickjs-${QUICKJS_VER}.tar.gz"
+  rm -rf "$TP_DIR/quickjs-ng"
+  mkdir -p "$TP_DIR/quickjs-ng"
+  echo "==> Extracting quickjs-ng ${QUICKJS_VER}..."
+  tar -xzf "$CACHE_DIR/quickjs-${QUICKJS_VER}.tar.gz" --strip-components=1 -C "$TP_DIR/quickjs-ng"
+else
+  echo "==> Ready: quickjs-ng"
+fi
+
+# 7. Mozilla CA bundle
 if [[ "$FORCE" -eq 1 || ! -s "$CERT_DIR/cacert.pem" ]]; then
   download "$CACERT_URL" "$CERT_DIR/cacert.pem"
 else
   echo "==> Ready: assets/certs/cacert.pem"
-fi
-
-# Optional M2-M4 deps
-if [[ "$FETCH_ALL" -eq 1 ]]; then
-  if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/quickjs-ng/quickjs.c" ]]; then
-    download "$QUICKJS_URL" "$CACHE_DIR/quickjs-${QUICKJS_VER}.tar.gz"
-    rm -rf "$TP_DIR/quickjs-ng"
-    mkdir -p "$TP_DIR/quickjs-ng"
-    echo "==> Extracting quickjs-ng ${QUICKJS_VER}..."
-    tar -xzf "$CACHE_DIR/quickjs-${QUICKJS_VER}.tar.gz" --strip-components=1 -C "$TP_DIR/quickjs-ng"
-  else
-    echo "==> Ready: quickjs-ng"
-  fi
 fi
 
 echo ""

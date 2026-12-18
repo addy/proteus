@@ -1070,6 +1070,10 @@ std::vector<McpToolInfo> McpManager::all_tools() {
 std::vector<ToolSpec> McpManager::direct_tool_specs() {
     std::vector<ToolSpec> out;
     for (const auto& [sname, list] : cached_tools_) {
+        auto cfg_it = configs_.find(sname);
+        if (cfg_it != configs_.end() && cfg_it->second.expose == "codemode") {
+            continue;  // Surfaced on demand via tool_search + code_exec (mcp.<server>.<tool>)
+        }
         for (const auto& t : list) {
             ToolSpec spec;
             spec.name = make_qualified_tool_name(sname, t.name);

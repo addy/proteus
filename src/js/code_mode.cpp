@@ -1,0 +1,520 @@
+#include "js/code_mode.hpp"
+
+#include "js/ts_stripper.hpp"
+#include "quickjs.h"
+#include "yyjson.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace proteus {
+
+namespace {
+
+std::string json_schema_to_ts(yyjson_val* schema) {
+    if (!schema || !yyjson_is_obj(schema)) return "any";
+    yyjson_val* tv = yyjson_obj_get(schema, "type");
+    std::string type = yyjson_is_str(tv) ? yyjson_get_str(tv) : "";
+
+    if (type == "string") return "string";
+    if (type == "integer" || type == "number") return "number";
+    if (type == "boolean") return "boolean";
+    if (type == "array") {
+        return json_schema_to_ts(yyjson_obj_get(schema, "items")) + "[]";
+    }
+    if (type == "object" || yyjson_obj_get(schema, "properties")) {
+        yyjson_val* props = yyjson_obj_get(schema, "properties");
+        if (!yyjson_is_obj(props) || yyjson_obj_size(props) == 0) return "Record<string, any>";
+
+        std::vector<std::string> reqs;
+        if (yyjson_val* rv = yyjson_obj_get(schema, "required"); yyjson_is_arr(rv)) {
+            size_t i = 0, m = 0;
+            yyjson_val* it = nullptr;
+            yyjson_arr_foreach(rv, i, m, it) {
+                if (yyjson_is_str(it)) reqs.emplace_back(yyjson_get_str(it));
+            }
+        }
+
+        std::string out = "{ ";
+        size_t i = 0, m = 0;
+        yyjson_val* k = nullptr;
+        yyjson_val* v = nullptr;
+        bool first = true;
+        yyjson_obj_foreach(props, i, m, k, v) {
+            if (!yyjson_is_str(k)) continue;
+            std::string name = yyjson_get_str(k);
+            bool is_req = std::find(reqs.begin(), reqs.end(), name) != reqs.end();
+            if (!first) out += "; ";
+            first = false;
+            out += name + (is_req ? ": " : "?: ") + json_schema_to_ts(v);
+        }
+        out += " }";
+        return out;
+    }
+    return "any";
+}
+
+std::string schema_str_to_ts(const std::string& schema_json) {
+    yyjson_doc* doc = yyjson_read(schema_json.c_str(), schema_json.size(), 0);
+    if (!doc) return "Record<string, any>";
+    std::string ts = json_schema_to_ts(yyjson_doc_get_root(doc));
+    yyjson_doc_free(doc);
+    return ts;
+}
+
+std::string format_mcp_accessor(const std::string& server, const std::string& tool) {
+    auto valid_id = [](const std::string& s) {
+        if (s.empty()) return false;
+        for (size_t i = 0; i < s.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (i == 0 && !(std::isalpha(c) || c == '_' || c == '$')) return false;
+            if (!(std::isalnum(c) || c == '_' || c == '$')) return false;
+        }
+        return true;
+    };
+    std::string out = "mcp";
+    out += valid_id(server) ? ("." + server) : ("[\"" + server + "\"]");
+    out += valid_id(tool) ? ("." + tool) : ("[\"" + tool + "\"]");
+    return out;
+}
+
+struct SandboxState {
+    Store* store = nullptr;
+    McpManager* mcp = nullptr;
+    CodeModeToolDispatcher* dispatcher = nullptr;
+    std::string session_id;
+    std::string parent_call_id;
+    int64_t deadline_ms = 0;
+    size_t max_output_bytes = 49152;
+    bool timed_out = false;
+    int nested_calls = 0;
+    std::string logs;
+};
+
+int qjs_interrupt_handler(JSContext* /*ctx*/, void* opaque) {
+    auto* st = static_cast<SandboxState*>(opaque);
+    if (st && st->deadline_ms > 0 && unix_now_ms() >= st->deadline_ms) {
+        st->timed_out = true;
+        return 1;
+    }
+    return 0;
+}
+
+std::string js_val_to_string(JSContext* ctx, JSValueConst val) {
+    if (JS_IsUndefined(val)) return "undefined";
+    if (JS_IsNull(val)) return "null";
+    if (JS_IsString(val) || JS_IsError(val)) {
+        const char* s = JS_ToCString(ctx, val);
+        std::string out = s ? s : "";
+        if (s) JS_FreeCString(ctx, s);
+        return out;
+    }
+    JSValue json = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+    if (!JS_IsException(json) && JS_IsString(json)) {
+        const char* s = JS_ToCString(ctx, json);
+        std::string out = s ? s : "";
+        if (s) JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, json);
+        return out;
+    }
+    JS_FreeValue(ctx, json);
+    const char* s = JS_ToCString(ctx, val);
+    std::string out = s ? s : "";
+    if (s) JS_FreeCString(ctx, s);
+    return out;
+}
+
+std::string js_exception_to_string(JSContext* ctx) {
+    JSValue exc = JS_GetException(ctx);
+    std::string msg = js_val_to_string(ctx, exc);
+    if (JS_IsError(exc)) {
+        JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
+        if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
+            std::string st = js_val_to_string(ctx, stack);
+            if (!st.empty()) msg += "\n" + st;
+        }
+        JS_FreeValue(ctx, stack);
+    }
+    JS_FreeValue(ctx, exc);
+    return msg;
+}
+
+JSValue js_host_log(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st) return JS_UNDEFINED;
+    if (st->logs.size() >= st->max_output_bytes) return JS_UNDEFINED;
+
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0) st->logs.push_back(' ');
+        st->logs += js_val_to_string(ctx, argv[i]);
+    }
+    st->logs.push_back('\n');
+    if (st->logs.size() > st->max_output_bytes) {
+        st->logs.resize(st->max_output_bytes);
+        st->logs += "\n...(log truncated)\n";
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->dispatcher || !(*st->dispatcher)) {
+        return JS_ThrowInternalError(ctx, "Host tool dispatcher unavailable");
+    }
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "__host_call requires (toolName, argsJson)");
+    }
+    std::string tool_name = js_val_to_string(ctx, argv[0]);
+    std::string args_json = (argc >= 2 && !JS_IsUndefined(argv[1]))
+                                ? js_val_to_string(ctx, argv[1])
+                                : "{}";
+    if (args_json.empty()) args_json = "{}";
+
+    ++st->nested_calls;
+    ToolExecutionResult res = (*st->dispatcher)(tool_name, args_json, st->parent_call_id);
+    if (res.is_error) {
+        return JS_ThrowInternalError(ctx, "%s", res.output.c_str());
+    }
+
+    // Parse JSON outputs into native JS objects when valid JSON; otherwise return string.
+    std::string trimmed = trim(res.output);
+    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
+        JSValue parsed = JS_ParseJSON(ctx, trimmed.c_str(), trimmed.size(), "<tool>");
+        if (!JS_IsException(parsed)) {
+            return parsed;
+        }
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    return JS_NewStringLen(ctx, res.output.data(), res.output.size());
+}
+
+JSValue js_host_list_mcp_tools(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    std::string server_filter = (argc >= 1 && !JS_IsUndefined(argv[0]))
+                                    ? js_val_to_string(ctx, argv[0])
+                                    : "";
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, arr);
+
+    if (st && st->mcp) {
+        for (const auto& t : st->mcp->all_tools()) {
+            if (!server_filter.empty() && t.server_name != server_filter) continue;
+            yyjson_mut_val* o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "server", t.server_name.c_str());
+            yyjson_mut_obj_add_str(doc, o, "name", t.name.c_str());
+            yyjson_mut_obj_add_str(doc, o, "description", t.description.c_str());
+            yyjson_mut_arr_append(arr, o);
+        }
+    }
+    size_t len = 0;
+    char* raw = yyjson_mut_write(doc, 0, &len);
+    JSValue ret = raw ? JS_NewStringLen(ctx, raw, len) : JS_NewString(ctx, "[]");
+    if (raw) std::free(raw);
+    yyjson_mut_doc_free(doc);
+    return ret;
+}
+
+JSValue js_kv_get(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->store || !st->store->is_open() || argc < 1) return JS_UNDEFINED;
+    std::string key = js_val_to_string(ctx, argv[0]);
+    auto res = st->store->kv_get(st->session_id, key);
+    if (!res.ok() || !res.value->has_value()) return JS_UNDEFINED;
+    const std::string& raw = **res.value;
+    JSValue parsed = JS_ParseJSON(ctx, raw.c_str(), raw.size(), "<kv>");
+    if (!JS_IsException(parsed)) return parsed;
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return JS_NewStringLen(ctx, raw.data(), raw.size());
+}
+
+JSValue js_kv_set(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->store || !st->store->is_open() || argc < 2) return JS_UNDEFINED;
+    std::string key = js_val_to_string(ctx, argv[0]);
+    JSValue j = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+    std::string val_json = "null";
+    if (!JS_IsException(j) && JS_IsString(j)) {
+        val_json = js_val_to_string(ctx, j);
+    } else if (JS_IsException(j)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    JS_FreeValue(ctx, j);
+    (void)st->store->kv_set(st->session_id, key, val_json);
+    return JS_TRUE;
+}
+
+JSValue js_kv_del(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->store || !st->store->is_open() || argc < 1) return JS_FALSE;
+    std::string key = js_val_to_string(ctx, argv[0]);
+    return st->store->kv_del(st->session_id, key).ok() ? JS_TRUE : JS_FALSE;
+}
+
+JSValue js_kv_keys(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* /*argv*/) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    JSValue arr = JS_NewArray(ctx);
+    if (!st || !st->store || !st->store->is_open()) return arr;
+    auto res = st->store->kv_keys(st->session_id);
+    if (!res.ok()) return arr;
+    for (uint32_t i = 0; i < res.value->size(); ++i) {
+        JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, (*res.value)[i].c_str()));
+    }
+    return arr;
+}
+
+constexpr const char* kBootstrapJs = R"JS(
+globalThis.console = {
+  log: (...a) => __host_log(...a),
+  info: (...a) => __host_log(...a),
+  warn: (...a) => __host_log("[warn]", ...a),
+  error: (...a) => __host_log("[error]", ...a),
+};
+
+globalThis.tools = new Proxy({}, {
+  get(_, toolName) {
+    if (typeof toolName !== "string") return undefined;
+    return async (args) => __host_call(toolName, JSON.stringify(args ?? {}));
+  }
+});
+
+globalThis.mcp = new Proxy({
+  call: async (server, tool, args) => __host_call("mcp__" + server + "__" + tool, JSON.stringify(args ?? {})),
+  readResource: async (server, uri) => __host_call("mcp_read_resource", JSON.stringify({ server, uri })),
+  listTools: (server) => JSON.parse(__host_list_mcp_tools(server ?? "")),
+}, {
+  get(target, serverName) {
+    if (typeof serverName !== "string" || serverName in target) return target[serverName];
+    return new Proxy({}, {
+      get(_, toolName) {
+        if (typeof toolName !== "string") return undefined;
+        return async (args) => __host_call("mcp__" + serverName + "__" + toolName, JSON.stringify(args ?? {}));
+      }
+    });
+  }
+});
+
+globalThis.session = {
+  state: {
+    get: (k) => __kv_get(String(k)),
+    set: (k, v) => __kv_set(String(k), v),
+    del: (k) => __kv_del(String(k)),
+    keys: () => __kv_keys(),
+  }
+};
+)JS";
+
+}  // namespace
+
+std::vector<ToolSpec> code_mode_tool_specs() {
+    return {
+        {
+            "tool_search",
+            "Search available built-in, plugin, and MCP tools and return concise TypeScript call signatures for Code Mode.",
+            R"JSON({"type":"object","properties":{"query":{"type":"string","description":"Keyword or substring to search (empty lists all)"},"server":{"type":"string","description":"Optional MCP server name filter"},"max_results":{"type":"integer","description":"Maximum declarations to return (default 25)"}},"required":[]})JSON",
+        },
+        {
+            "code_exec",
+            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, and `session.state.{get,set,del,keys}`.",
+            R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000)"}},"required":["code"]})JSON",
+        },
+    };
+}
+
+std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_and_plugin_tools,
+                                         const std::vector<McpToolInfo>& mcp_tools,
+                                         std::string_view query,
+                                         std::string_view server_filter,
+                                         int max_results) {
+    std::string qlow = to_lower(trim(query));
+    std::string slow = to_lower(trim(server_filter));
+    if (max_results < 1) max_results = 1;
+    if (max_results > 200) max_results = 200;
+
+    auto matches_query = [&](const std::string& hay) {
+        if (qlow.empty()) return true;
+        std::string hlow = to_lower(hay);
+        // Match all whitespace-separated query tokens.
+        size_t pos = 0;
+        while (pos < qlow.size()) {
+            while (pos < qlow.size() && qlow[pos] == ' ') ++pos;
+            size_t end = qlow.find(' ', pos);
+            std::string tok = (end == std::string::npos) ? qlow.substr(pos)
+                                                         : qlow.substr(pos, end - pos);
+            if (!tok.empty() && hlow.find(tok) == std::string::npos) return false;
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        return true;
+    };
+
+    std::string out;
+    int count = 0;
+
+    if (slow.empty()) {
+        for (const auto& t : builtin_and_plugin_tools) {
+            if (count >= max_results) break;
+            if (!matches_query(t.name + " " + t.description)) continue;
+            std::string ts_args = schema_str_to_ts(t.input_schema_json);
+            out += "tools." + t.name + "(args: " + ts_args + "): Promise<any>; // " +
+                   t.description + "\n";
+            ++count;
+        }
+    }
+
+    for (const auto& m : mcp_tools) {
+        if (count >= max_results) break;
+        if (!slow.empty() && to_lower(m.server_name) != slow) continue;
+        if (!matches_query(m.server_name + " " + m.name + " " + m.description)) continue;
+        std::string ts_args = schema_str_to_ts(m.input_schema_json);
+        out += format_mcp_accessor(m.server_name, m.name) + "(args: " + ts_args +
+               "): Promise<any>; // [" + m.server_name + "] " + m.description + "\n";
+        ++count;
+    }
+
+    if (count == 0) return "(no matching tools found)";
+    return out;
+}
+
+CodeModeEngine::CodeModeEngine(Store* store, McpManager* mcp, CodeModeToolDispatcher dispatcher)
+    : store_(store), mcp_(mcp), dispatcher_(std::move(dispatcher)) {}
+
+CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
+                                                const std::string& session_id,
+                                                const std::string& parent_call_id,
+                                                const CodeModeOptions& opts) {
+    JSRuntime* rt = JS_NewRuntime();
+    if (!rt) return {"Error: failed to create QuickJS runtime", true, 0};
+
+    JS_SetMemoryLimit(rt, opts.memory_limit_bytes);
+    JS_SetMaxStackSize(rt, opts.stack_limit_bytes);
+
+    SandboxState state;
+    state.store = store_;
+    state.mcp = mcp_;
+    state.dispatcher = &dispatcher_;
+    state.session_id = session_id;
+    state.parent_call_id = parent_call_id;
+    state.deadline_ms = unix_now_ms() + opts.timeout_ms;
+    state.max_output_bytes = opts.max_output_bytes;
+
+    JS_SetInterruptHandler(rt, qjs_interrupt_handler, &state);
+
+    JSContext* ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return {"Error: failed to create QuickJS context", true, 0};
+    }
+    JS_SetContextOpaque(ctx, &state);
+
+    // Expose only explicit sandboxed host bindings (zero std/os/fs/net).
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "__host_log", JS_NewCFunction(ctx, js_host_log, "__host_log", 1));
+    JS_SetPropertyStr(ctx, global, "__host_call",
+                      JS_NewCFunction(ctx, js_host_call_tool, "__host_call", 2));
+    JS_SetPropertyStr(ctx, global, "__host_list_mcp_tools",
+                      JS_NewCFunction(ctx, js_host_list_mcp_tools, "__host_list_mcp_tools", 1));
+    JS_SetPropertyStr(ctx, global, "__kv_get", JS_NewCFunction(ctx, js_kv_get, "__kv_get", 1));
+    JS_SetPropertyStr(ctx, global, "__kv_set", JS_NewCFunction(ctx, js_kv_set, "__kv_set", 2));
+    JS_SetPropertyStr(ctx, global, "__kv_del", JS_NewCFunction(ctx, js_kv_del, "__kv_del", 1));
+    JS_SetPropertyStr(ctx, global, "__kv_keys", JS_NewCFunction(ctx, js_kv_keys, "__kv_keys", 0));
+    JS_FreeValue(ctx, global);
+
+    JSValue boot = JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>",
+                           JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(boot)) {
+        std::string err = js_exception_to_string(ctx);
+        JS_FreeValue(ctx, boot);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return {"Code Mode bootstrap error: " + err, true, 0};
+    }
+    JS_FreeValue(ctx, boot);
+
+    // Strip TypeScript type annotations while preserving line numbers.
+    std::string js_code = strip_typescript_types(script_src);
+    std::string wrapped = "(async () => {\n" + js_code + "\n})()";
+
+    JSValue promise = JS_Eval(ctx, wrapped.c_str(), wrapped.size(), "<code_exec>",
+                              JS_EVAL_TYPE_GLOBAL);
+
+    CodeModeExecutionResult out;
+    if (JS_IsException(promise)) {
+        std::string err = state.timed_out ? ("Code Mode timed out after " +
+                                             std::to_string(opts.timeout_ms) + " ms")
+                                          : js_exception_to_string(ctx);
+        out.is_error = true;
+        out.output = state.logs.empty() ? ("Error: " + err) : (state.logs + "\nError: " + err);
+    } else {
+        // Pump QuickJS microtask queue until promise settles or timeout trips.
+        while (true) {
+            JSContext* job_ctx = nullptr;
+            int rc = JS_ExecutePendingJob(rt, &job_ctx);
+            if (rc == 0) break;
+            if (rc < 0) {
+                std::string err = js_exception_to_string(job_ctx ? job_ctx : ctx);
+                out.is_error = true;
+                out.output = state.logs + "\nError: " + err;
+                break;
+            }
+            if (state.timed_out) {
+                out.is_error = true;
+                out.output = state.logs + "\nError: Code Mode timed out after " +
+                             std::to_string(opts.timeout_ms) + " ms";
+                break;
+            }
+        }
+
+        if (!out.is_error) {
+            JSPromiseStateEnum pst = JS_PromiseState(ctx, promise);
+            if (pst == JS_PROMISE_REJECTED) {
+                JSValue reason = JS_PromiseResult(ctx, promise);
+                std::string msg = state.timed_out
+                                      ? ("Code Mode timed out after " +
+                                         std::to_string(opts.timeout_ms) + " ms")
+                                      : js_val_to_string(ctx, reason);
+                if (JS_IsError(reason)) {
+                    JSValue stack = JS_GetPropertyStr(ctx, reason, "stack");
+                    if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
+                        msg += "\n" + js_val_to_string(ctx, stack);
+                    }
+                    JS_FreeValue(ctx, stack);
+                }
+                JS_FreeValue(ctx, reason);
+                out.is_error = true;
+                out.output = state.logs.empty() ? ("Error: " + msg)
+                                                : (state.logs + "\nError: " + msg);
+            } else if (pst == JS_PROMISE_FULFILLED) {
+                JSValue val = JS_PromiseResult(ctx, promise);
+                std::string res_str = JS_IsUndefined(val) ? "" : js_val_to_string(ctx, val);
+                JS_FreeValue(ctx, val);
+                if (!state.logs.empty() && !res_str.empty()) {
+                    out.output = state.logs + "\nResult:\n" + res_str;
+                } else if (!res_str.empty()) {
+                    out.output = std::move(res_str);
+                } else if (!state.logs.empty()) {
+                    out.output = state.logs;
+                } else {
+                    out.output = "(completed with undefined result)";
+                }
+            } else {
+                out.output = state.logs.empty() ? "(pending promise did not settle)" : state.logs;
+            }
+        }
+    }
+
+    if (out.output.size() > opts.max_output_bytes) {
+        out.output.resize(opts.max_output_bytes);
+        out.output += "\n...(output truncated)";
+    }
+    out.nested_tool_calls = state.nested_calls;
+
+    JS_FreeValue(ctx, promise);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return out;
+}
+
+}  // namespace proteus
