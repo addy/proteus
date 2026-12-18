@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -136,16 +138,20 @@ static void merge_mcp_json(const std::string& raw,
                 }
             }
         }
-        if (yyjson_val* hdrs = yyjson_obj_get(val, "headers"); yyjson_is_obj(hdrs)) {
-            size_t hi = 0, hm = 0;
-            yyjson_val* hk = nullptr;
-            yyjson_val* hv = nullptr;
-            yyjson_obj_foreach(hdrs, hi, hm, hk, hv) {
-                if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
-                    cfg.headers[yyjson_get_str(hk)] = expand_env_vars(yyjson_get_str(hv));
+        auto merge_headers = [&](const char* field) {
+            if (yyjson_val* hdrs = yyjson_obj_get(val, field); yyjson_is_obj(hdrs)) {
+                size_t hi = 0, hm = 0;
+                yyjson_val* hk = nullptr;
+                yyjson_val* hv = nullptr;
+                yyjson_obj_foreach(hdrs, hi, hm, hk, hv) {
+                    if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
+                        cfg.headers[yyjson_get_str(hk)] = expand_env_vars(yyjson_get_str(hv));
+                    }
                 }
             }
-        }
+        };
+        merge_headers("headers");
+        merge_headers("http_headers");
         if (yyjson_val* oa = yyjson_obj_get(val, "oauth"); yyjson_is_obj(oa)) {
             if (std::string cid = j_str(oa, "client_id"); !cid.empty())
                 cfg.oauth.client_id = expand_env_vars(cid);
@@ -154,8 +160,14 @@ static void merge_mcp_json(const std::string& raw,
             if (std::string sc = j_str(oa, "scope"); !sc.empty()) cfg.oauth.scope = sc;
             if (int64_t cp = j_i64(oa, "callback_port", 0); cp > 0)
                 cfg.oauth.callback_port = static_cast<int>(cp);
+            if (std::string ch = j_str(oa, "callback_host"); !ch.empty())
+                cfg.oauth.callback_host = ch;
+            if (std::string ru = j_str(oa, "redirect_uri"); !ru.empty())
+                cfg.oauth.redirect_uri = expand_env_vars(ru);
             if (j_bool(oa, "insecure_skip_verify", false)) cfg.oauth.insecure_skip_verify = true;
         }
+        // Propagate configured server HTTP headers (e.g. X-Grafana-URL) into OAuth discovery.
+        cfg.oauth.extra_headers = cfg.headers;
     }
     yyjson_doc_free(doc);
 }
@@ -252,11 +264,19 @@ Status McpClient::connect_stdio() {
     posix_spawn_file_actions_addclose(&actions, from_child[0]);
     posix_spawn_file_actions_adddup2(&actions, to_child[0], STDIN_FILENO);
     posix_spawn_file_actions_adddup2(&actions, from_child[1], STDOUT_FILENO);
+    // Isolate stdio MCP server stderr so npx/node banners never corrupt the alternate-screen TUI.
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addclose(&actions, to_child[0]);
     posix_spawn_file_actions_addclose(&actions, from_child[1]);
 
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
+
     pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), use_env);
+    int rc = posix_spawnp(&pid, argv[0], &actions, &attr, argv.data(), use_env);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     close(to_child[0]);
     close(from_child[1]);
@@ -268,18 +288,31 @@ Status McpClient::connect_stdio() {
                            "): " + std::strerror(rc));
     }
 
-    child_pid_ = pid;
-    child_stdin_ = to_child[1];
-    child_stdout_ = from_child[0];
-    connected_.store(true);
-    reader_thread_ = std::thread(&McpClient::stdio_reader_loop, this);
+    {
+        std::lock_guard<std::mutex> dlk(disconnect_mu_);
+        child_pid_ = pid;
+        child_stdin_ = to_child[1];
+        child_stdout_ = from_child[0];
+        connected_.store(true);
+        reader_thread_ = std::thread(&McpClient::stdio_reader_loop, this);
+    }
     return Status::Ok();
 }
 
 void McpClient::stdio_reader_loop() {
     std::string line_buf;
     char buf[4096];
-    while (true) {
+    while (connected_.load()) {
+        struct pollfd pfd {};
+        pfd.fd = child_stdout_;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, 50);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!(pfd.revents & (POLLIN | POLLHUP | POLLERR))) continue;
         ssize_t n = read(child_stdout_, buf, sizeof(buf));
         if (n > 0) {
             for (ssize_t i = 0; i < n; ++i) {
@@ -557,6 +590,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
                     sse_result = std::move(r);
                     sse_is_error = is_err;
                     got_sse_reply = true;
+                    return false;  // Stop reading SSE stream as soon as RPC reply arrives
                 }
             }
             return true;
@@ -636,8 +670,33 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         return first;
     }
 
-    // 401 Unauthorized -> trigger OAuth 2.1 DCR + PKCE flow and retry once!
-    auto auth_res = oauth_->authenticate(cfg_.name, cfg_.url, www_auth, cfg_.oauth);
+    // 401 Unauthorized -> first try a silent refresh if we have a stored refresh_token.
+    if (auto ref = oauth_->try_refresh_stored_token(cfg_.name, cfg_.oauth.insecure_skip_verify);
+        ref.ok() && ref.value->has_value()) {
+        std::string refreshed_tok = (*ref.value)->access_token;
+        {
+            std::lock_guard<std::mutex> lk(http_mu_);
+            bearer_token_ = refreshed_tok;
+        }
+        status = 0;
+        www_auth.clear();
+        auto retry = do_post(refreshed_tok, www_auth, status);
+        if (retry.ok() || status != 401) return retry;
+    }
+
+    if (!allow_interactive_oauth_.load()) {
+        return Result<std::string>::Err(
+            "Authentication required (run: /mcp auth " + cfg_.name + " or proteus auth " +
+                cfg_.name + ")",
+            401);
+    }
+
+    // Interactive OAuth 2.1 DCR/CIMD + PKCE flow and retry once!
+    OAuthConfig ocfg = cfg_.oauth;
+    if (ocfg.extra_headers.empty() && !cfg_.headers.empty()) {
+        ocfg.extra_headers = cfg_.headers;
+    }
+    auto auth_res = oauth_->authenticate(cfg_.name, cfg_.url, www_auth, ocfg);
     if (!auth_res.ok()) {
         return Result<std::string>::Err("MCP OAuth failed for '" + cfg_.name + "': " +
                                         auth_res.error->message);
@@ -696,8 +755,9 @@ Status McpClient::rpc_notify(const std::string& method, const std::string& param
     return stdio_send_line(msg);
 }
 
-Status McpClient::connect() {
+Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     if (connected_.load()) return Status::Ok();
+    allow_interactive_oauth_.store(allow_interactive_oauth);
 
     if (cfg_.transport == McpTransportKind::Stdio) {
         auto st = connect_stdio();
@@ -707,12 +767,16 @@ Status McpClient::connect() {
     }
 
     const std::string init_params =
-        R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":"0.1.0-m2"}})";
-    auto init_res = rpc_request("initialize", init_params, 25000);
+        R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":"0.4.0"}})";
+    auto init_res = rpc_request("initialize", init_params, init_timeout_ms);
     if (!init_res.ok()) {
+        int err_code = init_res.error->code;
+        std::string err_msg = init_res.error->message;
         disconnect();
-        return Status::Err("MCP initialize failed for '" + cfg_.name + "': " +
-                           init_res.error->message);
+        if (err_code == 401) {
+            return Status::Err(err_msg, 401);
+        }
+        return Status::Err("MCP initialize failed for '" + cfg_.name + "': " + err_msg, err_code);
     }
 
     if (yyjson_doc* d = yyjson_read(init_res.value->c_str(), init_res.value->size(), 0)) {
@@ -730,25 +794,43 @@ Status McpClient::connect() {
 }
 
 void McpClient::disconnect() {
+    std::lock_guard<std::mutex> dlk(disconnect_mu_);
     connected_.store(false);
-    if (child_stdin_ >= 0) {
-        close(child_stdin_);
-        child_stdin_ = -1;
+    {
+        std::lock_guard<std::mutex> wlk(write_mu_);
+        if (child_stdin_ >= 0) {
+            close(child_stdin_);
+            child_stdin_ = -1;
+        }
     }
     if (child_pid_ > 0) {
+        // Terminate the entire process group so npx + node grandchildren exit cleanly.
+        kill(-child_pid_, SIGTERM);
         kill(child_pid_, SIGTERM);
+        int st = 0;
+        bool exited = false;
+        for (int i = 0; i < 10; ++i) {
+            pid_t r = waitpid(child_pid_, &st, WNOHANG);
+            if (r == child_pid_ || r < 0) {
+                exited = true;
+                break;
+            }
+            usleep(15000);
+        }
+        // Always SIGKILL the process group if child or any grandchild lingered.
+        kill(-child_pid_, SIGKILL);
+        if (!exited) {
+            kill(child_pid_, SIGKILL);
+            waitpid(child_pid_, &st, 0);
+        }
+        child_pid_ = -1;
     }
-    if (reader_thread_.joinable()) {
+    if (reader_thread_.joinable() && reader_thread_.get_id() != std::this_thread::get_id()) {
         reader_thread_.join();
     }
     if (child_stdout_ >= 0) {
         close(child_stdout_);
         child_stdout_ = -1;
-    }
-    if (child_pid_ > 0) {
-        int st = 0;
-        waitpid(child_pid_, &st, 0);
-        child_pid_ = -1;
     }
 }
 
@@ -979,54 +1061,272 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
 McpManager::McpManager(const HttpClient* http, Store* store, PermissionEngine* permissions)
     : http_(http), store_(store), permissions_(permissions), oauth_(*http, store) {}
 
+McpManager::~McpManager() { shutdown(); }
+
+void McpManager::set_sampling_handler(McpClient::SamplingHandler h) {
+    std::lock_guard<std::mutex> lk(mu_);
+    sampling_cb_ = std::move(h);
+    for (auto& [_, c] : clients_) {
+        if (c) c->set_sampling_handler(sampling_cb_);
+    }
+}
+
+void McpManager::set_elicitation_handler(McpClient::ElicitationHandler h) {
+    std::lock_guard<std::mutex> lk(mu_);
+    elicitation_cb_ = std::move(h);
+    for (auto& [_, c] : clients_) {
+        if (c) c->set_elicitation_handler(elicitation_cb_);
+    }
+}
+
 Status McpManager::load_configs(const OverlayFS& overlay, const std::string& explicit_mcp_json) {
     auto res = load_mcp_configs(overlay, explicit_mcp_json);
     if (!res.ok()) return Status::Err(res.error->message);
+    std::lock_guard<std::mutex> lk(mu_);
     configs_ = std::move(*res.value);
+    statuses_.clear();
+    for (const auto& [name, cfg] : configs_) {
+        McpServerStatus st;
+        st.state = cfg.disabled ? McpServerState::Disabled : McpServerState::Disconnected;
+        statuses_[name] = std::move(st);
+    }
     return Status::Ok();
 }
 
 void McpManager::add_server_config(McpServerConfig cfg) {
+    std::lock_guard<std::mutex> lk(mu_);
     std::string name = cfg.name;
+    McpServerStatus st;
+    st.state = cfg.disabled ? McpServerState::Disabled : McpServerState::Disconnected;
+    statuses_[name] = std::move(st);
     configs_[name] = std::move(cfg);
 }
 
-Status McpManager::connect_server(const std::string& name) {
-    auto it = configs_.find(name);
-    if (it == configs_.end()) return Status::Err("Unknown MCP server: " + name);
-    if (it->second.disabled) return Status::Err("MCP server is disabled: " + name);
+Status McpManager::connect_server(const std::string& name,
+                                  bool allow_interactive_oauth,
+                                  int init_timeout_ms) {
+    McpServerConfig cfg;
+    McpClient::SamplingHandler samp;
+    McpClient::ElicitationHandler elic;
+    std::shared_ptr<McpClient> prev_client;
 
-    auto client = std::make_unique<McpClient>(it->second, http_, &oauth_);
-    if (sampling_cb_) client->set_sampling_handler(sampling_cb_);
-    if (elicitation_cb_) client->set_elicitation_handler(elicitation_cb_);
-
-    auto st = client->connect();
-    if (!st.ok()) return st;
-
-    if (auto tools = client->list_tools(); tools.ok()) {
-        cached_tools_[name] = std::move(*tools.value);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = configs_.find(name);
+        if (it == configs_.end()) return Status::Err("Unknown MCP server: " + name);
+        if (it->second.disabled) {
+            statuses_[name] = McpServerStatus{McpServerState::Disabled, "", "", 0};
+            return Status::Err("MCP server is disabled: " + name);
+        }
+        cfg = it->second;
+        samp = sampling_cb_;
+        elic = elicitation_cb_;
+        if (auto cit = clients_.find(name); cit != clients_.end()) {
+            prev_client = std::move(cit->second);
+            clients_.erase(cit);
+        }
+        statuses_[name].state = McpServerState::Connecting;
+        statuses_[name].error.clear();
     }
-    clients_[name] = std::move(client);
+
+    if (prev_client) {
+        prev_client->disconnect();
+        prev_client.reset();
+    }
+
+    auto client = std::make_shared<McpClient>(cfg, http_, &oauth_);
+    if (samp) client->set_sampling_handler(samp);
+    if (elic) client->set_elicitation_handler(elic);
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        connecting_clients_[name] = client;
+    }
+
+    auto st = client->connect(allow_interactive_oauth, init_timeout_ms);
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto cit = connecting_clients_.find(name);
+        if (cit != connecting_clients_.end() && cit->second == client) {
+            connecting_clients_.erase(cit);
+        }
+    }
+
+    if (!st.ok()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        McpServerStatus ms;
+        ms.state = (st.error->code == 401) ? McpServerState::AuthRequired : McpServerState::Error;
+        ms.error = st.error->message;
+        statuses_[name] = std::move(ms);
+        cached_tools_.erase(name);
+        return st;
+    }
+
+    std::vector<McpToolInfo> tools_vec;
+    if (auto tools = client->list_tools(); tools.ok()) {
+        tools_vec = std::move(*tools.value);
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (shutting_down_.load()) {
+            lk.unlock();
+            client->disconnect();
+            return Status::Err("MCP manager shutting down");
+        }
+        McpServerStatus ms;
+        ms.state = McpServerState::Connected;
+        ms.server_info = client->server_info();
+        ms.tool_count = tools_vec.size();
+        cached_tools_[name] = std::move(tools_vec);
+        clients_[name] = std::move(client);
+        statuses_[name] = std::move(ms);
+    }
     return Status::Ok();
 }
 
-std::vector<std::string> McpManager::connect_all(std::vector<std::string>* errors_out) {
-    std::vector<std::string> connected;
-    for (const auto& [name, cfg] : configs_) {
-        if (cfg.disabled) continue;
-        auto st = connect_server(name);
-        if (st.ok()) {
-            connected.push_back(name);
-        } else if (errors_out) {
-            errors_out->push_back(name + ": " + st.error->message);
+std::vector<std::string> McpManager::connect_all(std::vector<std::string>* errors_out,
+                                                 bool allow_interactive_oauth,
+                                                 int init_timeout_ms) {
+    std::vector<std::string> targets;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [name, cfg] : configs_) {
+            if (!cfg.disabled) targets.push_back(name);
         }
+    }
+    if (targets.empty()) return {};
+
+    // Connect enabled MCP servers in parallel (bounded concurrency) for fast startup.
+    std::atomic<size_t> next_idx{0};
+    std::mutex out_mu;
+    std::vector<std::string> connected;
+    std::vector<std::string> errs;
+
+    size_t n_workers = std::min<size_t>(targets.size(), 8);
+    std::vector<std::thread> workers;
+    workers.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&]() {
+            while (!shutting_down_.load()) {
+                size_t i = next_idx.fetch_add(1);
+                if (i >= targets.size()) break;
+                const std::string& name = targets[i];
+                auto st = connect_server(name, allow_interactive_oauth, init_timeout_ms);
+                std::lock_guard<std::mutex> lk(out_mu);
+                if (st.ok()) {
+                    connected.push_back(name);
+                } else {
+                    errs.push_back(name + ": " + st.error->message);
+                }
+            }
+        });
+    }
+    for (auto& t : workers) {
+        if (t.joinable()) t.join();
+    }
+    if (errors_out) {
+        for (auto& e : errs) errors_out->push_back(std::move(e));
     }
     return connected;
 }
 
+void McpManager::connect_all_async(std::function<void(const std::string& name)> on_update,
+                                   bool allow_interactive_oauth,
+                                   int init_timeout_ms) {
+    std::vector<std::string> targets;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [name, cfg] : configs_) {
+            if (!cfg.disabled) {
+                targets.push_back(name);
+                statuses_[name].state = McpServerState::Connecting;
+                statuses_[name].error.clear();
+            }
+        }
+    }
+    if (targets.empty()) return;
+
+    std::lock_guard<std::mutex> blk(bg_mu_);
+    bg_threads_.emplace_back([this, targets = std::move(targets), on_update = std::move(on_update),
+                              allow_interactive_oauth, init_timeout_ms]() {
+        std::atomic<size_t> next_idx{0};
+        size_t n_workers = std::min<size_t>(targets.size(), 8);
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers);
+        for (size_t w = 0; w < n_workers; ++w) {
+            workers.emplace_back([&]() {
+                while (!shutting_down_.load()) {
+                    size_t i = next_idx.fetch_add(1);
+                    if (i >= targets.size()) break;
+                    const std::string& name = targets[i];
+                    (void)connect_server(name, allow_interactive_oauth, init_timeout_ms);
+                    if (on_update && !shutting_down_.load()) {
+                        on_update(name);
+                    }
+                }
+            });
+        }
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    });
+}
+
+void McpManager::join_bg_threads() {
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> blk(bg_mu_);
+        threads.swap(bg_threads_);
+    }
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
+}
+
+void McpManager::shutdown() {
+    shutting_down_.store(true);
+    std::vector<std::shared_ptr<McpClient>> to_stop;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [_, c] : connecting_clients_) {
+            if (c) to_stop.push_back(c);
+        }
+        for (auto& [_, c] : clients_) {
+            if (c) to_stop.push_back(c);
+        }
+    }
+    for (auto& c : to_stop) c->disconnect();
+    join_bg_threads();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        clients_.clear();
+        connecting_clients_.clear();
+    }
+}
+
 McpClient* McpManager::get_client(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
     auto it = clients_.find(name);
     return (it == clients_.end()) ? nullptr : it->second.get();
+}
+
+std::shared_ptr<McpClient> McpManager::get_client_shared(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = clients_.find(name);
+    return (it == clients_.end()) ? nullptr : it->second;
+}
+
+std::map<std::string, McpServerStatus> McpManager::status_snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return statuses_;
+}
+
+McpServerStatus McpManager::server_status(const std::string& name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = statuses_.find(name); it != statuses_.end()) return it->second;
+    return {};
 }
 
 std::string McpManager::make_qualified_tool_name(std::string_view server, std::string_view tool) {
@@ -1046,6 +1346,7 @@ bool McpManager::parse_qualified_tool_name(std::string_view full_name,
 }
 
 std::vector<McpToolInfo> McpManager::all_tools() {
+    std::lock_guard<std::mutex> lk(mu_);
     std::vector<McpToolInfo> out;
     for (const auto& [_, list] : cached_tools_) {
         for (const auto& t : list) out.push_back(t);
@@ -1054,6 +1355,7 @@ std::vector<McpToolInfo> McpManager::all_tools() {
 }
 
 std::vector<ToolSpec> McpManager::direct_tool_specs() {
+    std::lock_guard<std::mutex> lk(mu_);
     std::vector<ToolSpec> out;
     for (const auto& [sname, list] : cached_tools_) {
         auto cfg_it = configs_.find(sname);
@@ -1107,7 +1409,7 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
         }
     }
 
-    McpClient* c = get_client(server_name);
+    auto c = get_client_shared(server_name);
     if (!c) {
         return {"Error: MCP server not connected: " + server_name, true, "", decision_label};
     }

@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -657,6 +658,9 @@ void test_mcp_streamable_http_and_oauth21_dcr() {
     mcp.add_server_config(cfg);
 
     auto cst = mcp.connect_server("pleroma");
+    if (!cst.ok()) {
+        std::fprintf(stderr, "  connect_server error: %s\n", cst.error->message.c_str());
+    }
     EXPECT_TRUE(cst.ok());
     auto res = mcp.execute_tool("pleroma", "status", "{}", "ses_1");
     EXPECT_TRUE(!res.is_error);
@@ -2141,6 +2145,149 @@ void test_http_keepalive_and_grep_fast_path() {
     }
 }
 
+void test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect() {
+    int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(srv_fd >= 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    EXPECT_EQ(bind(srv_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+    EXPECT_EQ(listen(srv_fd, 16), 0);
+    socklen_t alen = sizeof(addr);
+    EXPECT_EQ(getsockname(srv_fd, reinterpret_cast<struct sockaddr*>(&addr), &alen), 0);
+    int port = ntohs(addr.sin_port);
+    std::string origin = "http://127.0.0.1:" + std::to_string(port);
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> saw_custom_header{false};
+    std::atomic<bool> saw_dcr_post_method{false};
+    std::thread srv([&]() {
+        while (!stop.load()) {
+            struct pollfd pfd {srv_fd, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0) continue;
+            int c = accept(srv_fd, nullptr, nullptr);
+            if (c < 0) continue;
+            char buf[8192]{};
+            ssize_t n = recv(c, buf, sizeof(buf) - 1, 0);
+            if (n <= 0) {
+                close(c);
+                continue;
+            }
+            std::string req(buf, static_cast<size_t>(n));
+            size_t sp1 = req.find(' ');
+            size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
+            std::string target = (sp1 != std::string::npos && sp2 != std::string::npos)
+                                     ? req.substr(sp1 + 1, sp2 - sp1 - 1)
+                                     : "";
+            size_t bpos = req.find("\r\n\r\n");
+            std::string body = (bpos != std::string::npos) ? req.substr(bpos + 4) : "";
+            if (req.find("X-Grafana-URL: https://demo.grafana.net") != std::string::npos) {
+                saw_custom_header.store(true);
+            }
+
+            auto reply = [&](const std::string& status, const std::string& ct,
+                             const std::string& resp_body, const std::string& extra = "") {
+                std::string r = "HTTP/1.1 " + status + "\r\nContent-Type: " + ct +
+                                "\r\nContent-Length: " + std::to_string(resp_body.size()) +
+                                "\r\nConnection: close\r\n" + extra + "\r\n" + resp_body;
+                (void)send(c, r.data(), r.size(), 0);
+            };
+
+            if (target == "/v2/mcp") {
+                reply("401 Unauthorized", "application/json", "{}",
+                      "WWW-Authenticate: Bearer resource_metadata=\"" + origin +
+                          "/.well-known/oauth-protected-resource/v2/mcp\"\r\n");
+            } else if (target == "/.well-known/oauth-protected-resource/v2/mcp") {
+                reply("200 OK", "application/json",
+                      "{\"resource\":\"" + origin + "/v2/mcp\",\"authorization_servers\":[\"" +
+                          origin + "/tenant/abc\"]}");
+            } else if (target == "/.well-known/oauth-authorization-server/tenant/abc") {
+                reply("200 OK", "application/json",
+                      "{\"authorization_endpoint\":\"" + origin + "/auth\",\"token_endpoint\":\"" +
+                          origin + "/token\",\"registration_endpoint\":\"" + origin +
+                          "/register\",\"token_endpoint_auth_methods_supported\":[\"client_secret_post\"]}");
+            } else if (target == "/cimd/mcp") {
+                reply("401 Unauthorized", "application/json", "{}",
+                      "WWW-Authenticate: Bearer resource_metadata=\"" + origin +
+                          "/.well-known/oauth-protected-resource/cimd/mcp\"\r\n");
+            } else if (target == "/.well-known/oauth-protected-resource/cimd/mcp") {
+                reply("200 OK", "application/json",
+                      "{\"resource\":\"" + origin + "/cimd/mcp\",\"authorization_servers\":[\"" +
+                          origin + "/cimd-as\"]}");
+            } else if (target == "/.well-known/oauth-authorization-server/cimd-as") {
+                reply("200 OK", "application/json",
+                      "{\"authorization_endpoint\":\"" + origin + "/auth\",\"token_endpoint\":\"" +
+                          origin + "/token\",\"client_id_metadata_document_supported\":true}");
+            } else if (target == "/register") {
+                if (body.find("\"client_secret_post\"") != std::string::npos) {
+                    saw_dcr_post_method.store(true);
+                }
+                reply("201 Created", "application/json",
+                      "{\"client_id\":\"cid_post\",\"client_secret\":\"csec_post\",\"token_endpoint_auth_method\":\"client_secret_post\"}");
+            } else {
+                reply("404 Not Found", "text/plain", "nf");
+            }
+            close(c);
+        }
+    });
+
+    proteus::HttpClient http;
+    proteus::OAuthManager oauth(http, nullptr);
+
+    // 1. Probe-assisted RFC 9728 + RFC 8414 path-inserted discovery with extra_headers
+    auto disc1 = oauth.discover(origin + "/v2/mcp", "", false,
+                                {{"X-Grafana-URL", "https://demo.grafana.net"}});
+    EXPECT_TRUE(disc1.ok());
+    EXPECT_TRUE(saw_custom_header.load());
+    EXPECT_EQ(disc1.value->authorization_endpoint, origin + "/auth");
+    EXPECT_EQ(disc1.value->registration_endpoint, origin + "/register");
+    EXPECT_EQ(disc1.value->token_endpoint_auth_methods.size(), 1u);
+    EXPECT_EQ(disc1.value->token_endpoint_auth_methods[0], "client_secret_post");
+
+    // 2. CIMD discovery (Chromatic-style: no registration_endpoint, client_id_metadata_document_supported=true)
+    auto disc2 = oauth.discover(origin + "/cimd/mcp", "", false);
+    EXPECT_TRUE(disc2.ok());
+    EXPECT_TRUE(disc2.value->registration_endpoint.empty());
+    EXPECT_TRUE(disc2.value->client_id_metadata_document_supported);
+
+    // 3. Non-blocking parallel connect_all marks 401 servers AuthRequired without launching browser OAuth
+    proteus::Store store;
+    proteus::PermissionEngine perms(&store);
+    proteus::McpManager mcp(&http, &store, &perms);
+    std::atomic<bool> browser_launched{false};
+    mcp.oauth().set_authorize_handler([&](const std::string&) { browser_launched.store(true); });
+
+    proteus::McpServerConfig c1;
+    c1.name = "grafana_mock";
+    c1.transport = proteus::McpTransportKind::StreamableHttp;
+    c1.url = origin + "/v2/mcp";
+    c1.headers["X-Grafana-URL"] = "https://demo.grafana.net";
+    mcp.add_server_config(c1);
+
+    proteus::McpServerConfig c2;
+    c2.name = "chromatic_mock";
+    c2.transport = proteus::McpTransportKind::StreamableHttp;
+    c2.url = origin + "/cimd/mcp";
+    mcp.add_server_config(c2);
+
+    std::vector<std::string> errs;
+    auto connected = mcp.connect_all(&errs, /*allow_interactive_oauth=*/false, 5000);
+    EXPECT_EQ(connected.size(), 0u);
+    EXPECT_TRUE(!browser_launched.load());
+    auto snap = mcp.status_snapshot();
+    EXPECT_EQ(static_cast<int>(snap["grafana_mock"].state),
+              static_cast<int>(proteus::McpServerState::AuthRequired));
+    EXPECT_EQ(static_cast<int>(snap["chromatic_mock"].state),
+              static_cast<int>(proteus::McpServerState::AuthRequired));
+
+    stop.store(true);
+    srv.join();
+    close(srv_fd);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2177,6 +2324,8 @@ int main(int argc, char** argv) {
     run_test("feedback_read_ledger_syntax_and_folding", test_feedback_read_ledger_syntax_and_folding);
     run_test("security_readonly_shell_env_and_agents_md", test_security_readonly_shell_env_and_agents_md);
     run_test("http_keepalive_and_grep_fast_path", test_http_keepalive_and_grep_fast_path);
+    run_test("mcp_oauth_rfc8414_cimd_and_nonblocking_connect",
+             test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -25,6 +25,22 @@ enum class McpTransportKind {
     StreamableHttp,
 };
 
+enum class McpServerState {
+    Disconnected,
+    Connecting,
+    Connected,
+    AuthRequired,
+    Error,
+    Disabled,
+};
+
+struct McpServerStatus {
+    McpServerState state = McpServerState::Disconnected;
+    std::string error;
+    std::string server_info;
+    size_t tool_count = 0;
+};
+
 struct McpServerConfig {
     std::string name;
     McpTransportKind transport = McpTransportKind::Stdio;
@@ -111,7 +127,7 @@ public:
     void set_sampling_handler(SamplingHandler h) { sampling_cb_ = std::move(h); }
     void set_elicitation_handler(ElicitationHandler h) { elicitation_cb_ = std::move(h); }
 
-    Status connect();
+    Status connect(bool allow_interactive_oauth = true, int init_timeout_ms = 20000);
     void disconnect();
     bool is_connected() const { return connected_.load(); }
     const McpServerConfig& config() const { return cfg_; }
@@ -170,10 +186,12 @@ private:
     ElicitationHandler elicitation_cb_;
 
     std::atomic<bool> connected_{false};
+    std::atomic<bool> allow_interactive_oauth_{true};
     std::atomic<int64_t> next_id_{1};
     std::string server_info_;
 
     // stdio state
+    std::mutex disconnect_mu_;
     pid_t child_pid_ = -1;
     int child_stdin_ = -1;
     int child_stdout_ = -1;
@@ -194,19 +212,43 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
 class McpManager {
 public:
     McpManager(const HttpClient* http, Store* store, PermissionEngine* permissions);
+    ~McpManager();
+
+    McpManager(const McpManager&) = delete;
+    McpManager& operator=(const McpManager&) = delete;
 
     OAuthManager& oauth() { return oauth_; }
 
-    void set_sampling_handler(McpClient::SamplingHandler h) { sampling_cb_ = std::move(h); }
-    void set_elicitation_handler(McpClient::ElicitationHandler h) { elicitation_cb_ = std::move(h); }
+    void set_sampling_handler(McpClient::SamplingHandler h);
+    void set_elicitation_handler(McpClient::ElicitationHandler h);
 
     Status load_configs(const OverlayFS& overlay, const std::string& explicit_mcp_json = "");
     void add_server_config(McpServerConfig cfg);
     const std::map<std::string, McpServerConfig>& configs() const { return configs_; }
 
-    Status connect_server(const std::string& name);
-    std::vector<std::string> connect_all(std::vector<std::string>* errors_out = nullptr);
+    // Connects a single server. allow_interactive_oauth defaults true for explicit single connects.
+    Status connect_server(const std::string& name,
+                          bool allow_interactive_oauth = true,
+                          int init_timeout_ms = 20000);
+
+    // Connects all enabled servers in parallel. Never triggers interactive browser OAuth unless requested.
+    std::vector<std::string> connect_all(std::vector<std::string>* errors_out = nullptr,
+                                         bool allow_interactive_oauth = false,
+                                         int init_timeout_ms = 12000);
+
+    // Non-blocking background parallel connect for instant TUI startup.
+    void connect_all_async(std::function<void(const std::string& name)> on_update = nullptr,
+                           bool allow_interactive_oauth = false,
+                           int init_timeout_ms = 12000);
+
+    // Disconnects all active clients and joins any background connect threads.
+    void shutdown();
+
     McpClient* get_client(const std::string& name);
+    std::shared_ptr<McpClient> get_client_shared(const std::string& name);
+
+    std::map<std::string, McpServerStatus> status_snapshot() const;
+    McpServerStatus server_status(const std::string& name) const;
 
     // Returns LLM ToolSpecs for all connected MCP servers exposed directly ("mcp__<srv>__<tool>").
     std::vector<ToolSpec> direct_tool_specs();
@@ -226,16 +268,26 @@ public:
     static std::string make_qualified_tool_name(std::string_view server, std::string_view tool);
 
 private:
+    void join_bg_threads();
+
     const HttpClient* http_ = nullptr;
     Store* store_ = nullptr;
     PermissionEngine* permissions_ = nullptr;
     OAuthManager oauth_;
+
+    mutable std::mutex mu_;
     McpClient::SamplingHandler sampling_cb_;
     McpClient::ElicitationHandler elicitation_cb_;
 
     std::map<std::string, McpServerConfig> configs_;
-    std::map<std::string, std::unique_ptr<McpClient>> clients_;
+    std::map<std::string, std::shared_ptr<McpClient>> clients_;
+    std::map<std::string, std::shared_ptr<McpClient>> connecting_clients_;
     std::map<std::string, std::vector<McpToolInfo>> cached_tools_;
+    std::map<std::string, McpServerStatus> statuses_;
+
+    std::atomic<bool> shutting_down_{false};
+    std::mutex bg_mu_;
+    std::vector<std::thread> bg_threads_;
 };
 
 }  // namespace proteus

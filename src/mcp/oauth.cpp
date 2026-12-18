@@ -3,6 +3,7 @@
 #include "mbedtls/sha256.h"
 #include "yyjson.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdio>
@@ -22,6 +23,33 @@
 extern char** environ;
 
 namespace proteus {
+
+std::string base64_encode(const unsigned char* data, size_t len) {
+    static constexpr char kTbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= len) {
+        uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                     (static_cast<uint32_t>(data[i + 1]) << 8) |
+                     static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTbl[(v >> 18) & 0x3F]);
+        out.push_back(kTbl[(v >> 12) & 0x3F]);
+        out.push_back(kTbl[(v >> 6) & 0x3F]);
+        out.push_back(kTbl[v & 0x3F]);
+        i += 3;
+    }
+    if (i < len) {
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+        out.push_back(kTbl[(v >> 18) & 0x3F]);
+        out.push_back(kTbl[(v >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(v >> 6) & 0x3F] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
 
 std::string base64url_encode(const unsigned char* data, size_t len) {
     static constexpr char kTbl[] =
@@ -135,6 +163,7 @@ WwwAuthChallenge parse_www_authenticate(std::string_view header_val) {
     };
     out.resource_metadata_url = extract_param("resource_metadata");
     out.scope = extract_param("scope");
+    out.authorization_uri = extract_param("authorization_uri");
     return out;
 }
 
@@ -219,54 +248,125 @@ static std::map<std::string, std::string> parse_query_params(std::string_view ta
     return params;
 }
 
+static std::string path_only_of(const ParsedUrl& u) {
+    std::string p = u.target;
+    size_t q = p.find('?');
+    if (q != std::string::npos) p.resize(q);
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+}
+
+static bool json_bool(yyjson_val* obj, const char* key, bool def = false) {
+    if (!obj) return def;
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    return yyjson_is_bool(v) ? yyjson_get_bool(v) : def;
+}
+
+static void push_unique(std::vector<std::string>& vec, const std::string& val) {
+    if (val.empty()) return;
+    if (std::find(vec.begin(), vec.end(), val) == vec.end()) vec.push_back(val);
+}
+
+static std::string basic_auth_header(const std::string& client_id,
+                                     const std::string& client_secret) {
+    std::string raw = url_encode(client_id) + ":" + url_encode(client_secret);
+    return "Basic " + base64_encode(reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
+}
+
 struct LoopbackServer {
-    int fd = -1;
+    int fd4 = -1;
+    int fd6 = -1;
     int port = 0;
 
     ~LoopbackServer() {
-        if (fd >= 0) close(fd);
+        if (fd4 >= 0) close(fd4);
+        if (fd6 >= 0) close(fd6);
     }
 
-    Status bind_listen(int requested_port) {
-        fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) return Status::Err("OAuth loopback socket() failed");
+    Status bind_listen(int requested_port, bool also_ipv6 = false) {
+        fd4 = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd4 < 0) return Status::Err("OAuth loopback socket() failed");
 
         int opt = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        setsockopt(fd4, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = htons(static_cast<uint16_t>(requested_port));
-        if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (bind(fd4, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
             return Status::Err(std::string("OAuth loopback bind() failed: ") + std::strerror(errno));
         }
-        if (listen(fd, 4) != 0) {
+        if (listen(fd4, 4) != 0) {
             return Status::Err("OAuth loopback listen() failed");
         }
         socklen_t alen = sizeof(addr);
-        if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &alen) != 0) {
+        if (getsockname(fd4, reinterpret_cast<struct sockaddr*>(&addr), &alen) != 0) {
             return Status::Err("OAuth loopback getsockname() failed");
         }
         port = ntohs(addr.sin_port);
+
+        // Best-effort IPv6 loopback listener on the same port so http://localhost:<port>/callback
+        // works even when the browser resolves localhost to ::1 on macOS/Linux.
+        if (also_ipv6) {
+            int s6 = socket(AF_INET6, SOCK_STREAM, 0);
+            if (s6 >= 0) {
+                int v6only = 1;
+                setsockopt(s6, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+                setsockopt(s6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+                struct sockaddr_in6 a6 {};
+                a6.sin6_family = AF_INET6;
+                a6.sin6_addr = in6addr_loopback;
+                a6.sin6_port = htons(static_cast<uint16_t>(port));
+                if (bind(s6, reinterpret_cast<struct sockaddr*>(&a6), sizeof(a6)) == 0 &&
+                    listen(s6, 4) == 0) {
+                    fd6 = s6;
+                } else {
+                    close(s6);
+                }
+            }
+        }
         return Status::Ok();
     }
 
-    Result<std::map<std::string, std::string>> wait_callback(int timeout_sec) {
+    Result<std::map<std::string, std::string>> wait_callback(
+        int timeout_sec,
+        const std::atomic<bool>* cancel_flag = nullptr) {
         int64_t deadline = unix_now_ms() + static_cast<int64_t>(timeout_sec) * 1000;
         while (true) {
+            if (cancel_flag && cancel_flag->load()) {
+                return Result<std::map<std::string, std::string>>::Err("OAuth login cancelled");
+            }
             int64_t rem = deadline - unix_now_ms();
             if (rem <= 0) {
                 return Result<std::map<std::string, std::string>>::Err(
                     "Timed out waiting for OAuth browser callback");
             }
-            struct pollfd pfd {};
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            int rc = poll(&pfd, 1, static_cast<int>(rem > 500 ? 500 : rem));
+            struct pollfd pfds[2]{};
+            nfds_t nfds = 0;
+            if (fd4 >= 0) {
+                pfds[nfds].fd = fd4;
+                pfds[nfds].events = POLLIN;
+                ++nfds;
+            }
+            if (fd6 >= 0) {
+                pfds[nfds].fd = fd6;
+                pfds[nfds].events = POLLIN;
+                ++nfds;
+            }
+            int rc = poll(pfds, nfds, static_cast<int>(rem > 200 ? 200 : rem));
             if (rc <= 0) continue;
 
-            int client = accept(fd, nullptr, nullptr);
+            int listen_fd = -1;
+            for (nfds_t i = 0; i < nfds; ++i) {
+                if (pfds[i].revents & POLLIN) {
+                    listen_fd = pfds[i].fd;
+                    break;
+                }
+            }
+            if (listen_fd < 0) continue;
+
+            int client = accept(listen_fd, nullptr, nullptr);
             if (client < 0) continue;
 
             char buf[8192]{};
@@ -337,6 +437,10 @@ void OAuthManager::save_token(const std::string& server_id, const OAuthTokenSet&
     yyjson_mut_obj_add_str(doc, root, "client_secret", tok.client_secret.c_str());
     yyjson_mut_obj_add_str(doc, root, "token_endpoint", tok.token_endpoint.c_str());
     yyjson_mut_obj_add_int(doc, root, "expires_at", tok.expires_at);
+    if (!tok.token_endpoint_auth_method.empty()) {
+        yyjson_mut_obj_add_str(doc, root, "token_endpoint_auth_method",
+                               tok.token_endpoint_auth_method.c_str());
+    }
     std::string json = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
     (void)store_->save_oauth_token(server_id, json, tok.expires_at);
@@ -360,6 +464,7 @@ std::optional<OAuthTokenSet> OAuthManager::load_token(const std::string& server_
     tok.client_secret = json_str(root, "client_secret");
     tok.token_endpoint = json_str(root, "token_endpoint");
     tok.expires_at = json_i64(root, "expires_at");
+    tok.token_endpoint_auth_method = json_str(root, "token_endpoint_auth_method");
     yyjson_doc_free(doc);
     if (tok.access_token.empty()) return std::nullopt;
     return tok;
@@ -369,7 +474,8 @@ Result<OAuthTokenSet> OAuthManager::parse_token_response(const std::string& body
                                                          const std::string& client_id,
                                                          const std::string& client_secret,
                                                          const std::string& token_endpoint,
-                                                         const std::string& fallback_refresh) const {
+                                                         const std::string& fallback_refresh,
+                                                         const std::string& auth_method) const {
     yyjson_doc* doc = yyjson_read(body.c_str(), body.size(), 0);
     if (!doc) return Result<OAuthTokenSet>::Err("Invalid JSON in OAuth token response");
     yyjson_val* root = yyjson_doc_get_root(doc);
@@ -385,14 +491,27 @@ Result<OAuthTokenSet> OAuthManager::parse_token_response(const std::string& body
     OAuthTokenSet tok;
     tok.access_token = json_str(root, "access_token");
     tok.refresh_token = json_str(root, "refresh_token");
-    if (tok.refresh_token.empty()) tok.refresh_token = fallback_refresh;
     tok.token_type = json_str(root, "token_type");
-    if (tok.token_type.empty()) tok.token_type = "Bearer";
     tok.scope = json_str(root, "scope");
+    int64_t expires_in = json_i64(root, "expires_in");
+
+    // Fallback for Slack-style nested authed_user payload if root access_token is absent.
+    if (tok.access_token.empty()) {
+        if (yyjson_val* au = yyjson_obj_get(root, "authed_user"); yyjson_is_obj(au)) {
+            tok.access_token = json_str(au, "access_token");
+            if (tok.refresh_token.empty()) tok.refresh_token = json_str(au, "refresh_token");
+            if (tok.token_type.empty()) tok.token_type = json_str(au, "token_type");
+            if (tok.scope.empty()) tok.scope = json_str(au, "scope");
+            if (expires_in <= 0) expires_in = json_i64(au, "expires_in");
+        }
+    }
+
+    if (tok.refresh_token.empty()) tok.refresh_token = fallback_refresh;
+    if (tok.token_type.empty()) tok.token_type = "Bearer";
     tok.client_id = client_id;
     tok.client_secret = client_secret;
     tok.token_endpoint = token_endpoint;
-    int64_t expires_in = json_i64(root, "expires_in");
+    tok.token_endpoint_auth_method = auth_method;
     if (expires_in > 0) {
         tok.expires_at = unix_now_sec() + expires_in;
     }
@@ -411,12 +530,17 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const std::string& server_id,
         return Result<OAuthTokenSet>::Err("No refresh_token or token_endpoint available");
     }
 
+    bool use_basic = (existing.token_endpoint_auth_method == "client_secret_basic") &&
+                     !existing.client_id.empty() && !existing.client_secret.empty();
+
     std::string form = "grant_type=refresh_token&refresh_token=" + url_encode(existing.refresh_token);
-    if (!existing.client_id.empty()) {
-        form += "&client_id=" + url_encode(existing.client_id);
-    }
-    if (!existing.client_secret.empty()) {
-        form += "&client_secret=" + url_encode(existing.client_secret);
+    if (!use_basic) {
+        if (!existing.client_id.empty()) {
+            form += "&client_id=" + url_encode(existing.client_id);
+        }
+        if (!existing.client_secret.empty()) {
+            form += "&client_secret=" + url_encode(existing.client_secret);
+        }
     }
 
     HttpRequest req;
@@ -425,6 +549,10 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const std::string& server_id,
     req.insecure_skip_verify = insecure_skip_verify;
     req.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
     req.headers.emplace_back("Accept", "application/json");
+    if (use_basic) {
+        req.headers.emplace_back("Authorization",
+                                 basic_auth_header(existing.client_id, existing.client_secret));
+    }
     req.body = std::move(form);
 
     auto resp = http_.request(req);
@@ -435,7 +563,8 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const std::string& server_id,
                                           resp.value->body);
     }
     auto parsed = parse_token_response(resp.value->body, existing.client_id, existing.client_secret,
-                                       existing.token_endpoint, existing.refresh_token);
+                                       existing.token_endpoint, existing.refresh_token,
+                                       existing.token_endpoint_auth_method);
     if (parsed.ok()) save_token(server_id, *parsed.value);
     return parsed;
 }
@@ -459,33 +588,81 @@ Result<std::optional<OAuthTokenSet>> OAuthManager::get_valid_token(
     return Result<std::optional<OAuthTokenSet>>::Ok(std::nullopt);
 }
 
-Result<OAuthDiscovery> OAuthManager::discover(const std::string& mcp_endpoint_url,
-                                              const std::string& www_authenticate_header,
-                                              bool insecure_skip_verify) const {
+Result<std::optional<OAuthTokenSet>> OAuthManager::try_refresh_stored_token(
+    const std::string& server_id,
+    bool insecure_skip_verify) const {
+    auto tok = load_token(server_id);
+    if (!tok.has_value() || tok->refresh_token.empty() || tok->token_endpoint.empty()) {
+        return Result<std::optional<OAuthTokenSet>>::Ok(std::nullopt);
+    }
+    auto refreshed = refresh_token(server_id, *tok, insecure_skip_verify);
+    if (!refreshed.ok()) {
+        return Result<std::optional<OAuthTokenSet>>::Err(refreshed.error->message);
+    }
+    return Result<std::optional<OAuthTokenSet>>::Ok(*refreshed.value);
+}
+
+Result<OAuthDiscovery> OAuthManager::discover(
+    const std::string& mcp_endpoint_url,
+    const std::string& www_authenticate_header,
+    bool insecure_skip_verify,
+    const std::map<std::string, std::string>& extra_headers) const {
     auto u_res = parse_url(mcp_endpoint_url);
     if (!u_res.ok()) return Result<OAuthDiscovery>::Err(u_res.error->message);
     std::string origin = origin_of(*u_res.value);
+    std::string ep_path = path_only_of(*u_res.value);
+
+    // If caller didn't supply a WWW-Authenticate challenge (e.g. `proteus auth <server>`),
+    // probe the MCP endpoint with configured extra_headers (like X-Grafana-URL) so we receive
+    // the exact RFC 9728 resource_metadata URL and scope challenge.
+    std::string effective_www_auth = www_authenticate_header;
+    if (effective_www_auth.empty()) {
+        HttpRequest probe;
+        probe.method = "POST";
+        probe.url = mcp_endpoint_url;
+        probe.timeout_ms = 10000;
+        probe.insecure_skip_verify = insecure_skip_verify;
+        probe.headers.emplace_back("Content-Type", "application/json");
+        probe.headers.emplace_back("Accept", "application/json, text/event-stream");
+        probe.headers.emplace_back("MCP-Protocol-Version", "2025-06-18");
+        for (const auto& [k, v] : extra_headers) {
+            if (to_lower(k) != "authorization") probe.headers.emplace_back(k, v);
+        }
+        probe.body =
+            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":"0.4.0"}}})";
+        auto presp = http_.request(probe);
+        if (presp.ok() && presp.value->meta.status_code == 401) {
+            effective_www_auth = presp.value->meta.get_header("www-authenticate");
+        }
+    }
 
     OAuthDiscovery disc;
     disc.resource_url = mcp_endpoint_url;
 
-    auto chal = parse_www_authenticate(www_authenticate_header);
+    auto chal = parse_www_authenticate(effective_www_auth);
     disc.default_scope = chal.scope;
 
-    // Step 1: Protected Resource Metadata (RFC 9728)
+    // Step 1: Protected Resource Metadata (RFC 9728, including path-inserted well-known URLs)
     std::vector<std::string> prm_candidates;
-    if (!chal.resource_metadata_url.empty()) {
-        prm_candidates.push_back(chal.resource_metadata_url);
-    } else {
-        prm_candidates.push_back(origin + "/.well-known/oauth-protected-resource");
+    push_unique(prm_candidates, chal.resource_metadata_url);
+    if (!ep_path.empty() && ep_path != "/") {
+        push_unique(prm_candidates, origin + "/.well-known/oauth-protected-resource" + ep_path);
+    }
+    push_unique(prm_candidates, origin + "/.well-known/oauth-protected-resource");
+    if (!ep_path.empty() && ep_path != "/") {
+        push_unique(prm_candidates, origin + ep_path + "/.well-known/oauth-protected-resource");
     }
 
     for (const auto& prm_url : prm_candidates) {
         HttpRequest req;
         req.method = "GET";
         req.url = prm_url;
+        req.timeout_ms = 10000;
         req.insecure_skip_verify = insecure_skip_verify;
         req.headers.emplace_back("Accept", "application/json");
+        for (const auto& [k, v] : extra_headers) {
+            if (to_lower(k) != "authorization") req.headers.emplace_back(k, v);
+        }
         auto resp = http_.request(req);
         if (resp.ok() && resp.value->meta.status_code == 200) {
             yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);
@@ -524,19 +701,27 @@ Result<OAuthDiscovery> OAuthManager::discover(const std::string& mcp_endpoint_ur
         disc.auth_server_url.pop_back();
     }
 
-    // Step 2: Authorization Server Metadata (RFC 8414 + OIDC fallback)
+    // Step 2: Authorization Server Metadata (RFC 8414 path insertion + OIDC fallback)
     auto as_url_res = parse_url(disc.auth_server_url);
     std::string as_origin = as_url_res.ok() ? origin_of(*as_url_res.value) : disc.auth_server_url;
-    std::vector<std::string> meta_urls = {
-        disc.auth_server_url + "/.well-known/oauth-authorization-server",
-        as_origin + "/.well-known/oauth-authorization-server",
-        disc.auth_server_url + "/.well-known/openid-configuration",
-    };
+    std::string as_path = as_url_res.ok() ? path_only_of(*as_url_res.value) : "";
+
+    std::vector<std::string> meta_urls;
+    if (!as_path.empty() && as_path != "/") {
+        push_unique(meta_urls, as_origin + "/.well-known/oauth-authorization-server" + as_path);
+        push_unique(meta_urls, as_origin + "/.well-known/openid-configuration" + as_path);
+        push_unique(meta_urls, disc.auth_server_url + "/.well-known/openid-configuration");
+        push_unique(meta_urls, disc.auth_server_url + "/.well-known/oauth-authorization-server");
+    }
+    push_unique(meta_urls, as_origin + "/.well-known/oauth-authorization-server");
+    push_unique(meta_urls, as_origin + "/.well-known/openid-configuration");
+    push_unique(meta_urls, chal.authorization_uri);
 
     for (const auto& murl : meta_urls) {
         HttpRequest req;
         req.method = "GET";
         req.url = murl;
+        req.timeout_ms = 10000;
         req.insecure_skip_verify = insecure_skip_verify;
         req.headers.emplace_back("Accept", "application/json");
         auto resp = http_.request(req);
@@ -547,6 +732,32 @@ Result<OAuthDiscovery> OAuthManager::discover(const std::string& mcp_endpoint_ur
                 disc.authorization_endpoint = json_str(root, "authorization_endpoint");
                 disc.token_endpoint = json_str(root, "token_endpoint");
                 disc.registration_endpoint = json_str(root, "registration_endpoint");
+                disc.client_id_metadata_document_supported =
+                    json_bool(root, "client_id_metadata_document_supported", false);
+                disc.token_endpoint_auth_methods.clear();
+                if (yyjson_val* ams = yyjson_obj_get(root, "token_endpoint_auth_methods_supported");
+                    yyjson_is_arr(ams)) {
+                    size_t idx = 0, max = 0;
+                    yyjson_val* av = nullptr;
+                    yyjson_arr_foreach(ams, idx, max, av) {
+                        if (yyjson_is_str(av)) {
+                            disc.token_endpoint_auth_methods.emplace_back(yyjson_get_str(av));
+                        }
+                    }
+                }
+                if (disc.default_scope.empty()) {
+                    if (yyjson_val* scopes = yyjson_obj_get(root, "scopes_supported");
+                        yyjson_is_arr(scopes)) {
+                        size_t idx = 0, max = 0;
+                        yyjson_val* sc = nullptr;
+                        yyjson_arr_foreach(scopes, idx, max, sc) {
+                            if (yyjson_is_str(sc)) {
+                                if (!disc.default_scope.empty()) disc.default_scope.push_back(' ');
+                                disc.default_scope += yyjson_get_str(sc);
+                            }
+                        }
+                    }
+                }
                 yyjson_doc_free(doc);
                 if (!disc.authorization_endpoint.empty() && !disc.token_endpoint.empty()) {
                     return Result<OAuthDiscovery>::Ok(std::move(disc));
@@ -564,71 +775,109 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
                                                  const std::string& mcp_endpoint_url,
                                                  const std::string& www_authenticate_header,
                                                  const OAuthConfig& cfg) const {
-    auto disc_res = discover(mcp_endpoint_url, www_authenticate_header, cfg.insecure_skip_verify);
+    auto disc_res = discover(mcp_endpoint_url, www_authenticate_header, cfg.insecure_skip_verify,
+                             cfg.extra_headers);
     if (!disc_res.ok()) return Result<OAuthTokenSet>::Err(disc_res.error->message);
     const OAuthDiscovery& disc = *disc_res.value;
 
+    std::string cb_host = cfg.callback_host.empty() ? "127.0.0.1" : cfg.callback_host;
+    bool use_ipv6 = (to_lower(cb_host) == "localhost");
+
     // Bind local loopback callback server BEFORE DCR so we know the exact redirect_uri.
     LoopbackServer loopback;
-    auto bind_st = loopback.bind_listen(cfg.callback_port);
+    auto bind_st = loopback.bind_listen(cfg.callback_port, use_ipv6);
     if (!bind_st.ok()) return Result<OAuthTokenSet>::Err(bind_st.error->message);
 
-    std::string redirect_uri = "http://127.0.0.1:" + std::to_string(loopback.port) + "/callback";
+    std::string redirect_uri = cfg.redirect_uri.empty()
+                                   ? ("http://" + cb_host + ":" + std::to_string(loopback.port) + "/callback")
+                                   : cfg.redirect_uri;
     std::string client_id = cfg.client_id;
     std::string client_secret = cfg.client_secret;
+    std::string token_auth_method = "none";
 
-    // Step 3: Dynamic Client Registration (RFC 7591) if client_id not pre-configured.
+    auto supports_auth_method = [&](const std::string& m) {
+        if (disc.token_endpoint_auth_methods.empty()) return m == "none";
+        return std::find(disc.token_endpoint_auth_methods.begin(),
+                         disc.token_endpoint_auth_methods.end(),
+                         m) != disc.token_endpoint_auth_methods.end();
+    };
+
+    // Step 3: Dynamic Client Registration (RFC 7591) or CIMD fallback if client_id not pre-configured.
     if (client_id.empty()) {
-        if (disc.registration_endpoint.empty()) {
+        if (!disc.registration_endpoint.empty()) {
+            // Choose a server-supported token_endpoint_auth_method (e.g. Figma requires client_secret_post/basic).
+            if (supports_auth_method("none")) {
+                token_auth_method = "none";
+            } else if (supports_auth_method("client_secret_post")) {
+                token_auth_method = "client_secret_post";
+            } else if (supports_auth_method("client_secret_basic")) {
+                token_auth_method = "client_secret_basic";
+            } else {
+                token_auth_method = disc.token_endpoint_auth_methods.front();
+            }
+
+            yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+            yyjson_mut_val* root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "client_name", "Proteus Agent");
+            yyjson_mut_obj_add_str(doc, root, "token_endpoint_auth_method",
+                                   token_auth_method.c_str());
+
+            yyjson_mut_val* ruris = yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, ruris, redirect_uri.c_str());
+            yyjson_mut_obj_add_val(doc, root, "redirect_uris", ruris);
+
+            yyjson_mut_val* grants = yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, grants, "authorization_code");
+            yyjson_mut_arr_add_str(doc, grants, "refresh_token");
+            yyjson_mut_obj_add_val(doc, root, "grant_types", grants);
+
+            yyjson_mut_val* rtypes = yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, rtypes, "code");
+            yyjson_mut_obj_add_val(doc, root, "response_types", rtypes);
+
+            HttpRequest dcr_req;
+            dcr_req.method = "POST";
+            dcr_req.url = disc.registration_endpoint;
+            dcr_req.insecure_skip_verify = cfg.insecure_skip_verify;
+            dcr_req.headers.emplace_back("Content-Type", "application/json");
+            dcr_req.headers.emplace_back("Accept", "application/json");
+            dcr_req.body = serialize_mut(doc);
+            yyjson_mut_doc_free(doc);
+
+            auto dcr_resp = http_.request(dcr_req);
+            if (!dcr_resp.ok()) {
+                return Result<OAuthTokenSet>::Err("OAuth DCR failed: " + dcr_resp.error->message);
+            }
+            if (dcr_resp.value->meta.status_code < 200 || dcr_resp.value->meta.status_code >= 300) {
+                return Result<OAuthTokenSet>::Err("OAuth DCR HTTP " +
+                                                  std::to_string(dcr_resp.value->meta.status_code) +
+                                                  ": " + dcr_resp.value->body);
+            }
+            yyjson_doc* rdoc = yyjson_read(dcr_resp.value->body.c_str(), dcr_resp.value->body.size(), 0);
+            if (!rdoc) return Result<OAuthTokenSet>::Err("Invalid JSON from OAuth DCR endpoint");
+            yyjson_val* rroot = yyjson_doc_get_root(rdoc);
+            client_id = json_str(rroot, "client_id");
+            client_secret = json_str(rroot, "client_secret");
+            if (std::string returned_am = json_str(rroot, "token_endpoint_auth_method");
+                !returned_am.empty()) {
+                token_auth_method = returned_am;
+            }
+            yyjson_doc_free(rdoc);
+            if (client_id.empty()) {
+                return Result<OAuthTokenSet>::Err("OAuth DCR response missing client_id");
+            }
+        } else if (disc.client_id_metadata_document_supported) {
+            // MCP 2025-11-25 OAuth Client ID Metadata Document (CIMD), e.g. Chromatic.
+            client_id = kDefaultCimdClientId;
+            token_auth_method = "none";
+        } else {
             return Result<OAuthTokenSet>::Err(
-                "OAuth server does not advertise registration_endpoint and no client_id configured");
+                "OAuth server does not advertise registration_endpoint or CIMD and no client_id configured");
         }
-        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-        yyjson_mut_val* root = yyjson_mut_obj(doc);
-        yyjson_mut_doc_set_root(doc, root);
-        yyjson_mut_obj_add_str(doc, root, "client_name", "Proteus Agent");
-        yyjson_mut_obj_add_str(doc, root, "token_endpoint_auth_method", "none");
-
-        yyjson_mut_val* ruris = yyjson_mut_arr(doc);
-        yyjson_mut_arr_add_str(doc, ruris, redirect_uri.c_str());
-        yyjson_mut_obj_add_val(doc, root, "redirect_uris", ruris);
-
-        yyjson_mut_val* grants = yyjson_mut_arr(doc);
-        yyjson_mut_arr_add_str(doc, grants, "authorization_code");
-        yyjson_mut_arr_add_str(doc, grants, "refresh_token");
-        yyjson_mut_obj_add_val(doc, root, "grant_types", grants);
-
-        yyjson_mut_val* rtypes = yyjson_mut_arr(doc);
-        yyjson_mut_arr_add_str(doc, rtypes, "code");
-        yyjson_mut_obj_add_val(doc, root, "response_types", rtypes);
-
-        HttpRequest dcr_req;
-        dcr_req.method = "POST";
-        dcr_req.url = disc.registration_endpoint;
-        dcr_req.insecure_skip_verify = cfg.insecure_skip_verify;
-        dcr_req.headers.emplace_back("Content-Type", "application/json");
-        dcr_req.headers.emplace_back("Accept", "application/json");
-        dcr_req.body = serialize_mut(doc);
-        yyjson_mut_doc_free(doc);
-
-        auto dcr_resp = http_.request(dcr_req);
-        if (!dcr_resp.ok()) {
-            return Result<OAuthTokenSet>::Err("OAuth DCR failed: " + dcr_resp.error->message);
-        }
-        if (dcr_resp.value->meta.status_code < 200 || dcr_resp.value->meta.status_code >= 300) {
-            return Result<OAuthTokenSet>::Err("OAuth DCR HTTP " +
-                                              std::to_string(dcr_resp.value->meta.status_code) +
-                                              ": " + dcr_resp.value->body);
-        }
-        yyjson_doc* rdoc = yyjson_read(dcr_resp.value->body.c_str(), dcr_resp.value->body.size(), 0);
-        if (!rdoc) return Result<OAuthTokenSet>::Err("Invalid JSON from OAuth DCR endpoint");
-        yyjson_val* rroot = yyjson_doc_get_root(rdoc);
-        client_id = json_str(rroot, "client_id");
-        client_secret = json_str(rroot, "client_secret");
-        yyjson_doc_free(rdoc);
-        if (client_id.empty()) {
-            return Result<OAuthTokenSet>::Err("OAuth DCR response missing client_id");
-        }
+    } else if (!client_secret.empty()) {
+        token_auth_method = supports_auth_method("client_secret_post") ? "client_secret_post"
+                                                                       : "client_secret_basic";
     }
 
     // Step 4: PKCE S256 + Authorize URL
@@ -662,7 +911,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
     }
 
     // Step 5: Receive callback code
-    auto cb = loopback.wait_callback(cfg.auth_timeout_sec);
+    auto cb = loopback.wait_callback(cfg.auth_timeout_sec, cfg.cancel_flag);
     if (!cb.ok()) return Result<OAuthTokenSet>::Err(cb.error->message);
     const auto& params = *cb.value;
 
@@ -681,13 +930,17 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
     }
 
     // Step 6: Exchange code + PKCE verifier for token
+    bool use_basic = (token_auth_method == "client_secret_basic") &&
+                     !client_id.empty() && !client_secret.empty();
     std::string form = "grant_type=authorization_code"
                        "&code=" + url_encode(code_it->second) +
                        "&redirect_uri=" + url_encode(redirect_uri) +
-                       "&client_id=" + url_encode(client_id) +
                        "&code_verifier=" + url_encode(verifier);
-    if (!client_secret.empty()) {
-        form += "&client_secret=" + url_encode(client_secret);
+    if (!use_basic) {
+        form += "&client_id=" + url_encode(client_id);
+        if (!client_secret.empty()) {
+            form += "&client_secret=" + url_encode(client_secret);
+        }
     }
     if (!disc.resource_url.empty()) {
         form += "&resource=" + url_encode(disc.resource_url);
@@ -699,6 +952,9 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
     tok_req.insecure_skip_verify = cfg.insecure_skip_verify;
     tok_req.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
     tok_req.headers.emplace_back("Accept", "application/json");
+    if (use_basic) {
+        tok_req.headers.emplace_back("Authorization", basic_auth_header(client_id, client_secret));
+    }
     tok_req.body = std::move(form);
 
     auto tok_resp = http_.request(tok_req);
@@ -713,7 +969,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
     }
 
     auto parsed = parse_token_response(tok_resp.value->body, client_id, client_secret,
-                                       disc.token_endpoint, "");
+                                       disc.token_endpoint, "", token_auth_method);
     if (parsed.ok()) save_token(server_id, *parsed.value);
     return parsed;
 }

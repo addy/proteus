@@ -358,13 +358,21 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
                            ? store.load_oauth_token(name)
                            : proteus::Result<std::optional<proteus::OAuthTokenRecord>>::Ok(std::nullopt);
             bool has_tok = tok.ok() && tok.value->has_value();
+            bool has_auth_hdr = false;
+            for (const auto& [hk, _] : cfg.headers) {
+                if (proteus::to_lower(hk) == "authorization") has_auth_hdr = true;
+            }
+            const char* auth_note = "";
+            if (cfg.transport == proteus::McpTransportKind::StreamableHttp && !has_auth_hdr) {
+                auth_note = has_tok ? " (oauth: cached)" : " (oauth: run proteus auth)";
+            }
             std::fprintf(stdout, "%-18s [%-5s %-8s] %s%s%s\n",
                          name.c_str(),
                          cfg.transport == proteus::McpTransportKind::Stdio ? "stdio" : "http",
                          cfg.expose.c_str(),
                          cfg.transport == proteus::McpTransportKind::Stdio ? cfg.command.c_str()
                                                                            : cfg.url.c_str(),
-                         has_tok ? " (oauth: cached)" : "",
+                         auth_note,
                          cfg.disabled ? " (disabled)" : "");
         }
         return 0;
@@ -529,13 +537,25 @@ int cmd_auth_subcommand(const std::vector<std::string>& pos,
         std::fprintf(stderr, "Error: MCP server '%s' is stdio (OAuth applies to HTTP servers)\n", srv.c_str());
         return 1;
     }
-    auto res = mcp.oauth().authenticate(srv, it->second.url, "", it->second.oauth);
+    proteus::OAuthConfig ocfg = it->second.oauth;
+    if (ocfg.extra_headers.empty() && !it->second.headers.empty()) {
+        ocfg.extra_headers = it->second.headers;
+    }
+    auto res = mcp.oauth().authenticate(srv, it->second.url, "", ocfg);
     if (!res.ok()) {
         std::fprintf(stderr, "OAuth failed for '%s': %s\n", srv.c_str(), res.error->message.c_str());
         return 1;
     }
-    std::fprintf(stdout, "Authenticated '%s' successfully (token saved to %s).\n",
-                 srv.c_str(), store.path().c_str());
+    auto cst = mcp.connect_server(srv, false, 15000);
+    if (cst.ok()) {
+        auto st = mcp.server_status(srv);
+        std::fprintf(stdout,
+                     "Authenticated '%s' successfully — connected (%zu tool(s) ready, token saved to %s).\n",
+                     srv.c_str(), st.tool_count, store.path().c_str());
+    } else {
+        std::fprintf(stdout, "Authenticated '%s' (token saved to %s), but connect check warned: %s\n",
+                     srv.c_str(), store.path().c_str(), cst.error->message.c_str());
+    }
     return 0;
 }
 
@@ -963,14 +983,21 @@ int main(int argc, char** argv) {
     if (!no_mcp && !mcp.configs().empty()) {
         mcp.set_sampling_handler(agent.make_mcp_sampling_handler());
         mcp.set_elicitation_handler(agent.make_mcp_elicitation_handler());
-        auto connected = mcp.connect_all(&mcp_errs);
         if (!tui_mode) {
-            for (const auto& e : mcp_errs) {
-                std::fprintf(stderr, "[mcp warn] %s\n", e.c_str());
+            auto connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000);
+            size_t auth_needed = 0;
+            for (const auto& [_, st] : mcp.status_snapshot()) {
+                if (st.state == proteus::McpServerState::AuthRequired) ++auth_needed;
             }
-            if (chat_mode && !connected.empty()) {
-                std::fprintf(stderr, "[mcp] Connected %zu server(s), %zu tool(s) ready for Code Mode.\n",
-                             connected.size(), mcp.all_tools().size());
+            if (chat_mode) {
+                if (!connected.empty()) {
+                    std::fprintf(stderr, "[mcp] Connected %zu server(s), %zu tool(s) ready for Code Mode.\n",
+                                 connected.size(), mcp.all_tools().size());
+                }
+                if (auth_needed > 0) {
+                    std::fprintf(stderr, "[mcp] %zu server(s) require OAuth (run: proteus auth <server>).\n",
+                                 auth_needed);
+                }
             }
         }
     }

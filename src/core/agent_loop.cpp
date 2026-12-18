@@ -779,7 +779,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
             std::string server = d ? j_str(yyjson_doc_get_root(d), "server") : "";
             std::string uri = d ? j_str(yyjson_doc_get_root(d), "uri") : "";
             if (d) yyjson_doc_free(d);
-            McpClient* c = mcp_->get_client(server);
+            auto c = mcp_->get_client_shared(server);
             if (!c) return apply_post_hook({"Error: MCP server not connected: " + server, true, "", "allow"});
             auto res = c->read_resource(uri);
             return apply_post_hook(res.ok()

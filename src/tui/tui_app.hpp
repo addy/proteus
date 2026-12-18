@@ -164,9 +164,12 @@ private:
             RequestPermission,
             RequestElicitation,
             ModelsLoaded,
+            McpUpdated,
+            Notice,
         };
         Kind kind = Kind::TextDelta;
         std::string text;
+        bool is_error = false;
         ToolCall tool_call;
         ToolExecutionResult tool_result;
         int64_t tokens_in = 0;
@@ -211,8 +214,10 @@ private:
     // Worker lifecycle
     void start_turn_worker(std::string prompt);
     void start_compact_worker(std::string focus);
+    void start_mcp_auth_worker(std::string server_name);
     void join_worker();
     void join_models_worker();
+    void join_mcp_auth_worker();
     void push_ui_event(UiEvent ev);
     void drain_ui_events();
     void launch_next_queued_turn();
@@ -338,6 +343,8 @@ private:
     std::atomic<bool> busy_{false};
     std::atomic<bool> cancel_requested_{false};
     std::thread worker_;
+    std::atomic<bool> mcp_auth_busy_{false};
+    std::thread mcp_auth_worker_;
     std::mutex ev_mu_;
     std::deque<UiEvent> ev_queue_;
     std::mutex modal_bridge_mu_;
