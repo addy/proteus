@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.4.0";
+constexpr const char* kVersion = "0.4.1";
 
 std::string get_cwd_str() {
     char buf[4096]{};
