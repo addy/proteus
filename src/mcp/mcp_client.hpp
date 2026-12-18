@@ -241,6 +241,10 @@ public:
                            bool allow_interactive_oauth = false,
                            int init_timeout_ms = 12000);
 
+    // Disconnects a single server and updates its status (e.g. after OAuth logout).
+    void disconnect_server(const std::string& name,
+                           McpServerState new_state = McpServerState::Disconnected);
+
     // Disconnects all active clients and joins any background connect threads.
     void shutdown();
 

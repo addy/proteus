@@ -1285,6 +1285,22 @@ void McpManager::join_bg_threads() {
     }
 }
 
+void McpManager::disconnect_server(const std::string& name, McpServerState new_state) {
+    std::shared_ptr<McpClient> client;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = clients_.find(name); it != clients_.end()) {
+            client = std::move(it->second);
+            clients_.erase(it);
+        }
+        cached_tools_.erase(name);
+        if (configs_.count(name)) {
+            statuses_[name] = McpServerStatus{new_state, "", "", 0};
+        }
+    }
+    if (client) client->disconnect();
+}
+
 void McpManager::shutdown() {
     shutting_down_.store(true);
     std::vector<std::shared_ptr<McpClient>> to_stop;

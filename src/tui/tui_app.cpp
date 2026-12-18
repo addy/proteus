@@ -634,6 +634,7 @@ void TuiApp::start_mcp_auth_worker(std::string server_name) {
 
     join_mcp_auth_worker();
     McpServerConfig cfg = it->second;
+    mcp_auth_target_ = server_name;
     mcp_auth_busy_.store(true);
     add_notice("Starting OAuth login for MCP server '" + server_name + "'…");
 
@@ -659,6 +660,40 @@ void TuiApp::start_mcp_auth_worker(std::string server_name) {
                 ev.is_error = true;
                 ev.text = "Authenticated '" + srv + "', but connect failed: " + cst.error->message;
             }
+        }
+        mcp_auth_busy_.store(false);
+        push_ui_event(std::move(ev));
+        UiEvent upd;
+        upd.kind = UiEvent::Kind::McpUpdated;
+        push_ui_event(std::move(upd));
+    });
+}
+
+void TuiApp::start_mcp_reconnect_worker(std::string server_name) {
+    if (!ctx_.mcp) return;
+    if (ctx_.mcp->configs().find(server_name) == ctx_.mcp->configs().end()) {
+        add_notice("Unknown MCP server: " + server_name, true);
+        return;
+    }
+    if (mcp_auth_busy_.load()) {
+        add_notice("An MCP auth/connect operation is already in progress.", true);
+        return;
+    }
+    join_mcp_auth_worker();
+    mcp_auth_target_ = server_name;
+    mcp_auth_busy_.store(true);
+    add_notice("Connecting MCP server '" + server_name + "'…");
+
+    mcp_auth_worker_ = std::thread([this, s = std::move(server_name)]() {
+        auto st = ctx_.mcp->connect_server(s, false, 15000);
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::Notice;
+        if (st.ok()) {
+            auto ms = ctx_.mcp->server_status(s);
+            ev.text = "Connected '" + s + "' (" + std::to_string(ms.tool_count) + " tools).";
+        } else {
+            ev.is_error = true;
+            ev.text = s + ": " + st.error->message;
         }
         mcp_auth_busy_.store(false);
         push_ui_event(std::move(ev));
@@ -841,7 +876,11 @@ void TuiApp::drain_ui_events() {
                 break;
             }
             case UiEvent::Kind::McpUpdated: {
-                // Triggers frame redraw for welcome banner & sidebar live MCP status.
+                if (picker_kind_ == PickerKind::Mcp) {
+                    refresh_mcp_picker_options();
+                } else if (picker_kind_ == PickerKind::McpAction && !mcp_picker_server_.empty()) {
+                    open_mcp_action_picker(mcp_picker_server_);
+                }
                 break;
             }
             case UiEvent::Kind::Notice: {
@@ -1010,6 +1049,194 @@ void TuiApp::open_mode_picker() {
         if (active) picker_selected_ = static_cast<int>(picker_options_.size());
         picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active});
     }
+}
+
+void TuiApp::refresh_mcp_picker_options() {
+    std::string prev_id;
+    if (!picker_options_.empty() && picker_selected_ >= 0 &&
+        picker_selected_ < static_cast<int>(picker_options_.size())) {
+        prev_id = picker_options_[static_cast<size_t>(picker_selected_)].id;
+    }
+    picker_options_.clear();
+    if (!ctx_.mcp || ctx_.mcp->configs().empty()) {
+        picker_title_ = "MCP Servers (none configured)";
+        picker_loading_note_ = "Add servers to ~/.proteus/mcp.json  ·  Esc close";
+        picker_selected_ = 0;
+        return;
+    }
+
+    auto snaps = ctx_.mcp->status_snapshot();
+    size_t total = ctx_.mcp->configs().size();
+    size_t connected = 0;
+    size_t pending_auth = 0;
+    for (const auto& [srv, cfg] : ctx_.mcp->configs()) {
+        if (auto it = snaps.find(srv); it != snaps.end()) {
+            if (it->second.state == McpServerState::Connected) ++connected;
+            else if (it->second.state == McpServerState::AuthRequired) ++pending_auth;
+        }
+    }
+
+    if (mcp_picker_auth_only_) {
+        picker_title_ = "MCP Auth (" + std::to_string(pending_auth) + " pending)";
+    } else {
+        picker_title_ = "MCP Servers (" + std::to_string(connected) + "/" +
+                        std::to_string(total) + " connected)";
+    }
+
+    auto append_servers = [&](bool filter_auth_only) {
+        for (const auto& [srv, cfg] : ctx_.mcp->configs()) {
+            McpServerStatus ms;
+            if (auto it = snaps.find(srv); it != snaps.end()) ms = it->second;
+            if (filter_auth_only) {
+                if (cfg.transport != McpTransportKind::StreamableHttp) continue;
+                if (ms.state == McpServerState::Connected) continue;
+            }
+            PickerOption opt;
+            opt.id = srv;
+            opt.label = srv;
+            switch (ms.state) {
+                case McpServerState::Connected:
+                    opt.active = true;
+                    opt.icon = "● ";
+                    opt.icon_tone = 1;
+                    opt.detail = std::to_string(ms.tool_count) + " tools · connected";
+                    break;
+                case McpServerState::Connecting:
+                    opt.icon = "◐ ";
+                    opt.icon_tone = 2;
+                    opt.detail = "connecting…";
+                    break;
+                case McpServerState::AuthRequired:
+                    opt.icon = "◌ ";
+                    opt.icon_tone = 2;
+                    opt.detail = "auth required · Enter to sign in";
+                    break;
+                case McpServerState::Error: {
+                    opt.icon = "✕ ";
+                    opt.icon_tone = 3;
+                    std::string err = ms.error.empty() ? "connection error" : ms.error;
+                    if (err.size() > 48) err = err.substr(0, 45) + "…";
+                    opt.detail = "error · " + err;
+                    break;
+                }
+                case McpServerState::Disabled:
+                    opt.icon = "○ ";
+                    opt.icon_tone = 0;
+                    opt.detail = "disabled";
+                    break;
+                case McpServerState::Disconnected:
+                    opt.icon = "○ ";
+                    opt.icon_tone = 0;
+                    opt.detail = "disconnected";
+                    break;
+            }
+            picker_options_.push_back(std::move(opt));
+        }
+    };
+
+    append_servers(mcp_picker_auth_only_);
+    if (picker_options_.empty() && mcp_picker_auth_only_) {
+        append_servers(false);
+    }
+
+    if (!mcp_picker_auth_only_) {
+        PickerOption rec;
+        rec.id = "__reconnect_all__";
+        rec.label = "Reconnect all";
+        rec.detail = "Retry all configured MCP servers in background";
+        rec.icon = "↻ ";
+        rec.icon_tone = 0;
+        picker_options_.push_back(std::move(rec));
+    }
+
+    if (mcp_auth_busy_.load() && !mcp_auth_target_.empty()) {
+        picker_loading_note_ = "Authorizing '" + mcp_auth_target_ + "' in browser…  ·  Esc close";
+    } else {
+        picker_loading_note_ = "↑/↓ select  ·  Enter auth / actions  ·  Esc close";
+    }
+
+    picker_selected_ = 0;
+    if (!prev_id.empty()) {
+        for (size_t i = 0; i < picker_options_.size(); ++i) {
+            if (picker_options_[i].id == prev_id) {
+                picker_selected_ = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+}
+
+void TuiApp::open_mcp_picker(bool auth_only) {
+    if (!ctx_.mcp) {
+        add_notice("MCP disabled for this session.");
+        return;
+    }
+    picker_kind_ = PickerKind::Mcp;
+    mcp_picker_auth_only_ = auth_only;
+    picker_query_.clear();
+    picker_selected_ = 0;
+    ac_open_ = false;
+    refresh_mcp_picker_options();
+}
+
+void TuiApp::open_mcp_action_picker(const std::string& server_name) {
+    if (!ctx_.mcp) return;
+    auto it = ctx_.mcp->configs().find(server_name);
+    if (it == ctx_.mcp->configs().end()) {
+        open_mcp_picker(mcp_picker_auth_only_);
+        return;
+    }
+    const auto& cfg = it->second;
+    McpServerStatus ms = ctx_.mcp->server_status(server_name);
+    bool is_http = (cfg.transport == McpTransportKind::StreamableHttp);
+    bool has_tok = false;
+    if (is_http && ctx_.store && ctx_.store->is_open()) {
+        auto tok = ctx_.store->load_oauth_token(server_name);
+        has_tok = tok.ok() && tok.value->has_value();
+    }
+
+    picker_kind_ = PickerKind::McpAction;
+    mcp_picker_server_ = server_name;
+    picker_title_ = "MCP · " + server_name;
+    picker_query_.clear();
+    picker_selected_ = 0;
+    picker_options_.clear();
+    ac_open_ = false;
+
+    if (is_http) {
+        bool needs_auth = (ms.state == McpServerState::AuthRequired) ||
+                          (ms.state != McpServerState::Connected && !has_tok);
+        if (needs_auth) {
+            picker_options_.push_back(PickerOption{
+                "auth", "Sign in (OAuth)", "Open browser to authorize " + server_name, false, "→ ", 2});
+            picker_options_.push_back(PickerOption{
+                "reconnect", "Reconnect", "Retry connection", false, "↻ ", 0});
+            if (has_tok) {
+                picker_options_.push_back(PickerOption{
+                    "logout", "Sign out", "Clear cached OAuth token", false, "✕ ", 3});
+            }
+        } else {
+            picker_options_.push_back(PickerOption{
+                "reconnect", "Reconnect & refresh tools", "Reload tools from " + server_name, false, "↻ ", 1});
+            picker_options_.push_back(PickerOption{
+                "auth", "Re-authenticate (OAuth)", "Start a fresh OAuth sign-in in browser", false, "→ ", 2});
+            picker_options_.push_back(PickerOption{
+                "logout", "Sign out", "Clear stored OAuth token and disconnect", false, "✕ ", 3});
+        }
+    } else {
+        picker_options_.push_back(PickerOption{
+            "reconnect", "Reconnect & refresh tools", "Restart stdio server (" + cfg.command + ")", false, "↻ ", 1});
+    }
+    picker_options_.push_back(PickerOption{
+        "back", "Back to MCP servers", "Return to server list", false, "← ", 0});
+
+    std::string state_lbl = (ms.state == McpServerState::Connected)
+                                ? (std::to_string(ms.tool_count) + " tools connected")
+                            : (ms.state == McpServerState::AuthRequired) ? "auth required"
+                            : (ms.state == McpServerState::Connecting)   ? "connecting…"
+                            : (ms.state == McpServerState::Error)        ? "error"
+                                                                         : "disconnected";
+    picker_loading_note_ = state_lbl + "  ·  Enter run  ·  Esc back";
 }
 
 void TuiApp::close_modal() {
@@ -1218,13 +1445,30 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             add_notice("MCP disabled for this session.");
             return;
         }
+        if (arg.empty()) {
+            open_mcp_picker(false);
+            return;
+        }
+        if (arg == "auth") {
+            open_mcp_picker(true);
+            return;
+        }
         if (arg.starts_with("auth ")) {
             std::string srv = trim(arg.substr(5));
             start_mcp_auth_worker(std::move(srv));
             return;
         }
-        if (arg == "auth") {
-            add_notice("Usage: /mcp auth <server>", true);
+        if (arg.starts_with("logout ")) {
+            std::string srv = trim(arg.substr(7));
+            if (ctx_.mcp->configs().find(srv) == ctx_.mcp->configs().end()) {
+                add_notice("Unknown MCP server: " + srv, true);
+                return;
+            }
+            if (ctx_.store && ctx_.store->is_open()) {
+                (void)ctx_.store->delete_oauth_token(srv);
+            }
+            ctx_.mcp->disconnect_server(srv, McpServerState::AuthRequired);
+            add_notice("Signed out of MCP server '" + srv + "'.");
             return;
         }
         if (arg == "reconnect" || arg == "connect" || arg.starts_with("reconnect ") ||
@@ -1242,84 +1486,53 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                     },
                     false, 12000);
             } else {
-                if (ctx_.mcp->configs().find(srv) == ctx_.mcp->configs().end()) {
-                    add_notice("Unknown MCP server: " + srv, true);
-                    return;
-                }
-                if (mcp_auth_busy_.load()) {
-                    add_notice("An MCP auth/connect operation is already in progress.", true);
-                    return;
-                }
-                add_notice("Connecting MCP server '" + srv + "'…");
-                join_mcp_auth_worker();
-                mcp_auth_busy_.store(true);
-                mcp_auth_worker_ = std::thread([this, s = srv]() {
-                    auto st = ctx_.mcp->connect_server(s, false, 15000);
-                    UiEvent ev;
-                    ev.kind = UiEvent::Kind::Notice;
-                    if (st.ok()) {
-                        auto ms = ctx_.mcp->server_status(s);
-                        ev.text = "Connected '" + s + "' (" + std::to_string(ms.tool_count) + " tools).";
-                    } else {
-                        ev.is_error = true;
-                        ev.text = s + ": " + st.error->message;
-                    }
-                    mcp_auth_busy_.store(false);
-                    push_ui_event(std::move(ev));
-                    UiEvent upd;
-                    upd.kind = UiEvent::Kind::McpUpdated;
-                    push_ui_event(std::move(upd));
-                });
+                start_mcp_reconnect_worker(std::move(srv));
             }
             return;
         }
-
-        auto snaps = ctx_.mcp->status_snapshot();
-        size_t conn_cnt = 0, auth_cnt = 0;
-        std::string msg = "Configured MCP servers (" + std::to_string(ctx_.mcp->configs().size()) + "):";
-        for (const auto& [srv, cfg] : ctx_.mcp->configs()) {
-            McpServerStatus ms;
-            if (auto it = snaps.find(srv); it != snaps.end()) ms = it->second;
-            const char* icon = "○ ";
-            std::string detail;
-            switch (ms.state) {
-                case McpServerState::Connected:
-                    icon = "● ";
-                    detail = "connected, " + std::to_string(ms.tool_count) + " tools";
-                    ++conn_cnt;
-                    break;
-                case McpServerState::Connecting:
-                    icon = "◐ ";
-                    detail = "connecting…";
-                    break;
-                case McpServerState::AuthRequired:
-                    icon = "◌ ";
-                    detail = "auth required";
-                    ++auth_cnt;
-                    break;
-                case McpServerState::Disabled:
-                    icon = "○ ";
-                    detail = "disabled";
-                    break;
-                case McpServerState::Error:
-                    icon = "✕ ";
-                    detail = ms.error.empty() ? "error" : ms.error;
-                    break;
-                case McpServerState::Disconnected:
-                    icon = "○ ";
-                    detail = "disconnected";
-                    break;
+        if (arg == "status" || arg == "list") {
+            auto snaps = ctx_.mcp->status_snapshot();
+            std::string msg = "Configured MCP servers (" + std::to_string(ctx_.mcp->configs().size()) + "):";
+            for (const auto& [srv, cfg] : ctx_.mcp->configs()) {
+                McpServerStatus ms;
+                if (auto it = snaps.find(srv); it != snaps.end()) ms = it->second;
+                const char* icon = "○ ";
+                std::string detail = "disconnected";
+                switch (ms.state) {
+                    case McpServerState::Connected:
+                        icon = "● ";
+                        detail = "connected, " + std::to_string(ms.tool_count) + " tools";
+                        break;
+                    case McpServerState::Connecting:
+                        icon = "◐ ";
+                        detail = "connecting…";
+                        break;
+                    case McpServerState::AuthRequired:
+                        icon = "◌ ";
+                        detail = "auth required";
+                        break;
+                    case McpServerState::Disabled:
+                        icon = "○ ";
+                        detail = "disabled";
+                        break;
+                    case McpServerState::Error:
+                        icon = "✕ ";
+                        detail = ms.error.empty() ? "error" : ms.error;
+                        break;
+                    case McpServerState::Disconnected:
+                        break;
+                }
+                msg += "\n  " + std::string(icon) + srv + " — " + detail;
             }
-            msg += "\n  " + std::string(icon) + srv +
-                   " [" + (cfg.transport == McpTransportKind::Stdio ? "stdio" : "http") +
-                   "] — " + detail;
+            add_notice(std::move(msg));
+            return;
         }
-        if (auth_cnt > 0) {
-            msg += "\nTip: run `/mcp auth <server>` (or `proteus auth <server>`) to sign in.";
-        } else if (conn_cnt < ctx_.mcp->configs().size()) {
-            msg += "\nTip: run `/mcp reconnect [server]` to retry.";
+        // Treat `/mcp <server>` as a shortcut directly into that server's action submenu.
+        if (ctx_.mcp->configs().count(arg)) {
+            open_mcp_action_picker(arg);
+            return;
         }
-        add_notice(std::move(msg));
+        add_notice("Usage: /mcp | /mcp auth [server] | /mcp reconnect [server] | /mcp logout <server>", true);
         return;
     }
 
@@ -1886,6 +2099,17 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
     }
 
     if (ev.key == KeyCode::Escape) {
+        if (picker_kind_ == PickerKind::McpAction) {
+            std::string prev = mcp_picker_server_;
+            open_mcp_picker(mcp_picker_auth_only_);
+            for (size_t i = 0; i < picker_options_.size(); ++i) {
+                if (picker_options_[i].id == prev) {
+                    picker_selected_ = static_cast<int>(i);
+                    break;
+                }
+            }
+            return true;
+        }
         picker_kind_ = PickerKind::None;
         models_fetch_gen_.fetch_add(1);
         return true;
@@ -1906,6 +2130,79 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
     }
     if (ev.key == KeyCode::Enter) {
         PickerKind kind = picker_kind_;
+        if (!filtered.empty()) {
+            int idx = std::clamp(picker_selected_, 0, static_cast<int>(filtered.size()) - 1);
+            const std::string chosen = filtered[static_cast<size_t>(idx)].id;
+            if (kind == PickerKind::Mcp) {
+                if (chosen == "__reconnect_all__") {
+                    if (ctx_.mcp) {
+                        ctx_.mcp->connect_all_async(
+                            [this](const std::string&) {
+                                UiEvent uev;
+                                uev.kind = UiEvent::Kind::McpUpdated;
+                                push_ui_event(std::move(uev));
+                            },
+                            false, 12000);
+                    }
+                    refresh_mcp_picker_options();
+                    return true;
+                }
+                open_mcp_action_picker(chosen);
+                return true;
+            }
+            if (kind == PickerKind::McpAction) {
+                std::string srv = mcp_picker_server_;
+                if (chosen == "back") {
+                    open_mcp_picker(mcp_picker_auth_only_);
+                    for (size_t i = 0; i < picker_options_.size(); ++i) {
+                        if (picker_options_[i].id == srv) {
+                            picker_selected_ = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    return true;
+                }
+                if (chosen == "auth") {
+                    start_mcp_auth_worker(srv);
+                    open_mcp_picker(mcp_picker_auth_only_);
+                    for (size_t i = 0; i < picker_options_.size(); ++i) {
+                        if (picker_options_[i].id == srv) {
+                            picker_selected_ = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    return true;
+                }
+                if (chosen == "reconnect") {
+                    start_mcp_reconnect_worker(srv);
+                    open_mcp_picker(mcp_picker_auth_only_);
+                    for (size_t i = 0; i < picker_options_.size(); ++i) {
+                        if (picker_options_[i].id == srv) {
+                            picker_selected_ = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    return true;
+                }
+                if (chosen == "logout") {
+                    if (ctx_.store && ctx_.store->is_open()) {
+                        (void)ctx_.store->delete_oauth_token(srv);
+                    }
+                    if (ctx_.mcp) {
+                        ctx_.mcp->disconnect_server(srv, McpServerState::AuthRequired);
+                    }
+                    add_notice("Signed out of MCP server '" + srv + "'.");
+                    open_mcp_picker(mcp_picker_auth_only_);
+                    for (size_t i = 0; i < picker_options_.size(); ++i) {
+                        if (picker_options_[i].id == srv) {
+                            picker_selected_ = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
         picker_kind_ = PickerKind::None;
         models_fetch_gen_.fetch_add(1);
         if (!filtered.empty()) {
@@ -2150,7 +2447,7 @@ int TuiApp::compute_picker_dock_height(int max_h) const {
     for (const auto& o : picker_options_) {
         if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) ++count;
     }
-    int list_h = std::clamp(count, 1, 8);
+    int list_h = std::clamp(count, 1, 11);
     // top rule + header/filter + list + footer + bottom rule
     return std::clamp(list_h + 4, 5, std::max(5, max_h));
 }
@@ -2183,7 +2480,7 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     if (perm_dock_active_) {
         dock_h = compute_permission_dock_height(main_w, std::min(max_dock_h, 16));
     } else if (picker_kind_ != PickerKind::None) {
-        dock_h = compute_picker_dock_height(std::min(max_dock_h, 13));
+        dock_h = compute_picker_dock_height(std::min(max_dock_h, 16));
     } else {
         auto clay = layout_composer(composer_, cursor_);
         int comp_inner_h = std::clamp(static_cast<int>(clay.lines.size()), 1, 6);
@@ -2596,7 +2893,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         ++y;
         if (y < y_end) {
             buf.put_text(x, y++, w,
-                         truncate_display("  /model · /provider · /effort · /mode · /compact · @file", w),
+                         truncate_display("  /model · /provider · /effort · /mode · /mcp · @file", w),
                          make_style(theme_.accent, theme_.bg));
         }
         if (y < y_end) {
@@ -2962,8 +3259,19 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
             uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
             buf.fill_rect(Rect{x - 1, y, w + 2, 1}, make_style(sel ? theme_.accent : theme_.fg, rbg, rev));
             buf.put_text(x, y, 2, sel ? "❯ " : "  ", make_style(theme_.accent, rbg, kAttrBold | rev));
-            buf.put_text(x + 2, y, 2, opt.active ? "● " : "  ",
-                         make_style(use_rev ? theme_.accent : theme_.success, rbg, kAttrBold | rev));
+            const std::string& ic = !opt.icon.empty() ? opt.icon : (opt.active ? std::string("● ") : std::string("  "));
+            Rgb ic_col = theme_.muted;
+            if (use_rev) {
+                ic_col = theme_.accent;
+            } else if (!opt.icon.empty()) {
+                if (opt.icon_tone == 1) ic_col = theme_.success;
+                else if (opt.icon_tone == 2) ic_col = theme_.warning;
+                else if (opt.icon_tone == 3) ic_col = theme_.error;
+                else ic_col = theme_.muted;
+            } else {
+                ic_col = theme_.success;
+            }
+            buf.put_text(x + 2, y, 2, ic, make_style(ic_col, rbg, kAttrBold | rev));
             int label_cap = std::min(34, std::max(12, w / 2));
             int lw = buf.put_text(x + 4, y, label_cap, truncate_display(opt.label, label_cap),
                                   make_style(sel ? theme_.accent : theme_.fg, rbg,
@@ -2977,9 +3285,14 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
     }
 
     if (y_end - 1 >= r.y + 1) {
-        std::string hint = picker_loading_note_.empty()
-                               ? "↑/↓ navigate  ·  Enter select  ·  Esc cancel"
-                               : picker_loading_note_ + "  ·  Esc cancel";
+        std::string hint;
+        if (picker_loading_note_.empty()) {
+            hint = "↑/↓ navigate  ·  Enter select  ·  Esc cancel";
+        } else if (picker_loading_note_.find("Esc") != std::string::npos) {
+            hint = picker_loading_note_;
+        } else {
+            hint = picker_loading_note_ + "  ·  Esc cancel";
+        }
         buf.put_text(x, y_end - 1, w, truncate_display(hint, w),
                      make_style(theme_.muted, theme_.panel_bg));
     }

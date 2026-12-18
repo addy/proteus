@@ -117,6 +117,8 @@ public:
     void open_provider_picker();
     void open_effort_picker();
     void open_mode_picker();
+    void open_mcp_picker(bool auth_only = false);
+    void open_mcp_action_picker(const std::string& server_name);
     void close_modal();
 
     bool sidebar_visible() const { return show_sidebar_; }
@@ -141,6 +143,8 @@ private:
         Provider,
         Effort,
         Mode,
+        Mcp,
+        McpAction,
     };
 
     struct PickerOption {
@@ -148,6 +152,8 @@ private:
         std::string label;
         std::string detail;
         bool active = false;
+        std::string icon;
+        uint8_t icon_tone = 0;  // 0=muted, 1=success, 2=warning, 3=error
     };
 
     struct UiEvent {
@@ -225,6 +231,8 @@ private:
     // Slash commands & completions
     std::vector<PaletteEntry> collect_palette_entries() const;
     void execute_slash_command(const std::string& raw_cmd);
+    void refresh_mcp_picker_options();
+    void start_mcp_reconnect_worker(std::string server_name);
     void refresh_workspace_files();
     void update_autocomplete();
     bool accept_autocomplete();
@@ -332,6 +340,9 @@ private:
     std::vector<PickerOption> picker_options_;
     std::atomic<uint64_t> models_fetch_gen_{0};
     std::thread models_worker_;
+    std::string mcp_picker_server_;
+    bool mcp_picker_auth_only_ = false;
+    std::string mcp_auth_target_;
 
     // Elicitation modal state
     McpElicitationRequest active_elicit_req_;

@@ -1360,10 +1360,19 @@ void test_tui_headless_frame_render() {
         }
         )JS").ok());
 
+    proteus::HttpClient http;
+    proteus::McpManager mcp(&http, nullptr, &perms);
+    proteus::McpServerConfig mcfg;
+    mcfg.name = "atlassian";
+    mcfg.transport = proteus::McpTransportKind::StreamableHttp;
+    mcfg.url = "https://mcp.atlassian.com/v2/mcp";
+    mcp.add_server_config(mcfg);
+
     TuiContext ctx;
     ctx.version = "0.4.0";
     ctx.overlay = &overlay;
     ctx.permissions = &perms;
+    ctx.mcp = &mcp;
     ctx.hooks = &hooks;
 
     TuiApp app(ctx);
@@ -1468,7 +1477,25 @@ void test_tui_headless_frame_render() {
     EXPECT_TRUE(!app.has_picker_dock());
     EXPECT_EQ(perms.mode(), proteus::ApprovalMode::Ask);
 
-    // 7. MCP Elicitation dynamic form modal renders fields & cancels on Esc
+    // 7. Interactive /mcp inline dock & auth submenu (Enter -> server actions -> Esc back -> Esc close)
+    app.open_mcp_picker(false);
+    EXPECT_TRUE(app.has_picker_dock());
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "MCP Servers"));
+    EXPECT_TRUE(buffer_contains(buf, "atlassian"));
+    EXPECT_TRUE(app.handle_event(kent));
+    EXPECT_TRUE(app.has_picker_dock());
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "MCP · atlassian"));
+    EXPECT_TRUE(buffer_contains(buf, "Sign in (OAuth)"));
+    EXPECT_TRUE(app.handle_event(esc));
+    EXPECT_TRUE(app.has_picker_dock());
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "MCP Servers"));
+    EXPECT_TRUE(app.handle_event(esc));
+    EXPECT_TRUE(!app.has_picker_dock());
+
+    // 8. MCP Elicitation dynamic form modal renders fields & cancels on Esc
     app.open_elicitation_preview(proteus::McpElicitationRequest{
         "pleroma",
         "Confirm visibility for new post",
