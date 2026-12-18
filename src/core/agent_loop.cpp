@@ -300,7 +300,15 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         session_id_ = created.value->id;
     }
 
-    spill_dir_ = "/tmp/proteus-spill-" + session_id_ + "-" + session_tag_;
+    std::string tmp_root = "/tmp";
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        if (const char* v = std::getenv(var); v && *v) {
+            tmp_root = normalize_slashes(v);
+            while (tmp_root.size() > 1 && tmp_root.back() == '/') tmp_root.pop_back();
+            break;
+        }
+    }
+    spill_dir_ = tmp_root + "/proteus-spill-" + session_id_ + "-" + session_tag_;
 
     if (cfg_.enable_instructions && overlay_) {
         loaded_instructions_ = overlay_->load_instruction_files(cfg_.workspace_dir);

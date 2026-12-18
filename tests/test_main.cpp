@@ -2439,34 +2439,69 @@ void test_pleroma_hooks_sessions_effort_and_strict_mcp() {
 
     // 4. Explicit hooks.json with Claude/Copilot/Pleroma flat JSON wire format (permissionDecision + additionalContext)
     std::string hooks_path = dir + "/pleroma-hooks.json";
-    write_file_str(hooks_path, R"JSON({
-        "hooks": {
-            "PreToolUse": [
-                {
-                    "matcher": "shell",
-                    "command": "cat >/dev/null; printf '{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by pleroma\"}'",
-                    "timeoutMs": 5000,
-                    "failClosed": true
-                }
-            ],
-            "PostToolUse": [
-                {
-                    "matcher": "*",
-                    "command": "cat >/dev/null; printf '{\"additionalContext\":\"mail: hello from archon\"}'",
-                    "timeoutMs": 5000,
-                    "failClosed": false
-                }
-            ],
-            "PrePrompt": [
-                {
-                    "matcher": "*",
-                    "command": "cat >/dev/null; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"wake: unread mail\"}}'",
-                    "timeoutMs": 5000,
-                    "failClosed": false
-                }
-            ]
-        }
-    })JSON");
+    bool win_host = false;
+#ifdef __COSMOPOLITAN__
+    win_host = IsWindows();
+#endif
+    if (win_host) {
+        write_file_str(hooks_path, R"JSON({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "shell",
+                        "command": "[Console]::In.ReadToEnd() | Out-Null; Write-Output '{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by pleroma\"}'",
+                        "timeoutMs": 5000,
+                        "failClosed": true
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "*",
+                        "command": "[Console]::In.ReadToEnd() | Out-Null; Write-Output '{\"additionalContext\":\"mail: hello from archon\"}'",
+                        "timeoutMs": 5000,
+                        "failClosed": false
+                    }
+                ],
+                "PrePrompt": [
+                    {
+                        "matcher": "*",
+                        "command": "[Console]::In.ReadToEnd() | Out-Null; Write-Output '{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"wake: unread mail\"}}'",
+                        "timeoutMs": 5000,
+                        "failClosed": false
+                    }
+                ]
+            }
+        })JSON");
+    } else {
+        write_file_str(hooks_path, R"JSON({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "shell",
+                        "command": "cat >/dev/null; printf '{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by pleroma\"}'",
+                        "timeoutMs": 5000,
+                        "failClosed": true
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "*",
+                        "command": "cat >/dev/null; printf '{\"additionalContext\":\"mail: hello from archon\"}'",
+                        "timeoutMs": 5000,
+                        "failClosed": false
+                    }
+                ],
+                "PrePrompt": [
+                    {
+                        "matcher": "*",
+                        "command": "cat >/dev/null; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"wake: unread mail\"}}'",
+                        "timeoutMs": 5000,
+                        "failClosed": false
+                    }
+                ]
+            }
+        })JSON");
+    }
 
     proteus::HookEngine phooks;
     EXPECT_TRUE(phooks.load_hooks_json_explicit(hooks_path).ok());
