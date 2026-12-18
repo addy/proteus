@@ -53,6 +53,20 @@ struct TranscriptItem {
     bool running = false;
     bool is_error = false;
     bool expanded = false;
+
+    // Per-item render cache (invalidated only when width, state, or content changes).
+    mutable int cached_width = -1;
+    mutable bool cached_expanded = false;
+    mutable bool cached_running = false;
+    mutable bool cached_is_error = false;
+    mutable bool cached_next_is_tool = false;
+    mutable size_t cached_text_len = 0;
+    mutable size_t cached_reasoning_len = 0;
+    mutable size_t cached_output_len = 0;
+    mutable size_t cached_diff_len = 0;
+    mutable uint32_t cached_spinner_frame = 0;
+    mutable int cached_card_rel_line = -1;
+    mutable std::vector<StyledLine> cached_lines;
 };
 
 struct PaletteEntry {
@@ -233,8 +247,9 @@ private:
     int compute_permission_dock_height(int width, int max_h) const;
     int compute_picker_dock_height(int max_h) const;
 
+    void ensure_item_lines(const TranscriptItem& it, int content_w, bool next_is_tool) const;
     void build_transcript_lines(int content_w,
-                                std::vector<StyledLine>& lines_out,
+                                std::vector<const StyledLine*>& lines_out,
                                 std::vector<int>& card_line_idx_out,
                                 std::vector<size_t>& card_item_idx_out) const;
 
@@ -256,6 +271,9 @@ private:
     int last_transcript_h_ = 10;
     int last_total_lines_ = 0;
     uint32_t spinner_tick_ = 0;
+    int64_t last_spinner_ms_ = 0;
+    int64_t last_render_ms_ = 0;
+    bool dirty_frame_ = true;
 
     int64_t total_tokens_in_ = 0;
     int64_t total_tokens_out_ = 0;

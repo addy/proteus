@@ -4,13 +4,13 @@
 
 **The shape-shifting universal coding agent harness.**
 
-Built in C++20 · Single zero-dependency fat APE binary (`x86_64` + `aarch64`) · Speaks MCP & Code Mode
+Built in C++20 · Single ~6.8 MB zero-dependency fat APE binary (`x86_64` + `aarch64`) · Speaks MCP & Code Mode
 
-[Get started](#quick-start) &nbsp;·&nbsp; [Features](#what-it-does) &nbsp;·&nbsp; [Providers](#providers) &nbsp;·&nbsp; [TUI](#interactive-tui) &nbsp;·&nbsp; [Pack](#overlay-filesystem--pack) &nbsp;·&nbsp; [Build](#build)
+[Get started](#quick-start) &nbsp;·&nbsp; [Benchmarks](#benchmarks) &nbsp;·&nbsp; [Providers](#providers) &nbsp;·&nbsp; [TUI](#interactive-tui) &nbsp;·&nbsp; [Pack](#overlay-filesystem--pack) &nbsp;·&nbsp; [Build](#build)
 
 </div>
 
-Proteus is a batteries-included terminal coding agent compiled into a single **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan). The exact same **~7.5 MB** file runs natively on **Linux, macOS (Apple Silicon + Intel), Windows, FreeBSD, OpenBSD, and NetBSD** with zero runtime dependencies — TLS (`mbedTLS`), SQLite, QuickJS-NG, Unicode 15 (`libgrapheme`), and Mozilla's CA bundle are all statically built in.
+Proteus is a batteries-included terminal coding agent compiled into a single **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan). The exact same **~6.8 MB** file (**3.4 MB** single-arch) runs natively on **Linux, macOS (Apple Silicon + Intel), Windows, FreeBSD, OpenBSD, and NetBSD** with zero runtime dependencies — TLS (`mbedTLS` with HTTP/1.1 keep-alive pooling & cached CA certs), SQLite, QuickJS-NG, Unicode 15 (`libgrapheme`), and Mozilla's CA bundle are all statically built in.
 
 ## What it does
 
@@ -22,22 +22,17 @@ Proteus is a batteries-included terminal coding agent compiled into a single **A
 
 ## Quick start
 
-Build from source on macOS (Apple Silicon or Intel) or Linux:
+Download the single universal `proteus.com` binary from [GitHub Releases](https://github.com/addy/proteus/releases/latest) (one file for Linux, macOS, Windows, and BSD — both `x86_64` and `aarch64`), or build from source on macOS or Linux:
 
 ```sh
 git clone https://github.com/addy/proteus.git
 cd proteus
 make fetch            # Fetch cosmocc + mbedTLS, SQLite3, QuickJS-NG, libgrapheme, yyjson, miniz, cacert.pem
-make -j8 release      # Build fat x86_64 + aarch64 APE -> build/proteus.com
+make -j8 release      # Build fat x86_64 + aarch64 APE -> build/proteus.com (6.8 MB)
+make install          # Install fast native launcher to ~/.local/bin/proteus
 ```
 
-Install a `proteus` launcher on your `PATH` (recommended on macOS `zsh` so `/bin/sh` dispatches the APE header cleanly):
-
-```sh
-mkdir -p ~/.local/bin
-printf '#!/bin/sh\nexec /bin/sh "%s/build/proteus.com" "$@"\n' "$(pwd)" > ~/.local/bin/proteus
-chmod +x ~/.local/bin/proteus
-```
+*(On macOS Apple Silicon, `make install` caches Cosmopolitan's 12 KB Mach-O APE loader at `~/.local/libexec/proteus` so `proteus` launches directly without `/bin/sh` overhead and shows up as `proteus` in process monitors.)*
 
 Sign in or set a key and start a session:
 
@@ -191,6 +186,28 @@ proteus pack \
 
 ---
 
+## Benchmarks
+
+Measured on Apple Silicon (`Darwin arm64`, 15 warm runs of `--version` via `python3 scripts/bench.py`, peak RSS from `/usr/bin/time -l`):
+
+| Harness | Disk Footprint | Startup (Median) | Startup (Min) | Peak RSS |
+|---|---:|---:|---:|---:|
+| **proteus** *(single-arch `aarch64`)* | **3.4 MB** | **9.6 ms** | **8.2 ms** | **4.9 MB** |
+| **proteus** *(fat `x86_64`+`aarch64`, direct loader)* | **6.8 MB** | **11.2 ms** | **8.5 ms** | **4.9 MB** |
+| **proteus** *(fat APE via `make install`)* | **6.8 MB** | **15.5 ms** | **14.4 ms** | **4.9 MB** |
+| codex *(native Rust binary)* | 285.1 MB | 19.7 ms | 16.7 ms | 20.8 MB |
+| claude | 316.9 MB | 20.0 ms | 18.2 ms | 24.4 MB |
+| copilot | 216.1 MB | 78.7 ms | 73.0 ms | 67.4 MB |
+| codex *(CLI `codex` entrypoint)* | 285.1 MB | 160.7 ms | 139.3 ms | 20.7 MB |
+| tau *(Node package, excl. Node runtime)* | 9.6 MB | 443.5 ms | 374.5 ms | 96.2 MB |
+
+Runtime performance optimizations built in:
+- **Warm HTTPS keep-alive pool:** `HttpClient` pools up to 6 `Connection: keep-alive` TCP/TLS sockets (`TCP_NODELAY`, 16 KB TLS read buffers, transparent stale-socket retry) and lazily parses the bundled Mozilla CA store once per process.
+- **O(1) streaming TUI:** Each transcript item caches its rendered `StyledLine`s (invalidated only on width/state/content change) with 12 ms streaming delta coalescing.
+- **Zero-allocation `grep` & `d_type` `glob`:** Literal `grep` pre-filters whole files with `memmem()` before touching line boundaries, and workspace walks skip `lstat()` whenever `dirent.d_type` is populated.
+
+Reproduce locally with `make bench` (or `python3 scripts/bench.py`).
+
 ## What's inside
 
 | File | What it does |
@@ -219,8 +236,11 @@ Requires `make`, `curl`/`tar`/`unzip`, and `python3` (for `compile_commands.json
 ```sh
 make fetch            # Fetch cosmocc + third-party sources + cacert.pem
 make -j8 dev          # Fast host-arch dev APE (x86_64 or aarch64 -> build/proteus-dev.com)
-make test             # Build and run the full unit & integration test suite
-make -j8 release      # Build fat x86_64 + aarch64 APE with embedded /zip/ assets -> build/proteus.com
+make test             # Build and run the full unit & integration test suite (23 tests)
+make -j8 release      # Build fat x86_64 + aarch64 APE with embedded /zip/ assets -> build/proteus.com (6.8 MB)
+make -j8 release-host # Build compact single-arch host release APE -> build/proteus-host.com (3.4 MB)
+make install          # Install fast native launcher to ~/.local/bin/proteus
+make bench            # Benchmark Proteus against other installed CLI harnesses
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture notes.

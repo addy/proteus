@@ -40,18 +40,22 @@ INCLUDES    := \
 	-Ithird_party/mbedtls/3rdparty/p256-m/p256-m_driver_interface
 
 MBED_DEF    := -DMBEDTLS_USER_CONFIG_FILE='"net/proteus_mbedtls_user_config.h"'
-SQLITE_DEF  := -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_ENABLE_FTS5=1
+SQLITE_DEF  := -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
+               -DSQLITE_OMIT_DEPRECATED=1 -DSQLITE_OMIT_DECLTYPE=1 \
+               -DSQLITE_OMIT_PROGRESS_CALLBACK=1 -DSQLITE_OMIT_SHARED_CACHE=1 \
+               -DSQLITE_OMIT_TRACE=1 -DSQLITE_OMIT_UTF16=1 -DSQLITE_DQS=0
 QJS_DEF     := -D_GNU_SOURCE -DQUICKJS_NG_BUILD
 COMMON_WARN := -Wall -Wextra -Wno-unused-parameter
 C_FLAGS     := -mcosmo -std=c11 -O2 $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
 CXX_FLAGS   := -mcosmo -std=c++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
 
 DEV_CFLAGS   := $(C_FLAGS) -g -ffunction-sections -fdata-sections
-DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g -ffunction-sections -fdata-sections
+DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g -ffunction-sections -fdata-sections -MMD -MP
 DEV_LDFLAGS  := -Wl,--gc-sections
 
-REL_CFLAGS   := -mcosmo -std=c11 -Os -ffunction-sections -fdata-sections $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
-REL_CXXFLAGS := $(CXX_FLAGS) -Os -ffunction-sections -fdata-sections
+SIZE_FLAGS   := -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fmerge-all-constants
+REL_CFLAGS   := -mcosmo -std=c11 $(SIZE_FLAGS) $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
+REL_CXXFLAGS := $(CXX_FLAGS) $(SIZE_FLAGS) -MMD -MP
 REL_LDFLAGS  := -s -Wl,--gc-sections
 
 # Third-party C sources
@@ -113,7 +117,7 @@ REL_MAIN_OBJ  := $(REL_DIR)/obj/$(MAIN_SRC:.cpp=.o)
 # Zip packer (prefer cosmocc's bundled zip if present, else system zip)
 ZIP_TOOL := $(shell if [ -x "$(COSMO_BIN)/zip" ]; then echo "$(CURDIR)/$(COSMO_BIN)/zip"; elif command -v zip >/dev/null 2>&1; then command -v zip; else echo ""; fi)
 
-.PHONY: all fetch dev release test compile-commands clean pack-assets
+.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets
 
 all: dev
 
@@ -167,6 +171,39 @@ $(BUILD_DIR)/proteus.com: $(REL_MAIN_OBJ) $(REL_LIB_OBJS) $(REL_DIR)/libdeps.a
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 	@echo "==> Built fat release APE: $@"
 
+# --- Compact single-arch host release APE (smallest & fastest on local host) ---
+HOST_REL_DIR := $(BUILD_DIR)/release-$(DEV_ARCH)
+HOST_TP_OBJS := $(patsubst %.c,$(HOST_REL_DIR)/obj/%.o,$(TP_C_SRCS))
+HOST_LIB_OBJS := $(patsubst %.cpp,$(HOST_REL_DIR)/obj/%.o,$(LIB_SRCS))
+HOST_MAIN_OBJ := $(HOST_REL_DIR)/obj/$(MAIN_SRC:.cpp=.o)
+
+release-host: $(BUILD_DIR)/proteus-host.com
+
+$(HOST_REL_DIR)/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(DEV_CC) $(REL_CFLAGS) -c $< -o $@
+
+$(HOST_REL_DIR)/obj/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(DEV_CXX) $(REL_CXXFLAGS) -c $< -o $@
+
+$(HOST_REL_DIR)/libdeps.a: $(HOST_TP_OBJS)
+	@mkdir -p $(dir $@)
+	$(DEV_AR) rcs $@ $^
+
+$(BUILD_DIR)/proteus-host.com: $(HOST_MAIN_OBJ) $(HOST_LIB_OBJS) $(HOST_REL_DIR)/libdeps.a
+	@mkdir -p $(dir $@)
+ifeq ($(DEV_ARCH),aarch64)
+	$(DEV_CXX) $(REL_CXXFLAGS) $(DEV_LDFLAGS) $(HOST_MAIN_OBJ) $(HOST_LIB_OBJS) $(HOST_REL_DIR)/libdeps.a -o $(HOST_REL_DIR)/proteus-host.aarch64.elf
+	$(COSMO_BIN)/apelink -l $(COSMO_BIN)/ape-aarch64.elf -M $(COSMO_BIN)/ape-m1.c -o $@ $(HOST_REL_DIR)/proteus-host.aarch64.elf
+else
+	$(DEV_CXX) $(REL_CXXFLAGS) $(REL_LDFLAGS) $(HOST_MAIN_OBJ) $(HOST_LIB_OBJS) $(HOST_REL_DIR)/libdeps.a -o $@
+endif
+	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
+	@echo "==> Built compact $(DEV_ARCH) release APE: $@"
+
+-include $(DEV_LIB_OBJS:.o=.d) $(DEV_MAIN_OBJ:.o=.d) $(DEV_TEST_OBJ:.o=.d) $(REL_LIB_OBJS:.o=.d) $(REL_MAIN_OBJ:.o=.d) $(HOST_LIB_OBJS:.o=.d) $(HOST_MAIN_OBJ:.o=.d)
+
 # --- Pack assets/ into the APE /zip/ filesystem ---
 pack-assets:
 	@if [ -n "$(ZIP_TOOL)" ]; then \
@@ -191,6 +228,12 @@ endif
 
 test: $(BUILD_DIR)/proteus-tests.com
 	$(APE_RUN) ./$(BUILD_DIR)/proteus-tests.com
+
+install: $(BUILD_DIR)/proteus.com
+	sh scripts/install_local.sh $(CURDIR)/$(BUILD_DIR)/proteus.com
+
+bench: $(BUILD_DIR)/proteus.com $(BUILD_DIR)/proteus-host.com
+	python3 scripts/bench.py
 
 # --- IDE support ---
 compile-commands:

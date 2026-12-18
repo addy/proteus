@@ -2013,6 +2013,134 @@ void test_security_readonly_shell_env_and_agents_md() {
     EXPECT_EQ(lazy2.size(), static_cast<size_t>(0));
 }
 
+// --- 23. HTTP/1.1 Keep-Alive Connection Pooling & Fast Literal Grep Tests ---
+
+void test_http_keepalive_and_grep_fast_path() {
+    // 1. Verify HTTP/1.1 keep-alive reuses a single TCP connection across Content-Length + chunked replies
+    {
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        EXPECT_EQ(bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+        EXPECT_EQ(listen(srv, 4), 0);
+        socklen_t alen = sizeof(addr);
+        EXPECT_EQ(getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen), 0);
+        int port = ntohs(addr.sin_port);
+
+        std::atomic<int> accepts{0};
+        std::atomic<int> reqs{0};
+        std::thread srv_thr([&]() {
+            // Connection 1 handles 3 sequential keep-alive requests, then closes (to test stale recovery).
+            int c = accept(srv, nullptr, nullptr);
+            if (c >= 0) {
+                ++accepts;
+                for (int r = 0; r < 3; ++r) {
+                    std::string buf;
+                    char tmp[2048];
+                    while (buf.find("\r\n\r\n") == std::string::npos) {
+                        ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+                        if (n <= 0) break;
+                        buf.append(tmp, static_cast<size_t>(n));
+                    }
+                    if (buf.empty()) break;
+                    ++reqs;
+                    if (r == 1) {
+                        const char* chunked =
+                            "HTTP/1.1 200 OK\r\n"
+                            "Transfer-Encoding: chunked\r\n"
+                            "Connection: keep-alive\r\n\r\n"
+                            "5\r\nhello\r\n"
+                            "6\r\n world\r\n"
+                            "0\r\n\r\n";
+                        (void)send(c, chunked, std::strlen(chunked), 0);
+                    } else {
+                        std::string b = "resp_" + std::to_string(r);
+                        std::string resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(b.size()) +
+                            "\r\nConnection: keep-alive\r\n\r\n" + b;
+                        (void)send(c, resp.data(), resp.size(), 0);
+                    }
+                }
+                close(c);  // Silently close after 3rd response to trigger stale-socket recovery on 4th!
+            }
+            // Connection 2 handles the 4th request after stale reconnect.
+            int c2 = accept(srv, nullptr, nullptr);
+            if (c2 >= 0) {
+                ++accepts;
+                char tmp[2048];
+                (void)recv(c2, tmp, sizeof(tmp), 0);
+                ++reqs;
+                const char* resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered";
+                (void)send(c2, resp, std::strlen(resp), 0);
+                close(c2);
+            }
+            close(srv);
+        });
+
+        proteus::HttpClient http;
+        std::string url = "http://127.0.0.1:" + std::to_string(port) + "/ping";
+        auto r0 = http.request({"GET", url, {}, "", 5000, false});
+        EXPECT_TRUE(r0.ok());
+        EXPECT_EQ(r0.value->body, std::string("resp_0"));
+        EXPECT_EQ(http.pooled_connection_count(), static_cast<size_t>(1));
+
+        auto r1 = http.request({"GET", url, {}, "", 5000, false});
+        EXPECT_TRUE(r1.ok());
+        EXPECT_EQ(r1.value->body, std::string("hello world"));
+        EXPECT_EQ(http.pooled_connection_count(), static_cast<size_t>(1));
+
+        auto r2 = http.request({"GET", url, {}, "", 5000, false});
+        EXPECT_TRUE(r2.ok());
+        EXPECT_EQ(r2.value->body, std::string("resp_2"));
+        EXPECT_EQ(accepts.load(), 1);  // All 3 requests reused 1 single TCP connection!
+
+        // Give server a moment to close socket c so request 4 tests transparent stale-socket retry.
+        usleep(20000);
+        auto r3 = http.request({"GET", url, {}, "", 5000, false});
+        srv_thr.join();
+        EXPECT_TRUE(r3.ok());
+        EXPECT_EQ(r3.value->body, std::string("recovered"));
+        EXPECT_EQ(accepts.load(), 2);
+        EXPECT_EQ(reqs.load(), 4);
+    }
+
+    // 2. Verify fast literal memmem grep, case-insensitive grep, and regex grep
+    {
+        std::string ws = make_temp_dir("proteus_grep");
+        write_file_str(ws + "/a.txt", "first line\nNeedleHere on line 2\nthird line\nNeedleHere again\n");
+        write_file_str(ws + "/b.txt", "nothing interesting in this file\n");
+
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.permissions = &perms;
+
+        auto g1 = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"NeedleHere"})");
+        EXPECT_TRUE(!g1.is_error);
+        EXPECT_TRUE(g1.output.find("a.txt:2: NeedleHere on line 2") != std::string::npos);
+        EXPECT_TRUE(g1.output.find("a.txt:4: NeedleHere again") != std::string::npos);
+        EXPECT_TRUE(g1.output.find("b.txt") == std::string::npos);
+
+        auto g2 = proteus::execute_builtin_tool(
+            rt, "grep", R"({"pattern":"needlehere","ignore_case":true})");
+        EXPECT_TRUE(!g2.is_error);
+        EXPECT_TRUE(g2.output.find("a.txt:2:") != std::string::npos);
+
+        auto g3 = proteus::execute_builtin_tool(
+            rt, "grep", R"({"pattern":"Needle[A-Za-z]+ on line [0-9]+","regex":true})");
+        EXPECT_TRUE(!g3.is_error);
+        EXPECT_TRUE(g3.output.find("a.txt:2:") != std::string::npos);
+        EXPECT_TRUE(g3.output.find("a.txt:4:") == std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2048,6 +2176,7 @@ int main(int argc, char** argv) {
     run_test("caching_retries_effort_and_reasoning", test_caching_retries_effort_and_reasoning);
     run_test("feedback_read_ledger_syntax_and_folding", test_feedback_read_ledger_syntax_and_folding);
     run_test("security_readonly_shell_env_and_agents_md", test_security_readonly_shell_env_and_agents_md);
+    run_test("http_keepalive_and_grep_fast_path", test_http_keepalive_and_grep_fast_path);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

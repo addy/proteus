@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -74,10 +75,22 @@ struct HttpResponse {
 
 class HttpClient {
 public:
-    HttpClient() = default;
+    HttpClient();
+    ~HttpClient();
 
-    // Sets the PEM root CA bundle used for HTTPS certificate verification.
-    void set_ca_bundle_pem(std::string pem) { ca_pem_ = std::move(pem); }
+    HttpClient(const HttpClient&) = delete;
+    HttpClient& operator=(const HttpClient&) = delete;
+    HttpClient(HttpClient&&) noexcept;
+    HttpClient& operator=(HttpClient&&) noexcept;
+
+    // Sets (and pre-parses once) the PEM root CA bundle used for HTTPS certificate verification.
+    void set_ca_bundle_pem(std::string pem);
+
+    // Drops any idle pooled keep-alive connections.
+    void clear_connection_pool() const;
+
+    // Number of idle keep-alive connections currently pooled (useful for tests/telemetry).
+    size_t pooled_connection_count() const;
 
     // Buffered request (returns full response body, decompressing gzip if needed).
     Result<HttpResponse> request(const HttpRequest& req) const;
@@ -90,7 +103,8 @@ public:
         const std::function<bool(std::string_view)>& on_body_chunk) const;
 
 private:
-    std::string ca_pem_;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace proteus

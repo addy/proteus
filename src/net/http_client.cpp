@@ -11,10 +11,15 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -198,7 +203,7 @@ namespace {
 
 class ChunkedDecoder {
 public:
-    enum class State { SizeLine, Data, DataCrlf, Done, Error };
+    enum class State { SizeLine, Data, DataCrlf, FinalTrailer, Done, Error };
 
     bool feed(std::string_view in, const std::function<bool(std::string_view)>& on_data) {
         size_t i = 0;
@@ -223,7 +228,12 @@ public:
                             return false;
                         }
                         remaining_ = static_cast<size_t>(sz);
-                        state_ = (remaining_ == 0) ? State::Done : State::Data;
+                        if (remaining_ == 0) {
+                            line_.clear();
+                            state_ = State::FinalTrailer;
+                        } else {
+                            state_ = State::Data;
+                        }
                     } else {
                         line_.push_back(c);
                     }
@@ -258,17 +268,33 @@ public:
                     }
                     break;
                 }
+                case State::FinalTrailer: {
+                    char c = in[i++];
+                    if (c == '\n') {
+                        if (!line_.empty() && line_.back() == '\r') line_.pop_back();
+                        if (line_.empty()) {
+                            state_ = State::Done;
+                        } else {
+                            line_.clear();  // Ignore optional trailer headers
+                        }
+                    } else {
+                        line_.push_back(c);
+                    }
+                    break;
+                }
                 case State::Done:
                 case State::Error:
                     break;
             }
         }
+        leftover_ = (i < in.size()) ? (in.size() - i) : 0;
         return state_ != State::Error;
     }
 
     bool done() const { return state_ == State::Done; }
     bool error() const { return state_ == State::Error; }
     bool aborted() const { return aborted_; }
+    size_t leftover() const { return leftover_; }
 
 private:
     State state_ = State::SizeLine;
@@ -276,13 +302,51 @@ private:
     size_t remaining_ = 0;
     int crlf_seen_ = 0;
     bool aborted_ = false;
+    size_t leftover_ = 0;
 };
 
 // --- Transport Abstraction (Raw TCP or Mbed TLS) ---
 
+static int64_t monotonic_now_ms() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+static void apply_socket_timeouts(int fd, int timeout_ms) {
+    struct timeval tv {};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static bool is_socket_alive_idle(int fd) {
+    if (fd < 0) return false;
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+    int rc = poll(&pfd, 1, 0);
+    if (rc < 0) return false;
+    if (rc == 0) return true;  // Nothing queued, not closed -> healthy idle socket
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+    if (pfd.revents & POLLIN) {
+        // Peer sent FIN (recv == 0) or unsolicited bytes/TLS close_notify -> discard!
+        char b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n <= 0) return false;
+        // Unexpected buffered bytes on an idle keep-alive socket (e.g. TLS alert): don't reuse.
+        return false;
+    }
+    return true;
+}
+
 static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
     int fd = *static_cast<int*>(ctx);
-    ssize_t n = send(fd, buf, len, 0);
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t n = send(fd, buf, len, flags);
     if (n < 0) {
         if (errno == EINTR) return MBEDTLS_ERR_SSL_WANT_WRITE;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_WRITE;
@@ -310,11 +374,17 @@ static std::string mbedtls_err_str(int err) {
     return std::string(out);
 }
 
-struct SocketGuard {
-    int fd = -1;
-    ~SocketGuard() {
-        if (fd >= 0) close(fd);
-    }
+// Pre-parsed root CA bundle shared read-only across handshakes (avoids re-parsing ~140 PEM certs/req).
+struct ParsedCaBundle {
+    mbedtls_x509_crt chain;
+    bool valid = false;
+    std::string parse_err;
+
+    ParsedCaBundle() { mbedtls_x509_crt_init(&chain); }
+    ~ParsedCaBundle() { mbedtls_x509_crt_free(&chain); }
+
+    ParsedCaBundle(const ParsedCaBundle&) = delete;
+    ParsedCaBundle& operator=(const ParsedCaBundle&) = delete;
 };
 
 struct TlsSession {
@@ -322,7 +392,8 @@ struct TlsSession {
     mbedtls_ctr_drbg_context drbg;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
-    mbedtls_x509_crt cacert;
+    std::shared_ptr<ParsedCaBundle> ca_ref;
+    int fd = -1;
     bool active = false;
 
     TlsSession() {
@@ -330,32 +401,31 @@ struct TlsSession {
         mbedtls_ctr_drbg_init(&drbg);
         mbedtls_ssl_init(&ssl);
         mbedtls_ssl_config_init(&conf);
-        mbedtls_x509_crt_init(&cacert);
     }
 
     ~TlsSession() {
         if (active) {
             mbedtls_ssl_close_notify(&ssl);
         }
-        mbedtls_x509_crt_free(&cacert);
         mbedtls_ssl_free(&ssl);
         mbedtls_ssl_config_free(&conf);
         mbedtls_ctr_drbg_free(&drbg);
         mbedtls_entropy_free(&entropy);
     }
 
-    Status handshake(int& fd,
+    Status handshake(int sock_fd,
                      const std::string& host,
-                     const std::string& ca_pem,
+                     std::shared_ptr<ParsedCaBundle> ca_bundle,
                      bool insecure_skip_verify) {
-        static bool psa_ready = false;
-        if (!psa_ready) {
-            psa_status_t st = psa_crypto_init();
-            if (st != PSA_SUCCESS) {
-                return Status::Err("psa_crypto_init failed: " + std::to_string(static_cast<int>(st)));
-            }
-            psa_ready = true;
+        static std::once_flag psa_once;
+        static psa_status_t psa_rc = PSA_SUCCESS;
+        std::call_once(psa_once, []() { psa_rc = psa_crypto_init(); });
+        if (psa_rc != PSA_SUCCESS) {
+            return Status::Err("psa_crypto_init failed: " + std::to_string(static_cast<int>(psa_rc)));
         }
+
+        fd = sock_fd;
+        ca_ref = std::move(ca_bundle);
 
         const char* pers = "proteus_tls_client";
         int ret = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
@@ -366,13 +436,10 @@ struct TlsSession {
         }
 
         if (!insecure_skip_verify) {
-            if (ca_pem.empty()) {
-                return Status::Err("No CA bundle loaded for HTTPS verification");
-            }
-            ret = mbedtls_x509_crt_parse(
-                &cacert, reinterpret_cast<const unsigned char*>(ca_pem.c_str()), ca_pem.size() + 1);
-            if (ret < 0) {
-                return Status::Err("Failed to parse CA bundle: " + mbedtls_err_str(ret));
+            if (!ca_ref || !ca_ref->valid) {
+                return Status::Err((ca_ref && !ca_ref->parse_err.empty())
+                                       ? ca_ref->parse_err
+                                       : "No CA bundle loaded for HTTPS verification");
             }
         }
 
@@ -384,8 +451,8 @@ struct TlsSession {
 
         mbedtls_ssl_conf_authmode(&conf, insecure_skip_verify ? MBEDTLS_SSL_VERIFY_NONE
                                                               : MBEDTLS_SSL_VERIFY_REQUIRED);
-        if (!insecure_skip_verify) {
-            mbedtls_ssl_conf_ca_chain(&conf, &cacert, nullptr);
+        if (!insecure_skip_verify && ca_ref) {
+            mbedtls_ssl_conf_ca_chain(&conf, &ca_ref->chain, nullptr);
         }
         mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
 
@@ -419,6 +486,25 @@ struct TlsSession {
     }
 };
 
+struct PooledConn {
+    std::string scheme;
+    std::string host;
+    int port = 443;
+    bool insecure = false;
+    int fd = -1;
+    std::unique_ptr<TlsSession> tls;
+    int64_t last_used_ms = 0;
+
+    ~PooledConn() {
+        // Close TLS before closing socket fd so close_notify can flush cleanly.
+        tls.reset();
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+};
+
 static Result<int> connect_tcp(const std::string& host, int port, int timeout_ms) {
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
@@ -441,11 +527,9 @@ static Result<int> connect_tcp(const std::string& host, int port, int timeout_ms
             last_err = errno;
             continue;
         }
-        struct timeval tv {};
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        apply_socket_timeouts(sock, timeout_ms);
+        int one = 1;
+        (void)setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
         if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) {
             break;
@@ -479,7 +563,11 @@ static bool write_all(int fd, TlsSession* tls, const char* data, size_t len, std
                 return false;
             }
         } else {
-            ssize_t n = send(fd, data + sent, len - sent, 0);
+            int flags = 0;
+#ifdef MSG_NOSIGNAL
+            flags |= MSG_NOSIGNAL;
+#endif
+            ssize_t n = send(fd, data + sent, len - sent, flags);
             if (n > 0) {
                 sent += static_cast<size_t>(n);
             } else if (n < 0 && errno == EINTR) {
@@ -602,6 +690,111 @@ static Result<std::string> gunzip_buffer(const std::string& input) {
 
 }  // namespace
 
+struct HttpClient::Impl {
+    static constexpr size_t kMaxPoolSize = 6;
+    static constexpr int64_t kIdleTtlMs = 60000;
+
+    mutable std::mutex ca_mu;
+    std::string ca_pem;
+    mutable std::shared_ptr<ParsedCaBundle> ca_bundle;
+
+    mutable std::mutex pool_mu;
+    mutable std::vector<std::unique_ptr<PooledConn>> pool;
+
+    std::shared_ptr<ParsedCaBundle> get_ca_bundle() const {
+        std::lock_guard<std::mutex> lk(ca_mu);
+        if (ca_bundle) return ca_bundle;
+        auto bundle = std::make_shared<ParsedCaBundle>();
+        if (!ca_pem.empty()) {
+            int ret = mbedtls_x509_crt_parse(
+                &bundle->chain, reinterpret_cast<const unsigned char*>(ca_pem.c_str()),
+                ca_pem.size() + 1);
+            if (ret < 0) {
+                bundle->valid = false;
+                bundle->parse_err = "Failed to parse CA bundle: " + mbedtls_err_str(ret);
+            } else {
+                bundle->valid = true;
+            }
+        }
+        ca_bundle = bundle;
+        return ca_bundle;
+    }
+
+    std::unique_ptr<PooledConn> acquire(const std::string& scheme,
+                                        const std::string& host,
+                                        int port,
+                                        bool insecure) const {
+        int64_t now = monotonic_now_ms();
+        std::lock_guard<std::mutex> lk(pool_mu);
+        for (auto it = pool.begin(); it != pool.end();) {
+            if (now - (*it)->last_used_ms > kIdleTtlMs) {
+                it = pool.erase(it);
+                continue;
+            }
+            if ((*it)->scheme == scheme && (*it)->host == host &&
+                (*it)->port == port && (*it)->insecure == insecure) {
+                auto conn = std::move(*it);
+                pool.erase(it);
+                if (is_socket_alive_idle(conn->fd)) {
+                    return conn;
+                }
+                continue;
+            }
+            ++it;
+        }
+        return nullptr;
+    }
+
+    void release(std::unique_ptr<PooledConn> conn) const {
+        if (!conn || conn->fd < 0) return;
+        conn->last_used_ms = monotonic_now_ms();
+        std::lock_guard<std::mutex> lk(pool_mu);
+        // Evict expired entries first, then oldest if full.
+        int64_t now = conn->last_used_ms;
+        for (auto it = pool.begin(); it != pool.end();) {
+            if (now - (*it)->last_used_ms > kIdleTtlMs) {
+                it = pool.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (pool.size() >= kMaxPoolSize) {
+            pool.erase(pool.begin());
+        }
+        pool.push_back(std::move(conn));
+    }
+};
+
+HttpClient::HttpClient() : impl_(std::make_unique<Impl>()) {
+    static std::once_flag sigpipe_once;
+    std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
+}
+HttpClient::~HttpClient() = default;
+HttpClient::HttpClient(HttpClient&&) noexcept = default;
+HttpClient& HttpClient::operator=(HttpClient&&) noexcept = default;
+
+void HttpClient::set_ca_bundle_pem(std::string pem) {
+    if (!impl_) impl_ = std::make_unique<Impl>();
+    {
+        std::lock_guard<std::mutex> lk(impl_->ca_mu);
+        impl_->ca_pem = std::move(pem);
+        impl_->ca_bundle.reset();  // Parsed lazily once on first HTTPS request
+    }
+    clear_connection_pool();
+}
+
+void HttpClient::clear_connection_pool() const {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->pool_mu);
+    impl_->pool.clear();
+}
+
+size_t HttpClient::pooled_connection_count() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->pool_mu);
+    return impl_->pool.size();
+}
+
 Result<HttpResponseMeta> HttpClient::request_stream(
     const HttpRequest& req,
     const std::function<bool(const HttpResponseMeta&)>& on_headers,
@@ -612,23 +805,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     }
     const ParsedUrl& u = *url_res.value;
 
-    auto sock_res = connect_tcp(u.host, u.port, req.timeout_ms);
-    if (!sock_res.ok()) {
-        return Result<HttpResponseMeta>::Err(sock_res.error->message);
-    }
-    SocketGuard sg{*sock_res.value};
-
-    TlsSession tls;
-    TlsSession* tls_ptr = nullptr;
-    if (u.scheme == "https") {
-        auto hs = tls.handshake(sg.fd, u.host, ca_pem_, req.insecure_skip_verify);
-        if (!hs.ok()) {
-            return Result<HttpResponseMeta>::Err(hs.error->message);
-        }
-        tls_ptr = &tls;
-    }
-
-    // Build HTTP/1.1 request wire payload.
+    // Build HTTP/1.1 request wire payload once (reused if a stale pooled socket triggers retry).
     std::string wire;
     wire.reserve(512 + req.body.size());
     wire += req.method + " " + u.target + " HTTP/1.1\r\n";
@@ -636,14 +813,17 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     bool has_host = false;
     bool has_ua = false;
     bool has_conn = false;
+    bool caller_requested_close = false;
     bool has_cl = false;
     bool has_ae = false;
-    for (const auto& [k, _] : req.headers) {
+    for (const auto& [k, v] : req.headers) {
         std::string lk = to_lower(k);
         if (lk == "host") has_host = true;
         else if (lk == "user-agent") has_ua = true;
-        else if (lk == "connection") has_conn = true;
-        else if (lk == "content-length") has_cl = true;
+        else if (lk == "connection") {
+            has_conn = true;
+            if (to_lower(v).find("close") != std::string::npos) caller_requested_close = true;
+        } else if (lk == "content-length") has_cl = true;
         else if (lk == "accept-encoding") has_ae = true;
     }
 
@@ -656,9 +836,9 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         }
         wire += "\r\n";
     }
-    if (!has_ua) wire += "User-Agent: proteus/0.1.0\r\n";
+    if (!has_ua) wire += "User-Agent: proteus/0.4.0\r\n";
     if (!has_ae) wire += "Accept-Encoding: identity\r\n";
-    if (!has_conn) wire += "Connection: close\r\n";
+    if (!has_conn) wire += "Connection: keep-alive\r\n";
 
     for (const auto& [k, v] : req.headers) {
         wire += k + ": " + v + "\r\n";
@@ -669,28 +849,84 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     wire += "\r\n";
     wire += req.body;
 
-    std::string io_err;
-    if (!write_all(sg.fd, tls_ptr, wire.data(), wire.size(), io_err)) {
-        return Result<HttpResponseMeta>::Err(io_err);
-    }
-
-    // Read until end of HTTP headers (\r\n\r\n).
+    // Try a pooled keep-alive connection first; transparently retry once with a fresh socket if stale.
+    std::unique_ptr<PooledConn> conn;
     std::string header_buf;
     std::string initial_body;
-    char rbuf[8192];
+    char rbuf[16384];
     size_t header_end = std::string::npos;
 
-    while (header_end == std::string::npos) {
-        ssize_t n = read_some(sg.fd, tls_ptr, rbuf, sizeof(rbuf), io_err);
-        if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
-        if (n == 0) {
-            return Result<HttpResponseMeta>::Err("Connection closed before HTTP headers completed");
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reused = false;
+        if (attempt == 0 && impl_ && !caller_requested_close) {
+            conn = impl_->acquire(u.scheme, u.host, u.port, req.insecure_skip_verify);
+            if (conn) {
+                reused = true;
+                apply_socket_timeouts(conn->fd, req.timeout_ms);
+            }
         }
-        header_buf.append(rbuf, static_cast<size_t>(n));
-        header_end = header_buf.find("\r\n\r\n");
-        if (header_buf.size() > 65536 && header_end == std::string::npos) {
-            return Result<HttpResponseMeta>::Err("HTTP response headers exceeded 64 KiB");
+        if (!conn) {
+            auto sock_res = connect_tcp(u.host, u.port, req.timeout_ms);
+            if (!sock_res.ok()) {
+                return Result<HttpResponseMeta>::Err(sock_res.error->message);
+            }
+            conn = std::make_unique<PooledConn>();
+            conn->scheme = u.scheme;
+            conn->host = u.host;
+            conn->port = u.port;
+            conn->insecure = req.insecure_skip_verify;
+            conn->fd = *sock_res.value;
+
+            if (u.scheme == "https") {
+                auto tls = std::make_unique<TlsSession>();
+                auto ca = impl_ ? impl_->get_ca_bundle() : nullptr;
+                auto hs = tls->handshake(conn->fd, u.host, std::move(ca), req.insecure_skip_verify);
+                if (!hs.ok()) {
+                    return Result<HttpResponseMeta>::Err(hs.error->message);
+                }
+                conn->tls = std::move(tls);
+            }
         }
+
+        std::string io_err;
+        if (!write_all(conn->fd, conn->tls.get(), wire.data(), wire.size(), io_err)) {
+            if (reused) {
+                conn.reset();
+                continue;
+            }
+            return Result<HttpResponseMeta>::Err(io_err);
+        }
+
+        header_buf.clear();
+        header_end = std::string::npos;
+        bool stale_eof = false;
+        while (header_end == std::string::npos) {
+            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf), io_err);
+            if (n < 0) {
+                if (reused && header_buf.empty()) {
+                    stale_eof = true;
+                    break;
+                }
+                return Result<HttpResponseMeta>::Err(io_err);
+            }
+            if (n == 0) {
+                if (reused && header_buf.empty()) {
+                    stale_eof = true;
+                    break;
+                }
+                return Result<HttpResponseMeta>::Err("Connection closed before HTTP headers completed");
+            }
+            header_buf.append(rbuf, static_cast<size_t>(n));
+            header_end = header_buf.find("\r\n\r\n");
+            if (header_buf.size() > 65536 && header_end == std::string::npos) {
+                return Result<HttpResponseMeta>::Err("HTTP response headers exceeded 64 KiB");
+            }
+        }
+        if (stale_eof) {
+            conn.reset();
+            continue;
+        }
+        break;
     }
 
     initial_body = header_buf.substr(header_end + 4);
@@ -714,8 +950,17 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         if (!cl.empty()) {
             has_content_length = true;
             content_length = static_cast<size_t>(std::strtoull(cl.c_str(), nullptr, 10));
+        } else if (req.method == "HEAD" || meta.status_code == 204 || meta.status_code == 304) {
+            has_content_length = true;
+            content_length = 0;
         }
     }
+
+    std::string resp_conn = to_lower(meta.get_header("connection"));
+    bool can_keep_alive = impl_ && !caller_requested_close &&
+                          (resp_conn.find("close") == std::string::npos);
+    bool clean_body_end = false;
+    std::string io_err;
 
     if (is_chunked) {
         ChunkedDecoder dec;
@@ -726,7 +971,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             }
         }
         while (!dec.done()) {
-            ssize_t n = read_some(sg.fd, tls_ptr, rbuf, sizeof(rbuf), io_err);
+            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf), io_err);
             if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
             if (n == 0) break;
             if (!dec.feed(std::string_view(rbuf, static_cast<size_t>(n)), on_body_chunk)) {
@@ -734,10 +979,13 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                 return Result<HttpResponseMeta>::Err("Malformed chunked HTTP body");
             }
         }
+        clean_body_end = dec.done() && (dec.leftover() == 0);
     } else {
         size_t total_read = 0;
+        bool extra_bytes = false;
         auto emit = [&](std::string_view sv) -> bool {
             if (has_content_length && total_read + sv.size() > content_length) {
+                extra_bytes = true;
                 sv = sv.substr(0, content_length - total_read);
             }
             total_read += sv.size();
@@ -753,13 +1001,18 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             }
         }
         while (!has_content_length || total_read < content_length) {
-            ssize_t n = read_some(sg.fd, tls_ptr, rbuf, sizeof(rbuf), io_err);
+            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf), io_err);
             if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
             if (n == 0) break;
             if (!emit(std::string_view(rbuf, static_cast<size_t>(n)))) {
                 return Result<HttpResponseMeta>::Ok(std::move(meta));
             }
         }
+        clean_body_end = has_content_length && (total_read == content_length) && !extra_bytes;
+    }
+
+    if (can_keep_alive && clean_body_end) {
+        impl_->release(std::move(conn));
     }
 
     return Result<HttpResponseMeta>::Ok(std::move(meta));

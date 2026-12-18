@@ -157,28 +157,40 @@ static void walk_files_recursive(const std::string& root_abs,
     DIR* dir = opendir(cur_dir.c_str());
     if (!dir) return;
 
-    std::vector<std::string> entries;
+    struct DirEnt {
+        std::string name;
+        unsigned char d_type = DT_UNKNOWN;
+    };
+    std::vector<DirEnt> entries;
     while (struct dirent* ent = readdir(dir)) {
-        std::string name(ent->d_name);
-        if (name == "." || name == "..") continue;
-        entries.push_back(std::move(name));
+        const char* dn = ent->d_name;
+        if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
+        entries.push_back(DirEnt{dn, ent->d_type});
     }
     closedir(dir);
-    std::sort(entries.begin(), entries.end());
+    std::sort(entries.begin(), entries.end(),
+              [](const DirEnt& a, const DirEnt& b) { return a.name < b.name; });
 
-    for (const auto& name : entries) {
+    for (const auto& entry : entries) {
         if (out_rel.size() >= max_files) break;
-        std::string rel = rel_prefix.empty() ? name : (rel_prefix + "/" + name);
+        std::string rel = rel_prefix.empty() ? entry.name : (rel_prefix + "/" + entry.name);
         if (is_ignored_rel(rel, ignore_pats)) continue;
 
-        std::string abs = join_path(root_abs, rel);
-        struct stat st {};
-        if (lstat(abs.c_str(), &st) != 0) continue;
-        if (S_ISLNK(st.st_mode)) continue;
-        if (S_ISDIR(st.st_mode)) {
+        if (entry.d_type == DT_LNK) continue;
+        if (entry.d_type == DT_DIR) {
             walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files);
-        } else if (S_ISREG(st.st_mode)) {
+        } else if (entry.d_type == DT_REG) {
             out_rel.push_back(std::move(rel));
+        } else {
+            std::string abs = join_path(root_abs, rel);
+            struct stat st {};
+            if (lstat(abs.c_str(), &st) != 0) continue;
+            if (S_ISLNK(st.st_mode)) continue;
+            if (S_ISDIR(st.st_mode)) {
+                walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files);
+            } else if (S_ISREG(st.st_mode)) {
+                out_rel.push_back(std::move(rel));
+            }
         }
     }
 }
@@ -852,31 +864,124 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
 
     std::string out;
     int64_t matches = 0;
-    for (const auto& [disp, abs] : targets) {
-        if (matches >= max_results) break;
-        auto raw = OverlayFS::read_raw_file(abs);
-        if (!raw.ok() || looks_binary(*raw.value)) continue;
+    constexpr int64_t kMaxGrepFileBytes = 4 * 1024 * 1024;  // Skip > 4 MiB files
+    std::string line_buf;
 
-        auto lines = split_lines(*raw.value);
-        for (size_t i = 0; i < lines.size(); ++i) {
-            bool hit = false;
-            if (use_regex) {
-                hit = (regexec(&re, lines[i].c_str(), 0, nullptr, 0) == 0);
-            } else {
-                if (ignore_case) {
-                    hit = (to_lower(lines[i]).find(needle) != std::string::npos);
-                } else {
-                    hit = (lines[i].find(needle) != std::string::npos);
+    auto find_icase = [](std::string_view hay, std::string_view ndl_lower) -> bool {
+        if (ndl_lower.empty()) return true;
+        if (ndl_lower.size() > hay.size()) return false;
+        unsigned char first = static_cast<unsigned char>(ndl_lower[0]);
+        size_t limit = hay.size() - ndl_lower.size();
+        for (size_t i = 0; i <= limit; ++i) {
+            if (static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(hay[i]))) != first) {
+                continue;
+            }
+            size_t j = 1;
+            for (; j < ndl_lower.size(); ++j) {
+                if (static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(hay[i + j]))) !=
+                    static_cast<unsigned char>(ndl_lower[j])) {
+                    break;
                 }
             }
+            if (j == ndl_lower.size()) return true;
+        }
+        return false;
+    };
+
+    for (const auto& [disp, abs] : targets) {
+        if (matches >= max_results) break;
+        struct stat fst {};
+        if (stat(abs.c_str(), &fst) != 0 || fst.st_size <= 0 || fst.st_size > kMaxGrepFileBytes) {
+            continue;
+        }
+        auto raw = OverlayFS::read_raw_file(abs);
+        if (!raw.ok() || looks_binary(*raw.value)) continue;
+        const std::string& data = *raw.value;
+
+        // Ultra-fast literal case-sensitive path: whole-buffer memmem() pre-filter + jump-by-hit!
+        if (!use_regex && !ignore_case) {
+            const char* base_ptr = data.data();
+            size_t data_len = data.size();
+            const char* hit_ptr = static_cast<const char*>(
+                memmem(base_ptr, data_len, needle.data(), needle.size()));
+            if (!hit_ptr) continue;  // Zero line allocations for non-matching files!
+
+            size_t cur_pos = 0;
+            size_t cur_line = 1;
+            while (hit_ptr && matches < max_results) {
+                size_t hit_off = static_cast<size_t>(hit_ptr - base_ptr);
+                // Count newlines from cur_pos to hit_off
+                const char* scan = base_ptr + cur_pos;
+                size_t rem = hit_off - cur_pos;
+                while (rem > 0) {
+                    const char* nl = static_cast<const char*>(std::memchr(scan, '\n', rem));
+                    if (!nl) break;
+                    ++cur_line;
+                    size_t step = static_cast<size_t>(nl - scan) + 1;
+                    scan += step;
+                    rem -= step;
+                }
+                size_t line_start = hit_off;
+                while (line_start > 0 && base_ptr[line_start - 1] != '\n') --line_start;
+                const char* nl_end = static_cast<const char*>(
+                    std::memchr(base_ptr + hit_off, '\n', data_len - hit_off));
+                size_t line_end = nl_end ? static_cast<size_t>(nl_end - base_ptr) : data_len;
+                size_t disp_end = line_end;
+                if (disp_end > line_start && base_ptr[disp_end - 1] == '\r') --disp_end;
+
+                out += disp;
+                out.push_back(':');
+                out += std::to_string(cur_line);
+                out += ": ";
+                out.append(base_ptr + line_start, disp_end - line_start);
+                out.push_back('\n');
+                ++matches;
+                if (matches >= max_results) {
+                    out += "...(capped at " + std::to_string(max_results) + " matches)\n";
+                    break;
+                }
+                if (line_end >= data_len) break;
+                cur_pos = line_end + 1;
+                ++cur_line;
+                if (cur_pos >= data_len) break;
+                hit_ptr = static_cast<const char*>(
+                    memmem(base_ptr + cur_pos, data_len - cur_pos, needle.data(), needle.size()));
+            }
+            continue;
+        }
+
+        // Zero-allocation line-by-line scan for case-insensitive literal and regex searches.
+        size_t pos = 0;
+        size_t line_no = 1;
+        while (pos < data.size() && matches < max_results) {
+            size_t nl = data.find('\n', pos);
+            size_t end = (nl == std::string::npos) ? data.size() : nl;
+            size_t disp_end = (end > pos && data[end - 1] == '\r') ? (end - 1) : end;
+            std::string_view lv(data.data() + pos, disp_end - pos);
+
+            bool hit = false;
+            if (use_regex) {
+                line_buf.assign(lv.data(), lv.size());
+                hit = (regexec(&re, line_buf.c_str(), 0, nullptr, 0) == 0);
+            } else {
+                hit = find_icase(lv, needle);
+            }
             if (hit) {
-                out += disp + ":" + std::to_string(i + 1) + ": " + lines[i] + "\n";
+                out += disp;
+                out.push_back(':');
+                out += std::to_string(line_no);
+                out += ": ";
+                out.append(lv.data(), lv.size());
+                out.push_back('\n');
                 ++matches;
                 if (matches >= max_results) {
                     out += "...(capped at " + std::to_string(max_results) + " matches)\n";
                     break;
                 }
             }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+            ++line_no;
         }
     }
 
