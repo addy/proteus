@@ -82,6 +82,7 @@ LIB_SRCS    := \
 	src/net/http_client.cpp \
 	src/store/store.cpp \
 	src/security/permissions.cpp \
+	src/tools/feedback.cpp \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
 	src/mcp/mcp_client.cpp \

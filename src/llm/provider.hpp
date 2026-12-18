@@ -54,6 +54,10 @@ struct Message {
     std::string text;
     std::vector<ToolCall> tool_calls;
     std::vector<ToolResultMessage> tool_results;
+    std::string thinking;
+    std::string thinking_signature;
+    std::vector<std::string> reasoning_items_json;  // OpenAI Responses opaque reasoning items
+    std::string reasoning_model;                    // Model that generated thinking/reasoning
 };
 
 struct CompletionRequest {
@@ -71,11 +75,15 @@ struct CompletionRequest {
     std::string aws_service;
     std::string enterprise_domain;
     std::map<std::string, std::string> extra_headers;
+    std::string reasoning_effort;  // "", "off", "low", "medium", "high", "max"
+    std::string prompt_cache_key;  // Stable session key for OpenAI Responses prompt caching
     Store* store = nullptr;
+    bool enable_prompt_cache = true;
     bool omit_v1_prefix = false;         // Copilot serves /chat/completions and /responses without /v1
     bool anthropic_bearer_auth = false;  // Copilot Anthropic uses Authorization: Bearer
     bool add_copilot_headers = false;    // Adds VS Code Copilot headers + dynamic X-Initiator
     int max_tokens = 4096;
+    int max_retries = 3;
     int timeout_ms = 120000;
     bool insecure_skip_verify = false;
 };
@@ -83,6 +91,8 @@ struct CompletionRequest {
 enum class StreamEventKind {
     TextDelta,
     ReasoningDelta,
+    ThinkingSignatureDelta,
+    ReasoningItem,
     ToolCallStart,
     ToolCallArgDelta,
     ToolCallEnd,

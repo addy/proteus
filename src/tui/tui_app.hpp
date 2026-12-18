@@ -24,6 +24,7 @@ namespace proteus::tui {
 struct TuiContext {
     std::string version = "0.4.0";
     AgentLoop* agent = nullptr;
+    const HttpClient* http = nullptr;
     const OverlayFS* overlay = nullptr;
     Store* store = nullptr;
     PermissionEngine* permissions = nullptr;
@@ -98,10 +99,17 @@ public:
     void open_session_switcher();
     void open_permission_preview(const PermissionRequest& req);
     void open_elicitation_preview(const McpElicitationRequest& req);
+    void open_model_picker();
+    void open_provider_picker();
+    void open_effort_picker();
+    void open_mode_picker();
     void close_modal();
 
     bool sidebar_visible() const { return show_sidebar_; }
     bool has_modal() const { return modal_kind_ != ModalKind::None; }
+    bool has_permission_dock() const { return perm_dock_active_; }
+    bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
+    size_t queued_count() const { return queued_messages_.size(); }
     const std::string& composer_text() const { return composer_; }
     const std::vector<TranscriptItem>& items() const { return items_; }
 
@@ -109,9 +117,23 @@ private:
     enum class ModalKind {
         None,
         SlashPalette,
-        Permission,
         Elicitation,
         SessionSwitcher,
+    };
+
+    enum class PickerKind {
+        None,
+        Model,
+        Provider,
+        Effort,
+        Mode,
+    };
+
+    struct PickerOption {
+        std::string id;
+        std::string label;
+        std::string detail;
+        bool active = false;
     };
 
     struct UiEvent {
@@ -127,6 +149,7 @@ private:
             CompactError,
             RequestPermission,
             RequestElicitation,
+            ModelsLoaded,
         };
         Kind kind = Kind::TextDelta;
         std::string text;
@@ -136,6 +159,8 @@ private:
         int64_t tokens_out = 0;
         size_t compact_before = 0;
         size_t compact_after = 0;
+        uint64_t fetch_gen = 0;
+        std::vector<std::string> models;
     };
 
     struct PendingPermission {
@@ -173,8 +198,10 @@ private:
     void start_turn_worker(std::string prompt);
     void start_compact_worker(std::string focus);
     void join_worker();
+    void join_models_worker();
     void push_ui_event(UiEvent ev);
     void drain_ui_events();
+    void launch_next_queued_turn();
 
     // Slash commands & completions
     std::vector<PaletteEntry> collect_palette_entries() const;
@@ -185,9 +212,11 @@ private:
 
     // Input handlers
     bool handle_modal_event(const InputEvent& ev);
+    bool handle_permission_dock_event(const InputEvent& ev);
+    bool handle_picker_dock_event(const InputEvent& ev);
     bool handle_composer_event(const InputEvent& ev);
     void submit_composer();
-    void resolve_permission(UserApproval choice);
+    void resolve_permission(UserApproval choice, std::string feedback = "");
     void resolve_elicitation(const std::string& action);
 
     // Rendering helpers
@@ -195,9 +224,14 @@ private:
     void draw_transcript(CellBuffer& buf, Rect r);
     void draw_sidebar(CellBuffer& buf, Rect r);
     void draw_composer(CellBuffer& buf, Rect r);
+    void draw_queue_strip(CellBuffer& buf, Rect r);
+    void draw_permission_dock(CellBuffer& buf, Rect r);
+    void draw_picker_dock(CellBuffer& buf, Rect r);
     void draw_autocomplete_popup(CellBuffer& buf, Rect composer_rect);
     void draw_status_bar(CellBuffer& buf, Rect r);
     void draw_modal(CellBuffer& buf, int cols, int rows);
+    int compute_permission_dock_height(int width, int max_h) const;
+    int compute_picker_dock_height(int max_h) const;
 
     void build_transcript_lines(int content_w,
                                 std::vector<StyledLine>& lines_out,
@@ -215,7 +249,7 @@ private:
     int last_cols_ = 100;
     int last_rows_ = 30;
     bool running_ = true;
-    bool show_sidebar_ = true;
+    bool show_sidebar_ = false;
     bool all_expanded_ = false;
     bool follow_tail_ = true;
     int scroll_offset_ = 0;  // lines scrolled UP from bottom when !follow_tail_
@@ -253,10 +287,28 @@ private:
     std::vector<SessionRecord> session_list_;
     int session_selected_ = 0;
 
-    // Permission modal state
+    // Message queueing while streaming
+    std::deque<std::string> queued_messages_;
+    bool steer_requested_ = false;
+
+    // Inline approval dock state (replaces centered permission modal)
+    bool perm_dock_active_ = false;
+    int64_t perm_dock_opened_ms_ = 0;
     PermissionRequest active_perm_req_;
     int perm_selected_ = 0;  // 0=Once, 1=Session, 2=Always, 3=Deny
+    bool perm_deny_typing_ = false;
+    std::string perm_deny_feedback_;
     std::shared_ptr<PendingPermission> pending_perm_;
+
+    // Inline picker dock state (/model, /provider, /effort, /mode)
+    PickerKind picker_kind_ = PickerKind::None;
+    std::string picker_title_;
+    std::string picker_query_;
+    std::string picker_loading_note_;
+    int picker_selected_ = 0;
+    std::vector<PickerOption> picker_options_;
+    std::atomic<uint64_t> models_fetch_gen_{0};
+    std::thread models_worker_;
 
     // Elicitation modal state
     McpElicitationRequest active_elicit_req_;

@@ -1,5 +1,6 @@
 #include "tools/tools.hpp"
 
+#include "llm/provider_auth.hpp"
 #include "yyjson.h"
 
 #include <algorithm>
@@ -281,6 +282,13 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
     for (auto& s : argv_storage) argv.push_back(s.data());
     argv.push_back(nullptr);
 
+    // Build sanitized environment (strips LLM API keys unless listed in PROTEUS_PASS_KEYS).
+    std::vector<std::string> env_storage = build_sanitized_env_storage();
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
     // If opt-in OS sandbox is active on Linux/OpenBSD, fork so we can call pledge/unveil in child.
     if (use_sandbox && os_sandbox_supported()) {
         pid_t pid = fork();
@@ -297,6 +305,7 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
             close(pipefd[1]);
             if (!cwd.empty()) (void)chdir(cwd.c_str());
             (void)apply_child_os_sandbox(cwd, false);
+            environ = envp.data();
             execvp(argv[0], argv.data());
             _exit(127);
         }
@@ -323,7 +332,7 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
         if (!cwd.empty() && getcwd(old_cwd, sizeof(old_cwd)) != nullptr) {
             if (chdir(cwd.c_str()) == 0) changed = true;
         }
-        rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+        rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp.data());
         if (changed) (void)chdir(old_cwd);
     }
 
@@ -471,8 +480,8 @@ std::vector<ToolSpec> builtin_tool_specs() {
     return {
         {
             "read",
-            "Read a text file with line numbers. Supports workspace files and /zip/ bundled assets.",
-            R"JSON({"type":"object","properties":{"path":{"type":"string","description":"File path (relative to workspace or absolute)"},"offset":{"type":"integer","description":"1-based starting line number (default 1)"},"limit":{"type":"integer","description":"Maximum number of lines to read (default 400)"}},"required":["path"]})JSON",
+            "Read a text file with line numbers, or pass outline=true for a declaration outline or symbol='<name>' to read a specific declaration. Supports workspace files and /zip/ bundled assets.",
+            R"JSON({"type":"object","properties":{"path":{"type":"string","description":"File path (relative to workspace or absolute)"},"offset":{"type":"integer","description":"1-based starting line number (default 1)"},"limit":{"type":"integer","description":"Maximum number of lines to read (default 400)"},"outline":{"type":"boolean","description":"Return a compact line-numbered declaration outline instead of full contents (default false)"},"symbol":{"type":"string","description":"Locate and return a specific function/class/struct declaration and its body"}},"required":["path"]})JSON",
         },
         {
             "write",
@@ -551,16 +560,53 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
     return req;
 }
 
+static bool atomic_write_file(const std::string& path,
+                              const std::string& content,
+                              std::string& err_out) {
+    struct stat prev_st {};
+    bool had_prev = (stat(path.c_str(), &prev_st) == 0 && S_ISREG(prev_st.st_mode));
+    std::string tmp_path = path + ".proteus.tmp." + generate_id("w");
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (f) {
+        size_t written = std::fwrite(content.data(), 1, content.size(), f);
+        int fl = std::fflush(f);
+        std::fclose(f);
+        if (written == content.size() && fl == 0) {
+            if (had_prev) chmod(tmp_path.c_str(), prev_st.st_mode & 07777);
+            if (std::rename(tmp_path.c_str(), path.c_str()) == 0) {
+                return true;
+            }
+        }
+        std::remove(tmp_path.c_str());
+    }
+    // Fallback to direct write if atomic rename isn't possible (e.g. symlink or cross-device).
+    FILE* df = std::fopen(path.c_str(), "wb");
+    if (!df) {
+        err_out = "cannot open for write: " + path + " (" + std::strerror(errno) + ")";
+        return false;
+    }
+    size_t written = std::fwrite(content.data(), 1, content.size(), df);
+    std::fclose(df);
+    if (written != content.size()) {
+        err_out = "short write on " + path;
+        return false;
+    }
+    return true;
+}
+
 static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args) {
     std::string raw_path = json_get_str(args, "path");
     if (raw_path.empty()) return {"Error: 'path' is required", true, "", "allow"};
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
     int64_t offset = json_get_i64(args, "offset", 1);
     int64_t limit = json_get_i64(args, "limit", 400);
+    bool outline = json_get_bool(args, "outline", false);
+    std::string symbol = json_get_str(args, "symbol");
     if (offset < 1) offset = 1;
     if (limit < 1) limit = 1;
     if (limit > 2000) limit = 2000;
 
+    FileStamp stamp = stat_file_stamp(path);
     auto content = OverlayFS::read_raw_file(path);
     if (!content.ok()) return {"Error: " + content.error->message, true, "", "allow"};
     if (looks_binary(*content.value)) {
@@ -570,27 +616,60 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     }
 
     auto lines = split_lines(*content.value);
+
+    // Outline & symbol modes never count as full reads for the overwrite guard.
+    if (outline) {
+        return {extract_file_outline(raw_path, lines), false, "", "allow"};
+    }
+    if (!symbol.empty()) {
+        auto sres = extract_file_symbol(raw_path, lines, symbol);
+        if (!sres.ok()) return {"Error: " + sres.error->message, true, "", "allow"};
+        return {std::move(*sres.value), false, "", "allow"};
+    }
+
     size_t start_idx = static_cast<size_t>(offset - 1);
     if (start_idx >= lines.size()) {
+        if (lines.empty() && rt.read_ledger && stamp.valid) {
+            rt.read_ledger->record_read(path, stamp, sha256_hex(*content.value), 1, 0, 0);
+        }
         return {"(EOF: file has " + std::to_string(lines.size()) + " lines)", false, "", "allow"};
     }
     size_t end_idx = std::min(lines.size(), start_idx + static_cast<size_t>(limit));
 
+    if (rt.read_ledger && rt.enable_feedback && stamp.valid &&
+        rt.read_ledger->check_and_mark_repeated_read(path, stamp, start_idx + 1, end_idx)) {
+        std::string note = "Not shown again: lines " + std::to_string(start_idx + 1) + "-" +
+                           std::to_string(end_idx) + " of " + raw_path +
+                           " are already in context and unchanged (call read once more to force re-display).";
+        return {rt.session_tag.empty() ? note : wrap_harness_note(rt.session_tag, "note", note),
+                false, "", "allow"};
+    }
+
     std::string out;
     char lnum[32];
+    size_t shown_end = start_idx;
+    bool truncated = false;
     for (size_t i = start_idx; i < end_idx; ++i) {
         std::snprintf(lnum, sizeof(lnum), "%zu: ", i + 1);
         out += lnum;
         out += lines[i];
         out.push_back('\n');
+        shown_end = i + 1;
         if (out.size() > 49152) {
             out += "...(truncated at 48 KiB)\n";
+            truncated = true;
             break;
         }
     }
-    if (end_idx < lines.size()) {
-        out += "[Showing lines " + std::to_string(start_idx + 1) + "-" + std::to_string(end_idx) +
-               " of " + std::to_string(lines.size()) + "]";
+    if (shown_end < lines.size()) {
+        out += "[Showing lines " + std::to_string(start_idx + 1) + "-" +
+               std::to_string(shown_end) + " of " + std::to_string(lines.size()) + "]";
+    }
+
+    if (rt.read_ledger && stamp.valid) {
+        size_t recorded_end = truncated ? shown_end : end_idx;
+        rt.read_ledger->record_read(path, stamp, sha256_hex(*content.value),
+                                    start_idx + 1, recorded_end, lines.size());
     }
     return {std::move(out), false, "", "allow"};
 }
@@ -601,6 +680,14 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
     std::string content = json_get_str(args, "content");
 
+    // Write-before-read guard protects against accidentally clobbering unread/stale files.
+    if (rt.read_ledger) {
+        auto guard = rt.read_ledger->check_write_allowed(path);
+        if (!guard.ok()) {
+            return {"Error: " + guard.error->message, true, "", "allow"};
+        }
+    }
+
     std::string old_content;
     if (auto prev = OverlayFS::read_raw_file(path); prev.ok()) {
         old_content = std::move(*prev.value);
@@ -609,20 +696,26 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
     auto mk = ensure_parent_dirs(path);
     if (!mk.ok()) return {"Error: " + mk.error->message, true, "", "allow"};
 
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) {
-        return {"Error: cannot open for write: " + path + " (" + std::strerror(errno) + ")",
-                true, "", "allow"};
+    std::string werr;
+    if (!atomic_write_file(path, content, werr)) {
+        return {"Error: " + werr, true, "", "allow"};
     }
-    size_t written = std::fwrite(content.data(), 1, content.size(), f);
-    std::fclose(f);
-    if (written != content.size()) {
-        return {"Error: short write on " + path, true, "", "allow"};
+
+    if (rt.read_ledger) {
+        rt.read_ledger->record_harness_write(path, content);
+    }
+
+    std::string msg = "Wrote " + std::to_string(content.size()) + " bytes to " + raw_path;
+    if (rt.syntax_checker && rt.enable_feedback) {
+        std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path);
+        if (!note.empty()) {
+            msg += "\n" + (rt.session_tag.empty() ? note
+                                                  : wrap_harness_note(rt.session_tag, "note", note));
+        }
     }
 
     std::string diff = make_simple_diff(raw_path, old_content, content);
-    return {"Wrote " + std::to_string(content.size()) + " bytes to " + raw_path, false,
-            std::move(diff), "allow"};
+    return {std::move(msg), false, std::move(diff), "allow"};
 }
 
 static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args) {
@@ -669,19 +762,25 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         count = 1;
     }
 
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) {
-        return {"Error: cannot open for write: " + path, true, "", "allow"};
+    std::string werr;
+    if (!atomic_write_file(path, updated, werr)) {
+        return {"Error: " + werr, true, "", "allow"};
     }
-    size_t written = std::fwrite(updated.data(), 1, updated.size(), f);
-    std::fclose(f);
-    if (written != updated.size()) {
-        return {"Error: short write on " + path, true, "", "allow"};
+
+    if (rt.read_ledger) {
+        rt.read_ledger->record_harness_write(path, updated);
     }
 
     std::string diff = make_simple_diff(raw_path, orig, updated);
-    return {"Replaced " + std::to_string(count) + " occurrence(s) in " + raw_path + "\n" + diff,
-            false, std::move(diff), "allow"};
+    std::string msg = "Replaced " + std::to_string(count) + " occurrence(s) in " + raw_path + "\n" + diff;
+    if (rt.syntax_checker && rt.enable_feedback) {
+        std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path);
+        if (!note.empty()) {
+            msg += "\n" + (rt.session_tag.empty() ? note
+                                                  : wrap_harness_note(rt.session_tag, "note", note));
+        }
+    }
+    return {std::move(msg), false, std::move(diff), "allow"};
 }
 
 static ToolExecutionResult run_glob_tool(const ToolRuntime& rt, yyjson_val* args) {
@@ -847,6 +946,17 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     std::string output;
     char buf[4096];
 
+    auto finish_shell_out = [&](int code, bool was_timeout) -> ToolExecutionResult {
+        std::string cleaned = clean_terminal_output(output);
+        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 10240);
+        if (was_timeout) {
+            return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms\n" +
+                        shaped,
+                    true, "", "allow"};
+        }
+        return {"exit_code: " + std::to_string(code) + "\n" + shaped, code != 0, "", "allow"};
+    };
+
     while (true) {
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
@@ -862,7 +972,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         if (prc > 0) {
             ssize_t n = read(fd, buf, sizeof(buf));
             if (n > 0) {
-                append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 65536);
+                append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 262144);
             } else if (n == 0) {
                 break;
             } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -876,7 +986,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                 while (true) {
                     ssize_t n = read(fd, buf, sizeof(buf));
                     if (n > 0) {
-                        append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 65536);
+                        append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 262144);
                     } else {
                         break;
                     }
@@ -884,8 +994,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                 close(fd);
                 int code = WIFEXITED(status) ? WEXITSTATUS(status)
                                              : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
-                std::string res = "exit_code: " + std::to_string(code) + "\n" + output;
-                return {std::move(res), code != 0, "", "allow"};
+                return finish_shell_out(code, false);
             }
         }
     }
@@ -896,12 +1005,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     int code = WIFEXITED(status) ? WEXITSTATUS(status)
                                  : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 
-    if (timed_out) {
-        return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms\n" + output,
-                true, "", "allow"};
-    }
-    std::string res = "exit_code: " + std::to_string(code) + "\n" + output;
-    return {std::move(res), code != 0, "", "allow"};
+    return finish_shell_out(code, timed_out);
 }
 
 ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,

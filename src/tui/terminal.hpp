@@ -10,42 +10,61 @@
 
 namespace proteus::tui {
 
+enum class ColorMode : uint8_t {
+    Default = 0,  // Inherit terminal's native default fg/bg color
+    Ansi16  = 1,  // Standard 16-color terminal palette (0..15)
+    True    = 2,  // Explicit 24-bit Truecolor RGB
+};
+
 struct Rgb {
     uint8_t r = 0;
     uint8_t g = 0;
     uint8_t b = 0;
+    ColorMode mode = ColorMode::True;
 
-    bool operator==(const Rgb& o) const { return r == o.r && g == o.g && b == o.b; }
+    static constexpr Rgb terminal_default() { return Rgb{0, 0, 0, ColorMode::Default}; }
+    static constexpr Rgb ansi(uint8_t idx) { return Rgb{idx, 0, 0, ColorMode::Ansi16}; }
+
+    bool is_default() const { return mode == ColorMode::Default; }
+
+    bool operator==(const Rgb& o) const {
+        if (mode != o.mode) return false;
+        if (mode == ColorMode::Default) return true;
+        if (mode == ColorMode::Ansi16) return r == o.r;
+        return r == o.r && g == o.g && b == o.b;
+    }
     bool operator!=(const Rgb& o) const { return !(*this == o); }
 };
 
 Rgb blend_rgb(Rgb a, Rgb b, float t);
 bool parse_hex_rgb(std::string_view hex, Rgb& out);
+bool parse_theme_color(std::string_view spec, Rgb& out);
 
 struct Theme {
-    std::string name = "proteus-default";
-    Rgb bg{15, 17, 26};
-    Rgb surface{22, 27, 38};
-    Rgb panel_bg{19, 23, 33};
-    Rgb selection_bg{33, 47, 74};
-    Rgb fg{230, 237, 243};
-    Rgb muted{125, 133, 144};
-    Rgb accent{88, 166, 255};
-    Rgb success{63, 185, 80};
-    Rgb warning{210, 153, 34};
-    Rgb error{248, 81, 73};
-    Rgb border{48, 54, 61};
+    std::string name = "terminal";
+    // Defaults inherit the user's native terminal background/foreground and ANSI 16 palette.
+    Rgb bg = Rgb::terminal_default();
+    Rgb surface = Rgb::terminal_default();
+    Rgb panel_bg = Rgb::terminal_default();
+    Rgb selection_bg = Rgb::terminal_default();
+    Rgb fg = Rgb::terminal_default();
+    Rgb muted = Rgb::ansi(8);
+    Rgb accent = Rgb::ansi(6);
+    Rgb success = Rgb::ansi(2);
+    Rgb warning = Rgb::ansi(3);
+    Rgb error = Rgb::ansi(1);
+    Rgb border = Rgb::ansi(8);
 
     // Syntax & diff highlights
-    Rgb syn_keyword{255, 123, 114};
-    Rgb syn_string{165, 214, 255};
-    Rgb syn_comment{139, 148, 158};
-    Rgb syn_number{121, 192, 255};
-    Rgb syn_type{255, 166, 87};
-    Rgb syn_func{210, 168, 255};
-    Rgb diff_add_bg{18, 43, 28};
-    Rgb diff_del_bg{54, 22, 26};
-    Rgb code_bg{13, 16, 23};
+    Rgb syn_keyword = Rgb::ansi(5);
+    Rgb syn_string = Rgb::ansi(2);
+    Rgb syn_comment = Rgb::ansi(8);
+    Rgb syn_number = Rgb::ansi(3);
+    Rgb syn_type = Rgb::ansi(6);
+    Rgb syn_func = Rgb::ansi(4);
+    Rgb diff_add_bg = Rgb::terminal_default();
+    Rgb diff_del_bg = Rgb::terminal_default();
+    Rgb code_bg = Rgb::terminal_default();
 
     static Theme load(const OverlayFS* overlay = nullptr);
 };
@@ -264,9 +283,10 @@ public:
     TerminalSession(const TerminalSession&) = delete;
     TerminalSession& operator=(const TerminalSession&) = delete;
 
-    Status enter();
+    Status enter(std::string_view title = "proteus");
     void leave();
     bool active() const { return active_; }
+    void set_title(std::string_view title) const;
 
     void query_size(int& cols, int& rows) const;
     void write_all(std::string_view data) const;

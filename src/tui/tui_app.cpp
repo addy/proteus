@@ -1,4 +1,5 @@
 #include "tui/tui_app.hpp"
+#include "llm/provider_auth.hpp"
 
 extern "C" {
 #include "yyjson.h"
@@ -189,10 +190,12 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
 
 TuiApp::~TuiApp() {
     cancel_requested_.store(true);
-    // Unblock any pending modal bridge before joining worker thread
+    models_fetch_gen_.fetch_add(1);
+    // Unblock any pending dock/modal bridges before joining worker threads
     resolve_permission(UserApproval::Deny);
     resolve_elicitation("cancel");
     join_worker();
+    join_models_worker();
 }
 
 void TuiApp::sync_from_session() {
@@ -291,7 +294,7 @@ void TuiApp::add_tool_item(std::string id, std::string name, std::string args, T
 }
 
 int TuiApp::run() {
-    auto st = term_.enter();
+    auto st = term_.enter("proteus");
     if (!st.ok()) {
         std::fprintf(stderr, "TUI error: %s\n", st.error->message.c_str());
         return 1;
@@ -341,9 +344,11 @@ int TuiApp::run() {
     }
 
     cancel_requested_.store(true);
+    models_fetch_gen_.fetch_add(1);
     resolve_permission(UserApproval::Deny);
     resolve_elicitation("cancel");
     join_worker();
+    join_models_worker();
     term_.leave();
     return 0;
 }
@@ -390,7 +395,7 @@ McpElicitationResponse TuiApp::request_elicitation_blocking(const McpElicitation
     return pending->result;
 }
 
-void TuiApp::resolve_permission(UserApproval choice) {
+void TuiApp::resolve_permission(UserApproval choice, std::string feedback) {
     std::shared_ptr<PendingPermission> p;
     {
         std::lock_guard<std::mutex> lk(modal_bridge_mu_);
@@ -400,11 +405,15 @@ void TuiApp::resolve_permission(UserApproval choice) {
         std::lock_guard<std::mutex> lk(p->mu);
         if (!p->answered) {
             p->result.choice = choice;
+            p->result.feedback = std::move(feedback);
             p->answered = true;
         }
         p->cv.notify_all();
     }
-    if (modal_kind_ == ModalKind::Permission) modal_kind_ = ModalKind::None;
+    perm_dock_active_ = false;
+    perm_dock_opened_ms_ = 0;
+    perm_deny_typing_ = false;
+    perm_deny_feedback_.clear();
 }
 
 void TuiApp::resolve_elicitation(const std::string& action) {
@@ -445,6 +454,24 @@ void TuiApp::join_worker() {
         worker_.join();
     }
     busy_.store(false);
+}
+
+void TuiApp::join_models_worker() {
+    if (models_worker_.joinable()) {
+        models_worker_.join();
+    }
+}
+
+void TuiApp::launch_next_queued_turn() {
+    if (queued_messages_.empty() || !ctx_.agent) return;
+    std::string combined;
+    while (!queued_messages_.empty()) {
+        if (!combined.empty()) combined += "\n\n";
+        combined += std::move(queued_messages_.front());
+        queued_messages_.pop_front();
+    }
+    steer_requested_ = false;
+    start_turn_worker(std::move(combined));
 }
 
 void TuiApp::start_turn_worker(std::string prompt) {
@@ -609,12 +636,38 @@ void TuiApp::drain_ui_events() {
                 total_tokens_out_ += ev.tokens_out;
                 busy_.store(false);
                 transient_status_.clear();
+                steer_requested_ = false;
+                if (!queued_messages_.empty()) {
+                    launch_next_queued_turn();
+                }
                 break;
             case UiEvent::Kind::TurnError:
                 for (auto& it : items_) it.running = false;
                 busy_.store(false);
                 transient_status_.clear();
-                add_notice("Error: " + ev.text, true);
+                if (steer_requested_ && !queued_messages_.empty()) {
+                    steer_requested_ = false;
+                    add_notice("Interrupted — steering with queued prompt.");
+                    launch_next_queued_turn();
+                } else {
+                    steer_requested_ = false;
+                    if (ev.text == "Cancelled by user") {
+                        add_notice("Turn cancelled.");
+                    } else {
+                        add_notice("Error: " + ev.text, true);
+                    }
+                    // Restore any unsent queued prompt back to composer so input isn't lost.
+                    if (!queued_messages_.empty() && composer_.empty()) {
+                        std::string restored;
+                        while (!queued_messages_.empty()) {
+                            if (!restored.empty()) restored += "\n\n";
+                            restored += std::move(queued_messages_.front());
+                            queued_messages_.pop_front();
+                        }
+                        composer_ = std::move(restored);
+                        cursor_ = composer_.size();
+                    }
+                }
                 break;
             case UiEvent::Kind::CompactDone:
                 busy_.store(false);
@@ -632,6 +685,7 @@ void TuiApp::drain_ui_events() {
                 std::lock_guard<std::mutex> lk(modal_bridge_mu_);
                 if (pending_perm_) {
                     open_permission_preview(pending_perm_->req);
+                    perm_dock_opened_ms_ = unix_now_ms();
                 }
                 break;
             }
@@ -639,6 +693,39 @@ void TuiApp::drain_ui_events() {
                 std::lock_guard<std::mutex> lk(modal_bridge_mu_);
                 if (pending_elicit_) {
                     open_elicitation_preview(pending_elicit_->req);
+                }
+                break;
+            }
+            case UiEvent::Kind::ModelsLoaded: {
+                if (picker_kind_ == PickerKind::Model &&
+                    ev.fetch_gen == models_fetch_gen_.load()) {
+                    if (!ev.text.empty()) {
+                        picker_loading_note_ = "Model fetch failed: " + ev.text;
+                    } else {
+                        picker_loading_note_.clear();
+                        std::string cur_model = ctx_.agent ? ctx_.agent->config().model : "";
+                        std::vector<PickerOption> opts;
+                        bool saw_cur = false;
+                        for (const auto& m : ev.models) {
+                            bool active = (m == cur_model);
+                            if (active) saw_cur = true;
+                            opts.push_back(PickerOption{m, m, active ? "current" : "", active});
+                        }
+                        if (!cur_model.empty() && !saw_cur) {
+                            opts.insert(opts.begin(),
+                                        PickerOption{cur_model, cur_model, "current", true});
+                        }
+                        if (!opts.empty()) {
+                            picker_options_ = std::move(opts);
+                            picker_selected_ = 0;
+                            for (size_t i = 0; i < picker_options_.size(); ++i) {
+                                if (picker_options_[i].active) {
+                                    picker_selected_ = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -672,7 +759,11 @@ void TuiApp::open_session_switcher() {
 void TuiApp::open_permission_preview(const PermissionRequest& req) {
     active_perm_req_ = req;
     perm_selected_ = 0;
-    modal_kind_ = ModalKind::Permission;
+    perm_deny_typing_ = false;
+    perm_deny_feedback_.clear();
+    perm_dock_opened_ms_ = 0;
+    perm_dock_active_ = true;
+    picker_kind_ = PickerKind::None;
     ac_open_ = false;
 }
 
@@ -684,9 +775,130 @@ void TuiApp::open_elicitation_preview(const McpElicitationRequest& req) {
     ac_open_ = false;
 }
 
+void TuiApp::open_model_picker() {
+    picker_kind_ = PickerKind::Model;
+    picker_title_ = "Select Model";
+    picker_query_.clear();
+    picker_selected_ = 0;
+    picker_options_.clear();
+    picker_loading_note_.clear();
+    ac_open_ = false;
+
+    std::string cur_model = ctx_.agent ? ctx_.agent->config().model : "";
+    if (!cur_model.empty()) {
+        picker_options_.push_back(PickerOption{cur_model, cur_model, "current", true});
+    }
+
+    if (ctx_.http && ctx_.agent && ctx_.overlay) {
+        picker_loading_note_ = "Fetching models…";
+        join_models_worker();
+        uint64_t gen = models_fetch_gen_.fetch_add(1) + 1;
+        auto acfg = ctx_.agent->config();
+        std::string pname = acfg.provider_label();
+        ProviderConfig pcfg;
+        if (auto cfg = ctx_.overlay->load_config(); cfg.ok()) {
+            auto it = cfg.value->providers.find(canonical_provider_name(pname));
+            if (it != cfg.value->providers.end()) pcfg = it->second;
+        }
+        if (!acfg.base_url.empty()) pcfg.base_url = acfg.base_url;
+        if (!acfg.api_key.empty()) pcfg.api_key = acfg.api_key;
+        if (!acfg.aws_profile.empty()) pcfg.aws_profile = acfg.aws_profile;
+        if (!acfg.aws_region.empty()) pcfg.aws_region = acfg.aws_region;
+        if (!acfg.enterprise_domain.empty()) pcfg.enterprise_domain = acfg.enterprise_domain;
+        for (const auto& [k, v] : acfg.extra_headers) pcfg.headers[k] = v;
+
+        models_worker_ = std::thread([this, gen, pname, pcfg, insecure = acfg.insecure_skip_verify]() {
+            auto res = fetch_provider_models(*ctx_.http, ctx_.store, pname, pcfg, insecure);
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::ModelsLoaded;
+            ev.fetch_gen = gen;
+            if (res.ok()) {
+                ev.models = std::move(*res.value);
+            } else {
+                ev.text = res.error->message;
+            }
+            push_ui_event(std::move(ev));
+        });
+    }
+}
+
+void TuiApp::open_provider_picker() {
+    picker_kind_ = PickerKind::Provider;
+    picker_title_ = "Select Provider";
+    picker_query_.clear();
+    picker_loading_note_.clear();
+    picker_options_.clear();
+    picker_selected_ = 0;
+    ac_open_ = false;
+
+    std::string cur_prov = ctx_.agent ? ctx_.agent->config().provider_label() : "";
+    if (ctx_.overlay) {
+        if (auto cfg = ctx_.overlay->load_config(); cfg.ok()) {
+            for (const auto& [name, p] : cfg.value->providers) {
+                bool active = (canonical_provider_name(name) == canonical_provider_name(cur_prov));
+                if (active) picker_selected_ = static_cast<int>(picker_options_.size());
+                picker_options_.push_back(PickerOption{
+                    name, name, p.model.empty() ? p.base_url : p.model, active});
+            }
+        }
+    }
+}
+
+void TuiApp::open_effort_picker() {
+    picker_kind_ = PickerKind::Effort;
+    picker_title_ = "Reasoning Effort";
+    picker_query_.clear();
+    picker_loading_note_.clear();
+    picker_options_.clear();
+    picker_selected_ = 0;
+    ac_open_ = false;
+
+    std::string cur = ctx_.agent ? ctx_.agent->config().reasoning_effort : "";
+    struct Choice { const char* id; const char* desc; };
+    const Choice choices[] = {
+        {"default", "Provider default"},
+        {"off",     "Disable extended thinking / reasoning"},
+        {"low",     "Light reasoning (fast, minimal tokens)"},
+        {"medium",  "Balanced reasoning depth"},
+        {"high",    "Deep reasoning for complex edits & debugging"},
+        {"max",     "Maximum reasoning budget"},
+    };
+    for (const auto& c : choices) {
+        bool active = (cur.empty() && std::string(c.id) == "default") || (cur == c.id);
+        if (active) picker_selected_ = static_cast<int>(picker_options_.size());
+        picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active});
+    }
+}
+
+void TuiApp::open_mode_picker() {
+    picker_kind_ = PickerKind::Mode;
+    picker_title_ = "Approval Mode";
+    picker_query_.clear();
+    picker_loading_note_.clear();
+    picker_options_.clear();
+    picker_selected_ = 0;
+    ac_open_ = false;
+
+    ApprovalMode cur = ctx_.permissions ? ctx_.permissions->mode() : ApprovalMode::Auto;
+    struct Choice { ApprovalMode mode; const char* id; const char* desc; };
+    const Choice choices[] = {
+        {ApprovalMode::Auto, "auto", "Auto-allow workspace reads & safe read-only shell; ask on edits/mutations"},
+        {ApprovalMode::Ask,  "ask",  "Prompt before every shell command, file write/edit, and MCP call"},
+        {ApprovalMode::Yolo, "yolo", "Auto-approve all Ask rules (explicit Deny rules & Deny hooks still block)"},
+    };
+    for (const auto& c : choices) {
+        bool active = (cur == c.mode);
+        if (active) picker_selected_ = static_cast<int>(picker_options_.size());
+        picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active});
+    }
+}
+
 void TuiApp::close_modal() {
-    if (modal_kind_ == ModalKind::Permission) {
+    if (perm_dock_active_) {
         resolve_permission(UserApproval::Deny);
+    } else if (picker_kind_ != PickerKind::None) {
+        picker_kind_ = PickerKind::None;
+        models_fetch_gen_.fetch_add(1);
     } else if (modal_kind_ == ModalKind::Elicitation) {
         resolve_elicitation("cancel");
     } else {
@@ -696,11 +908,15 @@ void TuiApp::close_modal() {
 
 std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
     std::vector<PaletteEntry> out = {
+        {"/model",    "built-in", "Switch active LLM model (fetches provider /models)"},
+        {"/provider", "built-in", "Switch LLM provider (copilot, bedrock-mantle, anthropic, openai, gemini)"},
+        {"/effort",   "built-in", "Set reasoning effort (default, off, low, medium, high, max)"},
+        {"/mode",     "built-in", "Switch approval mode (auto, ask, yolo)"},
         {"/compact",  "built-in", "Summarize older turns (fires PreCompact hooks)"},
         {"/sessions", "built-in", "Resume or switch SQLite session"},
         {"/new",      "built-in", "Start a brand-new SQLite session"},
         {"/sidebar",  "built-in", "Toggle right context sidebar (Ctrl+B)"},
-        {"/expand",   "built-in", "Expand/collapse all tool & reasoning cards (Ctrl+O)"},
+        {"/expand",   "built-in", "Expand/collapse all tool & reasoning rows (Ctrl+O)"},
         {"/skills",   "built-in", "List discovered skills across /zip/, user, project"},
         {"/hooks",    "built-in", "List active JS/TS plugins and shell hooks"},
         {"/mcp",      "built-in", "List configured & connected MCP servers"},
@@ -728,6 +944,82 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
 
     if (name == "/exit" || name == "/quit") {
         running_ = false;
+        return;
+    }
+    if (name == "/model") {
+        if (busy_.load()) {
+            add_notice("Wait for active turn to finish before switching model.", true);
+            return;
+        }
+        if (arg.empty()) {
+            open_model_picker();
+            return;
+        }
+        if (ctx_.agent) {
+            ctx_.agent->set_model(arg);
+            add_notice("Switched model to " + ctx_.agent->config().provider_label() + "/" +
+                       ctx_.agent->config().model);
+        }
+        return;
+    }
+    if (name == "/provider") {
+        if (busy_.load()) {
+            add_notice("Wait for active turn to finish before switching provider.", true);
+            return;
+        }
+        if (arg.empty()) {
+            open_provider_picker();
+            return;
+        }
+        if (ctx_.agent && ctx_.overlay) {
+            auto cfg = ctx_.overlay->load_config();
+            std::string canon = canonical_provider_name(arg);
+            ProviderConfig pcfg;
+            if (cfg.ok()) {
+                if (auto it = cfg.value->providers.find(canon); it != cfg.value->providers.end()) {
+                    pcfg = it->second;
+                } else if (auto it2 = cfg.value->providers.find(arg); it2 != cfg.value->providers.end()) {
+                    pcfg = it2->second;
+                }
+            }
+            ctx_.agent->set_provider(canon, pcfg);
+            add_notice("Switched provider to " + ctx_.agent->config().provider_label() + "/" +
+                       ctx_.agent->config().model);
+        }
+        return;
+    }
+    if (name == "/effort") {
+        if (arg.empty()) {
+            open_effort_picker();
+            return;
+        }
+        std::string lo = to_lower_copy(arg);
+        if (lo != "default" && lo != "none" && lo != "off" && lo != "low" &&
+            lo != "medium" && lo != "high" && lo != "max") {
+            add_notice("Invalid effort '" + arg + "' (use: default, off, low, medium, high, max)", true);
+            return;
+        }
+        if (ctx_.agent) {
+            ctx_.agent->set_reasoning_effort(lo);
+            std::string eff = ctx_.agent->config().reasoning_effort;
+            add_notice("Reasoning effort set to " + (eff.empty() ? std::string("default") : eff));
+        }
+        return;
+    }
+    if (name == "/mode") {
+        if (arg.empty()) {
+            open_mode_picker();
+            return;
+        }
+        auto parsed = parse_approval_mode(arg);
+        if (!parsed.ok()) {
+            add_notice(parsed.error->message, true);
+            return;
+        }
+        if (ctx_.permissions) {
+            ctx_.permissions->set_mode(*parsed.value);
+            add_notice("Approval mode set to " + std::string(approval_mode_name(*parsed.value)));
+        }
         return;
     }
     if (name == "/sidebar") {
@@ -1004,14 +1296,15 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
-    // Global Ctrl+C handling: cancel active turn or exit cleanly
+    // Global Ctrl+C handling: close active dock/modal, cancel active turn, or exit cleanly
     if (ev.kind == InputEvent::Kind::Key && ev.key == KeyCode::Char &&
         (ev.mods & kModCtrl) && ev.text == "c") {
-        if (modal_kind_ != ModalKind::None) {
+        if (perm_dock_active_ || picker_kind_ != PickerKind::None || modal_kind_ != ModalKind::None) {
             close_modal();
             return true;
         }
         if (busy_.load()) {
+            steer_requested_ = false;
             cancel_requested_.store(true);
             transient_status_ = "Cancelling…";
             return true;
@@ -1031,7 +1324,7 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return handle_modal_event(ev);
     }
 
-    // Mouse scroll & card click inside transcript
+    // Mouse scroll & card click inside transcript — works EVEN while inline approval/picker dock is open!
     if (ev.kind == InputEvent::Kind::Mouse) {
         if (ev.mouse_kind == MouseKind::WheelUp) {
             follow_tail_ = false;
@@ -1056,7 +1349,31 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
-    // Global TUI shortcuts when no modal is open
+    // Transcript PageUp/PageDown / Alt+Up/Down also work while inline docks are active!
+    if (ev.kind == InputEvent::Kind::Key) {
+        if (ev.key == KeyCode::PageUp || (ev.key == KeyCode::Up && (ev.mods & kModAlt))) {
+            follow_tail_ = false;
+            int step = (ev.key == KeyCode::PageUp) ? std::max(3, last_transcript_h_ - 2) : 2;
+            int max_scroll = std::max(0, last_total_lines_ - last_transcript_h_);
+            scroll_offset_ = std::min(max_scroll, scroll_offset_ + step);
+            return true;
+        }
+        if (ev.key == KeyCode::PageDown || (ev.key == KeyCode::Down && (ev.mods & kModAlt))) {
+            int step = (ev.key == KeyCode::PageDown) ? std::max(3, last_transcript_h_ - 2) : 2;
+            scroll_offset_ = std::max(0, scroll_offset_ - step);
+            if (scroll_offset_ == 0) follow_tail_ = true;
+            return true;
+        }
+    }
+
+    if (perm_dock_active_) {
+        return handle_permission_dock_event(ev);
+    }
+    if (picker_kind_ != PickerKind::None) {
+        return handle_picker_dock_event(ev);
+    }
+
+    // Global TUI shortcuts when composer is active
     if (ev.kind == InputEvent::Kind::Key) {
         if (ev.key == KeyCode::Char && (ev.mods & kModCtrl)) {
             if (ev.text == "b") {
@@ -1071,19 +1388,21 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 execute_slash_command("/expand");
                 return true;
             }
-        }
-        if (ev.key == KeyCode::PageUp || (ev.key == KeyCode::Up && (ev.mods & kModAlt))) {
-            follow_tail_ = false;
-            int step = (ev.key == KeyCode::PageUp) ? std::max(3, last_transcript_h_ - 2) : 2;
-            int max_scroll = std::max(0, last_total_lines_ - last_transcript_h_);
-            scroll_offset_ = std::min(max_scroll, scroll_offset_ + step);
-            return true;
-        }
-        if (ev.key == KeyCode::PageDown || (ev.key == KeyCode::Down && (ev.mods & kModAlt))) {
-            int step = (ev.key == KeyCode::PageDown) ? std::max(3, last_transcript_h_ - 2) : 2;
-            scroll_offset_ = std::max(0, scroll_offset_ - step);
-            if (scroll_offset_ == 0) follow_tail_ = true;
-            return true;
+            if (ev.text == "s" && busy_.load()) {
+                std::string draft = trim(composer_);
+                if (!draft.empty()) {
+                    queued_messages_.push_back(std::move(draft));
+                    composer_.clear();
+                    cursor_ = 0;
+                    ac_open_ = false;
+                }
+                if (!queued_messages_.empty()) {
+                    steer_requested_ = true;
+                    cancel_requested_.store(true);
+                    transient_status_ = "Steering…";
+                }
+                return true;
+            }
         }
         if (ev.key == KeyCode::Escape) {
             if (ac_open_) {
@@ -1091,6 +1410,7 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 return true;
             }
             if (busy_.load()) {
+                steer_requested_ = false;
                 cancel_requested_.store(true);
                 transient_status_ = "Cancelling…";
                 return true;
@@ -1185,39 +1505,6 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
         return true;
     }
 
-    if (modal_kind_ == ModalKind::Permission) {
-        if (ev.key == KeyCode::Escape) {
-            resolve_permission(UserApproval::Deny);
-            return true;
-        }
-        if (ev.key == KeyCode::Left || ev.key == KeyCode::BackTab) {
-            perm_selected_ = (perm_selected_ + 3) % 4;
-            return true;
-        }
-        if (ev.key == KeyCode::Right || ev.key == KeyCode::Tab) {
-            perm_selected_ = (perm_selected_ + 1) % 4;
-            return true;
-        }
-        if (ev.key == KeyCode::Enter) {
-            constexpr UserApproval kMap[4] = {
-                UserApproval::AllowOnce,
-                UserApproval::AllowSession,
-                UserApproval::AllowAlways,
-                UserApproval::Deny,
-            };
-            resolve_permission(kMap[std::clamp(perm_selected_, 0, 3)]);
-            return true;
-        }
-        if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
-            std::string lo = to_lower_copy(ev.text);
-            if (lo == "y") resolve_permission(UserApproval::AllowOnce);
-            else if (lo == "s") resolve_permission(UserApproval::AllowSession);
-            else if (lo == "a") resolve_permission(UserApproval::AllowAlways);
-            else if (lo == "n") resolve_permission(UserApproval::Deny);
-        }
-        return true;
-    }
-
     if (modal_kind_ == ModalKind::Elicitation) {
         if (ev.key == KeyCode::Escape) {
             resolve_elicitation("cancel");
@@ -1290,6 +1577,144 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
             f.value += ev.text;
             return true;
         }
+    }
+    return true;
+}
+
+bool TuiApp::handle_permission_dock_event(const InputEvent& ev) {
+    if (ev.kind != InputEvent::Kind::Key && ev.kind != InputEvent::Kind::Paste) return true;
+
+    // Optional deny-feedback typing mode ("No, tell Proteus what to do instead")
+    if (perm_deny_typing_) {
+        if (ev.kind == InputEvent::Kind::Paste) {
+            std::string clean = ev.text;
+            for (char& c : clean) {
+                if (c == '\n' || c == '\r') c = ' ';
+            }
+            perm_deny_feedback_ += clean;
+            return true;
+        }
+        if (ev.key == KeyCode::Escape) {
+            perm_deny_typing_ = false;
+            perm_deny_feedback_.clear();
+            return true;
+        }
+        if (ev.key == KeyCode::Enter) {
+            resolve_permission(UserApproval::Deny, trim(perm_deny_feedback_));
+            return true;
+        }
+        if (ev.key == KeyCode::Backspace && !perm_deny_feedback_.empty()) {
+            perm_deny_feedback_.resize(
+                prev_grapheme_offset(perm_deny_feedback_, perm_deny_feedback_.size()));
+            return true;
+        }
+        if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
+            perm_deny_feedback_ += ev.text;
+            return true;
+        }
+        return true;
+    }
+
+    if (ev.kind != InputEvent::Kind::Key) return true;
+
+    if (ev.key == KeyCode::Escape) {
+        resolve_permission(UserApproval::Deny);
+        return true;
+    }
+    if (ev.key == KeyCode::Up || ev.key == KeyCode::Left || ev.key == KeyCode::BackTab) {
+        perm_selected_ = (perm_selected_ + 3) % 4;
+        return true;
+    }
+    if (ev.key == KeyCode::Down || ev.key == KeyCode::Right || ev.key == KeyCode::Tab) {
+        perm_selected_ = (perm_selected_ + 1) % 4;
+        return true;
+    }
+    if (ev.key == KeyCode::Enter) {
+        // Short guard against accidental buffered Enter immediately after dock appears.
+        if (perm_dock_opened_ms_ > 0 && (unix_now_ms() - perm_dock_opened_ms_) < 250) {
+            return true;
+        }
+        if (perm_selected_ == 3) {
+            perm_deny_typing_ = true;
+            perm_deny_feedback_.clear();
+            return true;
+        }
+        constexpr UserApproval kMap[4] = {
+            UserApproval::AllowOnce,
+            UserApproval::AllowSession,
+            UserApproval::AllowAlways,
+            UserApproval::Deny,
+        };
+        resolve_permission(kMap[std::clamp(perm_selected_, 0, 3)]);
+        return true;
+    }
+    if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
+        std::string lo = to_lower_copy(ev.text);
+        if (lo == "1" || lo == "y") resolve_permission(UserApproval::AllowOnce);
+        else if (lo == "2" || lo == "s") resolve_permission(UserApproval::AllowSession);
+        else if (lo == "3" || lo == "a") resolve_permission(UserApproval::AllowAlways);
+        else if (lo == "n") resolve_permission(UserApproval::Deny);
+        else if (lo == "4") {
+            perm_selected_ = 3;
+            perm_deny_typing_ = true;
+            perm_deny_feedback_.clear();
+        }
+    }
+    return true;
+}
+
+bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
+    if (ev.kind != InputEvent::Kind::Key) return true;
+
+    std::vector<PickerOption> filtered;
+    for (const auto& o : picker_options_) {
+        if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) {
+            filtered.push_back(o);
+        }
+    }
+
+    if (ev.key == KeyCode::Escape) {
+        picker_kind_ = PickerKind::None;
+        models_fetch_gen_.fetch_add(1);
+        return true;
+    }
+    if (ev.key == KeyCode::Up && !filtered.empty()) {
+        picker_selected_ = (picker_selected_ + static_cast<int>(filtered.size()) - 1) %
+                           static_cast<int>(filtered.size());
+        return true;
+    }
+    if (ev.key == KeyCode::Down && !filtered.empty()) {
+        picker_selected_ = (picker_selected_ + 1) % static_cast<int>(filtered.size());
+        return true;
+    }
+    if (ev.key == KeyCode::Backspace && !picker_query_.empty()) {
+        picker_query_.resize(prev_grapheme_offset(picker_query_, picker_query_.size()));
+        picker_selected_ = 0;
+        return true;
+    }
+    if (ev.key == KeyCode::Enter) {
+        PickerKind kind = picker_kind_;
+        picker_kind_ = PickerKind::None;
+        models_fetch_gen_.fetch_add(1);
+        if (!filtered.empty()) {
+            int idx = std::clamp(picker_selected_, 0, static_cast<int>(filtered.size()) - 1);
+            const std::string chosen = filtered[static_cast<size_t>(idx)].id;
+            if (kind == PickerKind::Model) {
+                execute_slash_command("/model " + chosen);
+            } else if (kind == PickerKind::Provider) {
+                execute_slash_command("/provider " + chosen);
+            } else if (kind == PickerKind::Effort) {
+                execute_slash_command("/effort " + chosen);
+            } else if (kind == PickerKind::Mode) {
+                execute_slash_command("/mode " + chosen);
+            }
+        }
+        return true;
+    }
+    if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
+        picker_query_ += ev.text;
+        picker_selected_ = 0;
+        return true;
     }
     return true;
 }
@@ -1410,6 +1835,12 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         return true;
     }
     if (ev.key == KeyCode::Up) {
+        if (composer_.empty() && !queued_messages_.empty()) {
+            composer_ = std::move(queued_messages_.back());
+            queued_messages_.pop_back();
+            cursor_ = composer_.size();
+            return true;
+        }
         auto lay = layout_composer(composer_, cursor_);
         if (lay.cur_line > 0) {
             size_t target_line = static_cast<size_t>(lay.cur_line - 1);
@@ -1467,7 +1898,7 @@ void TuiApp::submit_composer() {
         return;
     }
     if (busy_.load()) {
-        add_notice("Agent is currently busy — press Esc or Ctrl+C to cancel first.", true);
+        queued_messages_.push_back(std::move(text));
         return;
     }
     if (!ctx_.agent) {
@@ -1481,6 +1912,37 @@ void TuiApp::submit_composer() {
 // Frame Layout & Painting
 // ---------------------------------------------------------------------------
 
+int TuiApp::compute_permission_dock_height(int width, int max_h) const {
+    if (perm_deny_typing_) {
+        // top rule + header + prompt + input + bottom rule
+        return std::min(max_h, 6);
+    }
+    int base = 7;  // top rule + header + 4 options + bottom rule
+    if (!active_perm_req_.summary.empty()) ++base;
+    int preview_lines = 0;
+    if (!active_perm_req_.details.empty()) {
+        std::string safe = sanitize_terminal_preview(active_perm_req_.details);
+        int inner_w = std::max(10, width - 4);
+        bool looks_diff = safe.find("@@") != std::string::npos || safe.starts_with("---");
+        auto dlines = looks_diff
+                          ? render_unified_diff(safe, inner_w, theme_)
+                          : render_plain_wrapped(safe, inner_w, make_style(theme_.fg, theme_.code_bg),
+                                                 true, theme_.code_bg);
+        preview_lines = std::min<int>(static_cast<int>(dlines.size()), 6);
+    }
+    return std::clamp(base + preview_lines, 7, std::max(7, max_h));
+}
+
+int TuiApp::compute_picker_dock_height(int max_h) const {
+    int count = 0;
+    for (const auto& o : picker_options_) {
+        if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) ++count;
+    }
+    int list_h = std::clamp(count, 1, 8);
+    // top rule + header/filter + list + footer + bottom rule
+    return std::clamp(list_h + 4, 5, std::max(5, max_h));
+}
+
 void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     last_cols_ = cols;
     last_rows_ = rows;
@@ -1493,38 +1955,65 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
         return;
     }
 
-    // Dynamic composer height (3..8 rows including border)
-    auto clay = layout_composer(composer_, cursor_);
-    int comp_inner_h = std::clamp(static_cast<int>(clay.lines.size()), 1, 6);
-    int comp_h = std::min(comp_inner_h + 2, std::max(3, rows / 3));
-
     int header_h = 1;
     int status_h = 1;
-    int body_y = header_h;
-    int body_h = std::max(1, rows - header_h - comp_h - status_h);
-
     bool effective_sidebar = show_sidebar_ && cols >= 92;
     int sidebar_w = effective_sidebar ? std::min(34, std::max(26, cols / 4)) : 0;
     int main_w = cols - sidebar_w;
+
+    int max_dock_h = std::max(5, (rows - header_h - status_h) * 2 / 3);
+    int queue_h = (!perm_dock_active_ && picker_kind_ == PickerKind::None &&
+                   !queued_messages_.empty())
+                      ? 1
+                      : 0;
+
+    int dock_h = 3;
+    if (perm_dock_active_) {
+        dock_h = compute_permission_dock_height(main_w, std::min(max_dock_h, 16));
+    } else if (picker_kind_ != PickerKind::None) {
+        dock_h = compute_picker_dock_height(std::min(max_dock_h, 13));
+    } else {
+        auto clay = layout_composer(composer_, cursor_);
+        int comp_inner_h = std::clamp(static_cast<int>(clay.lines.size()), 1, 6);
+        dock_h = std::min(comp_inner_h + 2, std::max(3, rows / 3));
+    }
+
+    int body_y = header_h;
+    int body_h = std::max(1, rows - header_h - queue_h - dock_h - status_h);
 
     draw_header(buf, Rect{0, 0, cols, header_h});
     draw_transcript(buf, Rect{0, body_y, main_w, body_h});
     if (effective_sidebar) {
         draw_sidebar(buf, Rect{main_w, body_y, sidebar_w, body_h});
     }
-    Rect composer_rect{0, body_y + body_h, main_w, comp_h};
-    // If sidebar is open, fill composer-aligned bottom of sidebar seamlessly
+
+    int bottom_y = body_y + body_h;
     if (effective_sidebar) {
-        buf.fill_rect(Rect{main_w, body_y + body_h, sidebar_w, comp_h},
+        buf.fill_rect(Rect{main_w, bottom_y, sidebar_w, queue_h + dock_h},
                       make_style(theme_.fg, theme_.panel_bg));
-        buf.draw_vline(main_w, body_y + body_h, comp_h,
+        buf.draw_vline(main_w, bottom_y, queue_h + dock_h,
                        make_style(theme_.border, theme_.panel_bg));
     }
-    draw_composer(buf, composer_rect);
+
+    if (queue_h > 0) {
+        draw_queue_strip(buf, Rect{0, bottom_y, main_w, queue_h});
+        bottom_y += queue_h;
+    }
+
+    Rect dock_rect{0, bottom_y, main_w, dock_h};
+    if (perm_dock_active_) {
+        draw_permission_dock(buf, dock_rect);
+    } else if (picker_kind_ != PickerKind::None) {
+        draw_picker_dock(buf, dock_rect);
+    } else {
+        draw_composer(buf, dock_rect);
+    }
+
     draw_status_bar(buf, Rect{0, rows - 1, cols, status_h});
 
-    if (ac_open_ && modal_kind_ == ModalKind::None) {
-        draw_autocomplete_popup(buf, composer_rect);
+    if (ac_open_ && modal_kind_ == ModalKind::None && !perm_dock_active_ &&
+        picker_kind_ == PickerKind::None) {
+        draw_autocomplete_popup(buf, dock_rect);
     }
     if (modal_kind_ != ModalKind::None) {
         draw_modal(buf, cols, rows);
@@ -1536,25 +2025,29 @@ void TuiApp::draw_header(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, bg);
 
     int x = r.x + 1;
-    x += buf.put_text(x, r.y, r.w - 2, "◆ PROTEUS", make_style(theme_.accent, theme_.panel_bg, kAttrBold));
+    x += buf.put_text(x, r.y, r.w - 2, "◆ proteus", make_style(theme_.accent, theme_.panel_bg, kAttrBold));
     x += buf.put_text(x, r.y, r.w - x, " " + ctx_.version, make_style(theme_.muted, theme_.panel_bg));
 
     if (ctx_.agent) {
         std::string prov = ctx_.agent->config().provider_label() +
                            "/" + ctx_.agent->config().model;
-        x += buf.put_text(x, r.y, r.w - x, "  │  ", make_style(theme_.border, theme_.panel_bg));
-        x += buf.put_text(x, r.y, r.w - x, truncate_display(prov, 34),
+        x += buf.put_text(x, r.y, r.w - x, "  ·  ", make_style(theme_.border, theme_.panel_bg));
+        x += buf.put_text(x, r.y, r.w - x, truncate_display(prov, 36),
                           make_style(theme_.fg, theme_.panel_bg));
-
-        if (!ctx_.agent->session_id().empty()) {
-            std::string sid = ctx_.agent->session_id();
-            if (sid.size() > 14) sid = sid.substr(0, 14);
-            x += buf.put_text(x, r.y, r.w - x, "  ", bg);
-            x += buf.put_text(x, r.y, r.w - x, sid, make_style(theme_.muted, theme_.panel_bg));
+        if (!ctx_.agent->config().reasoning_effort.empty()) {
+            x += buf.put_text(x, r.y, r.w - x,
+                              " [" + ctx_.agent->config().reasoning_effort + "]",
+                              make_style(theme_.accent, theme_.panel_bg));
+        }
+        std::string ws = basename_of(ctx_.agent->config().workspace_dir);
+        if (!ws.empty()) {
+            x += buf.put_text(x, r.y, r.w - x, "  ·  ", make_style(theme_.border, theme_.panel_bg));
+            x += buf.put_text(x, r.y, r.w - x, truncate_display(ws, 20),
+                              make_style(theme_.muted, theme_.panel_bg));
         }
     }
 
-    // Right side: spinner + tokens + quick keys
+    // Right side: spinner + tokens + concise hints
     std::string right;
     if (busy_.load()) {
         right += std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " ";
@@ -1562,7 +2055,7 @@ void TuiApp::draw_header(CellBuffer& buf, Rect r) {
     if (total_tokens_in_ > 0 || total_tokens_out_ > 0) {
         right += "↑" + format_tokens(total_tokens_in_) + " ↓" + format_tokens(total_tokens_out_) + "  ";
     }
-    right += "^B sidebar  ^P palette  ^O cards";
+    right += "^P cmds  ^B sidebar";
 
     int rw = display_width(right);
     if (r.w - rw - 1 > x + 1) {
@@ -1584,64 +2077,54 @@ void TuiApp::build_transcript_lines(int content_w,
 
     for (size_t idx = 0; idx < items_.size(); ++idx) {
         const auto& it = items_[idx];
+        bool next_is_tool = (idx + 1 < items_.size() &&
+                             items_[idx + 1].kind == TranscriptItem::Kind::ToolCard);
 
+        // Claude Code-style user prompt: subtle surface band (or bold accent prompt on native terminal bg)
         if (it.kind == TranscriptItem::Kind::User) {
-            StyledLine hdr;
-            hdr.has_line_bg = true;
-            hdr.line_bg = theme_.surface;
-            hdr.spans.push_back(StyledSpan{"┃ ", make_style(theme_.accent, theme_.surface, kAttrBold)});
-            hdr.spans.push_back(StyledSpan{"You", make_style(theme_.accent, theme_.surface, kAttrBold)});
-            out.push_back(std::move(hdr));
-
-            auto body = render_plain_wrapped(it.text, std::max(4, content_w - 2),
-                                             make_style(theme_.fg, theme_.surface), true, theme_.surface);
-            for (auto& bl : body) {
+            uint8_t user_attr = theme_.surface.is_default() ? kAttrBold : kAttrNone;
+            auto body = render_plain_wrapped(it.text, std::max(4, content_w - 3),
+                                             make_style(theme_.fg, theme_.surface, user_attr),
+                                             true, theme_.surface);
+            if (body.empty()) body.push_back(StyledLine{});
+            for (size_t k = 0; k < body.size(); ++k) {
                 StyledLine row;
                 row.has_line_bg = true;
                 row.line_bg = theme_.surface;
-                row.spans.push_back(StyledSpan{"┃ ", make_style(theme_.accent, theme_.surface)});
-                for (auto& sp : bl.spans) row.spans.push_back(std::move(sp));
+                if (k == 0) {
+                    row.spans.push_back(StyledSpan{" ❯ ", make_style(theme_.accent, theme_.surface, kAttrBold)});
+                } else {
+                    row.spans.push_back(StyledSpan{"   ", make_style(theme_.accent, theme_.surface)});
+                }
+                for (auto& sp : body[k].spans) row.spans.push_back(std::move(sp));
                 out.push_back(std::move(row));
             }
             blank_line();
             continue;
         }
 
+        // Claude Code-style assistant message: clean `● ` inline on prose, compact expandable thought
         if (it.kind == TranscriptItem::Kind::Assistant) {
-            StyledLine hdr;
-            hdr.has_line_bg = true;
-            hdr.line_bg = theme_.bg;
-            std::string icon = it.running
-                                   ? std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " "
-                                   : "◆ ";
-            hdr.spans.push_back(StyledSpan{icon, make_style(theme_.success, theme_.bg, kAttrBold)});
-            hdr.spans.push_back(StyledSpan{"Proteus", make_style(theme_.fg, theme_.bg, kAttrBold)});
-            if (it.running) {
-                hdr.spans.push_back(StyledSpan{"  streaming…", make_style(theme_.muted, theme_.bg, kAttrItalic)});
-            }
-            out.push_back(std::move(hdr));
-
-            // Collapsible dimmed reasoning block
             if (!it.reasoning.empty()) {
                 card_line_idx_out.push_back(static_cast<int>(out.size()));
                 card_item_idx_out.push_back(idx);
                 StyledLine rh;
                 rh.has_line_bg = true;
-                rh.line_bg = theme_.panel_bg;
-                rh.spans.push_back(StyledSpan{it.expanded ? "▾ " : "▸ ", make_style(theme_.muted, theme_.panel_bg)});
-                rh.spans.push_back(StyledSpan{"Reasoning", make_style(theme_.muted, theme_.panel_bg, kAttrItalic)});
+                rh.line_bg = theme_.bg;
+                rh.spans.push_back(StyledSpan{it.expanded ? "▾ " : "▸ ", make_style(theme_.muted, theme_.bg)});
+                rh.spans.push_back(StyledSpan{"thought", make_style(theme_.muted, theme_.bg, kAttrItalic)});
                 rh.spans.push_back(StyledSpan{" (" + std::to_string(it.reasoning.size()) + " chars)",
-                                              make_style(theme_.border, theme_.panel_bg)});
+                                              make_style(theme_.border, theme_.bg)});
                 out.push_back(std::move(rh));
                 if (it.expanded) {
-                    auto rlines = render_plain_wrapped(it.reasoning, std::max(4, content_w - 2),
-                                                       make_style(theme_.muted, theme_.panel_bg, kAttrItalic),
-                                                       true, theme_.panel_bg);
+                    auto rlines = render_plain_wrapped(it.reasoning, std::max(4, content_w - 3),
+                                                       make_style(theme_.muted, theme_.bg, kAttrItalic),
+                                                       true, theme_.bg);
                     for (auto& rl : rlines) {
                         StyledLine row;
                         row.has_line_bg = true;
-                        row.line_bg = theme_.panel_bg;
-                        row.spans.push_back(StyledSpan{"│ ", make_style(theme_.border, theme_.panel_bg)});
+                        row.line_bg = theme_.bg;
+                        row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.bg)});
                         for (auto& sp : rl.spans) row.spans.push_back(std::move(sp));
                         out.push_back(std::move(row));
                     }
@@ -1649,42 +2132,75 @@ void TuiApp::build_transcript_lines(int content_w,
             }
 
             if (!it.text.empty()) {
-                auto md = render_markdown(it.text, content_w, theme_, theme_.bg);
-                for (auto& ml : md) out.push_back(std::move(ml));
+                auto md = render_markdown(it.text, std::max(6, content_w - 2), theme_, theme_.bg);
+                std::string lead = it.running
+                                       ? std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " "
+                                       : "● ";
+                Rgb lead_col = it.running ? theme_.accent : theme_.success;
+                for (size_t k = 0; k < md.size(); ++k) {
+                    StyledLine row;
+                    row.has_line_bg = md[k].has_line_bg;
+                    row.line_bg = md[k].line_bg;
+                    if (k == 0) {
+                        row.spans.push_back(StyledSpan{lead, make_style(lead_col, row.line_bg, kAttrBold)});
+                    } else {
+                        row.spans.push_back(StyledSpan{"  ", make_style(theme_.fg, row.line_bg)});
+                    }
+                    for (auto& sp : md[k].spans) row.spans.push_back(std::move(sp));
+                    out.push_back(std::move(row));
+                }
+            } else if (it.running && it.reasoning.empty()) {
+                StyledLine waiting;
+                waiting.has_line_bg = true;
+                waiting.line_bg = theme_.bg;
+                waiting.spans.push_back(StyledSpan{
+                    std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " ",
+                    make_style(theme_.accent, theme_.bg, kAttrBold)});
+                waiting.spans.push_back(StyledSpan{"Thinking…", make_style(theme_.muted, theme_.bg, kAttrItalic)});
+                out.push_back(std::move(waiting));
             }
             blank_line();
             continue;
         }
 
+        // Clean single-line Claude Code-style tool call row (click or Ctrl+O to expand)
         if (it.kind == TranscriptItem::Kind::ToolCard) {
             card_line_idx_out.push_back(static_cast<int>(out.size()));
             card_item_idx_out.push_back(idx);
 
-            Rgb badge_col = it.running ? theme_.warning : (it.is_error ? theme_.error : theme_.success);
-            std::string badge = it.running
-                                    ? std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " RUN"
-                                    : (it.is_error ? "✖ ERR" : "✔ OK");
-            std::string kind_icon = "⚙ ";
-            if (it.tool_name == "code_exec") kind_icon = "⚡ ";
-            else if (it.tool_name == "subagent") kind_icon = "◈ ";
-            else if (it.tool_name.starts_with("mcp__") || it.tool_name == "mcp_read_resource") kind_icon = "🔌 ";
+            Rgb dot_col = it.running ? theme_.warning : (it.is_error ? theme_.error : theme_.success);
+            std::string glyph = it.running
+                                    ? std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " "
+                                    : (it.tool_name == "code_exec" ? "⚡ "
+                                       : (it.tool_name == "subagent" ? "◈ " : "● "));
+            if (!it.running && it.tool_name == "code_exec" && !it.is_error) {
+                dot_col = theme_.accent;
+            }
 
             std::string arg_sum = summarize_tool_args(it.tool_name, it.tool_args);
-            int max_sum = std::max(8, content_w - display_width(it.tool_name) - 18);
+            int max_sum = std::max(8, content_w - display_width(it.tool_name) - 12);
 
             StyledLine hdr;
             hdr.has_line_bg = true;
-            hdr.line_bg = theme_.surface;
-            hdr.spans.push_back(StyledSpan{it.expanded ? "╭▾ " : "├─▸ ", make_style(theme_.border, theme_.surface)});
-            hdr.spans.push_back(StyledSpan{kind_icon + it.tool_name, make_style(theme_.accent, theme_.surface, kAttrBold)});
-            hdr.spans.push_back(StyledSpan{"  " + truncate_display(arg_sum, max_sum),
-                                           make_style(theme_.muted, theme_.surface)});
-            hdr.spans.push_back(StyledSpan{"  [" + badge + "]", make_style(badge_col, theme_.surface, kAttrBold)});
+            hdr.line_bg = theme_.bg;
+            hdr.spans.push_back(StyledSpan{glyph, make_style(dot_col, theme_.bg, kAttrBold)});
+            hdr.spans.push_back(StyledSpan{it.tool_name, make_style(theme_.fg, theme_.bg, kAttrBold)});
+            if (!arg_sum.empty() && arg_sum != "{}") {
+                hdr.spans.push_back(StyledSpan{"(", make_style(theme_.border, theme_.bg)});
+                hdr.spans.push_back(StyledSpan{truncate_display(arg_sum, max_sum),
+                                               make_style(theme_.muted, theme_.bg)});
+                hdr.spans.push_back(StyledSpan{")", make_style(theme_.border, theme_.bg)});
+            }
+            if (!it.running) {
+                hdr.spans.push_back(StyledSpan{it.is_error ? "  ✖" : "  ✓",
+                                               make_style(it.is_error ? theme_.error : theme_.success, theme_.bg)});
+            }
+            hdr.spans.push_back(StyledSpan{it.expanded ? " ▾" : " ▸",
+                                           make_style(theme_.border, theme_.bg)});
             out.push_back(std::move(hdr));
 
             if (it.expanded) {
-                int inner_w = std::max(4, content_w - 2);
-                // Show Code Mode script with TS syntax highlighting!
+                int inner_w = std::max(4, content_w - 4);
                 if (it.tool_name == "code_exec") {
                     std::string script = extract_code_exec_script(it.tool_args);
                     if (!script.empty()) {
@@ -1700,7 +2216,7 @@ void TuiApp::build_transcript_lines(int content_w,
                             StyledLine row;
                             row.has_line_bg = true;
                             row.line_bg = theme_.code_bg;
-                            row.spans.push_back(StyledSpan{"│ ", make_style(theme_.border, theme_.code_bg)});
+                            row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.code_bg)});
                             for (auto& sp : hl.spans) row.spans.push_back(std::move(sp));
                             out.push_back(std::move(row));
                             ++line_cap;
@@ -1708,21 +2224,19 @@ void TuiApp::build_transcript_lines(int content_w,
                             p = nl + 1;
                         }
                     }
-                } else if (!it.tool_args.empty() && it.tool_args != "{}") {
-                    auto alines = render_plain_wrapped("args: " + it.tool_args, inner_w,
-                                                       make_style(theme_.muted, theme_.surface),
-                                                       true, theme_.surface);
-                    for (size_t k = 0; k < alines.size() && k < 4; ++k) {
+                } else if (!it.tool_args.empty() && it.tool_args != "{}" && it.diff_preview.empty()) {
+                    auto alines = render_plain_wrapped(it.tool_args, inner_w,
+                                                       make_style(theme_.muted, theme_.bg), true, theme_.bg);
+                    for (size_t k = 0; k < alines.size() && k < 3; ++k) {
                         StyledLine row;
                         row.has_line_bg = true;
-                        row.line_bg = theme_.surface;
-                        row.spans.push_back(StyledSpan{"│ ", make_style(theme_.border, theme_.surface)});
+                        row.line_bg = theme_.bg;
+                        row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.bg)});
                         for (auto& sp : alines[k].spans) row.spans.push_back(std::move(sp));
                         out.push_back(std::move(row));
                     }
                 }
 
-                // Show inline colored unified diff when present (edit / write tools)
                 if (!it.diff_preview.empty()) {
                     auto dlines = render_unified_diff(it.diff_preview, inner_w, theme_);
                     size_t cap = std::min<size_t>(dlines.size(), 24);
@@ -1730,13 +2244,12 @@ void TuiApp::build_transcript_lines(int content_w,
                         StyledLine row;
                         row.has_line_bg = true;
                         row.line_bg = dlines[k].line_bg;
-                        row.spans.push_back(StyledSpan{"│ ", make_style(theme_.border, dlines[k].line_bg)});
+                        row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, dlines[k].line_bg)});
                         for (auto& sp : dlines[k].spans) row.spans.push_back(std::move(sp));
                         out.push_back(std::move(row));
                     }
                 }
 
-                // Tool output preview
                 if (!it.tool_output.empty()) {
                     CellStyle ost = make_style(it.is_error ? theme_.error : theme_.fg, theme_.code_bg);
                     auto olines = render_plain_wrapped(it.tool_output, inner_w, ost, true, theme_.code_bg);
@@ -1745,7 +2258,7 @@ void TuiApp::build_transcript_lines(int content_w,
                         StyledLine row;
                         row.has_line_bg = true;
                         row.line_bg = theme_.code_bg;
-                        row.spans.push_back(StyledSpan{"│ ", make_style(theme_.border, theme_.code_bg)});
+                        row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.code_bg)});
                         for (auto& sp : olines[k].spans) row.spans.push_back(std::move(sp));
                         out.push_back(std::move(row));
                     }
@@ -1753,21 +2266,15 @@ void TuiApp::build_transcript_lines(int content_w,
                         StyledLine more;
                         more.has_line_bg = true;
                         more.line_bg = theme_.code_bg;
-                        more.spans.push_back(StyledSpan{"│ … (+" + std::to_string(olines.size() - cap) + " lines)",
+                        more.spans.push_back(StyledSpan{"  │ … (+" + std::to_string(olines.size() - cap) + " lines)",
                                                         make_style(theme_.muted, theme_.code_bg, kAttrItalic)});
                         out.push_back(std::move(more));
                     }
                 }
-
-                StyledLine ftr;
-                ftr.has_line_bg = true;
-                ftr.line_bg = theme_.surface;
-                std::string bar = "╰";
-                for (int k = 1; k < std::min(content_w, 48); ++k) bar += "─";
-                ftr.spans.push_back(StyledSpan{bar, make_style(theme_.border, theme_.surface)});
-                out.push_back(std::move(ftr));
             }
-            blank_line();
+            if (!next_is_tool || it.expanded) {
+                blank_line();
+            }
             continue;
         }
 
@@ -1796,46 +2303,54 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, make_style(theme_.fg, theme_.bg));
 
     if (items_.empty()) {
-        // Sleek centered OpenCode-style welcome panel
-        int bw = std::min(r.w - 4, 68);
-        int bh = std::min(r.h - 2, 12);
-        if (bw >= 30 && bh >= 7) {
-            Rect box{r.x + (r.w - bw) / 2, r.y + std::max(1, (r.h - bh) / 2), bw, bh};
-            CellStyle bdr = make_style(theme_.border, theme_.surface);
-            CellStyle fill = make_style(theme_.fg, theme_.surface);
-            CellStyle ttl = make_style(theme_.accent, theme_.surface, kAttrBold);
-            buf.draw_box(box, bdr, fill, true, "◆ PROTEUS APE HARNESS", &ttl);
+        // Clean Claude Code / Agy style minimal welcome header (no heavy floating box)
+        int x = r.x + 2;
+        int w = std::max(10, r.w - 4);
+        int y = r.y + std::max(1, (r.h - 10) / 3);
+        int y_end = r.y + r.h - 1;
 
-            int y = box.y + 2;
-            int iw = box.w - 4;
-            std::string ws = ctx_.agent ? ctx_.agent->config().workspace_dir : ".";
-            buf.put_text(box.x + 2, y++, iw, "Workspace:  " + truncate_display(ws, iw - 12),
-                         make_style(theme_.fg, theme_.surface));
-            if (ctx_.agent) {
-                std::string pm = ctx_.agent->config().provider_label() +
-                                 " / " + ctx_.agent->config().model;
-                buf.put_text(box.x + 2, y++, iw, "Provider:   " + truncate_display(pm, iw - 12),
-                             make_style(theme_.accent, theme_.surface));
-            }
+        if (y < y_end) {
+            int dx = buf.put_text(x, y, w, "◆ proteus", make_style(theme_.accent, theme_.bg, kAttrBold));
+            buf.put_text(x + dx, y++, w - dx, " " + ctx_.version + "  —  universal APE agent harness",
+                         make_style(theme_.muted, theme_.bg));
+        }
+        ++y;
+        if (ctx_.agent && y < y_end) {
+            std::string pm = ctx_.agent->config().provider_label() + "/" + ctx_.agent->config().model;
+            std::string eff = ctx_.agent->config().reasoning_effort.empty()
+                                  ? "default"
+                                  : ctx_.agent->config().reasoning_effort;
+            std::string mode = ctx_.permissions ? approval_mode_name(ctx_.permissions->mode()) : "auto";
+            buf.put_text(x, y++, w,
+                         truncate_display("  model: " + pm + "  ·  effort: " + eff + "  ·  mode: " + mode, w),
+                         make_style(theme_.fg, theme_.bg));
+        }
+        if (ctx_.agent && y < y_end) {
+            buf.put_text(x, y++, w,
+                         truncate_display("  cwd:   " + ctx_.agent->config().workspace_dir, w),
+                         make_style(theme_.muted, theme_.bg));
+        }
+        if (y < y_end) {
             size_t sk_cnt = ctx_.overlay ? ctx_.overlay->list_skills().size() : 0;
             size_t mcp_cnt = ctx_.mcp ? ctx_.mcp->configs().size() : 0;
             size_t pl_cnt = ctx_.hooks ? ctx_.hooks->loaded_plugins().size() : 0;
-            buf.put_text(box.x + 2, y++, iw,
-                         "Loaded:     " + std::to_string(sk_cnt) + " skill(s) • " +
-                             std::to_string(mcp_cnt) + " MCP server(s) • " +
-                             std::to_string(pl_cnt) + " JS/TS plugin(s)",
-                         make_style(theme_.muted, theme_.surface));
-            ++y;
-            if (y < box.y + box.h - 1) {
-                buf.put_text(box.x + 2, y++, iw,
-                             "Enter send  •  Shift+Enter newline  •  @file  •  /commands",
-                             make_style(theme_.muted, theme_.surface));
-            }
-            if (y < box.y + box.h - 1) {
-                buf.put_text(box.x + 2, y++, iw,
-                             "Ctrl+P palette  •  Ctrl+B sidebar  •  Ctrl+O expand cards",
-                             make_style(theme_.muted, theme_.surface));
-            }
+            size_t inst_cnt = ctx_.agent ? ctx_.agent->loaded_instructions().size() : 0;
+            std::string loaded = "  ready: " + std::to_string(sk_cnt) + " skill(s) · " +
+                                 std::to_string(inst_cnt) + " AGENTS.md · " +
+                                 std::to_string(mcp_cnt) + " MCP · " +
+                                 std::to_string(pl_cnt) + " plugin(s)";
+            buf.put_text(x, y++, w, truncate_display(loaded, w), make_style(theme_.muted, theme_.bg));
+        }
+        ++y;
+        if (y < y_end) {
+            buf.put_text(x, y++, w,
+                         truncate_display("  /model · /provider · /effort · /mode · /compact · @file", w),
+                         make_style(theme_.accent, theme_.bg));
+        }
+        if (y < y_end) {
+            buf.put_text(x, y++, w,
+                         truncate_display("  Enter send/queue · Shift+Enter newline · ^S steer · ^B sidebar · ^O expand", w),
+                         make_style(theme_.muted, theme_.bg));
         }
         last_total_lines_ = 0;
         return;
@@ -1901,9 +2416,17 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
                      make_style(theme_.fg, theme_.panel_bg));
     }
     if (y < y_end) {
-        bool yolo = ctx_.permissions && ctx_.permissions->yolo();
-        buf.put_text(x, y++, w, std::string("mode: ") + (yolo ? "YOLO" : "rules"),
-                     make_style(yolo ? theme_.warning : theme_.success, theme_.panel_bg));
+        ApprovalMode mode = ctx_.permissions ? ctx_.permissions->mode() : ApprovalMode::Auto;
+        Rgb mcol = (mode == ApprovalMode::Yolo) ? theme_.warning
+                   : (mode == ApprovalMode::Ask ? theme_.success : theme_.accent);
+        buf.put_text(x, y++, w, std::string("mode: ") + approval_mode_name(mode),
+                     make_style(mcol, theme_.panel_bg));
+    }
+    if (ctx_.agent && y < y_end) {
+        std::string eff = ctx_.agent->config().reasoning_effort.empty()
+                              ? "default"
+                              : ctx_.agent->config().reasoning_effort;
+        buf.put_text(x, y++, w, "effort: " + eff, make_style(theme_.muted, theme_.panel_bg));
     }
     if (y < y_end) {
         bool sb = ctx_.permissions && ctx_.permissions->sandbox_enabled();
@@ -1917,6 +2440,16 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
                      make_style(theme_.muted, theme_.panel_bg));
     }
     ++y;
+
+    if (ctx_.agent && !ctx_.agent->loaded_instructions().empty() && y < y_end) {
+        section("INSTRUCTIONS");
+        for (const auto& inst : ctx_.agent->loaded_instructions()) {
+            if (y >= y_end) break;
+            buf.put_text(x, y++, w, "• " + truncate_display(basename_of(inst.resolved_path), w - 2),
+                         make_style(theme_.fg, theme_.panel_bg));
+        }
+        ++y;
+    }
 
     section("MCP SERVERS");
     if (!ctx_.mcp || ctx_.mcp->configs().empty()) {
@@ -1980,22 +2513,214 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
     }
 }
 
+void TuiApp::draw_queue_strip(CellBuffer& buf, Rect r) {
+    buf.fill_rect(r, make_style(theme_.fg, theme_.surface));
+    std::string preview = queued_messages_.front();
+    for (char& c : preview) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    std::string left = " ↳ Queued (" + std::to_string(queued_messages_.size()) + "): ";
+    std::string right = "  ^S steer now · ↑ edit ";
+    int rw = display_width(right);
+    int lw = buf.put_text(r.x, r.y, r.w, left, make_style(theme_.accent, theme_.surface, kAttrBold));
+    int avail = std::max(4, r.w - lw - rw);
+    buf.put_text(r.x + lw, r.y, avail, truncate_display(preview, avail),
+                 make_style(theme_.fg, theme_.surface));
+    if (r.w > lw + rw + 6) {
+        buf.put_text(r.x + r.w - rw, r.y, rw, right, make_style(theme_.muted, theme_.surface));
+    }
+}
+
+void TuiApp::draw_permission_dock(CellBuffer& buf, Rect r) {
+    buf.fill_rect(r, make_style(theme_.fg, theme_.panel_bg));
+    buf.draw_hline(r.x, r.y, r.w, make_style(theme_.warning, theme_.panel_bg));
+    if (r.h >= 2) {
+        buf.draw_hline(r.x, r.y + r.h - 1, r.w, make_style(theme_.warning, theme_.panel_bg));
+    }
+
+    int x = r.x + 2;
+    int w = std::max(8, r.w - 4);
+    int y = r.y + 1;
+    int y_end = r.y + r.h - 1;
+
+    std::string safe_tool = sanitize_terminal_preview(active_perm_req_.tool_name);
+    std::string safe_target = sanitize_terminal_preview(active_perm_req_.target);
+    std::string safe_summary = sanitize_terminal_preview(active_perm_req_.summary);
+
+    if (y < y_end) {
+        int tw = buf.put_text(x, y, w, "⚠ Allow " + safe_tool,
+                              make_style(theme_.warning, theme_.panel_bg, kAttrBold));
+        if (!safe_target.empty() && tw + 2 < w) {
+            buf.put_text(x + tw, y, w - tw, "  " + truncate_display(safe_target, w - tw - 2),
+                         make_style(theme_.fg, theme_.panel_bg));
+        }
+        ++y;
+    }
+
+    if (perm_deny_typing_) {
+        if (y < y_end) {
+            buf.put_text(x, y++, w, "Tell Proteus what to do instead (Enter send · Esc back):",
+                         make_style(theme_.muted, theme_.panel_bg));
+        }
+        if (y < y_end) {
+            int pw = buf.put_text(x, y, 4, "❯ ", make_style(theme_.warning, theme_.panel_bg, kAttrBold));
+            buf.put_text(x + pw, y, std::max(1, w - pw), truncate_display(perm_deny_feedback_, std::max(1, w - pw)),
+                         make_style(theme_.fg, theme_.panel_bg));
+            int cx = std::min(x + w - 1, x + pw + display_width(perm_deny_feedback_));
+            buf.set_cursor(cx, y, true);
+        }
+        return;
+    }
+
+    if (!safe_summary.empty() && y < y_end - 4) {
+        buf.put_text(x, y++, w, truncate_display(safe_summary, w),
+                     make_style(theme_.muted, theme_.panel_bg));
+    }
+
+    // Inline sanitized preview or colored unified diff
+    if (!active_perm_req_.details.empty() && y < y_end - 4) {
+        std::string safe_details = sanitize_terminal_preview(active_perm_req_.details);
+        int avail_h = std::min(6, (y_end - 4) - y);
+        bool looks_diff = safe_details.find("@@") != std::string::npos ||
+                          safe_details.starts_with("---");
+        auto dlines = looks_diff
+                          ? render_unified_diff(safe_details, std::max(6, w - 2), theme_)
+                          : render_plain_wrapped(safe_details, std::max(6, w - 2),
+                                                 make_style(theme_.fg, theme_.code_bg), true, theme_.code_bg);
+        for (int k = 0; k < avail_h && k < static_cast<int>(dlines.size()); ++k) {
+            buf.put_text(x, y, 2, "│ ", make_style(theme_.border, dlines[static_cast<size_t>(k)].line_bg));
+            draw_styled_line(buf, x + 2, y, std::max(4, w - 2), dlines[static_cast<size_t>(k)],
+                             dlines[static_cast<size_t>(k)].line_bg);
+            ++y;
+        }
+    }
+
+    // Vertical numbered choices (Claude Code style)
+    struct Opt { const char* text; const char* key; Rgb col; };
+    const Opt opts[4] = {
+        {"1. Yes, allow once",                  "[y]",       theme_.success},
+        {"2. Yes, allow for this session",      "[s]",       theme_.accent},
+        {"3. Yes, always allow",                "[a]",       theme_.warning},
+        {"4. No, tell Proteus what to do",      "[n / Esc]", theme_.error},
+    };
+    for (int i = 0; i < 4 && y < y_end; ++i, ++y) {
+        bool sel = (i == perm_selected_);
+        bool use_rev = sel && theme_.selection_bg.is_default();
+        Rgb rbg = sel ? theme_.selection_bg : theme_.panel_bg;
+        uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+        buf.fill_rect(Rect{x - 1, y, w + 2, 1}, make_style(sel ? opts[i].col : theme_.fg, rbg, rev));
+        buf.put_text(x, y, 3, sel ? "❯ " : "  ", make_style(opts[i].col, rbg, kAttrBold | rev));
+        int lw = buf.put_text(x + 2, y, std::max(4, w - 14), opts[i].text,
+                              make_style(sel ? opts[i].col : theme_.fg, rbg,
+                                         (sel ? kAttrBold : kAttrNone) | rev));
+        int kw = display_width(opts[i].key);
+        if (x + 2 + lw + 2 + kw < r.x + r.w - 1) {
+            buf.put_text(r.x + r.w - kw - 2, y, kw, opts[i].key,
+                         make_style(use_rev ? opts[i].col : theme_.muted, rbg, rev));
+        }
+    }
+}
+
+void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
+    buf.fill_rect(r, make_style(theme_.fg, theme_.panel_bg));
+    buf.draw_hline(r.x, r.y, r.w, make_style(theme_.accent, theme_.panel_bg));
+    if (r.h >= 2) {
+        buf.draw_hline(r.x, r.y + r.h - 1, r.w, make_style(theme_.accent, theme_.panel_bg));
+    }
+
+    int x = r.x + 2;
+    int w = std::max(8, r.w - 4);
+    int y = r.y + 1;
+    int y_end = r.y + r.h - 1;
+
+    if (y < y_end) {
+        int tw = buf.put_text(x, y, w, "◆ " + picker_title_,
+                              make_style(theme_.accent, theme_.panel_bg, kAttrBold));
+        int qx = x + tw + 2;
+        if (qx + 4 < r.x + r.w - 2) {
+            int pw = buf.put_text(qx, y, 3, "❯ ", make_style(theme_.muted, theme_.panel_bg));
+            if (picker_query_.empty()) {
+                buf.put_text(qx + pw, y, std::max(1, r.x + r.w - 2 - (qx + pw)), "type to filter…",
+                             make_style(theme_.muted, theme_.panel_bg, kAttrItalic));
+                buf.set_cursor(qx + pw, y, true);
+            } else {
+                buf.put_text(qx + pw, y, std::max(1, r.x + r.w - 2 - (qx + pw)), picker_query_,
+                             make_style(theme_.fg, theme_.panel_bg));
+                buf.set_cursor(std::min(r.x + r.w - 2, qx + pw + display_width(picker_query_)), y, true);
+            }
+        }
+        ++y;
+    }
+
+    std::vector<PickerOption> filtered;
+    for (const auto& o : picker_options_) {
+        if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) filtered.push_back(o);
+    }
+
+    int list_h = std::max(1, y_end - y - 1);
+    int sel_idx = filtered.empty() ? 0 : std::clamp(picker_selected_, 0, static_cast<int>(filtered.size()) - 1);
+    int start = 0;
+    if (sel_idx >= list_h) start = sel_idx - list_h + 1;
+
+    if (filtered.empty()) {
+        if (y < y_end - 1) {
+            buf.put_text(x, y++, w, "(no matching items)", make_style(theme_.muted, theme_.panel_bg, kAttrItalic));
+        }
+    } else {
+        for (int row = 0; row < list_h && start + row < static_cast<int>(filtered.size()) && y < y_end - 1;
+             ++row, ++y) {
+            int idx = start + row;
+            const auto& opt = filtered[static_cast<size_t>(idx)];
+            bool sel = (idx == sel_idx);
+            bool use_rev = sel && theme_.selection_bg.is_default();
+            Rgb rbg = sel ? theme_.selection_bg : theme_.panel_bg;
+            uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+            buf.fill_rect(Rect{x - 1, y, w + 2, 1}, make_style(sel ? theme_.accent : theme_.fg, rbg, rev));
+            buf.put_text(x, y, 2, sel ? "❯ " : "  ", make_style(theme_.accent, rbg, kAttrBold | rev));
+            buf.put_text(x + 2, y, 2, opt.active ? "● " : "  ",
+                         make_style(use_rev ? theme_.accent : theme_.success, rbg, kAttrBold | rev));
+            int label_cap = std::min(34, std::max(12, w / 2));
+            int lw = buf.put_text(x + 4, y, label_cap, truncate_display(opt.label, label_cap),
+                                  make_style(sel ? theme_.accent : theme_.fg, rbg,
+                                             (sel ? kAttrBold : kAttrNone) | rev));
+            int rem = w - 4 - lw - 2;
+            if (rem > 4 && !opt.detail.empty()) {
+                buf.put_text(x + 4 + lw + 2, y, rem, truncate_display(opt.detail, rem),
+                             make_style(use_rev ? theme_.accent : theme_.muted, rbg, rev));
+            }
+        }
+    }
+
+    if (y_end - 1 >= r.y + 1) {
+        std::string hint = picker_loading_note_.empty()
+                               ? "↑/↓ navigate  ·  Enter select  ·  Esc cancel"
+                               : picker_loading_note_ + "  ·  Esc cancel";
+        buf.put_text(x, y_end - 1, w, truncate_display(hint, w),
+                     make_style(theme_.muted, theme_.panel_bg));
+    }
+}
+
 void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
-    Rgb bcol = (modal_kind_ == ModalKind::None) ? theme_.accent : theme_.border;
-    CellStyle border_st = make_style(bcol, theme_.surface);
-    CellStyle fill_st = make_style(theme_.fg, theme_.surface);
-    CellStyle title_st = make_style(theme_.muted, theme_.surface);
+    buf.fill_rect(r, make_style(theme_.fg, theme_.bg));
+    Rgb rule_col = (modal_kind_ == ModalKind::None) ? theme_.border : theme_.surface;
+    buf.draw_hline(r.x, r.y, r.w, make_style(rule_col, theme_.bg));
+    if (r.h >= 2) {
+        buf.draw_hline(r.x, r.y + r.h - 1, r.w, make_style(rule_col, theme_.bg));
+    }
 
-    std::string hint = busy_.load() ? "Esc cancel" : "Enter send • Shift+Enter newline • / cmd • @ file";
-    buf.draw_box(r, border_st, fill_st, true, hint, &title_st);
-
-    int ix = r.x + 2;
+    int px = r.x + 1;
+    int ix = r.x + 3;
     int iy = r.y + 1;
     int iw = std::max(1, r.w - 4);
     int ih = std::max(1, r.h - 2);
 
+    buf.put_text(px, iy, 2, "❯ ", make_style(theme_.accent, theme_.bg, kAttrBold));
+
     if (composer_.empty()) {
-        buf.put_text(ix, iy, iw, "Ask Proteus anything…", make_style(theme_.muted, theme_.surface, kAttrItalic));
+        std::string ph = busy_.load()
+                             ? "Queue follow-up message…  (Enter queue · ^S steer · Esc cancel)"
+                             : "Ask Proteus anything…  (/model · /effort · /mode · @file)";
+        buf.put_text(ix, iy, iw, truncate_display(ph, iw), make_style(theme_.muted, theme_.bg));
         if (modal_kind_ == ModalKind::None) {
             buf.set_cursor(ix, iy, true);
         }
@@ -2008,7 +2733,6 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
 
     for (int row = 0; row < ih && start_line + row < static_cast<int>(lay.lines.size()); ++row) {
         const std::string& ln = lay.lines[static_cast<size_t>(start_line + row)];
-        // Horizontal pan if current line exceeds inner width
         std::string_view slice = ln;
         int col_off = 0;
         if (start_line + row == lay.cur_line && lay.cur_col >= iw) {
@@ -2022,7 +2746,7 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
             }
             slice = std::string_view(ln).substr(std::min(b, ln.size()));
         }
-        buf.put_text(ix, iy + row, iw, slice, make_style(theme_.fg, theme_.surface));
+        buf.put_text(ix, iy + row, iw, slice, make_style(theme_.fg, theme_.bg));
         if (start_line + row == lay.cur_line && modal_kind_ == ModalKind::None) {
             int cx = ix + std::clamp(lay.cur_col - col_off, 0, iw - 1);
             buf.set_cursor(cx, iy + row, true);
@@ -2043,16 +2767,20 @@ void TuiApp::draw_autocomplete_popup(CellBuffer& buf, Rect composer_rect) {
 
     for (int i = 0; i < max_show; ++i) {
         bool sel = (i == ac_selected_);
+        bool use_rev = sel && theme_.selection_bg.is_default();
         Rgb row_bg = sel ? theme_.selection_bg : theme_.panel_bg;
-        buf.fill_rect(Rect{pop.x + 1, pop.y + 1 + i, pop.w - 2, 1}, make_style(theme_.fg, row_bg));
+        uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+        buf.fill_rect(Rect{pop.x + 1, pop.y + 1 + i, pop.w - 2, 1},
+                      make_style(sel ? theme_.accent : theme_.fg, row_bg, rev));
         int dw = buf.put_text(pop.x + 2, pop.y + 1 + i, pop.w / 2,
                               ac_items_[static_cast<size_t>(i)].display,
-                              make_style(sel ? theme_.accent : theme_.fg, row_bg, sel ? kAttrBold : kAttrNone));
+                              make_style(sel ? theme_.accent : theme_.fg, row_bg,
+                                         (sel ? kAttrBold : kAttrNone) | rev));
         int rem = pop.w - 4 - dw - 2;
         if (rem > 4) {
             buf.put_text(pop.x + 2 + dw + 2, pop.y + 1 + i, rem,
                          truncate_display(ac_items_[static_cast<size_t>(i)].hint, rem),
-                         make_style(theme_.muted, row_bg));
+                         make_style(use_rev ? theme_.accent : theme_.muted, row_bg, rev));
         }
     }
 }
@@ -2061,26 +2789,34 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, make_style(theme_.fg, theme_.panel_bg));
     int x = r.x + 1;
 
-    bool yolo = ctx_.permissions && ctx_.permissions->yolo();
-    x += buf.put_text(x, r.y, 12, yolo ? " YOLO " : " RULES ",
-                      make_style(theme_.bg, yolo ? theme_.warning : theme_.success, kAttrBold));
+    ApprovalMode mode = ctx_.permissions ? ctx_.permissions->mode() : ApprovalMode::Auto;
+    const char* badge = (mode == ApprovalMode::Yolo) ? " YOLO "
+                        : (mode == ApprovalMode::Ask ? " ASK " : " AUTO ");
+    Rgb badge_bg = (mode == ApprovalMode::Yolo) ? theme_.warning
+                   : (mode == ApprovalMode::Ask ? theme_.success : theme_.accent);
+    CellStyle badge_st = theme_.bg.is_default()
+                             ? make_style(badge_bg, theme_.panel_bg, kAttrBold | kAttrReverse)
+                             : make_style(theme_.bg, badge_bg, kAttrBold);
+    x += buf.put_text(x, r.y, 10, badge, badge_st);
     x += buf.put_text(x, r.y, 2, " ", make_style(theme_.fg, theme_.panel_bg));
 
     std::string st_text = transient_status_.empty() ? "Ready" : transient_status_;
+    if (perm_dock_active_) st_text = "Awaiting approval";
     x += buf.put_text(x, r.y, 28, st_text,
-                      make_style(busy_.load() ? theme_.accent : theme_.muted, theme_.panel_bg));
+                      make_style((busy_.load() || perm_dock_active_) ? theme_.accent : theme_.muted,
+                                 theme_.panel_bg));
 
     // Render JS/TS plugin status slots!
     if (ctx_.hooks) {
         for (const auto& [k, v] : ctx_.hooks->status_slots()) {
-            if (x + 6 >= r.w - 14) break;
-            x += buf.put_text(x, r.y, 3, " │ ", make_style(theme_.border, theme_.panel_bg));
-            x += buf.put_text(x, r.y, r.w - x - 14, k + ": " + v,
+            if (x + 6 >= r.w - 20) break;
+            x += buf.put_text(x, r.y, 3, " · ", make_style(theme_.border, theme_.panel_bg));
+            x += buf.put_text(x, r.y, r.w - x - 20, k + ": " + v,
                               make_style(theme_.accent, theme_.panel_bg));
         }
     }
 
-    std::string right = "^C quit";
+    std::string right = "^O expand  ^C quit";
     int rw = display_width(right);
     if (r.w - rw - 1 > x) {
         buf.put_text(r.x + r.w - rw - 1, r.y, rw, right, make_style(theme_.muted, theme_.panel_bg));
@@ -2092,7 +2828,7 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
 
     if (modal_kind_ == ModalKind::SlashPalette) {
         int mw = std::min(cols - 4, 68);
-        int mh = std::min(rows - 4, 16);
+        int mh = std::min(rows - 4, 20);
         Rect mr{(cols - mw) / 2, (rows - mh) / 2, mw, mh};
         CellStyle ttl = make_style(theme_.accent, theme_.panel_bg, kAttrBold);
         buf.draw_box(mr, make_style(theme_.accent, theme_.panel_bg),
@@ -2109,15 +2845,21 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
             if (fuzzy_contains(e.command + " " + e.description, palette_query_)) filtered.push_back(e);
         }
         int list_h = std::max(1, mh - 4);
-        for (int i = 0; i < list_h && i < static_cast<int>(filtered.size()); ++i) {
-            bool sel = (i == palette_selected_);
+        int sel_idx = filtered.empty() ? 0 : std::clamp(palette_selected_, 0, static_cast<int>(filtered.size()) - 1);
+        int start = (sel_idx >= list_h) ? (sel_idx - list_h + 1) : 0;
+        for (int row = 0; row < list_h && start + row < static_cast<int>(filtered.size()); ++row) {
+            int i = start + row;
+            bool sel = (i == sel_idx);
+            bool use_rev = sel && theme_.selection_bg.is_default();
             Rgb rbg = sel ? theme_.selection_bg : theme_.panel_bg;
-            buf.fill_rect(Rect{mr.x + 1, mr.y + 3 + i, mw - 2, 1}, make_style(theme_.fg, rbg));
+            uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+            buf.fill_rect(Rect{mr.x + 1, mr.y + 3 + row, mw - 2, 1},
+                          make_style(sel ? theme_.accent : theme_.fg, rbg, rev));
             const auto& e = filtered[static_cast<size_t>(i)];
-            buf.put_text(mr.x + 2, mr.y + 3 + i, 16, e.command,
-                         make_style(theme_.accent, rbg, sel ? kAttrBold : kAttrNone));
-            buf.put_text(mr.x + 18, mr.y + 3 + i, mw - 20, truncate_display(e.description, mw - 20),
-                         make_style(sel ? theme_.fg : theme_.muted, rbg));
+            buf.put_text(mr.x + 2, mr.y + 3 + row, 16, e.command,
+                         make_style(theme_.accent, rbg, (sel ? kAttrBold : kAttrNone) | rev));
+            buf.put_text(mr.x + 18, mr.y + 3 + row, mw - 20, truncate_display(e.description, mw - 20),
+                         make_style(use_rev ? theme_.accent : (sel ? theme_.fg : theme_.muted), rbg, rev));
         }
         return;
     }
@@ -2134,67 +2876,22 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
         int list_h = std::max(1, mh - 2);
         for (int i = 0; i < list_h && i < total; ++i) {
             bool sel = (i == session_selected_);
+            bool use_rev = sel && theme_.selection_bg.is_default();
             Rgb rbg = sel ? theme_.selection_bg : theme_.panel_bg;
-            buf.fill_rect(Rect{mr.x + 1, mr.y + 1 + i, mw - 2, 1}, make_style(theme_.fg, rbg));
+            uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+            buf.fill_rect(Rect{mr.x + 1, mr.y + 1 + i, mw - 2, 1},
+                          make_style(sel ? theme_.accent : theme_.fg, rbg, rev));
             if (i == 0) {
                 buf.put_text(mr.x + 2, mr.y + 1 + i, mw - 4, "+ New Session",
-                             make_style(theme_.success, rbg, kAttrBold));
+                             make_style(theme_.success, rbg, kAttrBold | rev));
             } else {
                 const auto& rec = session_list_[static_cast<size_t>(i - 1)];
                 bool current = ctx_.agent && rec.id == ctx_.agent->session_id();
                 std::string label = (current ? "● " : "  ") + rec.id + "  [" + rec.model + "]  " + rec.title;
                 buf.put_text(mr.x + 2, mr.y + 1 + i, mw - 4, truncate_display(label, mw - 4),
-                             make_style(sel ? theme_.fg : theme_.muted, rbg, sel ? kAttrBold : kAttrNone));
+                             make_style(use_rev ? theme_.accent : (sel ? theme_.fg : theme_.muted),
+                                        rbg, (sel ? kAttrBold : kAttrNone) | rev));
             }
-        }
-        return;
-    }
-
-    if (modal_kind_ == ModalKind::Permission) {
-        int mw = std::min(cols - 4, 76);
-        int mh = std::min(rows - 4, 18);
-        Rect mr{(cols - mw) / 2, (rows - mh) / 2, mw, mh};
-        CellStyle ttl = make_style(theme_.warning, theme_.panel_bg, kAttrBold);
-        buf.draw_box(mr, make_style(theme_.warning, theme_.panel_bg),
-                     make_style(theme_.fg, theme_.panel_bg), true, "⚠ Permission Approval", &ttl);
-
-        int x = mr.x + 2;
-        int w = mw - 4;
-        int y = mr.y + 1;
-        buf.put_text(x, y++, w, "Tool:    " + active_perm_req_.tool_name,
-                     make_style(theme_.accent, theme_.panel_bg, kAttrBold));
-        buf.put_text(x, y++, w, "Target:  " + truncate_display(active_perm_req_.target, w - 9),
-                     make_style(theme_.fg, theme_.panel_bg));
-        if (!active_perm_req_.summary.empty() && y < mr.y + mh - 3) {
-            buf.put_text(x, y++, w, truncate_display(active_perm_req_.summary, w),
-                         make_style(theme_.muted, theme_.panel_bg));
-        }
-
-        // Details or colored diff preview
-        if (!active_perm_req_.details.empty() && y < mr.y + mh - 3) {
-            ++y;
-            int avail_h = (mr.y + mh - 3) - y;
-            bool looks_diff = active_perm_req_.details.find("@@") != std::string::npos ||
-                              active_perm_req_.details.starts_with("---");
-            auto dlines = looks_diff
-                              ? render_unified_diff(active_perm_req_.details, w, theme_)
-                              : render_plain_wrapped(active_perm_req_.details, w,
-                                                     make_style(theme_.fg, theme_.code_bg), true, theme_.code_bg);
-            for (int k = 0; k < avail_h && k < static_cast<int>(dlines.size()); ++k) {
-                draw_styled_line(buf, x, y + k, w, dlines[static_cast<size_t>(k)], theme_.code_bg);
-            }
-        }
-
-        // Action buttons row
-        int by = mr.y + mh - 2;
-        const char* labels[4] = {" [Y] Once ", " [S] Session ", " [A] Always ", " [N] Deny "};
-        Rgb colors[4] = {theme_.success, theme_.accent, theme_.warning, theme_.error};
-        int bx = x;
-        for (int i = 0; i < 4; ++i) {
-            bool sel = (i == perm_selected_);
-            CellStyle st = sel ? make_style(theme_.bg, colors[i], kAttrBold)
-                               : make_style(colors[i], theme_.surface);
-            bx += buf.put_text(bx, by, mr.x + mr.w - bx - 1, labels[i], st) + 2;
         }
         return;
     }
@@ -2226,18 +2923,20 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
                          make_style(focused ? theme_.accent : theme_.muted, theme_.panel_bg,
                                     focused ? kAttrBold : kAttrNone));
 
+            bool use_rev = focused && theme_.selection_bg.is_default();
             Rgb fbg = focused ? theme_.selection_bg : theme_.code_bg;
-            buf.fill_rect(Rect{x, y, w, 1}, make_style(theme_.fg, fbg));
+            uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+            buf.fill_rect(Rect{x, y, w, 1}, make_style(focused ? theme_.accent : theme_.fg, fbg, rev));
             if (f.type == "boolean") {
                 buf.put_text(x + 1, y, w - 2, f.bool_val ? "[x] true  (Space toggle)" : "[ ] false (Space toggle)",
-                             make_style(f.bool_val ? theme_.success : theme_.muted, fbg));
+                             make_style(use_rev ? theme_.accent : (f.bool_val ? theme_.success : theme_.muted), fbg, rev));
             } else if (f.type == "enum" && !f.enum_values.empty()) {
                 std::string cur = f.enum_values[std::min(f.enum_idx, f.enum_values.size() - 1)];
                 buf.put_text(x + 1, y, w - 2, "◂ " + cur + " ▸  (Space/Arrows)",
-                             make_style(theme_.accent, fbg, kAttrBold));
+                             make_style(theme_.accent, fbg, kAttrBold | rev));
             } else {
                 buf.put_text(x + 1, y, w - 2, truncate_display(f.value, w - 2),
-                             make_style(theme_.fg, fbg));
+                             make_style(use_rev ? theme_.accent : theme_.fg, fbg, rev));
                 if (focused) {
                     int cx = std::min(x + w - 1, x + 1 + display_width(f.value));
                     buf.set_cursor(cx, y, true);

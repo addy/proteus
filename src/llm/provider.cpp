@@ -2,8 +2,10 @@
 
 #include "yyjson.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
 
 namespace proteus {
 
@@ -109,6 +111,27 @@ static yyjson_mut_val* parse_json_into_mut(yyjson_mut_doc* dst, const std::strin
     return yyjson_mut_obj(dst);
 }
 
+static yyjson_mut_val* make_ephemeral_cache_control(yyjson_mut_doc* doc) {
+    yyjson_mut_val* cc = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, cc, "type", "ephemeral");
+    return cc;
+}
+
+static bool is_retryable_http_status(int status) {
+    return status == 429 || status == 500 || status == 502 || status == 503 ||
+           status == 504 || status == 529;
+}
+
+static int parse_retry_after_ms(const std::string& hdr) {
+    std::string t = trim(hdr);
+    if (t.empty()) return 0;
+    char* endp = nullptr;
+    double secs = std::strtod(t.c_str(), &endp);
+    if (endp == t.c_str() || secs <= 0.0) return 0;
+    int ms = static_cast<int>(secs * 1000.0);
+    return std::clamp(ms, 250, 15000);
+}
+
 static void set_or_replace_header(std::vector<std::pair<std::string, std::string>>& headers,
                                   const std::string& key,
                                   const std::string& val) {
@@ -155,48 +178,97 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             http.headers.emplace_back("anthropic-version", "2023-06-01");
 
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
-            yyjson_mut_obj_add_int(doc, root, "max_tokens", req.max_tokens);
+            int eff_max_tokens = req.max_tokens > 0 ? req.max_tokens : 4096;
+            std::string eff = to_lower(trim(req.reasoning_effort));
+            if (!eff.empty() && eff != "off") {
+                int budget = 6144;
+                if (eff == "low") budget = 2048;
+                else if (eff == "medium") budget = 6144;
+                else if (eff == "high") budget = 12288;
+                else if (eff == "max" || eff == "xhigh") budget = 24576;
+                if (eff_max_tokens <= budget) eff_max_tokens = budget + 4096;
+                yyjson_mut_val* th = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, th, "type", "enabled");
+                yyjson_mut_obj_add_int(doc, th, "budget_tokens", budget);
+                yyjson_mut_obj_add_val(doc, root, "thinking", th);
+            }
+            yyjson_mut_obj_add_int(doc, root, "max_tokens", eff_max_tokens);
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
             if (!req.system_prompt.empty()) {
-                yyjson_mut_obj_add_str(doc, root, "system", req.system_prompt.c_str());
+                if (req.enable_prompt_cache) {
+                    yyjson_mut_val* sys_arr = yyjson_mut_arr(doc);
+                    yyjson_mut_val* sb = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, sb, "type", "text");
+                    yyjson_mut_obj_add_str(doc, sb, "text", req.system_prompt.c_str());
+                    yyjson_mut_obj_add_val(doc, sb, "cache_control", make_ephemeral_cache_control(doc));
+                    yyjson_mut_arr_append(sys_arr, sb);
+                    yyjson_mut_obj_add_val(doc, root, "system", sys_arr);
+                } else {
+                    yyjson_mut_obj_add_str(doc, root, "system", req.system_prompt.c_str());
+                }
             }
 
             if (!req.tools.empty()) {
                 yyjson_mut_val* tools = yyjson_mut_arr(doc);
-                for (const auto& t : req.tools) {
+                for (size_t ti = 0; ti < req.tools.size(); ++ti) {
+                    const auto& t = req.tools[ti];
                     yyjson_mut_val* to = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_str(doc, to, "name", t.name.c_str());
                     yyjson_mut_obj_add_str(doc, to, "description", t.description.c_str());
                     yyjson_mut_obj_add_val(doc, to, "input_schema",
                                            parse_json_into_mut(doc, t.input_schema_json));
+                    if (req.enable_prompt_cache && ti + 1 == req.tools.size()) {
+                        yyjson_mut_obj_add_val(doc, to, "cache_control",
+                                               make_ephemeral_cache_control(doc));
+                    }
                     yyjson_mut_arr_append(tools, to);
                 }
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
             }
 
             yyjson_mut_val* msgs = yyjson_mut_arr(doc);
-            for (const auto& m : req.messages) {
+            for (size_t mi = 0; mi < req.messages.size(); ++mi) {
+                const auto& m = req.messages[mi];
+                bool mark_cache = req.enable_prompt_cache && (mi + 1 == req.messages.size());
                 yyjson_mut_val* obj = yyjson_mut_obj(doc);
                 if (m.role == Role::Tool) {
                     yyjson_mut_obj_add_str(doc, obj, "role", "user");
                     yyjson_mut_val* content = yyjson_mut_arr(doc);
-                    for (const auto& tr : m.tool_results) {
+                    for (size_t tri = 0; tri < m.tool_results.size(); ++tri) {
+                        const auto& tr = m.tool_results[tri];
                         yyjson_mut_val* b = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, b, "type", "tool_result");
                         yyjson_mut_obj_add_str(doc, b, "tool_use_id", tr.tool_call_id.c_str());
                         yyjson_mut_obj_add_str(doc, b, "content", tr.content.c_str());
                         if (tr.is_error) yyjson_mut_obj_add_bool(doc, b, "is_error", true);
+                        if (mark_cache && tri + 1 == m.tool_results.size()) {
+                            yyjson_mut_obj_add_val(doc, b, "cache_control",
+                                                   make_ephemeral_cache_control(doc));
+                        }
                         yyjson_mut_arr_append(content, b);
                     }
                     yyjson_mut_obj_add_val(doc, obj, "content", content);
-                } else if (m.role == Role::Assistant && !m.tool_calls.empty()) {
+                } else if (m.role == Role::Assistant &&
+                           (!m.tool_calls.empty() ||
+                            (!m.thinking.empty() && !m.thinking_signature.empty()))) {
                     yyjson_mut_obj_add_str(doc, obj, "role", "assistant");
                     yyjson_mut_val* content = yyjson_mut_arr(doc);
+                    bool keep_thinking = !m.thinking.empty() && !m.thinking_signature.empty() &&
+                                         (m.reasoning_model.empty() || m.reasoning_model == req.model);
+                    if (keep_thinking) {
+                        yyjson_mut_val* thb = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, thb, "type", "thinking");
+                        yyjson_mut_obj_add_str(doc, thb, "thinking", m.thinking.c_str());
+                        yyjson_mut_obj_add_str(doc, thb, "signature", m.thinking_signature.c_str());
+                        yyjson_mut_arr_append(content, thb);
+                    }
+                    yyjson_mut_val* last_non_think = nullptr;
                     if (!m.text.empty()) {
                         yyjson_mut_val* tb = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, tb, "type", "text");
                         yyjson_mut_obj_add_str(doc, tb, "text", m.text.c_str());
                         yyjson_mut_arr_append(content, tb);
+                        last_non_think = tb;
                     }
                     for (const auto& tc : m.tool_calls) {
                         yyjson_mut_val* b = yyjson_mut_obj(doc);
@@ -206,12 +278,28 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         yyjson_mut_obj_add_val(doc, b, "input",
                                                parse_json_into_mut(doc, tc.args_json));
                         yyjson_mut_arr_append(content, b);
+                        last_non_think = b;
+                    }
+                    if (mark_cache && last_non_think) {
+                        yyjson_mut_obj_add_val(doc, last_non_think, "cache_control",
+                                               make_ephemeral_cache_control(doc));
                     }
                     yyjson_mut_obj_add_val(doc, obj, "content", content);
                 } else {
                     yyjson_mut_obj_add_str(doc, obj, "role",
                                            m.role == Role::Assistant ? "assistant" : "user");
-                    yyjson_mut_obj_add_str(doc, obj, "content", m.text.c_str());
+                    if (mark_cache) {
+                        yyjson_mut_val* content = yyjson_mut_arr(doc);
+                        yyjson_mut_val* tb = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, tb, "type", "text");
+                        yyjson_mut_obj_add_str(doc, tb, "text", m.text.c_str());
+                        yyjson_mut_obj_add_val(doc, tb, "cache_control",
+                                               make_ephemeral_cache_control(doc));
+                        yyjson_mut_arr_append(content, tb);
+                        yyjson_mut_obj_add_val(doc, obj, "content", content);
+                    } else {
+                        yyjson_mut_obj_add_str(doc, obj, "content", m.text.c_str());
+                    }
                 }
                 yyjson_mut_arr_append(msgs, obj);
             }
@@ -239,7 +327,14 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             yyjson_mut_obj_add_bool(doc, stream_opts, "include_usage", true);
             yyjson_mut_obj_add_val(doc, root, "stream_options", stream_opts);
 
+            std::string chat_eff = to_lower(trim(req.reasoning_effort));
+            if (!chat_eff.empty() && chat_eff != "off") {
+                if (chat_eff == "max" || chat_eff == "xhigh") chat_eff = "high";
+                yyjson_mut_obj_add_strcpy(doc, root, "reasoning_effort", chat_eff.c_str());
+            }
+
             if (!req.tools.empty()) {
+                yyjson_mut_obj_add_bool(doc, root, "parallel_tool_calls", true);
                 yyjson_mut_val* tools = yyjson_mut_arr(doc);
                 for (const auto& t : req.tools) {
                     yyjson_mut_val* to = yyjson_mut_obj(doc);
@@ -316,6 +411,23 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
             yyjson_mut_obj_add_bool(doc, root, "store", false);
+            if (req.enable_prompt_cache && !req.prompt_cache_key.empty()) {
+                std::string pck = req.prompt_cache_key.size() > 64
+                                      ? req.prompt_cache_key.substr(0, 64)
+                                      : req.prompt_cache_key;
+                yyjson_mut_obj_add_strcpy(doc, root, "prompt_cache_key", pck.c_str());
+            }
+            std::string resp_eff = to_lower(trim(req.reasoning_effort));
+            if (!resp_eff.empty() && resp_eff != "off") {
+                if (resp_eff == "max") resp_eff = "xhigh";
+                yyjson_mut_val* ro = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, ro, "effort", resp_eff.c_str());
+                yyjson_mut_obj_add_str(doc, ro, "summary", "auto");
+                yyjson_mut_obj_add_val(doc, root, "reasoning", ro);
+                yyjson_mut_val* inc = yyjson_mut_arr(doc);
+                yyjson_mut_arr_add_str(doc, inc, "reasoning.encrypted_content");
+                yyjson_mut_obj_add_val(doc, root, "include", inc);
+            }
             if (req.max_tokens > 0) {
                 int eff_max = req.max_tokens < 16 ? 16 : req.max_tokens;
                 yyjson_mut_obj_add_int(doc, root, "max_output_tokens", eff_max);
@@ -324,6 +436,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 yyjson_mut_obj_add_str(doc, root, "instructions", req.system_prompt.c_str());
             }
             if (!req.tools.empty()) {
+                yyjson_mut_obj_add_bool(doc, root, "parallel_tool_calls", true);
                 yyjson_mut_val* tools = yyjson_mut_arr(doc);
                 for (const auto& t : req.tools) {
                     yyjson_mut_val* to = yyjson_mut_obj(doc);
@@ -348,6 +461,17 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         yyjson_mut_arr_append(input, item);
                     }
                 } else {
+                    if (m.role == Role::Assistant && !m.reasoning_items_json.empty() &&
+                        (m.reasoning_model.empty() || m.reasoning_model == req.model)) {
+                        for (const auto& rj : m.reasoning_items_json) {
+                            yyjson_doc* rdoc = yyjson_read(rj.c_str(), rj.size(), 0);
+                            if (rdoc) {
+                                yyjson_mut_val* cp = yyjson_val_mut_copy(doc, yyjson_doc_get_root(rdoc));
+                                yyjson_doc_free(rdoc);
+                                if (cp) yyjson_mut_arr_append(input, cp);
+                            }
+                        }
+                    }
                     if (!m.text.empty() || m.tool_calls.empty()) {
                         yyjson_mut_val* obj = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, obj, "role",
@@ -555,6 +679,11 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
             StreamEvent d;
             d.kind = StreamEventKind::ReasoningDelta;
             d.text = json_str_or(delta, "thinking");
+            if (!d.text.empty()) cont = emit(d);
+        } else if (dtype == "signature_delta") {
+            StreamEvent d;
+            d.kind = StreamEventKind::ThinkingSignatureDelta;
+            d.text = json_str_or(delta, "signature");
             if (!d.text.empty()) cont = emit(d);
         } else if (dtype == "input_json_delta") {
             StreamEvent d;
@@ -813,7 +942,18 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
         }
     } else if (type == "response.output_item.done") {
         yyjson_val* item = yyjson_obj_get(root, "item");
-        if (active_tool_ && json_str_or(item, "type") == "function_call") {
+        std::string itype = json_str_or(item, "type");
+        if (itype == "reasoning" && item) {
+            size_t rlen = 0;
+            char* raw = yyjson_val_write(item, 0, &rlen);
+            if (raw) {
+                StreamEvent re;
+                re.kind = StreamEventKind::ReasoningItem;
+                re.text.assign(raw, rlen);
+                std::free(raw);
+                cont = emit(re);
+            }
+        } else if (active_tool_ && itype == "function_call") {
             if (!active_tool_has_args_) {
                 std::string full_args = json_str_or(item, "arguments");
                 if (!full_args.empty()) {
@@ -1005,50 +1145,85 @@ Status stream_completion(const HttpClient& http,
         return Status::Err(http_req.error->message);
     }
 
-    if (effective.auth_kind == ProviderAuthKind::AwsSigV4 && effective.api_key.empty()) {
-        auto creds = resolve_aws_credentials(effective.aws_profile);
-        if (!creds.ok()) {
-            return Status::Err(creds.error->message);
-        }
-        auto sign_st = sign_aws_sigv4(*http_req.value, *creds.value, aws_region, aws_service);
-        if (!sign_st.ok()) {
-            return Status::Err(sign_st.error->message);
-        }
-    }
-
-    ProviderStreamDecoder decoder(effective.provider, cb);
-    int status_code = 0;
-    std::string status_text;
-    std::string err_body;
-
-    auto meta_res = http.request_stream(
-        *http_req.value,
-        [&](const HttpResponseMeta& meta) {
-            status_code = meta.status_code;
-            status_text = meta.status_text;
-            return true;
-        },
-        [&](std::string_view chunk) {
-            if (status_code >= 200 && status_code < 300) {
-                return decoder.feed(chunk);
+    int max_attempts = std::clamp(effective.max_retries, 0, 5) + 1;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        HttpRequest attempt_req = *http_req.value;
+        if (effective.auth_kind == ProviderAuthKind::AwsSigV4 && effective.api_key.empty()) {
+            auto creds = resolve_aws_credentials(effective.aws_profile);
+            if (!creds.ok()) {
+                return Status::Err(creds.error->message);
             }
-            if (err_body.size() < 8192) {
-                err_body.append(chunk);
+            auto sign_st = sign_aws_sigv4(attempt_req, *creds.value, aws_region, aws_service);
+            if (!sign_st.ok()) {
+                return Status::Err(sign_st.error->message);
             }
-            return true;
+        }
+
+        bool emitted_any = false;
+        bool user_cancelled = false;
+        ProviderStreamDecoder decoder(effective.provider, [&](const StreamEvent& ev) {
+            if (ev.kind == StreamEventKind::TextDelta ||
+                ev.kind == StreamEventKind::ReasoningDelta ||
+                ev.kind == StreamEventKind::ToolCallStart) {
+                emitted_any = true;
+            }
+            bool cont = cb ? cb(ev) : true;
+            if (!cont) user_cancelled = true;
+            return cont;
         });
 
-    if (!meta_res.ok()) {
-        return Status::Err(meta_res.error->message, meta_res.error->code);
-    }
-    if (status_code < 200 || status_code >= 300) {
-        std::string msg = "HTTP " + std::to_string(status_code) + " " + status_text;
-        if (!err_body.empty()) msg += ": " + trim(err_body);
-        return Status::Err(std::move(msg), status_code);
-    }
+        int status_code = 0;
+        std::string status_text;
+        std::string retry_after_hdr;
+        std::string err_body;
 
-    decoder.finish();
-    return Status::Ok();
+        auto meta_res = http.request_stream(
+            attempt_req,
+            [&](const HttpResponseMeta& meta) {
+                status_code = meta.status_code;
+                status_text = meta.status_text;
+                retry_after_hdr = meta.get_header("retry-after");
+                return true;
+            },
+            [&](std::string_view chunk) {
+                if (status_code >= 200 && status_code < 300) {
+                    return decoder.feed(chunk);
+                }
+                if (err_body.size() < 8192) {
+                    err_body.append(chunk);
+                }
+                return true;
+            });
+
+        if (user_cancelled) {
+            return Status::Ok();
+        }
+
+        bool can_retry = (attempt + 1 < max_attempts) && !emitted_any;
+        if (!meta_res.ok()) {
+            if (can_retry) {
+                int delay_ms = 500 * (1 << attempt);
+                poll(nullptr, 0, delay_ms);
+                continue;
+            }
+            return Status::Err(meta_res.error->message, meta_res.error->code);
+        }
+        if (status_code < 200 || status_code >= 300) {
+            if (can_retry && is_retryable_http_status(status_code)) {
+                int delay_ms = parse_retry_after_ms(retry_after_hdr);
+                if (delay_ms <= 0) delay_ms = 500 * (1 << attempt) + (attempt * 500);
+                poll(nullptr, 0, delay_ms);
+                continue;
+            }
+            std::string msg = "HTTP " + std::to_string(status_code) + " " + status_text;
+            if (!err_body.empty()) msg += ": " + trim(err_body);
+            return Status::Err(std::move(msg), status_code);
+        }
+
+        decoder.finish();
+        return Status::Ok();
+    }
+    return Status::Err("Request failed after retries");
 }
 
 std::string format_stream_event_jsonl(const StreamEvent& ev) {
@@ -1058,14 +1233,16 @@ std::string format_stream_event_jsonl(const StreamEvent& ev) {
 
     const char* type = "unknown";
     switch (ev.kind) {
-        case StreamEventKind::TextDelta:        type = "text_delta"; break;
-        case StreamEventKind::ReasoningDelta:   type = "reasoning_delta"; break;
-        case StreamEventKind::ToolCallStart:    type = "tool_call_start"; break;
-        case StreamEventKind::ToolCallArgDelta: type = "tool_call_arg_delta"; break;
-        case StreamEventKind::ToolCallEnd:      type = "tool_call_end"; break;
-        case StreamEventKind::Usage:            type = "usage"; break;
-        case StreamEventKind::Done:             type = "done"; break;
-        case StreamEventKind::Error:            type = "error"; break;
+        case StreamEventKind::TextDelta:              type = "text_delta"; break;
+        case StreamEventKind::ReasoningDelta:         type = "reasoning_delta"; break;
+        case StreamEventKind::ThinkingSignatureDelta: type = "thinking_signature_delta"; break;
+        case StreamEventKind::ReasoningItem:          type = "reasoning_item"; break;
+        case StreamEventKind::ToolCallStart:          type = "tool_call_start"; break;
+        case StreamEventKind::ToolCallArgDelta:       type = "tool_call_arg_delta"; break;
+        case StreamEventKind::ToolCallEnd:            type = "tool_call_end"; break;
+        case StreamEventKind::Usage:                  type = "usage"; break;
+        case StreamEventKind::Done:                   type = "done"; break;
+        case StreamEventKind::Error:                  type = "error"; break;
     }
     yyjson_mut_obj_add_str(doc, root, "type", type);
     if (!ev.text.empty()) yyjson_mut_obj_add_str(doc, root, "text", ev.text.c_str());

@@ -17,8 +17,16 @@ enum class PermissionEffect {
     Deny,
 };
 
+enum class ApprovalMode {
+    Ask,   // prompt for every non-explicitly-allowed action
+    Auto,  // auto-allow safe read-only shell pipelines + workspace reads; ask on writes/mutations
+    Yolo,  // auto-approve all Ask rules (explicit Deny rules & Deny hooks still block)
+};
+
 const char* permission_effect_name(PermissionEffect effect);
 Result<PermissionEffect> parse_permission_effect(std::string_view sv);
+const char* approval_mode_name(ApprovalMode mode);
+Result<ApprovalMode> parse_approval_mode(std::string_view sv);
 
 struct PermissionRule {
     PermissionEffect effect = PermissionEffect::Ask;
@@ -55,6 +63,13 @@ struct PermissionDecision {
 // Glob matching supporting *, **, and ? (path-separator aware for single *).
 bool glob_match(std::string_view pattern, std::string_view text);
 
+// Quote-aware static analyzer: returns true ONLY for demonstrably read-only shell pipelines.
+bool is_readonly_shell_command(std::string_view cmd);
+
+// Escapes terminal control chars (C0/C1/DEL, keeping \n/\t) and dangerous Unicode bidi/zero-width
+// overrides so untrusted approval previews cannot spoof UI text or inject ANSI sequences.
+std::string sanitize_terminal_preview(std::string_view text);
+
 // Best-effort OS sandbox utilities (pledge + unveil on Linux/OpenBSD; rules-only elsewhere).
 bool os_sandbox_supported();
 const char* os_sandbox_label(bool enabled);
@@ -66,8 +81,24 @@ public:
 
     explicit PermissionEngine(Store* store = nullptr);
 
-    void set_yolo(bool yolo) { yolo_ = yolo; }
-    bool yolo() const { return yolo_; }
+    void set_mode(ApprovalMode mode) {
+        std::lock_guard<std::mutex> lock(mu_);
+        mode_ = mode;
+    }
+    ApprovalMode mode() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return mode_;
+    }
+
+    void set_yolo(bool yolo) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (yolo) mode_ = ApprovalMode::Yolo;
+        else if (mode_ == ApprovalMode::Yolo) mode_ = ApprovalMode::Auto;
+    }
+    bool yolo() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return mode_ == ApprovalMode::Yolo;
+    }
 
     void set_sandbox_enabled(bool enabled) { sandbox_enabled_ = enabled; }
     bool sandbox_enabled() const { return sandbox_enabled_; }
@@ -97,7 +128,7 @@ private:
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;
 
     Store* store_ = nullptr;
-    bool yolo_ = false;
+    ApprovalMode mode_ = ApprovalMode::Auto;
     bool sandbox_enabled_ = false;
     bool non_interactive_ = false;
     AskCallback ask_cb_;

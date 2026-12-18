@@ -1,119 +1,226 @@
-# Proteus
+<div align="center">
 
-**The shape-shifting universal agent harness.**
+# PROTEUS
 
-Proteus is a batteries-included CLI/TUI AI agent harness compiled into a single, zero-dependency **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan) (`cosmoc++`). The exact same **~7.2 MB** binary runs natively across **Linux, macOS (Apple Silicon ARM64 + Intel x86_64), Windows, FreeBSD, OpenBSD, and NetBSD**.
+**The shape-shifting universal coding agent harness.**
 
-## Current Status — v0.4.0 (All 4 v1 Milestones Complete!)
-* **OpenCode-style Alternate-Screen TUI:** Double-buffered cell-grid diffing wrapped in **DEC Mode 2026 synchronized output**, 24-bit Truecolor themes (`/zip/themes/default.json`), **Unicode 15 `libgrapheme`** grapheme/emoji/CJK width support, **Kitty keyboard protocol** (`Shift+Enter` newline vs `Enter` submit) + VT fallback, bracketed paste, SGR 1006 mouse wheel scrolling & click-to-expand cards, incremental Markdown + custom state-machine syntax highlighter + inline red/green unified diffs, toggleable right sidebar (`Ctrl+B`), `@file`/`/cmd` autocomplete, and modal dialogs (**Slash Command Palette `Ctrl+P`**, **Permission Approval**, **MCP Elicitation Form**, **Session Switcher**).
-* **3-layer `/zip/` overlay & self-packing (`pack`):** Skills (`SKILL.md`), prompts, themes, hooks, `config.json`, `mcp.json`, and Mozilla `cacert.pem` resolve across `/zip/` -> `~/.proteus/` -> `./.proteus/`. Mint customized standalone `.com` builds with `proteus.com pack` — zero recompilation required.
-* **Multi-provider streaming & tool calling:** Embedded `mbedTLS 3.6` HTTPS/SSE client supporting **Anthropic Messages**, **OpenAI Chat & Responses** (OpenAI, OpenRouter, Ollama, `llamafile`), **Gemini**, **Amazon Bedrock Mantle** (pure-C++ AWS SigV4 via `mbedTLS` + `aws configure export-credentials` or `AWS_BEARER_TOKEN_BEDROCK` + custom headers), and **GitHub Copilot** (OAuth Device Code login, `/copilot_internal/v2/token` exchange, `proxy-ep` routing, and auto protocol selection across Responses/Chat/Anthropic).
-* **Pure-C++ coding tools:** `read`, `write`, `edit` (with unified diffs), `glob` (`.gitignore`-aware), `grep` (literal + POSIX ERE regex), `web_fetch`, and piped cross-OS `shell` with timeouts and background task handles (`shell_status`, `shell_output`, `shell_kill`).
-* **Embedded QuickJS-NG Code Mode (`code_exec` + `tool_search`):** Fresh ephemeral sandbox per call (64 MiB cap, timeout interrupt, zero OS/FS globals), newline-preserving TypeScript type-stripping, dynamic `tools.*` & `mcp.<server>.<tool>(...)` proxies, SQLite-backed `session.state`, and full `PreToolUse`/permission/audit governance on every nested call.
-* **Dual Lifecycle Hooks & Plugins:** In-process QuickJS-NG JS/TS plugins (`hooks/*.js`, `hooks/*.ts` supporting `SessionStart`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`/`End`, `registerTool`, `registerCommand`, `setStatusSlot`) **plus** external shell-command JSON hooks (`hooks.json` with `failClosed`).
-* **Full bidirectional MCP v1:** `stdio` + `Streamable HTTP` (SSE), **OAuth 2.1 Dynamic Client Registration (RFC 7591) + PKCE S256 + loopback browser auth**, tools/resources/prompts, and server-initiated `sampling/createMessage` + `elicitation/create`.
-* **SQLite persistence, `/compact` & in-process `subagent`:** Resumable sessions (`--session`), full nested tool/Code Mode audit trails (`--audit`), `/compact` with `PreCompact` pinned invariants, and worker-thread child agent loops (`subagent`).
+Built in C++20 · Single zero-dependency fat APE binary (`x86_64` + `aarch64`) · Speaks MCP & Code Mode
+
+[Get started](#quick-start) &nbsp;·&nbsp; [Features](#what-it-does) &nbsp;·&nbsp; [Providers](#providers) &nbsp;·&nbsp; [TUI](#interactive-tui) &nbsp;·&nbsp; [Pack](#overlay-filesystem--pack) &nbsp;·&nbsp; [Build](#build)
+
+</div>
+
+Proteus is a batteries-included terminal coding agent compiled into a single **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan). The exact same **~7.5 MB** file runs natively on **Linux, macOS (Apple Silicon + Intel), Windows, FreeBSD, OpenBSD, and NetBSD** with zero runtime dependencies — TLS (`mbedTLS`), SQLite, QuickJS-NG, Unicode 15 (`libgrapheme`), and Mozilla's CA bundle are all statically built in.
+
+## What it does
+
+- **Works in your codebase.** Reads (`offset`/`limit`, `outline`, `symbol`, parallel read batches), searches (`glob`, `grep`), edits with inline diffs, runs shell commands, and verifies edits with parse-only syntax checks and stale-read tracking.
+- **Keeps you in control.** Three approval modes (`auto`, `ask`, `yolo`), a quote-aware read-only shell analyzer, API-key scrubbing for child processes, and non-blocking **inline approval docks** anchored below the scrollable transcript — no floating permission modals.
+- **Built for real terminal flow.** Clean alternate-screen TUI inheriting your native terminal colors (DEC 2026 synchronized frames, Kitty keyboard protocol, `libgrapheme`, customizable via `themes/default.json`), live `/model` · `/provider` · `/effort` · `/mode` switching, message queueing & steering while streaming, and a toggleable sidebar (off by default).
+- **Batches work with Code Mode.** Embedded QuickJS-NG runs TypeScript scripts (`code_exec`) against `tools.*`, `mcp.<server>.*`, and persistent `session.state` in one model round trip, while enforcing every hook, permission rule, and SQLite audit entry.
+- **Ships and customizes as one file.** Bundles skills, prompts, themes, hooks, MCP configs, and certs inside `/zip/` with 3-layer overrides (`/zip/` -> `~/.proteus/` -> `./.proteus/`), and mints new customized standalone binaries via `proteus pack` without recompiling.
+
+## Quick start
+
+Build from source on macOS (Apple Silicon or Intel) or Linux:
+
+```sh
+git clone https://github.com/addy/proteus.git
+cd proteus
+make fetch            # Fetch cosmocc + mbedTLS, SQLite3, QuickJS-NG, libgrapheme, yyjson, miniz, cacert.pem
+make -j8 release      # Build fat x86_64 + aarch64 APE -> build/proteus.com
+```
+
+Install a `proteus` launcher on your `PATH` (recommended on macOS `zsh` so `/bin/sh` dispatches the APE header cleanly):
+
+```sh
+mkdir -p ~/.local/bin
+printf '#!/bin/sh\nexec /bin/sh "%s/build/proteus.com" "$@"\n' "$(pwd)" > ~/.local/bin/proteus
+chmod +x ~/.local/bin/proteus
+```
+
+Sign in or set a key and start a session:
+
+```sh
+# GitHub Copilot (OAuth Device Code login, or reuses local Copilot auth)
+proteus auth copilot
+proteus --provider copilot
+
+# Amazon Bedrock Mantle (AWS SigV4 via AWS CLI/SSO profile, or AWS_BEARER_TOKEN_BEDROCK)
+proteus --provider bedrock-mantle --aws-profile my-profile --aws-region us-east-1
+
+# Anthropic / OpenAI / Gemini via API key
+export ANTHROPIC_API_KEY="sk-ant-..."
+proteus --provider anthropic
+```
+
+## Explore
+
+```sh
+proteus                                      # Launch interactive TUI
+proteus --print "explain the auth flow"      # One-shot agentic turn
+proteus --chat                               # Lightweight line-mode REPL
+proteus --info                               # Platform, /zip/ overlay, AGENTS.md, skills, hooks, MCPs, providers
+proteus models copilot                       # List available models from a provider
+proteus auth copilot                         # Sign in with GitHub Copilot OAuth Device Flow
+proteus mcp tools                            # List tools from configured MCP servers
+proteus --sessions                           # List saved SQLite sessions
+proteus --session <id>                       # Resume a saved session
+proteus --audit <session_id>                 # Inspect tool & nested Code Mode audit trail
+proteus pack --add-skill ./my-skill -o out.com  # Mint a customized standalone APE binary
+```
 
 ---
 
-## Testing `proteus.com` on macOS (Work Mac Quickstart)
+## Reference
 
-Copy the single `build/proteus.com` file onto your Mac, then run:
+### Providers
 
-```bash
-# Clear macOS download quarantine attribute (if transferred via browser/AirDrop) and make executable
-xattr -d com.apple.quarantine ./proteus.com 2>/dev/null || true
-chmod +x ./proteus.com
+Configure defaults in `~/.proteus/config.json` or `./.proteus/config.json` (layered over `/zip/config.json`), or override per run with `--provider`, `--model`, `--base-url`, `--api-mode`, `--effort`, and `--header`:
 
-# Verify native Apple Silicon (macos/aarch64) or Intel (macos/x86_64), /zip/ mount, certs, skills, and hooks
-./proteus.com --info
-./proteus.com --probe-https https://example.com
+| `--provider` | Auth | Wire Protocol |
+|---|---|---|
+| `copilot` | `proteus auth copilot`, `COPILOT_GITHUB_TOKEN`, or local Copilot auth | Auto (`responses` / `chat` / `anthropic`) via `proxy-ep` |
+| `bedrock-mantle` | AWS SigV4 (`--aws-profile` / AWS CLI creds) or `AWS_BEARER_TOKEN_BEDROCK` | OpenAI Responses (`--api-mode chat` or `anthropic` optional) |
+| `anthropic` | `ANTHROPIC_API_KEY` | Anthropic Messages (`/v1/messages`) |
+| `openai` | `OPENAI_API_KEY` | OpenAI Chat Completions (`/v1/chat/completions`) |
+| `openai-responses` | `OPENAI_API_KEY` | OpenAI Responses (`/v1/responses`) |
+| `gemini` | `GEMINI_API_KEY` | Google Gemini (`streamGenerateContent`) |
 
-# Launch the interactive OpenCode-style TUI!
-ANTHROPIC_API_KEY=... ./proteus.com --provider anthropic
+- **Prompt caching & retries:** Sends Anthropic `cache_control` breakpoints (system, tools, recent turn) and stable session `prompt_cache_key` on OpenAI Responses. Automatically retries `429`, `5xx`, and transient connection failures with exponential backoff + jitter (honoring `Retry-After`) before streaming starts.
+- **Reasoning effort & replay:** Pass `--effort <off|low|medium|high|max>` or switch live with `/effort`. Captures and replays Anthropic thinking blocks + cryptographic signatures and OpenAI Responses encrypted reasoning items across multi-turn tool calls, dropping them cleanly if you switch models mid-session.
+- **Parallel tool calls:** Requests `parallel_tool_calls: true` on OpenAI Chat and Responses providers.
+- **Live switching:** In the TUI, run `/model` (fetches live `/models`), `/provider`, `/effort`, or `/mode` to open an inline picker dock, or pass an argument directly (e.g. `/model gemini-4-neon`, `/effort high`).
 
-# Amazon Bedrock Mantle (AWS SigV4 via AWS CLI/SSO profile or AWS_BEARER_TOKEN_BEDROCK)
-./proteus.com models bedrock-mantle
-./proteus.com --provider bedrock-mantle --aws-profile my-profile --aws-region us-east-1 --header "OpenAI-Project: proj_..."
+### Editing files & feedback
 
-# GitHub Copilot (OAuth Device Code login, COPILOT_GITHUB_TOKEN, or local Copilot auth)
-./proteus.com auth copilot
-./proteus.com models copilot
-./proteus.com --provider copilot --model gpt-6.1-sol
-```
+- **Targeted reading:** `read` supports `offset`/`limit`, `outline: true` (fast lexical declaration index), and `symbol: "Name"` (extracts a matching declaration block). Up to **4 consecutive pre-allowed `read` calls** execute concurrently with pre/post `FileStamp` tear detection while preserving original order.
+- **Write-before-read & atomic writes:** `write` refuses to overwrite a non-empty existing file unless the model has read its current contents (and requires re-reading after `/compact` or external edits). Writes atomically replace via temp file + `rename()`.
+- **Repeated-read dedup & stale-read notes:** Re-reading an unchanged line range returns a concise dedup notice (requesting twice in a row shows full content again). If a previously read file changes externally on disk, Proteus appends a stale-read warning before the next turn.
+- **Parse-only post-edit syntax checks:** After `edit` or `write`, Proteus runs fast parse-only checks (`json` via `yyjson`, Python `py_compile`, `sh -n`, `node --check`, `ruby -c`, `php -l`, or C/C++ `-fsyntax-only` using flags from `compile_commands.json`). Notes are emitted **only on failure or when clearing a prior failure** — clean edits cost zero tokens.
+- **Output cleaning, spill logs & aged folding:** Shell output strips ANSI/CSI/OSC sequences, resolves `\r` redraws, collapses 3+ identical lines, and spills outputs over 10 KB to a session-private log file while keeping head + error/warning/test lines + tail. Older verbose tool outputs (> 4 turns old) fold down using cache-aware thresholds so warm prompt caches aren't unnecessarily invalidated.
+- **Anti-spoofing harness tags:** System notes and `AGENTS.md` injections use a random per-session nonce (`<proteus-note TAG>`), and matching tags in untrusted file/command outputs are stripped. Pass `--no-feedback` to disable syntax checks and result folding (overwrite protection stays active).
 
-*(Note: on older zsh versions if `./proteus.com` gives an exec-format warning, run `sh ./proteus.com ...`.)*
+### Code Mode (`code_exec` + `tool_search`)
 
-### TUI Keyboard & Mouse Controls
-| Shortcut | Action |
+Instead of stuffing dozens of MCP schemas into the prompt, Proteus exposes `tool_search` (returns compact TypeScript declarations) and `code_exec` (executes TypeScript in a fresh ephemeral **QuickJS-NG** sandbox per call):
+
+- Built-in newline-preserving TypeScript type stripper (interfaces, type aliases, parameter/return/catch annotations, generics, `as` casts).
+- Zero OS/FS/network globals (`os`/`std` omitted), 64 MiB memory cap, and interrupt timeout enforcement.
+- Scripts call `await tools.<name>(args)`, `await mcp.<server>.<tool>(args)`, and persistent SQLite-backed `session.state.get/set/del/keys`.
+- Every nested tool call still flows through `PreToolUse` hooks, `PermissionEngine`, and SQLite `tool_audit` (linked via `parent_call_id`).
+
+### Approvals & safety
+
+Select an approval mode with `--mode <auto|ask|yolo>`, `--yolo`, or `/mode` in the TUI:
+
+| Mode | Behavior |
 |---|---|
-| `Enter` | Submit prompt / accept autocomplete or modal item |
+| `auto` *(default)* | Allows workspace reads (`read`, `glob`, `grep`) and verified read-only shell pipelines; prompts on file writes/edits, mutating shell commands, `code_exec`, and MCP calls |
+| `ask` | Prompts before every shell command, file write/edit, `code_exec`, and MCP call |
+| `yolo` | Auto-approves `Ask` rules (explicit `Deny` rules like `rm -rf /*` and `Deny` hooks still block) |
+
+- **Quote-aware read-only shell analyzer:** Splits unquoted `|`, `||`, `&&`, `;`, and newlines; rejects variable/command substitution (`$`, `` ` ``), subshells, redirections (except `2>&1` and `>/dev/null`), sensitive paths (`.env`, `.ssh`, `.aws`, private keys), and dangerous flags (`find -exec/-delete`, `sort -o`, `rg --pre`, `sed -i`, `git -c`, non-readonly `git` subcommands).
+- **Inline approval docks:** Approvals appear cleanly in place of the bottom composer with sanitized previews (escaping C0/C1 control codes and Unicode bidi/zero-width overrides), colored unified diffs, a 250 ms accidental-Enter guard, and numbered choices (`1`/`y` once, `2`/`s` session, `3`/`a` always, `4` deny with feedback, `n`/`Esc` deny).
+- **Child environment scrubbing:** Shell commands and stdio MCP servers automatically strip LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, etc.). Set `PROTEUS_PASS_KEYS=VAR1,VAR2` to explicitly forward specific variables, or declare per-server `env` in `mcp.json`.
+- **Opt-in OS sandbox:** Pass `--sandbox` on Linux (Landlock/seccomp via Cosmopolitan `pledge`/`unveil`) or OpenBSD (`pledge`/`unveil`).
+
+### Interactive TUI
+
+The alternate-screen TUI uses a clean, transcript-first layout (sidebar **off** by default — press `Ctrl+B` to toggle it). Approvals and `/model` · `/provider` · `/effort` · `/mode` pickers dock inline at the bottom so the transcript stays visible and scrollable above.
+
+| Key / Input | Action |
+|---|---|
+| `Enter` | Send prompt (or **queue** follow-up message while streaming) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in multi-line composer |
-| `/` or `Ctrl+P` | Slash command autocomplete / fuzzy Command Palette |
+| `Ctrl+S` *(while streaming)* | Interrupt current turn and steer immediately with queued/typed prompt |
+| `↑` *(composer empty, queue active)* | Recall last queued message back into composer |
+| `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
 | `@` | Workspace `@file` autocomplete |
-| `Ctrl+B` | Toggle right context sidebar (auto-hidden on narrow terminals) |
-| `Ctrl+O` or Click card header | Expand / collapse Tool, Code Mode, Diff, and Reasoning cards |
-| Mouse Wheel / `PgUp` / `PgDn` / `Alt+↑/↓` | Scroll transcript |
-| `Esc` / `Ctrl+C` | Cancel streaming turn / dismiss modal / exit |
-| `Y` / `S` / `A` / `N` (in Permission Modal) | Allow Once / Allow Session / Allow Always / Deny |
+| `Ctrl+O` or click tool row | Expand / collapse tool outputs, diffs, Code Mode scripts, and thoughts |
+| `Ctrl+B` | Toggle right context sidebar |
+| Mouse wheel / `PgUp` / `PgDn` / `Alt+↑/↓` | Scroll transcript (works even while approval/picker dock is open) |
+| `1`–`4` / `y` `s` `a` `n` / `↑↓` `Enter` | Answer inline approval dock (`4` lets you tell Proteus what to do instead) |
+| `Esc` / `Ctrl+C` | Dismiss dock/modal, cancel active turn, or exit |
 
-### Mint a Self-Contained Pleroma Edition Binary (Zero Recompile!)
+Built-in slash commands: `/model`, `/provider`, `/effort`, `/mode`, `/compact`, `/sessions`, `/new`, `/sidebar`, `/expand`, `/skills`, `/hooks`, `/mcp`, `/clear`, `/exit`.
 
-```bash
-./proteus.com pack \
-  --add-skill ./pleroma-skill \
-  --add-mcp ./pleroma-mcp.json \
-  --add-hook ./pleroma-guard.ts \
-  -o proteus-pleroma.com
+### Project instructions
 
-./proteus-pleroma.com --info
-./proteus-pleroma.com auth pleroma
-./proteus-pleroma.com mcp tools pleroma
-ANTHROPIC_API_KEY=... ./proteus-pleroma.com --provider anthropic
-```
+Proteus automatically loads `~/.proteus/AGENTS.md` (fallback `CLAUDE.md`), followed by `AGENTS.md` / `CLAUDE.md` from the git repository root down to the current working directory (32 KB per file, 64 KB total, skipping symlinks escaping root). Deeper subdirectory instruction files lazy-load once when a file tool first touches that subdirectory. Pass `--no-instructions` to disable.
 
-### Example In-Process TypeScript Hook (`hooks/pleroma-guard.ts`)
+### MCP servers & hooks/plugins
 
-```ts
-export default function (agent: any) {
-  agent.setStatusSlot("pleroma", "ready");
-
-  agent.on("PreToolUse", (ctx: any) => {
-    if (ctx.tool === "mcp:pleroma:delete_post") {
-      return { decision: "ask", reason: "Confirm destructive Pleroma deletion" };
-    }
-  });
-
-  agent.registerCommand("pleroma-ping", "Check Pleroma MCP health", async (ui: any) => {
-    const res = await agent.mcp.call("pleroma", "status", {});
-    ui.notify(`Pleroma: ${JSON.stringify(res)}`);
-  });
-}
-```
-
-### Example `mcp.json` (`~/.proteus/mcp.json`, `./.proteus/mcp.json`, or `--mcp-config`)
+Configure MCP servers in `~/.proteus/mcp.json`, `./.proteus/mcp.json`, or `--mcp-config <path>`:
 
 ```json
 {
   "mcpServers": {
-    "pleroma": {
-      "url": "https://your-pleroma-mcp.example.com/mcp",
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_TOKEN": "${GITHUB_TOKEN}" },
+      "expose": "codemode"
+    },
+    "docs": {
+      "url": "https://mcp.example.com/mcp",
       "expose": "codemode"
     }
   }
 }
 ```
-*(`"expose"` defaults to `"codemode"` — discovered via `tool_search` and called via `code_exec` `mcp.pleroma.*` to save context tokens. Set `"expose": "direct"` or `"both"` to also inject direct tool schemas.)*
+
+- Supports **stdio** and **Streamable HTTP** (SSE), **OAuth 2.1 Dynamic Client Registration (RFC 7591) + PKCE S256**, tools/resources/prompts, and server-initiated `sampling/createMessage` + `elicitation/create` (rendered as dynamic interactive forms in the TUI).
+- `"expose"` defaults to `"codemode"` (`tool_search` + `code_exec`); set `"direct"` or `"both"` to inject schemas directly.
+- **Hooks & Plugins:** Drop TypeScript/JavaScript plugins in `hooks/*.ts` / `hooks/*.js` (registering `SessionStart`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`/`End`, custom tools, slash commands, and status bar slots) or external JSON shell hooks in `hooks.json`.
+
+### Overlay filesystem & `pack`
+
+Every asset resolves across three layers (`./.proteus/` -> `~/.proteus/` -> embedded `/zip/`): `config.json`, `mcp.json`, `prompts/system.md`, `themes/default.json`, `skills/<name>/SKILL.md`, `hooks/`, and `certs/cacert.pem`.
+
+Mint customized standalone universal binaries without recompiling:
+
+```sh
+proteus pack \
+  --add-skill ./my-skill \
+  --add-mcp ./team-mcp.json \
+  --add-hook ./policy-guard.ts \
+  --set-prompt ./custom-system.md \
+  -o proteus-custom.com
+```
 
 ---
 
-## Building from Source (WSL2 / Linux / macOS)
+## What's inside
 
-```bash
-make fetch            # Fetch cosmocc 4.0.2 + mbedTLS, SQLite3, QuickJS-NG, libgrapheme, yyjson, miniz, cacert.pem
-make -j8 dev          # Fast single-arch host dev build (x86_64 or aarch64 -> build/proteus-dev.com)
-make test             # Run all 19 unit + integration tests
-make -j8 release      # Full fat x86_64 + aarch64 APE release build (build/proteus.com)
+| File | What it does |
+|---|---|
+| `src/main.cpp` | CLI entry point, subcommands (`pack`, `auth`, `models`, `mcp`), flags, and TUI/REPL launch |
+| `src/core/agent_loop.cpp` | Agent loop, parallel read batching, aged folding, stale-read notes, `/compact`, subagents, SQLite persistence |
+| `src/llm/provider.cpp` | Streaming SSE clients (Anthropic, OpenAI Chat/Responses, Gemini), prompt caching, retries, effort, reasoning replay |
+| `src/llm/provider_auth.cpp` | Pure-C++ AWS SigV4 (Bedrock Mantle), GitHub Copilot OAuth Device Flow + token exchange, `/models` discovery |
+| `src/net/http_client.cpp` | Embedded `mbedTLS 3.6` HTTPS/1.1 streaming client using `/zip/certs/cacert.pem` |
+| `src/tools/tools.cpp` | Built-in `read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, and cross-OS background `shell` tools |
+| `src/tools/feedback.cpp` | ANSI/repeat cleaner, spill-log shaping, aged folding, `ReadLedger`, parse-only `SyntaxChecker`, outline/symbol extraction, env scrubbing |
+| `src/security/permissions.cpp` | Glob permission engine, `auto`/`ask`/`yolo` modes, read-only shell analyzer, terminal preview sanitizer, OS sandbox |
+| `src/js/ts_stripper.cpp` | Newline-preserving TypeScript type stripper for Code Mode & TS plugins |
+| `src/js/code_mode.cpp` | Ephemeral QuickJS-NG sandbox, `tools.*` / `mcp.*` / `session.state` bindings, TypeScript tool search |
+| `src/hooks/hooks.cpp` | In-process JS/TS plugin runtime + external `hooks.json` command runner |
+| `src/mcp/mcp_client.cpp`, `oauth.cpp` | Bidirectional stdio + Streamable HTTP MCP client, OAuth 2.1 DCR + PKCE S256, sampling & elicitation |
+| `src/overlay/overlay.cpp` | 3-layer `/zip/` -> user -> project overlay, skills loader, hierarchical `AGENTS.md`/`CLAUDE.md` discovery |
+| `src/pack/pack.cpp` | Self-packing APE `/zip/` rewriter (`proteus pack`) |
+| `src/store/store.cpp` | Embedded SQLite3 store (sessions, messages, audit logs, KV state, OAuth tokens, saved rules) |
+| `src/tui/terminal.cpp`, `markdown.cpp`, `tui_app.cpp` | Alternate-screen cell-grid diff renderer (DEC 2026, Kitty keys, `libgrapheme`), Markdown/syntax/diff engine, inline docks & queueing |
+
+## Build
+
+Requires `make`, `curl`/`tar`/`unzip`, and `python3` (for `compile_commands.json` if desired). Everything else — including `cosmocc 4.0.2` and all vendored C libraries — is fetched by `make fetch`.
+
+```sh
+make fetch            # Fetch cosmocc + third-party sources + cacert.pem
+make -j8 dev          # Fast host-arch dev APE (x86_64 or aarch64 -> build/proteus-dev.com)
+make test             # Build and run the full unit & integration test suite
+make -j8 release      # Build fat x86_64 + aarch64 APE with embedded /zip/ assets -> build/proteus.com
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design specification.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture notes.

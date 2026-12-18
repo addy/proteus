@@ -9,9 +9,12 @@
 #include "overlay/overlay.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
+#include "tools/feedback.hpp"
 #include "tools/tools.hpp"
 
 #include <functional>
+#include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,12 +34,15 @@ struct AgentConfig {
     std::string aws_service;
     std::string enterprise_domain;
     std::map<std::string, std::string> extra_headers;
+    std::string reasoning_effort;  // "", "off", "low", "medium", "high", "max"
     int max_tokens = 4096;
     int max_turns = 25;
     int subagent_depth = 0;
     int max_subagent_depth = 2;
     std::vector<std::string> allowed_tools;  // empty => all tools enabled
     bool enable_tools = true;
+    bool enable_feedback = true;
+    bool enable_instructions = true;
     bool insecure_skip_verify = false;
 
     std::string provider_label() const {
@@ -91,6 +97,14 @@ public:
     const AgentConfig& config() const { return cfg_; }
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
+    const std::vector<OverlayFile>& loaded_instructions() const { return loaded_instructions_; }
+
+    // Live configuration switching (call while no turn is actively running).
+    void set_model(std::string model);
+    void set_reasoning_effort(std::string effort);
+    void set_provider(const std::string& provider_name,
+                      const ProviderConfig& pcfg,
+                      const std::string& model_override = "");
 
     // Builds MCP handlers wired to this AgentLoop's LLM provider, PermissionEngine, and HookEngine.
     McpClient::SamplingHandler make_mcp_sampling_handler();
@@ -128,8 +142,18 @@ private:
     std::string session_id_;
     std::string last_msg_id_;
     std::string session_extra_context_;
+    std::string session_tag_;
+    std::string spill_dir_;
     bool session_started_ = false;
     std::vector<Message> messages_;
+    std::vector<OverlayFile> loaded_instructions_;
+    std::set<std::string> loaded_instruction_dirs_;
+    std::mutex inst_mu_;
+    ReadLedger read_ledger_;
+    SyntaxChecker syntax_checker_;
+    int total_requests_ = 0;
+    int turns_since_last_fold_ = 0;
+    int64_t last_request_sec_ = 0;
 };
 
 }  // namespace proteus

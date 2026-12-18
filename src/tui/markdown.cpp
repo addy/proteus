@@ -152,9 +152,9 @@ void parse_inline_markdown(std::string_view text,
             size_t end = text.find('`', i + 1);
             if (end != std::string_view::npos && end > i + 1) {
                 CellStyle cs = make_style(theme.accent, theme.code_bg, base.attrs);
-                push_span(out, " ", cs);
+                if (!theme.code_bg.is_default()) push_span(out, " ", cs);
                 push_span(out, text.substr(i + 1, end - i - 1), cs);
-                push_span(out, " ", cs);
+                if (!theme.code_bg.is_default()) push_span(out, " ", cs);
                 i = end + 1;
                 continue;
             }

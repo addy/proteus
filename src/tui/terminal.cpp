@@ -109,20 +109,30 @@ void emit_sgr(std::string& out, const CellStyle& st) {
     if (st.attrs & kAttrUnderline) out += ";4";
     if (st.attrs & kAttrReverse) out += ";7";
     if (st.has_fg) {
-        out += ";38;2;";
-        append_uint(out, st.fg.r);
-        out.push_back(';');
-        append_uint(out, st.fg.g);
-        out.push_back(';');
-        append_uint(out, st.fg.b);
+        if (st.fg.mode == ColorMode::Ansi16) {
+            out.push_back(';');
+            append_uint(out, st.fg.r < 8 ? (30 + st.fg.r) : (90 + (st.fg.r - 8)));
+        } else if (st.fg.mode == ColorMode::True) {
+            out += ";38;2;";
+            append_uint(out, st.fg.r);
+            out.push_back(';');
+            append_uint(out, st.fg.g);
+            out.push_back(';');
+            append_uint(out, st.fg.b);
+        }
     }
     if (st.has_bg) {
-        out += ";48;2;";
-        append_uint(out, st.bg.r);
-        out.push_back(';');
-        append_uint(out, st.bg.g);
-        out.push_back(';');
-        append_uint(out, st.bg.b);
+        if (st.bg.mode == ColorMode::Ansi16) {
+            out.push_back(';');
+            append_uint(out, st.bg.r < 8 ? (40 + st.bg.r) : (100 + (st.bg.r - 8)));
+        } else if (st.bg.mode == ColorMode::True) {
+            out += ";48;2;";
+            append_uint(out, st.bg.r);
+            out.push_back(';');
+            append_uint(out, st.bg.g);
+            out.push_back(';');
+            append_uint(out, st.bg.b);
+        }
     }
     out.push_back('m');
 }
@@ -176,8 +186,40 @@ bool parse_hex_rgb(std::string_view hex, Rgb& out) {
     uint8_t g = static_cast<uint8_t>((hex_nibble(hex[2], ok) << 4) | hex_nibble(hex[3], ok));
     uint8_t b = static_cast<uint8_t>((hex_nibble(hex[4], ok) << 4) | hex_nibble(hex[5], ok));
     if (!ok) return false;
-    out = Rgb{r, g, b};
+    out = Rgb{r, g, b, ColorMode::True};
     return true;
+}
+
+bool parse_theme_color(std::string_view spec, Rgb& out) {
+    std::string s = to_lower(trim(spec));
+    if (s.empty()) return false;
+    if (s == "default" || s == "none" || s == "terminal" || s == "inherit") {
+        out = Rgb::terminal_default();
+        return true;
+    }
+    if (s.starts_with("ansi:")) {
+        int idx = std::atoi(s.c_str() + 5);
+        if (idx >= 0 && idx <= 15) {
+            out = Rgb::ansi(static_cast<uint8_t>(idx));
+            return true;
+        }
+        return false;
+    }
+    struct Named { const char* name; uint8_t idx; };
+    const Named kNames[] = {
+        {"black", 0}, {"red", 1}, {"green", 2}, {"yellow", 3},
+        {"blue", 4}, {"magenta", 5}, {"cyan", 6}, {"white", 7},
+        {"gray", 8}, {"grey", 8}, {"bright_black", 8},
+        {"bright_red", 9}, {"bright_green", 10}, {"bright_yellow", 11},
+        {"bright_blue", 12}, {"bright_magenta", 13}, {"bright_cyan", 14}, {"bright_white", 15},
+    };
+    for (const auto& n : kNames) {
+        if (s == n.name) {
+            out = Rgb::ansi(n.idx);
+            return true;
+        }
+    }
+    return parse_hex_rgb(s, out);
 }
 
 Theme Theme::load(const OverlayFS* overlay) {
@@ -195,7 +237,7 @@ Theme Theme::load(const OverlayFS* overlay) {
     if (yyjson_val* pal = yyjson_obj_get(root, "palette"); yyjson_is_obj(pal)) {
         auto load_col = [&](const char* key, Rgb& dst) {
             yyjson_val* v = yyjson_obj_get(pal, key);
-            if (yyjson_is_str(v)) (void)parse_hex_rgb(yyjson_get_str(v), dst);
+            if (yyjson_is_str(v)) (void)parse_theme_color(yyjson_get_str(v), dst);
         };
         load_col("bg", t.bg);
         load_col("fg", t.fg);
@@ -206,18 +248,33 @@ Theme Theme::load(const OverlayFS* overlay) {
         load_col("error", t.error);
         load_col("border", t.border);
 
-        t.surface = blend_rgb(t.bg, t.border, 0.28f);
-        t.panel_bg = blend_rgb(t.bg, t.border, 0.16f);
-        t.selection_bg = blend_rgb(t.bg, t.accent, 0.25f);
-        t.code_bg = blend_rgb(t.bg, Rgb{0, 0, 0}, 0.22f);
-        t.diff_add_bg = blend_rgb(t.bg, t.success, 0.16f);
-        t.diff_del_bg = blend_rgb(t.bg, t.error, 0.18f);
+        // Derive subtle surface/code/diff tints only when the theme specifies explicit Truecolor RGB.
+        if (t.bg.mode == ColorMode::True) {
+            Rgb bdr = (t.border.mode == ColorMode::True) ? t.border : Rgb{48, 54, 61};
+            Rgb acc = (t.accent.mode == ColorMode::True) ? t.accent : Rgb{88, 166, 255};
+            Rgb suc = (t.success.mode == ColorMode::True) ? t.success : Rgb{63, 185, 80};
+            Rgb err = (t.error.mode == ColorMode::True) ? t.error : Rgb{248, 81, 73};
+            t.surface = blend_rgb(t.bg, bdr, 0.28f);
+            t.panel_bg = blend_rgb(t.bg, bdr, 0.16f);
+            t.selection_bg = blend_rgb(t.bg, acc, 0.25f);
+            t.code_bg = blend_rgb(t.bg, Rgb{0, 0, 0}, 0.22f);
+            t.diff_add_bg = blend_rgb(t.bg, suc, 0.16f);
+            t.diff_del_bg = blend_rgb(t.bg, err, 0.18f);
+        }
 
-        // Allow optional explicit overrides in custom themes
+        // Allow optional explicit overrides in custom themes (terminal or Truecolor)
         load_col("surface", t.surface);
         load_col("panel_bg", t.panel_bg);
         load_col("selection_bg", t.selection_bg);
         load_col("code_bg", t.code_bg);
+        load_col("diff_add_bg", t.diff_add_bg);
+        load_col("diff_del_bg", t.diff_del_bg);
+        load_col("syn_keyword", t.syn_keyword);
+        load_col("syn_string", t.syn_string);
+        load_col("syn_comment", t.syn_comment);
+        load_col("syn_number", t.syn_number);
+        load_col("syn_type", t.syn_type);
+        load_col("syn_func", t.syn_func);
     }
     yyjson_doc_free(doc);
     return t;
@@ -936,7 +993,16 @@ TerminalSession::~TerminalSession() {
     leave();
 }
 
-Status TerminalSession::enter() {
+void TerminalSession::set_title(std::string_view title) const {
+    std::string seq = "\x1b]0;";
+    for (char c : title) {
+        if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7F) seq.push_back(c);
+    }
+    seq.push_back('\x07');
+    write_all(seq);
+}
+
+Status TerminalSession::enter(std::string_view title) {
     if (active_) return Status::Ok();
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         return Status::Err("TUI requires an interactive TTY on stdin and stdout");
@@ -979,8 +1045,11 @@ Status TerminalSession::enter() {
     sa.sa_flags = 0;
     sigaction(SIGWINCH, &sa, nullptr);
 
-    // Enter alternate screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode.
-    write_all("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u");
+    // Push title, enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode.
+    write_all("\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u");
+    if (!title.empty()) {
+        set_title(title);
+    }
     active_ = true;
     return Status::Ok();
 }
@@ -992,8 +1061,9 @@ void TerminalSession::leave() {
     g_wake_write_fd.store(-1, std::memory_order_relaxed);
     signal(SIGWINCH, SIG_DFL);
 
-    // Pop Kitty keyboard mode, disable mouse, disable bracketed paste, reset SGR, show cursor, exit alt screen.
-    write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l");
+    // Pop Kitty keyboard mode, disable mouse, disable bracketed paste, reset SGR, show cursor,
+    // exit alt screen, and restore previous terminal title.
+    write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t");
 
     if (saved_termios_) {
         auto* orig = static_cast<termios*>(saved_termios_);

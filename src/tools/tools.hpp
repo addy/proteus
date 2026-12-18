@@ -5,6 +5,7 @@
 #include "overlay/overlay.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
+#include "tools/feedback.hpp"
 
 #include <atomic>
 #include <map>
@@ -76,6 +77,11 @@ struct ToolRuntime {
     Store* store = nullptr;
     ShellTaskManager* shell_tasks = nullptr;
     std::string session_id;
+    ReadLedger* read_ledger = nullptr;
+    SyntaxChecker* syntax_checker = nullptr;
+    std::string spill_dir;
+    std::string session_tag;
+    bool enable_feedback = true;
 };
 
 // Returns schemas for all built-in Milestone 2 tools.

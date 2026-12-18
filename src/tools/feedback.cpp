@@ -1,0 +1,1103 @@
+#include "tools/feedback.hpp"
+
+#include "llm/provider.hpp"
+#include "llm/provider_auth.hpp"
+#include "overlay/overlay.hpp"
+#include "store/store.hpp"
+#include "yyjson.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <set>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+
+namespace proteus {
+
+namespace {
+
+bool is_blank_line(std::string_view s) {
+    return s.find_first_not_of(" \t\r") == std::string_view::npos;
+}
+
+bool is_notable_or_test_line(std::string_view line) {
+    if (line.size() < 4) return false;
+    std::string low = to_lower(line.substr(0, std::min<size_t>(line.size(), 300)));
+    static constexpr std::string_view kWords[] = {
+        "error", "fail", "fatal", "panic", "exception", "traceback",
+        "warning", "assert", "undefined reference", "segmentation fault",
+        "caused by", "abort", "passed", "test result", "tests ran",
+        "--- pass", "--- fail", "summary:",
+    };
+    for (std::string_view w : kWords) {
+        if (low.find(w) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::vector<std::string_view> split_lines_sv(std::string_view text) {
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            if (pos < text.size()) {
+                std::string_view ln = text.substr(pos);
+                if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+                lines.push_back(ln);
+            }
+            break;
+        }
+        std::string_view ln = text.substr(pos, nl - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+        lines.push_back(ln);
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+std::string file_ext_lower(std::string_view path) {
+    size_t sl = path.find_last_of("/\\");
+    size_t dot = path.rfind('.');
+    if (dot == std::string_view::npos || (sl != std::string_view::npos && dot < sl)) return "";
+    return to_lower(path.substr(dot));
+}
+
+bool is_sensitive_or_excluded_path(std::string_view abs_path) {
+    std::string low = to_lower(normalize_slashes(std::string(abs_path)));
+    static constexpr std::string_view kSkip[] = {
+        "/.git/", "/node_modules/", "/.venv/", "/__pycache__/", "/vendor/",
+        "/.ssh/", "/.aws/", "/.env", "/third_party/", "/build/",
+    };
+    for (std::string_view s : kSkip) {
+        if (low.find(s) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// Runs a short parse-only subprocess with scrubbed environment and bounded timeout.
+Result<std::pair<int, std::string>> run_parse_checker_cmd(
+    const std::vector<std::string>& argv_s,
+    int timeout_ms) {
+    int pipefd[2]{-1, -1};
+    if (pipe(pipefd) != 0) {
+        return Result<std::pair<int, std::string>>::Err("pipe() failed");
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+
+    std::vector<char*> argv;
+    argv.reserve(argv_s.size() + 1);
+    for (const auto& s : argv_s) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+
+    auto env_storage = build_sanitized_env_storage();
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
+    pid_t pid = -1;
+    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+
+    if (rc != 0) {
+        close(pipefd[0]);
+        return Result<std::pair<int, std::string>>::Err("spawn failed");
+    }
+
+    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+    std::string out;
+    int64_t deadline = unix_now_ms() + timeout_ms;
+    bool timed_out = false;
+    char buf[4096];
+    while (true) {
+        int64_t rem = deadline - unix_now_ms();
+        if (rem <= 0) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        struct pollfd pfd {};
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, static_cast<int>(rem > 150 ? 150 : rem));
+        if (pr > 0) {
+            ssize_t n = read(pipefd[0], buf, sizeof(buf));
+            if (n > 0) {
+                if (out.size() < 8192) out.append(buf, static_cast<size_t>(n));
+            } else if (n == 0) {
+                break;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                break;
+            }
+        } else if (pr == 0) {
+            int st = 0;
+            if (waitpid(pid, &st, WNOHANG) == pid) {
+                while (true) {
+                    ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                    if (n > 0) {
+                        if (out.size() < 8192) out.append(buf, static_cast<size_t>(n));
+                    } else {
+                        break;
+                    }
+                }
+                close(pipefd[0]);
+                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
+            }
+        }
+    }
+    close(pipefd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (timed_out) return Result<std::pair<int, std::string>>::Err("timeout");
+    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
+}
+
+bool is_allowed_cxx_flag(std::string_view f) {
+    // Strict allowlist: never allow @response-files, plugins, or code-executing flags.
+    if (f.empty() || f[0] == '@') return false;
+    if (f.starts_with("-I") || f.starts_with("-D") || f.starts_with("-U") ||
+        f.starts_with("-std=") || f == "-fno-exceptions" || f == "-fno-rtti" ||
+        f == "-isystem") {
+        return true;
+    }
+    return false;
+}
+
+bool is_sensitive_env_key(std::string_view key) {
+    static constexpr std::string_view kSecretKeys[] = {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "COPILOT_GITHUB_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "OPENROUTER_API_KEY",
+        "XAI_API_KEY",
+        "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "AI_GATEWAY_API_KEY",
+        "OPENCODE_API_KEY",
+    };
+    for (std::string_view k : kSecretKeys) {
+        if (key == k) return true;
+    }
+    return false;
+}
+
+std::set<std::string> parse_pass_keys_env() {
+    std::set<std::string> out;
+    const char* raw = std::getenv("PROTEUS_PASS_KEYS");
+    if (!raw || !*raw) return out;
+    std::string_view sv(raw);
+    size_t pos = 0;
+    while (pos < sv.size()) {
+        size_t comma = sv.find(',', pos);
+        std::string_view item = (comma == std::string_view::npos)
+                                    ? sv.substr(pos)
+                                    : sv.substr(pos, comma - pos);
+        pos = (comma == std::string_view::npos) ? sv.size() : comma + 1;
+        std::string t = trim(item);
+        if (!t.empty()) out.insert(std::move(t));
+    }
+    return out;
+}
+
+bool matches_word_boundary(std::string_view line, size_t pos, size_t len) {
+    auto is_id = [](char c) {
+        unsigned char u = static_cast<unsigned char>(c);
+        return std::isalnum(u) || c == '_';
+    };
+    if (pos > 0 && is_id(line[pos - 1])) return false;
+    if (pos + len < line.size() && is_id(line[pos + len])) return false;
+    return true;
+}
+
+bool looks_like_declaration(std::string_view ext, std::string_view trimmed_line) {
+    if (trimmed_line.empty()) return false;
+    if (trimmed_line.starts_with("//") || trimmed_line.starts_with("/*") ||
+        trimmed_line.starts_with("*") || trimmed_line.starts_with("#!")) {
+        return false;
+    }
+    if (ext == ".md" || ext == ".markdown") {
+        return trimmed_line.starts_with("#");
+    }
+    if (ext == ".py") {
+        return trimmed_line.starts_with("def ") || trimmed_line.starts_with("async def ") ||
+               trimmed_line.starts_with("class ");
+    }
+    if (ext == ".go") {
+        return trimmed_line.starts_with("func ") || trimmed_line.starts_with("type ");
+    }
+    if (ext == ".rs") {
+        return trimmed_line.starts_with("fn ") || trimmed_line.starts_with("pub fn ") ||
+               trimmed_line.starts_with("pub async fn ") || trimmed_line.starts_with("async fn ") ||
+               trimmed_line.starts_with("struct ") || trimmed_line.starts_with("pub struct ") ||
+               trimmed_line.starts_with("enum ") || trimmed_line.starts_with("pub enum ") ||
+               trimmed_line.starts_with("trait ") || trimmed_line.starts_with("pub trait ") ||
+               trimmed_line.starts_with("impl ");
+    }
+    if (ext == ".js" || ext == ".ts" || ext == ".tsx" || ext == ".jsx" || ext == ".mjs") {
+        return trimmed_line.starts_with("function ") || trimmed_line.starts_with("async function ") ||
+               trimmed_line.starts_with("export function ") ||
+               trimmed_line.starts_with("export async function ") ||
+               trimmed_line.starts_with("export default function") ||
+               trimmed_line.starts_with("class ") || trimmed_line.starts_with("export class ") ||
+               trimmed_line.starts_with("interface ") || trimmed_line.starts_with("export interface ") ||
+               trimmed_line.starts_with("type ") || trimmed_line.starts_with("export type ");
+    }
+    if (ext == ".sh" || ext == ".bash" || ext == ".zsh") {
+        return trimmed_line.starts_with("function ") ||
+               (trimmed_line.find("()") != std::string_view::npos &&
+                trimmed_line.find('{') != std::string_view::npos);
+    }
+    // C/C++/Java/C# heuristic: top-level declarations & function headers
+    if (trimmed_line.starts_with("class ") || trimmed_line.starts_with("struct ") ||
+        trimmed_line.starts_with("enum ") || trimmed_line.starts_with("namespace ") ||
+        trimmed_line.starts_with("template")) {
+        return true;
+    }
+    if (!trimmed_line.starts_with("if") && !trimmed_line.starts_with("for") &&
+        !trimmed_line.starts_with("while") && !trimmed_line.starts_with("switch") &&
+        !trimmed_line.starts_with("return") && !trimmed_line.starts_with("else") &&
+        !trimmed_line.starts_with("catch") && !trimmed_line.starts_with("#")) {
+        size_t lp = trimmed_line.find('(');
+        size_t rp = trimmed_line.rfind(')');
+        if (lp != std::string_view::npos && rp != std::string_view::npos && rp > lp &&
+            (trimmed_line.ends_with("{") || trimmed_line.ends_with("const {") ||
+             trimmed_line.ends_with("override {") || trimmed_line.ends_with("noexcept {"))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::string generate_session_tag() {
+    unsigned char raw[4]{};
+    if (getrandom(raw, sizeof(raw), 0) != static_cast<ssize_t>(sizeof(raw))) {
+        int64_t t = unix_now_ms();
+        for (size_t i = 0; i < sizeof(raw); ++i) {
+            raw[i] = static_cast<unsigned char>((t >> (i * 8)) ^ (i * 53 + 17));
+        }
+    }
+    return hex_encode_lower(raw, sizeof(raw));
+}
+
+std::string wrap_harness_note(std::string_view tag, std::string_view kind, std::string_view body) {
+    std::string out;
+    out.reserve(body.size() + 64);
+    out += "<proteus-";
+    out.append(kind);
+    if (!tag.empty()) {
+        out.push_back(' ');
+        out.append(tag);
+    }
+    out += ">\n";
+    out.append(body);
+    if (!body.empty() && body.back() != '\n') out.push_back('\n');
+    out += "</proteus-";
+    out.append(kind);
+    out += ">";
+    return out;
+}
+
+std::string strip_spoofed_tags(std::string_view text, std::string_view tag) {
+    if (tag.empty() || text.find(tag) == std::string_view::npos) {
+        return std::string(text);
+    }
+    std::string out(text);
+    std::string needle(tag);
+    size_t pos = 0;
+    while ((pos = out.find(needle, pos)) != std::string::npos) {
+        out.replace(pos, needle.size(), "[redacted-tag]");
+        pos += 14;
+    }
+    return out;
+}
+
+std::string clean_terminal_output(std::string_view raw) {
+    // 1. Strip ANSI/CSI/OSC escape sequences and resolve '\r' progress redraws (keeping '\n').
+    enum class St { Text, Esc, Csi, Osc, OscEsc, Charset };
+    St st = St::Text;
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    std::string cur_line;
+    bool saw_cr = false;
+
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        switch (st) {
+            case St::Esc:
+                if (c == '[') st = St::Csi;
+                else if (c == ']' || c == 'P' || c == 'X' || c == '^' || c == '_') st = St::Osc;
+                else if (c >= 0x20 && c <= 0x2F) st = St::Charset;
+                else st = St::Text;
+                continue;
+            case St::Charset:
+                if (c < 0x20 || c > 0x2F) st = St::Text;
+                continue;
+            case St::Csi:
+                if (c >= 0x40 && c <= 0x7E) st = St::Text;
+                else if (c == 0x1B) st = St::Esc;
+                continue;
+            case St::Osc:
+                if (c == 0x07) st = St::Text;
+                else if (c == 0x1B) st = St::OscEsc;
+                continue;
+            case St::OscEsc:
+                st = (c == '\\') ? St::Text : St::Osc;
+                continue;
+            case St::Text:
+                break;
+        }
+
+        if (c == 0x1B) {
+            st = St::Esc;
+        } else if (c == '\r') {
+            saw_cr = true;
+        } else if (c == '\n') {
+            saw_cr = false;
+            cleaned.append(cur_line);
+            cleaned.push_back('\n');
+            cur_line.clear();
+        } else if (c == '\b') {
+            while (!cur_line.empty() && (static_cast<unsigned char>(cur_line.back()) & 0xC0) == 0x80) {
+                cur_line.pop_back();
+            }
+            if (!cur_line.empty()) cur_line.pop_back();
+        } else if (c == '\t' || (c >= 0x20 && c != 0x7F)) {
+            if (saw_cr) {
+                cur_line.clear();
+                saw_cr = false;
+            }
+            cur_line.push_back(static_cast<char>(c));
+        }
+    }
+    if (!cur_line.empty()) cleaned.append(cur_line);
+
+    // 2. Collapse runs of 3+ identical non-blank lines.
+    std::string out;
+    out.reserve(cleaned.size());
+    size_t pos = 0;
+    while (pos < cleaned.size()) {
+        size_t nl = cleaned.find('\n', pos);
+        if (nl == std::string::npos) {
+            out.append(cleaned, pos, std::string::npos);
+            break;
+        }
+        std::string_view line(cleaned.data() + pos, nl - pos);
+        size_t next = nl + 1;
+        size_t run = 1;
+        while (next + line.size() < cleaned.size() && cleaned[next + line.size()] == '\n' &&
+               std::string_view(cleaned.data() + next, line.size()) == line) {
+            next += line.size() + 1;
+            ++run;
+        }
+        out.append(line);
+        out.push_back('\n');
+        if (run >= 3 && !is_blank_line(line)) {
+            std::string note = "... [repeated " + std::to_string(run - 1) + " more times] ...\n";
+            if (note.size() < (run - 1) * (line.size() + 1)) {
+                out += note;
+            } else {
+                for (size_t k = 1; k < run; ++k) {
+                    out.append(line);
+                    out.push_back('\n');
+                }
+            }
+        } else {
+            for (size_t k = 1; k < run; ++k) {
+                out.append(line);
+                out.push_back('\n');
+            }
+        }
+        pos = next;
+    }
+    return out;
+}
+
+std::string shape_large_output(std::string_view cleaned,
+                               const std::string& spill_dir,
+                               std::string_view label,
+                               size_t max_chars) {
+    if (cleaned.size() <= max_chars) return std::string(cleaned);
+
+    // Save full output to private spill file if spill_dir is configured.
+    std::string saved_path;
+    if (!spill_dir.empty()) {
+        (void)ensure_dir_recursive(spill_dir);
+        chmod(spill_dir.c_str(), 0700);
+        std::string fname = generate_id(label.empty() ? "out" : label) + ".log";
+        std::string full = join_path(spill_dir, fname);
+        FILE* f = std::fopen(full.c_str(), "wb");
+        if (f) {
+            (void)std::fwrite(cleaned.data(), 1, cleaned.size(), f);
+            std::fclose(f);
+            chmod(full.c_str(), 0600);
+            saved_path = std::move(full);
+        }
+    }
+
+    size_t head_budget = max_chars * 40 / 100;
+    size_t tail_budget = max_chars * 40 / 100;
+
+    size_t head_end = std::min(cleaned.size(), head_budget);
+    if (size_t nl = cleaned.rfind('\n', head_end); nl != std::string_view::npos && nl > head_budget / 2) {
+        head_end = nl + 1;
+    }
+
+    size_t tail_start = (cleaned.size() > tail_budget) ? (cleaned.size() - tail_budget) : head_end;
+    if (tail_start < head_end) tail_start = head_end;
+    if (size_t nl = cleaned.find('\n', tail_start); nl != std::string_view::npos && nl + 1 < cleaned.size()) {
+        tail_start = nl + 1;
+    }
+
+    // Extract up to 30 distinct notable error/warning/test lines from the omitted middle.
+    std::string middle_notes;
+    if (tail_start > head_end) {
+        std::string_view mid = cleaned.substr(head_end, tail_start - head_end);
+        auto mlines = split_lines_sv(mid);
+        std::set<std::string> seen;
+        size_t kept = 0;
+        for (std::string_view ln : mlines) {
+            if (kept >= 30 || middle_notes.size() >= 2400) break;
+            if (ln.size() > 260) ln = ln.substr(0, 260);
+            if (is_notable_or_test_line(ln)) {
+                std::string s(ln);
+                if (seen.insert(s).second) {
+                    middle_notes += "  " + s + "\n";
+                    ++kept;
+                }
+            }
+        }
+    }
+
+    std::string out;
+    out.reserve(max_chars + 512);
+    out.append(cleaned.substr(0, head_end));
+    if (!out.empty() && out.back() != '\n') out.push_back('\n');
+    out += "\n... [omitted " + std::to_string(tail_start - head_end) + " chars of " +
+           std::to_string(cleaned.size()) + " total";
+    if (!saved_path.empty()) {
+        out += "; full output saved to " + saved_path;
+    }
+    out += "] ...\n";
+    if (!middle_notes.empty()) {
+        out += "[Notable lines from omitted section]:\n" + middle_notes;
+    }
+    out += "\n";
+    out.append(cleaned.substr(tail_start));
+    return out;
+}
+
+std::string fold_tool_output_text(std::string_view body, std::string_view header) {
+    auto lines = split_lines_sv(body);
+    while (!lines.empty() && is_blank_line(lines.back())) lines.pop_back();
+    const size_t n = lines.size();
+    if (n <= 8) return "";
+
+    std::vector<bool> keep(n, false);
+    for (size_t i = 0, k = 0; i < n && k < 2; ++i) {
+        if (!is_blank_line(lines[i])) {
+            keep[i] = true;
+            ++k;
+        }
+    }
+    for (size_t i = n, k = 0; i > 0 && k < 3; --i) {
+        if (!is_blank_line(lines[i - 1])) {
+            keep[i - 1] = true;
+            ++k;
+        }
+    }
+    for (size_t i = 0, pinned = 0; i < n && pinned < 16; ++i) {
+        if (keep[i] || is_blank_line(lines[i]) || lines[i].size() > 260) continue;
+        if (is_notable_or_test_line(lines[i])) {
+            keep[i] = true;
+            ++pinned;
+        }
+    }
+
+    std::string out(header);
+    for (size_t i = 0; i < n;) {
+        out.push_back('\n');
+        if (keep[i]) {
+            out.append(lines[i]);
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < n && !keep[j]) ++j;
+        out += "... (" + std::to_string(j - i) + (j - i == 1 ? " line" : " lines") + " folded) ...";
+        i = j;
+    }
+    return (out.size() * 2 <= body.size()) ? out : "";
+}
+
+FoldResult fold_aged_tool_results(std::vector<Message>& messages,
+                                  bool cache_cold,
+                                  int turns_since_last_fold,
+                                  int total_requests) {
+    FoldResult res;
+    // Keep the last 4 tool messages completely untouched.
+    std::vector<size_t> tool_msg_indices;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].role == Role::Tool) tool_msg_indices.push_back(i);
+    }
+    if (tool_msg_indices.size() <= 4) return res;
+    size_t cutoff_msg = tool_msg_indices[tool_msg_indices.size() - 4];
+
+    struct Candidate {
+        size_t msg_idx = 0;
+        size_t tr_idx = 0;
+        std::string replacement;
+        int64_t saved_tokens = 0;
+    };
+    std::vector<Candidate> cands;
+    int64_t total_saved = 0;
+    size_t first_msg = messages.size();
+
+    for (size_t mi = 0; mi < cutoff_msg; ++mi) {
+        if (messages[mi].role != Role::Tool) continue;
+        for (size_t ti = 0; ti < messages[mi].tool_results.size(); ++ti) {
+            const auto& tr = messages[mi].tool_results[ti];
+            if (tr.content.size() < 1000) continue;
+            if (tr.content.starts_with("[Folded ")) continue;
+
+            std::string folded;
+            if (tr.tool_name == "read") {
+                folded = "[Folded earlier read result (" + std::to_string(tr.content.size()) +
+                         " bytes); call `read` again if you need this file's contents]";
+            } else {
+                folded = fold_tool_output_text(
+                    tr.content,
+                    "[Folded earlier " + tr.tool_name + " output (" +
+                        std::to_string(tr.content.size()) + " bytes)]");
+            }
+            if (!folded.empty() && folded.size() + 200 < tr.content.size()) {
+                int64_t saved = static_cast<int64_t>((tr.content.size() - folded.size()) / 4);
+                total_saved += saved;
+                if (mi < first_msg) first_msg = mi;
+                cands.push_back(Candidate{mi, ti, std::move(folded), saved});
+            }
+        }
+    }
+
+    if (cands.empty()) return res;
+    if (total_saved < 2500) return res;
+
+    if (!cache_cold) {
+        if (cands.size() < 12 || total_saved < 10000 || turns_since_last_fold < 18) {
+            return res;
+        }
+        // Estimate suffix tokens rewritten from first_msg onward.
+        int64_t suffix_bytes = 0;
+        for (size_t mi = first_msg; mi < messages.size(); ++mi) {
+            suffix_bytes += static_cast<int64_t>(messages[mi].text.size());
+            for (const auto& tr : messages[mi].tool_results) {
+                suffix_bytes += static_cast<int64_t>(tr.content.size());
+            }
+        }
+        int64_t suffix_tokens = std::max<int64_t>(1, suffix_bytes / 4);
+        double est_remaining = std::clamp(0.35 * static_cast<double>(total_requests), 8.0, 20.0);
+        // Break-even check (write cache is ~1.25x-1.5x read; require comfortable margin).
+        if (static_cast<double>(total_saved) * est_remaining <= 2.0 * static_cast<double>(suffix_tokens)) {
+            return res;
+        }
+    }
+
+    for (auto& c : cands) {
+        messages[c.msg_idx].tool_results[c.tr_idx].content = std::move(c.replacement);
+    }
+    res.folded_count = cands.size();
+    res.tokens_saved = total_saved;
+    return res;
+}
+
+std::string extract_file_outline(std::string_view path,
+                                 const std::vector<std::string>& lines,
+                                 size_t max_entries) {
+    std::string ext = file_ext_lower(path);
+    std::string out;
+    size_t count = 0;
+    char lnum[32];
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string t = trim(lines[i]);
+        if (!looks_like_declaration(ext, t)) continue;
+        std::snprintf(lnum, sizeof(lnum), "%zu: ", i + 1);
+        out += lnum;
+        if (t.size() > 140) {
+            out.append(t.data(), 140);
+            out += "...";
+        } else {
+            out += t;
+        }
+        out.push_back('\n');
+        ++count;
+        if (count >= max_entries) {
+            out += "...(outline capped at " + std::to_string(max_entries) + " declarations)\n";
+            break;
+        }
+    }
+    if (count == 0) {
+        return "(no declarations matched in " + std::string(path) + "; " +
+               std::to_string(lines.size()) + " lines total — use offset/limit)";
+    }
+    out += "[Outline: " + std::to_string(count) + " declaration(s) across " +
+           std::to_string(lines.size()) + " lines]";
+    return out;
+}
+
+Result<std::string> extract_file_symbol(std::string_view path,
+                                        const std::vector<std::string>& lines,
+                                        std::string_view symbol,
+                                        size_t max_lines) {
+    if (symbol.empty()) return Result<std::string>::Err("symbol must not be empty");
+    std::string ext = file_ext_lower(path);
+
+    size_t hit_line = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string t = trim(lines[i]);
+        if (!looks_like_declaration(ext, t)) continue;
+        size_t pos = t.find(symbol);
+        if (pos != std::string::npos && matches_word_boundary(t, pos, symbol.size())) {
+            hit_line = i;
+            break;
+        }
+    }
+    // Fallback: any word-boundary match on a non-comment line.
+    if (hit_line == lines.size()) {
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::string t = trim(lines[i]);
+            if (t.starts_with("//") || t.starts_with("#") || t.starts_with("*")) continue;
+            size_t pos = t.find(symbol);
+            if (pos != std::string::npos && matches_word_boundary(t, pos, symbol.size())) {
+                hit_line = i;
+                break;
+            }
+        }
+    }
+    if (hit_line == lines.size()) {
+        return Result<std::string>::Err("Symbol '" + std::string(symbol) + "' not found in " +
+                                        std::string(path));
+    }
+
+    size_t start = (hit_line > 2) ? (hit_line - 2) : 0;
+    size_t end = std::min(lines.size(), hit_line + max_lines);
+
+    // Try to stop cleanly at matching closing brace for brace languages.
+    int brace_depth = 0;
+    bool saw_open_brace = false;
+    for (size_t i = hit_line; i < end; ++i) {
+        for (char c : lines[i]) {
+            if (c == '{') { ++brace_depth; saw_open_brace = true; }
+            else if (c == '}' && brace_depth > 0) --brace_depth;
+        }
+        if (saw_open_brace && brace_depth == 0) {
+            end = i + 1;
+            break;
+        }
+    }
+
+    std::string out;
+    char lnum[32];
+    for (size_t i = start; i < end; ++i) {
+        std::snprintf(lnum, sizeof(lnum), "%zu: ", i + 1);
+        out += lnum;
+        out += lines[i];
+        out.push_back('\n');
+    }
+    out += "[Symbol '" + std::string(symbol) + "' lines " + std::to_string(start + 1) + "-" +
+           std::to_string(end) + " of " + std::to_string(lines.size()) + "]";
+    return Result<std::string>::Ok(std::move(out));
+}
+
+FileStamp stat_file_stamp(const std::string& abs_path) {
+    FileStamp fs;
+    struct stat st {};
+    if (stat(abs_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return fs;
+    fs.valid = true;
+    fs.size = static_cast<int64_t>(st.st_size);
+    fs.mtime_sec = static_cast<int64_t>(st.st_mtime);
+    fs.ctime_sec = static_cast<int64_t>(st.st_ctime);
+    fs.ino = static_cast<uint64_t>(st.st_ino);
+    fs.dev = static_cast<uint64_t>(st.st_dev);
+    return fs;
+}
+
+void ReadLedger::record_read(const std::string& abs_path,
+                             const FileStamp& stamp,
+                             const std::string& content_sha256,
+                             size_t start_line,
+                             size_t end_line,
+                             size_t total_lines) {
+    if (!stamp.valid) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    Entry& e = entries_[abs_path];
+    if (e.stamp != stamp || e.sha256 != content_sha256) {
+        e.ranges.clear();
+        e.full_read = false;
+        e.last_was_deduped = false;
+    }
+    e.stamp = stamp;
+    e.sha256 = content_sha256;
+    e.total_lines = total_lines;
+    e.last_start = start_line;
+    e.last_end = end_line;
+    e.last_was_deduped = false;
+    e.reported_stale_stamp = FileStamp{};
+
+    if (total_lines == 0 || (start_line <= 1 && end_line >= total_lines)) {
+        e.full_read = true;
+        e.ranges = {{1, total_lines}};
+        return;
+    }
+
+    e.ranges.emplace_back(start_line, end_line);
+    std::sort(e.ranges.begin(), e.ranges.end());
+    std::vector<std::pair<size_t, size_t>> merged;
+    for (const auto& r : e.ranges) {
+        if (merged.empty() || r.first > merged.back().second + 1) {
+            merged.push_back(r);
+        } else {
+            merged.back().second = std::max(merged.back().second, r.second);
+        }
+    }
+    e.ranges = std::move(merged);
+    if (!e.ranges.empty() && e.ranges.front().first <= 1 &&
+        e.ranges.back().second >= total_lines) {
+        e.full_read = true;
+    }
+}
+
+bool ReadLedger::check_and_mark_repeated_read(const std::string& abs_path,
+                                              const FileStamp& stamp,
+                                              size_t start_line,
+                                              size_t end_line) {
+    if (!stamp.valid) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(abs_path);
+    if (it == entries_.end()) return false;
+    Entry& e = it->second;
+    if (e.stamp != stamp) return false;
+
+    bool covered = false;
+    for (const auto& r : e.ranges) {
+        if (start_line >= r.first && end_line <= r.second) {
+            covered = true;
+            break;
+        }
+    }
+    if (!covered) return false;
+
+    // Asking twice in a row for the same range returns the actual content.
+    if (e.last_was_deduped && e.last_start == start_line && e.last_end == end_line) {
+        e.last_was_deduped = false;
+        return false;
+    }
+    e.last_start = start_line;
+    e.last_end = end_line;
+    e.last_was_deduped = true;
+    return true;
+}
+
+Status ReadLedger::check_write_allowed(const std::string& abs_path) const {
+    FileStamp cur = stat_file_stamp(abs_path);
+    if (!cur.valid || cur.size == 0) {
+        return Status::Ok();  // New file or empty file -> always allowed
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(abs_path);
+    if (it == entries_.end() || !it->second.full_read) {
+        return Status::Err("Refusing to overwrite existing non-empty file '" + abs_path +
+                           "' before reading its full current contents. Call `read` first (or use `edit`).");
+    }
+    if (it->second.stamp != cur) {
+        // Verify by content SHA-256 in case only mtime touched without content change.
+        auto raw = OverlayFS::read_raw_file(abs_path);
+        if (!raw.ok() || sha256_hex(*raw.value) != it->second.sha256) {
+            return Status::Err("File '" + abs_path +
+                               "' changed on disk since it was last read. Call `read` again before overwriting.");
+        }
+    }
+    return Status::Ok();
+}
+
+void ReadLedger::record_harness_write(const std::string& abs_path, const std::string& new_content) {
+    FileStamp st = stat_file_stamp(abs_path);
+    if (!st.valid) return;
+    std::string h = sha256_hex(new_content);
+    size_t lines = 0;
+    if (!new_content.empty()) {
+        lines = 1 + static_cast<size_t>(std::count(new_content.begin(), new_content.end(), '\n'));
+        if (new_content.back() == '\n' && lines > 0) --lines;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    Entry& e = entries_[abs_path];
+    e.stamp = st;
+    e.sha256 = std::move(h);
+    e.full_read = true;
+    e.total_lines = lines;
+    e.ranges = {{1, lines}};
+    e.last_was_deduped = false;
+    e.reported_stale_stamp = FileStamp{};
+}
+
+std::vector<std::string> ReadLedger::detect_stale_reads() {
+    std::vector<std::string> stale;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& [path, e] : entries_) {
+        if (!e.stamp.valid) continue;
+        FileStamp cur = stat_file_stamp(path);
+        if (!cur.valid || cur != e.stamp) {
+            if (cur != e.reported_stale_stamp) {
+                e.reported_stale_stamp = cur;
+                e.full_read = false;
+                stale.push_back(path);
+            }
+        }
+    }
+    return stale;
+}
+
+void ReadLedger::on_compact() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& [_, e] : entries_) {
+        e.full_read = false;
+        e.ranges.clear();
+        e.last_was_deduped = false;
+    }
+}
+
+void ReadLedger::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    entries_.clear();
+}
+
+// --- SyntaxChecker ---
+
+std::vector<std::string> SyntaxChecker::lookup_compile_flags(const std::string& workspace_dir,
+                                                             const std::string& abs_path) {
+    std::string cdb = join_path(workspace_dir, "compile_commands.json");
+    FileStamp st = stat_file_stamp(cdb);
+    if (!st.valid) return {};
+
+    if (cdb != cached_cdb_path_ || st != cached_cdb_stamp_) {
+        cached_cdb_path_ = cdb;
+        cached_cdb_stamp_ = st;
+        cached_cdb_flags_.clear();
+
+        auto raw = OverlayFS::read_raw_file(cdb);
+        if (raw.ok()) {
+            yyjson_doc* doc = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
+            if (doc && yyjson_is_arr(yyjson_doc_get_root(doc))) {
+                size_t i = 0, m = 0;
+                yyjson_val* item = nullptr;
+                yyjson_arr_foreach(yyjson_doc_get_root(doc), i, m, item) {
+                    yyjson_val* fv = yyjson_obj_get(item, "file");
+                    if (!yyjson_is_str(fv)) continue;
+                    std::string fpath = normalize_slashes(yyjson_get_str(fv));
+                    std::vector<std::string> flags;
+                    if (yyjson_val* args = yyjson_obj_get(item, "arguments"); yyjson_is_arr(args)) {
+                        size_t ai = 0, am = 0;
+                        yyjson_val* av = nullptr;
+                        bool next_is_inc = false;
+                        yyjson_arr_foreach(args, ai, am, av) {
+                            if (!yyjson_is_str(av)) continue;
+                            std::string s = yyjson_get_str(av);
+                            if (next_is_inc) {
+                                if (!s.empty() && s[0] != '@' && s[0] != '-') flags.push_back(s);
+                                next_is_inc = false;
+                                continue;
+                            }
+                            if (is_allowed_cxx_flag(s)) {
+                                flags.push_back(s);
+                                if (s == "-I" || s == "-D" || s == "-isystem") next_is_inc = true;
+                            }
+                        }
+                    }
+                    cached_cdb_flags_[fpath] = std::move(flags);
+                }
+            }
+            if (doc) yyjson_doc_free(doc);
+        }
+    }
+
+    std::string norm = normalize_slashes(abs_path);
+    auto it = cached_cdb_flags_.find(norm);
+    if (it != cached_cdb_flags_.end()) return it->second;
+    // Borrow flags from a neighbor in the same directory for headers/new files.
+    size_t sl = norm.find_last_of('/');
+    if (sl != std::string::npos) {
+        std::string dir_prefix = norm.substr(0, sl + 1);
+        for (const auto& [k, v] : cached_cdb_flags_) {
+            if (k.starts_with(dir_prefix)) return v;
+        }
+    }
+    return {};
+}
+
+SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
+                                             const std::string& abs_path) {
+    SyntaxCheckOutcome out;
+    if (abs_path.starts_with("/zip") || is_sensitive_or_excluded_path(abs_path)) {
+        return out;
+    }
+    std::string ws = normalize_slashes(workspace_dir);
+    std::string norm = normalize_slashes(abs_path);
+    if (!ws.empty() && !norm.starts_with(ws)) {
+        return out;  // Never auto-check files outside workspace
+    }
+
+    std::string ext = file_ext_lower(norm);
+    if (ext == ".json") {
+        auto raw = OverlayFS::read_raw_file(abs_path);
+        if (!raw.ok()) return out;
+        out.ran = true;
+        out.checker = "json";
+        yyjson_read_err err{};
+        yyjson_doc* doc = yyjson_read_opts(const_cast<char*>(raw.value->data()),
+                                           raw.value->size(), 0, nullptr, &err);
+        if (doc) {
+            yyjson_doc_free(doc);
+            out.passed = true;
+        } else {
+            out.passed = false;
+            out.diagnostic = "JSON parse error at byte " + std::to_string(err.pos) + ": " +
+                             (err.msg ? err.msg : "invalid JSON");
+        }
+        return out;
+    }
+
+    std::vector<std::string> cmd;
+    if (ext == ".sh" || ext == ".bash") {
+        out.checker = "bash -n";
+        cmd = {"bash", "-n", "--", abs_path};
+    } else if (ext == ".py") {
+        out.checker = "python3 ast";
+        cmd = {"python3", "-c",
+               "import ast,sys; ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])",
+               abs_path};
+    } else if (ext == ".js" || ext == ".mjs" || ext == ".cjs") {
+        out.checker = "node --check";
+        cmd = {"node", "--check", abs_path};
+    } else if (ext == ".go") {
+        out.checker = "gofmt -e";
+        cmd = {"gofmt", "-e", abs_path};
+    } else if (ext == ".c" || ext == ".cc" || ext == ".cpp" || ext == ".cxx") {
+        bool is_c = (ext == ".c");
+        out.checker = is_c ? "clang -fsyntax-only" : "clang++ -fsyntax-only";
+        cmd = {is_c ? "clang" : "clang++", "-fsyntax-only", "-fno-color-diagnostics"};
+        bool has_std = false;
+        auto flags = lookup_compile_flags(workspace_dir, abs_path);
+        for (const auto& f : flags) {
+            if (f.starts_with("-std=")) has_std = true;
+            cmd.push_back(f);
+        }
+        if (!has_std && !is_c) cmd.push_back("-std=c++20");
+        cmd.push_back("--");
+        cmd.push_back(abs_path);
+    } else {
+        return out;
+    }
+
+    auto res = run_parse_checker_cmd(cmd, 4000);
+    if (!res.ok()) return out;  // Tool missing or timeout -> silent skip
+    out.ran = true;
+    out.passed = (res.value->first == 0);
+    if (!out.passed) {
+        std::string diag = trim(clean_terminal_output(res.value->second));
+        if (diag.size() > 1500) {
+            diag.resize(1500);
+            diag += "\n...(truncated)";
+        }
+        out.diagnostic = std::move(diag);
+    }
+    return out;
+}
+
+std::string SyntaxChecker::check_and_format_note(const std::string& workspace_dir,
+                                                 const std::string& abs_path) {
+    SyntaxCheckOutcome outcome = check_file(workspace_dir, abs_path);
+    if (!outcome.ran) return "";
+
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string disp = abs_path;
+    std::string ws = normalize_slashes(workspace_dir);
+    std::string norm = normalize_slashes(abs_path);
+    if (!ws.empty() && norm.starts_with(ws + "/")) {
+        disp = norm.substr(ws.size() + 1);
+    }
+
+    if (!outcome.passed) {
+        active_failures_[norm] = outcome.checker;
+        return "Syntax check failed (" + outcome.checker + ") on " + disp + ":\n" +
+               outcome.diagnostic;
+    }
+    auto it = active_failures_.find(norm);
+    if (it != active_failures_.end()) {
+        active_failures_.erase(it);
+        return "Syntax check passed (" + outcome.checker + ") on " + disp +
+               ", clearing previous error.";
+    }
+    return "";  // Clean edit -> zero token cost!
+}
+
+void SyntaxChecker::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    active_failures_.clear();
+}
+
+std::vector<std::string> build_sanitized_env_storage(
+    const std::map<std::string, std::string>& extra_env) {
+    auto pass_keys = parse_pass_keys_env();
+    std::map<std::string, std::string> env_map;
+    if (environ) {
+        for (char** p = environ; *p; ++p) {
+            std::string_view entry(*p);
+            size_t eq = entry.find('=');
+            if (eq == std::string_view::npos) continue;
+            std::string k(entry.substr(0, eq));
+            if (is_sensitive_env_key(k) && pass_keys.count(k) == 0) {
+                continue;
+            }
+            env_map[k] = std::string(entry.substr(eq + 1));
+        }
+    }
+    for (const auto& [k, v] : extra_env) {
+        env_map[k] = v;
+    }
+    std::vector<std::string> out;
+    out.reserve(env_map.size());
+    for (const auto& [k, v] : env_map) {
+        out.push_back(k + "=" + v);
+    }
+    return out;
+}
+
+}  // namespace proteus

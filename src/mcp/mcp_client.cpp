@@ -1,4 +1,5 @@
 #include "mcp/mcp_client.hpp"
+#include "tools/feedback.hpp"
 
 #include "yyjson.h"
 
@@ -237,28 +238,13 @@ Status McpClient::connect_stdio() {
     for (auto& s : argv_s) argv.push_back(s.data());
     argv.push_back(nullptr);
 
-    // Build merged environment if server specifies custom env vars.
-    std::vector<std::string> env_s;
+    // Always sanitize inherited environment (scrub LLM provider API keys) and merge server env.
+    std::vector<std::string> env_s = build_sanitized_env_storage(cfg_.env);
     std::vector<char*> envp;
-    char** use_env = environ;
-    if (!cfg_.env.empty()) {
-        std::map<std::string, std::string> merged;
-        if (environ) {
-            for (char** e = environ; *e; ++e) {
-                std::string_view sv(*e);
-                size_t eq = sv.find('=');
-                if (eq != std::string_view::npos) {
-                    merged[std::string(sv.substr(0, eq))] = std::string(sv.substr(eq + 1));
-                }
-            }
-        }
-        for (const auto& [k, v] : cfg_.env) merged[k] = v;
-        env_s.reserve(merged.size());
-        for (const auto& [k, v] : merged) env_s.push_back(k + "=" + v);
-        for (auto& s : env_s) envp.push_back(s.data());
-        envp.push_back(nullptr);
-        use_env = envp.data();
-    }
+    envp.reserve(env_s.size() + 1);
+    for (auto& s : env_s) envp.push_back(s.data());
+    envp.push_back(nullptr);
+    char** use_env = envp.data();
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);

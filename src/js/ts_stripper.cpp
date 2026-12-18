@@ -487,7 +487,7 @@ std::string strip_typescript_types(std::string_view ts_src) {
                 int p = prev_sig(toks, i);
                 if (p >= 0) {
                     std::string_view pt = toks[p].text(ts_src);
-                    if (pt == "function" || pt == "async") is_param_list = true;
+                    if (pt == "function" || pt == "async" || pt == "catch") is_param_list = true;
                     if (toks[p].kind == TokKind::Ident) {
                         int pp = prev_sig(toks, static_cast<size_t>(p));
                         if (pp >= 0 && (toks[pp].text(ts_src) == "function" ||

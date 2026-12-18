@@ -459,4 +459,156 @@ Result<AppConfig> OverlayFS::load_config() const {
     return Result<AppConfig>::Ok(std::move(cfg));
 }
 
+namespace {
+
+static constexpr size_t kMaxInstructionFileBytes = 32 * 1024;
+static constexpr size_t kMaxInstructionTotalBytes = 64 * 1024;
+
+static bool is_safe_regular_file(const std::string& path, const std::string& allowed_root) {
+    struct stat lst {};
+    if (lstat(path.c_str(), &lst) != 0) return false;
+    if (S_ISLNK(lst.st_mode)) {
+        // Resolve symlink and verify it stays inside allowed_root and points to a regular file.
+        char rbuf[4096]{};
+        char root_buf[4096]{};
+        if (!realpath(path.c_str(), rbuf) || !realpath(allowed_root.c_str(), root_buf)) {
+            return false;
+        }
+        std::string rp = normalize_slashes(rbuf);
+        std::string ar = normalize_slashes(root_buf);
+        if (!ar.empty() && ar.back() == '/') ar.pop_back();
+        if (rp != ar && !rp.starts_with(ar + "/")) return false;
+        struct stat st {};
+        if (stat(rp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        return true;
+    }
+    return S_ISREG(lst.st_mode);
+}
+
+static bool try_read_dir_instruction(const std::string& dir,
+                                     const std::string& boundary_root,
+                                     Layer layer,
+                                     size_t& total_bytes,
+                                     std::vector<OverlayFile>& out) {
+    if (dir.empty() || total_bytes >= kMaxInstructionTotalBytes) return false;
+    const char* names[] = {"AGENTS.md", "CLAUDE.md"};
+    for (const char* fname : names) {
+        std::string full = join_path(dir, fname);
+        if (!is_safe_regular_file(full, boundary_root)) continue;
+        auto raw = OverlayFS::read_raw_file(full);
+        if (!raw.ok()) continue;
+        std::string text = trim(*raw.value);
+        if (text.empty()) return true;
+        if (text.size() > kMaxInstructionFileBytes) {
+            text.resize(kMaxInstructionFileBytes);
+            text += "\n[... truncated at 32 KB ...]";
+        }
+        if (total_bytes + text.size() > kMaxInstructionTotalBytes) {
+            size_t rem = kMaxInstructionTotalBytes - total_bytes;
+            if (rem < 128) return true;
+            text.resize(rem);
+            text += "\n[... truncated at 64 KB total budget ...]";
+        }
+        total_bytes += text.size();
+        out.push_back(OverlayFile{std::move(text), std::move(full), layer});
+        return true;  // prefer AGENTS.md over CLAUDE.md in the same directory
+    }
+    return false;
+}
+
+static std::string find_git_root_for(const std::string& start_dir) {
+    std::string cur = normalize_slashes(start_dir);
+    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+        if (path_exists_dir(join_path(cur, ".git")) || path_exists_file(join_path(cur, ".git"))) {
+            return cur;
+        }
+        size_t slash = cur.find_last_of('/');
+        if (slash == std::string::npos || slash == 0) break;
+        if (slash == 2 && cur[1] == ':') break;
+        cur.resize(slash);
+    }
+    return normalize_slashes(start_dir);
+}
+
+}  // namespace
+
+std::vector<OverlayFile> OverlayFS::load_instruction_files(const std::string& workspace_dir) const {
+    std::vector<OverlayFile> out;
+    size_t total_bytes = 0;
+
+    // 1. User global instructions (~/.proteus/AGENTS.md or CLAUDE.md)
+    if (!user_root_.empty()) {
+        (void)try_read_dir_instruction(user_root_, user_root_, Layer::User, total_bytes, out);
+    }
+
+    if (workspace_dir.empty()) return out;
+    std::string ws = normalize_slashes(workspace_dir);
+    while (ws.size() > 1 && ws.back() == '/') ws.pop_back();
+
+    // 2. Walk from git root down to workspace_dir
+    std::string root = find_git_root_for(ws);
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+
+    std::vector<std::string> chain;
+    if (ws == root || !ws.starts_with(root + "/")) {
+        chain.push_back(ws);
+    } else {
+        std::string cur = ws;
+        while (true) {
+            chain.push_back(cur);
+            if (cur == root) break;
+            size_t slash = cur.find_last_of('/');
+            if (slash == std::string::npos || slash == 0) break;
+            cur.resize(slash);
+        }
+        std::reverse(chain.begin(), chain.end());
+    }
+
+    for (const auto& dir : chain) {
+        (void)try_read_dir_instruction(dir, root, Layer::Project, total_bytes, out);
+    }
+    return out;
+}
+
+std::vector<OverlayFile> OverlayFS::find_subdir_instruction_files(
+    const std::string& workspace_dir,
+    const std::string& touched_path,
+    std::set<std::string>& already_loaded_dirs) const {
+    std::vector<OverlayFile> out;
+    if (workspace_dir.empty() || touched_path.empty()) return out;
+
+    std::string ws = normalize_slashes(workspace_dir);
+    while (ws.size() > 1 && ws.back() == '/') ws.pop_back();
+
+    std::string target = normalize_slashes(touched_path);
+    if (!target.starts_with("/") && !(target.size() >= 2 && target[1] == ':')) {
+        target = join_path(ws, target);
+    }
+    if (!target.starts_with(ws + "/")) return out;
+
+    // Parent directory of touched_path
+    size_t last_slash = target.find_last_of('/');
+    if (last_slash == std::string::npos || last_slash <= ws.size()) return out;
+    std::string dir = target.substr(0, last_slash);
+
+    std::vector<std::string> subdirs;
+    while (dir.size() > ws.size() && dir.starts_with(ws + "/")) {
+        if (!already_loaded_dirs.count(dir)) {
+            subdirs.push_back(dir);
+        }
+        size_t slash = dir.find_last_of('/');
+        if (slash == std::string::npos) break;
+        dir.resize(slash);
+    }
+    std::reverse(subdirs.begin(), subdirs.end());
+
+    size_t total_bytes = 0;
+    for (const auto& sd : subdirs) {
+        already_loaded_dirs.insert(sd);
+        (void)try_read_dir_instruction(sd, ws, Layer::Project, total_bytes, out);
+    }
+    return out;
+}
+
 }  // namespace proteus

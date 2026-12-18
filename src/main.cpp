@@ -45,7 +45,7 @@ void print_usage() {
         stdout,
         "Proteus %s — Universal APE Agent Harness\n\n"
         "Usage:\n"
-        "  proteus.com [opts]                           Launch OpenCode-style interactive TUI (default on TTY)\n"
+        "  proteus.com [opts]                           Launch interactive TUI (default on TTY)\n"
         "  proteus.com --tui [opts]                     Explicitly launch alternate-screen TUI\n"
         "  proteus.com --info                           Show platform, /zip/ overlay, certs, skills, hooks, MCPs\n"
         "  proteus.com --skills                         List merged skills across /zip/, user, and project\n"
@@ -75,10 +75,14 @@ void print_usage() {
         "  --aws-profile <profile>    --aws-region <region>      --enterprise <domain>\n"
         "  --header <Key:Value>       Extra HTTP header for LLM requests (repeatable)\n"
         "  --system <prompt>          --max-tokens <n>           --max-turns <n>\n"
+        "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
+        "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
         "  --session <id>             Resume an existing SQLite session\n"
         "  --db <path>                Override SQLite DB path (default: ~/.proteus/state.db)\n"
         "  --mcp-config <path>        Load additional mcp.json file\n"
         "  --no-tools / --no-mcp      Disable tools or skip MCP connection\n"
+        "  --no-feedback              Disable post-edit syntax checks, read ledger & result folding\n"
+        "  --no-instructions          Disable AGENTS.md / CLAUDE.md discovery\n"
         "  --yolo                     Auto-approve Ask permissions (explicit Deny & Deny hooks still block)\n"
         "  --sandbox                  Enable opt-in OS sandbox (pledge/unveil on Linux/OpenBSD)\n"
         "  --ca-bundle <path>         Override CA bundle (default: /zip/certs/cacert.pem)\n"
@@ -195,6 +199,15 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      proteus::layer_name(sys.value->layer),
                      sys.value->resolved_path.c_str(),
                      sys.value->content.size());
+    }
+
+    auto insts = overlay.load_instruction_files(get_cwd_str());
+    std::fprintf(stdout, "  Instructions: %zu AGENTS.md/CLAUDE.md file(s)\n", insts.size());
+    for (const auto& inst : insts) {
+        std::fprintf(stdout, "    - [%s] %s (%zu bytes)\n",
+                     proteus::layer_name(inst.layer),
+                     inst.resolved_path.c_str(),
+                     inst.content.size());
     }
 
     auto skills = overlay.list_skills();
@@ -589,8 +602,12 @@ int main(int argc, char** argv) {
     bool tui_mode = false;
     bool no_tools = false;
     bool no_mcp = false;
+    bool no_feedback = false;
+    bool no_instructions = false;
     bool yolo = false;
     bool sandbox = false;
+    std::string mode_arg;
+    std::string effort_arg;
 
     std::string show_skill_name;
     std::string audit_session_id;
@@ -681,6 +698,10 @@ int main(int argc, char** argv) {
             max_tokens = std::atoi(need_val(i, "--max-tokens"));
         } else if (arg == "--max-turns") {
             max_turns = std::atoi(need_val(i, "--max-turns"));
+        } else if (arg == "--effort") {
+            effort_arg = need_val(i, "--effort");
+        } else if (arg == "--mode") {
+            mode_arg = need_val(i, "--mode");
         } else if (arg == "--session") {
             resume_session_id = need_val(i, "--session");
         } else if (arg == "--db") {
@@ -695,6 +716,10 @@ int main(int argc, char** argv) {
             no_tools = true;
         } else if (arg == "--no-mcp") {
             no_mcp = true;
+        } else if (arg == "--no-feedback") {
+            no_feedback = true;
+        } else if (arg == "--no-instructions") {
+            no_instructions = true;
         } else if (arg == "--yolo") {
             yolo = true;
         } else if (arg == "--sandbox") {
@@ -750,7 +775,15 @@ int main(int argc, char** argv) {
     proteus::PermissionEngine perms(&store);
     perms.load_defaults(workspace);
     (void)perms.load_from_store();
-    perms.set_yolo(yolo);
+    if (!mode_arg.empty()) {
+        auto parsed = proteus::parse_approval_mode(mode_arg);
+        if (!parsed.ok()) {
+            std::fprintf(stderr, "Error: %s\n", parsed.error->message.c_str());
+            return 2;
+        }
+        perms.set_mode(*parsed.value);
+    }
+    if (yolo) perms.set_yolo(true);
     perms.set_sandbox_enabled(sandbox);
     perms.set_non_interactive(!isatty(STDIN_FILENO));
 
@@ -898,9 +931,12 @@ int main(int argc, char** argv) {
         acfg.base_url = "https://bedrock-mantle." + aws_region_arg + ".api.aws/openai/v1";
     }
     acfg.workspace_dir = workspace;
+    acfg.reasoning_effort = effort_arg;
     acfg.max_tokens = max_tokens;
     acfg.max_turns = max_turns;
     acfg.enable_tools = !no_tools;
+    acfg.enable_feedback = !no_feedback;
+    acfg.enable_instructions = !no_instructions;
     acfg.insecure_skip_verify = insecure;
 
     if (!api_key_arg.empty()) acfg.api_key = api_key_arg;
@@ -943,6 +979,7 @@ int main(int argc, char** argv) {
         proteus::tui::TuiContext tctx;
         tctx.version = kVersion;
         tctx.agent = &agent;
+        tctx.http = &http;
         tctx.overlay = &overlay;
         tctx.store = &store;
         tctx.permissions = &perms;
@@ -1009,10 +1046,14 @@ int main(int argc, char** argv) {
     }
 
     // Interactive CLI chat mode (--chat)
+    if (isatty(STDOUT_FILENO)) {
+        std::fputs("\x1b[22;0t\x1b]0;proteus\x07", stdout);
+        std::fflush(stdout);
+    }
     std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
                  kVersion, agent.session_id().c_str(),
                  acfg.provider_label().c_str(), acfg.model.c_str());
-    std::fprintf(stderr, "Commands: /compact, /status, /hooks, /exit");
+    std::fprintf(stderr, "Commands: /model, /effort, /mode, /compact, /status, /hooks, /exit");
     for (const auto& pc : hooks.plugin_commands()) {
         std::fprintf(stderr, ", /%s", pc.name.c_str());
     }
@@ -1026,6 +1067,31 @@ int main(int argc, char** argv) {
         std::string input = proteus::trim(line);
         if (input.empty()) continue;
         if (input == "/exit" || input == "/quit") break;
+        if (input.starts_with("/model ")) {
+            std::string m = proteus::trim(input.substr(7));
+            if (!m.empty()) {
+                agent.set_model(m);
+                std::fprintf(stderr, "Model: %s/%s\n",
+                             agent.config().provider_label().c_str(), agent.config().model.c_str());
+            }
+            continue;
+        }
+        if (input.starts_with("/effort ")) {
+            agent.set_reasoning_effort(proteus::trim(input.substr(8)));
+            std::fprintf(stderr, "Effort: %s\n",
+                         agent.config().reasoning_effort.empty() ? "default"
+                                                                 : agent.config().reasoning_effort.c_str());
+            continue;
+        }
+        if (input.starts_with("/mode ")) {
+            auto pm = proteus::parse_approval_mode(proteus::trim(input.substr(6)));
+            if (!pm.ok()) std::fprintf(stderr, "%s\n", pm.error->message.c_str());
+            else {
+                perms.set_mode(*pm.value);
+                std::fprintf(stderr, "Mode: %s\n", proteus::approval_mode_name(*pm.value));
+            }
+            continue;
+        }
         if (input == "/status" || input == "/session") {
             std::fprintf(stderr, "session: %s (%zu messages)\n",
                          agent.session_id().c_str(), agent.messages().size());
@@ -1073,6 +1139,10 @@ int main(int argc, char** argv) {
             std::fputc('\n', stdout);
             std::fflush(stdout);
         }
+    }
+    if (isatty(STDOUT_FILENO)) {
+        std::fputs("\x1b]0;\x07\x1b[23;0t", stdout);
+        std::fflush(stdout);
     }
     return 0;
 }

@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -96,6 +97,16 @@ public:
 
     // Loads & deep-merges config.json across Zip -> User -> Project.
     Result<AppConfig> load_config() const;
+
+    // Discovers hierarchical AGENTS.md / CLAUDE.md files:
+    //   user global (~/.proteus/AGENTS.md) + git root down to workspace_dir (32KB/file, 64KB total).
+    std::vector<OverlayFile> load_instruction_files(const std::string& workspace_dir) const;
+
+    // Lazy-loads AGENTS.md / CLAUDE.md in subdirectories deeper than workspace_dir when a file is touched.
+    std::vector<OverlayFile> find_subdir_instruction_files(
+        const std::string& workspace_dir,
+        const std::string& touched_path,
+        std::set<std::string>& already_loaded_dirs) const;
 
 private:
     std::string zip_root_;
