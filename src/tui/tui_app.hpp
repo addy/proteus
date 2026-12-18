@@ -22,7 +22,7 @@
 namespace proteus::tui {
 
 struct TuiContext {
-    std::string version = "0.4.1";
+    std::string version = "0.4.2";
     AgentLoop* agent = nullptr;
     const HttpClient* http = nullptr;
     const OverlayFS* overlay = nullptr;

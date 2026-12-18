@@ -767,7 +767,7 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     }
 
     const std::string init_params =
-        R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":"0.4.1"}})";
+        R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":"0.4.2"}})";
     auto init_res = rpc_request("initialize", init_params, init_timeout_ms);
     if (!init_res.ok()) {
         int err_code = init_res.error->code;
