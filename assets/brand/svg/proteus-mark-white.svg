@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 384" fill="none">
+  <!-- Proteus Folded Ribbon P Mark -->
+  <g>
+    <!-- Left vertical stem + angled top bevel -->
+    <path d="M24 96 L84 36 C92 28 100 24 112 24 L112 224 L24 294 Z" fill="#F5F5F7"/>
+    <!-- Lower stem leg -->
+    <path d="M24 304 C24 296 32 288 44 288 L112 288 L112 360 L24 360 Z" fill="#F5F5F7"/>
+    <!-- Upper bowl arch -->
+    <path d="M112 24 L148 24 C208 24 240 64 240 124 L240 196 C240 208 232 216 220 216 L176 216 L176 130 C176 96 156 80 124 80 L112 80 Z" fill="#F5F5F7"/>
+    <!-- Diagonal crossbar fold -->
+    <path d="M112 216 L240 216 C236 226 228 236 216 248 L184 280 C174 288 164 292 152 292 L24 292 L112 216 Z" fill="#F5F5F7"/>
+    <!-- Subtle architectural fold creases -->
+    <path d="M108 24 C100 24 96 30 96 42 L96 80 L112 80 L112 24 Z" fill="#A1A1AA" opacity="0.55"/>
+    <path d="M176 206 L228 206 C235 206 239 202 240 196 L240 206 C240 213 234 216 224 216 L176 216 Z" fill="#A1A1AA" opacity="0.65"/>
+    <path d="M24 284 L112 216 L112 228 L34 292 L24 292 Z" fill="#A1A1AA" opacity="0.7"/>
+    <path d="M24 296 C26 289 34 284 44 284 L112 284 L112 292 L44 292 C34 292 27 296 24 304 Z" fill="#A1A1AA" opacity="0.65"/>
+  </g>
+</svg>

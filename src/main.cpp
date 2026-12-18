@@ -167,13 +167,28 @@ int cmd_info(const proteus::OverlayFS& overlay,
              const std::string& mcp_cfg_path,
              bool sandbox_enabled) {
     auto plat = proteus::get_platform_info();
-    std::fprintf(stdout, "Proteus %s\n", kVersion);
-    std::fprintf(stdout, "  Platform:     %s/%s\n", plat.os_name.c_str(), plat.arch_name.c_str());
-    std::fprintf(stdout, "  Executable:   %s\n",
-                 plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str());
-    std::fprintf(stdout, "  /zip/ VFS:    %s\n", plat.has_zip_fs ? "mounted" : "not mounted");
-    std::fprintf(stdout, "  Sandbox:      %s\n", proteus::os_sandbox_label(sandbox_enabled));
-    std::fprintf(stdout, "  Code Mode:    QuickJS-NG (TS type-stripping, ephemeral sandbox)\n");
+    if (isatty(STDOUT_FILENO)) {
+        std::fprintf(stdout,
+                     "\x1b[1m◢██\x1b[0;90m▌\x1b[0;1m████◣\x1b[0m   \x1b[1mProteus %s\x1b[0m\n"
+                     "\x1b[1m███   ███\x1b[0m   Platform:   %s/%s\n"
+                     "\x1b[1m███   ███\x1b[0m   Executable: %s\n"
+                     "\x1b[1m██\x1b[0;90m▓\x1b[0;1m█████◤\x1b[0m   /zip/ VFS:  %s\n"
+                     "\x1b[1m███\x1b[0m         Sandbox:    %s\n"
+                     "\x1b[1m███\x1b[0m         Code Mode:  QuickJS-NG (TS type-stripping, ephemeral sandbox)\n",
+                     kVersion,
+                     plat.os_name.c_str(), plat.arch_name.c_str(),
+                     plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str(),
+                     plat.has_zip_fs ? "mounted" : "not mounted",
+                     proteus::os_sandbox_label(sandbox_enabled));
+    } else {
+        std::fprintf(stdout, "Proteus %s\n", kVersion);
+        std::fprintf(stdout, "  Platform:     %s/%s\n", plat.os_name.c_str(), plat.arch_name.c_str());
+        std::fprintf(stdout, "  Executable:   %s\n",
+                     plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str());
+        std::fprintf(stdout, "  /zip/ VFS:    %s\n", plat.has_zip_fs ? "mounted" : "not mounted");
+        std::fprintf(stdout, "  Sandbox:      %s\n", proteus::os_sandbox_label(sandbox_enabled));
+        std::fprintf(stdout, "  Code Mode:    QuickJS-NG (TS type-stripping, ephemeral sandbox)\n");
+    }
     std::fprintf(stdout, "  TUI Engine:   Alternate-screen (DEC 2026 sync, Truecolor, libgrapheme, Kitty keys)\n");
     std::fprintf(stdout, "  SQLite DB:    %s\n", db_path.c_str());
     std::fprintf(stdout, "  Layers:\n");
@@ -648,7 +663,7 @@ int main(int argc, char** argv) {
     std::string mcp_cfg_path;
     std::string resume_session_id;
     std::string output_format = "text";
-    int max_tokens = 4096;
+    int max_tokens = 16384;
     int max_turns = 25;
 
     std::vector<std::string> positional;

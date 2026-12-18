@@ -2926,25 +2926,49 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, make_style(theme_.fg, theme_.bg));
 
     if (items_.empty()) {
-        // Clean top-anchored welcome banner (Claude Code / Agy style — no awkward floating mid-void)
+        // Clean top-anchored welcome banner with folded-ribbon P mark (adapts to dark & light terminals)
         int x = r.x + 2;
         int w = std::max(10, r.w - 4);
         int y = r.y + 1;
         int y_end = r.y + r.h - 1;
 
+        bool show_icon = (w >= 68 && (y_end - y) >= 6);
+        int tx = x;
+        int tw = w;
+        if (show_icon) {
+            CellStyle ribbon = make_style(theme_.fg, theme_.bg, kAttrBold);
+            CellStyle crease = make_style(theme_.muted, theme_.bg);
+            int ix = x;
+            // 9x6 geometric folded-ribbon "P" matching assets/brand/svg/proteus-icon-dark.svg
+            buf.put_text(ix,     y + 0, 3, "◢██", ribbon);
+            buf.put_text(ix + 3, y + 0, 1, "▌", crease);
+            buf.put_text(ix + 4, y + 0, 5, "████◣", ribbon);
+            buf.put_text(ix,     y + 1, 9, "███   ███", ribbon);
+            buf.put_text(ix,     y + 2, 9, "███   ███", ribbon);
+            buf.put_text(ix,     y + 3, 2, "██", ribbon);
+            buf.put_text(ix + 2, y + 3, 1, "▓", crease);
+            buf.put_text(ix + 3, y + 3, 6, "█████◤", ribbon);
+            buf.put_text(ix,     y + 4, 3, "███", ribbon);
+            buf.put_text(ix,     y + 5, 3, "███", ribbon);
+            tx = x + 12;
+            tw = std::max(10, w - 12);
+        }
+
         if (y < y_end) {
-            int dx = buf.put_text(x, y, w, "◆ proteus", make_style(theme_.accent, theme_.bg, kAttrBold));
-            buf.put_text(x + dx, y++, w - dx, " " + ctx_.version + "  ·  universal APE agent harness",
+            int dx = buf.put_text(tx, y, tw, show_icon ? "proteus" : "◆ proteus",
+                                  make_style(theme_.accent, theme_.bg, kAttrBold));
+            buf.put_text(tx + dx, y++, tw - dx, " " + ctx_.version + "  ·  universal APE agent harness",
                          make_style(theme_.muted, theme_.bg));
         }
+        std::string indent = show_icon ? "" : "  ";
         if (ctx_.agent && y < y_end) {
             std::string pm = ctx_.agent->config().provider_label() + "/" + ctx_.agent->config().model;
             std::string eff = ctx_.agent->config().reasoning_effort.empty()
                                   ? "default"
                                   : ctx_.agent->config().reasoning_effort;
             std::string mode = ctx_.permissions ? approval_mode_name(ctx_.permissions->mode()) : "auto";
-            buf.put_text(x, y++, w,
-                         truncate_display("  " + pm + "  ·  effort: " + eff + "  ·  mode: " + mode, w),
+            buf.put_text(tx, y++, tw,
+                         truncate_display(indent + pm + "  ·  effort: " + eff + "  ·  mode: " + mode, tw),
                          make_style(theme_.fg, theme_.bg));
         }
         if (y < y_end) {
@@ -2962,22 +2986,22 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
             std::string mcp_label = mcp_cnt == 0
                                         ? "0 MCP"
                                         : (std::to_string(mcp_conn) + "/" + std::to_string(mcp_cnt) + " MCP");
-            std::string meta = "  " + (ws.empty() ? std::string("") : (ws + "  ·  ")) +
+            std::string meta = indent + (ws.empty() ? std::string("") : (ws + "  ·  ")) +
                                std::to_string(sk_cnt) + " skill(s) · " +
                                std::to_string(inst_cnt) + " AGENTS.md · " +
                                mcp_label + " · " +
                                std::to_string(pl_cnt) + " plugin(s)";
-            buf.put_text(x, y++, w, truncate_display(meta, w), make_style(theme_.muted, theme_.bg));
+            buf.put_text(tx, y++, tw, truncate_display(meta, tw), make_style(theme_.muted, theme_.bg));
         }
         ++y;
         if (y < y_end) {
-            buf.put_text(x, y++, w,
-                         truncate_display("  /model · /provider · /effort · /mode · /mcp · @file", w),
+            buf.put_text(tx, y++, tw,
+                         truncate_display(indent + "/model · /provider · /effort · /mode · /mcp · @file", tw),
                          make_style(theme_.accent, theme_.bg));
         }
         if (y < y_end) {
-            buf.put_text(x, y++, w,
-                         truncate_display("  Enter send/queue · Shift+Enter newline · ^S steer · ^P palette · ^B sidebar", w),
+            buf.put_text(tx, y++, tw,
+                         truncate_display(indent + "Enter send/queue · Shift+Enter newline · ^S steer · ^P palette · ^B sidebar", tw),
                          make_style(theme_.muted, theme_.bg));
         }
         last_total_lines_ = 0;

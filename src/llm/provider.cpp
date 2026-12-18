@@ -178,7 +178,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             http.headers.emplace_back("anthropic-version", "2023-06-01");
 
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
-            int eff_max_tokens = req.max_tokens > 0 ? req.max_tokens : 4096;
+            int eff_max_tokens = req.max_tokens > 0 ? req.max_tokens : 16384;
             std::string eff = to_lower(trim(req.reasoning_effort));
             if (!eff.empty() && eff != "off") {
                 int budget = 6144;
@@ -186,7 +186,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 else if (eff == "medium") budget = 6144;
                 else if (eff == "high") budget = 12288;
                 else if (eff == "max" || eff == "xhigh") budget = 24576;
-                if (eff_max_tokens <= budget) eff_max_tokens = budget + 4096;
+                if (eff_max_tokens <= budget) eff_max_tokens = budget + 8192;
                 yyjson_mut_val* th = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_str(doc, th, "type", "enabled");
                 yyjson_mut_obj_add_int(doc, th, "budget_tokens", budget);
@@ -320,18 +320,21 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
 
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
-            if (req.max_tokens > 0) {
-                yyjson_mut_obj_add_int(doc, root, "max_tokens", req.max_tokens);
+            std::string chat_eff = to_lower(trim(req.reasoning_effort));
+            int eff_max = req.max_tokens;
+            if (!chat_eff.empty() && chat_eff != "off") {
+                if (chat_eff == "max" || chat_eff == "xhigh") chat_eff = "high";
+                yyjson_mut_obj_add_strcpy(doc, root, "reasoning_effort", chat_eff.c_str());
+                if (chat_eff == "high" && eff_max > 0 && eff_max < 32768) {
+                    eff_max = 32768;
+                }
+            }
+            if (eff_max > 0) {
+                yyjson_mut_obj_add_int(doc, root, "max_tokens", eff_max);
             }
             yyjson_mut_val* stream_opts = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_bool(doc, stream_opts, "include_usage", true);
             yyjson_mut_obj_add_val(doc, root, "stream_options", stream_opts);
-
-            std::string chat_eff = to_lower(trim(req.reasoning_effort));
-            if (!chat_eff.empty() && chat_eff != "off") {
-                if (chat_eff == "max" || chat_eff == "xhigh") chat_eff = "high";
-                yyjson_mut_obj_add_strcpy(doc, root, "reasoning_effort", chat_eff.c_str());
-            }
 
             if (!req.tools.empty()) {
                 yyjson_mut_obj_add_bool(doc, root, "parallel_tool_calls", true);
@@ -430,6 +433,9 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             }
             if (req.max_tokens > 0) {
                 int eff_max = req.max_tokens < 16 ? 16 : req.max_tokens;
+                if ((resp_eff == "high" || resp_eff == "xhigh") && eff_max < 32768) {
+                    eff_max = 32768;
+                }
                 yyjson_mut_obj_add_int(doc, root, "max_output_tokens", eff_max);
             }
             if (!req.system_prompt.empty()) {
@@ -569,8 +575,14 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             yyjson_mut_obj_add_val(doc, root, "contents", contents);
 
             if (req.max_tokens > 0) {
+                std::string gem_eff = to_lower(trim(req.reasoning_effort));
+                int eff_max = req.max_tokens;
+                if ((gem_eff == "high" || gem_eff == "max" || gem_eff == "xhigh") &&
+                    eff_max < 32768) {
+                    eff_max = 32768;
+                }
                 yyjson_mut_val* gen = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_int(doc, gen, "maxOutputTokens", req.max_tokens);
+                yyjson_mut_obj_add_int(doc, gen, "maxOutputTokens", eff_max);
                 yyjson_mut_obj_add_val(doc, root, "generationConfig", gen);
             }
             break;
@@ -652,6 +664,7 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
             u.kind = StreamEventKind::Usage;
             u.input_tokens = json_i64_or(usage, "input_tokens");
             u.output_tokens = json_i64_or(usage, "output_tokens");
+            u.cache_read_tokens = json_i64_or(usage, "cache_read_input_tokens");
             cont = emit(u);
         }
     } else if (type == "content_block_start") {
@@ -709,6 +722,7 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
             u.kind = StreamEventKind::Usage;
             u.input_tokens = json_i64_or(usage, "input_tokens");
             u.output_tokens = json_i64_or(usage, "output_tokens");
+            u.cache_read_tokens = json_i64_or(usage, "cache_read_input_tokens");
             cont = emit(u);
         }
         yyjson_val* delta = yyjson_obj_get(root, "delta");
@@ -864,6 +878,9 @@ bool ProviderStreamDecoder::handle_openai_chat(const SseEvent& ev) {
             u.kind = StreamEventKind::Usage;
             u.input_tokens = json_i64_or(usage, "prompt_tokens");
             u.output_tokens = json_i64_or(usage, "completion_tokens");
+            if (yyjson_val* pd = yyjson_obj_get(usage, "prompt_tokens_details"); yyjson_is_obj(pd)) {
+                u.cache_read_tokens = json_i64_or(pd, "cached_tokens");
+            }
             cont = emit(u);
         }
     }
@@ -984,6 +1001,9 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
             u.kind = StreamEventKind::Usage;
             u.input_tokens = json_i64_or(usage, "input_tokens");
             u.output_tokens = json_i64_or(usage, "output_tokens");
+            if (yyjson_val* id = yyjson_obj_get(usage, "input_tokens_details"); yyjson_is_obj(id)) {
+                u.cache_read_tokens = json_i64_or(id, "cached_tokens");
+            }
             cont = emit(u);
         }
         if (cont && !done_emitted_) {
@@ -1093,6 +1113,7 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                     u.kind = StreamEventKind::Usage;
                     u.input_tokens = json_i64_or(um, "promptTokenCount");
                     u.output_tokens = json_i64_or(um, "candidatesTokenCount");
+                    u.cache_read_tokens = json_i64_or(um, "cachedContentTokenCount");
                     cont = emit(u);
                 }
                 if (cont) {
@@ -1253,6 +1274,9 @@ std::string format_stream_event_jsonl(const StreamEvent& ev) {
     if (ev.kind == StreamEventKind::Usage) {
         yyjson_mut_obj_add_int(doc, root, "input_tokens", ev.input_tokens);
         yyjson_mut_obj_add_int(doc, root, "output_tokens", ev.output_tokens);
+        if (ev.cache_read_tokens > 0) {
+            yyjson_mut_obj_add_int(doc, root, "cache_read_tokens", ev.cache_read_tokens);
+        }
     }
 
     std::string out = serialize_mut_doc(doc);

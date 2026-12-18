@@ -1,10 +1,14 @@
 <div align="center">
 
-# PROTEUS
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logos/proteus-lockup-horizontal-transparent-white.png" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/logos/proteus-lockup-horizontal-transparent-black.png" />
+  <img alt="Proteus" src="assets/brand/logos/proteus-lockup-horizontal-transparent-white.png" width="420" />
+</picture>
 
 **The shape-shifting universal coding agent harness.**
 
-Built in C++20 · Single ~6.8 MB zero-dependency fat APE binary (`x86_64` + `aarch64`) · Speaks MCP & Code Mode
+Built in C++20 · Single ~6.9 MB zero-dependency fat APE binary (`x86_64` + `aarch64`) · Speaks MCP & Code Mode
 
 [Get started](#quick-start) &nbsp;·&nbsp; [Benchmarks](#benchmarks) &nbsp;·&nbsp; [Providers](#providers) &nbsp;·&nbsp; [TUI](#interactive-tui) &nbsp;·&nbsp; [Pack](#overlay-filesystem--pack) &nbsp;·&nbsp; [Build](#build)
 

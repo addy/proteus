@@ -35,7 +35,7 @@ struct AgentConfig {
     std::string enterprise_domain;
     std::map<std::string, std::string> extra_headers;
     std::string reasoning_effort;  // "", "off", "low", "medium", "high", "max"
-    int max_tokens = 4096;
+    int max_tokens = 16384;
     int max_turns = 25;
     int subagent_depth = 0;
     int max_subagent_depth = 2;

@@ -1,0 +1,35 @@
+{
+  "brand": "Proteus",
+  "tagline": "The shape-shifting universal coding agent harness.",
+  "palette": {
+    "obsidian_bg": "#0A0A0C",
+    "alabaster_fg": "#F5F5F7",
+    "silver_crease": "#A1A1AA",
+    "ivory_bg": "#F7F5F0",
+    "slate_crease": "#52525B"
+  },
+  "typography": {
+    "wordmark": "Wide-tracked light geometric sans-serif (all caps: PROTEUS)",
+    "recommended_web_fonts": [
+      "Inter",
+      "Plus Jakarta Sans",
+      "Geist",
+      "DM Sans"
+    ]
+  },
+  "assets": {
+    "readme_header_dark": "logos/proteus-lockup-horizontal-transparent-white.png",
+    "readme_header_light": "logos/proteus-lockup-horizontal-transparent-black.png",
+    "stacked_dark": "logos/proteus-lockup-stacked-dark.png",
+    "stacked_light": "logos/proteus-lockup-stacked-light.png",
+    "horizontal_dark": "logos/proteus-lockup-horizontal-dark.png",
+    "horizontal_light": "logos/proteus-lockup-horizontal-light.png",
+    "og_social_dark": "social/proteus-og-dark-1200x630.png",
+    "og_social_light": "social/proteus-og-light-1200x630.png",
+    "favicon_ico": "icons/favicon.ico",
+    "apple_touch_icon": "icons/apple-touch-icon.png",
+    "svg_mark_white": "svg/proteus-mark-white.svg",
+    "svg_mark_black": "svg/proteus-mark-black.svg",
+    "svg_icon_dark": "svg/proteus-icon-dark.svg"
+  }
+}

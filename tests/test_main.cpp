@@ -1378,10 +1378,11 @@ void test_tui_headless_frame_render() {
     TuiApp app(ctx);
     CellBuffer buf(120, 36);
 
-    // 1. Welcome state: sidebar is OFF by default (Claude Code style), plugin status slot rendered
+    // 1. Welcome state: sidebar is OFF by default (Claude Code style), ribbon P mark & plugin status slot rendered
     EXPECT_TRUE(!app.sidebar_visible());
     app.render_frame(buf, 120, 36);
     EXPECT_TRUE(buffer_contains(buf, "proteus"));
+    EXPECT_TRUE(buffer_contains(buf, "◢██"));
     EXPECT_TRUE(!buffer_contains(buf, "MCP SERVERS"));
     EXPECT_TRUE(buffer_contains(buf, "pleroma: connected"));
 
@@ -1739,6 +1740,34 @@ void test_caching_retries_effort_and_reasoning() {
         EXPECT_TRUE(hreq.value->body.find("\"effort\":\"medium\"") != std::string::npos);
         EXPECT_TRUE(hreq.value->body.find("reasoning.encrypted_content") != std::string::npos);
         EXPECT_TRUE(hreq.value->body.find("\"encrypted_content\":\"enc_xyz\"") != std::string::npos);
+    }
+
+    // 2b. High-effort OpenAI Chat auto-bumps max_tokens to 32768 & decodes cached_tokens
+    {
+        proteus::CompletionRequest creq;
+        creq.provider = proteus::ProviderKind::OpenAIChat;
+        creq.model = "gemini-4-neon";
+        creq.reasoning_effort = "high";
+        proteus::Message m1;
+        m1.role = proteus::Role::User;
+        m1.text = "Hi";
+        creq.messages = {m1};
+        auto hreq = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(hreq.ok());
+        EXPECT_TRUE(hreq.value->body.find("\"max_tokens\":32768") != std::string::npos);
+        EXPECT_TRUE(hreq.value->body.find("\"reasoning_effort\":\"high\"") != std::string::npos);
+
+        int64_t cached = 0;
+        proteus::ProviderStreamDecoder dec(
+            proteus::ProviderKind::OpenAIChat,
+            [&](const proteus::StreamEvent& ev) {
+                if (ev.kind == proteus::StreamEventKind::Usage) cached = ev.cache_read_tokens;
+                return true;
+            });
+        dec.feed("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,"
+                 "\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n");
+        dec.finish();
+        EXPECT_EQ(cached, static_cast<int64_t>(800));
     }
 
     // 3. HTTP 429 retry with Retry-After: 0 succeeds on 2nd attempt against local mock server

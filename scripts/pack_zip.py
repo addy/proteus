@@ -20,6 +20,8 @@ def main() -> int:
             for fname in sorted(files):
                 full_path = os.path.join(root, fname)
                 arc_name = os.path.relpath(full_path, assets_dir).replace("\\", "/")
+                if arc_name.startswith("brand/") or arc_name == "oauth-client.json":
+                    continue
                 if arc_name in existing:
                     continue
                 zf.write(full_path, arc_name)

@@ -82,7 +82,7 @@ struct CompletionRequest {
     bool omit_v1_prefix = false;         // Copilot serves /chat/completions and /responses without /v1
     bool anthropic_bearer_auth = false;  // Copilot Anthropic uses Authorization: Bearer
     bool add_copilot_headers = false;    // Adds VS Code Copilot headers + dynamic X-Initiator
-    int max_tokens = 4096;
+    int max_tokens = 16384;
     int max_retries = 3;
     int timeout_ms = 120000;
     bool insecure_skip_verify = false;
@@ -109,6 +109,7 @@ struct StreamEvent {
     std::string stop_reason;
     int64_t input_tokens = 0;
     int64_t output_tokens = 0;
+    int64_t cache_read_tokens = 0;
 };
 
 using StreamEventCallback = std::function<bool(const StreamEvent&)>;

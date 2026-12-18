@@ -204,10 +204,10 @@ endif
 
 -include $(DEV_LIB_OBJS:.o=.d) $(DEV_MAIN_OBJ:.o=.d) $(DEV_TEST_OBJ:.o=.d) $(REL_LIB_OBJS:.o=.d) $(REL_MAIN_OBJ:.o=.d) $(HOST_LIB_OBJS:.o=.d) $(HOST_MAIN_OBJ:.o=.d)
 
-# --- Pack assets/ into the APE /zip/ filesystem ---
+# --- Pack runtime assets/ into the APE /zip/ filesystem (exclude repo-only brand/ & oauth-client.json) ---
 pack-assets:
 	@if [ -n "$(ZIP_TOOL)" ]; then \
-		(cd assets && "$(ZIP_TOOL)" -qr "$(TARGET_BIN)" .); \
+		(cd assets && "$(ZIP_TOOL)" -qr "$(TARGET_BIN)" . -x 'brand/*' 'oauth-client.json'); \
 	else \
 		python3 scripts/pack_zip.py "$(TARGET_BIN)" assets; \
 	fi
