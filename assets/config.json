@@ -1,0 +1,21 @@
+{
+  "default_provider": "openai",
+  "providers": {
+    "anthropic": {
+      "base_url": "https://api.anthropic.com",
+      "model": "claude-sonnet-4-20250514",
+      "api_key_env": "ANTHROPIC_API_KEY"
+    },
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "model": "gpt-4.1-mini",
+      "api_key_env": "OPENAI_API_KEY",
+      "api_mode": "chat"
+    },
+    "gemini": {
+      "base_url": "https://generativelanguage.googleapis.com",
+      "model": "gemini-2.5-flash",
+      "api_key_env": "GEMINI_API_KEY"
+    }
+  }
+}

@@ -1,0 +1,241 @@
+#pragma once
+
+#include "core/result.hpp"
+#include "mcp/oauth.hpp"
+#include "net/http_client.hpp"
+#include "overlay/overlay.hpp"
+#include "security/permissions.hpp"
+#include "store/store.hpp"
+#include "tools/tools.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace proteus {
+
+enum class McpTransportKind {
+    Stdio,
+    StreamableHttp,
+};
+
+struct McpServerConfig {
+    std::string name;
+    McpTransportKind transport = McpTransportKind::Stdio;
+    // stdio fields
+    std::string command;
+    std::vector<std::string> args;
+    std::map<std::string, std::string> env;
+    // Streamable HTTP fields
+    std::string url;
+    std::map<std::string, std::string> headers;
+    // General options
+    bool disabled = false;
+    std::string expose = "direct";  // "direct", "codemode", "both"
+    OAuthConfig oauth;
+};
+
+struct McpToolInfo {
+    std::string server_name;
+    std::string name;
+    std::string description;
+    std::string input_schema_json;
+};
+
+struct McpResourceInfo {
+    std::string server_name;
+    std::string uri;
+    std::string name;
+    std::string description;
+    std::string mime_type;
+};
+
+struct McpPromptInfo {
+    std::string server_name;
+    std::string name;
+    std::string description;
+    std::string arguments_json;
+};
+
+struct McpSamplingRequest {
+    std::string server_name;
+    std::string system_prompt;
+    std::string user_prompt_preview;
+    std::string messages_json;
+    int max_tokens = 1024;
+};
+
+struct McpSamplingResponse {
+    std::string text;
+    std::string model;
+    std::string stop_reason = "endTurn";
+};
+
+struct McpElicitationRequest {
+    std::string server_name;
+    std::string message;
+    std::string requested_schema_json;
+};
+
+struct McpElicitationResponse {
+    std::string action = "decline";  // "accept", "decline", "cancel"
+    std::string content_json = "{}";
+};
+
+// Loads & merges mcp.json across /zip/ -> user -> project -> optional explicit path.
+Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
+    const OverlayFS& overlay,
+    const std::string& explicit_mcp_json = "");
+
+class McpClient {
+public:
+    using SamplingHandler =
+        std::function<Result<McpSamplingResponse>(const McpSamplingRequest&)>;
+    using ElicitationHandler =
+        std::function<McpElicitationResponse(const McpElicitationRequest&)>;
+
+    McpClient(McpServerConfig cfg,
+              const HttpClient* http,
+              OAuthManager* oauth);
+    ~McpClient();
+
+    McpClient(const McpClient&) = delete;
+    McpClient& operator=(const McpClient&) = delete;
+
+    void set_sampling_handler(SamplingHandler h) { sampling_cb_ = std::move(h); }
+    void set_elicitation_handler(ElicitationHandler h) { elicitation_cb_ = std::move(h); }
+
+    Status connect();
+    void disconnect();
+    bool is_connected() const { return connected_.load(); }
+    const McpServerConfig& config() const { return cfg_; }
+    const std::string& server_info() const { return server_info_; }
+
+    // Core MCP operations
+    Result<std::vector<McpToolInfo>> list_tools();
+    Result<std::string> call_tool(const std::string& tool_name, const std::string& args_json);
+
+    Result<std::vector<McpResourceInfo>> list_resources();
+    Result<std::string> read_resource(const std::string& uri);
+
+    Result<std::vector<McpPromptInfo>> list_prompts();
+    Result<std::string> get_prompt(const std::string& prompt_name,
+                                   const std::string& args_json = "{}");
+
+    // Low-level JSON-RPC call (returns serialized `result` JSON string).
+    Result<std::string> rpc_request(const std::string& method,
+                                    const std::string& params_json,
+                                    int timeout_ms = 30000);
+    Status rpc_notify(const std::string& method, const std::string& params_json);
+
+private:
+    struct PendingRpc {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        bool is_error = false;
+        std::string payload;
+    };
+
+    // stdio transport helpers
+    Status connect_stdio();
+    void stdio_reader_loop();
+    Status stdio_send_line(const std::string& json_line);
+
+    // Streamable HTTP transport helpers
+    Result<std::string> http_post_jsonrpc(const std::string& json_body,
+                                          bool expect_response,
+                                          int timeout_ms);
+    Status send_server_reply(const std::string& reply_json);
+
+    // Incoming JSON-RPC dispatch (responses + server-initiated sampling/elicitation/ping)
+    void handle_incoming_message(const std::string& json_msg,
+                                 std::string* inline_response_out = nullptr,
+                                 bool* inline_is_error_out = nullptr,
+                                 int64_t expected_id = -1);
+    void handle_server_request(const std::string& id_json,
+                               const std::string& method,
+                               const std::string& params_json);
+
+    McpServerConfig cfg_;
+    const HttpClient* http_ = nullptr;
+    OAuthManager* oauth_ = nullptr;
+    SamplingHandler sampling_cb_;
+    ElicitationHandler elicitation_cb_;
+
+    std::atomic<bool> connected_{false};
+    std::atomic<int64_t> next_id_{1};
+    std::string server_info_;
+
+    // stdio state
+    pid_t child_pid_ = -1;
+    int child_stdin_ = -1;
+    int child_stdout_ = -1;
+    std::mutex write_mu_;
+    std::thread reader_thread_;
+    std::mutex pending_mu_;
+    std::map<int64_t, std::shared_ptr<PendingRpc>> pending_;
+
+    // Streamable HTTP state
+    std::mutex http_mu_;
+    std::string session_id_;
+    std::string bearer_token_;
+};
+
+// Default interactive CLI elicitation handler.
+McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationRequest& req);
+
+class McpManager {
+public:
+    McpManager(const HttpClient* http, Store* store, PermissionEngine* permissions);
+
+    OAuthManager& oauth() { return oauth_; }
+
+    void set_sampling_handler(McpClient::SamplingHandler h) { sampling_cb_ = std::move(h); }
+    void set_elicitation_handler(McpClient::ElicitationHandler h) { elicitation_cb_ = std::move(h); }
+
+    Status load_configs(const OverlayFS& overlay, const std::string& explicit_mcp_json = "");
+    void add_server_config(McpServerConfig cfg);
+    const std::map<std::string, McpServerConfig>& configs() const { return configs_; }
+
+    Status connect_server(const std::string& name);
+    std::vector<std::string> connect_all(std::vector<std::string>* errors_out = nullptr);
+    McpClient* get_client(const std::string& name);
+
+    // Returns LLM ToolSpecs for all connected MCP servers exposed directly ("mcp__<srv>__<tool>").
+    std::vector<ToolSpec> direct_tool_specs();
+    std::vector<McpToolInfo> all_tools();
+
+    // Executes an MCP tool with PermissionEngine ("mcp:<srv>:<tool>") + SQLite tool_audit.
+    ToolExecutionResult execute_tool(const std::string& server_name,
+                                     const std::string& tool_name,
+                                     const std::string& args_json,
+                                     const std::string& session_id = "",
+                                     const std::string& parent_call_id = "");
+
+    // Parses "mcp__<server>__<tool>" naming convention used for direct LLM tool dispatch.
+    static bool parse_qualified_tool_name(std::string_view full_name,
+                                          std::string& server_out,
+                                          std::string& tool_out);
+    static std::string make_qualified_tool_name(std::string_view server, std::string_view tool);
+
+private:
+    const HttpClient* http_ = nullptr;
+    Store* store_ = nullptr;
+    PermissionEngine* permissions_ = nullptr;
+    OAuthManager oauth_;
+    McpClient::SamplingHandler sampling_cb_;
+    McpClient::ElicitationHandler elicitation_cb_;
+
+    std::map<std::string, McpServerConfig> configs_;
+    std::map<std::string, std::unique_ptr<McpClient>> clients_;
+    std::map<std::string, std::vector<McpToolInfo>> cached_tools_;
+};
+
+}  // namespace proteus

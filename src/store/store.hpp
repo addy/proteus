@@ -1,0 +1,143 @@
+#pragma once
+
+#include "core/result.hpp"
+
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct sqlite3;
+
+namespace proteus {
+
+struct SessionRecord {
+    std::string id;
+    std::string parent_session_id;
+    std::string workspace_path;
+    std::string title;
+    std::string provider;
+    std::string model;
+    int64_t created_at = 0;
+    int64_t updated_at = 0;
+};
+
+struct MessageRecord {
+    std::string id;
+    std::string session_id;
+    std::string parent_msg_id;
+    int64_t seq = 0;
+    std::string role;          // "user", "assistant", "tool"
+    std::string content_json;  // structured JSON payload for text/tool_calls/tool_results
+    int64_t tokens_in = 0;
+    int64_t tokens_out = 0;
+    int64_t created_at = 0;
+};
+
+struct ToolAuditRecord {
+    std::string id;
+    std::string session_id;
+    std::string parent_call_id;
+    std::string tool_name;
+    std::string args_json;
+    std::string decision;  // "allow", "allow_once", "allow_session", "allow_always", "deny", "yolo"
+    int64_t duration_ms = 0;
+    std::string result_summary;
+    bool is_error = false;
+    int64_t created_at = 0;
+};
+
+struct OAuthTokenRecord {
+    std::string server_id;
+    std::string token_json;
+    int64_t expires_at = 0;
+    int64_t updated_at = 0;
+};
+
+struct StoredPermissionRule {
+    int64_t id = 0;
+    std::string scope;          // "global" or workspace path
+    std::string effect;         // "allow", "ask", "deny"
+    std::string tool_pattern;
+    std::string target_pattern;
+    int64_t created_at = 0;
+};
+
+std::string generate_id(std::string_view prefix);
+int64_t unix_now_sec();
+int64_t unix_now_ms();
+Status ensure_parent_dirs(const std::string& file_path);
+Status ensure_dir_recursive(const std::string& dir_path);
+
+class Store {
+public:
+    Store() = default;
+    ~Store();
+
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+
+    // Opens (or creates) SQLite database at db_path, running schema migrations.
+    Status open(const std::string& db_path);
+    void close();
+    bool is_open() const { return db_ != nullptr; }
+    const std::string& path() const { return db_path_; }
+
+    // Sessions
+    Result<SessionRecord> create_session(const std::string& workspace_path,
+                                         const std::string& provider,
+                                         const std::string& model,
+                                         const std::string& title = "",
+                                         const std::string& parent_session_id = "");
+    Result<SessionRecord> get_session(const std::string& session_id);
+    Result<std::vector<SessionRecord>> list_sessions(int limit = 25);
+    Status update_session_title(const std::string& session_id, const std::string& title);
+
+    // Messages
+    Result<MessageRecord> append_message(const std::string& session_id,
+                                         const std::string& role,
+                                         const std::string& content_json,
+                                         int64_t tokens_in = 0,
+                                         int64_t tokens_out = 0,
+                                         const std::string& parent_msg_id = "");
+    Result<std::vector<MessageRecord>> load_messages(const std::string& session_id);
+
+    // Tool audit log
+    Status log_tool_audit(const ToolAuditRecord& rec);
+    Result<std::vector<ToolAuditRecord>> list_tool_audit(const std::string& session_id,
+                                                         int limit = 100);
+
+    // Session KV (for Code Mode session.state & plugin state)
+    Status kv_set(const std::string& session_id,
+                  const std::string& key,
+                  const std::string& value_json);
+    Result<std::optional<std::string>> kv_get(const std::string& session_id,
+                                              const std::string& key);
+    Status kv_del(const std::string& session_id, const std::string& key);
+    Result<std::vector<std::string>> kv_keys(const std::string& session_id);
+
+    // OAuth tokens
+    Status save_oauth_token(const std::string& server_id,
+                            const std::string& token_json,
+                            int64_t expires_at);
+    Result<std::optional<OAuthTokenRecord>> load_oauth_token(const std::string& server_id);
+    Status delete_oauth_token(const std::string& server_id);
+
+    // Permission rules
+    Status add_permission_rule(const std::string& scope,
+                               const std::string& effect,
+                               const std::string& tool_pattern,
+                               const std::string& target_pattern);
+    Result<std::vector<StoredPermissionRule>> load_permission_rules();
+
+private:
+    Status exec_sql_locked(const char* sql);
+
+    sqlite3* db_ = nullptr;
+    std::string db_path_;
+    mutable std::mutex mu_;
+};
+
+}  // namespace proteus

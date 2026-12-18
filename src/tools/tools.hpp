@@ -1,0 +1,98 @@
+#pragma once
+
+#include "core/result.hpp"
+#include "net/http_client.hpp"
+#include "overlay/overlay.hpp"
+#include "security/permissions.hpp"
+#include "store/store.hpp"
+
+#include <atomic>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace proteus {
+
+struct ToolSpec {
+    std::string name;
+    std::string description;
+    std::string input_schema_json;  // JSON Schema object string
+};
+
+struct ToolExecutionResult {
+    std::string output;
+    bool is_error = false;
+    std::string diff_preview;
+    std::string decision_label = "allow";
+};
+
+struct BackgroundTask {
+    std::string id;
+    std::string command;
+    std::string cwd;
+    pid_t pid = -1;
+    std::atomic<bool> running{true};
+    std::atomic<int> exit_code{-1};
+    std::atomic<bool> killed{false};
+    int64_t started_at_ms = 0;
+    int64_t finished_at_ms = 0;
+    mutable std::mutex out_mu;
+    std::string output;
+    std::thread reader_thread;
+
+    ~BackgroundTask();
+};
+
+class ShellTaskManager {
+public:
+    ShellTaskManager() = default;
+    ~ShellTaskManager();
+
+    ShellTaskManager(const ShellTaskManager&) = delete;
+    ShellTaskManager& operator=(const ShellTaskManager&) = delete;
+
+    Result<std::string> start_background(const std::string& command,
+                                         const std::string& cwd,
+                                         bool use_sandbox);
+    Result<std::string> get_status(const std::string& task_id) const;
+    Result<std::string> get_output(const std::string& task_id, size_t max_bytes = 16384) const;
+    Status kill_task(const std::string& task_id);
+    std::vector<std::string> list_ids() const;
+
+private:
+    mutable std::mutex mu_;
+    std::map<std::string, std::unique_ptr<BackgroundTask>> tasks_;
+};
+
+struct ToolRuntime {
+    std::string workspace_dir;
+    const OverlayFS* overlay = nullptr;
+    const HttpClient* http = nullptr;
+    PermissionEngine* permissions = nullptr;
+    Store* store = nullptr;
+    ShellTaskManager* shell_tasks = nullptr;
+    std::string session_id;
+};
+
+// Returns schemas for all built-in Milestone 2 tools.
+std::vector<ToolSpec> builtin_tool_specs();
+
+// Builds a PermissionRequest for a built-in tool call before executing it.
+PermissionRequest build_builtin_permission_request(const std::string& workspace_dir,
+                                                   const std::string& tool_name,
+                                                   const std::string& args_json);
+
+// Executes a built-in tool (performing permission check + optional audit logging).
+ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
+                                         const std::string& tool_name,
+                                         const std::string& args_json,
+                                         const std::string& parent_call_id = "");
+
+// Resolves a user/tool path against workspace_dir (preserving /zip/... and absolute paths).
+std::string resolve_workspace_path(const std::string& workspace_dir, std::string_view input_path);
+
+}  // namespace proteus

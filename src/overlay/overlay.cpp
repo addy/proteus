@@ -1,0 +1,406 @@
+#include "overlay/overlay.hpp"
+
+#include "yyjson.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
+
+namespace proteus {
+
+const char* layer_name(Layer layer) {
+    switch (layer) {
+        case Layer::Zip:      return "zip";
+        case Layer::User:     return "user";
+        case Layer::Project:  return "proj";
+        case Layer::Explicit: return "explicit";
+    }
+    return "unknown";
+}
+
+static bool path_exists_file(const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return false;
+    return S_ISREG(st.st_mode);
+}
+
+static bool path_exists_dir(const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return false;
+    return S_ISDIR(st.st_mode);
+}
+
+static std::string get_cwd_str() {
+    char buf[4096];
+    if (getcwd(buf, sizeof(buf)) != nullptr) {
+        return normalize_slashes(std::string(buf));
+    }
+    return ".";
+}
+
+static std::string find_user_config_dir() {
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) {
+        if (const char* appdata = std::getenv("APPDATA"); appdata && *appdata) {
+            return join_path(normalize_slashes(appdata), "proteus");
+        }
+        if (const char* home = std::getenv("USERPROFILE"); home && *home) {
+            return join_path(normalize_slashes(home), ".proteus");
+        }
+    }
+#endif
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        return join_path(normalize_slashes(xdg), "proteus");
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return join_path(normalize_slashes(home), ".proteus");
+    }
+    return "";
+}
+
+static std::string find_project_config_dir(std::string_view start_cwd) {
+    std::string cur = start_cwd.empty() ? get_cwd_str() : normalize_slashes(std::string(start_cwd));
+    for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+        std::string candidate = join_path(cur, ".proteus");
+        if (path_exists_dir(candidate)) {
+            return candidate;
+        }
+        // Stop walking upward at git root.
+        if (path_exists_dir(join_path(cur, ".git")) || path_exists_file(join_path(cur, ".git"))) {
+            break;
+        }
+        size_t slash = cur.find_last_of('/');
+        if (slash == std::string::npos || slash == 0) {
+            break;
+        }
+        // Stop at Windows drive root like "C:" or "/c"
+        if (slash == 2 && cur[1] == ':') {
+            break;
+        }
+        cur.resize(slash);
+    }
+    return "";
+}
+
+PlatformInfo get_platform_info() {
+    PlatformInfo info;
+
+#ifdef __COSMOPOLITAN__
+    if (IsLinux())        info.os_name = "linux";
+    else if (IsWindows()) info.os_name = "windows";
+    else if (IsXnu())     info.os_name = "macos";
+    else if (IsFreebsd()) info.os_name = "freebsd";
+    else if (IsOpenbsd()) info.os_name = "openbsd";
+    else if (IsNetbsd())  info.os_name = "netbsd";
+    else                  info.os_name = "unknown";
+
+    if (const char* exe = GetProgramExecutableName(); exe && *exe) {
+        info.exe_path = exe;
+    }
+#elif defined(_WIN32)
+    info.os_name = "windows";
+#elif defined(__APPLE__)
+    info.os_name = "macos";
+#elif defined(__linux__)
+    info.os_name = "linux";
+#else
+    info.os_name = "unix";
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+    info.arch_name = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    info.arch_name = "aarch64";
+#else
+    info.arch_name = "unknown";
+#endif
+
+    // Check if Cosmopolitan's /zip/ virtual filesystem is mounted and readable.
+    DIR* d = opendir("/zip");
+    if (d != nullptr) {
+        info.has_zip_fs = true;
+        closedir(d);
+    } else {
+        info.has_zip_fs = path_exists_file("/zip/config.json") ||
+                          path_exists_file("/zip/certs/cacert.pem");
+    }
+
+    return info;
+}
+
+static std::string strip_yaml_quotes(std::string s) {
+    s = trim(s);
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
+                          (s.front() == '\'' && s.back() == '\''))) {
+        return s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+Result<Skill> parse_skill_markdown(std::string_view content,
+                                   std::string_view fallback_name,
+                                   std::string_view skill_md_path,
+                                   std::string_view dir_path,
+                                   Layer layer) {
+    Skill skill;
+    skill.name = std::string(fallback_name);
+    skill.skill_md_path = std::string(skill_md_path);
+    skill.dir_path = std::string(dir_path);
+    skill.layer = layer;
+
+    // Strip UTF-8 BOM if present.
+    if (content.size() >= 3 &&
+        static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF) {
+        content.remove_prefix(3);
+    }
+
+    auto starts_with_dash = [](std::string_view sv) {
+        return sv.starts_with("---\n") || sv.starts_with("---\r\n");
+    };
+
+    if (starts_with_dash(content)) {
+        size_t pos = content.find('\n');
+        pos = (pos == std::string_view::npos) ? content.size() : pos + 1;
+        bool closed = false;
+        while (pos < content.size()) {
+            size_t nl = content.find('\n', pos);
+            std::string_view line = (nl == std::string_view::npos)
+                                        ? content.substr(pos)
+                                        : content.substr(pos, nl - pos);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            pos = (nl == std::string_view::npos) ? content.size() : nl + 1;
+
+            if (line == "---" || line == "...") {
+                closed = true;
+                break;
+            }
+            if (line.empty() || line[0] == '#') continue;
+
+            size_t colon = line.find(':');
+            if (colon == std::string_view::npos) continue;
+            std::string key = to_lower(trim(line.substr(0, colon)));
+            std::string val = strip_yaml_quotes(std::string(line.substr(colon + 1)));
+
+            if (key == "name" && !val.empty()) {
+                skill.name = std::move(val);
+            } else if (key == "description") {
+                skill.description = std::move(val);
+            } else if (key == "version") {
+                skill.version = std::move(val);
+            }
+        }
+        if (closed) {
+            skill.body = trim(content.substr(pos));
+        } else {
+            skill.body = trim(content);
+        }
+    } else {
+        skill.body = trim(content);
+    }
+
+    if (skill.name.empty()) {
+        return Result<Skill>::Err("Skill has empty name: " + std::string(skill_md_path));
+    }
+    return Result<Skill>::Ok(std::move(skill));
+}
+
+OverlayFS OverlayFS::create_default(std::string_view cwd_override) {
+    return OverlayFS("/zip", find_user_config_dir(), find_project_config_dir(cwd_override));
+}
+
+OverlayFS::OverlayFS(std::string zip_root, std::string user_root, std::string project_root)
+    : zip_root_(std::move(zip_root)),
+      user_root_(std::move(user_root)),
+      project_root_(std::move(project_root)) {}
+
+Result<std::string> OverlayFS::read_raw_file(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        return Result<std::string>::Err("Cannot open file: " + path);
+    }
+
+    std::string data;
+    char buf[16384];
+    while (true) {
+        size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n > 0) {
+            data.append(buf, n);
+        }
+        if (n < sizeof(buf)) {
+            if (std::ferror(f)) {
+                std::fclose(f);
+                return Result<std::string>::Err("Read error on file: " + path);
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    return Result<std::string>::Ok(std::move(data));
+}
+
+Result<OverlayFile> OverlayFS::read_overlay_file(std::string_view rel_path) const {
+    struct Candidate {
+        const std::string* root;
+        Layer layer;
+    };
+    const Candidate candidates[] = {
+        {&project_root_, Layer::Project},
+        {&user_root_,    Layer::User},
+        {&zip_root_,     Layer::Zip},
+    };
+
+    for (const auto& c : candidates) {
+        if (c.root->empty()) continue;
+        std::string full = join_path(*c.root, rel_path);
+        auto res = read_raw_file(full);
+        if (res.ok()) {
+            OverlayFile f;
+            f.content = std::move(*res.value);
+            f.resolved_path = std::move(full);
+            f.layer = c.layer;
+            return Result<OverlayFile>::Ok(std::move(f));
+        }
+    }
+    return Result<OverlayFile>::Err("Overlay file not found: " + std::string(rel_path));
+}
+
+Result<OverlayFile> OverlayFS::load_ca_bundle(std::string_view explicit_path) const {
+    if (!explicit_path.empty()) {
+        std::string p(explicit_path);
+        auto res = read_raw_file(p);
+        if (!res.ok()) return Result<OverlayFile>::Err(res.error->message);
+        return Result<OverlayFile>::Ok(OverlayFile{std::move(*res.value), std::move(p), Layer::Explicit});
+    }
+    if (const char* env_ca = std::getenv("SSL_CERT_FILE"); env_ca && *env_ca) {
+        std::string p(env_ca);
+        auto res = read_raw_file(p);
+        if (res.ok()) {
+            return Result<OverlayFile>::Ok(OverlayFile{std::move(*res.value), std::move(p), Layer::Explicit});
+        }
+    }
+    return read_overlay_file("certs/cacert.pem");
+}
+
+void OverlayFS::scan_skills_in_layer(const std::string& root,
+                                     Layer layer,
+                                     std::map<std::string, Skill>& out) const {
+    if (root.empty()) return;
+    std::string skills_dir = join_path(root, "skills");
+    DIR* dir = opendir(skills_dir.c_str());
+    if (!dir) return;
+
+    while (struct dirent* ent = readdir(dir)) {
+        std::string entry_name(ent->d_name);
+        if (entry_name == "." || entry_name == "..") continue;
+        // Strip trailing slash if a VFS returns directory names with '/'.
+        while (!entry_name.empty() && entry_name.back() == '/') {
+            entry_name.pop_back();
+        }
+        if (entry_name.empty()) continue;
+
+        std::string subdir = join_path(skills_dir, entry_name);
+        std::string skill_md = join_path(subdir, "SKILL.md");
+        auto raw = read_raw_file(skill_md);
+        if (!raw.ok()) continue;
+
+        auto parsed = parse_skill_markdown(*raw.value, entry_name, skill_md, subdir, layer);
+        if (!parsed.ok()) continue;
+
+        // Enumerate companion files inside the skill directory.
+        if (DIR* sdir = opendir(subdir.c_str())) {
+            while (struct dirent* sent = readdir(sdir)) {
+                std::string sname(sent->d_name);
+                if (sname == "." || sname == ".." || sname == "SKILL.md") continue;
+                parsed.value->companion_files.push_back(std::move(sname));
+            }
+            closedir(sdir);
+            std::sort(parsed.value->companion_files.begin(), parsed.value->companion_files.end());
+        }
+
+        // Higher layers overwrite lower layers by canonical skill name.
+        out[parsed.value->name] = std::move(*parsed.value);
+    }
+    closedir(dir);
+}
+
+std::vector<Skill> OverlayFS::list_skills() const {
+    std::map<std::string, Skill> merged;
+    // Ascending precedence so Project > User > Zip.
+    scan_skills_in_layer(zip_root_, Layer::Zip, merged);
+    scan_skills_in_layer(user_root_, Layer::User, merged);
+    scan_skills_in_layer(project_root_, Layer::Project, merged);
+
+    std::vector<Skill> result;
+    result.reserve(merged.size());
+    for (auto& [_, skill] : merged) {
+        result.push_back(std::move(skill));
+    }
+    return result;
+}
+
+static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
+    yyjson_doc* doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
+    if (!doc) return;
+
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (yyjson_is_obj(root)) {
+        if (yyjson_val* dp = yyjson_obj_get(root, "default_provider"); yyjson_is_str(dp)) {
+            cfg.default_provider = yyjson_get_str(dp);
+        }
+        if (yyjson_val* providers = yyjson_obj_get(root, "providers"); yyjson_is_obj(providers)) {
+            size_t idx = 0, max = 0;
+            yyjson_val* key = nullptr;
+            yyjson_val* val = nullptr;
+            yyjson_obj_foreach(providers, idx, max, key, val) {
+                if (!yyjson_is_str(key) || !yyjson_is_obj(val)) continue;
+                std::string pname = yyjson_get_str(key);
+                ProviderConfig& pcfg = cfg.providers[pname];
+                if (yyjson_val* v = yyjson_obj_get(val, "base_url"); yyjson_is_str(v))
+                    pcfg.base_url = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "model"); yyjson_is_str(v))
+                    pcfg.model = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "api_key_env"); yyjson_is_str(v))
+                    pcfg.api_key_env = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "api_key"); yyjson_is_str(v))
+                    pcfg.api_key = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "api_mode"); yyjson_is_str(v))
+                    pcfg.api_mode = yyjson_get_str(v);
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+}
+
+Result<AppConfig> OverlayFS::load_config() const {
+    AppConfig cfg;
+    // Sensible built-in fallbacks even if config.json is absent.
+    cfg.default_provider = "openai";
+    cfg.providers["anthropic"] = ProviderConfig{
+        "https://api.anthropic.com", "claude-sonnet-4-20250514", "ANTHROPIC_API_KEY", "", ""};
+    cfg.providers["openai"] = ProviderConfig{
+        "https://api.openai.com", "gpt-4.1-mini", "OPENAI_API_KEY", "", "chat"};
+    cfg.providers["gemini"] = ProviderConfig{
+        "https://generativelanguage.googleapis.com", "gemini-2.5-flash", "GEMINI_API_KEY", "", ""};
+
+    const std::string* roots[] = {&zip_root_, &user_root_, &project_root_};
+    for (const std::string* root : roots) {
+        if (root->empty()) continue;
+        auto raw = read_raw_file(join_path(*root, "config.json"));
+        if (raw.ok()) {
+            merge_config_json(*raw.value, cfg);
+        }
+    }
+    return Result<AppConfig>::Ok(std::move(cfg));
+}
+
+}  // namespace proteus

@@ -1,0 +1,751 @@
+#include "core/agent_loop.hpp"
+#include "core/result.hpp"
+#include "llm/provider.hpp"
+#include "mcp/mcp_client.hpp"
+#include "net/http_client.hpp"
+#include "overlay/overlay.hpp"
+#include "security/permissions.hpp"
+#include "store/store.hpp"
+#include "tools/tools.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+constexpr const char* kVersion = "0.2.0-m2";
+
+std::string get_cwd_str() {
+    char buf[4096]{};
+    if (getcwd(buf, sizeof(buf)) != nullptr) return proteus::normalize_slashes(buf);
+    return ".";
+}
+
+std::string default_db_path(const proteus::OverlayFS& overlay) {
+    if (!overlay.user_root().empty()) {
+        return proteus::join_path(overlay.user_root(), "state.db");
+    }
+    return ".proteus/state.db";
+}
+
+void print_usage() {
+    std::fprintf(
+        stdout,
+        "Proteus %s — Universal APE Agent Harness\n\n"
+        "Usage:\n"
+        "  proteus.com --info                           Show platform, /zip/ overlay, certs, skills, MCPs\n"
+        "  proteus.com --skills                         List merged skills across /zip/, user, and project\n"
+        "  proteus.com --show-skill <name>              Print a skill's full content and metadata\n"
+        "  proteus.com --sessions                       List saved SQLite sessions\n"
+        "  proteus.com --audit <session_id>             Show tool audit log for a session\n"
+        "  proteus.com --probe-https <url>              Verify TLS (mbedTLS + /zip/certs/cacert.pem)\n"
+        "  proteus.com --print <prompt | -> [opts]      Run agentic turn (with tools + MCPs)\n"
+        "  proteus.com --chat [opts]                    Interactive multi-turn CLI session\n"
+        "  proteus.com mcp list                         List configured MCP servers\n"
+        "  proteus.com mcp tools [server]               Connect and list MCP tools\n"
+        "  proteus.com mcp resources [server]           Connect and list MCP resources\n"
+        "  proteus.com mcp read-resource <srv> <uri>    Read an MCP resource\n"
+        "  proteus.com mcp prompts [server]             Connect and list MCP prompts\n"
+        "  proteus.com mcp call <srv> <tool> [json]     Invoke an MCP tool directly\n"
+        "  proteus.com auth <server>                    Run OAuth 2.1 DCR+PKCE auth for an MCP server\n"
+        "  proteus.com auth logout <server>             Clear stored OAuth token for an MCP server\n\n"
+        "Options:\n"
+        "  --provider <anthropic|openai|openai-responses|gemini>\n"
+        "  --model <model>            --base-url <url>           --api-key <key>\n"
+        "  --system <prompt>          --max-tokens <n>           --max-turns <n>\n"
+        "  --session <id>             Resume an existing SQLite session\n"
+        "  --db <path>                Override SQLite DB path (default: ~/.proteus/state.db)\n"
+        "  --mcp-config <path>        Load additional mcp.json file\n"
+        "  --no-tools                 Disable tool calling (pure LLM streaming)\n"
+        "  --no-mcp                   Skip connecting MCP servers during --print/--chat\n"
+        "  --yolo                     Auto-approve Ask permissions (explicit Deny still blocks)\n"
+        "  --sandbox                  Enable opt-in OS sandbox (pledge/unveil on Linux/OpenBSD)\n"
+        "  --ca-bundle <path>         Override CA bundle (default: /zip/certs/cacert.pem)\n"
+        "  --insecure                 Skip TLS cert verification (local dev only)\n"
+        "  --output-format <text|jsonl>\n"
+        "  --show-reasoning           Print reasoning/thinking deltas to stderr\n"
+        "  --version                  Print version and exit\n",
+        kVersion);
+}
+
+std::string read_stdin_all() {
+    std::string out;
+    char buf[4096];
+    while (true) {
+        size_t n = std::fread(buf, 1, sizeof(buf), stdin);
+        if (n > 0) out.append(buf, n);
+        if (n < sizeof(buf)) break;
+    }
+    return out;
+}
+
+int cmd_info(const proteus::OverlayFS& overlay,
+             const std::string& ca_override,
+             const std::string& db_path,
+             const std::string& mcp_cfg_path,
+             bool sandbox_enabled) {
+    auto plat = proteus::get_platform_info();
+    std::fprintf(stdout, "Proteus %s\n", kVersion);
+    std::fprintf(stdout, "  Platform:     %s/%s\n", plat.os_name.c_str(), plat.arch_name.c_str());
+    std::fprintf(stdout, "  Executable:   %s\n",
+                 plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str());
+    std::fprintf(stdout, "  /zip/ VFS:    %s\n", plat.has_zip_fs ? "mounted" : "not mounted");
+    std::fprintf(stdout, "  Sandbox:      %s\n", proteus::os_sandbox_label(sandbox_enabled));
+    std::fprintf(stdout, "  SQLite DB:    %s\n", db_path.c_str());
+    std::fprintf(stdout, "  Layers:\n");
+    std::fprintf(stdout, "    [zip]       %s\n", overlay.zip_root().c_str());
+    std::fprintf(stdout, "    [user]      %s\n",
+                 overlay.user_root().empty() ? "(none)" : overlay.user_root().c_str());
+    std::fprintf(stdout, "    [proj]      %s\n",
+                 overlay.project_root().empty() ? "(none)" : overlay.project_root().c_str());
+
+    auto ca = overlay.load_ca_bundle(ca_override);
+    if (ca.ok()) {
+        std::fprintf(stdout, "  CA Bundle:    [%s] %s (%zu bytes)\n",
+                     proteus::layer_name(ca.value->layer),
+                     ca.value->resolved_path.c_str(),
+                     ca.value->content.size());
+    } else {
+        std::fprintf(stdout, "  CA Bundle:    MISSING (%s)\n", ca.error->message.c_str());
+    }
+
+    auto sys = overlay.read_overlay_file("prompts/system.md");
+    if (sys.ok()) {
+        std::fprintf(stdout, "  System Prompt:[%s] %s (%zu bytes)\n",
+                     proteus::layer_name(sys.value->layer),
+                     sys.value->resolved_path.c_str(),
+                     sys.value->content.size());
+    }
+
+    auto skills = overlay.list_skills();
+    std::fprintf(stdout, "  Skills:       %zu discovered\n", skills.size());
+    for (const auto& s : skills) {
+        std::fprintf(stdout, "    - %-18s [%s] %s\n",
+                     s.name.c_str(),
+                     proteus::layer_name(s.layer),
+                     s.description.c_str());
+    }
+
+    auto mcps = proteus::load_mcp_configs(overlay, mcp_cfg_path);
+    if (mcps.ok()) {
+        std::fprintf(stdout, "  MCP Servers:  %zu configured\n", mcps.value->size());
+        for (const auto& [name, m] : *mcps.value) {
+            std::fprintf(stdout, "    - %-18s [%s] %s%s\n",
+                         name.c_str(),
+                         m.transport == proteus::McpTransportKind::Stdio ? "stdio" : "http",
+                         m.transport == proteus::McpTransportKind::Stdio ? m.command.c_str()
+                                                                         : m.url.c_str(),
+                         m.disabled ? " (disabled)" : "");
+        }
+    }
+
+    auto cfg = overlay.load_config();
+    if (cfg.ok()) {
+        std::fprintf(stdout, "  Providers (default: %s):\n", cfg.value->default_provider.c_str());
+        for (const auto& [name, p] : cfg.value->providers) {
+            bool has_key = !p.api_key.empty();
+            if (!has_key && !p.api_key_env.empty()) {
+                const char* ev = std::getenv(p.api_key_env.c_str());
+                has_key = (ev && *ev);
+            }
+            std::fprintf(stdout, "    - %-10s model=%-26s key=%s (%s)\n",
+                         name.c_str(),
+                         p.model.c_str(),
+                         has_key ? "set" : "unset",
+                         p.api_key_env.c_str());
+        }
+    }
+    return 0;
+}
+
+int cmd_skills(const proteus::OverlayFS& overlay, const std::string& show_name) {
+    auto skills = overlay.list_skills();
+    if (!show_name.empty()) {
+        for (const auto& s : skills) {
+            if (s.name == show_name) {
+                std::fprintf(stdout, "Name:        %s\n", s.name.c_str());
+                std::fprintf(stdout, "Layer:       [%s]\n", proteus::layer_name(s.layer));
+                if (!s.version.empty())
+                    std::fprintf(stdout, "Version:     %s\n", s.version.c_str());
+                std::fprintf(stdout, "Path:        %s\n", s.skill_md_path.c_str());
+                std::fprintf(stdout, "Description: %s\n", s.description.c_str());
+                std::fprintf(stdout, "\n%s\n", s.body.c_str());
+                return 0;
+            }
+        }
+        std::fprintf(stderr, "Error: skill not found: %s\n", show_name.c_str());
+        return 1;
+    }
+
+    if (skills.empty()) {
+        std::fprintf(stdout, "No skills found.\n");
+        return 0;
+    }
+    for (const auto& s : skills) {
+        std::fprintf(stdout, "[%-4s] %-20s %s\n       %s\n",
+                     proteus::layer_name(s.layer),
+                     s.name.c_str(),
+                     s.description.c_str(),
+                     s.skill_md_path.c_str());
+    }
+    return 0;
+}
+
+int cmd_probe_https(const proteus::HttpClient& http, const std::string& url, bool insecure) {
+    proteus::HttpRequest req;
+    req.method = "GET";
+    req.url = url;
+    req.insecure_skip_verify = insecure;
+    req.timeout_ms = 20000;
+
+    auto res = http.request(req);
+    if (!res.ok()) {
+        std::fprintf(stderr, "Probe failed: %s\n", res.error->message.c_str());
+        return 1;
+    }
+
+    std::fprintf(stdout, "HTTP %d %s (%zu body bytes)\n",
+                 res.value->meta.status_code,
+                 res.value->meta.status_text.c_str(),
+                 res.value->body.size());
+    std::string ct = res.value->meta.get_header("content-type");
+    if (!ct.empty()) std::fprintf(stdout, "Content-Type: %s\n", ct.c_str());
+    size_t preview = res.value->body.size() < 240 ? res.value->body.size() : 240;
+    if (preview > 0) {
+        std::fprintf(stdout, "---\n%.*s%s\n",
+                     static_cast<int>(preview),
+                     res.value->body.data(),
+                     res.value->body.size() > preview ? "..." : "");
+    }
+    return (res.value->meta.status_code >= 200 && res.value->meta.status_code < 400) ? 0 : 1;
+}
+
+int cmd_mcp_subcommand(const std::vector<std::string>& pos,
+                       proteus::McpManager& mcp,
+                       proteus::Store& store) {
+    if (pos.size() < 2) {
+        std::fprintf(stderr, "Usage: proteus.com mcp <list|tools|resources|read-resource|prompts|call> ...\n");
+        return 2;
+    }
+    const std::string& sub = pos[1];
+    if (sub == "list") {
+        if (mcp.configs().empty()) {
+            std::fprintf(stdout, "No MCP servers configured. Add ~/.proteus/mcp.json or ./.proteus/mcp.json (or pass --mcp-config).\n");
+            return 0;
+        }
+        for (const auto& [name, cfg] : mcp.configs()) {
+            auto tok = store.is_open() ? store.load_oauth_token(name)
+                                       : proteus::Result<std::optional<proteus::OAuthTokenRecord>>::Ok(std::nullopt);
+            bool has_tok = tok.ok() && tok.value->has_value();
+            std::fprintf(stdout, "%-18s [%-5s] %s%s%s\n",
+                         name.c_str(),
+                         cfg.transport == proteus::McpTransportKind::Stdio ? "stdio" : "http",
+                         cfg.transport == proteus::McpTransportKind::Stdio ? cfg.command.c_str()
+                                                                           : cfg.url.c_str(),
+                         has_tok ? " (oauth: cached)" : "",
+                         cfg.disabled ? " (disabled)" : "");
+        }
+        return 0;
+    }
+
+    auto connect_targets = [&](const std::string& single) -> std::vector<std::string> {
+        std::vector<std::string> ok;
+        if (!single.empty()) {
+            auto st = mcp.connect_server(single);
+            if (!st.ok()) {
+                std::fprintf(stderr, "Error connecting '%s': %s\n", single.c_str(), st.error->message.c_str());
+                return {};
+            }
+            ok.push_back(single);
+            return ok;
+        }
+        std::vector<std::string> errs;
+        ok = mcp.connect_all(&errs);
+        for (const auto& e : errs) std::fprintf(stderr, "Warning: %s\n", e.c_str());
+        return ok;
+    };
+
+    if (sub == "tools") {
+        auto targets = connect_targets(pos.size() >= 3 ? pos[2] : "");
+        if (targets.empty()) return 1;
+        for (const auto& srv : targets) {
+            auto* c = mcp.get_client(srv);
+            auto tools = c->list_tools();
+            if (!tools.ok()) {
+                std::fprintf(stderr, "Error listing tools on '%s': %s\n", srv.c_str(), tools.error->message.c_str());
+                continue;
+            }
+            std::fprintf(stdout, "== %s (%s) — %zu tool(s) ==\n",
+                         srv.c_str(), c->server_info().c_str(), tools.value->size());
+            for (const auto& t : *tools.value) {
+                std::fprintf(stdout, "  %-28s %s\n", t.name.c_str(), t.description.c_str());
+            }
+        }
+        return 0;
+    }
+
+    if (sub == "resources") {
+        auto targets = connect_targets(pos.size() >= 3 ? pos[2] : "");
+        if (targets.empty()) return 1;
+        for (const auto& srv : targets) {
+            auto* c = mcp.get_client(srv);
+            auto res = c->list_resources();
+            if (!res.ok()) {
+                std::fprintf(stderr, "Error listing resources on '%s': %s\n", srv.c_str(), res.error->message.c_str());
+                continue;
+            }
+            std::fprintf(stdout, "== %s — %zu resource(s) ==\n", srv.c_str(), res.value->size());
+            for (const auto& r : *res.value) {
+                std::fprintf(stdout, "  %-36s %s (%s)\n", r.uri.c_str(), r.name.c_str(), r.mime_type.c_str());
+            }
+        }
+        return 0;
+    }
+
+    if (sub == "read-resource") {
+        if (pos.size() < 4) {
+            std::fprintf(stderr, "Usage: proteus.com mcp read-resource <server> <uri>\n");
+            return 2;
+        }
+        auto targets = connect_targets(pos[2]);
+        if (targets.empty()) return 1;
+        auto res = mcp.get_client(pos[2])->read_resource(pos[3]);
+        if (!res.ok()) {
+            std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        std::fprintf(stdout, "%s\n", res.value->c_str());
+        return 0;
+    }
+
+    if (sub == "prompts") {
+        auto targets = connect_targets(pos.size() >= 3 ? pos[2] : "");
+        if (targets.empty()) return 1;
+        for (const auto& srv : targets) {
+            auto* c = mcp.get_client(srv);
+            auto res = c->list_prompts();
+            if (!res.ok()) {
+                std::fprintf(stderr, "Error listing prompts on '%s': %s\n", srv.c_str(), res.error->message.c_str());
+                continue;
+            }
+            std::fprintf(stdout, "== %s — %zu prompt(s) ==\n", srv.c_str(), res.value->size());
+            for (const auto& p : *res.value) {
+                std::fprintf(stdout, "  %-28s %s\n", p.name.c_str(), p.description.c_str());
+            }
+        }
+        return 0;
+    }
+
+    if (sub == "call") {
+        if (pos.size() < 4) {
+            std::fprintf(stderr, "Usage: proteus.com mcp call <server> <tool> [args_json]\n");
+            return 2;
+        }
+        auto targets = connect_targets(pos[2]);
+        if (targets.empty()) return 1;
+        std::string args = pos.size() >= 5 ? pos[4] : "{}";
+        auto res = mcp.execute_tool(pos[2], pos[3], args);
+        std::fprintf(res.is_error ? stderr : stdout, "%s\n", res.output.c_str());
+        return res.is_error ? 1 : 0;
+    }
+
+    std::fprintf(stderr, "Unknown mcp subcommand: %s\n", sub.c_str());
+    return 2;
+}
+
+int cmd_auth_subcommand(const std::vector<std::string>& pos,
+                        proteus::McpManager& mcp,
+                        proteus::Store& store) {
+    if (pos.size() < 2) {
+        std::fprintf(stderr, "Usage: proteus.com auth <server> | proteus.com auth logout <server>\n");
+        return 2;
+    }
+    if (pos[1] == "logout") {
+        if (pos.size() < 3) {
+            std::fprintf(stderr, "Usage: proteus.com auth logout <server>\n");
+            return 2;
+        }
+        auto st = store.delete_oauth_token(pos[2]);
+        if (!st.ok()) {
+            std::fprintf(stderr, "Error: %s\n", st.error->message.c_str());
+            return 1;
+        }
+        std::fprintf(stdout, "Cleared stored OAuth token for '%s'.\n", pos[2].c_str());
+        return 0;
+    }
+
+    const std::string& srv = pos[1];
+    auto it = mcp.configs().find(srv);
+    if (it == mcp.configs().end()) {
+        std::fprintf(stderr, "Error: MCP server '%s' not found in mcp.json\n", srv.c_str());
+        return 1;
+    }
+    if (it->second.transport != proteus::McpTransportKind::StreamableHttp) {
+        std::fprintf(stderr, "Error: MCP server '%s' is stdio (OAuth applies to HTTP servers)\n", srv.c_str());
+        return 1;
+    }
+    auto res = mcp.oauth().authenticate(srv, it->second.url, "", it->second.oauth);
+    if (!res.ok()) {
+        std::fprintf(stderr, "OAuth failed for '%s': %s\n", srv.c_str(), res.error->message.c_str());
+        return 1;
+    }
+    std::fprintf(stdout, "Authenticated '%s' successfully (token saved to %s).\n",
+                 srv.c_str(), store.path().c_str());
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool show_info = false;
+    bool list_skills = false;
+    bool list_sessions = false;
+    bool show_version = false;
+    bool insecure = false;
+    bool show_reasoning = false;
+    bool has_print = false;
+    bool chat_mode = false;
+    bool no_tools = false;
+    bool no_mcp = false;
+    bool yolo = false;
+    bool sandbox = false;
+
+    std::string show_skill_name;
+    std::string audit_session_id;
+    std::string probe_url;
+    std::string prompt;
+    std::string provider_arg;
+    std::string model_arg;
+    std::string base_url_arg;
+    std::string api_key_arg;
+    std::string system_arg;
+    std::string ca_override;
+    std::string db_override;
+    std::string mcp_cfg_path;
+    std::string resume_session_id;
+    std::string output_format = "text";
+    int max_tokens = 4096;
+    int max_turns = 25;
+
+    std::vector<std::string> positional;
+
+    auto need_val = [&](int& i, const char* flag) -> const char* {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Error: %s requires a value\n", flag);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg == "-h" || arg == "--help") {
+            print_usage();
+            return 0;
+        } else if (arg == "--version") {
+            show_version = true;
+        } else if (arg == "--info") {
+            show_info = true;
+        } else if (arg == "--skills") {
+            list_skills = true;
+        } else if (arg == "--show-skill") {
+            show_skill_name = need_val(i, "--show-skill");
+        } else if (arg == "--sessions") {
+            list_sessions = true;
+        } else if (arg == "--audit") {
+            audit_session_id = need_val(i, "--audit");
+        } else if (arg == "--probe-https") {
+            probe_url = need_val(i, "--probe-https");
+        } else if (arg == "-p" || arg == "--print") {
+            has_print = true;
+            prompt = need_val(i, "--print");
+        } else if (arg == "--chat") {
+            chat_mode = true;
+        } else if (arg == "--provider") {
+            provider_arg = need_val(i, "--provider");
+        } else if (arg == "--model") {
+            model_arg = need_val(i, "--model");
+        } else if (arg == "--base-url") {
+            base_url_arg = need_val(i, "--base-url");
+        } else if (arg == "--api-key") {
+            api_key_arg = need_val(i, "--api-key");
+        } else if (arg == "--system") {
+            system_arg = need_val(i, "--system");
+        } else if (arg == "--max-tokens") {
+            max_tokens = std::atoi(need_val(i, "--max-tokens"));
+        } else if (arg == "--max-turns") {
+            max_turns = std::atoi(need_val(i, "--max-turns"));
+        } else if (arg == "--session") {
+            resume_session_id = need_val(i, "--session");
+        } else if (arg == "--db") {
+            db_override = need_val(i, "--db");
+        } else if (arg == "--mcp-config") {
+            mcp_cfg_path = need_val(i, "--mcp-config");
+        } else if (arg == "--ca-bundle") {
+            ca_override = need_val(i, "--ca-bundle");
+        } else if (arg == "--output-format") {
+            output_format = need_val(i, "--output-format");
+        } else if (arg == "--no-tools") {
+            no_tools = true;
+        } else if (arg == "--no-mcp") {
+            no_mcp = true;
+        } else if (arg == "--yolo") {
+            yolo = true;
+        } else if (arg == "--sandbox") {
+            sandbox = true;
+        } else if (arg == "--insecure") {
+            insecure = true;
+        } else if (arg == "--show-reasoning") {
+            show_reasoning = true;
+        } else if (!arg.empty() && arg[0] != '-') {
+            positional.emplace_back(arg);
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            print_usage();
+            return 2;
+        }
+    }
+
+    if (show_version) {
+        auto plat = proteus::get_platform_info();
+        std::fprintf(stdout, "proteus %s (%s/%s)\n",
+                     kVersion, plat.os_name.c_str(), plat.arch_name.c_str());
+        return 0;
+    }
+
+    auto overlay = proteus::OverlayFS::create_default();
+    std::string db_path = db_override.empty() ? default_db_path(overlay) : db_override;
+    std::string workspace = get_cwd_str();
+
+    if (show_info) {
+        return cmd_info(overlay, ca_override, db_path, mcp_cfg_path, sandbox);
+    }
+    if (list_skills || !show_skill_name.empty()) {
+        return cmd_skills(overlay, show_skill_name);
+    }
+
+    proteus::HttpClient http;
+    if (!insecure) {
+        if (auto ca = overlay.load_ca_bundle(ca_override); ca.ok()) {
+            http.set_ca_bundle_pem(std::move(ca.value->content));
+        }
+    }
+
+    if (!probe_url.empty()) {
+        return cmd_probe_https(http, probe_url, insecure);
+    }
+
+    proteus::Store store;
+    if (auto st = store.open(db_path); !st.ok()) {
+        std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
+                     db_path.c_str(), st.error->message.c_str());
+    }
+
+    if (list_sessions) {
+        auto res = store.list_sessions(30);
+        if (!res.ok()) {
+            std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        if (res.value->empty()) {
+            std::fprintf(stdout, "No saved sessions.\n");
+            return 0;
+        }
+        for (const auto& s : *res.value) {
+            std::fprintf(stdout, "%s  [%-10s %-24s]  %s\n",
+                         s.id.c_str(), s.provider.c_str(), s.model.c_str(), s.title.c_str());
+        }
+        return 0;
+    }
+
+    if (!audit_session_id.empty()) {
+        auto res = store.list_tool_audit(audit_session_id, 200);
+        if (!res.ok()) {
+            std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        for (const auto& a : *res.value) {
+            std::fprintf(stdout, "[%-13s] %-28s %4lldms %s %s\n",
+                         a.decision.c_str(),
+                         a.tool_name.c_str(),
+                         static_cast<long long>(a.duration_ms),
+                         a.is_error ? "ERR" : "OK ",
+                         a.args_json.c_str());
+        }
+        return 0;
+    }
+
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(workspace);
+    (void)perms.load_from_store();
+    perms.set_yolo(yolo);
+    perms.set_sandbox_enabled(sandbox);
+    perms.set_non_interactive(!isatty(STDIN_FILENO));
+
+    proteus::McpManager mcp(&http, &store, &perms);
+    if (auto st = mcp.load_configs(overlay, mcp_cfg_path); !st.ok()) {
+        std::fprintf(stderr, "Error loading MCP config: %s\n", st.error->message.c_str());
+        return 1;
+    }
+
+    if (!positional.empty() && positional[0] == "mcp") {
+        return cmd_mcp_subcommand(positional, mcp, store);
+    }
+    if (!positional.empty() && positional[0] == "auth") {
+        return cmd_auth_subcommand(positional, mcp, store);
+    }
+
+    if (!has_print && !chat_mode) {
+        print_usage();
+        return 0;
+    }
+
+    // Resolve LLM provider configuration
+    auto cfg_res = overlay.load_config();
+    proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
+    std::string chosen_provider = provider_arg.empty() ? cfg.default_provider : provider_arg;
+    auto kind_res = proteus::parse_provider_kind(chosen_provider);
+    if (!kind_res.ok()) {
+        std::fprintf(stderr, "Error: %s\n", kind_res.error->message.c_str());
+        return 2;
+    }
+    proteus::ProviderKind kind = *kind_res.value;
+    std::string cfg_key = (kind == proteus::ProviderKind::OpenAIResponses)
+                              ? "openai"
+                              : proteus::provider_kind_name(kind);
+    proteus::ProviderConfig pcfg;
+    if (auto it = cfg.providers.find(cfg_key); it != cfg.providers.end()) pcfg = it->second;
+    if (provider_arg.empty() && kind == proteus::ProviderKind::OpenAIChat &&
+        pcfg.api_mode == "responses") {
+        kind = proteus::ProviderKind::OpenAIResponses;
+    }
+
+    proteus::AgentConfig acfg;
+    acfg.provider = kind;
+    acfg.base_url = base_url_arg.empty() ? pcfg.base_url : base_url_arg;
+    acfg.model = model_arg.empty() ? pcfg.model : model_arg;
+    acfg.workspace_dir = workspace;
+    acfg.max_tokens = max_tokens;
+    acfg.max_turns = max_turns;
+    acfg.enable_tools = !no_tools;
+    acfg.insecure_skip_verify = insecure;
+
+    if (!api_key_arg.empty()) acfg.api_key = api_key_arg;
+    else if (!pcfg.api_key.empty()) acfg.api_key = pcfg.api_key;
+    else if (!pcfg.api_key_env.empty()) {
+        if (const char* ev = std::getenv(pcfg.api_key_env.c_str()); ev && *ev) acfg.api_key = ev;
+    }
+
+    if (!system_arg.empty()) {
+        acfg.system_prompt = system_arg;
+    } else if (auto sys = overlay.read_overlay_file("prompts/system.md"); sys.ok()) {
+        acfg.system_prompt = std::move(sys.value->content);
+    }
+
+    proteus::ShellTaskManager shell_tasks;
+    proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shell_tasks,
+                             no_mcp ? nullptr : &mcp);
+    if (auto st = agent.init_session(resume_session_id); !st.ok()) {
+        std::fprintf(stderr, "Error initializing session: %s\n", st.error->message.c_str());
+        return 1;
+    }
+
+    if (!no_mcp && !mcp.configs().empty()) {
+        mcp.set_sampling_handler(agent.make_mcp_sampling_handler());
+        std::vector<std::string> mcp_errs;
+        auto connected = mcp.connect_all(&mcp_errs);
+        for (const auto& e : mcp_errs) {
+            std::fprintf(stderr, "[mcp warn] %s\n", e.c_str());
+        }
+        if (chat_mode && !connected.empty()) {
+            std::fprintf(stderr, "[mcp] Connected %zu server(s), %zu tool(s) ready.\n",
+                         connected.size(), mcp.all_tools().size());
+        }
+    }
+
+    bool jsonl = (output_format == "jsonl");
+    auto make_callbacks = [&]() {
+        proteus::AgentCallbacks cbs;
+        if (jsonl) {
+            cbs.on_raw_event = [](const proteus::StreamEvent& ev) {
+                std::string line = proteus::format_stream_event_jsonl(ev);
+                std::fwrite(line.data(), 1, line.size(), stdout);
+                std::fputc('\n', stdout);
+                std::fflush(stdout);
+            };
+        } else {
+            cbs.on_text_delta = [](std::string_view d) {
+                std::fwrite(d.data(), 1, d.size(), stdout);
+                std::fflush(stdout);
+            };
+            cbs.on_reasoning_delta = [&](std::string_view d) {
+                if (show_reasoning) {
+                    std::fwrite(d.data(), 1, d.size(), stderr);
+                    std::fflush(stderr);
+                }
+            };
+            cbs.on_tool_start = [](const proteus::ToolCall& tc) {
+                std::fprintf(stderr, "\n[tool -> %s] %s\n", tc.name.c_str(), tc.args_json.c_str());
+                std::fflush(stderr);
+            };
+            cbs.on_tool_end = [](const proteus::ToolCall& tc, const proteus::ToolExecutionResult& r) {
+                std::fprintf(stderr, "[tool <- %s] %s (%zu bytes)\n",
+                             tc.name.c_str(), r.is_error ? "ERROR" : "ok", r.output.size());
+                std::fflush(stderr);
+            };
+        }
+        return cbs;
+    };
+
+    if (has_print) {
+        if (prompt == "-") prompt = proteus::trim(read_stdin_all());
+        if (prompt.empty()) {
+            std::fprintf(stderr, "Error: prompt is empty\n");
+            return 2;
+        }
+        auto res = agent.run_turn(prompt, make_callbacks());
+        if (!res.ok()) {
+            std::fprintf(stderr, "\nError: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        if (!jsonl && !res.value->final_text.empty()) {
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+
+    // Interactive CLI chat mode (--chat)
+    std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
+                 kVersion, agent.session_id().c_str(),
+                 proteus::provider_kind_name(acfg.provider), acfg.model.c_str());
+    std::fprintf(stderr, "Type a prompt, or /exit to quit.\n");
+
+    char line[8192];
+    while (true) {
+        std::fprintf(stderr, "\nproteus> ");
+        std::fflush(stderr);
+        if (!std::fgets(line, sizeof(line), stdin)) break;
+        std::string input = proteus::trim(line);
+        if (input.empty()) continue;
+        if (input == "/exit" || input == "/quit") break;
+        if (input == "/session") {
+            std::fprintf(stderr, "session: %s (%zu messages)\n",
+                         agent.session_id().c_str(), agent.messages().size());
+            continue;
+        }
+        auto res = agent.run_turn(input, make_callbacks());
+        if (!res.ok()) {
+            std::fprintf(stderr, "\nError: %s\n", res.error->message.c_str());
+        } else if (!jsonl && !res.value->final_text.empty()) {
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+        }
+    }
+    return 0;
+}

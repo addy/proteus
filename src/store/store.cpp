@@ -1,0 +1,674 @@
+#include "store/store.hpp"
+
+#include "sqlite3.h"
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <sys/random.h>
+#include <sys/stat.h>
+
+namespace proteus {
+
+std::string generate_id(std::string_view prefix) {
+    unsigned char raw[8]{};
+    ssize_t n = getrandom(raw, sizeof(raw), 0);
+    if (n != static_cast<ssize_t>(sizeof(raw))) {
+        uint64_t t = static_cast<uint64_t>(unix_now_ms());
+        std::memcpy(raw, &t, sizeof(raw));
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(prefix);
+    if (!out.empty() && out.back() != '_') out.push_back('_');
+    out.reserve(out.size() + 16);
+    for (unsigned char b : raw) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+int64_t unix_now_sec() {
+    using namespace std::chrono;
+    return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+}
+
+int64_t unix_now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+Status ensure_dir_recursive(const std::string& dir_path) {
+    if (dir_path.empty() || dir_path == "." || dir_path == "/") return Status::Ok();
+    std::string norm = normalize_slashes(dir_path);
+
+    size_t pos = 0;
+    if (norm[0] == '/') pos = 1;
+    // Skip Windows drive prefix like "C:/" or "/C/"
+    if (norm.size() >= 3 && norm[1] == ':' && norm[2] == '/') pos = 3;
+
+    while (pos <= norm.size()) {
+        size_t next = norm.find('/', pos);
+        std::string sub = (next == std::string::npos) ? norm : norm.substr(0, next);
+        if (!sub.empty() && !(sub.size() == 2 && sub[1] == ':')) {
+            struct stat st {};
+            if (stat(sub.c_str(), &st) != 0) {
+                if (mkdir(sub.c_str(), 0700) != 0 && errno != EEXIST) {
+                    return Status::Err("Failed to create directory " + sub + ": " +
+                                       std::strerror(errno));
+                }
+            } else if (!S_ISDIR(st.st_mode)) {
+                return Status::Err("Path exists and is not a directory: " + sub);
+            }
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return Status::Ok();
+}
+
+Status ensure_parent_dirs(const std::string& file_path) {
+    std::string norm = normalize_slashes(file_path);
+    size_t slash = norm.find_last_of('/');
+    if (slash == std::string::npos || slash == 0) return Status::Ok();
+    return ensure_dir_recursive(norm.substr(0, slash));
+}
+
+namespace {
+
+struct StmtGuard {
+    sqlite3_stmt* stmt = nullptr;
+    ~StmtGuard() {
+        if (stmt) sqlite3_finalize(stmt);
+    }
+};
+
+std::string col_text(sqlite3_stmt* stmt, int idx) {
+    const unsigned char* p = sqlite3_column_text(stmt, idx);
+    int len = sqlite3_column_bytes(stmt, idx);
+    if (!p || len <= 0) return "";
+    return std::string(reinterpret_cast<const char*>(p), static_cast<size_t>(len));
+}
+
+constexpr const char* kSchemaSql = R"SQL(
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=5000;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    parent_session_id TEXT NOT NULL DEFAULT '',
+    workspace_path TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    parent_msg_id TEXT NOT NULL DEFAULT '',
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq);
+
+CREATE TABLE IF NOT EXISTS tool_audit (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    parent_call_id TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    result_summary TEXT NOT NULL DEFAULT '',
+    is_error INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_session_time ON tool_audit(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS session_kv (
+    session_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(session_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    server_id TEXT PRIMARY KEY,
+    token_json TEXT NOT NULL,
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS permission_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL DEFAULT 'global',
+    effect TEXT NOT NULL,
+    tool_pattern TEXT NOT NULL,
+    target_pattern TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+)SQL";
+
+}  // namespace
+
+Store::~Store() { close(); }
+
+Status Store::open(const std::string& db_path) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (db_) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
+
+    if (db_path != ":memory:") {
+        auto mk = ensure_parent_dirs(db_path);
+        if (!mk.ok()) return mk;
+    }
+
+    int rc = sqlite3_open(db_path.c_str(), &db_);
+    if (rc != SQLITE_OK) {
+        std::string err = db_ ? sqlite3_errmsg(db_) : "sqlite3_open failed";
+        if (db_) {
+            sqlite3_close(db_);
+            db_ = nullptr;
+        }
+        return Status::Err("SQLite open failed: " + err, rc);
+    }
+
+    if (db_path != ":memory:") {
+        chmod(db_path.c_str(), 0600);
+    }
+
+    db_path_ = db_path;
+    return exec_sql_locked(kSchemaSql);
+}
+
+void Store::close() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (db_) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
+}
+
+Status Store::exec_sql_locked(const char* sql) {
+    char* errmsg = nullptr;
+    int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &errmsg);
+    if (rc != SQLITE_OK) {
+        std::string msg = errmsg ? errmsg : sqlite3_errmsg(db_);
+        if (errmsg) sqlite3_free(errmsg);
+        return Status::Err("SQLite error: " + msg, rc);
+    }
+    return Status::Ok();
+}
+
+Result<SessionRecord> Store::create_session(const std::string& workspace_path,
+                                            const std::string& provider,
+                                            const std::string& model,
+                                            const std::string& title,
+                                            const std::string& parent_session_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<SessionRecord>::Err("Store not open");
+
+    SessionRecord rec;
+    rec.id = generate_id("ses");
+    rec.parent_session_id = parent_session_id;
+    rec.workspace_path = workspace_path;
+    rec.title = title;
+    rec.provider = provider;
+    rec.model = model;
+    rec.created_at = unix_now_sec();
+    rec.updated_at = rec.created_at;
+
+    StmtGuard sg;
+    const char* sql =
+        "INSERT INTO sessions(id, parent_session_id, workspace_path, title, provider, model, "
+        "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, rec.parent_session_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 3, rec.workspace_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 4, rec.title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 5, rec.provider.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 6, rec.model.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 7, rec.created_at);
+    sqlite3_bind_int64(sg.stmt, 8, rec.updated_at);
+
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
+        return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
+    }
+    return Result<SessionRecord>::Ok(std::move(rec));
+}
+
+Result<SessionRecord> Store::get_session(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<SessionRecord>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "SELECT id, parent_session_id, workspace_path, title, provider, model, "
+        "created_at, updated_at FROM sessions WHERE id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_ROW) {
+        return Result<SessionRecord>::Err("Session not found: " + session_id);
+    }
+
+    SessionRecord rec;
+    rec.id = col_text(sg.stmt, 0);
+    rec.parent_session_id = col_text(sg.stmt, 1);
+    rec.workspace_path = col_text(sg.stmt, 2);
+    rec.title = col_text(sg.stmt, 3);
+    rec.provider = col_text(sg.stmt, 4);
+    rec.model = col_text(sg.stmt, 5);
+    rec.created_at = sqlite3_column_int64(sg.stmt, 6);
+    rec.updated_at = sqlite3_column_int64(sg.stmt, 7);
+    return Result<SessionRecord>::Ok(std::move(rec));
+}
+
+Result<std::vector<SessionRecord>> Store::list_sessions(int limit) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<std::vector<SessionRecord>>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "SELECT id, parent_session_id, workspace_path, title, provider, model, "
+        "created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<std::vector<SessionRecord>>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_int(sg.stmt, 1, limit);
+
+    std::vector<SessionRecord> out;
+    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        SessionRecord rec;
+        rec.id = col_text(sg.stmt, 0);
+        rec.parent_session_id = col_text(sg.stmt, 1);
+        rec.workspace_path = col_text(sg.stmt, 2);
+        rec.title = col_text(sg.stmt, 3);
+        rec.provider = col_text(sg.stmt, 4);
+        rec.model = col_text(sg.stmt, 5);
+        rec.created_at = sqlite3_column_int64(sg.stmt, 6);
+        rec.updated_at = sqlite3_column_int64(sg.stmt, 7);
+        out.push_back(std::move(rec));
+    }
+    return Result<std::vector<SessionRecord>>::Ok(std::move(out));
+}
+
+Status Store::update_session_title(const std::string& session_id, const std::string& title) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql = "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, title.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 2, unix_now_sec());
+    sqlite3_bind_text(sg.stmt, 3, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Result<MessageRecord> Store::append_message(const std::string& session_id,
+                                            const std::string& role,
+                                            const std::string& content_json,
+                                            int64_t tokens_in,
+                                            int64_t tokens_out,
+                                            const std::string& parent_msg_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<MessageRecord>::Err("Store not open");
+
+    int64_t next_seq = 1;
+    {
+        StmtGuard sg;
+        if (sqlite3_prepare_v2(db_,
+                               "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?",
+                               -1, &sg.stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+                next_seq = sqlite3_column_int64(sg.stmt, 0);
+            }
+        }
+    }
+
+    MessageRecord rec;
+    rec.id = generate_id("msg");
+    rec.session_id = session_id;
+    rec.parent_msg_id = parent_msg_id;
+    rec.seq = next_seq;
+    rec.role = role;
+    rec.content_json = content_json;
+    rec.tokens_in = tokens_in;
+    rec.tokens_out = tokens_out;
+    rec.created_at = unix_now_sec();
+
+    {
+        StmtGuard sg;
+        const char* sql =
+            "INSERT INTO messages(id, session_id, parent_msg_id, seq, role, content_json, "
+            "tokens_in, tokens_out, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+            return Result<MessageRecord>::Err(sqlite3_errmsg(db_));
+        }
+        sqlite3_bind_text(sg.stmt, 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(sg.stmt, 2, rec.session_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(sg.stmt, 3, rec.parent_msg_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(sg.stmt, 4, rec.seq);
+        sqlite3_bind_text(sg.stmt, 5, rec.role.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(sg.stmt, 6, rec.content_json.c_str(),
+                          static_cast<int>(rec.content_json.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(sg.stmt, 7, rec.tokens_in);
+        sqlite3_bind_int64(sg.stmt, 8, rec.tokens_out);
+        sqlite3_bind_int64(sg.stmt, 9, rec.created_at);
+        if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
+            return Result<MessageRecord>::Err(sqlite3_errmsg(db_));
+        }
+    }
+
+    {
+        StmtGuard sg;
+        if (sqlite3_prepare_v2(db_, "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                               -1, &sg.stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(sg.stmt, 1, rec.created_at);
+            sqlite3_bind_text(sg.stmt, 2, session_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(sg.stmt);
+        }
+    }
+
+    return Result<MessageRecord>::Ok(std::move(rec));
+}
+
+Result<std::vector<MessageRecord>> Store::load_messages(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<std::vector<MessageRecord>>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "SELECT id, session_id, parent_msg_id, seq, role, content_json, tokens_in, tokens_out, "
+        "created_at FROM messages WHERE session_id = ? ORDER BY seq ASC";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<std::vector<MessageRecord>>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+
+    std::vector<MessageRecord> out;
+    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        MessageRecord rec;
+        rec.id = col_text(sg.stmt, 0);
+        rec.session_id = col_text(sg.stmt, 1);
+        rec.parent_msg_id = col_text(sg.stmt, 2);
+        rec.seq = sqlite3_column_int64(sg.stmt, 3);
+        rec.role = col_text(sg.stmt, 4);
+        rec.content_json = col_text(sg.stmt, 5);
+        rec.tokens_in = sqlite3_column_int64(sg.stmt, 6);
+        rec.tokens_out = sqlite3_column_int64(sg.stmt, 7);
+        rec.created_at = sqlite3_column_int64(sg.stmt, 8);
+        out.push_back(std::move(rec));
+    }
+    return Result<std::vector<MessageRecord>>::Ok(std::move(out));
+}
+
+Status Store::log_tool_audit(const ToolAuditRecord& rec) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    std::string id = rec.id.empty() ? generate_id("aud") : rec.id;
+    int64_t ts = rec.created_at ? rec.created_at : unix_now_sec();
+
+    StmtGuard sg;
+    const char* sql =
+        "INSERT INTO tool_audit(id, session_id, parent_call_id, tool_name, args_json, decision, "
+        "duration_ms, result_summary, is_error, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, rec.session_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 3, rec.parent_call_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 4, rec.tool_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 5, rec.args_json.c_str(),
+                      static_cast<int>(rec.args_json.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 6, rec.decision.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 7, rec.duration_ms);
+    sqlite3_bind_text(sg.stmt, 8, rec.result_summary.c_str(),
+                      static_cast<int>(rec.result_summary.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int(sg.stmt, 9, rec.is_error ? 1 : 0);
+    sqlite3_bind_int64(sg.stmt, 10, ts);
+
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Result<std::vector<ToolAuditRecord>> Store::list_tool_audit(const std::string& session_id,
+                                                            int limit) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<std::vector<ToolAuditRecord>>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "SELECT id, session_id, parent_call_id, tool_name, args_json, decision, duration_ms, "
+        "result_summary, is_error, created_at FROM tool_audit WHERE session_id = ? "
+        "ORDER BY created_at ASC LIMIT ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<std::vector<ToolAuditRecord>>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(sg.stmt, 2, limit);
+
+    std::vector<ToolAuditRecord> out;
+    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        ToolAuditRecord rec;
+        rec.id = col_text(sg.stmt, 0);
+        rec.session_id = col_text(sg.stmt, 1);
+        rec.parent_call_id = col_text(sg.stmt, 2);
+        rec.tool_name = col_text(sg.stmt, 3);
+        rec.args_json = col_text(sg.stmt, 4);
+        rec.decision = col_text(sg.stmt, 5);
+        rec.duration_ms = sqlite3_column_int64(sg.stmt, 6);
+        rec.result_summary = col_text(sg.stmt, 7);
+        rec.is_error = sqlite3_column_int(sg.stmt, 8) != 0;
+        rec.created_at = sqlite3_column_int64(sg.stmt, 9);
+        out.push_back(std::move(rec));
+    }
+    return Result<std::vector<ToolAuditRecord>>::Ok(std::move(out));
+}
+
+Status Store::kv_set(const std::string& session_id,
+                     const std::string& key,
+                     const std::string& value_json) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "INSERT INTO session_kv(session_id, key, value_json, updated_at) VALUES(?, ?, ?, ?) "
+        "ON CONFLICT(session_id, key) DO UPDATE SET value_json=excluded.value_json, "
+        "updated_at=excluded.updated_at";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 3, value_json.c_str(), static_cast<int>(value_json.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 4, unix_now_sec());
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Result<std::optional<std::string>> Store::kv_get(const std::string& session_id,
+                                                 const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<std::optional<std::string>>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql = "SELECT value_json FROM session_kv WHERE session_id = ? AND key = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<std::optional<std::string>>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        return Result<std::optional<std::string>>::Ok(col_text(sg.stmt, 0));
+    }
+    return Result<std::optional<std::string>>::Ok(std::nullopt);
+}
+
+Status Store::kv_del(const std::string& session_id, const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql = "DELETE FROM session_kv WHERE session_id = ? AND key = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Result<std::vector<std::string>> Store::kv_keys(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<std::vector<std::string>>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql = "SELECT key FROM session_kv WHERE session_id = ? ORDER BY key ASC";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<std::vector<std::string>>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<std::string> out;
+    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        out.push_back(col_text(sg.stmt, 0));
+    }
+    return Result<std::vector<std::string>>::Ok(std::move(out));
+}
+
+Status Store::save_oauth_token(const std::string& server_id,
+                               const std::string& token_json,
+                               int64_t expires_at) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "INSERT INTO oauth_tokens(server_id, token_json, expires_at, updated_at) "
+        "VALUES(?, ?, ?, ?) ON CONFLICT(server_id) DO UPDATE SET "
+        "token_json=excluded.token_json, expires_at=excluded.expires_at, "
+        "updated_at=excluded.updated_at";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, server_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, token_json.c_str(), static_cast<int>(token_json.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 3, expires_at);
+    sqlite3_bind_int64(sg.stmt, 4, unix_now_sec());
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Result<std::optional<OAuthTokenRecord>> Store::load_oauth_token(const std::string& server_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<std::optional<OAuthTokenRecord>>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "SELECT server_id, token_json, expires_at, updated_at FROM oauth_tokens WHERE server_id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<std::optional<OAuthTokenRecord>>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, server_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        OAuthTokenRecord rec;
+        rec.server_id = col_text(sg.stmt, 0);
+        rec.token_json = col_text(sg.stmt, 1);
+        rec.expires_at = sqlite3_column_int64(sg.stmt, 2);
+        rec.updated_at = sqlite3_column_int64(sg.stmt, 3);
+        return Result<std::optional<OAuthTokenRecord>>::Ok(std::move(rec));
+    }
+    return Result<std::optional<OAuthTokenRecord>>::Ok(std::nullopt);
+}
+
+Status Store::delete_oauth_token(const std::string& server_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql = "DELETE FROM oauth_tokens WHERE server_id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, server_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Status Store::add_permission_rule(const std::string& scope,
+                                  const std::string& effect,
+                                  const std::string& tool_pattern,
+                                  const std::string& target_pattern) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "INSERT INTO permission_rules(scope, effect, tool_pattern, target_pattern, created_at) "
+        "VALUES(?, ?, ?, ?, ?)";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, scope.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, effect.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 3, tool_pattern.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 4, target_pattern.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 5, unix_now_sec());
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<std::vector<StoredPermissionRule>>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "SELECT id, scope, effect, tool_pattern, target_pattern, created_at "
+        "FROM permission_rules ORDER BY id ASC";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<std::vector<StoredPermissionRule>>::Err(sqlite3_errmsg(db_));
+    }
+    std::vector<StoredPermissionRule> out;
+    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+        StoredPermissionRule r;
+        r.id = sqlite3_column_int64(sg.stmt, 0);
+        r.scope = col_text(sg.stmt, 1);
+        r.effect = col_text(sg.stmt, 2);
+        r.tool_pattern = col_text(sg.stmt, 3);
+        r.target_pattern = col_text(sg.stmt, 4);
+        r.created_at = sqlite3_column_int64(sg.stmt, 5);
+        out.push_back(std::move(r));
+    }
+    return Result<std::vector<StoredPermissionRule>>::Ok(std::move(out));
+}
+
+}  // namespace proteus

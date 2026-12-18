@@ -1,0 +1,18 @@
+# Build outputs
+build/
+*.com
+*.com.dbg
+*.o
+*.a
+compile_commands.json
+
+# Downloaded third-party toolchains & sources
+third_party/
+assets/certs/cacert.pem
+
+# Local editor / OS junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.proteus/

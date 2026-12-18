@@ -1,0 +1,104 @@
+#pragma once
+
+#include "core/result.hpp"
+
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace proteus {
+
+enum class Layer {
+    Zip,
+    User,
+    Project,
+    Explicit,
+};
+
+const char* layer_name(Layer layer);
+
+struct PlatformInfo {
+    std::string os_name;
+    std::string arch_name;
+    std::string exe_path;
+    bool has_zip_fs = false;
+};
+
+struct OverlayFile {
+    std::string content;
+    std::string resolved_path;
+    Layer layer = Layer::Zip;
+};
+
+struct Skill {
+    std::string name;
+    std::string description;
+    std::string version;
+    std::string body;
+    std::string skill_md_path;
+    std::string dir_path;
+    Layer layer = Layer::Zip;
+    std::vector<std::string> companion_files;
+};
+
+struct ProviderConfig {
+    std::string base_url;
+    std::string model;
+    std::string api_key_env;
+    std::string api_key;
+    std::string api_mode;  // "chat" or "responses" for openai
+};
+
+struct AppConfig {
+    std::string default_provider = "openai";
+    std::map<std::string, ProviderConfig> providers;
+};
+
+PlatformInfo get_platform_info();
+
+// Parses a SKILL.md string (YAML frontmatter delimited by --- + markdown body).
+Result<Skill> parse_skill_markdown(std::string_view content,
+                                   std::string_view fallback_name,
+                                   std::string_view skill_md_path,
+                                   std::string_view dir_path,
+                                   Layer layer);
+
+class OverlayFS {
+public:
+    // Auto-discovers /zip, user config dir, and project .proteus dir (walking up from cwd).
+    static OverlayFS create_default(std::string_view cwd_override = "");
+
+    // Custom roots (useful for unit tests).
+    OverlayFS(std::string zip_root, std::string user_root, std::string project_root);
+
+    const std::string& zip_root() const { return zip_root_; }
+    const std::string& user_root() const { return user_root_; }
+    const std::string& project_root() const { return project_root_; }
+
+    // Reads a file directly from disk or /zip/...
+    static Result<std::string> read_raw_file(const std::string& path);
+
+    // Resolves rel_path with precedence: Project -> User -> Zip.
+    Result<OverlayFile> read_overlay_file(std::string_view rel_path) const;
+
+    // Resolves CA bundle: explicit override -> SSL_CERT_FILE env -> overlay certs/cacert.pem.
+    Result<OverlayFile> load_ca_bundle(std::string_view explicit_path = "") const;
+
+    // Discovers & merges skills across Zip -> User -> Project (higher layer overrides by name).
+    std::vector<Skill> list_skills() const;
+
+    // Loads & deep-merges config.json across Zip -> User -> Project.
+    Result<AppConfig> load_config() const;
+
+private:
+    std::string zip_root_;
+    std::string user_root_;
+    std::string project_root_;
+
+    void scan_skills_in_layer(const std::string& root,
+                              Layer layer,
+                              std::map<std::string, Skill>& out) const;
+};
+
+}  // namespace proteus

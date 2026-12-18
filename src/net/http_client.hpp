@@ -1,0 +1,96 @@
+#pragma once
+
+#include "core/result.hpp"
+
+#include <functional>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace proteus {
+
+struct ParsedUrl {
+    std::string scheme;  // "http" or "https"
+    std::string host;
+    int port = 443;
+    std::string target;  // path + optional ?query, always starts with '/'
+};
+
+Result<ParsedUrl> parse_url(std::string_view url);
+
+struct SseEvent {
+    std::string event;
+    std::string data;
+    std::string id;
+};
+
+class SseParser {
+public:
+    using Callback = std::function<bool(const SseEvent&)>;
+
+    explicit SseParser(Callback cb) : cb_(std::move(cb)) {}
+
+    // Feeds raw bytes; returns false if callback requested abort.
+    bool feed(std::string_view chunk);
+
+    // Flushes any remaining line/event on EOF.
+    bool finish();
+
+private:
+    bool process_line(std::string_view line);
+    bool dispatch();
+
+    Callback cb_;
+    std::string line_buf_;
+    std::string cur_event_;
+    std::string cur_data_;
+    std::string cur_id_;
+    bool has_data_ = false;
+    bool aborted_ = false;
+};
+
+struct HttpRequest {
+    std::string method = "GET";
+    std::string url;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    int timeout_ms = 60000;
+    bool insecure_skip_verify = false;
+};
+
+struct HttpResponseMeta {
+    int status_code = 0;
+    std::string status_text;
+    std::map<std::string, std::string> headers;  // lowercased header names
+
+    std::string get_header(std::string_view name) const;
+};
+
+struct HttpResponse {
+    HttpResponseMeta meta;
+    std::string body;
+};
+
+class HttpClient {
+public:
+    HttpClient() = default;
+
+    // Sets the PEM root CA bundle used for HTTPS certificate verification.
+    void set_ca_bundle_pem(std::string pem) { ca_pem_ = std::move(pem); }
+
+    // Buffered request (returns full response body, decompressing gzip if needed).
+    Result<HttpResponse> request(const HttpRequest& req) const;
+
+    // Streaming request: invokes on_headers once headers arrive, then on_body_chunk incrementally.
+    // Returning false from on_body_chunk cancels the stream early.
+    Result<HttpResponseMeta> request_stream(
+        const HttpRequest& req,
+        const std::function<bool(const HttpResponseMeta&)>& on_headers,
+        const std::function<bool(std::string_view)>& on_body_chunk) const;
+
+private:
+    std::string ca_pem_;
+};
+
+}  // namespace proteus

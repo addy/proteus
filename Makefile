@@ -1,0 +1,160 @@
+# Proteus — Universal APE Agent Harness Makefile
+# Run inside WSL / Linux / macOS with cosmocc fetched via `make fetch`.
+
+COSMO_BIN   := third_party/cosmocc/bin
+COSMOCC     := $(COSMO_BIN)/cosmocc
+COSMOCXX    := $(COSMO_BIN)/cosmoc++
+COSMOAR     := $(COSMO_BIN)/cosmoar
+
+# Fast single-arch x86_64 compilers for `make dev`
+DEV_CC      := $(COSMO_BIN)/x86_64-unknown-cosmo-cc
+DEV_CXX     := $(COSMO_BIN)/x86_64-unknown-cosmo-c++
+DEV_AR      := $(COSMO_BIN)/x86_64-unknown-cosmo-ar
+
+BUILD_DIR   := build
+DEV_DIR     := $(BUILD_DIR)/dev
+REL_DIR     := $(BUILD_DIR)/release
+
+INCLUDES    := \
+	-Isrc \
+	-Ithird_party/yyjson/src \
+	-Ithird_party/miniz \
+	-Ithird_party/sqlite \
+	-Ithird_party/mbedtls/include \
+	-Ithird_party/mbedtls/library \
+	-Ithird_party/mbedtls/3rdparty/everest/include \
+	-Ithird_party/mbedtls/3rdparty/everest/include/everest \
+	-Ithird_party/mbedtls/3rdparty/everest/include/everest/kremlib \
+	-Ithird_party/mbedtls/3rdparty/p256-m/p256-m/include \
+	-Ithird_party/mbedtls/3rdparty/p256-m/p256-m/include/p256-m \
+	-Ithird_party/mbedtls/3rdparty/p256-m/p256-m_driver_interface
+
+MBED_DEF    := -DMBEDTLS_USER_CONFIG_FILE='"net/proteus_mbedtls_user_config.h"'
+SQLITE_DEF  := -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_ENABLE_FTS5=1
+COMMON_WARN := -Wall -Wextra -Wno-unused-parameter
+C_FLAGS     := -mcosmo -std=c11 -O2 $(MBED_DEF) $(SQLITE_DEF) $(INCLUDES)
+CXX_FLAGS   := -mcosmo -std=c++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(MBED_DEF) $(SQLITE_DEF) $(INCLUDES)
+
+DEV_CFLAGS   := $(C_FLAGS) -g
+DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g
+
+REL_CFLAGS   := -mcosmo -std=c11 -Os -ffunction-sections -fdata-sections $(MBED_DEF) $(SQLITE_DEF) $(INCLUDES)
+REL_CXXFLAGS := $(CXX_FLAGS) -Os -ffunction-sections -fdata-sections
+REL_LDFLAGS  := -s -Wl,--gc-sections
+
+# Third-party C sources
+YYJSON_SRC  := third_party/yyjson/src/yyjson.c
+MINIZ_SRC   := third_party/miniz/miniz.c
+SQLITE_SRC  := third_party/sqlite/sqlite3.c
+MBEDTLS_SRC := $(wildcard third_party/mbedtls/library/*.c) \
+	third_party/mbedtls/3rdparty/everest/library/everest.c \
+	third_party/mbedtls/3rdparty/everest/library/x25519.c \
+	third_party/mbedtls/3rdparty/everest/library/Hacl_Curve25519_joined.c \
+	third_party/mbedtls/3rdparty/p256-m/p256-m_driver_entrypoints.c \
+	third_party/mbedtls/3rdparty/p256-m/p256-m/p256-m.c
+
+TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(MBEDTLS_SRC)
+
+# Proteus C++ sources (library vs entrypoints)
+LIB_SRCS    := \
+	src/overlay/overlay.cpp \
+	src/net/http_client.cpp \
+	src/store/store.cpp \
+	src/security/permissions.cpp \
+	src/tools/tools.cpp \
+	src/mcp/oauth.cpp \
+	src/mcp/mcp_client.cpp \
+	src/llm/provider.cpp \
+	src/core/agent_loop.cpp
+
+MAIN_SRC    := src/main.cpp
+TEST_SRC    := tests/test_main.cpp
+
+# Object file lists
+DEV_TP_OBJS   := $(patsubst %.c,$(DEV_DIR)/obj/%.o,$(TP_C_SRCS))
+DEV_LIB_OBJS  := $(patsubst %.cpp,$(DEV_DIR)/obj/%.o,$(LIB_SRCS))
+DEV_MAIN_OBJ  := $(DEV_DIR)/obj/$(MAIN_SRC:.cpp=.o)
+DEV_TEST_OBJ  := $(DEV_DIR)/obj/$(TEST_SRC:.cpp=.o)
+
+REL_TP_OBJS   := $(patsubst %.c,$(REL_DIR)/obj/%.o,$(TP_C_SRCS))
+REL_LIB_OBJS  := $(patsubst %.cpp,$(REL_DIR)/obj/%.o,$(LIB_SRCS))
+REL_MAIN_OBJ  := $(REL_DIR)/obj/$(MAIN_SRC:.cpp=.o)
+
+# Zip packer (prefer cosmocc's bundled zip if present, else system zip)
+ZIP_TOOL := $(shell if [ -x "$(COSMO_BIN)/zip" ]; then echo "$(CURDIR)/$(COSMO_BIN)/zip"; elif command -v zip >/dev/null 2>&1; then command -v zip; else echo ""; fi)
+
+.PHONY: all fetch dev release test compile-commands clean pack-assets
+
+all: dev
+
+fetch:
+	bash scripts/fetch_deps.sh
+
+# --- Dev (fast single-arch x86_64 APE) ---
+dev: $(BUILD_DIR)/proteus-dev.com
+
+$(DEV_DIR)/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(DEV_CC) $(DEV_CFLAGS) -c $< -o $@
+
+$(DEV_DIR)/obj/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(DEV_CXX) $(DEV_CXXFLAGS) -c $< -o $@
+
+$(DEV_DIR)/libdeps.a: $(DEV_TP_OBJS)
+	@mkdir -p $(dir $@)
+	$(DEV_AR) rcs $@ $^
+
+$(BUILD_DIR)/proteus-dev.com: $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a
+	@mkdir -p $(dir $@)
+	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
+	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
+	@echo "==> Built dev APE: $@"
+
+# --- Release (fat x86_64 + aarch64 APE) ---
+release: $(BUILD_DIR)/proteus.com
+
+$(REL_DIR)/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(COSMOCC) $(REL_CFLAGS) -c $< -o $@
+
+$(REL_DIR)/obj/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(COSMOCXX) $(REL_CXXFLAGS) -c $< -o $@
+
+$(REL_DIR)/libdeps.a: $(REL_TP_OBJS)
+	@mkdir -p $(dir $@)
+	$(COSMOAR) rcs $@ $^
+
+$(BUILD_DIR)/proteus.com: $(REL_MAIN_OBJ) $(REL_LIB_OBJS) $(REL_DIR)/libdeps.a
+	@mkdir -p $(dir $@)
+	$(COSMOCXX) $(REL_CXXFLAGS) $(REL_LDFLAGS) $(REL_MAIN_OBJ) $(REL_LIB_OBJS) $(REL_DIR)/libdeps.a -o $@
+	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
+	@echo "==> Built fat release APE: $@"
+
+# --- Pack assets/ into the APE /zip/ filesystem ---
+pack-assets:
+	@if [ -n "$(ZIP_TOOL)" ]; then \
+		(cd assets && "$(ZIP_TOOL)" -qr "$(TARGET_BIN)" .); \
+	else \
+		python3 scripts/pack_zip.py "$(TARGET_BIN)" assets; \
+	fi
+
+# On WSL2 without APE binfmt_misc, run Linux APE tests through ape-x86_64.elf directly.
+APE_RUN := $(shell if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ] && [ ! -f /proc/sys/fs/binfmt_misc/APE ]; then echo "$(COSMO_BIN)/ape-x86_64.elf"; fi)
+
+# --- Tests ---
+$(BUILD_DIR)/proteus-tests.com: $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a
+	@mkdir -p $(dir $@)
+	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
+	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
+
+test: $(BUILD_DIR)/proteus-tests.com
+	$(APE_RUN) ./$(BUILD_DIR)/proteus-tests.com
+
+# --- IDE support ---
+compile-commands:
+	python3 scripts/gen_compile_commands.py
+
+clean:
+	rm -rf $(BUILD_DIR)
