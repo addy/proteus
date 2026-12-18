@@ -304,6 +304,32 @@ int TuiApp::run() {
         return 1;
     }
 
+    // Probe terminal capabilities (Kitty Graphics Protocol + OSC 11 light/dark bg, ~2ms via DA1).
+    term_.probe_capabilities(80);
+    {
+        const auto& caps = term_.capabilities();
+        kitty_cell_px_w_ = caps.cell_px_w;
+        kitty_cell_px_h_ = caps.cell_px_h;
+        kitty_logo_enabled_ = false;
+        kitty_logo_transmitted_ = false;
+        kitty_logo_placed_ = false;
+        if (caps.kitty_graphics && ctx_.overlay) {
+            bool use_dark_mark = caps.light_bg;
+            if (theme_.bg.mode == ColorMode::True) {
+                double lum = 0.2126 * static_cast<double>(theme_.bg.r) +
+                             0.7152 * static_cast<double>(theme_.bg.g) +
+                             0.0722 * static_cast<double>(theme_.bg.b);
+                use_dark_mark = (lum > 140.0);
+            }
+            const char* asset = use_dark_mark ? "icons/mark-black.png" : "icons/mark-white.png";
+            auto f = ctx_.overlay->read_overlay_file(asset);
+            if (f.ok() && !f.value->content.empty()) {
+                kitty_logo_png_ = std::move(f.value->content);
+                kitty_logo_enabled_ = true;
+            }
+        }
+    }
+
     // Wire interactive TUI modals for PermissionEngine and MCP Elicitation!
     if (ctx_.permissions) {
         ctx_.permissions->set_non_interactive(false);
@@ -379,8 +405,50 @@ int TuiApp::run() {
             buf.resize(last_cols_, last_rows_);
             render_frame(buf, last_cols_, last_rows_);
             std::string diff = renderer_.render(buf);
-            if (!diff.empty()) {
-                term_.write_all(diff);
+            std::string gfx;
+            if (kitty_logo_enabled_) {
+                if (kitty_want_logo_) {
+                    if (!kitty_logo_transmitted_) {
+                        gfx += kitty_encode_transmit_png(kKittyLogoImageId, kitty_logo_png_);
+                        kitty_logo_transmitted_ = true;
+                    }
+                    bool rect_changed = !kitty_logo_placed_ ||
+                                        kitty_placed_rect_.x != kitty_want_rect_.x ||
+                                        kitty_placed_rect_.y != kitty_want_rect_.y ||
+                                        kitty_placed_rect_.w != kitty_want_rect_.w ||
+                                        kitty_placed_rect_.h != kitty_want_rect_.h;
+                    if (rect_changed) {
+                        if (kitty_logo_placed_) {
+                            gfx += kitty_encode_delete(kKittyLogoImageId, kKittyLogoPlacementId, false);
+                        }
+                        // Omit cols (0) so Kitty/Ghostty preserves exact 119:180 PNG aspect ratio at r=6.
+                        gfx += kitty_encode_place(kKittyLogoImageId, kKittyLogoPlacementId,
+                                                  kitty_want_rect_.x, kitty_want_rect_.y,
+                                                  0, kitty_want_rect_.h);
+                        kitty_logo_placed_ = true;
+                        kitty_placed_rect_ = kitty_want_rect_;
+                    }
+                } else if (kitty_logo_placed_) {
+                    gfx += kitty_encode_delete(kKittyLogoImageId, kKittyLogoPlacementId, false);
+                    kitty_logo_placed_ = false;
+                    kitty_placed_rect_ = Rect{};
+                }
+            }
+            if (!diff.empty() || !gfx.empty()) {
+                if (!diff.empty() && !gfx.empty()) {
+                    constexpr std::string_view kSyncEnd = "\x1b[?2026l";
+                    if (diff.size() >= kSyncEnd.size() &&
+                        diff.compare(diff.size() - kSyncEnd.size(), kSyncEnd.size(), kSyncEnd) == 0) {
+                        diff.insert(diff.size() - kSyncEnd.size(), gfx);
+                        term_.write_all(diff);
+                    } else {
+                        term_.write_all(diff + gfx);
+                    }
+                } else if (!diff.empty()) {
+                    term_.write_all(diff);
+                } else {
+                    term_.write_all("\x1b[?2026h" + gfx + "\x1b[?2026l");
+                }
             }
             last_render_ms_ = unix_now_ms();
             dirty_frame_ = false;
@@ -391,6 +459,10 @@ int TuiApp::run() {
                                    : (animating ? 80 : 250);
         (void)term_.poll_events(wait_ms, events);
         for (const auto& ev : events) {
+            if (ev.kind == InputEvent::Kind::Resize) {
+                term_.query_cell_pixels(kitty_cell_px_w_, kitty_cell_px_h_);
+                kitty_placed_rect_ = Rect{};  // re-place Kitty logo after resize
+            }
             dirty_frame_ = true;
             if (!handle_event(ev)) {
                 running_ = false;
@@ -2534,6 +2606,7 @@ int TuiApp::compute_picker_dock_height(int max_h) const {
 void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     last_cols_ = cols;
     last_rows_ = rows;
+    kitty_want_logo_ = false;
     buf.resize(cols, rows);
     buf.clear(make_style(theme_.fg, theme_.bg));
     buf.set_cursor(0, 0, false);
@@ -2601,8 +2674,14 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     if (ac_open_ && modal_kind_ == ModalKind::None && !perm_dock_active_ &&
         picker_kind_ == PickerKind::None) {
         draw_autocomplete_popup(buf, dock_rect);
+        // Hide Kitty image if the autocomplete popup could reach the top welcome banner.
+        int popup_top = dock_rect.y - std::min<int>(static_cast<int>(ac_items_.size()), 8) - 2;
+        if (popup_top <= kitty_want_rect_.y + kitty_want_rect_.h) {
+            kitty_want_logo_ = false;
+        }
     }
     if (modal_kind_ != ModalKind::None) {
+        kitty_want_logo_ = false;
         draw_modal(buf, cols, rows);
     }
 }
@@ -2932,26 +3011,51 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         int y = r.y + 1;
         int y_end = r.y + r.h - 1;
 
-        bool show_icon = (w >= 68 && (y_end - y) >= 6);
+        bool show_icon = (w >= 66 && (y_end - y) >= 6);
         int tx = x;
         int tw = w;
-        if (show_icon) {
-            CellStyle ribbon = make_style(theme_.fg, theme_.bg, kAttrBold);
-            CellStyle crease = make_style(theme_.muted, theme_.bg);
+        if (show_icon && kitty_logo_enabled_) {
+            int logo_rows = 5;
+            int logo_cols = 7;
+            if (kitty_cell_px_w_ > 0 && kitty_cell_px_h_ > 0) {
+                double px_h = static_cast<double>(logo_rows * kitty_cell_px_h_);
+                double px_w = px_h * (119.0 / 180.0);
+                logo_cols = std::clamp(
+                    static_cast<int>(px_w / static_cast<double>(kitty_cell_px_w_) + 0.99), 5, 12);
+            }
+            if (modal_kind_ == ModalKind::None) {
+                kitty_want_logo_ = true;
+                kitty_want_rect_ = Rect{x, y, logo_cols, logo_rows};
+            }
+            tx = x + logo_cols + 2;
+            tw = std::max(10, w - (logo_cols + 2));
+        } else if (show_icon) {
+            // Omit bold so solid ribbon fg matches kAttrReverse crease bg pixel-for-pixel.
+            CellStyle ribbon = make_style(theme_.fg, theme_.bg);
+            // Reversed (fg=ribbon, bg=muted) draws the crease glyph in muted over a solid ribbon cell,
+            // working identically in both default terminal themes (dark/light) and Truecolor themes.
+            CellStyle crease = make_style(theme_.fg, theme_.muted, kAttrReverse);
             int ix = x;
-            // 9x6 geometric folded-ribbon "P" matching assets/brand/svg/proteus-icon-dark.svg
-            buf.put_text(ix,     y + 0, 3, "◢██", ribbon);
-            buf.put_text(ix + 3, y + 0, 1, "▌", crease);
-            buf.put_text(ix + 4, y + 0, 5, "████◣", ribbon);
-            buf.put_text(ix,     y + 1, 9, "███   ███", ribbon);
-            buf.put_text(ix,     y + 2, 9, "███   ███", ribbon);
-            buf.put_text(ix,     y + 3, 2, "██", ribbon);
-            buf.put_text(ix + 2, y + 3, 1, "▓", crease);
-            buf.put_text(ix + 3, y + 3, 6, "█████◤", ribbon);
-            buf.put_text(ix,     y + 4, 3, "███", ribbon);
-            buf.put_text(ix,     y + 5, 3, "███", ribbon);
-            tx = x + 12;
-            tw = std::max(10, w - 12);
+            // 8x6 origami folded-ribbon "P" matching assets/brand/svg/proteus-icon-dark.svg
+            // Row 0: 45° top-left bevel, vertical top fold crease, arched top bar
+            buf.put_text(ix + 0, y + 0, 2, "◢█", ribbon);
+            buf.put_text(ix + 2, y + 0, 1, "▎", crease);
+            buf.put_text(ix + 3, y + 0, 4, "███◣", ribbon);
+            // Row 1: slender 2-col stem, wide 4-col open counter, curved inner & outer right arch
+            buf.put_text(ix + 0, y + 1, 2, "██", ribbon);
+            buf.put_text(ix + 5, y + 1, 3, "◥█◣", ribbon);
+            // Row 2: stem + right arch with horizontal tuck crease along bottom edge
+            buf.put_text(ix + 0, y + 2, 2, "██", ribbon);
+            buf.put_text(ix + 6, y + 2, 2, "▁▁", crease);
+            // Row 3: 45° diagonal origami crease across stem + lower bar + 45° bottom-right bevel
+            buf.put_text(ix + 0, y + 3, 2, "◢◤", crease);
+            buf.put_text(ix + 2, y + 3, 6, "█████◤", ribbon);
+            // Row 4: lower stem foot with subtle top fold shadow
+            buf.put_text(ix + 0, y + 4, 2, "▔▔", crease);
+            // Row 5: lower stem foot base
+            buf.put_text(ix + 0, y + 5, 2, "██", ribbon);
+            tx = x + 11;
+            tw = std::max(10, w - 11);
         }
 
         if (y < y_end) {

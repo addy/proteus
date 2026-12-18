@@ -836,7 +836,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         }
         wire += "\r\n";
     }
-    if (!has_ua) wire += "User-Agent: proteus/0.4.2\r\n";
+    if (!has_ua) wire += "User-Agent: proteus/0.4.3\r\n";
     if (!has_ae) wire += "Accept-Encoding: identity\r\n";
     if (!has_conn) wire += "Connection: keep-alive\r\n";
 

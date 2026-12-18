@@ -22,7 +22,7 @@
 namespace proteus::tui {
 
 struct TuiContext {
-    std::string version = "0.4.2";
+    std::string version = "0.4.3";
     AgentLoop* agent = nullptr;
     const HttpClient* http = nullptr;
     const OverlayFS* overlay = nullptr;
@@ -299,6 +299,19 @@ private:
     std::vector<TranscriptItem> items_;
     std::vector<CardHitbox> card_hitboxes_;
     Rect last_transcript_rect_{};
+
+    // Kitty Graphics Protocol welcome logo state (falls back to 8x6 Unicode when unsupported).
+    static constexpr uint32_t kKittyLogoImageId = 77;
+    static constexpr uint32_t kKittyLogoPlacementId = 1;
+    bool kitty_logo_enabled_ = false;
+    bool kitty_logo_transmitted_ = false;
+    bool kitty_logo_placed_ = false;
+    bool kitty_want_logo_ = false;
+    Rect kitty_want_rect_{};
+    Rect kitty_placed_rect_{};
+    int kitty_cell_px_w_ = 0;
+    int kitty_cell_px_h_ = 0;
+    std::string kitty_logo_png_;
 
     // Multi-line composer state
     std::string composer_;

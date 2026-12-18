@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.4.2";
+constexpr const char* kVersion = "0.4.3";
 
 std::string get_cwd_str() {
     char buf[4096]{};
@@ -169,12 +169,12 @@ int cmd_info(const proteus::OverlayFS& overlay,
     auto plat = proteus::get_platform_info();
     if (isatty(STDOUT_FILENO)) {
         std::fprintf(stdout,
-                     "\x1b[1m◢██\x1b[0;90m▌\x1b[0;1m████◣\x1b[0m   \x1b[1mProteus %s\x1b[0m\n"
-                     "\x1b[1m███   ███\x1b[0m   Platform:   %s/%s\n"
-                     "\x1b[1m███   ███\x1b[0m   Executable: %s\n"
-                     "\x1b[1m██\x1b[0;90m▓\x1b[0;1m█████◤\x1b[0m   /zip/ VFS:  %s\n"
-                     "\x1b[1m███\x1b[0m         Sandbox:    %s\n"
-                     "\x1b[1m███\x1b[0m         Code Mode:  QuickJS-NG (TS type-stripping, ephemeral sandbox)\n",
+                     "◢█\x1b[7;100m▎\x1b[0m███◣    \x1b[1mProteus %s\x1b[0m\n"
+                     "██   ◥█◣   Platform:   %s/%s\n"
+                     "██    \x1b[7;100m▁▁\x1b[0m   Executable: %s\n"
+                     "\x1b[7;100m◢◤\x1b[0m█████◤   /zip/ VFS:  %s\n"
+                     "\x1b[7;100m▔▔\x1b[0m         Sandbox:    %s\n"
+                     "██         Code Mode:  QuickJS-NG (TS type-stripping, ephemeral sandbox)\n",
                      kVersion,
                      plat.os_name.c_str(), plat.arch_name.c_str(),
                      plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str(),

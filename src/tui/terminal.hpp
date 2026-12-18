@@ -274,6 +274,23 @@ private:
     std::string paste_buf_;
 };
 
+// Terminal capability probe results (Kitty Graphics Protocol + OSC 11 background polarity).
+struct TerminalCapabilities {
+    bool kitty_graphics = false;
+    bool bg_known = false;
+    bool light_bg = false;
+    int cell_px_w = 0;  // 0 if TIOCGWINSZ does not report pixel dimensions
+    int cell_px_h = 0;
+};
+
+// Pure helpers for Kitty Graphics Protocol & terminal capability probing.
+void parse_terminal_probe_response(std::string_view resp, TerminalCapabilities& caps);
+std::string kitty_encode_transmit_png(uint32_t image_id, std::string_view png_bytes);
+std::string kitty_encode_place(uint32_t image_id, uint32_t placement_id,
+                               int x, int y, int cols, int rows);
+std::string kitty_encode_delete(uint32_t image_id, uint32_t placement_id = 0,
+                                bool free_data = false);
+
 // RAII alternate-screen TTY session with raw mode, SIGWINCH, and wakeable poll loop.
 class TerminalSession {
 public:
@@ -288,7 +305,12 @@ public:
     bool active() const { return active_; }
     void set_title(std::string_view title) const;
 
+    // Non-blocking startup probe (DA1-terminated, ~2 ms typical, bounded at timeout_ms).
+    void probe_capabilities(int timeout_ms = 80);
+    const TerminalCapabilities& capabilities() const { return caps_; }
+
     void query_size(int& cols, int& rows) const;
+    void query_cell_pixels(int& cell_w, int& cell_h) const;
     void write_all(std::string_view data) const;
 
     // Thread-safe wakeup for poll_events() when background agent threads emit UI updates.
@@ -302,6 +324,8 @@ private:
     bool active_ = false;
     int wake_fds_[2] = {-1, -1};
     InputParser parser_;
+    TerminalCapabilities caps_;
+    std::vector<InputEvent> buffered_events_;
     void* saved_termios_ = nullptr;
 };
 

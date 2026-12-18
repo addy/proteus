@@ -1,4 +1,5 @@
 #include "tui/terminal.hpp"
+#include "mcp/oauth.hpp"
 
 extern "C" {
 #include "grapheme.h"
@@ -8,6 +9,7 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -743,6 +745,43 @@ void InputParser::feed(std::string_view bytes, std::vector<InputEvent>& out) {
 
             char b1 = buf_[1];
 
+            // OSC sequence: ESC ] ... (BEL or ST) — swallow terminal responses (e.g. OSC 11).
+            if (b1 == ']') {
+                size_t end_pos = std::string::npos;
+                size_t end_len = 0;
+                for (size_t i = 2; i < buf_.size(); ++i) {
+                    if (buf_[i] == '\x07') {
+                        end_pos = i;
+                        end_len = 1;
+                        break;
+                    }
+                    if (buf_[i] == '\x1b' && i + 1 < buf_.size() && buf_[i + 1] == '\\') {
+                        end_pos = i;
+                        end_len = 2;
+                        break;
+                    }
+                }
+                if (end_pos != std::string::npos) {
+                    buf_.erase(0, end_pos + end_len);
+                    continue;
+                }
+                if (buf_.size() < 4096) return;  // wait for OSC terminator
+                buf_.erase(0, 2);
+                continue;
+            }
+
+            // APC / DCS / PM / SOS string sequences: ESC (_|P|^|X) ... ST — swallow (e.g. Kitty Graphics).
+            if (b1 == '_' || b1 == 'P' || b1 == '^' || b1 == 'X') {
+                size_t st = buf_.find("\x1b\\", 2);
+                if (st != std::string::npos) {
+                    buf_.erase(0, st + 2);
+                    continue;
+                }
+                if (buf_.size() < 4096) return;  // wait for ST terminator
+                buf_.erase(0, 2);
+                continue;
+            }
+
             // CSI sequence: ESC [
             if (b1 == '[') {
                 size_t i = 2;
@@ -986,6 +1025,167 @@ void InputParser::feed(std::string_view bytes, std::vector<InputEvent>& out) {
 }
 
 // ---------------------------------------------------------------------------
+// Kitty Graphics Protocol & Terminal Capability Probe Helpers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool parse_hex_channel_to_u8(std::string_view hex, uint8_t& out) {
+    if (hex.empty() || hex.size() > 4) return false;
+    uint32_t v = 0;
+    for (char c : hex) {
+        bool ok = true;
+        uint8_t nib = hex_nibble(c, ok);
+        if (!ok) return false;
+        v = (v << 4) | nib;
+    }
+    if (hex.size() == 1) out = static_cast<uint8_t>(v * 17u);
+    else if (hex.size() == 2) out = static_cast<uint8_t>(v);
+    else if (hex.size() == 3) out = static_cast<uint8_t>(v >> 4);
+    else out = static_cast<uint8_t>(v >> 8);
+    return true;
+}
+
+bool has_da1_reply(std::string_view s) {
+    size_t pos = 0;
+    while ((pos = s.find("\x1b[?", pos)) != std::string_view::npos) {
+        size_t i = pos + 3;
+        size_t digits = 0;
+        while (i < s.size() && ((s[i] >= '0' && s[i] <= '9') || s[i] == ';')) {
+            if (s[i] >= '0' && s[i] <= '9') ++digits;
+            ++i;
+        }
+        if (digits > 0 && i < s.size() && s[i] == 'c') return true;
+        pos += 3;
+    }
+    return false;
+}
+
+}  // namespace
+
+void parse_terminal_probe_response(std::string_view resp, TerminalCapabilities& caps) {
+    // 1. Kitty Graphics query response: ESC _ G <ctrl>;OK ESC '\'
+    size_t pos = 0;
+    while ((pos = resp.find("\x1b_G", pos)) != std::string_view::npos) {
+        size_t end = resp.find("\x1b\\", pos + 3);
+        if (end == std::string_view::npos) break;
+        std::string_view body = resp.substr(pos + 3, end - (pos + 3));
+        size_t semi = body.find(';');
+        if (semi != std::string_view::npos) {
+            std::string_view ctrl = body.substr(0, semi);
+            std::string_view msg = body.substr(semi + 1);
+            bool id_match = (ctrl == "i=31" || ctrl.starts_with("i=31,") ||
+                             ctrl.ends_with(",i=31") ||
+                             ctrl.find(",i=31,") != std::string_view::npos);
+            if (id_match && msg == "OK") {
+                caps.kitty_graphics = true;
+            }
+        }
+        pos = end + 2;
+    }
+
+    // 2. OSC 11 terminal background RGB response: ESC ] 11;rgb:RRRR/GGGG/BBBB (BEL or ST)
+    size_t osc = resp.find("\x1b]11;rgb:");
+    if (osc != std::string_view::npos) {
+        size_t start = osc + 9;
+        size_t end = start;
+        while (end < resp.size() && resp[end] != '\x07' && resp[end] != '\x1b') {
+            ++end;
+        }
+        std::string_view spec = resp.substr(start, end - start);
+        size_t s1 = spec.find('/');
+        size_t s2 = (s1 == std::string_view::npos) ? std::string_view::npos : spec.find('/', s1 + 1);
+        if (s1 != std::string_view::npos && s2 != std::string_view::npos) {
+            uint8_t r = 0, g = 0, b = 0;
+            if (parse_hex_channel_to_u8(spec.substr(0, s1), r) &&
+                parse_hex_channel_to_u8(spec.substr(s1 + 1, s2 - s1 - 1), g) &&
+                parse_hex_channel_to_u8(spec.substr(s2 + 1), b)) {
+                double lum = 0.2126 * static_cast<double>(r) +
+                             0.7152 * static_cast<double>(g) +
+                             0.0722 * static_cast<double>(b);
+                caps.bg_known = true;
+                caps.light_bg = (lum > 140.0);
+            }
+        }
+    }
+}
+
+std::string kitty_encode_transmit_png(uint32_t image_id, std::string_view png_bytes) {
+    if (png_bytes.empty() || image_id == 0) return "";
+    std::string b64 = proteus::base64_encode(
+        reinterpret_cast<const unsigned char*>(png_bytes.data()), png_bytes.size());
+    constexpr size_t kChunk = 4096;
+    std::string out;
+    out.reserve(b64.size() + 128);
+
+    size_t offset = 0;
+    bool first = true;
+    while (offset < b64.size()) {
+        size_t take = std::min(kChunk, b64.size() - offset);
+        bool more = (offset + take) < b64.size();
+        if (first) {
+            out += "\x1b_Ga=t,f=100,t=d,i=";
+            append_uint(out, static_cast<int>(image_id));
+            out += ",q=2,m=";
+            out.push_back(more ? '1' : '0');
+            out.push_back(';');
+            first = false;
+        } else {
+            out += "\x1b_Gm=";
+            out.push_back(more ? '1' : '0');
+            out.push_back(';');
+        }
+        out.append(b64.data() + offset, take);
+        out += "\x1b\\";
+        offset += take;
+    }
+    return out;
+}
+
+std::string kitty_encode_place(uint32_t image_id, uint32_t placement_id,
+                               int x, int y, int cols, int rows) {
+    if (image_id == 0) return "";
+    std::string out;
+    out.reserve(96);
+    out += "\x1b[s\x1b[";
+    append_uint(out, std::max(0, y) + 1);
+    out.push_back(';');
+    append_uint(out, std::max(0, x) + 1);
+    out += "H\x1b_Ga=p,i=";
+    append_uint(out, static_cast<int>(image_id));
+    if (placement_id > 0) {
+        out += ",p=";
+        append_uint(out, static_cast<int>(placement_id));
+    }
+    if (cols > 0) {
+        out += ",c=";
+        append_uint(out, cols);
+    }
+    if (rows > 0) {
+        out += ",r=";
+        append_uint(out, rows);
+    }
+    out += ",z=1,C=1,q=2\x1b\\\x1b[u";
+    return out;
+}
+
+std::string kitty_encode_delete(uint32_t image_id, uint32_t placement_id, bool free_data) {
+    if (image_id == 0) return "";
+    std::string out;
+    out.reserve(48);
+    out += "\x1b_Ga=d,d=";
+    out.push_back(free_data ? 'I' : 'i');
+    out += ",i=";
+    append_uint(out, static_cast<int>(image_id));
+    if (!free_data && placement_id > 0) {
+        out += ",p=";
+        append_uint(out, static_cast<int>(placement_id));
+    }
+    out += ",q=2\x1b\\";
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // TerminalSession (RAII alternate-screen driver)
 // ---------------------------------------------------------------------------
 
@@ -1061,6 +1261,11 @@ void TerminalSession::leave() {
     g_wake_write_fd.store(-1, std::memory_order_relaxed);
     signal(SIGWINCH, SIG_DFL);
 
+    // Free any Kitty graphics image placements/data before leaving alternate screen.
+    if (caps_.kitty_graphics) {
+        write_all("\x1b_Ga=d,d=A,q=2\x1b\\");
+    }
+
     // Pop Kitty keyboard mode, disable mouse, disable bracketed paste, reset SGR, show cursor,
     // exit alt screen, and restore previous terminal title.
     write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t");
@@ -1091,6 +1296,71 @@ void TerminalSession::query_size(int& cols, int& rows) const {
     rows = 30;
 }
 
+void TerminalSession::query_cell_pixels(int& cell_w, int& cell_h) const {
+    struct winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+        ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0) {
+        cell_w = static_cast<int>(ws.ws_xpixel / ws.ws_col);
+        cell_h = static_cast<int>(ws.ws_ypixel / ws.ws_row);
+        return;
+    }
+    cell_w = 0;
+    cell_h = 0;
+}
+
+void TerminalSession::probe_capabilities(int timeout_ms) {
+    caps_ = TerminalCapabilities{};
+    if (!active_) return;
+    query_cell_pixels(caps_.cell_px_w, caps_.cell_px_h);
+
+    const char* tmux = std::getenv("TMUX");
+    bool in_tmux = (tmux != nullptr && tmux[0] != '\0');
+
+    std::string query;
+    if (!in_tmux) {
+        // Non-destructive 1x1 Kitty graphics query (id=31)
+        query += "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+    }
+    // OSC 11 background query + DA1 sentinel (lets us stop immediately once terminal replies)
+    query += "\x1b]11;?\x1b\\\x1b[c";
+    write_all(query);
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(10, timeout_ms));
+    std::string resp;
+    resp.reserve(256);
+
+    while (true) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (rem_ms <= 0) break;
+
+        struct pollfd pfd{};
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        int rc = poll(&pfd, 1, rem_ms);
+        if (rc <= 0) break;
+        if (pfd.revents & POLLIN) {
+            char buf[512];
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n > 0) {
+                resp.append(buf, static_cast<size_t>(n));
+                if (has_da1_reply(resp)) break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (!resp.empty()) {
+        parse_terminal_probe_response(resp, caps_);
+        // Feed raw bytes into InputParser so APC/OSC/DA1 are cleanly discarded while
+        // preserving any real user keystrokes typed during the probe window.
+        parser_.feed(resp, buffered_events_);
+    }
+}
+
 void TerminalSession::write_all(std::string_view data) const {
     const char* p = data.data();
     size_t left = data.size();
@@ -1117,6 +1387,11 @@ void TerminalSession::wake() const {
 
 bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) {
     if (!active_) return false;
+    if (!buffered_events_.empty()) {
+        for (auto& ev : buffered_events_) out.push_back(std::move(ev));
+        buffered_events_.clear();
+        return true;
+    }
     int eff_timeout = parser_.has_pending_escape() ? std::min(timeout_ms, 25) : timeout_ms;
 
     struct pollfd fds[2]{};

@@ -1297,6 +1297,33 @@ void test_tui_input_parser() {
     parser.flush_pending_escape(evs);
     EXPECT_EQ(evs.size(), static_cast<size_t>(1));
     EXPECT_EQ(evs[0].key, KeyCode::Escape);
+
+    // APC (Kitty graphics reply), OSC 11 (background RGB), and DA1 replies are swallowed cleanly
+    evs.clear();
+    parser.feed("\x1b_Gi=31;OK\x1b\\\x1b]11;rgb:1c1b/1b1a/2929\x1b\\\x1b[?62;22ca", evs);
+    EXPECT_EQ(evs.size(), static_cast<size_t>(1));
+    EXPECT_EQ(evs[0].key, KeyCode::Char);
+    EXPECT_EQ(evs[0].text, std::string("a"));
+
+    // Terminal capability probe parser + Kitty Graphics encoders
+    TerminalCapabilities dark_caps;
+    parse_terminal_probe_response("\x1b_Gi=31;OK\x1b\\\x1b]11;rgb:1c1b/1b1a/2929\x1b\\\x1b[?62;22c", dark_caps);
+    EXPECT_TRUE(dark_caps.kitty_graphics);
+    EXPECT_TRUE(dark_caps.bg_known);
+    EXPECT_TRUE(!dark_caps.light_bg);
+
+    TerminalCapabilities light_caps;
+    parse_terminal_probe_response("\x1b]11;rgb:fafa/fafa/fafa\x07\x1b[?62;22c", light_caps);
+    EXPECT_TRUE(!light_caps.kitty_graphics);
+    EXPECT_TRUE(light_caps.bg_known);
+    EXPECT_TRUE(light_caps.light_bg);
+
+    std::string tx = kitty_encode_transmit_png(77, "\x89PNG\r\n\x1a\nTEST");
+    EXPECT_TRUE(tx.find("\x1b_Ga=t,f=100,t=d,i=77,q=2,m=0;") != std::string::npos);
+    std::string pl = kitty_encode_place(77, 1, 2, 1, 0, 6);
+    EXPECT_TRUE(pl.find("\x1b[2;3H\x1b_Ga=p,i=77,p=1,r=6,z=1,C=1,q=2\x1b\\") != std::string::npos);
+    std::string del = kitty_encode_delete(77, 1, false);
+    EXPECT_EQ(del, std::string("\x1b_Ga=d,d=i,i=77,p=1,q=2\x1b\\"));
 }
 
 // --- 15. Milestone 4: Incremental Markdown, Syntax Lexer & Colored Unified Diff ---
@@ -1369,7 +1396,7 @@ void test_tui_headless_frame_render() {
     mcp.add_server_config(mcfg);
 
     TuiContext ctx;
-    ctx.version = "0.4.2";
+    ctx.version = "0.4.3";
     ctx.overlay = &overlay;
     ctx.permissions = &perms;
     ctx.mcp = &mcp;
@@ -1379,10 +1406,15 @@ void test_tui_headless_frame_render() {
     CellBuffer buf(120, 36);
 
     // 1. Welcome state: sidebar is OFF by default (Claude Code style), ribbon P mark & plugin status slot rendered
+    auto mw = overlay.read_overlay_file("icons/mark-white.png");
+    auto mb = overlay.read_overlay_file("icons/mark-black.png");
+    EXPECT_TRUE(mw.ok() && mw.value->content.starts_with("\x89PNG"));
+    EXPECT_TRUE(mb.ok() && mb.value->content.starts_with("\x89PNG"));
     EXPECT_TRUE(!app.sidebar_visible());
     app.render_frame(buf, 120, 36);
     EXPECT_TRUE(buffer_contains(buf, "proteus"));
-    EXPECT_TRUE(buffer_contains(buf, "◢██"));
+    EXPECT_TRUE(buffer_contains(buf, "◢█"));
+    EXPECT_TRUE(buffer_contains(buf, "◥█◣"));
     EXPECT_TRUE(!buffer_contains(buf, "MCP SERVERS"));
     EXPECT_TRUE(buffer_contains(buf, "pleroma: connected"));
 
