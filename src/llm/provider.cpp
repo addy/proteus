@@ -7,14 +7,49 @@
 
 namespace proteus {
 
-Result<ProviderKind> parse_provider_kind(std::string_view name) {
+std::string canonical_provider_name(std::string_view name) {
     std::string n = to_lower(trim(name));
-    if (n == "anthropic" || n == "claude") return Result<ProviderKind>::Ok(ProviderKind::Anthropic);
-    if (n == "openai" || n == "openai-chat" || n == "chat")
-        return Result<ProviderKind>::Ok(ProviderKind::OpenAIChat);
-    if (n == "openai-responses" || n == "responses")
+    if (n == "claude") return "anthropic";
+    if (n == "google") return "gemini";
+    if (n == "openai-chat" || n == "chat") return "openai";
+    if (n == "responses") return "openai-responses";
+    if (n == "bedrock" || n == "mantle" || n == "amazon-bedrock" || n == "bedrock_mantle") {
+        return "bedrock-mantle";
+    }
+    if (n == "github-copilot" || n == "github_copilot" || n == "gh-copilot") {
+        return "copilot";
+    }
+    return n;
+}
+
+ProviderKind infer_copilot_protocol(std::string_view model, std::string_view api_mode) {
+    std::string mode = to_lower(trim(api_mode));
+    if (mode == "anthropic" || mode == "messages") return ProviderKind::Anthropic;
+    if (mode == "chat" || mode == "openai-chat" || mode == "completions") {
+        return ProviderKind::OpenAIChat;
+    }
+    if (mode == "responses" || mode == "openai-responses") {
+        return ProviderKind::OpenAIResponses;
+    }
+
+    std::string m = to_lower(trim(model));
+    if (m.starts_with("claude")) return ProviderKind::Anthropic;
+    if (m.starts_with("gpt-5") || m.starts_with("gpt-6") ||
+        m.starts_with("grok") || m.starts_with("mai-") ||
+        m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")) {
+        return ProviderKind::OpenAIResponses;
+    }
+    return ProviderKind::OpenAIChat;
+}
+
+Result<ProviderKind> parse_provider_kind(std::string_view name) {
+    std::string n = canonical_provider_name(name);
+    if (n == "anthropic") return Result<ProviderKind>::Ok(ProviderKind::Anthropic);
+    if (n == "openai") return Result<ProviderKind>::Ok(ProviderKind::OpenAIChat);
+    if (n == "openai-responses" || n == "bedrock-mantle")
         return Result<ProviderKind>::Ok(ProviderKind::OpenAIResponses);
-    if (n == "gemini" || n == "google") return Result<ProviderKind>::Ok(ProviderKind::Gemini);
+    if (n == "copilot") return Result<ProviderKind>::Ok(ProviderKind::OpenAIResponses);
+    if (n == "gemini") return Result<ProviderKind>::Ok(ProviderKind::Gemini);
     return Result<ProviderKind>::Err("Unknown provider: " + std::string(name));
 }
 
@@ -74,6 +109,19 @@ static yyjson_mut_val* parse_json_into_mut(yyjson_mut_doc* dst, const std::strin
     return yyjson_mut_obj(dst);
 }
 
+static void set_or_replace_header(std::vector<std::pair<std::string, std::string>>& headers,
+                                  const std::string& key,
+                                  const std::string& val) {
+    std::string lk = to_lower(key);
+    for (auto& kv : headers) {
+        if (to_lower(kv.first) == lk) {
+            kv.second = val;
+            return;
+        }
+    }
+    headers.emplace_back(key, val);
+}
+
 }  // namespace
 
 Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
@@ -96,9 +144,13 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     switch (req.provider) {
         case ProviderKind::Anthropic: {
             if (base.empty()) base = "https://api.anthropic.com";
-            http.url = base + "/v1/messages";
+            http.url = base.ends_with("/v1") ? (base + "/messages") : (base + "/v1/messages");
             if (!req.api_key.empty()) {
-                http.headers.emplace_back("x-api-key", req.api_key);
+                if (req.anthropic_bearer_auth) {
+                    http.headers.emplace_back("Authorization", "Bearer " + req.api_key);
+                } else {
+                    http.headers.emplace_back("x-api-key", req.api_key);
+                }
             }
             http.headers.emplace_back("anthropic-version", "2023-06-01");
 
@@ -169,7 +221,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
 
         case ProviderKind::OpenAIChat: {
             if (base.empty()) base = "https://api.openai.com";
-            if (base.ends_with("/v1")) {
+            if (req.omit_v1_prefix || base.ends_with("/v1")) {
                 http.url = base + "/chat/completions";
             } else {
                 http.url = base + "/v1/chat/completions";
@@ -252,7 +304,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
 
         case ProviderKind::OpenAIResponses: {
             if (base.empty()) base = "https://api.openai.com";
-            if (base.ends_with("/v1")) {
+            if (req.omit_v1_prefix || base.ends_with("/v1")) {
                 http.url = base + "/responses";
             } else {
                 http.url = base + "/v1/responses";
@@ -263,8 +315,10 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
 
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
+            yyjson_mut_obj_add_bool(doc, root, "store", false);
             if (req.max_tokens > 0) {
-                yyjson_mut_obj_add_int(doc, root, "max_output_tokens", req.max_tokens);
+                int eff_max = req.max_tokens < 16 ? 16 : req.max_tokens;
+                yyjson_mut_obj_add_int(doc, root, "max_output_tokens", eff_max);
             }
             if (!req.system_prompt.empty()) {
                 yyjson_mut_obj_add_str(doc, root, "instructions", req.system_prompt.c_str());
@@ -397,6 +451,16 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             }
             break;
         }
+    }
+
+    if (req.add_copilot_headers) {
+        bool is_agent = !req.messages.empty() && req.messages.back().role != Role::User;
+        for (const auto& [k, v] : build_copilot_headers(is_agent)) {
+            set_or_replace_header(http.headers, k, v);
+        }
+    }
+    for (const auto& [k, v] : req.extra_headers) {
+        set_or_replace_header(http.headers, k, v);
     }
 
     http.body = serialize_mut_doc(doc);
@@ -703,6 +767,7 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
         yyjson_val* item = yyjson_obj_get(root, "item");
         if (json_str_or(item, "type") == "function_call") {
             active_tool_ = true;
+            active_tool_has_args_ = false;
             active_tool_id_ = json_str_or(item, "call_id");
             if (active_tool_id_.empty()) active_tool_id_ = json_str_or(item, "id");
             active_tool_name_ = json_str_or(item, "name");
@@ -718,15 +783,58 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
         d.tool_id = active_tool_id_;
         d.tool_name = active_tool_name_;
         d.text = json_str_or(root, "delta");
-        if (!d.text.empty()) cont = emit(d);
+        if (!d.text.empty()) {
+            active_tool_has_args_ = true;
+            cont = emit(d);
+        }
     } else if (type == "response.function_call_arguments.done") {
         if (active_tool_) {
-            StreamEvent d;
-            d.kind = StreamEventKind::ToolCallEnd;
-            d.tool_id = active_tool_id_;
-            d.tool_name = active_tool_name_;
-            active_tool_ = false;
-            cont = emit(d);
+            if (!active_tool_has_args_) {
+                std::string full_args = json_str_or(root, "arguments");
+                if (!full_args.empty()) {
+                    StreamEvent ad;
+                    ad.kind = StreamEventKind::ToolCallArgDelta;
+                    ad.tool_id = active_tool_id_;
+                    ad.tool_name = active_tool_name_;
+                    ad.text = std::move(full_args);
+                    active_tool_has_args_ = true;
+                    cont = emit(ad);
+                }
+            }
+            if (cont) {
+                StreamEvent d;
+                d.kind = StreamEventKind::ToolCallEnd;
+                d.tool_id = active_tool_id_;
+                d.tool_name = active_tool_name_;
+                active_tool_ = false;
+                active_tool_has_args_ = false;
+                cont = emit(d);
+            }
+        }
+    } else if (type == "response.output_item.done") {
+        yyjson_val* item = yyjson_obj_get(root, "item");
+        if (active_tool_ && json_str_or(item, "type") == "function_call") {
+            if (!active_tool_has_args_) {
+                std::string full_args = json_str_or(item, "arguments");
+                if (!full_args.empty()) {
+                    StreamEvent ad;
+                    ad.kind = StreamEventKind::ToolCallArgDelta;
+                    ad.tool_id = active_tool_id_;
+                    ad.tool_name = active_tool_name_;
+                    ad.text = std::move(full_args);
+                    active_tool_has_args_ = true;
+                    cont = emit(ad);
+                }
+            }
+            if (cont) {
+                StreamEvent d;
+                d.kind = StreamEventKind::ToolCallEnd;
+                d.tool_id = active_tool_id_;
+                d.tool_name = active_tool_name_;
+                active_tool_ = false;
+                active_tool_has_args_ = false;
+                cont = emit(d);
+            }
         }
     } else if (type == "response.completed") {
         yyjson_val* resp = yyjson_obj_get(root, "response");
@@ -749,6 +857,13 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
         StreamEvent e;
         e.kind = StreamEventKind::Error;
         e.text = json_str_or(root, "message");
+        if (e.text.empty()) {
+            e.text = json_str_or(yyjson_obj_get(root, "error"), "message");
+        }
+        if (e.text.empty()) {
+            yyjson_val* resp = yyjson_obj_get(root, "response");
+            e.text = json_str_or(yyjson_obj_get(resp, "error"), "message");
+        }
         if (e.text.empty()) e.text = ev.data;
         cont = emit(e);
     }
@@ -858,12 +973,50 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
 Status stream_completion(const HttpClient& http,
                          const CompletionRequest& req,
                          const StreamEventCallback& cb) {
-    auto http_req = build_provider_http_request(req);
+    CompletionRequest effective = req;
+
+    std::string aws_region;
+    std::string aws_service;
+    if (effective.auth_kind == ProviderAuthKind::GitHubCopilot) {
+        auto tok = resolve_copilot_token(http, effective.store, effective.api_key,
+                                         effective.enterprise_domain,
+                                         effective.insecure_skip_verify);
+        if (!tok.ok()) {
+            return Status::Err(tok.error->message);
+        }
+        effective.api_key = tok.value->access_token;
+        if (effective.base_url.empty()) {
+            effective.base_url = copilot_base_url_from_token(tok.value->access_token,
+                                                             tok.value->enterprise_domain);
+        }
+        effective.omit_v1_prefix = true;
+        effective.anthropic_bearer_auth = true;
+        effective.add_copilot_headers = true;
+    } else if (effective.auth_kind == ProviderAuthKind::AwsSigV4) {
+        aws_region = resolve_aws_region(effective.aws_region, effective.aws_profile);
+        aws_service = effective.aws_service.empty() ? "bedrock-mantle" : effective.aws_service;
+        if (effective.base_url.empty()) {
+            effective.base_url = "https://bedrock-mantle." + aws_region + ".api.aws/openai/v1";
+        }
+    }
+
+    auto http_req = build_provider_http_request(effective);
     if (!http_req.ok()) {
         return Status::Err(http_req.error->message);
     }
 
-    ProviderStreamDecoder decoder(req.provider, cb);
+    if (effective.auth_kind == ProviderAuthKind::AwsSigV4 && effective.api_key.empty()) {
+        auto creds = resolve_aws_credentials(effective.aws_profile);
+        if (!creds.ok()) {
+            return Status::Err(creds.error->message);
+        }
+        auto sign_st = sign_aws_sigv4(*http_req.value, *creds.value, aws_region, aws_service);
+        if (!sign_st.ok()) {
+            return Status::Err(sign_st.error->message);
+        }
+    }
+
+    ProviderStreamDecoder decoder(effective.provider, cb);
     int status_code = 0;
     std::string status_text;
     std::string err_body;

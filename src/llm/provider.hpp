@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "llm/provider_auth.hpp"
 #include "net/http_client.hpp"
 #include "tools/tools.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +23,12 @@ enum class ProviderKind {
 
 Result<ProviderKind> parse_provider_kind(std::string_view name);
 const char* provider_kind_name(ProviderKind kind);
+
+// Infers wire protocol for GitHub Copilot based on model ID and optional api_mode override.
+ProviderKind infer_copilot_protocol(std::string_view model, std::string_view api_mode = "auto");
+
+// Canonicalizes named provider aliases (e.g. "bedrock" -> "bedrock-mantle", "github-copilot" -> "copilot").
+std::string canonical_provider_name(std::string_view name);
 
 enum class Role {
     User,
@@ -50,12 +58,23 @@ struct Message {
 
 struct CompletionRequest {
     ProviderKind provider = ProviderKind::OpenAIChat;
+    ProviderAuthKind auth_kind = ProviderAuthKind::ApiKey;
+    std::string provider_name;  // Display/config name (e.g. "bedrock-mantle", "copilot")
     std::string base_url;
     std::string api_key;
     std::string model;
     std::string system_prompt;
     std::vector<Message> messages;
     std::vector<ToolSpec> tools;
+    std::string aws_profile;
+    std::string aws_region;
+    std::string aws_service;
+    std::string enterprise_domain;
+    std::map<std::string, std::string> extra_headers;
+    Store* store = nullptr;
+    bool omit_v1_prefix = false;         // Copilot serves /chat/completions and /responses without /v1
+    bool anthropic_bearer_auth = false;  // Copilot Anthropic uses Authorization: Bearer
+    bool add_copilot_headers = false;    // Adds VS Code Copilot headers + dynamic X-Initiator
     int max_tokens = 4096;
     int timeout_ms = 120000;
     bool insecure_skip_verify = false;
@@ -108,6 +127,7 @@ private:
     SseParser sse_;
     bool done_emitted_ = false;
     bool active_tool_ = false;
+    bool active_tool_has_args_ = false;
     std::string active_tool_id_;
     std::string active_tool_name_;
 };

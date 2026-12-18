@@ -1540,7 +1540,7 @@ void TuiApp::draw_header(CellBuffer& buf, Rect r) {
     x += buf.put_text(x, r.y, r.w - x, " " + ctx_.version, make_style(theme_.muted, theme_.panel_bg));
 
     if (ctx_.agent) {
-        std::string prov = std::string(provider_kind_name(ctx_.agent->config().provider)) +
+        std::string prov = ctx_.agent->config().provider_label() +
                            "/" + ctx_.agent->config().model;
         x += buf.put_text(x, r.y, r.w - x, "  │  ", make_style(theme_.border, theme_.panel_bg));
         x += buf.put_text(x, r.y, r.w - x, truncate_display(prov, 34),
@@ -1812,7 +1812,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
             buf.put_text(box.x + 2, y++, iw, "Workspace:  " + truncate_display(ws, iw - 12),
                          make_style(theme_.fg, theme_.surface));
             if (ctx_.agent) {
-                std::string pm = std::string(provider_kind_name(ctx_.agent->config().provider)) +
+                std::string pm = ctx_.agent->config().provider_label() +
                                  " / " + ctx_.agent->config().model;
                 buf.put_text(box.x + 2, y++, iw, "Provider:   " + truncate_display(pm, iw - 12),
                              make_style(theme_.accent, theme_.surface));

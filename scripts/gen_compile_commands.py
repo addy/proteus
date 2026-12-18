@@ -4,8 +4,11 @@ import glob
 import json
 import os
 
+import platform
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-CXX = os.path.join(ROOT, "third_party", "cosmocc", "bin", "x86_64-unknown-cosmo-c++")
+HOST_ARCH = "aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64"
+CXX = os.path.join(ROOT, "third_party", "cosmocc", "bin", f"{HOST_ARCH}-unknown-cosmo-c++")
 INCLUDES = [
     "-Isrc",
     "-Ithird_party/yyjson/src",

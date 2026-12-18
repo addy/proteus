@@ -375,6 +375,26 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                     pcfg.api_key = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "api_mode"); yyjson_is_str(v))
                     pcfg.api_mode = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "auth_mode"); yyjson_is_str(v))
+                    pcfg.auth_mode = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "aws_profile"); yyjson_is_str(v))
+                    pcfg.aws_profile = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "aws_region"); yyjson_is_str(v))
+                    pcfg.aws_region = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "aws_service"); yyjson_is_str(v))
+                    pcfg.aws_service = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "enterprise_domain"); yyjson_is_str(v))
+                    pcfg.enterprise_domain = yyjson_get_str(v);
+                if (yyjson_val* hdrs = yyjson_obj_get(val, "headers"); yyjson_is_obj(hdrs)) {
+                    size_t hi = 0, hmax = 0;
+                    yyjson_val* hk = nullptr;
+                    yyjson_val* hv = nullptr;
+                    yyjson_obj_foreach(hdrs, hi, hmax, hk, hv) {
+                        if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
+                            pcfg.headers[yyjson_get_str(hk)] = yyjson_get_str(hv);
+                        }
+                    }
+                }
             }
         }
     }
@@ -385,12 +405,48 @@ Result<AppConfig> OverlayFS::load_config() const {
     AppConfig cfg;
     // Sensible built-in fallbacks even if config.json is absent.
     cfg.default_provider = "openai";
-    cfg.providers["anthropic"] = ProviderConfig{
-        "https://api.anthropic.com", "claude-sonnet-4-20250514", "ANTHROPIC_API_KEY", "", ""};
-    cfg.providers["openai"] = ProviderConfig{
-        "https://api.openai.com", "gpt-4.1-mini", "OPENAI_API_KEY", "", "chat"};
-    cfg.providers["gemini"] = ProviderConfig{
-        "https://generativelanguage.googleapis.com", "gemini-2.5-flash", "GEMINI_API_KEY", "", ""};
+    {
+        ProviderConfig p;
+        p.base_url = "https://api.anthropic.com";
+        p.model = "claude-sonnet-4-20250514";
+        p.api_key_env = "ANTHROPIC_API_KEY";
+        cfg.providers["anthropic"] = std::move(p);
+    }
+    {
+        ProviderConfig p;
+        p.base_url = "https://api.openai.com";
+        p.model = "gpt-4.1-mini";
+        p.api_key_env = "OPENAI_API_KEY";
+        p.api_mode = "chat";
+        cfg.providers["openai"] = std::move(p);
+    }
+    {
+        ProviderConfig p;
+        p.base_url = "https://generativelanguage.googleapis.com";
+        p.model = "gemini-2.5-flash";
+        p.api_key_env = "GEMINI_API_KEY";
+        cfg.providers["gemini"] = std::move(p);
+    }
+    {
+        ProviderConfig p;
+        p.base_url = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
+        p.model = "openai.gpt-6.3-astra";
+        p.api_key_env = "AWS_BEARER_TOKEN_BEDROCK";
+        p.api_mode = "responses";
+        p.auth_mode = "aws_sigv4";
+        p.aws_region = "us-east-1";
+        p.aws_service = "bedrock-mantle";
+        cfg.providers["bedrock-mantle"] = std::move(p);
+    }
+    {
+        ProviderConfig p;
+        p.base_url = "";
+        p.model = "gpt-6.1-sol";
+        p.api_key_env = "COPILOT_GITHUB_TOKEN";
+        p.api_mode = "auto";
+        p.auth_mode = "copilot";
+        cfg.providers["copilot"] = std::move(p);
+    }
 
     const std::string* roots[] = {&zip_root_, &user_root_, &project_root_};
     for (const std::string* root : roots) {

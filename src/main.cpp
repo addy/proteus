@@ -3,6 +3,7 @@
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "llm/provider.hpp"
+#include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
@@ -15,8 +16,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -53,8 +56,9 @@ void print_usage() {
         "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
         "  proteus.com --chat [opts]                    Lightweight line-mode REPL (/compact, /status, plugins)\n"
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
+        "  proteus.com models [provider]                List available models from a provider (/models)\n"
         "  proteus.com mcp <list|tools|resources|read-resource|prompts|call> ...\n"
-        "  proteus.com auth <server> | auth logout <server>\n\n"
+        "  proteus.com auth <copilot|server> | auth logout <copilot|server>\n\n"
         "Pack options:\n"
         "  --source <ape>             Source APE binary (defaults to running proteus.com)\n"
         "  --add-skill <dir|SKILL.md> Bundle a skill into /zip/skills/ (repeatable)\n"
@@ -65,8 +69,11 @@ void print_usage() {
         "  --add-file <src:dest>      Bundle an arbitrary file into /zip/<dest> (repeatable)\n"
         "  -o, --output <out.com>     Output standalone APE path\n\n"
         "Agent options:\n"
-        "  --provider <anthropic|openai|openai-responses|gemini>\n"
+        "  --provider <anthropic|openai|openai-responses|gemini|bedrock-mantle|copilot>\n"
         "  --model <model>            --base-url <url>           --api-key <key>\n"
+        "  --api-mode <auto|chat|responses|anthropic>\n"
+        "  --aws-profile <profile>    --aws-region <region>      --enterprise <domain>\n"
+        "  --header <Key:Value>       Extra HTTP header for LLM requests (repeatable)\n"
         "  --system <prompt>          --max-tokens <n>           --max-turns <n>\n"
         "  --session <id>             Resume an existing SQLite session\n"
         "  --db <path>                Override SQLite DB path (default: ~/.proteus/state.db)\n"
@@ -150,6 +157,7 @@ int cmd_pack(int argc, char** argv) {
 
 int cmd_info(const proteus::OverlayFS& overlay,
              const proteus::HookEngine& hooks,
+             proteus::Store* store,
              const std::string& ca_override,
              const std::string& db_path,
              const std::string& mcp_cfg_path,
@@ -231,16 +239,27 @@ int cmd_info(const proteus::OverlayFS& overlay,
     if (cfg.ok()) {
         std::fprintf(stdout, "  Providers (default: %s):\n", cfg.value->default_provider.c_str());
         for (const auto& [name, p] : cfg.value->providers) {
-            bool has_key = !p.api_key.empty();
-            if (!has_key && !p.api_key_env.empty()) {
-                const char* ev = std::getenv(p.api_key_env.c_str());
-                has_key = (ev && *ev);
+            std::string canon = proteus::canonical_provider_name(name);
+            if (canon == "bedrock-mantle" || p.auth_mode == "aws_sigv4") {
+                std::string auth_desc = proteus::aws_auth_status_summary(p);
+                std::fprintf(stdout, "    - %-15s model=%-26s auth=%s\n",
+                             name.c_str(), p.model.c_str(), auth_desc.c_str());
+            } else if (canon == "copilot" || p.auth_mode == "copilot") {
+                std::string auth_desc = proteus::copilot_auth_status_summary(store, p);
+                std::fprintf(stdout, "    - %-15s model=%-26s auth=%s\n",
+                             name.c_str(), p.model.c_str(), auth_desc.c_str());
+            } else {
+                bool has_key = !p.api_key.empty();
+                if (!has_key && !p.api_key_env.empty()) {
+                    const char* ev = std::getenv(p.api_key_env.c_str());
+                    has_key = (ev && *ev);
+                }
+                std::fprintf(stdout, "    - %-15s model=%-26s key=%s (%s)\n",
+                             name.c_str(),
+                             p.model.c_str(),
+                             has_key ? "set" : "unset",
+                             p.api_key_env.c_str());
             }
-            std::fprintf(stdout, "    - %-10s model=%-26s key=%s (%s)\n",
-                         name.c_str(),
-                         p.model.c_str(),
-                         has_key ? "set" : "unset",
-                         p.api_key_env.c_str());
         }
     }
     return 0;
@@ -444,18 +463,24 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
 }
 
 int cmd_auth_subcommand(const std::vector<std::string>& pos,
+                        const proteus::HttpClient& http,
                         proteus::McpManager& mcp,
-                        proteus::Store& store) {
+                        proteus::Store& store,
+                        const std::string& enterprise_domain,
+                        bool insecure) {
     if (pos.size() < 2) {
-        std::fprintf(stderr, "Usage: proteus.com auth <server> | proteus.com auth logout <server>\n");
+        std::fprintf(stderr, "Usage: proteus.com auth <copilot|server> | proteus.com auth logout <copilot|server>\n");
         return 2;
     }
     if (pos[1] == "logout") {
         if (pos.size() < 3) {
-            std::fprintf(stderr, "Usage: proteus.com auth logout <server>\n");
+            std::fprintf(stderr, "Usage: proteus.com auth logout <copilot|server>\n");
             return 2;
         }
-        auto st = store.delete_oauth_token(pos[2]);
+        std::string target = proteus::canonical_provider_name(pos[2]);
+        std::string key = (target == "copilot") ? std::string(proteus::kCopilotOAuthStoreKey) : pos[2];
+        auto st = store.delete_oauth_token(key);
+        proteus::clear_provider_auth_caches();
         if (!st.ok()) {
             std::fprintf(stderr, "Error: %s\n", st.error->message.c_str());
             return 1;
@@ -464,10 +489,27 @@ int cmd_auth_subcommand(const std::vector<std::string>& pos,
         return 0;
     }
 
+    if (proteus::canonical_provider_name(pos[1]) == "copilot") {
+        auto res = proteus::copilot_login_device_flow(http, &store, enterprise_domain, insecure);
+        if (!res.ok()) {
+            std::fprintf(stderr, "Copilot auth failed: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        std::string base = proteus::copilot_base_url_from_token(
+            res.value->access_token, res.value->enterprise_domain);
+        std::fprintf(stdout,
+                     "Authenticated GitHub Copilot successfully.\n"
+                     "  Endpoint: %s\n"
+                     "  Store:    %s\n",
+                     base.c_str(), store.path().c_str());
+        return 0;
+    }
+
     const std::string& srv = pos[1];
     auto it = mcp.configs().find(srv);
     if (it == mcp.configs().end()) {
-        std::fprintf(stderr, "Error: MCP server '%s' not found in mcp.json\n", srv.c_str());
+        std::fprintf(stderr, "Error: MCP server '%s' not found in mcp.json (use 'auth copilot' for GitHub Copilot)\n",
+                     srv.c_str());
         return 1;
     }
     if (it->second.transport != proteus::McpTransportKind::StreamableHttp) {
@@ -481,6 +523,50 @@ int cmd_auth_subcommand(const std::vector<std::string>& pos,
     }
     std::fprintf(stdout, "Authenticated '%s' successfully (token saved to %s).\n",
                  srv.c_str(), store.path().c_str());
+    return 0;
+}
+
+int cmd_models_subcommand(const std::vector<std::string>& pos,
+                          const proteus::OverlayFS& overlay,
+                          const proteus::HttpClient& http,
+                          proteus::Store& store,
+                          const std::string& provider_arg,
+                          const std::string& base_url_arg,
+                          const std::string& api_key_arg,
+                          const std::string& aws_profile_arg,
+                          const std::string& aws_region_arg,
+                          const std::string& enterprise_arg,
+                          const std::map<std::string, std::string>& cli_headers,
+                          bool insecure) {
+    auto cfg_res = overlay.load_config();
+    proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
+    std::string chosen = (pos.size() >= 2) ? pos[1]
+                         : (!provider_arg.empty() ? provider_arg : cfg.default_provider);
+    std::string canon = proteus::canonical_provider_name(chosen);
+
+    proteus::ProviderConfig pcfg;
+    if (auto it = cfg.providers.find(canon); it != cfg.providers.end()) {
+        pcfg = it->second;
+    } else if (auto it2 = cfg.providers.find(chosen); it2 != cfg.providers.end()) {
+        pcfg = it2->second;
+    }
+    if (!base_url_arg.empty()) pcfg.base_url = base_url_arg;
+    if (!api_key_arg.empty()) pcfg.api_key = api_key_arg;
+    if (!aws_profile_arg.empty()) pcfg.aws_profile = aws_profile_arg;
+    if (!aws_region_arg.empty()) pcfg.aws_region = aws_region_arg;
+    if (!enterprise_arg.empty()) pcfg.enterprise_domain = enterprise_arg;
+    for (const auto& [k, v] : cli_headers) pcfg.headers[k] = v;
+
+    auto res = proteus::fetch_provider_models(http, &store, canon, pcfg, insecure);
+    if (!res.ok()) {
+        std::fprintf(stderr, "Failed to list models for '%s': %s\n",
+                     canon.c_str(), res.error->message.c_str());
+        return 1;
+    }
+    std::fprintf(stdout, "== %s (%zu model(s)) ==\n", canon.c_str(), res.value->size());
+    for (const auto& m : *res.value) {
+        std::fprintf(stdout, "  %s\n", m.c_str());
+    }
     return 0;
 }
 
@@ -514,6 +600,11 @@ int main(int argc, char** argv) {
     std::string model_arg;
     std::string base_url_arg;
     std::string api_key_arg;
+    std::string api_mode_arg;
+    std::string aws_profile_arg;
+    std::string aws_region_arg;
+    std::string enterprise_arg;
+    std::map<std::string, std::string> cli_headers;
     std::string system_arg;
     std::string ca_override;
     std::string db_override;
@@ -567,6 +658,23 @@ int main(int argc, char** argv) {
             base_url_arg = need_val(i, "--base-url");
         } else if (arg == "--api-key") {
             api_key_arg = need_val(i, "--api-key");
+        } else if (arg == "--api-mode") {
+            api_mode_arg = need_val(i, "--api-mode");
+        } else if (arg == "--aws-profile") {
+            aws_profile_arg = need_val(i, "--aws-profile");
+        } else if (arg == "--aws-region") {
+            aws_region_arg = need_val(i, "--aws-region");
+        } else if (arg == "--enterprise") {
+            enterprise_arg = need_val(i, "--enterprise");
+        } else if (arg == "--header") {
+            std::string spec = need_val(i, "--header");
+            size_t colon = spec.find(':');
+            if (colon == std::string::npos || colon == 0) {
+                std::fprintf(stderr, "Error: --header expects <Key:Value>\n");
+                return 2;
+            }
+            cli_headers[proteus::trim(spec.substr(0, colon))] =
+                proteus::trim(spec.substr(colon + 1));
         } else if (arg == "--system") {
             system_arg = need_val(i, "--system");
         } else if (arg == "--max-tokens") {
@@ -632,6 +740,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
                          db_path.c_str(), st.error->message.c_str());
         }
+    } else if (show_info) {
+        struct stat st_db {};
+        if (stat(db_path.c_str(), &st_db) == 0) {
+            (void)store.open(db_path);
+        }
     }
 
     proteus::PermissionEngine perms(&store);
@@ -655,7 +768,8 @@ int main(int argc, char** argv) {
     }
 
     if (show_info) {
-        return cmd_info(overlay, hooks, ca_override, db_path, mcp_cfg_path, sandbox);
+        return cmd_info(overlay, hooks, store.is_open() ? &store : nullptr,
+                        ca_override, db_path, mcp_cfg_path, sandbox);
     }
     if (list_skills || !show_skill_name.empty()) {
         return cmd_skills(overlay, show_skill_name);
@@ -700,7 +814,12 @@ int main(int argc, char** argv) {
         return cmd_mcp_subcommand(positional, mcp, store);
     }
     if (!positional.empty() && positional[0] == "auth") {
-        return cmd_auth_subcommand(positional, mcp, store);
+        return cmd_auth_subcommand(positional, http, mcp, store, enterprise_arg, insecure);
+    }
+    if (!positional.empty() && positional[0] == "models") {
+        return cmd_models_subcommand(positional, overlay, http, store, provider_arg,
+                                     base_url_arg, api_key_arg, aws_profile_arg, aws_region_arg,
+                                     enterprise_arg, cli_headers, insecure);
     }
 
     if (!has_print && !chat_mode && !tui_mode) {
@@ -716,26 +835,68 @@ int main(int argc, char** argv) {
     auto cfg_res = overlay.load_config();
     proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
     std::string chosen_provider = provider_arg.empty() ? cfg.default_provider : provider_arg;
-    auto kind_res = proteus::parse_provider_kind(chosen_provider);
+    std::string canon_provider = proteus::canonical_provider_name(chosen_provider);
+    auto kind_res = proteus::parse_provider_kind(canon_provider);
     if (!kind_res.ok()) {
         std::fprintf(stderr, "Error: %s\n", kind_res.error->message.c_str());
         return 2;
     }
     proteus::ProviderKind kind = *kind_res.value;
-    std::string cfg_key = (kind == proteus::ProviderKind::OpenAIResponses)
-                              ? "openai"
-                              : proteus::provider_kind_name(kind);
+
     proteus::ProviderConfig pcfg;
-    if (auto it = cfg.providers.find(cfg_key); it != cfg.providers.end()) pcfg = it->second;
-    if (provider_arg.empty() && kind == proteus::ProviderKind::OpenAIChat &&
-        pcfg.api_mode == "responses") {
+    if (auto it = cfg.providers.find(canon_provider); it != cfg.providers.end()) {
+        pcfg = it->second;
+    } else if (auto it2 = cfg.providers.find(chosen_provider); it2 != cfg.providers.end()) {
+        pcfg = it2->second;
+    } else if (canon_provider == "openai-responses") {
+        if (auto it3 = cfg.providers.find("openai"); it3 != cfg.providers.end()) {
+            pcfg = it3->second;
+        }
+    }
+
+    std::string eff_model = model_arg.empty() ? pcfg.model : model_arg;
+    std::string eff_api_mode = api_mode_arg.empty() ? pcfg.api_mode : api_mode_arg;
+
+    proteus::ProviderAuthKind auth_kind = proteus::ProviderAuthKind::ApiKey;
+    if (canon_provider == "bedrock-mantle" || pcfg.auth_mode == "aws_sigv4") {
+        auth_kind = proteus::ProviderAuthKind::AwsSigV4;
+        if (proteus::to_lower(eff_api_mode) == "chat" ||
+            proteus::to_lower(eff_api_mode) == "openai-chat") {
+            kind = proteus::ProviderKind::OpenAIChat;
+        } else if (proteus::to_lower(eff_api_mode) == "anthropic") {
+            kind = proteus::ProviderKind::Anthropic;
+        } else {
+            kind = proteus::ProviderKind::OpenAIResponses;
+        }
+    } else if (canon_provider == "copilot" || pcfg.auth_mode == "copilot") {
+        auth_kind = proteus::ProviderAuthKind::GitHubCopilot;
+        kind = proteus::infer_copilot_protocol(eff_model, eff_api_mode);
+    } else if (kind == proteus::ProviderKind::OpenAIChat &&
+               proteus::to_lower(eff_api_mode) == "responses") {
         kind = proteus::ProviderKind::OpenAIResponses;
+    } else if (kind == proteus::ProviderKind::OpenAIResponses &&
+               proteus::to_lower(eff_api_mode) == "chat") {
+        kind = proteus::ProviderKind::OpenAIChat;
     }
 
     proteus::AgentConfig acfg;
     acfg.provider = kind;
+    acfg.auth_kind = auth_kind;
+    acfg.provider_name = canon_provider;
     acfg.base_url = base_url_arg.empty() ? pcfg.base_url : base_url_arg;
-    acfg.model = model_arg.empty() ? pcfg.model : model_arg;
+    acfg.model = eff_model;
+    acfg.aws_profile = aws_profile_arg.empty() ? pcfg.aws_profile : aws_profile_arg;
+    acfg.aws_region = aws_region_arg.empty() ? pcfg.aws_region : aws_region_arg;
+    acfg.aws_service = pcfg.aws_service.empty() ? "bedrock-mantle" : pcfg.aws_service;
+    acfg.enterprise_domain = enterprise_arg.empty() ? pcfg.enterprise_domain : enterprise_arg;
+    acfg.extra_headers = pcfg.headers;
+    for (const auto& [k, v] : cli_headers) {
+        acfg.extra_headers[k] = v;
+    }
+    if (auth_kind == proteus::ProviderAuthKind::AwsSigV4 &&
+        base_url_arg.empty() && !aws_region_arg.empty()) {
+        acfg.base_url = "https://bedrock-mantle." + aws_region_arg + ".api.aws/openai/v1";
+    }
     acfg.workspace_dir = workspace;
     acfg.max_tokens = max_tokens;
     acfg.max_turns = max_turns;
@@ -850,7 +1011,7 @@ int main(int argc, char** argv) {
     // Interactive CLI chat mode (--chat)
     std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
                  kVersion, agent.session_id().c_str(),
-                 proteus::provider_kind_name(acfg.provider), acfg.model.c_str());
+                 acfg.provider_label().c_str(), acfg.model.c_str());
     std::fprintf(stderr, "Commands: /compact, /status, /hooks, /exit");
     for (const auto& pc : hooks.plugin_commands()) {
         std::fprintf(stderr, ", /%s", pc.name.c_str());

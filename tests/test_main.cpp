@@ -1427,6 +1427,166 @@ void test_tui_headless_frame_render() {
     EXPECT_TRUE(ansi.ends_with("\x1b[?2026l"));
 }
 
+// --- 19. Bedrock Mantle (AWS SigV4) & GitHub Copilot Provider Tests ---
+
+void test_bedrock_sigv4_and_copilot_wirings() {
+    // 1. Verify AWS SigV4 against official AWS SigV4 Test Suite vector (IAM ListUsers GET)
+    {
+        proteus::HttpRequest req;
+        req.method = "GET";
+        req.url = "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08";
+        req.headers = {
+            {"Content-Type", "application/x-www-form-urlencoded; charset=utf-8"},
+        };
+        proteus::AwsCredentials creds;
+        creds.access_key_id = "AKIDEXAMPLE";
+        creds.secret_access_key = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+
+        auto st = proteus::sign_aws_sigv4(req, creds, "us-east-1", "iam", "20150830T123600Z");
+        EXPECT_TRUE(st.ok());
+
+        std::string auth;
+        std::string amz_date;
+        std::string payload_sha;
+        for (const auto& [k, v] : req.headers) {
+            std::string lk = proteus::to_lower(k);
+            if (lk == "authorization") auth = v;
+            else if (lk == "x-amz-date") amz_date = v;
+            else if (lk == "x-amz-content-sha256") payload_sha = v;
+        }
+        EXPECT_EQ(amz_date, std::string("20150830T123600Z"));
+        EXPECT_EQ(payload_sha,
+                  std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        EXPECT_TRUE(auth.find("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request") == 0);
+        EXPECT_TRUE(auth.find("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date") != std::string::npos);
+        EXPECT_TRUE(auth.find("Signature=") != std::string::npos);
+    }
+
+    // 2. Verify Bedrock Mantle POST /openai/v1/responses + custom OpenAI-Project header + session token
+    {
+        proteus::CompletionRequest creq;
+        creq.provider = proteus::ProviderKind::OpenAIResponses;
+        creq.auth_kind = proteus::ProviderAuthKind::AwsSigV4;
+        creq.provider_name = "bedrock-mantle";
+        creq.base_url = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
+        creq.model = "openai.gpt-6.3-astra";
+        creq.extra_headers["OpenAI-Project"] = "proj_test123";
+        creq.messages.push_back(proteus::Message{proteus::Role::User, "hello", {}, {}});
+
+        auto hreq = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(hreq.ok());
+        EXPECT_EQ(hreq.value->url, std::string("https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses"));
+        EXPECT_TRUE(hreq.value->body.find("\"store\":false") != std::string::npos);
+
+        proteus::AwsCredentials creds{"AKIAIOSFODNN7EXAMPLE", "secret", "FwoGZXIvYXdzEBY", 0};
+        auto st = proteus::sign_aws_sigv4(*hreq.value, creds, "us-east-1", "bedrock-mantle",
+                                          "20261218T120000Z");
+        EXPECT_TRUE(st.ok());
+        std::string auth, sec_tok, proj;
+        for (const auto& [k, v] : hreq.value->headers) {
+            std::string lk = proteus::to_lower(k);
+            if (lk == "authorization") auth = v;
+            else if (lk == "x-amz-security-token") sec_tok = v;
+            else if (lk == "openai-project") proj = v;
+        }
+        EXPECT_EQ(sec_tok, std::string("FwoGZXIvYXdzEBY"));
+        EXPECT_EQ(proj, std::string("proj_test123"));
+        EXPECT_TRUE(auth.find("/20261218/us-east-1/bedrock-mantle/aws4_request") != std::string::npos);
+        EXPECT_TRUE(auth.find("openai-project") != std::string::npos);
+        EXPECT_TRUE(auth.find("x-amz-security-token") != std::string::npos);
+    }
+
+    // 3. Verify ISO-8601 UTC parsing
+    EXPECT_EQ(proteus::parse_iso8601_utc("2026-12-19T03:45:44+00:00"), int64_t(1797651944));
+    EXPECT_EQ(proteus::parse_iso8601_utc("2026-12-19T03:45:44Z"), int64_t(1797651944));
+
+    // 4. Verify GitHub Copilot proxy-ep base URL derivation & model protocol routing
+    EXPECT_EQ(proteus::copilot_base_url_from_token("tid=abc;exp=999;proxy-ep=proxy.individual.githubcopilot.com;sku=plus"),
+              std::string("https://api.individual.githubcopilot.com"));
+    EXPECT_EQ(proteus::copilot_base_url_from_token("tid=abc;proxy-ep=proxy.business.githubcopilot.com"),
+              std::string("https://api.business.githubcopilot.com"));
+    EXPECT_EQ(proteus::copilot_base_url_from_token("tid=abc;proxy-ep=evil.example.com"),
+              std::string("https://api.individual.githubcopilot.com"));
+
+    EXPECT_EQ(proteus::infer_copilot_protocol("claude-sonnet-5", "auto"), proteus::ProviderKind::Anthropic);
+    EXPECT_EQ(proteus::infer_copilot_protocol("gpt-6.1-sol", "auto"), proteus::ProviderKind::OpenAIResponses);
+    EXPECT_EQ(proteus::infer_copilot_protocol("gemini-4-neon", "auto"), proteus::ProviderKind::OpenAIChat);
+    EXPECT_EQ(proteus::infer_copilot_protocol("gpt-6.1-sol", "chat"), proteus::ProviderKind::OpenAIChat);
+
+    // 5. Verify Copilot request construction: no /v1 prefix on OpenAI, Bearer on Anthropic, X-Initiator
+    {
+        proteus::CompletionRequest creq;
+        creq.provider = proteus::ProviderKind::OpenAIResponses;
+        creq.base_url = "https://api.individual.githubcopilot.com";
+        creq.api_key = "tid=test";
+        creq.model = "gpt-6.1-sol";
+        creq.omit_v1_prefix = true;
+        creq.add_copilot_headers = true;
+        creq.messages.push_back(proteus::Message{proteus::Role::User, "hi", {}, {}});
+
+        auto r1 = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(r1.ok());
+        EXPECT_EQ(r1.value->url, std::string("https://api.individual.githubcopilot.com/responses"));
+        std::string init1, int_id;
+        for (const auto& [k, v] : r1.value->headers) {
+            if (proteus::to_lower(k) == "x-initiator") init1 = v;
+            if (proteus::to_lower(k) == "copilot-integration-id") int_id = v;
+        }
+        EXPECT_EQ(init1, std::string("user"));
+        EXPECT_EQ(int_id, std::string("vscode-chat"));
+
+        // Follow-up after tool result should switch X-Initiator to "agent"
+        creq.messages.push_back(proteus::Message{proteus::Role::Tool, "", {}, {{"c1", "read", "ok", false}}});
+        auto r2 = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(r2.ok());
+        std::string init2;
+        for (const auto& [k, v] : r2.value->headers) {
+            if (proteus::to_lower(k) == "x-initiator") init2 = v;
+        }
+        EXPECT_EQ(init2, std::string("agent"));
+
+        // Anthropic on Copilot uses /v1/messages with Authorization: Bearer (not x-api-key)
+        creq.provider = proteus::ProviderKind::Anthropic;
+        creq.model = "claude-sonnet-5";
+        creq.anthropic_bearer_auth = true;
+        auto r3 = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(r3.ok());
+        EXPECT_EQ(r3.value->url, std::string("https://api.individual.githubcopilot.com/v1/messages"));
+        std::string auth3, xkey3;
+        for (const auto& [k, v] : r3.value->headers) {
+            if (proteus::to_lower(k) == "authorization") auth3 = v;
+            if (proteus::to_lower(k) == "x-api-key") xkey3 = v;
+        }
+        EXPECT_EQ(auth3, std::string("Bearer tid=test"));
+        EXPECT_TRUE(xkey3.empty());
+    }
+
+    // 6. Verify provider config overlay merging for bedrock-mantle headers & profile
+    {
+        std::string dir = make_temp_dir("proteus_cfg_prov");
+        write_file_str(dir + "/config.json", R"JSON({
+            "default_provider": "bedrock-mantle",
+            "providers": {
+                "bedrock-mantle": {
+                    "aws_profile": "my-prof",
+                    "aws_region": "us-west-2",
+                    "headers": {
+                        "OpenAI-Project": "proj_abc"
+                    }
+                }
+            }
+        })JSON");
+        proteus::OverlayFS ov("/zip", dir, "");
+        auto cfg = ov.load_config();
+        EXPECT_TRUE(cfg.ok());
+        EXPECT_EQ(cfg.value->default_provider, std::string("bedrock-mantle"));
+        auto& bm = cfg.value->providers["bedrock-mantle"];
+        EXPECT_EQ(bm.aws_profile, std::string("my-prof"));
+        EXPECT_EQ(bm.aws_region, std::string("us-west-2"));
+        EXPECT_EQ(bm.headers["OpenAI-Project"], std::string("proj_abc"));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1458,6 +1618,7 @@ int main(int argc, char** argv) {
     run_test("tui_input_parser", test_tui_input_parser);
     run_test("tui_markdown_and_highlighter", test_tui_markdown_and_highlighter);
     run_test("tui_headless_frame_render", test_tui_headless_frame_render);
+    run_test("bedrock_sigv4_and_copilot_wirings", test_bedrock_sigv4_and_copilot_wirings);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

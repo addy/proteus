@@ -19,11 +19,18 @@ namespace proteus {
 
 struct AgentConfig {
     ProviderKind provider = ProviderKind::OpenAIChat;
+    ProviderAuthKind auth_kind = ProviderAuthKind::ApiKey;
+    std::string provider_name;  // Display/config name (e.g. "bedrock-mantle", "copilot")
     std::string base_url;
     std::string api_key;
     std::string model;
     std::string system_prompt;
     std::string workspace_dir;
+    std::string aws_profile;
+    std::string aws_region;
+    std::string aws_service;
+    std::string enterprise_domain;
+    std::map<std::string, std::string> extra_headers;
     int max_tokens = 4096;
     int max_turns = 25;
     int subagent_depth = 0;
@@ -31,6 +38,10 @@ struct AgentConfig {
     std::vector<std::string> allowed_tools;  // empty => all tools enabled
     bool enable_tools = true;
     bool insecure_skip_verify = false;
+
+    std::string provider_label() const {
+        return provider_name.empty() ? std::string(provider_kind_name(provider)) : provider_name;
+    }
 };
 
 struct AgentCallbacks {
@@ -99,6 +110,7 @@ public:
                                                const std::string& parent_call_id = "");
 
 private:
+    CompletionRequest make_base_completion_request() const;
     std::vector<ToolSpec> collect_tools() const;
     std::string build_effective_system_prompt() const;
     ToolExecutionResult run_subagent_tool(const std::string& args_json);

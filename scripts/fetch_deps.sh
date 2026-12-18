@@ -190,18 +190,24 @@ else
   echo "==> Ready: libgrapheme"
 fi
 
-# Generate libgrapheme's Unicode 15 grapheme cluster table (gen/character.h) once using cosmocc
+# Generate libgrapheme's Unicode 15 grapheme cluster table (gen/character.h) once
 if [[ "$FORCE" -eq 1 || ! -s "$TP_DIR/libgrapheme/gen/character.h" ]]; then
   echo "==> Generating libgrapheme/gen/character.h..."
   (
     cd "$TP_DIR/libgrapheme"
-    "$TP_DIR/cosmocc/bin/x86_64-unknown-cosmo-cc" -O2 -o gen/character_gen.com gen/character.c gen/util.c
-    if [[ -f /proc/sys/fs/binfmt_misc/WSLInterop && ! -f /proc/sys/fs/binfmt_misc/APE ]]; then
-      "$TP_DIR/cosmocc/bin/ape-x86_64.elf" ./gen/character_gen.com > gen/character.h
+    if command -v cc >/dev/null 2>&1; then
+      cc -O2 -o gen/character_gen gen/character.c gen/util.c
+      ./gen/character_gen > gen/character.h
+      rm -f gen/character_gen
     else
-      ./gen/character_gen.com > gen/character.h
+      "$TP_DIR/cosmocc/bin/cosmocc" -O2 -o gen/character_gen.com gen/character.c gen/util.c
+      if [[ -f /proc/sys/fs/binfmt_misc/WSLInterop && ! -f /proc/sys/fs/binfmt_misc/APE ]]; then
+        "$TP_DIR/cosmocc/bin/ape-x86_64.elf" ./gen/character_gen.com > gen/character.h
+      else
+        ./gen/character_gen.com > gen/character.h
+      fi
+      rm -f gen/character_gen.com gen/character_gen.com.dbg
     fi
-    rm -f gen/character_gen.com gen/character_gen.com.dbg
   )
 fi
 

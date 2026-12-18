@@ -7,7 +7,7 @@ Proteus is a batteries-included CLI/TUI AI agent harness compiled into a single,
 ## Current Status — v0.4.0 (All 4 v1 Milestones Complete!)
 * **OpenCode-style Alternate-Screen TUI:** Double-buffered cell-grid diffing wrapped in **DEC Mode 2026 synchronized output**, 24-bit Truecolor themes (`/zip/themes/default.json`), **Unicode 15 `libgrapheme`** grapheme/emoji/CJK width support, **Kitty keyboard protocol** (`Shift+Enter` newline vs `Enter` submit) + VT fallback, bracketed paste, SGR 1006 mouse wheel scrolling & click-to-expand cards, incremental Markdown + custom state-machine syntax highlighter + inline red/green unified diffs, toggleable right sidebar (`Ctrl+B`), `@file`/`/cmd` autocomplete, and modal dialogs (**Slash Command Palette `Ctrl+P`**, **Permission Approval**, **MCP Elicitation Form**, **Session Switcher**).
 * **3-layer `/zip/` overlay & self-packing (`pack`):** Skills (`SKILL.md`), prompts, themes, hooks, `config.json`, `mcp.json`, and Mozilla `cacert.pem` resolve across `/zip/` -> `~/.proteus/` -> `./.proteus/`. Mint customized standalone `.com` builds with `proteus.com pack` — zero recompilation required.
-* **Multi-provider streaming & tool calling:** Embedded `mbedTLS 3.6` HTTPS/SSE client supporting **Anthropic Messages**, **OpenAI Chat & Responses** (OpenAI, OpenRouter, Ollama, `llamafile`), and **Gemini**.
+* **Multi-provider streaming & tool calling:** Embedded `mbedTLS 3.6` HTTPS/SSE client supporting **Anthropic Messages**, **OpenAI Chat & Responses** (OpenAI, OpenRouter, Ollama, `llamafile`), **Gemini**, **Amazon Bedrock Mantle** (pure-C++ AWS SigV4 via `mbedTLS` + `aws configure export-credentials` or `AWS_BEARER_TOKEN_BEDROCK` + custom headers), and **GitHub Copilot** (OAuth Device Code login, `/copilot_internal/v2/token` exchange, `proxy-ep` routing, and auto protocol selection across Responses/Chat/Anthropic).
 * **Pure-C++ coding tools:** `read`, `write`, `edit` (with unified diffs), `glob` (`.gitignore`-aware), `grep` (literal + POSIX ERE regex), `web_fetch`, and piped cross-OS `shell` with timeouts and background task handles (`shell_status`, `shell_output`, `shell_kill`).
 * **Embedded QuickJS-NG Code Mode (`code_exec` + `tool_search`):** Fresh ephemeral sandbox per call (64 MiB cap, timeout interrupt, zero OS/FS globals), newline-preserving TypeScript type-stripping, dynamic `tools.*` & `mcp.<server>.<tool>(...)` proxies, SQLite-backed `session.state`, and full `PreToolUse`/permission/audit governance on every nested call.
 * **Dual Lifecycle Hooks & Plugins:** In-process QuickJS-NG JS/TS plugins (`hooks/*.js`, `hooks/*.ts` supporting `SessionStart`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`/`End`, `registerTool`, `registerCommand`, `setStatusSlot`) **plus** external shell-command JSON hooks (`hooks.json` with `failClosed`).
@@ -31,6 +31,15 @@ chmod +x ./proteus.com
 
 # Launch the interactive OpenCode-style TUI!
 ANTHROPIC_API_KEY=... ./proteus.com --provider anthropic
+
+# Amazon Bedrock Mantle (AWS SigV4 via AWS CLI/SSO profile or AWS_BEARER_TOKEN_BEDROCK)
+./proteus.com models bedrock-mantle
+./proteus.com --provider bedrock-mantle --aws-profile my-profile --aws-region us-east-1 --header "OpenAI-Project: proj_..."
+
+# GitHub Copilot (OAuth Device Code login, COPILOT_GITHUB_TOKEN, or local Copilot auth)
+./proteus.com auth copilot
+./proteus.com models copilot
+./proteus.com --provider copilot --model gpt-6.1-sol
 ```
 
 *(Note: on older zsh versions if `./proteus.com` gives an exec-format warning, run `sh ./proteus.com ...`.)*
@@ -102,8 +111,8 @@ export default function (agent: any) {
 
 ```bash
 make fetch            # Fetch cosmocc 4.0.2 + mbedTLS, SQLite3, QuickJS-NG, libgrapheme, yyjson, miniz, cacert.pem
-make -j8 dev          # Fast single-arch x86_64 dev build (build/proteus-dev.com)
-make test             # Run all 18 unit + integration tests
+make -j8 dev          # Fast single-arch host dev build (x86_64 or aarch64 -> build/proteus-dev.com)
+make test             # Run all 19 unit + integration tests
 make -j8 release      # Full fat x86_64 + aarch64 APE release build (build/proteus.com)
 ```
 

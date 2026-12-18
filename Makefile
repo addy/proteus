@@ -6,10 +6,18 @@ COSMOCC     := $(COSMO_BIN)/cosmocc
 COSMOCXX    := $(COSMO_BIN)/cosmoc++
 COSMOAR     := $(COSMO_BIN)/cosmoar
 
-# Fast single-arch x86_64 compilers for `make dev`
-DEV_CC      := $(COSMO_BIN)/x86_64-unknown-cosmo-cc
-DEV_CXX     := $(COSMO_BIN)/x86_64-unknown-cosmo-c++
-DEV_AR      := $(COSMO_BIN)/x86_64-unknown-cosmo-ar
+# Fast single-arch host compilers for `make dev` / `make test`
+HOST_ARCH   := $(shell uname -m)
+ifeq ($(HOST_ARCH),arm64)
+DEV_ARCH    := aarch64
+else ifeq ($(HOST_ARCH),aarch64)
+DEV_ARCH    := aarch64
+else
+DEV_ARCH    := x86_64
+endif
+DEV_CC      := $(COSMO_BIN)/$(DEV_ARCH)-unknown-cosmo-cc
+DEV_CXX     := $(COSMO_BIN)/$(DEV_ARCH)-unknown-cosmo-c++
+DEV_AR      := $(COSMO_BIN)/$(DEV_ARCH)-unknown-cosmo-ar
 
 BUILD_DIR   := build
 DEV_DIR     := $(BUILD_DIR)/dev
@@ -81,6 +89,7 @@ LIB_SRCS    := \
 	src/hooks/hooks.cpp \
 	src/js/code_mode.cpp \
 	src/pack/pack.cpp \
+	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
 	src/core/agent_loop.cpp \
 	src/tui/terminal.cpp \
@@ -127,7 +136,12 @@ $(DEV_DIR)/libdeps.a: $(DEV_TP_OBJS)
 
 $(BUILD_DIR)/proteus-dev.com: $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a
 	@mkdir -p $(dir $@)
+ifeq ($(DEV_ARCH),aarch64)
+	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_LDFLAGS) $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $(DEV_DIR)/proteus-dev.aarch64.elf
+	$(COSMO_BIN)/apelink -l $(COSMO_BIN)/ape-aarch64.elf -M $(COSMO_BIN)/ape-m1.c -o $@ $(DEV_DIR)/proteus-dev.aarch64.elf
+else
 	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_LDFLAGS) $(DEV_MAIN_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
+endif
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 	@echo "==> Built dev APE: $@"
 
@@ -166,7 +180,12 @@ APE_RUN := $(shell if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ] && [ ! -f /proc
 # --- Tests ---
 $(BUILD_DIR)/proteus-tests.com: $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a
 	@mkdir -p $(dir $@)
+ifeq ($(DEV_ARCH),aarch64)
+	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_LDFLAGS) $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $(DEV_DIR)/proteus-tests.aarch64.elf
+	$(COSMO_BIN)/apelink -l $(COSMO_BIN)/ape-aarch64.elf -M $(COSMO_BIN)/ape-m1.c -o $@ $(DEV_DIR)/proteus-tests.aarch64.elf
+else
 	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_LDFLAGS) $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $@
+endif
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 
 test: $(BUILD_DIR)/proteus-tests.com

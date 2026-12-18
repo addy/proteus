@@ -207,7 +207,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         }
     } else {
         auto created = store_->create_session(cfg_.workspace_dir,
-                                              provider_kind_name(cfg_.provider),
+                                              cfg_.provider_label(),
                                               cfg_.model, "", parent_session_id);
         if (!created.ok()) return Status::Err(created.error->message);
         session_id_ = created.value->id;
@@ -242,6 +242,25 @@ void AgentLoop::persist_message(const Message& msg, int64_t tokens_in, int64_t t
     }
 }
 
+CompletionRequest AgentLoop::make_base_completion_request() const {
+    CompletionRequest creq;
+    creq.provider = cfg_.provider;
+    creq.auth_kind = cfg_.auth_kind;
+    creq.provider_name = cfg_.provider_name;
+    creq.base_url = cfg_.base_url;
+    creq.api_key = cfg_.api_key;
+    creq.model = cfg_.model;
+    creq.aws_profile = cfg_.aws_profile;
+    creq.aws_region = cfg_.aws_region;
+    creq.aws_service = cfg_.aws_service;
+    creq.enterprise_domain = cfg_.enterprise_domain;
+    creq.extra_headers = cfg_.extra_headers;
+    creq.store = store_;
+    creq.max_tokens = cfg_.max_tokens;
+    creq.insecure_skip_verify = cfg_.insecure_skip_verify;
+    return creq;
+}
+
 McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
     return [this](const McpSamplingRequest& sreq) -> Result<McpSamplingResponse> {
         std::string perm_tool = "mcp_sampling:" + sreq.server_name;
@@ -268,14 +287,9 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
 
         if (!http_) return Result<McpSamplingResponse>::Err("HttpClient unavailable");
 
-        CompletionRequest creq;
-        creq.provider = cfg_.provider;
-        creq.base_url = cfg_.base_url;
-        creq.api_key = cfg_.api_key;
-        creq.model = cfg_.model;
+        CompletionRequest creq = make_base_completion_request();
         creq.system_prompt = sreq.system_prompt;
         creq.max_tokens = sreq.max_tokens > 0 ? sreq.max_tokens : 1024;
-        creq.insecure_skip_verify = cfg_.insecure_skip_verify;
         creq.messages.push_back(Message{Role::User, sreq.user_prompt_preview, {}, {}});
 
         std::string text;
@@ -406,7 +420,12 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
 
     AgentConfig child_cfg = cfg_;
     child_cfg.subagent_depth = cfg_.subagent_depth + 1;
-    if (!model_override.empty()) child_cfg.model = model_override;
+    if (!model_override.empty()) {
+        child_cfg.model = model_override;
+        if (child_cfg.auth_kind == ProviderAuthKind::GitHubCopilot) {
+            child_cfg.provider = infer_copilot_protocol(child_cfg.model, "auto");
+        }
+    }
     if (!allowed.empty()) child_cfg.allowed_tools = std::move(allowed);
     if (!role.empty()) {
         child_cfg.system_prompt += "\n\nRole: " + role;
@@ -657,15 +676,10 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
 
     std::string summary_text;
     if (use_llm && http_ && !cfg_.model.empty()) {
-        CompletionRequest creq;
-        creq.provider = cfg_.provider;
-        creq.base_url = cfg_.base_url;
-        creq.api_key = cfg_.api_key;
-        creq.model = cfg_.model;
+        CompletionRequest creq = make_base_completion_request();
         creq.system_prompt = "Summarize the conversation history concisely into key decisions, "
                              "file paths, tool findings, and open tasks.";
         creq.max_tokens = 1024;
-        creq.insecure_skip_verify = cfg_.insecure_skip_verify;
         std::string prompt = "Conversation to compact:\n" + transcript;
         if (!extra_instructions.empty()) prompt += "\nExtra focus: " + extra_instructions;
         creq.messages.push_back(Message{Role::User, std::move(prompt), {}, {}});
@@ -741,16 +755,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
     for (int turn = 0; turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
 
-        CompletionRequest creq;
-        creq.provider = cfg_.provider;
-        creq.base_url = cfg_.base_url;
-        creq.api_key = cfg_.api_key;
-        creq.model = cfg_.model;
+        CompletionRequest creq = make_base_completion_request();
         creq.system_prompt = sys_prompt;
         creq.messages = messages_;
         creq.tools = tools;
-        creq.max_tokens = cfg_.max_tokens;
-        creq.insecure_skip_verify = cfg_.insecure_skip_verify;
 
         Message assistant_msg;
         assistant_msg.role = Role::Assistant;

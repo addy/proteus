@@ -47,7 +47,13 @@ struct ProviderConfig {
     std::string model;
     std::string api_key_env;
     std::string api_key;
-    std::string api_mode;  // "chat" or "responses" for openai
+    std::string api_mode;           // "chat", "responses", "anthropic", or "auto"
+    std::string auth_mode;          // "api_key", "aws_sigv4", "copilot" (optional override)
+    std::string aws_profile;        // AWS CLI profile for bedrock-mantle
+    std::string aws_region;         // AWS region (e.g. "us-east-1")
+    std::string aws_service;        // AWS SigV4 service (default "bedrock-mantle")
+    std::string enterprise_domain;  // Optional GitHub Enterprise domain for copilot
+    std::map<std::string, std::string> headers;  // Extra HTTP headers (e.g. OpenAI-Project)
 };
 
 struct AppConfig {
