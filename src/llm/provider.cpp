@@ -378,6 +378,16 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     } else {
                         yyjson_mut_obj_add_null(doc, obj, "content");
                     }
+                    // Copilot /chat/completions round-trips extended thinking via reasoning_opaque + reasoning_text.
+                    if (m.role == Role::Assistant && req.add_copilot_headers && chat_eff != "off" &&
+                        !m.thinking_signature.empty() &&
+                        (m.reasoning_model.empty() || m.reasoning_model == req.model)) {
+                        yyjson_mut_obj_add_str(doc, obj, "reasoning_opaque",
+                                               m.thinking_signature.c_str());
+                        if (!m.thinking.empty()) {
+                            yyjson_mut_obj_add_str(doc, obj, "reasoning_text", m.thinking.c_str());
+                        }
+                    }
                     if (!m.tool_calls.empty()) {
                         yyjson_mut_val* tcs = yyjson_mut_arr(doc);
                         for (const auto& tc : m.tool_calls) {
@@ -796,11 +806,21 @@ bool ProviderStreamDecoder::handle_openai_chat(const SseEvent& ev) {
             if (delta) {
                 std::string reasoning = json_str_or(delta, "reasoning_content");
                 if (reasoning.empty()) reasoning = json_str_or(delta, "reasoning");
+                if (reasoning.empty()) reasoning = json_str_or(delta, "reasoning_text");
                 if (!reasoning.empty()) {
                     StreamEvent r;
                     r.kind = StreamEventKind::ReasoningDelta;
                     r.text = std::move(reasoning);
                     cont = emit(r);
+                }
+
+                std::string opaque = json_str_or(delta, "reasoning_opaque");
+                if (cont && !opaque.empty() && !saw_reasoning_opaque_) {
+                    saw_reasoning_opaque_ = true;
+                    StreamEvent sig;
+                    sig.kind = StreamEventKind::ThinkingSignatureDelta;
+                    sig.text = std::move(opaque);
+                    cont = emit(sig);
                 }
 
                 std::string content = json_str_or(delta, "content");

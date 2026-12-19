@@ -139,6 +139,7 @@ private:
     bool done_emitted_ = false;
     bool active_tool_ = false;
     bool active_tool_has_args_ = false;
+    bool saw_reasoning_opaque_ = false;
     std::string active_tool_id_;
     std::string active_tool_name_;
 };

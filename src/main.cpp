@@ -74,7 +74,7 @@ void print_usage() {
         "  --api-mode <auto|chat|responses|anthropic>\n"
         "  --aws-profile <profile>    --aws-region <region>      --enterprise <domain>\n"
         "  --header <Key:Value>       Extra HTTP header for LLM requests (repeatable)\n"
-        "  --system <prompt>          --max-tokens <n>           --max-turns <n>\n"
+        "  --system <prompt>          --max-tokens <n>           --max-turns <n> (0=unlimited)\n"
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
@@ -685,7 +685,7 @@ int main(int argc, char** argv) {
     std::string explicit_session_id;
     std::string output_format = "text";
     int max_tokens = 16384;
-    int max_turns = 25;
+    int max_turns = -1;
 
     std::vector<std::string> positional;
 
@@ -1021,7 +1021,7 @@ int main(int argc, char** argv) {
     if (eff_effort == "default" || eff_effort == "none") eff_effort.clear();
     acfg.reasoning_effort = eff_effort;
     acfg.max_tokens = max_tokens;
-    acfg.max_turns = max_turns;
+    acfg.max_turns = (max_turns >= 0) ? max_turns : (cfg.max_turns >= 0 ? cfg.max_turns : 0);
     acfg.disabled_tools = disabled_tools;
     acfg.enable_tools = !no_tools;
     acfg.enable_feedback = !no_feedback;

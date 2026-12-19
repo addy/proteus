@@ -1901,7 +1901,8 @@ void test_feedback_read_ledger_syntax_and_folding() {
     EXPECT_TRUE(shaped.find("undefined symbol 'bar'") != std::string::npos);
     EXPECT_TRUE(shaped.find("full output saved to ") != std::string::npos);
 
-    // 3. Aged tool result folding (cold cache folds older verbose tool results, preserves recent 4 turns)
+    // 3. Aged tool result folding: low-context sessions are NOT folded (no premature amnesia);
+    // once context exceeds min_context_tokens, older verbose outputs fold while recent turns stay intact.
     std::vector<proteus::Message> msgs;
     for (int i = 0; i < 6; ++i) {
         proteus::Message um;
@@ -1917,7 +1918,11 @@ void test_feedback_read_ledger_syntax_and_folding() {
         tm.tool_results.push_back(proteus::ToolResultMessage{"c" + std::to_string(i), "shell", verbose, false});
         msgs.push_back(tm);
     }
-    auto fr = proteus::fold_aged_tool_results(msgs, /*cache_cold=*/true, 5, 10);
+    // Under default 180k-token threshold, 27k tokens must NOT be folded!
+    auto fr_skip = proteus::fold_aged_tool_results(msgs, /*cache_cold=*/true, 25, 30);
+    EXPECT_EQ(fr_skip.folded_count, static_cast<size_t>(0));
+    // Past threshold (explicit low threshold for test), older results fold while recent 4 remain untouched.
+    auto fr = proteus::fold_aged_tool_results(msgs, /*cache_cold=*/true, 5, 10, /*keep_recent=*/4, /*min_context_tokens=*/10000);
     EXPECT_TRUE(fr.folded_count >= 1);
     EXPECT_TRUE(fr.tokens_saved > 0);
     EXPECT_TRUE(msgs[1].tool_results[0].content.find("[Folded ") != std::string::npos);
@@ -2559,6 +2564,77 @@ void test_pleroma_hooks_sessions_effort_and_strict_mcp() {
         EXPECT_TRUE(strict.ok());
         EXPECT_TRUE(strict.value->count("user_srv") == 0);
         EXPECT_TRUE(strict.value->count("pleroma") == 1);
+    }
+
+    // 7. Unlimited default max_turns, config max_turns parsing, and POSIX shell regardless of $SHELL (e.g. fish)
+    proteus::AgentConfig default_acfg;
+    EXPECT_EQ(default_acfg.max_turns, 0);
+    write_file_str(dir + "/config.json", R"JSON({"default_provider":"copilot","default_effort":"high","max_turns":42})JSON");
+    {
+        auto cfg2 = ov.load_config();
+        EXPECT_TRUE(cfg2.ok());
+        EXPECT_EQ(cfg2.value->max_turns, 42);
+    }
+    if (!win_host) {
+        const char* prev_shell = std::getenv("SHELL");
+        std::string saved_shell = prev_shell ? prev_shell : "";
+        setenv("SHELL", "/opt/homebrew/bin/fish", 1);
+        proteus::ToolRuntime rt{dir, nullptr, nullptr, &perms, nullptr, &shell_tasks, "ses_sh"};
+        auto sh = proteus::execute_builtin_tool(
+            rt, "shell",
+            R"JSON({"command":"for x in a b; do echo \"item:$x\"; done"})JSON");
+        if (!saved_shell.empty()) setenv("SHELL", saved_shell.c_str(), 1);
+        else unsetenv("SHELL");
+        EXPECT_TRUE(!sh.is_error);
+        EXPECT_TRUE(sh.output.find("item:a") != std::string::npos);
+        EXPECT_TRUE(sh.output.find("item:b") != std::string::npos);
+    }
+
+    // 8. Copilot /chat/completions reasoning_text + reasoning_opaque decode and round-trip
+    {
+        std::string got_reasoning;
+        std::string got_sig;
+        proteus::ProviderStreamDecoder dec(proteus::ProviderKind::OpenAIChat,
+                                           [&](const proteus::StreamEvent& ev) {
+                                               if (ev.kind == proteus::StreamEventKind::ReasoningDelta)
+                                                   got_reasoning += ev.text;
+                                               else if (ev.kind == proteus::StreamEventKind::ThinkingSignatureDelta)
+                                                   got_sig += ev.text;
+                                               return true;
+                                           });
+        std::string sse =
+            "data: {\"choices\":[{\"delta\":{\"reasoning_text\":\"plan step 1\"}}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{\"reasoning_opaque\":\"opaque_tok_123\"}}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{\"reasoning_opaque\":\"ignored_dup\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        dec.feed(sse);
+        dec.finish();
+        EXPECT_EQ(got_reasoning, std::string("plan step 1"));
+        EXPECT_EQ(got_sig, std::string("opaque_tok_123"));
+
+        proteus::CompletionRequest creq;
+        creq.provider = proteus::ProviderKind::OpenAIChat;
+        creq.add_copilot_headers = true;
+        creq.model = "gemini-4-neon";
+        creq.reasoning_effort = "high";
+        proteus::Message am;
+        am.role = proteus::Role::Assistant;
+        am.text = "done";
+        am.thinking = "plan step 1";
+        am.thinking_signature = "opaque_tok_123";
+        am.reasoning_model = "gemini-4-neon";
+        creq.messages.push_back(am);
+
+        auto req1 = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(req1.ok());
+        EXPECT_TRUE(req1.value->body.find("\"reasoning_opaque\":\"opaque_tok_123\"") != std::string::npos);
+        EXPECT_TRUE(req1.value->body.find("\"reasoning_text\":\"plan step 1\"") != std::string::npos);
+
+        // Must NOT echo reasoning_opaque after switching models or turning effort off
+        creq.model = "gpt-6.1-sol";
+        auto req2 = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(req2.ok());
+        EXPECT_TRUE(req2.value->body.find("reasoning_opaque") == std::string::npos);
     }
 }
 

@@ -620,6 +620,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
 
     AgentConfig child_cfg = cfg_;
     child_cfg.subagent_depth = cfg_.subagent_depth + 1;
+    if (child_cfg.max_turns <= 0 || child_cfg.max_turns > 100) child_cfg.max_turns = 100;
     if (!model_override.empty()) {
         child_cfg.model = model_override;
         if (child_cfg.auth_kind == ProviderAuthKind::GitHubCopilot) {
@@ -1019,7 +1020,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
     TurnSummary summary;
     int stop_blocks = 0;
 
-    for (int turn = 0; turn < cfg_.max_turns; ++turn) {
+    for (int turn = 0; cfg_.max_turns <= 0 || turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
 
         if (cfg_.enable_feedback) {
@@ -1110,7 +1111,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message, st.error->code);
         if (!stream_err.empty()) return Result<TurnSummary>::Err("Provider error: " + stream_err);
 
-        if (!assistant_msg.thinking.empty() || !assistant_msg.reasoning_items_json.empty()) {
+        if (!assistant_msg.thinking.empty() || !assistant_msg.thinking_signature.empty() ||
+            !assistant_msg.reasoning_items_json.empty()) {
             assistant_msg.reasoning_model = cfg_.model;
         }
 

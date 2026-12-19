@@ -61,6 +61,7 @@ struct ProviderConfig {
 struct AppConfig {
     std::string default_provider = "openai";
     std::string default_effort;
+    int max_turns = -1;  // -1 = unset (default 0 = unlimited); >0 caps turns
     std::map<std::string, ProviderConfig> providers;
 };
 

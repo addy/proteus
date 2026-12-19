@@ -283,8 +283,9 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
         shell_prog = "powershell.exe";
         argv_storage = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command};
     } else {
-        const char* sh = std::getenv("SHELL");
-        if (!sh || !*sh || std::strstr(sh, "nologin")) sh = "/bin/sh";
+        // Always execute tool commands with a POSIX/bash shell rather than $SHELL so
+        // non-POSIX user shells (e.g. fish, nushell, tcsh) never break standard shell syntax.
+        const char* sh = (access("/bin/bash", X_OK) == 0) ? "/bin/bash" : "/bin/sh";
         shell_prog = sh;
         argv_storage = {shell_prog, "-c", command};
     }
@@ -522,7 +523,7 @@ std::vector<ToolSpec> builtin_tool_specs() {
         },
         {
             "shell",
-            "Execute a non-interactive shell command with timeout and optional background mode.",
+            "Execute a non-interactive POSIX/bash shell command (PowerShell on Windows) with timeout and optional background mode.",
             R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"background":{"type":"boolean","description":"Run in background and return a task handle (default false)"}},"required":["command"]})JSON",
         },
         {
@@ -1053,7 +1054,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
 
     auto finish_shell_out = [&](int code, bool was_timeout) -> ToolExecutionResult {
         std::string cleaned = clean_terminal_output(output);
-        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 10240);
+        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 32768);
         if (was_timeout) {
             return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms\n" +
                         shaped,

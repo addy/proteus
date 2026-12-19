@@ -561,15 +561,31 @@ std::string fold_tool_output_text(std::string_view body, std::string_view header
 FoldResult fold_aged_tool_results(std::vector<Message>& messages,
                                   bool cache_cold,
                                   int turns_since_last_fold,
-                                  int total_requests) {
+                                  int total_requests,
+                                  size_t keep_recent,
+                                  int64_t min_context_tokens) {
     FoldResult res;
-    // Keep the last 4 tool messages completely untouched.
+    if (keep_recent == 0) keep_recent = 1;
+
+    // Gate on real context pressure so active investigations never suffer mid-turn amnesia
+    // or needless prefix-cache invalidation when context utilization is still low.
+    int64_t est_bytes = 0;
+    for (const auto& m : messages) {
+        est_bytes += static_cast<int64_t>(m.text.size() + m.thinking.size());
+        for (const auto& tc : m.tool_calls) est_bytes += static_cast<int64_t>(tc.args_json.size());
+        for (const auto& tr : m.tool_results) est_bytes += static_cast<int64_t>(tr.content.size());
+    }
+    int64_t est_tokens = est_bytes / 4;
+    int64_t threshold = cache_cold ? (min_context_tokens * 3 / 4) : min_context_tokens;
+    if (est_tokens < threshold) return res;
+
+    // Keep the last `keep_recent` tool messages completely untouched.
     std::vector<size_t> tool_msg_indices;
     for (size_t i = 0; i < messages.size(); ++i) {
         if (messages[i].role == Role::Tool) tool_msg_indices.push_back(i);
     }
-    if (tool_msg_indices.size() <= 4) return res;
-    size_t cutoff_msg = tool_msg_indices[tool_msg_indices.size() - 4];
+    if (tool_msg_indices.size() <= keep_recent) return res;
+    size_t cutoff_msg = tool_msg_indices[tool_msg_indices.size() - keep_recent];
 
     struct Candidate {
         size_t msg_idx = 0;
@@ -588,15 +604,13 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
             if (tr.content.size() < 1000) continue;
             if (tr.content.starts_with("[Folded ")) continue;
 
-            std::string folded;
-            if (tr.tool_name == "read") {
+            std::string folded = fold_tool_output_text(
+                tr.content,
+                "[Folded earlier " + tr.tool_name + " output (" +
+                    std::to_string(tr.content.size()) + " bytes)]");
+            if (folded.empty() && tr.tool_name == "read") {
                 folded = "[Folded earlier read result (" + std::to_string(tr.content.size()) +
                          " bytes); call `read` again if you need this file's contents]";
-            } else {
-                folded = fold_tool_output_text(
-                    tr.content,
-                    "[Folded earlier " + tr.tool_name + " output (" +
-                        std::to_string(tr.content.size()) + " bytes)]");
             }
             if (!folded.empty() && folded.size() + 200 < tr.content.size()) {
                 int64_t saved = static_cast<int64_t>((tr.content.size() - folded.size()) / 4);

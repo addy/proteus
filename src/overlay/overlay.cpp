@@ -360,6 +360,9 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
         if (yyjson_val* de = yyjson_obj_get(root, "default_effort"); yyjson_is_str(de)) {
             cfg.default_effort = yyjson_get_str(de);
         }
+        if (yyjson_val* mt = yyjson_obj_get(root, "max_turns"); yyjson_is_int(mt)) {
+            cfg.max_turns = static_cast<int>(yyjson_get_sint(mt));
+        }
         if (yyjson_val* providers = yyjson_obj_get(root, "providers"); yyjson_is_obj(providers)) {
             size_t idx = 0, max = 0;
             yyjson_val* key = nullptr;

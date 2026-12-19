@@ -38,11 +38,14 @@ struct FoldResult {
     int64_t tokens_saved = 0;
 };
 
-// Cache-aware aged tool-result folding (keeps last 4 turns intact; respects cache break-even).
+// Cache-aware aged tool-result folding (only triggers past min_context_tokens pressure,
+// keeping the last keep_recent tool turns completely intact).
 FoldResult fold_aged_tool_results(std::vector<Message>& messages,
                                   bool cache_cold,
                                   int turns_since_last_fold,
-                                  int total_requests);
+                                  int total_requests,
+                                  size_t keep_recent = 12,
+                                  int64_t min_context_tokens = 180000);
 
 // Fast lexical outline & symbol extraction for `read(outline=true)` / `read(symbol="...")`.
 std::string extract_file_outline(std::string_view path,

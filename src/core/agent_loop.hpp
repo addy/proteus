@@ -36,7 +36,7 @@ struct AgentConfig {
     std::map<std::string, std::string> extra_headers;
     std::string reasoning_effort;  // "", "off", "low", "medium", "high", "max"
     int max_tokens = 16384;
-    int max_turns = 25;
+    int max_turns = 0;  // <= 0 means unlimited (interactive default)
     int subagent_depth = 0;
     int max_subagent_depth = 2;
     std::vector<std::string> allowed_tools;   // empty => all tools enabled
