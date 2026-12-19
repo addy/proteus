@@ -16,8 +16,9 @@ namespace proteus::tui {
 
 namespace {
 
+// 2x4 (8-dot) Braille clockwise spinner frames
 constexpr const char* kSpinnerFrames[] = {
-    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
+    "⠋", "⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇"
 };
 constexpr size_t kSpinnerCount = sizeof(kSpinnerFrames) / sizeof(kSpinnerFrames[0]);
 
@@ -3502,8 +3503,7 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
                          make_style(theme_.accent, theme_.panel_bg, kAttrBold));
         }
         if (y < y_end - 1) {
-            static constexpr const char* kFrames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-            const char* sp = kFrames[spinner_tick_ % 10];
+            const char* sp = kSpinnerFrames[spinner_tick_ % kSpinnerCount];
             std::string status = mcp_auth_status_.empty() ? "Waiting for browser authorization…"
                                                           : mcp_auth_status_;
             int sw = buf.put_text(x, y, 3, std::string(sp) + " ",
