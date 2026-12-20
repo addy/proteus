@@ -1,0 +1,129 @@
+# CLI & Interactive TUI
+
+## Subcommands & Modes
+
+| Command | Purpose |
+|---|---|
+| `proteus [opts]` | Launch the interactive alternate-screen TUI (default on a TTY) |
+| `proteus --tui [opts]` | Explicitly launch the interactive TUI |
+| `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn (reads stdin when prompt is `-`) |
+| `proteus --chat [opts]` | Lightweight line-mode REPL |
+| `proteus --info` | Print platform, `/zip/` overlay, certs, `AGENTS.md`, skills, hooks, MCPs, and providers |
+| `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
+| `proteus --show-skill <name>` | Print a skill's metadata and full markdown body |
+| `proteus --sessions` | List saved SQLite sessions |
+| `proteus --audit <session_id>` | Inspect tool calls and nested Code Mode calls for a session |
+| `proteus --probe-https <url>` | Verify TLS connectivity using `mbedTLS` + CA bundle |
+| `proteus models [provider]` | Fetch and list available models from a provider's `/models` endpoint |
+| `proteus auth <copilot\|server>` | Run interactive authentication (or `auth logout <copilot\|server>`) |
+| `proteus mcp <subcmd>` | Manage MCP servers: `list`, `tools`, `resources`, `read-resource`, `prompts`, `call` |
+| `proteus pack [pack-opts] -o <out.com>` | Mint a customized standalone APE binary (see [Configuration](CONFIGURATION.md#custom-binaries-with-proteus-pack)) |
+
+> **macOS note:** When running the raw `.com` file directly under `zsh`, invoke `sh ./proteus.com --info` (or install the cached Mach-O loader via `make install`).
+
+## CLI Flags
+
+### Provider, Model & Reasoning
+
+| Flag | Description |
+|---|---|
+| `--provider <name>` | `anthropic`, `openai`, `openai-responses`, `gemini`, `bedrock-mantle`, or `copilot` |
+| `--model <id>` | Override the active model ID |
+| `--base-url <url>` | Override provider API base URL |
+| `--api-key <key>` | Provide an API key directly |
+| `--api-mode <mode>` | `auto`, `chat`, `responses`, or `anthropic` |
+| `--effort <level>` | Reasoning/thinking effort: `off`, `low`, `medium`, `high`, or `max` |
+| `--aws-profile <profile>` | AWS CLI/SSO profile for `bedrock-mantle` |
+| `--aws-region <region>` | AWS region for `bedrock-mantle` |
+| `--enterprise <domain>` | GitHub Enterprise domain for `copilot` |
+| `--header <Key:Value>` | Extra HTTP header sent on LLM requests (repeatable) |
+
+### Prompt, Loop & Sessions
+
+| Flag | Description |
+|---|---|
+| `--system <text>` | Override the system prompt |
+| `--append-system-prompt-file <path>` | Append file contents to the system prompt (repeatable) |
+| `--max-tokens <n>` | Override max output tokens |
+| `--max-turns <n>` | Cap agent loop turns (`0` = unlimited) |
+| `--context-window <n>` | Override model context window size in tokens |
+| `--auto-compact-percent <n>` | Auto-compaction threshold (`0–100`; `0` disables) |
+| `--no-meter` | Disable context window usage meter |
+| `--verify`, `--finish-gate` | Enable finish-gate verification before completing a turn |
+| `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt |
+| `-C, --cwd <dir>` | Change working directory before launching |
+| `--session <id>` / `--resume <id>` | Resume an existing SQLite session |
+| `--session-id <id>` | Start or resume a session with an explicit ID |
+| `--db <path>` | Override SQLite database path (default: `~/.proteus/state.db`) |
+
+### Tools, Safety, Output & TLS
+
+| Flag | Description |
+|---|---|
+| `--mode <auto\|ask\|yolo>` | Approval mode (default: `auto`) |
+| `--yolo` | Alias for `--mode yolo` (explicit `deny` rules and deny hooks still block) |
+| `--sandbox` | Enable opt-in OS sandbox (`pledge`/`unveil` on Linux/OpenBSD) |
+| `--mcp-config <path>` | Load an additional `mcp.json` file |
+| `--strict-mcp-config` | Load only `--mcp-config` (ignore `/zip/`, user, and project `mcp.json`) |
+| `--hooks-config <path>` | Load an explicit `hooks.json` file (repeatable) |
+| `--disable-tool <name>` | Disable a built-in tool such as `subagent` (repeatable) |
+| `--no-tools` / `--no-mcp` | Disable all tools or skip MCP connections |
+| `--no-feedback` | Disable post-edit syntax checks, read ledger & folding (overwrite guard stays on) |
+| `--no-instructions` | Disable `AGENTS.md` / `CLAUDE.md` discovery |
+| `--ca-bundle <path>` | Override CA bundle (default: `/zip/certs/cacert.pem`) |
+| `--insecure` | Skip TLS certificate verification (local dev only) |
+| `--output-format <text\|jsonl>` | Output format for `--print` |
+| `--show-reasoning` | Stream reasoning/thinking deltas to stderr |
+| `--version` | Print version and exit |
+
+## Interactive TUI
+
+Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. It inherits your terminal's native palette by default and can be customized via `themes/default.json`.
+
+- **Inline docks (no blocking modals):** Permission approvals, MCP forms, and `/model` · `/provider` · `/effort` · `/mode` · `/mcp` pickers dock cleanly in place of the composer so the transcript remains scrollable above.
+- **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work.
+- **Below-the-prompt background tray (`Ctrl+T`):** Summarizes active and recent background shells, async subagents, and reactive watchers.
+- **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
+- **Queue & steer while streaming:** Press `Enter` while a response streams to queue a follow-up, or `Ctrl+S` to interrupt and steer immediately.
+
+### Keybindings
+
+| Key / Input | Action |
+|---|---|
+| `Enter` | Send prompt (or queue follow-up while streaming) |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in multi-line composer |
+| `Ctrl+S` *(while streaming)* | Interrupt current turn and steer with queued/typed prompt |
+| `↑` *(empty composer, queue active)* | Recall last queued message back into composer |
+| `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
+| `@` | Workspace `@file` autocomplete |
+| `Ctrl+O` or click tool row | Expand / collapse tool outputs, diffs, Code Mode scripts, and thoughts |
+| `Ctrl+B` | Toggle right context sidebar |
+| `Ctrl+T` or click task row | Expand / collapse below-the-prompt background task tray (`/tasks`) |
+| `Ctrl+G` | Toggle / expand above-the-prompt live step checklist (`/steps`) |
+| `Ctrl+L` | Force full screen repaint |
+| Mouse wheel / `PgUp` / `PgDn` / `Alt+↑/↓` | Scroll transcript (works while docks are open) |
+| `1`–`4` / `y` `s` `a` `n` / `↑↓` `Enter` | Answer inline approval dock (`4` denies with feedback message) |
+| `Esc` / `Ctrl+C` | Dismiss dock/modal, cancel active turn, or exit |
+
+Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` accepts, `Ctrl+D` declines, and `Esc` cancels.
+
+### Slash Commands
+
+| Command | Action |
+|---|---|
+| `/model [id]` | Switch active LLM model (fetches provider `/models`) |
+| `/provider [name]` | Switch LLM provider |
+| `/effort [level]` | Set reasoning effort (`default`, `off`, `low`, `medium`, `high`, `max`) |
+| `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
+| `/tasks` *(alias `/bg`)* | Inspect background agents, shells & watchers |
+| `/steps` | Toggle or clear the above-the-prompt live step checklist |
+| `/compact` | Summarize older turns (fires `PreCompact` hooks) |
+| `/sessions` | Resume or switch SQLite session |
+| `/new` | Start a new SQLite session |
+| `/sidebar` | Toggle right context sidebar |
+| `/expand` | Expand / collapse all tool and reasoning rows |
+| `/skills` | List discovered skills across `/zip/`, user, and project |
+| `/hooks` | List active JS/TS plugins and shell hooks |
+| `/mcp` | Manage MCP servers (`/mcp`, `/mcp auth <name>`, `/mcp reconnect`) |
+| `/clear` | Clear visible transcript view |
+| `/exit` | Exit Proteus cleanly |

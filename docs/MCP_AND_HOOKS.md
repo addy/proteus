@@ -1,0 +1,113 @@
+# MCP, Hooks & Skills
+
+## MCP Configuration (`mcp.json`)
+
+Configure MCP servers in `~/.proteus/mcp.json`, `./.proteus/mcp.json`, `/zip/mcp.json`, or via `--mcp-config <path>` (use `--strict-mcp-config` to ignore all other layers):
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_TOKEN": "${GITHUB_TOKEN}" },
+      "expose": "codemode"
+    },
+    "docs": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "X-Team": "platform" },
+      "expose": "codemode"
+    }
+  }
+}
+```
+
+### Server Options
+
+| Field | Transport | Description |
+|---|---|---|
+| `command`, `args`, `env` | `stdio` | Child process JSON-RPC over newline-delimited stdin/stdout |
+| `url`, `headers` | `Streamable HTTP` | HTTP POST JSON-RPC with SSE response streaming and `Mcp-Session-Id` tracking |
+| `expose` | Both | `"codemode"` *(default)*, `"direct"`, or `"both"` |
+| `disabled` | Both | Set `true` in a higher overlay layer to disable a baked-in server |
+| `oauth` | `Streamable HTTP` | Optional OAuth 2.1 overrides |
+
+### Tool Exposure
+
+- `"codemode"` *(default)*: Only server summaries appear in the system prompt; the model discovers exact TypeScript signatures via `tool_search` and invokes them inside `code_exec` as `mcp.<server>.<tool>(args)`.
+- `"direct"`: Injects the server's tool schemas directly into the LLM request.
+- `"both"`: Exposes tools both directly and inside Code Mode.
+
+### OAuth 2.1 (DCR + PKCE S256)
+
+Remote Streamable HTTP servers returning `401 Unauthorized` trigger discovery (`/.well-known/oauth-protected-resource` → `/.well-known/oauth-authorization-server`), Dynamic Client Registration (RFC 7591), PKCE S256 with a local loopback callback listener, and token persistence in SQLite (`0600`). Trigger or manage auth via:
+
+- CLI: `proteus auth <server>` / `proteus auth logout <server>`
+- TUI: `/mcp`, `/mcp auth <name>`, `/mcp reconnect`
+
+### Resources, Prompts & Server-Initiated Requests
+
+- **Resources:** `resources/list` and `resources/read` via `mcp.readResource(...)` in Code Mode and CLI `proteus mcp resources` / `read-resource`.
+- **Prompts:** `prompts/list` and `prompts/get` via `proteus mcp prompts`.
+- **`sampling/createMessage`:** Gated by permissions and the `McpSampling` hook; shows server, prompt preview, requested model preferences, and token cap before dispatching to the active LLM provider.
+- **`elicitation/create`:** Renders a dynamic interactive form inside the TUI (string, number, boolean, enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook.
+
+## Lifecycle Hooks & Plugins
+
+Proteus supports two hook engines executed across project → user → `/zip/` layers.
+
+### Supported Hook Events
+
+`SessionStart`, `SessionEnd`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`, `SubagentEnd`, `BackgroundEvent`.
+
+### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)
+
+Plugins load into a dedicated QuickJS-NG runtime (separate from ephemeral `code_exec` sandboxes):
+
+```ts
+export default function (agent) {
+  agent.setStatusSlot("policy", "Policy: active");
+
+  agent.on("PreToolUse", async (ctx) => {
+    if (ctx.tool === "shell" && String(ctx.input?.command || "").includes("deploy")) {
+      return { decision: "ask", reason: "Confirm deploy command" };
+    }
+  });
+
+  agent.registerCommand("hello-plugin", "Show a plugin notice", async (ui) => {
+    ui.notify("Plugin is active");
+  });
+}
+```
+
+Plugins can:
+
+- Intercept hooks and return decisions (`allow`, `ask`, `deny`) or mutate payloads (`updatedInput`, `updatedOutput`).
+- Register custom tools (available to both LLM tool calls and Code Mode).
+- Register custom slash commands and status-bar/sidebar slots.
+
+### 2. External Shell JSON Hooks (`hooks.json`)
+
+External hooks receive event JSON on `stdin` and return JSON decisions on `stdout`. Exit code `2` blocks the action using `stderr` as the reason.
+
+- Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
+- Supports `"timeoutMs"` and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing).
+- Load extra files explicitly with `--hooks-config <path>` (repeatable).
+
+## Skills (`SKILL.md`)
+
+Place skills at `skills/<name>/SKILL.md` in any overlay layer (`./.proteus/`, `~/.proteus/`, or `/zip/`). Skills use YAML frontmatter followed by a Markdown body:
+
+```markdown
+---
+name: my-skill
+description: Short summary shown during discovery.
+version: 0.1.0
+---
+
+# My Skill
+
+Instructions and workflow guidance for the agent.
+```
+
+Companion files inside `skills/<name>/` remain readable by the agent at their resolved path (including `/zip/skills/<name>/...` when bundled with `proteus pack`). Inspect discovered skills with `proteus --skills`, `proteus --show-skill <name>`, or `/skills` in the TUI.

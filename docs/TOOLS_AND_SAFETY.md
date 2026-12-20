@@ -1,0 +1,72 @@
+# Tools, Code Mode & Safety
+
+## Built-In Tools
+
+All file and search tools are implemented in pure C++ with zero external dependencies on `rg`, `fd`, `sed`, or `jq`.
+
+| Tool | Purpose |
+|---|---|
+| `read` | Line-ranged reads (`offset`/`limit`), lexical declaration index (`outline: true`), declaration extraction (`symbol: "Name"`), and `/zip/` access |
+| `write` | Atomic create/overwrite via temp file + `rename()`, with parent directory creation |
+| `edit` | Exact-target replacement or atomic `edits[]` batch with unified diff previews |
+| `glob` | Recursive workspace walk honoring `.gitignore` (skips `lstat()` when `d_type` is populated) |
+| `grep` | Literal (`memmem()` whole-file pre-filter) and regex (`libregexp`) search honoring `.gitignore` |
+| `shell` | Non-interactive piped subprocess (`posix_spawn`) with timeouts, cancellation, and `background: true` handles (`shell_status`, `shell_output`, `shell_kill`) |
+| `web_fetch` | HTTPS GET via embedded `mbedTLS` with readable text extraction and byte cap |
+| `update_steps` | Updates the live step checklist strip displayed above the TUI prompt (`Ctrl+G`) |
+| `subagent` | Spawns an isolated in-process child agent loop (supports `background: true` and optional git `worktree: true`) |
+| `watch` | Creates local reactive watchers (`output`, `exit`, `file`, `timer`) |
+| `bg_list`, `bg_inspect`, `bg_wait`, `bg_cancel` | Inspect, synchronize on, or cancel background shells, async subagents, and watchers |
+| `tool_search` | Searches built-in, plugin, and MCP tools and returns compact TypeScript declarations |
+| `code_exec` | Runs JavaScript/TypeScript inside an ephemeral QuickJS-NG sandbox |
+
+## Edit Integrity & Harness Feedback
+
+- **Parallel read batching:** Up to **4 consecutive pre-allowed `read` calls** execute concurrently with pre/post `FileStamp` tear detection while preserving output order.
+- **Write-before-read guard:** `write` refuses to overwrite a non-empty existing file unless the model has read its current contents (and requires re-reading after `/compact` or external modifications).
+- **Repeated-read dedup & stale-read notes:** Re-reading an unchanged line range returns a concise dedup notice (requesting twice in a row returns full content). External changes to previously read files trigger a stale-read warning before the next turn.
+- **Parse-only post-edit syntax checks:** After `edit` or `write`, Proteus checks JSON (`yyjson`), Python (`py_compile`), shell (`sh -n`), JavaScript (`node --check`), Ruby (`ruby -c`), PHP (`php -l`), or C/C++ (`-fsyntax-only` using `compile_commands.json`). Notes are emitted **only on failure or when clearing a prior failure**.
+- **Output cleaning, spill logs & folding:** Shell output strips ANSI/CSI/OSC sequences, resolves `\r` redraws, collapses 3+ identical lines, and spills outputs over 10 KB to a session-private log file while keeping head, error/warning/test lines, and tail. Older verbose tool outputs (> 4 turns old) fold using cache-aware thresholds.
+- **Anti-spoofing tags:** Harness notes and `AGENTS.md` injections use a random per-session nonce (`<proteus-note TAG>`); matching tags inside untrusted file/command output are stripped.
+- Pass `--no-feedback` to disable syntax checks, read ledger notes, and result folding (overwrite protection stays active).
+
+## Background Work & Reactive Watchers
+
+Proteus unifies background shells, async subagents, and watchers under a single tracker (`BgTracker`), surfaced in the TUI tray below the prompt (`Ctrl+T` / `/tasks`):
+
+- **Background shells:** `shell(background=true)` returns a task handle immediately and pushes a completion notification automatically.
+- **Async subagents:** `subagent(background=true)` runs a child `AgentLoop` on a worker thread with its own child `session_id` in SQLite. Pass `worktree: true` to isolate edits inside a temporary git worktree (removed after completion unless `keep_worktree: true`).
+- **Watchers (`watch`):**
+  - `output` — regex/substring match on a background shell or subagent output stream.
+  - `exit` — fires when a tracked task ID or OS PID exits.
+  - `file` — watches a file or directory (with optional glob) for create/modify/delete changes.
+  - `timer` — one-shot or repeating interval timer (`delay_ms`, `interval_ms`, `max_triggers`).
+
+All completion and watcher events push notifications reactively — no `sleep` polling loops needed.
+
+## Code Mode (`tool_search` + `code_exec`)
+
+Instead of injecting every MCP tool schema into the LLM prompt, Proteus exposes `tool_search` (compact TypeScript call signatures) and `code_exec` (executes TypeScript/JavaScript inside a fresh ephemeral **QuickJS-NG** sandbox per call):
+
+- **TypeScript type stripping:** Built-in newline-preserving stripper handles interfaces, type aliases, parameter/return/catch annotations, generics, and `as` casts so line numbers stay accurate.
+- **Hard isolation:** Fresh `JSRuntime` per call with no `os`/`std`/filesystem/network globals, 64 MiB memory cap, 1 MiB stack cap, and interrupt-driven timeout enforcement (default 30s, max 120s).
+- **Bindings:** `await tools.<name>(args)`, `await mcp.<server>.<tool>(args)`, `await mcp.readResource(...)`, and SQLite-backed `session.state.{get,set,del,keys}`.
+- **Full governance:** Every nested `tools.*` / `mcp.*` call passes through `PreToolUse` hooks, `PermissionEngine`, and SQLite `tool_audit` (linked via `parent_call_id`).
+
+## Approvals, Permissions & Safety
+
+Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
+
+| Mode | Behavior |
+|---|---|
+| `auto` *(default)* | Allows workspace reads (`read`, `glob`, `grep`) and verified read-only shell pipelines; prompts on edits/writes, mutating commands, `code_exec`, and MCP calls |
+| `ask` | Prompts before every shell command, write/edit, `code_exec`, and MCP call |
+| `yolo` | Auto-approves `Ask` rules (explicit `Deny` rules like `rm -rf /*` and deny hooks still block) |
+
+### Safety Controls
+
+- **Rule evaluation order:** `deny` → `allow` → `ask` (TUI inline dock; fail-closed in headless mode unless pre-approved or `--yolo`). Approval scopes: *Allow Once*, *Allow for Session*, *Always Allow* (persisted in SQLite), or *Deny* (with optional feedback text to the model).
+- **Quote-aware read-only shell analyzer:** Splits unquoted `|`, `||`, `&&`, `;`, and newlines; rejects variable/command substitution (`$`, `` ` ``), subshells, redirections (except `2>&1` and `>/dev/null`), sensitive paths (`.env`, `.ssh`, `.aws`, private keys), and dangerous flags (`find -exec/-delete`, `sort -o`, `rg --pre`, `sed -i`, `git -c`, non-readonly `git` subcommands).
+- **Sanitized inline approval docks:** Escapes C0/C1 control codes and Unicode bidi/zero-width overrides, shows colored unified diffs, and enforces a 250 ms accidental-Enter guard.
+- **Child environment scrubbing:** Shell commands and stdio MCP servers automatically strip LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, etc.). Set `PROTEUS_PASS_KEYS=VAR1,VAR2` to explicitly forward specific variables, or declare per-server `env` in `mcp.json`.
+- **Opt-in OS sandbox (`--sandbox`):** Invokes Cosmopolitan `pledge`/`unveil` on Linux (Landlock/seccomp) and OpenBSD. On Windows and macOS, Proteus enforces the permission engine + QuickJS sandbox and indicates rules-only mode.
