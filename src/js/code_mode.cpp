@@ -2,7 +2,7 @@
 
 #include "js/ts_stripper.hpp"
 #include "quickjs.h"
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <cstdio>

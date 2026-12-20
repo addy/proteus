@@ -1,7 +1,7 @@
 #include "mcp/oauth.hpp"
 
 #include "mbedtls/sha256.h"
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -201,31 +201,6 @@ static std::string origin_of(const ParsedUrl& u) {
     return out;
 }
 
-static std::string json_str(yyjson_val* obj, const char* key) {
-    if (!obj) return "";
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_str(v) ? yyjson_get_str(v) : "";
-}
-
-static int64_t json_i64(yyjson_val* obj, const char* key) {
-    if (!obj) return 0;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
-    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
-    return 0;
-}
-
-static std::string serialize_mut(yyjson_mut_doc* doc) {
-    size_t len = 0;
-    char* raw = yyjson_mut_write(doc, 0, &len);
-    std::string out;
-    if (raw) {
-        out.assign(raw, len);
-        std::free(raw);
-    }
-    return out;
-}
-
 static std::map<std::string, std::string> parse_query_params(std::string_view target) {
     std::map<std::string, std::string> params;
     size_t q = target.find('?');
@@ -254,12 +229,6 @@ static std::string path_only_of(const ParsedUrl& u) {
     if (q != std::string::npos) p.resize(q);
     while (p.size() > 1 && p.back() == '/') p.pop_back();
     return p;
-}
-
-static bool json_bool(yyjson_val* obj, const char* key, bool def = false) {
-    if (!obj) return def;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_bool(v) ? yyjson_get_bool(v) : def;
 }
 
 static void push_unique(std::vector<std::string>& vec, const std::string& val) {
@@ -629,7 +598,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
             if (to_lower(k) != "authorization") probe.headers.emplace_back(k, v);
         }
         probe.body =
-            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":"0.5.0"}}})";
+            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":"0.5.1"}}})";
         auto presp = http_.request(probe);
         if (presp.ok() && presp.value->meta.status_code == 401) {
             effective_www_auth = presp.value->meta.get_header("www-authenticate");

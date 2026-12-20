@@ -1,7 +1,7 @@
 #include "core/agent_loop.hpp"
 #include "llm/provider_auth.hpp"
 
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,25 +22,11 @@ namespace proteus {
 
 namespace {
 
-static std::string j_str(yyjson_val* obj, const char* key) {
-    if (!obj) return "";
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_str(v) ? yyjson_get_str(v) : "";
-}
-
-static int64_t j_i64(yyjson_val* obj, const char* key, int64_t def = 0) {
-    if (!obj) return def;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
-    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
-    return def;
-}
-
-static bool j_bool(yyjson_val* obj, const char* key) {
-    if (!obj) return false;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_bool(v) ? yyjson_get_bool(v) : false;
-}
+#ifndef j_str
+#define j_str  proteus::json_str
+#define j_i64  proteus::json_i64
+#define j_bool proteus::json_bool
+#endif
 
 static std::string role_to_str(Role r) {
     switch (r) {
@@ -49,17 +35,6 @@ static std::string role_to_str(Role r) {
         case Role::Tool:      return "tool";
     }
     return "user";
-}
-
-static std::string serialize_mut(yyjson_mut_doc* doc) {
-    size_t len = 0;
-    char* raw = yyjson_mut_write(doc, 0, &len);
-    std::string out;
-    if (raw) {
-        out.assign(raw, len);
-        std::free(raw);
-    }
-    return out;
 }
 
 static std::string make_hook_payload(const std::string& session_id,

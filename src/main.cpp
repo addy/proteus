@@ -24,9 +24,43 @@
 #include <unistd.h>
 #include <vector>
 
+// Release builds compile with -fno-exceptions -fno-rtti; prevent Cosmopolitan's
+// libcxx/libcxxabi from pulling ~260 KB of Itanium C++ demangler + DWARF unwinder.
+#if defined(__COSMOPOLITAN__) && defined(NDEBUG)
+extern "C" {
+int __demangle(char*, const char*, size_t) noexcept { return -1; }
+char* __cxa_demangle(const char*, char*, size_t*, int* status) {
+    if (status) *status = -1;
+    return nullptr;
+}
+int __gxx_personality_v0() { _Exit(134); }
+void* __cxa_allocate_exception(size_t) { _Exit(134); }
+void __cxa_free_exception(void*) {}
+[[noreturn]] void __cxa_throw(void*, void*, void (*)(void*)) { _Exit(134); }
+void* __cxa_begin_catch(void*) { _Exit(134); }
+void __cxa_end_catch() {}
+void __cxa_rethrow() { _Exit(134); }
+void* __cxa_init_primary_exception(void*, void*, void (*)(void*)) { _Exit(134); }
+void* __cxa_current_primary_exception() { return nullptr; }
+void __cxa_increment_exception_refcount(void*) {}
+void __cxa_decrement_exception_refcount(void*) {}
+void __cxa_rethrow_primary_exception(void*) { _Exit(134); }
+bool __cxa_uncaught_exception() { return false; }
+int __cxa_uncaught_exceptions() { return 0; }
+void _Unwind_Resume(void*) { _Exit(134); }
+}  // extern "C"
+namespace std {
+[[noreturn]] void terminate() noexcept { _Exit(134); }
+terminate_handler get_terminate() noexcept { return nullptr; }
+terminate_handler set_terminate(terminate_handler) noexcept { return nullptr; }
+new_handler get_new_handler() noexcept { return nullptr; }
+new_handler set_new_handler(new_handler) noexcept { return nullptr; }
+}  // namespace std
+#endif
+
 namespace {
 
-constexpr const char* kVersion = "0.5.0";
+constexpr const char* kVersion = "0.5.1";
 
 std::string get_cwd_str() {
     char buf[4096]{};

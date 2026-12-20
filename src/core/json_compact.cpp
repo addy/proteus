@@ -1,0 +1,120 @@
+#include "yyjson.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+
+namespace proteus {
+
+std::string json_str(yyjson_val* obj, const char* key) {
+    if (!obj) return "";
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    return yyjson_is_str(v) ? yyjson_get_str(v) : "";
+}
+
+int64_t json_i64(yyjson_val* obj, const char* key, int64_t def) {
+    if (!obj) return def;
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
+    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
+    if (yyjson_is_real(v)) return static_cast<int64_t>(yyjson_get_real(v));
+    return def;
+}
+
+bool json_bool(yyjson_val* obj, const char* key, bool def) {
+    if (!obj) return def;
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    return yyjson_is_bool(v) ? yyjson_get_bool(v) : def;
+}
+
+std::string serialize_mut(yyjson_mut_doc* doc) {
+    size_t len = 0;
+    char* raw = yyjson_mut_write(doc, 0, &len);
+    std::string out;
+    if (raw) {
+        out.assign(raw, len);
+        std::free(raw);
+    }
+    return out;
+}
+
+}  // namespace proteus
+
+extern "C" {
+
+yyjson_val* proteus_yyjson_obj_get(const yyjson_val* obj, const char* key) {
+    return yyjson_obj_get(obj, key);
+}
+
+yyjson_mut_val* proteus_yyjson_mut_obj_get(const yyjson_mut_val* obj, const char* key) {
+    return yyjson_mut_obj_get(obj, key);
+}
+
+yyjson_mut_val* proteus_yyjson_mut_obj(yyjson_mut_doc* doc) {
+    return yyjson_mut_obj(doc);
+}
+
+yyjson_mut_val* proteus_yyjson_mut_arr(yyjson_mut_doc* doc) {
+    return yyjson_mut_arr(doc);
+}
+
+bool proteus_yyjson_mut_arr_append(yyjson_mut_val* arr, yyjson_mut_val* val) {
+    return yyjson_mut_arr_append(arr, val);
+}
+
+bool proteus_yyjson_mut_arr_add_str(yyjson_mut_doc* doc, yyjson_mut_val* arr, const char* val) {
+    return yyjson_mut_arr_add_str(doc, arr, val);
+}
+
+bool proteus_yyjson_mut_obj_add_null(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key) {
+    return yyjson_mut_obj_add_null(doc, obj, key);
+}
+
+bool proteus_yyjson_mut_obj_add_bool(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, bool val) {
+    return yyjson_mut_obj_add_bool(doc, obj, key, val);
+}
+
+bool proteus_yyjson_mut_obj_add_sint(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, int64_t val) {
+    return yyjson_mut_obj_add_sint(doc, obj, key, val);
+}
+
+bool proteus_yyjson_mut_obj_add_int(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, int64_t val) {
+    return yyjson_mut_obj_add_int(doc, obj, key, val);
+}
+
+bool proteus_yyjson_mut_obj_add_real(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, double val) {
+    return yyjson_mut_obj_add_real(doc, obj, key, val);
+}
+
+bool proteus_yyjson_mut_obj_add_str(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, const char* val) {
+    return yyjson_mut_obj_add_str(doc, obj, key, val);
+}
+
+bool proteus_yyjson_mut_obj_add_strcpy(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, const char* val) {
+    return yyjson_mut_obj_add_strcpy(doc, obj, key, val);
+}
+
+bool proteus_yyjson_mut_obj_add_val(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, yyjson_mut_val* val) {
+    return yyjson_mut_obj_add_val(doc, obj, key, val);
+}
+
+yyjson_mut_val* proteus_yyjson_mut_obj_remove_str(yyjson_mut_val* obj, const char* key) {
+    return yyjson_mut_obj_remove_str(obj, key);
+}
+
+char* proteus_yyjson_val_write(const yyjson_val* val, yyjson_write_flag flg, size_t* len) {
+    if (!val) return nullptr;
+    yyjson_mut_doc* md = yyjson_mut_doc_new(nullptr);
+    if (!md) return nullptr;
+    yyjson_mut_val* mv = yyjson_val_mut_copy(md, val);
+    if (!mv) {
+        yyjson_mut_doc_free(md);
+        return nullptr;
+    }
+    yyjson_mut_doc_set_root(md, mv);
+    char* out = yyjson_mut_write(md, flg, len);
+    yyjson_mut_doc_free(md);
+    return out;
+}
+
+}  // extern "C"

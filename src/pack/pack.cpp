@@ -42,7 +42,7 @@ void collect_dir_files(const std::string& abs_dir,
         names.push_back(std::move(fn));
     }
     closedir(d);
-    std::sort(names.begin(), names.end());
+    sort_strings(names);
 
     for (const auto& fn : names) {
         std::string full = join_path(abs_dir, fn);

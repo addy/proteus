@@ -4,7 +4,7 @@
 #include "quickjs.h"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -202,7 +202,7 @@ void apply_hook_decision_json(const std::string& json, HookOutcome& out) {
     yyjson_doc_free(doc);
 }
 
-bool is_windows_host() {
+bool hooks_is_windows_host() {
 #ifdef __COSMOPOLITAN__
     return IsWindows();
 #elif defined(_WIN32)
@@ -618,7 +618,7 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
             }
         }
         closedir(dir);
-        std::sort(files.begin(), files.end());
+        sort_strings(files);
 
         for (const auto& fn : files) {
             std::string full = join_path(hdir, fn);
@@ -652,7 +652,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     }
 
     std::vector<std::string> argv_s;
-    if (is_windows_host()) {
+    if (hooks_is_windows_host()) {
         argv_s = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", spec.command};
     } else {
         argv_s = {"/bin/sh", "-c", spec.command};

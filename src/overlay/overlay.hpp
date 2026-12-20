@@ -74,6 +74,9 @@ struct AppConfig {
 
 PlatformInfo get_platform_info();
 
+// Out-of-line string-vector sort helper to avoid duplicating libc++ introsort across TUs.
+void sort_strings(std::vector<std::string>& v);
+
 // Parses a SKILL.md string (YAML frontmatter delimited by --- + markdown body).
 Result<Skill> parse_skill_markdown(std::string_view content,
                                    std::string_view fallback_name,

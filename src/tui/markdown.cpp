@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
-#include <unordered_set>
+#include <cstddef>
 
 namespace proteus::tui {
 
@@ -26,9 +26,49 @@ std::string to_lower_ascii(std::string_view s) {
     return out;
 }
 
+bool contains_sorted(const std::string_view* arr, size_t n, std::string_view word) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int cmp = arr[mid].compare(word);
+        if (cmp == 0) return true;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return false;
+}
+
+bool contains_sorted_icase(const std::string_view* arr, size_t n, std::string_view word) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        std::string_view a = arr[mid];
+        size_t min_len = a.size() < word.size() ? a.size() : word.size();
+        int cmp = 0;
+        for (size_t i = 0; i < min_len; ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(word[i])));
+            if (ca != cb) {
+                cmp = ca < cb ? -1 : 1;
+                break;
+            }
+        }
+        if (cmp == 0 && a.size() != word.size()) cmp = a.size() < word.size() ? -1 : 1;
+        if (cmp == 0) return true;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return false;
+}
+
+template <size_t N>
+bool in_table(const std::string_view (&arr)[N], std::string_view word) {
+    return contains_sorted(arr, N, word);
+}
+
 bool is_keyword(std::string_view lang, std::string_view word) {
     if (lang == "cpp") {
-        static const std::unordered_set<std::string_view> k = {
+        static constexpr std::string_view k[] = {
             "auto", "break", "case", "catch", "class", "const", "constexpr", "continue",
             "default", "delete", "do", "else", "enum", "explicit", "extern", "false",
             "for", "friend", "if", "inline", "mutable", "namespace", "new", "noexcept",
@@ -36,10 +76,10 @@ bool is_keyword(std::string_view lang, std::string_view word) {
             "sizeof", "static", "struct", "switch", "template", "this", "throw", "true",
             "try", "typedef", "typename", "union", "using", "virtual", "volatile", "while",
         };
-        return k.count(word) > 0;
+        return in_table(k, word);
     }
     if (lang == "ts") {
-        static const std::unordered_set<std::string_view> k = {
+        static constexpr std::string_view k[] = {
             "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
             "default", "delete", "do", "else", "enum", "export", "extends", "false",
             "finally", "for", "from", "function", "if", "implements", "import", "in",
@@ -47,51 +87,50 @@ bool is_keyword(std::string_view lang, std::string_view word) {
             "public", "readonly", "return", "static", "super", "switch", "this", "throw",
             "true", "try", "type", "typeof", "undefined", "var", "void", "while", "yield",
         };
-        return k.count(word) > 0;
+        return in_table(k, word);
     }
     if (lang == "py") {
-        static const std::unordered_set<std::string_view> k = {
-            "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
-            "del", "elif", "else", "except", "False", "finally", "for", "from", "global",
-            "if", "import", "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass",
-            "raise", "return", "True", "try", "while", "with", "yield",
+        static constexpr std::string_view k[] = {
+            "False", "None", "True", "and", "as", "assert", "async", "await", "break",
+            "class", "continue", "def", "del", "elif", "else", "except", "finally", "for",
+            "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not",
+            "or", "pass", "raise", "return", "try", "while", "with", "yield",
         };
-        return k.count(word) > 0;
+        return in_table(k, word);
     }
     if (lang == "sh") {
-        static const std::unordered_set<std::string_view> k = {
+        static constexpr std::string_view k[] = {
             "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function",
             "if", "in", "local", "return", "set", "then", "unset", "until", "while",
         };
-        return k.count(word) > 0;
+        return in_table(k, word);
     }
     if (lang == "sql") {
-        std::string lo = to_lower_ascii(word);
-        static const std::unordered_set<std::string> k = {
+        static constexpr std::string_view k[] = {
             "and", "as", "by", "create", "delete", "desc", "distinct", "drop", "from",
             "group", "having", "in", "index", "inner", "insert", "into", "is", "join",
             "left", "limit", "not", "null", "on", "or", "order", "primary", "select",
             "set", "table", "unique", "update", "values", "where",
         };
-        return k.count(lo) > 0;
+        return contains_sorted_icase(k, sizeof(k) / sizeof(k[0]), word);
     }
     if (lang == "rs") {
-        static const std::unordered_set<std::string_view> k = {
-            "as", "async", "await", "break", "const", "continue", "crate", "else", "enum",
-            "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match",
-            "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static",
+        static constexpr std::string_view k[] = {
+            "Self", "as", "async", "await", "break", "const", "continue", "crate", "else",
+            "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop",
+            "match", "mod", "move", "mut", "pub", "ref", "return", "self", "static",
             "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
         };
-        return k.count(word) > 0;
+        return in_table(k, word);
     }
     if (lang == "go") {
-        static const std::unordered_set<std::string_view> k = {
+        static constexpr std::string_view k[] = {
             "break", "case", "chan", "const", "continue", "default", "defer", "else",
             "fallthrough", "false", "for", "func", "go", "goto", "if", "import", "interface",
             "map", "nil", "package", "range", "return", "select", "struct", "switch", "true",
             "type", "var",
         };
-        return k.count(word) > 0;
+        return in_table(k, word);
     }
     if (lang == "json") {
         return word == "true" || word == "false" || word == "null";
@@ -101,33 +140,33 @@ bool is_keyword(std::string_view lang, std::string_view word) {
 
 bool is_builtin_type(std::string_view lang, std::string_view word) {
     if (lang == "cpp") {
-        static const std::unordered_set<std::string_view> t = {
-            "bool", "char", "double", "float", "int", "int8_t", "int16_t", "int32_t",
-            "int64_t", "long", "short", "size_t", "ssize_t", "std", "string", "string_view",
-            "uint8_t", "uint16_t", "uint32_t", "uint64_t", "unsigned", "vector", "void",
+        static constexpr std::string_view t[] = {
+            "bool", "char", "double", "float", "int", "int16_t", "int32_t", "int64_t",
+            "int8_t", "long", "short", "size_t", "ssize_t", "std", "string", "string_view",
+            "uint16_t", "uint32_t", "uint64_t", "uint8_t", "unsigned", "vector", "void",
         };
-        return t.count(word) > 0;
+        return in_table(t, word);
     }
     if (lang == "ts") {
-        static const std::unordered_set<std::string_view> t = {
-            "any", "boolean", "never", "number", "object", "Promise", "Record", "string",
-            "symbol", "unknown", "Array", "Map", "Set",
+        static constexpr std::string_view t[] = {
+            "Array", "Map", "Promise", "Record", "Set", "any", "boolean", "never",
+            "number", "object", "string", "symbol", "unknown",
         };
-        return t.count(word) > 0;
+        return in_table(t, word);
     }
     if (lang == "rs") {
-        static const std::unordered_set<std::string_view> t = {
-            "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "isize", "Option",
-            "Result", "str", "String", "u8", "u16", "u32", "u64", "usize", "Vec",
+        static constexpr std::string_view t[] = {
+            "Option", "Result", "String", "Vec", "bool", "char", "f32", "f64", "i16",
+            "i32", "i64", "i8", "isize", "str", "u16", "u32", "u64", "u8", "usize",
         };
-        return t.count(word) > 0;
+        return in_table(t, word);
     }
     if (lang == "go") {
-        static const std::unordered_set<std::string_view> t = {
+        static constexpr std::string_view t[] = {
             "any", "bool", "byte", "error", "float32", "float64", "int", "int32", "int64",
             "rune", "string", "uint", "uint32", "uint64",
         };
-        return t.count(word) > 0;
+        return in_table(t, word);
     }
     return false;
 }

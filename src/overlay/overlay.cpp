@@ -1,6 +1,6 @@
 #include "overlay/overlay.hpp"
 
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -24,6 +24,10 @@ const char* layer_name(Layer layer) {
         case Layer::Explicit: return "explicit";
     }
     return "unknown";
+}
+
+void sort_strings(std::vector<std::string>& v) {
+    std::sort(v.begin(), v.end());
 }
 
 static bool path_exists_file(const std::string& path) {
@@ -324,7 +328,7 @@ void OverlayFS::scan_skills_in_layer(const std::string& root,
                 parsed.value->companion_files.push_back(std::move(sname));
             }
             closedir(sdir);
-            std::sort(parsed.value->companion_files.begin(), parsed.value->companion_files.end());
+            sort_strings(parsed.value->companion_files);
         }
 
         // Higher layers overwrite lower layers by canonical skill name.

@@ -3,7 +3,7 @@
 
 extern "C" {
 #include "grapheme.h"
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 }
 
 #include <algorithm>
@@ -803,8 +803,17 @@ void InputParser::feed(std::string_view bytes, std::vector<InputEvent>& out) {
 
                 // SGR 1006 Mouse: CSI < b ; x ; y M/m
                 if (!params.empty() && params[0] == '<' && (final_ch == 'M' || final_ch == 'm')) {
-                    int b = 0, mx = 1, my = 1;
-                    if (std::sscanf(params.c_str() + 1, "%d;%d;%d", &b, &mx, &my) == 3) {
+                    const char* p0 = params.c_str() + 1;
+                    char* e1 = nullptr;
+                    char* e2 = nullptr;
+                    char* e3 = nullptr;
+                    long b_l = std::strtol(p0, &e1, 10);
+                    long mx_l = (e1 && *e1 == ';') ? std::strtol(e1 + 1, &e2, 10) : 0;
+                    long my_l = (e2 && *e2 == ';') ? std::strtol(e2 + 1, &e3, 10) : 0;
+                    if (e1 != p0 && e1 && *e1 == ';' && e2 != e1 + 1 && e2 && *e2 == ';' && e3 != e2 + 1) {
+                        int b = static_cast<int>(b_l);
+                        int mx = static_cast<int>(mx_l);
+                        int my = static_cast<int>(my_l);
                         InputEvent ev;
                         ev.kind = InputEvent::Kind::Mouse;
                         ev.mouse_x = std::max(0, mx - 1);

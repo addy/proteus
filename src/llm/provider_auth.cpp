@@ -3,7 +3,7 @@
 #include "mcp/oauth.hpp"
 #include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -38,32 +38,6 @@ constexpr const char* kCopilotApiVersion = "2026-06-01";
 std::mutex g_auth_cache_mu;
 std::map<std::string, AwsCredentials> g_aws_cache;
 std::map<std::string, CopilotTokenSet> g_copilot_cache;
-
-std::string json_str(yyjson_val* obj, const char* key) {
-    if (!obj) return "";
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_str(v) ? yyjson_get_str(v) : "";
-}
-
-int64_t json_i64(yyjson_val* obj, const char* key) {
-    if (!obj) return 0;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
-    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
-    if (yyjson_is_real(v)) return static_cast<int64_t>(yyjson_get_real(v));
-    return 0;
-}
-
-std::string serialize_mut(yyjson_mut_doc* doc) {
-    size_t len = 0;
-    char* raw = yyjson_mut_write(doc, 0, &len);
-    std::string out;
-    if (raw) {
-        out.assign(raw, len);
-        std::free(raw);
-    }
-    return out;
-}
 
 std::string get_home_dir() {
     if (const char* h = std::getenv("HOME"); h && *h) return normalize_slashes(h);
@@ -1251,7 +1225,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
         }
     }
     yyjson_doc_free(doc);
-    std::sort(models.begin(), models.end());
+    sort_strings(models);
     models.erase(std::unique(models.begin(), models.end()), models.end());
     return Result<std::vector<std::string>>::Ok(std::move(models));
 }

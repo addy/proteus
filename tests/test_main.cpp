@@ -1436,7 +1436,7 @@ void test_tui_headless_frame_render() {
     mcp.add_server_config(mcfg);
 
     TuiContext ctx;
-    ctx.version = "0.5.0";
+    ctx.version = "0.5.1";
     ctx.overlay = &overlay;
     ctx.permissions = &perms;
     ctx.mcp = &mcp;

@@ -81,9 +81,11 @@ All UI updates, streaming LLM deltas, tool executions, MCP notifications, MCP se
 
 ```text
 proteus/
-├── Makefile                    # dev (single-arch), release (fat APE), pack, test, compile_commands
+├── Makefile                    # dev (single-arch), release (fat APE), release-host, test, compile-commands
 ├── scripts/
-│   └── fetch_deps.sh           # Pinned SHA-256 download/extract for cosmocc & C libs + cacert.pem
+│   ├── fetch_deps.sh           # Pinned download/extract for cosmocc & C libs + cacert.pem
+│   ├── link_compact.py         # Release NO-EH linker wrapper (strips dead .eh_frame, runs fixupobj/apelink/pecheck)
+│   └── pack_zip.py             # Level-9 /zip/ asset packer (PEM comment stripping + smart ZIP_STORED fallback)
 ├── assets/                     # Default files packed into /zip/ on build
 │   ├── certs/cacert.pem
 │   ├── prompts/system.md
@@ -99,7 +101,7 @@ proteus/
 │   └── miniz/
 ├── src/
 │   ├── main.cpp                # CLI arg parsing (tui | --print | pack | auth | sessions)
-│   ├── core/                   # AgentLoop, Message IR, EventBus, SubagentManager, Compactor
+│   ├── core/                   # AgentLoop, Message IR, EventBus, SubagentManager, Compactor, out-of-line yyjson wrappers
 │   ├── overlay/                # 3-layer VFS (/zip/, ~/.proteus/, ./.proteus/), SKILL.md YAML parser
 │   ├── net/                    # mbedTLS socket wrapper, HTTP/1.1 client, SSE parser, Loopback HTTP server
 │   ├── llm/                    # Anthropic, OpenAI (Chat + Responses), Gemini adapters + token accounting
@@ -108,7 +110,7 @@ proteus/
 │   ├── mcp/                    # JSON-RPC 2.0 router, stdio & Streamable HTTP transports, OAuth 2.1 DCR/PKCE, sampling/elicitation
 │   ├── js/                     # QuickJS-NG host, lightweight TS type-stripper, Code Mode sandbox, tool_search
 │   ├── hooks/                  # In-process QuickJS plugin loader + external shell JSON hook runner
-│   ├── store/                  # SQLite schema, migrations, session tree, audit log, KV & token store
+│   ├── store/                  # SQLite schema, migrations, session tree, audit log, KV & token store, unused parser-action stubs
 │   ├── tui/                    # CellBuffer, DiffRenderer (DEC 2026), Kitty input, Markdown/Lexer, Sidebar, Modals
 │   └── pack/                   # Safe APE copy-and-repack subcommand via miniz
 └── tests/                      # Unit & integration tests (mock LLM SSE, mock MCP server, Code Mode sandbox tests)
@@ -331,27 +333,30 @@ Compatible with Claude Code / Agy-style hooks:
 
 ## 5. Build System & Fat-Binary Size Budget
 
-### Pinned Dependency Table
+### Pinned Dependency & Measured Footprint Table
 
-| Dependency | Role | Est. Footprint (Fat x86_64+ARM64, `-Os`) |
-| :--- | :--- | :--- |
-| `cosmocc` / `cosmoc++` | Toolchain + Cosmopolitan Libc + `libstdc++` (lean) | ~1.2 MB base |
-| `mbedTLS` | TLS 1.2/1.3, SHA-256 (PKCE), crypto | ~0.9 MB |
-| `quickjs-ng` | Code Mode sandbox + in-process JS plugins | ~1.4 MB |
-| `sqlite3` (amalgamation) | Session, audit, KV, and token persistence | ~1.2 MB |
-| `yyjson` | Ultra-fast C JSON parser/serializer | ~0.15 MB |
-| `libgrapheme` | Unicode grapheme cluster & width tables | ~0.2 MB |
-| `miniz` | ZIP reader/writer (`pack`) + HTTP gzip | ~0.1 MB |
-| Mozilla `cacert.pem` | Root CA store inside `/zip/certs/` | ~0.22 MB |
-| **Core C++20 Harness** | Loop, TUI, MCP, Providers, Tools, TS Stripper | ~0.8–1.5 MB |
-| **Total Estimated Fat APE** | **Runs natively on 6 OSes × 2 CPU archs** | **~6–7 MB single file** |
+Measured on v0.5.1 fat APE (`build/proteus.com`: **4,564,555 bytes / 4.35 MiB**; single-arch `x86_64`: **2,467,963 bytes / 2.35 MiB**):
+
+| Component | Role | Measured Footprint (Fat `x86_64`+`aarch64`) |
+| :--- | :--- | ---: |
+| **Core C++20 Harness** *(Unity Clang `-Oz` + outliner)* | Loop, TUI, MCP, Providers, Tools, TS Stripper, out-of-line `yyjson` | ~1.21 MB |
+| `quickjs-ng` *(`-DNDEBUG -D__STDC_NO_ATOMICS__=1`)* | Code Mode sandbox, JS plugins, and `libregexp` grep | ~1.04 MB |
+| `sqlite3` *(amalgamation + `SQLITE_OMIT_*` + `sqlite_stubs.c`)* | Session, audit, KV, and token persistence | ~0.86 MB |
+| Cosmopolitan `-mtiny` (`libcosmo` + `libcxx` + APE loaders) | Portable 6-OS runtime, allocators, `pledge`/`unveil`, APE stubs | ~0.78 MB |
+| `mbedTLS` *(trimmed TLS 1.2/1.3 client, `RSA_NO_CRT`, hardware AES)* | TLS 1.2/1.3, SHA-256 (PKCE & AWS SigV4), crypto | ~0.31 MB |
+| `yyjson` *(trimmed reader + mutable writer)* | Ultra-fast C JSON parser/serializer | ~0.13 MB |
+| `/zip/` runtime assets *(level-9 deflate, stripped `cacert.pem`)* | Mozilla CA bundle (~98 KB), PNG marks, skills, prompts, zoneinfo | ~0.14 MB |
+| `libgrapheme` | Unicode 15 grapheme cluster & width tables | ~0.07 MB |
+| `miniz` *(trimmed inflate/deflate/ZIP reader)* | APE `pack` + HTTP gzip | ~0.05 MB |
+| **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **4.35 MiB (4.56 MB)** |
 
 ### Makefile Targets
-* `make fetch` — Runs `scripts/fetch_deps.sh` (verifies SHA-256 hashes for every dependency).
-* `make dev` — Fast single-arch (`x86_64-unknown-cosmo-c++`) incremental build with debug symbols + packs `assets/` into `/zip/`.
-* `make release` — Full fat `x86_64` + `aarch64` APE via `cosmoc++ -std=c++20 -Os -s -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections`, packs `assets/` into `/zip/`.
+* `make fetch` — Runs `scripts/fetch_deps.sh` to fetch `cosmocc 4.0.2`, C libraries, and Mozilla's `cacert.pem`.
+* `make dev` — Fast single-arch (`x86_64-unknown-cosmo-c++` / `aarch64-unknown-cosmo-c++`) incremental build with debug symbols + packs `assets/` into `/zip/`.
+* `make release` — Compact fat `x86_64` + `aarch64` APE (`build/proteus.com`, **4.35 MiB**): compiles C++ as a single Unity TU (`unity_release.cpp` + `json_compact.cpp`) and C deps with `cosmocc -mclang -mtiny -DNDEBUG -Oz -mllvm -enable-machine-outliner -mllvm -machine-outliner-reruns=3` (and GCC `-mtiny -Oz` for `sqlite3.c`), links via `scripts/link_compact.py` (discarding dead `.eh_frame`/`.gcc_except_table` sections, running `fixupobj`, `apelink -s`, and `pecheck`), and packs `/zip/` assets via `scripts/pack_zip.py`.
+* `make release-host` — Compact single-arch host release APE (`build/proteus-host.com`, **2.35 MiB** on `x86_64` / **~2.2 MiB** on `aarch64`) reusing the release objects.
 * `make compile-commands` — Emits `compile_commands.json` for `clangd` IDE support.
-* `make test` — Runs unit + mock-server integration test suite on host OS (and can invoke the same `.com` under Windows + WSL Linux).
+* `make test` — Runs the full 30-test unit & integration suite on host OS.
 
 ---
 

@@ -2,7 +2,6 @@
 
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
-#include "mbedtls/error.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
@@ -367,10 +366,19 @@ static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
 }
 
 static std::string mbedtls_err_str(int err) {
-    char buf[256];
-    mbedtls_strerror(err, buf, sizeof(buf));
-    char out[320];
-    std::snprintf(out, sizeof(out), "%s (-0x%04X)", buf, static_cast<unsigned>(-err));
+    const char* desc = "TLS error";
+    switch (err) {
+        case MBEDTLS_ERR_X509_CERT_VERIFY_FAILED: desc = "certificate verification failed"; break;
+        case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:   desc = "peer closed TLS connection"; break;
+        case MBEDTLS_ERR_SSL_TIMEOUT:             desc = "TLS timeout"; break;
+        case MBEDTLS_ERR_SSL_CONN_EOF:            desc = "unexpected EOF"; break;
+        case MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE: desc = "fatal TLS alert from peer"; break;
+        case MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE:   desc = "TLS handshake failure"; break;
+        case MBEDTLS_ERR_SSL_BAD_CERTIFICATE:     desc = "bad certificate"; break;
+        default: break;
+    }
+    char out[96];
+    std::snprintf(out, sizeof(out), "%s (-0x%04X)", desc, static_cast<unsigned>(-err));
     return std::string(out);
 }
 
@@ -836,7 +844,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         }
         wire += "\r\n";
     }
-    if (!has_ua) wire += "User-Agent: proteus/0.5.0\r\n";
+    if (!has_ua) wire += "User-Agent: proteus/0.5.1\r\n";
     if (!has_ae) wire += "Accept-Encoding: identity\r\n";
     if (!has_conn) wire += "Connection: keep-alive\r\n";
 

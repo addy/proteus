@@ -1,7 +1,9 @@
 #include "tools/tools.hpp"
 
+#include "libregexp.h"
 #include "llm/provider_auth.hpp"
-#include "yyjson.h"
+#include "quickjs.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -14,7 +16,6 @@
 #include <fcntl.h>
 #include <initializer_list>
 #include <poll.h>
-#include <regex.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -588,10 +589,18 @@ static int stop_foreground_pgid(pid_t pid) {
                 std::string stat_txt = read_small_proc_file(base + "/stat");
                 size_t rparen = stat_txt.rfind(')');
                 if (rparen == std::string::npos || rparen + 2 >= stat_txt.size()) continue;
-                int pgrp = -1;
-                if (std::sscanf(stat_txt.c_str() + rparen + 2, "%*c %*d %d", &pgrp) != 1) {
-                    continue;
-                }
+                const char* sp = stat_txt.c_str() + rparen + 2;
+                while (*sp == ' ') ++sp;
+                while (*sp && *sp != ' ') ++sp;  // skip state char
+                while (*sp == ' ') ++sp;
+                char* ep1 = nullptr;
+                (void)std::strtol(sp, &ep1, 10);  // skip ppid
+                if (!ep1 || ep1 == sp) continue;
+                while (*ep1 == ' ') ++ep1;
+                char* ep2 = nullptr;
+                long pgrp_l = std::strtol(ep1, &ep2, 10);
+                if (!ep2 || ep2 == ep1) continue;
+                int pgrp = static_cast<int>(pgrp_l);
                 if (pgrp != pid) continue;
 
                 std::string status_txt = read_small_proc_file(base + "/status");
@@ -1566,15 +1575,29 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     if (max_results < 1) max_results = 1;
     if (max_results > 500) max_results = 500;
 
-    regex_t re{};
+    JSRuntime* re_rt = nullptr;
+    JSContext* re_ctx = nullptr;
+    uint8_t* re_bc = nullptr;
+    std::vector<uint8_t*> re_cap;
     if (use_regex) {
-        int cflags = REG_EXTENDED | REG_NOSUB | (ignore_case ? REG_ICASE : 0);
-        int rc = regcomp(&re, pattern.c_str(), cflags);
-        if (rc != 0) {
-            char ebuf[128];
-            regerror(rc, &re, ebuf, sizeof(ebuf));
+        re_rt = JS_NewRuntime();
+        re_ctx = re_rt ? JS_NewContextRaw(re_rt) : nullptr;
+        if (!re_ctx) {
+            if (re_rt) JS_FreeRuntime(re_rt);
+            return {"Error: failed to initialize regex engine", true, "", "allow"};
+        }
+        int re_len = 0;
+        char ebuf[128]{};
+        int re_flags = ignore_case ? LRE_FLAG_IGNORECASE : 0;
+        re_bc = lre_compile(&re_len, ebuf, sizeof(ebuf),
+                            pattern.c_str(), pattern.size(), re_flags, re_ctx);
+        if (!re_bc) {
+            JS_FreeContext(re_ctx);
+            JS_FreeRuntime(re_rt);
             return {"Error: invalid regex: " + std::string(ebuf), true, "", "allow"};
         }
+        int cap_cnt = lre_get_capture_count(re_bc);
+        re_cap.resize(static_cast<size_t>(cap_cnt > 0 ? cap_cnt * 2 : 2));
     }
 
     std::string needle = ignore_case ? to_lower(pattern) : pattern;
@@ -1600,7 +1623,6 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     std::string out;
     int64_t matches = 0;
     constexpr int64_t kMaxGrepFileBytes = 4 * 1024 * 1024;  // Skip > 4 MiB files
-    std::string line_buf;
 
     auto find_icase = [](std::string_view hay, std::string_view ndl_lower) -> bool {
         if (ndl_lower.empty()) return true;
@@ -1696,8 +1718,10 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
 
             bool hit = false;
             if (use_regex) {
-                line_buf.assign(lv.data(), lv.size());
-                hit = (regexec(&re, line_buf.c_str(), 0, nullptr, 0) == 0);
+                int rc = lre_exec(re_cap.data(), re_bc,
+                                  reinterpret_cast<const uint8_t*>(lv.data()),
+                                  0, static_cast<int>(lv.size()), 0, re_ctx);
+                hit = (rc == 1);
             } else {
                 hit = find_icase(lv, needle);
             }
@@ -1720,7 +1744,9 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
         }
     }
 
-    if (use_regex) regfree(&re);
+    if (re_bc) lre_realloc(re_ctx, re_bc, 0);
+    if (re_ctx) JS_FreeContext(re_ctx);
+    if (re_rt) JS_FreeRuntime(re_rt);
     if (matches == 0) out = "(no matches)";
     return {std::move(out), false, "", "allow"};
 }

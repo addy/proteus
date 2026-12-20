@@ -2,7 +2,7 @@
 #include "llm/provider_auth.hpp"
 
 extern "C" {
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 }
 
 #include <algorithm>
@@ -1794,7 +1794,7 @@ void TuiApp::refresh_workspace_files() {
     std::string ws = ctx_.agent ? ctx_.agent->config().workspace_dir : ".";
     if (ws.empty()) ws = ".";
     scan_files_bounded(ws, "", 0, workspace_files_, 400);
-    std::sort(workspace_files_.begin(), workspace_files_.end());
+    sort_strings(workspace_files_);
 }
 
 void TuiApp::update_autocomplete() {

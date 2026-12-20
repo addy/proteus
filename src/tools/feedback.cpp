@@ -4,7 +4,7 @@
 #include "llm/provider_auth.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <cctype>

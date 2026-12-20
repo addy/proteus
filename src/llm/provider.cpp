@@ -1,6 +1,6 @@
 #include "llm/provider.hpp"
 
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -86,7 +86,7 @@ int64_t default_context_window_for_model(ProviderKind provider, std::string_view
 
 namespace {
 
-static std::string strip_trailing_slash(std::string s) {
+static std::string prov_strip_trailing_slash(std::string s) {
     while (!s.empty() && s.back() == '/') s.pop_back();
     return s;
 }
@@ -284,7 +284,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     http.headers.emplace_back("Content-Type", "application/json");
     http.headers.emplace_back("Accept", "text/event-stream");
 
-    std::string base = strip_trailing_slash(req.base_url);
+    std::string base = prov_strip_trailing_slash(req.base_url);
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);

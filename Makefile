@@ -40,28 +40,60 @@ INCLUDES    := \
 	-Ithird_party/mbedtls/3rdparty/p256-m/p256-m_driver_interface
 
 MBED_DEF    := -DMBEDTLS_USER_CONFIG_FILE='"net/proteus_mbedtls_user_config.h"'
-SQLITE_DEF  := -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
-               -DSQLITE_OMIT_DEPRECATED=1 -DSQLITE_OMIT_DECLTYPE=1 \
-               -DSQLITE_OMIT_PROGRESS_CALLBACK=1 -DSQLITE_OMIT_SHARED_CACHE=1 \
-               -DSQLITE_OMIT_TRACE=1 -DSQLITE_OMIT_UTF16=1 -DSQLITE_DQS=0
-QJS_DEF     := -D_GNU_SOURCE -DQUICKJS_NG_BUILD
+SQLITE_DEF  := -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 \
+               -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS=1 \
+               -DSQLITE_MAX_EXPR_DEPTH=0 -DSQLITE_UNTESTABLE=1 \
+               -DSQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS=1 \
+               -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_OMIT_DEPRECATED=1 \
+               -DSQLITE_OMIT_DECLTYPE=1 -DSQLITE_OMIT_PROGRESS_CALLBACK=1 \
+               -DSQLITE_OMIT_SHARED_CACHE=1 -DSQLITE_OMIT_TRACE=1 \
+               -DSQLITE_OMIT_UTF16=1 -DSQLITE_OMIT_AUTOVACUUM=1 \
+               -DSQLITE_OMIT_AUTHORIZATION=1 -DSQLITE_OMIT_COMPLETE=1 \
+               -DSQLITE_OMIT_DESERIALIZE=1 -DSQLITE_OMIT_EXPLAIN=1 \
+               -DSQLITE_OMIT_GET_TABLE=1 -DSQLITE_OMIT_INCRBLOB=1 \
+               -DSQLITE_OMIT_INTEGRITY_CHECK=1 -DSQLITE_OMIT_INTROSPECTION_PRAGMAS=1 \
+               -DSQLITE_OMIT_JSON=1 -DSQLITE_OMIT_LOCALTIME=1 \
+               -DSQLITE_OMIT_SCHEMA_PRAGMAS=1 -DSQLITE_OMIT_TCL_VARIABLE=1 \
+               -DSQLITE_OMIT_DATETIME_FUNCS=1 -DSQLITE_OMIT_TRUNCATE_OPTIMIZATION=1 \
+               -DSQLITE_OMIT_XFER_OPT=1 -DSQLITE_OMIT_AUTOMATIC_INDEX=1 \
+               -DSQLITE_OMIT_CASE_SENSITIVE_LIKE_PRAGMA=1 -DSQLITE_OMIT_COMPILEOPTION_DIAGS=1 \
+               -DSQLITE_OMIT_HEX_INTEGER=1 -DSQLITE_OMIT_QUICKBALANCE=1 \
+               -DSQLITE_OMIT_BUILTIN_TEST=1 -DSQLITE_OMIT_BETWEEN_OPTIMIZATION=1 \
+               -DSQLITE_OMIT_OR_OPTIMIZATION=1 -DSQLITE_OMIT_LIKE_OPTIMIZATION=1 \
+               -DSQLITE_OMIT_VACUUM=1 -DSQLITE_OMIT_ATTACH=1 \
+               -DSQLITE_OMIT_REINDEX=1 -DSQLITE_OMIT_ANALYZE=1 \
+               -DSQLITE_OMIT_VIRTUALTABLE=1 -DSQLITE_OMIT_ALTERTABLE=1 \
+               -DSQLITE_OMIT_VIEW=1
+YYJSON_DEF  := -DYYJSON_DISABLE_NON_STANDARD=1 -DYYJSON_DISABLE_UTILS=1 \
+               -DYYJSON_DISABLE_INCR_READER=1 -DYYJSON_DISABLE_FILE=1 \
+               -DYYJSON_DISABLE_FAST_FP_CONV=1
+MINIZ_DEF   := -DMINIZ_NO_ARCHIVE_WRITING_APIS -DMINIZ_NO_ZLIB_APIS \
+               -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES -DMINIZ_NO_TIME
+QJS_DEF     := -D_GNU_SOURCE -DQUICKJS_NG_BUILD -D__STDC_NO_ATOMICS__=1
+TP_DEFS     := $(MBED_DEF) $(SQLITE_DEF) $(YYJSON_DEF) $(MINIZ_DEF) $(QJS_DEF)
 COMMON_WARN := -Wall -Wextra -Wno-unused-parameter
-C_FLAGS     := -mcosmo -std=c11 -O2 $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
-CXX_FLAGS   := -mcosmo -std=c++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
+C_FLAGS     := -mcosmo -std=c11 -O2 $(TP_DEFS) $(INCLUDES)
+CXX_FLAGS   := -mcosmo -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(TP_DEFS) $(INCLUDES)
 
 DEV_CFLAGS   := $(C_FLAGS) -g -ffunction-sections -fdata-sections
 DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g -ffunction-sections -fdata-sections -MMD -MP
 DEV_LDFLAGS  := -Wl,--gc-sections
 
-SIZE_FLAGS   := -Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fmerge-all-constants
-REL_CFLAGS   := -mcosmo -std=c11 $(SIZE_FLAGS) $(MBED_DEF) $(SQLITE_DEF) $(QJS_DEF) $(INCLUDES)
-REL_CXXFLAGS := $(CXX_FLAGS) $(SIZE_FLAGS) -MMD -MP
-REL_LDFLAGS  := -s -Wl,--gc-sections
+SIZE_BASE    := -mtiny -DNDEBUG -Oz -fno-ident \
+                -ffunction-sections -fdata-sections \
+                -fno-unwind-tables -fno-asynchronous-unwind-tables \
+                -fmerge-all-constants -fvisibility=hidden
+CLANG_SIZE   := -mclang $(SIZE_BASE) -momit-leaf-frame-pointer -foptimize-sibling-calls \
+                -mllvm -enable-machine-outliner -mllvm -machine-outliner-reruns=3
+REL_CFLAGS   := -mcosmo -std=c11 $(CLANG_SIZE) $(TP_DEFS) $(INCLUDES)
+REL_SQLITE_CFLAGS := -mcosmo -std=c11 $(SIZE_BASE) -fomit-frame-pointer $(TP_DEFS) $(INCLUDES)
+REL_CXXFLAGS := $(CXX_FLAGS) $(CLANG_SIZE) -fvisibility-inlines-hidden -MMD -MP
+REL_LDFLAGS  := -mtiny -s -Wl,--gc-sections -Wl,--sort-section=alignment
 
 # Third-party C sources
 YYJSON_SRC  := third_party/yyjson/src/yyjson.c
 MINIZ_SRC   := third_party/miniz/miniz.c
-SQLITE_SRC  := third_party/sqlite/sqlite3.c
+SQLITE_SRC  := third_party/sqlite/sqlite3.c src/store/sqlite_stubs.c
 QJS_SRC     := \
 	third_party/quickjs-ng/dtoa.c \
 	third_party/quickjs-ng/libregexp.c \
@@ -82,6 +114,7 @@ TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(GRAPHEME_SR
 
 # Proteus C++ sources (library vs entrypoints)
 LIB_SRCS    := \
+	src/core/json_compact.cpp \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \
 	src/store/store.cpp \
@@ -111,13 +144,16 @@ DEV_MAIN_OBJ  := $(DEV_DIR)/obj/$(MAIN_SRC:.cpp=.o)
 DEV_TEST_OBJ  := $(DEV_DIR)/obj/$(TEST_SRC:.cpp=.o)
 
 REL_TP_OBJS   := $(patsubst %.c,$(REL_DIR)/obj/%.o,$(TP_C_SRCS))
-REL_LIB_OBJS  := $(patsubst %.cpp,$(REL_DIR)/obj/%.o,$(LIB_SRCS))
-REL_MAIN_OBJ  := $(REL_DIR)/obj/$(MAIN_SRC:.cpp=.o)
+UNITY_SRCS    := $(filter-out src/core/json_compact.cpp,$(LIB_SRCS)) $(MAIN_SRC)
+REL_UNITY_CPP := $(REL_DIR)/unity_release.cpp
+REL_UNITY_OBJ := $(REL_DIR)/obj/unity_release.o
+REL_JSON_OBJ  := $(REL_DIR)/obj/src/core/json_compact.o
 
 # Zip packer (prefer cosmocc's bundled zip if present, else system zip)
 ZIP_TOOL := $(shell if [ -x "$(COSMO_BIN)/zip" ]; then echo "$(CURDIR)/$(COSMO_BIN)/zip"; elif command -v zip >/dev/null 2>&1; then command -v zip; else echo ""; fi)
 
-.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets
+.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets \
+	remote-setup remote-sync remote-dev remote-test remote-release remote-release-host remote-install remote-clean
 
 all: dev
 
@@ -126,6 +162,10 @@ fetch:
 
 # --- Dev (fast single-arch x86_64 APE) ---
 dev: $(BUILD_DIR)/proteus-dev.com
+
+$(DEV_DIR)/obj/third_party/yyjson/src/yyjson.o: third_party/yyjson/src/yyjson.c
+	@mkdir -p $(dir $@)
+	$(DEV_CC) $(DEV_CFLAGS) -include stdio.h -c $< -o $@
 
 $(DEV_DIR)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -153,6 +193,15 @@ endif
 # --- Release (fat x86_64 + aarch64 APE) ---
 release: $(BUILD_DIR)/proteus.com
 
+# SQLite uses switch(errno) which requires GCC's -fportcosmo; all other C/C++ uses Clang -Oz + outliner.
+$(REL_DIR)/obj/third_party/sqlite/sqlite3.o: third_party/sqlite/sqlite3.c
+	@mkdir -p $(dir $@)
+	$(COSMOCC) $(REL_SQLITE_CFLAGS) -c $< -o $@
+
+$(REL_DIR)/obj/third_party/yyjson/src/yyjson.o: third_party/yyjson/src/yyjson.c
+	@mkdir -p $(dir $@)
+	$(COSMOCC) $(REL_CFLAGS) -include stdio.h -c $< -o $@
+
 $(REL_DIR)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(COSMOCC) $(REL_CFLAGS) -c $< -o $@
@@ -165,52 +214,35 @@ $(REL_DIR)/libdeps.a: $(REL_TP_OBJS)
 	@mkdir -p $(dir $@)
 	$(COSMOAR) rcs $@ $^
 
-$(BUILD_DIR)/proteus.com: $(REL_MAIN_OBJ) $(REL_LIB_OBJS) $(REL_DIR)/libdeps.a
+$(REL_UNITY_CPP): $(UNITY_SRCS)
 	@mkdir -p $(dir $@)
-	$(COSMOCXX) $(REL_CXXFLAGS) $(REL_LDFLAGS) $(REL_MAIN_OBJ) $(REL_LIB_OBJS) $(REL_DIR)/libdeps.a -o $@
+	@printf '#include "%s"\n' $(UNITY_SRCS) > $@
+
+$(REL_UNITY_OBJ): $(REL_UNITY_CPP)
+	@mkdir -p $(dir $@)
+	$(COSMOCXX) $(REL_CXXFLAGS) -I. -c $< -o $@
+
+$(BUILD_DIR)/proteus.com: $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a
+	@mkdir -p $(dir $@)
+	python3 scripts/link_compact.py --cosmo-bin $(COSMO_BIN) --mode fat --work-dir $(REL_DIR) -o $@ $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 	@echo "==> Built fat release APE: $@"
 
-# --- Compact single-arch host release APE (smallest & fastest on local host) ---
-HOST_REL_DIR := $(BUILD_DIR)/release-$(DEV_ARCH)
-HOST_TP_OBJS := $(patsubst %.c,$(HOST_REL_DIR)/obj/%.o,$(TP_C_SRCS))
-HOST_LIB_OBJS := $(patsubst %.cpp,$(HOST_REL_DIR)/obj/%.o,$(LIB_SRCS))
-HOST_MAIN_OBJ := $(HOST_REL_DIR)/obj/$(MAIN_SRC:.cpp=.o)
-
+# --- Compact single-arch host release APE (reuses Clang -Oz unity release objects for local arch) ---
 release-host: $(BUILD_DIR)/proteus-host.com
 
-$(HOST_REL_DIR)/obj/%.o: %.c
+$(BUILD_DIR)/proteus-host.com: $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a
 	@mkdir -p $(dir $@)
-	$(DEV_CC) $(REL_CFLAGS) -c $< -o $@
-
-$(HOST_REL_DIR)/obj/%.o: %.cpp
-	@mkdir -p $(dir $@)
-	$(DEV_CXX) $(REL_CXXFLAGS) -c $< -o $@
-
-$(HOST_REL_DIR)/libdeps.a: $(HOST_TP_OBJS)
-	@mkdir -p $(dir $@)
-	$(DEV_AR) rcs $@ $^
-
-$(BUILD_DIR)/proteus-host.com: $(HOST_MAIN_OBJ) $(HOST_LIB_OBJS) $(HOST_REL_DIR)/libdeps.a
-	@mkdir -p $(dir $@)
-ifeq ($(DEV_ARCH),aarch64)
-	$(DEV_CXX) $(REL_CXXFLAGS) $(DEV_LDFLAGS) $(HOST_MAIN_OBJ) $(HOST_LIB_OBJS) $(HOST_REL_DIR)/libdeps.a -o $(HOST_REL_DIR)/proteus-host.aarch64.elf
-	$(COSMO_BIN)/apelink -l $(COSMO_BIN)/ape-aarch64.elf -M $(COSMO_BIN)/ape-m1.c -o $@ $(HOST_REL_DIR)/proteus-host.aarch64.elf
-else
-	$(DEV_CXX) $(REL_CXXFLAGS) $(REL_LDFLAGS) $(HOST_MAIN_OBJ) $(HOST_LIB_OBJS) $(HOST_REL_DIR)/libdeps.a -o $@
-endif
+	python3 scripts/link_compact.py --cosmo-bin $(COSMO_BIN) --mode $(DEV_ARCH) --work-dir $(REL_DIR) -o $@ $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 	@echo "==> Built compact $(DEV_ARCH) release APE: $@"
 
--include $(DEV_LIB_OBJS:.o=.d) $(DEV_MAIN_OBJ:.o=.d) $(DEV_TEST_OBJ:.o=.d) $(REL_LIB_OBJS:.o=.d) $(REL_MAIN_OBJ:.o=.d) $(HOST_LIB_OBJS:.o=.d) $(HOST_MAIN_OBJ:.o=.d)
+-include $(DEV_LIB_OBJS:.o=.d) $(DEV_MAIN_OBJ:.o=.d) $(DEV_TEST_OBJ:.o=.d) \
+         $(REL_UNITY_OBJ:.o=.d) $(REL_JSON_OBJ:.o=.d) $(REL_UNITY_OBJ:=.d) $(REL_JSON_OBJ:=.d)
 
 # --- Pack runtime assets/ into the APE /zip/ filesystem (exclude repo-only brand/ & oauth-client.json) ---
 pack-assets:
-	@if [ -n "$(ZIP_TOOL)" ]; then \
-		(cd assets && "$(ZIP_TOOL)" -qr "$(TARGET_BIN)" . -x 'brand/*' 'oauth-client.json'); \
-	else \
-		python3 scripts/pack_zip.py "$(TARGET_BIN)" assets; \
-	fi
+	python3 scripts/pack_zip.py "$(TARGET_BIN)" assets
 
 # On WSL2 without APE binfmt_misc, run Linux APE tests through ape-x86_64.elf directly.
 APE_RUN := $(shell if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ] && [ ! -f /proc/sys/fs/binfmt_misc/APE ]; then echo "$(COSMO_BIN)/ape-x86_64.elf"; fi)
@@ -241,3 +273,11 @@ compile-commands:
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# --- Remote build via Rex server (default host: vultr) ---
+REX_HOST    ?= vultr
+REX_SESSION ?= build
+REMOTE_DIR  ?= proteus
+
+remote-setup remote-sync remote-dev remote-test remote-release remote-release-host remote-install remote-clean:
+	REX_HOST=$(REX_HOST) REX_SESSION=$(REX_SESSION) REMOTE_DIR=$(REMOTE_DIR) bash scripts/rex_build.sh $(patsubst remote-%,%,$@)

@@ -1,7 +1,7 @@
 #include "mcp/mcp_client.hpp"
 #include "tools/feedback.hpp"
 
-#include "yyjson.h"
+#include "core/json_compact.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -21,25 +21,9 @@ namespace proteus {
 
 namespace {
 
-static std::string j_str(yyjson_val* obj, const char* key) {
-    if (!obj) return "";
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_str(v) ? yyjson_get_str(v) : "";
-}
-
-static int64_t j_i64(yyjson_val* obj, const char* key, int64_t def = 0) {
-    if (!obj) return def;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
-    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
-    return def;
-}
-
-static bool j_bool(yyjson_val* obj, const char* key, bool def = false) {
-    if (!obj) return def;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_bool(v) ? yyjson_get_bool(v) : def;
-}
+#define j_str  proteus::json_str
+#define j_i64  proteus::json_i64
+#define j_bool proteus::json_bool
 
 static std::string val_to_json(yyjson_val* v) {
     if (!v) return "null";
@@ -770,7 +754,7 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     }
 
     const std::string init_params =
-        R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":"0.5.0"}})";
+        R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":"0.5.1"}})";
     auto init_res = rpc_request("initialize", init_params, init_timeout_ms);
     if (!init_res.ok()) {
         int err_code = init_res.error->code;
