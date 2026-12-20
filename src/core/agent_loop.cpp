@@ -297,6 +297,26 @@ static std::string serialize_steps_json(const std::vector<PlanStep>& steps) {
     return out;
 }
 
+static bool steps_all_terminal(const std::vector<PlanStep>& steps) {
+    if (steps.empty()) return false;
+    for (const auto& s : steps) {
+        if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool steps_all_completed(const std::vector<PlanStep>& steps) {
+    if (steps.empty()) return false;
+    for (const auto& s : steps) {
+        if (s.status != StepStatus::Done && s.status != StepStatus::Skipped) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static std::vector<PlanStep> deserialize_steps_json(const std::string& json) {
     std::vector<PlanStep> out;
     yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
@@ -500,8 +520,13 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
             }
             if (auto kv = store_->kv_get(session_id_, "_proteus_steps");
                 kv.ok() && kv.value->has_value()) {
-                std::lock_guard<std::mutex> slk(steps_mu_);
-                steps_ = deserialize_steps_json(**kv.value);
+                auto loaded = deserialize_steps_json(**kv.value);
+                if (steps_all_completed(loaded)) {
+                    (void)store_->kv_del(session_id_, "_proteus_steps");
+                } else {
+                    std::lock_guard<std::mutex> slk(steps_mu_);
+                    steps_ = std::move(loaded);
+                }
             }
         }
     } else {
@@ -1612,6 +1637,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         }
     } steps_cb_guard(steps_mu_, active_steps_cb_, cbs.on_steps_updated);
 
+    // Clear any leftover finished/failed checklist from a previous turn before starting fresh.
+    if (cfg_.subagent_depth == 0 && steps_all_terminal(steps())) {
+        set_steps({});
+    }
+
     std::string effective_prompt = user_prompt;
     if (hooks_) {
         std::string payload = make_hook_payload(
@@ -1942,6 +1972,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                     persist_message(cont);
                     continue;
                 }
+            }
+            if (cfg_.subagent_depth == 0 && steps_all_completed(steps())) {
+                set_steps({});
             }
             return Result<TurnSummary>::Ok(std::move(summary));
         }

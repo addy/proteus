@@ -362,6 +362,24 @@ void test_sqlite_store() {
     auto tok = store.load_oauth_token("pleroma");
     EXPECT_TRUE(tok.ok() && tok.value->has_value());
     EXPECT_TRUE((*tok.value)->token_json.find("tok123") != std::string::npos);
+
+    // Concurrent second handle on the same DB must open & read cleanly.
+    proteus::Store store2;
+    EXPECT_TRUE(store2.open(dir + "/state.db").ok());
+    auto loaded2 = store2.get_session(ses.value->id);
+    EXPECT_TRUE(loaded2.ok());
+    EXPECT_EQ(loaded2.value->title, std::string("Test title"));
+
+    // Failed open (e.g. corrupt non-SQLite file) must close & null out db_ so
+    // subsequent calls fail fast with "Store not open" instead of stalling.
+    std::string bad_db = dir + "/corrupt.db";
+    write_file_str(bad_db, "not a valid sqlite database header at all!!");
+    proteus::Store bad_store;
+    EXPECT_TRUE(!bad_store.open(bad_db).ok());
+    EXPECT_TRUE(!bad_store.is_open());
+    auto bad_res = bad_store.list_sessions(5);
+    EXPECT_TRUE(!bad_res.ok());
+    EXPECT_TRUE(bad_res.error->message.find("Store not open") != std::string::npos);
 }
 
 // --- 3. Permission Engine Tests ---
@@ -4126,6 +4144,83 @@ void test_live_step_tracker_and_tui_strip() {
     EXPECT_TRUE(!app.steps_visible());
     EXPECT_TRUE(app.handle_event(ctrl_g));
     EXPECT_TRUE(app.steps_visible());
+
+    // Post-goals lifecycle:
+    // 1. All steps marked done collapses to a 1-line summary (no stale tree list)
+    std::vector<proteus::PlanStep> all_done = {
+        {"Step A", proteus::StepStatus::Done},
+        {"Step B", proteus::StepStatus::Done},
+    };
+    app.set_steps_preview(all_done, "old stale reasoning");
+    // Reset any manual force-expand by syncing fresh preview on a fresh TuiApp
+    proteus::tui::TuiApp app_done(tctx);
+    app_done.set_steps_preview(all_done, "old stale reasoning");
+    app_done.render_frame(buf, 110, 32);
+    int done_hdr_row = -1;
+    bool saw_tree_row = false;
+    for (int y = 0; y < buf.rows() - 1; ++y) {
+        std::string line = row_text(y);
+        if (line.find("2/2 steps") != std::string::npos) {
+            done_hdr_row = y;
+            EXPECT_TRUE(line.find("old stale reasoning") == std::string::npos);
+        }
+        if (line.find("└") != std::string::npos && line.find("Step A") != std::string::npos) {
+            saw_tree_row = true;
+        }
+    }
+    EXPECT_TRUE(done_hdr_row >= 0);
+    EXPECT_TRUE(!saw_tree_row);
+
+    // 2. Completing a turn with all steps done auto-clears AgentLoop::steps() and SQLite KV
+    int port = 0;
+    int srv = create_loopback_listener(port);
+    EXPECT_TRUE(srv >= 0);
+    std::thread server_thr([&]() {
+        for (int i = 0; i < 2; ++i) {
+            int c = accept(srv, nullptr, nullptr);
+            if (c < 0) break;
+            (void)recv_http_request(c);
+            if (i == 0) {
+                std::string sse =
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_us_done\",\"type\":\"function\",\"function\":{\"name\":\"update_steps\",\"arguments\":\"{\\\"steps\\\":[{\\\"title\\\":\\\"Ship fix\\\",\\\"status\\\":\\\"done\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                send_sse_response(c, sse);
+            } else {
+                std::string sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"All shipped!\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                send_sse_response(c, sse);
+            }
+            close(c);
+        }
+        close(srv);
+    });
+
+    acfg.provider = proteus::ProviderKind::OpenAIChat;
+    acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+    acfg.api_key = "test-key";
+    acfg.model = "test-model";
+    proteus::AgentLoop done_agent(acfg, &http, &overlay, &store, &perms, &shells, nullptr, nullptr, &tracker);
+    EXPECT_TRUE(done_agent.init_session().ok());
+    std::string done_sid = done_agent.session_id();
+    int cb_calls = 0;
+    bool last_cb_empty = false;
+    proteus::AgentCallbacks cbs;
+    cbs.on_steps_updated = [&](const std::vector<proteus::PlanStep>& st) {
+        ++cb_calls;
+        last_cb_empty = st.empty();
+    };
+    auto tr = done_agent.run_turn("Finish the task", cbs);
+    server_thr.join();
+    EXPECT_TRUE(tr.ok());
+    EXPECT_TRUE(cb_calls >= 2);
+    EXPECT_TRUE(last_cb_empty);
+    EXPECT_TRUE(done_agent.steps().empty());
+
+    // Resuming that session does not resurrect the finished checklist
+    proteus::AgentLoop resumed_done(acfg, &http, &overlay, &store, &perms, &shells, nullptr, nullptr, &tracker);
+    EXPECT_TRUE(resumed_done.init_session(done_sid).ok());
+    EXPECT_TRUE(resumed_done.steps().empty());
 }
 
 }  // namespace

@@ -81,7 +81,7 @@
 Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. It inherits your terminal's native palette by default and can be customized via `themes/default.json`.
 
 - **Inline docks (no blocking modals):** Permission approvals, MCP forms, and `/model` · `/provider` · `/effort` · `/mode` · `/mcp` pickers dock cleanly in place of the composer so the transcript remains scrollable above.
-- **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work.
+- **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work; collapses to a single line once all steps finish and auto-clears when the turn completes (while incomplete or failed plans stay pinned until resolved, cleared, or replaced by a new turn).
 - **Below-the-prompt background tray (`Ctrl+T`):** Summarizes active and recent background shells, async subagents, and reactive watchers.
 - **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
 - **Queue & steer while streaming:** Press `Enter` while a response streams to queue a follow-up, or `Ctrl+S` to interrupt and steer immediately.

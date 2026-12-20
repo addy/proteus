@@ -314,7 +314,16 @@ void TuiApp::sync_from_session() {
     steps_reasoning_tail_.clear();
     if (!ctx_.agent) return;
     steps_ = ctx_.agent->steps();
-    if (!steps_.empty()) {
+    bool has_open_step = false;
+    for (const auto& s : steps_) {
+        if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+            has_open_step = true;
+            break;
+        }
+    }
+    if (!steps_.empty() && !has_open_step) {
+        steps_.clear();
+    } else if (!steps_.empty()) {
         steps_started_ms_ = unix_now_ms();
     }
     for (const auto& msg : ctx_.agent->messages()) {
@@ -804,11 +813,27 @@ void TuiApp::start_turn_worker(std::string prompt) {
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Thinking…";
+    steps_activity_.clear();
     steps_reasoning_tail_.clear();
-    if (!steps_.empty() && steps_started_ms_ == 0) {
-        steps_started_ms_ = unix_now_ms();
+    {
+        bool has_open = false;
+        for (const auto& s : steps_) {
+            if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+                has_open = true;
+                break;
+            }
+        }
+        if (!steps_.empty() && !has_open) {
+            steps_.clear();
+            steps_started_ms_ = 0;
+            steps_finished_ms_ = 0;
+            steps_force_expanded_ = false;
+            steps_hidden_ = false;
+        } else if (!steps_.empty() && steps_started_ms_ == 0) {
+            steps_started_ms_ = unix_now_ms();
+            steps_finished_ms_ = 0;
+        }
     }
-    steps_finished_ms_ = 0;
     if (term_.active()) term_.set_program_status("working");
 
     add_user_item(prompt);
@@ -1121,8 +1146,25 @@ void TuiApp::drain_ui_events() {
                 busy_.store(false);
                 transient_status_.clear();
                 steer_requested_ = false;
-                if (!steps_.empty() && steps_finished_ms_ == 0) {
-                    steps_finished_ms_ = unix_now_ms();
+                if (!steps_.empty()) {
+                    bool all_done = true;
+                    for (const auto& s : steps_) {
+                        if (s.status != StepStatus::Done && s.status != StepStatus::Skipped) {
+                            all_done = false;
+                            break;
+                        }
+                    }
+                    if (all_done) {
+                        steps_.clear();
+                        steps_started_ms_ = 0;
+                        steps_finished_ms_ = 0;
+                        steps_activity_.clear();
+                        steps_reasoning_tail_.clear();
+                        steps_force_expanded_ = false;
+                        steps_hidden_ = false;
+                    } else if (steps_finished_ms_ == 0) {
+                        steps_finished_ms_ = unix_now_ms();
+                    }
                 }
                 if (!queued_messages_.empty()) {
                     launch_next_queued_turn();
@@ -1277,15 +1319,23 @@ void TuiApp::drain_ui_events() {
                 break;
             }
             case UiEvent::Kind::StepsUpdated: {
+                bool prev_had_open = false;
+                for (const auto& s : steps_) {
+                    if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+                        prev_had_open = true;
+                        break;
+                    }
+                }
                 steps_ = std::move(ev.steps);
                 if (steps_.empty()) {
                     steps_started_ms_ = 0;
                     steps_finished_ms_ = 0;
                     steps_activity_.clear();
+                    steps_force_expanded_ = false;
+                    steps_hidden_ = false;
                 } else {
                     steps_hidden_ = false;
                     int64_t now = unix_now_ms();
-                    if (steps_started_ms_ == 0) steps_started_ms_ = now;
                     bool all_term = true;
                     for (const auto& s : steps_) {
                         if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
@@ -1293,7 +1343,18 @@ void TuiApp::drain_ui_events() {
                             break;
                         }
                     }
-                    steps_finished_ms_ = all_term ? now : 0;
+                    if (!all_term && (!prev_had_open || steps_started_ms_ == 0)) {
+                        steps_started_ms_ = now;
+                        steps_finished_ms_ = 0;
+                        steps_force_expanded_ = false;
+                    } else if (steps_started_ms_ == 0) {
+                        steps_started_ms_ = now;
+                    }
+                    if (all_term) {
+                        if (steps_finished_ms_ == 0) steps_finished_ms_ = now;
+                    } else {
+                        steps_finished_ms_ = 0;
+                    }
                 }
                 break;
             }
@@ -3181,8 +3242,8 @@ int TuiApp::compute_steps_strip_height(int max_h) const {
             break;
         }
     }
-    if (all_term && !busy_.load() && !steps_force_expanded_) {
-        return 1;  // Compact 1-line completion summary when idle & finished
+    if (all_term && !steps_force_expanded_) {
+        return 1;  // Collapse to 1-line completion summary once all steps finish (never re-expand)
     }
     int desired = 1 + static_cast<int>(steps_.size());
     return std::clamp(desired, 1, std::min(max_h, 13));
@@ -3976,6 +4037,7 @@ void TuiApp::draw_steps_strip(CellBuffer& buf, Rect r) {
     size_t total = steps_.size();
     size_t done_n = 0;
     bool has_in_progress = false;
+    bool has_pending = false;
     bool has_failed = false;
     int first_active_idx = -1;
     for (size_t i = 0; i < total; ++i) {
@@ -3993,12 +4055,14 @@ void TuiApp::draw_steps_strip(CellBuffer& buf, Rect r) {
                 if (first_active_idx < 0) first_active_idx = static_cast<int>(i);
                 break;
             case StepStatus::Pending:
+                has_pending = true;
                 if (first_active_idx < 0) first_active_idx = static_cast<int>(i);
                 break;
         }
     }
 
-    bool active_now = busy_.load() || has_in_progress;
+    bool has_open = has_in_progress || has_pending;
+    bool active_now = busy_.load() && has_open;
     int64_t now = unix_now_ms();
     int64_t elapsed_ms = 0;
     if (steps_started_ms_ > 0) {
@@ -4035,10 +4099,16 @@ void TuiApp::draw_steps_strip(CellBuffer& buf, Rect r) {
     x += buf.put_text(x, y, std::max(0, right_x - x), count_lbl,
                       make_style(theme_.muted, theme_.bg));
 
-    std::string live = !steps_activity_.empty()
-                           ? steps_activity_
-                           : (active_now ? transient_status_
-                                         : (done_n == total ? "Completed · ^G expand/hide" : ""));
+    std::string live;
+    if (active_now) {
+        live = !steps_activity_.empty() ? steps_activity_ : transient_status_;
+    } else if (!has_open && done_n == total) {
+        live = "Done";
+    } else if (has_failed) {
+        live = "Stopped with failure · ^G expand/hide";
+    } else if (has_open) {
+        live = "Paused · ^G expand/hide";
+    }
     if (!live.empty() && right_x - x > 6) {
         x += buf.put_text(x, y, 3, " · ", make_style(theme_.border, theme_.bg));
         int avail = std::max(0, right_x - x - 2);
