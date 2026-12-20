@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/bg_tracker.hpp"
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
@@ -62,9 +63,26 @@ struct AgentCallbacks {
     std::function<void(std::string_view)> on_reasoning_delta;
     std::function<void(const ToolCall&)> on_tool_start;
     std::function<void(const ToolCall&, const ToolExecutionResult&)> on_tool_end;
+    std::function<void(const std::vector<struct PlanStep>&)> on_steps_updated;
     std::function<void(const StreamEvent&)> on_raw_event;
     std::function<bool()> should_cancel;
 };
+
+enum class StepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+};
+
+struct PlanStep {
+    std::string title;
+    StepStatus status = StepStatus::Pending;
+};
+
+const char* step_status_name(StepStatus st);
+Result<StepStatus> parse_step_status(std::string_view sv);
 
 struct TurnSummary {
     std::string final_text;
@@ -95,7 +113,8 @@ public:
               PermissionEngine* permissions,
               ShellTaskManager* shell_tasks,
               McpManager* mcp,
-              HookEngine* hooks = nullptr);
+              HookEngine* hooks = nullptr,
+              BackgroundTracker* bg_tracker = nullptr);
     ~AgentLoop();
 
     // Starts a fresh SQLite session (with optional parent_session_id) or resumes an existing one.
@@ -109,6 +128,9 @@ public:
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
     const std::vector<OverlayFile>& loaded_instructions() const { return loaded_instructions_; }
+    BackgroundTracker* bg_tracker() const { return bg_tracker_; }
+    std::vector<PlanStep> steps() const;
+    void set_steps(std::vector<PlanStep> steps);
 
     // Live configuration switching (call while no turn is actively running).
     void set_model(std::string model);
@@ -132,14 +154,18 @@ public:
     // Public single-tool governed execution (used by direct tool calls AND Code Mode scripts).
     ToolExecutionResult dispatch_tool_governed(const std::string& tool_name,
                                                const std::string& args_json,
-                                               const std::string& parent_call_id = "");
+                                               const std::string& parent_call_id = "",
+                                               const std::function<bool()>& should_cancel = nullptr);
 
 private:
     CompletionRequest make_base_completion_request() const;
     std::vector<ToolSpec> collect_tools() const;
     std::string build_effective_system_prompt() const;
-    ToolExecutionResult run_subagent_tool(const std::string& args_json);
+    ToolExecutionResult run_subagent_tool(const std::string& args_json,
+                                          const std::function<bool()>& should_cancel = nullptr);
+    ToolExecutionResult run_update_steps_tool(const std::string& args_json);
     void persist_message(const Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
+    void persist_steps_locked();
 
     AgentConfig cfg_;
     const HttpClient* http_ = nullptr;
@@ -149,6 +175,7 @@ private:
     ShellTaskManager* shell_tasks_ = nullptr;
     McpManager* mcp_ = nullptr;
     HookEngine* hooks_ = nullptr;
+    BackgroundTracker* bg_tracker_ = nullptr;
 
     std::string session_id_;
     std::string last_msg_id_;
@@ -160,6 +187,9 @@ private:
     std::vector<OverlayFile> loaded_instructions_;
     std::set<std::string> loaded_instruction_dirs_;
     std::mutex inst_mu_;
+    mutable std::mutex steps_mu_;
+    std::vector<PlanStep> steps_;
+    std::function<void(const std::vector<PlanStep>&)> active_steps_cb_;
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;
     int total_requests_ = 0;

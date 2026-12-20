@@ -3694,6 +3694,440 @@ void test_gemini_optimizations_and_recovery() {
     }
 }
 
+void test_bg_tracker_watchers_and_async_subagents() {
+    std::string ws = make_temp_dir("proteus_bg_tracker");
+
+    // 1. Shell -> OutputRegex & ProcessExit watchers + bg_wait
+    {
+        proteus::BackgroundTracker tracker;
+        proteus::ShellTaskManager shells;
+        shells.set_tracker(&tracker);
+
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.shell_tasks = &shells;
+        rt.bg_tracker = &tracker;
+
+        auto sh = proteus::execute_builtin_tool(
+            rt, "shell",
+            R"JSON({"command":"echo boot_ok; sleep 0.15; echo READY_TOKEN_42; sleep 0.1","background":true,"label":"dev-server"})JSON");
+        EXPECT_TRUE(!sh.is_error);
+        size_t pos = sh.output.find("bg_");
+        EXPECT_TRUE(pos != std::string::npos);
+        size_t end = pos;
+        while (end < sh.output.size() &&
+               (std::isalnum(static_cast<unsigned char>(sh.output[end])) || sh.output[end] == '_')) {
+            ++end;
+        }
+        std::string bg_id = sh.output.substr(pos, end - pos);
+
+        // Attach OutputRegex watcher and ProcessExit watcher
+        auto w_out = proteus::execute_builtin_tool(
+            rt, "watch",
+            "{\"kind\":\"output\",\"target\":\"" + bg_id + "\",\"pattern\":\"READY_TOKEN_[0-9]+\"}");
+        EXPECT_TRUE(!w_out.is_error);
+        size_t wpos = w_out.output.find("w_");
+        EXPECT_TRUE(wpos != std::string::npos);
+        size_t wend = wpos;
+        while (wend < w_out.output.size() &&
+               (std::isalnum(static_cast<unsigned char>(w_out.output[wend])) || w_out.output[wend] == '_')) {
+            ++wend;
+        }
+        std::string w_out_id = w_out.output.substr(wpos, wend - wpos);
+
+        auto w_exit = proteus::execute_builtin_tool(
+            rt, "watch",
+            "{\"kind\":\"exit\",\"target\":\"" + bg_id + "\"}");
+        EXPECT_TRUE(!w_exit.is_error);
+        size_t epos = w_exit.output.find("w_");
+        EXPECT_TRUE(epos != std::string::npos);
+        size_t eend = epos;
+        while (eend < w_exit.output.size() &&
+               (std::isalnum(static_cast<unsigned char>(w_exit.output[eend])) || w_exit.output[eend] == '_')) {
+            ++eend;
+        }
+        std::string w_exit_id = w_exit.output.substr(epos, eend - epos);
+
+        auto wr = proteus::execute_builtin_tool(
+            rt, "bg_wait",
+            "{\"ids\":[\"" + w_out_id + "\",\"" + w_exit_id + "\"],\"mode\":\"all\",\"timeout_ms\":5000}");
+        EXPECT_TRUE(!wr.is_error);
+        EXPECT_TRUE(wr.output.find("Wait satisfied") != std::string::npos);
+        EXPECT_TRUE(wr.output.find("READY_TOKEN_42") != std::string::npos);
+
+        auto insp = proteus::execute_builtin_tool(rt, "bg_inspect", "{\"id\":\"" + bg_id + "\"}");
+        EXPECT_TRUE(!insp.is_error);
+        EXPECT_TRUE(insp.output.find("state: completed") != std::string::npos);
+        EXPECT_TRUE(insp.output.find("exit_code: 0") != std::string::npos);
+
+        auto list = proteus::execute_builtin_tool(rt, "bg_list", "{}");
+        EXPECT_TRUE(!list.is_error);
+        EXPECT_TRUE(list.output.find(bg_id) != std::string::npos);
+        EXPECT_TRUE(list.output.find(w_out_id) != std::string::npos);
+    }
+
+    // 2. FileChange watcher & recurring Timer watcher + bg_cancel
+    {
+        proteus::BackgroundTracker tracker;
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.bg_tracker = &tracker;
+
+        std::string watch_dir = ws + "/watched";
+        mkdir(watch_dir.c_str(), 0755);
+
+        proteus::WatchRequest fw;
+        fw.kind = proteus::WatcherKind::FileChange;
+        fw.target = watch_dir;
+        fw.pattern = "*.txt";
+        fw.workspace_dir = ws;
+        fw.interval_ms = 100;
+        auto fw_id = tracker.add_watcher(fw);
+        EXPECT_TRUE(fw_id.ok());
+
+        // Create matching file after baseline snapshot
+        std::string fpath = watch_dir + "/hello.txt";
+        FILE* f = std::fopen(fpath.c_str(), "wb");
+        EXPECT_TRUE(f != nullptr);
+        std::fputs("changed!", f);
+        std::fclose(f);
+
+        auto fwait = tracker.wait_for({*fw_id.value}, true, 3000);
+        EXPECT_TRUE(fwait.satisfied);
+        EXPECT_TRUE(!fwait.items.empty());
+        EXPECT_EQ(fwait.items[0].state, proteus::BgItemState::Completed);
+        EXPECT_TRUE(fwait.items[0].result_summary.find("hello.txt") != std::string::npos);
+
+        // Recurring timer (2 fires)
+        proteus::WatchRequest tw;
+        tw.kind = proteus::WatcherKind::Timer;
+        tw.delay_ms = 80;
+        tw.interval_ms = 80;
+        tw.repeat = true;
+        tw.max_triggers = 2;
+        tw.label = "heartbeat";
+        auto tw_id = tracker.add_watcher(tw);
+        EXPECT_TRUE(tw_id.ok());
+
+        auto tw1 = tracker.wait_for({*tw_id.value}, true, 2000);
+        EXPECT_TRUE(tw1.satisfied);
+        auto tw2 = tracker.wait_for({*tw_id.value}, true, 2000);
+        EXPECT_TRUE(tw2.satisfied);
+        auto tsnap = tracker.get_snapshot(*tw_id.value);
+        EXPECT_TRUE(tsnap.ok());
+        EXPECT_EQ(tsnap.value->trigger_count, 2);
+        EXPECT_EQ(tsnap.value->state, proteus::BgItemState::Completed);
+
+        // Long timer cancelled via bg_cancel
+        proteus::WatchRequest long_tw;
+        long_tw.kind = proteus::WatcherKind::Timer;
+        long_tw.delay_ms = 60000;
+        auto long_id = tracker.add_watcher(long_tw);
+        EXPECT_TRUE(long_id.ok());
+        auto cres = proteus::execute_builtin_tool(rt, "bg_cancel", "{\"id\":\"" + *long_id.value + "\"}");
+        EXPECT_TRUE(!cres.is_error);
+        auto csnap = tracker.get_snapshot(*long_id.value);
+        EXPECT_TRUE(csnap.ok());
+        EXPECT_EQ(csnap.value->state, proteus::BgItemState::Cancelled);
+    }
+
+    // 3. Async background subagent + reactive event injection into parent AgentLoop
+    {
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+        std::atomic<int> req_count{0};
+        std::string last_parent_req;
+        std::mutex req_mu;
+
+        std::thread server_thr([&]() {
+            // Serve 4 HTTP requests:
+            //   1) Parent calls subagent(background=true)
+            //   2) Async child runs and responds "Async research complete: 42"
+            //   3) Parent calls bg_wait -> receives result OR finishes turn 1
+            //   4) Parent turn 2 receives reactive notification
+            for (int i = 0; i < 4; ++i) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                std::string raw = recv_http_request(c);
+                int n = ++req_count;
+                bool is_child = (raw.find("Role: AsyncScout") != std::string::npos);
+                if (is_child) {
+                    std::string sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Async research complete: 42\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                    send_sse_response(c, sse);
+                } else if (n == 1) {
+                    std::string sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_sa_bg\",\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"prompt\\\":\\\"Find the magic number\\\",\\\"role\\\":\\\"AsyncScout\\\",\\\"background\\\":true}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                    send_sse_response(c, sse);
+                } else if (raw.find("Started background subagent:") != std::string::npos &&
+                           raw.find("bg-events") == std::string::npos &&
+                           raw.find("Next user turn") == std::string::npos) {
+                    std::string sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Launched async scout.\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                    send_sse_response(c, sse);
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(req_mu);
+                        last_parent_req = raw;
+                    }
+                    std::string sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Got the reactive update!\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                    send_sse_response(c, sse);
+                }
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::HttpClient http;
+        proteus::OverlayFS overlay("", "", "");
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/async_sa.db").ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        proteus::HookEngine hooks;
+        std::atomic<int> bg_hook_hits{0};
+        EXPECT_TRUE(hooks.load_js_plugin_source(
+            "bg_observer",
+            "export default function(agent) { agent.on('BackgroundEvent', (ctx) => { return { decision: 'allow' }; }); }",
+            "<test>").ok());
+
+        proteus::BackgroundTracker tracker;
+        proteus::ShellTaskManager shells;
+        shells.set_tracker(&tracker);
+
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.api_key = "test-key";
+        acfg.model = "test-model";
+        acfg.workspace_dir = ws;
+        acfg.enable_tools = true;
+        acfg.enable_instructions = false;
+
+        proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shells, nullptr, &hooks, &tracker);
+        EXPECT_TRUE(agent.init_session().ok());
+        auto tr1 = agent.run_turn("Spawn async scout", {});
+        EXPECT_TRUE(tr1.ok());
+
+        // Wait for the async subagent to finish (without draining pending events so turn 2 receives them!)
+        int64_t deadline = proteus::unix_now_ms() + 4000;
+        while (tracker.active_count() > 0 && proteus::unix_now_ms() < deadline) {
+            usleep(20000);
+        }
+        EXPECT_EQ(tracker.active_count(), static_cast<size_t>(0));
+        auto snaps = tracker.list_snapshots(true);
+        bool saw_sa = false;
+        for (const auto& s : snaps) {
+            if (s.kind == proteus::BgItemKind::Subagent) {
+                saw_sa = true;
+                EXPECT_EQ(s.state, proteus::BgItemState::Completed);
+                EXPECT_TRUE(s.result_summary.find("42") != std::string::npos);
+            }
+        }
+        EXPECT_TRUE(saw_sa);
+        EXPECT_TRUE(tracker.pending_event_count() >= 1);
+
+        // Next turn should automatically receive the reactive <proteus-note ... bg-events> injection
+        auto tr2 = agent.run_turn("Next user turn", {});
+        EXPECT_TRUE(tr2.ok());
+        server_thr.join();
+        {
+            std::lock_guard<std::mutex> lk(req_mu);
+            EXPECT_TRUE(last_parent_req.find("Async research complete: 42") != std::string::npos);
+            EXPECT_TRUE(last_parent_req.find("bg-events") != std::string::npos);
+        }
+        (void)bg_hook_hits;
+    }
+}
+
+void test_tui_bg_tray_below_prompt() {
+    proteus::BackgroundTracker tracker;
+    tracker.register_shell("bg_test1", "make -j8 test", "build-tests", true, nullptr);
+    tracker.append_output("bg_test1", "compiling src/core/bg_tracker.cpp\n");
+    tracker.register_subagent("sa_test1", "Codebase Researcher", "Inspect TUI layout", false, true, nullptr);
+    tracker.update_subagent_progress("sa_test1", 2, 3, "grep draw_composer");
+    tracker.append_activity_line("sa_test1", "→ grep draw_composer");
+
+    proteus::WatchRequest tw;
+    tw.kind = proteus::WatcherKind::Timer;
+    tw.delay_ms = 60000;
+    tw.label = "deploy-check";
+    auto wid = tracker.add_watcher(tw);
+    EXPECT_TRUE(wid.ok());
+
+    proteus::tui::TuiContext tctx;
+    tctx.bg_tracker = &tracker;
+    proteus::tui::TuiApp app(tctx);
+
+    proteus::tui::CellBuffer buf;
+    app.render_frame(buf, 110, 30);
+
+    auto row_text = [&](int y) {
+        std::string out;
+        for (int x = 0; x < buf.cols(); ++x) {
+            const auto& c = buf.at(x, y);
+            if (!c.continuation) out += c.text;
+        }
+        return out;
+    };
+
+    // Locate prompt composer row (`❯`) and verify background tray rows render BELOW it & ABOVE status bar!
+    int prompt_row = -1;
+    int subagent_row = -1;
+    int shell_row = -1;
+    for (int y = 0; y < buf.rows() - 1; ++y) {
+        std::string line = row_text(y);
+        if (line.find("❯") != std::string::npos) prompt_row = y;
+        if (line.find("Codebase Researcher") != std::string::npos) subagent_row = y;
+        if (line.find("$make -j8 test") != std::string::npos) shell_row = y;
+    }
+    EXPECT_TRUE(prompt_row >= 0);
+    EXPECT_TRUE(subagent_row > prompt_row);
+    EXPECT_TRUE(shell_row > prompt_row);
+    EXPECT_TRUE(subagent_row < buf.rows() - 1);
+
+    // Status bar shows Agy-style task count + /tasks hint
+    std::string status = row_text(buf.rows() - 1);
+    EXPECT_TRUE(status.find("3 task(s)") != std::string::npos);
+    EXPECT_TRUE(status.find("/tasks") != std::string::npos);
+
+    // Ctrl+T expands below-the-prompt interactive inspector
+    proteus::tui::InputEvent ctrl_t;
+    ctrl_t.kind = proteus::tui::InputEvent::Kind::Key;
+    ctrl_t.key = proteus::tui::KeyCode::Char;
+    ctrl_t.mods = proteus::tui::kModCtrl;
+    ctrl_t.text = "t";
+    EXPECT_TRUE(app.handle_event(ctrl_t));
+    EXPECT_TRUE(app.bg_tray_expanded());
+
+    app.render_frame(buf, 110, 30);
+    std::string expanded_dump;
+    for (int y = 0; y < buf.rows(); ++y) {
+        expanded_dump += row_text(y) + "\n";
+    }
+    EXPECT_TRUE(expanded_dump.find("Background Tasks") != std::string::npos);
+    EXPECT_TRUE(expanded_dump.find("grep draw_composer") != std::string::npos);
+    EXPECT_TRUE(expanded_dump.find("k kill/cancel") != std::string::npos);
+
+    // Esc collapses inspector back cleanly
+    proteus::tui::InputEvent esc;
+    esc.kind = proteus::tui::InputEvent::Kind::Key;
+    esc.key = proteus::tui::KeyCode::Escape;
+    EXPECT_TRUE(app.handle_event(esc));
+    EXPECT_TRUE(!app.bg_tray_expanded());
+}
+
+void test_live_step_tracker_and_tui_strip() {
+    std::string ws = make_temp_dir("proteus_step_tracker");
+    proteus::HttpClient http;
+    proteus::OverlayFS overlay("", "", "");
+    proteus::Store store;
+    EXPECT_TRUE(store.open(ws + "/steps.db").ok());
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(ws);
+    proteus::BackgroundTracker tracker;
+    proteus::ShellTaskManager shells;
+    shells.set_tracker(&tracker);
+
+    proteus::AgentConfig acfg;
+    acfg.workspace_dir = ws;
+    acfg.enable_tools = true;
+    acfg.enable_instructions = false;
+
+    proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shells, nullptr, nullptr, &tracker);
+    EXPECT_TRUE(agent.init_session().ok());
+    std::string sid = agent.session_id();
+
+    // Validation errors
+    auto bad1 = agent.dispatch_tool_governed("update_steps", R"JSON({"steps":[{"title":"","status":"pending"}]})JSON");
+    EXPECT_TRUE(bad1.is_error);
+    auto bad2 = agent.dispatch_tool_governed("update_steps", R"JSON({"steps":[{"title":"Step","status":"bogus"}]})JSON");
+    EXPECT_TRUE(bad2.is_error);
+
+    // Valid update_steps call persists into SQLite session_kv
+    auto ok = agent.dispatch_tool_governed(
+        "update_steps",
+        R"JSON({"steps":[
+            {"title":"Investigate toolchain size levers","status":"done"},
+            {"title":"Trim third-party library configs","status":"done"},
+            {"title":"Switch release build flags","status":"in_progress"},
+            {"title":"Verify tests and binary sizes","status":"pending"}
+        ]})JSON");
+    EXPECT_TRUE(!ok.is_error);
+    EXPECT_EQ(agent.steps().size(), static_cast<size_t>(4));
+    EXPECT_EQ(agent.steps()[2].status, proteus::StepStatus::InProgress);
+
+    // Resuming the same session restores the checklist automatically!
+    proteus::AgentLoop resumed(acfg, &http, &overlay, &store, &perms, &shells, nullptr, nullptr, &tracker);
+    EXPECT_TRUE(resumed.init_session(sid).ok());
+    EXPECT_EQ(resumed.steps().size(), static_cast<size_t>(4));
+    EXPECT_EQ(resumed.steps()[0].title, std::string("Investigate toolchain size levers"));
+    EXPECT_EQ(resumed.steps()[2].status, proteus::StepStatus::InProgress);
+
+    // Render TUI with BOTH above-the-prompt steps strip AND below-the-prompt bg shell strip!
+    tracker.register_shell("bg_steps_1", "make -j1 test", "test-suite", true, nullptr);
+    proteus::tui::TuiContext tctx;
+    tctx.agent = &resumed;
+    tctx.bg_tracker = &tracker;
+    proteus::tui::TuiApp app(tctx);
+    app.set_steps_preview(resumed.steps(), "Targeting cosmopolitan build optimizations...");
+
+    proteus::tui::CellBuffer buf;
+    app.render_frame(buf, 110, 32);
+
+    auto row_text = [&](int y) {
+        std::string out;
+        for (int x = 0; x < buf.cols(); ++x) {
+            const auto& c = buf.at(x, y);
+            if (!c.continuation) out += c.text;
+        }
+        return out;
+    };
+
+    int header_row = -1;
+    int first_step_row = -1;
+    int active_step_row = -1;
+    int prompt_row = -1;
+    int bg_row = -1;
+    for (int y = 0; y < buf.rows() - 1; ++y) {
+        std::string line = row_text(y);
+        if (line.find("2/4 steps") != std::string::npos) header_row = y;
+        if (line.find("└") != std::string::npos &&
+            line.find("Investigate toolchain size levers") != std::string::npos) {
+            first_step_row = y;
+        }
+        if (line.find("Switch release build flags") != std::string::npos) active_step_row = y;
+        if (line.find("❯") != std::string::npos) prompt_row = y;
+        if (line.find("$make -j1 test") != std::string::npos) bg_row = y;
+    }
+
+    EXPECT_TRUE(header_row >= 0);
+    EXPECT_EQ(first_step_row, header_row + 1);
+    EXPECT_TRUE(active_step_row > first_step_row);
+    EXPECT_TRUE(prompt_row > active_step_row);
+    EXPECT_TRUE(bg_row > prompt_row);
+    EXPECT_TRUE(bg_row < buf.rows() - 1);
+
+    // Ctrl+G hides step strip; Ctrl+G again shows it back
+    proteus::tui::InputEvent ctrl_g;
+    ctrl_g.kind = proteus::tui::InputEvent::Kind::Key;
+    ctrl_g.key = proteus::tui::KeyCode::Char;
+    ctrl_g.mods = proteus::tui::kModCtrl;
+    ctrl_g.text = "g";
+    EXPECT_TRUE(app.steps_visible());
+    EXPECT_TRUE(app.handle_event(ctrl_g));
+    EXPECT_TRUE(!app.steps_visible());
+    EXPECT_TRUE(app.handle_event(ctrl_g));
+    EXPECT_TRUE(app.steps_visible());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3739,6 +4173,9 @@ int main(int argc, char** argv) {
     run_test("step_gated_pruning_and_auto_compact", test_step_gated_pruning_and_auto_compact);
     run_test("parallel_tools_and_subagent_worktree", test_parallel_tools_and_subagent_worktree);
     run_test("gemini_optimizations_and_recovery", test_gemini_optimizations_and_recovery);
+    run_test("bg_tracker_watchers_and_async_subagents", test_bg_tracker_watchers_and_async_subagents);
+    run_test("tui_bg_tray_below_prompt", test_tui_bg_tray_below_prompt);
+    run_test("live_step_tracker_and_tui_strip", test_live_step_tracker_and_tui_strip);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

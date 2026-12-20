@@ -29,6 +29,7 @@ enum class HookEvent {
     McpElicitation,
     SubagentStart,
     SubagentEnd,
+    BackgroundEvent,
 };
 
 const char* hook_event_name(HookEvent ev);

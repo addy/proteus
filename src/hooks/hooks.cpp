@@ -38,8 +38,9 @@ const char* hook_event_name(HookEvent ev) {
         case HookEvent::TurnEnd:        return "TurnEnd";
         case HookEvent::McpSampling:    return "McpSampling";
         case HookEvent::McpElicitation: return "McpElicitation";
-        case HookEvent::SubagentStart:  return "SubagentStart";
-        case HookEvent::SubagentEnd:    return "SubagentEnd";
+        case HookEvent::SubagentStart:   return "SubagentStart";
+        case HookEvent::SubagentEnd:     return "SubagentEnd";
+        case HookEvent::BackgroundEvent: return "BackgroundEvent";
     }
     return "Unknown";
 }
@@ -55,8 +56,9 @@ Result<HookEvent> parse_hook_event(std::string_view name) {
     if (s == "TurnEnd")        return Result<HookEvent>::Ok(HookEvent::TurnEnd);
     if (s == "McpSampling")    return Result<HookEvent>::Ok(HookEvent::McpSampling);
     if (s == "McpElicitation") return Result<HookEvent>::Ok(HookEvent::McpElicitation);
-    if (s == "SubagentStart")  return Result<HookEvent>::Ok(HookEvent::SubagentStart);
-    if (s == "SubagentEnd")    return Result<HookEvent>::Ok(HookEvent::SubagentEnd);
+    if (s == "SubagentStart")   return Result<HookEvent>::Ok(HookEvent::SubagentStart);
+    if (s == "SubagentEnd")     return Result<HookEvent>::Ok(HookEvent::SubagentEnd);
+    if (s == "BackgroundEvent") return Result<HookEvent>::Ok(HookEvent::BackgroundEvent);
     return Result<HookEvent>::Err("Unknown hook event: " + s);
 }
 

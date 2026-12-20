@@ -1,5 +1,6 @@
 #include "tools/tools.hpp"
 
+#include "core/bg_tracker.hpp"
 #include "libregexp.h"
 #include "llm/provider_auth.hpp"
 #include "quickjs.h"
@@ -902,7 +903,9 @@ ShellTaskManager::~ShellTaskManager() {
 
 Result<std::string> ShellTaskManager::start_background(const std::string& command,
                                                        const std::string& cwd,
-                                                       bool use_sandbox) {
+                                                       bool use_sandbox,
+                                                       const std::string& label,
+                                                       bool notify_on_complete) {
     auto sp = spawn_shell_process(command, cwd, use_sandbox);
     if (!sp.ok()) return Result<std::string>::Err(sp.error->message);
 
@@ -913,15 +916,28 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
     task->pid = sp.value->pid;
     task->started_at_ms = unix_now_ms();
 
+    std::string id = task->id;
+    BackgroundTracker* tracker = tracker_;
+    if (tracker) {
+        tracker->register_shell(id, command, label, notify_on_complete,
+                                [this, id]() { (void)kill_task(id); });
+    }
+
     int read_fd = sp.value->read_fd;
     BackgroundTask* raw = task.get();
-    task->reader_thread = std::thread([raw, read_fd]() {
+    task->reader_thread = std::thread([raw, read_fd, tracker, id]() {
         char buf[4096];
         while (true) {
             ssize_t n = read(read_fd, buf, sizeof(buf));
             if (n > 0) {
-                std::lock_guard<std::mutex> lk(raw->out_mu);
-                append_capped(raw->output, std::string_view(buf, static_cast<size_t>(n)), 262144);
+                std::string_view chunk(buf, static_cast<size_t>(n));
+                {
+                    std::lock_guard<std::mutex> lk(raw->out_mu);
+                    append_capped(raw->output, chunk, 262144);
+                }
+                if (tracker) {
+                    tracker->append_output(id, chunk);
+                }
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else {
@@ -930,16 +946,32 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
         }
         close(read_fd);
         int status = 0;
+        int code = -1;
         if (raw->pid > 0) {
             waitpid(raw->pid, &status, 0);
-            if (WIFEXITED(status)) raw->exit_code.store(WEXITSTATUS(status));
-            else if (WIFSIGNALED(status)) raw->exit_code.store(128 + WTERMSIG(status));
+            if (WIFEXITED(status)) code = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+            raw->exit_code.store(code);
         }
         raw->finished_at_ms = unix_now_ms();
         raw->running.store(false);
+        if (tracker) {
+            bool was_killed = raw->killed.load();
+            BgItemState st = was_killed ? BgItemState::Cancelled
+                                        : (code == 0 ? BgItemState::Completed : BgItemState::Failed);
+            std::string det = was_killed ? "killed" : ("exit " + std::to_string(code));
+            std::string tail;
+            {
+                std::lock_guard<std::mutex> lk(raw->out_mu);
+                size_t cap = 4096;
+                tail = raw->output.size() <= cap
+                           ? raw->output
+                           : raw->output.substr(raw->output.size() - cap);
+            }
+            tracker->finish_item(id, st, code, det, clean_terminal_output(tail));
+        }
     });
 
-    std::string id = task->id;
     std::lock_guard<std::mutex> lock(mu_);
     tasks_[id] = std::move(task);
     return Result<std::string>::Ok(std::move(id));
@@ -1037,8 +1069,8 @@ std::vector<ToolSpec> builtin_tool_specs() {
         },
         {
             "shell",
-            "Execute a non-interactive POSIX/bash shell command (PowerShell on Windows). Default timeout is 120s (max 3600s); pass 'timeout' (seconds) or 'timeout_ms' (milliseconds). On POSIX, foreground stdout/stderr are file-backed so detached background subshells do not block completion. Set background=true to spawn a managed background daemon task and return its task handle immediately.",
-            R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout":{"type":"number","description":"Timeout in seconds (default 120, max 3600)"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 3600000)"},"background":{"type":"boolean","description":"Run as a managed background daemon task and return a task handle (default false)"}},"required":["command"]})JSON",
+            "Execute a non-interactive POSIX/bash shell command (PowerShell on Windows). Default timeout is 120s (max 3600s); pass 'timeout' (seconds) or 'timeout_ms' (milliseconds). On POSIX, foreground stdout/stderr are file-backed so detached background subshells do not block completion. Set background=true to spawn a tracked background task and return its task handle immediately (auto-notifies on completion).",
+            R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout":{"type":"number","description":"Timeout in seconds (default 120, max 3600)"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 3600000)"},"background":{"type":"boolean","description":"Run as a tracked background task and return a task handle immediately (default false)"},"label":{"type":"string","description":"Optional short display label for the background tracker"},"notify":{"type":"boolean","description":"Emit a reactive completion notification when a background shell finishes (default true)"}},"required":["command"]})JSON",
         },
         {
             "shell_status",
@@ -1054,6 +1086,31 @@ std::vector<ToolSpec> builtin_tool_specs() {
             "shell_kill",
             "Terminate a running background shell task.",
             R"JSON({"type":"object","properties":{"task_id":{"type":"string","description":"Background task ID"}},"required":["task_id"]})JSON",
+        },
+        {
+            "watch",
+            "Create a local reactive watcher tracked in the background system. Kinds: 'output' (match regex/substring on a background shell or subagent output stream), 'exit' (notify when a tracked task ID or OS PID exits), 'file' (watch a file or directory + optional glob for create/modify/delete changes), or 'timer' (one-shot or recurring interval timer). Watchers emit notifications automatically without polling.",
+            R"JSON({"type":"object","properties":{"kind":{"type":"string","enum":["output","exit","file","timer"],"description":"Watcher type: output, exit, file, or timer"},"target":{"type":"string","description":"Task ID (for output/exit), numeric PID (for exit), or file/dir path (for file)"},"pattern":{"type":"string","description":"Regex/substring pattern (for output) or file glob filter such as **/*.cpp (for file)"},"regex":{"type":"boolean","description":"Treat output pattern as POSIX extended regex (default true)"},"ignore_case":{"type":"boolean","description":"Case-insensitive output matching (default false)"},"from_start":{"type":"boolean","description":"For output watchers, scan already-buffered output from start (default true)"},"delay_ms":{"type":"integer","description":"Initial delay in ms for timer watchers"},"interval_ms":{"type":"integer","description":"Repeat interval in ms (timer) or poll interval in ms (file, default 500)"},"timeout_ms":{"type":"integer","description":"Optional watcher timeout in ms"},"repeat":{"type":"boolean","description":"Keep watching after first trigger up to max_triggers (default false)"},"max_triggers":{"type":"integer","description":"Max trigger count when repeat=true (default 10)"},"label":{"type":"string","description":"Optional short display label"},"notify":{"type":"boolean","description":"Emit reactive notification/wakeup when triggered (default true)"}},"required":["kind"]})JSON",
+        },
+        {
+            "bg_list",
+            "List all tracked background shells, async subagents, and watchers with live status, elapsed time, and progress.",
+            R"JSON({"type":"object","properties":{"kind":{"type":"string","enum":["all","shell","subagent","watcher"],"description":"Optional kind filter (default all)"},"active_only":{"type":"boolean","description":"Only show currently running items (default false)"}}})JSON",
+        },
+        {
+            "bg_inspect",
+            "Inspect full status, metadata, recent activity/output tail, and result of a tracked background shell, async subagent, or watcher.",
+            R"JSON({"type":"object","properties":{"id":{"type":"string","description":"Tracked item ID (e.g. bg_..., sa_..., w_...)"},"tail_lines":{"type":"integer","description":"Maximum recent lines to include (default 40)"}},"required":["id"]})JSON",
+        },
+        {
+            "bg_wait",
+            "Block cleanly (no polling loop) until one or more tracked background shells, async subagents, or watchers complete/trigger, or timeout_ms elapses.",
+            R"JSON({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"},"description":"List of item IDs to wait on (omit to wait for any active background item)"},"id":{"type":"string","description":"Single item ID to wait on"},"mode":{"type":"string","enum":["any","all"],"description":"Wait for 'any' or 'all' specified IDs (default 'all' when multiple IDs given, else 'any')"},"timeout_ms":{"type":"integer","description":"Maximum wait duration in ms (default 30000, max 3600000)"},"timeout":{"type":"number","description":"Maximum wait duration in seconds"}}})JSON",
+        },
+        {
+            "bg_cancel",
+            "Cancel or kill a running background shell, async subagent, or watcher by ID (or pass id='all' to cancel all active background items).",
+            R"JSON({"type":"object","properties":{"id":{"type":"string","description":"Tracked item ID or 'all'"}},"required":["id"]})JSON",
         },
     };
 }
@@ -1079,6 +1136,15 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
     } else if (tool_name == "web_fetch") {
         req.target = json_get_str(root, "url");
         req.summary = "Fetch URL";
+    } else if (tool_name == "watch") {
+        std::string wk = json_get_str(root, "kind");
+        std::string tgt = json_get_str(root, "target");
+        req.target = tgt.empty() ? wk : (wk + ":" + tgt);
+        req.summary = "Watch " + req.target;
+    } else if (tool_name == "bg_list" || tool_name == "bg_inspect" ||
+               tool_name == "bg_wait" || tool_name == "bg_cancel") {
+        req.target = json_get_str_alias(root, {"id", "task_id"});
+        req.summary = tool_name + (req.target.empty() ? "" : (" " + req.target));
     } else {
         req.target = json_get_str(root, "task_id");
         req.summary = tool_name + " " + req.target;
@@ -1812,7 +1878,9 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         if (!rt.shell_tasks) {
             return {"Error: background shell task manager unavailable", true, "", "allow"};
         }
-        auto id = rt.shell_tasks->start_background(command, cwd, use_sandbox);
+        std::string label = json_get_str(args, "label");
+        bool notify = json_get_bool(args, "notify", true);
+        auto id = rt.shell_tasks->start_background(command, cwd, use_sandbox, label, notify);
         if (!id.ok()) return {"Error: " + id.error->message, true, "", "allow"};
         return {"Started background shell task: " + *id.value, false, "", "allow"};
     }
@@ -2018,10 +2086,166 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                                  : Status::Err("Task manager unavailable");
         res = st.ok() ? ToolExecutionResult{"Killed background task: " + id, false, "", decision_label}
                       : ToolExecutionResult{"Error: " + st.error->message, true, "", decision_label};
+    } else if (tool_name == "watch") {
+        if (!rt.bg_tracker) {
+            res = {"Error: background tracker unavailable", true, "", decision_label};
+        } else {
+            std::string kstr = to_lower(trim(json_get_str(args, "kind")));
+            WatchRequest wreq;
+            if (kstr == "output") wreq.kind = WatcherKind::OutputRegex;
+            else if (kstr == "exit") wreq.kind = WatcherKind::ProcessExit;
+            else if (kstr == "file") wreq.kind = WatcherKind::FileChange;
+            else if (kstr == "timer") wreq.kind = WatcherKind::Timer;
+            else {
+                res = {"Error: watch 'kind' must be one of: output, exit, file, timer", true, "", decision_label};
+                goto done_builtin_tool;
+            }
+            wreq.target = json_get_str_alias(args, {"target", "task_id", "path", "id"});
+            wreq.pattern = json_get_str_alias(args, {"pattern", "glob"});
+            wreq.label = json_get_str(args, "label");
+            wreq.workspace_dir = rt.workspace_dir;
+            wreq.use_regex = json_get_bool(args, "regex", true);
+            wreq.ignore_case = json_get_bool(args, "ignore_case", false);
+            wreq.from_start = json_get_bool(args, "from_start", true);
+            wreq.repeat = json_get_bool(args, "repeat", false);
+            wreq.notify = json_get_bool(args, "notify", true);
+            wreq.max_triggers = static_cast<int>(json_get_i64(args, "max_triggers", wreq.repeat ? 10 : 1));
+            wreq.delay_ms = json_get_i64_alias(args, {"delay_ms", "delay_msec"}, 0);
+            if (wreq.delay_ms <= 0) {
+                int64_t delay_s = json_get_i64_alias(args, {"delay", "delay_seconds", "duration_seconds"}, 0);
+                if (delay_s > 0) wreq.delay_ms = delay_s * 1000;
+            }
+            wreq.interval_ms = json_get_i64_alias(args, {"interval_ms", "interval_msec"}, 0);
+            if (wreq.interval_ms <= 0) {
+                int64_t iv_s = json_get_i64_alias(args, {"interval", "interval_seconds"}, 0);
+                if (iv_s > 0) wreq.interval_ms = iv_s * 1000;
+            }
+            std::string to_err;
+            wreq.timeout_ms = json_get_timeout_ms(args, 0, &to_err);
+            if (!to_err.empty()) {
+                res = {std::move(to_err), true, "", decision_label};
+                goto done_builtin_tool;
+            }
+            auto wid = rt.bg_tracker->add_watcher(wreq);
+            if (!wid.ok()) {
+                res = {"Error: " + wid.error->message, true, "", decision_label};
+            } else {
+                auto snap = rt.bg_tracker->get_snapshot(*wid.value);
+                std::string msg = "Started watcher: " + *wid.value;
+                if (snap.ok()) {
+                    msg += " (" + std::string(watcher_kind_name(snap.value->watcher_kind)) +
+                           " · " + snap.value->title + " · " + snap.value->detail + ")";
+                }
+                res = {std::move(msg), false, "", decision_label};
+            }
+        }
+    } else if (tool_name == "bg_list") {
+        if (!rt.bg_tracker) {
+            res = {"Error: background tracker unavailable", true, "", decision_label};
+        } else {
+            std::string kfilter = to_lower(trim(json_get_str(args, "kind", "all")));
+            bool active_only = json_get_bool(args, "active_only", false);
+            auto all = rt.bg_tracker->list_snapshots(/*include_dismissed=*/true);
+            std::vector<BgItemSnapshot> filtered;
+            for (auto& s : all) {
+                if (kfilter == "shell" && s.kind != BgItemKind::Shell) continue;
+                if (kfilter == "subagent" && s.kind != BgItemKind::Subagent) continue;
+                if (kfilter == "watcher" && s.kind != BgItemKind::Watcher) continue;
+                filtered.push_back(std::move(s));
+            }
+            res = {BackgroundTracker::format_item_list(filtered, active_only), false, "", decision_label};
+        }
+    } else if (tool_name == "bg_inspect") {
+        if (!rt.bg_tracker) {
+            res = {"Error: background tracker unavailable", true, "", decision_label};
+        } else {
+            std::string id = json_get_str_alias(args, {"id", "task_id"});
+            if (id.empty()) {
+                res = {"Error: bg_inspect requires 'id'", true, "", decision_label};
+            } else {
+                int64_t tl = json_get_i64(args, "tail_lines", 40);
+                if (tl < 1) tl = 1;
+                if (tl > 200) tl = 200;
+                auto snap = rt.bg_tracker->get_snapshot(id);
+                res = snap.ok()
+                          ? ToolExecutionResult{BackgroundTracker::format_item_detail(
+                                                    *snap.value, static_cast<size_t>(tl)),
+                                                false, "", decision_label}
+                          : ToolExecutionResult{"Error: " + snap.error->message, true, "", decision_label};
+            }
+        }
+    } else if (tool_name == "bg_wait") {
+        if (!rt.bg_tracker) {
+            res = {"Error: background tracker unavailable", true, "", decision_label};
+        } else {
+            std::vector<std::string> ids;
+            if (yyjson_val* arr = yyjson_obj_get(args, "ids"); yyjson_is_arr(arr)) {
+                size_t i = 0, m = 0;
+                yyjson_val* v = nullptr;
+                yyjson_arr_foreach(arr, i, m, v) {
+                    if (yyjson_is_str(v)) ids.emplace_back(yyjson_get_str(v));
+                }
+            }
+            std::string single_id = json_get_str_alias(args, {"id", "task_id"});
+            if (!single_id.empty()) ids.push_back(std::move(single_id));
+
+            std::string mode = to_lower(trim(json_get_str(args, "mode")));
+            bool wait_all = mode.empty() ? (ids.size() > 1) : (mode == "all");
+            std::string to_err;
+            int64_t timeout_ms = json_get_timeout_ms(args, 30000, &to_err);
+            if (!to_err.empty()) {
+                res = {std::move(to_err), true, "", decision_label};
+                goto done_builtin_tool;
+            }
+            auto wr = rt.bg_tracker->wait_for(ids, wait_all, timeout_ms, rt.should_cancel);
+            std::string out;
+            if (wr.cancelled) {
+                out = "Wait cancelled.\n";
+            } else if (wr.timed_out) {
+                out = "Wait timed out after " + std::to_string(timeout_ms) + " ms.\n";
+            } else {
+                out = "Wait satisfied.\n";
+            }
+            if (!wr.events.empty()) {
+                out += BackgroundTracker::format_events_note(wr.events) + "\n";
+            }
+            if (!wr.items.empty()) {
+                out += "\nItems:\n" + BackgroundTracker::format_item_list(wr.items, false);
+                for (const auto& s : wr.items) {
+                    if (bg_state_is_terminal(s.state) && !s.result_summary.empty()) {
+                        std::string sn = s.result_summary.size() > 1200
+                                             ? s.result_summary.substr(0, 1200) + "\n...(use bg_inspect)"
+                                             : s.result_summary;
+                        out += "\n[" + s.id + " summary]\n" + sn + "\n";
+                    }
+                }
+            }
+            res = {std::move(out), wr.cancelled, "", decision_label};
+        }
+    } else if (tool_name == "bg_cancel") {
+        if (!rt.bg_tracker) {
+            res = {"Error: background tracker unavailable", true, "", decision_label};
+        } else {
+            std::string id = json_get_str_alias(args, {"id", "task_id"});
+            if (id.empty()) {
+                res = {"Error: bg_cancel requires 'id'", true, "", decision_label};
+            } else if (id == "all") {
+                size_t n = rt.bg_tracker->cancel_all();
+                res = {"Cancelled " + std::to_string(n) + " active background item(s).", false, "",
+                       decision_label};
+            } else {
+                auto st = rt.bg_tracker->cancel_item(id);
+                res = st.ok() ? ToolExecutionResult{"Cancelled background item: " + id, false, "",
+                                                    decision_label}
+                              : ToolExecutionResult{"Error: " + st.error->message, true, "",
+                                                    decision_label};
+            }
+        }
     } else {
         res = {"Error: unknown built-in tool: " + tool_name, true, "", decision_label};
     }
 
+done_builtin_tool:
     res.decision_label = decision_label;
     yyjson_doc_free(doc);
 

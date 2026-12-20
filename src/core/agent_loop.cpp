@@ -256,6 +256,67 @@ struct WorktreeGuard {
 
 }  // namespace
 
+const char* step_status_name(StepStatus st) {
+    switch (st) {
+        case StepStatus::Pending:    return "pending";
+        case StepStatus::InProgress: return "in_progress";
+        case StepStatus::Done:       return "done";
+        case StepStatus::Skipped:    return "skipped";
+        case StepStatus::Failed:     return "failed";
+    }
+    return "pending";
+}
+
+Result<StepStatus> parse_step_status(std::string_view sv) {
+    std::string s = to_lower(trim(sv));
+    if (s == "pending" || s == "todo") return Result<StepStatus>::Ok(StepStatus::Pending);
+    if (s == "in_progress" || s == "in-progress" || s == "running" || s == "active") {
+        return Result<StepStatus>::Ok(StepStatus::InProgress);
+    }
+    if (s == "done" || s == "completed" || s == "complete") {
+        return Result<StepStatus>::Ok(StepStatus::Done);
+    }
+    if (s == "skipped" || s == "skip") return Result<StepStatus>::Ok(StepStatus::Skipped);
+    if (s == "failed" || s == "error") return Result<StepStatus>::Ok(StepStatus::Failed);
+    return Result<StepStatus>::Err("Invalid step status: " + std::string(sv) +
+                                   " (expected pending, in_progress, done, skipped, or failed)");
+}
+
+static std::string serialize_steps_json(const std::vector<PlanStep>& steps) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, arr);
+    for (const auto& s : steps) {
+        yyjson_mut_val* o = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, o, "title", s.title.c_str());
+        yyjson_mut_obj_add_str(doc, o, "status", step_status_name(s.status));
+        yyjson_mut_arr_append(arr, o);
+    }
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static std::vector<PlanStep> deserialize_steps_json(const std::string& json) {
+    std::vector<PlanStep> out;
+    yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
+    if (!doc) return out;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (yyjson_is_arr(root)) {
+        size_t i = 0, m = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(root, i, m, item) {
+            if (!yyjson_is_obj(item)) continue;
+            std::string title = trim(j_str(item, "title"));
+            if (title.empty()) continue;
+            auto st = parse_step_status(j_str(item, "status"));
+            out.push_back(PlanStep{std::move(title), st.ok() ? *st.value : StepStatus::Pending});
+        }
+    }
+    yyjson_doc_free(doc);
+    return out;
+}
+
 std::string serialize_message_json(const Message& msg) {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
@@ -370,7 +431,8 @@ AgentLoop::AgentLoop(AgentConfig cfg,
                      PermissionEngine* permissions,
                      ShellTaskManager* shell_tasks,
                      McpManager* mcp,
-                     HookEngine* hooks)
+                     HookEngine* hooks,
+                     BackgroundTracker* bg_tracker)
     : cfg_(std::move(cfg)),
       http_(http),
       overlay_(overlay),
@@ -378,7 +440,8 @@ AgentLoop::AgentLoop(AgentConfig cfg,
       permissions_(permissions),
       shell_tasks_(shell_tasks),
       mcp_(mcp),
-      hooks_(hooks) {}
+      hooks_(hooks),
+      bg_tracker_(bg_tracker) {}
 
 AgentLoop::~AgentLoop() { close_session(); }
 
@@ -390,6 +453,10 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     session_extra_context_.clear();
     loaded_instructions_.clear();
     loaded_instruction_dirs_.clear();
+    {
+        std::lock_guard<std::mutex> slk(steps_mu_);
+        steps_.clear();
+    }
     read_ledger_.clear();
     syntax_checker_.clear();
     total_requests_ = 0;
@@ -431,6 +498,11 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
                     last_msg_id_ = r.id;
                 }
             }
+            if (auto kv = store_->kv_get(session_id_, "_proteus_steps");
+                kv.ok() && kv.value->has_value()) {
+                std::lock_guard<std::mutex> slk(steps_mu_);
+                steps_ = deserialize_steps_json(**kv.value);
+            }
         }
     } else {
         auto created = store_->create_session(cfg_.workspace_dir,
@@ -447,6 +519,27 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     }
 
     session_started_ = true;
+    if (cfg_.subagent_depth == 0 && hooks_ && bg_tracker_) {
+        HookEngine* hooks_ptr = hooks_;
+        std::string sid = session_id_;
+        std::string ws = cfg_.workspace_dir;
+        bg_tracker_->set_event_hook_callback([hooks_ptr, sid, ws](const BgEvent& ev) {
+            yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+            yyjson_mut_val* root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "sessionId", sid.c_str());
+            yyjson_mut_obj_add_str(doc, root, "session_id", sid.c_str());
+            yyjson_mut_obj_add_str(doc, root, "cwd", ws.c_str());
+            yyjson_mut_obj_add_str(doc, root, "item_id", ev.item_id.c_str());
+            yyjson_mut_obj_add_str(doc, root, "kind", bg_item_kind_name(ev.kind));
+            yyjson_mut_obj_add_str(doc, root, "state", bg_item_state_name(ev.state));
+            yyjson_mut_obj_add_str(doc, root, "title", ev.title.c_str());
+            yyjson_mut_obj_add_str(doc, root, "summary", ev.summary.c_str());
+            std::string payload = serialize_mut(doc);
+            yyjson_mut_doc_free(doc);
+            (void)hooks_ptr->fire(HookEvent::BackgroundEvent, payload, ev.item_id);
+        });
+    }
     if (hooks_) {
         std::string payload = make_hook_payload(session_id_, "", "{}", "", false, "",
                                                 cfg_.workspace_dir);
@@ -677,6 +770,22 @@ std::string AgentLoop::build_effective_system_prompt() const {
         }
     }
 
+    // Concise static guidance for unified background tracker & watchers.
+    if (cfg_.enable_tools && bg_tracker_ && cfg_.subagent_depth == 0) {
+        sys += "\n\n## Background Tasks, Async Subagents & Watchers\n"
+               "- Use `shell(background=true)`, `subagent(background=true)`, or `watch(kind='output'|'exit'|'file'|'timer')` for long-running work and event triggers.\n"
+               "- Completions and watcher triggers are pushed automatically via harness notifications—never poll in a shell `sleep` loop.\n"
+               "- Use `bg_wait` when you need to synchronize before continuing, `bg_list`/`bg_inspect` to check status, and `bg_cancel` to stop active items.\n";
+    }
+
+    // Concise static guidance for live step checklist.
+    if (cfg_.enable_tools && cfg_.subagent_depth == 0) {
+        sys += "\n\n## Live Step Tracker\n"
+               "- For multi-step work (3 to 12 distinct steps), call `update_steps` with the full ordered checklist (`pending`, `in_progress`, `done`, `skipped`, `failed`).\n"
+               "- Call `update_steps` in parallel with the first tool call of each step so it adds no extra turn, and mark all steps `done` before finishing.\n"
+               "- Skip `update_steps` for simple 1-2 step requests or pure questions.\n";
+    }
+
     // Concise, static (cache-friendly) execution guidance tuned for Gemini 3/4 function calling.
     if (cfg_.provider == ProviderKind::Gemini && cfg_.enable_tools) {
         sys += "\n\n## Execution Discipline\n"
@@ -694,11 +803,19 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
     std::vector<ToolSpec> specs = builtin_tool_specs();
     for (auto& cm : code_mode_tool_specs()) specs.push_back(std::move(cm));
 
+    if (cfg_.subagent_depth == 0) {
+        specs.push_back(ToolSpec{
+            "update_steps",
+            "Update the live step checklist displayed above the user's prompt. Always send the full ordered list (at most 12 steps, or an empty array to clear). Call in parallel with the first tool call of each step.",
+            R"JSON({"type":"object","properties":{"steps":{"type":"array","description":"Full ordered checklist (max 12 items; replaces previous list)","items":{"type":"object","properties":{"title":{"type":"string","description":"Short imperative step title (2-8 words)"},"status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"],"description":"Current step status"}},"required":["title","status"]}}},"required":["steps"]})JSON",
+        });
+    }
+
     if (cfg_.subagent_depth < cfg_.max_subagent_depth) {
         specs.push_back(ToolSpec{
             "subagent",
-            "Spawn an isolated in-process child agent loop for focused research or delegated subtasks.",
-            R"JSON({"type":"object","properties":{"prompt":{"type":"string","description":"Task instructions for the child agent"},"role":{"type":"string","description":"Short role label (e.g. researcher, reviewer)"},"model":{"type":"string","description":"Optional model override"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"Optional tool allowlist for the child agent"},"worktree":{"type":"boolean","description":"Run the child agent inside an isolated temporary git worktree and return its diff summary (default false)"},"keep_worktree":{"type":"boolean","description":"Keep the temporary worktree on disk after completion instead of removing it (default false)"}},"required":["prompt"]})JSON",
+            "Spawn an isolated in-process child agent loop for focused research or delegated subtasks. Set background=true to run asynchronously with live progress tracking and automatic completion notification.",
+            R"JSON({"type":"object","properties":{"prompt":{"type":"string","description":"Task instructions for the child agent"},"role":{"type":"string","description":"Short role label (e.g. researcher, reviewer)"},"model":{"type":"string","description":"Optional model override"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"Optional tool allowlist for the child agent"},"worktree":{"type":"boolean","description":"Run the child agent inside an isolated temporary git worktree and return its diff summary (default false)"},"keep_worktree":{"type":"boolean","description":"Keep the temporary worktree on disk after completion instead of removing it (default false)"},"background":{"type":"boolean","description":"Launch asynchronously in the background tracker and return its ID immediately (default false)"},"notify":{"type":"boolean","description":"Push a reactive completion notification when background=true finishes (default true)"}},"required":["prompt"]})JSON",
         });
     }
 
@@ -741,7 +858,79 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
     return specs;
 }
 
-ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
+std::vector<PlanStep> AgentLoop::steps() const {
+    std::lock_guard<std::mutex> lock(steps_mu_);
+    return steps_;
+}
+
+void AgentLoop::set_steps(std::vector<PlanStep> steps) {
+    std::function<void(const std::vector<PlanStep>&)> cb;
+    std::vector<PlanStep> snap;
+    {
+        std::lock_guard<std::mutex> lock(steps_mu_);
+        steps_ = std::move(steps);
+        persist_steps_locked();
+        snap = steps_;
+        cb = active_steps_cb_;
+    }
+    if (cb) cb(snap);
+}
+
+void AgentLoop::persist_steps_locked() {
+    if (!store_ || !store_->is_open() || session_id_.empty()) return;
+    if (steps_.empty()) {
+        (void)store_->kv_del(session_id_, "_proteus_steps");
+    } else {
+        (void)store_->kv_set(session_id_, "_proteus_steps", serialize_steps_json(steps_));
+    }
+}
+
+ToolExecutionResult AgentLoop::run_update_steps_tool(const std::string& args_json) {
+    yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
+    if (!d) return {"Error: invalid update_steps arguments JSON", true, "", "allow"};
+    yyjson_val* root = yyjson_doc_get_root(d);
+    yyjson_val* arr = yyjson_obj_get(root, "steps");
+    if (!arr || !yyjson_is_arr(arr)) {
+        yyjson_doc_free(d);
+        return {"Error: update_steps requires a 'steps' array", true, "", "allow"};
+    }
+    size_t n = yyjson_arr_size(arr);
+    if (n > 12) {
+        yyjson_doc_free(d);
+        return {"Error: update_steps supports at most 12 steps", true, "", "allow"};
+    }
+    std::vector<PlanStep> parsed;
+    parsed.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        yyjson_val* item = yyjson_arr_get(arr, i);
+        if (!yyjson_is_obj(item)) {
+            yyjson_doc_free(d);
+            return {"Error: steps[" + std::to_string(i) + "] must be an object with 'title' and 'status'",
+                    true, "", "allow"};
+        }
+        std::string title = trim(j_str(item, "title"));
+        std::string st_str = j_str(item, "status");
+        if (title.empty()) {
+            yyjson_doc_free(d);
+            return {"Error: steps[" + std::to_string(i) + "] requires a non-empty 'title'",
+                    true, "", "allow"};
+        }
+        auto st = parse_step_status(st_str);
+        if (!st.ok()) {
+            yyjson_doc_free(d);
+            return {"Error: steps[" + std::to_string(i) + "]: " + st.error->message,
+                    true, "", "allow"};
+        }
+        parsed.push_back(PlanStep{std::move(title), *st.value});
+    }
+    yyjson_doc_free(d);
+
+    set_steps(std::move(parsed));
+    return {"OK", false, "", "allow"};
+}
+
+ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
+                                                 const std::function<bool()>& should_cancel) {
     if (cfg_.subagent_depth >= cfg_.max_subagent_depth) {
         return {"Error: maximum subagent nesting depth reached", true, "", "allow"};
     }
@@ -754,6 +943,11 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
     std::string model_override = j_str(root, "model");
     bool use_worktree = j_bool(root, "worktree");
     bool keep_worktree = j_bool(root, "keep_worktree");
+    bool background = j_bool(root, "background");
+    bool notify = true;
+    if (yyjson_val* nv = yyjson_obj_get(root, "notify"); yyjson_is_bool(nv)) {
+        notify = yyjson_get_bool(nv);
+    }
     std::vector<std::string> allowed;
     if (yyjson_val* arr = yyjson_obj_get(root, "allowed_tools"); yyjson_is_arr(arr)) {
         size_t i = 0, m = 0;
@@ -766,6 +960,9 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
 
     if (sub_prompt.empty()) {
         return {"Error: subagent 'prompt' is required", true, "", "allow"};
+    }
+    if (background && !bg_tracker_) {
+        return {"Error: background subagents require BackgroundTracker", true, "", "allow"};
     }
 
     if (hooks_) {
@@ -790,101 +987,211 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
         child_cfg.system_prompt += "\n\nRole: " + role;
     }
 
-    WorktreeGuard wt_guard;
-    wt_guard.keep = keep_worktree;
+    // Validate git worktree up-front so sync/async callers get immediate errors on non-git repos.
+    std::string wt_repo_root;
+    std::string wt_path;
     if (use_worktree) {
         auto top = run_git_capture({"git", "-C", cfg_.workspace_dir, "rev-parse", "--show-toplevel"}, 15000);
         if (!top.ok() || top.value->first != 0) {
             return {"Error: worktree=true requires workspace to be inside a git repository", true, "", "allow"};
         }
-        std::string repo_root = normalize_slashes(trim(top.value->second));
-        if (repo_root.empty()) {
+        wt_repo_root = normalize_slashes(trim(top.value->second));
+        if (wt_repo_root.empty()) {
             return {"Error: worktree=true requires workspace to be inside a git repository", true, "", "allow"};
         }
 
         static std::atomic<uint64_t> wt_seq{0};
         uint64_t seq = ++wt_seq;
-        std::string wt_path = get_temp_root() + "/proteus_wt_" +
-                              std::to_string(static_cast<unsigned long long>(getpid())) + "_" +
-                              std::to_string(static_cast<unsigned long long>(unix_now_ms())) + "_" +
-                              std::to_string(static_cast<unsigned long long>(seq));
+        wt_path = get_temp_root() + "/proteus_wt_" +
+                  std::to_string(static_cast<unsigned long long>(getpid())) + "_" +
+                  std::to_string(static_cast<unsigned long long>(unix_now_ms())) + "_" +
+                  std::to_string(static_cast<unsigned long long>(seq));
         Result<std::pair<int, std::string>> add_res;
         {
             std::lock_guard<std::mutex> lock(g_worktree_mu);
             add_res = run_git_capture(
-                {"git", "-C", repo_root, "worktree", "add", "--detach", wt_path, "HEAD"}, 30000);
+                {"git", "-C", wt_repo_root, "worktree", "add", "--detach", wt_path, "HEAD"}, 30000);
         }
         if (!add_res.ok() || add_res.value->first != 0) {
             std::string detail = add_res.ok() ? trim(add_res.value->second) : add_res.error->message;
             return {"Error creating temporary git worktree: " + detail, true, "", "allow"};
         }
 
-        wt_guard.repo_root = repo_root;
-        wt_guard.wt_path = wt_path;
-        wt_guard.active = true;
-
-        std::string rel_sub = relative_subpath_if_inside(repo_root, cfg_.workspace_dir);
+        std::string rel_sub = relative_subpath_if_inside(wt_repo_root, cfg_.workspace_dir);
         child_cfg.workspace_dir = rel_sub.empty() ? wt_path : join_path(wt_path, rel_sub);
     }
 
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    std::string sub_id = generate_id("sa");
+    BackgroundTracker* tracker = bg_tracker_;
+    if (tracker) {
+        tracker->register_subagent(sub_id, role, sub_prompt, /*is_sync=*/!background,
+                                   /*notify_on_complete=*/background && notify,
+                                   [cancel_flag]() { cancel_flag->store(true); });
+        if (use_worktree && keep_worktree) {
+            tracker->set_worktree_path(sub_id, wt_path);
+        }
+    }
+
+    // Shared self-contained execution body (never captures `this` so async workers are safe).
+    const HttpClient* http_ptr = http_;
+    const OverlayFS* overlay_ptr = overlay_;
+    Store* store_ptr = store_;
+    PermissionEngine* perms_ptr = permissions_;
+    ShellTaskManager* shells_ptr = shell_tasks_;
+    McpManager* mcp_ptr = mcp_;
+    HookEngine* hooks_ptr = hooks_;
+    std::string parent_sid = session_id_;
+    std::string spill_dir_copy = spill_dir_;
+
+    auto make_runner = [&](std::function<bool()> parent_cancel) {
+        return [child_cfg, sub_prompt, args_json, sub_id, parent_sid, spill_dir_copy,
+                use_worktree, keep_worktree, wt_repo_root, wt_path, cancel_flag,
+                http_ptr, overlay_ptr, store_ptr, perms_ptr, shells_ptr, mcp_ptr,
+                hooks_ptr, tracker, parent_cancel = std::move(parent_cancel)]() -> ToolExecutionResult {
+            WorktreeGuard wt_guard;
+            if (use_worktree) {
+                wt_guard.repo_root = wt_repo_root;
+                wt_guard.wt_path = wt_path;
+                wt_guard.active = true;
+                wt_guard.keep = keep_worktree;
+            }
+
+            ToolExecutionResult res;
+            std::string child_session_id;
+            int turns = 1;
+            int tools_count = 0;
+
+            AgentLoop child(child_cfg, http_ptr, overlay_ptr, store_ptr, perms_ptr, shells_ptr,
+                            mcp_ptr, hooks_ptr, tracker);
+            auto st = child.init_session("", parent_sid);
+            if (!st.ok()) {
+                res = {"Error initializing subagent: " + st.error->message, true, "", "allow"};
+                if (tracker) {
+                    tracker->finish_item(sub_id, BgItemState::Failed, -1, "init failed", res.output);
+                }
+                return res;
+            }
+            child_session_id = child.session_id();
+            if (tracker) {
+                tracker->set_session_id(sub_id, child_session_id);
+                tracker->update_subagent_progress(sub_id, 1, 0, "thinking…");
+            }
+
+            AgentCallbacks child_cbs;
+            child_cbs.should_cancel = [cancel_flag, parent_cancel]() {
+                if (cancel_flag->load()) return true;
+                if (parent_cancel && parent_cancel()) return true;
+                return false;
+            };
+            if (tracker) {
+                child_cbs.on_tool_start = [tracker, sub_id, &turns, &tools_count](const ToolCall& tc) {
+                    ++tools_count;
+                    std::string step = tc.name;
+                    if (yyjson_doc* td = yyjson_read(tc.args_json.c_str(), tc.args_json.size(), 0)) {
+                        yyjson_val* tr = yyjson_doc_get_root(td);
+                        std::string hint = j_str(tr, "path");
+                        if (hint.empty()) hint = j_str(tr, "pattern");
+                        if (hint.empty()) hint = j_str(tr, "command");
+                        if (hint.empty()) hint = j_str(tr, "role");
+                        if (!hint.empty()) step += " " + hint;
+                        yyjson_doc_free(td);
+                    }
+                    tracker->update_subagent_progress(sub_id, turns, tools_count, step);
+                    tracker->append_activity_line(sub_id, "→ " + step);
+                };
+                child_cbs.on_tool_end = [tracker, sub_id, &turns, &tools_count](
+                                            const ToolCall& tc, const ToolExecutionResult& r) {
+                    tracker->append_activity_line(
+                        sub_id, std::string(r.is_error ? "✗ " : "✓ ") + tc.name +
+                                    (r.is_error ? " (error)" : ""));
+                    ++turns;
+                    tracker->update_subagent_progress(sub_id, turns, tools_count, "thinking…");
+                };
+            }
+
+            auto tr = child.run_turn(sub_prompt, child_cbs);
+            BgItemState final_state = BgItemState::Completed;
+            std::string final_detail;
+            if (!tr.ok()) {
+                bool was_cancelled = cancel_flag->load() ||
+                                     (parent_cancel && parent_cancel()) ||
+                                     tr.error->message == "Cancelled by user";
+                final_state = was_cancelled ? BgItemState::Cancelled : BgItemState::Failed;
+                final_detail = was_cancelled ? "cancelled" : "error";
+                res = {"Subagent error: " + tr.error->message, true, "", "allow"};
+            } else {
+                turns = tr.value->turns_executed;
+                tools_count = tr.value->tool_calls_executed;
+                final_detail = "done (" + std::to_string(turns) + "t · " +
+                               std::to_string(tools_count) + " tools)";
+                res = {tr.value->final_text, false, "", "allow"};
+            }
+
+            if (wt_guard.active) {
+                auto st_res = run_git_capture({"git", "-C", wt_guard.wt_path, "status", "--short"}, 15000);
+                auto diff_res = run_git_capture({"git", "-C", wt_guard.wt_path, "diff"}, 30000);
+                std::string status_txt =
+                    (st_res.ok() && st_res.value->first == 0) ? trim(st_res.value->second) : "";
+                std::string diff_txt =
+                    (diff_res.ok() && diff_res.value->first == 0) ? trim(diff_res.value->second) : "";
+                if (!status_txt.empty() || !diff_txt.empty() || keep_worktree) {
+                    std::string section;
+                    if (!status_txt.empty()) section += "Status:\n" + status_txt + "\n";
+                    if (!diff_txt.empty()) {
+                        if (!section.empty()) section += "\n";
+                        section += "Diff:\n" + diff_txt + "\n";
+                    }
+                    if (section.size() > 16384) {
+                        section = shape_large_output(section, spill_dir_copy, "worktree_diff", 16384);
+                    }
+                    if (keep_worktree) {
+                        if (!section.empty()) section += "\n";
+                        section += "Worktree kept at: " + wt_guard.wt_path + "\n";
+                    }
+                    if (!res.output.empty()) res.output += "\n\n";
+                    res.output += "[Worktree Changes]\n" + trim(section);
+                }
+            }
+
+            if (tracker) {
+                tracker->update_subagent_progress(sub_id, turns, tools_count, final_detail);
+                tracker->finish_item(sub_id, final_state, res.is_error ? 1 : 0, final_detail, res.output);
+            }
+
+            if (hooks_ptr) {
+                std::string payload = make_hook_payload(child_session_id, "subagent", args_json,
+                                                        res.output, res.is_error);
+                (void)hooks_ptr->fire(HookEvent::SubagentEnd, payload, "subagent");
+            }
+            return res;
+        };
+    };
+
+    if (background) {
+        auto runner = make_runner(nullptr);
+        std::thread worker([runner = std::move(runner)]() mutable { (void)runner(); });
+        tracker->attach_worker_thread(sub_id, std::move(worker));
+
+        std::string msg = "Started background subagent: " + sub_id;
+        if (!role.empty()) msg += " [" + role + "]";
+        if (notify) {
+            msg += " (live progress tracked; will auto-notify on completion — use bg_inspect/bg_wait/bg_cancel to manage)";
+        }
+        return {std::move(msg), false, "", "allow"};
+    }
+
+    auto runner = make_runner(should_cancel);
     ToolExecutionResult result;
-    std::string child_session_id;
-    std::thread worker([&]() {
-        AgentLoop child(child_cfg, http_, overlay_, store_, permissions_, shell_tasks_, mcp_, hooks_);
-        auto st = child.init_session("", session_id_);
-        if (!st.ok()) {
-            result = {"Error initializing subagent: " + st.error->message, true, "", "allow"};
-            return;
-        }
-        child_session_id = child.session_id();
-        auto tr = child.run_turn(sub_prompt, {});
-        if (!tr.ok()) {
-            result = {"Subagent error: " + tr.error->message, true, "", "allow"};
-        } else {
-            result = {tr.value->final_text, false, "", "allow"};
-        }
-    });
+    std::thread worker([&]() { result = runner(); });
     worker.join();
-
-    if (wt_guard.active) {
-        auto st_res = run_git_capture({"git", "-C", wt_guard.wt_path, "status", "--short"}, 15000);
-        auto diff_res = run_git_capture({"git", "-C", wt_guard.wt_path, "diff"}, 30000);
-        std::string status_txt =
-            (st_res.ok() && st_res.value->first == 0) ? trim(st_res.value->second) : "";
-        std::string diff_txt =
-            (diff_res.ok() && diff_res.value->first == 0) ? trim(diff_res.value->second) : "";
-        if (!status_txt.empty() || !diff_txt.empty() || keep_worktree) {
-            std::string section;
-            if (!status_txt.empty()) {
-                section += "Status:\n" + status_txt + "\n";
-            }
-            if (!diff_txt.empty()) {
-                if (!section.empty()) section += "\n";
-                section += "Diff:\n" + diff_txt + "\n";
-            }
-            if (section.size() > 16384) {
-                section = shape_large_output(section, spill_dir_, "worktree_diff", 16384);
-            }
-            if (keep_worktree) {
-                if (!section.empty()) section += "\n";
-                section += "Worktree kept at: " + wt_guard.wt_path + "\n";
-            }
-            if (!result.output.empty()) result.output += "\n\n";
-            result.output += "[Worktree Changes]\n" + trim(section);
-        }
-    }
-
-    if (hooks_) {
-        std::string payload = make_hook_payload(child_session_id, "subagent", args_json,
-                                                result.output, result.is_error);
-        (void)hooks_->fire(HookEvent::SubagentEnd, payload, "subagent");
-    }
     return result;
 }
 
 ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_name,
                                                       const std::string& args_json,
-                                                      const std::string& parent_call_id) {
+                                                      const std::string& parent_call_id,
+                                                      const std::function<bool()>& should_cancel) {
     int64_t t0 = unix_now_ms();
     std::string effective_args = args_json.empty() ? "{}" : args_json;
     std::string hook_name = canonical_hook_tool_name(tool_name);
@@ -1038,14 +1345,23 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         return apply_post_hook(std::move(res));
     }
 
-    // 3. Subagent tool
+    // 3. Live step tracker & subagent tools
+    if (tool_name == "update_steps") {
+        if (permissions_) {
+            PermissionRequest preq{"update_steps", "steps", "Update live step checklist", effective_args};
+            auto dec = permissions_->check(preq);
+            if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
+        }
+        return apply_post_hook(run_update_steps_tool(effective_args));
+    }
+
     if (tool_name == "subagent") {
         if (permissions_) {
             PermissionRequest preq{"subagent", "child-agent", "Spawn in-process subagent", effective_args};
             auto dec = permissions_->check(preq);
             if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
         }
-        return apply_post_hook(run_subagent_tool(effective_args));
+        return apply_post_hook(run_subagent_tool(effective_args, should_cancel));
     }
 
     // 4. Plugin-registered JS tools
@@ -1086,6 +1402,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.permissions = permissions_;
     rt.store = store_;
     rt.shell_tasks = shell_tasks_;
+    rt.bg_tracker = bg_tracker_;
     rt.session_id = session_id_;
     rt.read_ledger = cfg_.enable_feedback ? &read_ledger_ : nullptr;
     rt.syntax_checker = cfg_.enable_feedback ? &syntax_checker_ : nullptr;
@@ -1093,6 +1410,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.session_tag = session_tag_;
     rt.default_shell_timeout_ms = cfg_.default_shell_timeout_ms;
     rt.enable_feedback = cfg_.enable_feedback;
+    rt.should_cancel = should_cancel;
     ToolExecutionResult res = execute_builtin_tool(rt, tool_name, effective_args, parent_call_id);
 
     // Prevent untrusted file/command outputs from spoofing session harness tags
@@ -1234,6 +1552,23 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
         summary_text += "\n\n[Pinned Invariants from PreCompact Hooks]\n" + pinned_invariants;
     }
 
+    {
+        auto cur_steps = steps();
+        bool has_open = false;
+        for (const auto& s : cur_steps) {
+            if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+                has_open = true;
+                break;
+            }
+        }
+        if (has_open) {
+            summary_text += "\n\n## Active Steps\n";
+            for (const auto& s : cur_steps) {
+                summary_text += "- [" + std::string(step_status_name(s.status)) + "] " + s.title + "\n";
+            }
+        }
+    }
+
     Message checkpoint;
     checkpoint.role = Role::Assistant;
     checkpoint.text = "[Session Compaction Summary]\n" + summary_text;
@@ -1261,6 +1596,22 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message);
     }
 
+    struct StepsCbGuard {
+        std::mutex& mu;
+        std::function<void(const std::vector<PlanStep>&)>& slot;
+        StepsCbGuard(std::mutex& m,
+                     std::function<void(const std::vector<PlanStep>&)>& s,
+                     std::function<void(const std::vector<PlanStep>&)> cb)
+            : mu(m), slot(s) {
+            std::lock_guard<std::mutex> lk(mu);
+            slot = std::move(cb);
+        }
+        ~StepsCbGuard() {
+            std::lock_guard<std::mutex> lk(mu);
+            slot = nullptr;
+        }
+    } steps_cb_guard(steps_mu_, active_steps_cb_, cbs.on_steps_updated);
+
     std::string effective_prompt = user_prompt;
     if (hooks_) {
         std::string payload = make_hook_payload(
@@ -1277,6 +1628,19 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         if (!ho.extra_context.empty()) {
             if (!effective_prompt.empty()) effective_prompt += "\n\n";
             effective_prompt += ho.extra_context;
+        }
+    }
+
+    // Inject any pending local background tracker notifications into the new turn.
+    if (cfg_.subagent_depth == 0 && bg_tracker_) {
+        auto pending = bg_tracker_->drain_pending_events();
+        if (!pending.empty()) {
+            std::string body = BackgroundTracker::format_events_note(pending);
+            std::string note = session_tag_.empty()
+                                   ? body
+                                   : wrap_harness_note(session_tag_, "bg-events", body);
+            if (!effective_prompt.empty()) effective_prompt += "\n\n";
+            effective_prompt += note;
         }
     }
 
@@ -1694,9 +2058,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                     if (cbs.on_tool_start) cbs.on_tool_start(assistant_msg.tool_calls[idx + k]);
                 }
                 for (size_t k = 0; k < count; ++k) {
-                    workers.emplace_back([this, &assistant_msg, idx, k, &results]() {
+                    workers.emplace_back([this, &assistant_msg, &cbs, idx, k, &results]() {
                         const auto& tc = assistant_msg.tool_calls[idx + k];
-                        results[k] = dispatch_tool_governed(tc.name, tc.args_json);
+                        results[k] = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
                     });
                 }
                 for (auto& w : workers) w.join();
@@ -1719,7 +2083,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
 
             const auto& tc = assistant_msg.tool_calls[idx];
             if (cbs.on_tool_start) cbs.on_tool_start(tc);
-            ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json);
+            ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
             if (cbs.on_tool_end) cbs.on_tool_end(tc, tr);
             ++summary.tool_calls_executed;
             ToolResultMessage tr_msg{
@@ -1731,6 +2095,18 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
             record_tool_outcome(tc, tr_msg);
             tool_msg.tool_results.push_back(std::move(tr_msg));
             ++idx;
+        }
+
+        // Inject any reactive local background completions/watcher triggers between tool turns.
+        if (cfg_.subagent_depth == 0 && bg_tracker_ && !tool_msg.tool_results.empty()) {
+            auto pending = bg_tracker_->drain_pending_events();
+            if (!pending.empty()) {
+                std::string body = BackgroundTracker::format_events_note(pending);
+                tool_msg.tool_results.back().content +=
+                    "\n" + (session_tag_.empty()
+                                ? body
+                                : wrap_harness_note(session_tag_, "bg-events", body));
+            }
         }
 
         // Notify the model if any previously read files changed externally on disk.

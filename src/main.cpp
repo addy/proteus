@@ -1153,9 +1153,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    proteus::BackgroundTracker bg_tracker;
     proteus::ShellTaskManager shell_tasks;
+    shell_tasks.set_tracker(&bg_tracker);
     proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shell_tasks,
-                             no_mcp ? nullptr : &mcp, &hooks);
+                             no_mcp ? nullptr : &mcp, &hooks, &bg_tracker);
     const std::string target_session = !explicit_session_id.empty() ? explicit_session_id : resume_session_id;
     const bool create_session_if_missing = !explicit_session_id.empty();
     if (auto st = agent.init_session(target_session, "", create_session_if_missing); !st.ok()) {
@@ -1195,6 +1197,7 @@ int main(int argc, char** argv) {
         tctx.store = &store;
         tctx.permissions = &perms;
         tctx.shell_tasks = &shell_tasks;
+        tctx.bg_tracker = &bg_tracker;
         tctx.mcp = no_mcp ? nullptr : &mcp;
         tctx.hooks = &hooks;
 
@@ -1269,7 +1272,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
                  kVersion, agent.session_id().c_str(),
                  acfg.provider_label().c_str(), acfg.model.c_str());
-    std::fprintf(stderr, "Commands: /model, /effort, /mode, /compact, /status, /hooks, /exit");
+    std::fprintf(stderr, "Commands: /model, /effort, /mode, /tasks, /compact, /status, /hooks, /exit");
     for (const auto& pc : hooks.plugin_commands()) {
         std::fprintf(stderr, ", /%s", pc.name.c_str());
     }
@@ -1305,6 +1308,24 @@ int main(int argc, char** argv) {
             else {
                 perms.set_mode(*pm.value);
                 std::fprintf(stderr, "Mode: %s\n", proteus::approval_mode_name(*pm.value));
+            }
+            continue;
+        }
+        if (input == "/tasks" || input == "/bg") {
+            auto items = bg_tracker.list_snapshots(/*include_dismissed=*/true);
+            std::string listing = proteus::BackgroundTracker::format_item_list(items, false);
+            std::fprintf(stderr, "%s\n", listing.c_str());
+            continue;
+        }
+        if (input.starts_with("/bg cancel ")) {
+            std::string target = proteus::trim(input.substr(11));
+            if (target == "all") {
+                size_t n = bg_tracker.cancel_all();
+                std::fprintf(stderr, "Cancelled %zu active background item(s).\n", n);
+            } else {
+                auto st = bg_tracker.cancel_item(target);
+                if (!st.ok()) std::fprintf(stderr, "Error: %s\n", st.error->message.c_str());
+                else std::fprintf(stderr, "Cancelled %s.\n", target.c_str());
             }
             continue;
         }

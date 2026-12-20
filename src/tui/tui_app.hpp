@@ -29,6 +29,7 @@ struct TuiContext {
     Store* store = nullptr;
     PermissionEngine* permissions = nullptr;
     ShellTaskManager* shell_tasks = nullptr;
+    BackgroundTracker* bg_tracker = nullptr;
     McpManager* mcp = nullptr;
     HookEngine* hooks = nullptr;
 };
@@ -122,9 +123,15 @@ public:
     void open_mode_picker();
     void open_mcp_picker(bool auth_only = false);
     void open_mcp_action_picker(const std::string& server_name);
+    void toggle_bg_tray(bool force_open = false);
+    void toggle_steps_strip();
+    void set_steps_preview(std::vector<PlanStep> steps, std::string activity = "");
     void close_modal();
 
     bool sidebar_visible() const { return show_sidebar_; }
+    bool bg_tray_expanded() const { return bg_tray_expanded_; }
+    bool steps_visible() const { return !steps_.empty() && !steps_hidden_; }
+    const std::vector<PlanStep>& steps() const { return steps_; }
     bool has_modal() const { return modal_kind_ != ModalKind::None; }
     bool has_permission_dock() const { return perm_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
@@ -177,6 +184,9 @@ private:
             McpUpdated,
             McpAuthUrl,
             McpAuthDone,
+            BgUpdated,
+            BgWakeup,
+            StepsUpdated,
             Notice,
         };
         Kind kind = Kind::TextDelta;
@@ -191,6 +201,7 @@ private:
         size_t compact_after = 0;
         uint64_t fetch_gen = 0;
         std::vector<std::string> models;
+        std::vector<PlanStep> steps;
     };
 
     struct PendingPermission {
@@ -214,6 +225,18 @@ private:
         size_t item_index = 0;
     };
 
+    struct BgTrayHitbox {
+        int screen_y = 0;
+        std::string item_id;
+    };
+
+    enum class BgTrayFilter {
+        All = 0,
+        Subagents = 1,
+        Shells = 2,
+        Watchers = 3,
+    };
+
     struct AutocompleteItem {
         std::string insert_text;
         std::string display;
@@ -234,6 +257,9 @@ private:
     void push_ui_event(UiEvent ev);
     void drain_ui_events();
     void launch_next_queued_turn();
+    void maybe_launch_bg_wakeup();
+    BackgroundTracker* tracker() const;
+    std::vector<BgItemSnapshot> collect_bg_tray_items(bool apply_filter) const;
 
     // Slash commands & completions
     std::vector<PaletteEntry> collect_palette_entries() const;
@@ -248,6 +274,7 @@ private:
     bool handle_modal_event(const InputEvent& ev);
     bool handle_permission_dock_event(const InputEvent& ev);
     bool handle_picker_dock_event(const InputEvent& ev);
+    bool handle_bg_tray_event(const InputEvent& ev);
     bool handle_composer_event(const InputEvent& ev);
     void submit_composer();
     void resolve_permission(UserApproval choice, std::string feedback = "");
@@ -258,14 +285,19 @@ private:
     void draw_transcript(CellBuffer& buf, Rect r);
     void draw_sidebar(CellBuffer& buf, Rect r);
     void draw_composer(CellBuffer& buf, Rect r);
+    void draw_steps_strip(CellBuffer& buf, Rect r);
     void draw_queue_strip(CellBuffer& buf, Rect r);
     void draw_permission_dock(CellBuffer& buf, Rect r);
     void draw_picker_dock(CellBuffer& buf, Rect r);
+    void draw_bg_tray_compact(CellBuffer& buf, Rect r);
+    void draw_bg_tray_expanded(CellBuffer& buf, Rect r);
     void draw_autocomplete_popup(CellBuffer& buf, Rect composer_rect);
     void draw_status_bar(CellBuffer& buf, Rect r);
     void draw_modal(CellBuffer& buf, int cols, int rows);
     int compute_permission_dock_height(int width, int max_h) const;
     int compute_picker_dock_height(int max_h) const;
+    int compute_steps_strip_height(int max_h) const;
+    int compute_bg_tray_height(int max_h) const;
 
     void ensure_item_lines(const TranscriptItem& it, int content_w, bool next_is_tool) const;
     void build_transcript_lines(int content_w,
@@ -307,6 +339,23 @@ private:
     std::vector<TranscriptItem> items_;
     std::vector<CardHitbox> card_hitboxes_;
     Rect last_transcript_rect_{};
+
+    // Below-the-prompt background tracker tray & inspector state
+    bool bg_tray_expanded_ = false;
+    BgTrayFilter bg_tray_filter_ = BgTrayFilter::All;
+    int bg_tray_selected_ = 0;
+    std::string bg_tray_selected_id_;
+    Rect last_bg_tray_rect_{};
+    std::vector<BgTrayHitbox> bg_tray_hitboxes_;
+
+    // Above-the-prompt live step tracker state
+    std::vector<PlanStep> steps_;
+    bool steps_hidden_ = false;
+    bool steps_force_expanded_ = false;
+    int64_t steps_started_ms_ = 0;
+    int64_t steps_finished_ms_ = 0;
+    std::string steps_activity_;
+    std::string steps_reasoning_tail_;
 
     // Kitty Graphics Protocol welcome logo state (falls back to 8x6 Unicode when unsupported).
     static constexpr uint32_t kKittyLogoImageId = 77;

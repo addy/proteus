@@ -8,6 +8,7 @@
 #include "tools/feedback.hpp"
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,8 @@
 #include <vector>
 
 namespace proteus {
+
+class BackgroundTracker;
 
 struct ToolSpec {
     std::string name;
@@ -56,9 +59,14 @@ public:
     ShellTaskManager(const ShellTaskManager&) = delete;
     ShellTaskManager& operator=(const ShellTaskManager&) = delete;
 
+    void set_tracker(BackgroundTracker* tracker) { tracker_ = tracker; }
+    BackgroundTracker* tracker() const { return tracker_; }
+
     Result<std::string> start_background(const std::string& command,
                                          const std::string& cwd,
-                                         bool use_sandbox);
+                                         bool use_sandbox,
+                                         const std::string& label = "",
+                                         bool notify_on_complete = true);
     Result<std::string> get_status(const std::string& task_id) const;
     Result<std::string> get_output(const std::string& task_id, size_t max_bytes = 16384) const;
     Status kill_task(const std::string& task_id);
@@ -67,6 +75,7 @@ public:
 private:
     mutable std::mutex mu_;
     std::map<std::string, std::unique_ptr<BackgroundTask>> tasks_;
+    BackgroundTracker* tracker_ = nullptr;
 };
 
 struct ToolRuntime {
@@ -83,6 +92,8 @@ struct ToolRuntime {
     std::string session_tag;
     int64_t default_shell_timeout_ms = 120000;
     bool enable_feedback = true;
+    BackgroundTracker* bg_tracker = nullptr;
+    std::function<bool()> should_cancel;
 };
 
 // Returns schemas for all built-in Milestone 2 tools.

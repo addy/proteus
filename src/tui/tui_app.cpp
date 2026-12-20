@@ -9,6 +9,7 @@ extern "C" {
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -73,6 +74,55 @@ int cache_hit_percent(int64_t cache_read, int64_t tokens_in) {
     return p;
 }
 
+std::string format_wall_clock_hms(int64_t epoch_ms) {
+    if (epoch_ms <= 0) return "[--:--:--]";
+    time_t sec = static_cast<time_t>(epoch_ms / 1000);
+    struct tm tm_buf {};
+    if (!localtime_r(&sec, &tm_buf)) return "[--:--:--]";
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "[%02d:%02d:%02d]",
+                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    return buf;
+}
+
+std::string format_bg_elapsed(int64_t ms) {
+    if (ms < 0) ms = 0;
+    int64_t sec = ms / 1000;
+    if (sec < 60) return std::to_string(sec) + "s";
+    int64_t mins = sec / 60;
+    sec = sec % 60;
+    char buf[32];
+    if (mins < 60) {
+        std::snprintf(buf, sizeof(buf), "%lldm%02llds",
+                      static_cast<long long>(mins), static_cast<long long>(sec));
+    } else {
+        int64_t hrs = mins / 60;
+        mins = mins % 60;
+        std::snprintf(buf, sizeof(buf), "%lldh%02lldm",
+                      static_cast<long long>(hrs), static_cast<long long>(mins));
+    }
+    return buf;
+}
+
+std::string collapse_ws_one_line(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    bool prev_sp = true;
+    for (char c : sv) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        if (static_cast<unsigned char>(c) < 0x20) continue;
+        if (c == ' ') {
+            if (prev_sp) continue;
+            prev_sp = true;
+        } else {
+            prev_sp = false;
+        }
+        out.push_back(c);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
 std::string summarize_tool_args(const std::string& tool_name, const std::string& args_json) {
     yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
     if (!d) return args_json;
@@ -86,6 +136,11 @@ std::string summarize_tool_args(const std::string& tool_name, const std::string&
         out = get_s("path");
     } else if (tool_name == "shell") {
         out = get_s("command");
+        yyjson_val* bg = yyjson_obj_get(root, "background");
+        if (yyjson_is_bool(bg) && yyjson_get_bool(bg)) {
+            std::string lbl = get_s("label");
+            out = "[bg] " + (lbl.empty() ? out : lbl);
+        }
     } else if (tool_name == "glob" || tool_name == "grep" || tool_name == "tool_search") {
         out = get_s("pattern");
         if (out.empty()) out = get_s("query");
@@ -98,7 +153,42 @@ std::string summarize_tool_args(const std::string& tool_name, const std::string&
     } else if (tool_name == "subagent") {
         std::string role = get_s("role");
         std::string pr = get_s("prompt");
-        out = role.empty() ? pr : ("[" + role + "] " + pr);
+        yyjson_val* bg = yyjson_obj_get(root, "background");
+        std::string prefix = (yyjson_is_bool(bg) && yyjson_get_bool(bg)) ? "[bg] " : "";
+        out = prefix + (role.empty() ? pr : ("[" + role + "] " + pr));
+    } else if (tool_name == "watch") {
+        std::string wk = get_s("kind");
+        std::string tgt = get_s("target");
+        std::string pat = get_s("pattern");
+        std::string lbl = get_s("label");
+        if (!lbl.empty()) out = wk + " · " + lbl;
+        else {
+            out = wk;
+            if (!tgt.empty()) out += " " + tgt;
+            if (!pat.empty()) out += " /" + pat + "/";
+        }
+    } else if (tool_name == "bg_list") {
+        std::string k = get_s("kind");
+        out = k.empty() ? "all" : k;
+    } else if (tool_name == "bg_inspect" || tool_name == "bg_cancel") {
+        out = get_s("id");
+    } else if (tool_name == "bg_wait") {
+        std::string sid = get_s("id");
+        if (!sid.empty()) out = sid;
+        else {
+            yyjson_val* arr = yyjson_obj_get(root, "ids");
+            if (yyjson_is_arr(arr)) {
+                size_t i = 0, m = 0;
+                yyjson_val* v = nullptr;
+                yyjson_arr_foreach(arr, i, m, v) {
+                    if (yyjson_is_str(v)) {
+                        if (!out.empty()) out += ", ";
+                        out += yyjson_get_str(v);
+                    }
+                }
+            }
+            if (out.empty()) out = "any active";
+        }
     } else if (tool_name == "mcp_read_resource") {
         out = get_s("server") + ":" + get_s("uri");
     }
@@ -199,6 +289,9 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
 }
 
 TuiApp::~TuiApp() {
+    if (BackgroundTracker* tr = tracker()) {
+        tr->set_ui_callback(nullptr);
+    }
     cancel_requested_.store(true);
     mcp_auth_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
@@ -214,7 +307,16 @@ TuiApp::~TuiApp() {
 
 void TuiApp::sync_from_session() {
     items_.clear();
+    steps_.clear();
+    steps_started_ms_ = 0;
+    steps_finished_ms_ = 0;
+    steps_activity_.clear();
+    steps_reasoning_tail_.clear();
     if (!ctx_.agent) return;
+    steps_ = ctx_.agent->steps();
+    if (!steps_.empty()) {
+        steps_started_ms_ = unix_now_ms();
+    }
     for (const auto& msg : ctx_.agent->messages()) {
         if (msg.role == Role::User) {
             TranscriptItem it;
@@ -343,6 +445,13 @@ int TuiApp::run() {
     }
 
     // Wire interactive TUI modals for PermissionEngine and MCP Elicitation!
+    if (BackgroundTracker* tr = tracker()) {
+        tr->set_ui_callback([this](bool has_wakeup) {
+            UiEvent ev;
+            ev.kind = has_wakeup ? UiEvent::Kind::BgWakeup : UiEvent::Kind::BgUpdated;
+            push_ui_event(std::move(ev));
+        });
+    }
     if (ctx_.permissions) {
         ctx_.permissions->set_non_interactive(false);
         ctx_.permissions->set_ask_callback([this](const PermissionRequest& req) {
@@ -456,12 +565,16 @@ int TuiApp::run() {
         }
 
         int64_t now_ms = unix_now_ms();
-        bool animating = busy_.load() || mcp_auth_busy_.load() || initial_prompt_waiting_mcp_;
+        BackgroundTracker* tr_active = tracker();
+        bool has_active_bg = tr_active && tr_active->active_count() > 0;
+        bool animating = busy_.load() || mcp_auth_busy_.load() ||
+                         initial_prompt_waiting_mcp_ || has_active_bg;
         if (animating && (now_ms - last_spinner_ms_) >= 80) {
             ++spinner_tick_;
             last_spinner_ms_ = now_ms;
             dirty_frame_ = true;
         }
+        maybe_launch_bg_wakeup();
 
         // First fragment paints immediately; coalesce rapid streaming delta bursts up to 12 ms.
         int64_t since_render = now_ms - last_render_ms_;
@@ -541,6 +654,9 @@ int TuiApp::run() {
         }
     }
 
+    if (BackgroundTracker* tr = tracker()) {
+        tr->set_ui_callback(nullptr);
+    }
     cancel_requested_.store(true);
     mcp_auth_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
@@ -688,6 +804,11 @@ void TuiApp::start_turn_worker(std::string prompt) {
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Thinking…";
+    steps_reasoning_tail_.clear();
+    if (!steps_.empty() && steps_started_ms_ == 0) {
+        steps_started_ms_ = unix_now_ms();
+    }
+    steps_finished_ms_ = 0;
     if (term_.active()) term_.set_program_status("working");
 
     add_user_item(prompt);
@@ -722,6 +843,12 @@ void TuiApp::start_turn_worker(std::string prompt) {
             ev.kind = UiEvent::Kind::ToolEnd;
             ev.tool_call = tc;
             ev.tool_result = res;
+            push_ui_event(std::move(ev));
+        };
+        cbs.on_steps_updated = [this](const std::vector<PlanStep>& steps) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::StepsUpdated;
+            ev.steps = steps;
             push_ui_event(std::move(ev));
         };
 
@@ -908,9 +1035,33 @@ void TuiApp::drain_ui_events() {
                 auto& a = ensure_streaming_assistant();
                 a.reasoning += ev.text;
                 transient_status_ = "Reasoning…";
+                steps_reasoning_tail_ += ev.text;
+                if (steps_reasoning_tail_.size() > 600) {
+                    steps_reasoning_tail_.erase(0, steps_reasoning_tail_.size() - 600);
+                }
+                // Extract the latest non-empty paragraph/line for the live step tracker header.
+                std::string latest;
+                size_t end_p = steps_reasoning_tail_.size();
+                while (end_p > 0 && (steps_reasoning_tail_[end_p - 1] == '\n' ||
+                                     steps_reasoning_tail_[end_p - 1] == '\r' ||
+                                     steps_reasoning_tail_[end_p - 1] == ' ')) {
+                    --end_p;
+                }
+                if (end_p > 0) {
+                    size_t nl = steps_reasoning_tail_.rfind('\n', end_p - 1);
+                    size_t start_p = (nl == std::string::npos) ? 0 : (nl + 1);
+                    latest = collapse_ws_one_line(
+                        std::string_view(steps_reasoning_tail_).substr(start_p, end_p - start_p));
+                }
+                if (!latest.empty()) {
+                    steps_activity_ = std::move(latest);
+                }
                 break;
             }
             case UiEvent::Kind::ToolStart: {
+                if (ev.tool_call.name == "update_steps") {
+                    break;
+                }
                 // Close any active streaming assistant block cleanly before tool card
                 if (!items_.empty() && items_.back().kind == TranscriptItem::Kind::Assistant) {
                     items_.back().running = false;
@@ -927,9 +1078,19 @@ void TuiApp::drain_ui_events() {
                 card.expanded = all_expanded_;
                 items_.push_back(std::move(card));
                 transient_status_ = "Running " + ev.tool_call.name + "…";
+                if (steps_activity_.empty()) {
+                    steps_activity_ = "Running " + ev.tool_call.name + " " +
+                                      summarize_tool_args(ev.tool_call.name, ev.tool_call.args_json);
+                }
                 break;
             }
             case UiEvent::Kind::ToolEnd: {
+                if (ev.tool_call.name == "update_steps") {
+                    if (ev.tool_result.is_error) {
+                        add_notice("update_steps error: " + ev.tool_result.output, true);
+                    }
+                    break;
+                }
                 for (auto rit = items_.rbegin(); rit != items_.rend(); ++rit) {
                     if (rit->kind == TranscriptItem::Kind::ToolCard &&
                         (rit->tool_id == ev.tool_call.id || rit->running)) {
@@ -960,10 +1121,16 @@ void TuiApp::drain_ui_events() {
                 busy_.store(false);
                 transient_status_.clear();
                 steer_requested_ = false;
+                if (!steps_.empty() && steps_finished_ms_ == 0) {
+                    steps_finished_ms_ = unix_now_ms();
+                }
                 if (!queued_messages_.empty()) {
                     launch_next_queued_turn();
-                } else if (term_.active()) {
-                    term_.set_program_status("idle");
+                } else {
+                    if (term_.active()) {
+                        term_.set_program_status("idle");
+                    }
+                    maybe_launch_bg_wakeup();
                 }
                 break;
             case UiEvent::Kind::TurnError:
@@ -1099,6 +1266,34 @@ void TuiApp::drain_ui_events() {
                             }
                         }
                     }
+                }
+                break;
+            }
+            case UiEvent::Kind::BgUpdated: {
+                break;
+            }
+            case UiEvent::Kind::BgWakeup: {
+                maybe_launch_bg_wakeup();
+                break;
+            }
+            case UiEvent::Kind::StepsUpdated: {
+                steps_ = std::move(ev.steps);
+                if (steps_.empty()) {
+                    steps_started_ms_ = 0;
+                    steps_finished_ms_ = 0;
+                    steps_activity_.clear();
+                } else {
+                    steps_hidden_ = false;
+                    int64_t now = unix_now_ms();
+                    if (steps_started_ms_ == 0) steps_started_ms_ = now;
+                    bool all_term = true;
+                    for (const auto& s : steps_) {
+                        if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+                            all_term = false;
+                            break;
+                        }
+                    }
+                    steps_finished_ms_ = all_term ? now : 0;
                 }
                 break;
             }
@@ -1492,6 +1687,8 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/sessions", "built-in", "Resume or switch SQLite session"},
         {"/new",      "built-in", "Start a brand-new SQLite session"},
         {"/sidebar",  "built-in", "Toggle right context sidebar (Ctrl+B)"},
+        {"/tasks",    "built-in", "Inspect background agents, shells & watchers (Ctrl+T, alias /bg)"},
+        {"/steps",    "built-in", "Toggle or clear the above-the-prompt live step checklist (Ctrl+G)"},
         {"/expand",   "built-in", "Expand/collapse all tool & reasoning rows (Ctrl+O)"},
         {"/skills",   "built-in", "List discovered skills across /zip/, user, project"},
         {"/hooks",    "built-in", "List active JS/TS plugins and shell hooks"},
@@ -1600,6 +1797,59 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
     }
     if (name == "/sidebar") {
         show_sidebar_ = !show_sidebar_;
+        return;
+    }
+    if (name == "/tasks" || name == "/bg") {
+        BackgroundTracker* tr = tracker();
+        if (arg == "clear" || arg == "dismiss") {
+            if (tr) {
+                size_t n = tr->dismiss_finished();
+                add_notice("Dismissed " + std::to_string(n) + " finished background item(s).");
+            }
+            return;
+        }
+        if (arg.starts_with("cancel ")) {
+            std::string target = trim(arg.substr(7));
+            if (tr) {
+                if (target == "all") {
+                    size_t n = tr->cancel_all();
+                    add_notice("Cancelled " + std::to_string(n) + " active background item(s).");
+                } else {
+                    auto st = tr->cancel_item(target);
+                    if (!st.ok()) add_notice(st.error->message, true);
+                    else add_notice("Cancelled " + target);
+                }
+            }
+            return;
+        }
+        if (arg == "agents" || arg == "subagents") {
+            bg_tray_filter_ = BgTrayFilter::Subagents;
+            toggle_bg_tray(/*force_open=*/true);
+            return;
+        }
+        if (arg == "shells") {
+            bg_tray_filter_ = BgTrayFilter::Shells;
+            toggle_bg_tray(/*force_open=*/true);
+            return;
+        }
+        if (arg == "watchers" || arg == "watch") {
+            bg_tray_filter_ = BgTrayFilter::Watchers;
+            toggle_bg_tray(/*force_open=*/true);
+            return;
+        }
+        toggle_bg_tray(/*force_open=*/false);
+        return;
+    }
+    if (name == "/steps") {
+        if (arg == "clear") {
+            steps_.clear();
+            steps_started_ms_ = 0;
+            steps_finished_ms_ = 0;
+            steps_activity_.clear();
+            if (ctx_.agent) ctx_.agent->set_steps({});
+            return;
+        }
+        toggle_steps_strip();
         return;
     }
     if (name == "/expand") {
@@ -1994,6 +2244,33 @@ bool TuiApp::handle_event(const InputEvent& ev) {
             return true;
         }
         if (ev.mouse_kind == MouseKind::Press && ev.mouse_button == 0 &&
+            last_bg_tray_rect_.contains(ev.mouse_x, ev.mouse_y)) {
+            for (const auto& hb : bg_tray_hitboxes_) {
+                if (hb.screen_y == ev.mouse_y) {
+                    if (!hb.item_id.empty()) {
+                        bg_tray_selected_id_ = hb.item_id;
+                    }
+                    if (!bg_tray_expanded_) {
+                        bg_tray_expanded_ = true;
+                        ac_open_ = false;
+                    } else if (!hb.item_id.empty()) {
+                        auto items = collect_bg_tray_items(true);
+                        for (size_t i = 0; i < items.size(); ++i) {
+                            if (items[i].id == hb.item_id) {
+                                bg_tray_selected_ = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            if (!bg_tray_expanded_) {
+                toggle_bg_tray(/*force_open=*/true);
+            }
+            return true;
+        }
+        if (ev.mouse_kind == MouseKind::Press && ev.mouse_button == 0 &&
             last_transcript_rect_.contains(ev.mouse_x, ev.mouse_y)) {
             for (const auto& hb : card_hitboxes_) {
                 if (hb.screen_y == ev.mouse_y && hb.item_index < items_.size()) {
@@ -2028,12 +2305,23 @@ bool TuiApp::handle_event(const InputEvent& ev) {
     if (picker_kind_ != PickerKind::None) {
         return handle_picker_dock_event(ev);
     }
+    if (bg_tray_expanded_) {
+        return handle_bg_tray_event(ev);
+    }
 
     // Global TUI shortcuts when composer is active
     if (ev.kind == InputEvent::Kind::Key) {
         if (ev.key == KeyCode::Char && (ev.mods & kModCtrl)) {
             if (ev.text == "b") {
                 show_sidebar_ = !show_sidebar_;
+                return true;
+            }
+            if (ev.text == "t") {
+                toggle_bg_tray(/*force_open=*/false);
+                return true;
+            }
+            if (ev.text == "g") {
+                toggle_steps_strip();
                 return true;
             }
             if (ev.text == "p") {
@@ -2696,10 +2984,228 @@ int TuiApp::compute_picker_dock_height(int max_h) const {
     return std::clamp(list_h + 4, 5, std::max(5, max_h));
 }
 
+BackgroundTracker* TuiApp::tracker() const {
+    if (ctx_.bg_tracker) return ctx_.bg_tracker;
+    if (ctx_.agent) return ctx_.agent->bg_tracker();
+    return nullptr;
+}
+
+void TuiApp::maybe_launch_bg_wakeup() {
+    BackgroundTracker* tr = tracker();
+    if (!tr || !ctx_.agent) return;
+    if (busy_.load() || perm_dock_active_ || picker_kind_ != PickerKind::None ||
+        modal_kind_ != ModalKind::None || !queued_messages_.empty() ||
+        !composer_.empty()) {
+        return;
+    }
+    if (!tr->has_pending_wakeup()) return;
+    auto evs = tr->drain_pending_events();
+    if (evs.empty()) return;
+
+    std::string note = BackgroundTracker::format_events_note(evs);
+    std::string headline = (evs.size() == 1)
+                               ? ("⚡ Background update: " + evs.front().title + " (" +
+                                  bg_item_state_name(evs.front().state) + ")")
+                               : ("⚡ " + std::to_string(evs.size()) +
+                                  " background update(s) ready — waking Proteus");
+    add_notice(std::move(headline));
+    start_turn_worker("[Reactive Background Notification]\n" + note +
+                      "\n\nReview the background update(s) above and continue or report concisely.");
+}
+
+std::vector<BgItemSnapshot> TuiApp::collect_bg_tray_items(bool apply_filter) const {
+    BackgroundTracker* tr = tracker();
+    if (!tr) return {};
+    auto all = tr->list_snapshots(/*include_dismissed=*/false);
+    std::vector<BgItemSnapshot> out;
+    out.reserve(all.size());
+    for (auto& s : all) {
+        if (apply_filter) {
+            if (bg_tray_filter_ == BgTrayFilter::Subagents && s.kind != BgItemKind::Subagent) continue;
+            if (bg_tray_filter_ == BgTrayFilter::Shells && s.kind != BgItemKind::Shell) continue;
+            if (bg_tray_filter_ == BgTrayFilter::Watchers && s.kind != BgItemKind::Watcher) continue;
+        }
+        out.push_back(std::move(s));
+    }
+    // Keep active items on top (subagents -> shells -> watchers), newest first within same state.
+    std::stable_sort(out.begin(), out.end(), [](const BgItemSnapshot& a, const BgItemSnapshot& b) {
+        bool ar = (a.state == BgItemState::Running);
+        bool br = (b.state == BgItemState::Running);
+        if (ar != br) return ar;
+        if (ar) {
+            auto rank = [](BgItemKind k) {
+                if (k == BgItemKind::Subagent) return 0;
+                if (k == BgItemKind::Shell) return 1;
+                return 2;
+            };
+            if (rank(a.kind) != rank(b.kind)) return rank(a.kind) < rank(b.kind);
+        }
+        return a.updated_at_ms > b.updated_at_ms;
+    });
+    return out;
+}
+
+void TuiApp::toggle_bg_tray(bool force_open) {
+    if (force_open) {
+        bg_tray_expanded_ = true;
+    } else {
+        bg_tray_expanded_ = !bg_tray_expanded_;
+    }
+    if (bg_tray_expanded_) {
+        ac_open_ = false;
+        auto items = collect_bg_tray_items(true);
+        if (!items.empty()) {
+            bg_tray_selected_ = std::clamp(bg_tray_selected_, 0, static_cast<int>(items.size()) - 1);
+            bg_tray_selected_id_ = items[static_cast<size_t>(bg_tray_selected_)].id;
+        }
+    }
+}
+
+bool TuiApp::handle_bg_tray_event(const InputEvent& ev) {
+    if (ev.kind != InputEvent::Kind::Key) return true;
+    if (ev.key == KeyCode::Escape ||
+        (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "t")) {
+        bg_tray_expanded_ = false;
+        return true;
+    }
+
+    auto items = collect_bg_tray_items(true);
+    if (!bg_tray_selected_id_.empty() && !items.empty()) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].id == bg_tray_selected_id_) {
+                bg_tray_selected_ = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if (!items.empty()) {
+        bg_tray_selected_ = std::clamp(bg_tray_selected_, 0, static_cast<int>(items.size()) - 1);
+    } else {
+        bg_tray_selected_ = 0;
+    }
+
+    if (ev.key == KeyCode::Tab) {
+        int next = (static_cast<int>(bg_tray_filter_) + 1) % 4;
+        bg_tray_filter_ = static_cast<BgTrayFilter>(next);
+        bg_tray_selected_ = 0;
+        bg_tray_selected_id_.clear();
+        return true;
+    }
+    if (ev.key == KeyCode::Up && !items.empty()) {
+        bg_tray_selected_ = (bg_tray_selected_ + static_cast<int>(items.size()) - 1) %
+                            static_cast<int>(items.size());
+        bg_tray_selected_id_ = items[static_cast<size_t>(bg_tray_selected_)].id;
+        return true;
+    }
+    if (ev.key == KeyCode::Down && !items.empty()) {
+        bg_tray_selected_ = (bg_tray_selected_ + 1) % static_cast<int>(items.size());
+        bg_tray_selected_id_ = items[static_cast<size_t>(bg_tray_selected_)].id;
+        return true;
+    }
+    if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
+        BackgroundTracker* tr = tracker();
+        if (!tr) return true;
+        if ((ev.text == "k" || ev.text == "x") && !items.empty()) {
+            const auto& sel = items[static_cast<size_t>(bg_tray_selected_)];
+            if (sel.state == BgItemState::Running) {
+                (void)tr->cancel_item(sel.id);
+                transient_status_ = "Cancelled " + sel.id;
+            }
+            return true;
+        }
+        if (ev.text == "d" && !items.empty()) {
+            const auto& sel = items[static_cast<size_t>(bg_tray_selected_)];
+            if (bg_state_is_terminal(sel.state)) {
+                (void)tr->dismiss_item(sel.id);
+                bg_tray_selected_id_.clear();
+            }
+            return true;
+        }
+        if (ev.text == "D") {
+            size_t n = tr->dismiss_finished();
+            bg_tray_selected_id_.clear();
+            if (n > 0) transient_status_ = "Dismissed " + std::to_string(n) + " done";
+            return true;
+        }
+        if (ev.text == "1") { bg_tray_filter_ = BgTrayFilter::All; bg_tray_selected_ = 0; return true; }
+        if (ev.text == "2") { bg_tray_filter_ = BgTrayFilter::Subagents; bg_tray_selected_ = 0; return true; }
+        if (ev.text == "3") { bg_tray_filter_ = BgTrayFilter::Shells; bg_tray_selected_ = 0; return true; }
+        if (ev.text == "4") { bg_tray_filter_ = BgTrayFilter::Watchers; bg_tray_selected_ = 0; return true; }
+    }
+    return true;
+}
+
+void TuiApp::toggle_steps_strip() {
+    if (steps_.empty()) return;
+    if (steps_hidden_) {
+        steps_hidden_ = false;
+        steps_force_expanded_ = true;
+    } else if (steps_force_expanded_) {
+        steps_force_expanded_ = false;
+        steps_hidden_ = true;
+    } else {
+        bool all_term = true;
+        for (const auto& s : steps_) {
+            if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+                all_term = false;
+                break;
+            }
+        }
+        if (all_term && !busy_.load()) {
+            steps_force_expanded_ = true;
+        } else {
+            steps_hidden_ = true;
+        }
+    }
+}
+
+void TuiApp::set_steps_preview(std::vector<PlanStep> steps, std::string activity) {
+    steps_ = std::move(steps);
+    steps_hidden_ = false;
+    steps_activity_ = std::move(activity);
+    if (steps_.empty()) {
+        steps_started_ms_ = 0;
+        steps_finished_ms_ = 0;
+    } else {
+        if (steps_started_ms_ == 0) steps_started_ms_ = unix_now_ms();
+        steps_finished_ms_ = 0;
+    }
+}
+
+int TuiApp::compute_steps_strip_height(int max_h) const {
+    if (max_h <= 0 || steps_.empty() || steps_hidden_) return 0;
+    bool all_term = true;
+    for (const auto& s : steps_) {
+        if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
+            all_term = false;
+            break;
+        }
+    }
+    if (all_term && !busy_.load() && !steps_force_expanded_) {
+        return 1;  // Compact 1-line completion summary when idle & finished
+    }
+    int desired = 1 + static_cast<int>(steps_.size());
+    return std::clamp(desired, 1, std::min(max_h, 13));
+}
+
+int TuiApp::compute_bg_tray_height(int max_h) const {
+    if (max_h <= 0) return 0;
+    if (bg_tray_expanded_) {
+        int desired = std::min(12, max_h);
+        return std::max(std::min(7, max_h), desired);
+    }
+    auto items = collect_bg_tray_items(/*apply_filter=*/false);
+    if (items.empty()) return 0;
+    int cap = std::min(3, max_h);
+    return std::min<int>(static_cast<int>(items.size()), cap);
+}
+
 void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     last_cols_ = cols;
     last_rows_ = rows;
     kitty_want_logo_ = false;
+    last_bg_tray_rect_ = Rect{};
+    bg_tray_hitboxes_.clear();
     buf.resize(cols, rows);
     buf.clear(make_style(theme_.fg, theme_.bg));
     buf.set_cursor(0, 0, false);
@@ -2732,8 +3238,18 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
         dock_h = std::min(comp_inner_h + 2, std::max(3, rows / 3));
     }
 
+    int avail_for_tray = std::max(0, rows - header_h - status_h - queue_h - dock_h - 3);
+    int bg_tray_h = (!perm_dock_active_ && picker_kind_ == PickerKind::None)
+                        ? compute_bg_tray_height(std::min(avail_for_tray, bg_tray_expanded_ ? 13 : 3))
+                        : 0;
+
+    int avail_for_steps = std::max(0, rows - header_h - status_h - queue_h - dock_h - bg_tray_h - 4);
+    int steps_h = (!perm_dock_active_ && picker_kind_ == PickerKind::None)
+                      ? compute_steps_strip_height(std::min(avail_for_steps, 13))
+                      : 0;
+
     int body_y = header_h;
-    int body_h = std::max(1, rows - header_h - queue_h - dock_h - status_h);
+    int body_h = std::max(1, rows - header_h - steps_h - queue_h - dock_h - bg_tray_h - status_h);
 
     draw_transcript(buf, Rect{0, body_y, main_w, body_h});
     if (effective_sidebar) {
@@ -2742,10 +3258,15 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
 
     int bottom_y = body_y + body_h;
     if (effective_sidebar) {
-        buf.fill_rect(Rect{main_w, bottom_y, sidebar_w, queue_h + dock_h},
+        buf.fill_rect(Rect{main_w, bottom_y, sidebar_w, steps_h + queue_h + dock_h + bg_tray_h},
                       make_style(theme_.fg, theme_.panel_bg));
-        buf.draw_vline(main_w, bottom_y, queue_h + dock_h,
+        buf.draw_vline(main_w, bottom_y, steps_h + queue_h + dock_h + bg_tray_h,
                        make_style(theme_.border, theme_.panel_bg));
+    }
+
+    if (steps_h > 0) {
+        draw_steps_strip(buf, Rect{0, bottom_y, main_w, steps_h});
+        bottom_y += steps_h;
     }
 
     if (queue_h > 0) {
@@ -2760,6 +3281,17 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
         draw_picker_dock(buf, dock_rect);
     } else {
         draw_composer(buf, dock_rect);
+    }
+    bottom_y += dock_h;
+
+    if (bg_tray_h > 0) {
+        Rect tray_rect{0, bottom_y, main_w, bg_tray_h};
+        last_bg_tray_rect_ = tray_rect;
+        if (bg_tray_expanded_) {
+            draw_bg_tray_expanded(buf, tray_rect);
+        } else {
+            draw_bg_tray_compact(buf, tray_rect);
+        }
     }
 
     draw_status_bar(buf, Rect{0, rows - 1, cols, status_h});
@@ -3402,7 +3934,29 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
     }
     ++y;
 
-    if (ctx_.shell_tasks && y < y_end) {
+    if (BackgroundTracker* tr = tracker(); tr && y < y_end) {
+        auto items = tr->list_snapshots(/*include_dismissed=*/false);
+        if (!items.empty()) {
+            section("BACKGROUND");
+            int shown = 0;
+            for (const auto& s : items) {
+                if (y >= y_end || shown >= 6) break;
+                const char* icon = (s.state == BgItemState::Running) ? "● "
+                                   : (s.state == BgItemState::Completed ? "✓ "
+                                      : (s.state == BgItemState::Failed ? "✗ " : "⊘ "));
+                Rgb col = (s.state == BgItemState::Running)
+                              ? (s.kind == BgItemKind::Subagent ? theme_.accent : theme_.warning)
+                              : (s.state == BgItemState::Completed ? theme_.success
+                                 : (s.state == BgItemState::Failed ? theme_.error : theme_.muted));
+                std::string ktag = (s.kind == BgItemKind::Subagent) ? "◈ "
+                                   : (s.kind == BgItemKind::Watcher ? "◎ " : "$ ");
+                int iw = buf.put_text(x, y, 3, icon, make_style(col, theme_.panel_bg));
+                buf.put_text(x + iw, y++, w - iw, truncate_display(ktag + s.title, w - iw),
+                             make_style(theme_.fg, theme_.panel_bg));
+                ++shown;
+            }
+        }
+    } else if (ctx_.shell_tasks && y < y_end) {
         auto ids = ctx_.shell_tasks->list_ids();
         if (!ids.empty()) {
             section("BG SHELLS");
@@ -3412,6 +3966,147 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
                              make_style(theme_.warning, theme_.panel_bg));
             }
         }
+    }
+}
+
+void TuiApp::draw_steps_strip(CellBuffer& buf, Rect r) {
+    buf.fill_rect(r, make_style(theme_.fg, theme_.bg));
+    if (steps_.empty() || r.h <= 0) return;
+
+    size_t total = steps_.size();
+    size_t done_n = 0;
+    bool has_in_progress = false;
+    bool has_failed = false;
+    int first_active_idx = -1;
+    for (size_t i = 0; i < total; ++i) {
+        switch (steps_[i].status) {
+            case StepStatus::Done:
+            case StepStatus::Skipped:
+                ++done_n;
+                break;
+            case StepStatus::InProgress:
+                has_in_progress = true;
+                if (first_active_idx < 0) first_active_idx = static_cast<int>(i);
+                break;
+            case StepStatus::Failed:
+                has_failed = true;
+                if (first_active_idx < 0) first_active_idx = static_cast<int>(i);
+                break;
+            case StepStatus::Pending:
+                if (first_active_idx < 0) first_active_idx = static_cast<int>(i);
+                break;
+        }
+    }
+
+    bool active_now = busy_.load() || has_in_progress;
+    int64_t now = unix_now_ms();
+    int64_t elapsed_ms = 0;
+    if (steps_started_ms_ > 0) {
+        int64_t end_ms = (active_now || steps_finished_ms_ == 0) ? now : steps_finished_ms_;
+        elapsed_ms = std::max<int64_t>(0, end_ms - steps_started_ms_);
+    }
+    std::string elapsed_str = format_bg_elapsed(elapsed_ms);
+
+    // Header row:
+    //   ⣿  4/6 steps · <live thinking/activity>                                      1s
+    int y = r.y;
+    int x = r.x + 1;
+    std::string lead;
+    Rgb lead_col = theme_.fg;
+    if (active_now) {
+        lead = std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " ";
+        lead_col = theme_.fg;
+    } else if (has_failed) {
+        lead = "✗ ";
+        lead_col = theme_.error;
+    } else if (done_n == total) {
+        lead = "✓ ";
+        lead_col = theme_.success;
+    } else {
+        lead = "● ";
+        lead_col = theme_.warning;
+    }
+
+    int ew = display_width(elapsed_str);
+    int right_x = std::max(r.x + 14, r.x + r.w - ew - 1);
+
+    x += buf.put_text(x, y, 3, lead, make_style(lead_col, theme_.bg, kAttrBold));
+    std::string count_lbl = std::to_string(done_n) + "/" + std::to_string(total) + " steps";
+    x += buf.put_text(x, y, std::max(0, right_x - x), count_lbl,
+                      make_style(theme_.muted, theme_.bg));
+
+    std::string live = !steps_activity_.empty()
+                           ? steps_activity_
+                           : (active_now ? transient_status_
+                                         : (done_n == total ? "Completed · ^G expand/hide" : ""));
+    if (!live.empty() && right_x - x > 6) {
+        x += buf.put_text(x, y, 3, " · ", make_style(theme_.border, theme_.bg));
+        int avail = std::max(0, right_x - x - 2);
+        buf.put_text(x, y, avail, truncate_display(live, avail),
+                     make_style(theme_.muted, theme_.bg));
+    }
+    if (right_x > r.x + 6) {
+        buf.put_text(right_x, y, ew, elapsed_str, make_style(theme_.muted, theme_.bg));
+    }
+
+    if (r.h <= 1) return;
+
+    // Checklist rows with `└ ` on the first step row, indented cleanly underneath.
+    int max_rows = r.h - 1;
+    int start_idx = 0;
+    if (static_cast<int>(total) > max_rows && first_active_idx >= 0) {
+        int desired_top = first_active_idx - (max_rows / 2);
+        start_idx = std::clamp(desired_top, 0, static_cast<int>(total) - max_rows);
+    }
+
+    for (int row = 0; row < max_rows && start_idx + row < static_cast<int>(total); ++row) {
+        const auto& s = steps_[static_cast<size_t>(start_idx + row)];
+        int sy = r.y + 1 + row;
+        int sx = r.x + 1;
+        if (row == 0) {
+            sx += buf.put_text(sx, sy, 3, "└ ", make_style(theme_.border, theme_.bg));
+        } else {
+            sx += buf.put_text(sx, sy, 3, "  ", make_style(theme_.border, theme_.bg));
+        }
+
+        const char* glyph = "○ ";
+        Rgb gcol = theme_.muted;
+        Rgb tcol = theme_.muted;
+        uint8_t tattr = kAttrNone;
+        switch (s.status) {
+            case StepStatus::Done:
+                glyph = "✓ ";
+                gcol = theme_.success;
+                tcol = theme_.muted;
+                break;
+            case StepStatus::InProgress:
+                glyph = "● ";
+                gcol = theme_.warning;
+                tcol = theme_.warning;
+                tattr = kAttrBold;
+                break;
+            case StepStatus::Pending:
+                glyph = "○ ";
+                gcol = theme_.muted;
+                tcol = theme_.muted;
+                break;
+            case StepStatus::Failed:
+                glyph = "✗ ";
+                gcol = theme_.error;
+                tcol = theme_.error;
+                tattr = kAttrBold;
+                break;
+            case StepStatus::Skipped:
+                glyph = "⊘ ";
+                gcol = theme_.muted;
+                tcol = theme_.muted;
+                tattr = kAttrDim;
+                break;
+        }
+        sx += buf.put_text(sx, sy, 3, glyph, make_style(gcol, theme_.bg, kAttrBold));
+        int tw = std::max(4, r.x + r.w - sx - 1);
+        buf.put_text(sx, sy, tw, truncate_display(s.title, tw),
+                     make_style(tcol, theme_.bg, tattr));
     }
 }
 
@@ -3666,9 +4361,9 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
     if (composer_.empty()) {
         std::string ph = busy_.load()
                              ? "Queue follow-up message…  (Enter queue · ^S steer · Esc cancel)"
-                             : "Ask Proteus anything…  (/model · /effort · /mode · @file)";
+                             : "Ask Proteus anything…  (/model · /effort · /mode · /tasks · @file)";
         buf.put_text(ix, iy, iw, truncate_display(ph, iw), make_style(theme_.muted, theme_.bg));
-        if (modal_kind_ == ModalKind::None) {
+        if (modal_kind_ == ModalKind::None && !bg_tray_expanded_) {
             buf.set_cursor(ix, iy, true);
         }
         return;
@@ -3694,11 +4389,306 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
             slice = std::string_view(ln).substr(std::min(b, ln.size()));
         }
         buf.put_text(ix, iy + row, iw, slice, make_style(theme_.fg, theme_.bg));
-        if (start_line + row == lay.cur_line && modal_kind_ == ModalKind::None) {
+        if (start_line + row == lay.cur_line && modal_kind_ == ModalKind::None && !bg_tray_expanded_) {
             int cx = ix + std::clamp(lay.cur_col - col_off, 0, iw - 1);
             buf.set_cursor(cx, iy + row, true);
         }
     }
+}
+
+void TuiApp::draw_bg_tray_compact(CellBuffer& buf, Rect r) {
+    buf.fill_rect(r, make_style(theme_.fg, theme_.bg));
+    auto items = collect_bg_tray_items(/*apply_filter=*/false);
+    if (items.empty() || r.h <= 0) return;
+
+    int64_t now = unix_now_ms();
+    size_t max_rows = static_cast<size_t>(r.h);
+    bool overflow = items.size() > max_rows;
+    size_t show_count = overflow ? (max_rows > 1 ? max_rows - 1 : 1) : items.size();
+
+    BackgroundTracker* tr = tracker();
+    size_t pending_ev = tr ? tr->pending_event_count() : 0;
+
+    for (size_t i = 0; i < show_count; ++i) {
+        const auto& s = items[i];
+        int y = r.y + static_cast<int>(i);
+        bg_tray_hitboxes_.push_back(BgTrayHitbox{y, s.id});
+
+        // Agy-style compact below-the-prompt row:
+        //   ● [20:57:17] $ command...                                        running
+        //   ⠋ [20:57:19] ◈ Researcher · turn 2 · grep src/tui               running · 12s
+        //   ◎ [20:57:20] watch output bg_123 /READY/                        watching · 8s
+        bool running = (s.state == BgItemState::Running);
+        int64_t dur_ms = (running ? now : s.finished_at_ms) - s.started_at_ms;
+        std::string dur = format_bg_elapsed(dur_ms);
+
+        std::string dot;
+        Rgb dot_col = theme_.warning;
+        if (running) {
+            if (s.kind == BgItemKind::Subagent) {
+                dot = std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " ";
+                dot_col = theme_.accent;
+            } else if (s.kind == BgItemKind::Watcher) {
+                dot = "◎ ";
+                dot_col = theme_.accent;
+            } else {
+                dot = "● ";
+                dot_col = theme_.warning;
+            }
+        } else if (s.state == BgItemState::Completed) {
+            dot = (s.kind == BgItemKind::Watcher && s.trigger_count > 0) ? "⚡ " : "✓ ";
+            dot_col = theme_.success;
+        } else if (s.state == BgItemState::Failed) {
+            dot = "✗ ";
+            dot_col = theme_.error;
+        } else {
+            dot = "⊘ ";
+            dot_col = theme_.muted;
+        }
+
+        std::string status_str;
+        Rgb status_col = dot_col;
+        if (running) {
+            if (s.kind == BgItemKind::Watcher) {
+                status_str = "watching";
+            } else {
+                status_str = "running";
+            }
+            if (dur_ms >= 2000) status_str += " · " + dur;
+        } else if (s.state == BgItemState::Completed) {
+            if (s.kind == BgItemKind::Watcher && s.trigger_count > 0) {
+                status_str = "triggered · " + dur;
+            } else {
+                status_str = "done · " + dur;
+            }
+        } else if (s.state == BgItemState::Failed) {
+            status_str = (s.kind == BgItemKind::Shell && s.exit_code >= 0)
+                             ? ("exit " + std::to_string(s.exit_code))
+                             : "failed";
+        } else if (s.state == BgItemState::TimedOut) {
+            status_str = "timed out";
+        } else {
+            status_str = "cancelled";
+        }
+
+        if (i == 0 && pending_ev > 0) {
+            status_str = "● " + std::to_string(pending_ev) + " new · " + status_str;
+        }
+
+        std::string ts = format_wall_clock_hms(s.started_at_ms);
+        std::string body;
+        if (s.kind == BgItemKind::Shell) {
+            std::string cmd = collapse_ws_one_line(s.command_or_prompt);
+            body = "$" + (cmd.empty() ? s.title : cmd);
+        } else if (s.kind == BgItemKind::Subagent) {
+            body = "◈ " + s.title;
+            if (!s.detail.empty()) body += " · " + collapse_ws_one_line(s.detail);
+        } else {
+            body = std::string("watch ") + watcher_kind_name(s.watcher_kind) + " · " + s.title;
+            if (!s.detail.empty()) body += " · " + collapse_ws_one_line(s.detail);
+        }
+
+        int sw = display_width(status_str);
+        int right_x = std::max(r.x + 12, r.x + r.w - sw - 2);
+        int x = r.x + 2;
+        x += buf.put_text(x, y, 3, dot, make_style(dot_col, theme_.bg, kAttrBold));
+        x += buf.put_text(x, y, 12, ts + " ", make_style(theme_.muted, theme_.bg));
+        int body_w = std::max(4, right_x - x - 2);
+        buf.put_text(x, y, body_w, truncate_display(body, body_w),
+                     make_style(running ? theme_.fg : theme_.muted, theme_.bg));
+        if (right_x > x) {
+            buf.put_text(right_x, y, sw + 1, status_str,
+                         make_style(status_col, theme_.bg, running ? kAttrNone : kAttrDim));
+        }
+    }
+
+    if (overflow && max_rows >= 2) {
+        int y = r.y + static_cast<int>(show_count);
+        size_t hidden = items.size() - show_count;
+        std::string more = "  … +" + std::to_string(hidden) + " more background item(s)";
+        std::string hint = "^T / /tasks to inspect";
+        int hw = display_width(hint);
+        buf.put_text(r.x + 2, y, std::max(4, r.w - hw - 4), more,
+                     make_style(theme_.muted, theme_.bg));
+        if (r.w > hw + 10) {
+            buf.put_text(r.x + r.w - hw - 2, y, hw, hint,
+                         make_style(theme_.accent, theme_.bg));
+        }
+        bg_tray_hitboxes_.push_back(BgTrayHitbox{y, ""});
+    }
+}
+
+void TuiApp::draw_bg_tray_expanded(CellBuffer& buf, Rect r) {
+    buf.fill_rect(r, make_style(theme_.fg, theme_.panel_bg));
+    buf.draw_hline(r.x, r.y, r.w, make_style(theme_.accent, theme_.panel_bg));
+    if (r.h < 3) return;
+
+    auto all_items = collect_bg_tray_items(/*apply_filter=*/false);
+    auto items = collect_bg_tray_items(/*apply_filter=*/true);
+    size_t active_n = 0, agents_n = 0, shells_n = 0, watchers_n = 0;
+    for (const auto& s : all_items) {
+        if (s.state == BgItemState::Running) ++active_n;
+        if (s.kind == BgItemKind::Subagent) ++agents_n;
+        else if (s.kind == BgItemKind::Shell) ++shells_n;
+        else ++watchers_n;
+    }
+
+    // Header row with filter tabs
+    int y = r.y + 1;
+    int x = r.x + 2;
+    x += buf.put_text(x, y, 28, "◈ Background Tasks",
+                      make_style(theme_.accent, theme_.panel_bg, kAttrBold));
+    x += buf.put_text(x, y, 4, "  ", make_style(theme_.muted, theme_.panel_bg));
+
+    auto draw_tab = [&](BgTrayFilter f, const std::string& lbl) {
+        bool sel = (bg_tray_filter_ == f);
+        CellStyle st = sel ? make_style(theme_.accent, theme_.panel_bg, kAttrBold | kAttrUnderline)
+                           : make_style(theme_.muted, theme_.panel_bg);
+        x += buf.put_text(x, y, std::max(0, r.x + r.w - x - 14), lbl + "  ", st);
+    };
+    draw_tab(BgTrayFilter::All, "All(" + std::to_string(all_items.size()) + ")");
+    draw_tab(BgTrayFilter::Subagents, "Agents(" + std::to_string(agents_n) + ")");
+    draw_tab(BgTrayFilter::Shells, "Shells(" + std::to_string(shells_n) + ")");
+    draw_tab(BgTrayFilter::Watchers, "Watchers(" + std::to_string(watchers_n) + ")");
+
+    std::string hdr_right = std::to_string(active_n) + " active · Esc close";
+    int hrw = display_width(hdr_right);
+    if (r.x + r.w - hrw - 2 > x) {
+        buf.put_text(r.x + r.w - hrw - 2, y, hrw, hdr_right,
+                     make_style(theme_.muted, theme_.panel_bg));
+    }
+
+    int body_y = r.y + 2;
+    int body_h = std::max(1, r.h - 3);
+    int footer_y = r.y + r.h - 1;
+
+    if (items.empty()) {
+        buf.put_text(r.x + 2, body_y + body_h / 2, r.w - 4,
+                     "No background shells, async subagents, or watchers match this filter.",
+                     make_style(theme_.muted, theme_.panel_bg, kAttrItalic));
+    } else {
+        if (!bg_tray_selected_id_.empty()) {
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (items[i].id == bg_tray_selected_id_) {
+                    bg_tray_selected_ = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        int sel_idx = std::clamp(bg_tray_selected_, 0, static_cast<int>(items.size()) - 1);
+        const auto& sel = items[static_cast<size_t>(sel_idx)];
+
+        bool side_by_side = (r.w >= 92);
+        int list_w = side_by_side ? std::clamp(r.w * 43 / 100, 32, 52) : r.w;
+        int list_h = side_by_side ? body_h : std::max(2, body_h / 2);
+
+        int start_idx = 0;
+        if (sel_idx >= list_h) start_idx = sel_idx - list_h + 1;
+        int64_t now = unix_now_ms();
+
+        for (int row = 0; row < list_h && start_idx + row < static_cast<int>(items.size()); ++row) {
+            int idx = start_idx + row;
+            const auto& it = items[static_cast<size_t>(idx)];
+            int ry = body_y + row;
+            bg_tray_hitboxes_.push_back(BgTrayHitbox{ry, it.id});
+
+            bool is_sel = (idx == sel_idx);
+            bool use_rev = is_sel && theme_.selection_bg.is_default();
+            Rgb rbg = is_sel ? theme_.selection_bg : theme_.panel_bg;
+            uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+            buf.fill_rect(Rect{r.x + 1, ry, list_w - 2, 1},
+                          make_style(is_sel ? theme_.accent : theme_.fg, rbg, rev));
+
+            bool running = (it.state == BgItemState::Running);
+            int64_t dur_ms = (running ? now : it.finished_at_ms) - it.started_at_ms;
+            std::string dur = format_bg_elapsed(dur_ms);
+            std::string icon = running
+                                   ? (it.kind == BgItemKind::Subagent
+                                          ? std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount])
+                                          : (it.kind == BgItemKind::Watcher ? "◎" : "●"))
+                                   : (it.state == BgItemState::Completed ? "✓"
+                                      : (it.state == BgItemState::Failed ? "✗" : "⊘"));
+            Rgb icol = running ? (it.kind == BgItemKind::Subagent ? theme_.accent : theme_.warning)
+                               : (it.state == BgItemState::Completed ? theme_.success
+                                  : (it.state == BgItemState::Failed ? theme_.error : theme_.muted));
+            std::string kind_badge = (it.kind == BgItemKind::Subagent) ? "◈ "
+                                     : (it.kind == BgItemKind::Watcher ? "◎ " : "$ ");
+            int cx = r.x + 2;
+            cx += buf.put_text(cx, ry, 2, icon + " ", make_style(icol, rbg, kAttrBold | rev));
+            int dw = display_width(dur);
+            int title_w = std::max(4, (r.x + list_w - 2) - cx - dw - 2);
+            buf.put_text(cx, ry, title_w, truncate_display(kind_badge + it.title, title_w),
+                         make_style(is_sel ? theme_.accent : theme_.fg, rbg,
+                                    (is_sel ? kAttrBold : kAttrNone) | rev));
+            buf.put_text(r.x + list_w - 2 - dw, ry, dw, dur,
+                         make_style(use_rev ? theme_.accent : theme_.muted, rbg, rev));
+        }
+
+        // Live detail & output tail pane
+        int det_x = side_by_side ? (r.x + list_w + 1) : (r.x + 2);
+        int det_y = side_by_side ? body_y : (body_y + list_h);
+        int det_w = side_by_side ? std::max(10, r.w - list_w - 2) : std::max(10, r.w - 4);
+        int det_h = side_by_side ? body_h : std::max(1, body_h - list_h);
+
+        if (side_by_side) {
+            buf.draw_vline(r.x + list_w, body_y, body_h, make_style(theme_.border, theme_.panel_bg));
+        }
+
+        if (det_h >= 1) {
+            std::string meta = std::string(bg_item_kind_name(sel.kind)) + " · " + sel.id +
+                               " · " + bg_item_state_name(sel.state);
+            if (sel.kind == BgItemKind::Subagent) {
+                meta += " · " + std::to_string(sel.turns_executed) + "t / " +
+                        std::to_string(sel.tool_calls_executed) + " tools";
+            } else if (sel.kind == BgItemKind::Shell && sel.exit_code >= 0) {
+                meta += " · exit " + std::to_string(sel.exit_code);
+            } else if (sel.kind == BgItemKind::Watcher) {
+                meta += " · " + std::string(watcher_kind_name(sel.watcher_kind)) +
+                        " (" + std::to_string(sel.trigger_count) + "/" +
+                        std::to_string(sel.max_triggers) + ")";
+            }
+            buf.put_text(det_x, det_y, det_w, truncate_display(meta, det_w),
+                         make_style(theme_.accent, theme_.panel_bg, kAttrBold));
+            int dy = det_y + 1;
+            int rem_h = det_h - 1;
+            if (rem_h > 0 && !sel.detail.empty()) {
+                buf.put_text(det_x, dy++, det_w, truncate_display(sel.detail, det_w),
+                             make_style(theme_.muted, theme_.panel_bg));
+                --rem_h;
+            }
+            if (rem_h > 0) {
+                if (!sel.tail_lines.empty()) {
+                    size_t start = sel.tail_lines.size() > static_cast<size_t>(rem_h)
+                                       ? (sel.tail_lines.size() - static_cast<size_t>(rem_h))
+                                       : 0;
+                    for (size_t k = start; k < sel.tail_lines.size() && dy < det_y + det_h; ++k) {
+                        buf.put_text(det_x, dy++, det_w, truncate_display(sel.tail_lines[k], det_w),
+                                     make_style(theme_.fg, theme_.panel_bg));
+                    }
+                } else if (!sel.result_summary.empty()) {
+                    auto wrapped = render_plain_wrapped(sel.result_summary, det_w,
+                                                        make_style(theme_.fg, theme_.panel_bg),
+                                                        true, theme_.panel_bg);
+                    for (size_t k = 0; k < wrapped.size() && dy < det_y + det_h; ++k) {
+                        int tx = det_x;
+                        for (const auto& sp : wrapped[k].spans) {
+                            tx += buf.put_text(tx, dy, det_x + det_w - tx, sp.text, sp.style);
+                        }
+                        ++dy;
+                    }
+                } else {
+                    buf.put_text(det_x, dy, det_w, "(no output yet)",
+                                 make_style(theme_.muted, theme_.panel_bg, kAttrItalic));
+                }
+            }
+        }
+    }
+
+    // Footer hints
+    buf.put_text(r.x + 2, footer_y, std::max(4, r.w - 4),
+                 truncate_display("↑/↓ select · Tab filter · k kill/cancel · d dismiss · D clear done · Esc close",
+                                  std::max(4, r.w - 4)),
+                 make_style(theme_.muted, theme_.panel_bg));
 }
 
 void TuiApp::draw_autocomplete_popup(CellBuffer& buf, Rect composer_rect) {
@@ -3758,6 +4748,14 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
     } else {
         right = "proteus " + ctx_.version;
     }
+    if (BackgroundTracker* tr = tracker()) {
+        size_t vis_n = tr->visible_count();
+        size_t act_n = tr->active_count();
+        if (vis_n > 0) {
+            size_t shown_n = act_n > 0 ? act_n : vis_n;
+            right += " · " + std::to_string(shown_n) + " task(s) · /tasks";
+        }
+    }
     int rw = display_width(right);
     int right_limit = std::max(x + 10, r.x + r.w - rw - 2);
 
@@ -3808,7 +4806,7 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
 
     if (modal_kind_ == ModalKind::SlashPalette) {
         int mw = std::min(cols - 4, 68);
-        int mh = std::min(rows - 4, 20);
+        int mh = std::min(rows - 4, 24);
         Rect mr{(cols - mw) / 2, (rows - mh) / 2, mw, mh};
         CellStyle ttl = make_style(theme_.accent, theme_.panel_bg, kAttrBold);
         buf.draw_box(mr, make_style(theme_.accent, theme_.panel_bg),

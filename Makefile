@@ -129,6 +129,7 @@ LIB_SRCS    := \
 	src/pack/pack.cpp \
 	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
+	src/core/bg_tracker.cpp \
 	src/core/agent_loop.cpp \
 	src/tui/terminal.cpp \
 	src/tui/markdown.cpp \
