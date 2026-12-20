@@ -6,8 +6,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
 
 namespace proteus {
 
@@ -91,10 +97,97 @@ std::string col_text(sqlite3_stmt* stmt, int idx) {
     return std::string(reinterpret_cast<const char*>(p), static_cast<size_t>(len));
 }
 
+bool store_is_windows_host() {
+#ifdef __COSMOPOLITAN__
+    return IsWindows();
+#elif defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+// On Windows under Cosmopolitan (SQLITE_OS_UNIX), upgrading a legacy WAL-mode DB
+// via the default POSIX VFS fails when PRAGMA journal_mode=DELETE tries to upgrade
+// its own F_RDLCK on -shm UNIX_SHM_DMS to F_WRLCK. Opening briefly with SQLite's
+// built-in "unix-excl" VFS holds a safe exclusive lock on the DB file and simulates
+// -shm in heap memory, allowing a clean, lossless WAL checkpoint + DELETE switch.
+bool db_needs_windows_wal_migration(const std::string& db_path) {
+    FILE* f = std::fopen(db_path.c_str(), "rb");
+    if (!f) return false;
+    unsigned char hdr[20]{};
+    size_t n = std::fread(hdr, 1, sizeof(hdr), f);
+    std::fclose(f);
+    if (n == sizeof(hdr) && std::memcmp(hdr, "SQLite format 3\0", 16) == 0 &&
+        (hdr[18] == 2 || hdr[19] == 2)) {
+        return true;
+    }
+    struct stat st {};
+    return stat((db_path + "-wal").c_str(), &st) == 0;
+}
+
+Status migrate_windows_wal_to_delete(const std::string& db_path) {
+    // Guard against migrating while an older WAL-mode process still holds -shm.
+    // SQLite's POSIX WAL holds F_RDLCK/F_WRLCK on -shm bytes 120..128 (UNIX_SHM_BASE..UNIX_SHM_DMS)
+    // and may not hold any lock on the main .db file while idle, whereas "unix-excl" ignores -shm.
+    std::string shm_path = db_path + "-shm";
+    int shm_fd = ::open(shm_path.c_str(), O_RDWR);
+    if (shm_fd >= 0) {
+        struct flock fl {};
+        fl.l_type = F_WRLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start = 120;  // UNIX_SHM_BASE
+        fl.l_len = 9;      // 8 SHM locks + UNIX_SHM_DMS (byte 128)
+        if (::fcntl(shm_fd, F_SETLK, &fl) != 0) {
+            int saved = errno;
+            ::close(shm_fd);
+            if (saved == EACCES || saved == EAGAIN) {
+                return Status::Err(
+                    "SQLite database is open in legacy WAL mode by another process; "
+                    "close older proteus sessions first",
+                    SQLITE_BUSY);
+            }
+            return Status::Err(
+                std::string("SQLite WAL migration lock check failed: ") + std::strerror(saved),
+                SQLITE_IOERR_LOCK);
+        }
+    } else if (errno != ENOENT) {
+        return Status::Err(
+            std::string("SQLite WAL migration could not open -shm: ") + std::strerror(errno),
+            SQLITE_BUSY);
+    }
+
+    sqlite3* mig = nullptr;
+    int rc = sqlite3_open_v2(db_path.c_str(), &mig, SQLITE_OPEN_READWRITE, "unix-excl");
+    if (rc != SQLITE_OK) {
+        std::string err = mig ? sqlite3_errmsg(mig) : "sqlite3_open_v2(unix-excl) failed";
+        if (mig) sqlite3_close(mig);
+        if (shm_fd >= 0) ::close(shm_fd);
+        return Status::Err("SQLite WAL migration open failed: " + err, rc);
+    }
+    sqlite3_busy_timeout(mig, 5000);
+    char* errmsg = nullptr;
+    rc = sqlite3_exec(mig, "PRAGMA journal_mode=DELETE;", nullptr, nullptr, &errmsg);
+    std::string err;
+    if (rc != SQLITE_OK) {
+        err = errmsg ? errmsg : sqlite3_errmsg(mig);
+    }
+    if (errmsg) sqlite3_free(errmsg);
+    sqlite3_close(mig);
+    if (shm_fd >= 0) ::close(shm_fd);
+    if (rc != SQLITE_OK) {
+        return Status::Err("SQLite WAL migration failed: " + err, rc);
+    }
+    // Remove any orphaned -shm left behind by an earlier WAL process once -wal is gone.
+    struct stat st {};
+    if (stat((db_path + "-wal").c_str(), &st) != 0) {
+        std::remove(shm_path.c_str());
+    }
+    return Status::Ok();
+}
+
 constexpr const char* kSchemaSql = R"SQL(
-PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
-PRAGMA busy_timeout=5000;
 
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
@@ -174,6 +267,10 @@ Status Store::open(const std::string& db_path) {
     if (db_path != ":memory:") {
         auto mk = ensure_parent_dirs(db_path);
         if (!mk.ok()) return mk;
+        if (store_is_windows_host() && db_needs_windows_wal_migration(db_path)) {
+            auto mig_st = migrate_windows_wal_to_delete(db_path);
+            if (!mig_st.ok()) return mig_st;
+        }
     }
 
     int rc = sqlite3_open(db_path.c_str(), &db_);
@@ -190,8 +287,32 @@ Status Store::open(const std::string& db_path) {
         chmod(db_path.c_str(), 0600);
     }
 
+    // Set busy timeout BEFORE any pragma or DDL so concurrent sessions wait cleanly.
+    sqlite3_busy_timeout(db_, 5000);
+
+    // Cosmopolitan builds SQLite with SQLITE_OS_UNIX even on Windows; POSIX WAL's
+    // -shm fcntl(F_WRLCK -> F_RDLCK) downgrade & mmap truncation conflicts with Win32
+    // mandatory byte-range locking (SQLITE_PROTOCOL) across overlapping sessions.
+    // Use DELETE rollback journal on Windows (auto-checkpoints any existing -wal) and
+    // keep WAL on POSIX where native fcntl + mmap works seamlessly.
+    const char* journal_sql =
+        (db_path != ":memory:" && store_is_windows_host())
+            ? "PRAGMA journal_mode=DELETE;"
+            : "PRAGMA journal_mode=WAL;";
+
+    Status st = exec_sql_locked(journal_sql);
+    if (st.ok()) {
+        st = exec_sql_locked(kSchemaSql);
+    }
+    if (!st.ok()) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+        db_path_.clear();
+        return st;
+    }
+
     db_path_ = db_path;
-    return exec_sql_locked(kSchemaSql);
+    return Status::Ok();
 }
 
 void Store::close() {

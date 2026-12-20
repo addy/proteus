@@ -1,6 +1,6 @@
 # Proteus Architecture
 
-> **Proteus** (`proteus.com`, v0.6.1) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
+> **Proteus** (`proteus.com`, v0.6.2) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
 
 ---
 
