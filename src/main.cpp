@@ -13,6 +13,7 @@
 #include "tools/tools.hpp"
 #include "tui/tui_app.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +26,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.4.3";
+constexpr const char* kVersion = "0.5.0";
 
 std::string get_cwd_str() {
     char buf[4096]{};
@@ -75,6 +76,10 @@ void print_usage() {
         "  --aws-profile <profile>    --aws-region <region>      --enterprise <domain>\n"
         "  --header <Key:Value>       Extra HTTP header for LLM requests (repeatable)\n"
         "  --system <prompt>          --max-tokens <n>           --max-turns <n> (0=unlimited)\n"
+        "  --context-window <n>       Override model context window size in tokens\n"
+        "  --auto-compact-percent <n> Auto-compact threshold (0-100; 0 disables)\n"
+        "  --no-meter                 Disable context window usage meter\n"
+        "  --verify, --finish-gate    Enable finish gate verification before completing\n"
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
@@ -292,15 +297,22 @@ int cmd_info(const proteus::OverlayFS& overlay,
                              name.c_str(), p.model.c_str(), auth_desc.c_str());
             } else {
                 bool has_key = !p.api_key.empty();
+                std::string key_env = p.api_key_env;
                 if (!has_key && !p.api_key_env.empty()) {
                     const char* ev = std::getenv(p.api_key_env.c_str());
                     has_key = (ev && *ev);
+                }
+                if (!has_key && canon == "gemini") {
+                    if (const char* gv = std::getenv("GOOGLE_API_KEY"); gv && *gv) {
+                        has_key = true;
+                        key_env = "GOOGLE_API_KEY";
+                    }
                 }
                 std::fprintf(stdout, "    - %-15s model=%-26s key=%s (%s)\n",
                              name.c_str(),
                              p.model.c_str(),
                              has_key ? "set" : "unset",
-                             p.api_key_env.c_str());
+                             key_env.c_str());
             }
         }
     }
@@ -656,6 +668,10 @@ int main(int argc, char** argv) {
     bool strict_mcp = false;
     bool yolo = false;
     bool sandbox = false;
+    bool finish_gate_cli = false;
+    bool no_meter = false;
+    int64_t context_window_cli = 0;
+    int auto_compact_percent_cli = -1;
     std::string mode_arg;
     std::string effort_arg;
 
@@ -760,6 +776,28 @@ int main(int argc, char** argv) {
             max_tokens = std::atoi(need_val(i, "--max-tokens"));
         } else if (arg == "--max-turns") {
             max_turns = std::atoi(need_val(i, "--max-turns"));
+        } else if (arg == "--context-window") {
+            const char* s = need_val(i, "--context-window");
+            char* end = nullptr;
+            long long v = std::strtoll(s, &end, 10);
+            if (!*s || !end || *end != '\0' || v <= 0) {
+                std::fprintf(stderr, "Error: --context-window requires a positive integer\n");
+                return 2;
+            }
+            context_window_cli = static_cast<int64_t>(v);
+        } else if (arg == "--auto-compact-percent") {
+            const char* s = need_val(i, "--auto-compact-percent");
+            char* end = nullptr;
+            long long v = std::strtoll(s, &end, 10);
+            if (!*s || !end || *end != '\0' || v < 0 || v > 100) {
+                std::fprintf(stderr, "Error: --auto-compact-percent requires an integer between 0 and 100\n");
+                return 2;
+            }
+            auto_compact_percent_cli = static_cast<int>(v);
+        } else if (arg == "--no-meter") {
+            no_meter = true;
+        } else if (arg == "--verify" || arg == "--finish-gate") {
+            finish_gate_cli = true;
         } else if (arg == "--effort") {
             effort_arg = need_val(i, "--effort");
         } else if (arg == "--mode") {
@@ -1022,6 +1060,31 @@ int main(int argc, char** argv) {
     acfg.reasoning_effort = eff_effort;
     acfg.max_tokens = max_tokens;
     acfg.max_turns = (max_turns >= 0) ? max_turns : (cfg.max_turns >= 0 ? cfg.max_turns : 0);
+    acfg.context_window_explicit = (context_window_cli > 0);
+    if (context_window_cli > 0) {
+        acfg.context_window = context_window_cli;
+    } else if (kind == proteus::ProviderKind::Gemini && !model_arg.empty() && model_arg != pcfg.model) {
+        acfg.context_window = proteus::default_context_window_for_model(kind, eff_model);
+    } else if (pcfg.context_window > 0) {
+        acfg.context_window = pcfg.context_window;
+    } else if (kind == proteus::ProviderKind::Gemini) {
+        acfg.context_window = proteus::default_context_window_for_model(kind, eff_model);
+    } else {
+        acfg.context_window = (cfg.context_window > 0) ? cfg.context_window : 200000;
+    }
+    acfg.auto_compact_percent = (auto_compact_percent_cli >= 0) ? auto_compact_percent_cli
+                                                                : cfg.auto_compact_percent;
+    int64_t eff_shell_timeout = (cfg.shell_timeout_ms > 0) ? cfg.shell_timeout_ms : 120000;
+    if (const char* env_to = std::getenv("PROTEUS_SHELL_TIMEOUT_MS"); env_to && *env_to) {
+        char* end = nullptr;
+        long long v = std::strtoll(env_to, &end, 10);
+        if (end && end != env_to && *end == '\0' && v > 0) {
+            eff_shell_timeout = static_cast<int64_t>(v);
+        }
+    }
+    acfg.default_shell_timeout_ms = eff_shell_timeout;
+    acfg.enable_meter = no_meter ? false : cfg.enable_meter;
+    acfg.finish_gate = finish_gate_cli ? true : cfg.finish_gate;
     acfg.disabled_tools = disabled_tools;
     acfg.enable_tools = !no_tools;
     acfg.enable_feedback = !no_feedback;
@@ -1032,6 +1095,10 @@ int main(int argc, char** argv) {
     else if (!pcfg.api_key.empty()) acfg.api_key = pcfg.api_key;
     else if (!pcfg.api_key_env.empty()) {
         if (const char* ev = std::getenv(pcfg.api_key_env.c_str()); ev && *ev) acfg.api_key = ev;
+    }
+    if (acfg.api_key.empty() && kind == proteus::ProviderKind::Gemini) {
+        if (const char* ev = std::getenv("GEMINI_API_KEY"); ev && *ev) acfg.api_key = ev;
+        else if (const char* gv = std::getenv("GOOGLE_API_KEY"); gv && *gv) acfg.api_key = gv;
     }
 
     if (!system_arg.empty()) {

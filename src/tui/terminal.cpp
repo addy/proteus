@@ -21,6 +21,14 @@ extern "C" {
 #include <unistd.h>
 #include <wchar.h>
 
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#include <libc/nt/console.h>
+#include <libc/nt/enum/consolemodeflags.h>
+#include <libc/nt/runtime.h>
+#include <libc/nt/struct/inputrecord.h>
+#endif
+
 namespace proteus::tui {
 
 namespace {
@@ -1108,6 +1116,33 @@ void parse_terminal_probe_response(std::string_view resp, TerminalCapabilities& 
             }
         }
     }
+
+    // 3. CSI 16 t cell pixel size response: ESC [ 6 ; <height> ; <width> t
+    size_t csi = 0;
+    while ((csi = resp.find("\x1b[6;", csi)) != std::string_view::npos) {
+        size_t i = csi + 4;
+        int h = 0, w = 0;
+        size_t h_digits = 0, w_digits = 0;
+        while (i < resp.size() && resp[i] >= '0' && resp[i] <= '9') {
+            h = h * 10 + (resp[i] - '0');
+            ++h_digits;
+            ++i;
+        }
+        if (h_digits > 0 && i < resp.size() && resp[i] == ';') {
+            ++i;
+            while (i < resp.size() && resp[i] >= '0' && resp[i] <= '9') {
+                w = w * 10 + (resp[i] - '0');
+                ++w_digits;
+                ++i;
+            }
+            if (w_digits > 0 && i < resp.size() && resp[i] == 't' && h > 0 && w > 0) {
+                caps.cell_px_h = h;
+                caps.cell_px_w = w;
+                break;
+            }
+        }
+        csi += 4;
+    }
 }
 
 std::string kitty_encode_transmit_png(uint32_t image_id, std::string_view png_bytes) {
@@ -1258,6 +1293,26 @@ Status TerminalSession::enter(std::string_view title) {
     sigaction(SIGWINCH, &sa, nullptr);
 
     // Enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode.
+    // On Windows, clear ENABLE_QUICK_EDIT_MODE (which steals clicks for selection) and enable
+    // ENABLE_VIRTUAL_TERMINAL_INPUT so Rex/ConPTY delivers SGR 1006 mouse, Kitty keys, and APC replies.
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) {
+        int64_t hin = GetStdHandle(kNtStdInputHandle);
+        int64_t hout = GetStdHandle(kNtStdOutputHandle);
+        uint32_t in_mode = 0, out_mode = 0;
+        if (GetConsoleMode(hin, &in_mode) && GetConsoleMode(hout, &out_mode)) {
+            saved_nt_in_mode_ = in_mode;
+            saved_nt_out_mode_ = out_mode;
+            nt_console_active_ = true;
+            last_nt_mouse_buttons_ = 0;
+            pending_utf16_high_ = 0;
+            uint32_t raw_in = (kNtEnableVirtualTerminalInput | kNtEnableMouseInput |
+                               kNtEnableWindowInput | kNtEnableExtendedFlags);
+            SetConsoleMode(hin, raw_in);
+            SetConsoleMode(hout, out_mode | kNtEnableVirtualTerminalProcessing);
+        }
+    }
+#endif
     // Only push/set terminal title when caller requested one (lets multiplexers like Pleroma/Rex keep theirs).
     title_pushed_ = !title.empty();
     if (title_pushed_) {
@@ -1291,6 +1346,18 @@ void TerminalSession::leave() {
     } else {
         write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l");
     }
+
+#ifdef __COSMOPOLITAN__
+    if (nt_console_active_ && IsWindows()) {
+        int64_t hin = GetStdHandle(kNtStdInputHandle);
+        int64_t hout = GetStdHandle(kNtStdOutputHandle);
+        SetConsoleMode(hin, saved_nt_in_mode_);
+        SetConsoleMode(hout, saved_nt_out_mode_);
+        nt_console_active_ = false;
+        pending_utf16_high_ = 0;
+        last_nt_mouse_buttons_ = 0;
+    }
+#endif
 
     if (saved_termios_) {
         auto* orig = static_cast<termios*>(saved_termios_);
@@ -1343,34 +1410,75 @@ void TerminalSession::probe_capabilities(int timeout_ms) {
         // Non-destructive 1x1 Kitty graphics query (id=31)
         query += "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
     }
-    // OSC 11 background query + DA1 sentinel (lets us stop immediately once terminal replies)
-    query += "\x1b]11;?\x1b\\\x1b[c";
-    write_all(query);
+    // OSC 11 background query + optional cell pixel query (for ConPTY/TIOCGWINSZ=0) + DA1 sentinel.
+    query += "\x1b]11;?\x1b\\";
+    if (caps_.cell_px_w <= 0 || caps_.cell_px_h <= 0) {
+        query += "\x1b[16t";
+    }
+    query += "\x1b[c";
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(10, timeout_ms));
     std::string resp;
     resp.reserve(256);
 
-    while (true) {
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) break;
-        int rem_ms = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-        if (rem_ms <= 0) break;
+#ifdef __COSMOPOLITAN__
+    if (IsWindows() && nt_console_active_) {
+        int64_t hin = GetStdHandle(kNtStdInputHandle);
+        int64_t hout = GetStdHandle(kNtStdOutputHandle);
+        uint32_t written = 0;
+        WriteFile(hout, query.data(), static_cast<uint32_t>(query.size()), &written, nullptr);
 
-        struct pollfd pfd{};
-        pfd.fd = STDIN_FILENO;
-        pfd.events = POLLIN;
-        int rc = poll(&pfd, 1, rem_ms);
-        if (rc <= 0) break;
-        if (pfd.revents & POLLIN) {
-            char buf[512];
-            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-            if (n > 0) {
-                resp.append(buf, static_cast<size_t>(n));
-                if (has_da1_reply(resp)) break;
+        while (resp.size() < 2048) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            uint32_t avail = 0;
+            if (GetNumberOfConsoleInputEvents(hin, &avail) && avail > 0) {
+                struct NtInputRecord recs[64];
+                uint32_t got = 0;
+                uint32_t want = (avail > 64) ? 64 : avail;
+                if (ReadConsoleInput(hin, recs, want, &got)) {
+                    for (uint32_t i = 0; i < got; ++i) {
+                        if (recs[i].EventType == kNtKeyEvent &&
+                            recs[i].Event.KeyEvent.bKeyDown) {
+                            uint16_t ch = recs[i].Event.KeyEvent.uChar.UnicodeChar;
+                            if (ch > 0 && ch < 128) {
+                                resp.push_back(static_cast<char>(ch));
+                            }
+                        }
+                    }
+                    if (has_da1_reply(resp)) break;
+                } else {
+                    break;
+                }
             } else {
-                break;
+                usleep(1000);
+            }
+        }
+    } else
+#endif
+    {
+        write_all(query);
+        while (true) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem_ms <= 0) break;
+
+            struct pollfd pfd{};
+            pfd.fd = STDIN_FILENO;
+            pfd.events = POLLIN;
+            int rc = poll(&pfd, 1, rem_ms);
+            if (rc <= 0) break;
+            if (pfd.revents & POLLIN) {
+                char buf[512];
+                ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+                if (n > 0) {
+                    resp.append(buf, static_cast<size_t>(n));
+                    if (has_da1_reply(resp)) break;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -1415,6 +1523,114 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
         return true;
     }
     int eff_timeout = parser_.has_pending_escape() ? std::min(timeout_ms, 25) : timeout_ms;
+
+#ifdef __COSMOPOLITAN__
+    if (IsWindows() && nt_console_active_) {
+        int64_t hin = GetStdHandle(kNtStdInputHandle);
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(std::max(0, eff_timeout));
+        bool woken = false;
+        std::string raw_utf8;
+
+        while (true) {
+            if (wake_fds_[0] >= 0) {
+                char drain[64];
+                while (read(wake_fds_[0], drain, sizeof(drain)) > 0) {
+                    woken = true;
+                }
+            }
+
+            uint32_t avail = 0;
+            if (GetNumberOfConsoleInputEvents(hin, &avail) && avail > 0) {
+                struct NtInputRecord recs[64];
+                uint32_t got = 0;
+                uint32_t want = (avail > 64) ? 64 : avail;
+                if (ReadConsoleInput(hin, recs, want, &got)) {
+                    for (uint32_t i = 0; i < got; ++i) {
+                        const auto& rec = recs[i];
+                        if (rec.EventType == kNtKeyEvent && rec.Event.KeyEvent.bKeyDown) {
+                            uint16_t u = rec.Event.KeyEvent.uChar.UnicodeChar;
+                            if (u == 0) continue;
+                            if (u >= 0xD800 && u <= 0xDBFF) {
+                                pending_utf16_high_ = u;
+                                continue;
+                            }
+                            uint32_t cp = u;
+                            if (u >= 0xDC00 && u <= 0xDFFF && pending_utf16_high_ != 0) {
+                                cp = 0x10000u +
+                                     ((static_cast<uint32_t>(pending_utf16_high_ - 0xD800u) << 10) |
+                                      static_cast<uint32_t>(u - 0xDC00u));
+                                pending_utf16_high_ = 0;
+                            } else {
+                                pending_utf16_high_ = 0;
+                            }
+                            encode_cp_utf8(cp, raw_utf8);
+                        } else if (rec.EventType == kNtWindowBufferSizeEvent) {
+                            InputEvent rev;
+                            rev.kind = InputEvent::Kind::Resize;
+                            query_size(rev.cols, rev.rows);
+                            out.push_back(rev);
+                            woken = true;
+                        } else if (rec.EventType == kNtMouseEvent) {
+                            const auto& me = rec.Event.MouseEvent;
+                            if (me.dwEventFlags & kNtMouseWheeled) {
+                                int16_t delta = static_cast<int16_t>((me.dwButtonState >> 16) & 0xFFFF);
+                                if (delta != 0) {
+                                    InputEvent mev;
+                                    mev.kind = InputEvent::Kind::Mouse;
+                                    mev.mouse_x = std::max(0, static_cast<int>(me.dwMousePosition.X));
+                                    mev.mouse_y = std::max(0, static_cast<int>(me.dwMousePosition.Y));
+                                    mev.mouse_kind = (delta > 0) ? MouseKind::WheelUp : MouseKind::WheelDown;
+                                    out.push_back(mev);
+                                    woken = true;
+                                }
+                            } else if ((me.dwEventFlags & kNtMouseMoved) == 0) {
+                                uint32_t pressed = me.dwButtonState & ~last_nt_mouse_buttons_;
+                                uint32_t released = last_nt_mouse_buttons_ & ~me.dwButtonState;
+                                last_nt_mouse_buttons_ = me.dwButtonState;
+                                auto emit_btn = [&](uint32_t mask, int btn, MouseKind mk) {
+                                    if (mask) {
+                                        InputEvent mev;
+                                        mev.kind = InputEvent::Kind::Mouse;
+                                        mev.mouse_x = std::max(0, static_cast<int>(me.dwMousePosition.X));
+                                        mev.mouse_y = std::max(0, static_cast<int>(me.dwMousePosition.Y));
+                                        mev.mouse_button = btn;
+                                        mev.mouse_kind = mk;
+                                        if (me.dwControlKeyState & kNtShiftPressed) mev.mods |= kModShift;
+                                        if (me.dwControlKeyState & (kNtLeftAltPressed | kNtRightAltPressed))
+                                            mev.mods |= kModAlt;
+                                        if (me.dwControlKeyState & (kNtLeftCtrlPressed | kNtRightCtrlPressed))
+                                            mev.mods |= kModCtrl;
+                                        out.push_back(mev);
+                                        woken = true;
+                                    }
+                                };
+                                emit_btn(pressed & kNtFromLeft1stButtonPressed, 0, MouseKind::Press);
+                                emit_btn(released & kNtFromLeft1stButtonPressed, 0, MouseKind::Release);
+                            }
+                        }
+                    }
+                    if (!raw_utf8.empty()) {
+                        parser_.feed(raw_utf8, out);
+                        raw_utf8.clear();
+                        woken = true;
+                    }
+                }
+            }
+
+            if (woken) return true;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            usleep(4000);
+        }
+
+        if (parser_.has_pending_escape()) {
+            parser_.flush_pending_escape(out);
+            return true;
+        }
+        return false;
+    }
+#endif
 
     struct pollfd fds[2]{};
     nfds_t nfds = 1;

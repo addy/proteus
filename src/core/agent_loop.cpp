@@ -4,8 +4,17 @@
 #include "yyjson.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
+#include <fcntl.h>
+#include <map>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -124,6 +133,152 @@ static std::string extract_path_from_args(const std::string& args_json) {
     return p;
 }
 
+static int64_t estimate_context_tokens(const std::string& sys_prompt,
+                                       const std::vector<Message>& messages) {
+    return static_cast<int64_t>(sys_prompt.size() / 4) + estimate_messages_tokens(messages);
+}
+
+static std::string get_temp_root() {
+    std::string tmp_root = "/tmp";
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        if (const char* v = std::getenv(var); v && *v) {
+            tmp_root = normalize_slashes(v);
+            while (tmp_root.size() > 1 && tmp_root.back() == '/') tmp_root.pop_back();
+            break;
+        }
+    }
+    return tmp_root;
+}
+
+static std::string relative_subpath_if_inside(const std::string& root, const std::string& path) {
+    std::string r = normalize_slashes(root);
+    std::string p = normalize_slashes(path);
+    if (r.empty() || p.empty() || p == r) return "";
+    std::string prefix = (r == "/") ? "/" : (r + "/");
+    if (p.size() > prefix.size() && p.starts_with(prefix)) {
+        return p.substr(prefix.size());
+    }
+    return "";
+}
+
+static bool is_parallel_readonly_tool(const std::string& name) {
+    return name == "read" || name == "glob" || name == "grep";
+}
+
+static Result<std::pair<int, std::string>> run_git_capture(
+    const std::vector<std::string>& argv_s,
+    int timeout_ms = 30000) {
+    if (argv_s.empty()) {
+        return Result<std::pair<int, std::string>>::Err("empty argv");
+    }
+    int pipefd[2]{-1, -1};
+    if (pipe(pipefd) != 0) {
+        return Result<std::pair<int, std::string>>::Err("pipe() failed");
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+
+    std::vector<char*> argv;
+    argv.reserve(argv_s.size() + 1);
+    for (const auto& s : argv_s) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+
+    auto env_storage = build_sanitized_env_storage();
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
+    pid_t pid = -1;
+    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+
+    if (rc != 0) {
+        close(pipefd[0]);
+        return Result<std::pair<int, std::string>>::Err("git spawn failed");
+    }
+
+    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+    constexpr size_t kMaxCapture = 262144;
+    std::string out;
+    int64_t deadline = unix_now_ms() + timeout_ms;
+    bool timed_out = false;
+    char buf[4096];
+    while (true) {
+        int64_t rem = deadline - unix_now_ms();
+        if (rem <= 0) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        struct pollfd pfd {};
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, static_cast<int>(rem > 150 ? 150 : rem));
+        if (pr > 0) {
+            ssize_t n = read(pipefd[0], buf, sizeof(buf));
+            if (n > 0) {
+                if (out.size() < kMaxCapture) {
+                    size_t take = std::min<size_t>(static_cast<size_t>(n), kMaxCapture - out.size());
+                    out.append(buf, take);
+                }
+            } else if (n == 0) {
+                break;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                break;
+            }
+        } else if (pr == 0) {
+            int st = 0;
+            if (waitpid(pid, &st, WNOHANG) == pid) {
+                while (true) {
+                    ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                    if (n > 0) {
+                        if (out.size() < kMaxCapture) {
+                            size_t take = std::min<size_t>(static_cast<size_t>(n), kMaxCapture - out.size());
+                            out.append(buf, take);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                close(pipefd[0]);
+                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
+            }
+        }
+    }
+    close(pipefd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (timed_out) return Result<std::pair<int, std::string>>::Err("git command timed out");
+    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
+}
+
+static std::mutex g_worktree_mu;
+
+struct WorktreeGuard {
+    std::string repo_root;
+    std::string wt_path;
+    bool active = false;
+    bool keep = false;
+
+    ~WorktreeGuard() {
+        if (active && !keep) {
+            std::lock_guard<std::mutex> lock(g_worktree_mu);
+            (void)run_git_capture(
+                {"git", "-C", repo_root, "worktree", "remove", "--force", wt_path}, 15000);
+        }
+    }
+};
+
 }  // namespace
 
 std::string serialize_message_json(const Message& msg) {
@@ -157,6 +312,10 @@ std::string serialize_message_json(const Message& msg) {
             yyjson_mut_obj_add_str(doc, o, "id", tc.id.c_str());
             yyjson_mut_obj_add_str(doc, o, "name", tc.name.c_str());
             yyjson_mut_obj_add_str(doc, o, "args_json", tc.args_json.c_str());
+            if (!tc.thought_signature.empty()) {
+                yyjson_mut_obj_add_str(doc, o, "thought_signature",
+                                       tc.thought_signature.c_str());
+            }
             yyjson_mut_arr_append(tcs, o);
         }
         yyjson_mut_obj_add_val(doc, root, "tool_calls", tcs);
@@ -208,6 +367,7 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
             tc.id = j_str(item, "id");
             tc.name = j_str(item, "name");
             tc.args_json = j_str(item, "args_json");
+            tc.thought_signature = j_str(item, "thought_signature");
             msg.tool_calls.push_back(std::move(tc));
         }
     }
@@ -260,6 +420,11 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     total_requests_ = 0;
     turns_since_last_fold_ = 0;
     last_request_sec_ = 0;
+    session_input_tokens_ = 0;
+    session_output_tokens_ = 0;
+    session_cache_read_tokens_ = 0;
+    last_context_tokens_ = 0;
+    next_prune_at_tokens_ = 0;
 
     if (!spill_dir_.empty()) {
         remove_spill_dir(spill_dir_);
@@ -300,15 +465,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         session_id_ = created.value->id;
     }
 
-    std::string tmp_root = "/tmp";
-    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
-        if (const char* v = std::getenv(var); v && *v) {
-            tmp_root = normalize_slashes(v);
-            while (tmp_root.size() > 1 && tmp_root.back() == '/') tmp_root.pop_back();
-            break;
-        }
-    }
-    spill_dir_ = tmp_root + "/proteus-spill-" + session_id_ + "-" + session_tag_;
+    spill_dir_ = get_temp_root() + "/proteus-spill-" + session_id_ + "-" + session_tag_;
 
     if (cfg_.enable_instructions && overlay_) {
         loaded_instructions_ = overlay_->load_instruction_files(cfg_.workspace_dir);
@@ -342,6 +499,9 @@ void AgentLoop::set_model(std::string model) {
     cfg_.model = std::move(model);
     if (cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
         cfg_.provider = infer_copilot_protocol(cfg_.model, "auto");
+    }
+    if (!cfg_.context_window_explicit && cfg_.provider == ProviderKind::Gemini) {
+        cfg_.context_window = default_context_window_for_model(cfg_.provider, cfg_.model);
     }
 }
 
@@ -390,12 +550,24 @@ void AgentLoop::set_provider(const std::string& provider_name,
     cfg_.aws_service = pcfg.aws_service.empty() ? "bedrock-mantle" : pcfg.aws_service;
     cfg_.enterprise_domain = pcfg.enterprise_domain;
     cfg_.extra_headers = pcfg.headers;
+    if (!cfg_.context_window_explicit) {
+        cfg_.context_window = (pcfg.context_window > 0)
+                                  ? pcfg.context_window
+                                  : default_context_window_for_model(kind, eff_model);
+    }
     cfg_.api_key.clear();
     if (!pcfg.api_key.empty()) {
         cfg_.api_key = pcfg.api_key;
     } else if (!pcfg.api_key_env.empty()) {
         if (const char* ev = std::getenv(pcfg.api_key_env.c_str()); ev && *ev) {
             cfg_.api_key = ev;
+        }
+    }
+    if (cfg_.api_key.empty() && kind == ProviderKind::Gemini) {
+        if (const char* ev = std::getenv("GEMINI_API_KEY"); ev && *ev) {
+            cfg_.api_key = ev;
+        } else if (const char* gv = std::getenv("GOOGLE_API_KEY"); gv && *gv) {
+            cfg_.api_key = gv;
         }
     }
 }
@@ -529,6 +701,15 @@ std::string AgentLoop::build_effective_system_prompt() const {
             sys += "- `" + srv + "` (" + std::to_string(cnt) + " tools)\n";
         }
     }
+
+    // Concise, static (cache-friendly) execution guidance tuned for Gemini 3/4 function calling.
+    if (cfg_.provider == ProviderKind::Gemini && cfg_.enable_tools) {
+        sys += "\n\n## Execution Discipline\n"
+               "- Issue independent `read`, `glob`, `grep`, or `subagent` calls in parallel in a single turn.\n"
+               "- Keep `edit` targets exact and concise; split large file edits into focused `edits[]` hunks.\n"
+               "- Complete all requested steps and verify with build/tests before concluding; do not stop after only outlining a plan.\n"
+               "- Ground every claim about files, symbols, or command output in actual tool results.\n";
+    }
     return sys;
 }
 
@@ -542,7 +723,7 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
         specs.push_back(ToolSpec{
             "subagent",
             "Spawn an isolated in-process child agent loop for focused research or delegated subtasks.",
-            R"JSON({"type":"object","properties":{"prompt":{"type":"string","description":"Task instructions for the child agent"},"role":{"type":"string","description":"Short role label (e.g. researcher, reviewer)"},"model":{"type":"string","description":"Optional model override"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"Optional tool allowlist for the child agent"}},"required":["prompt"]})JSON",
+            R"JSON({"type":"object","properties":{"prompt":{"type":"string","description":"Task instructions for the child agent"},"role":{"type":"string","description":"Short role label (e.g. researcher, reviewer)"},"model":{"type":"string","description":"Optional model override"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"Optional tool allowlist for the child agent"},"worktree":{"type":"boolean","description":"Run the child agent inside an isolated temporary git worktree and return its diff summary (default false)"},"keep_worktree":{"type":"boolean","description":"Keep the temporary worktree on disk after completion instead of removing it (default false)"}},"required":["prompt"]})JSON",
         });
     }
 
@@ -596,6 +777,8 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
     std::string sub_prompt = j_str(root, "prompt");
     std::string role = j_str(root, "role");
     std::string model_override = j_str(root, "model");
+    bool use_worktree = j_bool(root, "worktree");
+    bool keep_worktree = j_bool(root, "keep_worktree");
     std::vector<std::string> allowed;
     if (yyjson_val* arr = yyjson_obj_get(root, "allowed_tools"); yyjson_is_arr(arr)) {
         size_t i = 0, m = 0;
@@ -632,6 +815,43 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
         child_cfg.system_prompt += "\n\nRole: " + role;
     }
 
+    WorktreeGuard wt_guard;
+    wt_guard.keep = keep_worktree;
+    if (use_worktree) {
+        auto top = run_git_capture({"git", "-C", cfg_.workspace_dir, "rev-parse", "--show-toplevel"}, 15000);
+        if (!top.ok() || top.value->first != 0) {
+            return {"Error: worktree=true requires workspace to be inside a git repository", true, "", "allow"};
+        }
+        std::string repo_root = normalize_slashes(trim(top.value->second));
+        if (repo_root.empty()) {
+            return {"Error: worktree=true requires workspace to be inside a git repository", true, "", "allow"};
+        }
+
+        static std::atomic<uint64_t> wt_seq{0};
+        uint64_t seq = ++wt_seq;
+        std::string wt_path = get_temp_root() + "/proteus_wt_" +
+                              std::to_string(static_cast<unsigned long long>(getpid())) + "_" +
+                              std::to_string(static_cast<unsigned long long>(unix_now_ms())) + "_" +
+                              std::to_string(static_cast<unsigned long long>(seq));
+        Result<std::pair<int, std::string>> add_res;
+        {
+            std::lock_guard<std::mutex> lock(g_worktree_mu);
+            add_res = run_git_capture(
+                {"git", "-C", repo_root, "worktree", "add", "--detach", wt_path, "HEAD"}, 30000);
+        }
+        if (!add_res.ok() || add_res.value->first != 0) {
+            std::string detail = add_res.ok() ? trim(add_res.value->second) : add_res.error->message;
+            return {"Error creating temporary git worktree: " + detail, true, "", "allow"};
+        }
+
+        wt_guard.repo_root = repo_root;
+        wt_guard.wt_path = wt_path;
+        wt_guard.active = true;
+
+        std::string rel_sub = relative_subpath_if_inside(repo_root, cfg_.workspace_dir);
+        child_cfg.workspace_dir = rel_sub.empty() ? wt_path : join_path(wt_path, rel_sub);
+    }
+
     ToolExecutionResult result;
     std::string child_session_id;
     std::thread worker([&]() {
@@ -650,6 +870,34 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json) {
         }
     });
     worker.join();
+
+    if (wt_guard.active) {
+        auto st_res = run_git_capture({"git", "-C", wt_guard.wt_path, "status", "--short"}, 15000);
+        auto diff_res = run_git_capture({"git", "-C", wt_guard.wt_path, "diff"}, 30000);
+        std::string status_txt =
+            (st_res.ok() && st_res.value->first == 0) ? trim(st_res.value->second) : "";
+        std::string diff_txt =
+            (diff_res.ok() && diff_res.value->first == 0) ? trim(diff_res.value->second) : "";
+        if (!status_txt.empty() || !diff_txt.empty() || keep_worktree) {
+            std::string section;
+            if (!status_txt.empty()) {
+                section += "Status:\n" + status_txt + "\n";
+            }
+            if (!diff_txt.empty()) {
+                if (!section.empty()) section += "\n";
+                section += "Diff:\n" + diff_txt + "\n";
+            }
+            if (section.size() > 16384) {
+                section = shape_large_output(section, spill_dir_, "worktree_diff", 16384);
+            }
+            if (keep_worktree) {
+                if (!section.empty()) section += "\n";
+                section += "Worktree kept at: " + wt_guard.wt_path + "\n";
+            }
+            if (!result.output.empty()) result.output += "\n\n";
+            result.output += "[Worktree Changes]\n" + trim(section);
+        }
+    }
 
     if (hooks_) {
         std::string payload = make_hook_payload(child_session_id, "subagent", args_json,
@@ -868,6 +1116,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.syntax_checker = cfg_.enable_feedback ? &syntax_checker_ : nullptr;
     rt.spill_dir = spill_dir_;
     rt.session_tag = session_tag_;
+    rt.default_shell_timeout_ms = cfg_.default_shell_timeout_ms;
     rt.enable_feedback = cfg_.enable_feedback;
     ToolExecutionResult res = execute_builtin_tool(rt, tool_name, effective_args, parent_call_id);
 
@@ -917,28 +1166,78 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
         pinned_invariants = ho.extra_context;
     }
 
-    size_t keep_tail = 2;
+    size_t keep_tail = (messages_.size() > 6) ? 4 : 2;
     size_t split = messages_.size() - keep_tail;
-    std::string transcript;
+    // Never leave an orphaned Role::Tool message at the start of the kept tail.
+    while (split > 0 && messages_[split].role == Role::Tool) {
+        --split;
+    }
+    if (split == 0) {
+        while (split + 1 < messages_.size() && messages_[split].role == Role::Tool) {
+            ++split;
+        }
+        if (split == 0 && messages_.size() > 1) {
+            size_t adv = 1;
+            while (adv < messages_.size() && messages_[adv].role == Role::Tool) {
+                ++adv;
+            }
+            if (adv < messages_.size()) split = adv;
+        }
+    }
+    if (split == 0 || messages_[split].role == Role::Tool) {
+        out.messages_after = messages_.size();
+        out.summary_text = "(conversation already compact)";
+        return Result<CompactSummary>::Ok(std::move(out));
+    }
+
+    std::string full_transcript;
     for (size_t i = 0; i < split; ++i) {
         const auto& m = messages_[i];
-        transcript += "[" + role_to_str(m.role) + "] ";
-        if (!m.text.empty()) transcript += m.text;
-        for (const auto& tc : m.tool_calls) transcript += " (tool:" + tc.name + ")";
+        full_transcript += "[" + role_to_str(m.role) + "] ";
+        if (!m.text.empty()) full_transcript += m.text;
+        for (const auto& tc : m.tool_calls) full_transcript += " (tool:" + tc.name + ")";
         for (const auto& tr : m.tool_results) {
             std::string snippet = tr.content.size() > 160 ? tr.content.substr(0, 160) : tr.content;
-            transcript += " (result:" + tr.tool_name + "=" + snippet + ")";
+            full_transcript += " (result:" + tr.tool_name + "=" + snippet + ")";
         }
-        transcript.push_back('\n');
-        if (transcript.size() > 24000) break;
+        full_transcript.push_back('\n');
+    }
+
+    constexpr size_t kHeadBudget = 8192;
+    constexpr size_t kTailBudget = 24576;
+    std::string transcript;
+    if (full_transcript.size() > kHeadBudget + kTailBudget) {
+        size_t head_end = kHeadBudget;
+        if (size_t nl = full_transcript.rfind('\n', head_end); nl != std::string::npos && nl > 0) {
+            head_end = nl + 1;
+        }
+        size_t tail_start = full_transcript.size() - kTailBudget;
+        if (size_t nl = full_transcript.find('\n', tail_start);
+            nl != std::string::npos && nl + 1 < full_transcript.size()) {
+            tail_start = nl + 1;
+        }
+        if (tail_start < head_end) tail_start = head_end;
+        transcript = full_transcript.substr(0, head_end) +
+                     "\n... [earlier middle turns omitted] ...\n" +
+                     full_transcript.substr(tail_start);
+    } else {
+        transcript = std::move(full_transcript);
     }
 
     std::string summary_text;
     if (use_llm && http_ && !cfg_.model.empty()) {
         CompletionRequest creq = make_base_completion_request();
-        creq.system_prompt = "Summarize the conversation history concisely into key decisions, "
-                             "file paths, tool findings, and open tasks.";
-        creq.max_tokens = 1024;
+        creq.system_prompt =
+            "Summarize the conversation history concisely using these exact structured sections:\n"
+            "## Goal\n"
+            "## Completed Work\n"
+            "## Key Decisions & Constraints\n"
+            "## Active Files\n"
+            "## Open Tasks\n"
+            "Preserve exact file paths, symbol names, errors, and user constraints.";
+        // Keep compaction fast and prevent deep-thinking tokens from starving the summary budget.
+        creq.reasoning_effort = "low";
+        creq.max_tokens = 4096;
         std::string prompt = "Conversation to compact:\n" + transcript;
         if (!extra_instructions.empty()) prompt += "\nExtra focus: " + extra_instructions;
         creq.messages.push_back(Message{Role::User, std::move(prompt), {}, {}});
@@ -973,6 +1272,8 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     messages_ = std::move(compacted);
     read_ledger_.on_compact();
     turns_since_last_fold_ = 0;
+    next_prune_at_tokens_ = 0;
+    last_context_tokens_ = 0;
 
     out.messages_after = messages_.size();
     out.summary_text = std::move(summary_text);
@@ -1019,6 +1320,71 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
     std::string sys_prompt = build_effective_system_prompt();
     TurnSummary summary;
     int stop_blocks = 0;
+    int malformed_tool_recoveries = 0;
+    int empty_turn_recoveries = 0;
+    int64_t turn_start_ms = unix_now_ms();
+    int turns_since_auto_compact = 0;
+    bool did_auto_compact = false;
+    std::string last_err_sig;
+    int consec_same_err = 0;
+    std::map<std::string, int> consec_edit_err_by_path;
+    bool edited_since_last_verify = false;
+    std::set<std::string> modified_files;
+    bool finish_gate_fired = false;
+
+    auto resolve_tool_path = [&](const std::string& args_json) -> std::string {
+        std::string p = extract_path_from_args(args_json);
+        if (p.empty()) return "";
+        return normalize_slashes(resolve_workspace_path(cfg_.workspace_dir, p));
+    };
+
+    auto record_tool_outcome = [&](const ToolCall& tc, ToolResultMessage& tr_msg) {
+        std::string path_key;
+        if (tc.name == "edit" || tc.name == "write" || tc.name == "read") {
+            path_key = resolve_tool_path(tc.args_json);
+        }
+
+        if (tr_msg.is_error) {
+            std::string sig = tc.name + "|" + sha256_hex(tc.args_json);
+            if (sig == last_err_sig) {
+                ++consec_same_err;
+            } else {
+                last_err_sig = std::move(sig);
+                consec_same_err = 1;
+            }
+            int edit_err_count = 0;
+            if (tc.name == "edit" && !path_key.empty()) {
+                edit_err_count = ++consec_edit_err_by_path[path_key];
+            }
+            if (cfg_.enable_feedback &&
+                (consec_same_err >= 2 || (tc.name == "edit" && edit_err_count >= 3))) {
+                std::string msg = "Repeated failure detected for `" + tc.name + "`";
+                if (consec_same_err >= 2) {
+                    msg += " (identical call failed " + std::to_string(consec_same_err) +
+                           " consecutive times)";
+                } else {
+                    msg += " (" + std::to_string(edit_err_count) +
+                           " consecutive edit failures on " + path_key + ")";
+                }
+                msg += ". Stop repeating the failing call; re-read the target file and error "
+                       "output, then try a different approach.";
+                tr_msg.content += "\n" + wrap_harness_note(session_tag_, "note", msg);
+            }
+        } else {
+            last_err_sig.clear();
+            consec_same_err = 0;
+            if (!path_key.empty() &&
+                (tc.name == "read" || tc.name == "edit" || tc.name == "write")) {
+                consec_edit_err_by_path[path_key] = 0;
+            }
+            if (tc.name == "write" || tc.name == "edit") {
+                edited_since_last_verify = true;
+                if (!path_key.empty()) modified_files.insert(path_key);
+            } else if (tc.name == "shell" || tc.name == "code_exec") {
+                edited_since_last_verify = false;
+            }
+        }
+    };
 
     for (int turn = 0; cfg_.max_turns <= 0 || turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
@@ -1026,14 +1392,36 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         if (cfg_.enable_feedback) {
             int64_t now_s = unix_now_sec();
             bool cache_cold = (last_request_sec_ > 0 && (now_s - last_request_sec_) > 300);
+            int64_t fold_min = std::max<int64_t>(60000, cfg_.context_window * 60 / 100);
+            int64_t step_tok = std::max<int64_t>(20000, cfg_.context_window * 20 / 100);
             auto fr = fold_aged_tool_results(messages_, cache_cold, turns_since_last_fold_,
-                                             total_requests_);
+                                             total_requests_, /*keep_recent=*/12, fold_min,
+                                             spill_dir_, &next_prune_at_tokens_, step_tok);
             if (fr.folded_count > 0) {
                 turns_since_last_fold_ = 0;
+                if (last_context_tokens_ > 0 && fr.tokens_saved > 0) {
+                    last_context_tokens_ =
+                        std::max<int64_t>(0, last_context_tokens_ - fr.tokens_saved);
+                }
             } else {
                 ++turns_since_last_fold_;
             }
         }
+
+        if (cfg_.auto_compact_percent > 0 && cfg_.context_window > 0 && messages_.size() > 6 &&
+            (!did_auto_compact || turns_since_auto_compact >= 4)) {
+            int64_t ctx_tokens =
+                std::max(last_context_tokens_, estimate_context_tokens(sys_prompt, messages_));
+            if (ctx_tokens >= (cfg_.context_window * cfg_.auto_compact_percent) / 100) {
+                (void)compact("Auto-compaction triggered near context window limit; preserve all "
+                              "active file paths, decisions, and next steps.",
+                              /*use_llm=*/true);
+                did_auto_compact = true;
+                turns_since_auto_compact = 0;
+            }
+        }
+        ++turns_since_auto_compact;
+
         ++total_requests_;
         last_request_sec_ = unix_now_sec();
 
@@ -1046,8 +1434,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         assistant_msg.role = Role::Assistant;
         ToolCall current_tc;
         bool in_tc = false;
-        int64_t turn_in = 0, turn_out = 0;
+        int64_t turn_in = 0, turn_out = 0, turn_cache_read = 0;
         std::string stream_err;
+        std::string last_stop_reason;
 
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
             if (cbs.should_cancel && cbs.should_cancel()) return false;
@@ -1063,7 +1452,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                     if (cbs.on_reasoning_delta) cbs.on_reasoning_delta(ev.text);
                     break;
                 case StreamEventKind::ThinkingSignatureDelta:
-                    assistant_msg.thinking_signature += ev.text;
+                    if (cfg_.provider == ProviderKind::Gemini) {
+                        assistant_msg.thinking_signature = ev.text;
+                    } else {
+                        assistant_msg.thinking_signature += ev.text;
+                    }
                     break;
                 case StreamEventKind::ReasoningItem:
                     if (!ev.text.empty()) assistant_msg.reasoning_items_json.push_back(ev.text);
@@ -1075,6 +1468,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                         ev.tool_id.empty() ? generate_id("tc") : ev.tool_id,
                         ev.tool_name,
                         "",
+                        ev.thought_signature,
                     };
                     break;
                 case StreamEventKind::ToolCallArgDelta:
@@ -1090,11 +1484,13 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                 case StreamEventKind::Usage:
                     if (ev.input_tokens > 0) turn_in = ev.input_tokens;
                     if (ev.output_tokens > 0) turn_out = ev.output_tokens;
+                    if (ev.cache_read_tokens > 0) turn_cache_read = ev.cache_read_tokens;
                     break;
                 case StreamEventKind::Error:
                     stream_err = ev.text;
                     break;
                 case StreamEventKind::Done:
+                    if (!ev.stop_reason.empty()) last_stop_reason = ev.stop_reason;
                     if (in_tc) {
                         if (current_tc.args_json.empty()) current_tc.args_json = "{}";
                         assistant_msg.tool_calls.push_back(current_tc);
@@ -1111,18 +1507,87 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message, st.error->code);
         if (!stream_err.empty()) return Result<TurnSummary>::Err("Provider error: " + stream_err);
 
+        bool has_tool_thought_sig = false;
+        for (const auto& tc : assistant_msg.tool_calls) {
+            if (!tc.thought_signature.empty()) {
+                has_tool_thought_sig = true;
+                break;
+            }
+        }
         if (!assistant_msg.thinking.empty() || !assistant_msg.thinking_signature.empty() ||
-            !assistant_msg.reasoning_items_json.empty()) {
+            !assistant_msg.reasoning_items_json.empty() || has_tool_thought_sig) {
             assistant_msg.reasoning_model = cfg_.model;
         }
 
         summary.total_input_tokens += turn_in;
         summary.total_output_tokens += turn_out;
+        summary.total_cache_read_tokens += turn_cache_read;
+        session_input_tokens_ += turn_in;
+        session_output_tokens_ += turn_out;
+        session_cache_read_tokens_ += turn_cache_read;
+        if (turn_in > 0) {
+            last_context_tokens_ = turn_in;
+            summary.last_context_tokens = turn_in;
+        } else {
+            summary.last_context_tokens =
+                std::max(last_context_tokens_, estimate_context_tokens(sys_prompt, messages_));
+        }
+
+        // Self-recovery for Gemini malformed/unexpected tool calls or blank STOP/MAX_TOKENS turns.
+        if (assistant_msg.tool_calls.empty()) {
+            bool is_malformed = (last_stop_reason == "MALFORMED_FUNCTION_CALL" ||
+                                 last_stop_reason == "UNEXPECTED_TOOL_CALL");
+            if (is_malformed && malformed_tool_recoveries < 2) {
+                ++malformed_tool_recoveries;
+                if (!assistant_msg.text.empty()) {
+                    messages_.push_back(assistant_msg);
+                    persist_message(assistant_msg, turn_in, turn_out);
+                }
+                Message nudge;
+                nudge.role = Role::User;
+                nudge.text =
+                    "Your previous tool call failed validation (" + last_stop_reason +
+                    "). Retry the tool call with valid JSON matching the declared parameter schema; "
+                    "for large file edits, split into smaller `edit` hunks.";
+                messages_.push_back(nudge);
+                persist_message(nudge);
+                continue;
+            }
+            if (cfg_.provider == ProviderKind::Gemini && assistant_msg.text.empty() &&
+                empty_turn_recoveries < 1 &&
+                (last_stop_reason == "STOP" || last_stop_reason == "MAX_TOKENS" ||
+                 last_stop_reason.empty())) {
+                ++empty_turn_recoveries;
+                Message nudge;
+                nudge.role = Role::User;
+                nudge.text =
+                    (last_stop_reason == "MAX_TOKENS")
+                        ? "Your previous response reached the output token limit before producing a "
+                          "visible reply. Emit your next tool call or a concise final answer now."
+                        : "Continue and provide your next tool call or final answer.";
+                messages_.push_back(nudge);
+                persist_message(nudge);
+                continue;
+            }
+        }
 
         messages_.push_back(assistant_msg);
         persist_message(assistant_msg, turn_in, turn_out);
 
         if (assistant_msg.tool_calls.empty()) {
+            if (cfg_.finish_gate && !finish_gate_fired && edited_since_last_verify) {
+                finish_gate_fired = true;
+                std::string list;
+                for (const auto& f : modified_files) list += "- " + f + "\n";
+                Message gate;
+                gate.role = Role::User;
+                gate.text = "Before finalizing, verify your changes against the user's request "
+                            "(run relevant tests/checks and confirm all requirements). "
+                            "Modified file(s):\n" + list;
+                messages_.push_back(gate);
+                persist_message(gate);
+                continue;
+            }
             summary.final_text = assistant_msg.text;
             if (hooks_) {
                 std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text,
@@ -1144,7 +1609,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
 
         Message tool_msg;
         tool_msg.role = Role::Tool;
-        const bool can_parallel_read =
+        const bool can_parallel =
             (!hooks_ || (hooks_->loaded_plugins().empty() && hooks_->shell_hook_count() == 0));
 
         for (size_t idx = 0; idx < assistant_msg.tool_calls.size();) {
@@ -1152,21 +1617,26 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                 return Result<TurnSummary>::Err("Cancelled by user");
             }
 
-            // Parallel batching for 2..4 consecutive read-only `read` calls that are pre-allowed.
+            // Parallel batching for 2..8 consecutive read-only `read`/`glob`/`grep` calls that are pre-allowed.
             size_t batch_end = idx;
-            if (can_parallel_read) {
-                while (batch_end < assistant_msg.tool_calls.size() && (batch_end - idx) < 4) {
+            if (can_parallel && is_parallel_readonly_tool(assistant_msg.tool_calls[idx].name)) {
+                while (batch_end < assistant_msg.tool_calls.size() && (batch_end - idx) < 8) {
                     const auto& tc = assistant_msg.tool_calls[batch_end];
-                    if (tc.name != "read") break;
-                    std::string p = extract_path_from_args(tc.args_json);
-                    if (p.empty()) break;
-                    std::string abs_p = normalize_slashes(p);
-                    if (!abs_p.starts_with("/") && !(abs_p.size() >= 2 && abs_p[1] == ':') &&
-                        !cfg_.workspace_dir.empty()) {
-                        abs_p = join_path(cfg_.workspace_dir, abs_p);
-                    }
-                    if (permissions_) {
-                        PermissionRequest preq{"read", abs_p, "Read " + p, ""};
+                    if (!is_parallel_readonly_tool(tc.name)) break;
+                    if (tc.name == "read") {
+                        std::string p = extract_path_from_args(tc.args_json);
+                        if (p.empty()) break;
+                        std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
+                        if (permissions_) {
+                            PermissionRequest preq{"read", abs_p, "Read " + p, ""};
+                            if (permissions_->evaluate(preq) != PermissionEffect::Allow &&
+                                !permissions_->yolo()) {
+                                break;
+                            }
+                        }
+                    } else if (permissions_) {
+                        PermissionRequest preq =
+                            build_builtin_permission_request(cfg_.workspace_dir, tc.name, tc.args_json);
                         if (permissions_->evaluate(preq) != PermissionEffect::Allow &&
                             !permissions_->yolo()) {
                             break;
@@ -1187,20 +1657,21 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                 for (size_t k = 0; k < count; ++k) {
                     workers.emplace_back([this, &assistant_msg, idx, k, &results]() {
                         const auto& tc = assistant_msg.tool_calls[idx + k];
-                        std::string p = extract_path_from_args(tc.args_json);
-                        std::string abs_p = normalize_slashes(p);
-                        if (!abs_p.starts_with("/") && !(abs_p.size() >= 2 && abs_p[1] == ':') &&
-                            !cfg_.workspace_dir.empty()) {
-                            abs_p = join_path(cfg_.workspace_dir, abs_p);
+                        if (tc.name == "read") {
+                            std::string p = extract_path_from_args(tc.args_json);
+                            std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
+                            FileStamp before = stat_file_stamp(abs_p);
+                            ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json);
+                            FileStamp after = stat_file_stamp(abs_p);
+                            if (before.valid && after.valid && before != after) {
+                                // File mutated mid-read; clear dedup entry and retry once to avoid torn reads.
+                                read_ledger_.forget(abs_p);
+                                tr = dispatch_tool_governed(tc.name, tc.args_json);
+                            }
+                            results[k] = std::move(tr);
+                        } else {
+                            results[k] = dispatch_tool_governed(tc.name, tc.args_json);
                         }
-                        FileStamp before = stat_file_stamp(abs_p);
-                        ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json);
-                        FileStamp after = stat_file_stamp(abs_p);
-                        if (before.valid && after.valid && before != after) {
-                            // File mutated mid-read; retry once to avoid torn reads.
-                            tr = dispatch_tool_governed(tc.name, tc.args_json);
-                        }
-                        results[k] = std::move(tr);
                     });
                 }
                 for (auto& w : workers) w.join();
@@ -1208,12 +1679,64 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                     const auto& tc = assistant_msg.tool_calls[idx + k];
                     if (cbs.on_tool_end) cbs.on_tool_end(tc, results[k]);
                     ++summary.tool_calls_executed;
-                    tool_msg.tool_results.push_back(ToolResultMessage{
+                    ToolResultMessage tr_msg{
                         tc.id,
                         tc.name,
                         std::move(results[k].output),
                         results[k].is_error,
+                    };
+                    record_tool_outcome(tc, tr_msg);
+                    tool_msg.tool_results.push_back(std::move(tr_msg));
+                }
+                idx = batch_end;
+                continue;
+            }
+
+            // Parallel batching for 2..4 consecutive `subagent` calls that are pre-allowed.
+            batch_end = idx;
+            if (can_parallel && assistant_msg.tool_calls[idx].name == "subagent") {
+                while (batch_end < assistant_msg.tool_calls.size() && (batch_end - idx) < 4) {
+                    const auto& tc = assistant_msg.tool_calls[batch_end];
+                    if (tc.name != "subagent") break;
+                    if (permissions_) {
+                        PermissionRequest preq{"subagent", "child-agent",
+                                               "Spawn in-process subagent", tc.args_json};
+                        if (permissions_->evaluate(preq) != PermissionEffect::Allow &&
+                            !permissions_->yolo()) {
+                            break;
+                        }
+                    }
+                    ++batch_end;
+                }
+            }
+
+            if (batch_end - idx >= 2) {
+                size_t count = batch_end - idx;
+                std::vector<ToolExecutionResult> results(count);
+                std::vector<std::thread> workers;
+                workers.reserve(count);
+                for (size_t k = 0; k < count; ++k) {
+                    if (cbs.on_tool_start) cbs.on_tool_start(assistant_msg.tool_calls[idx + k]);
+                }
+                for (size_t k = 0; k < count; ++k) {
+                    workers.emplace_back([this, &assistant_msg, idx, k, &results]() {
+                        const auto& tc = assistant_msg.tool_calls[idx + k];
+                        results[k] = dispatch_tool_governed(tc.name, tc.args_json);
                     });
+                }
+                for (auto& w : workers) w.join();
+                for (size_t k = 0; k < count; ++k) {
+                    const auto& tc = assistant_msg.tool_calls[idx + k];
+                    if (cbs.on_tool_end) cbs.on_tool_end(tc, results[k]);
+                    ++summary.tool_calls_executed;
+                    ToolResultMessage tr_msg{
+                        tc.id,
+                        tc.name,
+                        std::move(results[k].output),
+                        results[k].is_error,
+                    };
+                    record_tool_outcome(tc, tr_msg);
+                    tool_msg.tool_results.push_back(std::move(tr_msg));
                 }
                 idx = batch_end;
                 continue;
@@ -1224,12 +1747,14 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
             ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json);
             if (cbs.on_tool_end) cbs.on_tool_end(tc, tr);
             ++summary.tool_calls_executed;
-            tool_msg.tool_results.push_back(ToolResultMessage{
+            ToolResultMessage tr_msg{
                 tc.id,
                 tc.name,
                 std::move(tr.output),
                 tr.is_error,
-            });
+            };
+            record_tool_outcome(tc, tr_msg);
+            tool_msg.tool_results.push_back(std::move(tr_msg));
             ++idx;
         }
 
@@ -1242,6 +1767,33 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
                 tool_msg.tool_results.back().content +=
                     "\n" + wrap_harness_note(session_tag_, "note", trim(note));
             }
+        }
+
+        // Cache-friendly factual per-turn meter (never injected into system_prompt).
+        if (cfg_.enable_feedback && cfg_.enable_meter && !tool_msg.tool_results.empty()) {
+            int64_t est_ctx =
+                std::max(last_context_tokens_, estimate_context_tokens(sys_prompt, messages_));
+            int64_t ctx_k = (est_ctx + 500) / 1000;
+            std::string line = "turn " + std::to_string(summary.turns_executed);
+            if (cfg_.context_window > 0) {
+                int64_t win_k = (cfg_.context_window + 500) / 1000;
+                int64_t pct = (est_ctx * 100) / cfg_.context_window;
+                line += " | ctx ~" + std::to_string(ctx_k) + "k/" + std::to_string(win_k) +
+                        "k (" + std::to_string(pct) + "%)";
+            } else {
+                line += " | ctx ~" + std::to_string(ctx_k) + "k";
+            }
+            if (summary.total_input_tokens > 0 && summary.total_cache_read_tokens > 0) {
+                int64_t cache_pct = std::min<int64_t>(
+                    100, (summary.total_cache_read_tokens * 100) / summary.total_input_tokens);
+                line += " | cache " + std::to_string(cache_pct) + "%";
+            }
+            int64_t elapsed_ms = std::max<int64_t>(0, unix_now_ms() - turn_start_ms);
+            char ebuf[32];
+            std::snprintf(ebuf, sizeof(ebuf), "%.1f", static_cast<double>(elapsed_ms) / 1000.0);
+            line += " | elapsed " + std::string(ebuf) + "s";
+            tool_msg.tool_results.back().content +=
+                "\n" + wrap_harness_note(session_tag_, "meter", line);
         }
 
         messages_.push_back(tool_msg);

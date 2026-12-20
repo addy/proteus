@@ -30,6 +30,9 @@ ProviderKind infer_copilot_protocol(std::string_view model, std::string_view api
 // Canonicalizes named provider aliases (e.g. "bedrock" -> "bedrock-mantle", "github-copilot" -> "copilot").
 std::string canonical_provider_name(std::string_view name);
 
+// Returns the recommended default context window (in tokens) for a provider/model pair.
+int64_t default_context_window_for_model(ProviderKind provider, std::string_view model);
+
 enum class Role {
     User,
     Assistant,
@@ -40,6 +43,7 @@ struct ToolCall {
     std::string id;
     std::string name;
     std::string args_json;
+    std::string thought_signature;  // Gemini opaque thoughtSignature for multi-turn tool calls
 };
 
 struct ToolResultMessage {
@@ -82,6 +86,7 @@ struct CompletionRequest {
     bool omit_v1_prefix = false;         // Copilot serves /chat/completions and /responses without /v1
     bool anthropic_bearer_auth = false;  // Copilot Anthropic uses Authorization: Bearer
     bool add_copilot_headers = false;    // Adds VS Code Copilot headers + dynamic X-Initiator
+    bool gemini_compat_mode = false;     // Fallback to legacy OpenAPI `parameters` / AUTO mode if a proxy rejects modern fields
     int max_tokens = 16384;
     int max_retries = 3;
     int timeout_ms = 120000;
@@ -106,6 +111,7 @@ struct StreamEvent {
     std::string text;
     std::string tool_id;
     std::string tool_name;
+    std::string thought_signature;
     std::string stop_reason;
     int64_t input_tokens = 0;
     int64_t output_tokens = 0;
@@ -140,6 +146,14 @@ private:
     bool active_tool_ = false;
     bool active_tool_has_args_ = false;
     bool saw_reasoning_opaque_ = false;
+    bool has_pending_gemini_usage_ = false;
+    bool gemini_usage_emitted_ = false;
+    int64_t pending_gemini_in_ = 0;
+    int64_t pending_gemini_out_ = 0;
+    int64_t pending_gemini_cache_ = 0;
+    int64_t emitted_gemini_in_ = 0;
+    int64_t emitted_gemini_out_ = 0;
+    int64_t emitted_gemini_cache_ = 0;
     std::string active_tool_id_;
     std::string active_tool_name_;
 };

@@ -363,6 +363,24 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
         if (yyjson_val* mt = yyjson_obj_get(root, "max_turns"); yyjson_is_int(mt)) {
             cfg.max_turns = static_cast<int>(yyjson_get_sint(mt));
         }
+        if (yyjson_val* cw = yyjson_obj_get(root, "context_window"); yyjson_is_int(cw)) {
+            int64_t v = yyjson_get_sint(cw);
+            if (v > 0) cfg.context_window = v;
+        }
+        if (yyjson_val* acp = yyjson_obj_get(root, "auto_compact_percent"); yyjson_is_int(acp)) {
+            int64_t v = yyjson_get_sint(acp);
+            if (v >= 0 && v <= 100) cfg.auto_compact_percent = static_cast<int>(v);
+        }
+        if (yyjson_val* st = yyjson_obj_get(root, "shell_timeout_ms"); yyjson_is_int(st)) {
+            int64_t v = yyjson_get_sint(st);
+            if (v > 0) cfg.shell_timeout_ms = v;
+        }
+        if (yyjson_val* em = yyjson_obj_get(root, "enable_meter"); yyjson_is_bool(em)) {
+            cfg.enable_meter = yyjson_get_bool(em);
+        }
+        if (yyjson_val* fg = yyjson_obj_get(root, "finish_gate"); yyjson_is_bool(fg)) {
+            cfg.finish_gate = yyjson_get_bool(fg);
+        }
         if (yyjson_val* providers = yyjson_obj_get(root, "providers"); yyjson_is_obj(providers)) {
             size_t idx = 0, max = 0;
             yyjson_val* key = nullptr;
@@ -393,6 +411,10 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                     pcfg.aws_service = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "enterprise_domain"); yyjson_is_str(v))
                     pcfg.enterprise_domain = yyjson_get_str(v);
+                if (yyjson_val* v = yyjson_obj_get(val, "context_window"); yyjson_is_int(v)) {
+                    int64_t n = yyjson_get_sint(v);
+                    if (n > 0) pcfg.context_window = n;
+                }
                 if (yyjson_val* hdrs = yyjson_obj_get(val, "headers"); yyjson_is_obj(hdrs)) {
                     size_t hi = 0, hmax = 0;
                     yyjson_val* hk = nullptr;
@@ -431,8 +453,9 @@ Result<AppConfig> OverlayFS::load_config() const {
     {
         ProviderConfig p;
         p.base_url = "https://generativelanguage.googleapis.com";
-        p.model = "gemini-2.5-flash";
+        p.model = "gemini-3.8-flash";
         p.api_key_env = "GEMINI_API_KEY";
+        p.context_window = 1048576;
         cfg.providers["gemini"] = std::move(p);
     }
     {

@@ -278,6 +278,44 @@ void test_sse_and_provider_adapters() {
         EXPECT_TRUE(req.ok());
         EXPECT_TRUE(req.value->body.find("read") != std::string::npos);
     }
+
+    // Verify Gemini thoughtSignature capture/replay and thinkingConfig forwarding
+    {
+        std::string cap_sig;
+        proteus::ProviderStreamDecoder dec(proteus::ProviderKind::Gemini,
+            [&](const proteus::StreamEvent& ev) {
+                if (ev.kind == proteus::StreamEventKind::ToolCallStart) {
+                    cap_sig = ev.thought_signature;
+                }
+                return true;
+            });
+        dec.feed("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}},\"thoughtSignature\":\"sig_abc123\"}]},\"finishReason\":\"STOP\"}]}\n\n");
+        dec.finish();
+        EXPECT_EQ(cap_sig, std::string("sig_abc123"));
+
+        proteus::CompletionRequest greq;
+        greq.provider = proteus::ProviderKind::Gemini;
+        greq.model = "gemini-helium";
+        greq.reasoning_effort = "high";
+        greq.max_tokens = 8192;
+        proteus::Message am;
+        am.role = proteus::Role::Assistant;
+        am.tool_calls.push_back(proteus::ToolCall{"gcall_1", "read", "{\"path\":\"a.txt\"}", cap_sig});
+        greq.messages.push_back(am);
+        auto req = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(req.ok());
+        EXPECT_TRUE(req.value->body.find("\"thoughtSignature\":\"sig_abc123\"") != std::string::npos);
+        EXPECT_TRUE(req.value->body.find("\"thinkingLevel\":\"high\"") != std::string::npos);
+        EXPECT_TRUE(req.value->body.find("\"includeThoughts\":true") != std::string::npos);
+        EXPECT_TRUE(req.value->body.find("\"maxOutputTokens\":65536") != std::string::npos);
+
+        // Gemini 2.5 uses thinkingBudget (not thinkingLevel)
+        greq.model = "gemini-2.5-flash";
+        auto lreq = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(lreq.ok());
+        EXPECT_TRUE(lreq.value->body.find("thinkingLevel") == std::string::npos);
+        EXPECT_TRUE(lreq.value->body.find("\"thinkingBudget\":16384") != std::string::npos);
+    }
 }
 
 // --- 2. SQLite Store Tests ---
@@ -1307,10 +1345,12 @@ void test_tui_input_parser() {
 
     // Terminal capability probe parser + Kitty Graphics encoders
     TerminalCapabilities dark_caps;
-    parse_terminal_probe_response("\x1b_Gi=31;OK\x1b\\\x1b]11;rgb:1c1b/1b1a/2929\x1b\\\x1b[?62;22c", dark_caps);
+    parse_terminal_probe_response("\x1b_Gi=31;OK\x1b\\\x1b]11;rgb:1c1b/1b1a/2929\x1b\\\x1b[6;16;8t\x1b[?62;22c", dark_caps);
     EXPECT_TRUE(dark_caps.kitty_graphics);
     EXPECT_TRUE(dark_caps.bg_known);
     EXPECT_TRUE(!dark_caps.light_bg);
+    EXPECT_EQ(dark_caps.cell_px_h, 16);
+    EXPECT_EQ(dark_caps.cell_px_w, 8);
 
     TerminalCapabilities light_caps;
     parse_terminal_probe_response("\x1b]11;rgb:fafa/fafa/fafa\x07\x1b[?62;22c", light_caps);
@@ -1396,7 +1436,7 @@ void test_tui_headless_frame_render() {
     mcp.add_server_config(mcfg);
 
     TuiContext ctx;
-    ctx.version = "0.4.3";
+    ctx.version = "0.5.0";
     ctx.overlay = &overlay;
     ctx.permissions = &perms;
     ctx.mcp = &mcp;
@@ -1413,8 +1453,9 @@ void test_tui_headless_frame_render() {
     EXPECT_TRUE(!app.sidebar_visible());
     app.render_frame(buf, 120, 36);
     EXPECT_TRUE(buffer_contains(buf, "proteus"));
-    EXPECT_TRUE(buffer_contains(buf, "◢█"));
-    EXPECT_TRUE(buffer_contains(buf, "◥█◣"));
+    EXPECT_TRUE(buffer_contains(buf, "▗█"));
+    EXPECT_TRUE(buffer_contains(buf, "▝█▙"));
+    EXPECT_TRUE(buffer_contains(buf, "███████▘"));
     EXPECT_TRUE(!buffer_contains(buf, "MCP SERVERS"));
     EXPECT_TRUE(buffer_contains(buf, "pleroma: connected"));
 
@@ -2638,6 +2679,1021 @@ void test_pleroma_hooks_sessions_effort_and_strict_mcp() {
     }
 }
 
+// --- Shared mock HTTP server helpers for Stage 1 verification tests ---
+
+namespace {
+
+int create_loopback_listener(int& out_port) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return -1;
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(srv, 8) != 0) {
+        close(srv);
+        return -1;
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen) != 0) {
+        close(srv);
+        return -1;
+    }
+    out_port = ntohs(addr.sin_port);
+    return srv;
+}
+
+std::string recv_http_request(int c) {
+    std::string raw;
+    char buf[4096];
+    size_t header_end = std::string::npos;
+    size_t clen = 0;
+    while (true) {
+        ssize_t n = recv(c, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+        if (header_end == std::string::npos) {
+            header_end = raw.find("\r\n\r\n");
+            if (header_end != std::string::npos) {
+                std::string low = proteus::to_lower(raw.substr(0, header_end));
+                size_t p = low.find("content-length:");
+                if (p != std::string::npos) {
+                    clen = static_cast<size_t>(
+                        std::strtoull(low.c_str() + p + 15, nullptr, 10));
+                }
+            }
+        }
+        if (header_end != std::string::npos && raw.size() >= header_end + 4 + clen) break;
+    }
+    return raw;
+}
+
+void send_sse_response(int c, const std::string& sse) {
+    std::string resp =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+        std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+    size_t sent = 0;
+    while (sent < resp.size()) {
+        ssize_t n = send(c, resp.data() + sent, resp.size() - sent, 0);
+        if (n <= 0) break;
+        sent += static_cast<size_t>(n);
+    }
+}
+
+std::string read_file_str(const std::string& path) {
+    auto r = proteus::OverlayFS::read_raw_file(path);
+    return r.ok() ? *r.value : "";
+}
+
+bool file_exists(const std::string& path) {
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0;
+}
+
+const char* test_role_str(proteus::Role r) {
+    switch (r) {
+        case proteus::Role::User: return "user";
+        case proteus::Role::Assistant: return "assistant";
+        case proteus::Role::Tool: return "tool";
+    }
+    return "user";
+}
+
+proteus::Message make_text_msg(proteus::Role r, std::string text) {
+    proteus::Message m;
+    m.role = r;
+    m.text = std::move(text);
+    return m;
+}
+
+}  // namespace
+
+// --- 26. Trajectory-Proof Tools: Aliasing, Atomic Multi-Edit, CRLF, File-Backed Shell ---
+
+void test_trajectory_proof_tools() {
+    std::string ws = make_temp_dir("proteus_tpt");
+    EXPECT_TRUE(!ws.empty());
+
+    proteus::PermissionEngine perms;
+    perms.load_defaults(ws);
+    perms.set_yolo(true);
+    proteus::ShellTaskManager tasks;
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = ws;
+    rt.permissions = &perms;
+    rt.shell_tasks = &tasks;
+    rt.session_id = "ses_tpt";
+    rt.spill_dir = ws + "/spill";
+
+    // 1. Cross-harness argument aliasing (file_path, old_string/new_string, cmd, timeout)
+    auto wr = proteus::execute_builtin_tool(
+        rt, "write", R"JSON({"file_path":"alias.txt","contents":"line1\nline2\nline3\n"})JSON");
+    EXPECT_TRUE(!wr.is_error);
+
+    auto rd = proteus::execute_builtin_tool(
+        rt, "read", R"JSON({"file_path":"alias.txt","start_line":2,"lines":1})JSON");
+    EXPECT_TRUE(!rd.is_error);
+    EXPECT_TRUE(rd.output.find("2: line2") != std::string::npos);
+
+    auto ed = proteus::execute_builtin_tool(
+        rt, "edit",
+        R"JSON({"file_path":"alias.txt","old_string":"line2","new_string":"LINE_TWO"})JSON");
+    EXPECT_TRUE(!ed.is_error);
+    EXPECT_TRUE(read_file_str(ws + "/alias.txt").find("LINE_TWO") != std::string::npos);
+
+    // 2. Helpful missing-arg errors naming expected params and unknown keys
+    auto bad_rd = proteus::execute_builtin_tool(rt, "read", R"JSON({"bogus_key":"x"})JSON");
+    EXPECT_TRUE(bad_rd.is_error);
+    EXPECT_TRUE(bad_rd.output.find("'path'") != std::string::npos);
+    EXPECT_TRUE(bad_rd.output.find("'bogus_key'") != std::string::npos);
+    EXPECT_TRUE(bad_rd.output.find("Expected parameters for read") != std::string::npos);
+
+    auto bad_ed = proteus::execute_builtin_tool(
+        rt, "edit", R"JSON({"path":"alias.txt","wrong_param":"foo"})JSON");
+    EXPECT_TRUE(bad_ed.is_error);
+    EXPECT_TRUE(bad_ed.output.find("'target'") != std::string::npos);
+    EXPECT_TRUE(bad_ed.output.find("'wrong_param'") != std::string::npos);
+    EXPECT_TRUE(bad_ed.output.find("Expected parameters for edit") != std::string::npos);
+
+    auto bad_sh = proteus::execute_builtin_tool(rt, "shell", R"JSON({"exec":"echo hi"})JSON");
+    EXPECT_TRUE(bad_sh.is_error);
+    EXPECT_TRUE(bad_sh.output.find("'command'") != std::string::npos);
+    EXPECT_TRUE(bad_sh.output.find("'exec'") != std::string::npos);
+
+    // 3. Atomic multi-edit (edits[]) success + CRLF preservation
+    std::string crlf_path = ws + "/crlf.txt";
+    const std::string crlf_orig = "header\r\nalpha = 1\r\nmiddle\r\nbeta = 2\r\nfooter\r\n";
+    write_file_str(crlf_path, crlf_orig);
+
+    auto multi_ok = proteus::execute_builtin_tool(
+        rt, "edit",
+        R"JSON({"path":"crlf.txt","edits":[{"target":"alpha = 1","replacement":"alpha = 10"},{"target":"beta = 2","replacement":"beta = 20"}]})JSON");
+    EXPECT_TRUE(!multi_ok.is_error);
+    EXPECT_TRUE(multi_ok.output.find("Applied 2 edit(s)") != std::string::npos);
+    std::string crlf_after = read_file_str(crlf_path);
+    EXPECT_EQ(crlf_after,
+              std::string("header\r\nalpha = 10\r\nmiddle\r\nbeta = 20\r\nfooter\r\n"));
+
+    // 4. All-or-nothing rollback when one edit in edits[] fails
+    auto multi_fail = proteus::execute_builtin_tool(
+        rt, "edit",
+        R"JSON({"path":"crlf.txt","edits":[{"target":"alpha = 10","replacement":"alpha = 999"},{"target":"DOES_NOT_EXIST","replacement":"nope"}]})JSON");
+    EXPECT_TRUE(multi_fail.is_error);
+    EXPECT_TRUE(multi_fail.output.find("unchanged") != std::string::npos);
+    EXPECT_EQ(read_file_str(crlf_path), crlf_after);
+
+    // 5. find_closest_match_hint reports whitespace/indentation mismatch & line numbers
+    std::string indent_file = "fn main() {\n\tlet x = 1;\n\tlet y = 2;\n}\n";
+    std::string hint = proteus::find_closest_match_hint(indent_file, "    let x = 1;\n    let y = 2;");
+    EXPECT_TRUE(!hint.empty());
+    EXPECT_TRUE(hint.find("different indentation or spacing") != std::string::npos);
+    EXPECT_TRUE(hint.find("lines 2-4") != std::string::npos ||
+                hint.find("lines 2-3") != std::string::npos);
+    EXPECT_TRUE(hint.find("→") != std::string::npos);
+
+    // 6. POSIX file-backed shell: detached background subshell does not block on EOF + timeout guidance
+    bool win_host = false;
+#ifdef __COSMOPOLITAN__
+    win_host = IsWindows();
+#endif
+    if (!win_host) {
+        auto cmd_alias = proteus::execute_builtin_tool(
+            rt, "shell", R"JSON({"cmd":"echo aliased_cmd_ok","timeout":5})JSON");
+        EXPECT_TRUE(!cmd_alias.is_error);
+        EXPECT_TRUE(cmd_alias.output.find("aliased_cmd_ok") != std::string::npos);
+
+        int64_t t0 = proteus::unix_now_ms();
+        auto bg_sub = proteus::execute_builtin_tool(
+            rt, "shell", R"JSON({"command":"(sleep 2) & echo fast_done","timeout":5})JSON");
+        int64_t elapsed = proteus::unix_now_ms() - t0;
+        EXPECT_TRUE(!bg_sub.is_error);
+        EXPECT_TRUE(bg_sub.output.find("fast_done") != std::string::npos);
+        EXPECT_TRUE(elapsed < 1000);
+
+        auto to_ms = proteus::execute_builtin_tool(
+            rt, "shell", R"JSON({"command":"sleep 10","timeout_ms":600})JSON");
+        EXPECT_TRUE(to_ms.is_error);
+        EXPECT_TRUE(to_ms.output.find("timed out") != std::string::npos);
+        EXPECT_TRUE(to_ms.output.find("background=true") != std::string::npos);
+
+        auto to_s = proteus::execute_builtin_tool(
+            rt, "shell", R"JSON({"command":"sleep 10","timeout":1})JSON");
+        EXPECT_TRUE(to_s.is_error);
+        EXPECT_TRUE(to_s.output.find("timed out after 1000 ms") != std::string::npos);
+        EXPECT_TRUE(to_s.output.find("larger timeout") != std::string::npos);
+    }
+}
+
+// --- 27. Loop Resilience, Prompt Cache Tokens, Factual Meter & Opt-In Finish Gate ---
+
+void test_loop_resilience_meter_and_finish_gate() {
+    std::string ws = make_temp_dir("proteus_resil");
+    EXPECT_TRUE(!ws.empty());
+    write_file_str(ws + "/target.txt", "before\n");
+
+    // Part A: cache_read_tokens, repeated-failure loop warning, <proteus-meter, finish_gate fires once
+    {
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+
+        std::atomic<bool> saw_loop_note{false};
+        std::atomic<bool> saw_meter{false};
+        std::atomic<bool> saw_cache_pct{false};
+        std::atomic<bool> saw_gate{false};
+
+        std::thread server_thr([&]() {
+            for (int turn = 0; turn < 5; ++turn) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                std::string raw = recv_http_request(c);
+                std::string sse;
+                if (turn == 0 || turn == 1) {
+                    // Fail twice with identical read call on nonexistent file
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_" +
+                        std::to_string(turn) +
+                        "\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"missing_xyz.txt\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],"
+                        "\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":600}}}\n\n"
+                        "data: [DONE]\n\n";
+                } else if (turn == 2) {
+                    if (raw.find("Repeated failure detected") != std::string::npos &&
+                        raw.find("<proteus-note ") != std::string::npos) {
+                        saw_loop_note.store(true);
+                    }
+                    if (raw.find("<proteus-meter ") != std::string::npos) saw_meter.store(true);
+                    if (raw.find("cache 60%") != std::string::npos) saw_cache_pct.store(true);
+                    // Now edit target.txt without running a shell check
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_edit\","
+                        "\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"target.txt\\\",\\\"target\\\":\\\"before\\\",\\\"replacement\\\":\\\"after\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],"
+                        "\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":720}}}\n\n"
+                        "data: [DONE]\n\n";
+                } else if (turn == 3) {
+                    // Attempt to finalize without verifying -> finish_gate should fire once
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"initial_done\"},\"finish_reason\":\"stop\"}],"
+                        "\"usage\":{\"prompt_tokens\":1300,\"completion_tokens\":10}}\n\n"
+                        "data: [DONE]\n\n";
+                } else {
+                    if (raw.find("Before finalizing, verify your changes") != std::string::npos) {
+                        saw_gate.store(true);
+                    }
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"verified_done\"},\"finish_reason\":\"stop\"}],"
+                        "\"usage\":{\"prompt_tokens\":1400,\"completion_tokens\":10}}\n\n"
+                        "data: [DONE]\n\n";
+                }
+                send_sse_response(c, sse);
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/state_a.db").ok());
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        proteus::ShellTaskManager tasks;
+
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = ws;
+        acfg.enable_feedback = true;
+        acfg.enable_meter = true;
+        acfg.finish_gate = true;
+
+        proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent.init_session().ok());
+        auto res = agent.run_turn("Do work", {});
+        server_thr.join();
+
+        EXPECT_TRUE(res.ok());
+        EXPECT_TRUE(res.value->total_cache_read_tokens > 0);
+        EXPECT_EQ(res.value->total_cache_read_tokens, static_cast<int64_t>(1920));
+        EXPECT_TRUE(res.value->last_context_tokens > 0);
+        EXPECT_EQ(res.value->turns_executed, 5);
+        EXPECT_EQ(res.value->final_text, std::string("verified_done"));
+        EXPECT_TRUE(saw_loop_note.load());
+        EXPECT_TRUE(saw_meter.load());
+        EXPECT_TRUE(saw_cache_pct.load());
+        EXPECT_TRUE(saw_gate.load());
+    }
+
+    // Part B: finish_gate does NOT fire if a passing shell command ran after the edit
+    {
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+        std::atomic<int> req_count{0};
+
+        std::thread server_thr([&]() {
+            for (int turn = 0; turn < 3; ++turn) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                (void)recv_http_request(c);
+                ++req_count;
+                std::string sse;
+                if (turn == 0) {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_e2\","
+                        "\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"target.txt\\\",\\\"target\\\":\\\"after\\\",\\\"replacement\\\":\\\"final\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else if (turn == 1) {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_sh\","
+                        "\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo check_ok\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"clean_finish\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                }
+                send_sse_response(c, sse);
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/state_b.db").ok());
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        proteus::ShellTaskManager tasks;
+
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = ws;
+        acfg.finish_gate = true;
+
+        proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent.init_session().ok());
+        auto res = agent.run_turn("Edit and verify", {});
+        server_thr.join();
+
+        EXPECT_TRUE(res.ok());
+        EXPECT_EQ(req_count.load(), 3);
+        EXPECT_EQ(res.value->turns_executed, 3);
+        EXPECT_EQ(res.value->final_text, std::string("clean_finish"));
+    }
+}
+
+// --- 28. Step-Gated Pruning with Spill-to-Disk, Safe Compact & Auto-Compaction ---
+
+void test_step_gated_pruning_and_auto_compact() {
+    std::string ws = make_temp_dir("proteus_prune");
+    EXPECT_TRUE(!ws.empty());
+    std::string spill_dir = ws + "/spill";
+
+    // 1. Step-gated fold_aged_tool_results with spill_dir + next_prune_at_tokens
+    std::vector<proteus::Message> msgs;
+    std::string big_log;
+    big_log.reserve(8000);
+    for (int i = 0; i < 80; ++i) {
+        big_log += "build step " + std::to_string(i) + " processing compilation unit number " +
+                   std::to_string(i) + " with verbose output padding line\n";
+    }
+    for (int i = 0; i < 16; ++i) {
+        proteus::Message tm;
+        tm.role = proteus::Role::Tool;
+        tm.tool_results.push_back({"id_" + std::to_string(i), "shell", big_log, false});
+        msgs.push_back(std::move(tm));
+    }
+
+    int64_t next_prune = 0;
+    auto fr1 = proteus::fold_aged_tool_results(msgs, /*cache_cold=*/false,
+                                               /*turns_since_last_fold=*/0,
+                                               /*total_requests=*/1,
+                                               /*keep_recent=*/12,
+                                               /*min_context_tokens=*/5000,
+                                               spill_dir,
+                                               &next_prune,
+                                               /*step_tokens=*/10000);
+    EXPECT_TRUE(fr1.folded_count == 4);
+    EXPECT_TRUE(fr1.tokens_saved > 0);
+    EXPECT_TRUE(next_prune > proteus::estimate_messages_tokens(msgs));
+
+    const std::string& folded0 = msgs[0].tool_results[0].content;
+    EXPECT_TRUE(folded0.starts_with("[Folded "));
+    const std::string marker = "full output saved to ";
+    size_t mp = folded0.find(marker);
+    EXPECT_TRUE(mp != std::string::npos);
+    size_t path_start = mp + marker.size();
+    size_t path_end = folded0.find(']', path_start);
+    EXPECT_TRUE(path_end != std::string::npos);
+    std::string spill_path = folded0.substr(path_start, path_end - path_start);
+    EXPECT_TRUE(file_exists(spill_path));
+    EXPECT_EQ(read_file_str(spill_path), big_log);
+
+    // Subsequent call below next_prune_at_tokens must be skipped (prefix-cache stable)
+    proteus::Message extra_tm;
+    extra_tm.role = proteus::Role::Tool;
+    extra_tm.tool_results.push_back({"id_16", "shell", big_log, false});
+    msgs.push_back(std::move(extra_tm));
+    EXPECT_TRUE(proteus::estimate_messages_tokens(msgs) < next_prune);
+    auto fr2 = proteus::fold_aged_tool_results(msgs, /*cache_cold=*/false,
+                                               /*turns_since_last_fold=*/0,
+                                               /*total_requests=*/2,
+                                               /*keep_recent=*/12,
+                                               /*min_context_tokens=*/5000,
+                                               spill_dir,
+                                               &next_prune,
+                                               /*step_tokens=*/10000);
+    EXPECT_EQ(fr2.folded_count, static_cast<size_t>(0));
+
+    // 2. compact() never splits Assistant tool_calls from Role::Tool and preserves head + recent pre-tail
+    {
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+        std::atomic<bool> saw_head{false};
+        std::atomic<bool> saw_pre_tail{false};
+
+        std::thread server_thr([&]() {
+            int c = accept(srv, nullptr, nullptr);
+            if (c >= 0) {
+                std::string raw = recv_http_request(c);
+                if (raw.find("HEAD_GOAL_MARKER") != std::string::npos) saw_head.store(true);
+                if (raw.find("RECENT_PRE_TAIL_MARKER") != std::string::npos) saw_pre_tail.store(true);
+                std::string sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nHEAD_GOAL_MARKER\\n## Completed Work\\nRECENT_PRE_TAIL_MARKER\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                send_sse_response(c, sse);
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/compact.db").ok());
+        auto ses = store.create_session(ws, "openai", "mock-gpt", "compact test");
+        EXPECT_TRUE(ses.ok());
+
+        auto append = [&](const proteus::Message& m) {
+            EXPECT_TRUE(store.append_message(ses.value->id, test_role_str(m.role),
+                                             proteus::serialize_message_json(m), 0, 0)
+                            .ok());
+        };
+
+        // Head goal + >32KB of filler so head+tail transcript windowing is exercised
+        append(make_text_msg(proteus::Role::User, "HEAD_GOAL_MARKER build feature X"));
+        std::string filler(20000, 'x');
+        append(make_text_msg(proteus::Role::Assistant, filler));
+        append(make_text_msg(proteus::Role::Assistant, filler));
+        append(make_text_msg(proteus::Role::User, "RECENT_PRE_TAIL_MARKER keep constraint Y"));
+
+        // Tail of 4 messages where messages[size - 4] is Role::Tool -> compact must back up split
+        // to keep the paired Assistant(tool_calls) + Role::Tool together!
+        proteus::Message tc_a;
+        tc_a.role = proteus::Role::Assistant;
+        tc_a.tool_calls.push_back({"call_pair_1", "read", R"({"path":"a.txt"})"});
+        append(tc_a);
+
+        proteus::Message tr_a;
+        tr_a.role = proteus::Role::Tool;
+        tr_a.tool_results.push_back({"call_pair_1", "read", "content_a", false});
+        append(tr_a);
+
+        proteus::Message tc_b;
+        tc_b.role = proteus::Role::Assistant;
+        tc_b.tool_calls.push_back({"call_pair_2", "read", R"({"path":"b.txt"})"});
+        append(tc_b);
+
+        proteus::Message tr_b;
+        tr_b.role = proteus::Role::Tool;
+        tr_b.tool_results.push_back({"call_pair_2", "read", "content_b", false});
+        append(tr_b);
+
+        append(make_text_msg(proteus::Role::Assistant, "done_tail"));
+
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms(&store);
+        proteus::ShellTaskManager tasks;
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = ws;
+
+        proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent.init_session(ses.value->id).ok());
+        auto cres = agent.compact("", /*use_llm=*/true);
+        server_thr.join();
+
+        EXPECT_TRUE(cres.ok());
+        EXPECT_TRUE(saw_head.load());
+        EXPECT_TRUE(saw_pre_tail.load());
+        EXPECT_TRUE(agent.messages().size() >= 2);
+        // Kept tail immediately after checkpoint must NOT be an orphaned Role::Tool
+        EXPECT_TRUE(agent.messages()[1].role != proteus::Role::Tool);
+        EXPECT_EQ(agent.messages()[1].role, proteus::Role::Assistant);
+        EXPECT_TRUE(!agent.messages()[1].tool_calls.empty());
+        EXPECT_EQ(agent.messages()[2].role, proteus::Role::Tool);
+        EXPECT_EQ(agent.messages()[2].tool_results[0].tool_call_id,
+                  agent.messages()[1].tool_calls[0].id);
+    }
+
+    // 3. Auto-compaction triggers automatically in run_turn() past context_window * auto_compact_percent
+    {
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+        std::atomic<bool> saw_compact_req{false};
+        std::atomic<bool> saw_summary_in_turn{false};
+
+        std::thread server_thr([&]() {
+            for (int i = 0; i < 2; ++i) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                std::string raw = recv_http_request(c);
+                std::string sse;
+                if (i == 0) {
+                    if (raw.find("Conversation to compact:") != std::string::npos) {
+                        saw_compact_req.store(true);
+                    }
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nCompacted ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else {
+                    if (raw.find("[Session Compaction Summary]") != std::string::npos) {
+                        saw_summary_in_turn.store(true);
+                    }
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"after_auto_compact\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                }
+                send_sse_response(c, sse);
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/autocompact.db").ok());
+        auto ses = store.create_session(ws, "openai", "mock-gpt", "auto compact");
+        EXPECT_TRUE(ses.ok());
+
+        std::string chunk(1200, 'a');
+        for (int i = 0; i < 8; ++i) {
+            proteus::Message m = make_text_msg(
+                i % 2 == 0 ? proteus::Role::User : proteus::Role::Assistant,
+                "msg_" + std::to_string(i) + " " + chunk);
+            EXPECT_TRUE(store.append_message(ses.value->id, test_role_str(m.role),
+                                             proteus::serialize_message_json(m), 0, 0)
+                            .ok());
+        }
+
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms(&store);
+        proteus::ShellTaskManager tasks;
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = ws;
+        acfg.context_window = 2000;
+        acfg.auto_compact_percent = 50;  // 1000 token threshold; seeded history is > 2400 tokens
+
+        proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent.init_session(ses.value->id).ok());
+        size_t before_count = agent.messages().size();
+        auto res = agent.run_turn("Continue please", {});
+        server_thr.join();
+
+        EXPECT_TRUE(res.ok());
+        EXPECT_TRUE(saw_compact_req.load());
+        EXPECT_TRUE(saw_summary_in_turn.load());
+        EXPECT_EQ(res.value->final_text, std::string("after_auto_compact"));
+        EXPECT_TRUE(agent.messages().size() < before_count);
+    }
+}
+
+// --- 29. Parallel Read-Only Tool Batching & Subagent Git Worktree Isolation ---
+
+void test_parallel_tools_and_subagent_worktree() {
+    std::string ws = make_temp_dir("proteus_par");
+    EXPECT_TRUE(!ws.empty());
+    write_file_str(ws + "/alpha.txt", "alpha_needle_123\n");
+    write_file_str(ws + "/beta.txt", "beta_other\n");
+
+    // 1. Parallel batch execution of read + glob + grep in one turn preserves exact result order
+    {
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+
+        std::thread server_thr([&]() {
+            for (int turn = 0; turn < 2; ++turn) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                std::string raw = recv_http_request(c);
+                std::string sse;
+                if (turn == 0) {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":["
+                        "{\"index\":0,\"id\":\"p_read\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\"}},"
+                        "{\"index\":1,\"id\":\"p_glob\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.txt\\\"}\"}},"
+                        "{\"index\":2,\"id\":\"p_grep\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"alpha_needle_123\\\"}\"}}"
+                        "]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else {
+                    bool ok = raw.find("alpha_needle_123") != std::string::npos &&
+                              raw.find("beta.txt") != std::string::npos;
+                    sse = std::string("data: {\"choices\":[{\"delta\":{\"content\":\"") +
+                          (ok ? "parallel_all_ok" : "parallel_missing") +
+                          "\"},\"finish_reason\":\"stop\"}]}\n\n"
+                          "data: [DONE]\n\n";
+                }
+                send_sse_response(c, sse);
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/par.db").ok());
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        proteus::ShellTaskManager tasks;
+
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = ws;
+
+        proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent.init_session().ok());
+        auto res = agent.run_turn("Inspect workspace", {});
+        server_thr.join();
+
+        EXPECT_TRUE(res.ok());
+        EXPECT_EQ(res.value->tool_calls_executed, 3);
+        EXPECT_EQ(res.value->final_text, std::string("parallel_all_ok"));
+
+        // Verify exact order of tool_results in the persisted Role::Tool message
+        bool found_tool_msg = false;
+        for (const auto& m : agent.messages()) {
+            if (m.role == proteus::Role::Tool) {
+                found_tool_msg = true;
+                EXPECT_EQ(m.tool_results.size(), static_cast<size_t>(3));
+                EXPECT_EQ(m.tool_results[0].tool_call_id, std::string("p_read"));
+                EXPECT_EQ(m.tool_results[0].tool_name, std::string("read"));
+                EXPECT_TRUE(!m.tool_results[0].is_error);
+                EXPECT_TRUE(m.tool_results[0].content.find("alpha_needle_123") != std::string::npos);
+
+                EXPECT_EQ(m.tool_results[1].tool_call_id, std::string("p_glob"));
+                EXPECT_EQ(m.tool_results[1].tool_name, std::string("glob"));
+                EXPECT_TRUE(!m.tool_results[1].is_error);
+                EXPECT_TRUE(m.tool_results[1].content.find("beta.txt") != std::string::npos);
+
+                EXPECT_EQ(m.tool_results[2].tool_call_id, std::string("p_grep"));
+                EXPECT_EQ(m.tool_results[2].tool_name, std::string("grep"));
+                EXPECT_TRUE(!m.tool_results[2].is_error);
+                EXPECT_TRUE(m.tool_results[2].content.find("alpha.txt:1:") != std::string::npos);
+            }
+        }
+        EXPECT_TRUE(found_tool_msg);
+    }
+
+    // 2. subagent with worktree: true inside a temporary git repo
+    bool win_host = false;
+#ifdef __COSMOPOLITAN__
+    win_host = IsWindows();
+#endif
+    if (!win_host) {
+        std::string repo = make_temp_dir("proteus_wt_repo");
+        EXPECT_TRUE(!repo.empty());
+        write_file_str(repo + "/hello.txt", "original_value\n");
+
+        proteus::PermissionEngine perms;
+        perms.load_defaults(repo);
+        perms.set_yolo(true);
+        proteus::ShellTaskManager tasks;
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = repo;
+        rt.permissions = &perms;
+        rt.shell_tasks = &tasks;
+
+        auto git_init = proteus::execute_builtin_tool(
+            rt, "shell",
+            R"JSON({"command":"git init && git config user.name test && git config user.email test@example.com && git add hello.txt && git commit -m init"})JSON");
+        EXPECT_TRUE(!git_init.is_error);
+
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+
+        std::thread server_thr([&]() {
+            for (int turn = 0; turn < 2; ++turn) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                (void)recv_http_request(c);
+                std::string sse;
+                if (turn == 0) {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"wt_edit\","
+                        "\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"target\\\":\\\"original_value\\\",\\\"replacement\\\":\\\"worktree_modified\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"child_wt_done\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                }
+                send_sse_response(c, sse);
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::Store store;
+        EXPECT_TRUE(store.open(repo + "/wt.db").ok());
+        proteus::HttpClient http;
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = repo;
+
+        proteus::AgentLoop parent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(parent.init_session().ok());
+        auto sres = parent.dispatch_tool_governed(
+            "subagent", R"JSON({"prompt":"edit hello.txt","worktree":true})JSON");
+        server_thr.join();
+
+        EXPECT_TRUE(!sres.is_error);
+        EXPECT_TRUE(sres.output.find("child_wt_done") != std::string::npos);
+        EXPECT_TRUE(sres.output.find("[Worktree Changes]") != std::string::npos);
+        EXPECT_TRUE(sres.output.find("worktree_modified") != std::string::npos);
+        // Parent workspace file must remain untouched
+        EXPECT_EQ(read_file_str(repo + "/hello.txt"), std::string("original_value\n"));
+
+        // Worktree must have been cleaned up (only the primary repo worktree remains)
+        auto wt_list = proteus::execute_builtin_tool(
+            rt, "shell", R"JSON({"command":"git worktree list --porcelain | grep -c '^worktree '"})JSON");
+        EXPECT_TRUE(!wt_list.is_error);
+        EXPECT_TRUE(wt_list.output.find("\n1") != std::string::npos);
+    }
+}
+
+// --- 30. Gemini Protocol, Thinking, Schema, Context Sizing & Recovery Tests ---
+
+void test_gemini_optimizations_and_recovery() {
+    // 1. Model-aware context windows
+    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Gemini, "gemini-4-neon"),
+              static_cast<int64_t>(1048576));
+    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Gemini, "gemini-3.8-flash"),
+              static_cast<int64_t>(1048576));
+    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Gemini, "gemma-4-31b-it"),
+              static_cast<int64_t>(262144));
+    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Anthropic, "claude-sonnet-4"),
+              static_cast<int64_t>(200000));
+
+    // 2. parametersJsonSchema, VALIDATED toolConfig, ID round-trip, thoughtSignature on text & cross-model fallback,
+    //    and strict user/model contents normalization (leading model anchor + adjacent user merge)
+    {
+        proteus::CompletionRequest greq;
+        greq.provider = proteus::ProviderKind::Gemini;
+        greq.model = "gemini-4-neon";
+        greq.reasoning_effort = "max";
+        greq.max_tokens = 16384;
+        greq.tools.push_back(proteus::ToolSpec{
+            "mcp_demo",
+            "Demo MCP tool",
+            R"JSON({"$schema":"http://json-schema.org/draft-07/schema#","type":"object","additionalProperties":false,"properties":{"x":{"type":"string"}},"required":["x"]})JSON",
+        });
+
+        // Leading assistant compaction summary (must be anchored with role="user")
+        proteus::Message m0;
+        m0.role = proteus::Role::Assistant;
+        m0.text = "[Session Compaction Summary]\nGoal: test";
+        m0.thinking_signature = "text_sig_001";
+        m0.reasoning_model = "gemini-4-neon";
+        greq.messages.push_back(m0);
+
+        // User message
+        {
+            proteus::Message mu;
+            mu.role = proteus::Role::User;
+            mu.text = "Run demo";
+            greq.messages.push_back(std::move(mu));
+        }
+
+        // Assistant turn from a DIFFERENT model (claude) with tool call -> must inject skip_thought_signature_validator
+        proteus::Message m2;
+        m2.role = proteus::Role::Assistant;
+        m2.reasoning_model = "claude-sonnet-4";
+        m2.tool_calls.push_back(proteus::ToolCall{"call_999", "mcp_demo", "{\"x\":\"hi\"}", ""});
+        greq.messages.push_back(m2);
+
+        // Tool result (error) followed directly by another User nudge -> must merge into one role="user" content
+        proteus::Message m3;
+        m3.role = proteus::Role::Tool;
+        m3.tool_results.push_back(proteus::ToolResultMessage{"call_999", "mcp_demo", "boom", true});
+        greq.messages.push_back(m3);
+        {
+            proteus::Message mu2;
+            mu2.role = proteus::Role::User;
+            mu2.text = "Try again";
+            greq.messages.push_back(std::move(mu2));
+        }
+
+        auto req = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(req.ok());
+        const std::string& b = req.value->body;
+        EXPECT_TRUE(b.find("\"parametersJsonSchema\"") != std::string::npos);
+        EXPECT_TRUE(b.find("$schema") == std::string::npos);
+        EXPECT_TRUE(b.find("\"additionalProperties\":false") != std::string::npos);
+        EXPECT_TRUE(b.find("\"mode\":\"VALIDATED\"") != std::string::npos);
+        EXPECT_TRUE(b.find("\"thinkingLevel\":\"xhigh\"") != std::string::npos);
+        EXPECT_TRUE(b.find("\"includeThoughts\":true") != std::string::npos);
+        EXPECT_TRUE(b.find("\"maxOutputTokens\":65536") != std::string::npos);
+        EXPECT_TRUE(b.find("\"thoughtSignature\":\"text_sig_001\"") != std::string::npos);
+        EXPECT_TRUE(b.find("\"thoughtSignature\":\"skip_thought_signature_validator\"") != std::string::npos);
+        EXPECT_TRUE(b.find("\"id\":\"call_999\"") != std::string::npos);
+        EXPECT_TRUE(b.find("\"error\":\"boom\"") != std::string::npos);
+
+        // Verify strict role alternation & leading user role via yyjson
+        yyjson_doc* jdoc = yyjson_read(b.c_str(), b.size(), 0);
+        EXPECT_TRUE(jdoc != nullptr);
+        yyjson_val* contents = yyjson_obj_get(yyjson_doc_get_root(jdoc), "contents");
+        EXPECT_TRUE(yyjson_is_arr(contents));
+        EXPECT_EQ(yyjson_arr_size(contents), static_cast<size_t>(5));
+        std::string prev_role;
+        size_t ci = 0, cm = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(contents, ci, cm, item) {
+            const char* r = yyjson_get_str(yyjson_obj_get(item, "role"));
+            EXPECT_TRUE(r != nullptr);
+            if (ci == 0) EXPECT_EQ(std::string(r), std::string("user"));
+            EXPECT_TRUE(prev_role != std::string(r));
+            prev_role = r;
+        }
+        yyjson_doc_free(jdoc);
+
+        // Verify model-specific thinkingLevel clamps & caps:
+        // gemini-3.8-flash clamps max -> high and off -> low
+        greq.model = "gemini-3.8-flash";
+        greq.reasoning_effort = "max";
+        auto r38_max = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(r38_max.ok());
+        EXPECT_TRUE(r38_max.value->body.find("\"thinkingLevel\":\"high\"") != std::string::npos);
+
+        greq.reasoning_effort = "off";
+        auto r38_off = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(r38_off.ok());
+        EXPECT_TRUE(r38_off.value->body.find("\"thinkingLevel\":\"low\"") != std::string::npos);
+
+        // gemini-4-argon caps maxOutputTokens at 32768
+        greq.model = "gemini-4-argon";
+        greq.reasoning_effort = "high";
+        auto r_argon = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(r_argon.ok());
+        EXPECT_TRUE(r_argon.value->body.find("\"maxOutputTokens\":32768") != std::string::npos);
+
+        // Default effort still enables includeThoughts:true without forcing thinkingLevel
+        greq.model = "gemini-4-neon";
+        greq.reasoning_effort.clear();
+        auto r_def = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(r_def.ok());
+        EXPECT_TRUE(r_def.value->body.find("\"includeThoughts\":true") != std::string::npos);
+        EXPECT_TRUE(r_def.value->body.find("thinkingLevel") == std::string::npos);
+    }
+
+    // 3. Stream decoder: server functionCall.id, text thoughtSignature, thoughtsTokenCount, trailing usage,
+    //    promptFeedback blockReason, and SAFETY finishReason
+    {
+        std::string got_id, got_text_sig, got_fc_sig;
+        int64_t got_in = 0, got_out = 0, got_cache = 0;
+        proteus::ProviderStreamDecoder dec(proteus::ProviderKind::Gemini,
+            [&](const proteus::StreamEvent& ev) {
+                if (ev.kind == proteus::StreamEventKind::ToolCallStart) {
+                    got_id = ev.tool_id;
+                    got_fc_sig = ev.thought_signature;
+                } else if (ev.kind == proteus::StreamEventKind::ThinkingSignatureDelta) {
+                    got_text_sig = ev.text;
+                } else if (ev.kind == proteus::StreamEventKind::Usage) {
+                    got_in = ev.input_tokens;
+                    got_out = ev.output_tokens;
+                    got_cache = ev.cache_read_tokens;
+                }
+                return true;
+            });
+        dec.feed(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Checking\",\"thoughtSignature\":\"tsig_txt\"},{\"functionCall\":{\"id\":\"call_srv_42\",\"name\":\"read\",\"args\":{\"path\":\"x\"}},\"thoughtSignature\":\"tsig_fc\"}]}}]}\n\n"
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":500,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":80,\"cachedContentTokenCount\":400}}\n\n"
+            "data: {\"usageMetadata\":{\"promptTokenCount\":500,\"candidatesTokenCount\":25,\"thoughtsTokenCount\":85,\"cachedContentTokenCount\":420}}\n\n");
+        dec.finish();
+        EXPECT_EQ(got_id, std::string("call_srv_42"));
+        EXPECT_EQ(got_text_sig, std::string("tsig_txt"));
+        EXPECT_EQ(got_fc_sig, std::string("tsig_fc"));
+        EXPECT_EQ(got_in, static_cast<int64_t>(500));
+        EXPECT_EQ(got_out, static_cast<int64_t>(110));  // 25 candidates + 85 thoughts
+        EXPECT_EQ(got_cache, static_cast<int64_t>(420));
+
+        // promptFeedback blockReason
+        std::string block_err;
+        proteus::ProviderStreamDecoder bdec(proteus::ProviderKind::Gemini,
+            [&](const proteus::StreamEvent& ev) {
+                if (ev.kind == proteus::StreamEventKind::Error) block_err = ev.text;
+                return true;
+            });
+        bdec.feed("data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n");
+        bdec.finish();
+        EXPECT_TRUE(block_err.find("SAFETY") != std::string::npos);
+    }
+
+    // 4. End-to-end mock Gemini server:
+    //    (a) 400 unsupported thinkingLevel auto-fallback (xhigh -> high)
+    //    (b) MALFORMED_FUNCTION_CALL auto-recovery in AgentLoop
+    {
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+        std::atomic<int> call_num{0};
+        std::string req2_body;
+        std::string req3_body;
+        std::thread server_thr([&]() {
+            for (int i = 0; i < 3; ++i) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                std::string raw = recv_http_request(c);
+                int n = ++call_num;
+                if (n == 1) {
+                    std::string err = R"JSON({"error":{"code":400,"message":"Thinking level XHIGH is not supported for this model."}})JSON";
+                    std::string resp =
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " +
+                        std::to_string(err.size()) + "\r\nConnection: close\r\n\r\n" + err;
+                    (void)send(c, resp.data(), resp.size(), 0);
+                } else if (n == 2) {
+                    req2_body = raw;
+                    std::string sse =
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n";
+                    send_sse_response(c, sse);
+                } else {
+                    req3_body = raw;
+                    std::string sse =
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Recovered cleanly!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":10,\"thoughtsTokenCount\":15,\"cachedContentTokenCount\":90}}\n\n";
+                    send_sse_response(c, sse);
+                }
+                close(c);
+            }
+            close(srv);
+        });
+
+        std::string ws = make_temp_dir("proteus_gemini_rec");
+        proteus::HttpClient http;
+        proteus::OverlayFS overlay("", "", "");
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/gem.db").ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        proteus::ShellTaskManager stasks;
+
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::Gemini;
+        acfg.provider_name = "gemini";
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.api_key = "test-key";
+        acfg.model = "gemini-4-custom";
+        acfg.reasoning_effort = "max";
+        acfg.workspace_dir = ws;
+        acfg.enable_tools = true;
+        acfg.enable_instructions = false;
+
+        proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &stasks, nullptr);
+        EXPECT_TRUE(agent.init_session().ok());
+        auto tr = agent.run_turn("Do the thing", {});
+        server_thr.join();
+        EXPECT_TRUE(tr.ok());
+        EXPECT_EQ(tr.value->final_text, std::string("Recovered cleanly!"));
+        EXPECT_EQ(call_num.load(), 3);
+        EXPECT_TRUE(req2_body.find("\"thinkingLevel\":\"high\"") != std::string::npos);
+        EXPECT_TRUE(req3_body.find("MALFORMED_FUNCTION_CALL") != std::string::npos);
+        EXPECT_EQ(tr.value->total_output_tokens, static_cast<int64_t>(25));
+        EXPECT_EQ(tr.value->total_cache_read_tokens, static_cast<int64_t>(90));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2678,6 +3734,11 @@ int main(int argc, char** argv) {
              test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect);
     run_test("pleroma_hooks_sessions_effort_and_strict_mcp",
              test_pleroma_hooks_sessions_effort_and_strict_mcp);
+    run_test("trajectory_proof_tools", test_trajectory_proof_tools);
+    run_test("loop_resilience_meter_and_finish_gate", test_loop_resilience_meter_and_finish_gate);
+    run_test("step_gated_pruning_and_auto_compact", test_step_gated_pruning_and_auto_compact);
+    run_test("parallel_tools_and_subagent_worktree", test_parallel_tools_and_subagent_worktree);
+    run_test("gemini_optimizations_and_recovery", test_gemini_optimizations_and_recovery);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

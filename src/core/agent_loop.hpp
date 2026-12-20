@@ -39,10 +39,16 @@ struct AgentConfig {
     int max_turns = 0;  // <= 0 means unlimited (interactive default)
     int subagent_depth = 0;
     int max_subagent_depth = 2;
+    int64_t context_window = 200000;
+    bool context_window_explicit = false;
+    int auto_compact_percent = 85;
+    int64_t default_shell_timeout_ms = 120000;
     std::vector<std::string> allowed_tools;   // empty => all tools enabled
     std::vector<std::string> disabled_tools;  // explicitly blocked tools (e.g. "subagent")
     bool enable_tools = true;
     bool enable_feedback = true;
+    bool enable_meter = true;
+    bool finish_gate = false;
     bool enable_instructions = true;
     bool insecure_skip_verify = false;
 
@@ -66,6 +72,8 @@ struct TurnSummary {
     int tool_calls_executed = 0;
     int64_t total_input_tokens = 0;
     int64_t total_output_tokens = 0;
+    int64_t total_cache_read_tokens = 0;
+    int64_t last_context_tokens = 0;
 };
 
 struct CompactSummary {
@@ -157,6 +165,11 @@ private:
     int total_requests_ = 0;
     int turns_since_last_fold_ = 0;
     int64_t last_request_sec_ = 0;
+    int64_t session_input_tokens_ = 0;
+    int64_t session_output_tokens_ = 0;
+    int64_t session_cache_read_tokens_ = 0;
+    int64_t last_context_tokens_ = 0;
+    int64_t next_prune_at_tokens_ = 0;
 };
 
 }  // namespace proteus

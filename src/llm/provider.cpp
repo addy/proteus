@@ -65,6 +65,25 @@ const char* provider_kind_name(ProviderKind kind) {
     return "unknown";
 }
 
+int64_t default_context_window_for_model(ProviderKind provider, std::string_view model) {
+    if (provider != ProviderKind::Gemini) return 200000;
+    std::string m = to_lower(trim(model));
+    if (m.starts_with("gemma-4")) return 262144;
+    if (m.find("-tts") != std::string::npos) return 8192;
+    if (m.find("3.1-flash-image") != std::string::npos ||
+        m.find("nano-banana-2") != std::string::npos) {
+        return 65536;
+    }
+    if (m.find("-image") != std::string::npos ||
+        m.find("omni") != std::string::npos ||
+        m.find("robotics") != std::string::npos ||
+        m.find("computer-use") != std::string::npos ||
+        m.find("nano-banana") != std::string::npos) {
+        return 131072;
+    }
+    return 1048576;
+}
+
 namespace {
 
 static std::string strip_trailing_slash(std::string s) {
@@ -111,6 +130,84 @@ static yyjson_mut_val* parse_json_into_mut(yyjson_mut_doc* dst, const std::strin
     return yyjson_mut_obj(dst);
 }
 
+static void strip_legacy_gemini_schema_keys(yyjson_mut_val* val) {
+    if (!val) return;
+    if (yyjson_mut_is_obj(val)) {
+        yyjson_mut_obj_remove_str(val, "$schema");
+        yyjson_mut_obj_remove_str(val, "additionalProperties");
+        yyjson_mut_obj_remove_str(val, "default");
+        size_t idx = 0, max = 0;
+        yyjson_mut_val* k = nullptr;
+        yyjson_mut_val* v = nullptr;
+        yyjson_mut_obj_foreach(val, idx, max, k, v) {
+            (void)k;
+            strip_legacy_gemini_schema_keys(v);
+        }
+    } else if (yyjson_mut_is_arr(val)) {
+        size_t idx = 0, max = 0;
+        yyjson_mut_val* item = nullptr;
+        yyjson_mut_arr_foreach(val, idx, max, item) {
+            strip_legacy_gemini_schema_keys(item);
+        }
+    }
+}
+
+static yyjson_mut_val* build_gemini_tool_schema(yyjson_mut_doc* dst,
+                                                const std::string& raw_json,
+                                                bool legacy_openapi) {
+    yyjson_mut_val* s = parse_json_into_mut(dst, raw_json);
+    if (!yyjson_mut_is_obj(s)) {
+        s = yyjson_mut_obj(dst);
+    }
+    yyjson_mut_obj_remove_str(s, "$schema");
+    if (!yyjson_mut_obj_get(s, "type")) {
+        yyjson_mut_obj_add_str(dst, s, "type", "object");
+    }
+    if (legacy_openapi) {
+        strip_legacy_gemini_schema_keys(s);
+    }
+    return s;
+}
+
+static bool gemini_is_no_thinking_model(const std::string& m) {
+    if (m.find("-tts") != std::string::npos || m.find("lyria") != std::string::npos ||
+        m.find("transcribe") != std::string::npos) {
+        return true;
+    }
+    if (m.starts_with("gemini-1.")) return true;
+    if (m.starts_with("gemini-2.0") && m.find("thinking") == std::string::npos) return true;
+    if (m == "gemini-2.5-flash-image") return true;
+    return false;
+}
+
+static bool gemini_is_25_budget_model(const std::string& m) {
+    return m.starts_with("gemini-2.5") && !gemini_is_no_thinking_model(m);
+}
+
+static bool gemini_supports_xhigh(const std::string& m) {
+    return m.starts_with("gemini-4-") || m == "gemini-helium";
+}
+
+static bool gemini_supports_minimal(const std::string& m) {
+    return m.find("flash-lite") != std::string::npos ||
+           m.find("helium") != std::string::npos ||
+           m.starts_with("gemini-3-flash") ||
+           m.starts_with("gemini-3.5-flash");
+}
+
+static int gemini_max_output_cap(const std::string& m) {
+    if (m.find("-tts") != std::string::npos) return 16384;
+    if (m.find("argon") != std::string::npos ||
+        m.find("carbon") != std::string::npos ||
+        m.starts_with("gemma-4") ||
+        m.find("2.5-flash-image") != std::string::npos ||
+        m.find("3-pro-image") != std::string::npos ||
+        m.find("nano-banana-pro") != std::string::npos) {
+        return 32768;
+    }
+    return 65536;
+}
+
 static yyjson_mut_val* make_ephemeral_cache_control(yyjson_mut_doc* doc) {
     yyjson_mut_val* cc = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, cc, "type", "ephemeral");
@@ -129,7 +226,35 @@ static int parse_retry_after_ms(const std::string& hdr) {
     double secs = std::strtod(t.c_str(), &endp);
     if (endp == t.c_str() || secs <= 0.0) return 0;
     int ms = static_cast<int>(secs * 1000.0);
-    return std::clamp(ms, 250, 15000);
+    return std::clamp(ms, 250, 30000);
+}
+
+// Parses Google API JSON error RetryInfo (e.g. {"error":{"details":[{"retryDelay":"12s"}]}}).
+static int parse_google_retry_delay_ms(const std::string& err_body) {
+    if (err_body.empty()) return 0;
+    yyjson_doc* doc = yyjson_read(err_body.c_str(), err_body.size(), 0);
+    if (!doc) return 0;
+    int delay_ms = 0;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* err = yyjson_obj_get(root, "error");
+    yyjson_val* details = err ? yyjson_obj_get(err, "details") : nullptr;
+    if (yyjson_is_arr(details)) {
+        size_t idx = 0, max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(details, idx, max, item) {
+            std::string rd = json_str_or(item, "retryDelay");
+            if (rd.empty()) continue;
+            if (rd.back() == 's' || rd.back() == 'S') rd.pop_back();
+            char* endp = nullptr;
+            double secs = std::strtod(rd.c_str(), &endp);
+            if (endp != rd.c_str() && secs > 0.0) {
+                delay_ms = std::clamp(static_cast<int>(secs * 1000.0) + 250, 500, 30000);
+                break;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    return delay_ms;
 }
 
 static void set_or_replace_header(std::vector<std::pair<std::string, std::string>>& headers,
@@ -517,6 +642,13 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 http.headers.emplace_back("x-goog-api-key", req.api_key);
             }
 
+            std::string gem_eff = to_lower(trim(req.reasoning_effort));
+            std::string gem_model = to_lower(trim(req.model));
+            bool no_thinking = gemini_is_no_thinking_model(gem_model);
+            bool is_25_budget = gemini_is_25_budget_model(gem_model);
+            bool modern_gemini = !no_thinking && !is_25_budget;
+            bool emit_call_ids = !no_thinking && !req.gemini_compat_mode;
+
             if (!req.system_prompt.empty()) {
                 yyjson_mut_val* sys = yyjson_mut_obj(doc);
                 yyjson_mut_val* parts = yyjson_mut_arr(doc);
@@ -531,69 +663,191 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 yyjson_mut_val* tools = yyjson_mut_arr(doc);
                 yyjson_mut_val* wrap = yyjson_mut_obj(doc);
                 yyjson_mut_val* fdecls = yyjson_mut_arr(doc);
+                const char* schema_key =
+                    (req.gemini_compat_mode || no_thinking) ? "parameters" : "parametersJsonSchema";
                 for (const auto& t : req.tools) {
                     yyjson_mut_val* fd = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_str(doc, fd, "name", t.name.c_str());
                     yyjson_mut_obj_add_str(doc, fd, "description", t.description.c_str());
-                    yyjson_mut_obj_add_val(doc, fd, "parameters",
-                                           parse_json_into_mut(doc, t.input_schema_json));
+                    yyjson_mut_obj_add_val(
+                        doc, fd, schema_key,
+                        build_gemini_tool_schema(doc, t.input_schema_json,
+                                                 req.gemini_compat_mode || no_thinking));
                     yyjson_mut_arr_append(fdecls, fd);
                 }
                 yyjson_mut_obj_add_val(doc, wrap, "function_declarations", fdecls);
                 yyjson_mut_arr_append(tools, wrap);
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
+
+                if (modern_gemini && !req.gemini_compat_mode) {
+                    yyjson_mut_val* tcfg = yyjson_mut_obj(doc);
+                    yyjson_mut_val* fcc = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, fcc, "mode", "VALIDATED");
+                    yyjson_mut_obj_add_val(doc, tcfg, "functionCallingConfig", fcc);
+                    yyjson_mut_obj_add_val(doc, root, "toolConfig", tcfg);
+                }
             }
 
             yyjson_mut_val* contents = yyjson_mut_arr(doc);
-            for (const auto& m : req.messages) {
+            std::string last_role;
+            yyjson_mut_val* last_parts = nullptr;
+            auto get_parts_for_role = [&](const char* role_cstr) -> yyjson_mut_val* {
+                std::string r(role_cstr);
+                // Gemini requires contents[0] to have role "user" (e.g. after compaction).
+                if (last_role.empty() && r == "model") {
+                    yyjson_mut_val* anchor = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, anchor, "role", "user");
+                    yyjson_mut_val* ap = yyjson_mut_arr(doc);
+                    yyjson_mut_val* tp = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, tp, "text", "[Session resumed after compaction]");
+                    yyjson_mut_arr_append(ap, tp);
+                    yyjson_mut_obj_add_val(doc, anchor, "parts", ap);
+                    yyjson_mut_arr_append(contents, anchor);
+                    last_role = "user";
+                    last_parts = ap;
+                }
+                // Merge adjacent turns with the same Gemini role for strict user/model alternation.
+                if (last_parts && last_role == r) {
+                    return last_parts;
+                }
                 yyjson_mut_val* c = yyjson_mut_obj(doc);
                 yyjson_mut_val* parts = yyjson_mut_arr(doc);
+                yyjson_mut_obj_add_str(doc, c, "role", role_cstr);
+                yyjson_mut_obj_add_val(doc, c, "parts", parts);
+                yyjson_mut_arr_append(contents, c);
+                last_role = std::move(r);
+                last_parts = parts;
+                return parts;
+            };
+
+            for (const auto& m : req.messages) {
                 if (m.role == Role::Tool) {
-                    yyjson_mut_obj_add_str(doc, c, "role", "user");
+                    if (m.tool_results.empty()) continue;
+                    yyjson_mut_val* parts = get_parts_for_role("user");
                     for (const auto& tr : m.tool_results) {
                         yyjson_mut_val* p = yyjson_mut_obj(doc);
                         yyjson_mut_val* fr = yyjson_mut_obj(doc);
+                        if (emit_call_ids && !tr.tool_call_id.empty() &&
+                            !tr.tool_call_id.starts_with("gcall_")) {
+                            yyjson_mut_obj_add_str(doc, fr, "id", tr.tool_call_id.c_str());
+                        }
                         yyjson_mut_obj_add_str(doc, fr, "name", tr.tool_name.c_str());
                         yyjson_mut_val* resp = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, resp, "result", tr.content.c_str());
-                        if (tr.is_error) yyjson_mut_obj_add_bool(doc, resp, "is_error", true);
+                        if (tr.is_error) {
+                            yyjson_mut_obj_add_str(doc, resp, "error", tr.content.c_str());
+                        } else {
+                            yyjson_mut_obj_add_str(doc, resp, "output", tr.content.c_str());
+                        }
                         yyjson_mut_obj_add_val(doc, fr, "response", resp);
                         yyjson_mut_obj_add_val(doc, p, "functionResponse", fr);
                         yyjson_mut_arr_append(parts, p);
                     }
                 } else {
-                    yyjson_mut_obj_add_str(doc, c, "role",
-                                           m.role == Role::Assistant ? "model" : "user");
+                    const char* role_cstr = (m.role == Role::Assistant) ? "model" : "user";
+                    yyjson_mut_val* parts = get_parts_for_role(role_cstr);
+                    bool same_model = m.reasoning_model.empty() || m.reasoning_model == req.model;
                     if (!m.text.empty() || m.tool_calls.empty()) {
                         yyjson_mut_val* p = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, p, "text", m.text.c_str());
+                        if (m.role == Role::Assistant && m.tool_calls.empty() &&
+                            same_model && !m.thinking_signature.empty()) {
+                            yyjson_mut_obj_add_str(doc, p, "thoughtSignature",
+                                                   m.thinking_signature.c_str());
+                        }
                         yyjson_mut_arr_append(parts, p);
                     }
-                    for (const auto& tc : m.tool_calls) {
+                    bool has_any_valid_sig = false;
+                    if (same_model) {
+                        for (const auto& tc : m.tool_calls) {
+                            if (!tc.thought_signature.empty()) {
+                                has_any_valid_sig = true;
+                                break;
+                            }
+                        }
+                    }
+                    for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
+                        const auto& tc = m.tool_calls[ti];
                         yyjson_mut_val* p = yyjson_mut_obj(doc);
                         yyjson_mut_val* fc = yyjson_mut_obj(doc);
+                        if (emit_call_ids && !tc.id.empty() && !tc.id.starts_with("gcall_")) {
+                            yyjson_mut_obj_add_str(doc, fc, "id", tc.id.c_str());
+                        }
                         yyjson_mut_obj_add_str(doc, fc, "name", tc.name.c_str());
                         yyjson_mut_obj_add_val(doc, fc, "args",
                                                parse_json_into_mut(doc, tc.args_json));
                         yyjson_mut_obj_add_val(doc, p, "functionCall", fc);
+                        if (same_model && !tc.thought_signature.empty()) {
+                            yyjson_mut_obj_add_str(doc, p, "thoughtSignature",
+                                                   tc.thought_signature.c_str());
+                        } else if (!has_any_valid_sig && ti == 0 && modern_gemini) {
+                            // Allows seamless mid-session model switching without 400 validation failure.
+                            yyjson_mut_obj_add_str(doc, p, "thoughtSignature",
+                                                   "skip_thought_signature_validator");
+                        }
                         yyjson_mut_arr_append(parts, p);
                     }
                 }
-                yyjson_mut_obj_add_val(doc, c, "parts", parts);
-                yyjson_mut_arr_append(contents, c);
             }
             yyjson_mut_obj_add_val(doc, root, "contents", contents);
 
-            if (req.max_tokens > 0) {
-                std::string gem_eff = to_lower(trim(req.reasoning_effort));
-                int eff_max = req.max_tokens;
-                if ((gem_eff == "high" || gem_eff == "max" || gem_eff == "xhigh") &&
-                    eff_max < 32768) {
-                    eff_max = 32768;
+            {
+                yyjson_mut_val* gen = nullptr;
+                auto ensure_gen = [&]() {
+                    if (!gen) gen = yyjson_mut_obj(doc);
+                    return gen;
+                };
+                if (req.max_tokens > 0) {
+                    int cap = gemini_max_output_cap(gem_model);
+                    int eff_max = req.max_tokens;
+                    // On thinking Gemini models, maxOutputTokens includes thoughtsTokenCount.
+                    if (!no_thinking && gem_eff != "off" && eff_max >= 8192) {
+                        if (gem_eff == "high" || gem_eff == "max" || gem_eff == "xhigh") {
+                            eff_max = std::max(eff_max, std::min(65536, cap));
+                        } else {
+                            eff_max = std::max(eff_max, std::min(32768, cap));
+                        }
+                    }
+                    eff_max = std::min(eff_max, cap);
+                    yyjson_mut_obj_add_int(doc, ensure_gen(), "maxOutputTokens", eff_max);
                 }
-                yyjson_mut_val* gen = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_int(doc, gen, "maxOutputTokens", eff_max);
-                yyjson_mut_obj_add_val(doc, root, "generationConfig", gen);
+                if (is_25_budget) {
+                    yyjson_mut_val* tc = yyjson_mut_obj(doc);
+                    bool is_pro = (gem_model.find("pro") != std::string::npos);
+                    if (gem_eff == "off" || gem_eff == "minimal") {
+                        yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", is_pro ? 128 : 0);
+                    } else {
+                        if (gem_eff == "low") yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", 2048);
+                        else if (gem_eff == "medium") yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", 8192);
+                        else if (gem_eff == "high") yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", 16384);
+                        else if (gem_eff == "max" || gem_eff == "xhigh") {
+                            yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", is_pro ? 32768 : 24576);
+                        }
+                        yyjson_mut_obj_add_bool(doc, tc, "includeThoughts", true);
+                    }
+                    yyjson_mut_obj_add_val(doc, ensure_gen(), "thinkingConfig", tc);
+                } else if (modern_gemini) {
+                    std::string level;
+                    if (gem_eff == "off" || gem_eff == "minimal") {
+                        level = gemini_supports_minimal(gem_model) ? "minimal" : "low";
+                    } else if (gem_eff == "low") {
+                        level = "low";
+                    } else if (gem_eff == "medium") {
+                        level = "medium";
+                    } else if (gem_eff == "high") {
+                        level = "high";
+                    } else if (gem_eff == "max" || gem_eff == "xhigh") {
+                        level = gemini_supports_xhigh(gem_model) ? "xhigh" : "high";
+                    }
+                    yyjson_mut_val* tc = yyjson_mut_obj(doc);
+                    if (!level.empty()) {
+                        yyjson_mut_obj_add_strcpy(doc, tc, "thinkingLevel", level.c_str());
+                    }
+                    if (gem_eff != "off") {
+                        yyjson_mut_obj_add_bool(doc, tc, "includeThoughts", true);
+                    }
+                    yyjson_mut_obj_add_val(doc, ensure_gen(), "thinkingConfig", tc);
+                }
+                if (gen) yyjson_mut_obj_add_val(doc, root, "generationConfig", gen);
             }
             break;
         }
@@ -625,6 +879,22 @@ bool ProviderStreamDecoder::feed(std::string_view bytes) { return sse_.feed(byte
 
 bool ProviderStreamDecoder::finish() {
     bool ok = sse_.finish();
+    if (ok && kind_ == ProviderKind::Gemini && has_pending_gemini_usage_ &&
+        (!gemini_usage_emitted_ ||
+         pending_gemini_in_ != emitted_gemini_in_ ||
+         pending_gemini_out_ != emitted_gemini_out_ ||
+         pending_gemini_cache_ != emitted_gemini_cache_)) {
+        StreamEvent u;
+        u.kind = StreamEventKind::Usage;
+        u.input_tokens = pending_gemini_in_;
+        u.output_tokens = pending_gemini_out_;
+        u.cache_read_tokens = pending_gemini_cache_;
+        gemini_usage_emitted_ = true;
+        emitted_gemini_in_ = pending_gemini_in_;
+        emitted_gemini_out_ = pending_gemini_out_;
+        emitted_gemini_cache_ = pending_gemini_cache_;
+        ok = emit(u);
+    }
     if (ok && !done_emitted_) {
         if (active_tool_) {
             StreamEvent end_ev;
@@ -1069,6 +1339,30 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
         return cont;
     }
 
+    // Track latest cumulative usageMetadata on every SSE frame (including trailing metadata-only chunks).
+    if (yyjson_val* um = yyjson_obj_get(root, "usageMetadata"); yyjson_is_obj(um)) {
+        pending_gemini_in_ = json_i64_or(um, "promptTokenCount");
+        int64_t cand_tok = json_i64_or(um, "candidatesTokenCount");
+        int64_t thought_tok = json_i64_or(um, "thoughtsTokenCount");
+        pending_gemini_out_ = cand_tok + thought_tok;
+        pending_gemini_cache_ = json_i64_or(um, "cachedContentTokenCount");
+        has_pending_gemini_usage_ = true;
+    }
+
+    // Detect prompt-level blocks where Gemini returns promptFeedback without candidates.
+    if (yyjson_val* pf = yyjson_obj_get(root, "promptFeedback"); yyjson_is_obj(pf)) {
+        std::string block = json_str_or(pf, "blockReason");
+        if (!block.empty()) {
+            std::string bmsg = json_str_or(pf, "blockReasonMessage");
+            StreamEvent e;
+            e.kind = StreamEventKind::Error;
+            e.text = "Prompt blocked by Gemini (" + block + ")" + (bmsg.empty() ? "" : (": " + bmsg));
+            cont = emit(e);
+            yyjson_doc_free(doc);
+            return cont;
+        }
+    }
+
     if (yyjson_val* cands = yyjson_obj_get(root, "candidates"); yyjson_is_arr(cands)) {
         yyjson_val* c0 = yyjson_arr_get_first(cands);
         if (c0) {
@@ -1081,6 +1375,11 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                     if (!cont) break;
                     yyjson_val* thought = yyjson_obj_get(p, "thought");
                     bool is_thought = yyjson_is_true(thought);
+                    yyjson_val* fc = yyjson_obj_get(p, "functionCall");
+                    bool is_fc = yyjson_is_obj(fc);
+                    std::string tsig = json_str_or(p, "thoughtSignature");
+                    if (tsig.empty()) tsig = json_str_or(p, "thought_signature");
+
                     std::string text = json_str_or(p, "text");
                     if (!text.empty()) {
                         StreamEvent d;
@@ -1089,38 +1388,45 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                         d.text = std::move(text);
                         cont = emit(d);
                     }
-                    if (cont) {
-                        if (yyjson_val* fc = yyjson_obj_get(p, "functionCall"); yyjson_is_obj(fc)) {
-                            std::string fname = json_str_or(fc, "name");
-                            std::string fid = generate_id("gcall");
-                            StreamEvent st;
-                            st.kind = StreamEventKind::ToolCallStart;
-                            st.tool_id = fid;
-                            st.tool_name = fname;
-                            cont = emit(st);
-                            if (cont) {
-                                yyjson_val* args = yyjson_obj_get(fc, "args");
-                                if (args) {
-                                    size_t alen = 0;
-                                    char* raw = yyjson_val_write(args, 0, &alen);
-                                    if (raw) {
-                                        StreamEvent ad;
-                                        ad.kind = StreamEventKind::ToolCallArgDelta;
-                                        ad.tool_id = fid;
-                                        ad.tool_name = fname;
-                                        ad.text.assign(raw, alen);
-                                        std::free(raw);
-                                        cont = emit(ad);
-                                    }
+                    // Preserve thoughtSignature attached to text or trailing non-functionCall parts.
+                    if (cont && !is_fc && !tsig.empty()) {
+                        StreamEvent sig;
+                        sig.kind = StreamEventKind::ThinkingSignatureDelta;
+                        sig.text = std::move(tsig);
+                        cont = emit(sig);
+                    }
+                    if (cont && is_fc) {
+                        std::string fname = json_str_or(fc, "name");
+                        std::string fid = json_str_or(fc, "id");
+                        if (fid.empty()) fid = generate_id("gcall");
+                        StreamEvent st;
+                        st.kind = StreamEventKind::ToolCallStart;
+                        st.tool_id = fid;
+                        st.tool_name = fname;
+                        st.thought_signature = std::move(tsig);
+                        cont = emit(st);
+                        if (cont) {
+                            yyjson_val* args = yyjson_obj_get(fc, "args");
+                            if (args) {
+                                size_t alen = 0;
+                                char* raw = yyjson_val_write(args, 0, &alen);
+                                if (raw) {
+                                    StreamEvent ad;
+                                    ad.kind = StreamEventKind::ToolCallArgDelta;
+                                    ad.tool_id = fid;
+                                    ad.tool_name = fname;
+                                    ad.text.assign(raw, alen);
+                                    std::free(raw);
+                                    cont = emit(ad);
                                 }
                             }
-                            if (cont) {
-                                StreamEvent en;
-                                en.kind = StreamEventKind::ToolCallEnd;
-                                en.tool_id = fid;
-                                en.tool_name = fname;
-                                cont = emit(en);
-                            }
+                        }
+                        if (cont) {
+                            StreamEvent en;
+                            en.kind = StreamEventKind::ToolCallEnd;
+                            en.tool_id = fid;
+                            en.tool_name = fname;
+                            cont = emit(en);
                         }
                     }
                 }
@@ -1128,13 +1434,29 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
 
             std::string finish = json_str_or(c0, "finishReason");
             if (cont && !finish.empty() && !done_emitted_) {
-                if (yyjson_val* um = yyjson_obj_get(root, "usageMetadata"); yyjson_is_obj(um)) {
+                if (has_pending_gemini_usage_) {
                     StreamEvent u;
                     u.kind = StreamEventKind::Usage;
-                    u.input_tokens = json_i64_or(um, "promptTokenCount");
-                    u.output_tokens = json_i64_or(um, "candidatesTokenCount");
-                    u.cache_read_tokens = json_i64_or(um, "cachedContentTokenCount");
+                    u.input_tokens = pending_gemini_in_;
+                    u.output_tokens = pending_gemini_out_;
+                    u.cache_read_tokens = pending_gemini_cache_;
+                    gemini_usage_emitted_ = true;
+                    emitted_gemini_in_ = pending_gemini_in_;
+                    emitted_gemini_out_ = pending_gemini_out_;
+                    emitted_gemini_cache_ = pending_gemini_cache_;
                     cont = emit(u);
+                }
+                if (cont) {
+                    if (finish == "SAFETY" || finish == "RECITATION" ||
+                        finish == "PROHIBITED_CONTENT" || finish == "BLOCKLIST" ||
+                        finish == "SPII") {
+                        std::string fm = json_str_or(c0, "finishMessage");
+                        StreamEvent e;
+                        e.kind = StreamEventKind::Error;
+                        e.text = "Gemini halted generation (" + finish + ")" +
+                                 (fm.empty() ? "" : (": " + fm));
+                        cont = emit(e);
+                    }
                 }
                 if (cont) {
                     done_emitted_ = true;
@@ -1155,6 +1477,9 @@ Status stream_completion(const HttpClient& http,
                          const CompletionRequest& req,
                          const StreamEventCallback& cb) {
     CompletionRequest effective = req;
+    if (effective.provider == ProviderKind::Gemini && effective.timeout_ms < 180000) {
+        effective.timeout_ms = 180000;
+    }
 
     std::string aws_region;
     std::string aws_service;
@@ -1187,6 +1512,7 @@ Status stream_completion(const HttpClient& http,
     }
 
     int max_attempts = std::clamp(effective.max_retries, 0, 5) + 1;
+    int gemini_compat_retries = 0;
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
         HttpRequest attempt_req = *http_req.value;
         if (effective.auth_kind == ProviderAuthKind::AwsSigV4 && effective.api_key.empty()) {
@@ -1250,8 +1576,42 @@ Status stream_completion(const HttpClient& http,
             return Status::Err(meta_res.error->message, meta_res.error->code);
         }
         if (status_code < 200 || status_code >= 300) {
+            // Automatic compatibility fallback for Gemini 400 errors (unsupported thinkingLevel or legacy proxy).
+            if (effective.provider == ProviderKind::Gemini && status_code == 400 &&
+                !emitted_any && gemini_compat_retries < 2) {
+                std::string low_err = to_lower(err_body);
+                bool rebuilt = false;
+                if (low_err.find("thinking level") != std::string::npos ||
+                    low_err.find("thinkinglevel") != std::string::npos ||
+                    low_err.find("thinking_level") != std::string::npos) {
+                    std::string eff = to_lower(trim(effective.reasoning_effort));
+                    if (eff == "max" || eff == "xhigh") effective.reasoning_effort = "high";
+                    else if (eff == "off" || eff == "minimal") effective.reasoning_effort = "low";
+                    else effective.reasoning_effort.clear();
+                    rebuilt = true;
+                } else if (!effective.gemini_compat_mode &&
+                           (low_err.find("validated") != std::string::npos ||
+                            low_err.find("parametersjsonschema") != std::string::npos ||
+                            low_err.find("toolconfig") != std::string::npos ||
+                            low_err.find("unknown name \"id\"") != std::string::npos)) {
+                    effective.gemini_compat_mode = true;
+                    rebuilt = true;
+                }
+                if (rebuilt) {
+                    auto next_req = build_provider_http_request(effective);
+                    if (next_req.ok()) {
+                        http_req = std::move(next_req);
+                        ++gemini_compat_retries;
+                        --attempt;  // Compatibility fallback shouldn't consume transient retry budget.
+                        continue;
+                    }
+                }
+            }
             if (can_retry && is_retryable_http_status(status_code)) {
                 int delay_ms = parse_retry_after_ms(retry_after_hdr);
+                if (delay_ms <= 0 && effective.provider == ProviderKind::Gemini) {
+                    delay_ms = parse_google_retry_delay_ms(err_body);
+                }
                 if (delay_ms <= 0) delay_ms = 500 * (1 << attempt) + (attempt * 500);
                 poll(nullptr, 0, delay_ms);
                 continue;

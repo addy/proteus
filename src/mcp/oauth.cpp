@@ -629,7 +629,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
             if (to_lower(k) != "authorization") probe.headers.emplace_back(k, v);
         }
         probe.body =
-            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":"0.4.3"}}})";
+            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":"0.5.0"}}})";
         auto presp = http_.request(probe);
         if (presp.ok() && presp.value->meta.status_code == 401) {
             effective_www_auth = presp.value->meta.get_header("www-authenticate");

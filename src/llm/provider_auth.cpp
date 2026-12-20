@@ -1126,6 +1126,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
     AwsCredentials bedrock_creds;
     bool use_bedrock_sigv4 = false;
 
+    bool is_gemini = (pname == "gemini" || pname == "google");
     if (pname == "bedrock-mantle" || pname == "bedrock" || pname == "mantle" ||
         pname == "amazon-bedrock" || pcfg.auth_mode == "aws_sigv4") {
         bedrock_region = resolve_aws_region(pcfg.aws_region, pcfg.aws_profile);
@@ -1166,6 +1167,17 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
             req.headers.push_back(std::move(kv));
         }
         req.headers.emplace_back("X-GitHub-Api-Version", kCopilotApiVersion);
+    } else if (is_gemini) {
+        if (api_key.empty()) {
+            api_key = env_str("GEMINI_API_KEY");
+            if (api_key.empty()) api_key = env_str("GOOGLE_API_KEY");
+        }
+        std::string base = strip_trailing_slash(pcfg.base_url);
+        if (base.empty()) base = "https://generativelanguage.googleapis.com";
+        req.url = base + "/v1beta/models?pageSize=200";
+        if (!api_key.empty()) {
+            req.headers.emplace_back("x-goog-api-key", api_key);
+        }
     } else {
         std::string base = strip_trailing_slash(pcfg.base_url);
         if (base.empty()) base = "https://api.openai.com";
@@ -1202,8 +1214,39 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
         size_t i = 0, max = 0;
         yyjson_val* item = nullptr;
         yyjson_arr_foreach(data, i, max, item) {
+            if (is_gemini) {
+                yyjson_val* methods = yyjson_obj_get(item, "supportedGenerationMethods");
+                if (yyjson_is_arr(methods)) {
+                    bool supports_gen = false;
+                    size_t mi = 0, mmax = 0;
+                    yyjson_val* m = nullptr;
+                    yyjson_arr_foreach(methods, mi, mmax, m) {
+                        if (yyjson_is_str(m) &&
+                            std::string_view(yyjson_get_str(m)) == "generateContent") {
+                            supports_gen = true;
+                            break;
+                        }
+                    }
+                    if (!supports_gen) continue;
+                }
+            }
             std::string id = json_str(item, "id");
             if (id.empty()) id = json_str(item, "name");
+            if (is_gemini && id.starts_with("models/")) {
+                id.erase(0, 7);
+            }
+            if (is_gemini) {
+                std::string lid = to_lower(id);
+                // Filter out non-chat media/audio/TTS models from the coding model picker.
+                if (lid.find("-tts") != std::string::npos ||
+                    lid.find("-image") != std::string::npos ||
+                    lid.find("nano-banana") != std::string::npos ||
+                    lid.find("lyria-") != std::string::npos ||
+                    lid.find("transcribe") != std::string::npos ||
+                    lid.find("computer-use") != std::string::npos) {
+                    continue;
+                }
+            }
             if (!id.empty()) models.push_back(std::move(id));
         }
     }

@@ -16,3 +16,6 @@ Thumbs.db
 .vscode/
 .idea/
 .proteus/
+
+# Local agent instructions (contains private build host config)
+AGENTS.md

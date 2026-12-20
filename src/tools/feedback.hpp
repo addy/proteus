@@ -38,14 +38,29 @@ struct FoldResult {
     int64_t tokens_saved = 0;
 };
 
+// Rough token estimate across messages (text + thinking + tool calls + tool results).
+int64_t estimate_messages_tokens(const std::vector<Message>& messages);
+
 // Cache-aware aged tool-result folding (only triggers past min_context_tokens pressure,
-// keeping the last keep_recent tool turns completely intact).
+// keeping the last keep_recent tool turns completely intact). When spill_dir is non-empty,
+// full folded text is persisted to disk and referenced in the folded header. When
+// next_prune_at_tokens is non-null, folding runs in prefix-cache-stable steps advancing
+// by step_tokens after each prune pass.
 FoldResult fold_aged_tool_results(std::vector<Message>& messages,
                                   bool cache_cold,
                                   int turns_since_last_fold,
                                   int total_requests,
                                   size_t keep_recent = 12,
-                                  int64_t min_context_tokens = 180000);
+                                  int64_t min_context_tokens = 180000,
+                                  const std::string& spill_dir = "",
+                                  int64_t* next_prune_at_tokens = nullptr,
+                                  int64_t step_tokens = 60000);
+
+// Finds the closest whitespace-insensitive match window for a failed `edit` target.
+// Returns a formatted line-numbered hint (tabs shown as '→') or "" if nothing close exists.
+std::string find_closest_match_hint(std::string_view file_content,
+                                    std::string_view target,
+                                    size_t max_lines = 12);
 
 // Fast lexical outline & symbol extraction for `read(outline=true)` / `read(symbol="...")`.
 std::string extract_file_outline(std::string_view path,
@@ -98,6 +113,9 @@ public:
 
     // Returns paths read earlier that were modified externally since last observation.
     std::vector<std::string> detect_stale_reads();
+
+    // Removes a single file entry (used before retrying a torn parallel read).
+    void forget(const std::string& abs_path);
 
     // Resets full-read overwrite eligibility after compaction.
     void on_compact();

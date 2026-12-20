@@ -81,6 +81,7 @@ struct ToolRuntime {
     SyntaxChecker* syntax_checker = nullptr;
     std::string spill_dir;
     std::string session_tag;
+    int64_t default_shell_timeout_ms = 120000;
     bool enable_feedback = true;
 };
 

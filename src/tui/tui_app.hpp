@@ -22,7 +22,7 @@
 namespace proteus::tui {
 
 struct TuiContext {
-    std::string version = "0.4.3";
+    std::string version = "0.5.0";
     AgentLoop* agent = nullptr;
     const HttpClient* http = nullptr;
     const OverlayFS* overlay = nullptr;
@@ -186,6 +186,7 @@ private:
         ToolExecutionResult tool_result;
         int64_t tokens_in = 0;
         int64_t tokens_out = 0;
+        int64_t tokens_cache_read = 0;
         size_t compact_before = 0;
         size_t compact_after = 0;
         uint64_t fetch_gen = 0;
@@ -296,6 +297,7 @@ private:
 
     int64_t total_tokens_in_ = 0;
     int64_t total_tokens_out_ = 0;
+    int64_t total_tokens_cache_read_ = 0;
     std::string transient_status_;
     std::string initial_prompt_;
     bool initial_prompt_waiting_mcp_ = false;

@@ -324,6 +324,11 @@ public:
 private:
     bool active_ = false;
     bool title_pushed_ = false;
+    bool nt_console_active_ = false;
+    uint32_t saved_nt_in_mode_ = 0;
+    uint32_t saved_nt_out_mode_ = 0;
+    uint32_t last_nt_mouse_buttons_ = 0;
+    uint16_t pending_utf16_high_ = 0;
     int wake_fds_[2] = {-1, -1};
     InputParser parser_;
     TerminalCapabilities caps_;

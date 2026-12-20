@@ -4,12 +4,15 @@
 #include "yyjson.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <initializer_list>
 #include <poll.h>
 #include <regex.h>
 #include <signal.h>
@@ -17,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -34,6 +38,57 @@ static std::string json_get_str(yyjson_val* obj, const char* key, const char* de
     return yyjson_is_str(v) ? yyjson_get_str(v) : def;
 }
 
+static bool json_has_str_alias(yyjson_val* obj, std::initializer_list<const char*> keys) {
+    if (!obj || !yyjson_is_obj(obj)) return false;
+    for (const char* k : keys) {
+        yyjson_val* v = yyjson_obj_get(obj, k);
+        if (yyjson_is_str(v)) return true;
+    }
+    return false;
+}
+
+static std::string json_get_str_alias(yyjson_val* obj,
+                                      std::initializer_list<const char*> keys,
+                                      const char* def = "") {
+    if (!obj || !yyjson_is_obj(obj)) return def;
+    for (const char* k : keys) {
+        yyjson_val* v = yyjson_obj_get(obj, k);
+        if (yyjson_is_str(v)) return yyjson_get_str(v);
+    }
+    return def;
+}
+
+static bool json_parse_number(yyjson_val* v, double& out) {
+    if (!v) return false;
+    if (yyjson_is_sint(v)) {
+        out = static_cast<double>(yyjson_get_sint(v));
+        return true;
+    }
+    if (yyjson_is_uint(v)) {
+        out = static_cast<double>(yyjson_get_uint(v));
+        return true;
+    }
+    if (yyjson_is_real(v)) {
+        double d = yyjson_get_real(v);
+        if (!std::isfinite(d)) return false;
+        out = d;
+        return true;
+    }
+    if (yyjson_is_str(v)) {
+        const char* s = yyjson_get_str(v);
+        if (!s || *s == '\0') return false;
+        char* end = nullptr;
+        errno = 0;
+        double d = std::strtod(s, &end);
+        while (end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (errno == 0 && end && end != s && *end == '\0' && std::isfinite(d)) {
+            out = d;
+            return true;
+        }
+    }
+    return false;
+}
+
 static int64_t json_get_i64(yyjson_val* obj, const char* key, int64_t def = 0) {
     if (!obj) return def;
     yyjson_val* v = yyjson_obj_get(obj, key);
@@ -42,11 +97,216 @@ static int64_t json_get_i64(yyjson_val* obj, const char* key, int64_t def = 0) {
     return def;
 }
 
+static int64_t json_get_i64_alias(yyjson_val* obj,
+                                  std::initializer_list<const char*> keys,
+                                  int64_t def = 0) {
+    if (!obj || !yyjson_is_obj(obj)) return def;
+    for (const char* k : keys) {
+        yyjson_val* v = yyjson_obj_get(obj, k);
+        if (!v) continue;
+        if (yyjson_is_sint(v)) return yyjson_get_sint(v);
+        if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
+        if (yyjson_is_real(v)) {
+            double d = yyjson_get_real(v);
+            if (std::isfinite(d)) return static_cast<int64_t>(d);
+        }
+        if (yyjson_is_str(v)) {
+            const char* s = yyjson_get_str(v);
+            if (s && *s != '\0') {
+                char* end = nullptr;
+                errno = 0;
+                long long parsed = std::strtoll(s, &end, 10);
+                while (end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+                if (errno == 0 && end && *end == '\0') return static_cast<int64_t>(parsed);
+            }
+        }
+    }
+    return def;
+}
+
+static int64_t json_get_timeout_ms(yyjson_val* obj,
+                                   int64_t def_ms,
+                                   std::string* err_out = nullptr) {
+    if (!obj || !yyjson_is_obj(obj)) return def_ms;
+    auto validate = [&](const char* key, double raw_val, double scale) -> int64_t {
+        if (raw_val <= 0.0) {
+            if (err_out) {
+                *err_out = std::string("Error: '") + key + "' must be a positive number (got " +
+                           std::to_string(raw_val) + ")";
+                return -1;
+            }
+            return def_ms;
+        }
+        double scaled = raw_val * scale;
+        if (!std::isfinite(scaled) || scaled > 3600000.0) return 3600000;
+        int64_t ms = static_cast<int64_t>(scaled + 0.5);
+        if (ms < 500) ms = 500;
+        return ms;
+    };
+
+    for (const char* k : {"timeout_ms", "timeout_msec"}) {
+        yyjson_val* v = yyjson_obj_get(obj, k);
+        if (!v || yyjson_is_null(v)) continue;
+        double d = 0.0;
+        if (!json_parse_number(v, d)) {
+            if (err_out) {
+                *err_out = std::string("Error: '") + k + "' must be a positive number";
+                return -1;
+            }
+            return def_ms;
+        }
+        return validate(k, d, 1.0);
+    }
+    for (const char* k : {"timeout", "timeout_seconds", "timeout_sec"}) {
+        yyjson_val* v = yyjson_obj_get(obj, k);
+        if (!v || yyjson_is_null(v)) continue;
+        double d = 0.0;
+        if (!json_parse_number(v, d)) {
+            if (err_out) {
+                *err_out = std::string("Error: '") + k + "' must be a positive number";
+                return -1;
+            }
+            return def_ms;
+        }
+        return validate(k, d, 1000.0);
+    }
+    return def_ms;
+}
+
+static bool key_matches_list(std::string_view key, std::initializer_list<const char*> list) {
+    for (const char* s : list) {
+        if (key == s) return true;
+    }
+    return false;
+}
+
+static bool is_known_param_or_alias(
+    std::string_view key,
+    std::initializer_list<std::pair<const char*, const char*>> expected_params) {
+    for (const auto& [pname, _] : expected_params) {
+        if (key == pname) return true;
+        std::string_view p(pname);
+        if (p == "path" &&
+            key_matches_list(key, {"file_path", "filePath", "filename", "file", "absolute_path"})) {
+            return true;
+        }
+        if (p == "offset" && key_matches_list(key, {"start_line", "line"})) return true;
+        if (p == "limit" && key_matches_list(key, {"lines", "max_lines"})) return true;
+        if (p == "content" && key_matches_list(key, {"contents", "text", "data"})) return true;
+        if (p == "target" &&
+            key_matches_list(key, {"old_string", "oldText", "old_str", "old"})) {
+            return true;
+        }
+        if (p == "replacement" &&
+            key_matches_list(key, {"new_string", "newText", "new_str", "new"})) {
+            return true;
+        }
+        if (p == "command" && key_matches_list(key, {"cmd", "script"})) return true;
+        if (p == "timeout_ms" &&
+            key_matches_list(key, {"timeout_msec", "timeout", "timeout_seconds", "timeout_sec"})) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string format_missing_args_error(
+    std::string_view tool_name,
+    yyjson_val* args,
+    std::initializer_list<std::pair<const char*, const char*>> expected_params,
+    std::initializer_list<const char*> missing_params) {
+    std::string out = "Error: " + std::string(tool_name) + " missing required parameter(s): ";
+    bool first = true;
+    for (const char* m : missing_params) {
+        if (!first) out += ", ";
+        out += "'";
+        out += m;
+        out += "'";
+        first = false;
+    }
+    out += ".";
+
+    if (args && yyjson_is_obj(args)) {
+        std::vector<std::string> unknown;
+        size_t idx = 0;
+        size_t max = 0;
+        yyjson_val* k = nullptr;
+        yyjson_val* v = nullptr;
+        yyjson_obj_foreach(args, idx, max, k, v) {
+            (void)v;
+            if (!yyjson_is_str(k)) continue;
+            std::string_view kn(yyjson_get_str(k));
+            if (!is_known_param_or_alias(kn, expected_params)) {
+                unknown.emplace_back(kn);
+            }
+        }
+        if (!unknown.empty()) {
+            out += " Unknown parameter(s) received: ";
+            for (size_t i = 0; i < unknown.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += "'" + unknown[i] + "'";
+            }
+            out += ".";
+        }
+    }
+
+    out += " Expected parameters for " + std::string(tool_name) + ": ";
+    first = true;
+    for (const auto& [pname, desc] : expected_params) {
+        if (!first) out += "; ";
+        out += pname;
+        if (desc && *desc != '\0') {
+            out += " (";
+            out += desc;
+            out += ")";
+        }
+        first = false;
+    }
+    out += ".";
+    return out;
+}
+
 static bool json_get_bool(yyjson_val* obj, const char* key, bool def = false) {
     if (!obj) return def;
     yyjson_val* v = yyjson_obj_get(obj, key);
     if (yyjson_is_bool(v)) return yyjson_get_bool(v);
     return def;
+}
+
+static std::string normalize_to_lf(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+static std::string lf_to_crlf(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + s.size() / 16);
+    for (char c : s) {
+        if (c == '\n') out.push_back('\r');
+        out.push_back(c);
+    }
+    return out;
+}
+
+static std::string format_elapsed_suffix(int64_t elapsed_ms) {
+    if (elapsed_ms < 10000) return "";
+    char buf[64];
+    if (elapsed_ms >= 60000) {
+        int64_t total_sec = elapsed_ms / 1000;
+        int64_t mins = total_sec / 60;
+        int64_t secs = total_sec % 60;
+        std::snprintf(buf, sizeof(buf), " [took %lldm%02llds]",
+                      static_cast<long long>(mins), static_cast<long long>(secs));
+    } else {
+        double secs = static_cast<double>(elapsed_ms) / 1000.0;
+        std::snprintf(buf, sizeof(buf), " [took %.1fs]", secs);
+    }
+    return buf;
 }
 
 static bool is_absolute_path(std::string_view p) {
@@ -263,6 +523,252 @@ static bool is_windows_host() {
 #endif
 }
 
+static bool is_linux_host() {
+#ifdef __COSMOPOLITAN__
+    return IsLinux();
+#elif defined(__linux__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static std::mutex g_spawn_chdir_mu;
+
+static std::string read_small_proc_file(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return {};
+    std::string out;
+    char buf[4096];
+    while (out.size() < 65536) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) out.append(buf, static_cast<size_t>(n));
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd);
+    return out;
+}
+
+static int stop_foreground_pgid(pid_t pid) {
+    int status = 0;
+    if (pid <= 0) return status;
+
+    // 1. Send SIGINT to the foreground process group.
+    (void)kill(-pid, SIGINT);
+
+    // 2. Poll waitpid for up to 1500ms grace period.
+    int64_t grace_deadline = unix_now_ms() + 1500;
+    while (true) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) return status;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return status;
+        }
+        int64_t rem = grace_deadline - unix_now_ms();
+        if (rem <= 0) break;
+        usleep(static_cast<unsigned int>((rem > 25 ? 25 : rem) * 1000));
+    }
+
+    // 3. Escalate to SIGKILL. On Linux, preserve pgid members ignoring SIGINT (background/nohup).
+    if (is_linux_host()) {
+        DIR* proc_dir = opendir("/proc");
+        if (proc_dir) {
+            while (struct dirent* ent = readdir(proc_dir)) {
+                const char* name = ent->d_name;
+                if (!name || !std::isdigit(static_cast<unsigned char>(name[0]))) continue;
+                char* end = nullptr;
+                long parsed = std::strtol(name, &end, 10);
+                if (!end || *end != '\0' || parsed <= 0) continue;
+                pid_t p = static_cast<pid_t>(parsed);
+                if (p == pid) continue;
+
+                std::string base = std::string("/proc/") + name;
+                std::string stat_txt = read_small_proc_file(base + "/stat");
+                size_t rparen = stat_txt.rfind(')');
+                if (rparen == std::string::npos || rparen + 2 >= stat_txt.size()) continue;
+                int pgrp = -1;
+                if (std::sscanf(stat_txt.c_str() + rparen + 2, "%*c %*d %d", &pgrp) != 1) {
+                    continue;
+                }
+                if (pgrp != pid) continue;
+
+                std::string status_txt = read_small_proc_file(base + "/status");
+                bool ignores_sigint = false;
+                size_t pos = status_txt.find("\nSigIgn:");
+                if (pos == std::string::npos && status_txt.starts_with("SigIgn:")) {
+                    pos = 0;
+                } else if (pos != std::string::npos) {
+                    ++pos;
+                }
+                if (pos != std::string::npos) {
+                    const char* hex = status_txt.c_str() + pos + 7;
+                    while (*hex == ' ' || *hex == '\t') ++hex;
+                    unsigned long long mask = std::strtoull(hex, nullptr, 16);
+                    if ((mask & 0x2ULL) != 0) ignores_sigint = true;
+                }
+                if (!ignores_sigint) {
+                    (void)kill(p, SIGKILL);
+                }
+            }
+            closedir(proc_dir);
+            (void)kill(pid, SIGKILL);
+        } else {
+            (void)kill(-pid, SIGKILL);
+        }
+    } else {
+        (void)kill(-pid, SIGKILL);
+    }
+
+    // 4. Reap the shell leader.
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return status;
+}
+
+static std::string make_shell_output_path(const ToolRuntime& rt, const std::string& id) {
+    if (!rt.spill_dir.empty()) {
+        return join_path(rt.spill_dir, id + ".log");
+    }
+    const char* tmpdir = std::getenv("TMPDIR");
+    std::string base = (tmpdir && *tmpdir) ? tmpdir : "/tmp";
+    return join_path(base, "proteus_" + id + ".log");
+}
+
+struct BoundedFileRead {
+    std::string content;
+    uint64_t file_size = 0;
+    bool truncated = false;
+};
+
+static BoundedFileRead read_file_bounded(const std::string& path,
+                                         size_t max_full_bytes = 524288,
+                                         size_t head_bytes = 262144,
+                                         size_t tail_bytes = 262144) {
+    BoundedFileRead res;
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return res;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        close(fd);
+        return res;
+    }
+    res.file_size = static_cast<uint64_t>(st.st_size);
+    auto read_exact_up_to = [&](std::string& dst, size_t count) {
+        size_t start_sz = dst.size();
+        dst.resize(start_sz + count);
+        size_t got = 0;
+        while (got < count) {
+            ssize_t n = read(fd, dst.data() + start_sz + got, count - got);
+            if (n > 0) {
+                got += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        dst.resize(start_sz + got);
+    };
+
+    if (res.file_size <= max_full_bytes) {
+        read_exact_up_to(res.content, static_cast<size_t>(res.file_size));
+    } else {
+        res.truncated = true;
+        read_exact_up_to(res.content, head_bytes);
+        uint64_t omitted = res.file_size - head_bytes - tail_bytes;
+        res.content += "\n...(omitted " + std::to_string(omitted) +
+                       " bytes; full output saved to " + path + ")...\n";
+        if (lseek(fd, static_cast<off_t>(res.file_size - tail_bytes), SEEK_SET) >= 0) {
+            read_exact_up_to(res.content, tail_bytes);
+        }
+    }
+    close(fd);
+    return res;
+}
+
+static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
+                                                 const std::string& cwd,
+                                                 bool use_sandbox,
+                                                 const std::string& out_path) {
+    int out_fd = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out_fd < 0) {
+        return Result<pid_t>::Err("open(" + out_path + ") failed: " + std::strerror(errno));
+    }
+    (void)chmod(out_path.c_str(), 0600);
+
+    const char* sh = (access("/bin/bash", X_OK) == 0) ? "/bin/bash" : "/bin/sh";
+    std::string shell_prog = sh;
+    std::vector<std::string> argv_storage = {shell_prog, "-c", command};
+
+    std::vector<char*> argv;
+    argv.reserve(argv_storage.size() + 1);
+    for (auto& s : argv_storage) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    std::vector<std::string> env_storage = build_sanitized_env_storage();
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
+    if (use_sandbox && os_sandbox_supported()) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(out_fd);
+            return Result<pid_t>::Err(std::string("fork() failed: ") + std::strerror(errno));
+        }
+        if (pid == 0) {
+            (void)setpgid(0, 0);
+            dup2(out_fd, STDOUT_FILENO);
+            dup2(out_fd, STDERR_FILENO);
+            close(out_fd);
+            if (!cwd.empty()) (void)chdir(cwd.c_str());
+            (void)apply_child_os_sandbox(cwd, false);
+            environ = envp.data();
+            execvp(argv[0], argv.data());
+            _exit(127);
+        }
+        (void)setpgid(pid, pid);
+        close(out_fd);
+        return Result<pid_t>::Ok(pid);
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, out_fd, STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, out_fd);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
+
+    pid_t pid = -1;
+    int rc = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_spawn_chdir_mu);
+        char old_cwd[4096]{};
+        bool changed = false;
+        if (!cwd.empty() && getcwd(old_cwd, sizeof(old_cwd)) != nullptr) {
+            if (chdir(cwd.c_str()) == 0) changed = true;
+        }
+        rc = posix_spawnp(&pid, argv[0], &actions, &attr, argv.data(), envp.data());
+        if (changed) (void)chdir(old_cwd);
+    }
+
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    close(out_fd);
+
+    if (rc != 0) {
+        return Result<pid_t>::Err("posix_spawnp(" + shell_prog + ") failed: " +
+                                   std::strerror(rc));
+    }
+    return Result<pid_t>::Ok(pid);
+}
+
 struct SpawnedProcess {
     pid_t pid = -1;
     int read_fd = -1;
@@ -335,11 +841,10 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
     posix_spawn_file_actions_addclose(&actions, pipefd[1]);
 
     // Temporarily chdir if requested (guarded by a mutex for thread safety).
-    static std::mutex chdir_mu;
     pid_t pid = -1;
     int rc = 0;
     {
-        std::lock_guard<std::mutex> lk(chdir_mu);
+        std::lock_guard<std::mutex> lk(g_spawn_chdir_mu);
         char old_cwd[4096]{};
         bool changed = false;
         if (!cwd.empty() && getcwd(old_cwd, sizeof(old_cwd)) != nullptr) {
@@ -503,8 +1008,8 @@ std::vector<ToolSpec> builtin_tool_specs() {
         },
         {
             "edit",
-            "Replace an exact target string in an existing file.",
-            R"JSON({"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence (default false)"}},"required":["path","target","replacement"]})JSON",
+            "Replace an exact target string in an existing file, or apply an atomic batch of non-overlapping edits via 'edits: [{target, replacement}]'. Preserves CRLF line endings.",
+            R"JSON({"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"target":{"type":"string","description":"Exact text to replace (single-hunk mode)"},"replacement":{"type":"string","description":"Replacement text (single-hunk mode)"},"replace_all":{"type":"boolean","description":"Replace every occurrence in single-hunk mode (default false)"},"edits":{"type":"array","description":"Atomic batch of non-overlapping edits validated together against the original file","items":{"type":"object","properties":{"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"}},"required":["target","replacement"]}}},"required":["path"]})JSON",
         },
         {
             "glob",
@@ -523,8 +1028,8 @@ std::vector<ToolSpec> builtin_tool_specs() {
         },
         {
             "shell",
-            "Execute a non-interactive POSIX/bash shell command (PowerShell on Windows) with timeout and optional background mode.",
-            R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"background":{"type":"boolean","description":"Run in background and return a task handle (default false)"}},"required":["command"]})JSON",
+            "Execute a non-interactive POSIX/bash shell command (PowerShell on Windows). Default timeout is 120s (max 3600s); pass 'timeout' (seconds) or 'timeout_ms' (milliseconds). On POSIX, foreground stdout/stderr are file-backed so detached background subshells do not block completion. Set background=true to spawn a managed background daemon task and return its task handle immediately.",
+            R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout":{"type":"number","description":"Timeout in seconds (default 120, max 3600)"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 3600000)"},"background":{"type":"boolean","description":"Run as a managed background daemon task and return a task handle (default false)"}},"required":["command"]})JSON",
         },
         {
             "shell_status",
@@ -554,11 +1059,12 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
 
     if (tool_name == "read" || tool_name == "write" || tool_name == "edit" ||
         tool_name == "glob" || tool_name == "grep") {
-        std::string p = json_get_str(root, "path");
+        std::string p = json_get_str_alias(
+            root, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
         req.target = resolve_workspace_path(workspace_dir, p);
         req.summary = tool_name + " " + req.target;
     } else if (tool_name == "shell") {
-        req.target = json_get_str(root, "command");
+        req.target = json_get_str_alias(root, {"command", "cmd", "script"});
         req.summary = "Run shell command";
         req.details = req.target;
     } else if (tool_name == "web_fetch") {
@@ -608,11 +1114,22 @@ static bool atomic_write_file(const std::string& path,
 }
 
 static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args) {
-    std::string raw_path = json_get_str(args, "path");
-    if (raw_path.empty()) return {"Error: 'path' is required", true, "", "allow"};
+    std::string raw_path = json_get_str_alias(
+        args, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
+    if (raw_path.empty()) {
+        return {format_missing_args_error(
+                    "read", args,
+                    {{"path", "required file path"},
+                     {"offset", "1-based start line, default 1"},
+                     {"limit", "max lines, default 400"},
+                     {"outline", "bool, return declaration outline"},
+                     {"symbol", "declaration name to extract"}},
+                    {"path"}),
+                true, "", "allow"};
+    }
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
-    int64_t offset = json_get_i64(args, "offset", 1);
-    int64_t limit = json_get_i64(args, "limit", 400);
+    int64_t offset = json_get_i64_alias(args, {"offset", "start_line", "line"}, 1);
+    int64_t limit = json_get_i64_alias(args, {"limit", "lines", "max_lines"}, 400);
     bool outline = json_get_bool(args, "outline", false);
     std::string symbol = json_get_str(args, "symbol");
     if (offset < 1) offset = 1;
@@ -688,10 +1205,26 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
 }
 
 static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* args) {
-    std::string raw_path = json_get_str(args, "path");
-    if (raw_path.empty()) return {"Error: 'path' is required", true, "", "allow"};
+    std::string raw_path = json_get_str_alias(
+        args, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
+    bool has_content = json_has_str_alias(args, {"content", "contents", "text", "data"});
+    std::string content = json_get_str_alias(args, {"content", "contents", "text", "data"});
+    if (raw_path.empty() || !has_content) {
+        auto expected = std::initializer_list<std::pair<const char*, const char*>>{
+            {"path", "required target file path"},
+            {"content", "required full file contents"}};
+        if (raw_path.empty() && !has_content) {
+            return {format_missing_args_error("write", args, expected, {"path", "content"}),
+                    true, "", "allow"};
+        }
+        if (raw_path.empty()) {
+            return {format_missing_args_error("write", args, expected, {"path"}),
+                    true, "", "allow"};
+        }
+        return {format_missing_args_error("write", args, expected, {"content"}),
+                true, "", "allow"};
+    }
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
-    std::string content = json_get_str(args, "content");
 
     // Write-before-read guard protects against accidentally clobbering unread/stale files.
     if (rt.read_ledger) {
@@ -732,48 +1265,224 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
 }
 
 static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args) {
-    std::string raw_path = json_get_str(args, "path");
-    std::string target = json_get_str(args, "target");
-    std::string replacement = json_get_str(args, "replacement");
+    const std::initializer_list<std::pair<const char*, const char*>> expected_params = {
+        {"path", "required file path"},
+        {"target", "exact text to replace (single-hunk mode)"},
+        {"replacement", "replacement text (single-hunk mode)"},
+        {"replace_all", "bool, replace all occurrences (default false)"},
+        {"edits", "array of {target, replacement} for atomic batch edit"}};
+
+    std::string raw_path = json_get_str_alias(
+        args, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
+    if (raw_path.empty()) {
+        return {format_missing_args_error("edit", args, expected_params, {"path"}),
+                true, "", "allow"};
+    }
+
+    yyjson_val* edits_val = yyjson_obj_get(args, "edits");
+    bool has_edits_field = (edits_val != nullptr && !yyjson_is_null(edits_val));
+    std::string target_raw =
+        json_get_str_alias(args, {"target", "old_string", "oldText", "old_str", "old"});
+    bool has_repl =
+        json_has_str_alias(args, {"replacement", "new_string", "newText", "new_str", "new"});
+    std::string replacement_raw =
+        json_get_str_alias(args, {"replacement", "new_string", "newText", "new_str", "new"});
     bool replace_all = json_get_bool(args, "replace_all", false);
 
-    if (raw_path.empty() || target.empty()) {
-        return {"Error: 'path' and non-empty 'target' are required", true, "", "allow"};
+    if (!has_edits_field) {
+        bool has_target = !target_raw.empty();
+        if (!has_target && !has_repl) {
+            return {format_missing_args_error("edit", args, expected_params,
+                                              {"target", "replacement"}),
+                    true, "", "allow"};
+        }
+        if (!has_target) {
+            return {format_missing_args_error("edit", args, expected_params, {"target"}),
+                    true, "", "allow"};
+        }
+        if (!has_repl) {
+            return {format_missing_args_error("edit", args, expected_params, {"replacement"}),
+                    true, "", "allow"};
+        }
+    } else if (!target_raw.empty()) {
+        return {"Error: provide either 'edits' (batch mode) or 'target'/'replacement' (single-hunk mode), not both. No edit was applied; the file is unchanged.",
+                true, "", "allow"};
     }
+
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
     auto orig_res = OverlayFS::read_raw_file(path);
     if (!orig_res.ok()) return {"Error: " + orig_res.error->message, true, "", "allow"};
     const std::string& orig = *orig_res.value;
+    bool orig_is_crlf = (orig.find("\r\n") != std::string::npos);
+    std::string orig_lf = orig_is_crlf ? normalize_to_lf(orig) : orig;
 
-    size_t first = orig.find(target);
-    if (first == std::string::npos) {
-        return {"Error: target string not found in " + raw_path, true, "", "allow"};
-    }
-
-    std::string updated;
+    std::string updated_lf;
     size_t count = 0;
-    if (replace_all) {
-        size_t pos = 0;
-        while (true) {
-            size_t found = orig.find(target, pos);
-            if (found == std::string::npos) {
-                updated.append(orig, pos, std::string::npos);
-                break;
-            }
-            updated.append(orig, pos, found - pos);
-            updated.append(replacement);
-            pos = found + target.size();
-            ++count;
-        }
-    } else {
-        if (orig.find(target, first + target.size()) != std::string::npos) {
-            return {"Error: target string appears multiple times in " + raw_path +
-                        "; provide more surrounding context or set replace_all=true",
+    bool batch_mode = false;
+
+    if (has_edits_field) {
+        batch_mode = true;
+        if (!yyjson_is_arr(edits_val) || yyjson_arr_size(edits_val) == 0) {
+            return {"Error: 'edits' must be a non-empty array of {target, replacement} objects. No edit was applied; the file is unchanged.",
                     true, "", "allow"};
         }
-        updated = orig.substr(0, first) + replacement + orig.substr(first + target.size());
-        count = 1;
+
+        struct PlannedEdit {
+            size_t index = 0;
+            size_t start = 0;
+            size_t end = 0;
+            std::string replacement_lf;
+        };
+        std::vector<PlannedEdit> planned;
+        std::vector<std::string> errors;
+        size_t n = yyjson_arr_size(edits_val);
+        planned.reserve(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            yyjson_val* item = yyjson_arr_get(edits_val, i);
+            std::string prefix = "edits[" + std::to_string(i) + "]: ";
+            if (!yyjson_is_obj(item)) {
+                errors.push_back(prefix + "must be an object with 'target' and 'replacement'");
+                continue;
+            }
+            std::string t_raw =
+                json_get_str_alias(item, {"target", "old_string", "oldText", "old_str", "old"});
+            bool item_has_repl =
+                json_has_str_alias(item, {"replacement", "new_string", "newText", "new_str", "new"});
+            std::string r_raw =
+                json_get_str_alias(item, {"replacement", "new_string", "newText", "new_str", "new"});
+            if (t_raw.empty()) {
+                errors.push_back(prefix + "'target' must be non-empty");
+                continue;
+            }
+            if (!item_has_repl) {
+                errors.push_back(prefix + "'replacement' is required");
+                continue;
+            }
+            std::string t_lf = normalize_to_lf(t_raw);
+            std::string r_lf = normalize_to_lf(r_raw);
+            if (t_lf.empty()) {
+                errors.push_back(prefix + "'target' must be non-empty");
+                continue;
+            }
+            if (t_lf == r_lf) {
+                errors.push_back(prefix + "no-op edit ('target' and 'replacement' are identical)");
+                continue;
+            }
+            size_t first = orig_lf.find(t_lf);
+            if (first == std::string::npos) {
+                std::string msg = prefix + "target string not found in " + raw_path;
+                std::string hint = find_closest_match_hint(orig_lf, t_lf);
+                if (!hint.empty()) msg += "\n" + hint;
+                errors.push_back(std::move(msg));
+                continue;
+            }
+            if (orig_lf.find(t_lf, first + 1) != std::string::npos) {
+                size_t occ = 0;
+                size_t pos = 0;
+                while (true) {
+                    size_t f = orig_lf.find(t_lf, pos);
+                    if (f == std::string::npos) break;
+                    ++occ;
+                    pos = f + 1;
+                }
+                errors.push_back(prefix + "target string appears multiple times (" +
+                                 std::to_string(occ) + " occurrences) in " + raw_path +
+                                 "; provide more surrounding context");
+                continue;
+            }
+            planned.push_back(PlannedEdit{i, first, first + t_lf.size(), std::move(r_lf)});
+        }
+
+        std::sort(planned.begin(), planned.end(), [](const PlannedEdit& a, const PlannedEdit& b) {
+            if (a.start != b.start) return a.start < b.start;
+            if (a.end != b.end) return a.end < b.end;
+            return a.index < b.index;
+        });
+        size_t max_end = 0;
+        size_t max_end_idx = 0;
+        for (size_t k = 0; k < planned.size(); ++k) {
+            if (k > 0 && planned[k].start < max_end) {
+                errors.push_back("edits[" + std::to_string(max_end_idx) +
+                                 "] and edits[" + std::to_string(planned[k].index) +
+                                 "]: overlapping target spans");
+            }
+            if (k == 0 || planned[k].end > max_end) {
+                max_end = planned[k].end;
+                max_end_idx = planned[k].index;
+            }
+        }
+
+        if (!errors.empty()) {
+            std::string err =
+                "Error: edit failed; no edit was applied and the file is unchanged.\n";
+            for (const auto& e : errors) {
+                err += "- " + e + "\n";
+            }
+            return {std::move(err), true, "", "allow"};
+        }
+
+        updated_lf.reserve(orig_lf.size());
+        size_t cursor = 0;
+        for (const auto& pe : planned) {
+            updated_lf.append(orig_lf, cursor, pe.start - cursor);
+            updated_lf.append(pe.replacement_lf);
+            cursor = pe.end;
+        }
+        updated_lf.append(orig_lf, cursor, std::string::npos);
+        count = planned.size();
+    } else {
+        std::string target_lf = normalize_to_lf(target_raw);
+        std::string replacement_lf = normalize_to_lf(replacement_raw);
+        if (target_lf == replacement_lf) {
+            return {"Error: no-op edit ('target' and 'replacement' are identical). No edit was applied; the file is unchanged.",
+                    true, "", "allow"};
+        }
+
+        size_t first = orig_lf.find(target_lf);
+        if (first == std::string::npos) {
+            std::string msg = "Error: target string not found in " + raw_path + ".";
+            std::string hint = find_closest_match_hint(orig_lf, target_lf);
+            if (!hint.empty()) msg += "\n" + hint;
+            msg += "\nNo edit was applied; the file is unchanged.";
+            return {std::move(msg), true, "", "allow"};
+        }
+
+        if (replace_all) {
+            size_t pos = 0;
+            while (true) {
+                size_t found = orig_lf.find(target_lf, pos);
+                if (found == std::string::npos) {
+                    updated_lf.append(orig_lf, pos, std::string::npos);
+                    break;
+                }
+                updated_lf.append(orig_lf, pos, found - pos);
+                updated_lf.append(replacement_lf);
+                pos = found + target_lf.size();
+                ++count;
+            }
+        } else {
+            if (orig_lf.find(target_lf, first + 1) != std::string::npos) {
+                size_t occ = 0;
+                size_t pos = 0;
+                while (true) {
+                    size_t f = orig_lf.find(target_lf, pos);
+                    if (f == std::string::npos) break;
+                    ++occ;
+                    pos = f + 1;
+                }
+                return {"Error: target string appears multiple times (" + std::to_string(occ) +
+                            " occurrences) in " + raw_path +
+                            "; provide more surrounding context or set replace_all=true. No edit was applied; the file is unchanged.",
+                        true, "", "allow"};
+            }
+            updated_lf =
+                orig_lf.substr(0, first) + replacement_lf + orig_lf.substr(first + target_lf.size());
+            count = 1;
+        }
     }
+
+    std::string updated = orig_is_crlf ? lf_to_crlf(updated_lf) : std::move(updated_lf);
 
     std::string werr;
     if (!atomic_write_file(path, updated, werr)) {
@@ -785,7 +1494,10 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
     }
 
     std::string diff = make_simple_diff(raw_path, orig, updated);
-    std::string msg = "Replaced " + std::to_string(count) + " occurrence(s) in " + raw_path + "\n" + diff;
+    std::string msg =
+        (batch_mode ? ("Applied " + std::to_string(count) + " edit(s) in ")
+                    : ("Replaced " + std::to_string(count) + " occurrence(s) in ")) +
+        raw_path + "\n" + diff;
     if (rt.syntax_checker && rt.enable_feedback) {
         std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path);
         if (!note.empty()) {
@@ -798,8 +1510,17 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
 
 static ToolExecutionResult run_glob_tool(const ToolRuntime& rt, yyjson_val* args) {
     std::string pattern = json_get_str(args, "pattern");
-    if (pattern.empty()) return {"Error: 'pattern' is required", true, "", "allow"};
-    std::string base = resolve_workspace_path(rt.workspace_dir, json_get_str(args, "path"));
+    if (pattern.empty()) {
+        return {format_missing_args_error("glob", args,
+                                          {{"pattern", "required glob pattern"},
+                                           {"path", "optional root directory"}},
+                                          {"pattern"}),
+                true, "", "allow"};
+    }
+    std::string base = resolve_workspace_path(
+        rt.workspace_dir,
+        json_get_str_alias(args,
+                           {"path", "file_path", "filePath", "filename", "file", "absolute_path"}));
     auto ignore = load_gitignore_patterns(base);
 
     std::vector<std::string> files;
@@ -823,8 +1544,21 @@ static ToolExecutionResult run_glob_tool(const ToolRuntime& rt, yyjson_val* args
 
 static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args) {
     std::string pattern = json_get_str(args, "pattern");
-    if (pattern.empty()) return {"Error: 'pattern' is required", true, "", "allow"};
-    std::string base = resolve_workspace_path(rt.workspace_dir, json_get_str(args, "path"));
+    if (pattern.empty()) {
+        return {format_missing_args_error("grep", args,
+                                          {{"pattern", "required search pattern"},
+                                           {"path", "optional directory or file path"},
+                                           {"glob", "optional file glob filter"},
+                                           {"regex", "bool, POSIX extended regex"},
+                                           {"ignore_case", "bool, case-insensitive"},
+                                           {"max_results", "int, default 100"}},
+                                          {"pattern"}),
+                true, "", "allow"};
+    }
+    std::string base = resolve_workspace_path(
+        rt.workspace_dir,
+        json_get_str_alias(args,
+                           {"path", "file_path", "filePath", "filename", "file", "absolute_path"}));
     std::string file_glob = json_get_str(args, "glob");
     bool use_regex = json_get_bool(args, "regex", false);
     bool ignore_case = json_get_bool(args, "ignore_case", false);
@@ -1021,12 +1755,30 @@ static ToolExecutionResult run_web_fetch_tool(const ToolRuntime& rt, yyjson_val*
 }
 
 static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* args) {
-    std::string command = json_get_str(args, "command");
-    if (command.empty()) return {"Error: 'command' is required", true, "", "allow"};
+    std::string command = json_get_str_alias(args, {"command", "cmd", "script"});
+    if (command.empty()) {
+        return {format_missing_args_error(
+                    "shell", args,
+                    {{"command", "required shell command"},
+                     {"cwd", "optional working directory"},
+                     {"timeout", "timeout in seconds (default 120, max 3600)"},
+                     {"timeout_ms", "timeout in milliseconds (default 120000, max 3600000)"},
+                     {"background", "bool, run as background task"}},
+                    {"command"}),
+                true, "", "allow"};
+    }
     std::string cwd = resolve_workspace_path(rt.workspace_dir, json_get_str(args, "cwd"));
-    int64_t timeout_ms = json_get_i64(args, "timeout_ms", 30000);
+    int64_t def_timeout_ms = (rt.default_shell_timeout_ms > 0) ? rt.default_shell_timeout_ms : 120000;
+    if (def_timeout_ms < 500) def_timeout_ms = 500;
+    if (def_timeout_ms > 3600000) def_timeout_ms = 3600000;
+    std::string timeout_err;
+    int64_t timeout_ms = json_get_timeout_ms(args, def_timeout_ms, &timeout_err);
+    if (!timeout_err.empty()) {
+        return {std::move(timeout_err), true, "", "allow"};
+    }
     if (timeout_ms < 500) timeout_ms = 500;
-    if (timeout_ms > 600000) timeout_ms = 600000;
+    if (timeout_ms > 3600000) timeout_ms = 3600000;
+
     bool background = json_get_bool(args, "background", false);
     bool use_sandbox = rt.permissions && rt.permissions->sandbox_enabled();
 
@@ -1039,6 +1791,78 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         return {"Started background shell task: " + *id.value, false, "", "allow"};
     }
 
+    auto format_shell_result = [&](int code,
+                                   bool was_timeout,
+                                   int64_t elapsed_ms,
+                                   const std::string& raw_output,
+                                   const std::string& raw_log_path,
+                                   uint64_t raw_file_size,
+                                   bool raw_truncated) -> ToolExecutionResult {
+        std::string cleaned = clean_terminal_output(raw_output);
+        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 32768);
+        if (raw_truncated && !raw_log_path.empty() &&
+            shaped.find(raw_log_path) == std::string::npos) {
+            shaped += "\n(full raw output: " + raw_log_path + ", " +
+                      std::to_string(raw_file_size) + " bytes)";
+        }
+        std::string elapsed_note = format_elapsed_suffix(elapsed_ms);
+        if (was_timeout) {
+            return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms" +
+                        elapsed_note +
+                        "\nIf the command needs longer, re-run with a larger timeout (seconds) or timeout_ms, or set background=true.\n" +
+                        shaped,
+                    true, "", "allow"};
+        }
+        return {"exit_code: " + std::to_string(code) + elapsed_note + "\n" + shaped,
+                code != 0, "", "allow"};
+    };
+
+    // POSIX: file-backed stdout/stderr + dedicated process group + graceful timeout escalation.
+    if (!is_windows_host()) {
+        std::string out_path = make_shell_output_path(rt, generate_id("sh"));
+        (void)ensure_parent_dirs(out_path);
+        auto sp = spawn_shell_process_to_file(command, cwd, use_sandbox, out_path);
+        if (!sp.ok()) {
+            std::remove(out_path.c_str());
+            return {"Error: " + sp.error->message, true, "", "allow"};
+        }
+
+        pid_t pid = *sp.value;
+        int64_t t_start = unix_now_ms();
+        int64_t deadline = t_start + timeout_ms;
+        bool timed_out = false;
+        int status = 0;
+
+        while (true) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            int64_t rem = deadline - unix_now_ms();
+            if (rem <= 0) {
+                timed_out = true;
+                status = stop_foreground_pgid(pid);
+                break;
+            }
+            int sleep_ms = static_cast<int>(rem > 35 ? 35 : rem);
+            usleep(static_cast<unsigned int>(sleep_ms * 1000));
+        }
+
+        int64_t elapsed_ms = unix_now_ms() - t_start;
+        int code = WIFEXITED(status) ? WEXITSTATUS(status)
+                                     : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+
+        BoundedFileRead bfr = read_file_bounded(out_path, 524288, 262144, 262144);
+        if (!bfr.truncated) {
+            std::remove(out_path.c_str());
+        }
+        return format_shell_result(code, timed_out, elapsed_ms, bfr.content, out_path,
+                                   bfr.file_size, bfr.truncated);
+    }
+
+    // Windows: pipe-based spawn path.
     auto sp = spawn_shell_process(command, cwd, use_sandbox);
     if (!sp.ok()) return {"Error: " + sp.error->message, true, "", "allow"};
 
@@ -1047,21 +1871,11 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-    int64_t deadline = unix_now_ms() + timeout_ms;
+    int64_t t_start = unix_now_ms();
+    int64_t deadline = t_start + timeout_ms;
     bool timed_out = false;
     std::string output;
     char buf[4096];
-
-    auto finish_shell_out = [&](int code, bool was_timeout) -> ToolExecutionResult {
-        std::string cleaned = clean_terminal_output(output);
-        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 32768);
-        if (was_timeout) {
-            return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms\n" +
-                        shaped,
-                    true, "", "allow"};
-        }
-        return {"exit_code: " + std::to_string(code) + "\n" + shaped, code != 0, "", "allow"};
-    };
 
     while (true) {
         int64_t rem = deadline - unix_now_ms();
@@ -1085,10 +1899,8 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                 break;
             }
         } else if (prc == 0) {
-            // Check if process already exited.
             int status = 0;
             if (waitpid(pid, &status, WNOHANG) == pid) {
-                // Drain remaining bytes.
                 while (true) {
                     ssize_t n = read(fd, buf, sizeof(buf));
                     if (n > 0) {
@@ -1098,9 +1910,10 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                     }
                 }
                 close(fd);
+                int64_t elapsed_ms = unix_now_ms() - t_start;
                 int code = WIFEXITED(status) ? WEXITSTATUS(status)
                                              : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
-                return finish_shell_out(code, false);
+                return format_shell_result(code, false, elapsed_ms, output, "", 0, false);
             }
         }
     }
@@ -1108,10 +1921,11 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     close(fd);
     int status = 0;
     waitpid(pid, &status, 0);
+    int64_t elapsed_ms = unix_now_ms() - t_start;
     int code = WIFEXITED(status) ? WEXITSTATUS(status)
                                  : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 
-    return finish_shell_out(code, timed_out);
+    return format_shell_result(code, timed_out, elapsed_ms, output, "", 0, false);
 }
 
 ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,

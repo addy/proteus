@@ -22,6 +22,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
+
 extern char** environ;
 
 namespace proteus {
@@ -558,26 +562,188 @@ std::string fold_tool_output_text(std::string_view body, std::string_view header
     return (out.size() * 2 <= body.size()) ? out : "";
 }
 
-FoldResult fold_aged_tool_results(std::vector<Message>& messages,
-                                  bool cache_cold,
-                                  int turns_since_last_fold,
-                                  int total_requests,
-                                  size_t keep_recent,
-                                  int64_t min_context_tokens) {
-    FoldResult res;
-    if (keep_recent == 0) keep_recent = 1;
-
-    // Gate on real context pressure so active investigations never suffer mid-turn amnesia
-    // or needless prefix-cache invalidation when context utilization is still low.
+int64_t estimate_messages_tokens(const std::vector<Message>& messages) {
     int64_t est_bytes = 0;
     for (const auto& m : messages) {
         est_bytes += static_cast<int64_t>(m.text.size() + m.thinking.size());
         for (const auto& tc : m.tool_calls) est_bytes += static_cast<int64_t>(tc.args_json.size());
         for (const auto& tr : m.tool_results) est_bytes += static_cast<int64_t>(tr.content.size());
     }
-    int64_t est_tokens = est_bytes / 4;
+    return est_bytes / 4;
+}
+
+static std::string normalize_crlf_to_lf(std::string_view s) {
+    if (s.find('\r') == std::string_view::npos) return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+static std::string collapse_ws_key(std::string_view line) {
+    std::string out;
+    out.reserve(line.size());
+    bool in_ws = true;  // trims leading whitespace
+    for (char c : line) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isspace(uc)) {
+            if (!in_ws && !out.empty()) {
+                out.push_back(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push_back(c);
+            in_ws = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::string find_closest_match_hint(std::string_view file_content,
+                                    std::string_view target,
+                                    size_t max_lines) {
+    std::string file_lf = normalize_crlf_to_lf(file_content);
+    std::string target_lf = normalize_crlf_to_lf(target);
+    if (!target_lf.empty() && target_lf.back() == '\n') target_lf.pop_back();
+
+    auto file_lines = split_lines_sv(file_lf);
+    auto want_lines = split_lines_sv(target_lf);
+    if (file_lines.empty() || want_lines.empty()) return "";
+
+    std::vector<std::string> keys;
+    keys.reserve(want_lines.size());
+    for (auto wl : want_lines) keys.push_back(collapse_ws_key(wl));
+
+    size_t anchor = keys.size();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i].size() >= 3) {
+            anchor = i;
+            break;
+        }
+    }
+    if (anchor == keys.size()) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (!keys[i].empty()) {
+                anchor = i;
+                break;
+            }
+        }
+    }
+    if (anchor == keys.size()) return "";
+
+    std::vector<std::string> file_keys;
+    file_keys.reserve(file_lines.size());
+    for (auto fl : file_lines) file_keys.push_back(collapse_ws_key(fl));
+
+    bool has_best = false;
+    size_t best_start = 0;
+    size_t best_score = 0;
+
+    for (size_t i = 0; i < file_keys.size(); ++i) {
+        if (file_keys[i] != keys[anchor]) continue;
+        size_t start = (i >= anchor) ? (i - anchor) : 0;
+        size_t score = 0;
+        for (size_t j = 0; j < keys.size(); ++j) {
+            if (start + j < file_keys.size() && file_keys[start + j] == keys[j]) {
+                ++score;
+            }
+        }
+        if (!has_best || score > best_score) {
+            has_best = true;
+            best_start = start;
+            best_score = score;
+        }
+    }
+
+    if (!has_best) {
+        std::string needle = keys[anchor].substr(0, std::min<size_t>(keys[anchor].size(), 40));
+        if (needle.empty()) return "";
+        for (size_t i = 0; i < file_keys.size(); ++i) {
+            if (file_keys[i].find(needle) != std::string::npos) {
+                has_best = true;
+                best_start = (i >= anchor) ? (i - anchor) : 0;
+                best_score = 0;
+                break;
+            }
+        }
+    }
+    if (!has_best) return "";
+
+    size_t span = std::min(std::max<size_t>(want_lines.size(), 3), max_lines);
+    size_t from = best_start;
+    size_t to = std::min(file_lines.size(), from + span);
+    if (from >= to) return "";
+
+    size_t width = std::to_string(to).size();
+    std::string out;
+    if (best_score == keys.size() && best_score > 0) {
+        out += "The same lines exist with different indentation or spacing, lines ";
+    } else {
+        out += "Closest lines (" + std::to_string(best_score) + "/" + std::to_string(keys.size()) +
+               " match ignoring whitespace), lines ";
+    }
+    out += std::to_string(from + 1) + "-" + std::to_string(to) + " (tabs shown as →):\n";
+
+    char lbuf[32];
+    for (size_t idx = from; idx < to; ++idx) {
+        std::snprintf(lbuf, sizeof(lbuf), "%*zu| ", static_cast<int>(width), idx + 1);
+        out += lbuf;
+        for (char c : file_lines[idx]) {
+            if (c == '\t') out += "→\t";
+            else out.push_back(c);
+        }
+        if (idx + 1 < to) out.push_back('\n');
+    }
+    return out;
+}
+
+static std::string spill_text_to_dir(std::string_view text,
+                                     const std::string& spill_dir,
+                                     std::string_view prefix) {
+    if (spill_dir.empty()) return "";
+    (void)ensure_dir_recursive(spill_dir);
+    chmod(spill_dir.c_str(), 0700);
+    std::string fname = generate_id(prefix.empty() ? "pruned" : prefix) + ".log";
+    std::string full = join_path(spill_dir, fname);
+    FILE* f = std::fopen(full.c_str(), "wb");
+    if (!f) return "";
+    size_t w = std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+    if (w != text.size()) {
+        std::remove(full.c_str());
+        return "";
+    }
+    chmod(full.c_str(), 0600);
+    return full;
+}
+
+FoldResult fold_aged_tool_results(std::vector<Message>& messages,
+                                  bool cache_cold,
+                                  int turns_since_last_fold,
+                                  int total_requests,
+                                  size_t keep_recent,
+                                  int64_t min_context_tokens,
+                                  const std::string& spill_dir,
+                                  int64_t* next_prune_at_tokens,
+                                  int64_t step_tokens) {
+    FoldResult res;
+    if (keep_recent == 0) keep_recent = 1;
+
+    // Gate on real context pressure so active investigations never suffer mid-turn amnesia
+    // or needless prefix-cache invalidation when context utilization is still low.
+    int64_t est_tokens = estimate_messages_tokens(messages);
     int64_t threshold = cache_cold ? (min_context_tokens * 3 / 4) : min_context_tokens;
-    if (est_tokens < threshold) return res;
+    if (next_prune_at_tokens != nullptr) {
+        if (*next_prune_at_tokens <= 0) *next_prune_at_tokens = min_context_tokens;
+        int64_t step_gate = cache_cold ? (*next_prune_at_tokens * 3 / 4) : *next_prune_at_tokens;
+        if (est_tokens < step_gate) return res;
+    } else if (est_tokens < threshold) {
+        return res;
+    }
 
     // Keep the last `keep_recent` tool messages completely untouched.
     std::vector<size_t> tool_msg_indices;
@@ -591,6 +757,9 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
         size_t msg_idx = 0;
         size_t tr_idx = 0;
         std::string replacement;
+        std::string header_base;
+        bool is_read_fallback = false;
+        size_t orig_size = 0;
         int64_t saved_tokens = 0;
     };
     std::vector<Candidate> cands;
@@ -604,19 +773,22 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
             if (tr.content.size() < 1000) continue;
             if (tr.content.starts_with("[Folded ")) continue;
 
-            std::string folded = fold_tool_output_text(
-                tr.content,
-                "[Folded earlier " + tr.tool_name + " output (" +
-                    std::to_string(tr.content.size()) + " bytes)]");
+            std::string hdr_base = "[Folded earlier " + tr.tool_name + " output (" +
+                                   std::to_string(tr.content.size()) + " bytes)";
+            std::string folded = fold_tool_output_text(tr.content, hdr_base + "]");
+            bool is_read_fb = false;
             if (folded.empty() && tr.tool_name == "read") {
-                folded = "[Folded earlier read result (" + std::to_string(tr.content.size()) +
-                         " bytes); call `read` again if you need this file's contents]";
+                is_read_fb = true;
+                hdr_base = "[Folded earlier read result (" + std::to_string(tr.content.size()) +
+                           " bytes)";
+                folded = hdr_base + "; call `read` again if you need this file's contents]";
             }
             if (!folded.empty() && folded.size() + 200 < tr.content.size()) {
                 int64_t saved = static_cast<int64_t>((tr.content.size() - folded.size()) / 4);
                 total_saved += saved;
                 if (mi < first_msg) first_msg = mi;
-                cands.push_back(Candidate{mi, ti, std::move(folded), saved});
+                cands.push_back(Candidate{mi, ti, std::move(folded), std::move(hdr_base),
+                                          is_read_fb, tr.content.size(), saved});
             }
         }
     }
@@ -624,7 +796,7 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     if (cands.empty()) return res;
     if (total_saved < 2500) return res;
 
-    if (!cache_cold) {
+    if (!cache_cold && next_prune_at_tokens == nullptr) {
         if (cands.size() < 12 || total_saved < 10000 || turns_since_last_fold < 18) {
             return res;
         }
@@ -645,7 +817,24 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     }
 
     for (auto& c : cands) {
-        messages[c.msg_idx].tool_results[c.tr_idx].content = std::move(c.replacement);
+        auto& content = messages[c.msg_idx].tool_results[c.tr_idx].content;
+        if (!spill_dir.empty()) {
+            std::string saved_path = spill_text_to_dir(content, spill_dir, "pruned");
+            if (!saved_path.empty()) {
+                std::string old_hdr = c.header_base + (c.is_read_fallback ? "; " : "]");
+                std::string new_hdr = c.header_base + "; full output saved to " + saved_path +
+                                      (c.is_read_fallback ? "; " : "]");
+                if (c.replacement.starts_with(old_hdr)) {
+                    c.replacement.replace(0, old_hdr.size(), new_hdr);
+                }
+            }
+        }
+        content = std::move(c.replacement);
+    }
+    if (next_prune_at_tokens != nullptr) {
+        int64_t post_est = estimate_messages_tokens(messages);
+        int64_t eff_step = step_tokens > 0 ? step_tokens : 60000;
+        *next_prune_at_tokens = std::max(min_context_tokens, post_est + eff_step);
     }
     res.folded_count = cands.size();
     res.tokens_saved = total_saved;
@@ -758,9 +947,17 @@ FileStamp stat_file_stamp(const std::string& abs_path) {
     fs.valid = true;
     fs.size = static_cast<int64_t>(st.st_size);
     fs.mtime_sec = static_cast<int64_t>(st.st_mtime);
+#ifdef __COSMOPOLITAN__
+    if (!IsWindows()) {
+        fs.ctime_sec = static_cast<int64_t>(st.st_ctime);
+        fs.ino = static_cast<uint64_t>(st.st_ino);
+        fs.dev = static_cast<uint64_t>(st.st_dev);
+    }
+#else
     fs.ctime_sec = static_cast<int64_t>(st.st_ctime);
     fs.ino = static_cast<uint64_t>(st.st_ino);
     fs.dev = static_cast<uint64_t>(st.st_dev);
+#endif
     return fs;
 }
 
@@ -889,6 +1086,13 @@ std::vector<std::string> ReadLedger::detect_stale_reads() {
         if (!e.stamp.valid) continue;
         FileStamp cur = stat_file_stamp(path);
         if (!cur.valid || cur != e.stamp) {
+            if (cur.valid && cur.size == e.stamp.size && cur.size <= 2 * 1024 * 1024) {
+                auto raw = OverlayFS::read_raw_file(path);
+                if (raw.ok() && sha256_hex(*raw.value) == e.sha256) {
+                    e.stamp = cur;
+                    continue;
+                }
+            }
             if (cur != e.reported_stale_stamp) {
                 e.reported_stale_stamp = cur;
                 e.full_read = false;
@@ -897,6 +1101,11 @@ std::vector<std::string> ReadLedger::detect_stale_reads() {
         }
     }
     return stale;
+}
+
+void ReadLedger::forget(const std::string& abs_path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    entries_.erase(abs_path);
 }
 
 void ReadLedger::on_compact() {

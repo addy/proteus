@@ -64,6 +64,15 @@ std::string format_tokens(int64_t n) {
     return buf;
 }
 
+int cache_hit_percent(int64_t cache_read, int64_t tokens_in) {
+    if (cache_read <= 0 || tokens_in <= 0) return 0;
+    double pct = (static_cast<double>(cache_read) * 100.0) / static_cast<double>(tokens_in);
+    int p = static_cast<int>(pct + 0.5);
+    if (p < 0) return 0;
+    if (p > 100) return 100;
+    return p;
+}
+
 std::string summarize_tool_args(const std::string& tool_name, const std::string& args_json) {
     yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
     if (!d) return args_json;
@@ -516,7 +525,12 @@ int TuiApp::run() {
         (void)term_.poll_events(wait_ms, events);
         for (const auto& ev : events) {
             if (ev.kind == InputEvent::Kind::Resize) {
-                term_.query_cell_pixels(kitty_cell_px_w_, kitty_cell_px_h_);
+                int cw = 0, ch = 0;
+                term_.query_cell_pixels(cw, ch);
+                if (cw > 0 && ch > 0) {
+                    kitty_cell_px_w_ = cw;
+                    kitty_cell_px_h_ = ch;
+                }
                 kitty_placed_rect_ = Rect{};  // re-place Kitty logo after resize
             }
             dirty_frame_ = true;
@@ -717,6 +731,7 @@ void TuiApp::start_turn_worker(std::string prompt) {
             ev.kind = UiEvent::Kind::TurnDone;
             ev.tokens_in = res.value->total_input_tokens;
             ev.tokens_out = res.value->total_output_tokens;
+            ev.tokens_cache_read = res.value->total_cache_read_tokens;
             push_ui_event(std::move(ev));
         } else {
             UiEvent ev;
@@ -935,11 +950,13 @@ void TuiApp::drain_ui_events() {
             case UiEvent::Kind::UsageDelta:
                 total_tokens_in_ += ev.tokens_in;
                 total_tokens_out_ += ev.tokens_out;
+                total_tokens_cache_read_ += ev.tokens_cache_read;
                 break;
             case UiEvent::Kind::TurnDone:
                 for (auto& it : items_) it.running = false;
                 total_tokens_in_ += ev.tokens_in;
                 total_tokens_out_ += ev.tokens_out;
+                total_tokens_cache_read_ += ev.tokens_cache_read;
                 busy_.store(false);
                 transient_status_.clear();
                 steer_requested_ = false;
@@ -1618,6 +1635,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             } else {
                 total_tokens_in_ = 0;
                 total_tokens_out_ = 0;
+                total_tokens_cache_read_ = 0;
                 sync_from_session();
                 add_notice("Started new session " + ctx_.agent->session_id());
             }
@@ -2794,7 +2812,20 @@ void TuiApp::draw_header(CellBuffer& buf, Rect r) {
         right += std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " ";
     }
     if (total_tokens_in_ > 0 || total_tokens_out_ > 0) {
-        right += "↑" + format_tokens(total_tokens_in_) + " ↓" + format_tokens(total_tokens_out_) + "  ";
+        std::string tok_in = "↑" + format_tokens(total_tokens_in_);
+        std::string tok_out = " ↓" + format_tokens(total_tokens_out_) + "  ";
+        std::string cache_part;
+        if (total_tokens_cache_read_ > 0 && total_tokens_in_ > 0) {
+            cache_part = " (" +
+                         std::to_string(cache_hit_percent(total_tokens_cache_read_, total_tokens_in_)) +
+                         "% cache)";
+        }
+        std::string with_cache = right + tok_in + cache_part + tok_out + "^P cmds  ^B sidebar";
+        if (!cache_part.empty() && r.w - display_width(with_cache) - 1 > x + 1) {
+            right += tok_in + cache_part + tok_out;
+        } else {
+            right += tok_in + tok_out;
+        }
     }
     right += "^P cmds  ^B sidebar";
 
@@ -3111,20 +3142,20 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
             // working identically in both default terminal themes (dark/light) and Truecolor themes.
             CellStyle crease = make_style(theme_.fg, theme_.muted, kAttrReverse);
             int ix = x;
-            // 8x6 origami folded-ribbon "P" matching assets/brand/svg/proteus-icon-dark.svg
-            // Row 0: 45° top-left bevel, vertical top fold crease, arched top bar
-            buf.put_text(ix + 0, y + 0, 2, "◢█", ribbon);
+            // 8x6 folded-ribbon "P" using only Unicode Block Elements (U+2580–U+259F)
+            // so terminals like Windows Terminal render crisp cell-aligned edges with no font fallback.
+            // Row 0: top-left bevel, vertical top fold crease, rounded top bar
+            buf.put_text(ix + 0, y + 0, 2, "▗█", ribbon);
             buf.put_text(ix + 2, y + 0, 1, "▎", crease);
-            buf.put_text(ix + 3, y + 0, 4, "███◣", ribbon);
-            // Row 1: slender 2-col stem, wide 4-col open counter, curved inner & outer right arch
+            buf.put_text(ix + 3, y + 0, 5, "████▖", ribbon);
+            // Row 1: slender 2-col stem, open counter, rounded inner & outer right arch
             buf.put_text(ix + 0, y + 1, 2, "██", ribbon);
-            buf.put_text(ix + 5, y + 1, 3, "◥█◣", ribbon);
+            buf.put_text(ix + 5, y + 1, 3, "▝█▙", ribbon);
             // Row 2: stem + right arch with horizontal tuck crease along bottom edge
             buf.put_text(ix + 0, y + 2, 2, "██", ribbon);
             buf.put_text(ix + 6, y + 2, 2, "▁▁", crease);
-            // Row 3: 45° diagonal origami crease across stem + lower bar + 45° bottom-right bevel
-            buf.put_text(ix + 0, y + 3, 2, "◢◤", crease);
-            buf.put_text(ix + 2, y + 3, 6, "█████◤", ribbon);
+            // Row 3: lower bar with bottom-right bevel
+            buf.put_text(ix + 0, y + 3, 8, "███████▘", ribbon);
             // Row 4: lower stem foot with subtle top fold shadow
             buf.put_text(ix + 0, y + 4, 2, "▔▔", crease);
             // Row 5: lower stem foot base
@@ -3272,6 +3303,13 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
         size_t msgs = ctx_.agent ? ctx_.agent->messages().size() : 0;
         buf.put_text(x, y++, w, "msgs: " + std::to_string(msgs) +
                                     "  tok: " + format_tokens(total_tokens_in_ + total_tokens_out_),
+                     make_style(theme_.muted, theme_.panel_bg));
+    }
+    if (total_tokens_cache_read_ > 0 && total_tokens_in_ > 0 && y < y_end) {
+        buf.put_text(x, y++, w,
+                     "cache: " +
+                         std::to_string(cache_hit_percent(total_tokens_cache_read_, total_tokens_in_)) +
+                         "% (" + format_tokens(total_tokens_cache_read_) + ")",
                      make_style(theme_.muted, theme_.panel_bg));
     }
     ++y;
@@ -3706,7 +3744,16 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
             right += " · " + ctx_.agent->config().reasoning_effort;
         }
         if (total_tokens_in_ > 0 || total_tokens_out_ > 0) {
-            right += " · " + format_tokens(total_tokens_in_ + total_tokens_out_) + " tok";
+            std::string tok = format_tokens(total_tokens_in_ + total_tokens_out_) + " tok";
+            if (total_tokens_cache_read_ > 0 && total_tokens_in_ > 0) {
+                std::string tok_cache = tok + " (" +
+                    std::to_string(cache_hit_percent(total_tokens_cache_read_, total_tokens_in_)) +
+                    "% cache)";
+                if (r.w >= display_width(right + " · " + tok_cache) + 24) {
+                    tok = std::move(tok_cache);
+                }
+            }
+            right += " · " + tok;
         }
     } else {
         right = "proteus " + ctx_.version;
