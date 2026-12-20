@@ -25,48 +25,66 @@
 
 ## 2. High-Level System Architecture
 
-```mermaid
-flowchart TD
-    subgraph UI["Frontend Layer"]
-        TUI["Alt-Screen TUI\n(Cell Diff + DEC 2026 + Inline Docks)"]
-        CLI["Headless CLI\n(--print / JSONL / --chat / pack)"]
-    end
+```dot
+digraph ProteusArchitecture {
+    rankdir=TB;
+    graph [fontname="sans-serif", splines=true];
+    node [shape=box, style=rounded, fontname="sans-serif"];
+    edge [fontname="sans-serif", fontsize=10];
 
-    subgraph Core["C++20 Core Engine"]
-        Loop["AgentLoop & Event Bus\n(Parallel Reads + Live Steps)"]
-        BG["BgTracker\n(Bg Shells, Async Subagents, Watchers)"]
-        Overlay["3-Layer Overlay Loader\n(/zip/ -> ~/.proteus/ -> ./.proteus/)"]
-        Store["SQLite Store\n(Sessions, Audit, KV, Tokens, Rules)"]
-        Perm["Permission Engine\n(auto/ask/yolo + pledge/unveil)"]
-        Hooks["Dual Hook Engine\n(QuickJS Plugins + Shell JSON Hooks)"]
-    end
+    subgraph cluster_ui {
+        label="Frontend Layer";
+        style=rounded;
 
-    subgraph Execution["Tool, Code Mode & MCP Layer"]
-        CoreTools["Built-In Pure-C++ Tools + Feedback\n(read/write/edit/glob/grep/shell/web_fetch)"]
-        QJS["QuickJS-NG Sandbox\n(TS Stripper + code_exec + tools.*/mcp.*)"]
-        MCP["Bidirectional MCP Client\n(stdio + Streamable HTTP + OAuth 2.1 DCR)"]
-    end
+        TUI [label="Alt-Screen TUI\n(Cell Diff + DEC 2026 + Inline Docks)"];
+        CLI [label="Headless CLI\n(--print / JSONL / --chat / pack)"];
+    }
 
-    subgraph Net["Networking & Providers"]
-        HTTP["mbedTLS Keep-Alive HTTP/1.1 + SSE Client\n(/zip/certs/cacert.pem)"]
-        Providers["Provider Adapters & Auth\n(Anthropic | OpenAI | Gemini | Bedrock | Copilot)"]
-    end
+    subgraph cluster_core {
+        label="C++20 Core Engine";
+        style=rounded;
 
-    TUI <--> Loop
-    CLI <--> Loop
-    Overlay --> Loop
-    Loop <--> Store
-    Loop <--> BG
-    Loop --> Providers --> HTTP
-    Loop --> CoreTools
-    Loop --> QJS
-    Loop --> MCP
+        Loop [label="AgentLoop & Event Bus\n(Parallel Reads + Live Steps)"];
+        BG [label="BgTracker\n(Bg Shells, Async Subagents, Watchers)"];
+        Overlay [label="3-Layer Overlay Loader\n(/zip/ -> ~/.proteus/ -> ./.proteus/)"];
+        Store [label="SQLite Store\n(Sessions, Audit, KV, Tokens, Rules)"];
+        Perm [label="Permission Engine\n(auto/ask/yolo + pledge/unveil)"];
+        Hooks [label="Dual Hook Engine\n(QuickJS Plugins + Shell JSON Hooks)"];
+    }
 
-    QJS -- "tools.* / mcp.* calls" --> Perm
-    CoreTools --> Perm
-    MCP -- "sampling / elicitation" --> Loop
-    MCP --> HTTP
-    Perm <--> Hooks
+    subgraph cluster_execution {
+        label="Tool, Code Mode & MCP Layer";
+        style=rounded;
+
+        CoreTools [label="Built-In Pure-C++ Tools + Feedback\n(read/write/edit/glob/grep/shell/web_fetch)"];
+        QJS [label="QuickJS-NG Sandbox\n(TS Stripper + code_exec + tools.*/mcp.*)"];
+        MCP [label="Bidirectional MCP Client\n(stdio + Streamable HTTP + OAuth 2.1 DCR)"];
+    }
+
+    subgraph cluster_net {
+        label="Networking & Providers";
+        style=rounded;
+
+        HTTP [label="mbedTLS Keep-Alive HTTP/1.1 + SSE Client\n(/zip/certs/cacert.pem)"];
+        Providers [label="Provider Adapters & Auth\n(Anthropic | OpenAI | Gemini | Bedrock | Copilot)"];
+    }
+
+    TUI -> Loop [dir=both];
+    CLI -> Loop [dir=both];
+    Overlay -> Loop;
+    Loop -> Store [dir=both];
+    Loop -> BG [dir=both];
+    Loop -> Providers -> HTTP;
+    Loop -> CoreTools;
+    Loop -> QJS;
+    Loop -> MCP;
+
+    QJS -> Perm [label="tools.* / mcp.* calls"];
+    CoreTools -> Perm;
+    MCP -> Loop [label="sampling / elicitation"];
+    MCP -> HTTP;
+    Perm -> Hooks [dir=both];
+}
 ```
 
 All streaming LLM deltas, tool executions, background task/watcher completions, MCP notifications, and server-initiated requests (`sampling`, `elicitation`) flow through a single event bus integrated into the TUI `poll()` loop and reused directly by `--print` / JSONL mode.
