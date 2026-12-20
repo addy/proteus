@@ -1,6 +1,6 @@
 # Proteus Architecture
 
-> **Proteus** (`proteus.com`, v0.6.0) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
+> **Proteus** (`proteus.com`, v0.6.1) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
 
 ---
 
@@ -158,6 +158,7 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 
 ### 4.4 SQLite Schema (`~/.proteus/state.db`)
 
+- **Journal & locking:** Uses `sqlite3_busy_timeout(5000)` before schema init, `PRAGMA journal_mode=WAL` on POSIX (Linux/macOS/BSD), and `PRAGMA journal_mode=DELETE` on Windows (avoids Cosmopolitan Unix-VFS `-shm` `fcntl`/`mmap` `SQLITE_PROTOCOL` conflicts across overlapping Windows sessions). Legacy Windows WAL databases are automatically checkpointed and migrated to `DELETE` via SQLite's `"unix-excl"` VFS after verifying no older WAL process holds `-shm` locks (`UNIX_SHM_BASE..UNIX_SHM_DMS`), removing stale `-wal`/`-shm` files cleanly. Failed `Store::open()` closes and clears its handle immediately so startup never stalls on a broken DB handle.
 - `sessions` — `id`, `parent_session_id`, `workspace_path`, `title`, `model`, `created_at`, `updated_at`
 - `messages` — `id`, `session_id`, `parent_msg_id`, `role`, `content_json`, `tokens_in`, `tokens_out`, `created_at`
 - `tool_audit` — `id`, `session_id`, `parent_call_id`, `tool_name`, `args_json`, `decision`, `duration_ms`, `result_summary`, `created_at`
