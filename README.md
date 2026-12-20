@@ -8,19 +8,20 @@
 
 **The shape-shifting universal coding agent harness.**
 
-Built in C++20 · Single ~4.4 MB zero-dependency fat APE binary (`x86_64` + `aarch64`) · Speaks MCP & Code Mode
+Built in C++20 · Single ~4.5 MB zero-dependency fat APE binary (`x86_64` + `aarch64`) · Speaks MCP & Code Mode
 
 [Get started](#quick-start) &nbsp;·&nbsp; [Benchmarks](#benchmarks) &nbsp;·&nbsp; [Providers](#providers) &nbsp;·&nbsp; [TUI](#interactive-tui) &nbsp;·&nbsp; [Pack](#overlay-filesystem--pack) &nbsp;·&nbsp; [Build](#build)
 
 </div>
 
-Proteus is a batteries-included terminal coding agent compiled into a single **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan). The exact same **~4.4 MB** file (**~2.4 MB** single-arch) runs natively on **Linux, macOS (Apple Silicon + Intel), Windows, FreeBSD, OpenBSD, and NetBSD** with zero runtime dependencies — TLS (`mbedTLS` with HTTP/1.1 keep-alive pooling & cached CA certs), SQLite, QuickJS-NG, Unicode 15 (`libgrapheme`), and Mozilla's CA bundle are all statically built in.
+Proteus is a batteries-included terminal coding agent compiled into a single **Actually Portable Executable (`proteus.com`)** using [Cosmopolitan Libc](https://github.com/jart/cosmopolitan). The exact same **~4.5 MB** file (**~2.5 MB** single-arch) runs natively on **Linux, macOS (Apple Silicon + Intel), Windows, FreeBSD, OpenBSD, and NetBSD** with zero runtime dependencies — TLS (`mbedTLS` with HTTP/1.1 keep-alive pooling & cached CA certs), SQLite, QuickJS-NG, Unicode 15 (`libgrapheme`), and Mozilla's CA bundle are all statically built in.
 
 ## What it does
 
 - **Works in your codebase.** Reads (`offset`/`limit`, `outline`, `symbol`, parallel read batches), searches (`glob`, `grep`), edits with inline diffs, runs shell commands, and verifies edits with parse-only syntax checks and stale-read tracking.
 - **Keeps you in control.** Three approval modes (`auto`, `ask`, `yolo`), a quote-aware read-only shell analyzer, API-key scrubbing for child processes, and non-blocking **inline approval docks** anchored below the scrollable transcript — no floating permission modals.
-- **Built for real terminal flow.** Clean alternate-screen TUI inheriting your native terminal colors (DEC 2026 synchronized frames, Kitty keyboard protocol, `libgrapheme`, customizable via `themes/default.json`), live `/model` · `/provider` · `/effort` · `/mode` switching, message queueing & steering while streaming, and a toggleable sidebar (off by default).
+- **Built for real terminal flow.** Clean alternate-screen TUI inheriting your native terminal colors (DEC 2026 synchronized frames, Kitty keyboard protocol, `libgrapheme`, customizable via `themes/default.json`), live `/model` · `/provider` · `/effort` · `/mode` switching, an **above-the-prompt live step checklist** (`update_steps`, `Ctrl+G`), a **below-the-prompt background task & subagent tray** (`Ctrl+T` / `/tasks`), message queueing & steering while streaming, and a toggleable sidebar (off by default).
+- **Orchestrates background work & watchers.** Runs async in-process sub-agents (`subagent(background=true)` with optional git worktrees), background shells, and local reactive watchers (`output` regex, `exit`, `file` glob, `timer`) that push completions automatically without polling (`bg_list`, `bg_inspect`, `bg_wait`, `bg_cancel`, `watch`).
 - **Batches work with Code Mode.** Embedded QuickJS-NG runs TypeScript scripts (`code_exec`) against `tools.*`, `mcp.<server>.*`, and persistent `session.state` in one model round trip, while enforcing every hook, permission rule, and SQLite audit entry.
 - **Ships and customizes as one file.** Bundles skills, prompts, themes, hooks, MCP configs, and certs inside `/zip/` with 3-layer overrides (`/zip/` -> `~/.proteus/` -> `./.proteus/`), and mints new customized standalone binaries via `proteus pack` without recompiling.
 
@@ -32,7 +33,7 @@ Download the single universal `proteus.com` binary from [GitHub Releases](https:
 git clone https://github.com/addy/proteus.git
 cd proteus
 make fetch            # Fetch cosmocc + mbedTLS, SQLite3, QuickJS-NG, libgrapheme, yyjson, miniz, cacert.pem
-make -j8 release      # Build fat x86_64 + aarch64 APE -> build/proteus.com (4.4 MB)
+make -j8 release      # Build fat x86_64 + aarch64 APE -> build/proteus.com (4.5 MB)
 make install          # Install fast native launcher to ~/.local/bin/proteus
 ```
 
@@ -138,11 +139,13 @@ The alternate-screen TUI uses a clean, transcript-first layout (sidebar **off** 
 | `@` | Workspace `@file` autocomplete |
 | `Ctrl+O` or click tool row | Expand / collapse tool outputs, diffs, Code Mode scripts, and thoughts |
 | `Ctrl+B` | Toggle right context sidebar |
+| `Ctrl+T` or click task row | Expand / collapse below-the-prompt background tasks, async subagents & watchers inspector (`/tasks`) |
+| `Ctrl+G` | Toggle / expand above-the-prompt live step checklist (`/steps`) |
 | Mouse wheel / `PgUp` / `PgDn` / `Alt+↑/↓` | Scroll transcript (works even while approval/picker dock is open) |
 | `1`–`4` / `y` `s` `a` `n` / `↑↓` `Enter` | Answer inline approval dock (`4` lets you tell Proteus what to do instead) |
 | `Esc` / `Ctrl+C` | Dismiss dock/modal, cancel active turn, or exit |
 
-Built-in slash commands: `/model`, `/provider`, `/effort`, `/mode`, `/compact`, `/sessions`, `/new`, `/sidebar`, `/expand`, `/skills`, `/hooks`, `/mcp`, `/clear`, `/exit`.
+Built-in slash commands: `/model`, `/provider`, `/effort`, `/mode`, `/tasks` (`/bg`), `/steps`, `/compact`, `/sessions`, `/new`, `/sidebar`, `/expand`, `/skills`, `/hooks`, `/mcp`, `/clear`, `/exit`.
 
 ### Project instructions
 
@@ -171,7 +174,7 @@ Configure MCP servers in `~/.proteus/mcp.json`, `./.proteus/mcp.json`, or `--mcp
 
 - Supports **stdio** and **Streamable HTTP** (SSE), **OAuth 2.1 Dynamic Client Registration (RFC 7591) + PKCE S256**, tools/resources/prompts, and server-initiated `sampling/createMessage` + `elicitation/create` (rendered as dynamic interactive forms in the TUI).
 - `"expose"` defaults to `"codemode"` (`tool_search` + `code_exec`); set `"direct"` or `"both"` to inject schemas directly.
-- **Hooks & Plugins:** Drop TypeScript/JavaScript plugins in `hooks/*.ts` / `hooks/*.js` (registering `SessionStart`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`/`End`, custom tools, slash commands, and status bar slots) or external JSON shell hooks in `hooks.json`.
+- **Hooks & Plugins:** Drop TypeScript/JavaScript plugins in `hooks/*.ts` / `hooks/*.js` (registering `SessionStart`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`/`End`, `BackgroundEvent`, custom tools, slash commands, and status bar slots) or external JSON shell hooks in `hooks.json`.
 
 ### Overlay filesystem & `pack`
 
@@ -196,9 +199,9 @@ Measured on Apple Silicon (`Darwin arm64`, 15 warm runs of `--version` via `pyth
 
 | Harness | Disk Footprint | Startup (Median) | Startup (Min) | Peak RSS |
 |---|---:|---:|---:|---:|
-| **proteus** *(single-arch `aarch64` / `x86_64`)* | **2.2–2.4 MB** | **9.6 ms** | **8.2 ms** | **4.9 MB** |
-| **proteus** *(fat `x86_64`+`aarch64`, direct loader)* | **4.4 MB** | **11.2 ms** | **8.5 ms** | **4.9 MB** |
-| **proteus** *(fat APE via `make install`)* | **4.4 MB** | **15.5 ms** | **14.4 ms** | **4.9 MB** |
+| **proteus** *(single-arch `aarch64` / `x86_64`)* | **2.3–2.5 MB** | **9.6 ms** | **8.2 ms** | **4.9 MB** |
+| **proteus** *(fat `x86_64`+`aarch64`, direct loader)* | **4.5 MB** | **11.2 ms** | **8.5 ms** | **4.9 MB** |
+| **proteus** *(fat APE via `make install`)* | **4.5 MB** | **15.5 ms** | **14.4 ms** | **4.9 MB** |
 | codex *(native Rust binary)* | 285.1 MB | 19.7 ms | 16.7 ms | 20.8 MB |
 | claude | 316.9 MB | 20.0 ms | 18.2 ms | 24.4 MB |
 | copilot | 216.1 MB | 78.7 ms | 73.0 ms | 67.4 MB |
@@ -209,7 +212,7 @@ Runtime performance optimizations built in:
 - **Warm HTTPS keep-alive pool:** `HttpClient` pools up to 6 `Connection: keep-alive` TCP/TLS sockets (`TCP_NODELAY`, 16 KB TLS read buffers, transparent stale-socket retry) and lazily parses the bundled Mozilla CA store once per process.
 - **O(1) streaming TUI:** Each transcript item caches its rendered `StyledLine`s (invalidated only on width/state/content change) with 12 ms streaming delta coalescing.
 - **Zero-allocation `grep` & `d_type` `glob`:** Literal `grep` pre-filters whole files with `memmem()` before touching line boundaries, regex `grep` reuses QuickJS-NG's `libregexp` directly on line slices, and workspace walks skip `lstat()` whenever `dirent.d_type` is populated.
-- **Compact release pipeline:** Release builds combine Cosmopolitan's `-mtiny` runtime, Clang `-Oz` with multi-pass machine outlining (`-mllvm -machine-outliner-reruns=3`), a release-only Unity C++ build, out-of-line `yyjson` builders, dead `.eh_frame`/demangler stripping (`scripts/link_compact.py`), and level-9 `/zip/` asset packing (`scripts/pack_zip.py`) to keep the full dual-arch binary at **4.35 MiB** (~0.6 ms native Linux startup).
+- **Compact release pipeline:** Release builds combine Cosmopolitan's `-mtiny` runtime, Clang `-Oz` with multi-pass machine outlining (`-mllvm -machine-outliner-reruns=3`), a release-only Unity C++ build, out-of-line `yyjson` builders, dead `.eh_frame`/demangler stripping (`scripts/link_compact.py`), and level-9 `/zip/` asset packing (`scripts/pack_zip.py`) to keep the full dual-arch binary at **4.53 MiB** (~0.6 ms native Linux startup).
 
 Reproduce locally with `make bench` (or `python3 scripts/bench.py`).
 
@@ -218,7 +221,7 @@ Reproduce locally with `make bench` (or `python3 scripts/bench.py`).
 | File | What it does |
 |---|---|
 | `src/main.cpp` | CLI entry point, subcommands (`pack`, `auth`, `models`, `mcp`), flags, and TUI/REPL launch |
-| `src/core/agent_loop.cpp`, `json_compact.cpp` | Agent loop, parallel read batching, aged folding, stale-read notes, `/compact`, subagents, SQLite persistence, and out-of-line `yyjson` builders |
+| `src/core/agent_loop.cpp`, `bg_tracker.cpp`, `json_compact.cpp` | Agent loop, parallel read/subagent batching, unified background tracker & watchers (`output`/`exit`/`file`/`timer`), live `update_steps`, aged folding, `/compact`, SQLite persistence, and out-of-line `yyjson` builders |
 | `src/llm/provider.cpp` | Streaming SSE clients (Anthropic, OpenAI Chat/Responses, Gemini), prompt caching, retries, effort, reasoning replay |
 | `src/llm/provider_auth.cpp` | Pure-C++ AWS SigV4 (Bedrock Mantle), GitHub Copilot OAuth Device Flow + token exchange, `/models` discovery |
 | `src/net/http_client.cpp` | Embedded `mbedTLS 3.6` HTTPS/1.1 streaming client using `/zip/certs/cacert.pem` |
@@ -241,9 +244,9 @@ Requires `make`, `curl`/`tar`/`unzip`, and `python3` (for `compile_commands.json
 ```sh
 make fetch            # Fetch cosmocc + third-party sources + cacert.pem
 make -j8 dev          # Fast host-arch dev APE (x86_64 or aarch64 -> build/proteus-dev.com)
-make test             # Build and run the full unit & integration test suite (30 tests)
-make -j8 release      # Build fat x86_64 + aarch64 APE with embedded /zip/ assets -> build/proteus.com (4.4 MB)
-make -j8 release-host # Build compact single-arch host release APE -> build/proteus-host.com (~2.4 MB)
+make test             # Build and run the full unit & integration test suite (33 tests)
+make -j8 release      # Build fat x86_64 + aarch64 APE with embedded /zip/ assets -> build/proteus.com (4.5 MB)
+make -j8 release-host # Build compact single-arch host release APE -> build/proteus-host.com (~2.5 MB)
 make install          # Install fast native launcher to ~/.local/bin/proteus
 make bench            # Benchmark Proteus against other installed CLI harnesses
 ```
