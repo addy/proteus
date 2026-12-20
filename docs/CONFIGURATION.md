@@ -96,25 +96,31 @@ Limits: **32 KB per file**, **64 KB total**. Symlinks escaping the repository ro
 
 ## Themes (`themes/default.json`)
 
-The default theme inherits your terminal's native colors:
+The default **`pelagic`** theme inherits your terminal's native background and foreground while applying a consistent Truecolor palette across desktop and mobile terminals:
 
 ```json
 {
-  "name": "terminal",
+  "name": "pelagic",
   "palette": {
     "bg": "default",
     "fg": "default",
-    "muted": "bright_black",
-    "accent": "cyan",
-    "success": "green",
-    "warning": "yellow",
-    "error": "red",
-    "border": "bright_black"
+    "muted": "#8E95A9",
+    "accent": "#5EEAD4",
+    "success": "#4ADE80",
+    "warning": "#FBBF24",
+    "error": "#FB7185",
+    "border": "#4B5263",
+    "syn_keyword": "#C084FC",
+    "syn_string": "#86EFAC",
+    "syn_comment": "#6B7280",
+    "syn_number": "#FDBA74",
+    "syn_type": "#5EEAD4",
+    "syn_func": "#7DD3FC"
   }
 }
 ```
 
-Override it by placing a custom `themes/default.json` in `~/.proteus/` or `./.proteus/`.
+Override any subset of keys by placing a custom `themes/default.json` in `~/.proteus/` (`%APPDATA%\proteus\` on Windows) or `./.proteus/`. Values accept `"default"`/`"inherit"`, named ANSI 16 colors (`black`..`white`, `bright_black`..`bright_white`, `gray`/`grey`), `"ansi:0"`..`"ansi:15"`, or 6-digit `"#RRGGBB"` hex. Optional surface keys (`surface`, `panel_bg`, `selection_bg`, `code_bg`, `diff_add_bg`, `diff_del_bg`) are also supported and auto-derived when `bg` is a `#RRGGBB` hex.
 
 ## Custom Binaries with `proteus pack`
 

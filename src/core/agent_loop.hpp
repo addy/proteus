@@ -149,7 +149,8 @@ public:
 
     // Compacts older conversation turns, firing PreCompact hooks to preserve invariants.
     Result<CompactSummary> compact(const std::string& extra_instructions = "",
-                                   bool use_llm = true);
+                                   bool use_llm = true,
+                                   const std::function<bool()>& should_cancel = {});
 
     // Public single-tool governed execution (used by direct tool calls AND Code Mode scripts).
     ToolExecutionResult dispatch_tool_governed(const std::string& tool_name,

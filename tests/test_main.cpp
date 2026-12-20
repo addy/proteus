@@ -1279,7 +1279,7 @@ void test_tui_grapheme_and_cell_diff() {
     EXPECT_EQ(buf.at(2, 2).text, std::string(" "));
     EXPECT_EQ(buf.at(3, 2).text, std::string("X"));
 
-    // DEC Mode 2026 DiffRenderer: default theme inherits terminal bg (no 48;2;), uses ANSI 16 palette
+    // DEC Mode 2026 DiffRenderer: default theme inherits terminal bg (no 48;2;) with Truecolor fg
     DiffRenderer dr;
     std::string full_frame = dr.render(buf);
     EXPECT_TRUE(full_frame.starts_with("\x1b[?2026h"));
@@ -1476,6 +1476,9 @@ void test_tui_headless_frame_render() {
     EXPECT_TRUE(buffer_contains(buf, "███████▘"));
     EXPECT_TRUE(!buffer_contains(buf, "MCP SERVERS"));
     EXPECT_TRUE(buffer_contains(buf, "pleroma: connected"));
+    EXPECT_TRUE(buffer_contains(buf, "auto"));
+    EXPECT_TRUE(!buffer_contains(buf, " AUTO "));
+    EXPECT_TRUE(!buffer_contains(buf, "Ready"));
 
     // 2. Rich transcript (User + Assistant Markdown/Reasoning + Tool diff row + Code Mode row)
     app.add_user_item("Inspect main.cpp and run a quick check.");
@@ -2241,24 +2244,24 @@ void test_http_keepalive_and_grep_fast_path() {
 
         proteus::HttpClient http;
         std::string url = "http://127.0.0.1:" + std::to_string(port) + "/ping";
-        auto r0 = http.request({"GET", url, {}, "", 5000, false});
+        auto r0 = http.request({"GET", url, {}, "", 5000, false, {}});
         EXPECT_TRUE(r0.ok());
         EXPECT_EQ(r0.value->body, std::string("resp_0"));
         EXPECT_EQ(http.pooled_connection_count(), static_cast<size_t>(1));
 
-        auto r1 = http.request({"GET", url, {}, "", 5000, false});
+        auto r1 = http.request({"GET", url, {}, "", 5000, false, {}});
         EXPECT_TRUE(r1.ok());
         EXPECT_EQ(r1.value->body, std::string("hello world"));
         EXPECT_EQ(http.pooled_connection_count(), static_cast<size_t>(1));
 
-        auto r2 = http.request({"GET", url, {}, "", 5000, false});
+        auto r2 = http.request({"GET", url, {}, "", 5000, false, {}});
         EXPECT_TRUE(r2.ok());
         EXPECT_EQ(r2.value->body, std::string("resp_2"));
         EXPECT_EQ(accepts.load(), 1);  // All 3 requests reused 1 single TCP connection!
 
         // Give server a moment to close socket c so request 4 tests transparent stale-socket retry.
         usleep(20000);
-        auto r3 = http.request({"GET", url, {}, "", 5000, false});
+        auto r3 = http.request({"GET", url, {}, "", 5000, false, {}});
         srv_thr.join();
         EXPECT_TRUE(r3.ok());
         EXPECT_EQ(r3.value->body, std::string("recovered"));
@@ -2294,6 +2297,88 @@ void test_http_keepalive_and_grep_fast_path() {
         EXPECT_TRUE(!g3.is_error);
         EXPECT_TRUE(g3.output.find("a.txt:2:") != std::string::npos);
         EXPECT_TRUE(g3.output.find("a.txt:4:") == std::string::npos);
+    }
+
+    // 3. Verify HttpRequest::should_cancel aborts blocked TTFB reads well under timeout
+    {
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        EXPECT_EQ(bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+        EXPECT_EQ(listen(srv, 4), 0);
+        socklen_t alen = sizeof(addr);
+        EXPECT_EQ(getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen), 0);
+        int port = ntohs(addr.sin_port);
+
+        std::atomic<bool> done{false};
+        std::thread srv_thr([&]() {
+            int c = accept(srv, nullptr, nullptr);
+            if (c >= 0) {
+                char tmp[1024];
+                (void)recv(c, tmp, sizeof(tmp), 0);
+                // Hold connection open without sending response headers until client cancels
+                for (int i = 0; i < 200 && !done.load(); ++i) usleep(10000);
+                close(c);
+            }
+            close(srv);
+        });
+
+        std::atomic<bool> cancel_flag{false};
+        std::thread cancel_thr([&]() {
+            usleep(80000);
+            cancel_flag.store(true);
+        });
+
+        proteus::HttpClient http;
+        proteus::HttpRequest req;
+        req.method = "GET";
+        req.url = "http://127.0.0.1:" + std::to_string(port) + "/slow";
+        req.timeout_ms = 10000;
+        req.should_cancel = [&]() { return cancel_flag.load(); };
+
+        int64_t t0 = proteus::unix_now_ms();
+        auto res = http.request_stream(req, nullptr, nullptr);
+        int64_t elapsed = proteus::unix_now_ms() - t0;
+
+        done.store(true);
+        cancel_thr.join();
+        srv_thr.join();
+
+        EXPECT_TRUE(!res.ok());
+        EXPECT_TRUE(res.error->message.find("Cancelled") != std::string::npos);
+        EXPECT_TRUE(elapsed < 1000);
+    }
+
+    // 4. Verify foreground shell tool aborts promptly when should_cancel fires
+    {
+        std::string ws = make_temp_dir("proteus_sh_cancel");
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Yolo);
+        std::atomic<bool> cancel_flag{false};
+        std::thread cancel_thr([&]() {
+            usleep(100000);
+            cancel_flag.store(true);
+        });
+
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.permissions = &perms;
+        rt.should_cancel = [&]() { return cancel_flag.load(); };
+
+        int64_t t0 = proteus::unix_now_ms();
+        auto res = proteus::execute_builtin_tool(rt, "shell", R"({"command":"sleep 10","timeout_ms":10000})");
+        int64_t elapsed = proteus::unix_now_ms() - t0;
+        cancel_thr.join();
+
+        EXPECT_TRUE(res.is_error);
+        EXPECT_TRUE(res.output.find("cancelled") != std::string::npos);
+        EXPECT_TRUE(elapsed < 1500);
     }
 }
 

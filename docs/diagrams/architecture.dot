@@ -1,0 +1,114 @@
+digraph ProteusArchitecture {
+    rankdir=TB;
+    graph [
+        bgcolor="#0D1117",
+        fontname="Segoe UI,Inter,Helvetica Neue,Arial,sans-serif",
+        fontsize=12,
+        fontcolor="#5EEAD4",
+        pad="0.30",
+        nodesep="0.38",
+        ranksep="0.58",
+        splines=true,
+        newrank=true
+    ];
+    node [
+        shape=box,
+        style="rounded,filled",
+        fillcolor="#1C2128",
+        color="#4B5263",
+        fontcolor="#F5F5F7",
+        fontname="Segoe UI,Inter,Helvetica Neue,Arial,sans-serif",
+        fontsize=10.5,
+        margin="0.16,0.10",
+        penwidth=1.2
+    ];
+    edge [
+        color="#8E95A9",
+        fontcolor="#A1A1AA",
+        fontname="Segoe UI,Inter,Helvetica Neue,Arial,sans-serif",
+        fontsize=9.5,
+        arrowsize=0.72,
+        penwidth=1.15
+    ];
+
+    subgraph cluster_ui {
+        label="  Frontend Layer";
+        labeljust="l";
+        style="rounded,filled";
+        fillcolor="#161B22";
+        color="#30363D";
+        penwidth=1.1;
+        margin=14;
+
+        TUI [label="Alt-Screen TUI\nCell Diff · DEC 2026 · Inline Docks"];
+        CLI [label="Headless CLI\n--print · JSONL · --chat · pack"];
+    }
+
+    subgraph cluster_core {
+        label="  C++20 Core Engine";
+        labeljust="l";
+        style="rounded,filled";
+        fillcolor="#161B22";
+        color="#30363D";
+        penwidth=1.1;
+        margin=14;
+
+        Overlay [label="3-Layer Overlay Loader\n/zip/ → ~/.proteus/ → ./.proteus/"];
+        Loop [label="AgentLoop & Event Bus\nParallel Reads · Live Steps", color="#5EEAD4", penwidth=1.9];
+        Store [label="SQLite Store\nSessions · Audit · KV · Tokens · Rules"];
+        BG [label="BgTracker\nBg Shells · Async Subagents · Watchers"];
+        Perm [label="Permission Engine\nauto / ask / yolo · pledge / unveil"];
+        Hooks [label="Dual Hook Engine\nQuickJS Plugins · Shell JSON Hooks"];
+
+        Overlay -> Loop;
+        Loop -> Store [dir=both];
+        Loop -> BG [dir=both];
+        Perm -> Hooks [dir=both];
+    }
+
+    subgraph cluster_execution {
+        label="  Tool, Code Mode & MCP Layer";
+        labeljust="l";
+        style="rounded,filled";
+        fillcolor="#161B22";
+        color="#30363D";
+        penwidth=1.1;
+        margin=14;
+
+        CoreTools [label="Built-In Pure-C++ Tools + Feedback\nread · write · edit · glob · grep · shell · web_fetch"];
+        QJS [label="QuickJS-NG Sandbox\nTS Stripper · code_exec · tools.* / mcp.*"];
+        MCP [label="Bidirectional MCP Client\nstdio · Streamable HTTP · OAuth 2.1 DCR"];
+    }
+
+    subgraph cluster_net {
+        label="  Networking & Providers";
+        labeljust="l";
+        style="rounded,filled";
+        fillcolor="#161B22";
+        color="#30363D";
+        penwidth=1.1;
+        margin=14;
+
+        Providers [label="Provider Adapters & Auth\nAnthropic · OpenAI · Gemini · Bedrock · Copilot"];
+        HTTP [label="mbedTLS Keep-Alive HTTP/1.1 + SSE\n/zip/certs/cacert.pem"];
+
+        Providers -> HTTP;
+    }
+
+    // Primary data & control flow
+    TUI -> Loop [dir=both, color="#5EEAD4"];
+    CLI -> Loop [dir=both, color="#5EEAD4"];
+
+    Loop -> CoreTools;
+    Loop -> QJS;
+    Loop -> MCP [dir=both, label=" sampling /\n elicitation "];
+
+    CoreTools -> Providers [style=invis];
+    Loop -> Providers;
+    MCP -> HTTP;
+
+    // Governance edges (constraint=false keeps layout compact)
+    CoreTools -> Perm [constraint=false];
+    QJS -> Perm [label=" tools.* / mcp.* ", constraint=false];
+    Loop -> Perm [style=invis];
+}

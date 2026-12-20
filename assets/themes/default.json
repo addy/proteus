@@ -1,13 +1,19 @@
 {
-  "name": "terminal",
+  "name": "pelagic",
   "palette": {
     "bg": "default",
     "fg": "default",
-    "muted": "bright_black",
-    "accent": "cyan",
-    "success": "green",
-    "warning": "yellow",
-    "error": "red",
-    "border": "bright_black"
+    "muted": "#8E95A9",
+    "accent": "#5EEAD4",
+    "success": "#4ADE80",
+    "warning": "#FBBF24",
+    "error": "#FB7185",
+    "border": "#4B5263",
+    "syn_keyword": "#C084FC",
+    "syn_string": "#86EFAC",
+    "syn_comment": "#6B7280",
+    "syn_number": "#FDBA74",
+    "syn_type": "#5EEAD4",
+    "syn_func": "#7DD3FC"
   }
 }

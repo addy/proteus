@@ -1,6 +1,6 @@
 # Proteus Architecture
 
-> **Proteus** (`proteus.com`, v0.6.2) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
+> **Proteus** (`proteus.com`, v0.6.3) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
 
 ---
 
@@ -25,67 +25,13 @@
 
 ## 2. High-Level System Architecture
 
-```dot
-digraph ProteusArchitecture {
-    rankdir=TB;
-    graph [fontname="sans-serif", splines=true];
-    node [shape=box, style=rounded, fontname="sans-serif"];
-    edge [fontname="sans-serif", fontsize=10];
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="diagrams/architecture-light.svg">
+  <img alt="Proteus High-Level System Architecture" src="diagrams/architecture-dark.svg">
+</picture>
 
-    subgraph cluster_ui {
-        label="Frontend Layer";
-        style=rounded;
-
-        TUI [label="Alt-Screen TUI\n(Cell Diff + DEC 2026 + Inline Docks)"];
-        CLI [label="Headless CLI\n(--print / JSONL / --chat / pack)"];
-    }
-
-    subgraph cluster_core {
-        label="C++20 Core Engine";
-        style=rounded;
-
-        Loop [label="AgentLoop & Event Bus\n(Parallel Reads + Live Steps)"];
-        BG [label="BgTracker\n(Bg Shells, Async Subagents, Watchers)"];
-        Overlay [label="3-Layer Overlay Loader\n(/zip/ -> ~/.proteus/ -> ./.proteus/)"];
-        Store [label="SQLite Store\n(Sessions, Audit, KV, Tokens, Rules)"];
-        Perm [label="Permission Engine\n(auto/ask/yolo + pledge/unveil)"];
-        Hooks [label="Dual Hook Engine\n(QuickJS Plugins + Shell JSON Hooks)"];
-    }
-
-    subgraph cluster_execution {
-        label="Tool, Code Mode & MCP Layer";
-        style=rounded;
-
-        CoreTools [label="Built-In Pure-C++ Tools + Feedback\n(read/write/edit/glob/grep/shell/web_fetch)"];
-        QJS [label="QuickJS-NG Sandbox\n(TS Stripper + code_exec + tools.*/mcp.*)"];
-        MCP [label="Bidirectional MCP Client\n(stdio + Streamable HTTP + OAuth 2.1 DCR)"];
-    }
-
-    subgraph cluster_net {
-        label="Networking & Providers";
-        style=rounded;
-
-        HTTP [label="mbedTLS Keep-Alive HTTP/1.1 + SSE Client\n(/zip/certs/cacert.pem)"];
-        Providers [label="Provider Adapters & Auth\n(Anthropic | OpenAI | Gemini | Bedrock | Copilot)"];
-    }
-
-    TUI -> Loop [dir=both];
-    CLI -> Loop [dir=both];
-    Overlay -> Loop;
-    Loop -> Store [dir=both];
-    Loop -> BG [dir=both];
-    Loop -> Providers -> HTTP;
-    Loop -> CoreTools;
-    Loop -> QJS;
-    Loop -> MCP;
-
-    QJS -> Perm [label="tools.* / mcp.* calls"];
-    CoreTools -> Perm;
-    MCP -> Loop [label="sampling / elicitation"];
-    MCP -> HTTP;
-    Perm -> Hooks [dir=both];
-}
-```
+*Source: [`docs/diagrams/architecture.dot`](diagrams/architecture.dot) (rendered with Graphviz `dot -Tsvg`).*
 
 All streaming LLM deltas, tool executions, background task/watcher completions, MCP notifications, and server-initiated requests (`sampling`, `elicitation`) flow through a single event bus integrated into the TUI `poll()` loop and reused directly by `--print` / JSONL mode.
 

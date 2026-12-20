@@ -1468,7 +1468,9 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     return apply_post_hook(std::move(res));
 }
 
-Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions, bool use_llm) {
+Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
+                                          bool use_llm,
+                                          const std::function<bool()>& should_cancel) {
     CompactSummary out;
     out.messages_before = messages_.size();
     if (messages_.size() <= 2) {
@@ -1559,12 +1561,14 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
         std::string prompt = "Conversation to compact:\n" + transcript;
         if (!extra_instructions.empty()) prompt += "\nExtra focus: " + extra_instructions;
         creq.messages.push_back(Message{Role::User, std::move(prompt), {}, {}});
+        creq.should_cancel = should_cancel;
 
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
+            if (should_cancel && should_cancel()) return false;
             if (ev.kind == StreamEventKind::TextDelta) summary_text += ev.text;
             return true;
         });
-        if (!st.ok()) summary_text.clear();
+        if (!st.ok() || (should_cancel && should_cancel())) summary_text.clear();
     }
 
     if (summary_text.empty()) {
@@ -1784,7 +1788,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
             if (ctx_tokens >= (cfg_.context_window * cfg_.auto_compact_percent) / 100) {
                 (void)compact("Auto-compaction triggered near context window limit; preserve all "
                               "active file paths, decisions, and next steps.",
-                              /*use_llm=*/true);
+                              /*use_llm=*/true,
+                              cbs.should_cancel);
+                if (cbs.should_cancel && cbs.should_cancel()) {
+                    return Result<TurnSummary>::Err("Cancelled by user");
+                }
                 did_auto_compact = true;
                 turns_since_auto_compact = 0;
             }
@@ -1798,6 +1806,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
         creq.system_prompt = sys_prompt;
         creq.messages = messages_;
         creq.tools = tools;
+        creq.should_cancel = cbs.should_cancel;
 
         Message assistant_msg;
         assistant_msg.role = Role::Assistant;

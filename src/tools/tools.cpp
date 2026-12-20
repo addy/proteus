@@ -552,15 +552,15 @@ static std::string read_small_proc_file(const std::string& path) {
     return out;
 }
 
-static int stop_foreground_pgid(pid_t pid) {
+static int stop_foreground_pgid(pid_t pid, int grace_ms = 1500) {
     int status = 0;
     if (pid <= 0) return status;
 
     // 1. Send SIGINT to the foreground process group.
     (void)kill(-pid, SIGINT);
 
-    // 2. Poll waitpid for up to 1500ms grace period.
-    int64_t grace_deadline = unix_now_ms() + 1500;
+    // 2. Poll waitpid for up to grace_ms grace period.
+    int64_t grace_deadline = unix_now_ms() + (grace_ms > 0 ? grace_ms : 0);
     while (true) {
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) return status;
@@ -1925,9 +1925,15 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         int64_t t_start = unix_now_ms();
         int64_t deadline = t_start + timeout_ms;
         bool timed_out = false;
+        bool cancelled = false;
         int status = 0;
 
         while (true) {
+            if (rt.should_cancel && rt.should_cancel()) {
+                cancelled = true;
+                status = stop_foreground_pgid(pid, 200);
+                break;
+            }
             pid_t w = waitpid(pid, &status, WNOHANG);
             if (w == pid) break;
             if (w < 0) {
@@ -1952,6 +1958,10 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         if (!bfr.truncated) {
             std::remove(out_path.c_str());
         }
+        if (cancelled) {
+            return {"Error: command cancelled by user" + format_elapsed_suffix(elapsed_ms),
+                    true, "", "allow"};
+        }
         return format_shell_result(code, timed_out, elapsed_ms, bfr.content, out_path,
                                    bfr.file_size, bfr.truncated);
     }
@@ -1968,10 +1978,16 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     int64_t t_start = unix_now_ms();
     int64_t deadline = t_start + timeout_ms;
     bool timed_out = false;
+    bool cancelled = false;
     std::string output;
     char buf[4096];
 
     while (true) {
+        if (rt.should_cancel && rt.should_cancel()) {
+            cancelled = true;
+            kill(pid, SIGKILL);
+            break;
+        }
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
@@ -1981,7 +1997,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         struct pollfd pfd {};
         pfd.fd = fd;
         pfd.events = POLLIN;
-        int wait_ms = static_cast<int>(rem > 250 ? 250 : rem);
+        int wait_ms = static_cast<int>(rem > 40 ? 40 : rem);
         int prc = poll(&pfd, 1, wait_ms);
         if (prc > 0) {
             ssize_t n = read(fd, buf, sizeof(buf));
@@ -2019,6 +2035,10 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     int code = WIFEXITED(status) ? WEXITSTATUS(status)
                                  : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 
+    if (cancelled) {
+        return {"Error: command cancelled by user" + format_elapsed_suffix(elapsed_ms),
+                true, "", "allow"};
+    }
     return format_shell_result(code, timed_out, elapsed_ms, output, "", 0, false);
 }
 

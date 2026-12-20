@@ -41,27 +41,28 @@ bool parse_hex_rgb(std::string_view hex, Rgb& out);
 bool parse_theme_color(std::string_view spec, Rgb& out);
 
 struct Theme {
-    std::string name = "terminal";
-    // Defaults inherit the user's native terminal background/foreground and ANSI 16 palette.
+    std::string name = "pelagic";
+    // Defaults inherit the user's native terminal background/foreground with the
+    // Pelagic Seafoam Truecolor palette so colors stay consistent across terminals.
     Rgb bg = Rgb::terminal_default();
     Rgb surface = Rgb::terminal_default();
     Rgb panel_bg = Rgb::terminal_default();
     Rgb selection_bg = Rgb::terminal_default();
     Rgb fg = Rgb::terminal_default();
-    Rgb muted = Rgb::ansi(8);
-    Rgb accent = Rgb::ansi(6);
-    Rgb success = Rgb::ansi(2);
-    Rgb warning = Rgb::ansi(3);
-    Rgb error = Rgb::ansi(1);
-    Rgb border = Rgb::ansi(8);
+    Rgb muted = Rgb{0x8E, 0x95, 0xA9};
+    Rgb accent = Rgb{0x5E, 0xEA, 0xD4};
+    Rgb success = Rgb{0x4A, 0xDE, 0x80};
+    Rgb warning = Rgb{0xFB, 0xBF, 0x24};
+    Rgb error = Rgb{0xFB, 0x71, 0x85};
+    Rgb border = Rgb{0x4B, 0x52, 0x63};
 
     // Syntax & diff highlights
-    Rgb syn_keyword = Rgb::ansi(5);
-    Rgb syn_string = Rgb::ansi(2);
-    Rgb syn_comment = Rgb::ansi(8);
-    Rgb syn_number = Rgb::ansi(3);
-    Rgb syn_type = Rgb::ansi(6);
-    Rgb syn_func = Rgb::ansi(4);
+    Rgb syn_keyword = Rgb{0xC0, 0x84, 0xFC};
+    Rgb syn_string = Rgb{0x86, 0xEF, 0xAC};
+    Rgb syn_comment = Rgb{0x6B, 0x72, 0x80};
+    Rgb syn_number = Rgb{0xFD, 0xBA, 0x74};
+    Rgb syn_type = Rgb{0x5E, 0xEA, 0xD4};
+    Rgb syn_func = Rgb{0x7D, 0xD3, 0xFC};
     Rgb diff_add_bg = Rgb::terminal_default();
     Rgb diff_del_bg = Rgb::terminal_default();
     Rgb code_bg = Rgb::terminal_default();
@@ -330,6 +331,7 @@ private:
     uint32_t last_nt_mouse_buttons_ = 0;
     uint16_t pending_utf16_high_ = 0;
     int wake_fds_[2] = {-1, -1};
+    int64_t pending_escape_since_ms_ = 0;
     InputParser parser_;
     TerminalCapabilities caps_;
     std::vector<InputEvent> buffered_events_;

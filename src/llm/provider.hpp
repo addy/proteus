@@ -91,6 +91,7 @@ struct CompletionRequest {
     int max_retries = 3;
     int timeout_ms = 120000;
     bool insecure_skip_verify = false;
+    std::function<bool()> should_cancel;
 };
 
 enum class StreamEventKind {

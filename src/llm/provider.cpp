@@ -281,6 +281,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     http.method = "POST";
     http.timeout_ms = req.timeout_ms;
     http.insecure_skip_verify = req.insecure_skip_verify;
+    http.should_cancel = req.should_cancel;
     http.headers.emplace_back("Content-Type", "application/json");
     http.headers.emplace_back("Accept", "text/event-stream");
 
@@ -1512,9 +1513,24 @@ Status stream_completion(const HttpClient& http,
     }
 
     int max_attempts = std::clamp(effective.max_retries, 0, 5) + 1;
+    auto sleep_cancelable = [&](int delay_ms) -> bool {
+        int remaining = delay_ms;
+        while (remaining > 0) {
+            if (effective.should_cancel && effective.should_cancel()) return false;
+            int slice = remaining > 25 ? 25 : remaining;
+            poll(nullptr, 0, slice);
+            remaining -= slice;
+        }
+        return !(effective.should_cancel && effective.should_cancel());
+    };
+
     int gemini_compat_retries = 0;
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        if (effective.should_cancel && effective.should_cancel()) {
+            return Status::Ok();
+        }
         HttpRequest attempt_req = *http_req.value;
+        attempt_req.should_cancel = effective.should_cancel;
         if (effective.auth_kind == ProviderAuthKind::AwsSigV4 && effective.api_key.empty()) {
             auto creds = resolve_aws_credentials(effective.aws_profile);
             if (!creds.ok()) {
@@ -1547,12 +1563,20 @@ Status stream_completion(const HttpClient& http,
         auto meta_res = http.request_stream(
             attempt_req,
             [&](const HttpResponseMeta& meta) {
+                if (effective.should_cancel && effective.should_cancel()) {
+                    user_cancelled = true;
+                    return false;
+                }
                 status_code = meta.status_code;
                 status_text = meta.status_text;
                 retry_after_hdr = meta.get_header("retry-after");
                 return true;
             },
             [&](std::string_view chunk) {
+                if (effective.should_cancel && effective.should_cancel()) {
+                    user_cancelled = true;
+                    return false;
+                }
                 if (status_code >= 200 && status_code < 300) {
                     return decoder.feed(chunk);
                 }
@@ -1562,7 +1586,7 @@ Status stream_completion(const HttpClient& http,
                 return true;
             });
 
-        if (user_cancelled) {
+        if (user_cancelled || (effective.should_cancel && effective.should_cancel())) {
             return Status::Ok();
         }
 
@@ -1570,7 +1594,7 @@ Status stream_completion(const HttpClient& http,
         if (!meta_res.ok()) {
             if (can_retry) {
                 int delay_ms = 500 * (1 << attempt);
-                poll(nullptr, 0, delay_ms);
+                if (!sleep_cancelable(delay_ms)) return Status::Ok();
                 continue;
             }
             return Status::Err(meta_res.error->message, meta_res.error->code);
@@ -1613,7 +1637,7 @@ Status stream_completion(const HttpClient& http,
                     delay_ms = parse_google_retry_delay_ms(err_body);
                 }
                 if (delay_ms <= 0) delay_ms = 500 * (1 << attempt) + (attempt * 500);
-                poll(nullptr, 0, delay_ms);
+                if (!sleep_cancelable(delay_ms)) return Status::Ok();
                 continue;
             }
             std::string msg = "HTTP " + std::to_string(status_code) + " " + status_text;

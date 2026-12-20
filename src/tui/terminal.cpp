@@ -1531,7 +1531,39 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
         buffered_events_.clear();
         return true;
     }
-    int eff_timeout = parser_.has_pending_escape() ? std::min(timeout_ms, 25) : timeout_ms;
+    auto steady_ms = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    constexpr int64_t kEscFlushMs = 25;
+
+    int eff_timeout = timeout_ms;
+    if (parser_.has_pending_escape()) {
+        int64_t now_ms = steady_ms();
+        if (pending_escape_since_ms_ == 0) pending_escape_since_ms_ = now_ms;
+        int64_t rem_esc = kEscFlushMs - (now_ms - pending_escape_since_ms_);
+        eff_timeout = static_cast<int>(std::clamp<int64_t>(rem_esc, 0, std::max(0, timeout_ms)));
+    } else {
+        pending_escape_since_ms_ = 0;
+    }
+
+    auto maybe_flush_escape = [&](bool got_stdin, bool& woken_flag) {
+        if (!parser_.has_pending_escape()) {
+            pending_escape_since_ms_ = 0;
+            return;
+        }
+        int64_t now_ms = steady_ms();
+        if (pending_escape_since_ms_ == 0) {
+            pending_escape_since_ms_ = now_ms;
+            return;
+        }
+        if (!got_stdin && (now_ms - pending_escape_since_ms_) >= kEscFlushMs) {
+            parser_.flush_pending_escape(out);
+            pending_escape_since_ms_ = 0;
+            woken_flag = true;
+        }
+    };
 
 #ifdef __COSMOPOLITAN__
     if (IsWindows() && nt_console_active_) {
@@ -1542,6 +1574,7 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
         std::string raw_utf8;
 
         while (true) {
+            bool got_stdin = false;
             if (wake_fds_[0] >= 0) {
                 char drain[64];
                 while (read(wake_fds_[0], drain, sizeof(drain)) > 0) {
@@ -1622,22 +1655,26 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
                     if (!raw_utf8.empty()) {
                         parser_.feed(raw_utf8, out);
                         raw_utf8.clear();
+                        got_stdin = true;
                         woken = true;
+                        if (parser_.has_pending_escape()) {
+                            if (pending_escape_since_ms_ == 0) pending_escape_since_ms_ = steady_ms();
+                        } else {
+                            pending_escape_since_ms_ = 0;
+                        }
                     }
                 }
             }
 
+            maybe_flush_escape(got_stdin, woken);
             if (woken) return true;
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline) break;
             usleep(4000);
         }
 
-        if (parser_.has_pending_escape()) {
-            parser_.flush_pending_escape(out);
-            return true;
-        }
-        return false;
+        maybe_flush_escape(false, woken);
+        return woken;
     }
 #endif
 
@@ -1653,6 +1690,7 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
 
     int rc = poll(fds, nfds, eff_timeout);
     bool woken = false;
+    bool got_stdin = false;
 
     if (g_sigwinch_flag.exchange(false, std::memory_order_relaxed)) {
         InputEvent rev;
@@ -1673,14 +1711,18 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
             if (n > 0) {
                 parser_.feed(std::string_view(buf, static_cast<size_t>(n)), out);
+                got_stdin = true;
                 woken = true;
+                if (parser_.has_pending_escape()) {
+                    if (pending_escape_since_ms_ == 0) pending_escape_since_ms_ = steady_ms();
+                } else {
+                    pending_escape_since_ms_ = 0;
+                }
             }
         }
-    } else if (rc == 0 && parser_.has_pending_escape()) {
-        parser_.flush_pending_escape(out);
-        woken = true;
     }
 
+    maybe_flush_escape(got_stdin, woken);
     return woken;
 }
 

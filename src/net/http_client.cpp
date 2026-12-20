@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -339,13 +340,62 @@ static bool is_socket_alive_idle(int fd) {
     return true;
 }
 
+struct HttpBioCtx {
+    int fd = -1;
+    int timeout_ms = 60000;
+    const std::function<bool()>* should_cancel = nullptr;
+    bool cancelled = false;
+};
+
+// Waits for `events` on `fd` up to `timeout_ms`, waking every 25 ms when `should_cancel` is set.
+// Returns: 1 = ready, 0 = timed out, -1 = poll error, -2 = cancelled by caller.
+static int http_wait_socket_cancelable(int fd,
+                                       short events,
+                                       int timeout_ms,
+                                       const std::function<bool()>* should_cancel,
+                                       bool& cancelled) {
+    if (should_cancel && *should_cancel && (*should_cancel)()) {
+        cancelled = true;
+        return -2;
+    }
+    int eff_timeout = (timeout_ms > 0) ? timeout_ms : 60000;
+    int64_t deadline = monotonic_now_ms() + eff_timeout;
+    const bool has_cancel = (should_cancel && *should_cancel);
+    while (true) {
+        if (has_cancel && (*should_cancel)()) {
+            cancelled = true;
+            return -2;
+        }
+        int64_t rem = deadline - monotonic_now_ms();
+        if (rem <= 0) return 0;
+        int slice = has_cancel ? static_cast<int>(rem > 25 ? 25 : rem)
+                               : static_cast<int>(rem > 30000 ? 30000 : rem);
+        struct pollfd pfd {};
+        pfd.fd = fd;
+        pfd.events = events;
+        int rc = poll(&pfd, 1, slice);
+        if (rc > 0) return 1;
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+    }
+}
+
 static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
-    int fd = *static_cast<int*>(ctx);
+    auto* bc = static_cast<HttpBioCtx*>(ctx);
+    if (bc->should_cancel && *bc->should_cancel) {
+        int w = http_wait_socket_cancelable(bc->fd, POLLOUT, bc->timeout_ms,
+                                            bc->should_cancel, bc->cancelled);
+        if (w == -2) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        if (w == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
+        if (w < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    }
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
-    ssize_t n = send(fd, buf, len, flags);
+    ssize_t n = send(bc->fd, buf, len, flags);
     if (n < 0) {
         if (errno == EINTR) return MBEDTLS_ERR_SSL_WANT_WRITE;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_WRITE;
@@ -355,8 +405,15 @@ static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
 }
 
 static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
-    int fd = *static_cast<int*>(ctx);
-    ssize_t n = recv(fd, buf, len, 0);
+    auto* bc = static_cast<HttpBioCtx*>(ctx);
+    if (bc->should_cancel && *bc->should_cancel) {
+        int w = http_wait_socket_cancelable(bc->fd, POLLIN, bc->timeout_ms,
+                                            bc->should_cancel, bc->cancelled);
+        if (w == -2) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        if (w == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
+        if (w < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    }
+    ssize_t n = recv(bc->fd, buf, len, 0);
     if (n < 0) {
         if (errno == EINTR) return MBEDTLS_ERR_SSL_WANT_READ;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_TIMEOUT;
@@ -401,7 +458,7 @@ struct TlsSession {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
     std::shared_ptr<ParsedCaBundle> ca_ref;
-    int fd = -1;
+    HttpBioCtx bio_ctx;
     bool active = false;
 
     TlsSession() {
@@ -412,7 +469,9 @@ struct TlsSession {
     }
 
     ~TlsSession() {
-        if (active) {
+        if (active && !bio_ctx.cancelled) {
+            // Avoid dangling cancel callback during destructor teardown.
+            bio_ctx.should_cancel = nullptr;
             mbedtls_ssl_close_notify(&ssl);
         }
         mbedtls_ssl_free(&ssl);
@@ -424,7 +483,9 @@ struct TlsSession {
     Status handshake(int sock_fd,
                      const std::string& host,
                      std::shared_ptr<ParsedCaBundle> ca_bundle,
-                     bool insecure_skip_verify) {
+                     bool insecure_skip_verify,
+                     int timeout_ms,
+                     const std::function<bool()>* should_cancel) {
         static std::once_flag psa_once;
         static psa_status_t psa_rc = PSA_SUCCESS;
         std::call_once(psa_once, []() { psa_rc = psa_crypto_init(); });
@@ -432,7 +493,10 @@ struct TlsSession {
             return Status::Err("psa_crypto_init failed: " + std::to_string(static_cast<int>(psa_rc)));
         }
 
-        fd = sock_fd;
+        bio_ctx.fd = sock_fd;
+        bio_ctx.timeout_ms = timeout_ms;
+        bio_ctx.should_cancel = should_cancel;
+        bio_ctx.cancelled = false;
         ca_ref = std::move(ca_bundle);
 
         const char* pers = "proteus_tls_client";
@@ -474,9 +538,13 @@ struct TlsSession {
             return Status::Err("mbedtls_ssl_set_hostname failed: " + mbedtls_err_str(ret));
         }
 
-        mbedtls_ssl_set_bio(&ssl, &fd, bio_send, bio_recv, nullptr);
+        mbedtls_ssl_set_bio(&ssl, &bio_ctx, bio_send, bio_recv, nullptr);
 
         while ((ret = mbedtls_ssl_handshake(&ssl)) != 0) {
+            if (bio_ctx.cancelled || (should_cancel && *should_cancel && (*should_cancel)())) {
+                bio_ctx.cancelled = true;
+                return Status::Err("Cancelled by user", -2);
+            }
             if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
                 uint32_t flags = mbedtls_ssl_get_verify_result(&ssl);
                 std::string extra;
@@ -513,7 +581,16 @@ struct PooledConn {
     }
 };
 
-static Result<int> connect_tcp(const std::string& host, int port, int timeout_ms) {
+static Result<int> connect_tcp(const std::string& host,
+                               int port,
+                               int timeout_ms,
+                               const std::function<bool()>* should_cancel,
+                               bool& cancelled) {
+    if (should_cancel && *should_cancel && (*should_cancel)()) {
+        cancelled = true;
+        return Result<int>::Err("Cancelled by user", -2);
+    }
+
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -529,7 +606,12 @@ static Result<int> connect_tcp(const std::string& host, int port, int timeout_ms
 
     int sock = -1;
     int last_err = 0;
+    const bool has_cancel = (should_cancel && *should_cancel);
     for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        if (has_cancel && (*should_cancel)()) {
+            cancelled = true;
+            break;
+        }
         sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sock < 0) {
             last_err = errno;
@@ -539,15 +621,53 @@ static Result<int> connect_tcp(const std::string& host, int port, int timeout_ms
         int one = 1;
         (void)setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
-        if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) {
+        if (!has_cancel) {
+            if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) {
+                break;
+            }
+            last_err = errno;
+            close(sock);
+            sock = -1;
+            continue;
+        }
+
+        int saved_flags = fcntl(sock, F_GETFL, 0);
+        if (saved_flags >= 0) (void)fcntl(sock, F_SETFL, saved_flags | O_NONBLOCK);
+        int crc = connect(sock, rp->ai_addr, rp->ai_addrlen);
+        bool connected = (crc == 0);
+        if (!connected && (errno == EINPROGRESS || errno == EWOULDBLOCK || errno == EAGAIN)) {
+            int w = http_wait_socket_cancelable(sock, POLLOUT, timeout_ms, should_cancel, cancelled);
+            if (w == 1) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    connected = true;
+                } else {
+                    last_err = so_err ? so_err : errno;
+                }
+            } else if (w == -2) {
+                close(sock);
+                sock = -1;
+                break;
+            } else {
+                last_err = (w == 0) ? ETIMEDOUT : errno;
+            }
+        } else if (!connected) {
+            last_err = errno;
+        }
+        if (connected) {
+            if (saved_flags >= 0) (void)fcntl(sock, F_SETFL, saved_flags);
+            apply_socket_timeouts(sock, timeout_ms);
             break;
         }
-        last_err = errno;
         close(sock);
         sock = -1;
     }
     freeaddrinfo(res);
 
+    if (cancelled) {
+        return Result<int>::Err("Cancelled by user", -2);
+    }
     if (sock < 0) {
         return Result<int>::Err("TCP connect failed to " + host + ":" + std::to_string(port) +
                                 " (" + std::strerror(last_err) + ")");
@@ -555,15 +675,32 @@ static Result<int> connect_tcp(const std::string& host, int port, int timeout_ms
     return Result<int>::Ok(sock);
 }
 
-static bool write_all(int fd, TlsSession* tls, const char* data, size_t len, std::string& err_out) {
+static bool write_all(int fd,
+                      TlsSession* tls,
+                      const char* data,
+                      size_t len,
+                      int timeout_ms,
+                      const std::function<bool()>* should_cancel,
+                      bool& cancelled,
+                      std::string& err_out) {
     size_t sent = 0;
     while (sent < len) {
+        if (should_cancel && *should_cancel && (*should_cancel)()) {
+            cancelled = true;
+            if (tls) tls->bio_ctx.cancelled = true;
+            err_out = "Cancelled by user";
+            return false;
+        }
         if (tls) {
             int n = mbedtls_ssl_write(&tls->ssl,
                                       reinterpret_cast<const unsigned char*>(data + sent),
                                       len - sent);
             if (n > 0) {
                 sent += static_cast<size_t>(n);
+            } else if (tls->bio_ctx.cancelled) {
+                cancelled = true;
+                err_out = "Cancelled by user";
+                return false;
             } else if (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ) {
                 continue;
             } else {
@@ -571,6 +708,22 @@ static bool write_all(int fd, TlsSession* tls, const char* data, size_t len, std
                 return false;
             }
         } else {
+            if (should_cancel && *should_cancel) {
+                int w = http_wait_socket_cancelable(fd, POLLOUT, timeout_ms,
+                                                    should_cancel, cancelled);
+                if (w == -2) {
+                    err_out = "Cancelled by user";
+                    return false;
+                }
+                if (w == 0) {
+                    err_out = "Socket write timed out";
+                    return false;
+                }
+                if (w < 0) {
+                    err_out = std::string("Socket poll failed: ") + std::strerror(errno);
+                    return false;
+                }
+            }
             int flags = 0;
 #ifdef MSG_NOSIGNAL
             flags |= MSG_NOSIGNAL;
@@ -589,16 +742,50 @@ static bool write_all(int fd, TlsSession* tls, const char* data, size_t len, std
     return true;
 }
 
-static ssize_t read_some(int fd, TlsSession* tls, char* buf, size_t cap, std::string& err_out) {
+static ssize_t read_some(int fd,
+                         TlsSession* tls,
+                         char* buf,
+                         size_t cap,
+                         int timeout_ms,
+                         const std::function<bool()>* should_cancel,
+                         bool& cancelled,
+                         std::string& err_out) {
     while (true) {
+        if (should_cancel && *should_cancel && (*should_cancel)()) {
+            cancelled = true;
+            if (tls) tls->bio_ctx.cancelled = true;
+            err_out = "Cancelled by user";
+            return -1;
+        }
         if (tls) {
             int n = mbedtls_ssl_read(&tls->ssl, reinterpret_cast<unsigned char*>(buf), cap);
             if (n > 0) return n;
+            if (tls->bio_ctx.cancelled) {
+                cancelled = true;
+                err_out = "Cancelled by user";
+                return -1;
+            }
             if (n == 0 || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
             if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
             err_out = "TLS read failed: " + mbedtls_err_str(n);
             return -1;
         } else {
+            if (should_cancel && *should_cancel) {
+                int w = http_wait_socket_cancelable(fd, POLLIN, timeout_ms,
+                                                    should_cancel, cancelled);
+                if (w == -2) {
+                    err_out = "Cancelled by user";
+                    return -1;
+                }
+                if (w == 0) {
+                    err_out = "Socket read timed out";
+                    return -1;
+                }
+                if (w < 0) {
+                    err_out = std::string("Socket poll failed: ") + std::strerror(errno);
+                    return -1;
+                }
+            }
             ssize_t n = recv(fd, buf, cap, 0);
             if (n >= 0) return n;
             if (errno == EINTR) continue;
@@ -858,7 +1045,22 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     wire += req.body;
 
     // Try a pooled keep-alive connection first; transparently retry once with a fresh socket if stale.
+    const std::function<bool()>* cancel_ptr = req.should_cancel ? &req.should_cancel : nullptr;
+    bool cancelled = false;
+    if (cancel_ptr && (*cancel_ptr)()) {
+        return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
+    }
+
     std::unique_ptr<PooledConn> conn;
+    struct BioCancelResetGuard {
+        std::unique_ptr<PooledConn>* conn_ptr = nullptr;
+        ~BioCancelResetGuard() {
+            if (conn_ptr && *conn_ptr && (*conn_ptr)->tls) {
+                (*conn_ptr)->tls->bio_ctx.should_cancel = nullptr;
+            }
+        }
+    } bio_reset_guard{&conn};
+
     std::string header_buf;
     std::string initial_body;
     char rbuf[16384];
@@ -871,12 +1073,17 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             if (conn) {
                 reused = true;
                 apply_socket_timeouts(conn->fd, req.timeout_ms);
+                if (conn->tls) {
+                    conn->tls->bio_ctx.timeout_ms = req.timeout_ms;
+                    conn->tls->bio_ctx.should_cancel = cancel_ptr;
+                    conn->tls->bio_ctx.cancelled = false;
+                }
             }
         }
         if (!conn) {
-            auto sock_res = connect_tcp(u.host, u.port, req.timeout_ms);
+            auto sock_res = connect_tcp(u.host, u.port, req.timeout_ms, cancel_ptr, cancelled);
             if (!sock_res.ok()) {
-                return Result<HttpResponseMeta>::Err(sock_res.error->message);
+                return Result<HttpResponseMeta>::Err(sock_res.error->message, sock_res.error->code);
             }
             conn = std::make_unique<PooledConn>();
             conn->scheme = u.scheme;
@@ -888,16 +1095,19 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             if (u.scheme == "https") {
                 auto tls = std::make_unique<TlsSession>();
                 auto ca = impl_ ? impl_->get_ca_bundle() : nullptr;
-                auto hs = tls->handshake(conn->fd, u.host, std::move(ca), req.insecure_skip_verify);
+                auto hs = tls->handshake(conn->fd, u.host, std::move(ca),
+                                         req.insecure_skip_verify, req.timeout_ms, cancel_ptr);
                 if (!hs.ok()) {
-                    return Result<HttpResponseMeta>::Err(hs.error->message);
+                    return Result<HttpResponseMeta>::Err(hs.error->message, hs.error->code);
                 }
                 conn->tls = std::move(tls);
             }
         }
 
         std::string io_err;
-        if (!write_all(conn->fd, conn->tls.get(), wire.data(), wire.size(), io_err)) {
+        if (!write_all(conn->fd, conn->tls.get(), wire.data(), wire.size(),
+                       req.timeout_ms, cancel_ptr, cancelled, io_err)) {
+            if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (reused) {
                 conn.reset();
                 continue;
@@ -909,7 +1119,9 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         header_end = std::string::npos;
         bool stale_eof = false;
         while (header_end == std::string::npos) {
-            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf), io_err);
+            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
+                                  req.timeout_ms, cancel_ptr, cancelled, io_err);
+            if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n < 0) {
                 if (reused && header_buf.empty()) {
                     stale_eof = true;
@@ -945,6 +1157,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     HttpResponseMeta meta = std::move(*meta_res.value);
 
     if (on_headers && !on_headers(meta)) {
+        if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
         return Result<HttpResponseMeta>::Ok(std::move(meta));
     }
 
@@ -974,16 +1187,24 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         ChunkedDecoder dec;
         if (!initial_body.empty()) {
             if (!dec.feed(initial_body, on_body_chunk)) {
-                if (dec.aborted()) return Result<HttpResponseMeta>::Ok(std::move(meta));
+                if (dec.aborted()) {
+                    if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
+                    return Result<HttpResponseMeta>::Ok(std::move(meta));
+                }
                 return Result<HttpResponseMeta>::Err("Malformed chunked HTTP body");
             }
         }
         while (!dec.done()) {
-            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf), io_err);
+            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
+                                  req.timeout_ms, cancel_ptr, cancelled, io_err);
+            if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
             if (n == 0) break;
             if (!dec.feed(std::string_view(rbuf, static_cast<size_t>(n)), on_body_chunk)) {
-                if (dec.aborted()) return Result<HttpResponseMeta>::Ok(std::move(meta));
+                if (dec.aborted()) {
+                    if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
+                    return Result<HttpResponseMeta>::Ok(std::move(meta));
+                }
                 return Result<HttpResponseMeta>::Err("Malformed chunked HTTP body");
             }
         }
@@ -1005,14 +1226,18 @@ Result<HttpResponseMeta> HttpClient::request_stream(
 
         if (!initial_body.empty()) {
             if (!emit(initial_body)) {
+                if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
                 return Result<HttpResponseMeta>::Ok(std::move(meta));
             }
         }
         while (!has_content_length || total_read < content_length) {
-            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf), io_err);
+            ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
+                                  req.timeout_ms, cancel_ptr, cancelled, io_err);
+            if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
             if (n == 0) break;
             if (!emit(std::string_view(rbuf, static_cast<size_t>(n)))) {
+                if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
                 return Result<HttpResponseMeta>::Ok(std::move(meta));
             }
         }
@@ -1020,6 +1245,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     }
 
     if (can_keep_alive && clean_body_end) {
+        if (conn->tls) conn->tls->bio_ctx.should_cancel = nullptr;
         impl_->release(std::move(conn));
     }
 

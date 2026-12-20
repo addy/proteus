@@ -58,6 +58,7 @@ struct HttpRequest {
     std::string body;
     int timeout_ms = 60000;
     bool insecure_skip_verify = false;
+    std::function<bool()> should_cancel;
 };
 
 struct HttpResponseMeta {

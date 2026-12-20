@@ -4830,26 +4830,23 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
     int right_limit = std::max(x + 10, r.x + r.w - rw - 2);
 
     ApprovalMode mode = ctx_.permissions ? ctx_.permissions->mode() : ApprovalMode::Auto;
-    const char* badge = (mode == ApprovalMode::Yolo) ? " YOLO "
-                        : (mode == ApprovalMode::Ask ? " ASK " : " AUTO ");
-    Rgb badge_bg = (mode == ApprovalMode::Yolo) ? theme_.warning
+    const char* mode_label = (mode == ApprovalMode::Yolo) ? "yolo"
+                             : (mode == ApprovalMode::Ask ? "ask" : "auto");
+    Rgb mode_col = (mode == ApprovalMode::Yolo) ? theme_.warning
                    : (mode == ApprovalMode::Ask ? theme_.success : theme_.accent);
-    CellStyle badge_st = theme_.bg.is_default()
-                             ? make_style(badge_bg, theme_.panel_bg, kAttrBold | kAttrReverse)
-                             : make_style(theme_.bg, badge_bg, kAttrBold);
-    x += buf.put_text(x, r.y, 10, badge, badge_st);
-    x += buf.put_text(x, r.y, 2, " ", make_style(theme_.fg, theme_.panel_bg));
+    x += buf.put_text(x, r.y, 6, mode_label, make_style(mode_col, theme_.panel_bg, kAttrBold));
 
+    // Only surface high-signal status notes in the footer (no redundant thinking spinner / "Ready" noise).
     std::string st_text;
     if (perm_dock_active_) {
-        st_text = "Awaiting approval";
-    } else if (busy_.load()) {
-        st_text = std::string(kSpinnerFrames[spinner_tick_ % kSpinnerCount]) + " " +
-                  (transient_status_.empty() ? "Working…" : transient_status_);
-    } else {
-        st_text = transient_status_.empty() ? "Ready" : transient_status_;
+        st_text = "awaiting approval";
+    } else if (transient_status_ == "Cancelling…" || transient_status_ == "Steering…" ||
+               transient_status_ == "Compacting session…" || transient_status_ == "Connecting MCP…" ||
+               (!busy_.load() && !transient_status_.empty())) {
+        st_text = transient_status_;
     }
-    if (x < right_limit) {
+    if (!st_text.empty() && x + 4 < right_limit) {
+        x += buf.put_text(x, r.y, 3, " · ", make_style(theme_.border, theme_.panel_bg));
         x += buf.put_text(x, r.y, std::min(28, right_limit - x), st_text,
                           make_style((busy_.load() || perm_dock_active_) ? theme_.accent : theme_.muted,
                                      theme_.panel_bg));
