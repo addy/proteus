@@ -101,7 +101,15 @@ proteus/
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
-    ├── test_main.cpp           # Unit & integration suite
+    ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
+    ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
+    ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools
+    ├── tools.cpp               # Built-in tools, shells, read ledger, output shortening
+    ├── provider.cpp            # Provider protocols, sign-in, caching, retries, timeouts
+    ├── mcp.cpp                 # MCP over stdio & HTTP, OAuth, serve-mcp
+    ├── bg.cpp                  # Background tasks & watchers
+    ├── js.cpp                  # Type stripper, Code Mode, SQL views, promoted tools, verify.ts
+    ├── tui.cpp                 # Drawing, input, Markdown, images
     ├── smoke.py                # Quick checks of a finished program on Linux, macOS & Windows
     └── test_tooling.py         # Tests of the scripts
 ```

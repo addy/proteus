@@ -2,6 +2,7 @@
 
 #include "core/process_util.hpp"
 #include "core/result.hpp"
+#include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "tui/terminal.hpp"
 
@@ -314,6 +315,30 @@ bool buffer_contains(const proteus::tui::CellBuffer& buf, std::string_view needl
         if (buffer_row_text(buf, y).find(needle) != std::string::npos) return true;
     }
     return false;
+}
+
+proteus::McpServerConfig mock_mcp_server_config() {
+    proteus::McpServerConfig cfg;
+    cfg.name = "mock-pleroma";
+    cfg.transport = proteus::McpTransportKind::Stdio;
+
+#ifdef __COSMOPOLITAN__
+    // On WSL2 without APE binfmt_misc, run our own test APE through ape-x86_64.elf if present.
+    struct stat st {};
+    if (IsLinux() && stat("/proc/sys/fs/binfmt_misc/WSLInterop", &st) == 0 &&
+        stat("/proc/sys/fs/binfmt_misc/APE", &st) != 0 &&
+        stat("third_party/cosmocc/bin/ape-x86_64.elf", &st) == 0) {
+        cfg.command = "third_party/cosmocc/bin/ape-x86_64.elf";
+        cfg.args = {g_self_exe, "--mock-mcp-stdio"};
+    } else {
+        cfg.command = g_self_exe;
+        cfg.args = {"--mock-mcp-stdio"};
+    }
+#else
+    cfg.command = g_self_exe;
+    cfg.args = {"--mock-mcp-stdio"};
+#endif
+    return cfg;
 }
 
 int main(int argc, char** argv) {
