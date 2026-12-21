@@ -738,6 +738,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
 
     int status = 0;
     bool reaped = false;
+    bool wrapper_reaped_before_timeout = false;
     while (out_open || err_open) {
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
@@ -785,6 +786,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
             }
             if (!reaped && waitpid(pid, &status, WNOHANG) == pid) {
                 reaped = true;
+                wrapper_reaped_before_timeout = true;
             }
             // Drain any immediately available bytes without closing on EAGAIN: a helper
             // child spawned by the hook wrapper may still hold the pipe open to emit its
@@ -810,6 +812,10 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
                         break;
                     }
                 }
+                // Explicit exit-code-2 denial is already decided: don't wait on detached pipe holders.
+                if (decode_wait_status(status) == 2) {
+                    break;
+                }
             }
             if (prc < 0) usleep(10000);
         }
@@ -817,11 +823,34 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
 
     close(out_pipe[0]);
     close(err_pipe[0]);
-    if (!reaped) waitpid(pid, &status, 0);
+    if (!reaped) {
+        waitpid(pid, &status, 0);
+        if (!timed_out) wrapper_reaped_before_timeout = true;
+    }
     cleanup_script();
     int exit_code = decode_wait_status(status);
 
+    // Claude Code / Agy convention: exit code 2 blocks with stderr reason — honor it even
+    // if a background child kept the pipes open until the drain deadline.
+    if (wrapper_reaped_before_timeout && exit_code == 2) {
+        out.action = HookAction::Deny;
+        out.reason = trim(stderr_buf).empty() ? "Blocked by shell hook (exit 2)" : trim(stderr_buf);
+        return out;
+    }
+
     if (timed_out) {
+        // Honor any already-emitted JSON deny/ask decision before discarding on timeout.
+        std::string trimmed_partial = trim(stdout_buf);
+        if (!trimmed_partial.empty()) {
+            yyjson_doc* check = yyjson_read(trimmed_partial.c_str(), trimmed_partial.size(), 0);
+            if (check) {
+                yyjson_doc_free(check);
+                apply_hook_decision_json(trimmed_partial, out);
+                if (out.action == HookAction::Deny || out.action == HookAction::Ask) {
+                    return out;
+                }
+            }
+        }
         if (spec.fail_closed) {
             out.action = HookAction::Deny;
             out.reason = "Fail-closed hook timed out (" + spec.command + ")";
@@ -829,7 +858,6 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         return out;
     }
 
-    // Claude Code / Agy convention: exit code 2 blocks with stderr reason.
     if (exit_code == 2) {
         out.action = HookAction::Deny;
         out.reason = trim(stderr_buf).empty() ? "Blocked by shell hook (exit 2)" : trim(stderr_buf);

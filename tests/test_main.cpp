@@ -6592,6 +6592,18 @@ void test_windows_process_wait_and_gash_script() {
         auto ho = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
         EXPECT_TRUE(ho.action == proteus::HookAction::Deny);
         EXPECT_TRUE(ho.reason.find("delayed helper deny") != std::string::npos);
+
+        // Exit-2 hook with a lingering background pipe holder must still deny cleanly
+        std::string hcfg2 = proteus::join_path(hdir, "hooks_exit2.json");
+        write_file_str(
+            hcfg2,
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; sleep 2 & echo exit2_holder_deny >&2; exit 2","timeout_ms":1000}]}})");
+        proteus::HookEngine hooks2;
+        hooks2.set_shell("/bin/sh");
+        EXPECT_TRUE(hooks2.load_hooks_json_explicit(hcfg2).ok());
+        auto ho2 = hooks2.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
+        EXPECT_TRUE(ho2.action == proteus::HookAction::Deny);
+        EXPECT_TRUE(ho2.reason.find("exit2_holder_deny") != std::string::npos);
     }
 }
 
