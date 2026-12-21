@@ -4,12 +4,14 @@
 #include "js/code_mode.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -251,6 +253,238 @@ static Status mcpsrv_write_all(int fd, const char* data, size_t len) {
     return Status::Ok();
 }
 
+static bool mcpsrv_is_abs(std::string_view p) {
+    if (p.empty()) return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
+        return true;
+    }
+    return false;
+}
+
+static std::string mcpsrv_collapse_lexical(std::string_view input) {
+    std::string p = normalize_slashes(std::string(input));
+    if (mcpsrv_is_windows() && p.size() >= 2 &&
+        std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':' &&
+        (p.size() == 2 || p[2] == '/')) {
+        std::string drv = std::string("/") +
+                          static_cast<char>(std::toupper(static_cast<unsigned char>(p[0])));
+        p = (p.size() == 2) ? drv : (drv + p.substr(2));
+    }
+    bool is_abs = (!p.empty() && p[0] == '/');
+    std::vector<std::string_view> parts;
+    size_t i = 0;
+    while (i < p.size()) {
+        while (i < p.size() && p[i] == '/') ++i;
+        if (i >= p.size()) break;
+        size_t j = p.find('/', i);
+        if (j == std::string::npos) j = p.size();
+        std::string_view seg(p.data() + i, j - i);
+        if (seg == ".") {
+            // skip
+        } else if (seg == "..") {
+            if (!parts.empty() && parts.back() != "..") {
+                parts.pop_back();
+            } else if (!is_abs) {
+                parts.push_back(seg);
+            }
+        } else {
+            parts.push_back(seg);
+        }
+        i = j;
+    }
+    std::string out;
+    if (is_abs) out.push_back('/');
+    for (size_t k = 0; k < parts.size(); ++k) {
+        if (k > 0) out.push_back('/');
+        out.append(parts[k]);
+    }
+    if (out.empty()) return is_abs ? "/" : ".";
+    return out;
+}
+
+static std::string mcpsrv_cmp_key(std::string_view path) {
+    return mcpsrv_is_windows() ? to_lower(path) : std::string(path);
+}
+
+static bool mcpsrv_is_within_root(std::string_view candidate, std::string_view root) {
+    if (root.empty()) return false;
+    std::string c = mcpsrv_cmp_key(candidate);
+    std::string r = mcpsrv_cmp_key(root);
+    while (r.size() > 1 && r.back() == '/') r.pop_back();
+    if (r == "/") return !c.empty() && c[0] == '/';
+    return c == r || c.starts_with(r + "/");
+}
+
+static std::string mcpsrv_rel_under_root(std::string_view candidate, std::string_view root) {
+    if (!mcpsrv_is_within_root(candidate, root)) return "";
+    std::string r = mcpsrv_collapse_lexical(root);
+    std::string c = mcpsrv_collapse_lexical(candidate);
+    while (r.size() > 1 && r.back() == '/') r.pop_back();
+    if (r == "/") return (c.size() > 1) ? c.substr(1) : "";
+    if (c.size() <= r.size()) return "";
+    return c.substr(r.size() + 1);
+}
+
+static bool mcpsrv_resolve_real_with_ancestors(const std::string& collapsed_abs,
+                                               std::string& out_real,
+                                               std::string& err_out) {
+    char rbuf[4096]{};
+    if (realpath(collapsed_abs.c_str(), rbuf)) {
+        out_real = mcpsrv_collapse_lexical(rbuf);
+        return true;
+    }
+
+    std::string cur = collapsed_abs;
+    std::vector<std::string> tail;
+    while (true) {
+        struct stat lst {};
+        if (lstat(cur.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+            err_out = "Access denied: path traverses an unresolvable symlink";
+            return false;
+        }
+        size_t sl = cur.find_last_of('/');
+        if (sl == std::string::npos) break;
+        std::string leaf = cur.substr(sl + 1);
+        std::string parent = (sl == 0) ? "/" : cur.substr(0, sl);
+        if (!leaf.empty()) tail.push_back(std::move(leaf));
+        if (parent == cur) break;
+        cur = std::move(parent);
+
+        if (realpath(cur.c_str(), rbuf)) {
+            std::string rebuilt = mcpsrv_collapse_lexical(rbuf);
+            for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+                if (rebuilt != "/") rebuilt.push_back('/');
+                rebuilt += *it;
+            }
+            out_real = mcpsrv_collapse_lexical(rebuilt);
+            return true;
+        }
+    }
+
+    err_out = "Access denied: unable to canonicalize target path";
+    return false;
+}
+
+static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
+                                        const std::string& tool_name,
+                                        std::string_view raw_path,
+                                        std::string& err_out) {
+    if (raw_path.empty()) return true;
+    if (raw_path.find('\0') != std::string_view::npos) {
+        err_out = "Access denied: path contains NUL byte";
+        return false;
+    }
+    if (mcpsrv_is_windows() && raw_path.size() > 2 &&
+        std::isalpha(static_cast<unsigned char>(raw_path[0])) && raw_path[1] == ':' &&
+        raw_path[2] != '/' && raw_path[2] != '\\') {
+        err_out = "Access denied: drive-relative paths are not allowed";
+        return false;
+    }
+
+    std::string raw_norm = normalize_slashes(std::string(raw_path));
+    std::string ws_collapsed = mcpsrv_collapse_lexical(workspace_dir);
+    std::string canon_ws = ws_collapsed;
+    {
+        char wbuf[4096]{};
+        if (realpath(ws_collapsed.c_str(), wbuf)) {
+            canon_ws = mcpsrv_collapse_lexical(wbuf);
+        }
+    }
+
+    std::string joined_collapsed;
+    if (mcpsrv_is_abs(raw_norm)) {
+        joined_collapsed = mcpsrv_collapse_lexical(raw_norm);
+    } else {
+        joined_collapsed = mcpsrv_collapse_lexical(join_path(ws_collapsed, raw_norm));
+    }
+
+    // Permit /zip and /zip/... strictly for read-only `read` (after collapsing `..`).
+    if (joined_collapsed == "/zip" || joined_collapsed.starts_with("/zip/")) {
+        if (tool_name != "read") {
+            err_out = "Access denied: /zip paths are only permitted for read";
+            return false;
+        }
+        std::string rel_zip = (joined_collapsed.size() > 5) ? joined_collapsed.substr(5) : "";
+        if (is_sensitive_secret_path(rel_zip)) {
+            err_out = "Access denied: sensitive path is blocked";
+            return false;
+        }
+        return true;
+    }
+
+    std::string resolved_real;
+    if (!mcpsrv_resolve_real_with_ancestors(joined_collapsed, resolved_real, err_out)) {
+        return false;
+    }
+
+    if (!mcpsrv_is_within_root(resolved_real, canon_ws)) {
+        err_out = "Access denied: path escapes workspace directory (" + std::string(raw_path) + ")";
+        return false;
+    }
+
+    // Block sensitive paths case-insensitively on both the lexical path and the
+    // canonical/symlink-resolved path (catches symlinks pointing to .env, .ENV, etc.).
+    std::string rel_real = mcpsrv_rel_under_root(resolved_real, canon_ws);
+    std::string rel_lex = mcpsrv_rel_under_root(joined_collapsed, ws_collapsed);
+    if (is_sensitive_secret_path(rel_real) ||
+        (!rel_lex.empty() && is_sensitive_secret_path(rel_lex)) ||
+        (!mcpsrv_is_abs(raw_norm) && is_sensitive_secret_path(raw_norm))) {
+        err_out = "Access denied: sensitive path is blocked (" + std::string(raw_path) + ")";
+        return false;
+    }
+
+    return true;
+}
+
+static bool mcpsrv_validate_tool_args(const std::string& workspace_dir,
+                                      const std::string& tool_name,
+                                      const std::string& args_json,
+                                      std::string& err_out) {
+    bool is_file_tool = (tool_name == "read" || tool_name == "write" ||
+                         tool_name == "edit" || tool_name == "glob" ||
+                         tool_name == "grep");
+    bool is_shell_tool = (tool_name == "shell");
+    if (!is_file_tool && !is_shell_tool) return true;
+
+    yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
+    if (!d) return true;
+    yyjson_val* root = yyjson_doc_get_root(d);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(d);
+        return true;
+    }
+
+    bool ok = true;
+    if (is_file_tool) {
+        static const char* kPathKeys[] = {
+            "path", "file_path", "filePath", "filename", "file", "absolute_path",
+        };
+        for (const char* key : kPathKeys) {
+            yyjson_val* v = yyjson_obj_get(root, key);
+            if (!v || !yyjson_is_str(v)) continue;
+            const char* s = yyjson_get_str(v);
+            size_t len = yyjson_get_len(v);
+            if (!mcpsrv_validate_single_path(workspace_dir, tool_name,
+                                             std::string_view(s ? s : "", len), err_out)) {
+                ok = false;
+                break;
+            }
+        }
+    } else if (is_shell_tool) {
+        yyjson_val* v = yyjson_obj_get(root, "cwd");
+        if (v && yyjson_is_str(v)) {
+            const char* s = yyjson_get_str(v);
+            size_t len = yyjson_get_len(v);
+            ok = mcpsrv_validate_single_path(workspace_dir, tool_name,
+                                             std::string_view(s ? s : "", len), err_out);
+        }
+    }
+
+    yyjson_doc_free(d);
+    return ok;
+}
+
 }  // namespace mcpsrv
 
 void apply_mcp_server_baseline_rules(PermissionEngine& perms,
@@ -259,16 +493,29 @@ void apply_mcp_server_baseline_rules(PermissionEngine& perms,
     // Explicit Deny rules for sensitive secrets so even --yolo cannot read/mutate them via serve-mcp.
     static const char* kSensitiveTargets[] = {
         "**/.env",
-        "**/.env.*",
+        "**/.env*",
         ".env",
-        ".env.*",
+        ".env*",
+        "**/.ssh",
         "**/.ssh/**",
+        ".ssh",
+        ".ssh/**",
+        "**/.aws",
         "**/.aws/**",
+        ".aws",
+        ".aws/**",
         "**/id_rsa*",
         "**/id_ed25519*",
+        "**/id_ecdsa*",
+        "**/id_dsa*",
         "**/*.key",
+        "**/*.pem",
+        "**/*.p12",
+        "**/*.pfx",
+        "**/.netrc",
+        "**/.git-credentials",
     };
-    static const char* kFileTools[] = {"read", "write", "edit", "grep"};
+    static const char* kFileTools[] = {"read", "write", "edit", "glob", "grep"};
     for (const char* tool : kFileTools) {
         for (const char* pat : kSensitiveTargets) {
             perms.add_rule({PermissionEffect::Deny, tool, pat, "serve_mcp_default"});
@@ -534,6 +781,17 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         return apply_post_hook(std::move(res));
     }
 
+    // Enforce workspace escape and case-insensitive sensitive-file protection
+    // AFTER PreToolUse updatedInput rewriting (applies across all modes including --yolo).
+    {
+        std::string path_err;
+        if (!mcpsrv::mcpsrv_validate_tool_args(opts_.workspace_dir, name, effective_args, path_err)) {
+            ToolExecutionResult denied{std::move(path_err), true, "", "deny"};
+            log_audit_entry(generate_id("tc"), "deny", denied);
+            return denied;
+        }
+    }
+
     // 4. Built-in pure-C++ coding tools (execute_builtin_tool handles permissions + tool_audit)
     ToolRuntime rt;
     rt.workspace_dir = opts_.workspace_dir;
@@ -550,6 +808,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     rt.session_tag = session_tag_;
     rt.shell = opts_.shell;
     rt.enable_feedback = opts_.enable_feedback;
+    rt.exclude_sensitive_files = true;
 
     ToolExecutionResult res = execute_builtin_tool(rt, name, effective_args, parent_call_id);
     if (opts_.enable_feedback && !session_tag_.empty() &&

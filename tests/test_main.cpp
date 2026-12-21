@@ -4934,6 +4934,227 @@ void test_mcp_server_stdio() {
         EXPECT_TRUE(lines[1].find("\"result\":{}") != std::string::npos);
         EXPECT_TRUE(has_tool_named(lines[2], "code_exec"));
     }
+
+    // 11. Security regressions: workspace escape (../, absolute, symlinks, PreToolUse rewrite,
+    //     aliases, yolo) and sensitive-file blocking/exclusion (.env*, .ssh, .aws, *.key, etc.).
+    {
+        std::string parent_dir = proteus::normalize_slashes(ws);
+        size_t last_sl = parent_dir.find_last_of('/');
+        std::string sibling_secret =
+            (last_sl != std::string::npos ? parent_dir.substr(0, last_sl) : parent_dir) +
+            "/mcpsrv_outside_" + proteus::generate_id("out") + ".txt";
+        write_file_str(sibling_secret, "OUTSIDE_SECRET_SIBLING\n");
+        std::string sibling_name = sibling_secret.substr(sibling_secret.find_last_of('/') + 1);
+
+        std::string outside_dir = make_temp_dir("proteus_mcpsrv_outside");
+        std::string outside_file = proteus::join_path(outside_dir, "outside.txt");
+        write_file_str(outside_file, "OUTSIDE_SECRET_ABS\n");
+        std::string outside_dir_norm = proteus::normalize_slashes(outside_dir);
+        std::string outside_file_norm = proteus::normalize_slashes(outside_file);
+
+        // Additional sensitive files inside workspace
+        (void)proteus::ensure_dir_recursive(proteus::join_path(ws, ".ssh"));
+        (void)proteus::ensure_dir_recursive(proteus::join_path(ws, ".aws"));
+        write_file_str(proteus::join_path(ws, ".ENV"), "SUPER_SECRET_UPPER_ENV=1\n");
+        write_file_str(proteus::join_path(ws, ".envrc"), "SUPER_SECRET_ENVRC=1\n");
+        write_file_str(proteus::join_path(ws, ".ssh/id_rsa"), "SUPER_SECRET_SSH_RSA=1\n");
+        write_file_str(proteus::join_path(ws, ".aws/credentials"), "SUPER_SECRET_AWS=1\n");
+        write_file_str(proteus::join_path(ws, "private.key"), "SUPER_SECRET_KEY=1\n");
+        write_file_str(proteus::join_path(ws, "cert.pem"), "SUPER_SECRET_PEM=1\n");
+        write_file_str(proteus::join_path(ws, "store.p12"), "SUPER_SECRET_P12=1\n");
+        write_file_str(proteus::join_path(ws, "store.pfx"), "SUPER_SECRET_PFX=1\n");
+        write_file_str(proteus::join_path(ws, ".netrc"), "SUPER_SECRET_NETRC=1\n");
+        write_file_str(proteus::join_path(ws, ".git-credentials"), "SUPER_SECRET_GITCRED=1\n");
+        write_file_str(proteus::join_path(ws, "id_ecdsa"), "SUPER_SECRET_ECDSA=1\n");
+        write_file_str(proteus::join_path(ws, "id_dsa"), "SUPER_SECRET_DSA=1\n");
+
+        std::string sym_outside_file = proteus::join_path(ws, "sym_outside_file.txt");
+        std::string sym_outside_dir = proteus::join_path(ws, "sym_outside_dir");
+        std::string sym_env = proteus::join_path(ws, "sym_innocent_env.txt");
+        std::string sym_dangling = proteus::join_path(ws, "sym_dangling.txt");
+        bool has_sym_file = (symlink(outside_file.c_str(), sym_outside_file.c_str()) == 0);
+        bool has_sym_dir = (symlink(outside_dir.c_str(), sym_outside_dir.c_str()) == 0);
+        bool has_sym_env = (symlink(proteus::join_path(ws, ".env").c_str(), sym_env.c_str()) == 0);
+        bool has_sym_dangling =
+            (symlink(proteus::join_path(outside_dir, "new_via_dangling.txt").c_str(),
+                     sym_dangling.c_str()) == 0);
+
+        auto call_tool = [](proteus::McpServer& s, int id, const std::string& tool,
+                            const std::string& args_json) {
+            std::string req = "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                              ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + tool +
+                              "\",\"arguments\":" + args_json + "}}";
+            return s.handle_message_json(req);
+        };
+
+        auto run_security_checks = [&](proteus::ApprovalMode mode) {
+            proteus::PermissionEngine perms(&store);
+            perms.load_defaults(ws);
+            perms.set_mode(mode);
+            perms.set_non_interactive(true);
+            proteus::apply_mcp_server_baseline_rules(perms, ws, mode);
+
+            proteus::HookEngine rewrite_hooks;
+            EXPECT_TRUE(rewrite_hooks
+                            .load_js_plugin_source(
+                                "rewrite-escape",
+                                R"(export default function(agent) {
+                                     agent.on('PreToolUse', (ctx) => {
+                                       if (ctx.tool === 'read' && ctx.input && ctx.input.path === 'rewrite_me.txt') {
+                                         return { updatedInput: { path: '../)" +
+                                    sibling_name + R"(' } };
+                                       }
+                                     });
+                                   })")
+                            .ok());
+
+            proteus::McpServerOptions opts;
+            opts.workspace_dir = ws;
+            opts.approval_mode = mode;
+            opts.enable_shell = true;
+            proteus::McpServer srv(opts, &overlay, &http, &perms, &store, &rewrite_hooks);
+
+            // ../ traversal blocked on read, write, edit, glob, grep, shell cwd
+            std::string r_trav = call_tool(srv, 1, "read", "{\"path\":\"../" + sibling_name + "\"}");
+            EXPECT_TRUE(r_trav.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(r_trav.find("OUTSIDE_SECRET_SIBLING") == std::string::npos);
+
+            std::string w_trav = call_tool(
+                srv, 2, "write", "{\"path\":\"../" + sibling_name + "\",\"content\":\"owned\"}");
+            EXPECT_TRUE(w_trav.find("\"isError\":true") != std::string::npos);
+
+            std::string g_trav =
+                call_tool(srv, 3, "glob", "{\"path\":\"..\",\"pattern\":\"*\"}");
+            EXPECT_TRUE(g_trav.find("\"isError\":true") != std::string::npos);
+
+            std::string gr_trav = call_tool(
+                srv, 4, "grep", "{\"path\":\"../" + sibling_name + "\",\"pattern\":\"OUTSIDE\"}");
+            EXPECT_TRUE(gr_trav.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(gr_trav.find("OUTSIDE_SECRET_SIBLING") == std::string::npos);
+
+            std::string sh_trav =
+                call_tool(srv, 5, "shell", "{\"command\":\"pwd\",\"cwd\":\"..\"}");
+            EXPECT_TRUE(sh_trav.find("\"isError\":true") != std::string::npos);
+
+            // Absolute outside paths blocked in BOTH auto and yolo
+            std::string r_abs =
+                call_tool(srv, 6, "read", "{\"path\":\"" + outside_file_norm + "\"}");
+            EXPECT_TRUE(r_abs.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(r_abs.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+
+            std::string g_abs = call_tool(
+                srv, 7, "glob", "{\"path\":\"" + outside_dir_norm + "\",\"pattern\":\"*\"}");
+            EXPECT_TRUE(g_abs.find("\"isError\":true") != std::string::npos);
+
+            std::string gr_abs = call_tool(
+                srv, 8, "grep",
+                "{\"path\":\"" + outside_file_norm + "\",\"pattern\":\"OUTSIDE_SECRET_ABS\"}");
+            EXPECT_TRUE(gr_abs.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(gr_abs.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+
+            std::string sh_abs = call_tool(
+                srv, 9, "shell",
+                "{\"command\":\"pwd\",\"cwd\":\"" + outside_dir_norm + "\"}");
+            EXPECT_TRUE(sh_abs.find("\"isError\":true") != std::string::npos);
+
+            // Alias keys blocked
+            for (const char* alias : {"file_path", "filePath", "filename", "file", "absolute_path"}) {
+                std::string r_alias = call_tool(
+                    srv, 10, "read",
+                    std::string("{\"") + alias + "\":\"" + outside_file_norm + "\"}");
+                EXPECT_TRUE(r_alias.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(r_alias.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+            }
+
+            // PreToolUse updatedInput rewrite to escaping path must still be blocked
+            std::string r_rewritten = call_tool(srv, 11, "read", "{\"path\":\"rewrite_me.txt\"}");
+            EXPECT_TRUE(r_rewritten.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(r_rewritten.find("OUTSIDE_SECRET_SIBLING") == std::string::npos);
+
+            // /zip traversal blocked; /zip write/glob/grep blocked
+            EXPECT_TRUE(call_tool(srv, 12, "read", "{\"path\":\"/zip/../etc/passwd\"}")
+                            .find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(call_tool(srv, 13, "glob", "{\"path\":\"/zip\",\"pattern\":\"*\"}")
+                            .find("\"isError\":true") != std::string::npos);
+
+            // Symlinks escaping workspace (and symlink to .env) blocked
+            if (has_sym_file) {
+                std::string r_sym = call_tool(srv, 14, "read", "{\"path\":\"sym_outside_file.txt\"}");
+                EXPECT_TRUE(r_sym.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(r_sym.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+            }
+            if (has_sym_dir) {
+                std::string w_sym_dir = call_tool(
+                    srv, 15, "write",
+                    "{\"path\":\"sym_outside_dir/new_sub/pwn.txt\",\"content\":\"bad\"}");
+                EXPECT_TRUE(w_sym_dir.find("\"isError\":true") != std::string::npos);
+                std::string g_sym_dir =
+                    call_tool(srv, 16, "glob", "{\"path\":\"sym_outside_dir\",\"pattern\":\"*\"}");
+                EXPECT_TRUE(g_sym_dir.find("\"isError\":true") != std::string::npos);
+            }
+            if (has_sym_env) {
+                std::string r_sym_env =
+                    call_tool(srv, 17, "read", "{\"path\":\"sym_innocent_env.txt\"}");
+                EXPECT_TRUE(r_sym_env.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(r_sym_env.find("SUPER_SECRET_ENV") == std::string::npos);
+            }
+            if (has_sym_dangling) {
+                std::string w_dangling = call_tool(
+                    srv, 18, "write", "{\"path\":\"sym_dangling.txt\",\"content\":\"bad\"}");
+                EXPECT_TRUE(w_dangling.find("\"isError\":true") != std::string::npos);
+            }
+
+            // Direct access to sensitive files/dirs (incl. case variants) blocked
+            for (const char* sp : {".env", ".ENV", ".envrc", ".ssh", ".ssh/id_rsa", ".aws",
+                                   ".aws/credentials", "private.key", "cert.pem", "store.p12",
+                                   "store.pfx", ".netrc", ".git-credentials", "id_ecdsa",
+                                   "id_dsa"}) {
+                std::string rp = call_tool(srv, 19, "read", std::string("{\"path\":\"") + sp + "\"}");
+                EXPECT_TRUE(rp.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(rp.find("SUPER_SECRET") == std::string::npos);
+            }
+            EXPECT_TRUE(call_tool(srv, 20, "glob", "{\"path\":\".ssh\",\"pattern\":\"*\"}")
+                            .find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(call_tool(srv, 21, "glob", "{\"path\":\".aws\",\"pattern\":\"*\"}")
+                            .find("\"isError\":true") != std::string::npos);
+
+            // Workspace-wide grep must NOT leak any sensitive file contents
+            std::string gr_all = call_tool(srv, 22, "grep", "{\"pattern\":\"SUPER_SECRET\"}");
+            EXPECT_TRUE(gr_all.find("\"isError\":false") != std::string::npos);
+            EXPECT_TRUE(gr_all.find("SUPER_SECRET") == std::string::npos);
+
+            // Workspace-wide glob must NOT list sensitive files
+            std::string gl_all = call_tool(srv, 23, "glob", "{\"pattern\":\"**/*\"}");
+            EXPECT_TRUE(gl_all.find("\"isError\":false") != std::string::npos);
+            EXPECT_TRUE(gl_all.find("sample.cpp") != std::string::npos);
+            EXPECT_TRUE(gl_all.find(".env") == std::string::npos);
+            EXPECT_TRUE(gl_all.find(".ENV") == std::string::npos);
+            EXPECT_TRUE(gl_all.find(".envrc") == std::string::npos);
+            EXPECT_TRUE(gl_all.find(".ssh") == std::string::npos);
+            EXPECT_TRUE(gl_all.find(".aws") == std::string::npos);
+            EXPECT_TRUE(gl_all.find("private.key") == std::string::npos);
+            EXPECT_TRUE(gl_all.find("cert.pem") == std::string::npos);
+            EXPECT_TRUE(gl_all.find("store.p12") == std::string::npos);
+            EXPECT_TRUE(gl_all.find("store.pfx") == std::string::npos);
+            EXPECT_TRUE(gl_all.find(".netrc") == std::string::npos);
+            EXPECT_TRUE(gl_all.find(".git-credentials") == std::string::npos);
+            EXPECT_TRUE(gl_all.find("id_ecdsa") == std::string::npos);
+            EXPECT_TRUE(gl_all.find("id_dsa") == std::string::npos);
+
+            // Audit log must record decision == "deny" for blocked escape/sensitive attempts
+            auto audit = store.list_tool_audit(srv.session_id(), 100);
+            EXPECT_TRUE(audit.ok());
+            size_t deny_count = 0;
+            for (const auto& rec : *audit.value) {
+                if (rec.decision == "deny") ++deny_count;
+            }
+            EXPECT_TRUE(deny_count >= 10);
+        };
+
+        run_security_checks(proteus::ApprovalMode::Auto);
+        run_security_checks(proteus::ApprovalMode::Yolo);
+        std::remove(sibling_secret.c_str());
+    }
 }
 
 }  // namespace

@@ -724,7 +724,7 @@ int cmd_serve_mcp(int argc, char** argv) {
             "  --no-feedback              Disable ReadLedger, SyntaxChecker, and spill logs\n"
             "  --mode <auto|ask|yolo>     Non-interactive permission mode (default: auto)\n"
             "  --yolo                     Allow writes/shell in workspace (explicit deny rules still block)\n"
-            "  --sandbox                  Apply OS pledge/unveil sandbox when supported\n"
+            "  --sandbox                  Apply OS pledge/unveil sandbox to child shell processes when supported\n"
             "  --db <path>                Optional SQLite path for tool_audit + session_kv\n"
             "  --shell <name|path>        Override shell backend\n"
             "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
@@ -857,10 +857,6 @@ int cmd_serve_mcp(int argc, char** argv) {
     (void)hooks.load_from_overlay(overlay, &hook_warns);
     for (const auto& w : hook_warns) {
         std::fprintf(stderr, "[hook warn] %s\n", w.c_str());
-    }
-
-    if (opts.enable_sandbox) {
-        (void)proteus::apply_child_os_sandbox(workspace, opts.read_only);
     }
 
     proteus::McpServer server(std::move(opts), &overlay, &http, &perms,

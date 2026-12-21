@@ -95,7 +95,7 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--no-feedback` | `false` | Disable `ReadLedger`, `SyntaxChecker`, and spill logs |
 | `--mode <auto\|ask\|yolo>` | `auto` | Non-interactive permission mode (`ask` fails closed on non-allowed tools) |
 | `--yolo` | `false` | Allow writes/shell within workspace (explicit `deny` rules still block) |
-| `--sandbox` | `false` | Apply OS `pledge`/`unveil` sandbox when supported |
+| `--sandbox` | `false` | Apply OS `pledge`/`unveil` sandbox to child shell processes when supported |
 | `--db <path>` | `:memory:` | Optional SQLite path for `tool_audit` and `session_kv` |
 | `--shell <name\|path>` | `auto` | Override shell backend |
 | `--hooks-config <path>` | none | Load an explicit `hooks.json` file (repeatable) |
