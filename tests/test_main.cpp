@@ -4829,6 +4829,43 @@ void test_read_ledger_diff_updates() {
 
     // 11. Shared build_unified_diff() returns empty for identical content
     EXPECT_TRUE(proteus::build_unified_diff("same.txt", "a\nb\n", "a\nb\n").empty());
+
+    // 12. Disjoint read ranges (e.g. head + tail with unread middle) must NOT set full_read or snapshot
+    {
+        proteus::ReadLedger gap_ledger;
+        std::string fgap = ws + "/gapped.txt";
+        std::string content = "l1\nl2\nl3\nl4\nl5\n";
+        write_file_str(fgap, content);
+        auto st = proteus::stat_file_stamp(fgap);
+        std::string h = proteus::sha256_hex(content);
+        gap_ledger.record_read(fgap, st, h, 1, 2, 5, content);
+        gap_ledger.record_read(fgap, st, h, 4, 5, 5, content);
+        EXPECT_EQ(gap_ledger.snapshot_count(), static_cast<size_t>(0));
+        EXPECT_TRUE(!gap_ledger.check_write_allowed(fgap).ok());
+        EXPECT_TRUE(!gap_ledger.check_and_mark_repeated_read(fgap, st, 3, 3));
+
+        // Reading the missing middle closes the gap -> now full_read and snapshot become valid
+        gap_ledger.record_read(fgap, st, h, 3, 3, 5, content);
+        EXPECT_EQ(gap_ledger.snapshot_count(), static_cast<size_t>(1));
+        EXPECT_TRUE(gap_ledger.check_write_allowed(fgap).ok());
+    }
+
+    // 13. Legacy detect_stale_reads() must invalidate read state without silently crediting diffs
+    {
+        proteus::ReadLedger leg_ledger;
+        std::string fleg = ws + "/legacy_stale.txt";
+        write_file_str(fleg, "alpha\nbeta\n");
+        auto st = proteus::stat_file_stamp(fleg);
+        leg_ledger.record_read(fleg, st, proteus::sha256_hex("alpha\nbeta\n"),
+                               1, 2, 2, "alpha\nbeta\n");
+        EXPECT_TRUE(leg_ledger.check_write_allowed(fleg).ok());
+        write_file_str(fleg, "alpha\nBETA_MODIFIED\n");
+        auto stale = leg_ledger.detect_stale_reads();
+        EXPECT_EQ(stale.size(), static_cast<size_t>(1));
+        EXPECT_EQ(stale[0], fleg);
+        EXPECT_TRUE(!leg_ledger.check_write_allowed(fleg).ok());
+        EXPECT_EQ(leg_ledger.snapshot_count(), static_cast<size_t>(0));
+    }
 }
 
 }  // namespace

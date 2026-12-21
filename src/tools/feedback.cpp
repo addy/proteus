@@ -1296,7 +1296,9 @@ void ReadLedger::record_read(const std::string& abs_path,
         e.full_read = true;
         e.ranges = {{1, total_lines}};
     } else {
-        e.ranges.emplace_back(start_line, end_line);
+        if (start_line <= end_line) {
+            e.ranges.emplace_back(start_line, end_line);
+        }
         std::sort(e.ranges.begin(), e.ranges.end());
         std::vector<std::pair<size_t, size_t>> merged;
         for (const auto& r : e.ranges) {
@@ -1307,8 +1309,8 @@ void ReadLedger::record_read(const std::string& abs_path,
             }
         }
         e.ranges = std::move(merged);
-        if (!e.ranges.empty() && e.ranges.front().first <= 1 &&
-            e.ranges.back().second >= total_lines) {
+        if (e.ranges.size() == 1 && e.ranges.front().first <= 1 &&
+            e.ranges.front().second >= total_lines) {
             e.full_read = true;
         }
     }
@@ -1403,7 +1405,7 @@ void ReadLedger::record_harness_write(const std::string& abs_path, const std::st
 }
 
 std::vector<std::string> ReadLedger::detect_stale_reads() {
-    auto deltas = detect_stale_read_deltas();
+    auto deltas = detect_stale_read_deltas_impl(UnifiedDiffOptions{}, 0, /*credit_clean_diffs=*/false);
     std::vector<std::string> stale;
     stale.reserve(deltas.size());
     for (auto& d : deltas) stale.push_back(std::move(d.abs_path));
@@ -1412,6 +1414,12 @@ std::vector<std::string> ReadLedger::detect_stale_reads() {
 
 std::vector<StaleReadDelta> ReadLedger::detect_stale_read_deltas(const UnifiedDiffOptions& opts,
                                                                  size_t max_total_bytes) {
+    return detect_stale_read_deltas_impl(opts, max_total_bytes, /*credit_clean_diffs=*/true);
+}
+
+std::vector<StaleReadDelta> ReadLedger::detect_stale_read_deltas_impl(const UnifiedDiffOptions& opts,
+                                                                      size_t max_total_bytes,
+                                                                      bool credit_clean_diffs) {
     std::vector<StaleReadDelta> deltas;
     size_t emitted_diff_bytes = 0;
     std::lock_guard<std::mutex> lk(mu_);
@@ -1456,7 +1464,8 @@ std::vector<StaleReadDelta> ReadLedger::detect_stale_read_deltas(const UnifiedDi
         d.abs_path = path;
         d.snapshot_available = e.snapshot.valid;
 
-        if (!e.full_read || !e.snapshot.valid) {
+        if (!credit_clean_diffs || !e.full_read || !e.snapshot.valid) {
+            clear_entry_snapshot_locked(e);
             e.reported_stale_stamp = cur;
             e.reported_deleted = false;
             e.full_read = false;

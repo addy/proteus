@@ -142,7 +142,8 @@ public:
     // Updates stamp/hash/snapshot after Proteus's own write/edit so it won't trigger a stale-read warning.
     void record_harness_write(const std::string& abs_path, const std::string& new_content);
 
-    // Legacy wrapper calling detect_stale_read_deltas() and returning paths only.
+    // Legacy wrapper returning stale file paths only. Always invalidates full_read/snapshot
+    // without crediting diffs, since callers receive only paths and not diff contents.
     std::vector<std::string> detect_stale_reads();
 
     // Returns stale entries with compact unified diffs against the last-observed snapshot.
@@ -184,6 +185,9 @@ private:
         uint64_t last_access_seq = 0;
     };
 
+    std::vector<StaleReadDelta> detect_stale_read_deltas_impl(const UnifiedDiffOptions& opts,
+                                                              size_t max_total_bytes,
+                                                              bool credit_clean_diffs);
     void clear_entry_snapshot_locked(Entry& e);
     void set_entry_snapshot_locked(Entry& e, std::string_view content);
     void evict_snapshots_lru_locked();
