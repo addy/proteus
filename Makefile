@@ -281,9 +281,12 @@ else
 endif
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 
-# `make test TESTS="name other_name"` runs only those tests.
+# `make test TESTS="name other_name"` runs only those C++ tests.
 test: $(BUILD_DIR)/proteus-dev.com $(BUILD_DIR)/proteus-tests.com
 	$(APE_RUN) ./$(BUILD_DIR)/proteus-tests.com $(TESTS)
+ifndef TESTS
+	python3 tests/test_tooling.py
+endif
 
 install: $(BUILD_DIR)/proteus.com
 	sh scripts/install_local.sh $(CURDIR)/$(BUILD_DIR)/proteus.com

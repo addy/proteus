@@ -50,11 +50,22 @@ make test TESTS="sqlite_store ts_type_stripper"   # run only these tests
 
 Every test ends as `PASS`, `SKIP` or `FAIL`. On Windows, a few tests leave out the parts that need a POSIX shell or symbolic links. They are reported as `SKIP` with the reason, and their other checks still run. The test program exits with 0 if no test failed, 1 if one did, and 2 if there is no test with a given name.
 
-To add a test, write `TEST(name) { ... }` in a file in `tests/`; it needs no entry anywhere else. `tests/support.hpp` has the checks and helpers.
+To add a test, write `TEST(name) { ... }` in a file in `tests/`; it needs no entry anywhere else. `tests/support.hpp` has the checks and helpers. `make test` also runs `tests/test_tooling.py`, which tests the scripts.
 
 The 56-test suite in `tests/test_main.cpp` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot `/models` limits & `X-Initiator`, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine (incl. concurrent approval serialization) & read-only shell analyzer, built-in tools & parallel read/subagent worktrees, configurable shell resolution & Windows Cosmopolitan process/gash handling, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE & SSE keep-alive pooling, MCP server mode (`serve-mcp`), Code Mode (compact/deduplicated `tool_search`, concurrent `Promise.all` `code_exec`, `session.query()` virtual SQL, persistent `session.promoteTool()` micro-tools, `.proteus/verify.ts` verification pipelines, TS stripper), deterministic policy replay & `--dry-run` overlay, dual hooks (incl. direct-exec, `/zip/` hook materialization, `has_tool_hooks()` fast-path & native `zero-ape` inspect/verify/patch), `pack`/Apparatus policy-lock roundtrip, feedback/diff-only read ledger/cache-aware folding/edit diagnostics, background tracker/reactive watcher loops/async subagents, live step tracker, image pasting, headless TUI frame rendering, and everything that once lost work: watched PIDs, resent requests, exit codes, text that isn't UTF-8, interrupted tools, and cut-off replies.
 
 Note: `make test` automatically builds `build/proteus-dev.com` first so `pack_subcommand_roundtrip` has a real APE binary to repack.
+
+### Smoke Test
+
+`tests/smoke.py` checks a finished program the way it is used: options, a prompt against a mock model, the terminal interface, and the tools over `serve-mcp`. It needs only Python 3.9 or later, so it also runs on systems that can't build Proteus:
+
+```sh
+python3 tests/smoke.py build/proteus.com                # all checks
+python3 tests/smoke.py build/proteus.com glob_braces    # only this one
+```
+
+Checks that are known to fail are listed in `EXPECTED_FAILURES`, each with the branch that will fix it. When one of them passes, the run fails until its entry is removed.
 
 ## Benchmarking
 
