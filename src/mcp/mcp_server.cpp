@@ -563,7 +563,9 @@ static std::string mcpsrv_find_git_root(const std::string& start_dir) {
     std::string cur = normalize_slashes(start_dir);
     while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
     for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
-        if (path_exists_dir(join_path(cur, ".git")) || path_exists_file(join_path(cur, ".git"))) {
+        std::string git_p = join_path(cur, ".git");
+        struct stat st {};
+        if (stat(git_p.c_str(), &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) {
             return cur;
         }
         size_t slash = cur.find_last_of('/');
