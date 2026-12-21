@@ -815,6 +815,7 @@ void PermissionEngine::load_defaults(const std::string& workspace_dir) {
     rules_.push_back({PermissionEffect::Ask, "read", "**/.env*", "default"});
     rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf /*", "default"});
     rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf ~*", "default"});
+    rules_.push_back({PermissionEffect::Ask, "tool:promote", "", "default"});
 
     // Safe read-only workspace inspection tools allowed by default.
     std::string ws_norm = normalize_slashes(workspace_dir);
@@ -898,6 +899,9 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
     }
     if (read_only_) {
         if (req.tool_name == "write" || req.tool_name == "edit") {
+            return PermissionEffect::Deny;
+        }
+        if (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) {
             return PermissionEffect::Deny;
         }
         if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
@@ -1014,6 +1018,10 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
             if (req.tool_name == "write" || req.tool_name == "edit") {
                 return PermissionDecision{false, "deny",
                                           "Blocked by read-only Apparatus policy"};
+            }
+            if (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) {
+                return PermissionDecision{false, "deny",
+                                          "Blocked disk micro-tool promotion in read-only Apparatus"};
             }
             if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
                 return PermissionDecision{false, "deny",

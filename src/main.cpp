@@ -2,6 +2,7 @@
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
+#include "js/promoted_tools.hpp"
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
@@ -447,6 +448,19 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      s.name.c_str(),
                      proteus::layer_name(s.layer),
                      s.description.c_str());
+    }
+
+    proteus::PromotedToolRegistry ptools;
+    (void)ptools.reload(overlay, store, "");
+    auto promoted = ptools.list();
+    std::fprintf(stdout, "  Promoted:     %zu micro-tool(s)\n", promoted.size());
+    for (const auto& pt : promoted) {
+        std::fprintf(stdout, "    - %-18s [%s v%d %s] %s\n",
+                     pt.name.c_str(),
+                     pt.file_path.empty() ? "session" : proteus::layer_name(pt.layer),
+                     pt.version,
+                     pt.expose.c_str(),
+                     pt.description.c_str());
     }
 
     auto plugins = hooks.loaded_plugins();
