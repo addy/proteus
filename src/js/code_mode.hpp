@@ -45,7 +45,10 @@ std::vector<ToolSpec> code_mode_tool_specs();
 
 class CodeModeEngine {
 public:
-    CodeModeEngine(Store* store, McpManager* mcp, CodeModeToolDispatcher dispatcher);
+    CodeModeEngine(Store* store,
+                   McpManager* mcp,
+                   CodeModeToolDispatcher dispatcher,
+                   std::string workspace_dir = "");
 
     // Executes a JS or TS script inside a fresh, ephemeral QuickJS-NG sandbox with zero OS/FS globals.
     CodeModeExecutionResult execute(const std::string& script_src,
@@ -57,6 +60,7 @@ private:
     Store* store_ = nullptr;
     McpManager* mcp_ = nullptr;
     CodeModeToolDispatcher dispatcher_;
+    std::string workspace_dir_;
 };
 
 }  // namespace proteus
