@@ -189,6 +189,7 @@ private:
             TurnError,
             CompactDone,
             CompactError,
+            VerifyDone,
             RequestPermission,
             RequestElicitation,
             ModelsLoaded,
@@ -262,6 +263,7 @@ private:
     void start_turn_worker(std::string prompt, std::vector<ImageAttachment> images = {},
                            std::string user_badge = "");
     void start_compact_worker(std::string focus);
+    void start_verify_worker(std::string script_override);
     void start_mcp_auth_worker(std::string server_name);
     void join_worker();
     void join_models_worker();

@@ -52,6 +52,9 @@ struct AgentConfig {
     bool enable_feedback = true;
     bool enable_meter = true;
     bool finish_gate = false;
+    std::string verify_script_path;   // explicit --verify-script override
+    int max_verify_retries = 2;       // capped 0..5
+    bool verify_fail_closed = false;  // treat script runtime/timeout errors as failure
     bool enable_instructions = true;
     bool insecure_skip_verify = false;
 
@@ -165,6 +168,21 @@ public:
                                                const std::string& parent_call_id = "",
                                                const std::function<bool()>& should_cancel = nullptr);
 
+    // Runs the discovered verify.ts/verify.js verification pipeline in QuickJS-NG.
+    // Returns ran=false when no script is found (and no explicit script failed).
+    VerifyVerdict run_verify_pipeline(const std::vector<std::string>& modified_files,
+                                      const std::string& final_text,
+                                      int attempt,
+                                      int max_attempts,
+                                      const AgentCallbacks& cbs = {},
+                                      const std::string& script_override = "");
+
+    // Relative paths modified during the current session (used by /verify in TUI).
+    std::vector<std::string> last_modified_files() const;
+
+    // Fallback: modified files reported by `git status --porcelain` in workspace_dir.
+    std::vector<std::string> git_modified_files() const;
+
 private:
     CompletionRequest make_base_completion_request() const;
     std::vector<ToolSpec> collect_tools() const;
@@ -205,6 +223,11 @@ private:
     std::mutex inst_mu_;
     mutable std::mutex steps_mu_;
     std::vector<PlanStep> steps_;
+    mutable std::mutex mod_files_mu_;
+    std::vector<std::string> last_modified_files_;
+    std::set<std::string>* active_turn_modified_files_ = nullptr;
+    bool* active_turn_verify_dirty_ = nullptr;
+    bool* active_turn_edited_since_verify_ = nullptr;
     std::function<void(const std::vector<PlanStep>&)> active_steps_cb_;
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;

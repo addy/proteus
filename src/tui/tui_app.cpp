@@ -191,6 +191,15 @@ std::string summarize_tool_args(const std::string& tool_name, const std::string&
         }
     } else if (tool_name == "mcp_read_resource") {
         out = get_s("server") + ":" + get_s("uri");
+    } else if (tool_name == "verify_pipeline") {
+        std::string sc = get_s("script");
+        yyjson_val* att = yyjson_obj_get(root, "attempt");
+        yyjson_val* mx = yyjson_obj_get(root, "max_attempts");
+        out = sc.empty() ? "verify.ts" : sc;
+        if (yyjson_is_int(att) && yyjson_is_int(mx) && yyjson_get_sint(mx) > 1) {
+            out += " (" + std::to_string(yyjson_get_sint(att)) + "/" +
+                   std::to_string(yyjson_get_sint(mx)) + ")";
+        }
     }
     yyjson_doc_free(d);
     if (out.empty()) out = args_json;
@@ -1065,6 +1074,60 @@ void TuiApp::start_compact_worker(std::string focus) {
     });
 }
 
+void TuiApp::start_verify_worker(std::string script_override) {
+    if (busy_.load() || !ctx_.agent) return;
+    join_worker();
+    script_override = trim(script_override);
+    cancel_requested_.store(false);
+    busy_.store(true);
+    transient_status_ = "Running verification pipeline…";
+    if (term_.active()) term_.set_program_status("working");
+
+    worker_ = std::thread([this, script_override = std::move(script_override)]() {
+        AgentCallbacks cbs;
+        cbs.on_tool_start = [this](const ToolCall& tc) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::ToolStart;
+            ev.tool_call = tc;
+            push_ui_event(std::move(ev));
+        };
+        cbs.on_tool_end = [this](const ToolCall& tc, const ToolExecutionResult& tr) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::ToolEnd;
+            ev.tool_call = tc;
+            ev.tool_result = tr;
+            push_ui_event(std::move(ev));
+        };
+        cbs.should_cancel = [this]() { return cancel_requested_.load(); };
+
+        auto mod_files = ctx_.agent->last_modified_files();
+        if (mod_files.empty()) {
+            mod_files = ctx_.agent->git_modified_files();
+        }
+        VerifyVerdict v =
+            ctx_.agent->run_verify_pipeline(mod_files, "", 1, 1, cbs, script_override);
+
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::VerifyDone;
+        if (!v.ran) {
+            ev.is_error = false;
+            ev.text = "No verify.ts / verify.js found (checked ./.proteus/, ~/.proteus/, /zip/).";
+        } else if (v.cancelled) {
+            ev.is_error = false;
+            ev.text = "Verification cancelled.";
+        } else if (v.passed) {
+            ev.is_error = false;
+            ev.text = v.script_error ? ("Verification passed with fail-open warning (" + v.source_path + ").")
+                                     : ("Verification passed (" + v.source_path + ").");
+        } else {
+            ev.is_error = true;
+            ev.text = "Verification failed (" + v.source_path + ")" +
+                      (v.summary.empty() ? "." : (": " + v.summary));
+        }
+        push_ui_event(std::move(ev));
+    });
+}
+
 void TuiApp::join_mcp_auth_worker() {
     if (mcp_auth_worker_.joinable()) mcp_auth_worker_.join();
 }
@@ -1379,6 +1442,12 @@ void TuiApp::drain_ui_events() {
                 transient_status_.clear();
                 add_notice("Compact failed: " + ev.text, true);
                 if (term_.active()) term_.set_program_status("idle");
+                break;
+            case UiEvent::Kind::VerifyDone:
+                busy_.store(false);
+                transient_status_.clear();
+                add_notice(ev.text, ev.is_error);
+                if (term_.active()) term_.set_program_status(ev.is_error ? "error" : "idle");
                 break;
             case UiEvent::Kind::RequestPermission: {
                 std::lock_guard<std::mutex> lk(modal_bridge_mu_);
@@ -1908,6 +1977,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/paste",    "built-in", "Paste image from OS clipboard (Ctrl+V / Alt+V)"},
         {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
         {"/compact",  "built-in", "Summarize older turns (fires PreCompact hooks)"},
+        {"/verify",   "built-in", "Run verify.ts verification pipeline on demand"},
         {"/sessions", "built-in", "Resume or switch SQLite session"},
         {"/new",      "built-in", "Start a brand-new SQLite session"},
         {"/sidebar",  "built-in", "Toggle right context sidebar (Ctrl+B)"},
@@ -2332,6 +2402,14 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         start_compact_worker(arg);
+        return;
+    }
+    if (name == "/verify") {
+        if (busy_.load()) {
+            add_notice("Wait for active turn to finish before running verification.", true);
+            return;
+        }
+        start_verify_worker(arg);
         return;
     }
     if (name == "/skills") {

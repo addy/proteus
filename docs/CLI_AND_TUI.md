@@ -52,7 +52,10 @@
 | `--context-window <n>` | Override model context window size in tokens |
 | `--auto-compact-percent <n>` | Auto-compaction threshold (`0–100`; `0` disables) |
 | `--no-meter` | Disable context window usage meter |
-| `--verify`, `--finish-gate` | Enable finish-gate verification before completing a turn |
+| `--verify`, `--finish-gate` | Enable finish-gate verification (`verify.ts` pipeline if present, else prose nudge) before completing a turn |
+| `--verify-script <path>` | Explicit `verify.ts`/`verify.js` script path (implicitly enables `--verify`) |
+| `--verify-retries <n>` | Max verification pipeline retries (default `2`, range `0`–`5`) |
+| `--verify-fail-closed` | Block completion if `verify.ts` throws or times out |
 | `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt |
 | `--image <path>` | Attach an image file (PNG/JPEG/WebP/GIF, up to 20 MB; repeatable) |
 | `-C, --cwd <dir>` | Change working directory before launching |
@@ -175,6 +178,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/triggers [pause\|resume\|clear]` | List, pause, resume, or clear autonomous watcher triggers (`Esc` also pauses) |
 | `/steps` | Toggle or clear the above-the-prompt live step checklist |
 | `/compact` | Summarize older turns (fires `PreCompact` hooks) |
+| `/verify` | Run discovered `verify.ts`/`verify.js` pipeline on demand without spending an LLM turn |
 | `/sessions` | Resume or switch SQLite session |
 | `/new` | Start a new SQLite session |
 | `/sidebar` | Toggle right context sidebar |

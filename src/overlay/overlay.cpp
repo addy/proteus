@@ -513,6 +513,16 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
         if (yyjson_val* fg = yyjson_obj_get(root, "finish_gate"); yyjson_is_bool(fg)) {
             cfg.finish_gate = yyjson_get_bool(fg);
         }
+        if (yyjson_val* vs = yyjson_obj_get(root, "verify_script"); yyjson_is_str(vs)) {
+            cfg.verify_script_path = yyjson_get_str(vs);
+        }
+        if (yyjson_val* mvr = yyjson_obj_get(root, "max_verify_retries"); yyjson_is_int(mvr)) {
+            int64_t v = yyjson_get_sint(mvr);
+            cfg.max_verify_retries = static_cast<int>(std::clamp<int64_t>(v, 0, 5));
+        }
+        if (yyjson_val* vfc = yyjson_obj_get(root, "verify_fail_closed"); yyjson_is_bool(vfc)) {
+            cfg.verify_fail_closed = yyjson_get_bool(vfc);
+        }
         if (yyjson_val* providers = yyjson_obj_get(root, "providers"); yyjson_is_obj(providers)) {
             size_t idx = 0, max = 0;
             yyjson_val* key = nullptr;

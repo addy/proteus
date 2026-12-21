@@ -102,6 +102,9 @@ struct AppConfig {
     std::string shell;  // "", "auto", "gash", "bash", "powershell", "pwsh", "nu", "cmd", or explicit path
     bool enable_meter = true;
     bool finish_gate = false;
+    std::string verify_script_path;
+    int max_verify_retries = 2;       // clamped 0..5
+    bool verify_fail_closed = false;
     std::map<std::string, ProviderConfig> providers;
 };
 
@@ -132,6 +135,7 @@ public:
     const std::string& raw_project_root() const { return project_root_; }
 
     OverlayLock lock_mode() const { return lock_mode_; }
+    bool overlay_locked() const { return lock_mode_ != OverlayLock::None; }
     void set_lock_mode(OverlayLock mode) { lock_mode_ = mode; }
 
     const std::optional<ApparatusManifest>& apparatus_manifest() const { return apparatus_; }
