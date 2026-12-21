@@ -10,6 +10,7 @@
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
 #include "security/permissions.hpp"
+#include "store/query_engine.hpp"
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
 #include "tools/tools.hpp"
@@ -4580,6 +4581,205 @@ void test_configurable_shell_resolution_and_execution() {
     }
 }
 
+// --- 34. D08: Virtual SQL Views Over Repo & Session (Ephemeral :memory: SQLite) ---
+
+void test_code_mode_virtual_sql() {
+    std::string ws = make_temp_dir("proteus_vsql");
+    EXPECT_TRUE(!ws.empty());
+
+    // Build temp workspace with source files, a .gitignored file, and sensitive files.
+    proteus::ensure_dir_recursive(ws + "/src");
+    proteus::ensure_dir_recursive(ws + "/.ssh");
+    write_file_str(ws + "/.gitignore", "ignored_secret.txt\n");
+    write_file_str(ws + "/ignored_secret.txt", "TOP_SECRET_IGNORED\n");
+    write_file_str(ws + "/.env", "API_KEY=should_not_appear\n");
+    write_file_str(ws + "/.env.local", "LOCAL_KEY=should_not_appear\n");
+    write_file_str(ws + "/.ssh/id_rsa", "PRIVATE_KEY\n");
+    write_file_str(ws + "/src/widget.hpp",
+                   "#pragma once\n"
+                   "class Widget {\n"
+                   "public:\n"
+                   "    int value() const;\n"
+                   "};\n");
+    write_file_str(ws + "/src/widget.cpp",
+                   "#include \"widget.hpp\"\n"
+                   "int Widget::value() const {\n"
+                   "    return 42;\n"
+                   "}\n"
+                   "int helper_fn(int x) { return x + 1; }\n");
+    write_file_str(ws + "/src/extra.hpp", "#pragma once\nstruct Extra { int a; };\n");
+    write_file_str(ws + "/src/bin.dat", std::string("AB\0CD", 5));
+
+    proteus::Store store;
+    EXPECT_TRUE(store.open(ws + "/state.db").ok());
+
+    auto s1 = store.create_session(ws, "openai", "gpt-test", "Session 1");
+    auto s2 = store.create_session(ws, "openai", "gpt-test", "Session 2");
+    EXPECT_TRUE(s1.ok() && s2.ok());
+    const std::string sid1 = s1.value->id;
+    const std::string sid2 = s2.value->id;
+
+    // Seed oauth_tokens and permission_rules (must NEVER be reachable).
+    EXPECT_TRUE(store.save_oauth_token("secret_srv", R"({"access_token":"tok_xyz"})", 9999999999).ok());
+    EXPECT_TRUE(store.add_permission_rule("global", "allow", "read", "*").ok());
+
+    // Seed session 1 tool_audit, messages, and kv.
+    proteus::ToolAuditRecord a1{"call_1", sid1, "", "read", R"({"path":"src/widget.hpp"})",
+                                "allow", 12, "ok", false, 100};
+    proteus::ToolAuditRecord a2{"call_2", sid1, "call_1", "edit", R"({"path":"src/widget.cpp"})",
+                                "allow", 35, "syntax err", true, 101};
+    proteus::ToolAuditRecord a3{"call_3", sid1, "", "read", R"({"path":"src/widget.cpp"})",
+                                "allow", 8, "ok", false, 102};
+    EXPECT_TRUE(store.log_tool_audit(a1).ok());
+    EXPECT_TRUE(store.log_tool_audit(a2).ok());
+    EXPECT_TRUE(store.log_tool_audit(a3).ok());
+
+    EXPECT_TRUE(store.append_message(sid1, "user", R"({"text":"hello"})", 10, 0).ok());
+    EXPECT_TRUE(store.append_message(sid1, "assistant", R"({"text":"world"})", 50, 25).ok());
+    EXPECT_TRUE(store.kv_set(sid1, "mode", R"("fast")").ok());
+    EXPECT_TRUE(store.kv_set(sid1, "count", "7").ok());
+
+    // Seed session 2 (must NEVER leak into session 1 queries).
+    proteus::ToolAuditRecord other_aud{"call_other", sid2, "", "secret_tool", "{}",
+                                       "allow", 999, "other_session", false, 100};
+    EXPECT_TRUE(store.log_tool_audit(other_aud).ok());
+    EXPECT_TRUE(store.append_message(sid2, "user", R"({"text":"PRIVATE_S2"})", 999, 999).ok());
+    EXPECT_TRUE(store.kv_set(sid2, "other_key", R"("PRIVATE_KV")").ok());
+
+    // 1. Direct QueryEngine checks: aggregates, CTE join, params, isolation, security guards.
+    proteus::QueryEngine qe(&store, sid1, ws);
+    {
+        auto res = qe.execute_json(
+            "SELECT tool_name, COUNT(*) AS calls, SUM(duration_ms) AS total_ms, "
+            "SUM(is_error) AS errs FROM tool_audit GROUP BY tool_name ORDER BY total_ms DESC");
+        EXPECT_TRUE(res.ok());
+        yyjson_doc* d = yyjson_read(res.value->c_str(), res.value->size(), 0);
+        EXPECT_TRUE(d != nullptr);
+        yyjson_val* root = yyjson_doc_get_root(d);
+        yyjson_val* rows = yyjson_obj_get(root, "rows");
+        EXPECT_EQ(yyjson_arr_size(rows), static_cast<size_t>(2));
+        yyjson_val* r0 = yyjson_arr_get(rows, 0);
+        EXPECT_EQ(std::string(yyjson_get_str(yyjson_obj_get(r0, "tool_name"))), std::string("edit"));
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r0, "calls")), 1);
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r0, "total_ms")), 35);
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r0, "errs")), 1);
+        yyjson_val* r1 = yyjson_arr_get(rows, 1);
+        EXPECT_EQ(std::string(yyjson_get_str(yyjson_obj_get(r1, "tool_name"))), std::string("read"));
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r1, "calls")), 2);
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r1, "total_ms")), 20);
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r1, "errs")), 0);
+        EXPECT_TRUE(!yyjson_get_bool(yyjson_obj_get(root, "truncated")));
+        yyjson_doc_free(d);
+    }
+
+    // 2. CTE join across tool_audit + messages (and verifies session 2 isolation).
+    {
+        auto res = qe.execute_json(
+            "WITH tok AS (SELECT SUM(tokens_in) AS ti, SUM(tokens_out) AS to_ FROM messages), "
+            "aud AS (SELECT COUNT(*) AS calls FROM tool_audit) "
+            "SELECT tok.ti, tok.to_, aud.calls FROM tok, aud");
+        EXPECT_TRUE(res.ok());
+        yyjson_doc* d = yyjson_read(res.value->c_str(), res.value->size(), 0);
+        yyjson_val* r0 = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(d), "rows"), 0);
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r0, "ti")), 60);
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r0, "to_")), 25);
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(r0, "calls")), 3);
+        yyjson_doc_free(d);
+    }
+
+    // 3. Parameterized bindings (int, string, null) + session_kv check.
+    {
+        auto res = qe.execute_json(
+            "SELECT key, value_json, ? AS opt FROM session_kv WHERE key = ? AND LENGTH(key) > ?",
+            R"([null, "mode", 2])");
+        EXPECT_TRUE(res.ok());
+        yyjson_doc* d = yyjson_read(res.value->c_str(), res.value->size(), 0);
+        yyjson_val* rows = yyjson_obj_get(yyjson_doc_get_root(d), "rows");
+        EXPECT_EQ(yyjson_arr_size(rows), static_cast<size_t>(1));
+        yyjson_val* r0 = yyjson_arr_get(rows, 0);
+        EXPECT_EQ(std::string(yyjson_get_str(yyjson_obj_get(r0, "key"))), std::string("mode"));
+        EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(r0, "opt")));
+        yyjson_doc_free(d);
+
+        // Parameter count mismatch rejected cleanly.
+        EXPECT_TRUE(!qe.execute_json("SELECT ? AS x", "[]").ok());
+    }
+
+    // 4. Forbidden tables & mutating/multi-statement queries rejected cleanly.
+    EXPECT_TRUE(!qe.execute_json("SELECT * FROM oauth_tokens").ok());
+    EXPECT_TRUE(!qe.execute_json("SELECT * FROM permission_rules").ok());
+    EXPECT_TRUE(!qe.execute_json("DELETE FROM tool_audit").ok());
+    EXPECT_TRUE(!qe.execute_json("INSERT INTO session_kv VALUES('x', '1')").ok());
+    EXPECT_TRUE(!qe.execute_json("PRAGMA table_info(tool_audit)").ok());
+    EXPECT_TRUE(!qe.execute_json("SELECT 1; DROP TABLE tool_audit;").ok());
+    EXPECT_TRUE(!qe.execute_json("WITH x AS (SELECT 1) INSERT INTO session_kv VALUES('a','b')").ok());
+    EXPECT_TRUE(!qe.execute_json("SELECT 1 /* unclosed").ok());
+    EXPECT_TRUE(!qe.execute_json(std::string("SELECT 1\0DROP", 13)).ok());
+
+    // 5. repo_files & repo_symbols with .gitignore + sensitive exclusions + max_rows truncation.
+    {
+        auto res = qe.execute_json(
+            "SELECT path, ext, line_count, is_binary FROM repo_files ORDER BY path");
+        EXPECT_TRUE(res.ok());
+        EXPECT_TRUE(res.value->find("ignored_secret.txt") == std::string::npos);
+        EXPECT_TRUE(res.value->find(".env") == std::string::npos);
+        EXPECT_TRUE(res.value->find(".ssh") == std::string::npos);
+        EXPECT_TRUE(res.value->find("src/widget.hpp") != std::string::npos);
+        EXPECT_TRUE(res.value->find("src/bin.dat") != std::string::npos);
+
+        // Truncation with max_rows = 2.
+        proteus::QueryLimits lim;
+        lim.max_rows = 2;
+        auto tres = qe.execute_json("SELECT path FROM repo_files ORDER BY path", "[]", lim);
+        EXPECT_TRUE(tres.ok());
+        yyjson_doc* d = yyjson_read(tres.value->c_str(), tres.value->size(), 0);
+        yyjson_val* root = yyjson_doc_get_root(d);
+        EXPECT_EQ(yyjson_arr_size(yyjson_obj_get(root, "rows")), static_cast<size_t>(2));
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(root, "truncated")));
+        yyjson_doc_free(d);
+
+        // Symbols extracted from non-binary source files.
+        auto sres = qe.execute_json(
+            "SELECT path, line, signature FROM repo_symbols WHERE signature LIKE '%Widget%' ORDER BY path, line");
+        EXPECT_TRUE(sres.ok());
+        EXPECT_TRUE(sres.value->find("class Widget") != std::string::npos);
+        EXPECT_TRUE(sres.value->find("ignored_secret.txt") == std::string::npos);
+    }
+
+    // 6. End-to-end Code Mode execution: session.querySchema(), session.query(), and error handling.
+    {
+        std::string decls = proteus::search_tools_ts_declarations({}, {}, "session.query");
+        EXPECT_TRUE(decls.find("session.query") != std::string::npos);
+
+        proteus::CodeModeEngine cm(&store, nullptr, nullptr, ws);
+        auto cmres = cm.execute(
+            "const schema = session.querySchema();\n"
+            "const hasAudit = schema.tables.some(t => t.name === 'tool_audit');\n"
+            "const hot = await session.query(\n"
+            "  'SELECT tool_name, SUM(duration_ms) AS total_ms FROM tool_audit GROUP BY tool_name ORDER BY total_ms DESC LIMIT ?',\n"
+            "  [1]\n"
+            ");\n"
+            "const trunc = await session.query('SELECT path FROM repo_files ORDER BY path', [], { max_rows: 1 });\n"
+            "let blocked = false;\n"
+            "try { await session.query('SELECT * FROM oauth_tokens'); } catch (e) { blocked = true; }\n"
+            "return { hasAudit, top: hot.rows[0].tool_name, total_ms: hot.rows[0].total_ms, trunc: trunc.truncated, blocked };\n",
+            sid1, "cm_vsql_call");
+        if (cmres.is_error) {
+            std::fprintf(stderr, "    cmres.output: %s\n", cmres.output.c_str());
+        }
+        EXPECT_TRUE(!cmres.is_error);
+        yyjson_doc* d = yyjson_read(cmres.output.c_str(), cmres.output.size(), 0);
+        EXPECT_TRUE(d != nullptr);
+        yyjson_val* root = yyjson_doc_get_root(d);
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(root, "hasAudit")));
+        EXPECT_EQ(std::string(yyjson_get_str(yyjson_obj_get(root, "top"))), std::string("edit"));
+        EXPECT_EQ(yyjson_get_sint(yyjson_obj_get(root, "total_ms")), 35);
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(root, "trunc")));
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(root, "blocked")));
+        yyjson_doc_free(d);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4631,6 +4831,7 @@ int main(int argc, char** argv) {
     run_test("image_attachments_and_paste", test_image_attachments_and_paste);
     run_test("configurable_shell_resolution_and_execution",
              test_configurable_shell_resolution_and_execution);
+    run_test("code_mode_virtual_sql", test_code_mode_virtual_sql);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

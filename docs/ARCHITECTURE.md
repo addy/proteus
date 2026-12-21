@@ -84,6 +84,7 @@ proteus/
 │   ├── hooks/hooks.cpp/hpp     # In-process QuickJS-NG plugin runtime + external hooks.json runner
 │   ├── store/
 │   │   ├── store.cpp/hpp       # SQLite3 sessions, messages, audit log, KV, OAuth tokens, saved rules
+│   │   ├── query_engine.cpp/hpp# Ephemeral :memory: read-only SQL views over session & workspace
 │   │   └── sqlite_stubs.c      # Unused SQLite parser-action stubs for compact release builds
 │   ├── pack/pack.cpp/hpp       # Self-packing APE /zip/ rewriter (proteus pack)
 │   └── tui/
@@ -118,7 +119,7 @@ Hook events (`HookEvent` in `src/hooks/hooks.hpp`):
 
 ### 4.3 Code Mode Governance
 
-Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socket globals, 64 MiB memory limit, 1 MiB stack limit, interrupt-driven timeout). TypeScript annotations are stripped while preserving line numbers. Nested `tools.*` and `mcp.*` calls pass through `PreToolUse`/`PostToolUse` hooks, `PermissionEngine`, and SQLite `tool_audit` linked via `parent_call_id`.
+Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socket globals, 64 MiB memory limit, 1 MiB stack limit, interrupt-driven timeout). TypeScript annotations are stripped while preserving line numbers. Nested `tools.*` and `mcp.*` calls pass through `PreToolUse`/`PostToolUse` hooks, `PermissionEngine`, and SQLite `tool_audit` linked via `parent_call_id`. `session.query(sql, params?)` runs single read-only `SELECT`/`WITH` statements against a fresh throwaway `:memory:` SQLite connection with lazily populated concrete tables (`tool_audit`, `messages`, `session_kv`, `repo_files`, `repo_symbols`), preserving all `SQLITE_OMIT_*` flags and keeping `oauth_tokens`, `permission_rules`, and other sessions completely unreachable.
 
 ### 4.4 SQLite Schema (`~/.proteus/state.db`)
 

@@ -3,6 +3,7 @@
 #include "js/ts_stripper.hpp"
 #include "quickjs.h"
 #include "core/json_compact.hpp"
+#include "store/query_engine.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -84,6 +85,7 @@ struct SandboxState {
     Store* store = nullptr;
     McpManager* mcp = nullptr;
     CodeModeToolDispatcher* dispatcher = nullptr;
+    QueryEngine* query_engine = nullptr;
     std::string session_id;
     std::string parent_call_id;
     int64_t deadline_ms = 0;
@@ -265,6 +267,68 @@ JSValue js_kv_keys(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSVa
     return arr;
 }
 
+JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
+    JSValue err = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, err, "message",
+                              JS_NewStringLen(ctx, msg.data(), msg.size()),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    return JS_Throw(ctx, err);
+}
+
+JSValue js_session_query(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->query_engine) {
+        return js_throw_error(ctx, "QueryEngine unavailable");
+    }
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "session.query requires (sql, params?)");
+    }
+    std::string sql = js_val_to_string(ctx, argv[0]);
+    std::string params_json = (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
+                                  ? js_val_to_string(ctx, argv[1])
+                                  : "[]";
+    QueryLimits lim;
+    if (argc >= 3 && JS_IsString(argv[2])) {
+        std::string lim_json = js_val_to_string(ctx, argv[2]);
+        if (!lim_json.empty()) {
+            yyjson_doc* ldoc = yyjson_read(lim_json.c_str(), lim_json.size(), 0);
+            if (ldoc && yyjson_is_obj(yyjson_doc_get_root(ldoc))) {
+                yyjson_val* r = yyjson_doc_get_root(ldoc);
+                auto clamp_sz = [&](const char* key, size_t cur) {
+                    int64_t v = json_i64(r, key, static_cast<int64_t>(cur));
+                    if (v >= 1 && static_cast<size_t>(v) < cur) return static_cast<size_t>(v);
+                    return cur;
+                };
+                lim.max_rows = clamp_sz("max_rows", lim.max_rows);
+                lim.max_cell_bytes = clamp_sz("max_cell_bytes", lim.max_cell_bytes);
+                lim.max_result_bytes = clamp_sz("max_result_bytes", lim.max_result_bytes);
+                int64_t tmo = json_i64(r, "timeout_ms", lim.timeout_ms);
+                if (tmo >= 1 && tmo < lim.timeout_ms) lim.timeout_ms = static_cast<int>(tmo);
+            }
+            if (ldoc) yyjson_doc_free(ldoc);
+        }
+    }
+
+    auto res = st->query_engine->execute_json(sql, params_json, lim);
+    if (!res.ok()) {
+        return js_throw_error(ctx, res.error->message);
+    }
+    JSValue parsed = JS_ParseJSON(ctx, res.value->c_str(), res.value->size(), "<session.query>");
+    if (JS_IsException(parsed)) {
+        return parsed;
+    }
+    return parsed;
+}
+
+JSValue js_session_query_schema(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* /*argv*/) {
+    std::string schema = QueryEngine::schema_description_json();
+    JSValue parsed = JS_ParseJSON(ctx, schema.c_str(), schema.size(), "<session.querySchema>");
+    if (JS_IsException(parsed)) {
+        return parsed;
+    }
+    return parsed;
+}
+
 constexpr const char* kBootstrapJs = R"JS(
 globalThis.console = {
   log: (...a) => __host_log(...a),
@@ -302,7 +366,21 @@ globalThis.session = {
     set: (k, v) => __kv_set(String(k), v),
     del: (k) => __kv_del(String(k)),
     keys: () => __kv_keys(),
-  }
+  },
+  query: (sql, params, limits) => {
+    try {
+      return Promise.resolve(
+        __session_query(
+          String(sql),
+          JSON.stringify(params ?? []),
+          limits !== undefined ? JSON.stringify(limits) : ""
+        )
+      );
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  },
+  querySchema: () => __session_query_schema(),
 };
 )JS";
 
@@ -317,7 +395,7 @@ std::vector<ToolSpec> code_mode_tool_specs() {
         },
         {
             "code_exec",
-            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, and `session.state.{get,set,del,keys}`.",
+            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, and `session.querySchema()`.",
             R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000)"}},"required":["code"]})JSON",
         },
     };
@@ -374,12 +452,34 @@ std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_an
         ++count;
     }
 
+    if (slow.empty() && count < max_results) {
+        const std::string q_desc =
+            "session.query sql sqlite read-only tool_audit messages session_kv repo_files repo_symbols";
+        if (matches_query(q_desc)) {
+            out += "session.query(sql: string, params?: any[], limits?: { max_rows?: number }): "
+                   "Promise<{ columns: string[]; rows: Record<string, any>[]; truncated: boolean; duration_ms: number }>; "
+                   "// Read-only :memory: SQL over tool_audit, messages, session_kv, repo_files, repo_symbols\n";
+            ++count;
+        }
+        if (count < max_results && matches_query("session.querySchema sql schema tables columns")) {
+            out += "session.querySchema(): { tables: Array<{ name: string; description: string; columns: Array<{ name: string; type: string }> }>; notes: string }; "
+                   "// Describe session.query tables\n";
+            ++count;
+        }
+    }
+
     if (count == 0) return "(no matching tools found)";
     return out;
 }
 
-CodeModeEngine::CodeModeEngine(Store* store, McpManager* mcp, CodeModeToolDispatcher dispatcher)
-    : store_(store), mcp_(mcp), dispatcher_(std::move(dispatcher)) {}
+CodeModeEngine::CodeModeEngine(Store* store,
+                               McpManager* mcp,
+                               CodeModeToolDispatcher dispatcher,
+                               std::string workspace_dir)
+    : store_(store),
+      mcp_(mcp),
+      dispatcher_(std::move(dispatcher)),
+      workspace_dir_(std::move(workspace_dir)) {}
 
 CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                                                 const std::string& session_id,
@@ -391,10 +491,13 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
     JS_SetMemoryLimit(rt, opts.memory_limit_bytes);
     JS_SetMaxStackSize(rt, opts.stack_limit_bytes);
 
+    QueryEngine query_engine(store_, session_id, workspace_dir_);
+
     SandboxState state;
     state.store = store_;
     state.mcp = mcp_;
     state.dispatcher = &dispatcher_;
+    state.query_engine = &query_engine;
     state.session_id = session_id;
     state.parent_call_id = parent_call_id;
     state.deadline_ms = unix_now_ms() + opts.timeout_ms;
@@ -420,6 +523,10 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
     JS_SetPropertyStr(ctx, global, "__kv_set", JS_NewCFunction(ctx, js_kv_set, "__kv_set", 2));
     JS_SetPropertyStr(ctx, global, "__kv_del", JS_NewCFunction(ctx, js_kv_del, "__kv_del", 1));
     JS_SetPropertyStr(ctx, global, "__kv_keys", JS_NewCFunction(ctx, js_kv_keys, "__kv_keys", 0));
+    JS_SetPropertyStr(ctx, global, "__session_query",
+                      JS_NewCFunction(ctx, js_session_query, "__session_query", 3));
+    JS_SetPropertyStr(ctx, global, "__session_query_schema",
+                      JS_NewCFunction(ctx, js_session_query_schema, "__session_query_schema", 0));
     JS_FreeValue(ctx, global);
 
     JSValue boot = JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>",

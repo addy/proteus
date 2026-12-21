@@ -1376,7 +1376,8 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                    const std::string& nested_args,
                    const std::string& parent_id) {
                 return dispatch_tool_governed(nested_tool, nested_args, parent_id);
-            });
+            },
+            cfg_.workspace_dir);
         auto cm = engine.execute(code, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
 

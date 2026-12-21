@@ -50,7 +50,8 @@ Instead of injecting every MCP tool schema into the LLM prompt, Proteus exposes 
 
 - **TypeScript type stripping:** Built-in newline-preserving stripper handles interfaces, type aliases, parameter/return/catch annotations, generics, and `as` casts so line numbers stay accurate.
 - **Hard isolation:** Fresh `JSRuntime` per call with no `os`/`std`/filesystem/network globals, 64 MiB memory cap, 1 MiB stack cap, and interrupt-driven timeout enforcement (default 30s, max 120s).
-- **Bindings:** `await tools.<name>(args)`, `await mcp.<server>.<tool>(args)`, `await mcp.readResource(...)`, and SQLite-backed `session.state.{get,set,del,keys}`.
+- **Bindings:** `await tools.<name>(args)`, `await mcp.<server>.<tool>(args)`, `await mcp.readResource(...)`, SQLite-backed `session.state.{get,set,del,keys}`, read-only `await session.query(sql, params?, limits?)`, and `session.querySchema()`.
+- **Virtual SQL (`session.query`):** Runs a single read-only `SELECT`/`WITH` query against a fresh ephemeral `:memory:` SQLite database populated lazily with `tool_audit`, `messages`, `session_kv`, `repo_files`, and `repo_symbols` (bounded row/byte/deadline limits; `oauth_tokens`, `permission_rules`, other sessions, `.git`, `.ssh`, `.aws`, `.env*`, and `.gitignore`d files are excluded).
 - **Full governance:** Every nested `tools.*` / `mcp.*` call passes through `PreToolUse` hooks, `PermissionEngine`, and SQLite `tool_audit` (linked via `parent_call_id`).
 
 ## Approvals, Permissions & Safety
