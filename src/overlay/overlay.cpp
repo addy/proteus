@@ -459,6 +459,24 @@ std::vector<Skill> OverlayFS::list_skills() const {
     return result;
 }
 
+static std::string overlay_expand_env_vars(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '$' && i + 2 < in.size() && in[i + 1] == '{') {
+            size_t close = in.find('}', i + 2);
+            if (close != std::string_view::npos) {
+                std::string name(in.substr(i + 2, close - i - 2));
+                if (const char* v = std::getenv(name.c_str())) out += v;
+                i = close;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
 static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
     yyjson_doc* doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
     if (!doc) return;
@@ -512,7 +530,7 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key_env"); yyjson_is_str(v))
                     pcfg.api_key_env = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key"); yyjson_is_str(v))
-                    pcfg.api_key = yyjson_get_str(v);
+                    pcfg.api_key = overlay_expand_env_vars(yyjson_get_str(v));
                 if (yyjson_val* v = yyjson_obj_get(val, "api_mode"); yyjson_is_str(v))
                     pcfg.api_mode = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "auth_mode"); yyjson_is_str(v))
@@ -535,7 +553,8 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                     yyjson_val* hv = nullptr;
                     yyjson_obj_foreach(hdrs, hi, hmax, hk, hv) {
                         if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
-                            pcfg.headers[yyjson_get_str(hk)] = yyjson_get_str(hv);
+                            pcfg.headers[yyjson_get_str(hk)] =
+                                overlay_expand_env_vars(yyjson_get_str(hv));
                         }
                     }
                 }

@@ -4849,9 +4849,26 @@ void test_apparatus_pack_and_policy_lock() {
     proteus::PermissionEngine rt_perms;
     rt_perms.set_yolo(true);
     proteus::ShellTaskManager tasks;
-    proteus::ToolRuntime rt{dir, nullptr, nullptr, &rt_perms, nullptr, &tasks, "ses_apparatus"};
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = dir;
+    rt.permissions = &rt_perms;
+    rt.shell_tasks = &tasks;
+    rt.session_id = "ses_apparatus";
 
-    std::string run_cmd;
+    auto make_shell_args = [](const std::string& cmd) {
+        yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* r = yyjson_mut_obj(d);
+        yyjson_mut_doc_set_root(d, r);
+        yyjson_mut_obj_add_str(d, r, "command", cmd.c_str());
+        size_t len = 0;
+        char* raw = yyjson_mut_write(d, 0, &len);
+        std::string sh_args(raw, len);
+        std::free(raw);
+        yyjson_mut_doc_free(d);
+        return sh_args;
+    };
+
+    std::string run_prefix;
 #ifdef __COSMOPOLITAN__
     if (IsWindows()) {
         std::string win_out = mres.value->output_path;
@@ -4859,38 +4876,155 @@ void test_apparatus_pack_and_policy_lock() {
             std::isalpha(static_cast<unsigned char>(win_out[1])) && win_out[2] == '/') {
             win_out = std::string(1, win_out[1]) + ":" + win_out.substr(2);
         }
-        run_cmd = "& '" + win_out + "' --yolo --info";
+        run_prefix = "& '" + win_out + "'";
     } else if (IsLinux() && stat("/proc/sys/fs/binfmt_misc/WSLInterop", &st) == 0 &&
                stat("/proc/sys/fs/binfmt_misc/APE", &st) != 0 &&
                stat("third_party/cosmocc/bin/ape-x86_64.elf", &st) == 0) {
         char cwd[4096]{};
         (void)getcwd(cwd, sizeof(cwd));
-        run_cmd = std::string(cwd) + "/third_party/cosmocc/bin/ape-x86_64.elf '" +
-                  mres.value->output_path + "' --yolo --info";
+        run_prefix = std::string(cwd) + "/third_party/cosmocc/bin/ape-x86_64.elf '" +
+                     mres.value->output_path + "'";
     } else {
-        run_cmd = "'" + mres.value->output_path + "' --yolo --info";
+        run_prefix = "'" + mres.value->output_path + "'";
     }
 #else
-    run_cmd = "'" + mres.value->output_path + "' --yolo --info";
+    run_prefix = "'" + mres.value->output_path + "'";
 #endif
 
-    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
-    yyjson_mut_val* r = yyjson_mut_obj(d);
-    yyjson_mut_doc_set_root(d, r);
-    yyjson_mut_obj_add_str(d, r, "command", run_cmd.c_str());
-    size_t len = 0;
-    char* raw = yyjson_mut_write(d, 0, &len);
-    std::string sh_args(raw, len);
-    std::free(raw);
-    yyjson_mut_doc_free(d);
-
-    auto exec_res = proteus::execute_builtin_tool(rt, "shell", sh_args);
+    auto exec_res = proteus::execute_builtin_tool(rt, "shell", make_shell_args(run_prefix + " --yolo --info"));
     EXPECT_TRUE(!exec_res.is_error);
     EXPECT_TRUE(exec_res.output.find("sec-reviewer 1.2.3") != std::string::npos);
     EXPECT_TRUE(exec_res.output.find("SecReviewer ready (read-only)") != std::string::npos);
     EXPECT_TRUE(exec_res.output.find("lock_overlay=project") != std::string::npos);
     EXPECT_TRUE(exec_res.output.find("sec-audit") != std::string::npos);
     EXPECT_TRUE(exec_res.output.find("disabled by locked Apparatus policy") != std::string::npos);
+
+    // Round-1 review fix 1: --version must report Apparatus name & version.
+    auto ver_res = proteus::execute_builtin_tool(rt, "shell", make_shell_args(run_prefix + " --version"));
+    EXPECT_TRUE(!ver_res.is_error);
+    EXPECT_TRUE(ver_res.output.find("sec-reviewer 1.2.3 (proteus ") != std::string::npos);
+
+    // Round-1 review fix 2: ${ENV_VAR} expansion in config.json api_key and headers (set & unset).
+    {
+        std::string cfg_zip = dir + "/env_cfg_zip";
+        proteus::ensure_dir_recursive(cfg_zip);
+        setenv("PROTEUS_D04_TEST_KEY", "resolved_key_xyz", 1);
+        unsetenv("PROTEUS_D04_UNSET_KEY");
+        write_file_str(cfg_zip + "/config.json", R"JSON({
+            "providers": {
+                "anthropic": {
+                    "api_key": "${PROTEUS_D04_TEST_KEY}",
+                    "headers": {
+                        "Authorization": "Bearer ${PROTEUS_D04_TEST_KEY}",
+                        "X-Empty": "${PROTEUS_D04_UNSET_KEY}"
+                    }
+                },
+                "openai": {
+                    "api_key": "${PROTEUS_D04_UNSET_KEY}"
+                }
+            }
+        })JSON");
+        proteus::OverlayFS env_ov(cfg_zip, "", "");
+        auto lcfg = env_ov.load_config();
+        EXPECT_TRUE(lcfg.ok());
+        EXPECT_EQ(lcfg.value->providers["anthropic"].api_key, "resolved_key_xyz");
+        EXPECT_EQ(lcfg.value->providers["anthropic"].headers["Authorization"], "Bearer resolved_key_xyz");
+        EXPECT_EQ(lcfg.value->providers["anthropic"].headers["X-Empty"], "");
+        EXPECT_EQ(lcfg.value->providers["openai"].api_key, "");
+        unsetenv("PROTEUS_D04_TEST_KEY");
+    }
+
+    // Round-1 review fix 3: secret-leak scanner catches prefixed env-var & header keys.
+    {
+        EXPECT_TRUE(!proteus::scan_json_for_secrets("mcp.json", R"({"env":{"GITHUB_TOKEN":"ghp_123456"}})").ok());
+        EXPECT_TRUE(!proteus::scan_json_for_secrets("mcp.json", R"({"env":{"OPENAI_API_KEY":"sk-live"}})").ok());
+        EXPECT_TRUE(!proteus::scan_json_for_secrets("mcp.json", R"({"env":{"LINEAR_API_KEY":"lin_api_x"}})").ok());
+        EXPECT_TRUE(!proteus::scan_json_for_secrets("mcp.json", R"({"env":{"AWS_SECRET_ACCESS_KEY":"abc"}})").ok());
+        EXPECT_TRUE(!proteus::scan_json_for_secrets("mcp.json", R"({"env":{"DB_PASSWORD":"pw"}})").ok());
+        EXPECT_TRUE(!proteus::scan_json_for_secrets("mcp.json", R"({"headers":{"X-Auth-Token":"tok"}})").ok());
+        EXPECT_TRUE(!proteus::scan_json_for_secrets("mcp.json", R"({"headers":{"Proxy-Authorization":"Basic abc"}})").ok());
+        // Safe non-secret keys and ${ENV_VAR} placeholders pass.
+        EXPECT_TRUE(proteus::scan_json_for_secrets("cfg.json", R"({"api_key_env":"OPENAI_API_KEY","GITHUB_TOKEN_ENV":"GH_TOK","max_tokens":4096,"token_count":10,"token_type":"Bearer","token_endpoint":"https://x.test/tok","context_window":128000})").ok());
+        EXPECT_TRUE(proteus::scan_json_for_secrets("mcp.json", R"({"env":{"GITHUB_TOKEN":"${GITHUB_TOKEN}"},"headers":{"Proxy-Authorization":"Basic ${PROXY_AUTH}"}})").ok());
+    }
+
+    // Round-1 review fix 4: locked Ask not bypassed by yolo/auto_ro; lock_mode preserved; policy read_only propagated.
+    {
+        proteus::PermissionEngine lp;
+        lp.add_locked_rule({proteus::PermissionEffect::Ask, "shell", "git status*", "locked"});
+        lp.set_mode(proteus::ApprovalMode::Yolo);
+        lp.set_non_interactive(true);
+        auto yd = lp.check({"shell", "git status", "", ""});
+        EXPECT_TRUE(!yd.allowed);
+        EXPECT_TRUE(yd.reason.find("locked ask") != std::string::npos);
+        lp.set_mode(proteus::ApprovalMode::Auto);
+        auto ad = lp.check({"shell", "git status", "", ""});
+        EXPECT_TRUE(!ad.allowed);
+
+        // lock_mode already true (Ask) must not be downgraded by policy.json mode="auto".
+        proteus::PermissionEngine lm;
+        lm.set_mode(proteus::ApprovalMode::Ask);
+        lm.set_policy_locked(true, true, true);
+        EXPECT_TRUE(lm.load_policy_from_json(R"({"mode":"auto"})").ok());
+        EXPECT_EQ(static_cast<int>(lm.mode()), static_cast<int>(proteus::ApprovalMode::Ask));
+        EXPECT_TRUE(!lm.try_set_mode(proteus::ApprovalMode::Auto).ok());
+
+        // policy.json read_only=true propagates write/edit into disabled_tools_out and apparatus.json.
+        std::vector<std::string> ro_disabled;
+        proteus::PermissionEngine lro;
+        EXPECT_TRUE(lro.load_policy_from_json(R"({"read_only":true})", &ro_disabled).ok());
+        EXPECT_TRUE(lro.read_only());
+        EXPECT_TRUE(std::find(ro_disabled.begin(), ro_disabled.end(), "write") != ro_disabled.end());
+        EXPECT_TRUE(std::find(ro_disabled.begin(), ro_disabled.end(), "edit") != ro_disabled.end());
+
+        std::string ro_pol_path = dir + "/ro_policy.json";
+        write_file_str(ro_pol_path, R"({"read_only":true})");
+        proteus::PackOptions ro_opts;
+        ro_opts.source_ape_path = src_ape;
+        ro_opts.output_path = dir + "/ro_from_policy.com";
+        ro_opts.apparatus_name = "ro-policy-test";
+        ro_opts.lock_policy_json = ro_pol_path;
+        EXPECT_TRUE(proteus::pack_ape_binary(ro_opts).ok());
+        auto ro_ins = proteus::inspect_ape_binary(ro_opts.output_path);
+        EXPECT_TRUE(ro_ins.ok());
+        EXPECT_TRUE(ro_ins.value->apparatus.read_only);
+        EXPECT_TRUE(ro_ins.value->apparatus.lock_yolo);
+        EXPECT_TRUE(std::find(ro_ins.value->apparatus.disabled_tools.begin(),
+                              ro_ins.value->apparatus.disabled_tools.end(), "write") !=
+                    ro_ins.value->apparatus.disabled_tools.end());
+        EXPECT_TRUE(std::find(ro_ins.value->apparatus.disabled_tools.begin(),
+                              ro_ins.value->apparatus.disabled_tools.end(), "edit") !=
+                    ro_ins.value->apparatus.disabled_tools.end());
+    }
+
+    // Round-1 review fix 5: connect_all(..., skip_cached_codemode=true) skips cached codemode servers.
+    {
+        std::string lazy_zip = dir + "/lazy_mcp_zip";
+        proteus::ensure_dir_recursive(lazy_zip);
+        write_file_str(lazy_zip + "/mcp.json", R"JSON({
+            "mcpServers": {
+                "cachedsrv": {
+                    "command": "/nonexistent/should_not_spawn_mcp",
+                    "expose": "codemode"
+                }
+            }
+        })JSON");
+        write_file_str(lazy_zip + "/mcp-schemas.json", R"JSON({
+            "servers": {
+                "cachedsrv": [
+                    { "name": "ping", "description": "Ping tool", "inputSchema": { "type": "object" } }
+                ]
+            }
+        })JSON");
+        proteus::OverlayFS lazy_ov(lazy_zip, "", "");
+        proteus::McpManager lazy_mcp(nullptr, nullptr, nullptr);
+        EXPECT_TRUE(lazy_mcp.load_configs(lazy_ov).ok());
+        std::vector<std::string> lazy_errs;
+        auto lazy_conn = lazy_mcp.connect_all(&lazy_errs, false, 2000, /*skip_cached_codemode=*/true);
+        EXPECT_TRUE(lazy_conn.empty());
+        EXPECT_TRUE(lazy_errs.empty());
+        EXPECT_EQ(lazy_mcp.all_tools().size(), static_cast<size_t>(1));
+    }
 }
 
 }  // namespace

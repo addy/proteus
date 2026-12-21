@@ -253,7 +253,8 @@ public:
     // Connects all enabled servers in parallel. Never triggers interactive browser OAuth unless requested.
     std::vector<std::string> connect_all(std::vector<std::string>* errors_out = nullptr,
                                          bool allow_interactive_oauth = false,
-                                         int init_timeout_ms = 12000);
+                                         int init_timeout_ms = 12000,
+                                         bool skip_cached_codemode = false);
 
     // Non-blocking background parallel connect for instant TUI startup.
     void connect_all_async(std::function<void(const std::string& name)> on_update = nullptr,

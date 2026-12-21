@@ -768,13 +768,38 @@ Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
         }
     }
 
-    if (mode_set) mode_ = parsed_mode;
+    if (mode_set) {
+        if (!lock_mode_ ||
+            perm_detail::approval_mode_rank(parsed_mode) >=
+                perm_detail::approval_mode_rank(locked_mode_)) {
+            mode_ = parsed_mode;
+            if (lock_mode_) locked_mode_ = mode_;
+        }
+    }
     if (has_read_only) read_only_ = true;
+    if (read_only_) {
+        lock_yolo_ = true;
+        for (const char* ro_t : {"write", "edit"}) {
+            if (std::find(locked_disabled_tools_.begin(), locked_disabled_tools_.end(), ro_t) ==
+                locked_disabled_tools_.end()) {
+                locked_disabled_tools_.emplace_back(ro_t);
+            }
+            if (disabled_tools_out &&
+                std::find(disabled_tools_out->begin(), disabled_tools_out->end(), ro_t) ==
+                    disabled_tools_out->end()) {
+                disabled_tools_out->emplace_back(ro_t);
+            }
+        }
+    }
     if (has_lock_yolo || read_only_) lock_yolo_ = true;
     if (lock_yolo_ && mode_ == ApprovalMode::Yolo) mode_ = ApprovalMode::Auto;
     if (has_lock_mode) {
+        if (!lock_mode_ ||
+            perm_detail::approval_mode_rank(mode_) >=
+                perm_detail::approval_mode_rank(locked_mode_)) {
+            locked_mode_ = mode_;
+        }
         lock_mode_ = true;
-        locked_mode_ = mode_;
     }
     policy_locked_ = true;
     return Status::Ok();
@@ -854,6 +879,12 @@ bool PermissionEngine::rule_matches(const PermissionRule& rule,
 }
 
 PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const {
+    return evaluate_with_meta(req, nullptr);
+}
+
+PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& req,
+                                                      bool* locked_ask_out) const {
+    if (locked_ask_out) *locked_ask_out = false;
     std::lock_guard<std::mutex> lock(mu_);
 
     // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
@@ -881,9 +912,10 @@ PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const 
         }
     }
 
-    // 1b. Locked Ask beats non-locked Allow rules (cannot be silenced by SQLite/user config).
+    // 1b. Locked Ask beats non-locked Allow rules (cannot be silenced by SQLite/user config/yolo).
     for (const auto& r : locked_rules_) {
         if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
+            if (locked_ask_out) *locked_ask_out = true;
             return PermissionEffect::Ask;
         }
     }
@@ -975,7 +1007,8 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
 }
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
-    PermissionEffect eff = evaluate(req);
+    bool is_locked_ask = false;
+    PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
     if (eff == PermissionEffect::Deny) {
         if (read_only()) {
             if (req.tool_name == "write" || req.tool_name == "edit") {
@@ -993,17 +1026,22 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
         return PermissionDecision{true, "allow", ""};
     }
     ApprovalMode cur_mode = mode();
-    if (cur_mode == ApprovalMode::Yolo) {
-        return PermissionDecision{true, "yolo", ""};
-    }
-    if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" &&
-        is_readonly_shell_command(req.target)) {
-        return PermissionDecision{true, "allow_auto_ro", ""};
+    if (!is_locked_ask) {
+        if (cur_mode == ApprovalMode::Yolo) {
+            return PermissionDecision{true, "yolo", ""};
+        }
+        if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" &&
+            is_readonly_shell_command(req.target)) {
+            return PermissionDecision{true, "allow_auto_ro", ""};
+        }
     }
 
     if (non_interactive_ && !ask_cb_) {
-        return PermissionDecision{false, "deny",
-                                  "Tool requires interactive approval (pass --yolo or add an allow rule)"};
+        return PermissionDecision{
+            false, "deny",
+            is_locked_ask
+                ? "Tool requires interactive approval (locked ask rule)"
+                : "Tool requires interactive approval (pass --yolo or add an allow rule)"};
     }
 
     AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;

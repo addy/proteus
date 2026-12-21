@@ -1303,12 +1303,18 @@ Status McpManager::connect_server(const std::string& name,
 
 std::vector<std::string> McpManager::connect_all(std::vector<std::string>* errors_out,
                                                  bool allow_interactive_oauth,
-                                                 int init_timeout_ms) {
+                                                 int init_timeout_ms,
+                                                 bool skip_cached_codemode) {
     std::vector<std::string> targets;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& [name, cfg] : configs_) {
-            if (!cfg.disabled) targets.push_back(name);
+            if (cfg.disabled) continue;
+            if (skip_cached_codemode && cfg.expose == "codemode") {
+                auto sit = schema_cache_.find(name);
+                if (sit != schema_cache_.end() && !sit->second.empty()) continue;
+            }
+            targets.push_back(name);
         }
     }
     if (targets.empty()) return {};

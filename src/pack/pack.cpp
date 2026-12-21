@@ -251,13 +251,36 @@ static std::string utc_now_iso8601() {
 
 static bool is_secret_key_name(std::string_view key) {
     std::string k = to_lower(key);
-    if (k == "api_key_env" || k == "max_tokens" || k == "token_count" || k == "context_window") {
+    std::string norm;
+    norm.reserve(k.size());
+    for (char c : k) norm.push_back(c == '-' ? '_' : c);
+
+    // Safe non-secret metadata/reference keys.
+    if (norm == "api_key_env" || norm.ends_with("_env") || norm.ends_with("_tokens") ||
+        norm == "max_tokens" || norm == "token_count" || norm == "token_type" ||
+        norm == "token_endpoint" || norm == "token_url" || norm == "token_uri" ||
+        norm == "context_window" || norm == "auto_compact_percent") {
         return false;
     }
-    return k == "api_key" || k == "apikey" || k == "token" || k == "access_token" ||
-           k == "refresh_token" || k == "secret" || k == "client_secret" || k == "password" ||
-           k == "passwd" || k == "authorization" || k == "x-api-key" || k == "private_key" ||
-           k == "bearer";
+
+    if (norm == "api_key" || norm == "apikey" || norm == "token" ||
+        norm == "access_token" || norm == "refresh_token" || norm == "id_token" ||
+        norm == "auth_token" || norm == "session_token" || norm == "bearer_token" ||
+        norm == "secret" || norm == "client_secret" || norm == "password" ||
+        norm == "passwd" || norm == "pwd" || norm == "authorization" ||
+        norm == "proxy_authorization" || norm == "private_key" || norm == "bearer" ||
+        norm == "credential" || norm == "credentials") {
+        return true;
+    }
+
+    return norm.ends_with("_api_key") || norm.ends_with("_apikey") ||
+           norm.ends_with("_token") || norm.ends_with("_secret") ||
+           norm.ends_with("_password") || norm.ends_with("_passwd") ||
+           norm.ends_with("_private_key") || norm.ends_with("_authorization") ||
+           norm.ends_with("_access_key") || norm.ends_with("_secret_key") ||
+           norm.find("_secret_") != std::string::npos ||
+           norm.find("_password_") != std::string::npos ||
+           norm.find("_api_key_") != std::string::npos;
 }
 
 static bool is_safe_env_placeholder(std::string_view val) {
@@ -333,6 +356,7 @@ static std::string build_apparatus_manifest_json(
     const PackOptions& opts,
     OverlayLock lock_overlay,
     const std::string& eff_default_mode,
+    bool eff_read_only,
     bool eff_lock_yolo,
     bool eff_lock_mode,
     const std::vector<std::string>& eff_disabled_tools,
@@ -359,7 +383,7 @@ static std::string build_apparatus_manifest_json(
     yyjson_mut_obj_add_str(doc, root, "base_proteus_version", kBaseProteusVersion);
     std::string built = utc_now_iso8601();
     yyjson_mut_obj_add_strcpy(doc, root, "built_at", built.c_str());
-    yyjson_mut_obj_add_bool(doc, root, "read_only", opts.read_only);
+    yyjson_mut_obj_add_bool(doc, root, "read_only", eff_read_only);
     yyjson_mut_obj_add_bool(doc, root, "lock_yolo", eff_lock_yolo);
     yyjson_mut_obj_add_bool(doc, root, "lock_mode", eff_lock_mode);
     yyjson_mut_obj_add_str(doc, root, "lock_overlay", overlay_lock_name(lock_overlay));
@@ -744,9 +768,10 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
     std::string policy_sha256;
     if (pack_detail::has_apparatus_options(opts)) {
         std::vector<std::string> eff_disabled = opts.disable_tools;
+        bool eff_read_only = opts.read_only;
         bool eff_lock_yolo = opts.lock_yolo;
         bool eff_lock_mode = opts.lock_mode;
-        if (opts.read_only) {
+        if (eff_read_only) {
             eff_lock_yolo = true;
             pack_detail::dedup_push_str(eff_disabled, "write");
             pack_detail::dedup_push_str(eff_disabled, "edit");
@@ -760,6 +785,12 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
             // Also reflect locked flags from policy.json into apparatus.json summary.
             PermissionEngine pol_probe;
             if (pol_probe.load_policy_from_json(pit->second).ok()) {
+                if (pol_probe.read_only()) {
+                    eff_read_only = true;
+                    eff_lock_yolo = true;
+                    pack_detail::dedup_push_str(eff_disabled, "write");
+                    pack_detail::dedup_push_str(eff_disabled, "edit");
+                }
                 if (pol_probe.yolo_locked()) eff_lock_yolo = true;
                 if (pol_probe.mode_locked()) eff_lock_mode = true;
                 for (const auto& dt : pol_probe.disabled_tools()) {
@@ -776,7 +807,7 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
 
         bool has_mcp_cache = additions.count("mcp-schemas.json") > 0;
         additions["apparatus.json"] = pack_detail::build_apparatus_manifest_json(
-            opts, eff_lock_overlay, eff_default_mode, eff_lock_yolo, eff_lock_mode,
+            opts, eff_lock_overlay, eff_default_mode, eff_read_only, eff_lock_yolo, eff_lock_mode,
             eff_disabled, has_mcp_cache, policy_sha256, entries_sha256);
         wrote_manifest = true;
     }

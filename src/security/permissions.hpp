@@ -150,6 +150,7 @@ public:
 
 private:
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;
+    PermissionEffect evaluate_with_meta(const PermissionRequest& req, bool* locked_ask_out) const;
 
     Store* store_ = nullptr;
     ApprovalMode mode_ = ApprovalMode::Auto;

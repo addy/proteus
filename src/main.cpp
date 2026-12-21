@@ -1100,20 +1100,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (show_version) {
-        auto plat = proteus::get_platform_info();
-        std::fprintf(stdout, "proteus %s (%s/%s)\n",
-                     kVersion, plat.os_name.c_str(), plat.arch_name.c_str());
-        return 0;
-    }
-
-    if (show_version) {
-        auto plat = proteus::get_platform_info();
-        std::fprintf(stdout, "proteus %s (%s/%s)\n",
-                     kVersion, plat.os_name.c_str(), plat.arch_name.c_str());
-        return 0;
-    }
-
     if (!cwd_arg.empty()) {
         if (chdir(cwd_arg.c_str()) != 0) {
             std::fprintf(stderr, "Error: cannot chdir to %s\n", cwd_arg.c_str());
@@ -1480,7 +1466,8 @@ int main(int argc, char** argv) {
         mcp.set_sampling_handler(agent.make_mcp_sampling_handler());
         mcp.set_elicitation_handler(agent.make_mcp_elicitation_handler());
         if (!tui_mode) {
-            auto connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000);
+            auto connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000,
+                                             /*skip_cached_codemode=*/true);
             size_t auth_needed = 0;
             for (const auto& [_, st] : mcp.status_snapshot()) {
                 if (st.state == proteus::McpServerState::AuthRequired) ++auth_needed;
