@@ -90,6 +90,8 @@ struct SandboxState {
     std::string parent_call_id;
     int64_t deadline_ms = 0;
     size_t max_output_bytes = 49152;
+    const std::function<bool()>* should_cancel = nullptr;
+    bool cancelled = false;
     bool timed_out = false;
     int nested_calls = 0;
     std::string logs;
@@ -97,7 +99,12 @@ struct SandboxState {
 
 int qjs_interrupt_handler(JSContext* /*ctx*/, void* opaque) {
     auto* st = static_cast<SandboxState*>(opaque);
-    if (st && st->deadline_ms > 0 && unix_now_ms() >= st->deadline_ms) {
+    if (!st) return 0;
+    if (st->should_cancel && (*st->should_cancel)()) {
+        st->cancelled = true;
+        return 1;
+    }
+    if (st->deadline_ms > 0 && unix_now_ms() >= st->deadline_ms) {
         st->timed_out = true;
         return 1;
     }
@@ -160,10 +167,18 @@ JSValue js_host_log(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValue
     return JS_UNDEFINED;
 }
 
+JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
+    JSValue err = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, err, "message",
+                              JS_NewStringLen(ctx, msg.data(), msg.size()),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    return JS_Throw(ctx, err);
+}
+
 JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->dispatcher || !(*st->dispatcher)) {
-        return JS_ThrowInternalError(ctx, "Host tool dispatcher unavailable");
+        return js_throw_error(ctx, "Host tool dispatcher unavailable");
     }
     if (argc < 1) {
         return JS_ThrowTypeError(ctx, "__host_call requires (toolName, argsJson)");
@@ -177,7 +192,7 @@ JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, J
     ++st->nested_calls;
     ToolExecutionResult res = (*st->dispatcher)(tool_name, args_json, st->parent_call_id);
     if (res.is_error) {
-        return JS_ThrowInternalError(ctx, "%s", res.output.c_str());
+        return js_throw_error(ctx, res.output);
     }
 
     // Parse JSON outputs into native JS objects when valid JSON; otherwise return string.
@@ -267,14 +282,6 @@ JSValue js_kv_keys(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSVa
     return arr;
 }
 
-JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
-    JSValue err = JS_NewError(ctx);
-    JS_DefinePropertyValueStr(ctx, err, "message",
-                              JS_NewStringLen(ctx, msg.data(), msg.size()),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    return JS_Throw(ctx, err);
-}
-
 JSValue js_session_query(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->query_engine) {
@@ -347,16 +354,24 @@ globalThis.console = {
   error: (...a) => __host_log("[error]", ...a),
 };
 
+const __invoke_host_call = (toolName, argsJson) => {
+  try {
+    return Promise.resolve(__host_call(toolName, argsJson));
+  } catch (e) {
+    return Promise.reject(e);
+  }
+};
+
 globalThis.tools = new Proxy({}, {
   get(_, toolName) {
     if (typeof toolName !== "string") return undefined;
-    return async (args) => __host_call(toolName, JSON.stringify(args ?? {}));
+    return (args) => __invoke_host_call(toolName, JSON.stringify(args ?? {}));
   }
 });
 
 globalThis.mcp = new Proxy({
-  call: async (server, tool, args) => __host_call("mcp__" + server + "__" + tool, JSON.stringify(args ?? {})),
-  readResource: async (server, uri) => __host_call("mcp_read_resource", JSON.stringify({ server, uri })),
+  call: (server, tool, args) => __invoke_host_call("mcp__" + server + "__" + tool, JSON.stringify(args ?? {})),
+  readResource: (server, uri) => __invoke_host_call("mcp_read_resource", JSON.stringify({ server, uri })),
   listTools: (server) => JSON.parse(__host_list_mcp_tools(server ?? "")),
 }, {
   get(target, serverName) {
@@ -364,7 +379,7 @@ globalThis.mcp = new Proxy({
     return new Proxy({}, {
       get(_, toolName) {
         if (typeof toolName !== "string") return undefined;
-        return async (args) => __host_call("mcp__" + serverName + "__" + toolName, JSON.stringify(args ?? {}));
+        return (args) => __invoke_host_call("mcp__" + serverName + "__" + toolName, JSON.stringify(args ?? {}));
       }
     });
   }
@@ -496,7 +511,7 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                                                 const std::string& parent_call_id,
                                                 const CodeModeOptions& opts) {
     JSRuntime* rt = JS_NewRuntime();
-    if (!rt) return {"Error: failed to create QuickJS runtime", true, 0};
+    if (!rt) return {"Error: failed to create QuickJS runtime", true, 0, "", false, false};
 
     JS_SetMemoryLimit(rt, opts.memory_limit_bytes);
     JS_SetMaxStackSize(rt, opts.stack_limit_bytes);
@@ -512,13 +527,14 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
     state.parent_call_id = parent_call_id;
     state.deadline_ms = unix_now_ms() + opts.timeout_ms;
     state.max_output_bytes = opts.max_output_bytes;
+    state.should_cancel = opts.should_cancel ? &opts.should_cancel : nullptr;
 
     JS_SetInterruptHandler(rt, qjs_interrupt_handler, &state);
 
     JSContext* ctx = JS_NewContext(rt);
     if (!ctx) {
         JS_FreeRuntime(rt);
-        return {"Error: failed to create QuickJS context", true, 0};
+        return {"Error: failed to create QuickJS context", true, 0, "", false, false};
     }
     JS_SetContextOpaque(ctx, &state);
 
@@ -537,6 +553,10 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                       JS_NewCFunction(ctx, js_session_query, "__session_query", 3));
     JS_SetPropertyStr(ctx, global, "__session_query_schema",
                       JS_NewCFunction(ctx, js_session_query_schema, "__session_query_schema", 0));
+    if (!opts.ctx_json.empty()) {
+        JS_SetPropertyStr(ctx, global, "__verify_ctx_json",
+                          JS_NewStringLen(ctx, opts.ctx_json.data(), opts.ctx_json.size()));
+    }
     JS_FreeValue(ctx, global);
 
     JSValue boot = JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>",
@@ -546,40 +566,85 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
         JS_FreeValue(ctx, boot);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
-        return {"Code Mode bootstrap error: " + err, true, 0};
+        return {"Code Mode bootstrap error: " + err, true, 0, "", false, false};
     }
     JS_FreeValue(ctx, boot);
 
     // Strip TypeScript type annotations while preserving line numbers.
     std::string js_code = strip_typescript_types(script_src);
-    std::string wrapped = "(async () => {\n" + js_code + "\n})()";
+    std::string wrapped;
+    if (opts.export_default_fn) {
+        js_code = rewrite_export_default(js_code, "globalThis.__verify_export");
+        wrapped =
+            "(async () => {\n"
+            "const ctx = Object.assign(\n"
+            "  (typeof globalThis.__verify_ctx_json === \"string\" && globalThis.__verify_ctx_json.length > 0)\n"
+            "    ? JSON.parse(globalThis.__verify_ctx_json)\n"
+            "    : {},\n"
+            "  { tools: globalThis.tools, mcp: globalThis.mcp, session: globalThis.session }\n"
+            ");\n"
+            "globalThis.ctx = ctx;\n"
+            "globalThis.__verify_export = undefined;\n"
+            "const __verify_top = await (async () => {\n" +
+            js_code +
+            "\n})();\n"
+            "if (typeof globalThis.__verify_export === \"function\") {\n"
+            "  return await globalThis.__verify_export(ctx);\n"
+            "}\n"
+            "if (globalThis.__verify_export !== undefined) {\n"
+            "  return globalThis.__verify_export;\n"
+            "}\n"
+            "return __verify_top;\n"
+            "})()";
+    } else {
+        wrapped = "(async () => {\n" + js_code + "\n})()";
+    }
 
     JSValue promise = JS_Eval(ctx, wrapped.c_str(), wrapped.size(), "<code_exec>",
                               JS_EVAL_TYPE_GLOBAL);
 
     CodeModeExecutionResult out;
+    auto abort_reason = [&]() -> std::string {
+        if (state.cancelled) return "Code Mode cancelled by user";
+        if (state.timed_out) {
+            return "Code Mode timed out after " + std::to_string(opts.timeout_ms) + " ms";
+        }
+        return "";
+    };
     if (JS_IsException(promise)) {
-        std::string err = state.timed_out ? ("Code Mode timed out after " +
-                                             std::to_string(opts.timeout_ms) + " ms")
-                                          : js_exception_to_string(ctx);
+        std::string ab = abort_reason();
+        std::string err = !ab.empty() ? ab : js_exception_to_string(ctx);
         out.is_error = true;
+        out.cancelled = state.cancelled;
+        out.timed_out = state.timed_out;
         out.output = state.logs.empty() ? ("Error: " + err) : (state.logs + "\nError: " + err);
     } else {
-        // Pump QuickJS microtask queue until promise settles or timeout trips.
+        // Pump QuickJS microtask queue until promise settles, cancels, or timeout trips.
         while (true) {
+            if (state.should_cancel && (*state.should_cancel)()) {
+                state.cancelled = true;
+                out.is_error = true;
+                out.cancelled = true;
+                out.output = state.logs + "\nError: Code Mode cancelled by user";
+                break;
+            }
             JSContext* job_ctx = nullptr;
             int rc = JS_ExecutePendingJob(rt, &job_ctx);
             if (rc == 0) break;
             if (rc < 0) {
-                std::string err = js_exception_to_string(job_ctx ? job_ctx : ctx);
+                std::string ab = abort_reason();
+                std::string err = !ab.empty() ? ab : js_exception_to_string(job_ctx ? job_ctx : ctx);
                 out.is_error = true;
+                out.cancelled = state.cancelled;
+                out.timed_out = state.timed_out;
                 out.output = state.logs + "\nError: " + err;
                 break;
             }
-            if (state.timed_out) {
+            if (state.cancelled || state.timed_out) {
                 out.is_error = true;
-                out.output = state.logs + "\nError: Code Mode timed out after " +
-                             std::to_string(opts.timeout_ms) + " ms";
+                out.cancelled = state.cancelled;
+                out.timed_out = state.timed_out;
+                out.output = state.logs + "\nError: " + abort_reason();
                 break;
             }
         }
@@ -588,11 +653,9 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
             JSPromiseStateEnum pst = JS_PromiseState(ctx, promise);
             if (pst == JS_PROMISE_REJECTED) {
                 JSValue reason = JS_PromiseResult(ctx, promise);
-                std::string msg = state.timed_out
-                                      ? ("Code Mode timed out after " +
-                                         std::to_string(opts.timeout_ms) + " ms")
-                                      : js_val_to_string(ctx, reason);
-                if (JS_IsError(reason)) {
+                std::string ab = abort_reason();
+                std::string msg = !ab.empty() ? ab : js_val_to_string(ctx, reason);
+                if (ab.empty() && JS_IsError(reason)) {
                     JSValue stack = JS_GetPropertyStr(ctx, reason, "stack");
                     if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
                         msg += "\n" + js_val_to_string(ctx, stack);
@@ -601,10 +664,30 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                 }
                 JS_FreeValue(ctx, reason);
                 out.is_error = true;
+                out.cancelled = state.cancelled;
+                out.timed_out = state.timed_out;
                 out.output = state.logs.empty() ? ("Error: " + msg)
                                                 : (state.logs + "\nError: " + msg);
             } else if (pst == JS_PROMISE_FULFILLED) {
                 JSValue val = JS_PromiseResult(ctx, promise);
+                if (opts.capture_return_json) {
+                    if (JS_IsUndefined(val)) {
+                        out.return_json = "undefined";
+                    } else {
+                        JSValue j = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+                        if (!JS_IsException(j) && JS_IsString(j)) {
+                            const char* s = JS_ToCString(ctx, j);
+                            if (s) {
+                                out.return_json = s;
+                                JS_FreeCString(ctx, s);
+                            }
+                        } else {
+                            if (JS_IsException(j)) JS_FreeValue(ctx, JS_GetException(ctx));
+                            out.return_json = "undefined";
+                        }
+                        JS_FreeValue(ctx, j);
+                    }
+                }
                 std::string res_str = JS_IsUndefined(val) ? "" : js_val_to_string(ctx, val);
                 JS_FreeValue(ctx, val);
                 if (!state.logs.empty() && !res_str.empty()) {
@@ -632,6 +715,114 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     return out;
+}
+
+VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
+                                   const std::string& source_path,
+                                   int64_t duration_ms,
+                                   bool fail_closed) {
+    VerifyVerdict v;
+    v.ran = true;
+    v.source_path = source_path;
+    v.duration_ms = duration_ms;
+
+    if (exec_res.cancelled) {
+        v.passed = false;
+        v.script_error = true;
+        v.summary = "Verification pipeline cancelled by user";
+        return v;
+    }
+
+    if (exec_res.is_error) {
+        v.script_error = true;
+        std::string err = trim(exec_res.output);
+        if (err.empty()) err = "unknown execution error";
+        if (err.starts_with("Error: ")) err = err.substr(7);
+        v.summary = "verify.ts execution error: " + err;
+        if (fail_closed) {
+            v.passed = false;
+        } else {
+            v.passed = true;
+            VerifyIssue wi;
+            wi.severity = "warning";
+            wi.message = v.summary + " (fail-open; use --verify-fail-closed to block)";
+            v.issues.push_back(std::move(wi));
+        }
+        return v;
+    }
+
+    std::string raw = trim(exec_res.return_json);
+    if (raw.empty() || raw == "undefined" || raw == "null" || raw == "true") {
+        v.passed = true;
+        return v;
+    }
+    if (raw == "false") {
+        v.passed = false;
+        v.summary = "verify.ts returned false";
+        return v;
+    }
+
+    yyjson_doc* doc = yyjson_read(raw.c_str(), raw.size(), 0);
+    if (!doc) {
+        v.script_error = true;
+        v.summary = "verify.ts returned unparseable verdict JSON";
+        v.passed = !fail_closed;
+        return v;
+    }
+
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (yyjson_is_bool(root)) {
+        v.passed = yyjson_get_bool(root);
+        if (!v.passed) v.summary = "verify.ts returned false";
+    } else if (yyjson_is_str(root)) {
+        std::string s = yyjson_get_str(root);
+        if (!s.empty()) {
+            v.passed = false;
+            v.summary = std::move(s);
+        } else {
+            v.passed = true;
+        }
+    } else if (yyjson_is_obj(root)) {
+        if (yyjson_val* s = yyjson_obj_get(root, "summary"); yyjson_is_str(s)) {
+            v.summary = yyjson_get_str(s);
+        }
+        bool has_error_issue = false;
+        if (yyjson_val* arr = yyjson_obj_get(root, "issues"); yyjson_is_arr(arr)) {
+            size_t idx = 0, max = 0;
+            yyjson_val* item = nullptr;
+            yyjson_arr_foreach(arr, idx, max, item) {
+                if (!yyjson_is_obj(item)) continue;
+                VerifyIssue issue;
+                if (yyjson_val* f = yyjson_obj_get(item, "file"); yyjson_is_str(f)) {
+                    issue.file = yyjson_get_str(f);
+                }
+                if (yyjson_val* ln = yyjson_obj_get(item, "line"); yyjson_is_int(ln)) {
+                    int64_t lv = yyjson_get_sint(ln);
+                    if (lv > 0) issue.line = static_cast<int>(lv);
+                }
+                if (yyjson_val* sev = yyjson_obj_get(item, "severity"); yyjson_is_str(sev)) {
+                    std::string sv = to_lower(trim(yyjson_get_str(sev)));
+                    if (!sv.empty()) issue.severity = std::move(sv);
+                }
+                if (yyjson_val* msg = yyjson_obj_get(item, "message"); yyjson_is_str(msg)) {
+                    issue.message = yyjson_get_str(msg);
+                }
+                if (issue.severity == "error") has_error_issue = true;
+                v.issues.push_back(std::move(issue));
+            }
+        }
+        if (yyjson_val* p = yyjson_obj_get(root, "pass"); yyjson_is_bool(p)) {
+            v.passed = yyjson_get_bool(p);
+        } else {
+            v.passed = !has_error_issue;
+        }
+    } else {
+        v.passed = true;
+        v.summary = raw;
+    }
+
+    yyjson_doc_free(doc);
+    return v;
 }
 
 }  // namespace proteus

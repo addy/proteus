@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -131,7 +132,10 @@ void print_usage() {
         "  --context-window <n>       Override model context window size in tokens\n"
         "  --auto-compact-percent <n> Auto-compact threshold (0-100; 0 disables)\n"
         "  --no-meter                 Disable context window usage meter\n"
-        "  --verify, --finish-gate    Enable finish gate verification before completing\n"
+        "  --verify, --finish-gate    Enable finish gate / verify.ts pipeline before completing\n"
+        "  --verify-script <path>     Explicit verify.ts/verify.js path (implies --verify)\n"
+        "  --verify-retries <n>       Max verify pipeline retries (default: 2, range: 0-5)\n"
+        "  --verify-fail-closed       Block completion if verify script throws or times out\n"
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
@@ -1176,6 +1180,9 @@ int main(int argc, char** argv) {
     bool yolo = false;
     bool sandbox = false;
     bool finish_gate_cli = false;
+    std::string verify_script_cli;
+    int verify_retries_cli = -1;
+    bool verify_fail_closed_cli = false;
     bool no_meter = false;
     int64_t context_window_cli = 0;
     int auto_compact_percent_cli = -1;
@@ -1310,6 +1317,20 @@ int main(int argc, char** argv) {
             no_meter = true;
         } else if (arg == "--verify" || arg == "--finish-gate") {
             finish_gate_cli = true;
+        } else if (arg == "--verify-script") {
+            verify_script_cli = need_val(i, "--verify-script");
+            finish_gate_cli = true;
+        } else if (arg == "--verify-retries") {
+            const char* s = need_val(i, "--verify-retries");
+            char* end = nullptr;
+            long long v = std::strtoll(s, &end, 10);
+            if (!*s || !end || *end != '\0' || v < 0 || v > 5) {
+                std::fprintf(stderr, "Error: --verify-retries requires an integer between 0 and 5\n");
+                return 2;
+            }
+            verify_retries_cli = static_cast<int>(v);
+        } else if (arg == "--verify-fail-closed") {
+            verify_fail_closed_cli = true;
         } else if (arg == "--effort") {
             effort_arg = need_val(i, "--effort");
         } else if (arg == "--mode") {
@@ -1676,6 +1697,10 @@ int main(int argc, char** argv) {
     hooks.set_shell(eff_shell);
     acfg.enable_meter = no_meter ? false : cfg.enable_meter;
     acfg.finish_gate = finish_gate_cli ? true : cfg.finish_gate;
+    acfg.verify_script_path = !verify_script_cli.empty() ? verify_script_cli : cfg.verify_script_path;
+    acfg.max_verify_retries =
+        (verify_retries_cli >= 0) ? verify_retries_cli : std::clamp(cfg.max_verify_retries, 0, 5);
+    acfg.verify_fail_closed = verify_fail_closed_cli ? true : cfg.verify_fail_closed;
     acfg.disabled_tools = disabled_tools;
     acfg.enable_tools = !no_tools;
     acfg.enable_feedback = !no_feedback;

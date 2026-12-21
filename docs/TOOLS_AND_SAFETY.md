@@ -81,3 +81,12 @@ When an APE binary contains `/zip/apparatus.json` and/or `/zip/policy.json` (min
 - **`read_only`:** Unconditionally blocks `write`, `edit`, and any `shell` command failing `is_readonly_shell_command()` (even if `--yolo` is passed), and locks `yolo` off.
 - **`disabled_tools`:** Removes listed tools from the advertised schema and denies calls deterministically.
 - **`lock_overlay`:** `"project"` ignores `./.proteus/` overrides (`config.json`, `mcp.json`, `hooks.json`, `hooks/*`, `prompts/system.md`, `skills/`) while keeping `~/.proteus/` and project `AGENTS.md` active; `"all"` ignores both `./.proteus/` and `~/.proteus/` overrides so only `/zip/` applies (SQLite `state.db` and CLI/env auth still work).
+
+### Declarative Verification Pipelines (`verify.ts`)
+
+When `--verify` / `--finish-gate` (or `--verify-script <path>`) is enabled and a turn modifies files, Proteus executes a programmable QuickJS-NG judge before completing the turn (or on demand via `/verify` in the TUI):
+
+- **Resolution order:** explicit `--verify-script <path>` → `./.proteus/verify.{ts,js}` → `~/.proteus/verify.{ts,js}` → `/zip/verify.{ts,js}` → prose finish-gate fallback when no script is found.
+- **Contract:** Export a default (sync or async) function receiving `ctx` (`sessionId`, `workspaceDir`, `modifiedFiles`, `finalText`, `attempt`, `maxAttempts`, `tools`, `mcp`, `session`) and returning `{ pass, summary?, issues?: [{ file?, line?, severity?, message }] }` (or shorthand `true`, `false`, `undefined`, or a non-empty reason string).
+- **Security & governance:** Project/User scripts skip when locked via Apparatus `lock_overlay`, reject symlinks escaping their overlay root, and gate execution via `PermissionEngine` (`verify_script` request with sanitized source preview). Every nested `ctx.tools.*` / `ctx.mcp.*` call runs through `dispatch_tool_governed()`.
+- **Bounded retries & anti-spoofing:** Retries up to `max_verify_retries` (default `2`, clamped `0..5`), strips spoofed `<proteus-note TAG>` tokens from summaries and issue messages, caps summaries at 4 KiB, wraps feedback in `<proteus-verify TAG>`, and cancels immediately via `Esc` / `Ctrl+C`. Script exceptions/timeouts warn and allow when `verify_fail_closed` is `false`, or block/retry when `true`.

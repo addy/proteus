@@ -50,6 +50,9 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
   "shell_timeout_ms": 120000,
   "enable_meter": true,
   "finish_gate": false,
+  "verify_script": "",
+  "max_verify_retries": 2,
+  "verify_fail_closed": false,
   "providers": {
     "anthropic": {
       "base_url": "https://api.anthropic.com",
@@ -82,7 +85,10 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `shell` | `"auto"` | Shell used by the `shell` tool and shell hooks (`auto`, `gash`, `bash`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path) |
 | `shell_timeout_ms` | `120000` | Default shell tool timeout in milliseconds |
 | `enable_meter` | `true` | Show context meter notes |
-| `finish_gate` | `false` | Require finish-gate verification before completing a turn |
+| `finish_gate` | `false` | Require finish-gate verification (`verify.ts` pipeline or prose nudge) before completing a turn |
+| `verify_script` | `""` | Explicit `verify.ts`/`verify.js` path (empty = overlay discovery) |
+| `max_verify_retries` | `2` | Maximum verification pipeline retries (clamped `0`–`5`) |
+| `verify_fail_closed` | `false` | Treat `verify.ts` runtime exceptions/timeouts as failure |
 
 Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, and `context_window`.
 

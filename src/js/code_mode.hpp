@@ -6,6 +6,7 @@
 #include "tools/tools.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,10 @@ struct CodeModeOptions {
     size_t stack_limit_bytes = 1 * 1024 * 1024;    // 1 MiB stack cap
     int timeout_ms = 30000;                        // 30s wall-clock cap
     size_t max_output_bytes = 49152;               // 48 KiB output cap
+    std::function<bool()> should_cancel;           // optional cooperative cancel callback
+    std::string ctx_json;                          // optional JSON injected as globalThis.ctx metadata
+    bool capture_return_json = false;              // populate return_json with JSON-serialized return value
+    bool export_default_fn = false;                // rewrite `export default` and invoke with `ctx`
 };
 
 // Host dispatcher callback invoked whenever a Code Mode script calls tools.* or mcp.*.
@@ -31,7 +36,33 @@ struct CodeModeExecutionResult {
     std::string output;
     bool is_error = false;
     int nested_tool_calls = 0;
+    std::string return_json;
+    bool cancelled = false;
+    bool timed_out = false;
 };
+
+struct VerifyIssue {
+    std::string file;
+    int line = 0;
+    std::string severity = "error";
+    std::string message;
+};
+
+struct VerifyVerdict {
+    bool ran = false;
+    bool passed = true;
+    bool script_error = false;
+    std::string source_path;
+    std::string summary;
+    std::vector<VerifyIssue> issues;
+    int64_t duration_ms = 0;
+};
+
+// Parses a verify.ts/verify.js execution result (full verdict object or shorthand return).
+VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
+                                   const std::string& source_path,
+                                   int64_t duration_ms,
+                                   bool fail_closed);
 
 // Generates compact TypeScript declarations matching `query` across all available tools.
 std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_and_plugin_tools,
