@@ -27,7 +27,8 @@ if [[ -n "${HETZNER_WORKSPACE:-}" ]]; then
     RAW_WS="$HETZNER_WORKSPACE"
 else
     LEAF="$(basename "$ROOT_DIR")"
-    if [[ "${LEAF,,}" == "proteus" ]]; then
+    # tr instead of ${LEAF,,}, which the bash 3.2 of macOS doesn't know
+    if [[ "$(printf '%s' "$LEAF" | tr '[:upper:]' '[:lower:]')" == "proteus" ]]; then
         RAW_WS="proteus"
     else
         RAW_WS="wt-${LEAF}"
@@ -104,12 +105,11 @@ get_server_ip() {
 get_public_cidr() {
     local ip
     ip="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '\r' || true)"
-    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "${ip}/32"
-    else
-        echo "Warning: could not determine public IPv4; falling back to 0.0.0.0/0" >&2
-        echo "0.0.0.0/0"
+    if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Error: could not find out this machine's public IPv4 address, and SSH is only opened for that address. Try again later." >&2
+        return 1
     fi
+    echo "${ip}/32"
 }
 
 ensure_ssh_key() {
@@ -134,7 +134,7 @@ ensure_volume() {
 
 ensure_firewall() {
     local cidr tmp_rules
-    cidr="$(get_public_cidr)"
+    cidr="$(get_public_cidr)" || exit 1  # inside $(...), a failure doesn't stop the script by itself
     tmp_rules="$(mktemp)"
     printf '[{"direction":"in","protocol":"tcp","port":"22","source_ips":["%s"],"description":"SSH from builder client"}]\n' "$cidr" >"$tmp_rules"
     if ! "$HCLOUD" firewall describe "$FIREWALL_NAME" >/dev/null 2>&1; then

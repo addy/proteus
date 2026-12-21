@@ -4,6 +4,7 @@
 import contextlib
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -216,6 +217,68 @@ class FetchDeps(ScratchTest):
         self.assertEqual(code, 0, output)
         for name in self.UNPACKED:
             self.assertIn("second", read(self.path(name)), name)
+
+
+class BuilderAddress(ScratchTest):
+    """The builder scripts limit SSH to this machine's address. Without it, they change nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.path("hcloud.log")
+        write(self.log, "")
+        for name in ("key", "key.pub"):
+            write(self.path(name), "ssh-ed25519 test\n")
+        # Programs that stand in for the real ones. This hcloud only writes down how it is called.
+        if WINDOWS:
+            os.makedirs(self.path("AppData", "Local"))  # without it, PowerShell leaves files in the current folder
+            server = {"server_type": {"name": "test"}, "location": {"name": "test"},
+                      "public_net": {"ipv4": {"ip": "192.0.2.1"}}}
+            write(self.path("bin", "server.json"), json.dumps(server))
+            write(self.path("bin", "hcloud.cmd"),
+                  '@echo off\necho %* >> "%HCLOUD_LOG%"\n'
+                  'if not "%1 %2"=="server describe" exit /b 0\n'
+                  'if "%SERVER_EXISTS%"=="no" exit /b 1\n'
+                  'type "%~dp0server.json"\n')
+        else:
+            write(self.path("bin", "hcloud"), executable=True, content=
+                  '#!/bin/sh\necho "$@" >> "$HCLOUD_LOG"\n'
+                  'if [ "$1 $2" = "server ip" ] && [ "$SERVER_EXISTS" = yes ]; then echo 192.0.2.1; fi\n')
+            write(self.path("bin", "curl"), '#!/bin/sh\n[ -n "$ADDRESS" ] && echo "$ADDRESS"\n', executable=True)
+            write(self.path("bin", "ssh"), "#!/bin/sh\nexit 0\n", executable=True)
+            write(self.path("bin", "flock"), "#!/bin/sh\nexit 0\n", executable=True)
+
+    def run_builder(self, server_exists: str, address: str = "") -> tuple:
+        write(self.log, "")
+        env = {"HOME": self.dir, "USERPROFILE": self.dir, "HETZNER_SSH_KEY": self.path("key"),
+               "HCLOUD_LOG": self.log, "SERVER_EXISTS": server_exists, "ADDRESS": address,
+               "HTTPS_PROXY": "http://127.0.0.1:1"}  # on Windows, the script starts the real curl.exe
+        if WINDOWS:
+            system = os.path.join(os.environ["SystemRoot"], "System32")
+            env["PATH"] = os.pathsep.join([self.path("bin"), system, os.path.join(system, "OpenSSH")])
+            command = [os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile",
+                       "-ExecutionPolicy", "Bypass", "-File", os.path.join(ROOT, "scripts", "hetzner_build.ps1"), "up"]
+        else:
+            env["PATH"] = self.path("bin") + os.pathsep + os.environ["PATH"]
+            command = ["bash", os.path.join(ROOT, "scripts", "hetzner_build.sh"), "up"]
+        code, output = self.run_script(command, env)
+        return code, output, read(self.log)
+
+    def test_unknown_address(self):
+        for server_exists in ("yes", "no"):
+            with self.subTest(server_exists=server_exists):
+                code, output, calls = self.run_builder(server_exists)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn("address", output)
+                self.assertIn("server", calls)
+                self.assertNotIn("create", calls)
+                self.assertNotIn("replace-rules", calls)
+
+    @unittest.skipIf(WINDOWS, "needs a stand-in for curl.exe")
+    def test_known_address(self):
+        code, output, calls = self.run_builder("yes", address="192.0.2.7")
+        self.assertEqual(code, 0, output)
+        self.assertIn("firewall replace-rules", calls)
+        self.assertIn("192.0.2.7/32", output)
 
 
 if __name__ == "__main__":

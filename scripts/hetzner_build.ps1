@@ -180,8 +180,7 @@ try {
         } catch {} finally {
             $ErrorActionPreference = $prevEap
         }
-        Write-Warning "Could not determine public IPv4 via api.ipify.org; falling back to 0.0.0.0/0 for SSH firewall rule."
-        return "0.0.0.0/0"
+        throw "Could not find out this machine's public IPv4 address, and SSH is only opened for that address. Try again later."
     }
 
     function Ensure-SshKey {
