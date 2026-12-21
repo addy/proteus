@@ -82,7 +82,9 @@ proteus/
 │   │   ├── ts_stripper.cpp/hpp # Newline-preserving TypeScript type stripper
 │   │   ├── promoted_tools.cpp/hpp # Persistent TS/JS micro-tool registry, validation & overlay loader
 │   │   └── code_mode.cpp/hpp   # Ephemeral QuickJS-NG sandbox, tool_search, tools.*/mcp.*/session.*
-│   ├── hooks/hooks.cpp/hpp     # In-process QuickJS-NG plugin runtime + external hooks.json runner
+│   ├── hooks/
+│   │   ├── hooks.cpp/hpp       # In-process QuickJS-NG plugin runtime + direct-exec/shell hooks.json runner
+│   │   └── zero_ape.cpp/hpp    # Native zero-ape hook inspect, verify, and compiler-free patch engine
 │   ├── store/
 │   │   ├── store.cpp/hpp       # SQLite3 sessions, messages, audit log, KV, OAuth tokens, saved rules
 │   │   ├── query_engine.cpp/hpp# Ephemeral :memory: read-only SQL views over session & workspace
@@ -93,7 +95,7 @@ proteus/
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
-    └── test_main.cpp           # 33-test unit & integration suite
+    └── test_main.cpp           # 43-test unit & integration suite
 ```
 
 ---
@@ -145,7 +147,7 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 
 ### Measured Fat-Binary Footprint
 
-Current v0.6.5 fat APE (`build/proteus.com`): **4,840,604 bytes (4.62 MiB / 4.84 MB)**.
+Current v0.6.5 fat APE (`build/proteus.com`): **5,788,352 bytes (5.52 MiB / 5.79 MB)**.
 
 Per-component breakdown (profiled on v0.5.1 fat APE: **4,564,555 bytes / 4.35 MiB**; single-arch `x86_64`: **2,467,963 bytes / 2.35 MiB**; subsequent growth is entirely in the Core C++20 Harness from `BgTracker`, multimodal image support, and configurable shell):
 
