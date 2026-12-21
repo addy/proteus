@@ -10265,6 +10265,124 @@ void test_cache_friendly_folding_compiler_clean_and_edit_diags() {
     EXPECT_EQ(read_file_str(dup_path), std::string("HEADER\nREPL\nline3\nREPL\nline5\nREPL\n"));
 }
 
+// --- 49. TUI 2-State Exploration Grouping & Ctrl+O / Click Expansion ---
+
+void test_tui_exploration_grouping_and_ctrl_o() {
+    using namespace proteus::tui;
+
+    proteus::OverlayFS overlay("/zip", "", "");
+    proteus::PermissionEngine perms;
+    TuiContext ctx;
+    ctx.version = "0.7.1";
+    ctx.overlay = &overlay;
+    ctx.permissions = &perms;
+
+    TuiApp app(ctx);
+    CellBuffer buf(120, 40);
+
+    auto find_row_containing = [](const CellBuffer& cb, std::string_view needle) -> int {
+        for (int y = 0; y < cb.rows(); ++y) {
+            if (buffer_row_text(cb, y).find(needle) != std::string::npos) return y;
+        }
+        return -1;
+    };
+
+    // 1. Consecutive thought-only + read/grep/glob/tool_search/code_exec/readonly-shell collapse to 1 row
+    app.add_user_item("Trace password masking across all domains.");
+    app.add_assistant_item("", "Checking config fields and domain services.");
+    app.add_tool_item("r1", "read", R"({"path":"src/pkg/configs/fields.go"})",
+                      proteus::ToolExecutionResult{"FIELDS_BODY_MARKER", false, "", "allow"});
+    app.add_tool_item("r2", "read", R"({"path":"src/internal/domains/sazerac/util.go"})",
+                      proteus::ToolExecutionResult{"SAZERAC_BODY_MARKER", false, "", "allow"});
+    app.add_tool_item("g1", "grep", R"({"pattern":"IntegrationFieldTypePassword"})",
+                      proteus::ToolExecutionResult{"match1", false, "", "allow"});
+    app.add_tool_item("gl1", "glob", R"({"pattern":"**/*.go"})",
+                      proteus::ToolExecutionResult{"a.go\nb.go", false, "", "allow"});
+    app.add_tool_item("ts1", "tool_search", R"({"query":"jira"})",
+                      proteus::ToolExecutionResult{"mcp.atlassian.getJiraIssue", false, "", "allow"});
+    app.add_tool_item("ce1", "code_exec", R"({"code":"return 42;"})",
+                      proteus::ToolExecutionResult{"42", false, "", "allow"});
+    app.add_tool_item("sh1", "shell", R"({"command":"git log -n 5 --oneline"})",
+                      proteus::ToolExecutionResult{"abc123 init", false, "", "allow"});
+    // Mutating tool, errored tool, and running tool must stay standalone (never buried in group)
+    app.add_tool_item("ed1", "edit", R"({"path":"src/pkg/configs/fields.go"})",
+                      proteus::ToolExecutionResult{"Edited", false, "@@ -1 +1 @@\n-a\n+b\n", "allow"});
+    app.add_tool_item("sh_mut", "shell", R"({"command":"rm -f tmp.txt"})",
+                      proteus::ToolExecutionResult{"exit_code: 0", false, "", "allow"});
+    app.add_tool_item("err1", "grep", R"({"pattern":"("})",
+                      proteus::ToolExecutionResult{"Error: invalid regex", true, "", "allow"});
+    proteus::ToolCall live_tc;
+    live_tc.id = "live1";
+    live_tc.name = "read";
+    live_tc.args_json = R"({"path":"src/live_active.go"})";
+    app.notify_tool_start_for_test(live_tc);
+
+    app.render_frame(buf, 120, 40);
+    EXPECT_TRUE(!app.all_expanded());
+    EXPECT_TRUE(buffer_contains(buf, "▸ Explored"));
+    EXPECT_TRUE(buffer_contains(buf, "2 reads · 1 grep · 1 glob · 1 search · 1 code_exec · 1 shell · 1 thought"));
+    // Individual collapsed exploration files & outputs should be hidden while grouped
+    EXPECT_TRUE(!buffer_contains(buf, "sazerac/util.go"));
+    EXPECT_TRUE(!buffer_contains(buf, "FIELDS_BODY_MARKER"));
+    // Mutating, errored, and currently-running tools remain directly visible
+    EXPECT_TRUE(buffer_contains(buf, "edit(src/pkg/configs/fields.go)"));
+    EXPECT_TRUE(buffer_contains(buf, "rm -f tmp.txt"));
+    EXPECT_TRUE(buffer_contains(buf, "Error: invalid regex"));
+    EXPECT_TRUE(buffer_contains(buf, "src/live_active.go"));
+
+    // 2. Clicking the collapsed group row expands just that group into individual rows
+    int grp_y = find_row_containing(buf, "▸ Explored");
+    EXPECT_TRUE(grp_y >= 0);
+    InputEvent click_open;
+    click_open.kind = InputEvent::Kind::Mouse;
+    click_open.mouse_kind = MouseKind::Press;
+    click_open.mouse_button = 0;
+    click_open.mouse_x = 4;
+    click_open.mouse_y = grp_y;
+    EXPECT_TRUE(app.handle_event(click_open));
+
+    app.render_frame(buf, 120, 40);
+    EXPECT_TRUE(buffer_contains(buf, "▾ Explored"));
+    EXPECT_TRUE(buffer_contains(buf, "sazerac/util.go"));
+    EXPECT_TRUE(!buffer_contains(buf, "FIELDS_BODY_MARKER"));  // individual tool still collapsed
+
+    // Clicking the expanded `▾ Explored` header collapses the group right back
+    int grp_open_y = find_row_containing(buf, "▾ Explored");
+    EXPECT_TRUE(grp_open_y >= 0);
+    InputEvent click_close = click_open;
+    click_close.mouse_y = grp_open_y;
+    EXPECT_TRUE(app.handle_event(click_close));
+
+    app.render_frame(buf, 120, 40);
+    EXPECT_TRUE(buffer_contains(buf, "▸ Explored"));
+    EXPECT_TRUE(!buffer_contains(buf, "sazerac/util.go"));
+
+    // 3. 2-state Ctrl+O toggles straight between grouped view and fully expanded outputs/thoughts
+    InputEvent ctrl_o;
+    ctrl_o.kind = InputEvent::Kind::Key;
+    ctrl_o.key = KeyCode::Char;
+    ctrl_o.mods = kModCtrl;
+    ctrl_o.text = "o";
+    EXPECT_TRUE(app.handle_event(ctrl_o));
+    EXPECT_TRUE(app.all_expanded());
+
+    CellBuffer tall(120, 90);
+    app.render_frame(tall, 120, 90);
+    EXPECT_TRUE(!buffer_contains(tall, "▸ Explored"));
+    EXPECT_TRUE(!buffer_contains(tall, "▾ Explored"));
+    EXPECT_TRUE(buffer_contains(tall, "Checking config fields and domain services."));
+    EXPECT_TRUE(buffer_contains(tall, "FIELDS_BODY_MARKER"));
+    EXPECT_TRUE(buffer_contains(tall, "SAZERAC_BODY_MARKER"));
+
+    // Second Ctrl+O snaps cleanly back to compact grouped view
+    EXPECT_TRUE(app.handle_event(ctrl_o));
+    EXPECT_TRUE(!app.all_expanded());
+    app.render_frame(buf, 120, 40);
+    EXPECT_TRUE(buffer_contains(buf, "▸ Explored"));
+    EXPECT_TRUE(!buffer_contains(buf, "FIELDS_BODY_MARKER"));
+    EXPECT_TRUE(!buffer_contains(buf, "sazerac/util.go"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10334,6 +10452,7 @@ int main(int argc, char** argv) {
              test_copilot_perf_and_concurrency_optimizations);
     run_test("cache_friendly_folding_compiler_clean_and_edit_diags",
              test_cache_friendly_folding_compiler_clean_and_edit_diags);
+    run_test("tui_exploration_grouping_and_ctrl_o", test_tui_exploration_grouping_and_ctrl_o);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -366,6 +366,7 @@ TuiApp::~TuiApp() {
 
 void TuiApp::sync_from_session() {
     items_.clear();
+    expanded_group_starts_.clear();
     steps_.clear();
     steps_started_ms_ = 0;
     steps_finished_ms_ = 0;
@@ -2524,6 +2525,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
     }
     if (name == "/expand") {
         all_expanded_ = !all_expanded_;
+        expanded_group_starts_.clear();
         for (auto& it : items_) {
             if (it.kind == TranscriptItem::Kind::ToolCard ||
                 (it.kind == TranscriptItem::Kind::Assistant && !it.reasoning.empty())) {
@@ -2534,6 +2536,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
     }
     if (name == "/clear") {
         items_.clear();
+        expanded_group_starts_.clear();
         scroll_offset_ = 0;
         follow_tail_ = true;
         return;
@@ -2970,7 +2973,27 @@ bool TuiApp::handle_event(const InputEvent& ev) {
             last_transcript_rect_.contains(ev.mouse_x, ev.mouse_y)) {
             for (const auto& hb : card_hitboxes_) {
                 if (hb.screen_y == ev.mouse_y && hb.item_index < items_.size()) {
-                    items_[hb.item_index].expanded = !items_[hb.item_index].expanded;
+                    if (hb.is_group) {
+                        bool was_open = (expanded_group_starts_.count(hb.item_index) > 0);
+                        if (!was_open) {
+                            for (size_t k = hb.item_index; k < hb.group_end && k < items_.size(); ++k) {
+                                if (items_[k].expanded) {
+                                    was_open = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (was_open) {
+                            expanded_group_starts_.erase(hb.item_index);
+                            for (size_t k = hb.item_index; k < hb.group_end && k < items_.size(); ++k) {
+                                items_[k].expanded = false;
+                            }
+                        } else {
+                            expanded_group_starts_.insert(hb.item_index);
+                        }
+                    } else {
+                        items_[hb.item_index].expanded = !items_[hb.item_index].expanded;
+                    }
                     return true;
                 }
             }
@@ -4685,22 +4708,148 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
     }
 }
 
+namespace {
+
+bool is_exploration_item_kind(const TranscriptItem& it) {
+    if (it.running || it.is_error) return false;
+    if (it.kind == TranscriptItem::Kind::Assistant) {
+        return it.text.empty() && !it.reasoning.empty();
+    }
+    if (it.kind == TranscriptItem::Kind::ToolCard) {
+        if (it.tool_name == "read" || it.tool_name == "grep" || it.tool_name == "glob" ||
+            it.tool_name == "tool_search" || it.tool_name == "web_fetch" ||
+            it.tool_name == "code_exec") {
+            return true;
+        }
+        if (it.tool_name == "shell") {
+            std::string cmd;
+            if (yyjson_doc* d = yyjson_read(it.tool_args.c_str(), it.tool_args.size(), 0)) {
+                yyjson_val* cv = yyjson_obj_get(yyjson_doc_get_root(d), "command");
+                if (yyjson_is_str(cv)) cmd = yyjson_get_str(cv);
+                yyjson_doc_free(d);
+            }
+            return !cmd.empty() && is_readonly_shell_command(cmd);
+        }
+    }
+    return false;
+}
+
+std::string format_exploration_group_summary(const std::vector<TranscriptItem>& items,
+                                             size_t start,
+                                             size_t end) {
+    int reads = 0, greps = 0, globs = 0, searches = 0, code_execs = 0, fetches = 0, shells = 0,
+        thoughts = 0;
+    for (size_t i = start; i < end && i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (it.kind == TranscriptItem::Kind::Assistant) {
+            ++thoughts;
+        } else if (it.kind == TranscriptItem::Kind::ToolCard) {
+            if (it.tool_name == "read") ++reads;
+            else if (it.tool_name == "grep") ++greps;
+            else if (it.tool_name == "glob") ++globs;
+            else if (it.tool_name == "tool_search") ++searches;
+            else if (it.tool_name == "code_exec") ++code_execs;
+            else if (it.tool_name == "web_fetch") ++fetches;
+            else if (it.tool_name == "shell") ++shells;
+        }
+    }
+    std::string out;
+    auto append_part = [&](int n, const char* singular, const char* plural) {
+        if (n <= 0) return;
+        if (!out.empty()) out += " · ";
+        out += std::to_string(n) + " " + (n == 1 ? singular : plural);
+    };
+    append_part(reads, "read", "reads");
+    append_part(greps, "grep", "greps");
+    append_part(globs, "glob", "globs");
+    append_part(searches, "search", "searches");
+    append_part(code_execs, "code_exec", "code_exec");
+    append_part(fetches, "fetch", "fetches");
+    append_part(shells, "shell", "shells");
+    append_part(thoughts, "thought", "thoughts");
+    return out;
+}
+
+}  // namespace
+
 void TuiApp::build_transcript_lines(int content_w,
                                     std::vector<const StyledLine*>& out,
-                                    std::vector<int>& card_line_idx_out,
-                                    std::vector<size_t>& card_item_idx_out) const {
-    for (size_t idx = 0; idx < items_.size(); ++idx) {
+                                    std::vector<CardHitbox>& card_hits_out) const {
+    group_header_lines_.clear();
+
+    auto emit_single = [&](size_t idx, bool next_is_tool) {
         const auto& it = items_[idx];
-        bool next_is_tool = (idx + 1 < items_.size() &&
-                             items_[idx + 1].kind == TranscriptItem::Kind::ToolCard);
         ensure_item_lines(it, content_w, next_is_tool);
         if (it.cached_card_rel_line >= 0) {
-            card_line_idx_out.push_back(static_cast<int>(out.size()) + it.cached_card_rel_line);
-            card_item_idx_out.push_back(idx);
+            card_hits_out.push_back(
+                CardHitbox{static_cast<int>(out.size()) + it.cached_card_rel_line, idx, false, 0});
         }
         for (const auto& ln : it.cached_lines) {
             out.push_back(&ln);
         }
+    };
+
+    for (size_t idx = 0; idx < items_.size();) {
+        if (!all_expanded_ && is_exploration_item_kind(items_[idx])) {
+            size_t run_end = idx;
+            int tool_count = 0;
+            bool any_child_expanded = false;
+            while (run_end < items_.size() && is_exploration_item_kind(items_[run_end])) {
+                if (items_[run_end].kind == TranscriptItem::Kind::ToolCard) ++tool_count;
+                if (items_[run_end].expanded) any_child_expanded = true;
+                ++run_end;
+            }
+            if ((run_end - idx) >= 2 && tool_count >= 1) {
+                bool grp_open =
+                    any_child_expanded || (expanded_group_starts_.count(idx) > 0);
+                std::string summary = format_exploration_group_summary(items_, idx, run_end);
+
+                StyledLine hdr;
+                hdr.has_line_bg = true;
+                hdr.line_bg = theme_.bg;
+                hdr.spans.push_back(
+                    StyledSpan{grp_open ? "▾ " : "▸ ", make_style(theme_.accent, theme_.bg, kAttrBold)});
+                hdr.spans.push_back(
+                    StyledSpan{"Explored", make_style(theme_.fg, theme_.bg, kAttrBold)});
+                std::string hint = grp_open ? "" : "  (Ctrl+O)";
+                int avail = std::max(8, content_w - 12 - static_cast<int>(hint.size()));
+                if (!summary.empty()) {
+                    hdr.spans.push_back(StyledSpan{"  ", make_style(theme_.muted, theme_.bg)});
+                    hdr.spans.push_back(StyledSpan{truncate_display(summary, avail),
+                                                   make_style(theme_.muted, theme_.bg)});
+                }
+                if (!hint.empty() && content_w >= 36) {
+                    hdr.spans.push_back(StyledSpan{hint, make_style(theme_.border, theme_.bg)});
+                }
+
+                card_hits_out.push_back(CardHitbox{static_cast<int>(out.size()), idx, true, run_end});
+                group_header_lines_.push_back(std::move(hdr));
+                out.push_back(&group_header_lines_.back());
+
+                if (!grp_open) {
+                    StyledLine blank;
+                    blank.has_line_bg = true;
+                    blank.line_bg = theme_.bg;
+                    group_header_lines_.push_back(std::move(blank));
+                    out.push_back(&group_header_lines_.back());
+                } else {
+                    for (size_t k = idx; k < run_end; ++k) {
+                        bool next_is_tool =
+                            (k + 1 < run_end &&
+                             items_[k + 1].kind == TranscriptItem::Kind::ToolCard);
+                        emit_single(k, next_is_tool);
+                    }
+                }
+                idx = run_end;
+                continue;
+            }
+        }
+
+        bool next_is_tool = (idx + 1 < items_.size() &&
+                             items_[idx + 1].kind == TranscriptItem::Kind::ToolCard &&
+                             (all_expanded_ || !is_exploration_item_kind(items_[idx + 1])));
+        emit_single(idx, next_is_tool);
+        ++idx;
     }
 }
 
@@ -4824,9 +4973,8 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
 
     int content_w = std::max(8, r.w - 3);
     std::vector<const StyledLine*> lines;
-    std::vector<int> card_line_idx;
-    std::vector<size_t> card_item_idx;
-    build_transcript_lines(content_w, lines, card_line_idx, card_item_idx);
+    std::vector<CardHitbox> card_hits;
+    build_transcript_lines(content_w, lines, card_hits);
 
     last_total_lines_ = static_cast<int>(lines.size());
     int max_scroll = std::max(0, last_total_lines_ - avail_h);
@@ -4841,9 +4989,10 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         int li = first_line + row;
         if (li >= last_total_lines_) break;
         draw_styled_line(buf, r.x + 1, r.y + pad_top + row, content_w, *lines[static_cast<size_t>(li)], theme_.bg);
-        for (size_t ci = 0; ci < card_line_idx.size(); ++ci) {
-            if (card_line_idx[ci] == li) {
-                card_hitboxes_.push_back(CardHitbox{r.y + pad_top + row, card_item_idx[ci]});
+        for (const auto& ch : card_hits) {
+            if (ch.screen_y == li) {
+                card_hitboxes_.push_back(
+                    CardHitbox{r.y + pad_top + row, ch.item_index, ch.is_group, ch.group_end});
             }
         }
     }

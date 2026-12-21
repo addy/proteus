@@ -155,7 +155,7 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 | `↑` *(empty composer, queue active)* | Recall last queued message back into composer |
 | `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
 | `@` | Workspace `@file` autocomplete |
-| `Ctrl+O` or click tool row | Expand / collapse tool outputs, diffs, Code Mode scripts, and thoughts |
+| `Ctrl+O` or click tool / group row | 2-state expand/collapse of grouped exploration runs (`▸ Explored ...`), tool outputs, diffs, Code Mode scripts, and thoughts (clicking a group row toggles just that group) |
 | `Ctrl+B` | Toggle right context sidebar |
 | `Ctrl+T` or click task row | Expand / collapse below-the-prompt background task tray (`/tasks`) |
 | `Ctrl+G` | Toggle / expand above-the-prompt live step checklist (`/steps`) |
@@ -188,7 +188,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/sessions` | Resume or switch SQLite session |
 | `/new` | Start a new SQLite session |
 | `/sidebar` | Toggle right context sidebar |
-| `/expand` | Expand / collapse all tool and reasoning rows |
+| `/expand` | 2-state toggle (`Ctrl+O`) between compact grouped exploration view and fully expanded tool/reasoning rows |
 | `/skills` | List discovered skills across `/zip/`, user, and project |
 | `/hooks` | List active JS/TS plugins and shell hooks |
 | `/mcp` | Manage MCP servers (`/mcp`, `/mcp auth <name>`, `/mcp reconnect`) |

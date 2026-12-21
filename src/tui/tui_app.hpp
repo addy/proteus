@@ -142,6 +142,7 @@ public:
     void close_modal();
 
     bool sidebar_visible() const { return show_sidebar_; }
+    bool all_expanded() const { return all_expanded_; }
     bool bg_tray_expanded() const { return bg_tray_expanded_; }
     bool steps_visible() const { return !steps_.empty() && !steps_hidden_; }
     const std::vector<PlanStep>& steps() const { return steps_; }
@@ -238,6 +239,8 @@ private:
     struct CardHitbox {
         int screen_y = 0;
         size_t item_index = 0;
+        bool is_group = false;
+        size_t group_end = 0;
     };
 
     struct BgTrayHitbox {
@@ -323,8 +326,7 @@ private:
     void ensure_item_lines(const TranscriptItem& it, int content_w, bool next_is_tool) const;
     void build_transcript_lines(int content_w,
                                 std::vector<const StyledLine*>& lines_out,
-                                std::vector<int>& card_line_idx_out,
-                                std::vector<size_t>& card_item_idx_out) const;
+                                std::vector<CardHitbox>& card_hits_out) const;
 
     static std::vector<ElicitationField> parse_elicitation_schema(const std::string& schema_json);
     static std::string serialize_elicitation_fields(const std::vector<ElicitationField>& fields);
@@ -358,6 +360,8 @@ private:
 
     // Transcript & hitboxes
     std::vector<TranscriptItem> items_;
+    std::set<size_t> expanded_group_starts_;
+    mutable std::deque<StyledLine> group_header_lines_;
     std::vector<CardHitbox> card_hitboxes_;
     Rect last_transcript_rect_{};
 
