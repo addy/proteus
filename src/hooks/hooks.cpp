@@ -839,14 +839,16 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     }
 
     if (timed_out) {
-        // Honor any already-emitted JSON deny/ask decision before discarding on timeout.
+        // Honor any already-emitted JSON deny decision; only preserve Ask when not fail_closed
+        // (a fail_closed hook that stalls after emitting Ask must still Deny on timeout).
         std::string trimmed_partial = trim(stdout_buf);
         if (!trimmed_partial.empty()) {
             yyjson_doc* check = yyjson_read(trimmed_partial.c_str(), trimmed_partial.size(), 0);
             if (check) {
                 yyjson_doc_free(check);
                 apply_hook_decision_json(trimmed_partial, out);
-                if (out.action == HookAction::Deny || out.action == HookAction::Ask) {
+                if (out.action == HookAction::Deny ||
+                    (!spec.fail_closed && out.action == HookAction::Ask)) {
                     return out;
                 }
             }
@@ -854,6 +856,8 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         if (spec.fail_closed) {
             out.action = HookAction::Deny;
             out.reason = "Fail-closed hook timed out (" + spec.command + ")";
+        } else {
+            out = HookOutcome{};
         }
         return out;
     }

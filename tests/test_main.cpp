@@ -6585,7 +6585,7 @@ void test_windows_process_wait_and_gash_script() {
         std::string hcfg = proteus::join_path(hdir, "hooks.json");
         write_file_str(
             hcfg,
-            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; (sleep 0.4; printf '{\"decision\":\"deny\",\"reason\":\"delayed helper deny\"}') &","timeout_ms":5000}]}})");
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; (sleep 0.4; printf '{\"decision\":\"deny\",\"reason\":\"delayed helper deny\"}') &","timeoutMs":5000}]}})");
         proteus::HookEngine hooks;
         hooks.set_shell("/bin/sh");
         EXPECT_TRUE(hooks.load_hooks_json_explicit(hcfg).ok());
@@ -6593,17 +6593,28 @@ void test_windows_process_wait_and_gash_script() {
         EXPECT_TRUE(ho.action == proteus::HookAction::Deny);
         EXPECT_TRUE(ho.reason.find("delayed helper deny") != std::string::npos);
 
-        // Exit-2 hook with a lingering background pipe holder must still deny cleanly
+        // Exit-2 hook with a lingering background pipe holder exceeding timeoutMs must still deny
         std::string hcfg2 = proteus::join_path(hdir, "hooks_exit2.json");
         write_file_str(
             hcfg2,
-            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; sleep 2 & echo exit2_holder_deny >&2; exit 2","timeout_ms":1000}]}})");
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; sleep 3 & echo exit2_holder_deny >&2; exit 2","timeoutMs":600}]}})");
         proteus::HookEngine hooks2;
         hooks2.set_shell("/bin/sh");
         EXPECT_TRUE(hooks2.load_hooks_json_explicit(hcfg2).ok());
         auto ho2 = hooks2.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
         EXPECT_TRUE(ho2.action == proteus::HookAction::Deny);
         EXPECT_TRUE(ho2.reason.find("exit2_holder_deny") != std::string::npos);
+
+        // failClosed hook that emits Ask and then stalls past timeoutMs must Deny (not Ask)
+        std::string hcfg3 = proteus::join_path(hdir, "hooks_fc_ask.json");
+        write_file_str(
+            hcfg3,
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; printf '{\"decision\":\"ask\",\"reason\":\"maybe\"}'; sleep 3","timeoutMs":400,"failClosed":true}]}})");
+        proteus::HookEngine hooks3;
+        hooks3.set_shell("/bin/sh");
+        EXPECT_TRUE(hooks3.load_hooks_json_explicit(hcfg3).ok());
+        auto ho3 = hooks3.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
+        EXPECT_TRUE(ho3.action == proteus::HookAction::Deny);
     }
 }
 
