@@ -6560,6 +6560,39 @@ void test_windows_process_wait_and_gash_script() {
         EXPECT_TRUE(!r_eof.is_error);
         EXPECT_TRUE(r_eof.output.find("exit_code: 0") != std::string::npos);
     }
+
+    // 8. Relative temp_dir in prepare_shell_argv resolves to an absolute script path
+    {
+        auto rs = proteus::resolve_shell_spec("gash", true);
+        std::vector<std::string> argv_out;
+        std::string script_path;
+        auto st = proteus::prepare_shell_argv(rs, "echo rel_ok", ".", true, argv_out, script_path);
+        EXPECT_TRUE(st.ok());
+        EXPECT_TRUE(!script_path.empty());
+        bool is_abs = script_path[0] == '/' ||
+                      (script_path.size() >= 2 && script_path[1] == ':');
+        EXPECT_TRUE(is_abs);
+        EXPECT_EQ(argv_out.size(), static_cast<size_t>(2));
+        bool arg_abs = argv_out[1][0] == '/' ||
+                       (argv_out[1].size() >= 2 && argv_out[1][1] == ':');
+        EXPECT_TRUE(arg_abs);
+        std::remove(script_path.c_str());
+    }
+
+    // 9. Hook wrapper exiting before a background helper prints decision JSON still enforces deny
+    {
+        std::string hdir = make_temp_dir("proteus_hook_helper");
+        std::string hcfg = proteus::join_path(hdir, "hooks.json");
+        write_file_str(
+            hcfg,
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; (sleep 0.4; printf '{\"decision\":\"deny\",\"reason\":\"delayed helper deny\"}') &","timeout_ms":5000}]}})");
+        proteus::HookEngine hooks;
+        hooks.set_shell("/bin/sh");
+        EXPECT_TRUE(hooks.load_hooks_json_explicit(hcfg).ok());
+        auto ho = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
+        EXPECT_TRUE(ho.action == proteus::HookAction::Deny);
+        EXPECT_TRUE(ho.reason.find("delayed helper deny") != std::string::npos);
+    }
 }
 
 }  // namespace

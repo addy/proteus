@@ -1324,8 +1324,22 @@ Status prepare_shell_argv(const ResolvedShell& rs,
             }
         }
         if (base.empty()) base = "/tmp";
+        base = normalize_slashes(base);
+        if (!is_absolute_path(base)) {
+            char cwd_buf[4096]{};
+            if (getcwd(cwd_buf, sizeof(cwd_buf)) && cwd_buf[0] != '\0') {
+                base = normalize_slashes(join_path(cwd_buf, base));
+            }
+        }
         std::string script_path = join_path(base, "proteus_" + generate_id("sh") + ".sh");
         (void)ensure_parent_dirs(script_path);
+        {
+            char rbuf[4096]{};
+            if (realpath(base.c_str(), rbuf)) {
+                script_path = join_path(normalize_slashes(rbuf),
+                                        "proteus_" + generate_id("sh") + ".sh");
+            }
+        }
         int fd = open(script_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd < 0) {
             return Status::Err("Failed to create temporary shell script " + script_path + ": " +

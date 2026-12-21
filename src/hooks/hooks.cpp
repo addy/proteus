@@ -783,19 +783,33 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
                         err_open = false;
                 }
             }
-            if (waitpid(pid, &status, WNOHANG) == pid) {
+            if (!reaped && waitpid(pid, &status, WNOHANG) == pid) {
                 reaped = true;
+            }
+            // Drain any immediately available bytes without closing on EAGAIN: a helper
+            // child spawned by the hook wrapper may still hold the pipe open to emit its
+            // decision JSON before exiting (bounded by the overall hook deadline above).
+            if (reaped) {
                 while (out_open) {
                     ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-                    if (n > 0) stdout_buf.append(buf, static_cast<size_t>(n));
-                    else out_open = false;
+                    if (n > 0) {
+                        stdout_buf.append(buf, static_cast<size_t>(n));
+                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        out_open = false;
+                    } else {
+                        break;
+                    }
                 }
                 while (err_open) {
                     ssize_t n = read(err_pipe[0], buf, sizeof(buf));
-                    if (n > 0) stderr_buf.append(buf, static_cast<size_t>(n));
-                    else err_open = false;
+                    if (n > 0) {
+                        stderr_buf.append(buf, static_cast<size_t>(n));
+                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        err_open = false;
+                    } else {
+                        break;
+                    }
                 }
-                break;
             }
             if (prc < 0) usleep(10000);
         }

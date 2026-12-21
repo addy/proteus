@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -11,6 +12,7 @@
 #include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -88,6 +90,24 @@ inline std::string to_windows_shell_path(std::string_view p) {
     return out;
 }
 
+// Resolves the absolute System32 path to taskkill.exe on Windows so PATH hijacking
+// (e.g. a planted workspace taskkill.exe) cannot intercept process cleanup.
+inline std::string resolve_windows_taskkill_path() {
+    std::string sys_root;
+    for (const char* var : {"SystemRoot", "SYSTEMROOT", "WINDIR", "windir"}) {
+        if (const char* v = std::getenv(var); v && *v) {
+            sys_root = v;
+            break;
+        }
+    }
+    if (sys_root.empty()) sys_root = "C:/Windows";
+    for (char& c : sys_root) {
+        if (c == '\\') c = '/';
+    }
+    while (sys_root.size() > 1 && sys_root.back() == '/') sys_root.pop_back();
+    return sys_root + "/System32/taskkill.exe";
+}
+
 // Terminates a child process and, on Windows, its descendant process tree so timed-out
 // or cancelled shell commands cannot leave orphaned grandchildren behind.
 inline void terminate_process_tree(pid_t pid, bool windows_host) {
@@ -95,13 +115,25 @@ inline void terminate_process_tree(pid_t pid, bool windows_host) {
     if (windows_host) {
         char pid_buf[32];
         std::snprintf(pid_buf, sizeof(pid_buf), "%lld", static_cast<long long>(pid));
-        std::string prog = "taskkill.exe";
+        std::string prog = resolve_windows_taskkill_path();
         std::string f_flag = "/F";
         std::string t_flag = "/T";
         std::string pid_flag = "/PID";
         std::string pid_str(pid_buf);
         char* argv[] = {
             prog.data(), f_flag.data(), t_flag.data(), pid_flag.data(), pid_str.data(), nullptr};
+
+        // Pass only minimal Windows system variables (never provider API keys or secrets).
+        std::vector<std::string> env_storage;
+        for (const char* var : {"SystemRoot", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}) {
+            if (const char* v = std::getenv(var); v && *v) {
+                env_storage.push_back(std::string(var) + "=" + v);
+            }
+        }
+        std::vector<char*> envp;
+        envp.reserve(env_storage.size() + 1);
+        for (auto& kv : env_storage) envp.push_back(kv.data());
+        envp.push_back(nullptr);
 
         posix_spawn_file_actions_t actions;
         posix_spawn_file_actions_init(&actions);
@@ -113,15 +145,23 @@ inline void terminate_process_tree(pid_t pid, bool windows_host) {
             posix_spawn_file_actions_addclose(&actions, devnull);
         }
         pid_t tk_pid = -1;
-        int rc = posix_spawnp(&tk_pid, argv[0], &actions, nullptr, argv, environ);
+        int rc = posix_spawn(&tk_pid, prog.c_str(), &actions, nullptr, argv, envp.data());
         posix_spawn_file_actions_destroy(&actions);
         if (devnull >= 0) close(devnull);
         if (rc == 0 && tk_pid > 0) {
             int tk_status = 0;
+            bool tk_reaped = false;
             for (int i = 0; i < 50; ++i) {
                 pid_t w = waitpid(tk_pid, &tk_status, WNOHANG);
-                if (w == tk_pid || (w < 0 && errno != EINTR)) break;
+                if (w == tk_pid || (w < 0 && errno != EINTR)) {
+                    tk_reaped = true;
+                    break;
+                }
                 usleep(20000);
+            }
+            if (!tk_reaped) {
+                (void)kill(tk_pid, SIGKILL);
+                while (waitpid(tk_pid, &tk_status, 0) < 0 && errno == EINTR) {}
             }
         }
     }
