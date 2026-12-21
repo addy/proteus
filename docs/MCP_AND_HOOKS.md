@@ -32,6 +32,8 @@ Configure MCP servers in `~/.proteus/mcp.json`, `./.proteus/mcp.json`, `/zip/mcp
 | `disabled` | Both | Set `true` in a higher overlay layer to disable a baked-in server |
 | `oauth` | `Streamable HTTP` | Optional OAuth 2.1 overrides |
 
+A `tools/call` that gets no answer within 60 seconds fails with an error. It isn't sent again, because the server may still be running it.
+
 ### Tool Exposure
 
 - `"codemode"` *(default)*: Only server summaries appear in the system prompt; the model discovers exact TypeScript signatures via `tool_search` and invokes them inside `code_exec` as `mcp.<server>.<tool>(args)`.

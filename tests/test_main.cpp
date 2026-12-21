@@ -10622,6 +10622,101 @@ void test_pid_watch_never_touches_the_process() {
     }
 }
 
+// --- 52. A Request That May Already Have Run Is Not Sent Again ---
+
+void test_http_timeout_is_not_resent() {
+    int port = 0;
+    int srv = create_loopback_listener(port);
+    EXPECT_TRUE(srv >= 0);
+
+    std::mutex mu;
+    std::vector<std::string> seen;  // the path of every request that reached the server
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> conns;
+    auto count = [&](const std::string& path) {
+        std::lock_guard<std::mutex> lk(mu);
+        return std::count(seen.begin(), seen.end(), path);
+    };
+    auto serve = [&](int c) {
+        while (true) {
+            std::string raw = recv_http_request(c);
+            size_t sp = raw.find(' ');
+            if (sp == std::string::npos) break;
+            std::string path = raw.substr(sp + 1, raw.find(' ', sp + 1) - sp - 1);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                seen.push_back(path);
+            }
+            if (path == "/slow") {
+                while (!stop.load()) usleep(10000);
+                break;
+            }
+            if (path == "/closes" && count(path) == 1) break;
+            if (path == "/resets" && count(path) == 1) {
+                struct linger lg {1, 0};
+                setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                break;
+            }
+            const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            (void)send(c, ok, std::strlen(ok), 0);
+        }
+        close(c);
+    };
+    std::thread acceptor([&]() {
+        while (!stop.load()) {
+            struct pollfd pfd {srv, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0) continue;
+            int c = accept(srv, nullptr, nullptr);
+            if (c >= 0) conns.emplace_back(serve, c);
+        }
+        close(srv);
+    });
+
+    proteus::HttpClient http;
+    auto post = [&](const std::string& path, int timeout_ms, bool with_cancel) {
+        proteus::HttpRequest req;
+        req.method = "POST";
+        req.url = "http://127.0.0.1:" + std::to_string(port) + path;
+        req.body = R"({"charge_card":1})";
+        req.timeout_ms = timeout_ms;
+        if (with_cancel) req.should_cancel = []() { return false; };  // reads wait in poll()
+        return http.request(req);
+    };
+
+    struct Case {
+        const char* path;
+        bool with_cancel;
+        bool ok;
+        int requests;
+    };
+    // No answer in time: the server may still be working on the request, so it is sent once.
+    // Connection closed without a word: it was stale, so the request is sent again on a new one.
+    const Case cases[] = {
+        {"/slow", false, false, 1},
+        {"/slow", true, false, 2},  // one more than after the first case
+        {"/closes", false, true, 2},
+        {"/resets", true, true, 2},
+    };
+    std::string failed;
+    for (const auto& tc : cases) {
+        bool warm = post("/warm", 3000, false).ok() && http.pooled_connection_count() == 1;
+        auto res = post(tc.path, tc.ok ? 3000 : 300, tc.with_cancel);
+        usleep(50000);
+        bool timed_out = !res.ok() && res.error->message.find("timed out") != std::string::npos;
+        if (!warm || res.ok() != tc.ok || count(tc.path) != tc.requests || (!tc.ok && !timed_out)) {
+            failed += std::string(tc.path) + ": " + (res.ok() ? "ok" : res.error->message) + ", " +
+                      std::to_string(count(tc.path)) + " request(s)\n";
+        }
+    }
+
+    stop.store(true);
+    acceptor.join();
+    http.clear_connection_pool();
+    for (auto& t : conns) t.join();
+    if (!failed.empty()) std::fprintf(stderr, "%s", failed.c_str());
+    EXPECT_TRUE(failed.empty());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10694,6 +10789,7 @@ int main(int argc, char** argv) {
     run_test("tui_exploration_grouping_and_ctrl_o", test_tui_exploration_grouping_and_ctrl_o);
     run_test("file_watcher_survives_registrations", test_file_watcher_survives_registrations);
     run_test("pid_watch_never_touches_the_process", test_pid_watch_never_touches_the_process);
+    run_test("http_timeout_is_not_resent", test_http_timeout_is_not_resent);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

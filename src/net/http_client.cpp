@@ -388,6 +388,11 @@ static int http_wait_socket_cancelable(int fd,
     }
 }
 
+// True for the errno values that mean the peer dropped the connection.
+static bool http_peer_dropped(int err) {
+    return err == ECONNRESET || err == ECONNABORTED || err == EPIPE;
+}
+
 static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
     auto* bc = static_cast<HttpBioCtx*>(ctx);
     if (bc->should_cancel && *bc->should_cancel) {
@@ -423,6 +428,7 @@ static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
     if (n < 0) {
         if (errno == EINTR) return MBEDTLS_ERR_SSL_WANT_READ;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_TIMEOUT;
+        if (http_peer_dropped(errno)) return MBEDTLS_ERR_SSL_CONN_EOF;
         return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     }
     return static_cast<int>(n);
@@ -724,6 +730,7 @@ static bool write_all(int fd,
                       int timeout_ms,
                       const std::function<bool()>* should_cancel,
                       bool& cancelled,
+                      bool& timed_out,
                       std::string& err_out) {
     size_t sent = 0;
     while (sent < len) {
@@ -746,6 +753,7 @@ static bool write_all(int fd,
             } else if (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ) {
                 continue;
             } else {
+                timed_out = (n == MBEDTLS_ERR_SSL_TIMEOUT);
                 err_out = "TLS write failed: " + mbedtls_err_str(n);
                 return false;
             }
@@ -758,6 +766,7 @@ static bool write_all(int fd,
                     return false;
                 }
                 if (w == 0) {
+                    timed_out = true;
                     err_out = "Socket write timed out";
                     return false;
                 }
@@ -776,13 +785,20 @@ static bool write_all(int fd,
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else {
-                err_out = std::string("Socket write failed: ") + std::strerror(errno);
+                timed_out = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+                err_out = timed_out ? std::string("Socket write timed out")
+                                    : std::string("Socket write failed: ") + std::strerror(errno);
                 return false;
             }
         }
     }
     return true;
 }
+
+// What read_some() returns when it has no data.
+constexpr ssize_t kHttpReadClosed = 0;    // the peer closed the connection
+constexpr ssize_t kHttpReadError = -1;    // timeout, cancellation or another failure
+constexpr ssize_t kHttpReadDropped = -2;  // the peer dropped the connection
 
 static ssize_t read_some(int fd,
                          TlsSession* tls,
@@ -797,7 +813,7 @@ static ssize_t read_some(int fd,
             cancelled = true;
             if (tls) tls->bio_ctx.cancelled = true;
             err_out = "Cancelled by user";
-            return -1;
+            return kHttpReadError;
         }
         if (tls) {
             int n = mbedtls_ssl_read(&tls->ssl, reinterpret_cast<unsigned char*>(buf), cap);
@@ -805,7 +821,7 @@ static ssize_t read_some(int fd,
             if (tls->bio_ctx.cancelled) {
                 cancelled = true;
                 err_out = "Cancelled by user";
-                return -1;
+                return kHttpReadError;
             }
 #if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
             if (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
@@ -813,32 +829,37 @@ static ssize_t read_some(int fd,
                 continue;
             }
 #endif
-            if (n == 0 || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+            if (n == 0 || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return kHttpReadClosed;
             if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
             err_out = "TLS read failed: " + mbedtls_err_str(n);
-            return -1;
+            return n == MBEDTLS_ERR_SSL_CONN_EOF ? kHttpReadDropped : kHttpReadError;
         } else {
             if (should_cancel && *should_cancel) {
                 int w = http_wait_socket_cancelable(fd, POLLIN, timeout_ms,
                                                     should_cancel, cancelled);
                 if (w == -2) {
                     err_out = "Cancelled by user";
-                    return -1;
+                    return kHttpReadError;
                 }
                 if (w == 0) {
                     err_out = "Socket read timed out";
-                    return -1;
+                    return kHttpReadError;
                 }
                 if (w < 0) {
                     err_out = std::string("Socket poll failed: ") + std::strerror(errno);
-                    return -1;
+                    return kHttpReadError;
                 }
             }
             ssize_t n = recv(fd, buf, cap, 0);
             if (n >= 0) return n;
             if (errno == EINTR) continue;
-            err_out = std::string("Socket read failed: ") + std::strerror(errno);
-            return -1;
+            const int err = errno;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                err_out = "Socket read timed out";
+                return kHttpReadError;
+            }
+            err_out = std::string("Socket read failed: ") + std::strerror(err);
+            return http_peer_dropped(err) ? kHttpReadDropped : kHttpReadError;
         }
     }
 }
@@ -1207,11 +1228,14 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             }
         }
 
+        // Only a connection that turns out to be dead is worth a second try. After a timeout the
+        // server may still be working on the request, and sending it again could run it twice.
         std::string io_err;
+        bool write_timed_out = false;
         if (!write_all(conn->fd, conn->tls.get(), wire.data(), wire.size(),
-                       req.timeout_ms, cancel_ptr, cancelled, io_err)) {
+                       req.timeout_ms, cancel_ptr, cancelled, write_timed_out, io_err)) {
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
-            if (reused) {
+            if (reused && !write_timed_out) {
                 conn.reset();
                 continue;
             }
@@ -1220,24 +1244,18 @@ Result<HttpResponseMeta> HttpClient::request_stream(
 
         header_buf.clear();
         header_end = std::string::npos;
-        bool stale_eof = false;
+        bool stale = false;
         while (header_end == std::string::npos) {
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
                                   req.timeout_ms, cancel_ptr, cancelled, io_err);
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
-            if (n < 0) {
-                if (reused && header_buf.empty()) {
-                    stale_eof = true;
+            if (n <= 0) {
+                if (reused && header_buf.empty() && n != kHttpReadError) {
+                    stale = true;
                     break;
                 }
-                return Result<HttpResponseMeta>::Err(io_err);
-            }
-            if (n == 0) {
-                if (reused && header_buf.empty()) {
-                    stale_eof = true;
-                    break;
-                }
-                return Result<HttpResponseMeta>::Err("Connection closed before HTTP headers completed");
+                return Result<HttpResponseMeta>::Err(
+                    n == kHttpReadClosed ? "Connection closed before HTTP headers completed" : io_err);
             }
             header_buf.append(rbuf, static_cast<size_t>(n));
             header_end = header_buf.find("\r\n\r\n");
@@ -1245,7 +1263,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                 return Result<HttpResponseMeta>::Err("HTTP response headers exceeded 64 KiB");
             }
         }
-        if (stale_eof) {
+        if (stale) {
             conn.reset();
             continue;
         }
