@@ -1,6 +1,7 @@
 #include "llm/provider.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 #include "mcp/oauth.hpp"
 
 #include <algorithm>
@@ -345,6 +346,8 @@ static std::string prov_strip_trailing_slash(std::string s) {
     return s;
 }
 
+// Unlike serialize_mut(), this returns "" if some text isn't valid UTF-8, so that a request with
+// such text becomes an error instead of being changed without notice.
 static std::string serialize_mut_doc(yyjson_mut_doc* doc) {
     size_t len = 0;
     char* raw = yyjson_mut_write(doc, 0, &len);
@@ -857,9 +860,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
             yyjson_mut_obj_add_bool(doc, root, "store", false);
             if (req.enable_prompt_cache && !req.prompt_cache_key.empty()) {
-                std::string pck = req.prompt_cache_key.size() > 64
-                                      ? req.prompt_cache_key.substr(0, 64)
-                                      : req.prompt_cache_key;
+                std::string pck(utf8_prefix(req.prompt_cache_key, 64));
                 yyjson_mut_obj_add_strcpy(doc, root, "prompt_cache_key", pck.c_str());
             }
             std::string resp_eff = to_lower(trim(req.reasoning_effort));
@@ -1206,6 +1207,9 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
 
     http.body = serialize_mut_doc(doc);
     yyjson_mut_doc_free(doc);
+    if (http.body.empty()) {
+        return Result<HttpRequest>::Err("The request can't be encoded as JSON (some text in it isn't valid UTF-8)");
+    }
     return Result<HttpRequest>::Ok(std::move(http));
 }
 

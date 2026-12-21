@@ -2,6 +2,7 @@
 #include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 #include "core/win_process.hpp"
 #include "hooks/hooks.hpp"
 #include "hooks/zero_ape.hpp"
@@ -2206,7 +2207,7 @@ int main(int argc, char** argv) {
     if (!system_arg.empty()) {
         acfg.system_prompt = system_arg;
     } else if (auto sys = overlay.read_overlay_file("prompts/system.md"); sys.ok()) {
-        acfg.system_prompt = std::move(sys.value->content);
+        acfg.system_prompt = proteus::to_valid_utf8(std::move(sys.value->content));
     }
     for (const auto& spath : append_system_files) {
         auto raw = proteus::OverlayFS::read_raw_file(spath);
@@ -2217,7 +2218,7 @@ int main(int argc, char** argv) {
         }
         if (!raw.value->empty()) {
             if (!acfg.system_prompt.empty()) acfg.system_prompt += "\n\n";
-            acfg.system_prompt += *raw.value;
+            acfg.system_prompt += proteus::to_valid_utf8(std::move(*raw.value));
         }
     }
 
@@ -2469,7 +2470,7 @@ int main(int argc, char** argv) {
     }
 
     if (has_print) {
-        if (prompt == "-") prompt = proteus::trim(read_stdin_all());
+        if (prompt == "-") prompt = proteus::trim(proteus::to_valid_utf8(read_stdin_all()));
         std::vector<proteus::ImageAttachment> cli_images;
         for (const auto& ip : cli_image_paths) {
             auto img = proteus::load_image_attachment(ip);

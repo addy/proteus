@@ -1,6 +1,7 @@
 #include "store/query_engine.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 #include "overlay/overlay.hpp"
 #include "security/permissions.hpp"
 #include "sqlite3.h"
@@ -89,33 +90,6 @@ struct MutDocGuard {
         if (doc) yyjson_mut_doc_free(doc);
     }
 };
-
-// Returns a valid UTF-8 prefix of `sv` with byte length <= `max_bytes`.
-std::string_view utf8_safe_prefix(std::string_view sv, size_t max_bytes) {
-    if (sv.size() <= max_bytes) return sv;
-    size_t cut = max_bytes;
-    // Step back over any UTF-8 continuation bytes (10xxxxxx).
-    while (cut > 0 && (static_cast<unsigned char>(sv[cut]) & 0xC0u) == 0x80u) {
-        --cut;
-    }
-    if (cut == 0) return {};
-    // Verify if the last codepoint starting before `cut` is complete.
-    size_t start = cut - 1;
-    while (start > 0 && (static_cast<unsigned char>(sv[start]) & 0xC0u) == 0x80u) {
-        --start;
-    }
-    unsigned char lead = static_cast<unsigned char>(sv[start]);
-    size_t expected = 1;
-    if ((lead & 0x80u) == 0) expected = 1;
-    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
-    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
-    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
-    else return sv.substr(0, start);
-    if (start + expected > cut) {
-        return sv.substr(0, start);
-    }
-    return sv.substr(0, cut);
-}
 
 bool is_ident_char(char c) {
     unsigned char u = static_cast<unsigned char>(c);
@@ -442,7 +416,7 @@ Status bind_bounded_text(sqlite3_stmt* stmt,
                          bool& source_truncated) {
     std::string_view sv = text;
     if (sv.size() > kMaxSourceBindBytes) {
-        sv = utf8_safe_prefix(sv, kMaxSourceBindBytes);
+        sv = utf8_prefix(sv, kMaxSourceBindBytes);
         source_truncated = true;
     }
     int rc = sqlite3_bind_text(stmt, idx, sv.data(), static_cast<int>(sv.size()), SQLITE_TRANSIENT);
@@ -947,8 +921,7 @@ Status QueryEngine::populate_messages(sqlite3* mem_db) {
     for (const auto& m : *rows.value) {
         sqlite3_reset(sg.stmt);
         sqlite3_clear_bindings(sg.stmt);
-        std::string_view preview =
-            qe_detail::utf8_safe_prefix(m.content_json, qe_detail::kMessagePreviewBytes);
+        std::string_view preview = utf8_prefix(m.content_json, qe_detail::kMessagePreviewBytes);
         sqlite3_bind_text(sg.stmt, 1, m.id.data(), static_cast<int>(m.id.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(sg.stmt, 2, m.seq);
         sqlite3_bind_text(sg.stmt, 3, m.role.data(), static_cast<int>(m.role.size()),
@@ -1422,20 +1395,14 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
                         reinterpret_cast<const char*>(
                             txt ? txt : reinterpret_cast<const unsigned char*>("")),
                         nbytes > 0 ? static_cast<size_t>(nbytes) : 0);
+                    // Source files and rows written by older versions can hold bytes that aren't UTF-8.
+                    std::string cell = to_valid_utf8(std::string(utf8_prefix(sv, limits.max_cell_bytes)));
                     if (sv.size() > limits.max_cell_bytes) {
-                        std::string_view safe_sv =
-                            qe_detail::utf8_safe_prefix(sv, limits.max_cell_bytes);
-                        std::string cut(safe_sv);
-                        cut += "...";
-                        yyjson_mut_obj_add_val(
-                            doc, row_obj, key,
-                            yyjson_mut_strncpy(doc, cut.data(), cut.size()));
+                        cell += "...";
                         truncated = true;
-                    } else {
-                        yyjson_mut_obj_add_val(
-                            doc, row_obj, key,
-                            yyjson_mut_strncpy(doc, sv.data(), sv.size()));
                     }
+                    yyjson_mut_obj_add_val(doc, row_obj, key,
+                                           yyjson_mut_strncpy(doc, cell.data(), cell.size()));
                     break;
                 }
                 case SQLITE_BLOB: {

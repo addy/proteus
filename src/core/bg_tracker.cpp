@@ -1,6 +1,7 @@
 #include "core/bg_tracker.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 #include "core/win_process.hpp"
 #include "libregexp.h"
 #include "quickjs.h"
@@ -45,6 +46,7 @@ static std::string one_line_trim(std::string_view sv, size_t max_len = 88) {
         }
         out.push_back(c);
         if (out.size() >= max_len) {
+            out.resize(utf8_complete_length(out));
             out.append("...");
             break;
         }
@@ -600,7 +602,8 @@ void BackgroundTracker::append_output(const std::string& id, std::string_view ch
         item.output_buf.append(chunk);
         item.total_output_bytes += chunk.size();
         if (item.output_buf.size() > kMaxOutputBytes) {
-            item.output_buf.erase(0, item.output_buf.size() - kMaxOutputBytes);
+            item.output_buf.erase(
+                0, item.output_buf.size() - utf8_suffix(item.output_buf, kMaxOutputBytes).size());
         }
 
         // Split into lines for the live TUI tail & detail preview.
@@ -617,8 +620,10 @@ void BackgroundTracker::append_output(const std::string& id, std::string_view ch
             item.partial_line.erase(0, pos);
         }
         if (item.partial_line.size() > 4096) {
-            push_tail_line(item.tail_lines, item.partial_line);
-            item.partial_line.clear();
+            // The rest of the last character may still be on its way.
+            size_t whole = utf8_complete_length(item.partial_line);
+            push_tail_line(item.tail_lines, item.partial_line.substr(0, whole));
+            item.partial_line.erase(0, whole);
         }
         if (item.kind == BgItemKind::Shell && !item.tail_lines.empty() &&
             item.state == BgItemState::Running) {
@@ -696,10 +701,7 @@ void BackgroundTracker::finish_item(const std::string& id,
                              bg_item_state_name(final_state) + " (exit " +
                              std::to_string(exit_code) + ", " + dur + ").";
                 if (!item.result_summary.empty()) {
-                    std::string sn = item.result_summary.size() > 600
-                                         ? item.result_summary.substr(item.result_summary.size() - 600)
-                                         : item.result_summary;
-                    ev.summary += "\nTail:\n" + sn;
+                    ev.summary.append("\nTail:\n").append(utf8_suffix(item.result_summary, 600));
                 }
             } else if (item.kind == BgItemKind::Subagent) {
                 ev.summary = "Background subagent " + item.id + " [" + item.title + "] " +
@@ -711,7 +713,8 @@ void BackgroundTracker::finish_item(const std::string& id,
                 }
                 if (!item.result_summary.empty()) {
                     std::string sn = item.result_summary.size() > 1600
-                                         ? item.result_summary.substr(0, 1600) + "\n...(use bg_inspect for full output)"
+                                         ? std::string(utf8_prefix(item.result_summary, 1600)) +
+                                               "\n...(use bg_inspect for full output)"
                                          : item.result_summary;
                     ev.summary += "\nResult:\n" + sn;
                 }
@@ -1159,8 +1162,7 @@ Result<std::string> BackgroundTracker::get_output(const std::string& id, size_t 
     if (it == items_.end()) return Result<std::string>::Err("Unknown background item: " + id);
     const auto& item = *it->second;
     const std::string& src = !item.output_buf.empty() ? item.output_buf : item.result_summary;
-    if (src.size() <= max_bytes) return Result<std::string>::Ok(src);
-    return Result<std::string>::Ok(src.substr(src.size() - max_bytes));
+    return Result<std::string>::Ok(to_valid_utf8(std::string(utf8_suffix(src, max_bytes))));
 }
 
 std::vector<BgItemSnapshot> BackgroundTracker::list_snapshots(bool include_dismissed) const {
@@ -1910,10 +1912,7 @@ void BackgroundTracker::check_exit_watchers_locked(const std::string& target_id,
                                bg_item_state_name(target_state) +
                                (exit_code >= 0 ? (" (exit " + std::to_string(exit_code) + ")") : "") + ".";
             if (!target_summary.empty()) {
-                std::string sn = target_summary.size() > 500
-                                     ? target_summary.substr(target_summary.size() - 500)
-                                     : target_summary;
-                w.result_summary += "\nOutput:\n" + sn;
+                w.result_summary.append("\nOutput:\n").append(utf8_suffix(target_summary, 500));
             }
             push_tail_line(w.tail_lines, w.detail);
             bool is_failure = (target_state == BgItemState::Failed ||
@@ -2314,7 +2313,7 @@ std::string BackgroundTracker::format_events_note(const std::vector<BgEvent>& ev
         out += "- [" + std::string(bg_item_kind_name(ev.kind)) + " " + ev.item_id + " | " +
                bg_item_state_name(ev.state) + "] " + ev.summary + "\n";
     }
-    return trim(out);
+    return to_valid_utf8(trim(out));
 }
 
 }  // namespace proteus

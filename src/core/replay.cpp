@@ -1,5 +1,7 @@
 #include "core/replay.hpp"
 
+#include "core/json_compact.hpp"
+
 #include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "tools/tools.hpp"
@@ -29,15 +31,6 @@ static bool replay_j_bool(yyjson_val* obj, const char* key, bool def = false) {
     if (!obj || !yyjson_is_obj(obj)) return def;
     yyjson_val* v = yyjson_obj_get(obj, key);
     return (v && yyjson_is_bool(v)) ? yyjson_get_bool(v) : def;
-}
-
-static std::string serialize_mut(yyjson_mut_doc* doc) {
-    size_t len = 0;
-    char* s = yyjson_mut_write(doc, 0, &len);
-    if (!s) return "{}";
-    std::string out(s, len);
-    std::free(s);
-    return out;
 }
 
 static std::string canonical_replay_tool_name(const std::string& tool_name) {
@@ -356,7 +349,7 @@ Status export_session_cassette(Store& store,
         yyjson_mut_obj_add_strcpy(doc, root, "decision", rec.decision.c_str());
         yyjson_mut_obj_add_bool(doc, root, "is_error", rec.is_error);
         yyjson_mut_obj_add_strcpy(doc, root, "output", rec.result_summary.c_str());
-        jsonl += replay_detail::serialize_mut(doc);
+        jsonl += serialize_mut(doc);
         jsonl.push_back('\n');
         yyjson_mut_doc_free(doc);
     }
@@ -594,7 +587,7 @@ std::string format_replay_report_jsonl(const ReplayReport& report) {
         yyjson_mut_obj_add_strcpy(doc, root, "hook_reason", s.hook_reason.c_str());
         yyjson_mut_obj_add_bool(doc, root, "decision_changed", s.decision_changed);
         yyjson_mut_obj_add_bool(doc, root, "blocked_by_hook", s.blocked_by_hook);
-        out += replay_detail::serialize_mut(doc);
+        out += serialize_mut(doc);
         out.push_back('\n');
         yyjson_mut_doc_free(doc);
     }
@@ -608,7 +601,7 @@ std::string format_replay_report_jsonl(const ReplayReport& report) {
     yyjson_mut_obj_add_uint(sdoc, sroot, "changed_decisions", report.changed_decisions);
     yyjson_mut_obj_add_uint(sdoc, sroot, "newly_denied", report.newly_denied);
     yyjson_mut_obj_add_uint(sdoc, sroot, "newly_allowed", report.newly_allowed);
-    out += replay_detail::serialize_mut(sdoc);
+    out += serialize_mut(sdoc);
     out.push_back('\n');
     yyjson_mut_doc_free(sdoc);
     return out;

@@ -157,7 +157,7 @@ Proteus automatically discovers and injects instruction files in order:
 2. Repository hierarchy: `AGENTS.md` / `CLAUDE.md` from the git root down to the current working directory
 3. Lazy subdirectory loading: deeper subdirectory instruction files load once when a file tool first touches that directory
 
-Limits: **32 KB per file**, **64 KB total**. Symlinks escaping the repository root are skipped. Injections are wrapped in a random per-session nonce tag (`<proteus-note TAG>`). Pass `--no-instructions` to disable.
+Limits: **32 KB per file**, **64 KB total**. Write the files in UTF-8; UTF-16 with a byte order mark (what `>` writes in Windows PowerShell 5) is converted. Symlinks escaping the repository root are skipped. Injections are wrapped in a random per-session nonce tag (`<proteus-note TAG>`). Pass `--no-instructions` to disable.
 
 ## Themes (`themes/default.json`)
 

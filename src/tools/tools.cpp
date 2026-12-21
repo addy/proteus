@@ -3,6 +3,7 @@
 #include "core/bg_tracker.hpp"
 #include "core/process_util.hpp"
 #include "core/replay.hpp"
+#include "core/utf8.hpp"
 #include "libregexp.h"
 #include "llm/provider_auth.hpp"
 #include "quickjs.h"
@@ -771,11 +772,14 @@ static BoundedFileRead read_file_bounded(const std::string& path,
     } else {
         res.truncated = true;
         read_exact_up_to(res.content, head_bytes);
+        res.content.resize(utf8_complete_length(res.content));
         uint64_t omitted = res.file_size - head_bytes - tail_bytes;
         res.content += "\n...(omitted " + std::to_string(omitted) +
                        " bytes; full output saved to " + path + ")...\n";
         if (lseek(fd, static_cast<off_t>(res.file_size - tail_bytes), SEEK_SET) >= 0) {
-            read_exact_up_to(res.content, tail_bytes);
+            std::string tail;
+            read_exact_up_to(tail, tail_bytes);
+            res.content.append(tail, utf8_broken_start(tail));
         }
     }
     close(fd);
@@ -1019,7 +1023,7 @@ static void append_capped(std::string& dst, std::string_view chunk, size_t max_b
     dst.append(chunk);
     if (dst.size() > max_bytes) {
         // Keep the tail (most recent errors/output are usually at the end).
-        dst.erase(0, dst.size() - max_bytes);
+        dst.erase(0, dst.size() - utf8_suffix(dst, max_bytes).size());
     }
 }
 
@@ -1107,10 +1111,7 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
             std::string tail;
             {
                 std::lock_guard<std::mutex> lk(raw->out_mu);
-                size_t cap = 4096;
-                tail = raw->output.size() <= cap
-                           ? raw->output
-                           : raw->output.substr(raw->output.size() - cap);
+                tail = utf8_suffix(raw->output, 4096);
             }
             tracker->finish_item(id, st, code, det, clean_terminal_output(tail));
         }
@@ -1135,7 +1136,9 @@ Result<std::string> ShellTaskManager::get_status(const std::string& task_id) con
                   t.exit_code.load(),
                   static_cast<long long>(end_ms - t.started_at_ms),
                   t.command.c_str());
-    return Result<std::string>::Ok(std::string(buf));
+    std::string out(buf);
+    out.resize(utf8_complete_length(out));
+    return Result<std::string>::Ok(std::move(out));
 }
 
 Result<std::string> ShellTaskManager::get_output(const std::string& task_id,
@@ -1145,8 +1148,7 @@ Result<std::string> ShellTaskManager::get_output(const std::string& task_id,
     if (it == tasks_.end()) return Result<std::string>::Err("Unknown background task: " + task_id);
     const auto& t = *it->second;
     std::lock_guard<std::mutex> olk(t.out_mu);
-    if (t.output.size() <= max_bytes) return Result<std::string>::Ok(t.output);
-    return Result<std::string>::Ok(t.output.substr(t.output.size() - max_bytes));
+    return Result<std::string>::Ok(std::string(utf8_suffix(t.output, max_bytes)));
 }
 
 Status ShellTaskManager::kill_task(const std::string& task_id) {
@@ -1614,6 +1616,20 @@ static bool atomic_write_file(const std::string& path,
     return true;
 }
 
+// Cleans what `read` shows. The result says so, because writing that text back would change the file.
+static ToolExecutionResult finish_read(std::string shown) {
+    size_t replaced = 0;
+    shown = to_valid_utf8(std::move(shown), &replaced);
+    if (replaced > 0) {
+        if (shown.back() != '\n') shown.push_back('\n');
+        shown += "[" + std::to_string(replaced) +
+                 " byte(s) above are not valid UTF-8 and are shown as \uFFFD. The file still has the "
+                 "original bytes. To keep them, change it with `edit` and leave \uFFFD out of the "
+                 "target and the replacement; `write` would lose them.]";
+    }
+    return {std::move(shown), false, "", "allow"};
+}
+
 static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args) {
     std::string raw_path = json_get_str_alias(
         args, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
@@ -1664,13 +1680,13 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     if (outline) {
         std::string res_out = extract_file_outline(raw_path, lines);
         if (from_virtual) res_out += "\n[dry-run virtual buffer]";
-        return {std::move(res_out), false, "", "allow"};
+        return finish_read(std::move(res_out));
     }
     if (!symbol.empty()) {
         auto sres = extract_file_symbol(raw_path, lines, symbol);
         if (!sres.ok()) return {"Error: " + sres.error->message, true, "", "allow"};
         if (from_virtual) *sres.value += "\n[dry-run virtual buffer]";
-        return {std::move(*sres.value), false, "", "allow"};
+        return finish_read(std::move(*sres.value));
     }
 
     size_t start_idx = static_cast<size_t>(offset - 1);
@@ -1723,7 +1739,7 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
         rt.read_ledger->record_read(path, stamp, sha256_hex(raw_text),
                                     start_idx + 1, recorded_end, lines.size(), raw_text);
     }
-    return {std::move(out), false, "", "allow"};
+    return finish_read(std::move(out));
 }
 
 static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* args) {
@@ -2487,11 +2503,10 @@ static ToolExecutionResult run_web_fetch_tool(const ToolRuntime& rt, yyjson_val*
     if (!res.ok()) return {"Error: " + res.error->message, true, "", "allow"};
 
     std::string ct = to_lower(res.value->meta.get_header("content-type"));
-    std::string body = (ct.find("html") != std::string::npos)
-                           ? strip_html_to_text(res.value->body)
-                           : res.value->body;
+    std::string body = to_valid_utf8(std::move(res.value->body));
+    if (ct.find("html") != std::string::npos) body = strip_html_to_text(body);
     if (body.size() > static_cast<size_t>(max_bytes)) {
-        body.resize(static_cast<size_t>(max_bytes));
+        utf8_truncate(body, static_cast<size_t>(max_bytes));
         body += "\n...(truncated)";
     }
     std::string hdr = "HTTP " + std::to_string(res.value->meta.status_code) + " " +
@@ -2988,7 +3003,8 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                 for (const auto& s : wr.items) {
                     if (bg_state_is_terminal(s.state) && !s.result_summary.empty()) {
                         std::string sn = s.result_summary.size() > 1200
-                                             ? s.result_summary.substr(0, 1200) + "\n...(use bg_inspect)"
+                                             ? std::string(utf8_prefix(s.result_summary, 1200)) +
+                                                   "\n...(use bg_inspect)"
                                              : s.result_summary;
                         out += "\n[" + s.id + " summary]\n" + sn + "\n";
                     }
@@ -3020,6 +3036,7 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
     }
 
 done_builtin_tool:
+    res.output = to_valid_utf8(std::move(res.output));
     res.decision_label = decision_label;
     yyjson_doc_free(doc);
 
@@ -3031,7 +3048,7 @@ done_builtin_tool:
         aud.args_json = args_json;
         aud.decision = decision_label;
         aud.duration_ms = unix_now_ms() - t0;
-        aud.result_summary = res.output.size() > 512 ? res.output.substr(0, 512) : res.output;
+        aud.result_summary = utf8_prefix(res.output, 512);
         aud.is_error = res.is_error;
         (void)rt.store->log_tool_audit(aud);
     }

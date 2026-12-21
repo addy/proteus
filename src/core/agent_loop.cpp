@@ -1,6 +1,7 @@
 #include "core/agent_loop.hpp"
 
 #include "core/process_util.hpp"
+#include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 
 #include "core/json_compact.hpp"
@@ -301,9 +302,9 @@ static std::string vp_format_card_output(const VerifyVerdict& v, int attempt, in
         }
         ++shown;
         std::string f = iss.file;
-        if (f.size() > kMaxCardFileBytes) { f.resize(kMaxCardFileBytes); f += "..."; }
+        if (f.size() > kMaxCardFileBytes) { utf8_truncate(f, kMaxCardFileBytes); f += "..."; }
         std::string m = iss.message;
-        if (m.size() > kMaxCardMsgBytes) { m.resize(kMaxCardMsgBytes); m += "...(truncated)"; }
+        if (m.size() > kMaxCardMsgBytes) { utf8_truncate(m, kMaxCardMsgBytes); m += "...(truncated)"; }
         out += "- [" + (iss.severity.empty() ? std::string("error") : iss.severity) + "] ";
         if (!f.empty()) {
             out += f;
@@ -318,7 +319,7 @@ static std::string vp_format_card_output(const VerifyVerdict& v, int attempt, in
     if (!v.summary.empty()) {
         std::string sum = v.summary;
         if (sum.size() > 4096) {
-            sum.resize(4096);
+            utf8_truncate(sum, 4096);
             sum += "\n...(summary truncated at 4 KiB)";
         }
         out += sum;
@@ -365,9 +366,9 @@ static std::string vp_format_failure_note(const VerifyVerdict& v,
         std::string sev =
             vp_sanitize_field(iss.severity.empty() ? std::string("error") : iss.severity, session_tag);
         std::string file = vp_sanitize_field(iss.file, session_tag);
-        if (file.size() > kMaxNoteFileBytes) { file.resize(kMaxNoteFileBytes); file += "..."; }
+        if (file.size() > kMaxNoteFileBytes) { utf8_truncate(file, kMaxNoteFileBytes); file += "..."; }
         std::string msg = vp_sanitize_field(iss.message, session_tag);
-        if (msg.size() > kMaxNoteMsgBytes) { msg.resize(kMaxNoteMsgBytes); msg += "...(truncated)"; }
+        if (msg.size() > kMaxNoteMsgBytes) { utf8_truncate(msg, kMaxNoteMsgBytes); msg += "...(truncated)"; }
         body += "- [" + sev + "] ";
         if (!file.empty()) {
             body += file;
@@ -382,7 +383,7 @@ static std::string vp_format_failure_note(const VerifyVerdict& v,
     std::string safe_sum = vp_sanitize_field(v.summary, session_tag);
     if (!safe_sum.empty()) {
         if (safe_sum.size() > 4096) {
-            safe_sum.resize(4096);
+            utf8_truncate(safe_sum, 4096);
             safe_sum += "\n...(truncated at 4 KiB)";
         }
         body += "Summary:\n" + safe_sum;
@@ -1348,7 +1349,7 @@ std::string AgentLoop::build_effective_system_prompt() const {
                "- Complete all requested steps and verify with build/tests before concluding; do not stop after only outlining a plan.\n"
                "- Ground every claim about files, symbols, or command output in actual tool results.\n";
     }
-    return sys;
+    return to_valid_utf8(std::move(sys));
 }
 
 std::vector<ToolSpec> AgentLoop::collect_tools() const {
@@ -1525,7 +1526,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
             aud.args_json = effective_spec;
             aud.decision = decision;
             aud.duration_ms = unix_now_ms() - t0;
-            aud.result_summary = summary.size() > 512 ? summary.substr(0, 512) : summary;
+            aud.result_summary = utf8_prefix(summary, 512);
             aud.is_error = is_err;
             (void)store_->log_tool_audit(aud);
         }
@@ -1653,7 +1654,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
             aud.args_json = args_json;
             aud.decision = decision;
             aud.duration_ms = unix_now_ms() - t0;
-            aud.result_summary = summary.size() > 512 ? summary.substr(0, 512) : summary;
+            aud.result_summary = utf8_prefix(summary, 512);
             aud.is_error = is_err;
             (void)store_->log_tool_audit(aud);
         }
@@ -2171,6 +2172,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     }
 
     auto apply_post_hook = [&](ToolExecutionResult res) {
+        res.output = to_valid_utf8(std::move(res.output));
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
                                                     res.output, res.is_error, parent_call_id, hook_cwd);
@@ -2303,7 +2305,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
             aud.args_json = effective_args;
             aud.decision = decision_label;
             aud.duration_ms = unix_now_ms() - t0;
-            aud.result_summary = res.output.size() > 512 ? res.output.substr(0, 512) : res.output;
+            aud.result_summary = utf8_prefix(res.output, 512);
             aud.is_error = res.is_error;
             (void)store_->log_tool_audit(aud);
         }
@@ -2446,7 +2448,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                     aud.args_json = effective_args;
                     aud.decision = label;
                     aud.duration_ms = unix_now_ms() - t0;
-                    aud.result_summary = msg.size() > 512 ? msg.substr(0, 512) : msg;
+                    aud.result_summary = utf8_prefix(msg, 512);
                     aud.is_error = true;
                     (void)store_->log_tool_audit(aud);
                 }
@@ -2524,8 +2526,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
             aud.duration_ms = unix_now_ms() - t0;
             std::string prefix = "v" + std::to_string(pdef.value->version) +
                                  " sha256=" + pdef.value->source_sha256 + " ";
-            std::string body = res.output.size() > 400 ? res.output.substr(0, 400) : res.output;
-            aud.result_summary = prefix + body;
+            aud.result_summary = prefix.append(utf8_prefix(res.output, 400));
             aud.is_error = res.is_error;
             (void)store_->log_tool_audit(aud);
         }
@@ -2653,7 +2654,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
         if (!m.text.empty()) full_transcript += m.text;
         for (const auto& tc : m.tool_calls) full_transcript += " (tool:" + tc.name + ")";
         for (const auto& tr : m.tool_results) {
-            std::string snippet = tr.content.size() > 160 ? tr.content.substr(0, 160) : tr.content;
+            std::string snippet(utf8_prefix(tr.content, 160));
             full_transcript += " (result:" + tr.tool_name + "=" + snippet + ")";
         }
         full_transcript.push_back('\n');
@@ -2663,11 +2664,11 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     constexpr size_t kTailBudget = 24576;
     std::string transcript;
     if (full_transcript.size() > kHeadBudget + kTailBudget) {
-        size_t head_end = kHeadBudget;
+        size_t head_end = utf8_prefix(full_transcript, kHeadBudget).size();
         if (size_t nl = full_transcript.rfind('\n', head_end); nl != std::string::npos && nl > 0) {
             head_end = nl + 1;
         }
-        size_t tail_start = full_transcript.size() - kTailBudget;
+        size_t tail_start = full_transcript.size() - utf8_suffix(full_transcript, kTailBudget).size();
         if (size_t nl = full_transcript.find('\n', tail_start);
             nl != std::string::npos && nl + 1 < full_transcript.size()) {
             tail_start = nl + 1;
@@ -2699,7 +2700,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
         if (!extra_instructions.empty()) prompt += "\nExtra focus: " + extra_instructions;
         Message compact_msg;
         compact_msg.role = Role::User;
-        compact_msg.text = std::move(prompt);
+        compact_msg.text = to_valid_utf8(std::move(prompt));
         creq.messages.push_back(std::move(compact_msg));
         creq.should_cancel = should_cancel;
 
@@ -2714,7 +2715,8 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     if (summary_text.empty()) {
         // Deterministic fallback summary when offline or no LLM needed
         summary_text = "[Compacted " + std::to_string(split) + " earlier messages]\n" +
-                       (transcript.size() > 1200 ? transcript.substr(0, 1200) + "..." : transcript);
+                       (transcript.size() > 1200 ? std::string(utf8_prefix(transcript, 1200)) + "..."
+                                                 : transcript);
     }
 
     if (!pinned_invariants.empty()) {
@@ -2829,7 +2831,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
             aud.args_json = vtc.args_json;
             aud.decision = "deny";
             aud.duration_ms = 0;
-            aud.result_summary = v.summary.size() > 512 ? v.summary.substr(0, 512) : v.summary;
+            aud.result_summary = utf8_prefix(v.summary, 512);
             aud.is_error = true;
             (void)store_->log_tool_audit(aud);
         }
@@ -2851,7 +2853,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     if (permissions_ && !is_zip_virt) {
         std::string norm_path = normalize_slashes(disc.path);
         std::string script_sha = sha256_hex(disc.content);
-        std::string preview = disc.content.size() > 4096 ? disc.content.substr(0, 4096) : disc.content;
+        std::string preview(utf8_prefix(disc.content, 4096));
         std::string details = "sha256: " + script_sha + "\n\n" + sanitize_terminal_preview(preview);
         // Evaluate path-based policy rules (e.g. locked Deny or locked Ask on
         // "**/.proteus/verify.ts") against the plain script path without "@<sha>" first
@@ -2898,7 +2900,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
                 aud.args_json = vtc.args_json;
                 aud.decision = decision_label;
                 aud.duration_ms = 0;
-                aud.result_summary = v.summary.size() > 512 ? v.summary.substr(0, 512) : v.summary;
+                aud.result_summary = utf8_prefix(v.summary, 512);
                 aud.is_error = true;
                 (void)store_->log_tool_audit(aud);
             }
@@ -2980,8 +2982,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
         aud.args_json = vtc.args_json;
         aud.decision = decision_label;
         aud.duration_ms = dur_ms;
-        aud.result_summary = verdict.summary.size() > 512 ? verdict.summary.substr(0, 512)
-                                                          : verdict.summary;
+        aud.result_summary = utf8_prefix(verdict.summary, 512);
         aud.is_error = !verdict.passed;
         (void)store_->log_tool_audit(aud);
     }
@@ -3024,7 +3025,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         set_steps({});
     }
 
-    std::string effective_prompt = user_prompt;
+    std::string effective_prompt = to_valid_utf8(user_prompt);
     if (hooks_) {
         Message hook_prompt_msg;
         hook_prompt_msg.role = Role::User;
@@ -3072,8 +3073,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (title_src.empty() && !user_msg.images.empty()) {
             title_src = "[Image] " + (user_msg.images[0].label.empty() ? "attachment" : user_msg.images[0].label);
         }
-        std::string title = title_src.size() > 72 ? title_src.substr(0, 72) : title_src;
-        (void)store_->update_session_title(session_id_, title);
+        (void)store_->update_session_title(session_id_, std::string(utf8_prefix(title_src, 72)));
     }
 
     std::string sys_prompt = build_effective_system_prompt();
@@ -3627,7 +3627,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     ToolResultMessage tr_msg{
                         tc.id,
                         tc.name,
-                        std::move(results[k].output),
+                        to_valid_utf8(std::move(results[k].output)),
                         results[k].is_error,
                     };
                     record_tool_outcome(tc, tr_msg);
@@ -3677,7 +3677,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     ToolResultMessage tr_msg{
                         tc.id,
                         tc.name,
-                        std::move(results[k].output),
+                        to_valid_utf8(std::move(results[k].output)),
                         results[k].is_error,
                     };
                     record_tool_outcome(tc, tr_msg);
@@ -3695,7 +3695,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             ToolResultMessage tr_msg{
                 tc.id,
                 tc.name,
-                std::move(tr.output),
+                to_valid_utf8(std::move(tr.output)),
                 tr.is_error,
             };
             record_tool_outcome(tc, tr_msg);
