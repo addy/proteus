@@ -214,6 +214,9 @@ public:
     // Re-snapshots a FileChange watcher baseline after an auto-turn finishes so edits
     // performed during that turn do not cause infinite self-triggering loops.
     bool rebaseline_file_watcher(const std::string& watcher_id);
+    // Pauses/resumes polling for a FileChange watcher while an auto-turn is executing so
+    // edits made during a turn longer than cooldown_ms cannot self-trigger.
+    bool set_watcher_paused(const std::string& watcher_id, bool paused);
     // Renders a WakeTurn prompt template with anti-spoofing tag stripping and <proteus-event> fencing.
     static std::string render_trigger_prompt(const WatchTriggerSpec& spec,
                                              std::string_view event_name,
@@ -239,7 +242,9 @@ public:
     // --- Reactive notifications ---
     size_t pending_event_count() const;
     bool has_pending_wakeup() const;
+    bool has_pending_events_or_hooks_for(const std::string& item_id) const;
     std::vector<BgEvent> drain_pending_events(bool include_auto_turns = true);
+    std::vector<BgEvent> drain_auto_turn_events();
     std::vector<BgEvent> recent_events(size_t max_count = 20) const;
 
     // --- Blocking condition-variable wait ---
@@ -289,7 +294,8 @@ private:
                                     bool reached_max_triggers,
                                     int64_t now,
                                     std::vector<BgEvent>& emitted_events,
-                                    std::vector<BgEvent>& gated_auto_events);
+                                    std::vector<BgEvent>& gated_auto_events,
+                                    bool bypass_cooldown = false);
     void finalize_exhausted_watcher_locked(TrackedItem& w,
                                            int64_t now,
                                            std::vector<BgEvent>& emitted_events);

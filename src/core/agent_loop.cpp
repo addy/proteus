@@ -2366,9 +2366,21 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
             if (!cbs.should_cancel && opts.should_cancel) {
                 cbs.should_cancel = opts.should_cancel;
             }
-            auto tres = agent.run_turn(ev.auto_turn_prompt, cbs);
-            if (wreq.kind == WatcherKind::FileChange) {
-                (void)tracker.rebaseline_file_watcher(summary.watcher_id);
+            Result<TurnSummary> tres = Result<TurnSummary>::Err("turn not executed");
+            {
+                struct FileTurnPauseGuard {
+                    BackgroundTracker& tr;
+                    const std::string& wid;
+                    bool active;
+                    explicit FileTurnPauseGuard(BackgroundTracker& t, const std::string& id, bool act)
+                        : tr(t), wid(id), active(act) {
+                        if (active) (void)tr.set_watcher_paused(wid, true);
+                    }
+                    ~FileTurnPauseGuard() {
+                        if (active) (void)tr.rebaseline_file_watcher(wid);
+                    }
+                } pause_guard(tracker, summary.watcher_id, wreq.kind == WatcherKind::FileChange);
+                tres = agent.run_turn(ev.auto_turn_prompt, cbs);
             }
             ++summary.auto_turns_executed;
             if (!tres.ok()) ++summary.errors;
@@ -2386,7 +2398,8 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
         }
         auto snap = tracker.get_snapshot(summary.watcher_id);
         if (!snap.ok()) break;
-        if (bg_state_is_terminal(snap.value->state) && !tracker.has_pending_wakeup()) {
+        if (bg_state_is_terminal(snap.value->state) &&
+            !tracker.has_pending_events_or_hooks_for(summary.watcher_id)) {
             break;
         }
     }

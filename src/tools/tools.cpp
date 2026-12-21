@@ -2560,6 +2560,32 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
     std::string decision_label = "allow";
     if (rt.permissions) {
         auto preq = build_builtin_permission_request(rt.workspace_dir, tool_name, args_json);
+        // When watch(on_trigger="turn") remaps preq.tool_name to "watch:auto_turn", also enforce
+        // any locked Deny / disabled_tools policy targeting the base "watch" tool.
+        if (tool_name == "watch" && preq.tool_name == "watch:auto_turn") {
+            PermissionRequest base_req;
+            base_req.tool_name = "watch";
+            base_req.target = preq.target;
+            base_req.summary = "Watch " + preq.target;
+            if (rt.permissions->evaluate(base_req) == PermissionEffect::Deny) {
+                auto base_dec = rt.permissions->check(base_req);
+                ToolExecutionResult denied{"Permission denied: " + base_dec.reason, true, "",
+                                           base_dec.decision_label};
+                if (rt.store && rt.store->is_open() && !rt.session_id.empty()) {
+                    ToolAuditRecord aud;
+                    aud.session_id = rt.session_id;
+                    aud.parent_call_id = parent_call_id;
+                    aud.tool_name = tool_name;
+                    aud.args_json = args_json;
+                    aud.decision = base_dec.decision_label;
+                    aud.duration_ms = 0;
+                    aud.result_summary = denied.output;
+                    aud.is_error = true;
+                    (void)rt.store->log_tool_audit(aud);
+                }
+                return denied;
+            }
+        }
         auto dec = rt.permissions->check(preq);
         decision_label = dec.decision_label;
         if (!dec.allowed) {

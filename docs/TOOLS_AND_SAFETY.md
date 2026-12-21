@@ -41,6 +41,12 @@ Proteus unifies background shells, async subagents, and watchers under a single 
   - `exit` — fires when a tracked task ID or OS PID exits.
   - `file` — watches a file or directory (with optional glob) for create/modify/delete changes.
   - `timer` — one-shot or repeating interval timer (`delay_ms`, `interval_ms`, `max_triggers`).
+- **Autonomous watcher-to-turn triggers (`on_trigger: "turn"`):**
+  - Optional fields: `prompt` (template supporting `{{event}}`, `{{target}}`, `{{summary}}`, `{{match}}`, `{{exit_code}}`, `{{count}}`), `only_on_failure` (exit watchers only fire when `exit_code != 0` or failed/timed out), `max_auto_turns` (default `5`, clamped `1..50`), and `cooldown_ms` (default `5000`, min `250`, coalesces bursts into a single follow-up auto-turn with suppressed count).
+  - **Permission gating (`watch:auto_turn`):** Passive `on_trigger: "notify"` stays allowed by default, while `on_trigger: "turn"` routes through `watch:auto_turn` (`Ask` in `auto` and `ask` modes, fail-closed in headless/non-interactive mode unless `--yolo` or pre-approved rules). Locked Apparatus `disabled_tools: ["watch"]` or `Deny` rules on `"watch"` also block `watch:auto_turn`, `/on-fail`, `/on-change`, `/every`, and `proteus watch`.
+  - **Injection fencing & hook veto:** Prompt templates are rendered in a single pass so untrusted event data cannot expand nested placeholders. Untrusted fields pass through `strip_spoofed_tags(..., session_tag)` and `<proteus-event` / `</proteus-event` redaction and are fenced in `<proteus-event ... trust="untrusted-external-output">` blocks. `BackgroundEvent` hooks run before queuing/execution and can veto (`deny`, without consuming `max_auto_turns` budget) or rewrite prompts (`updated_input`).
+  - **Self-trigger prevention:** `FileChange` watchers are paused for the duration of their triggered auto-turn (`set_watcher_paused`) and atomically re-baselined and unpaused (`rebaseline_file_watcher`) when the turn finishes, errors, or cancels so edits made during turns longer than `cooldown_ms` cannot self-trigger.
+  - **CLI & TUI surfaces:** See [`proteus watch`](CLI_AND_TUI.md#watch-flags) for foreground daemonless loops and `/on-fail`, `/on-change`, `/every`, `/triggers` (`Esc` kill-switch pauses auto-turns) for interactive control.
 
 All completion and watcher events push notifications reactively — no `sleep` polling loops needed.
 

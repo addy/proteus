@@ -429,6 +429,9 @@ private:
     std::string active_auto_turn_watcher_id_;
     bool has_active_auto_watcher() const;
     void enqueue_auto_turn_event(const BgEvent& ev);
+    bool auto_turn_denied_by_policy(const std::string& target,
+                                    const std::string& summary,
+                                    const std::string& prompt) const;
 
     // Inline approval dock state (replaces centered permission modal)
     bool perm_dock_active_ = false;

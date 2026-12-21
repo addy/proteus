@@ -1321,8 +1321,25 @@ int main(int argc, char** argv) {
         else if (watch_mode && arg == "--prompt") { watch_prompt = need_val(i, "--prompt"); }
         else if (watch_mode && arg == "--only-on-failure") { watch_only_on_failure = true; }
         else if (watch_mode && arg == "--cooldown") { watch_cooldown = need_val(i, "--cooldown"); }
-        else if (watch_mode && arg == "--max-turns-auto") { watch_max_turns_auto = std::atoi(need_val(i, "--max-turns-auto")); }
-        else if (watch_mode && arg == "--max-triggers") { watch_max_triggers = std::atoi(need_val(i, "--max-triggers")); }
+        else if (watch_mode && arg == "--max-turns-auto") {
+            const char* raw = need_val(i, "--max-turns-auto");
+            char* end = nullptr;
+            long v = std::strtol(raw, &end, 10);
+            if (!end || end == raw || *end != '\0' || v <= 0 || v > 10000) {
+                std::fprintf(stderr, "Error: invalid --max-turns-auto '%s' (expected positive integer)\n", raw);
+                return 2;
+            }
+            watch_max_turns_auto = static_cast<int>(v);
+        } else if (watch_mode && arg == "--max-triggers") {
+            const char* raw = need_val(i, "--max-triggers");
+            char* end = nullptr;
+            long v = std::strtol(raw, &end, 10);
+            if (!end || end == raw || *end != '\0' || v <= 0 || v > 10000) {
+                std::fprintf(stderr, "Error: invalid --max-triggers '%s' (expected positive integer)\n", raw);
+                return 2;
+            }
+            watch_max_triggers = static_cast<int>(v);
+        }
         else if (arg == "-h" || arg == "--help") {
             print_usage();
             return 0;
@@ -1494,6 +1511,37 @@ int main(int argc, char** argv) {
         return cmd_probe_https(http, probe_url, insecure);
     }
 
+    int64_t watch_cooldown_ms = 5000;
+    int64_t watch_every_ms = 0;
+    if (watch_mode) {
+        int sources = (!watch_file.empty() ? 1 : 0) +
+                      (!watch_cmd.empty() ? 1 : 0) +
+                      (!watch_pid.empty() ? 1 : 0) +
+                      (!watch_every.empty() ? 1 : 0);
+        if (sources != 1) {
+            std::fprintf(stderr, "Error: proteus watch requires exactly one of: --file, --cmd, --pid, --every\n");
+            return 2;
+        }
+        if (proteus::trim(watch_prompt).empty()) {
+            std::fprintf(stderr, "Error: proteus watch requires --prompt \"<template>\"\n");
+            return 2;
+        }
+        auto cd_res = proteus::parse_duration_ms(watch_cooldown);
+        if (!cd_res.ok()) {
+            std::fprintf(stderr, "Error: invalid --cooldown: %s\n", cd_res.error->message.c_str());
+            return 2;
+        }
+        watch_cooldown_ms = std::clamp<int64_t>(*cd_res.value, 250, 86400000);
+        if (!watch_every.empty()) {
+            auto ev_res = proteus::parse_duration_ms(watch_every);
+            if (!ev_res.ok()) {
+                std::fprintf(stderr, "Error: invalid --every: %s\n", ev_res.error->message.c_str());
+                return 2;
+            }
+            watch_every_ms = *ev_res.value;
+        }
+    }
+
     proteus::Store store;
     if (!show_info && !list_skills && show_skill_name.empty()) {
         if (auto st = store.open(db_path); !st.ok()) {
@@ -1645,33 +1693,6 @@ int main(int argc, char** argv) {
         return cmd_models_subcommand(positional, overlay, http, store, provider_arg,
                                      base_url_arg, api_key_arg, aws_profile_arg, aws_region_arg,
                                      enterprise_arg, cli_headers, insecure);
-    }
-
-    if (watch_mode) {
-        int sources = (!watch_file.empty() ? 1 : 0) +
-                      (!watch_cmd.empty() ? 1 : 0) +
-                      (!watch_pid.empty() ? 1 : 0) +
-                      (!watch_every.empty() ? 1 : 0);
-        if (sources != 1) {
-            std::fprintf(stderr, "Error: proteus watch requires exactly one of: --file, --cmd, --pid, --every\n");
-            return 2;
-        }
-        if (proteus::trim(watch_prompt).empty()) {
-            std::fprintf(stderr, "Error: proteus watch requires --prompt \"<template>\"\n");
-            return 2;
-        }
-        auto cd_res = proteus::parse_duration_ms(watch_cooldown);
-        if (!cd_res.ok()) {
-            std::fprintf(stderr, "Error: invalid --cooldown: %s\n", cd_res.error->message.c_str());
-            return 2;
-        }
-        if (!watch_every.empty()) {
-            auto ev_res = proteus::parse_duration_ms(watch_every);
-            if (!ev_res.ok()) {
-                std::fprintf(stderr, "Error: invalid --every: %s\n", ev_res.error->message.c_str());
-                return 2;
-            }
-        }
     }
 
     if (!has_print && !chat_mode && !tui_mode && !watch_mode) {
@@ -1941,22 +1962,27 @@ int main(int argc, char** argv) {
     };
 
     if (watch_mode) {
-        int sources = (!watch_file.empty() ? 1 : 0) +
-                      (!watch_cmd.empty() ? 1 : 0) +
-                      (!watch_pid.empty() ? 1 : 0) +
-                      (!watch_every.empty() ? 1 : 0);
-        if (sources != 1) {
-            std::fprintf(stderr, "Error: proteus watch requires exactly one of: --file, --cmd, --pid, --every\n");
-            return 2;
+        // Enforce locked disabled_tools and Deny rules on both "watch" and "watch:auto_turn".
+        if (std::find(disabled_tools.begin(), disabled_tools.end(), "watch") != disabled_tools.end() ||
+            std::find(disabled_tools.begin(), disabled_tools.end(), "watch:auto_turn") != disabled_tools.end()) {
+            std::fprintf(stderr, "Error: proteus watch is denied by locked policy (watch disabled).\n");
+            return 1;
         }
-        if (proteus::trim(watch_prompt).empty()) {
-            std::fprintf(stderr, "Error: proteus watch requires --prompt \"<template>\"\n");
-            return 2;
-        }
-        auto cd_res = proteus::parse_duration_ms(watch_cooldown);
-        if (!cd_res.ok()) {
-            std::fprintf(stderr, "Error: invalid --cooldown: %s\n", cd_res.error->message.c_str());
-            return 2;
+        proteus::PermissionRequest watch_req;
+        watch_req.tool_name = "watch";
+        watch_req.target = !watch_file.empty() ? ("file:" + watch_file)
+                         : !watch_cmd.empty() ? ("cmd:" + watch_cmd)
+                         : !watch_pid.empty() ? ("pid:" + watch_pid)
+                                              : ("timer:" + watch_every);
+        proteus::PermissionRequest auto_req;
+        auto_req.tool_name = "watch:auto_turn";
+        auto_req.target = watch_req.target;
+        auto_req.summary = "Run proteus watch loop";
+        auto_req.details = watch_prompt;
+        if (perms.evaluate(watch_req) == proteus::PermissionEffect::Deny ||
+            perms.evaluate(auto_req) == proteus::PermissionEffect::Deny) {
+            std::fprintf(stderr, "Error: proteus watch is denied by permission policy.\n");
+            return 1;
         }
 
         proteus::WatchLoopOptions wopts;
@@ -1969,7 +1995,7 @@ int main(int argc, char** argv) {
         wopts.watch_req.trigger.prompt_template = watch_prompt;
         wopts.watch_req.trigger.only_on_failure = watch_only_on_failure;
         wopts.watch_req.trigger.max_auto_turns = wopts.max_auto_turns;
-        wopts.watch_req.trigger.cooldown_ms = std::clamp<int64_t>(*cd_res.value, 250, 86400000);
+        wopts.watch_req.trigger.cooldown_ms = watch_cooldown_ms;
         wopts.watch_req.use_regex = !watch_literal;
         wopts.watch_req.ignore_case = watch_ignore_case;
 
@@ -1977,7 +2003,7 @@ int main(int argc, char** argv) {
             wopts.watch_req.kind = proteus::WatcherKind::FileChange;
             wopts.watch_req.target = watch_file;
             wopts.watch_req.pattern = watch_glob;
-            wopts.watch_req.repeat = true;
+            wopts.watch_req.repeat = (watch_max_triggers != 1);
             wopts.watch_req.max_triggers = (watch_max_triggers > 0) ? watch_max_triggers : 50;
             wopts.watch_req.interval_ms = 500;
         } else if (!watch_cmd.empty()) {
@@ -1986,21 +2012,16 @@ int main(int argc, char** argv) {
                                        ? proteus::WatcherKind::ProcessExit
                                        : proteus::WatcherKind::OutputRegex;
             if (!watch_output.empty()) {
-                wopts.watch_req.repeat = true;
+                wopts.watch_req.repeat = (watch_max_triggers != 1);
                 wopts.watch_req.max_triggers = (watch_max_triggers > 0) ? watch_max_triggers : 50;
             }
         } else if (!watch_pid.empty()) {
             wopts.watch_req.kind = proteus::WatcherKind::ProcessExit;
             wopts.watch_req.target = watch_pid;
         } else {
-            auto ev_res = proteus::parse_duration_ms(watch_every);
-            if (!ev_res.ok()) {
-                std::fprintf(stderr, "Error: invalid --every: %s\n", ev_res.error->message.c_str());
-                return 2;
-            }
             wopts.watch_req.kind = proteus::WatcherKind::Timer;
-            wopts.watch_req.delay_ms = *ev_res.value;
-            wopts.watch_req.interval_ms = *ev_res.value;
+            wopts.watch_req.delay_ms = watch_every_ms;
+            wopts.watch_req.interval_ms = watch_every_ms;
             wopts.watch_req.repeat = (watch_max_triggers != 1);
             wopts.watch_req.max_triggers = (watch_max_triggers > 0) ? watch_max_triggers : 50;
         }
@@ -2017,9 +2038,10 @@ int main(int argc, char** argv) {
                 std::fputc('\n', stdout);
                 std::fflush(stdout);
             } else {
+                std::string safe_title = proteus::sanitize_terminal_preview(ev.title);
                 std::fprintf(stderr, "\n[watch %s auto %d/%d] %s\n",
                              ev.trigger_watcher_id.c_str(), ev.trigger_index,
-                             ev.trigger_max, ev.title.c_str());
+                             ev.trigger_max, safe_title.c_str());
                 std::fflush(stderr);
             }
         };
