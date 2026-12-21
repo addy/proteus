@@ -356,7 +356,7 @@ TEST(builtin_tools_and_shell) {
     size_t pos = bg.output.find("bg_");
     EXPECT_TRUE(pos != std::string::npos);
     std::string tid = proteus::trim(bg.output.substr(pos));
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < 400; ++i) {
         auto st = proteus::execute_builtin_tool(rt, "shell_status", "{\"task_id\":\"" + tid + "\"}");
         if (st.output.find("status: finished") != std::string::npos) break;
         usleep(50000);
@@ -468,7 +468,7 @@ TEST(mcp_streamable_http_and_oauth21_dcr) {
             FD_SET(srv, &rfds);
             if (select(srv + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
 
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c < 0) continue;
 
             std::string raw;
@@ -476,7 +476,7 @@ TEST(mcp_streamable_http_and_oauth21_dcr) {
             size_t header_end = std::string::npos;
             size_t content_len = 0;
             while (true) {
-                ssize_t n = recv(c, buf, sizeof(buf), 0);
+                ssize_t n = recv_some(c, buf, sizeof(buf));
                 if (n <= 0) break;
                 raw.append(buf, static_cast<size_t>(n));
                 if (header_end == std::string::npos) {
@@ -646,14 +646,14 @@ TEST(agent_loop_multi_turn) {
     std::atomic<int> req_count{0};
     std::thread server_thread([&, srv]() {
         for (int turn = 0; turn < 2; ++turn) {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c < 0) break;
             std::string raw;
             char buf[4096];
             size_t header_end = std::string::npos;
             size_t clen = 0;
             while (true) {
-                ssize_t n = recv(c, buf, sizeof(buf), 0);
+                ssize_t n = recv_some(c, buf, sizeof(buf));
                 if (n <= 0) break;
                 raw.append(buf, static_cast<size_t>(n));
                 if (header_end == std::string::npos) {
@@ -961,10 +961,9 @@ TEST(compact_and_inprocess_subagent) {
     int port = ntohs(addr.sin_port);
 
     std::thread server_thread([srv]() {
-        int c = accept(srv, nullptr, nullptr);
+        int c = accept_client(srv);
         if (c >= 0) {
-            char buf[4096];
-            (void)recv(c, buf, sizeof(buf), 0);
+            (void)recv_http_request(c);
             std::string sse =
                 "data: {\"choices\":[{\"delta\":{\"content\":\"subagent_report_ok\"},\"finish_reason\":\"stop\"}]}\n\n"
                 "data: [DONE]\n\n";
@@ -1825,10 +1824,9 @@ TEST(caching_retries_effort_and_reasoning) {
         std::atomic<int> attempts{0};
         std::thread srv_thr([&]() {
             for (int i = 0; i < 2; ++i) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
-                char buf[4096];
-                (void)recv(c, buf, sizeof(buf), 0);
+                (void)recv_http_request(c);
                 int n = ++attempts;
                 if (n == 1) {
                     const char* resp =
@@ -2146,14 +2144,14 @@ TEST(http_keepalive_and_grep_fast_path) {
         std::atomic<int> reqs{0};
         std::thread srv_thr([&]() {
             // Connection 1 handles 3 sequential keep-alive requests, then closes (to test stale recovery).
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c >= 0) {
                 ++accepts;
                 for (int r = 0; r < 3; ++r) {
                     std::string buf;
                     char tmp[2048];
                     while (buf.find("\r\n\r\n") == std::string::npos) {
-                        ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+                        ssize_t n = recv_some(c, tmp, sizeof(tmp));
                         if (n <= 0) break;
                         buf.append(tmp, static_cast<size_t>(n));
                     }
@@ -2179,11 +2177,10 @@ TEST(http_keepalive_and_grep_fast_path) {
                 close(c);  // Silently close after 3rd response to trigger stale-socket recovery on 4th!
             }
             // Connection 2 handles the 4th request after stale reconnect.
-            int c2 = accept(srv, nullptr, nullptr);
+            int c2 = accept_client(srv);
             if (c2 >= 0) {
                 ++accepts;
-                char tmp[2048];
-                (void)recv(c2, tmp, sizeof(tmp), 0);
+                (void)recv_http_request(c2);
                 ++reqs;
                 const char* resp =
                     "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered";
@@ -2281,12 +2278,11 @@ TEST(http_keepalive_and_grep_fast_path) {
 
         std::atomic<bool> done{false};
         std::thread srv_thr([&]() {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c >= 0) {
-                char tmp[1024];
-                (void)recv(c, tmp, sizeof(tmp), 0);
+                (void)recv_http_request(c);
                 // Hold connection open without sending response headers until client cancels
-                for (int i = 0; i < 200 && !done.load(); ++i) usleep(10000);
+                for (int i = 0; i < 6000 && !done.load(); ++i) usleep(10000);
                 close(c);
             }
             close(srv);
@@ -2302,7 +2298,7 @@ TEST(http_keepalive_and_grep_fast_path) {
         proteus::HttpRequest req;
         req.method = "GET";
         req.url = "http://127.0.0.1:" + std::to_string(port) + "/slow";
-        req.timeout_ms = 10000;
+        req.timeout_ms = 60000;
         req.should_cancel = [&]() { return cancel_flag.load(); };
 
         int64_t t0 = proteus::unix_now_ms();
@@ -2315,7 +2311,7 @@ TEST(http_keepalive_and_grep_fast_path) {
 
         EXPECT_TRUE(!res.ok());
         EXPECT_TRUE(res.error->message.find("Cancelled") != std::string::npos);
-        EXPECT_TRUE(elapsed < 1000);
+        EXPECT_TRUE(elapsed < 10000);  // without the cancel: 60 s
     }
 
     // 4. Verify foreground shell tool aborts promptly when should_cancel fires
@@ -2336,13 +2332,13 @@ TEST(http_keepalive_and_grep_fast_path) {
         rt.should_cancel = [&]() { return cancel_flag.load(); };
 
         int64_t t0 = proteus::unix_now_ms();
-        auto res = proteus::execute_builtin_tool(rt, "shell", R"({"command":"sleep 10","timeout_ms":10000})");
+        auto res = proteus::execute_builtin_tool(rt, "shell", R"({"command":"sleep 60","timeout_ms":60000})");
         int64_t elapsed = proteus::unix_now_ms() - t0;
         cancel_thr.join();
 
         EXPECT_TRUE(res.is_error);
         EXPECT_TRUE(res.output.find("cancelled") != std::string::npos);
-        EXPECT_TRUE(elapsed < 1500);
+        EXPECT_TRUE(elapsed < 10000);  // without the cancel: 60 s
     }
 }
 
@@ -2369,10 +2365,10 @@ TEST(mcp_oauth_rfc8414_cimd_and_nonblocking_connect) {
         while (!stop.load()) {
             struct pollfd pfd {srv_fd, POLLIN, 0};
             if (poll(&pfd, 1, 50) <= 0) continue;
-            int c = accept(srv_fd, nullptr, nullptr);
+            int c = accept_client(srv_fd);
             if (c < 0) continue;
             char buf[8192]{};
-            ssize_t n = recv(c, buf, sizeof(buf) - 1, 0);
+            ssize_t n = recv_some(c, buf, sizeof(buf) - 1);
             if (n <= 0) {
                 close(c);
                 continue;
@@ -2868,11 +2864,11 @@ TEST(trajectory_proof_tools) {
 
         int64_t t0 = proteus::unix_now_ms();
         auto bg_sub = proteus::execute_builtin_tool(
-            rt, "shell", R"JSON({"command":"(sleep 2) & echo fast_done","timeout":5})JSON");
+            rt, "shell", R"JSON({"command":"(sleep 20) & echo fast_done","timeout":60})JSON");
         int64_t elapsed = proteus::unix_now_ms() - t0;
         EXPECT_TRUE(!bg_sub.is_error);
         EXPECT_TRUE(bg_sub.output.find("fast_done") != std::string::npos);
-        EXPECT_TRUE(elapsed < 1000);
+        EXPECT_TRUE(elapsed < 10000);  // waiting for the child: 20 s
 
         auto to_ms = proteus::execute_builtin_tool(
             rt, "shell", R"JSON({"command":"sleep 10","timeout_ms":600})JSON");
@@ -2908,7 +2904,7 @@ TEST(loop_resilience_meter_and_finish_gate) {
 
         std::thread server_thr([&]() {
             for (int turn = 0; turn < 5; ++turn) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 std::string raw = recv_http_request(c);
                 std::string sse;
@@ -2999,7 +2995,7 @@ TEST(loop_resilience_meter_and_finish_gate) {
 
         std::thread server_thr([&]() {
             for (int turn = 0; turn < 3; ++turn) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 (void)recv_http_request(c);
                 ++req_count;
@@ -3152,7 +3148,7 @@ TEST(step_gated_pruning_and_auto_compact) {
         std::atomic<bool> saw_pre_tail{false};
 
         std::thread server_thr([&]() {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c >= 0) {
                 std::string raw = recv_http_request(c);
                 if (raw.find("HEAD_GOAL_MARKER") != std::string::npos) saw_head.store(true);
@@ -3245,7 +3241,7 @@ TEST(step_gated_pruning_and_auto_compact) {
 
         std::thread server_thr([&]() {
             for (int i = 0; i < 2; ++i) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 std::string raw = recv_http_request(c);
                 std::string sse;
@@ -3326,7 +3322,7 @@ TEST(parallel_tools_and_subagent_worktree) {
 
         std::thread server_thr([&]() {
             for (int turn = 0; turn < 2; ++turn) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 std::string raw = recv_http_request(c);
                 std::string sse;
@@ -3430,7 +3426,7 @@ TEST(parallel_tools_and_subagent_worktree) {
 
         std::thread server_thr([&]() {
             for (int turn = 0; turn < 2; ++turn) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 (void)recv_http_request(c);
                 std::string sse;
@@ -3660,7 +3656,7 @@ TEST(gemini_optimizations_and_recovery) {
         std::string req3_body;
         std::thread server_thr([&]() {
             for (int i = 0; i < 3; ++i) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 std::string raw = recv_http_request(c);
                 int n = ++call_num;
@@ -3874,7 +3870,7 @@ TEST(bg_tracker_watchers_and_async_subagents) {
             //   3) Parent calls bg_wait -> receives result OR finishes turn 1
             //   4) Parent turn 2 receives reactive notification
             for (int i = 0; i < 4; ++i) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 std::string raw = recv_http_request(c);
                 int n = ++req_count;
@@ -4186,7 +4182,7 @@ TEST(live_step_tracker_and_tui_strip) {
     EXPECT_TRUE(srv >= 0);
     std::thread server_thr([&]() {
         for (int i = 0; i < 2; ++i) {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c < 0) break;
             (void)recv_http_request(c);
             if (i == 0) {
@@ -6515,7 +6511,7 @@ TEST(verify_pipeline_quickjs) {
         struct timeval tv {15, 0};
         setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         for (int turn = 0; turn < total_turns; ++turn) {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c < 0) break;
             std::string raw = recv_http_request(c);
             if (seen_reqs) seen_reqs->push_back(raw);
@@ -6911,7 +6907,7 @@ export default async function verify() {
             struct timeval tv {15, 0};
             setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             for (int turn = 0; turn < 3; ++turn) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 std::string raw = recv_http_request(c);
                 seen.push_back(raw);
@@ -6990,7 +6986,7 @@ export default async function verify() {
             struct timeval tv {15, 0};
             setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             for (int turn = 0; turn < 3; ++turn) {
-                int c = accept(srv, nullptr, nullptr);
+                int c = accept_client(srv);
                 if (c < 0) break;
                 (void)recv_http_request(c);
                 std::string sse;
@@ -7689,10 +7685,9 @@ TEST(reactive_watcher_triggers_and_loops) {
         int port = ntohs(addr.sin_port);
 
         std::thread server_thread([srv]() {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c >= 0) {
-                char buf[4096];
-                (void)recv(c, buf, sizeof(buf), 0);
+                (void)recv_http_request(c);
                 std::string sse =
                     "data: {\"choices\":[{\"delta\":{\"content\":\"watch_ok\"}}]}\n\n"
                     "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
@@ -9678,12 +9673,12 @@ TEST(copilot_perf_and_concurrency_optimizations) {
 
         bool saw_gzip_header = false;
         std::thread srv_thr([&]() {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c >= 0) {
                 std::string req_buf;
                 char tmp[2048];
                 while (req_buf.find("\r\n\r\n") == std::string::npos) {
-                    ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+                    ssize_t n = recv_some(c, tmp, sizeof(tmp));
                     if (n <= 0) break;
                     req_buf.append(tmp, static_cast<size_t>(n));
                 }
@@ -9766,7 +9761,11 @@ TEST(copilot_perf_and_concurrency_optimizations) {
                 int cur = in_flight.fetch_add(1) + 1;
                 int prev = max_in_flight.load();
                 while (cur > prev && !max_in_flight.compare_exchange_weak(prev, cur)) {}
-                poll(nullptr, 0, 120);
+                // Wait until all four calls are in here, so that the result doesn't depend on speed.
+                int64_t give_up = proteus::unix_now_ms() + 5000;
+                while (max_in_flight.load() < 4 && proteus::unix_now_ms() < give_up) {
+                    poll(nullptr, 0, 5);
+                }
                 in_flight.fetch_sub(1);
                 if (tool_name == "mcp__demo__fail") {
                     return {"boom", true, "", "allow"};
@@ -9775,7 +9774,6 @@ TEST(copilot_perf_and_concurrency_optimizations) {
                         "allow"};
             });
 
-        int64_t t0 = proteus::unix_now_ms();
         auto res = engine.execute(
             "const [a, b, c, d] = await Promise.all([\n"
             "  mcp.demo.one({ n: 1 }),\n"
@@ -9785,12 +9783,10 @@ TEST(copilot_perf_and_concurrency_optimizations) {
             "]);\n"
             "return { nums: [a.args.n, b.args.n, c.args.n], err: d.err };",
             "ses_par", "ce_par");
-        int64_t elapsed = proteus::unix_now_ms() - t0;
 
         EXPECT_TRUE(!res.is_error);
         EXPECT_EQ(res.nested_tool_calls, 4);
-        EXPECT_TRUE(max_in_flight.load() >= 2);
-        EXPECT_TRUE(elapsed < 400);  // 4x120ms serial would be >=480ms
+        EXPECT_EQ(max_in_flight.load(), 4);
         EXPECT_TRUE(res.output.find("[1,2,3]") != std::string::npos);
         EXPECT_TRUE(res.output.find("boom") != std::string::npos);
     }
@@ -9845,14 +9841,14 @@ TEST(copilot_perf_and_concurrency_optimizations) {
         std::atomic<int> accepts{0};
         std::atomic<int> reqs{0};
         std::thread srv_thr([&]() {
-            int c = accept(srv, nullptr, nullptr);
+            int c = accept_client(srv);
             if (c >= 0) {
                 ++accepts;
                 for (int r = 0; r < 2; ++r) {
                     std::string buf;
                     char tmp[2048];
                     while (buf.find("\r\n\r\n") == std::string::npos) {
-                        ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+                        ssize_t n = recv_some(c, tmp, sizeof(tmp));
                         if (n <= 0) break;
                         buf.append(tmp, static_cast<size_t>(n));
                     }
@@ -11024,10 +11020,16 @@ std::string dump_history(const std::vector<proteus::Message>& messages) {
     return out;
 }
 
-// What another Proteus would load if this one were killed right now.
+// What another Proteus would load if this one were killed right now. Reads a copy of the files:
+// on Windows, two connections to one database in the same process can lock each other out for good.
 std::vector<proteus::Message> history_on_disk(const AgentRig& rig, const std::string& session_id) {
+    const std::string db = rig.ws + "/state.db", copy = rig.ws + "/copy.db";
+    for (const char* suffix : {"-journal", "", "-wal", "-shm"}) (void)unlink((copy + suffix).c_str());
+    for (const char* suffix : {"-journal", "", "-wal"}) {
+        if (file_exists(db + suffix)) write_file_str(copy + suffix, read_file_str(db + suffix));
+    }
     proteus::Store store;
-    (void)store.open(rig.ws + "/state.db");
+    (void)store.open(copy);
     proteus::AgentLoop other(rig.cfg, nullptr, nullptr, &store, nullptr, nullptr, nullptr);
     (void)other.init_session(session_id);
     return other.messages();

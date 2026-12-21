@@ -8,6 +8,7 @@
 #include "yyjson.h"
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -246,13 +247,29 @@ int create_loopback_listener(int& out_port) {
     return srv;
 }
 
+int accept_client(int srv) {
+    int c = -1;
+    do {
+        c = accept(srv, nullptr, nullptr);
+    } while (c < 0 && errno == EINTR);
+    return c;
+}
+
+ssize_t recv_some(int c, void* buf, size_t len) {
+    ssize_t n = -1;
+    do {
+        n = recv(c, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
 std::string recv_http_request(int c) {
     std::string raw;
     char buf[4096];
     size_t header_end = std::string::npos;
     size_t clen = 0;
     while (true) {
-        ssize_t n = recv(c, buf, sizeof(buf), 0);
+        ssize_t n = recv_some(c, buf, sizeof(buf));
         if (n <= 0) break;
         raw.append(buf, static_cast<size_t>(n));
         if (header_end == std::string::npos) {

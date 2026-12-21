@@ -16,9 +16,11 @@
 #pragma GCC diagnostic error "-Wmissing-declarations"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <sys/types.h>
 
 namespace proteus::tui {
 class CellBuffer;
@@ -83,8 +85,13 @@ bool file_exists(const std::string& path);
 
 // For mock HTTP servers on 127.0.0.1. create_loopback_listener returns the listening socket, or -1.
 int create_loopback_listener(int& out_port);
-std::string recv_http_request(int c);
+std::string recv_http_request(int c);  // reads one whole request, with its body
 void send_sse_response(int c, const std::string& sse);
+
+// accept() and recv() that carry on after a signal. Use these in mock servers: once a socket has a
+// receive timeout, any child process that ends can interrupt them, in every thread.
+int accept_client(int srv);
+ssize_t recv_some(int c, void* buf, size_t len);
 
 std::string buffer_row_text(const proteus::tui::CellBuffer& buf, int y);
 bool buffer_contains(const proteus::tui::CellBuffer& buf, std::string_view needle);
