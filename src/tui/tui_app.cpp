@@ -552,6 +552,23 @@ void TuiApp::add_tool_item(std::string id, std::string name, std::string args, T
     if (follow_tail_) scroll_offset_ = 0;
 }
 
+void TuiApp::notify_tool_start_for_test(const ToolCall& tc) {
+    UiEvent ev;
+    ev.kind = UiEvent::Kind::ToolStart;
+    ev.tool_call = tc;
+    push_ui_event(std::move(ev));
+    drain_ui_events();
+}
+
+void TuiApp::notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionResult& res) {
+    UiEvent ev;
+    ev.kind = UiEvent::Kind::ToolEnd;
+    ev.tool_call = tc;
+    ev.tool_result = res;
+    push_ui_event(std::move(ev));
+    drain_ui_events();
+}
+
 int TuiApp::run() {
     const char* pleroma_agent = std::getenv("PLEROMA_AGENT");
     bool in_pleroma = (pleroma_agent && *pleroma_agent);
@@ -1324,18 +1341,48 @@ void TuiApp::drain_ui_events() {
                     }
                     break;
                 }
-                for (auto rit = items_.rbegin(); rit != items_.rend(); ++rit) {
-                    if (rit->kind == TranscriptItem::Kind::ToolCard &&
-                        (rit->tool_id == ev.tool_call.id || rit->running)) {
-                        rit->running = false;
-                        rit->tool_output = ev.tool_result.output;
-                        rit->diff_preview = ev.tool_result.diff_preview;
-                        rit->decision_label = ev.tool_result.decision_label;
-                        rit->is_error = ev.tool_result.is_error;
-                        if (!rit->diff_preview.empty() || rit->is_error) {
-                            rit->expanded = true;
+                // Match exact tool_id first (preferring a still-running card if IDs collide);
+                // only fall back to the oldest running card when tool_id is empty/unmatched.
+                // Never OR `tool_id == id || running` in a single reverse pass, or parallel
+                // batches steal the tail cards and leave the first floor(N/2) cards spinning.
+                TranscriptItem* target = nullptr;
+                if (!ev.tool_call.id.empty()) {
+                    for (auto rit = items_.rbegin(); rit != items_.rend(); ++rit) {
+                        if (rit->kind == TranscriptItem::Kind::ToolCard &&
+                            rit->tool_id == ev.tool_call.id) {
+                            if (rit->running) {
+                                target = &(*rit);
+                                break;
+                            }
+                            if (!target) target = &(*rit);
                         }
-                        break;
+                    }
+                }
+                if (!target) {
+                    for (auto& it : items_) {
+                        if (it.kind == TranscriptItem::Kind::ToolCard && it.running &&
+                            it.tool_name == ev.tool_call.name) {
+                            target = &it;
+                            break;
+                        }
+                    }
+                }
+                if (!target) {
+                    for (auto& it : items_) {
+                        if (it.kind == TranscriptItem::Kind::ToolCard && it.running) {
+                            target = &it;
+                            break;
+                        }
+                    }
+                }
+                if (target) {
+                    target->running = false;
+                    target->tool_output = ev.tool_result.output;
+                    target->diff_preview = ev.tool_result.diff_preview;
+                    target->decision_label = ev.tool_result.decision_label;
+                    target->is_error = ev.tool_result.is_error;
+                    if (!target->diff_preview.empty() || target->is_error) {
+                        target->expanded = true;
                     }
                 }
                 transient_status_ = "Thinking…";

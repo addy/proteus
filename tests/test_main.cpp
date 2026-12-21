@@ -1614,6 +1614,44 @@ void test_tui_headless_frame_render() {
     EXPECT_TRUE(app.handle_event(esc));
     EXPECT_TRUE(!app.has_modal());
 
+    // 9. Parallel tool batch completion must match each card by tool_id (no stuck spinners)
+    {
+        size_t start_idx = app.items().size();
+        std::vector<proteus::ToolCall> batch = {
+            {"gcall_1", "read", R"({"path":"a.cpp"})", ""},
+            {"gcall_2", "read", R"({"path":"b.cpp"})", ""},
+            {"gcall_3", "read", R"({"path":"c.cpp"})", ""},
+            {"gcall_4", "read", R"({"path":"d.cpp"})", ""},
+        };
+        for (const auto& tc : batch) app.notify_tool_start_for_test(tc);
+        EXPECT_EQ(app.items().size(), start_idx + 4);
+        for (size_t i = 0; i < 4; ++i) {
+            EXPECT_TRUE(app.items()[start_idx + i].running);
+        }
+        // Complete in forward order (the exact pattern that previously left indices 0 and 1 stuck)
+        for (size_t i = 0; i < 4; ++i) {
+            app.notify_tool_end_for_test(
+                batch[i], {"out_" + std::to_string(i), false, "", "allow"});
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            EXPECT_TRUE(!app.items()[start_idx + i].running);
+            EXPECT_EQ(app.items()[start_idx + i].tool_output, "out_" + std::to_string(i));
+        }
+
+        // Fallback when provider omits tool_id ("") also closes all parallel cards in FIFO order
+        size_t empty_idx = app.items().size();
+        proteus::ToolCall e1{"", "read", R"({"path":"e1.cpp"})", ""};
+        proteus::ToolCall e2{"", "read", R"({"path":"e2.cpp"})", ""};
+        app.notify_tool_start_for_test(e1);
+        app.notify_tool_start_for_test(e2);
+        app.notify_tool_end_for_test(e1, {"e1_out", false, "", "allow"});
+        app.notify_tool_end_for_test(e2, {"e2_out", false, "", "allow"});
+        EXPECT_TRUE(!app.items()[empty_idx].running);
+        EXPECT_TRUE(!app.items()[empty_idx + 1].running);
+        EXPECT_EQ(app.items()[empty_idx].tool_output, std::string("e1_out"));
+        EXPECT_EQ(app.items()[empty_idx + 1].tool_output, std::string("e2_out"));
+    }
+
     // Verify DiffRenderer produces valid DEC 2026 frame for full TuiApp screen
     DiffRenderer dr;
     std::string ansi = dr.render(buf);

@@ -123,6 +123,8 @@ public:
     size_t pending_image_count() const { return pending_images_.size(); }
     void add_assistant_item(std::string text, std::string reasoning = "");
     void add_tool_item(std::string id, std::string name, std::string args, ToolExecutionResult res);
+    void notify_tool_start_for_test(const ToolCall& tc);
+    void notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionResult& res);
 
     void open_slash_palette();
     void open_session_switcher();
