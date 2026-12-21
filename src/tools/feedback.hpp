@@ -71,6 +71,33 @@ Result<std::string> extract_file_symbol(std::string_view path,
                                         std::string_view symbol,
                                         size_t max_lines = 150);
 
+struct UnifiedDiffOptions {
+    size_t context_lines = 2;
+    size_t max_changed_lines_per_side = 80;
+    size_t max_output_bytes = 4096;  // Hard cap for harness-note injection; 0 = unlimited
+};
+
+// Produces a compact unified diff. Empty return when texts are identical
+// (or differ only in trailing '\r' line endings).
+std::string build_unified_diff(std::string_view display_path,
+                               std::string_view old_text,
+                               std::string_view new_text,
+                               const UnifiedDiffOptions& opts = {});
+
+struct StaleReadDelta {
+    std::string abs_path;
+    std::string unified_diff;  // empty if too large, binary, or no snapshot stored
+    bool snapshot_available = false;
+    bool truncated = false;
+    bool deleted = false;
+    bool line_endings_only = false;
+};
+
+// Formats a list of stale-read deltas into a compact, anti-spoofing-sanitized note body
+// (ready to be passed into wrap_harness_note(session_tag, "note", body)).
+std::string format_stale_read_deltas_note(const std::vector<StaleReadDelta>& deltas,
+                                          std::string_view session_tag);
+
 struct FileStamp {
     int64_t size = -1;
     int64_t mtime_sec = 0;
@@ -91,12 +118,16 @@ FileStamp stat_file_stamp(const std::string& abs_path);
 // Tracks read files for write-before-read safety, repeated-read dedup, and external stale-read warnings.
 class ReadLedger {
 public:
+    static constexpr size_t kMaxSnapshotFileBytes = 512 * 1024;
+    static constexpr size_t kMaxLedgerCompressedBytes = 4 * 1024 * 1024;
+
     void record_read(const std::string& abs_path,
                      const FileStamp& stamp,
                      const std::string& content_sha256,
                      size_t start_line,
                      size_t end_line,
-                     size_t total_lines);
+                     size_t total_lines,
+                     std::string_view full_content = {});
 
     // Returns true if this exact range was already shown for the unchanged file
     // (unless the model asks twice in a row, in which case it returns false so it can re-view).
@@ -108,20 +139,36 @@ public:
     // Guards `write` against silently overwriting an unread or externally-modified non-empty file.
     Status check_write_allowed(const std::string& abs_path) const;
 
-    // Updates stamp/hash after Proteus's own write/edit so it won't trigger a stale-read warning.
+    // Updates stamp/hash/snapshot after Proteus's own write/edit so it won't trigger a stale-read warning.
     void record_harness_write(const std::string& abs_path, const std::string& new_content);
 
-    // Returns paths read earlier that were modified externally since last observation.
+    // Legacy wrapper calling detect_stale_read_deltas() and returning paths only.
     std::vector<std::string> detect_stale_reads();
+
+    // Returns stale entries with compact unified diffs against the last-observed snapshot.
+    // Updates each entry's snapshot to the newly observed content ONLY when full diff was emitted
+    // cleanly (never on truncated/missing snapshots, so write-before-read safety remains strict).
+    std::vector<StaleReadDelta> detect_stale_read_deltas(const UnifiedDiffOptions& opts = {},
+                                                         size_t max_total_bytes = 8192);
+
+    // Snapshot memory accounting helpers.
+    size_t compressed_snapshot_bytes() const;
+    size_t snapshot_count() const;
 
     // Removes a single file entry (used before retrying a torn parallel read).
     void forget(const std::string& abs_path);
 
-    // Resets full-read overwrite eligibility after compaction.
+    // Resets full-read overwrite eligibility and frees compressed snapshots after compaction.
     void on_compact();
     void clear();
 
 private:
+    struct CompressedSnapshot {
+        std::vector<uint8_t> deflated;  // raw DEFLATE via tdefl_compress_mem_to_heap
+        size_t raw_size = 0;            // original byte length (for inflation sanity cap)
+        bool valid = false;
+    };
+
     struct Entry {
         FileStamp stamp;
         std::string sha256;
@@ -132,10 +179,19 @@ private:
         size_t last_end = 0;
         bool last_was_deduped = false;
         FileStamp reported_stale_stamp;
+        bool reported_deleted = false;
+        CompressedSnapshot snapshot;
+        uint64_t last_access_seq = 0;
     };
+
+    void clear_entry_snapshot_locked(Entry& e);
+    void set_entry_snapshot_locked(Entry& e, std::string_view content);
+    void evict_snapshots_lru_locked();
 
     mutable std::mutex mu_;
     std::map<std::string, Entry> entries_;
+    size_t total_compressed_bytes_ = 0;
+    uint64_t access_seq_ = 0;
 };
 
 struct SyntaxCheckOutcome {

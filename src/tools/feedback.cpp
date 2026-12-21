@@ -5,6 +5,7 @@
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 #include "core/json_compact.hpp"
+#include "miniz.h"
 
 #include <algorithm>
 #include <cctype>
@@ -997,6 +998,206 @@ Result<std::string> extract_file_symbol(std::string_view path,
     return Result<std::string>::Ok(std::move(out));
 }
 
+namespace feedback_diff_detail {
+
+bool is_binary_sample(std::string_view data) {
+    size_t check = data.size() < 4096 ? data.size() : 4096;
+    for (size_t i = 0; i < check; ++i) {
+        if (data[i] == '\0') return true;
+    }
+    return false;
+}
+
+size_t count_text_lines(std::string_view text) {
+    if (text.empty()) return 0;
+    size_t lines = 1 + static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
+    if (text.back() == '\n' && lines > 0) --lines;
+    return lines;
+}
+
+std::string build_unified_diff_impl(std::string_view display_path,
+                                    std::string_view old_text,
+                                    std::string_view new_text,
+                                    const UnifiedDiffOptions& opts,
+                                    bool* out_truncated) {
+    if (out_truncated) *out_truncated = false;
+    if (old_text == new_text) return "";
+
+    auto a = split_lines_sv(old_text);
+    auto b = split_lines_sv(new_text);
+
+    size_t prefix = 0;
+    while (prefix < a.size() && prefix < b.size() && a[prefix] == b[prefix]) ++prefix;
+    if (prefix == a.size() && prefix == b.size()) return "";  // Only line endings differed
+
+    size_t suffix = 0;
+    while (suffix < a.size() - prefix && suffix < b.size() - prefix &&
+           a[a.size() - 1 - suffix] == b[b.size() - 1 - suffix]) {
+        ++suffix;
+    }
+
+    size_t ctx_start = (prefix > opts.context_lines) ? (prefix - opts.context_lines) : 0;
+    size_t a_end = a.size() - suffix;
+    size_t b_end = b.size() - suffix;
+    size_t ctx_after = suffix < opts.context_lines ? suffix : opts.context_lines;
+
+    std::string out;
+    out.reserve(std::min<size_t>(opts.max_output_bytes ? opts.max_output_bytes : 4096, 4096));
+    out += "--- ";
+    out.append(display_path);
+    out += "\n+++ ";
+    out.append(display_path);
+    out.push_back('\n');
+
+    char hdr[128];
+    std::snprintf(hdr, sizeof(hdr), "@@ -%zu,%zu +%zu,%zu @@\n",
+                  ctx_start + 1, (a_end - ctx_start) + ctx_after,
+                  ctx_start + 1, (b_end - ctx_start) + ctx_after);
+    out += hdr;
+
+    for (size_t i = ctx_start; i < prefix; ++i) {
+        out.push_back(' ');
+        out.append(a[i]);
+        out.push_back('\n');
+    }
+
+    bool truncated = false;
+    size_t cap = opts.max_changed_lines_per_side;
+    size_t del_count = a_end - prefix;
+    size_t del_limit = (cap > 0) ? std::min(del_count, cap) : del_count;
+    for (size_t i = 0; i < del_limit; ++i) {
+        out.push_back('-');
+        out.append(a[prefix + i]);
+        out.push_back('\n');
+    }
+    if (del_count > del_limit) {
+        out += "-(...truncated)\n";
+        truncated = true;
+    }
+
+    size_t add_count = b_end - prefix;
+    size_t add_limit = (cap > 0) ? std::min(add_count, cap) : add_count;
+    for (size_t i = 0; i < add_limit; ++i) {
+        out.push_back('+');
+        out.append(b[prefix + i]);
+        out.push_back('\n');
+    }
+    if (add_count > add_limit) {
+        out += "+(...truncated)\n";
+        truncated = true;
+    }
+
+    for (size_t i = 0; i < ctx_after; ++i) {
+        out.push_back(' ');
+        out.append(a[a_end + i]);
+        out.push_back('\n');
+    }
+
+    if (opts.max_output_bytes > 0 && out.size() > opts.max_output_bytes) {
+        truncated = true;
+        static constexpr std::string_view kMarker = "...(truncated)\n";
+        if (opts.max_output_bytes <= kMarker.size()) {
+            out.assign(kMarker.substr(0, opts.max_output_bytes));
+        } else {
+            size_t cut = opts.max_output_bytes - kMarker.size();
+            size_t nl = out.rfind('\n', cut > 0 ? cut - 1 : 0);
+            if (nl != std::string::npos && nl + 1 <= cut) {
+                cut = nl + 1;
+            }
+            out.resize(cut);
+            out.append(kMarker);
+        }
+    }
+
+    if (out_truncated) *out_truncated = truncated;
+    return out;
+}
+
+bool compress_snapshot_bytes(std::string_view raw,
+                             std::vector<uint8_t>& out_deflated,
+                             size_t& out_raw_size) {
+    out_deflated.clear();
+    out_raw_size = 0;
+    if (raw.size() > ReadLedger::kMaxSnapshotFileBytes) return false;
+    if (is_binary_sample(raw)) return false;
+    if (raw.empty()) {
+        out_raw_size = 0;
+        return true;
+    }
+
+    size_t comp_len = 0;
+    void* buf = tdefl_compress_mem_to_heap(raw.data(), raw.size(), &comp_len, TDEFL_DEFAULT_MAX_PROBES);
+    if (!buf || comp_len == 0) {
+        if (buf) mz_free(buf);
+        return false;
+    }
+    const auto* bytes = static_cast<const uint8_t*>(buf);
+    out_deflated.assign(bytes, bytes + comp_len);
+    mz_free(buf);
+    out_raw_size = raw.size();
+    return true;
+}
+
+Result<std::string> decompress_snapshot_bytes(const std::vector<uint8_t>& deflated,
+                                              size_t raw_size) {
+    if (raw_size > ReadLedger::kMaxSnapshotFileBytes) {
+        return Result<std::string>::Err("snapshot exceeds max allowed size");
+    }
+    if (raw_size == 0) {
+        return Result<std::string>::Ok("");
+    }
+    if (deflated.empty()) {
+        return Result<std::string>::Err("snapshot buffer is empty");
+    }
+    size_t out_len = 0;
+    void* raw = tinfl_decompress_mem_to_heap(deflated.data(), deflated.size(), &out_len, 0);
+    if (!raw) {
+        return Result<std::string>::Err("snapshot decompression failed");
+    }
+    if (out_len > ReadLedger::kMaxSnapshotFileBytes || out_len != raw_size) {
+        mz_free(raw);
+        return Result<std::string>::Err("snapshot size mismatch after decompression");
+    }
+    std::string out(static_cast<const char*>(raw), out_len);
+    mz_free(raw);
+    return Result<std::string>::Ok(std::move(out));
+}
+
+}  // namespace feedback_diff_detail
+
+std::string build_unified_diff(std::string_view display_path,
+                               std::string_view old_text,
+                               std::string_view new_text,
+                               const UnifiedDiffOptions& opts) {
+    return feedback_diff_detail::build_unified_diff_impl(
+        display_path, old_text, new_text, opts, nullptr);
+}
+
+std::string format_stale_read_deltas_note(const std::vector<StaleReadDelta>& deltas,
+                                          std::string_view session_tag) {
+    if (deltas.empty()) return "";
+    std::string note = "Previously read file(s) changed externally on disk:\n";
+    for (const auto& d : deltas) {
+        std::string safe_path = strip_spoofed_tags(d.abs_path, session_tag);
+        if (d.deleted) {
+            note += "- " + safe_path + " (deleted externally)\n";
+        } else if (d.line_endings_only) {
+            note += "- " + safe_path + " (line endings or metadata changed; re-read before editing)\n";
+        } else if (!d.unified_diff.empty() && !d.truncated) {
+            std::string safe_diff = strip_spoofed_tags(d.unified_diff, session_tag);
+            note += "- " + safe_path +
+                    " (showing exact external diff since your last read; re-read only if you need surrounding context):\n";
+            note += "```diff\n";
+            note += safe_diff;
+            if (!safe_diff.empty() && safe_diff.back() != '\n') note.push_back('\n');
+            note += "```\n";
+        } else {
+            note += "- " + safe_path + " (changed externally; re-read before editing)\n";
+        }
+    }
+    return trim(note);
+}
+
 FileStamp stat_file_stamp(const std::string& abs_path) {
     FileStamp fs;
     struct stat st {};
@@ -1018,19 +1219,68 @@ FileStamp stat_file_stamp(const std::string& abs_path) {
     return fs;
 }
 
+void ReadLedger::clear_entry_snapshot_locked(Entry& e) {
+    size_t sz = e.snapshot.deflated.size();
+    if (total_compressed_bytes_ >= sz) {
+        total_compressed_bytes_ -= sz;
+    } else {
+        total_compressed_bytes_ = 0;
+    }
+    e.snapshot.deflated.clear();
+    e.snapshot.deflated.shrink_to_fit();
+    e.snapshot.raw_size = 0;
+    e.snapshot.valid = false;
+}
+
+void ReadLedger::evict_snapshots_lru_locked() {
+    while (total_compressed_bytes_ > kMaxLedgerCompressedBytes) {
+        std::map<std::string, Entry>::iterator oldest = entries_.end();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (!it->second.snapshot.valid || it->second.snapshot.deflated.empty()) continue;
+            if (oldest == entries_.end() ||
+                it->second.last_access_seq < oldest->second.last_access_seq) {
+                oldest = it;
+            }
+        }
+        if (oldest == entries_.end()) break;
+        clear_entry_snapshot_locked(oldest->second);
+    }
+}
+
+void ReadLedger::set_entry_snapshot_locked(Entry& e, std::string_view content) {
+    clear_entry_snapshot_locked(e);
+    std::vector<uint8_t> deflated;
+    size_t raw_size = 0;
+    if (!feedback_diff_detail::compress_snapshot_bytes(content, deflated, raw_size)) {
+        return;
+    }
+    if (deflated.size() > kMaxLedgerCompressedBytes) {
+        return;
+    }
+    total_compressed_bytes_ += deflated.size();
+    e.snapshot.deflated = std::move(deflated);
+    e.snapshot.raw_size = raw_size;
+    e.snapshot.valid = true;
+    e.last_access_seq = ++access_seq_;
+    evict_snapshots_lru_locked();
+}
+
 void ReadLedger::record_read(const std::string& abs_path,
                              const FileStamp& stamp,
                              const std::string& content_sha256,
                              size_t start_line,
                              size_t end_line,
-                             size_t total_lines) {
+                             size_t total_lines,
+                             std::string_view full_content) {
     if (!stamp.valid) return;
     std::lock_guard<std::mutex> lk(mu_);
     Entry& e = entries_[abs_path];
-    if (e.stamp != stamp || e.sha256 != content_sha256) {
+    bool content_changed = (e.stamp != stamp || e.sha256 != content_sha256);
+    if (content_changed) {
         e.ranges.clear();
         e.full_read = false;
         e.last_was_deduped = false;
+        clear_entry_snapshot_locked(e);
     }
     e.stamp = stamp;
     e.sha256 = content_sha256;
@@ -1039,27 +1289,40 @@ void ReadLedger::record_read(const std::string& abs_path,
     e.last_end = end_line;
     e.last_was_deduped = false;
     e.reported_stale_stamp = FileStamp{};
+    e.reported_deleted = false;
+    e.last_access_seq = ++access_seq_;
 
     if (total_lines == 0 || (start_line <= 1 && end_line >= total_lines)) {
         e.full_read = true;
         e.ranges = {{1, total_lines}};
-        return;
-    }
-
-    e.ranges.emplace_back(start_line, end_line);
-    std::sort(e.ranges.begin(), e.ranges.end());
-    std::vector<std::pair<size_t, size_t>> merged;
-    for (const auto& r : e.ranges) {
-        if (merged.empty() || r.first > merged.back().second + 1) {
-            merged.push_back(r);
-        } else {
-            merged.back().second = std::max(merged.back().second, r.second);
+    } else {
+        e.ranges.emplace_back(start_line, end_line);
+        std::sort(e.ranges.begin(), e.ranges.end());
+        std::vector<std::pair<size_t, size_t>> merged;
+        for (const auto& r : e.ranges) {
+            if (merged.empty() || r.first > merged.back().second + 1) {
+                merged.push_back(r);
+            } else {
+                merged.back().second = std::max(merged.back().second, r.second);
+            }
+        }
+        e.ranges = std::move(merged);
+        if (!e.ranges.empty() && e.ranges.front().first <= 1 &&
+            e.ranges.back().second >= total_lines) {
+            e.full_read = true;
         }
     }
-    e.ranges = std::move(merged);
-    if (!e.ranges.empty() && e.ranges.front().first <= 1 &&
-        e.ranges.back().second >= total_lines) {
-        e.full_read = true;
+
+    if (e.full_read) {
+        bool has_content_arg = (!full_content.empty() || stamp.size == 0);
+        if (has_content_arg && (content_changed || !e.snapshot.valid)) {
+            if (stamp.size >= 0 && static_cast<size_t>(stamp.size) <= kMaxSnapshotFileBytes &&
+                full_content.size() <= kMaxSnapshotFileBytes) {
+                set_entry_snapshot_locked(e, full_content);
+            } else {
+                clear_entry_snapshot_locked(e);
+            }
+        }
     }
 }
 
@@ -1120,11 +1383,7 @@ void ReadLedger::record_harness_write(const std::string& abs_path, const std::st
     FileStamp st = stat_file_stamp(abs_path);
     if (!st.valid) return;
     std::string h = sha256_hex(new_content);
-    size_t lines = 0;
-    if (!new_content.empty()) {
-        lines = 1 + static_cast<size_t>(std::count(new_content.begin(), new_content.end(), '\n'));
-        if (new_content.back() == '\n' && lines > 0) --lines;
-    }
+    size_t lines = feedback_diff_detail::count_text_lines(new_content);
     std::lock_guard<std::mutex> lk(mu_);
     Entry& e = entries_[abs_path];
     e.stamp = st;
@@ -1134,35 +1393,196 @@ void ReadLedger::record_harness_write(const std::string& abs_path, const std::st
     e.ranges = {{1, lines}};
     e.last_was_deduped = false;
     e.reported_stale_stamp = FileStamp{};
+    e.reported_deleted = false;
+    if (st.size >= 0 && static_cast<size_t>(st.size) <= kMaxSnapshotFileBytes &&
+        new_content.size() <= kMaxSnapshotFileBytes) {
+        set_entry_snapshot_locked(e, new_content);
+    } else {
+        clear_entry_snapshot_locked(e);
+    }
 }
 
 std::vector<std::string> ReadLedger::detect_stale_reads() {
+    auto deltas = detect_stale_read_deltas();
     std::vector<std::string> stale;
+    stale.reserve(deltas.size());
+    for (auto& d : deltas) stale.push_back(std::move(d.abs_path));
+    return stale;
+}
+
+std::vector<StaleReadDelta> ReadLedger::detect_stale_read_deltas(const UnifiedDiffOptions& opts,
+                                                                 size_t max_total_bytes) {
+    std::vector<StaleReadDelta> deltas;
+    size_t emitted_diff_bytes = 0;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& [path, e] : entries_) {
         if (!e.stamp.valid) continue;
         FileStamp cur = stat_file_stamp(path);
-        if (!cur.valid || cur != e.stamp) {
-            if (cur.valid && cur.size == e.stamp.size && cur.size <= 2 * 1024 * 1024) {
-                auto raw = OverlayFS::read_raw_file(path);
-                if (raw.ok() && sha256_hex(*raw.value) == e.sha256) {
+        if (!cur.valid) {
+            clear_entry_snapshot_locked(e);
+            e.full_read = false;
+            if (!e.reported_deleted) {
+                e.reported_deleted = true;
+                e.reported_stale_stamp = FileStamp{};
+                StaleReadDelta d;
+                d.abs_path = path;
+                d.deleted = true;
+                deltas.push_back(std::move(d));
+            }
+            continue;
+        }
+        if (cur == e.stamp) continue;
+
+        bool have_raw = false;
+        std::string new_content;
+        std::string new_sha;
+        if (cur.size == e.stamp.size && cur.size <= 2 * 1024 * 1024) {
+            auto raw = OverlayFS::read_raw_file(path);
+            if (raw.ok()) {
+                new_sha = sha256_hex(*raw.value);
+                if (new_sha == e.sha256) {
                     e.stamp = cur;
+                    e.reported_deleted = false;
                     continue;
                 }
-            }
-            if (cur != e.reported_stale_stamp) {
-                e.reported_stale_stamp = cur;
-                e.full_read = false;
-                stale.push_back(path);
+                new_content = std::move(*raw.value);
+                have_raw = true;
             }
         }
+
+        if (!e.reported_deleted && cur == e.reported_stale_stamp) continue;
+
+        StaleReadDelta d;
+        d.abs_path = path;
+        d.snapshot_available = e.snapshot.valid;
+
+        if (!e.full_read || !e.snapshot.valid) {
+            e.reported_stale_stamp = cur;
+            e.reported_deleted = false;
+            e.full_read = false;
+            deltas.push_back(std::move(d));
+            continue;
+        }
+
+        if (cur.size < 0 || static_cast<size_t>(cur.size) > kMaxSnapshotFileBytes) {
+            clear_entry_snapshot_locked(e);
+            e.reported_stale_stamp = cur;
+            e.reported_deleted = false;
+            e.full_read = false;
+            d.truncated = true;
+            deltas.push_back(std::move(d));
+            continue;
+        }
+
+        if (!have_raw) {
+            auto raw = OverlayFS::read_raw_file(path);
+            if (!raw.ok()) {
+                clear_entry_snapshot_locked(e);
+                e.reported_stale_stamp = cur;
+                e.reported_deleted = false;
+                e.full_read = false;
+                deltas.push_back(std::move(d));
+                continue;
+            }
+            new_content = std::move(*raw.value);
+            new_sha = sha256_hex(new_content);
+            if (new_sha == e.sha256) {
+                e.stamp = cur;
+                e.reported_deleted = false;
+                continue;
+            }
+        }
+
+        if (new_content.size() > kMaxSnapshotFileBytes ||
+            feedback_diff_detail::is_binary_sample(new_content)) {
+            clear_entry_snapshot_locked(e);
+            e.reported_stale_stamp = cur;
+            e.reported_deleted = false;
+            e.full_read = false;
+            d.truncated = (new_content.size() > kMaxSnapshotFileBytes);
+            deltas.push_back(std::move(d));
+            continue;
+        }
+
+        e.last_access_seq = ++access_seq_;
+        auto old_res = feedback_diff_detail::decompress_snapshot_bytes(
+            e.snapshot.deflated, e.snapshot.raw_size);
+        if (!old_res.ok()) {
+            clear_entry_snapshot_locked(e);
+            e.reported_stale_stamp = cur;
+            e.reported_deleted = false;
+            e.full_read = false;
+            d.snapshot_available = false;
+            deltas.push_back(std::move(d));
+            continue;
+        }
+
+        bool diff_truncated = false;
+        std::string diff = feedback_diff_detail::build_unified_diff_impl(
+            path, *old_res.value, new_content, opts, &diff_truncated);
+
+        if (!diff_truncated && diff.empty()) {
+            // Content SHA changed but line-normalized text is identical (e.g. LF <-> CRLF).
+            clear_entry_snapshot_locked(e);
+            e.reported_stale_stamp = cur;
+            e.reported_deleted = false;
+            e.full_read = false;
+            d.line_endings_only = true;
+            deltas.push_back(std::move(d));
+            continue;
+        }
+
+        bool fits_total = (max_total_bytes == 0 || emitted_diff_bytes + diff.size() <= max_total_bytes);
+        if (diff_truncated || (opts.max_output_bytes > 0 && diff.size() > opts.max_output_bytes) ||
+            !fits_total) {
+            clear_entry_snapshot_locked(e);
+            e.reported_stale_stamp = cur;
+            e.reported_deleted = false;
+            e.full_read = false;
+            d.truncated = true;
+            deltas.push_back(std::move(d));
+            continue;
+        }
+
+        emitted_diff_bytes += diff.size();
+        e.stamp = cur;
+        e.sha256 = std::move(new_sha);
+        e.total_lines = feedback_diff_detail::count_text_lines(new_content);
+        e.ranges = {{1, e.total_lines}};
+        e.full_read = true;
+        e.last_was_deduped = false;
+        e.reported_stale_stamp = FileStamp{};
+        e.reported_deleted = false;
+        set_entry_snapshot_locked(e, new_content);
+
+        d.unified_diff = std::move(diff);
+        d.truncated = false;
+        deltas.push_back(std::move(d));
     }
-    return stale;
+    return deltas;
+}
+
+size_t ReadLedger::compressed_snapshot_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_compressed_bytes_;
+}
+
+size_t ReadLedger::snapshot_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = 0;
+    for (const auto& [_, e] : entries_) {
+        if (e.snapshot.valid) ++n;
+    }
+    return n;
 }
 
 void ReadLedger::forget(const std::string& abs_path) {
     std::lock_guard<std::mutex> lk(mu_);
-    entries_.erase(abs_path);
+    auto it = entries_.find(abs_path);
+    if (it != entries_.end()) {
+        clear_entry_snapshot_locked(it->second);
+        entries_.erase(it);
+    }
 }
 
 void ReadLedger::on_compact() {
@@ -1171,12 +1591,16 @@ void ReadLedger::on_compact() {
         e.full_read = false;
         e.ranges.clear();
         e.last_was_deduped = false;
+        clear_entry_snapshot_locked(e);
     }
+    total_compressed_bytes_ = 0;
 }
 
 void ReadLedger::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     entries_.clear();
+    total_compressed_bytes_ = 0;
+    access_seq_ = 0;
 }
 
 // --- SyntaxChecker ---
