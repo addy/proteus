@@ -6,7 +6,9 @@
 - `curl`, `tar`, `unzip`
 - `python3` (used by `scripts/link_compact.py`, `scripts/pack_zip.py`, `scripts/gen_compile_commands.py`, and `scripts/bench.py`)
 
-Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG`, `libgrapheme`, `yyjson`, `miniz`, and Mozilla's `cacert.pem` — is downloaded and pinned by `make fetch`.
+Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG`, `libgrapheme`, `yyjson`, `miniz`, and Mozilla's `cacert.pem` — is downloaded by `make fetch` in fixed versions.
+
+`make fetch` stops if a file doesn't have the SHA-256 listed in `scripts/deps.sha256`. To update a dependency, change its version in `scripts/fetch_deps.sh` and its line in `scripts/deps.sha256`, after comparing the checksum with one from the publisher or a package manager.
 
 ## Makefile Targets
 
