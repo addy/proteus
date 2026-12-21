@@ -15,7 +15,7 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 | `make fetch` | `third_party/`, `assets/certs/cacert.pem` | Fetch `cosmocc` and all vendored C dependencies |
 | `make -j8 dev` | `build/proteus-dev.com` | Fast single-arch host dev build with debug symbols |
 | `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**35 tests**) |
-| `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~4.5 MB) |
+| `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~4.6 MiB / 4.8 MB) |
 | `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.3–2.5 MB) |
 | `make install` | `~/.local/bin/proteus` | Install launcher (on macOS arm64, caches the Mach-O APE loader) |
 | `make bench` | stdout | Benchmark Proteus against other installed CLI harnesses |

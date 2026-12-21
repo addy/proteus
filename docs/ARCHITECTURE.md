@@ -143,7 +143,9 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 
 ### Measured Fat-Binary Footprint
 
-Baseline measured on v0.5.1 fat APE (`build/proteus.com`: **4,564,555 bytes / 4.35 MiB**; single-arch `x86_64`: **2,467,963 bytes / 2.35 MiB**):
+Current v0.6.5 fat APE (`build/proteus.com`): **4,840,156 bytes (4.62 MiB / 4.84 MB)**.
+
+Per-component breakdown (profiled on v0.5.1 fat APE: **4,564,555 bytes / 4.35 MiB**; single-arch `x86_64`: **2,467,963 bytes / 2.35 MiB**; subsequent growth is entirely in the Core C++20 Harness from `BgTracker`, multimodal image support, and configurable shell):
 
 | Component | Role | Footprint (Fat `x86_64`+`aarch64`) |
 | :--- | :--- | ---: |
