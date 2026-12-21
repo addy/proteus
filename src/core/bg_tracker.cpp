@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <limits>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -161,6 +162,77 @@ const char* watcher_kind_name(WatcherKind kind) {
     return "none";
 }
 
+const char* watch_trigger_action_name(WatchTriggerAction action) {
+    switch (action) {
+        case WatchTriggerAction::NotifyOnly: return "notify";
+        case WatchTriggerAction::WakeTurn:   return "turn";
+    }
+    return "notify";
+}
+
+Result<int64_t> parse_duration_ms(std::string_view sv) {
+    std::string s = trim(std::string(sv));
+    if (s.empty()) {
+        return Result<int64_t>::Err("Duration cannot be empty (examples: 250ms, 5s, 2m, 1h)");
+    }
+    if (s[0] == '-') {
+        return Result<int64_t>::Err("Duration must be positive: '" + s + "'");
+    }
+    size_t i = 0;
+    int64_t val = 0;
+    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        int d = s[i] - '0';
+        if (val > (kMaxI64 - d) / 10) {
+            return Result<int64_t>::Err("Duration overflows integer range: '" + s + "'");
+        }
+        val = val * 10 + d;
+        ++i;
+    }
+    if (i == 0) {
+        return Result<int64_t>::Err("Invalid duration '" + s + "' (expected number + ms|s|m|h|d)");
+    }
+    if (val <= 0) {
+        return Result<int64_t>::Err("Duration must be greater than zero: '" + s + "'");
+    }
+    std::string unit = to_lower(trim(s.substr(i)));
+    int64_t mult = 0;
+    if (unit == "ms" || unit == "msec" || unit == "msecs") mult = 1;
+    else if (unit == "s" || unit == "sec" || unit == "secs") mult = 1000;
+    else if (unit == "m" || unit == "min" || unit == "mins") mult = 60000;
+    else if (unit == "h" || unit == "hr" || unit == "hrs") mult = 3600000;
+    else if (unit == "d" || unit == "day" || unit == "days") mult = 86400000;
+    else {
+        return Result<int64_t>::Err("Invalid duration unit in '" + s + "' (use ms, s, m, h, or d)");
+    }
+    if (val > kMaxI64 / mult) {
+        return Result<int64_t>::Err("Duration overflows integer range: '" + s + "'");
+    }
+    return Result<int64_t>::Ok(val * mult);
+}
+
+static std::string sanitize_untrusted_event_field(std::string_view text, std::string_view session_tag) {
+    std::string out = strip_spoofed_tags(text, session_tag);
+    // Prevent untrusted external output from closing the <proteus-event> data fence.
+    const std::string close_needle = "</proteus-event";
+    std::string lo = to_lower(out);
+    size_t pos = 0;
+    while ((pos = lo.find(close_needle, pos)) != std::string::npos) {
+        out.replace(pos, close_needle.size(), "[redacted-event-close");
+        lo.replace(pos, close_needle.size(), "[redacted-event-close");
+        pos += 21;
+    }
+    return out;
+}
+
+static void replace_placeholder(std::string& text, std::string_view key, std::string_view val) {
+    size_t pos = 0;
+    while ((pos = text.find(key, pos)) != std::string::npos) {
+        text.replace(pos, key.size(), val);
+        pos += val.size();
+    }
+}
+
 bool bg_state_is_terminal(BgItemState state) {
     return state != BgItemState::Running;
 }
@@ -183,6 +255,18 @@ struct BackgroundTracker::TrackedItem {
     int tool_calls_executed = 0;
     int trigger_count = 0;
     int max_triggers = 1;
+    WatchTriggerSpec trigger;
+    int auto_turns_dispatched = 0;
+    int64_t last_auto_turn_ms = 0;
+    bool cooldown_pending = false;
+    int64_t cooldown_flush_at_ms = 0;
+    int suppressed_count = 0;
+    std::string pending_event_name;
+    std::string pending_target_label;
+    std::string pending_summary;
+    std::string pending_match;
+    int pending_exit_code = -1;
+    bool pending_reached_max_triggers = false;
     int64_t interval_ms = 0;
     int64_t next_fire_ms = 0;
     int64_t timeout_at_ms = 0;
@@ -284,6 +368,55 @@ void BackgroundTracker::set_ui_callback(UiNotifyCallback cb) {
 void BackgroundTracker::set_event_hook_callback(EventHookCallback cb) {
     std::lock_guard<std::mutex> lock(mu_);
     event_hook_cb_ = std::move(cb);
+}
+
+void BackgroundTracker::set_auto_turn_hook_callback(AutoTurnHookCallback cb) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto_turn_hook_cb_ = std::move(cb);
+}
+
+void BackgroundTracker::set_session_tag(std::string tag) {
+    std::lock_guard<std::mutex> lock(mu_);
+    session_tag_ = std::move(tag);
+}
+
+void BackgroundTracker::set_auto_turns_deferred(bool deferred) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto_turns_deferred_ = deferred;
+}
+
+bool BackgroundTracker::auto_turns_deferred() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return auto_turns_deferred_;
+}
+
+std::string BackgroundTracker::render_trigger_prompt(const WatchTriggerSpec& spec,
+                                                     std::string_view event_name,
+                                                     std::string_view target,
+                                                     std::string_view summary,
+                                                     std::string_view match_text,
+                                                     int exit_code,
+                                                     int trigger_count,
+                                                     std::string_view session_tag) {
+    std::string out = spec.prompt_template;
+    std::string safe_target = sanitize_untrusted_event_field(target, session_tag);
+    std::string safe_summary = sanitize_untrusted_event_field(summary, session_tag);
+    std::string safe_match = sanitize_untrusted_event_field(match_text, session_tag);
+
+    std::string fenced_summary =
+        "<proteus-event field=\"summary\" trust=\"untrusted-external-output\">\n" +
+        safe_summary + "\n</proteus-event>";
+    std::string fenced_match =
+        "<proteus-event field=\"match\" trust=\"untrusted-external-output\">\n" +
+        safe_match + "\n</proteus-event>";
+
+    replace_placeholder(out, "{{event}}", event_name);
+    replace_placeholder(out, "{{target}}", safe_target);
+    replace_placeholder(out, "{{exit_code}}", std::to_string(exit_code));
+    replace_placeholder(out, "{{count}}", std::to_string(trigger_count));
+    replace_placeholder(out, "{{summary}}", fenced_summary);
+    replace_placeholder(out, "{{match}}", fenced_match);
+    return out;
 }
 
 void BackgroundTracker::register_shell(const std::string& id,
@@ -411,6 +544,7 @@ void BackgroundTracker::update_subagent_progress(const std::string& id,
 void BackgroundTracker::append_output(const std::string& id, std::string_view chunk) {
     if (chunk.empty()) return;
     std::vector<BgEvent> emitted;
+    std::vector<BgEvent> gated_auto;
     bool ui_dirty = false;
     bool has_wakeup = false;
     {
@@ -448,13 +582,13 @@ void BackgroundTracker::append_output(const std::string& id, std::string_view ch
         item.updated_at_ms = unix_now_ms();
         ui_dirty = true;
 
-        check_output_watchers_locked(id, emitted, ui_dirty);
+        check_output_watchers_locked(id, emitted, gated_auto, ui_dirty);
         for (const auto& ev : emitted) {
             if (ev.wake_idle) has_wakeup = true;
         }
     }
     if (!emitted.empty()) cv_.notify_all();
-    dispatch_external_notifications(emitted, ui_dirty, has_wakeup);
+    dispatch_external_notifications(emitted, gated_auto, ui_dirty, has_wakeup);
 }
 
 void BackgroundTracker::append_activity_line(const std::string& id, const std::string& line) {
@@ -468,6 +602,7 @@ void BackgroundTracker::finish_item(const std::string& id,
                                     const std::string& detail,
                                     const std::string& result_summary) {
     std::vector<BgEvent> emitted;
+    std::vector<BgEvent> gated_auto;
     bool ui_dirty = false;
     bool has_wakeup = false;
     {
@@ -483,7 +618,7 @@ void BackgroundTracker::finish_item(const std::string& id,
             item.partial_line.clear();
         }
         // Final scan of any trailing partial line before marking terminal.
-        check_output_watchers_locked(id, emitted, ui_dirty);
+        check_output_watchers_locked(id, emitted, gated_auto, ui_dirty);
 
         item.state = final_state;
         item.exit_code = exit_code;
@@ -543,7 +678,8 @@ void BackgroundTracker::finish_item(const std::string& id,
         }
 
         // Notify any ProcessExit or OutputRegex watchers attached to this target ID.
-        check_exit_watchers_locked(id, final_state, exit_code, item.result_summary, emitted, ui_dirty);
+        check_exit_watchers_locked(id, final_state, exit_code, item.result_summary,
+                                   emitted, gated_auto, ui_dirty);
         ui_dirty = true;
         for (const auto& ev : emitted) {
             if (ev.wake_idle) has_wakeup = true;
@@ -552,11 +688,12 @@ void BackgroundTracker::finish_item(const std::string& id,
 
     cv_.notify_all();
     monitor_cv_.notify_all();
-    dispatch_external_notifications(emitted, ui_dirty, has_wakeup);
+    dispatch_external_notifications(emitted, gated_auto, ui_dirty, has_wakeup);
 }
 
 Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
     std::vector<BgEvent> emitted;
+    std::vector<BgEvent> gated_auto;
     bool ui_dirty = false;
     bool has_wakeup = false;
     std::string new_id = generate_id("w");
@@ -575,6 +712,14 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
     item->repeat = req.repeat;
     item->max_triggers = req.repeat ? std::clamp(req.max_triggers > 1 ? req.max_triggers : 10, 1, 1000)
                                     : 1;
+    item->trigger = req.trigger;
+    if (item->trigger.action == WatchTriggerAction::WakeTurn) {
+        if (trim(item->trigger.prompt_template).empty()) {
+            return Result<std::string>::Err("watch(on_trigger='turn') requires a non-empty 'prompt' template");
+        }
+        item->trigger.max_auto_turns = std::clamp(item->trigger.max_auto_turns, 1, 50);
+        item->trigger.cooldown_ms = std::clamp<int64_t>(item->trigger.cooldown_ms, 250, 86400000);
+    }
     item->notify_on_complete = req.notify;
     item->started_at_ms = now;
     item->updated_at_ms = now;
@@ -688,10 +833,10 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
 
         // Immediate evaluation for OutputRegex (existing buffer) or already-finished ProcessExit.
         if (raw_w->watcher_kind == WatcherKind::OutputRegex) {
-            check_output_watchers_locked(raw_w->target_id, emitted, ui_dirty);
+            check_output_watchers_locked(raw_w->target_id, emitted, gated_auto, ui_dirty);
             auto tit = items_.find(raw_w->target_id);
-            if (raw_w->state == BgItemState::Running && tit != items_.end() &&
-                bg_state_is_terminal(tit->second->state)) {
+            if (raw_w->state == BgItemState::Running && !raw_w->cooldown_pending &&
+                tit != items_.end() && bg_state_is_terminal(tit->second->state)) {
                 raw_w->state = BgItemState::Completed;
                 raw_w->finished_at_ms = now;
                 raw_w->updated_at_ms = now;
@@ -716,7 +861,7 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
             if (tit != items_.end() && bg_state_is_terminal(tit->second->state)) {
                 check_exit_watchers_locked(raw_w->target_id, tit->second->state,
                                            tit->second->exit_code, tit->second->result_summary,
-                                           emitted, ui_dirty);
+                                           emitted, gated_auto, ui_dirty);
             }
         }
 
@@ -724,7 +869,8 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
             (raw_w->watcher_kind == WatcherKind::Timer ||
              raw_w->watcher_kind == WatcherKind::FileChange ||
              raw_w->watch_pid > 0 ||
-             raw_w->timeout_at_ms > 0)) {
+             raw_w->timeout_at_ms > 0 ||
+             raw_w->cooldown_pending)) {
             ensure_monitor_started_locked();
         }
         for (const auto& ev : emitted) {
@@ -734,8 +880,45 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
 
     cv_.notify_all();
     monitor_cv_.notify_all();
-    dispatch_external_notifications(emitted, ui_dirty, has_wakeup);
+    dispatch_external_notifications(emitted, gated_auto, ui_dirty, has_wakeup);
     return Result<std::string>::Ok(std::move(new_id));
+}
+
+bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
+    std::string root;
+    std::string pat;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = items_.find(watcher_id);
+        if (it == items_.end() || it->second->kind != BgItemKind::Watcher ||
+            it->second->watcher_kind != WatcherKind::FileChange) {
+            return false;
+        }
+        root = it->second->watch_root_path;
+        pat = it->second->pattern;
+    }
+    auto fresh = scan_file_watch(root, pat);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = items_.find(watcher_id);
+    if (it == items_.end() || it->second->kind != BgItemKind::Watcher ||
+        it->second->watcher_kind != WatcherKind::FileChange) {
+        return false;
+    }
+    int64_t now = unix_now_ms();
+    auto& w = *it->second;
+    w.file_snapshot = std::move(fresh);
+    w.cooldown_pending = false;
+    w.cooldown_flush_at_ms = 0;
+    w.suppressed_count = 0;
+    w.pending_event_name.clear();
+    w.pending_target_label.clear();
+    w.pending_summary.clear();
+    w.pending_match.clear();
+    w.pending_exit_code = -1;
+    w.pending_reached_max_triggers = false;
+    w.next_fire_ms = now + w.interval_ms;
+    w.updated_at_ms = now;
+    return true;
 }
 
 Status BackgroundTracker::cancel_item(const std::string& id) {
@@ -882,14 +1065,28 @@ bool BackgroundTracker::has_pending_wakeup() const {
     return false;
 }
 
-std::vector<BgEvent> BackgroundTracker::drain_pending_events() {
+std::vector<BgEvent> BackgroundTracker::drain_pending_events(bool include_auto_turns) {
     std::vector<BgEvent> out;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        out.reserve(pending_events_.size());
-        while (!pending_events_.empty()) {
-            out.push_back(std::move(pending_events_.front()));
-            pending_events_.pop_front();
+        if (include_auto_turns) {
+            out.reserve(pending_events_.size());
+            while (!pending_events_.empty()) {
+                out.push_back(std::move(pending_events_.front()));
+                pending_events_.pop_front();
+            }
+        } else {
+            std::deque<BgEvent> kept;
+            while (!pending_events_.empty()) {
+                BgEvent ev = std::move(pending_events_.front());
+                pending_events_.pop_front();
+                if (ev.auto_turn) {
+                    kept.push_back(std::move(ev));
+                } else {
+                    out.push_back(std::move(ev));
+                }
+            }
+            pending_events_ = std::move(kept);
         }
     }
     return out;
@@ -934,15 +1131,20 @@ BgWaitResult BackgroundTracker::wait_for(const std::vector<std::string>& ids,
     }
 
     auto is_item_ready = [&](const std::string& tid) -> bool {
+        if (in_flight_auto_hooks_ > 0) return false;
         auto it = items_.find(tid);
         if (it == items_.end()) return true;
         if (bg_state_is_terminal(it->second->state)) return true;
         auto bt = baseline_triggers.find(tid);
-        if (bt != baseline_triggers.end() && it->second->trigger_count > bt->second) return true;
+        if (bt != baseline_triggers.end() && it->second->trigger_count > bt->second &&
+            !it->second->cooldown_pending) {
+            return true;
+        }
         return false;
     };
 
     auto check_satisfied = [&]() -> bool {
+        if (in_flight_auto_hooks_ > 0) return false;
         if (targets.empty()) {
             return !pending_events_.empty();
         }
@@ -1010,6 +1212,7 @@ void BackgroundTracker::ensure_monitor_started_locked() {
 void BackgroundTracker::monitor_loop() {
     while (true) {
         std::vector<BgEvent> emitted;
+        std::vector<BgEvent> gated_auto;
         bool ui_dirty = false;
         bool has_wakeup = false;
         int64_t sleep_ms = 500;
@@ -1027,6 +1230,38 @@ void BackgroundTracker::monitor_loop() {
                 if (it == items_.end()) continue;
                 auto& w = *it->second;
                 if (w.kind != BgItemKind::Watcher || w.state != BgItemState::Running) continue;
+
+                // 0. Flush any cooldown-coalesced auto-turn event once cooldown elapses.
+                if (w.cooldown_pending) {
+                    any_active_monitored = true;
+                    if (now >= w.cooldown_flush_at_ms) {
+                        int suppressed = w.suppressed_count;
+                        std::string ev_name = std::move(w.pending_event_name);
+                        std::string tgt_lbl = std::move(w.pending_target_label);
+                        std::string sum = std::move(w.pending_summary);
+                        std::string mline = std::move(w.pending_match);
+                        int ecode = w.pending_exit_code;
+                        bool reached_max = w.pending_reached_max_triggers;
+                        w.cooldown_pending = false;
+                        w.cooldown_flush_at_ms = 0;
+                        w.suppressed_count = 0;
+                        w.pending_event_name.clear();
+                        w.pending_target_label.clear();
+                        w.pending_summary.clear();
+                        w.pending_match.clear();
+                        w.pending_exit_code = -1;
+                        w.pending_reached_max_triggers = false;
+                        if (suppressed > 0) {
+                            sum += "\n(coalesced " + std::to_string(suppressed) + " suppressed event(s))";
+                        }
+                        handle_watcher_fire_locked(w, ev_name, tgt_lbl, sum, mline, ecode,
+                                                   reached_max, now, emitted, gated_auto);
+                        ui_dirty = true;
+                        if (w.state != BgItemState::Running) continue;
+                    } else if (w.cooldown_flush_at_ms < next_wake) {
+                        next_wake = w.cooldown_flush_at_ms;
+                    }
+                }
 
                 // 1. Overall watcher timeout check.
                 if (w.timeout_at_ms > 0) {
@@ -1067,27 +1302,15 @@ void BackgroundTracker::monitor_loop() {
                                           format_duration_ms(now - w.started_at_ms) + ").";
                         push_tail_line(w.tail_lines, msg);
                         w.result_summary = msg;
-                        if (w.repeat && w.trigger_count < w.max_triggers) {
+                        bool reached_max = !(w.repeat && w.trigger_count < w.max_triggers);
+                        if (!reached_max) {
                             w.next_fire_ms = now + w.interval_ms;
                             w.detail = "fired #" + std::to_string(w.trigger_count) +
                                        " · next in " + format_duration_ms(w.interval_ms);
                             if (w.next_fire_ms < next_wake) next_wake = w.next_fire_ms;
-                        } else {
-                            w.state = BgItemState::Completed;
-                            w.finished_at_ms = now;
-                            w.detail = "fired #" + std::to_string(w.trigger_count);
                         }
-                        if (w.notify_on_complete) {
-                            BgEvent ev;
-                            ev.item_id = w.id;
-                            ev.kind = BgItemKind::Watcher;
-                            ev.state = BgItemState::Completed;
-                            ev.title = w.title;
-                            ev.summary = msg;
-                            ev.timestamp_ms = now;
-                            ev.wake_idle = true;
-                            push_event_locked(std::move(ev), emitted);
-                        }
+                        handle_watcher_fire_locked(w, "timer", w.title, msg, msg, -1,
+                                                   reached_max, now, emitted, gated_auto);
                         ui_dirty = true;
                     } else {
                         int64_t rem = w.next_fire_ms - now;
@@ -1111,24 +1334,15 @@ void BackgroundTracker::monitor_loop() {
                         bool alive = (kill(w.watch_pid, 0) == 0 || errno == EPERM);
                         if (!alive) {
                             ++w.trigger_count;
-                            w.state = BgItemState::Completed;
-                            w.finished_at_ms = now;
                             w.updated_at_ms = now;
                             w.detail = "PID " + std::to_string(w.watch_pid) + " exited";
                             w.result_summary = "Process PID " + std::to_string(w.watch_pid) +
                                                " exited (watcher " + w.id + ").";
                             push_tail_line(w.tail_lines, w.result_summary);
-                            if (w.notify_on_complete) {
-                                BgEvent ev;
-                                ev.item_id = w.id;
-                                ev.kind = BgItemKind::Watcher;
-                                ev.state = BgItemState::Completed;
-                                ev.title = w.title;
-                                ev.summary = w.result_summary;
-                                ev.timestamp_ms = now;
-                                ev.wake_idle = true;
-                                push_event_locked(std::move(ev), emitted);
-                            }
+                            handle_watcher_fire_locked(w, "exit", std::to_string(w.watch_pid),
+                                                       w.result_summary, w.detail, -1,
+                                                       /*reached_max_triggers=*/true, now,
+                                                       emitted, gated_auto);
                             ui_dirty = true;
                         } else {
                             w.next_fire_ms = now + w.interval_ms;
@@ -1201,25 +1415,19 @@ void BackgroundTracker::monitor_loop() {
                             if (!modified.empty()) push_tail_line(cur.tail_lines, "~ " + modified.front());
                             if (!deleted.empty()) push_tail_line(cur.tail_lines, "- " + deleted.front());
 
-                            if (cur.repeat && cur.trigger_count < cur.max_triggers) {
+                            bool reached_max = !(cur.repeat && cur.trigger_count < cur.max_triggers);
+                            if (!reached_max) {
                                 cur.detail = std::to_string(cur.trigger_count) + " change(s) · watching " +
                                              std::to_string(cur.file_snapshot.size()) + " file(s)";
                                 if (cur.next_fire_ms < next_wake) next_wake = cur.next_fire_ms;
                             } else {
-                                cur.state = BgItemState::Completed;
-                                cur.finished_at_ms = now;
                                 cur.detail = std::to_string(total_chg) + " file(s) changed";
                             }
-                            if (cur.notify_on_complete) {
-                                BgEvent ev;
-                                ev.item_id = cur.id;
-                                ev.kind = BgItemKind::Watcher;
-                                ev.state = BgItemState::Completed;
-                                ev.title = cur.title;
-                                ev.summary = cur.result_summary;
-                                ev.timestamp_ms = now;
-                                ev.wake_idle = true;
-                                push_event_locked(std::move(ev), emitted);
+                            handle_watcher_fire_locked(cur, "file", cur.watch_root_path,
+                                                       cur.result_summary, diff_msg, -1,
+                                                       reached_max, now, emitted, gated_auto);
+                            if (cur.cooldown_pending && cur.cooldown_flush_at_ms < next_wake) {
+                                next_wake = cur.cooldown_flush_at_ms;
                             }
                             ui_dirty = true;
                         } else if (cur.next_fire_ms < next_wake) {
@@ -1238,8 +1446,8 @@ void BackgroundTracker::monitor_loop() {
         }
 
         if (!emitted.empty()) cv_.notify_all();
-        if (ui_dirty || !emitted.empty()) {
-            dispatch_external_notifications(emitted, ui_dirty, has_wakeup);
+        if (ui_dirty || !emitted.empty() || !gated_auto.empty()) {
+            dispatch_external_notifications(emitted, gated_auto, ui_dirty, has_wakeup);
         }
 
         std::unique_lock<std::mutex> lock(mu_);
@@ -1248,8 +1456,127 @@ void BackgroundTracker::monitor_loop() {
     }
 }
 
+void BackgroundTracker::finalize_exhausted_watcher_locked(TrackedItem& w,
+                                                          int64_t now,
+                                                          std::vector<BgEvent>& emitted_events) {
+    w.state = BgItemState::Completed;
+    w.finished_at_ms = now;
+    w.updated_at_ms = now;
+    w.cooldown_pending = false;
+    w.cooldown_flush_at_ms = 0;
+    w.detail = "auto-turn budget exhausted";
+    std::string sum = "Watcher " + w.id + " (" + w.title + ") auto-turn budget exhausted (" +
+                      std::to_string(w.auto_turns_dispatched) + "/" +
+                      std::to_string(w.trigger.max_auto_turns) + ").";
+    push_tail_line(w.tail_lines, sum);
+    if (w.notify_on_complete) {
+        BgEvent ev;
+        ev.item_id = w.id;
+        ev.kind = BgItemKind::Watcher;
+        ev.state = BgItemState::Completed;
+        ev.title = w.title;
+        ev.summary = std::move(sum);
+        ev.timestamp_ms = now;
+        ev.wake_idle = false;
+        ev.auto_turn = false;
+        push_event_locked(std::move(ev), emitted_events);
+    }
+}
+
+void BackgroundTracker::handle_watcher_fire_locked(TrackedItem& w,
+                                                   std::string_view event_name,
+                                                   std::string_view target_label,
+                                                   const std::string& raw_summary,
+                                                   const std::string& match_text,
+                                                   int exit_code,
+                                                   bool reached_max_triggers,
+                                                   int64_t now,
+                                                   std::vector<BgEvent>& emitted_events,
+                                                   std::vector<BgEvent>& gated_auto_events) {
+    if (w.trigger.action != WatchTriggerAction::WakeTurn) {
+        if (reached_max_triggers) {
+            w.state = BgItemState::Completed;
+            w.finished_at_ms = now;
+            if (w.detail.empty()) w.detail = "fired #" + std::to_string(w.trigger_count);
+        }
+        if (w.notify_on_complete) {
+            BgEvent ev;
+            ev.item_id = w.id;
+            ev.kind = BgItemKind::Watcher;
+            ev.state = BgItemState::Completed;
+            ev.title = w.title;
+            ev.summary = raw_summary;
+            ev.timestamp_ms = now;
+            ev.wake_idle = true;
+            push_event_locked(std::move(ev), emitted_events);
+        }
+        return;
+    }
+
+    // 1. Auto-turn budget already exhausted?
+    if (w.auto_turns_dispatched >= w.trigger.max_auto_turns) {
+        finalize_exhausted_watcher_locked(w, now, emitted_events);
+        return;
+    }
+
+    // 2. Cooldown coalescing for burst events.
+    if (w.last_auto_turn_ms > 0 && (now - w.last_auto_turn_ms) < w.trigger.cooldown_ms) {
+        ++w.suppressed_count;
+        w.cooldown_pending = true;
+        w.cooldown_flush_at_ms = w.last_auto_turn_ms + w.trigger.cooldown_ms;
+        w.pending_event_name = std::string(event_name);
+        w.pending_target_label = std::string(target_label);
+        w.pending_summary = raw_summary;
+        w.pending_match = match_text;
+        w.pending_exit_code = exit_code;
+        w.pending_reached_max_triggers = w.pending_reached_max_triggers || reached_max_triggers;
+        w.detail = "coalescing (" + std::to_string(w.suppressed_count) + " suppressed)";
+        ensure_monitor_started_locked();
+        monitor_cv_.notify_all();
+        return;
+    }
+
+    // 3. Emit autonomous WakeTurn event!
+    ++w.auto_turns_dispatched;
+    w.last_auto_turn_ms = now;
+
+    BgEvent ev;
+    ev.item_id = w.id;
+    ev.kind = BgItemKind::Watcher;
+    ev.state = BgItemState::Completed;
+    ev.title = w.title;
+    ev.summary = raw_summary;
+    ev.timestamp_ms = now;
+    ev.wake_idle = true;
+    ev.auto_turn = true;
+    ev.pause_on_user_input = w.trigger.pause_on_user_input;
+    ev.trigger_watcher_id = w.id;
+    ev.trigger_index = w.auto_turns_dispatched;
+    ev.trigger_max = w.trigger.max_auto_turns;
+    ev.auto_turn_prompt = render_trigger_prompt(
+        w.trigger, event_name, target_label, raw_summary, match_text,
+        exit_code, ev.trigger_index, session_tag_);
+
+    if (auto_turn_hook_cb_) {
+        ev.seq = next_seq_++;
+        ++in_flight_auto_hooks_;
+        gated_auto_events.push_back(std::move(ev));
+    } else {
+        push_event_locked(std::move(ev), emitted_events);
+    }
+
+    // 4. Enforce terminal transition after budget exhaustion or max_triggers.
+    if (w.auto_turns_dispatched >= w.trigger.max_auto_turns) {
+        finalize_exhausted_watcher_locked(w, now, emitted_events);
+    } else if (reached_max_triggers) {
+        w.state = BgItemState::Completed;
+        w.finished_at_ms = now;
+    }
+}
+
 void BackgroundTracker::check_output_watchers_locked(const std::string& target_id,
                                                      std::vector<BgEvent>& emitted_events,
+                                                     std::vector<BgEvent>& gated_auto_events,
                                                      bool& ui_dirty) {
     auto tit = items_.find(target_id);
     if (tit == items_.end()) return;
@@ -1312,24 +1639,14 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
                                       "):\n" + match_line;
                 w.result_summary = summary;
                 push_tail_line(w.tail_lines, "MATCH #" + std::to_string(w.trigger_count) + ": " + match_line);
-                if (w.repeat && w.trigger_count < w.max_triggers) {
+                bool reached_max = !(w.repeat && w.trigger_count < w.max_triggers);
+                if (!reached_max) {
                     w.detail = "matched #" + std::to_string(w.trigger_count) + ": " + one_line_trim(cleaned, 40);
                 } else {
-                    w.state = BgItemState::Completed;
-                    w.finished_at_ms = now;
                     w.detail = "matched: " + one_line_trim(cleaned, 48);
                 }
-                if (w.notify_on_complete) {
-                    BgEvent ev;
-                    ev.item_id = w.id;
-                    ev.kind = BgItemKind::Watcher;
-                    ev.state = BgItemState::Completed;
-                    ev.title = w.title;
-                    ev.summary = std::move(summary);
-                    ev.timestamp_ms = now;
-                    ev.wake_idle = true;
-                    push_event_locked(std::move(ev), emitted_events);
-                }
+                handle_watcher_fire_locked(w, "output", target_id, summary, match_line, -1,
+                                           reached_max, now, emitted_events, gated_auto_events);
                 ui_dirty = true;
             }
         }
@@ -1341,6 +1658,7 @@ void BackgroundTracker::check_exit_watchers_locked(const std::string& target_id,
                                                    int exit_code,
                                                    const std::string& target_summary,
                                                    std::vector<BgEvent>& emitted_events,
+                                                   std::vector<BgEvent>& gated_auto_events,
                                                    bool& ui_dirty) {
     int64_t now = unix_now_ms();
     for (const auto& wid : insertion_order_) {
@@ -1369,19 +1687,48 @@ void BackgroundTracker::check_exit_watchers_locked(const std::string& target_id,
                 w.result_summary += "\nOutput:\n" + sn;
             }
             push_tail_line(w.tail_lines, w.detail);
-            if (w.notify_on_complete) {
-                BgEvent ev;
-                ev.item_id = w.id;
-                ev.kind = BgItemKind::Watcher;
-                ev.state = BgItemState::Completed;
-                ev.title = w.title;
-                ev.summary = w.result_summary;
-                ev.timestamp_ms = now;
-                ev.wake_idle = true;
-                push_event_locked(std::move(ev), emitted_events);
+            bool is_failure = (target_state == BgItemState::Failed ||
+                               target_state == BgItemState::TimedOut ||
+                               (target_state == BgItemState::Completed && exit_code != 0));
+            if (w.trigger.action == WatchTriggerAction::WakeTurn &&
+                w.trigger.only_on_failure && !is_failure) {
+                w.detail += " (auto-turn suppressed: clean exit)";
+                if (w.notify_on_complete) {
+                    BgEvent ev;
+                    ev.item_id = w.id;
+                    ev.kind = BgItemKind::Watcher;
+                    ev.state = BgItemState::Completed;
+                    ev.title = w.title;
+                    ev.summary = w.result_summary + " (only_on_failure: auto-turn suppressed)";
+                    ev.timestamp_ms = now;
+                    ev.wake_idle = false;
+                    ev.auto_turn = false;
+                    push_event_locked(std::move(ev), emitted_events);
+                }
+            } else {
+                handle_watcher_fire_locked(w, "exit", target_id, w.result_summary,
+                                           target_summary, exit_code, /*reached_max_triggers=*/true,
+                                           now, emitted_events, gated_auto_events);
             }
             ui_dirty = true;
         } else if (w.watcher_kind == WatcherKind::OutputRegex) {
+            if (w.cooldown_pending) {
+                int suppressed = w.suppressed_count;
+                std::string ev_name = std::move(w.pending_event_name);
+                std::string tgt_lbl = std::move(w.pending_target_label);
+                std::string sum = std::move(w.pending_summary);
+                std::string mline = std::move(w.pending_match);
+                int ecode = w.pending_exit_code;
+                w.cooldown_pending = false;
+                w.cooldown_flush_at_ms = 0;
+                w.suppressed_count = 0;
+                if (suppressed > 0) {
+                    sum += "\n(coalesced " + std::to_string(suppressed) + " suppressed event(s))";
+                }
+                handle_watcher_fire_locked(w, ev_name, tgt_lbl, sum, mline, ecode,
+                                           /*reached_max_triggers=*/true, now,
+                                           emitted_events, gated_auto_events);
+            }
             // Target ended while output watcher was still active.
             w.state = BgItemState::Completed;
             w.finished_at_ms = now;
@@ -1425,22 +1772,85 @@ void BackgroundTracker::push_event_locked(BgEvent ev, std::vector<BgEvent>& emit
 }
 
 void BackgroundTracker::dispatch_external_notifications(const std::vector<BgEvent>& emitted_events,
+                                                        const std::vector<BgEvent>& gated_auto_events,
                                                         bool ui_dirty,
                                                         bool has_wakeup) {
     UiNotifyCallback ui_cb;
     EventHookCallback hook_cb;
+    AutoTurnHookCallback auto_hook_cb;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (stopping_) return;
+        if (stopping_) {
+            if (!gated_auto_events.empty()) {
+                if (in_flight_auto_hooks_ >= gated_auto_events.size()) {
+                    in_flight_auto_hooks_ -= gated_auto_events.size();
+                } else {
+                    in_flight_auto_hooks_ = 0;
+                }
+            }
+            return;
+        }
         ui_cb = ui_cb_;
         hook_cb = event_hook_cb_;
+        auto_hook_cb = auto_turn_hook_cb_;
     }
+
+    bool approved_any = false;
+    if (!gated_auto_events.empty()) {
+        for (const auto& ev : gated_auto_events) {
+            AutoTurnHookDecision dec;
+            if (auto_hook_cb) {
+                dec = auto_hook_cb(ev);
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            if (in_flight_auto_hooks_ > 0) --in_flight_auto_hooks_;
+            if (stopping_) continue;
+            if (dec.vetoed) {
+                auto wit = items_.find(ev.trigger_watcher_id);
+                if (wit != items_.end()) {
+                    std::string note = "auto-turn vetoed by hook" +
+                                       (dec.reason.empty() ? "" : (": " + dec.reason));
+                    wit->second->detail = note;
+                    push_tail_line(wit->second->tail_lines, note);
+                }
+                BgEvent veto_ev;
+                veto_ev.item_id = ev.item_id;
+                veto_ev.kind = ev.kind;
+                veto_ev.state = ev.state;
+                veto_ev.title = ev.title;
+                veto_ev.summary = "Auto-turn vetoed by BackgroundEvent hook" +
+                                  (dec.reason.empty() ? "." : (": " + dec.reason));
+                veto_ev.timestamp_ms = unix_now_ms();
+                veto_ev.wake_idle = false;
+                veto_ev.auto_turn = false;
+                std::vector<BgEvent> sink;
+                push_event_locked(std::move(veto_ev), sink);
+            } else {
+                BgEvent approved = ev;
+                if (!dec.rewritten_prompt.empty()) {
+                    approved.auto_turn_prompt = std::move(dec.rewritten_prompt);
+                }
+                event_history_.push_back(approved);
+                while (event_history_.size() > kMaxEventHistory) {
+                    event_history_.pop_front();
+                }
+                pending_events_.push_back(approved);
+                while (pending_events_.size() > kMaxPendingEvents) {
+                    pending_events_.pop_front();
+                }
+                approved_any = true;
+                has_wakeup = true;
+            }
+        }
+        cv_.notify_all();
+    }
+
     if (hook_cb) {
         for (const auto& ev : emitted_events) {
             hook_cb(ev);
         }
     }
-    if (ui_cb && (ui_dirty || has_wakeup)) {
+    if (ui_cb && (ui_dirty || has_wakeup || approved_any)) {
         ui_cb(has_wakeup);
     }
 }
@@ -1463,6 +1873,13 @@ BgItemSnapshot BackgroundTracker::make_snapshot_locked(const TrackedItem& item) 
     s.tool_calls_executed = item.tool_calls_executed;
     s.trigger_count = item.trigger_count;
     s.max_triggers = item.max_triggers;
+    s.trigger_action = item.trigger.action;
+    s.trigger_prompt_template = item.trigger.prompt_template;
+    s.only_on_failure = item.trigger.only_on_failure;
+    s.auto_turns_dispatched = item.auto_turns_dispatched;
+    s.max_auto_turns = (item.trigger.action == WatchTriggerAction::WakeTurn) ? item.trigger.max_auto_turns : 0;
+    s.cooldown_ms = (item.trigger.action == WatchTriggerAction::WakeTurn) ? item.trigger.cooldown_ms : 0;
+    s.suppressed_count = item.suppressed_count;
     s.interval_ms = item.interval_ms;
     s.next_fire_ms = item.next_fire_ms;
     s.timeout_at_ms = item.timeout_at_ms;
@@ -1562,6 +1979,15 @@ std::string BackgroundTracker::format_item_detail(const BgItemSnapshot& snap,
         if (!snap.pattern.empty()) out += "pattern: " + snap.pattern + "\n";
         out += "triggers: " + std::to_string(snap.trigger_count) + "/" +
                std::to_string(snap.max_triggers) + "\n";
+        if (snap.trigger_action == WatchTriggerAction::WakeTurn) {
+            out += "on_trigger: turn [AUTO " + std::to_string(snap.auto_turns_dispatched) + "/" +
+                   std::to_string(snap.max_auto_turns) + "]\n";
+            out += "cooldown_ms: " + std::to_string(snap.cooldown_ms) + "\n";
+            if (snap.only_on_failure) out += "only_on_failure: true\n";
+            if (snap.suppressed_count > 0) {
+                out += "suppressed_coalesced: " + std::to_string(snap.suppressed_count) + "\n";
+            }
+        }
     }
     if (!snap.result_summary.empty()) {
         out += "\n--- Result ---\n" + snap.result_summary + "\n";
@@ -1591,7 +2017,12 @@ std::string BackgroundTracker::format_item_list(const std::vector<BgItemSnapshot
             out += ":" + std::string(watcher_kind_name(s.watcher_kind));
         }
         out += "]  " + std::string(bg_item_state_name(s.state)) + "  (" +
-               format_duration_ms(dur_ms) + ")  " + s.title;
+               format_duration_ms(dur_ms) + ")  ";
+        if (s.kind == BgItemKind::Watcher && s.trigger_action == WatchTriggerAction::WakeTurn) {
+            out += "[AUTO " + std::to_string(s.auto_turns_dispatched) + "/" +
+                   std::to_string(s.max_auto_turns) + "] ";
+        }
+        out += s.title;
         if (!s.detail.empty()) {
             out += "  —  " + s.detail;
         }

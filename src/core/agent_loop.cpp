@@ -586,6 +586,9 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     }
 
     session_started_ = true;
+    if (cfg_.subagent_depth == 0 && bg_tracker_) {
+        bg_tracker_->set_session_tag(session_tag_);
+    }
     if (cfg_.subagent_depth == 0 && hooks_ && bg_tracker_) {
         HookEngine* hooks_ptr = hooks_;
         std::string sid = session_id_;
@@ -602,10 +605,41 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
             yyjson_mut_obj_add_str(doc, root, "state", bg_item_state_name(ev.state));
             yyjson_mut_obj_add_str(doc, root, "title", ev.title.c_str());
             yyjson_mut_obj_add_str(doc, root, "summary", ev.summary.c_str());
+            yyjson_mut_obj_add_bool(doc, root, "auto_turn", ev.auto_turn);
             std::string payload = serialize_mut(doc);
             yyjson_mut_doc_free(doc);
             (void)hooks_ptr->fire(HookEvent::BackgroundEvent, payload, ev.item_id);
         });
+        bg_tracker_->set_auto_turn_hook_callback(
+            [hooks_ptr, sid, ws](const BgEvent& ev) -> BackgroundTracker::AutoTurnHookDecision {
+                yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+                yyjson_mut_val* root = yyjson_mut_obj(doc);
+                yyjson_mut_doc_set_root(doc, root);
+                yyjson_mut_obj_add_str(doc, root, "sessionId", sid.c_str());
+                yyjson_mut_obj_add_str(doc, root, "session_id", sid.c_str());
+                yyjson_mut_obj_add_str(doc, root, "cwd", ws.c_str());
+                yyjson_mut_obj_add_str(doc, root, "item_id", ev.item_id.c_str());
+                yyjson_mut_obj_add_str(doc, root, "kind", bg_item_kind_name(ev.kind));
+                yyjson_mut_obj_add_str(doc, root, "state", bg_item_state_name(ev.state));
+                yyjson_mut_obj_add_str(doc, root, "title", ev.title.c_str());
+                yyjson_mut_obj_add_str(doc, root, "summary", ev.summary.c_str());
+                yyjson_mut_obj_add_bool(doc, root, "auto_turn", true);
+                yyjson_mut_obj_add_str(doc, root, "prompt", ev.auto_turn_prompt.c_str());
+                yyjson_mut_obj_add_str(doc, root, "trigger_watcher_id", ev.trigger_watcher_id.c_str());
+                yyjson_mut_obj_add_int(doc, root, "trigger_index", ev.trigger_index);
+                yyjson_mut_obj_add_int(doc, root, "trigger_max", ev.trigger_max);
+                std::string payload = serialize_mut(doc);
+                yyjson_mut_doc_free(doc);
+                auto ho = hooks_ptr->fire(HookEvent::BackgroundEvent, payload, ev.item_id);
+                BackgroundTracker::AutoTurnHookDecision dec;
+                if (ho.action == HookAction::Deny) {
+                    dec.vetoed = true;
+                    dec.reason = ho.reason;
+                } else if (ho.updated_input.has_value() && !ho.updated_input->empty()) {
+                    dec.rewritten_prompt = *ho.updated_input;
+                }
+                return dec;
+            });
     }
     if (hooks_) {
         std::string payload = make_hook_payload(session_id_, "", "{}", "", false, "",
@@ -1716,7 +1750,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     // Inject any pending local background tracker notifications into the new turn.
     if (cfg_.subagent_depth == 0 && bg_tracker_) {
-        auto pending = bg_tracker_->drain_pending_events();
+        auto pending = bg_tracker_->drain_pending_events(!bg_tracker_->auto_turns_deferred());
         if (!pending.empty()) {
             std::string body = BackgroundTracker::format_events_note(pending);
             std::string note = session_tag_.empty()
@@ -2199,7 +2233,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         // Inject any reactive local background completions/watcher triggers between tool turns.
         if (cfg_.subagent_depth == 0 && bg_tracker_ && !tool_msg.tool_results.empty()) {
-            auto pending = bg_tracker_->drain_pending_events();
+            auto pending = bg_tracker_->drain_pending_events(!bg_tracker_->auto_turns_deferred());
             if (!pending.empty()) {
                 std::string body = BackgroundTracker::format_events_note(pending);
                 tool_msg.tool_results.back().content +=
@@ -2254,6 +2288,111 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     return Result<TurnSummary>::Err("Reached max_turns (" + std::to_string(cfg_.max_turns) +
                                     ") without final response");
+}
+
+Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
+                                                 BackgroundTracker& tracker,
+                                                 ShellTaskManager* shell_tasks,
+                                                 const WatchLoopOptions& opts,
+                                                 const AgentCallbacks& turn_cbs) {
+    WatchLoopSummary summary;
+    WatchRequest wreq = opts.watch_req;
+    wreq.workspace_dir = wreq.workspace_dir.empty() ? agent.config().workspace_dir : wreq.workspace_dir;
+    wreq.trigger.action = WatchTriggerAction::WakeTurn;
+    int max_auto = std::clamp(opts.max_auto_turns > 0 ? opts.max_auto_turns : wreq.trigger.max_auto_turns,
+                              1, 50);
+    wreq.trigger.max_auto_turns = max_auto;
+    if (trim(wreq.trigger.prompt_template).empty()) {
+        return Result<WatchLoopSummary>::Err("Watch loop requires a non-empty prompt template");
+    }
+
+    if (!opts.shell_cmd.empty()) {
+        if (!shell_tasks) {
+            return Result<WatchLoopSummary>::Err("Shell task manager unavailable for --cmd");
+        }
+        auto started = shell_tasks->start_background(
+            opts.shell_cmd, agent.config().workspace_dir, opts.use_sandbox,
+            "watch-cmd", /*notify=*/false, opts.shell_preset);
+        if (!started.ok()) {
+            return Result<WatchLoopSummary>::Err("Failed to start watched command: " + started.error->message);
+        }
+        summary.spawned_task_id = *started.value;
+        wreq.target = summary.spawned_task_id;
+        if (wreq.kind == WatcherKind::None) {
+            wreq.kind = wreq.pattern.empty() ? WatcherKind::ProcessExit : WatcherKind::OutputRegex;
+        }
+    }
+
+    // Keep auto-turns from being consumed passively inside AgentLoop::run_turn().
+    tracker.set_auto_turns_deferred(true);
+    struct DeferGuard {
+        BackgroundTracker& tr;
+        ~DeferGuard() { tr.set_auto_turns_deferred(false); }
+    } defer_guard{tracker};
+
+    auto wid_res = tracker.add_watcher(wreq);
+    if (!wid_res.ok()) {
+        if (!summary.spawned_task_id.empty() && shell_tasks) {
+            (void)shell_tasks->kill_task(summary.spawned_task_id);
+        }
+        return Result<WatchLoopSummary>::Err(wid_res.error->message);
+    }
+    summary.watcher_id = *wid_res.value;
+
+    auto cleanup = [&]() {
+        (void)tracker.cancel_item(summary.watcher_id);
+        if (!summary.spawned_task_id.empty() && shell_tasks) {
+            (void)shell_tasks->kill_task(summary.spawned_task_id);
+        }
+    };
+
+    while (true) {
+        if (opts.should_cancel && opts.should_cancel()) {
+            summary.cancelled = true;
+            break;
+        }
+        BgWaitResult wr = tracker.wait_for({summary.watcher_id}, /*wait_all=*/false, 200,
+                                           opts.should_cancel);
+        if (wr.cancelled) {
+            summary.cancelled = true;
+            break;
+        }
+        for (const auto& ev : wr.events) {
+            if (!ev.auto_turn || ev.trigger_watcher_id != summary.watcher_id) {
+                continue;
+            }
+            if (opts.on_trigger_start) opts.on_trigger_start(ev);
+            AgentCallbacks cbs = turn_cbs;
+            if (!cbs.should_cancel && opts.should_cancel) {
+                cbs.should_cancel = opts.should_cancel;
+            }
+            auto tres = agent.run_turn(ev.auto_turn_prompt, cbs);
+            if (wreq.kind == WatcherKind::FileChange) {
+                (void)tracker.rebaseline_file_watcher(summary.watcher_id);
+            }
+            ++summary.auto_turns_executed;
+            if (!tres.ok()) ++summary.errors;
+            if (opts.on_trigger_done) opts.on_trigger_done(ev, tres);
+            if (opts.should_cancel && opts.should_cancel()) {
+                summary.cancelled = true;
+                break;
+            }
+            if (summary.auto_turns_executed >= max_auto) {
+                break;
+            }
+        }
+        if (summary.cancelled || summary.auto_turns_executed >= max_auto) {
+            break;
+        }
+        auto snap = tracker.get_snapshot(summary.watcher_id);
+        if (!snap.ok()) break;
+        if (bg_state_is_terminal(snap.value->state) && !tracker.has_pending_wakeup()) {
+            break;
+        }
+    }
+
+    cleanup();
+    return Result<WatchLoopSummary>::Ok(std::move(summary));
 }
 
 }  // namespace proteus

@@ -14,7 +14,10 @@
 #include "tools/tools.hpp"
 #include "tui/tui_app.hpp"
 
+#include <algorithm>
+#include <csignal>
 #include <cstdint>
+#include <yyjson.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -95,6 +98,7 @@ void print_usage() {
         "  proteus.com models [provider]                List available models from a provider (/models)\n"
         "  proteus.com mcp <list|tools|resources|read-resource|prompts|call|dump-schemas> ...\n"
         "  proteus.com serve-mcp [serve-opts]           Run stdio MCP server exposing native tools\n"
+        "  proteus.com watch [watch-opts] [opts]        Run daemonless foreground reactive loop\n"
         "  proteus.com auth <copilot|server> | auth logout <copilot|server>\n\n"
         "Pack options:\n"
         "  --source <ape>             Source APE binary (defaults to running proteus.com)\n"
@@ -1147,6 +1151,62 @@ int cmd_serve_mcp(int argc, char** argv) {
     return 0;
 }
 
+static volatile sig_atomic_t g_watch_sig_cancel = 0;
+
+static void handle_watch_signal(int /*sig*/) {
+    g_watch_sig_cancel = 1;
+}
+
+static void print_watch_help() {
+    std::fputs(
+        "Usage: proteus watch [watch-options] [agent-options]\n\n"
+        "Run a daemonless foreground reactive loop that triggers agent turns on events.\n\n"
+        "Watch sources (pick one):\n"
+        "  --file <path>              Watch a file or directory for changes\n"
+        "  --glob <pattern>           Optional glob filter for --file (e.g. \"**/*.cpp\")\n"
+        "  --cmd <command>            Spawn command and watch its output/exit\n"
+        "  --output <pattern>         Regex/substring pattern for --cmd output (alias --pattern)\n"
+        "  --literal                  Match --output as literal substring instead of regex\n"
+        "  --ignore-case              Case-insensitive --output matching\n"
+        "  --pid <pid>                Watch an existing OS PID until exit\n"
+        "  --every <duration>         Recurring timer interval (e.g. 500ms, 30s, 5m, 1h)\n\n"
+        "Trigger options:\n"
+        "  --prompt <template>        Prompt template (required; supports {{event}}, {{target}},\n"
+        "                             {{summary}}, {{match}}, {{exit_code}}, {{count}})\n"
+        "  --only-on-failure          For exit watchers, fire only on non-zero exit / failure\n"
+        "  --cooldown <duration>      Min spacing between auto-turns (default 5s, min 250ms)\n"
+        "  --max-turns-auto <n>       Hard cap on auto-turns (default 5, range 1..50)\n"
+        "  --max-triggers <n>         Max raw watcher triggers (default 50 for repeat watches)\n"
+        "  --output-format <fmt>      text (default) or jsonl\n"
+        "  --help, -h                 Show this help\n\n"
+        "Permissions default to fail-closed (non-interactive); pass --yolo or pre-approved rules.\n",
+        stdout);
+}
+
+static std::string json_escape_watch_event(std::string_view type,
+                                           const proteus::BgEvent& ev,
+                                           std::string_view extra_key = "",
+                                           std::string_view extra_val = "") {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_strncpy(doc, root, "type", type.data(), type.size());
+    yyjson_mut_obj_add_str(doc, root, "watcher_id", ev.trigger_watcher_id.c_str());
+    yyjson_mut_obj_add_int(doc, root, "trigger_index", ev.trigger_index);
+    yyjson_mut_obj_add_int(doc, root, "trigger_max", ev.trigger_max);
+    yyjson_mut_obj_add_str(doc, root, "title", ev.title.c_str());
+    yyjson_mut_obj_add_str(doc, root, "summary", ev.summary.c_str());
+    if (!extra_key.empty()) {
+        yyjson_mut_obj_add_strncpy(doc, root, extra_key.data(), extra_val.data(), extra_val.size());
+    }
+    size_t len = 0;
+    char* raw = yyjson_mut_write(doc, 0, &len);
+    std::string out = raw ? std::string(raw, len) : "{}";
+    if (raw) std::free(raw);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1168,6 +1228,29 @@ int main(int argc, char** argv) {
     bool has_print = false;
     bool chat_mode = false;
     bool tui_mode = false;
+    bool watch_mode = false;
+    std::string watch_file;
+    std::string watch_glob;
+    std::string watch_cmd;
+    std::string watch_output;
+    bool watch_literal = false;
+    bool watch_ignore_case = false;
+    std::string watch_pid;
+    std::string watch_every;
+    std::string watch_prompt;
+    bool watch_only_on_failure = false;
+    std::string watch_cooldown = "5s";
+    int watch_max_turns_auto = 5;
+    int watch_max_triggers = 0;
+    int arg_start = 1;
+    if (argc >= 2 && std::strcmp(argv[1], "watch") == 0) {
+        watch_mode = true;
+        arg_start = 2;
+        if (argc >= 3 && (std::strcmp(argv[2], "--help") == 0 || std::strcmp(argv[2], "-h") == 0)) {
+            print_watch_help();
+            return 0;
+        }
+    }
     bool no_tools = false;
     bool no_mcp = false;
     bool no_feedback = false;
@@ -1223,9 +1306,24 @@ int main(int argc, char** argv) {
         return argv[++i];
     };
 
-    for (int i = 1; i < argc; ++i) {
+    for (int i = arg_start; i < argc; ++i) {
         std::string_view arg(argv[i]);
-        if (arg == "-h" || arg == "--help") {
+        if (watch_mode && (arg == "-h" || arg == "--help")) { print_watch_help(); return 0; }
+        else if (watch_mode && arg == "--file") { watch_file = need_val(i, "--file"); }
+        else if (watch_mode && arg == "--glob") { watch_glob = need_val(i, "--glob"); }
+        else if (watch_mode && arg == "--cmd") { watch_cmd = need_val(i, "--cmd"); }
+        else if (watch_mode && (arg == "--output" || arg == "--pattern")) { watch_output = need_val(i, "--output"); }
+        else if (watch_mode && arg == "--literal") { watch_literal = true; }
+        else if (watch_mode && arg == "--regex") { watch_literal = false; }
+        else if (watch_mode && arg == "--ignore-case") { watch_ignore_case = true; }
+        else if (watch_mode && arg == "--pid") { watch_pid = need_val(i, "--pid"); }
+        else if (watch_mode && arg == "--every") { watch_every = need_val(i, "--every"); }
+        else if (watch_mode && arg == "--prompt") { watch_prompt = need_val(i, "--prompt"); }
+        else if (watch_mode && arg == "--only-on-failure") { watch_only_on_failure = true; }
+        else if (watch_mode && arg == "--cooldown") { watch_cooldown = need_val(i, "--cooldown"); }
+        else if (watch_mode && arg == "--max-turns-auto") { watch_max_turns_auto = std::atoi(need_val(i, "--max-turns-auto")); }
+        else if (watch_mode && arg == "--max-triggers") { watch_max_triggers = std::atoi(need_val(i, "--max-triggers")); }
+        else if (arg == "-h" || arg == "--help") {
             print_usage();
             return 0;
         } else if (arg == "--version") {
@@ -1472,7 +1570,7 @@ int main(int argc, char** argv) {
         }
     }
     perms.set_sandbox_enabled(sandbox);
-    perms.set_non_interactive(!isatty(STDIN_FILENO));
+    perms.set_non_interactive(watch_mode || has_print || !isatty(STDIN_FILENO));
 
     proteus::McpManager mcp(&http, &store, &perms);
     if (auto st = mcp.load_configs(overlay, mcp_cfg_path, strict_mcp); !st.ok()) {
@@ -1549,7 +1647,34 @@ int main(int argc, char** argv) {
                                      enterprise_arg, cli_headers, insecure);
     }
 
-    if (!has_print && !chat_mode && !tui_mode) {
+    if (watch_mode) {
+        int sources = (!watch_file.empty() ? 1 : 0) +
+                      (!watch_cmd.empty() ? 1 : 0) +
+                      (!watch_pid.empty() ? 1 : 0) +
+                      (!watch_every.empty() ? 1 : 0);
+        if (sources != 1) {
+            std::fprintf(stderr, "Error: proteus watch requires exactly one of: --file, --cmd, --pid, --every\n");
+            return 2;
+        }
+        if (proteus::trim(watch_prompt).empty()) {
+            std::fprintf(stderr, "Error: proteus watch requires --prompt \"<template>\"\n");
+            return 2;
+        }
+        auto cd_res = proteus::parse_duration_ms(watch_cooldown);
+        if (!cd_res.ok()) {
+            std::fprintf(stderr, "Error: invalid --cooldown: %s\n", cd_res.error->message.c_str());
+            return 2;
+        }
+        if (!watch_every.empty()) {
+            auto ev_res = proteus::parse_duration_ms(watch_every);
+            if (!ev_res.ok()) {
+                std::fprintf(stderr, "Error: invalid --every: %s\n", ev_res.error->message.c_str());
+                return 2;
+            }
+        }
+    }
+
+    if (!has_print && !chat_mode && !tui_mode && !watch_mode) {
         if (overlay.apparatus_manifest().has_value() &&
             overlay.apparatus_manifest()->default_print &&
             (!positional.empty() || !isatty(STDIN_FILENO))) {
@@ -1814,6 +1939,139 @@ int main(int argc, char** argv) {
         }
         return cbs;
     };
+
+    if (watch_mode) {
+        int sources = (!watch_file.empty() ? 1 : 0) +
+                      (!watch_cmd.empty() ? 1 : 0) +
+                      (!watch_pid.empty() ? 1 : 0) +
+                      (!watch_every.empty() ? 1 : 0);
+        if (sources != 1) {
+            std::fprintf(stderr, "Error: proteus watch requires exactly one of: --file, --cmd, --pid, --every\n");
+            return 2;
+        }
+        if (proteus::trim(watch_prompt).empty()) {
+            std::fprintf(stderr, "Error: proteus watch requires --prompt \"<template>\"\n");
+            return 2;
+        }
+        auto cd_res = proteus::parse_duration_ms(watch_cooldown);
+        if (!cd_res.ok()) {
+            std::fprintf(stderr, "Error: invalid --cooldown: %s\n", cd_res.error->message.c_str());
+            return 2;
+        }
+
+        proteus::WatchLoopOptions wopts;
+        wopts.shell_cmd = watch_cmd;
+        wopts.shell_preset = eff_shell;
+        wopts.use_sandbox = sandbox;
+        wopts.max_auto_turns = std::clamp(watch_max_turns_auto > 0 ? watch_max_turns_auto : 5, 1, 50);
+        wopts.watch_req.workspace_dir = workspace;
+        wopts.watch_req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wopts.watch_req.trigger.prompt_template = watch_prompt;
+        wopts.watch_req.trigger.only_on_failure = watch_only_on_failure;
+        wopts.watch_req.trigger.max_auto_turns = wopts.max_auto_turns;
+        wopts.watch_req.trigger.cooldown_ms = std::clamp<int64_t>(*cd_res.value, 250, 86400000);
+        wopts.watch_req.use_regex = !watch_literal;
+        wopts.watch_req.ignore_case = watch_ignore_case;
+
+        if (!watch_file.empty()) {
+            wopts.watch_req.kind = proteus::WatcherKind::FileChange;
+            wopts.watch_req.target = watch_file;
+            wopts.watch_req.pattern = watch_glob;
+            wopts.watch_req.repeat = true;
+            wopts.watch_req.max_triggers = (watch_max_triggers > 0) ? watch_max_triggers : 50;
+            wopts.watch_req.interval_ms = 500;
+        } else if (!watch_cmd.empty()) {
+            wopts.watch_req.pattern = watch_output;
+            wopts.watch_req.kind = watch_output.empty()
+                                       ? proteus::WatcherKind::ProcessExit
+                                       : proteus::WatcherKind::OutputRegex;
+            if (!watch_output.empty()) {
+                wopts.watch_req.repeat = true;
+                wopts.watch_req.max_triggers = (watch_max_triggers > 0) ? watch_max_triggers : 50;
+            }
+        } else if (!watch_pid.empty()) {
+            wopts.watch_req.kind = proteus::WatcherKind::ProcessExit;
+            wopts.watch_req.target = watch_pid;
+        } else {
+            auto ev_res = proteus::parse_duration_ms(watch_every);
+            if (!ev_res.ok()) {
+                std::fprintf(stderr, "Error: invalid --every: %s\n", ev_res.error->message.c_str());
+                return 2;
+            }
+            wopts.watch_req.kind = proteus::WatcherKind::Timer;
+            wopts.watch_req.delay_ms = *ev_res.value;
+            wopts.watch_req.interval_ms = *ev_res.value;
+            wopts.watch_req.repeat = (watch_max_triggers != 1);
+            wopts.watch_req.max_triggers = (watch_max_triggers > 0) ? watch_max_triggers : 50;
+        }
+
+        g_watch_sig_cancel = 0;
+        std::signal(SIGINT, handle_watch_signal);
+        std::signal(SIGTERM, handle_watch_signal);
+        wopts.should_cancel = []() { return g_watch_sig_cancel != 0; };
+
+        wopts.on_trigger_start = [&](const proteus::BgEvent& ev) {
+            if (jsonl) {
+                std::string line = json_escape_watch_event("watch_trigger", ev);
+                std::fwrite(line.data(), 1, line.size(), stdout);
+                std::fputc('\n', stdout);
+                std::fflush(stdout);
+            } else {
+                std::fprintf(stderr, "\n[watch %s auto %d/%d] %s\n",
+                             ev.trigger_watcher_id.c_str(), ev.trigger_index,
+                             ev.trigger_max, ev.title.c_str());
+                std::fflush(stderr);
+            }
+        };
+        wopts.on_trigger_done = [&](const proteus::BgEvent& ev,
+                                    const proteus::Result<proteus::TurnSummary>& res) {
+            if (jsonl) {
+                std::string line = json_escape_watch_event(
+                    "watch_turn_done", ev, "status", res.ok() ? "ok" : "error");
+                std::fwrite(line.data(), 1, line.size(), stdout);
+                std::fputc('\n', stdout);
+                std::fflush(stdout);
+            } else if (!res.ok()) {
+                std::fprintf(stderr, "[watch %s error] %s\n",
+                             ev.trigger_watcher_id.c_str(), res.error->message.c_str());
+                std::fflush(stderr);
+            } else if (!res.value->final_text.empty()) {
+                std::fputc('\n', stdout);
+                std::fflush(stdout);
+            }
+        };
+
+        auto wres = proteus::run_reactive_watch_loop(agent, bg_tracker, &shell_tasks,
+                                                     wopts, make_callbacks());
+        if (!wres.ok()) {
+            std::fprintf(stderr, "Error: %s\n", wres.error->message.c_str());
+            return 1;
+        }
+        if (jsonl) {
+            yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+            yyjson_mut_val* root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "type", "watch_done");
+            yyjson_mut_obj_add_str(doc, root, "watcher_id", wres.value->watcher_id.c_str());
+            yyjson_mut_obj_add_int(doc, root, "auto_turns", wres.value->auto_turns_executed);
+            yyjson_mut_obj_add_int(doc, root, "errors", wres.value->errors);
+            yyjson_mut_obj_add_bool(doc, root, "cancelled", wres.value->cancelled);
+            size_t len = 0;
+            char* raw = yyjson_mut_write(doc, 0, &len);
+            if (raw) {
+                std::fwrite(raw, 1, len, stdout);
+                std::fputc('\n', stdout);
+                std::fflush(stdout);
+                std::free(raw);
+            }
+            yyjson_mut_doc_free(doc);
+        } else {
+            std::fprintf(stderr, "[watch done] %d auto-turn(s), %d error(s)%s\n",
+                         wres.value->auto_turns_executed, wres.value->errors,
+                         wres.value->cancelled ? " (cancelled)" : "");
+        }
+        return (wres.value->errors > 0 && !wres.value->cancelled) ? 1 : 0;
+    }
 
     if (has_print) {
         if (prompt == "-") prompt = proteus::trim(read_stdin_all());

@@ -1503,8 +1503,8 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         },
         {
             "watch",
-            "Create a local reactive watcher tracked in the background system. Kinds: 'output' (match regex/substring on a background shell or subagent output stream), 'exit' (notify when a tracked task ID or OS PID exits), 'file' (watch a file or directory + optional glob for create/modify/delete changes), or 'timer' (one-shot or recurring interval timer). Watchers emit notifications automatically without polling.",
-            R"JSON({"type":"object","properties":{"kind":{"type":"string","enum":["output","exit","file","timer"],"description":"Watcher type: output, exit, file, or timer"},"target":{"type":"string","description":"Task ID (for output/exit), numeric PID (for exit), or file/dir path (for file)"},"pattern":{"type":"string","description":"Regex/substring pattern (for output) or file glob filter such as **/*.cpp (for file)"},"regex":{"type":"boolean","description":"Treat output pattern as POSIX extended regex (default true)"},"ignore_case":{"type":"boolean","description":"Case-insensitive output matching (default false)"},"from_start":{"type":"boolean","description":"For output watchers, scan already-buffered output from start (default true)"},"delay_ms":{"type":"integer","description":"Initial delay in ms for timer watchers"},"interval_ms":{"type":"integer","description":"Repeat interval in ms (timer) or poll interval in ms (file, default 500)"},"timeout_ms":{"type":"integer","description":"Optional watcher timeout in ms"},"repeat":{"type":"boolean","description":"Keep watching after first trigger up to max_triggers (default false)"},"max_triggers":{"type":"integer","description":"Max trigger count when repeat=true (default 10)"},"label":{"type":"string","description":"Optional short display label"},"notify":{"type":"boolean","description":"Emit reactive notification/wakeup when triggered (default true)"}},"required":["kind"]})JSON",
+            "Create a local reactive watcher tracked in the background system. Kinds: 'output' (match regex/substring on a background shell or subagent output stream), 'exit' (notify when a tracked task ID or OS PID exits), 'file' (watch a file or directory + optional glob for create/modify/delete changes), or 'timer' (one-shot or recurring interval timer). Watchers emit notifications automatically without polling. Optional on_trigger='turn' binds an autonomous follow-up turn (requires explicit permission).",
+            R"JSON({"type":"object","properties":{"kind":{"type":"string","enum":["output","exit","file","timer"],"description":"Watcher type: output, exit, file, or timer"},"target":{"type":"string","description":"Task ID (for output/exit), numeric PID (for exit), or file/dir path (for file)"},"pattern":{"type":"string","description":"Regex/substring pattern (for output) or file glob filter such as **/*.cpp (for file)"},"regex":{"type":"boolean","description":"Treat output pattern as POSIX extended regex (default true)"},"ignore_case":{"type":"boolean","description":"Case-insensitive output matching (default false)"},"from_start":{"type":"boolean","description":"For output watchers, scan already-buffered output from start (default true)"},"delay_ms":{"type":"integer","description":"Initial delay in ms for timer watchers"},"interval_ms":{"type":"integer","description":"Repeat interval in ms (timer) or poll interval in ms (file, default 500)"},"timeout_ms":{"type":"integer","description":"Optional watcher timeout in ms"},"repeat":{"type":"boolean","description":"Keep watching after first trigger up to max_triggers (default false)"},"max_triggers":{"type":"integer","description":"Max trigger count when repeat=true (default 10)"},"label":{"type":"string","description":"Optional short display label"},"notify":{"type":"boolean","description":"Emit reactive notification/wakeup when triggered (default true)"},"on_trigger":{"type":"string","enum":["notify","turn"],"description":"Action on trigger: 'notify' (default passive note) or 'turn' (autonomous follow-up turn)"},"prompt":{"type":"string","description":"Prompt template required when on_trigger='turn' (supports {{event}}, {{target}}, {{summary}}, {{match}}, {{exit_code}}, {{count}})"},"only_on_failure":{"type":"boolean","description":"For exit watchers with on_trigger='turn', only fire on non-zero exit or failure/timeout (default false)"},"max_auto_turns":{"type":"integer","description":"Hard cap on auto-turns for this watcher (default 5, clamped 1..50)"},"cooldown_ms":{"type":"integer","description":"Minimum ms between auto-turns to coalesce bursts (default 5000, min 250)"}},"required":["kind"]})JSON",
         },
         {
             "bg_list",
@@ -1552,9 +1552,18 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
         req.summary = "Fetch URL";
     } else if (tool_name == "watch") {
         std::string wk = json_get_str(root, "kind");
-        std::string tgt = json_get_str(root, "target");
-        req.target = tgt.empty() ? wk : (wk + ":" + tgt);
-        req.summary = "Watch " + req.target;
+        std::string tgt = json_get_str_alias(root, {"target", "task_id", "path", "id"});
+        std::string on_trig = to_lower(trim(json_get_str(root, "on_trigger", "notify")));
+        std::string target_label = tgt.empty() ? wk : (wk + ":" + tgt);
+        if (on_trig == "turn") {
+            req.tool_name = "watch:auto_turn";
+            req.target = target_label;
+            req.summary = "Bind autonomous watcher trigger on " + target_label;
+            req.details = json_get_str(root, "prompt");
+        } else {
+            req.target = target_label;
+            req.summary = "Watch " + req.target;
+        }
     } else if (tool_name == "bg_list" || tool_name == "bg_inspect" ||
                tool_name == "bg_wait" || tool_name == "bg_cancel") {
         req.target = json_get_str_alias(root, {"id", "task_id"});
@@ -2649,6 +2658,27 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                 res = {std::move(to_err), true, "", decision_label};
                 goto done_builtin_tool;
             }
+            std::string on_trig = to_lower(trim(json_get_str(args, "on_trigger", "notify")));
+            if (on_trig == "notify" || on_trig.empty()) {
+                wreq.trigger.action = WatchTriggerAction::NotifyOnly;
+            } else if (on_trig == "turn") {
+                std::string prompt_tpl = json_get_str(args, "prompt");
+                if (trim(prompt_tpl).empty()) {
+                    res = {"Error: watch with on_trigger='turn' requires a non-empty 'prompt' template", true, "", decision_label};
+                    goto done_builtin_tool;
+                }
+                wreq.trigger.action = WatchTriggerAction::WakeTurn;
+                wreq.trigger.prompt_template = std::move(prompt_tpl);
+                wreq.trigger.only_on_failure = json_get_bool(args, "only_on_failure", false);
+                wreq.trigger.max_auto_turns = static_cast<int>(
+                    std::clamp<int64_t>(json_get_i64(args, "max_auto_turns", 5), 1, 50));
+                wreq.trigger.cooldown_ms = std::clamp<int64_t>(
+                    json_get_i64(args, "cooldown_ms", 5000), 250, 86400000);
+                wreq.trigger.pause_on_user_input = json_get_bool(args, "pause_on_user_input", true);
+            } else {
+                res = {"Error: watch 'on_trigger' must be one of: notify, turn", true, "", decision_label};
+                goto done_builtin_tool;
+            }
             auto wid = rt.bg_tracker->add_watcher(wreq);
             if (!wid.ok()) {
                 res = {"Error: " + wid.error->message, true, "", decision_label};
@@ -2656,8 +2686,12 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                 auto snap = rt.bg_tracker->get_snapshot(*wid.value);
                 std::string msg = "Started watcher: " + *wid.value;
                 if (snap.ok()) {
-                    msg += " (" + std::string(watcher_kind_name(snap.value->watcher_kind)) +
-                           " · " + snap.value->title + " · " + snap.value->detail + ")";
+                    msg += " (" + std::string(watcher_kind_name(snap.value->watcher_kind));
+                    if (snap.value->trigger_action == WatchTriggerAction::WakeTurn) {
+                        msg += " · [AUTO " + std::to_string(snap.value->auto_turns_dispatched) + "/" +
+                               std::to_string(snap.value->max_auto_turns) + "]";
+                    }
+                    msg += " · " + snap.value->title + " · " + snap.value->detail + ")";
                 }
                 res = {std::move(msg), false, "", decision_label};
             }

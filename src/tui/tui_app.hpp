@@ -52,6 +52,7 @@ struct TranscriptItem {
     std::string tool_output;
     std::string diff_preview;
     std::string decision_label;
+    std::string badge;
     bool running = false;
     bool is_error = false;
     bool expanded = false;
@@ -113,7 +114,11 @@ public:
     // State inspection & test helpers.
     void sync_from_session();
     void add_notice(std::string text, bool is_error = false);
-    void add_user_item(std::string text, std::vector<std::string> image_labels = {});
+    void add_user_item(std::string text, std::vector<std::string> image_labels = {},
+                       std::string badge = "");
+    bool auto_turns_paused() const { return auto_turns_paused_; }
+    size_t pending_auto_turn_count() const { return pending_auto_turns_.size(); }
+    void poll_reactive_events() { maybe_launch_bg_wakeup(); }
     void attach_image(ImageAttachment img);
     size_t pending_image_count() const { return pending_images_.size(); }
     void add_assistant_item(std::string text, std::string reasoning = "");
@@ -254,7 +259,8 @@ private:
     McpElicitationResponse request_elicitation_blocking(const McpElicitationRequest& req);
 
     // Worker lifecycle
-    void start_turn_worker(std::string prompt, std::vector<ImageAttachment> images = {});
+    void start_turn_worker(std::string prompt, std::vector<ImageAttachment> images = {},
+                           std::string user_badge = "");
     void start_compact_worker(std::string focus);
     void start_mcp_auth_worker(std::string server_name);
     void join_worker();
@@ -407,6 +413,22 @@ private:
     };
     std::deque<QueuedPrompt> queued_messages_;
     bool steer_requested_ = false;
+
+    // Reactive watcher-to-turn queue & kill-switch
+    struct PendingAutoTurn {
+        std::string prompt;
+        std::string watcher_id;
+        int trigger_index = 0;
+        int trigger_max = 0;
+        std::string title;
+        bool pause_on_user_input = true;
+    };
+    static constexpr size_t kMaxPendingAutoTurns = 3;
+    std::deque<PendingAutoTurn> pending_auto_turns_;
+    bool auto_turns_paused_ = false;
+    std::string active_auto_turn_watcher_id_;
+    bool has_active_auto_watcher() const;
+    void enqueue_auto_turn_event(const BgEvent& ev);
 
     // Inline approval dock state (replaces centered permission modal)
     bool perm_dock_active_ = false;
