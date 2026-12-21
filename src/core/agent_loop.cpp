@@ -949,6 +949,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     session_cache_read_tokens_ = 0;
     last_context_tokens_ = 0;
     next_prune_at_tokens_ = 0;
+    last_turn_cache_miss_ = false;
 
     if (!spill_dir_.empty()) {
         remove_spill_dir(spill_dir_);
@@ -1250,7 +1251,10 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         creq.force_agent_initiator = true;
         creq.system_prompt = sreq.system_prompt;
         creq.max_tokens = sreq.max_tokens > 0 ? sreq.max_tokens : 1024;
-        creq.messages.push_back(Message{Role::User, sreq.user_prompt_preview, {}, {}});
+        Message sampling_msg;
+        sampling_msg.role = Role::User;
+        sampling_msg.text = sreq.user_prompt_preview;
+        creq.messages.push_back(std::move(sampling_msg));
 
         std::string text;
         std::string stop = "endTurn";
@@ -1339,6 +1343,7 @@ std::string AgentLoop::build_effective_system_prompt() const {
     if (cfg_.provider == ProviderKind::Gemini && cfg_.enable_tools) {
         sys += "\n\n## Execution Discipline\n"
                "- Issue independent `read`, `glob`, `grep`, or `subagent` calls in parallel in a single turn.\n"
+               "- On large files (>400 lines), use `read(outline=true)`, `read(symbol=\"...\")`, or `grep` to locate the target section before reading raw line ranges.\n"
                "- Keep `edit` targets exact and concise; split large file edits into focused `edits[]` hunks.\n"
                "- Complete all requested steps and verify with build/tests before concluding; do not stop after only outlining a plan.\n"
                "- Ground every claim about files, symbols, or command output in actual tool results.\n";
@@ -2692,7 +2697,10 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
         creq.max_tokens = 4096;
         std::string prompt = "Conversation to compact:\n" + transcript;
         if (!extra_instructions.empty()) prompt += "\nExtra focus: " + extra_instructions;
-        creq.messages.push_back(Message{Role::User, std::move(prompt), {}, {}});
+        Message compact_msg;
+        compact_msg.role = Role::User;
+        compact_msg.text = std::move(prompt);
+        creq.messages.push_back(std::move(compact_msg));
         creq.should_cancel = should_cancel;
 
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
@@ -2749,6 +2757,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     turns_since_last_fold_ = 0;
     next_prune_at_tokens_ = 0;
     last_context_tokens_ = 0;
+    last_turn_cache_miss_ = false;
 
     out.messages_after = messages_.size();
     out.summary_text = std::move(summary_text);
@@ -3017,9 +3026,12 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     std::string effective_prompt = user_prompt;
     if (hooks_) {
+        Message hook_prompt_msg;
+        hook_prompt_msg.role = Role::User;
+        hook_prompt_msg.text = effective_prompt;
         std::string payload = make_hook_payload(
             session_id_, "prompt",
-            "{\"prompt\":" + serialize_message_json(Message{Role::User, effective_prompt, {}, {}}) + "}",
+            "{\"prompt\":" + serialize_message_json(hook_prompt_msg) + "}",
             "", false, "", cfg_.workspace_dir, false, effective_prompt);
         auto ho = hooks_->fire(HookEvent::PrePrompt, payload, "PrePrompt");
         if (ho.action == HookAction::Deny) {
@@ -3177,16 +3189,45 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         if (cfg_.enable_feedback) {
             int64_t now_s = unix_now_sec();
-            bool cache_cold = (last_request_sec_ > 0 && (now_s - last_request_sec_) > 300);
-            // Cap folding thresholds so 1M-window models (e.g. Gemini) still prune stale blobs
-            // instead of ballooning past 200k+ tokens/turn before folding ever triggers.
-            int64_t fold_min = std::clamp<int64_t>(cfg_.context_window * 60 / 100, 60000, 100000);
-            int64_t step_tok = std::clamp<int64_t>(cfg_.context_window * 20 / 100, 20000, 40000);
-            auto fr = fold_aged_tool_results(messages_, cache_cold, turns_since_last_fold_,
-                                             total_requests_, /*keep_recent=*/12, fold_min,
-                                             spill_dir_, &next_prune_at_tokens_, step_tok);
+            // Gemini implicit caches often evict after ~105-180s of idle time (e.g., slow builds
+            // or review waits). Treat both elapsed idle time and an observed cache miss on the
+            // previous turn as cold so folding happens while free instead of busting warm caches.
+            int64_t cold_ttl_sec = (cfg_.provider == ProviderKind::Gemini) ? 105 : 300;
+            bool cache_cold = (last_request_sec_ > 0 && (now_s - last_request_sec_) > cold_ttl_sec) ||
+                              last_turn_cache_miss_;
+            // On 1M-window Gemini (20:1 cached discount), folding warm prefixes at 100k-160k
+            // almost always costs more in cache-miss penalties than keeping them cached. Use a
+            // high warm threshold while warm, and fold opportunistically at 60k when already cold.
+            int64_t warm_fold_min = (cfg_.provider == ProviderKind::Gemini && cfg_.context_window >= 500000)
+                                        ? 360000
+                                        : std::clamp<int64_t>(cfg_.context_window * 60 / 100, 80000, 180000);
+            int64_t warm_step_tok = (cfg_.provider == ProviderKind::Gemini && cfg_.context_window >= 500000)
+                                        ? 120000
+                                        : std::clamp<int64_t>(cfg_.context_window * 20 / 100, 30000, 60000);
+            FoldResult fr;
+            if (cache_cold) {
+                int64_t cold_fold_min = std::min<int64_t>(60000, warm_fold_min);
+                fr = fold_aged_tool_results(messages_, /*cache_cold=*/true, turns_since_last_fold_,
+                                            total_requests_, /*keep_recent=*/12, cold_fold_min,
+                                            spill_dir_, nullptr, warm_step_tok);
+                if (fr.folded_count > 0) {
+                    int64_t post_est = estimate_messages_tokens(messages_);
+                    next_prune_at_tokens_ = std::max(warm_fold_min, post_est + warm_step_tok);
+                }
+            } else {
+                if (next_prune_at_tokens_ < warm_fold_min) next_prune_at_tokens_ = warm_fold_min;
+                fr = fold_aged_tool_results(messages_, /*cache_cold=*/false, turns_since_last_fold_,
+                                            total_requests_, /*keep_recent=*/12, warm_fold_min,
+                                            spill_dir_, &next_prune_at_tokens_, warm_step_tok);
+            }
             if (fr.folded_count > 0) {
                 turns_since_last_fold_ = 0;
+                for (const auto& rp : fr.folded_read_paths) {
+                    std::string abs_rp = resolve_workspace_path(cfg_.workspace_dir, rp);
+                    read_ledger_.forget_ranges(abs_rp);
+                    std::string norm_rp = normalize_slashes(abs_rp);
+                    if (norm_rp != abs_rp) read_ledger_.forget_ranges(norm_rp);
+                }
                 if (last_context_tokens_ > 0 && fr.tokens_saved > 0) {
                     last_context_tokens_ =
                         std::max<int64_t>(0, last_context_tokens_ - fr.tokens_saved);
@@ -3324,6 +3365,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (turn_in > 0) {
             last_context_tokens_ = turn_in;
             summary.last_context_tokens = turn_in;
+            if (turn_in >= 20000) {
+                last_turn_cache_miss_ = (turn_cache_read * 4 < turn_in);
+            } else {
+                last_turn_cache_miss_ = false;
+            }
         } else {
             summary.last_context_tokens =
                 std::max(last_context_tokens_, estimate_context_tokens(sys_prompt, messages_));

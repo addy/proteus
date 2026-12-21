@@ -259,6 +259,7 @@ private:
     int64_t session_cache_read_tokens_ = 0;
     int64_t last_context_tokens_ = 0;
     int64_t next_prune_at_tokens_ = 0;
+    bool last_turn_cache_miss_ = false;
 };
 
 struct WatchLoopOptions {

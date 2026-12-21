@@ -1557,11 +1557,11 @@ void TuiApp::drain_ui_events() {
                         for (const auto& m : ev.models) {
                             bool active = (m == cur_model);
                             if (active) saw_cur = true;
-                            opts.push_back(PickerOption{m, m, active ? "current" : "", active});
+                            opts.push_back(PickerOption{m, m, active ? "current" : "", active, ""});
                         }
                         if (!cur_model.empty() && !saw_cur) {
                             opts.insert(opts.begin(),
-                                        PickerOption{cur_model, cur_model, "current", true});
+                                        PickerOption{cur_model, cur_model, "current", true, ""});
                         }
                         if (!opts.empty()) {
                             picker_options_ = std::move(opts);
@@ -1727,7 +1727,7 @@ void TuiApp::open_model_picker() {
 
     std::string cur_model = ctx_.agent ? ctx_.agent->config().model : "";
     if (!cur_model.empty()) {
-        picker_options_.push_back(PickerOption{cur_model, cur_model, "current", true});
+        picker_options_.push_back(PickerOption{cur_model, cur_model, "current", true, ""});
     }
 
     if (ctx_.http && ctx_.agent && ctx_.overlay) {
@@ -1779,7 +1779,7 @@ void TuiApp::open_provider_picker() {
                 bool active = (canonical_provider_name(name) == canonical_provider_name(cur_prov));
                 if (active) picker_selected_ = static_cast<int>(picker_options_.size());
                 picker_options_.push_back(PickerOption{
-                    name, name, p.model.empty() ? p.base_url : p.model, active});
+                    name, name, p.model.empty() ? p.base_url : p.model, active, ""});
             }
         }
     }
@@ -1807,7 +1807,7 @@ void TuiApp::open_effort_picker() {
     for (const auto& c : choices) {
         bool active = (cur.empty() && std::string(c.id) == "default") || (cur == c.id);
         if (active) picker_selected_ = static_cast<int>(picker_options_.size());
-        picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active});
+        picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active, ""});
     }
 }
 
@@ -1830,7 +1830,7 @@ void TuiApp::open_mode_picker() {
     for (const auto& c : choices) {
         bool active = (cur == c.mode);
         if (active) picker_selected_ = static_cast<int>(picker_options_.size());
-        picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active});
+        picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active, ""});
     }
 }
 

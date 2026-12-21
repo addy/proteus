@@ -1465,8 +1465,8 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         },
         {
             "edit",
-            "Replace an exact target string in an existing file, or apply an atomic batch of non-overlapping edits via 'edits: [{target, replacement}]'. Preserves CRLF line endings.",
-            R"JSON({"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"target":{"type":"string","description":"Exact text to replace (single-hunk mode)"},"replacement":{"type":"string","description":"Replacement text (single-hunk mode)"},"replace_all":{"type":"boolean","description":"Replace every occurrence in single-hunk mode (default false)"},"edits":{"type":"array","description":"Atomic batch of non-overlapping edits validated together against the original file","items":{"type":"object","properties":{"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"}},"required":["target","replacement"]}}},"required":["path"]})JSON",
+            "Replace an exact target string in an existing file, or apply an atomic batch of non-overlapping edits via 'edits: [{target, replacement, replace_all?}]'. Preserves CRLF line endings.",
+            R"JSON({"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"target":{"type":"string","description":"Exact text to replace (single-hunk mode)"},"replacement":{"type":"string","description":"Replacement text (single-hunk mode)"},"replace_all":{"type":"boolean","description":"Replace every occurrence (default false)"},"edits":{"type":"array","description":"Atomic batch of non-overlapping edits validated together against the original file","items":{"type":"object","properties":{"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence of this hunk (default false)"}},"required":["target","replacement"]}}},"required":["path"]})JSON",
         },
         {
             "glob",
@@ -1904,6 +1904,34 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         size_t n = yyjson_arr_size(edits_val);
         planned.reserve(n);
 
+        auto format_dup_locations = [&](std::string_view needle) -> std::string {
+            size_t occ = 0;
+            size_t pos = 0;
+            std::vector<size_t> line_nums;
+            size_t cur_line = 1;
+            size_t scan_pos = 0;
+            while (true) {
+                size_t f = orig_lf.find(needle, pos);
+                if (f == std::string::npos) break;
+                ++occ;
+                if (line_nums.size() < 5) {
+                    while (scan_pos < f) {
+                        if (orig_lf[scan_pos] == '\n') ++cur_line;
+                        ++scan_pos;
+                    }
+                    line_nums.push_back(cur_line);
+                }
+                pos = f + std::max<size_t>(1, needle.size());
+            }
+            std::string s = std::to_string(occ) + " occurrences at lines ";
+            for (size_t li = 0; li < line_nums.size(); ++li) {
+                if (li > 0) s += ", ";
+                s += std::to_string(line_nums[li]);
+            }
+            if (occ > line_nums.size()) s += ", ...";
+            return s;
+        };
+
         for (size_t i = 0; i < n; ++i) {
             yyjson_val* item = yyjson_arr_get(edits_val, i);
             std::string prefix = "edits[" + std::to_string(i) + "]: ";
@@ -1917,6 +1945,7 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
                 json_has_str_alias(item, {"replacement", "new_string", "newText", "new_str", "new"});
             std::string r_raw =
                 json_get_str_alias(item, {"replacement", "new_string", "newText", "new_str", "new"});
+            bool item_replace_all = json_get_bool(item, "replace_all", replace_all);
             if (t_raw.empty()) {
                 errors.push_back(prefix + "'target' must be non-empty");
                 continue;
@@ -1943,18 +1972,18 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
                 errors.push_back(std::move(msg));
                 continue;
             }
-            if (orig_lf.find(t_lf, first + 1) != std::string::npos) {
-                size_t occ = 0;
-                size_t pos = 0;
-                while (true) {
-                    size_t f = orig_lf.find(t_lf, pos);
-                    if (f == std::string::npos) break;
-                    ++occ;
-                    pos = f + 1;
+            if (item_replace_all) {
+                size_t pos = first;
+                while (pos != std::string::npos) {
+                    planned.push_back(PlannedEdit{i, pos, pos + t_lf.size(), r_lf});
+                    pos = orig_lf.find(t_lf, pos + t_lf.size());
                 }
+                continue;
+            }
+            if (orig_lf.find(t_lf, first + 1) != std::string::npos) {
                 errors.push_back(prefix + "target string appears multiple times (" +
-                                 std::to_string(occ) + " occurrences) in " + raw_path +
-                                 "; provide more surrounding context");
+                                 format_dup_locations(t_lf) + ") in " + raw_path +
+                                 "; provide more surrounding context or set replace_all=true");
                 continue;
             }
             planned.push_back(PlannedEdit{i, first, first + t_lf.size(), std::move(r_lf)});
@@ -2031,14 +2060,30 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
             if (orig_lf.find(target_lf, first + 1) != std::string::npos) {
                 size_t occ = 0;
                 size_t pos = 0;
+                std::vector<size_t> line_nums;
+                size_t cur_line = 1;
+                size_t scan_pos = 0;
                 while (true) {
                     size_t f = orig_lf.find(target_lf, pos);
                     if (f == std::string::npos) break;
                     ++occ;
-                    pos = f + 1;
+                    if (line_nums.size() < 5) {
+                        while (scan_pos < f) {
+                            if (orig_lf[scan_pos] == '\n') ++cur_line;
+                            ++scan_pos;
+                        }
+                        line_nums.push_back(cur_line);
+                    }
+                    pos = f + std::max<size_t>(1, target_lf.size());
                 }
-                return {"Error: target string appears multiple times (" + std::to_string(occ) +
-                            " occurrences) in " + raw_path +
+                std::string locs = std::to_string(occ) + " occurrences at lines ";
+                for (size_t li = 0; li < line_nums.size(); ++li) {
+                    if (li > 0) locs += ", ";
+                    locs += std::to_string(line_nums[li]);
+                }
+                if (occ > line_nums.size()) locs += ", ...";
+                return {"Error: target string appears multiple times (" + locs +
+                            ") in " + raw_path +
                             "; provide more surrounding context or set replace_all=true. No edit was applied; the file is unchanged.",
                         true, "", "allow"};
             }
@@ -2507,7 +2552,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                                    uint64_t raw_file_size,
                                    bool raw_truncated) -> ToolExecutionResult {
         std::string cleaned = clean_terminal_output(raw_output);
-        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 32768);
+        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 14336);
         if (raw_truncated && !raw_log_path.empty() &&
             shaped.find(raw_log_path) == std::string::npos) {
             shaped += "\n(full raw output: " + raw_log_path + ", " +

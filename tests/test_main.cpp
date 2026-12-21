@@ -275,7 +275,12 @@ void test_sse_and_provider_adapters() {
     // Verify tool schemas serialize across all 4 providers
     proteus::CompletionRequest creq;
     creq.model = "test-model";
-    creq.messages.push_back(proteus::Message{proteus::Role::User, "hi", {}, {}});
+    {
+        proteus::Message um;
+        um.role = proteus::Role::User;
+        um.text = "hi";
+        creq.messages.push_back(std::move(um));
+    }
     creq.tools = proteus::builtin_tool_specs();
     for (auto pk : {proteus::ProviderKind::Anthropic, proteus::ProviderKind::OpenAIChat,
                     proteus::ProviderKind::OpenAIResponses, proteus::ProviderKind::Gemini}) {
@@ -438,7 +443,11 @@ void test_builtin_tools_and_shell() {
     perms.load_defaults(ws);
     perms.set_yolo(true);
     proteus::ShellTaskManager tasks;
-    proteus::ToolRuntime rt{ws, nullptr, nullptr, &perms, nullptr, &tasks, "ses_test"};
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = ws;
+    rt.permissions = &perms;
+    rt.shell_tasks = &tasks;
+    rt.session_id = "ses_test";
 
     // write
     auto w = proteus::execute_builtin_tool(
@@ -705,10 +714,16 @@ void test_mcp_streamable_http_and_oauth21_dcr() {
     // Simulate user browser visiting authorize URL -> hitting loopback callback!
     mcp.oauth().set_authorize_handler([&http](const std::string& auth_url) {
         std::thread([&http, auth_url]() {
-            proteus::HttpRequest r1{"GET", auth_url, {}, "", 5000, false};
+            proteus::HttpRequest r1;
+            r1.method = "GET";
+            r1.url = auth_url;
+            r1.timeout_ms = 5000;
             auto resp1 = http.request(r1);
             if (resp1.ok() && resp1.value->meta.status_code == 200) {
-                proteus::HttpRequest r2{"GET", proteus::trim(resp1.value->body), {}, "", 5000, false};
+                proteus::HttpRequest r2;
+                r2.method = "GET";
+                r2.url = proteus::trim(resp1.value->body);
+                r2.timeout_ms = 5000;
                 (void)http.request(r2);
             }
         }).detach();
@@ -1186,7 +1201,11 @@ void test_pack_subcommand_roundtrip() {
     proteus::PermissionEngine perms;
     perms.set_yolo(true);
     proteus::ShellTaskManager tasks;
-    proteus::ToolRuntime rt{dir, nullptr, nullptr, &perms, nullptr, &tasks, "ses_pack"};
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = dir;
+    rt.permissions = &perms;
+    rt.shell_tasks = &tasks;
+    rt.session_id = "ses_pack";
 
     std::string run_cmd;
 #ifdef __COSMOPOLITAN__
@@ -1704,7 +1723,12 @@ void test_bedrock_sigv4_and_copilot_wirings() {
         creq.base_url = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
         creq.model = "openai.gpt-6.3-astra";
         creq.extra_headers["OpenAI-Project"] = "proj_test123";
-        creq.messages.push_back(proteus::Message{proteus::Role::User, "hello", {}, {}});
+        {
+            proteus::Message um;
+            um.role = proteus::Role::User;
+            um.text = "hello";
+            creq.messages.push_back(std::move(um));
+        }
 
         auto hreq = proteus::build_provider_http_request(creq);
         EXPECT_TRUE(hreq.ok());
@@ -1755,7 +1779,12 @@ void test_bedrock_sigv4_and_copilot_wirings() {
         creq.model = "gpt-6.1-sol";
         creq.omit_v1_prefix = true;
         creq.add_copilot_headers = true;
-        creq.messages.push_back(proteus::Message{proteus::Role::User, "hi", {}, {}});
+        {
+            proteus::Message um;
+            um.role = proteus::Role::User;
+            um.text = "hi";
+            creq.messages.push_back(std::move(um));
+        }
 
         auto r1 = proteus::build_provider_http_request(creq);
         EXPECT_TRUE(r1.ok());
@@ -1769,7 +1798,12 @@ void test_bedrock_sigv4_and_copilot_wirings() {
         EXPECT_EQ(int_id, std::string("vscode-chat"));
 
         // Follow-up after tool result should switch X-Initiator to "agent"
-        creq.messages.push_back(proteus::Message{proteus::Role::Tool, "", {}, {{"c1", "read", "ok", false}}});
+        {
+            proteus::Message tm;
+            tm.role = proteus::Role::Tool;
+            tm.tool_results.push_back({"c1", "read", "ok", false});
+            creq.messages.push_back(std::move(tm));
+        }
         auto r2 = proteus::build_provider_http_request(creq);
         EXPECT_TRUE(r2.ok());
         std::string init2;
@@ -1971,7 +2005,12 @@ void test_caching_retries_effort_and_reasoning() {
         creq.base_url = "http://127.0.0.1:" + std::to_string(port);
         creq.model = "mock";
         creq.max_retries = 2;
-        creq.messages.push_back(proteus::Message{proteus::Role::User, "ping", {}, {}});
+        {
+            proteus::Message um;
+            um.role = proteus::Role::User;
+            um.text = "ping";
+            creq.messages.push_back(std::move(um));
+        }
 
         std::string got;
         auto st = proteus::stream_completion(http, creq, [&](const proteus::StreamEvent& ev) {
@@ -2814,7 +2853,11 @@ void test_pleroma_hooks_sessions_effort_and_strict_mcp() {
         const char* prev_shell = std::getenv("SHELL");
         std::string saved_shell = prev_shell ? prev_shell : "";
         setenv("SHELL", "/opt/homebrew/bin/fish", 1);
-        proteus::ToolRuntime rt{dir, nullptr, nullptr, &perms, nullptr, &shell_tasks, "ses_sh"};
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = dir;
+        rt.permissions = &perms;
+        rt.shell_tasks = &shell_tasks;
+        rt.session_id = "ses_sh";
         auto sh = proteus::execute_builtin_tool(
             rt, "shell",
             R"JSON({"command":"for x in a b; do echo \"item:$x\"; done"})JSON");
@@ -3368,7 +3411,7 @@ void test_step_gated_pruning_and_auto_compact() {
         // to keep the paired Assistant(tool_calls) + Role::Tool together!
         proteus::Message tc_a;
         tc_a.role = proteus::Role::Assistant;
-        tc_a.tool_calls.push_back({"call_pair_1", "read", R"({"path":"a.txt"})"});
+        tc_a.tool_calls.push_back({"call_pair_1", "read", R"({"path":"a.txt"})", ""});
         append(tc_a);
 
         proteus::Message tr_a;
@@ -3378,7 +3421,7 @@ void test_step_gated_pruning_and_auto_compact() {
 
         proteus::Message tc_b;
         tc_b.role = proteus::Role::Assistant;
-        tc_b.tool_calls.push_back({"call_pair_2", "read", R"({"path":"b.txt"})"});
+        tc_b.tool_calls.push_back({"call_pair_2", "read", R"({"path":"b.txt"})", ""});
         append(tc_b);
 
         proteus::Message tr_b;
@@ -9823,7 +9866,12 @@ void test_copilot_perf_and_concurrency_optimizations() {
         req.omit_v1_prefix = true;
         req.add_copilot_headers = true;
         req.max_tokens = 16384;
-        req.messages.push_back(proteus::Message{proteus::Role::User, "hello", {}, {}});
+        {
+            proteus::Message um;
+            um.role = proteus::Role::User;
+            um.text = "hello";
+            req.messages.push_back(std::move(um));
+        }
 
         auto h_user = proteus::build_provider_http_request(req);
         EXPECT_TRUE(h_user.ok());
@@ -10106,6 +10154,117 @@ void test_copilot_perf_and_concurrency_optimizations() {
     }
 }
 
+void test_cache_friendly_folding_compiler_clean_and_edit_diags() {
+    std::string ws = make_temp_dir("proteus_perf_fixes");
+    EXPECT_TRUE(!ws.empty());
+    std::string spill_dir = ws + "/spill";
+
+    // 1. Folding read results records folded_read_paths, avoids redundant pruned_*.log spill,
+    //    and ReadLedger::forget_ranges() eliminates false "already in context" dedups while
+    //    keeping check_write_allowed() intact.
+    std::string sample_path = ws + "/sample.cpp";
+    std::string sample_body;
+    for (int i = 1; i <= 260; ++i) {
+        sample_body += "int fn_" + std::to_string(i) + "() { return " + std::to_string(i) + "; } // padding line text\n";
+    }
+    write_file_str(sample_path, sample_body);
+
+    proteus::ReadLedger ledger;
+    proteus::PermissionEngine perms;
+    perms.load_defaults(ws);
+    perms.set_yolo(true);
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = ws;
+    rt.permissions = &perms;
+    rt.read_ledger = &ledger;
+    rt.spill_dir = spill_dir;
+    rt.session_tag = "abcd1234";
+    rt.enable_feedback = true;
+
+    auto r1 = proteus::execute_builtin_tool(rt, "read", R"({"path":"sample.cpp"})");
+    EXPECT_TRUE(!r1.is_error);
+    EXPECT_TRUE(r1.output.find("fn_1()") != std::string::npos);
+
+    // Confirm dedup triggers while still in context
+    auto r_dedup = proteus::execute_builtin_tool(rt, "read", R"({"path":"sample.cpp"})");
+    EXPECT_TRUE(!r_dedup.is_error);
+    EXPECT_TRUE(r_dedup.output.find("already in context") != std::string::npos);
+
+    // Simulate aged conversation where the read result gets folded
+    std::vector<proteus::Message> msgs;
+    {
+        proteus::Message am;
+        am.role = proteus::Role::Assistant;
+        am.tool_calls.push_back({"tc_read_1", "read", R"({"path":"sample.cpp"})", ""});
+        msgs.push_back(std::move(am));
+        proteus::Message tm;
+        tm.role = proteus::Role::Tool;
+        tm.tool_results.push_back({"tc_read_1", "read", r1.output, false});
+        msgs.push_back(std::move(tm));
+    }
+    for (int i = 0; i < 6; ++i) {
+        proteus::Message tm;
+        tm.role = proteus::Role::Tool;
+        tm.tool_results.push_back({"tc_pad_" + std::to_string(i), "shell", "ok", false});
+        msgs.push_back(std::move(tm));
+    }
+    auto fr = proteus::fold_aged_tool_results(msgs, /*cache_cold=*/true, 0, 10,
+                                              /*keep_recent=*/4, /*min_context_tokens=*/1000,
+                                              spill_dir, nullptr, 10000);
+    EXPECT_EQ(fr.folded_count, static_cast<size_t>(1));
+    EXPECT_EQ(fr.folded_read_paths.size(), static_cast<size_t>(1));
+    EXPECT_EQ(fr.folded_read_paths[0], std::string("sample.cpp"));
+    EXPECT_TRUE(msgs[1].tool_results[0].content.find("Folded earlier read result for sample.cpp") !=
+                std::string::npos);
+    EXPECT_TRUE(msgs[1].tool_results[0].content.find("pruned_") == std::string::npos);
+
+    // Notify ReadLedger of folded ranges -> next read returns real content immediately
+    ledger.forget_ranges(sample_path);
+    EXPECT_TRUE(ledger.check_write_allowed(sample_path).ok());  // write safety still intact
+    auto r_after = proteus::execute_builtin_tool(rt, "read", R"({"path":"sample.cpp"})");
+    EXPECT_TRUE(!r_after.is_error);
+    EXPECT_TRUE(r_after.output.find("fn_1()") != std::string::npos);
+    EXPECT_TRUE(r_after.output.find("already in context") == std::string::npos);
+
+    // 2. clean_terminal_output collapses runs of 3+ verbose compiler invocations while preserving
+    //    compiler diagnostics and test summary lines.
+    std::string build_log;
+    for (int i = 0; i < 16; ++i) {
+        build_log +=
+            "third_party/cosmocc/bin/x86_64-unknown-cosmo-c++ -mcosmo -std=gnu++20 "
+            "-fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Isrc "
+            "-Ithird_party/yyjson/src -Ithird_party/sqlite -Ithird_party/quickjs "
+            "-c src/mod_" + std::to_string(i) + ".cpp -o build/obj/mod_" + std::to_string(i) + ".o\n";
+    }
+    build_log += "src/mod_7.cpp:42:10: error: undeclared identifier 'oops'\n";
+    build_log += "Summary: 46 passed, 1 failed\n";
+    std::string cleaned_build = proteus::clean_terminal_output(build_log);
+    EXPECT_TRUE(cleaned_build.size() < build_log.size() / 2);
+    EXPECT_TRUE(cleaned_build.find("[collapsed 14 compiler command lines]") != std::string::npos);
+    EXPECT_TRUE(cleaned_build.find("undeclared identifier 'oops'") != std::string::npos);
+    EXPECT_TRUE(cleaned_build.find("Summary: 46 passed, 1 failed") != std::string::npos);
+
+    // 3. edit reports exact occurrence line numbers on duplicates and supports replace_all in edits[]
+    std::string dup_path = ws + "/dup.txt";
+    write_file_str(dup_path, "line1\nTOKEN\nline3\nTOKEN\nline5\nTOKEN\n");
+
+    auto e_single = proteus::execute_builtin_tool(
+        rt, "edit", R"({"path":"dup.txt","target":"TOKEN","replacement":"REPL"})");
+    EXPECT_TRUE(e_single.is_error);
+    EXPECT_TRUE(e_single.output.find("3 occurrences at lines 2, 4, 6") != std::string::npos);
+
+    auto e_batch_err = proteus::execute_builtin_tool(
+        rt, "edit", R"({"path":"dup.txt","edits":[{"target":"TOKEN","replacement":"REPL"}]})");
+    EXPECT_TRUE(e_batch_err.is_error);
+    EXPECT_TRUE(e_batch_err.output.find("3 occurrences at lines 2, 4, 6") != std::string::npos);
+
+    auto e_batch_ok = proteus::execute_builtin_tool(
+        rt, "edit",
+        R"({"path":"dup.txt","edits":[{"target":"TOKEN","replacement":"REPL","replace_all":true},{"target":"line1","replacement":"HEADER"}]})");
+    EXPECT_TRUE(!e_batch_ok.is_error);
+    EXPECT_EQ(read_file_str(dup_path), std::string("HEADER\nREPL\nline3\nREPL\nline5\nREPL\n"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10173,6 +10332,8 @@ int main(int argc, char** argv) {
     run_test("replay_and_dry_run", test_replay_and_dry_run);
     run_test("copilot_perf_and_concurrency_optimizations",
              test_copilot_perf_and_concurrency_optimizations);
+    run_test("cache_friendly_folding_compiler_clean_and_edit_diags",
+             test_cache_friendly_folding_compiler_clean_and_edit_diags);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

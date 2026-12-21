@@ -456,6 +456,74 @@ std::string clean_terminal_output(std::string_view raw) {
         }
         pos = next;
     }
+
+    // 3. Collapse consecutive runs of 3+ verbose compiler/linker invocation echo lines
+    // (preserving any line containing error/warning/PASS/FAIL diagnostics).
+    auto is_verbose_compile_echo = [](std::string_view ln) -> bool {
+        if (ln.size() < 160) return false;
+        std::string low = to_lower(ln);
+        if (low.find("error:") != std::string::npos ||
+            low.find("warning:") != std::string::npos ||
+            low.find("fatal:") != std::string::npos ||
+            low.find("undefined reference") != std::string::npos ||
+            low.find("pass ") != std::string::npos ||
+            low.find("fail") != std::string::npos) {
+            return false;
+        }
+        bool has_compiler =
+            low.find("cosmoc") != std::string::npos ||
+            low.find("clang") != std::string::npos ||
+            low.find("gcc") != std::string::npos ||
+            low.find("g++") != std::string::npos ||
+            low.find("cc ") != std::string::npos ||
+            low.find("c++ ") != std::string::npos ||
+            low.find("rustc ") != std::string::npos;
+        bool has_flags =
+            (ln.find(" -c ") != std::string_view::npos ||
+             ln.find(" -o ") != std::string_view::npos ||
+             ln.find(" -I") != std::string_view::npos ||
+             ln.find("-std=") != std::string_view::npos);
+        return has_compiler && has_flags;
+    };
+
+    if (out.size() > 2048) {
+        auto lines = split_lines_sv(out);
+        bool any_collapsed = false;
+        std::string compact;
+        compact.reserve(out.size());
+        size_t i = 0;
+        while (i < lines.size()) {
+            if (is_verbose_compile_echo(lines[i])) {
+                size_t j = i + 1;
+                while (j < lines.size() && is_verbose_compile_echo(lines[j])) ++j;
+                size_t run = j - i;
+                if (run >= 3) {
+                    any_collapsed = true;
+                    std::string_view first = lines[i];
+                    if (first.size() > 200) first = first.substr(0, 200);
+                    compact.append(first);
+                    if (lines[i].size() > 200) compact += "...";
+                    compact += "\n... [collapsed " + std::to_string(run - 2) +
+                               " compiler command lines] ...\n";
+                    std::string_view last = lines[j - 1];
+                    if (last.size() > 200) last = last.substr(0, 200);
+                    compact.append(last);
+                    if (lines[j - 1].size() > 200) compact += "...";
+                    compact.push_back('\n');
+                    i = j;
+                    continue;
+                }
+            }
+            compact.append(lines[i]);
+            if (i + 1 < lines.size() || (!out.empty() && out.back() == '\n')) {
+                compact.push_back('\n');
+            }
+            ++i;
+        }
+        if (any_collapsed && compact.size() < out.size()) {
+            out = std::move(compact);
+        }
+    }
     return out;
 }
 
@@ -768,6 +836,30 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     if (tool_msg_indices.size() <= keep_recent) return res;
     size_t cutoff_msg = tool_msg_indices[tool_msg_indices.size() - keep_recent];
 
+    // Map read tool_call_id -> raw path so folded read results can reference the source
+    // file directly (avoiding duplicate double-numbered pruned_*.log spills) and notify ReadLedger.
+    std::map<std::string, std::string> read_call_paths;
+    for (size_t mi = 0; mi < cutoff_msg; ++mi) {
+        if (messages[mi].role != Role::Assistant) continue;
+        for (const auto& tc : messages[mi].tool_calls) {
+            if (tc.name != "read" || tc.id.empty() || tc.args_json.empty()) continue;
+            yyjson_doc* adoc = yyjson_read(tc.args_json.c_str(), tc.args_json.size(), 0);
+            if (!adoc) continue;
+            yyjson_val* aroot = yyjson_doc_get_root(adoc);
+            if (yyjson_is_obj(aroot)) {
+                for (const char* k : {"path", "file_path", "filePath", "filename", "file", "absolute_path"}) {
+                    yyjson_val* pv = yyjson_obj_get(aroot, k);
+                    if (yyjson_is_str(pv)) {
+                        const char* ps = yyjson_get_str(pv);
+                        if (ps && *ps) read_call_paths[tc.id] = ps;
+                        break;
+                    }
+                }
+            }
+            yyjson_doc_free(adoc);
+        }
+    }
+
     struct Candidate {
         size_t msg_idx = 0;
         size_t item_idx = 0;
@@ -775,6 +867,7 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
         std::string replacement;
         std::string header_base;
         bool is_read_fallback = false;
+        std::string read_path;
         size_t orig_size = 0;
         int64_t saved_tokens = 0;
     };
@@ -825,7 +918,7 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
                         static_cast<int64_t>((tc.args_json.size() - folded_json.size()) / 4);
                     total_saved += saved;
                     if (mi < first_msg) first_msg = mi;
-                    cands.push_back(Candidate{mi, ci, true, std::move(folded_json), "", false,
+                    cands.push_back(Candidate{mi, ci, true, std::move(folded_json), "", false, "",
                                               tc.args_json.size(), saved});
                 }
             }
@@ -837,22 +930,38 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
             if (tr.content.size() < 1000) continue;
             if (tr.content.starts_with("[Folded ")) continue;
 
-            std::string hdr_base = "[Folded earlier " + tr.tool_name + " output (" +
-                                   std::to_string(tr.content.size()) + " bytes)";
-            std::string folded = fold_tool_output_text(tr.content, hdr_base + "]");
+            std::string read_path;
+            if (tr.tool_name == "read") {
+                if (auto it = read_call_paths.find(tr.tool_call_id); it != read_call_paths.end()) {
+                    read_path = it->second;
+                }
+            }
+
+            std::string hdr_base;
+            std::string folded;
             bool is_read_fb = false;
-            if (folded.empty() && tr.tool_name == "read") {
+            if (tr.tool_name == "read" && !read_path.empty()) {
                 is_read_fb = true;
-                hdr_base = "[Folded earlier read result (" + std::to_string(tr.content.size()) +
-                           " bytes)";
+                hdr_base = "[Folded earlier read result for " + read_path + " (" +
+                           std::to_string(tr.content.size()) + " bytes)";
                 folded = hdr_base + "; call `read` again if you need this file's contents]";
+            } else {
+                hdr_base = "[Folded earlier " + tr.tool_name + " output (" +
+                           std::to_string(tr.content.size()) + " bytes)";
+                folded = fold_tool_output_text(tr.content, hdr_base + "]");
+                if (folded.empty() && tr.tool_name == "read") {
+                    is_read_fb = true;
+                    hdr_base = "[Folded earlier read result (" + std::to_string(tr.content.size()) +
+                               " bytes)";
+                    folded = hdr_base + "; call `read` again if you need this file's contents]";
+                }
             }
             if (!folded.empty() && folded.size() + 200 < tr.content.size()) {
                 int64_t saved = static_cast<int64_t>((tr.content.size() - folded.size()) / 4);
                 total_saved += saved;
                 if (mi < first_msg) first_msg = mi;
                 cands.push_back(Candidate{mi, ti, false, std::move(folded), std::move(hdr_base),
-                                          is_read_fb, tr.content.size(), saved});
+                                          is_read_fb, std::move(read_path), tr.content.size(), saved});
             }
         }
     }
@@ -883,13 +992,18 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
         }
     }
 
+    std::set<std::string> seen_folded_reads;
     for (auto& c : cands) {
         if (c.is_tool_call_arg) {
             messages[c.msg_idx].tool_calls[c.item_idx].args_json = std::move(c.replacement);
             continue;
         }
+        if (!c.read_path.empty() && seen_folded_reads.insert(c.read_path).second) {
+            res.folded_read_paths.push_back(c.read_path);
+        }
         auto& content = messages[c.msg_idx].tool_results[c.item_idx].content;
-        if (!spill_dir.empty()) {
+        // Skip redundant spill for `read` when we already know the source file path on disk.
+        if (!spill_dir.empty() && c.read_path.empty()) {
             std::string saved_path = spill_text_to_dir(content, spill_dir, "pruned");
             if (!saved_path.empty()) {
                 std::string old_hdr = c.header_base + (c.is_read_fallback ? "; " : "]");
@@ -1604,6 +1718,17 @@ void ReadLedger::forget(const std::string& abs_path) {
     if (it != entries_.end()) {
         clear_entry_snapshot_locked(it->second);
         entries_.erase(it);
+    }
+}
+
+void ReadLedger::forget_ranges(const std::string& abs_path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = entries_.find(abs_path);
+    if (it != entries_.end()) {
+        it->second.ranges.clear();
+        it->second.last_start = 0;
+        it->second.last_end = 0;
+        it->second.last_was_deduped = false;
     }
 }
 

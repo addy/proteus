@@ -36,6 +36,7 @@ std::string fold_tool_output_text(std::string_view body, std::string_view header
 struct FoldResult {
     size_t folded_count = 0;
     int64_t tokens_saved = 0;
+    std::vector<std::string> folded_read_paths;
 };
 
 // Rough token estimate across messages (text + thinking + tool calls + tool results).
@@ -158,6 +159,11 @@ public:
 
     // Removes a single file entry (used before retrying a torn parallel read).
     void forget(const std::string& abs_path);
+
+    // Clears in-context line ranges after `fold_aged_tool_results()` evicts a prior read,
+    // so subsequent reads are never falsely deduplicated as "already in context" while
+    // preserving stamp/sha256/snapshot for write-before-read and stale-read diff safety.
+    void forget_ranges(const std::string& abs_path);
 
     // Resets full-read overwrite eligibility and frees compressed snapshots after compaction.
     void on_compact();
