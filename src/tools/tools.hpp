@@ -96,6 +96,8 @@ struct ToolRuntime {
     bool enable_feedback = true;
     BackgroundTracker* bg_tracker = nullptr;
     std::function<bool()> should_cancel;
+    bool exclude_sensitive_files = false;
+    bool insecure_skip_verify = false;
 };
 
 struct ResolvedShell {
@@ -128,5 +130,10 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
 
 // Resolves a user/tool path against workspace_dir (preserving /zip/... and absolute paths).
 std::string resolve_workspace_path(const std::string& workspace_dir, std::string_view input_path);
+
+// Returns true if any path segment matches sensitive secret files/directories
+// (.env*, .ssh, .aws, id_rsa*, id_ed25519*, id_ecdsa*, id_dsa*, *.key, *.pem,
+// *.p12, *.pfx, .netrc, .git-credentials), case-insensitively.
+bool is_sensitive_secret_path(std::string_view path);
 
 }  // namespace proteus

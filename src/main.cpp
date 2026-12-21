@@ -5,6 +5,7 @@
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/mcp_server.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
@@ -93,6 +94,7 @@ void print_usage() {
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
         "  proteus.com models [provider]                List available models from a provider (/models)\n"
         "  proteus.com mcp <list|tools|resources|read-resource|prompts|call|dump-schemas> ...\n"
+        "  proteus.com serve-mcp [serve-opts]           Run stdio MCP server exposing native tools\n"
         "  proteus.com auth <copilot|server> | auth logout <copilot|server>\n\n"
         "Pack options:\n"
         "  --source <ape>             Source APE binary (defaults to running proteus.com)\n"
@@ -895,12 +897,266 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
     return 0;
 }
 
+int cmd_serve_mcp(int argc, char** argv) {
+    proteus::McpServerOptions opts;
+    opts.server_version = kVersion;
+    std::string cwd_arg;
+    std::string mode_arg;
+    std::string ca_override;
+    bool yolo = false;
+    bool insecure = false;
+    std::vector<std::string> hooks_config_paths;
+
+    auto print_serve_usage = []() {
+        std::fprintf(
+            stderr,
+            "Usage: proteus serve-mcp [options]\n\n"
+            "Expose Proteus's pure-C++ tools and overlay resources as a stdio MCP server.\n"
+            "No LLM API key or provider config is required.\n\n"
+            "Options:\n"
+            "  -C, --cwd <dir>            Workspace root (default: current directory)\n"
+            "  --read-only                Expose only read, glob, grep, web_fetch (+ read-only code_exec)\n"
+            "  --allow-shell              Opt in to exposing shell (and shell_status/output/kill)\n"
+            "  --tools <csv>              Explicit tool allowlist (e.g. read,glob,grep,edit,code_exec)\n"
+            "  --disable-tool <name>      Exclude a specific tool (repeatable)\n"
+            "  --no-code-mode             Omit tool_search and code_exec\n"
+            "  --no-resources             Disable resources/list and resources/read\n"
+            "  --no-feedback              Disable ReadLedger, SyntaxChecker, and spill logs\n"
+            "  --mode <auto|ask|yolo>     Non-interactive permission mode (default: auto)\n"
+            "  --yolo                     Allow writes/shell in workspace (explicit deny rules still block)\n"
+            "  --sandbox                  Apply OS pledge/unveil sandbox to child shell processes when supported\n"
+            "  --db <path>                Optional SQLite path for tool_audit + session_kv\n"
+            "  --shell <name|path>        Override shell backend\n"
+            "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
+            "  --ca-bundle <path>         Override CA bundle (default: /zip/certs/cacert.pem)\n"
+            "  --insecure                 Skip TLS cert verification (local dev only)\n"
+            "  -h, --help                 Show this help message\n");
+    };
+
+    auto need = [&](int& i, const char* flag) -> std::string {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Error: %s requires a value\n", flag);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view a(argv[i]);
+        if (a == "-C" || a == "--cwd") {
+            cwd_arg = need(i, "--cwd");
+        } else if (a == "--read-only") {
+            opts.read_only = true;
+        } else if (a == "--allow-shell") {
+            opts.enable_shell = true;
+        } else if (a == "--tools") {
+            std::string csv = need(i, "--tools");
+            size_t start = 0;
+            while (start <= csv.size()) {
+                size_t comma = csv.find(',', start);
+                std::string tok = proteus::trim(
+                    comma == std::string::npos ? csv.substr(start) : csv.substr(start, comma - start));
+                if (!tok.empty()) opts.expose_tools.push_back(std::move(tok));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        } else if (a == "--disable-tool") {
+            opts.disable_tools.push_back(need(i, "--disable-tool"));
+        } else if (a == "--no-code-mode") {
+            opts.enable_code_exec = false;
+        } else if (a == "--no-resources") {
+            opts.enable_resources = false;
+        } else if (a == "--no-feedback") {
+            opts.enable_feedback = false;
+        } else if (a == "--mode") {
+            mode_arg = need(i, "--mode");
+        } else if (a == "--yolo") {
+            yolo = true;
+        } else if (a == "--sandbox") {
+            opts.enable_sandbox = true;
+        } else if (a == "--db") {
+            opts.db_path = need(i, "--db");
+        } else if (a == "--shell") {
+            opts.shell = need(i, "--shell");
+        } else if (a == "--hooks-config") {
+            hooks_config_paths.push_back(need(i, "--hooks-config"));
+        } else if (a == "--ca-bundle") {
+            ca_override = need(i, "--ca-bundle");
+        } else if (a == "--insecure") {
+            insecure = true;
+        } else if (a == "-h" || a == "--help") {
+            print_serve_usage();
+            return 0;
+        } else {
+            std::fprintf(stderr, "Unknown serve-mcp option: %s\n", argv[i]);
+            print_serve_usage();
+            return 2;
+        }
+    }
+
+    if (!cwd_arg.empty()) {
+        if (chdir(cwd_arg.c_str()) != 0) {
+            std::fprintf(stderr, "Error: cannot chdir to %s\n", cwd_arg.c_str());
+            return 2;
+        }
+    }
+
+    auto overlay = proteus::OverlayFS::create_default();
+    std::string workspace = get_cwd_str();
+    opts.workspace_dir = workspace;
+
+    if (opts.shell.empty()) {
+        if (const char* env_sh = std::getenv("PROTEUS_SHELL"); env_sh && *env_sh) {
+            opts.shell = env_sh;
+        } else if (auto cfg = overlay.load_config(); cfg.ok()) {
+            opts.shell = cfg.value->shell;
+        }
+    }
+
+    proteus::HttpClient http;
+    opts.insecure_skip_verify = insecure;
+    if (!insecure) {
+        if (auto ca = overlay.load_ca_bundle(ca_override); ca.ok()) {
+            http.set_ca_bundle_pem(std::move(ca.value->content));
+        }
+    }
+
+    proteus::Store store;
+    const std::string target_db = opts.db_path.empty() ? ":memory:" : opts.db_path;
+    if (auto st = store.open(target_db); !st.ok()) {
+        std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
+                     target_db.c_str(), st.error->message.c_str());
+    }
+
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(workspace);
+    (void)perms.load_from_store();
+
+    // Load locked Apparatus policy strictly from /zip/ BEFORE applying CLI --mode / --yolo.
+    std::vector<std::string> locked_disabled_tools;
+    auto add_disabled_tool = [&](const std::string& t) {
+        if (std::find(locked_disabled_tools.begin(), locked_disabled_tools.end(), t) ==
+            locked_disabled_tools.end()) {
+            locked_disabled_tools.push_back(t);
+        }
+        if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), t) ==
+            opts.disable_tools.end()) {
+            opts.disable_tools.push_back(t);
+        }
+    };
+    if (overlay.apparatus_manifest().has_value()) {
+        const auto& am = *overlay.apparatus_manifest();
+        if (!am.default_mode.empty()) {
+            auto pm = proteus::parse_approval_mode(am.default_mode);
+            if (pm.ok()) perms.set_mode(*pm.value);
+        }
+        for (const auto& dt : am.disabled_tools) {
+            add_disabled_tool(dt);
+        }
+        if (am.read_only) {
+            perms.set_read_only(true);
+            opts.read_only = true;
+            opts.enable_shell = false;
+            add_disabled_tool("write");
+            add_disabled_tool("edit");
+        }
+        if (am.lock_yolo || am.lock_mode) {
+            perms.set_policy_locked(true, am.lock_yolo || am.read_only, am.lock_mode);
+        }
+    }
+    if (auto pol = overlay.read_zip_file("policy.json"); pol.ok()) {
+        auto pst = perms.load_policy_from_json(*pol.value, &locked_disabled_tools);
+        if (!pst.ok()) {
+            std::fprintf(stderr, "Error loading locked /zip/policy.json: %s\n",
+                         pst.error->message.c_str());
+            return 1;
+        }
+        for (const auto& dt : locked_disabled_tools) {
+            if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), dt) ==
+                opts.disable_tools.end()) {
+                opts.disable_tools.push_back(dt);
+            }
+        }
+    }
+    if (perms.read_only()) {
+        opts.read_only = true;
+        opts.enable_shell = false;
+        add_disabled_tool("write");
+        add_disabled_tool("edit");
+    }
+    if (!locked_disabled_tools.empty()) {
+        perms.set_disabled_tools(locked_disabled_tools);
+    }
+    if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), "shell") !=
+        opts.disable_tools.end()) {
+        opts.enable_shell = false;
+    }
+    if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), "code_exec") !=
+        opts.disable_tools.end()) {
+        opts.enable_code_exec = false;
+    }
+
+    if (!mode_arg.empty()) {
+        auto parsed = proteus::parse_approval_mode(mode_arg);
+        if (!parsed.ok()) {
+            std::fprintf(stderr, "Error: %s\n", parsed.error->message.c_str());
+            return 2;
+        }
+        auto mst = perms.try_set_mode(*parsed.value);
+        if (!mst.ok()) {
+            std::fprintf(stderr, "Warning: %s Keeping mode '%s'.\n",
+                         mst.error->message.c_str(),
+                         proteus::approval_mode_name(perms.mode()));
+        }
+    }
+    if (yolo) {
+        auto yst = perms.try_set_yolo(true);
+        if (!yst.ok()) {
+            std::fprintf(stderr, "Warning: %s Keeping mode '%s'.\n",
+                         yst.error->message.c_str(),
+                         proteus::approval_mode_name(perms.mode()));
+        }
+    }
+    opts.approval_mode = perms.mode();
+    perms.set_sandbox_enabled(opts.enable_sandbox);
+    perms.set_non_interactive(true);
+    proteus::apply_mcp_server_baseline_rules(perms, workspace, opts.approval_mode);
+
+    proteus::HookEngine hooks;
+    hooks.set_shell(opts.shell);
+    for (const auto& hpath : hooks_config_paths) {
+        if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
+            std::fprintf(stderr, "Error loading hooks config (%s): %s\n",
+                         hpath.c_str(), st.error->message.c_str());
+            return 1;
+        }
+    }
+    std::vector<std::string> hook_warns;
+    (void)hooks.load_from_overlay(overlay, &hook_warns);
+    for (const auto& w : hook_warns) {
+        std::fprintf(stderr, "[hook warn] %s\n", w.c_str());
+    }
+
+    proteus::McpServer server(std::move(opts), &overlay, &http, &perms,
+                              store.is_open() ? &store : nullptr, &hooks);
+    auto st = server.serve_stdio(STDIN_FILENO, STDOUT_FILENO);
+    if (!st.ok()) {
+        std::fprintf(stderr, "serve-mcp error: %s\n", st.error->message.c_str());
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     // Dedicated fast path for `proteus.com pack ...` (has its own flags like -o / --add-skill).
     if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) {
         return cmd_pack(argc, argv);
+    }
+    // Dedicated fast path for `proteus.com serve-mcp ...` (zero LLM API key required).
+    if (argc >= 2 && std::strcmp(argv[1], "serve-mcp") == 0) {
+        return cmd_serve_mcp(argc, argv);
     }
 
     bool show_info = false;

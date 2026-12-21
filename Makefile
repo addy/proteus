@@ -124,6 +124,7 @@ LIB_SRCS    := \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
 	src/mcp/mcp_client.cpp \
+	src/mcp/mcp_server.cpp \
 	src/js/ts_stripper.cpp \
 	src/hooks/hooks.cpp \
 	src/js/code_mode.cpp \

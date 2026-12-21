@@ -17,6 +17,7 @@
 | `proteus models [provider]` | Fetch and list available models from a provider's `/models` endpoint |
 | `proteus auth <copilot\|server>` | Run interactive authentication (or `auth logout <copilot\|server>`) |
 | `proteus mcp <subcmd>` | Manage MCP servers: `list`, `tools`, `resources`, `read-resource`, `prompts`, `call` |
+| `proteus serve-mcp [opts]` | Run Proteus in-process as a stdio JSON-RPC 2.0 MCP server (no LLM API key required) |
 | `proteus pack [pack-opts] -o <out.com>` | Mint a customized standalone APE binary (see [Configuration](CONFIGURATION.md#custom-binaries-with-proteus-pack)) |
 
 > **macOS note:** When running the raw `.com` file directly under `zsh`, invoke `sh ./proteus.com --info` (or install the cached Mach-O loader via `make install`).
@@ -77,6 +78,29 @@
 | `--output-format <text\|jsonl>` | Output format for `--print` |
 | `--show-reasoning` | Stream reasoning/thinking deltas to stderr |
 | `--version` | Print version and exit |
+
+### `serve-mcp` Flags
+
+By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, `tool_search`, and `code_exec` over newline-delimited stdio JSON-RPC 2.0 (diagnostics go strictly to `stderr`). `shell` requires `--allow-shell`, and `subagent` / `update_steps` are excluded.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-C, --cwd <dir>` | current dir | Workspace root |
+| `--read-only` | `false` | Expose only `read`, `glob`, `grep`, `web_fetch`, and read-only `code_exec`/`tool_search` |
+| `--allow-shell` | `false` | Opt in to exposing `shell`, `shell_status`, `shell_output`, and `shell_kill` |
+| `--tools <csv>` | safe set | Explicit allowlist (e.g., `--tools read,glob,grep,edit,code_exec`) |
+| `--disable-tool <name>` | none | Exclude a specific tool (repeatable) |
+| `--no-code-mode` | `false` | Omit `tool_search` and `code_exec` |
+| `--no-resources` | `false` | Disable `resources/list` and `resources/read` |
+| `--no-feedback` | `false` | Disable `ReadLedger`, `SyntaxChecker`, and spill logs |
+| `--mode <auto\|ask\|yolo>` | `auto` | Non-interactive permission mode (`ask` fails closed on non-allowed tools) |
+| `--yolo` | `false` | Allow writes/shell within workspace (explicit `deny` rules still block) |
+| `--sandbox` | `false` | Apply OS `pledge`/`unveil` sandbox to child shell processes when supported |
+| `--db <path>` | `:memory:` | Optional SQLite path for `tool_audit` and `session_kv` |
+| `--shell <name\|path>` | `auto` | Override shell backend |
+| `--hooks-config <path>` | none | Load an explicit `hooks.json` file (repeatable) |
+| `--ca-bundle <path>` | `/zip/certs/cacert.pem` | Override CA bundle for `web_fetch` |
+| `--insecure` | `false` | Skip TLS certificate verification (local dev only) |
 
 ## Interactive TUI
 
