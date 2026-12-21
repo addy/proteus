@@ -9787,9 +9787,12 @@ void test_replay_and_dry_run() {
             EXPECT_TRUE(app.handle_event(esc_ev));
         }
 
-        // Dry-run shell read-only guard rejects mutating fd -x, tree -o, and 2-arg uniq
+        // Dry-run shell read-only guard rejects mutating fd -x/-Hx, tree -o/-Co/-RH, and 2-arg uniq
         EXPECT_TRUE(!proteus::is_readonly_shell_command("fd . -x rm -f foo"));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("fd -Hx rm -f {}"));
         EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -o out.txt"));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -Co out.txt"));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -R -H http://x"));
         EXPECT_TRUE(!proteus::is_readonly_shell_command("uniq in.txt out.txt"));
         EXPECT_TRUE(proteus::is_readonly_shell_command("fd . src"));
         EXPECT_TRUE(proteus::is_readonly_shell_command("tree src"));

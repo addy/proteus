@@ -299,28 +299,25 @@ static bool write_all_file_atomic(const std::string& abs_path,
     bool had_prev = (stat(abs_path.c_str(), &prev_st) == 0 && S_ISREG(prev_st.st_mode));
     std::string tmp_path = abs_path + ".proteus.tmp." + generate_id("dr");
     FILE* f = std::fopen(tmp_path.c_str(), "wb");
-    if (f) {
-        size_t written = std::fwrite(content.data(), 1, content.size(), f);
-        int fl = std::fflush(f);
-        std::fclose(f);
-        if (written == content.size() && fl == 0) {
-            if (had_prev) chmod(tmp_path.c_str(), prev_st.st_mode & 07777);
-            if (std::rename(tmp_path.c_str(), abs_path.c_str()) == 0) {
-                return true;
-            }
-        }
-        std::remove(tmp_path.c_str());
-    }
-    // Fallback to direct write if atomic rename isn't possible (e.g. cross-device).
-    FILE* df = std::fopen(abs_path.c_str(), "wb");
-    if (!df) {
-        err_out = "cannot open for write: " + abs_path + " (" + std::strerror(errno) + ")";
+    if (!f) {
+        err_out = "cannot create temporary file for atomic write: " + tmp_path + " (" +
+                  std::strerror(errno) + ")";
         return false;
     }
-    size_t written = std::fwrite(content.data(), 1, content.size(), df);
-    std::fclose(df);
-    if (written != content.size()) {
-        err_out = "short write on " + abs_path;
+    size_t written = std::fwrite(content.data(), 1, content.size(), f);
+    int fl = std::fflush(f);
+    int write_err = errno;
+    std::fclose(f);
+    if (written != content.size() || fl != 0) {
+        std::remove(tmp_path.c_str());
+        err_out = "short write on temporary file " + tmp_path + " (" + std::strerror(write_err) + ")";
+        return false;
+    }
+    if (had_prev) chmod(tmp_path.c_str(), prev_st.st_mode & 07777);
+    if (std::rename(tmp_path.c_str(), abs_path.c_str()) != 0) {
+        int ren_err = errno;
+        std::remove(tmp_path.c_str());
+        err_out = "atomic rename failed for " + abs_path + " (" + std::strerror(ren_err) + ")";
         return false;
     }
     return true;
@@ -906,9 +903,10 @@ Status DryRunOverlay::apply_to_disk(ReadLedger* read_ledger) {
             std::lock_guard<std::mutex> lock(mu_);
             auto it = files_.find(vf.abs_path);
             if (it != files_.end()) {
-                size_t sz = it->second.new_content.size();
+                size_t sz = entry_bytes_locked(it->second);
                 total_bytes_ = (total_bytes_ >= sz) ? (total_bytes_ - sz) : 0;
                 files_.erase(it);
+                if (files_.empty()) total_bytes_ = 0;
             }
         }
     }

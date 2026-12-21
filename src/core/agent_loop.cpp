@@ -2298,13 +2298,16 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         std::string dsrv, dtool;
         if (McpManager::parse_qualified_tool_name(tool_name, dsrv, dtool)) {
             std::string perm_tool_name = "mcp:" + dsrv + ":" + dtool;
+            std::string dry_decision = "allow";
             if (permissions_) {
                 PermissionRequest preq;
                 preq.tool_name = perm_tool_name;
                 preq.target = dsrv + "/" + dtool;
                 preq.summary = "Call MCP tool " + dsrv + "." + dtool;
                 preq.details = effective_args;
-                if (permissions_->evaluate(preq) == PermissionEffect::Deny) {
+                bool is_locked_ask = false;
+                PermissionEffect eff = permissions_->evaluate_with_meta(preq, &is_locked_ask);
+                if (eff == PermissionEffect::Deny) {
                     ToolExecutionResult denied{"Permission denied: blocked by deny rule", true, "",
                                                "deny"};
                     if (store_ && store_->is_open() && !session_id_.empty()) {
@@ -2321,18 +2324,25 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                     }
                     return denied;
                 }
+                if (eff == PermissionEffect::Allow) {
+                    dry_decision = "allow";
+                } else if (!is_locked_ask && permissions_->yolo()) {
+                    dry_decision = "yolo";
+                } else {
+                    dry_decision = "ask";
+                }
             }
             dry_run_overlay_->record_skipped_command(perm_tool_name, "mutating MCP tool call");
             ToolExecutionResult res{
                 "[dry-run] Skipped MCP tool call: " + sanitize_terminal_preview(dsrv + "." + dtool),
-                false, "", "allow"};
+                false, "", dry_decision};
             if (store_ && store_->is_open() && !session_id_.empty()) {
                 ToolAuditRecord aud;
                 aud.session_id = session_id_;
                 aud.parent_call_id = parent_call_id;
                 aud.tool_name = perm_tool_name;
                 aud.args_json = effective_args;
-                aud.decision = "allow";
+                aud.decision = dry_decision;
                 aud.duration_ms = unix_now_ms() - t0;
                 aud.result_summary = res.output;
                 aud.is_error = false;

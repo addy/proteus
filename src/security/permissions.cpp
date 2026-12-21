@@ -242,20 +242,35 @@ static bool is_safe_segment(const std::vector<std::string>& args) {
     if (bin == "fd") {
         for (size_t i = 1; i < args.size(); ++i) {
             const std::string& a = args[i];
-            if (a == "-x" || a == "-X" || a == "--exec" || a.starts_with("--exec=") ||
+            if (a == "--") break;
+            if (a == "--exec" || a.starts_with("--exec=") ||
                 a == "--exec-batch" || a.starts_with("--exec-batch=")) {
                 return false;
+            }
+            // Reject -x/-X both standalone and inside clustered short flags (e.g. -Hx / -HX).
+            if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
+                if (a.find('x', 1) != std::string::npos || a.find('X', 1) != std::string::npos) {
+                    return false;
+                }
             }
         }
         return true;
     }
     if (bin == "tree") {
+        bool has_H = false;
+        bool has_R = false;
         for (size_t i = 1; i < args.size(); ++i) {
             const std::string& a = args[i];
-            if (a == "-o" || a.starts_with("-o")) {
-                return false;
+            if (a == "--") break;
+            if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
+                // Reject -o (output to file) anywhere in short clusters (e.g. -Co out.txt),
+                // and reject -R combined with -H (writes 00Tree.html into subdirectories).
+                if (a.find('o', 1) != std::string::npos) return false;
+                if (a.find('H', 1) != std::string::npos) has_H = true;
+                if (a.find('R', 1) != std::string::npos) has_R = true;
             }
         }
+        if (has_H && has_R) return false;
         return true;
     }
     if (bin == "uniq") {

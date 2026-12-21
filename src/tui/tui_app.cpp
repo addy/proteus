@@ -3214,7 +3214,8 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
 void TuiApp::open_dry_run_dock() {
     if (!ctx_.agent) return;
     dry_run_dock_active_ = true;
-    dry_run_dock_selected_ = 0;
+    // Default selection to non-destructive "Keep staged" (row 3) so a stray Enter cannot apply.
+    dry_run_dock_selected_ = 3;
     dry_run_dock_scroll_ = 0;
     dry_run_dock_summary_ = ctx_.agent->dry_run_overlay().summary();
     dry_run_dock_diff_ =
