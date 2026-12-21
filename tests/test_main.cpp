@@ -2530,6 +2530,25 @@ void test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect() {
     EXPECT_EQ(static_cast<int>(snap["chromatic_mock"].state),
               static_cast<int>(proteus::McpServerState::AuthRequired));
 
+    // 4. Browser launch argv avoids cmd.exe metacharacter splitting on '&' query params (Windows)
+    const std::string oauth_url =
+        "https://mcp.linear.app/authorize?response_type=code&client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcallback&state=st1";
+    auto win_argv = proteus::build_browser_launch_argv(oauth_url, /*is_windows=*/true, /*is_macos=*/false);
+    EXPECT_EQ(win_argv.size(), 3u);
+    EXPECT_EQ(win_argv[0], "rundll32.exe");
+    EXPECT_EQ(win_argv[1], "url.dll,FileProtocolHandler");
+    EXPECT_EQ(win_argv[2], oauth_url);
+    auto mac_argv = proteus::build_browser_launch_argv(oauth_url, /*is_windows=*/false, /*is_macos=*/true);
+    EXPECT_EQ(mac_argv.size(), 2u);
+    EXPECT_EQ(mac_argv[0], "open");
+    EXPECT_EQ(mac_argv[1], oauth_url);
+    auto lin_argv = proteus::build_browser_launch_argv(oauth_url, /*is_windows=*/false, /*is_macos=*/false);
+    EXPECT_EQ(lin_argv.size(), 2u);
+    EXPECT_EQ(lin_argv[0], "xdg-open");
+    EXPECT_EQ(lin_argv[1], oauth_url);
+    EXPECT_TRUE(proteus::build_browser_launch_argv("file:///C:/Windows/win.ini", true, false).empty());
+    EXPECT_TRUE(proteus::build_browser_launch_argv("https://example.com/\nwhoami", true, false).empty());
+
     stop.store(true);
     srv.join();
     close(srv_fd);

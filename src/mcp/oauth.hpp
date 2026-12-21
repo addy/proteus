@@ -68,7 +68,13 @@ struct WwwAuthChallenge {
 };
 WwwAuthChallenge parse_www_authenticate(std::string_view header_val);
 
-// Launches system browser for an OAuth authorize URL (macOS open / Linux xdg-open / Windows start).
+// Builds OS-specific argv for launching an HTTP(S) URL in the default browser.
+// Returns empty vector for non-HTTP(S) URLs or URLs containing control characters.
+std::vector<std::string> build_browser_launch_argv(std::string_view url,
+                                                   bool is_windows,
+                                                   bool is_macos);
+
+// Launches system browser for an OAuth authorize URL (macOS open / Linux xdg-open / Windows rundll32).
 void launch_browser_url(const std::string& url);
 
 class OAuthManager {

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <spawn.h>
@@ -167,28 +168,56 @@ WwwAuthChallenge parse_www_authenticate(std::string_view header_val) {
     return out;
 }
 
-void launch_browser_url(const std::string& url) {
-    std::vector<std::string> argv_s;
-#ifdef __COSMOPOLITAN__
-    if (IsXnu()) {
-        argv_s = {"open", url};
-    } else if (IsWindows()) {
-        argv_s = {"cmd.exe", "/c", "start", "", url};
-    } else {
-        argv_s = {"xdg-open", url};
+std::vector<std::string> build_browser_launch_argv(std::string_view url,
+                                                   bool is_windows,
+                                                   bool is_macos) {
+    bool valid_scheme = (url.size() > 8 && url.substr(0, 8) == "https://") ||
+                        (url.size() > 7 && url.substr(0, 7) == "http://");
+    if (!valid_scheme) return {};
+    for (unsigned char c : url) {
+        if (c < 0x20 || c == 0x7f) return {};
     }
+    std::string s(url);
+    if (is_macos) {
+        return {"open", std::move(s)};
+    }
+    if (is_windows) {
+        // Avoid cmd.exe /c start: cmd.exe splits unquoted '&' query parameters as shell
+        // command separators and writes errors onto the TUI. rundll32 invokes ShellExecute
+        // directly without shell metacharacter parsing.
+        return {"rundll32.exe", "url.dll,FileProtocolHandler", std::move(s)};
+    }
+    return {"xdg-open", std::move(s)};
+}
+
+void launch_browser_url(const std::string& url) {
+    bool is_windows = false;
+    bool is_macos = false;
+#ifdef __COSMOPOLITAN__
+    is_macos = IsXnu();
+    is_windows = IsWindows();
 #elif defined(__APPLE__)
-    argv_s = {"open", url};
+    is_macos = true;
 #elif defined(_WIN32)
-    argv_s = {"cmd.exe", "/c", "start", "", url};
-#else
-    argv_s = {"xdg-open", url};
+    is_windows = true;
 #endif
+    std::vector<std::string> argv_s = build_browser_launch_argv(url, is_windows, is_macos);
+    if (argv_s.empty()) return;
     std::vector<char*> argv;
+    argv.reserve(argv_s.size() + 1);
     for (auto& s : argv_s) argv.push_back(s.data());
     argv.push_back(nullptr);
+
+    // Redirect stdin/stdout/stderr to /dev/null so launcher output never corrupts the TUI.
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
     pid_t pid = -1;
-    (void)posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
+    (void)posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
 }
 
 namespace {
