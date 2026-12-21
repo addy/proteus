@@ -112,6 +112,7 @@ struct BgEvent {
     bool pause_on_user_input = true;
     std::string auto_turn_prompt;   // Rendered template with event payload (untrusted text sanitized)
     std::string trigger_watcher_id; // Originating watcher ID for accounting/cancel
+    uint64_t auto_turn_epoch = 0;   // Invalidated on session switch / /triggers clear
     int trigger_index = 0;          // 1-based auto-turn count
     int trigger_max = 0;            // Configured max_auto_turns
 };
@@ -230,6 +231,9 @@ public:
     // --- Control & Inspection ---
     Status cancel_item(const std::string& id);
     size_t cancel_all();
+    // Cancels active WakeTurn watchers, purges queued auto-turn events, and advances the
+    // auto-turn epoch so in-flight BackgroundEvent hooks from prior watchers are dropped.
+    size_t clear_auto_turn_watchers();
     bool dismiss_item(const std::string& id);
     size_t dismiss_finished();
 
@@ -251,7 +255,8 @@ public:
     BgWaitResult wait_for(const std::vector<std::string>& ids,
                           bool wait_all,
                           int64_t timeout_ms,
-                          const std::function<bool()>& should_cancel = nullptr);
+                          const std::function<bool()>& should_cancel = nullptr,
+                          bool include_auto_turns = true);
 
     // Formats snapshots/events cleanly for LLM tool outputs.
     static std::string format_item_detail(const BgItemSnapshot& snap, size_t max_tail_lines = 40);
@@ -332,6 +337,7 @@ private:
     AutoTurnHookCallback auto_turn_hook_cb_;
     std::string session_tag_;
     bool auto_turns_deferred_ = false;
+    uint64_t auto_turn_epoch_ = 1;
     size_t in_flight_auto_hooks_ = 0;
 };
 

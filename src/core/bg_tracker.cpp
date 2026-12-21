@@ -757,6 +757,11 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
         if (trim(item->trigger.prompt_template).empty()) {
             return Result<std::string>::Err("watch(on_trigger='turn') requires a non-empty 'prompt' template");
         }
+        if (item->trigger.only_on_failure && req.kind != WatcherKind::ProcessExit) {
+            return Result<std::string>::Err(
+                "only_on_failure is only supported for exit watchers on tracked tasks "
+                "(kind='exit' / --cmd without --pattern)");
+        }
         item->trigger.max_auto_turns = std::clamp(item->trigger.max_auto_turns, 1, 50);
         item->trigger.cooldown_ms = std::clamp<int64_t>(item->trigger.cooldown_ms, 250, 86400000);
     }
@@ -994,7 +999,25 @@ Status BackgroundTracker::cancel_item(const std::string& id) {
             return Status::Err("Unknown background item: " + id);
         }
         auto& item = *it->second;
+        // Always purge any queued auto-turn events belonging to this watcher even if it already
+        // transitioned to Completed before cancel was invoked.
+        if (item.kind == BgItemKind::Watcher &&
+            item.trigger.action == WatchTriggerAction::WakeTurn) {
+            std::deque<BgEvent> kept;
+            while (!pending_events_.empty()) {
+                BgEvent ev = std::move(pending_events_.front());
+                pending_events_.pop_front();
+                if (!(ev.auto_turn && ev.trigger_watcher_id == id)) {
+                    kept.push_back(std::move(ev));
+                }
+            }
+            pending_events_ = std::move(kept);
+        }
         if (bg_state_is_terminal(item.state)) {
+            if (item.kind == BgItemKind::Watcher &&
+                item.trigger.action == WatchTriggerAction::WakeTurn) {
+                item.state = BgItemState::Cancelled;
+            }
             return Status::Ok();
         }
         cancel_fn = item.cancel_fn;
@@ -1018,6 +1041,47 @@ Status BackgroundTracker::cancel_item(const std::string& id) {
     }
     dispatch_external_notifications({}, true, false);
     return Status::Ok();
+}
+
+size_t BackgroundTracker::clear_auto_turn_watchers() {
+    size_t cancelled = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++auto_turn_epoch_;
+        int64_t now = unix_now_ms();
+        for (const auto& id : insertion_order_) {
+            auto it = items_.find(id);
+            if (it == items_.end()) continue;
+            auto& item = *it->second;
+            if (item.kind != BgItemKind::Watcher ||
+                item.trigger.action != WatchTriggerAction::WakeTurn) {
+                continue;
+            }
+            if (item.state == BgItemState::Running) {
+                item.state = BgItemState::Cancelled;
+                item.finished_at_ms = now;
+                item.updated_at_ms = now;
+                item.detail = "cancelled";
+                push_tail_line(item.tail_lines, "cancelled");
+                ++cancelled;
+            } else if (item.state == BgItemState::Completed && item.in_flight_hooks > 0) {
+                item.state = BgItemState::Cancelled;
+            }
+        }
+        std::deque<BgEvent> kept;
+        while (!pending_events_.empty()) {
+            BgEvent ev = std::move(pending_events_.front());
+            pending_events_.pop_front();
+            if (!ev.auto_turn) {
+                kept.push_back(std::move(ev));
+            }
+        }
+        pending_events_ = std::move(kept);
+    }
+    cv_.notify_all();
+    monitor_cv_.notify_all();
+    dispatch_external_notifications({}, true, false);
+    return cancelled;
 }
 
 size_t BackgroundTracker::cancel_all() {
@@ -1194,7 +1258,8 @@ std::vector<BgEvent> BackgroundTracker::recent_events(size_t max_count) const {
 BgWaitResult BackgroundTracker::wait_for(const std::vector<std::string>& ids,
                                          bool wait_all,
                                          int64_t timeout_ms,
-                                         const std::function<bool()>& should_cancel) {
+                                         const std::function<bool()>& should_cancel,
+                                         bool include_auto_turns) {
     BgWaitResult res;
     int64_t clamped_to = timeout_ms <= 0 ? 30000 : std::clamp<int64_t>(timeout_ms, 50, 3600000);
     int64_t deadline = unix_now_ms() + clamped_to;
@@ -1205,6 +1270,10 @@ BgWaitResult BackgroundTracker::wait_for(const std::vector<std::string>& ids,
         for (const auto& id : insertion_order_) {
             auto it = items_.find(id);
             if (it != items_.end() && it->second->state == BgItemState::Running && !it->second->is_sync) {
+                if (!include_auto_turns && it->second->kind == BgItemKind::Watcher &&
+                    it->second->trigger.action == WatchTriggerAction::WakeTurn) {
+                    continue;
+                }
                 targets.push_back(id);
             }
         }
@@ -1220,8 +1289,9 @@ BgWaitResult BackgroundTracker::wait_for(const std::vector<std::string>& ids,
     }
 
     auto is_item_ready = [&](const std::string& tid) -> bool {
-        if (in_flight_auto_hooks_ > 0) return false;
+        if (include_auto_turns && in_flight_auto_hooks_ > 0) return false;
         for (const auto& ev : pending_events_) {
+            if (!include_auto_turns && ev.auto_turn) continue;
             if (ev.item_id == tid) return true;
         }
         auto it = items_.find(tid);
@@ -1236,9 +1306,13 @@ BgWaitResult BackgroundTracker::wait_for(const std::vector<std::string>& ids,
     };
 
     auto check_satisfied = [&]() -> bool {
-        if (in_flight_auto_hooks_ > 0) return false;
+        if (include_auto_turns && in_flight_auto_hooks_ > 0) return false;
         if (targets.empty()) {
-            return !pending_events_.empty();
+            for (const auto& ev : pending_events_) {
+                if (!include_auto_turns && ev.auto_turn) continue;
+                return true;
+            }
+            return false;
         }
         if (wait_all) {
             for (const auto& tid : targets) {
@@ -1276,12 +1350,17 @@ BgWaitResult BackgroundTracker::wait_for(const std::vector<std::string>& ids,
             res.items.push_back(make_snapshot_locked(*it->second));
         }
     }
-    // Drain events matching the waited targets (or all if targets empty).
+    // Drain events matching the waited targets (or all if targets empty),
+    // preserving WakeTurn auto-turn events when include_auto_turns is false.
     if (!pending_events_.empty()) {
         std::deque<BgEvent> kept;
         while (!pending_events_.empty()) {
             BgEvent ev = std::move(pending_events_.front());
             pending_events_.pop_front();
+            if (!include_auto_turns && ev.auto_turn) {
+                kept.push_back(std::move(ev));
+                continue;
+            }
             bool match = targets.empty() ||
                          std::find(targets.begin(), targets.end(), ev.item_id) != targets.end();
             if (match) {
@@ -1453,6 +1532,10 @@ void BackgroundTracker::monitor_loop() {
                 // 4. FileChange watcher (release lock while scanning filesystem? Keep short snapshot swap!).
                 if (w.watcher_kind == WatcherKind::FileChange) {
                     any_active_monitored = true;
+                    if (w.pending_reached_max_triggers || w.deferred_reach_max ||
+                        w.trigger_count >= w.max_triggers) {
+                        continue;
+                    }
                     if (w.paused_for_turn) {
                         int64_t wake_at = now + w.interval_ms;
                         if (wake_at < next_wake) next_wake = wake_at;
@@ -1663,6 +1746,7 @@ void BackgroundTracker::handle_watcher_fire_locked(TrackedItem& w,
     ev.auto_turn = true;
     ev.pause_on_user_input = w.trigger.pause_on_user_input;
     ev.trigger_watcher_id = w.id;
+    ev.auto_turn_epoch = auto_turn_epoch_;
     ev.trigger_index = w.auto_turns_dispatched;
     ev.trigger_max = w.trigger.max_auto_turns;
     ev.auto_turn_prompt = render_trigger_prompt(
@@ -1709,6 +1793,10 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
             w.state != BgItemState::Running || w.target_id != target_id) {
             continue;
         }
+        if (w.trigger_count >= w.max_triggers || w.pending_reached_max_triggers ||
+            w.deferred_reach_max) {
+            continue;
+        }
         size_t scan_from = std::max(w.scanned_bytes, buf_start_offset);
         if (scan_from >= target.total_output_bytes) continue;
 
@@ -1718,7 +1806,9 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
         bool target_done = bg_state_is_terminal(target.state);
 
         size_t pos = 0;
-        while (pos < unread.size() && w.state == BgItemState::Running) {
+        while (pos < unread.size() && w.state == BgItemState::Running &&
+               w.trigger_count < w.max_triggers && !w.pending_reached_max_triggers &&
+               !w.deferred_reach_max) {
             size_t nl = unread.find('\n', pos);
             if (nl == std::string_view::npos && !target_done) {
                 // Keep partial line until newline arrives or target finishes.
@@ -1926,8 +2016,10 @@ void BackgroundTracker::dispatch_external_notifications(const std::vector<BgEven
                 --wit->second->in_flight_hooks;
             }
             if (stopping_) continue;
-            // Drop late hook outcomes if the watcher was cancelled or removed while the hook ran.
-            if (wit == items_.end() || wit->second->state == BgItemState::Cancelled) {
+            // Drop late hook outcomes if auto-turns were cleared / session switched, or if the
+            // watcher was cancelled or removed while the hook ran.
+            if (ev.auto_turn_epoch != auto_turn_epoch_ || wit == items_.end() ||
+                wit->second->state == BgItemState::Cancelled) {
                 continue;
             }
             int64_t now = unix_now_ms();

@@ -1551,11 +1551,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Error: proteus watch requires --prompt \"<template>\"\n");
             return 2;
         }
-        if (!watch_pid.empty() && watch_only_on_failure) {
-            std::fprintf(stderr,
-                         "Error: --only-on-failure is not supported with external --pid targets "
-                         "(OS PID polling cannot inspect exit status); watch a tracked task ID or omit --only-on-failure\n");
-            return 2;
+        if (watch_only_on_failure) {
+            if (!watch_pid.empty()) {
+                std::fprintf(stderr,
+                             "Error: --only-on-failure is not supported with external --pid targets "
+                             "(OS PID polling cannot inspect exit status); watch a tracked task ID or omit --only-on-failure\n");
+                return 2;
+            }
+            if (!watch_file.empty() || !watch_every.empty() || !watch_output.empty()) {
+                std::fprintf(stderr,
+                             "Error: --only-on-failure is only supported with --cmd (without --output/--pattern) "
+                             "exit watchers; omit --only-on-failure for --file, --every, or --output/--pattern\n");
+                return 2;
+            }
         }
         auto cd_res = proteus::parse_duration_ms(watch_cooldown);
         if (!cd_res.ok()) {

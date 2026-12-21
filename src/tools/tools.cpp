@@ -2562,12 +2562,17 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
     if (rt.permissions) {
         auto preq = build_builtin_permission_request(rt.workspace_dir, tool_name, args_json);
         // When watch(on_trigger="turn") remaps preq.tool_name to "watch:auto_turn", also enforce
-        // any locked Deny / disabled_tools policy targeting the base "watch" tool.
+        // any locked Deny / disabled_tools policy targeting the base "watch" tool using the plain
+        // target (without the "@<prompt_hash>" suffix appended for watch:auto_turn scoping).
         if (tool_name == "watch" && preq.tool_name == "watch:auto_turn") {
+            std::string base_target = preq.target;
+            if (size_t at = base_target.rfind('@'); at != std::string::npos) {
+                base_target.resize(at);
+            }
             PermissionRequest base_req;
             base_req.tool_name = "watch";
-            base_req.target = preq.target;
-            base_req.summary = "Watch " + preq.target;
+            base_req.target = base_target;
+            base_req.summary = "Watch " + base_target;
             if (rt.permissions->evaluate(base_req) == PermissionEffect::Deny) {
                 auto base_dec = rt.permissions->check(base_req);
                 ToolExecutionResult denied{"Permission denied: " + base_dec.reason, true, "",
@@ -2781,7 +2786,8 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                 res = {std::move(to_err), true, "", decision_label};
                 goto done_builtin_tool;
             }
-            auto wr = rt.bg_tracker->wait_for(ids, wait_all, timeout_ms, rt.should_cancel);
+            auto wr = rt.bg_tracker->wait_for(ids, wait_all, timeout_ms, rt.should_cancel,
+                                              /*include_auto_turns=*/false);
             std::string out;
             if (wr.cancelled) {
                 out = "Wait cancelled.\n";

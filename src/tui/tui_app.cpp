@@ -309,9 +309,17 @@ static bool split_first_token(std::string_view sv, std::string& first, std::stri
 static bool token_looks_like_glob(std::string_view tok) {
     if (tok.empty()) return false;
     if (tok.front() == '"' || tok.front() == '\'') return false;
-    return tok.find('*') != std::string_view::npos ||
-           tok.find('?') != std::string_view::npos ||
-           tok.find('[') != std::string_view::npos;
+    if (tok.find('*') != std::string_view::npos || tok.find('?') != std::string_view::npos) {
+        return true;
+    }
+    // Only treat bracket expressions as globs when paired with path/extension syntax (e.g.
+    // "src/[a-z].ts"), not bare prompt tags like "[urgent]".
+    size_t lb = tok.find('[');
+    if (lb != std::string_view::npos && tok.find(']', lb + 1) != std::string_view::npos &&
+        (tok.find('/') != std::string_view::npos || tok.find('.') != std::string_view::npos)) {
+        return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -358,14 +366,7 @@ void TuiApp::sync_from_session() {
         pending_auto_turns_.clear();
         active_auto_turn_watcher_id_.clear();
         if (BackgroundTracker* tr = tracker()) {
-            for (const auto& s : tr->list_snapshots(/*include_dismissed=*/false)) {
-                if (s.kind == BgItemKind::Watcher &&
-                    s.trigger_action == WatchTriggerAction::WakeTurn &&
-                    s.state == BgItemState::Running) {
-                    (void)tr->cancel_item(s.id);
-                }
-            }
-            (void)tr->drain_auto_turn_events();
+            (void)tr->clear_auto_turn_watchers();
         }
     }
     last_synced_session_id_ = cur_sid;
@@ -2239,16 +2240,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (sub == "clear") {
-            size_t cancelled = 0;
-            if (tr) {
-                for (const auto& s : tr->list_snapshots(/*include_dismissed=*/false)) {
-                    if (s.kind == BgItemKind::Watcher &&
-                        s.trigger_action == WatchTriggerAction::WakeTurn &&
-                        s.state == BgItemState::Running) {
-                        if (tr->cancel_item(s.id).ok()) ++cancelled;
-                    }
-                }
-            }
+            size_t cancelled = tr ? tr->clear_auto_turn_watchers() : 0;
             size_t dropped = pending_auto_turns_.size();
             pending_auto_turns_.clear();
             auto_turns_paused_ = false;
@@ -3512,8 +3504,18 @@ bool TuiApp::has_active_auto_watcher() const {
 }
 
 void TuiApp::enqueue_auto_turn_event(const BgEvent& ev) {
+    if (BackgroundTracker* tr = tracker(); tr && !ev.trigger_watcher_id.empty()) {
+        auto snap = tr->get_snapshot(ev.trigger_watcher_id);
+        if (!snap.ok() || snap.value->state == BgItemState::Cancelled) {
+            return;
+        }
+    }
     if (pending_auto_turns_.size() >= kMaxPendingAutoTurns) {
+        std::string dropped_id = pending_auto_turns_.front().watcher_id;
         pending_auto_turns_.pop_front();
+        add_notice("Auto-turn queue full (" + std::to_string(kMaxPendingAutoTurns) +
+                   "): dropped oldest queued trigger" +
+                   (dropped_id.empty() ? "" : (" (" + dropped_id + ")")) + ".");
     }
     PendingAutoTurn pt;
     pt.prompt = ev.auto_turn_prompt;
@@ -3594,22 +3596,19 @@ void TuiApp::maybe_launch_bg_wakeup() {
 
     // Prune any queued auto-turns from cancelled watchers or prior sessions before launching.
     std::string cur_sid = ctx_.agent->session_id();
-    while (!pending_auto_turns_.empty()) {
-        const auto& front = pending_auto_turns_.front();
-        bool stale_session = !front.session_id.empty() && front.session_id != cur_sid;
-        bool watcher_cancelled = false;
-        if (!front.watcher_id.empty()) {
-            auto snap = tr->get_snapshot(front.watcher_id);
-            if (!snap.ok() || snap.value->state == BgItemState::Cancelled) {
-                watcher_cancelled = true;
-            }
-        }
-        if (stale_session || watcher_cancelled) {
-            pending_auto_turns_.pop_front();
-            continue;
-        }
-        break;
-    }
+    pending_auto_turns_.erase(
+        std::remove_if(pending_auto_turns_.begin(), pending_auto_turns_.end(),
+                       [&](const PendingAutoTurn& pt) {
+                           if (!pt.session_id.empty() && pt.session_id != cur_sid) return true;
+                           if (!pt.watcher_id.empty()) {
+                               auto snap = tr->get_snapshot(pt.watcher_id);
+                               if (!snap.ok() || snap.value->state == BgItemState::Cancelled) {
+                                   return true;
+                               }
+                           }
+                           return false;
+                       }),
+        pending_auto_turns_.end());
 
     if (auto_turns_paused_ || pending_auto_turns_.empty()) return;
     if (busy_.load() || perm_dock_active_ || picker_kind_ != PickerKind::None ||
@@ -3725,6 +3724,12 @@ bool TuiApp::handle_bg_tray_event(const InputEvent& ev) {
             const auto& sel = items[static_cast<size_t>(bg_tray_selected_)];
             if (sel.state == BgItemState::Running) {
                 (void)tr->cancel_item(sel.id);
+                pending_auto_turns_.erase(
+                    std::remove_if(pending_auto_turns_.begin(), pending_auto_turns_.end(),
+                                   [&](const PendingAutoTurn& pt) {
+                                       return pt.watcher_id == sel.id;
+                                   }),
+                    pending_auto_turns_.end());
                 transient_status_ = "Cancelled " + sel.id;
             }
             return true;

@@ -7432,6 +7432,123 @@ void test_reactive_watcher_triggers_and_loops() {
         EXPECT_TRUE(tsnap.ok());
         EXPECT_EQ(tsnap.value->trigger_count, 2);
         (void)tr.cancel_item(*twid.value);
+
+        // 19. Greptile round-2 regressions:
+        //     (a) target-specific deny watch "file:.env" blocks watch(on_trigger="turn") even in yolo
+        {
+            proteus::PermissionEngine deny_env;
+            deny_env.load_defaults(ws);
+            deny_env.set_mode(proteus::ApprovalMode::Yolo);
+            deny_env.add_locked_rule(
+                {proteus::PermissionEffect::Deny, "watch", "file:.env", "policy"});
+            proteus::ToolRuntime trt;
+            trt.workspace_dir = ws;
+            trt.permissions = &deny_env;
+            trt.bg_tracker = &tr;
+            auto blocked = proteus::execute_builtin_tool(
+                trt, "watch",
+                R"({"kind":"file","target":".env","on_trigger":"turn","prompt":"inspect"})");
+            EXPECT_TRUE(blocked.is_error);
+            EXPECT_TRUE(blocked.output.find("Permission denied") != std::string::npos);
+        }
+
+        //     (b) bg_wait (include_auto_turns=false) does NOT swallow WakeTurn events
+        {
+            proteus::BackgroundTracker tr_bw;
+            tr_bw.register_shell("sh_bw", "echo hi", "sh_bw", false, nullptr);
+            proteus::WatchRequest wbw;
+            wbw.kind = proteus::WatcherKind::OutputRegex;
+            wbw.target = "sh_bw";
+            wbw.pattern = "BOOM";
+            wbw.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            wbw.trigger.prompt_template = "fix {{match}}";
+            auto bw_id = tr_bw.add_watcher(wbw);
+            EXPECT_TRUE(bw_id.ok());
+            tr_bw.append_output("sh_bw", "BOOM line\n");
+            // Tool-side wait_for(include_auto_turns=false) must leave WakeTurn event in queue!
+            auto wr_tool = tr_bw.wait_for({}, /*wait_all=*/false, 80, nullptr, /*include_auto_turns=*/false);
+            EXPECT_TRUE(wr_tool.events.empty());
+            auto auto_evs = tr_bw.drain_auto_turn_events();
+            EXPECT_EQ(auto_evs.size(), static_cast<size_t>(1));
+            EXPECT_TRUE(auto_evs[0].auto_turn);
+            tr_bw.shutdown();
+        }
+
+        //     (c) repeating output watcher capped at max_triggers=2 stops at 2 even when 4 matching
+        //         lines arrive in one chunk during cooldown, flushing match #2 (not #4)
+        {
+            proteus::BackgroundTracker tr_cap;
+            tr_cap.register_shell("sh_cap", "echo burst", "sh_cap", false, nullptr);
+            proteus::WatchRequest wcap;
+            wcap.kind = proteus::WatcherKind::OutputRegex;
+            wcap.target = "sh_cap";
+            wcap.pattern = "ERR_";
+            wcap.repeat = true;
+            wcap.max_triggers = 2;
+            wcap.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            wcap.trigger.cooldown_ms = 250;
+            wcap.trigger.max_auto_turns = 5;
+            wcap.trigger.prompt_template = "handle {{match}}";
+            auto cap_id = tr_cap.add_watcher(wcap);
+            EXPECT_TRUE(cap_id.ok());
+            tr_cap.append_output("sh_cap", "ERR_1\nERR_2\nERR_3\nERR_4\n");
+            auto snap = tr_cap.get_snapshot(*cap_id.value);
+            EXPECT_TRUE(snap.ok());
+            EXPECT_EQ(snap.value->trigger_count, 2);
+            // Flush on exit (or cooldown): second auto-turn must reference ERR_2, never ERR_4
+            tr_cap.finish_item("sh_cap", proteus::BgItemState::Completed, 0, "done", "");
+            auto evs = tr_cap.drain_auto_turn_events();
+            EXPECT_EQ(evs.size(), static_cast<size_t>(2));
+            EXPECT_TRUE(evs[0].auto_turn_prompt.find("ERR_1") != std::string::npos);
+            EXPECT_TRUE(evs[1].auto_turn_prompt.find("ERR_2") != std::string::npos);
+            EXPECT_TRUE(evs[1].auto_turn_prompt.find("ERR_4") == std::string::npos);
+            tr_cap.shutdown();
+        }
+
+        //     (d) clear_auto_turn_watchers() drops late hook outcomes even for already-Completed
+        //         ProcessExit watchers
+        {
+            proteus::BackgroundTracker tr_clr;
+            std::atomic<bool> hook_entered{false};
+            std::atomic<bool> release_hook{false};
+            tr_clr.set_auto_turn_hook_callback([&](const proteus::BgEvent&) {
+                hook_entered.store(true);
+                while (!release_hook.load()) usleep(5000);
+                return proteus::BackgroundTracker::AutoTurnHookDecision{false, "", ""};
+            });
+            tr_clr.register_shell("sh_ex", "cmd", "sh_ex", false, nullptr);
+            proteus::WatchRequest wex;
+            wex.kind = proteus::WatcherKind::ProcessExit;
+            wex.target = "sh_ex";
+            wex.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            wex.trigger.prompt_template = "after exit";
+            auto ex_id = tr_clr.add_watcher(wex);
+            EXPECT_TRUE(ex_id.ok());
+            std::thread fin([&]() {
+                tr_clr.finish_item("sh_ex", proteus::BgItemState::Failed, 1, "exit 1", "err");
+            });
+            for (int i = 0; i < 200 && !hook_entered.load(); ++i) usleep(5000);
+            EXPECT_TRUE(hook_entered.load());
+            (void)tr_clr.clear_auto_turn_watchers();
+            release_hook.store(true);
+            fin.join();
+            EXPECT_TRUE(tr_clr.drain_auto_turn_events().empty());
+            tr_clr.shutdown();
+        }
+
+        //     (e) only_on_failure rejected for non-exit watcher kinds (e.g. FileChange)
+        {
+            proteus::WatchRequest freq;
+            freq.kind = proteus::WatcherKind::FileChange;
+            freq.target = ws;
+            freq.workspace_dir = ws;
+            freq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            freq.trigger.only_on_failure = true;
+            freq.trigger.prompt_template = "check";
+            auto fres = tr.add_watcher(freq);
+            EXPECT_TRUE(!fres.ok());
+        }
+
         tr.shutdown();
     }
 }

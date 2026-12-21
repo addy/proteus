@@ -2843,7 +2843,7 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
             break;
         }
         BgWaitResult wr = tracker.wait_for({summary.watcher_id}, /*wait_all=*/false, 200,
-                                           opts.should_cancel);
+                                           opts.should_cancel, /*include_auto_turns=*/true);
         if (wr.cancelled) {
             summary.cancelled = true;
             break;
