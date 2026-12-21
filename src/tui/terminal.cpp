@@ -1,4 +1,6 @@
 #include "tui/terminal.hpp"
+
+#include "core/process_util.hpp"
 #include "mcp/oauth.hpp"
 
 extern "C" {
@@ -1905,7 +1907,7 @@ int clip_run_helper(const std::vector<std::string>& args,
     }
 
     if (!exited) return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return decode_wait_status(status);
 }
 
 }  // namespace

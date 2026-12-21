@@ -111,6 +111,16 @@ struct ResolvedShell {
 ResolvedShell resolve_shell_spec(std::string_view spec, bool windows_host);
 ResolvedShell resolve_shell_spec(std::string_view spec);
 
+// Prepares argv for launching a shell command. On Windows with gash.exe, writes the command
+// to a temporary .sh script file (returned in temp_script_out for caller cleanup) to avoid
+// Win32 command-line double-quote mangling via posix_spawnp("-c", cmd).
+Status prepare_shell_argv(const ResolvedShell& rs,
+                          const std::string& command,
+                          const std::string& temp_dir,
+                          bool windows_host,
+                          std::vector<std::string>& argv_out,
+                          std::string& temp_script_out);
+
 // Builds the `shell` tool description tailored to the active shell.
 std::string describe_shell_tool(std::string_view shell_spec, bool windows_host);
 

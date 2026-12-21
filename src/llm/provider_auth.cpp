@@ -1,5 +1,7 @@
 #include "llm/provider_auth.hpp"
 
+#include "core/process_util.hpp"
+
 #include "mcp/oauth.hpp"
 #include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
@@ -275,9 +277,10 @@ Result<std::string> run_helper_command(const std::vector<std::string>& argv_s, i
     if (timed_out) {
         return Result<std::string>::Err("Command timed out: " + argv_s[0]);
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    int exit_code = decode_wait_status(status);
+    if (exit_code != 0) {
         std::string msg = trim(err_buf.empty() ? out_buf : err_buf);
-        if (msg.empty()) msg = "exit status " + std::to_string(WEXITSTATUS(status));
+        if (msg.empty()) msg = "exit status " + std::to_string(exit_code);
         return Result<std::string>::Err(msg);
     }
     return Result<std::string>::Ok(std::move(out_buf));
