@@ -316,8 +316,12 @@ const char* provider_kind_name(ProviderKind kind) {
 }
 
 int64_t default_context_window_for_model(ProviderKind provider, std::string_view model) {
-    if (provider != ProviderKind::Gemini) return 200000;
     std::string m = to_lower(trim(model));
+    bool is_gemini_model = (provider == ProviderKind::Gemini) ||
+                           m.starts_with("gemini-") ||
+                           m.find("/gemini-") != std::string::npos ||
+                           m.starts_with("gemma-4");
+    if (!is_gemini_model) return 200000;
     if (m.starts_with("gemma-4")) return 262144;
     if (m.find("-tts") != std::string::npos) return 8192;
     if (m.find("3.1-flash-image") != std::string::npos ||
@@ -722,6 +726,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
             std::string chat_eff = to_lower(trim(req.reasoning_effort));
+            std::string chat_model_low = to_lower(trim(req.model));
             int eff_max = req.max_tokens;
             if (!chat_eff.empty() && chat_eff != "off") {
                 if (chat_eff == "max" || chat_eff == "xhigh") chat_eff = "high";
@@ -729,6 +734,13 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 if (chat_eff == "high" && eff_max > 0 && eff_max < 32768) {
                     eff_max = 32768;
                 }
+            } else if (chat_eff != "off" && req.add_copilot_headers &&
+                       (chat_model_low.starts_with("gemini-3") ||
+                        chat_model_low.starts_with("gemini-4") ||
+                        chat_model_low == "gemini-helium") &&
+                       eff_max > 0 && eff_max < 32768) {
+                // Thinking Gemini models on Copilot share max_tokens between thoughts and text.
+                eff_max = 32768;
             }
             if (eff_max > 0) {
                 yyjson_mut_obj_add_int(doc, root, "max_tokens", eff_max);
@@ -1182,7 +1194,8 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     }
 
     if (req.add_copilot_headers) {
-        bool is_agent = !req.messages.empty() && req.messages.back().role != Role::User;
+        bool is_agent = req.force_agent_initiator ||
+                        (!req.messages.empty() && req.messages.back().role != Role::User);
         for (const auto& [k, v] : build_copilot_headers(is_agent)) {
             set_or_replace_header(http.headers, k, v);
         }
@@ -1805,7 +1818,10 @@ Status stream_completion(const HttpClient& http,
                          const CompletionRequest& req,
                          const StreamEventCallback& cb) {
     CompletionRequest effective = req;
-    if (effective.provider == ProviderKind::Gemini && effective.timeout_ms < 180000) {
+    std::string eff_model_low = to_lower(trim(effective.model));
+    bool is_gemini_thinking_model = (effective.provider == ProviderKind::Gemini) ||
+                                    eff_model_low.starts_with("gemini-");
+    if (is_gemini_thinking_model && effective.timeout_ms < 180000) {
         effective.timeout_ms = 180000;
     }
 
@@ -1814,7 +1830,8 @@ Status stream_completion(const HttpClient& http,
     if (effective.auth_kind == ProviderAuthKind::GitHubCopilot) {
         auto tok = resolve_copilot_token(http, effective.store, effective.api_key,
                                          effective.enterprise_domain,
-                                         effective.insecure_skip_verify);
+                                         effective.insecure_skip_verify,
+                                         effective.should_cancel);
         if (!tok.ok()) {
             return Status::Err(tok.error->message);
         }

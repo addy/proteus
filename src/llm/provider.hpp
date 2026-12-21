@@ -111,6 +111,7 @@ struct CompletionRequest {
     bool omit_v1_prefix = false;         // Copilot serves /chat/completions and /responses without /v1
     bool anthropic_bearer_auth = false;  // Copilot Anthropic uses Authorization: Bearer
     bool add_copilot_headers = false;    // Adds VS Code Copilot headers + dynamic X-Initiator
+    bool force_agent_initiator = false;  // Force X-Initiator: agent for internal/automated turns
     bool gemini_compat_mode = false;     // Fallback to legacy OpenAPI `parameters` / AUTO mode if a proxy rejects modern fields
     int max_tokens = 16384;
     int max_retries = 3;

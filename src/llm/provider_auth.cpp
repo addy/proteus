@@ -40,6 +40,7 @@ constexpr const char* kCopilotApiVersion = "2026-06-01";
 std::mutex g_auth_cache_mu;
 std::map<std::string, AwsCredentials> g_aws_cache;
 std::map<std::string, CopilotTokenSet> g_copilot_cache;
+std::map<std::string, CopilotModelLimits> g_copilot_model_limits;
 
 std::string get_home_dir() {
     if (const char* h = std::getenv("HOME"); h && *h) return normalize_slashes(h);
@@ -345,6 +346,60 @@ std::optional<CopilotTokenSet> load_copilot_store_token(Store* store) {
     tok.source = "proteus";
     yyjson_doc_free(doc);
     if (tok.access_token.empty() && tok.refresh_token.empty()) return std::nullopt;
+    return tok;
+}
+
+std::string copilot_refresh_fingerprint(std::string_view domain, std::string_view refresh_token) {
+    return sha256_hex(std::string(domain) + "|" + std::string(refresh_token)).substr(0, 32);
+}
+
+// Persists ONLY the short-lived exchanged Copilot session token (never external refresh tokens)
+// so fallback auth (e.g. ~/.pi/agent/auth.json or ~/.config/github-copilot/) avoids blocking
+// Turn 1 on /copilot_internal/v2/token across process restarts.
+void save_copilot_session_cache(Store* store,
+                                const std::string& domain,
+                                const std::string& refresh_token,
+                                const CopilotTokenSet& tok) {
+    if (!store || !store->is_open() || tok.access_token.empty() || refresh_token.empty()) return;
+    std::string fp = copilot_refresh_fingerprint(domain, refresh_token);
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "fingerprint", fp.c_str());
+    yyjson_mut_obj_add_str(doc, root, "access_token", tok.access_token.c_str());
+    yyjson_mut_obj_add_str(doc, root, "enterprise_domain", tok.enterprise_domain.c_str());
+    yyjson_mut_obj_add_str(doc, root, "source", tok.source.c_str());
+    yyjson_mut_obj_add_int(doc, root, "expires_at", tok.expires_at);
+    std::string raw = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    (void)store->save_oauth_token(kCopilotSessionCacheStoreKey, raw, tok.expires_at);
+}
+
+std::optional<CopilotTokenSet> load_copilot_session_cache(Store* store,
+                                                          const std::string& domain,
+                                                          const std::string& refresh_token,
+                                                          int64_t now) {
+    if (!store || !store->is_open() || refresh_token.empty()) return std::nullopt;
+    auto rec = store->load_oauth_token(kCopilotSessionCacheStoreKey);
+    if (!rec.ok() || !rec.value->has_value()) return std::nullopt;
+    const auto& r = **rec.value;
+    yyjson_doc* doc = yyjson_read(r.token_json.c_str(), r.token_json.size(), 0);
+    if (!doc) return std::nullopt;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    std::string fp = json_str(root, "fingerprint");
+    std::string expected_fp = copilot_refresh_fingerprint(domain, refresh_token);
+    if (fp.empty() || fp != expected_fp) {
+        yyjson_doc_free(doc);
+        return std::nullopt;
+    }
+    CopilotTokenSet tok;
+    tok.access_token = json_str(root, "access_token");
+    tok.enterprise_domain = json_str(root, "enterprise_domain");
+    tok.source = json_str(root, "source");
+    tok.expires_at = json_i64(root, "expires_at");
+    if (tok.expires_at == 0) tok.expires_at = r.expires_at;
+    yyjson_doc_free(doc);
+    if (tok.access_token.empty() || tok.expires_at <= now + 60) return std::nullopt;
     return tok;
 }
 
@@ -797,7 +852,8 @@ std::vector<std::pair<std::string, std::string>> build_copilot_headers(bool is_a
 Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
                                                const std::string& github_token,
                                                const std::string& enterprise_domain,
-                                               bool insecure_skip_verify) {
+                                               bool insecure_skip_verify,
+                                               std::function<bool()> should_cancel) {
     if (github_token.empty()) {
         return Result<CopilotTokenSet>::Err("GitHub OAuth token is empty");
     }
@@ -808,6 +864,7 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
     req.url = "https://api." + domain + "/copilot_internal/v2/token";
     req.timeout_ms = 20000;
     req.insecure_skip_verify = insecure_skip_verify;
+    req.should_cancel = std::move(should_cancel);
     req.headers = {
         {"Accept", "application/json"},
         {"Authorization", "Bearer " + github_token},
@@ -980,7 +1037,8 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
                                               Store* store,
                                               const std::string& explicit_token,
                                               const std::string& enterprise_domain,
-                                              bool insecure_skip_verify) {
+                                              bool insecure_skip_verify,
+                                              std::function<bool()> should_cancel) {
     int64_t now = unix_now_sec();
     std::string cache_key = enterprise_domain + "|" + (explicit_token.empty() ? "" : "explicit");
 
@@ -1003,9 +1061,18 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
             tok.source = "env";
             return Result<CopilotTokenSet>::Ok(std::move(tok));
         }
-        auto ex = copilot_exchange_token(http, explicit_token, enterprise_domain, insecure_skip_verify);
+        if (auto cached = load_copilot_session_cache(store, enterprise_domain, explicit_token, now);
+            cached.has_value()) {
+            cached->source = "env";
+            std::lock_guard<std::mutex> lk(g_auth_cache_mu);
+            g_copilot_cache[cache_key] = *cached;
+            return Result<CopilotTokenSet>::Ok(std::move(*cached));
+        }
+        auto ex = copilot_exchange_token(http, explicit_token, enterprise_domain,
+                                         insecure_skip_verify, should_cancel);
         if (!ex.ok()) return ex;
         ex.value->source = "env";
+        save_copilot_session_cache(store, enterprise_domain, explicit_token, *ex.value);
         std::lock_guard<std::mutex> lk(g_auth_cache_mu);
         g_copilot_cache[cache_key] = *ex.value;
         return ex;
@@ -1020,7 +1087,8 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
             return Result<CopilotTokenSet>::Ok(std::move(*stored));
         }
         if (!stored->refresh_token.empty()) {
-            auto ex = copilot_exchange_token(http, stored->refresh_token, dom, insecure_skip_verify);
+            auto ex = copilot_exchange_token(http, stored->refresh_token, dom,
+                                             insecure_skip_verify, should_cancel);
             if (ex.ok()) {
                 ex.value->source = "proteus";
                 save_copilot_store_token(store, *ex.value);
@@ -1042,9 +1110,18 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
             return Result<CopilotTokenSet>::Ok(std::move(*local));
         }
         if (!local->refresh_token.empty()) {
-            auto ex = copilot_exchange_token(http, local->refresh_token, dom, insecure_skip_verify);
+            if (auto cached = load_copilot_session_cache(store, dom, local->refresh_token, now);
+                cached.has_value()) {
+                if (cached->source.empty()) cached->source = local->source;
+                std::lock_guard<std::mutex> lk(g_auth_cache_mu);
+                g_copilot_cache[cache_key] = *cached;
+                return Result<CopilotTokenSet>::Ok(std::move(*cached));
+            }
+            auto ex = copilot_exchange_token(http, local->refresh_token, dom,
+                                             insecure_skip_verify, should_cancel);
             if (ex.ok()) {
                 ex.value->source = local->source;
+                save_copilot_session_cache(store, dom, local->refresh_token, *ex.value);
                 std::lock_guard<std::mutex> lk(g_auth_cache_mu);
                 g_copilot_cache[cache_key] = *ex.value;
                 return ex;
@@ -1055,6 +1132,15 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
 
     return Result<CopilotTokenSet>::Err(
         "GitHub Copilot not authenticated. Run 'proteus auth copilot' or set COPILOT_GITHUB_TOKEN.");
+}
+
+std::optional<CopilotModelLimits> lookup_copilot_model_limits(std::string_view model) {
+    std::string key = to_lower(trim(model));
+    if (key.empty()) return std::nullopt;
+    std::lock_guard<std::mutex> lk(g_auth_cache_mu);
+    auto it = g_copilot_model_limits.find(key);
+    if (it == g_copilot_model_limits.end()) return std::nullopt;
+    return it->second;
 }
 
 std::string copilot_auth_status_summary(Store* store, const ProviderConfig& pcfg) {
@@ -1074,18 +1160,21 @@ void clear_provider_auth_caches() {
     std::lock_guard<std::mutex> lk(g_auth_cache_mu);
     g_aws_cache.clear();
     g_copilot_cache.clear();
+    g_copilot_model_limits.clear();
 }
 
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        Store* store,
                                                        const std::string& provider_name,
                                                        const ProviderConfig& pcfg,
-                                                       bool insecure_skip_verify) {
+                                                       bool insecure_skip_verify,
+                                                       std::function<bool()> should_cancel) {
     std::string pname = to_lower(trim(provider_name));
     HttpRequest req;
     req.method = "GET";
     req.timeout_ms = 20000;
     req.insecure_skip_verify = insecure_skip_verify;
+    req.should_cancel = should_cancel;
     req.headers.emplace_back("Accept", "application/json");
 
     for (const auto& [k, v] : pcfg.headers) {
@@ -1104,6 +1193,8 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
     bool use_bedrock_sigv4 = false;
 
     bool is_gemini = (pname == "gemini" || pname == "google");
+    bool is_copilot = (pname == "copilot" || pname == "github-copilot" ||
+                       pname == "github_copilot" || pcfg.auth_mode == "copilot");
     if (pname == "bedrock-mantle" || pname == "bedrock" || pname == "mantle" ||
         pname == "amazon-bedrock" || pcfg.auth_mode == "aws_sigv4") {
         bedrock_region = resolve_aws_region(pcfg.aws_region, pcfg.aws_profile);
@@ -1129,10 +1220,9 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
             auto st = sign_aws_sigv4(req, bedrock_creds, bedrock_region, bedrock_service);
             if (!st.ok()) return Result<std::vector<std::string>>::Err(st.error->message);
         }
-    } else if (pname == "copilot" || pname == "github-copilot" || pname == "github_copilot" ||
-               pcfg.auth_mode == "copilot") {
+    } else if (is_copilot) {
         auto tok = resolve_copilot_token(http, store, api_key, pcfg.enterprise_domain,
-                                         insecure_skip_verify);
+                                         insecure_skip_verify, should_cancel);
         if (!tok.ok()) return Result<std::vector<std::string>>::Err(tok.error->message);
         std::string base = strip_trailing_slash(pcfg.base_url);
         if (base.empty()) {
@@ -1224,7 +1314,35 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                     continue;
                 }
             }
-            if (!id.empty()) models.push_back(std::move(id));
+            if (!id.empty()) {
+                if (is_copilot) {
+                    CopilotModelLimits lim;
+                    if (yyjson_val* caps = yyjson_obj_get(item, "capabilities"); yyjson_is_obj(caps)) {
+                        if (yyjson_val* lims = yyjson_obj_get(caps, "limits"); yyjson_is_obj(lims)) {
+                            lim.max_context_window_tokens =
+                                json_i64(lims, "max_context_window_tokens", 0);
+                            lim.max_prompt_tokens = json_i64(lims, "max_prompt_tokens", 0);
+                            lim.max_output_tokens = json_i64(lims, "max_output_tokens", 0);
+                        }
+                    }
+                    if (yyjson_val* eps = yyjson_obj_get(item, "supported_endpoints");
+                        yyjson_is_arr(eps)) {
+                        size_t ei = 0, emax = 0;
+                        yyjson_val* ep = nullptr;
+                        yyjson_arr_foreach(eps, ei, emax, ep) {
+                            if (yyjson_is_str(ep)) {
+                                lim.supported_endpoints.emplace_back(yyjson_get_str(ep));
+                            }
+                        }
+                    }
+                    if (lim.max_context_window_tokens > 0 || lim.max_prompt_tokens > 0 ||
+                        lim.max_output_tokens > 0 || !lim.supported_endpoints.empty()) {
+                        std::lock_guard<std::mutex> lk(g_auth_cache_mu);
+                        g_copilot_model_limits[to_lower(id)] = std::move(lim);
+                    }
+                }
+                models.push_back(std::move(id));
+            }
         }
     }
     yyjson_doc_free(doc);

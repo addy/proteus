@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,11 +87,15 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
                                    bool fail_closed);
 
 // Generates compact TypeScript declarations matching `query` across all available tools.
+// When `verbose` is false, descriptions are collapsed to a single concise line (~160 chars)
+// and tools already present in `seen_tools` are omitted with a 1-line summary note.
 std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_and_plugin_tools,
                                          const std::vector<McpToolInfo>& mcp_tools,
                                          std::string_view query,
                                          std::string_view server_filter = "",
-                                         int max_results = 25);
+                                         int max_results = 15,
+                                         bool verbose = false,
+                                         std::set<std::string>* seen_tools = nullptr);
 
 // Returns ToolSpecs for `tool_search` and `code_exec`.
 std::vector<ToolSpec> code_mode_tool_specs();

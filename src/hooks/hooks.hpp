@@ -123,6 +123,8 @@ public:
     std::map<std::string, std::string> status_slots() const;
     std::vector<LoadedPluginInfo> loaded_plugins() const;
     size_t shell_hook_count() const;
+    // Returns true only if any JS plugin or shell hook registered PreToolUse/PostToolUse handlers.
+    bool has_tool_hooks() const;
 
 private:
     Status ensure_js_runtime_locked();

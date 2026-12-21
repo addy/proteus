@@ -243,12 +243,15 @@ public:
                     size_t avail = in.size() - i;
                     size_t take = (avail < remaining_) ? avail : remaining_;
                     if (take > 0) {
-                        if (on_data && !on_data(in.substr(i, take))) {
-                            aborted_ = true;
-                            return false;
-                        }
                         i += take;
                         remaining_ -= take;
+                        if (!drain_only_ && on_data && !on_data(in.substr(i - take, take))) {
+                            aborted_ = true;
+                            if (!continue_drain_on_abort_) {
+                                return false;
+                            }
+                            drain_only_ = true;
+                        }
                     }
                     if (remaining_ == 0) {
                         crlf_seen_ = 0;
@@ -295,6 +298,7 @@ public:
     bool error() const { return state_ == State::Error; }
     bool aborted() const { return aborted_; }
     size_t leftover() const { return leftover_; }
+    void set_continue_drain_on_abort(bool v) { continue_drain_on_abort_ = v; }
 
 private:
     State state_ = State::SizeLine;
@@ -302,6 +306,8 @@ private:
     size_t remaining_ = 0;
     int crlf_seen_ = 0;
     bool aborted_ = false;
+    bool drain_only_ = false;
+    bool continue_drain_on_abort_ = false;
     size_t leftover_ = 0;
 };
 
@@ -452,12 +458,25 @@ struct ParsedCaBundle {
     ParsedCaBundle& operator=(const ParsedCaBundle&) = delete;
 };
 
+// Cached TLS session ticket per host:port for fast 1-RTT session resumption.
+struct SavedTlsSession {
+    mbedtls_ssl_session sess;
+    int64_t saved_ms = 0;
+
+    SavedTlsSession() { mbedtls_ssl_session_init(&sess); }
+    ~SavedTlsSession() { mbedtls_ssl_session_free(&sess); }
+
+    SavedTlsSession(const SavedTlsSession&) = delete;
+    SavedTlsSession& operator=(const SavedTlsSession&) = delete;
+};
+
 struct TlsSession {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
     std::shared_ptr<ParsedCaBundle> ca_ref;
+    std::function<void(std::shared_ptr<SavedTlsSession>)> on_session_ticket;
     HttpBioCtx bio_ctx;
     bool active = false;
 
@@ -480,9 +499,19 @@ struct TlsSession {
         mbedtls_entropy_free(&entropy);
     }
 
+    void capture_session() {
+        if (!on_session_ticket) return;
+        auto saved = std::make_shared<SavedTlsSession>();
+        if (mbedtls_ssl_get_session(&ssl, &saved->sess) == 0) {
+            saved->saved_ms = monotonic_now_ms();
+            on_session_ticket(std::move(saved));
+        }
+    }
+
     Status handshake(int sock_fd,
                      const std::string& host,
                      std::shared_ptr<ParsedCaBundle> ca_bundle,
+                     const std::shared_ptr<SavedTlsSession>& resume_session,
                      bool insecure_skip_verify,
                      int timeout_ms,
                      const std::function<bool()>* should_cancel) {
@@ -527,6 +556,13 @@ struct TlsSession {
             mbedtls_ssl_conf_ca_chain(&conf, &ca_ref->chain, nullptr);
         }
         mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+#if defined(MBEDTLS_SSL_SESSION_TICKETS)
+        mbedtls_ssl_conf_session_tickets(&conf, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+        mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(
+            &conf, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+#endif
+#endif
 
         ret = mbedtls_ssl_setup(&ssl, &conf);
         if (ret != 0) {
@@ -536,6 +572,11 @@ struct TlsSession {
         ret = mbedtls_ssl_set_hostname(&ssl, host.c_str());
         if (ret != 0) {
             return Status::Err("mbedtls_ssl_set_hostname failed: " + mbedtls_err_str(ret));
+        }
+
+        if (resume_session) {
+            // Best-effort resumption; ignore errors and fall back to full handshake.
+            (void)mbedtls_ssl_set_session(&ssl, &resume_session->sess);
         }
 
         mbedtls_ssl_set_bio(&ssl, &bio_ctx, bio_send, bio_recv, nullptr);
@@ -558,6 +599,7 @@ struct TlsSession {
         }
 
         active = true;
+        capture_session();
         return Status::Ok();
     }
 };
@@ -765,6 +807,12 @@ static ssize_t read_some(int fd,
                 err_out = "Cancelled by user";
                 return -1;
             }
+#if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+            if (n == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+                tls->capture_session();
+                continue;
+            }
+#endif
             if (n == 0 || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
             if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
             err_out = "TLS read failed: " + mbedtls_err_str(n);
@@ -886,15 +934,52 @@ static Result<std::string> gunzip_buffer(const std::string& input) {
 }  // namespace
 
 struct HttpClient::Impl {
-    static constexpr size_t kMaxPoolSize = 6;
-    static constexpr int64_t kIdleTtlMs = 60000;
+    static constexpr size_t kMaxPoolSize = 16;
+    static constexpr int64_t kIdleTtlMs = 120000;
+    static constexpr size_t kMaxTlsSessions = 32;
+    static constexpr int64_t kTlsSessionTtlMs = 600000;  // 10 minutes
 
     mutable std::mutex ca_mu;
     std::string ca_pem;
     mutable std::shared_ptr<ParsedCaBundle> ca_bundle;
 
+    mutable std::mutex tls_sess_mu;
+    mutable std::map<std::string, std::shared_ptr<SavedTlsSession>> tls_sessions;
+
     mutable std::mutex pool_mu;
     mutable std::vector<std::unique_ptr<PooledConn>> pool;
+
+    static std::string tls_session_key(const std::string& host, int port, bool insecure) {
+        return host + ":" + std::to_string(port) + (insecure ? ":insecure" : "");
+    }
+
+    std::shared_ptr<SavedTlsSession> get_tls_session(const std::string& host,
+                                                     int port,
+                                                     bool insecure) const {
+        int64_t now = monotonic_now_ms();
+        std::string key = tls_session_key(host, port, insecure);
+        std::lock_guard<std::mutex> lk(tls_sess_mu);
+        auto it = tls_sessions.find(key);
+        if (it == tls_sessions.end()) return nullptr;
+        if (now - it->second->saved_ms > kTlsSessionTtlMs) {
+            tls_sessions.erase(it);
+            return nullptr;
+        }
+        return it->second;
+    }
+
+    void put_tls_session(const std::string& host,
+                         int port,
+                         bool insecure,
+                         std::shared_ptr<SavedTlsSession> sess) const {
+        if (!sess) return;
+        std::string key = tls_session_key(host, port, insecure);
+        std::lock_guard<std::mutex> lk(tls_sess_mu);
+        if (tls_sessions.size() >= kMaxTlsSessions && tls_sessions.find(key) == tls_sessions.end()) {
+            tls_sessions.erase(tls_sessions.begin());
+        }
+        tls_sessions[std::move(key)] = std::move(sess);
+    }
 
     std::shared_ptr<ParsedCaBundle> get_ca_bundle() const {
         std::lock_guard<std::mutex> lk(ca_mu);
@@ -980,8 +1065,14 @@ void HttpClient::set_ca_bundle_pem(std::string pem) {
 
 void HttpClient::clear_connection_pool() const {
     if (!impl_) return;
-    std::lock_guard<std::mutex> lk(impl_->pool_mu);
-    impl_->pool.clear();
+    {
+        std::lock_guard<std::mutex> lk(impl_->pool_mu);
+        impl_->pool.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->tls_sess_mu);
+        impl_->tls_sessions.clear();
+    }
 }
 
 size_t HttpClient::pooled_connection_count() const {
@@ -1095,7 +1186,19 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             if (u.scheme == "https") {
                 auto tls = std::make_unique<TlsSession>();
                 auto ca = impl_ ? impl_->get_ca_bundle() : nullptr;
-                auto hs = tls->handshake(conn->fd, u.host, std::move(ca),
+                auto resume = impl_ ? impl_->get_tls_session(u.host, u.port, req.insecure_skip_verify)
+                                    : nullptr;
+                if (impl_) {
+                    auto* impl_ptr = impl_.get();
+                    std::string host_cp = u.host;
+                    int port_cp = u.port;
+                    bool insec_cp = req.insecure_skip_verify;
+                    tls->on_session_ticket = [impl_ptr, host_cp, port_cp,
+                                              insec_cp](std::shared_ptr<SavedTlsSession> s) {
+                        impl_ptr->put_tls_session(host_cp, port_cp, insec_cp, std::move(s));
+                    };
+                }
+                auto hs = tls->handshake(conn->fd, u.host, std::move(ca), resume,
                                          req.insecure_skip_verify, req.timeout_ms, cancel_ptr);
                 if (!hs.ok()) {
                     return Result<HttpResponseMeta>::Err(hs.error->message, hs.error->code);
@@ -1185,6 +1288,11 @@ Result<HttpResponseMeta> HttpClient::request_stream(
 
     if (is_chunked) {
         ChunkedDecoder dec;
+        // When a caller stops early (e.g. MCP Streamable HTTP SSE once the RPC reply arrives),
+        // finish parsing any already-buffered or immediately-trailing `0\r\n\r\n` chunk so the
+        // keep-alive socket can be returned to the pool instead of forcing a fresh TLS handshake.
+        bool drain_keepalive = can_keep_alive;
+        dec.set_continue_drain_on_abort(drain_keepalive);
         if (!initial_body.empty()) {
             if (!dec.feed(initial_body, on_body_chunk)) {
                 if (dec.aborted()) {
@@ -1194,9 +1302,45 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                 return Result<HttpResponseMeta>::Err("Malformed chunked HTTP body");
             }
         }
+        size_t drained_after_abort = 0;
+        constexpr size_t kMaxPostAbortDrainBytes = 4096;
+        constexpr int kPostAbortDrainTimeoutMs = 20;
         while (!dec.done()) {
+            if (dec.aborted()) {
+                if (!drain_keepalive || (cancel_ptr && *cancel_ptr && (*cancel_ptr)()) ||
+                    drained_after_abort >= kMaxPostAbortDrainBytes) {
+                    if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
+                    return Result<HttpResponseMeta>::Ok(std::move(meta));
+                }
+                bool has_buffered_tls =
+                    conn->tls && (mbedtls_ssl_get_bytes_avail(&conn->tls->ssl) > 0);
+                if (!has_buffered_tls) {
+                    struct pollfd pfd {};
+                    pfd.fd = conn->fd;
+                    pfd.events = POLLIN;
+                    int prc = poll(&pfd, 1, kPostAbortDrainTimeoutMs);
+                    if (prc <= 0 || !(pfd.revents & POLLIN)) {
+                        if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
+                        return Result<HttpResponseMeta>::Ok(std::move(meta));
+                    }
+                }
+            }
+            int read_timeout = dec.aborted() ? kPostAbortDrainTimeoutMs : req.timeout_ms;
+            if (dec.aborted() && conn->tls) conn->tls->bio_ctx.timeout_ms = read_timeout;
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
-                                  req.timeout_ms, cancel_ptr, cancelled, io_err);
+                                  read_timeout, cancel_ptr, cancelled, io_err);
+            if (dec.aborted()) {
+                if (n <= 0) {
+                    if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
+                    return Result<HttpResponseMeta>::Ok(std::move(meta));
+                }
+                drained_after_abort += static_cast<size_t>(n);
+                if (!dec.feed(std::string_view(rbuf, static_cast<size_t>(n)), nullptr)) {
+                    if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
+                    return Result<HttpResponseMeta>::Ok(std::move(meta));
+                }
+                continue;
+            }
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
             if (n == 0) break;
@@ -1253,9 +1397,21 @@ Result<HttpResponseMeta> HttpClient::request_stream(
 }
 
 Result<HttpResponse> HttpClient::request(const HttpRequest& req) const {
+    HttpRequest eff_req = req;
+    bool has_ae = false;
+    for (const auto& [k, _] : eff_req.headers) {
+        if (to_lower(k) == "accept-encoding") {
+            has_ae = true;
+            break;
+        }
+    }
+    if (!has_ae) {
+        eff_req.headers.emplace_back("Accept-Encoding", "gzip");
+    }
+
     std::string body;
     auto meta_res = request_stream(
-        req,
+        eff_req,
         nullptr,
         [&](std::string_view chunk) {
             body.append(chunk);

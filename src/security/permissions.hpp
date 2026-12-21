@@ -173,6 +173,7 @@ private:
     std::vector<PermissionRule> rules_;
     std::vector<PermissionRule> session_rules_;
     mutable std::mutex mu_;
+    mutable std::mutex ask_mu_;
 };
 
 }  // namespace proteus

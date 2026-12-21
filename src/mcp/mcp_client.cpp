@@ -1625,6 +1625,9 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
         }
     }
 
+    // Reset timer after interactive permission check so tool_audit.duration_ms reflects execution time.
+    t0 = unix_now_ms();
+
     auto c = get_client_shared(server_name);
     if (!c) {
         // Lazy connect on first actual call when server is configured (e.g. from embedded cache).

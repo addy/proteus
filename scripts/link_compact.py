@@ -11,17 +11,18 @@ import sys
 
 
 def ape_runner(cosmo_bin: str) -> list[str]:
-    """Return prefix command to execute APE host tools (handles Linux without binfmt_misc)."""
+    """Return prefix command to execute APE host tools (handles Linux without binfmt_misc & macOS)."""
     probe = os.path.join(cosmo_bin, "pecheck")
     try:
         subprocess.run([probe, "--help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return []
     except OSError:
-        mach = platform.machine()
-        loader = "ape-aarch64.elf" if mach in ("arm64", "aarch64") else "ape-x86_64.elf"
-        loader_path = os.path.join(cosmo_bin, loader)
-        if os.path.exists(loader_path):
-            return [loader_path]
+        if platform.system() == "Linux":
+            mach = platform.machine()
+            loader = "ape-aarch64.elf" if mach in ("arm64", "aarch64") else "ape-x86_64.elf"
+            loader_path = os.path.join(cosmo_bin, loader)
+            if os.path.exists(loader_path):
+                return [loader_path]
         return ["/bin/sh"]
 
 

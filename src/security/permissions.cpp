@@ -1126,6 +1126,30 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
                 : "Tool requires interactive approval (pass --yolo or add an allow rule)"};
     }
 
+    // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
+    // and re-evaluate rules after acquiring the lock so AllowSession/AllowAlways/Yolo answers apply immediately.
+    std::lock_guard<std::mutex> ask_lk(ask_mu_);
+    {
+        bool re_locked_ask = false;
+        PermissionEffect re_eff = evaluate_with_meta(req, &re_locked_ask);
+        if (re_eff == PermissionEffect::Deny) {
+            return PermissionDecision{false, "deny", "Blocked by deny permission rule"};
+        }
+        if (re_eff == PermissionEffect::Allow) {
+            return PermissionDecision{true, "allow", ""};
+        }
+        ApprovalMode re_mode = mode();
+        if (!re_locked_ask) {
+            if (re_mode == ApprovalMode::Yolo) {
+                return PermissionDecision{true, "yolo", ""};
+            }
+            if (re_mode == ApprovalMode::Auto && req.tool_name == "shell" &&
+                is_readonly_shell_command(req.target)) {
+                return PermissionDecision{true, "allow_auto_ro", ""};
+            }
+        }
+    }
+
     AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
     ApprovalResult ans = cb(req);
 

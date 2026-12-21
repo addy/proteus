@@ -9806,6 +9806,306 @@ void test_replay_and_dry_run() {
     }
 }
 
+// --- 47. Copilot Perf, Tool Search Compaction, Concurrent Promise.all, Keep-Alive & Hook Parallelism ---
+
+void test_copilot_perf_and_concurrency_optimizations() {
+    // 1. Model-aware context window across OpenAIChat (Copilot) + force_agent_initiator + Gemini max_tokens bump
+    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::OpenAIChat, "gemini-4-neon"),
+              static_cast<int64_t>(1048576));
+    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::OpenAIChat, "gemma-4-31b-it"),
+              static_cast<int64_t>(262144));
+    {
+        proteus::CompletionRequest req;
+        req.provider = proteus::ProviderKind::OpenAIChat;
+        req.model = "gemini-4-neon";
+        req.base_url = "https://api.individual.githubcopilot.com";
+        req.api_key = "tid=abc;proxy-ep=proxy.individual.githubcopilot.com";
+        req.omit_v1_prefix = true;
+        req.add_copilot_headers = true;
+        req.max_tokens = 16384;
+        req.messages.push_back(proteus::Message{proteus::Role::User, "hello", {}, {}});
+
+        auto h_user = proteus::build_provider_http_request(req);
+        EXPECT_TRUE(h_user.ok());
+        auto find_hdr = [](const proteus::HttpRequest& r, std::string_view key) -> std::string {
+            for (const auto& [k, v] : r.headers) {
+                if (proteus::to_lower(k) == proteus::to_lower(key)) return v;
+            }
+            return "";
+        };
+        EXPECT_EQ(find_hdr(*h_user.value, "X-Initiator"), std::string("user"));
+        EXPECT_TRUE(h_user.value->body.find("\"max_tokens\":32768") != std::string::npos);
+
+        req.force_agent_initiator = true;
+        auto h_agent = proteus::build_provider_http_request(req);
+        EXPECT_TRUE(h_agent.ok());
+        EXPECT_EQ(find_hdr(*h_agent.value, "X-Initiator"), std::string("agent"));
+    }
+
+    // 2. Copilot /models capabilities.limits parsing + HttpClient::request gzip header
+    {
+        proteus::clear_provider_auth_caches();
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {5, 0};
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        EXPECT_EQ(bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+        EXPECT_EQ(listen(srv, 4), 0);
+        socklen_t alen = sizeof(addr);
+        EXPECT_EQ(getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen), 0);
+        int port = ntohs(addr.sin_port);
+
+        bool saw_gzip_header = false;
+        std::thread srv_thr([&]() {
+            int c = accept(srv, nullptr, nullptr);
+            if (c >= 0) {
+                std::string req_buf;
+                char tmp[2048];
+                while (req_buf.find("\r\n\r\n") == std::string::npos) {
+                    ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+                    if (n <= 0) break;
+                    req_buf.append(tmp, static_cast<size_t>(n));
+                }
+                saw_gzip_header =
+                    proteus::to_lower(req_buf).find("accept-encoding: gzip") != std::string::npos;
+                std::string body =
+                    R"JSON({"data":[{"id":"gemini-4-neon","supported_endpoints":["/chat/completions"],"capabilities":{"limits":{"max_context_window_tokens":1048576,"max_prompt_tokens":128000,"max_output_tokens":64000}}}]})JSON";
+                std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                (void)send(c, resp.data(), resp.size(), 0);
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::HttpClient http;
+        proteus::ProviderConfig pcfg;
+        pcfg.auth_mode = "copilot";
+        pcfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        pcfg.api_key = "tid=mock;proxy-ep=proxy.individual.githubcopilot.com";
+        auto models = proteus::fetch_provider_models(http, nullptr, "copilot", pcfg, false);
+        srv_thr.join();
+
+        EXPECT_TRUE(models.ok());
+        EXPECT_TRUE(saw_gzip_header);
+        auto lim = proteus::lookup_copilot_model_limits("gemini-4-neon");
+        EXPECT_TRUE(lim.has_value());
+        EXPECT_EQ(lim->max_context_window_tokens, static_cast<int64_t>(1048576));
+        EXPECT_EQ(lim->max_prompt_tokens, static_cast<int64_t>(128000));
+        EXPECT_EQ(lim->effective_context_window(), static_cast<int64_t>(128000));
+        EXPECT_EQ(lim->max_output_tokens, static_cast<int64_t>(64000));
+        EXPECT_EQ(lim->supported_endpoints.size(), static_cast<size_t>(1));
+        proteus::clear_provider_auth_caches();
+        EXPECT_TRUE(!proteus::lookup_copilot_model_limits("gemini-4-neon").has_value());
+    }
+
+    // 3. tool_search compact single-line descriptions + session deduplication + verbose mode
+    {
+        std::string huge_desc =
+            "Fetches a Jira issue with extensive multi-paragraph documentation.\n\n"
+            "- Supports view presets (compact, evidence, full)\n"
+            "- Returns rich HTML or ADF fields\n"
+            "- Extra filler text to exceed the 160-character single-line truncation limit by a wide margin so we verify compact trimming cleanly.";
+        std::vector<proteus::McpToolInfo> mcp_tools = {
+            {"atlassian", "getJiraIssue", huge_desc,
+             R"JSON({"type":"object","properties":{"issueKey":{"type":"string"}},"required":["issueKey"]})JSON"},
+            {"atlassian", "listJiraIssueComments", "List comments on a Jira issue.",
+             R"JSON({"type":"object","properties":{"issueKey":{"type":"string"}},"required":["issueKey"]})JSON"},
+        };
+        std::set<std::string> seen;
+        std::string first = proteus::search_tools_ts_declarations({}, mcp_tools, "jira", "atlassian",
+                                                                 15, /*verbose=*/false, &seen);
+        EXPECT_TRUE(first.find("mcp.atlassian.getJiraIssue(") != std::string::npos);
+        EXPECT_TRUE(first.find("...") != std::string::npos);
+        EXPECT_TRUE(first.find("wide margin") == std::string::npos);
+        // Exactly 2 lines (no multi-line continuation dumps)
+        EXPECT_EQ(std::count(first.begin(), first.end(), '\n'), 2);
+
+        // Second overlapping query deduplicates already-declared tools
+        std::string second = proteus::search_tools_ts_declarations({}, mcp_tools, "issue", "atlassian",
+                                                                  15, /*verbose=*/false, &seen);
+        EXPECT_TRUE(second.find("Already declared earlier") != std::string::npos);
+        EXPECT_TRUE(second.find("(args:") == std::string::npos);
+
+        // verbose=true bypasses dedup and returns full description
+        std::string full = proteus::search_tools_ts_declarations({}, mcp_tools, "getJiraIssue",
+                                                                "atlassian", 15, /*verbose=*/true, &seen);
+        EXPECT_TRUE(full.find("wide margin") != std::string::npos);
+    }
+
+    // 4. True concurrent Promise.all inside code_exec
+    {
+        std::atomic<int> in_flight{0};
+        std::atomic<int> max_in_flight{0};
+        proteus::CodeModeEngine engine(
+            nullptr, nullptr,
+            [&](const std::string& tool_name, const std::string& args_json,
+                const std::string&) -> proteus::ToolExecutionResult {
+                int cur = in_flight.fetch_add(1) + 1;
+                int prev = max_in_flight.load();
+                while (cur > prev && !max_in_flight.compare_exchange_weak(prev, cur)) {}
+                poll(nullptr, 0, 120);
+                in_flight.fetch_sub(1);
+                if (tool_name == "mcp__demo__fail") {
+                    return {"boom", true, "", "allow"};
+                }
+                return {"{\"tool\":\"" + tool_name + "\",\"args\":" + args_json + "}", false, "",
+                        "allow"};
+            });
+
+        int64_t t0 = proteus::unix_now_ms();
+        auto res = engine.execute(
+            "const [a, b, c, d] = await Promise.all([\n"
+            "  mcp.demo.one({ n: 1 }),\n"
+            "  mcp.demo.two({ n: 2 }),\n"
+            "  mcp.demo.three({ n: 3 }),\n"
+            "  mcp.demo.fail({}).catch(e => ({ err: e.message })),\n"
+            "]);\n"
+            "return { nums: [a.args.n, b.args.n, c.args.n], err: d.err };",
+            "ses_par", "ce_par");
+        int64_t elapsed = proteus::unix_now_ms() - t0;
+
+        EXPECT_TRUE(!res.is_error);
+        EXPECT_EQ(res.nested_tool_calls, 4);
+        EXPECT_TRUE(max_in_flight.load() >= 2);
+        EXPECT_TRUE(elapsed < 400);  // 4x120ms serial would be >=480ms
+        EXPECT_TRUE(res.output.find("[1,2,3]") != std::string::npos);
+        EXPECT_TRUE(res.output.find("boom") != std::string::npos);
+    }
+
+    // 5. HookEngine::has_tool_hooks() ignores status-slot-only plugins (like pleroma-status.ts)
+    {
+        proteus::HookEngine hooks;
+        auto st = hooks.load_js_plugin_source(
+            "pleroma-status",
+            "export default function(agent) { agent.setStatusSlot('pleroma', 'archon:test'); }");
+        EXPECT_TRUE(st.ok());
+        EXPECT_EQ(hooks.loaded_plugins().size(), static_cast<size_t>(1));
+        EXPECT_TRUE(!hooks.has_tool_hooks());
+
+        auto st2 = hooks.load_js_plugin_source(
+            "session-only",
+            "export default function(agent) { agent.on('SessionStart', () => ({})); }");
+        EXPECT_TRUE(st2.ok());
+        EXPECT_TRUE(!hooks.has_tool_hooks());
+
+        proteus::ShellHookSpec turn_end_sh;
+        turn_end_sh.event = proteus::HookEvent::TurnEnd;
+        turn_end_sh.command = "true";
+        hooks.add_shell_hook(turn_end_sh);
+        EXPECT_TRUE(!hooks.has_tool_hooks());
+
+        auto st3 = hooks.load_js_plugin_source(
+            "tool-guard",
+            "export default function(agent) { agent.on('PreToolUse', () => ({})); }");
+        EXPECT_TRUE(st3.ok());
+        EXPECT_TRUE(hooks.has_tool_hooks());
+    }
+
+    // 6. Chunked SSE early-abort drains trailing 0\r\n\r\n so keep-alive socket returns to pool
+    {
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {5, 0};
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        EXPECT_EQ(bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+        EXPECT_EQ(listen(srv, 4), 0);
+        socklen_t alen = sizeof(addr);
+        EXPECT_EQ(getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen), 0);
+        int port = ntohs(addr.sin_port);
+
+        std::atomic<int> accepts{0};
+        std::atomic<int> reqs{0};
+        std::thread srv_thr([&]() {
+            int c = accept(srv, nullptr, nullptr);
+            if (c >= 0) {
+                ++accepts;
+                for (int r = 0; r < 2; ++r) {
+                    std::string buf;
+                    char tmp[2048];
+                    while (buf.find("\r\n\r\n") == std::string::npos) {
+                        ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+                        if (n <= 0) break;
+                        buf.append(tmp, static_cast<size_t>(n));
+                    }
+                    if (buf.empty()) break;
+                    ++reqs;
+                    const char* sse_chunked =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "Connection: keep-alive\r\n\r\n"
+                        "13\r\ndata: {\"ok\":true}\n\n\r\n"
+                        "0\r\n\r\n";
+                    (void)send(c, sse_chunked, std::strlen(sse_chunked), 0);
+                }
+                close(c);
+            }
+            close(srv);
+        });
+
+        proteus::HttpClient http;
+        proteus::HttpRequest hreq;
+        hreq.method = "POST";
+        hreq.url = "http://127.0.0.1:" + std::to_string(port) + "/mcp";
+        hreq.body = "{}";
+        for (int r = 0; r < 2; ++r) {
+            bool saw_ok = false;
+            auto res = http.request_stream(
+                hreq,
+                [](const proteus::HttpResponseMeta&) { return true; },
+                [&](std::string_view chunk) {
+                    if (chunk.find("\"ok\":true") != std::string_view::npos) {
+                        saw_ok = true;
+                        return false;  // Simulate MCP SseParser stopping on first RPC reply
+                    }
+                    return true;
+                });
+            EXPECT_TRUE(res.ok());
+            EXPECT_TRUE(saw_ok);
+            EXPECT_EQ(http.pooled_connection_count(), static_cast<size_t>(1));
+        }
+        srv_thr.join();
+        EXPECT_EQ(accepts.load(), 1);
+        EXPECT_EQ(reqs.load(), 2);
+    }
+
+    // 7. PermissionEngine serializes concurrent interactive prompts & re-evaluates AllowSession
+    {
+        proteus::PermissionEngine perms;
+        perms.set_mode(proteus::ApprovalMode::Ask);
+        std::atomic<int> prompt_calls{0};
+        perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+            prompt_calls.fetch_add(1);
+            poll(nullptr, 0, 50);
+            return proteus::ApprovalResult{proteus::UserApproval::AllowSession, ""};
+        });
+        proteus::PermissionRequest preq{"mcp:atlassian:getJiraIssue", "atlassian/getJiraIssue",
+                                        "Call MCP tool", "{}"};
+        proteus::PermissionDecision d1, d2;
+        std::thread t1([&]() { d1 = perms.check(preq); });
+        std::thread t2([&]() { d2 = perms.check(preq); });
+        t1.join();
+        t2.join();
+        EXPECT_TRUE(d1.allowed);
+        EXPECT_TRUE(d2.allowed);
+        EXPECT_EQ(prompt_calls.load(), 1);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -9871,6 +10171,8 @@ int main(int argc, char** argv) {
     run_test("zero_ape_inspect_verify_and_patch", test_zero_ape_inspect_verify_and_patch);
     run_test("verify_pipeline_quickjs", test_verify_pipeline_quickjs);
     run_test("replay_and_dry_run", test_replay_and_dry_run);
+    run_test("copilot_perf_and_concurrency_optimizations",
+             test_copilot_perf_and_concurrency_optimizations);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

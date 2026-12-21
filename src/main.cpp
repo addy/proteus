@@ -2143,14 +2143,18 @@ int main(int argc, char** argv) {
     acfg.context_window_explicit = (context_window_cli > 0);
     if (context_window_cli > 0) {
         acfg.context_window = context_window_cli;
-    } else if (kind == proteus::ProviderKind::Gemini && !model_arg.empty() && model_arg != pcfg.model) {
-        acfg.context_window = proteus::default_context_window_for_model(kind, eff_model);
+    } else if (!model_arg.empty() && model_arg != pcfg.model) {
+        int64_t model_default = proteus::default_context_window_for_model(kind, eff_model);
+        acfg.context_window = (model_default != 200000)
+                                  ? model_default
+                                  : ((cfg.context_window > 0) ? cfg.context_window : 200000);
     } else if (pcfg.context_window > 0) {
         acfg.context_window = pcfg.context_window;
-    } else if (kind == proteus::ProviderKind::Gemini) {
-        acfg.context_window = proteus::default_context_window_for_model(kind, eff_model);
     } else {
-        acfg.context_window = (cfg.context_window > 0) ? cfg.context_window : 200000;
+        int64_t model_default = proteus::default_context_window_for_model(kind, eff_model);
+        acfg.context_window = (model_default != 200000)
+                                  ? model_default
+                                  : ((cfg.context_window > 0) ? cfg.context_window : 200000);
     }
     acfg.auto_compact_percent = (auto_compact_percent_cli >= 0) ? auto_compact_percent_cli
                                                                 : cfg.auto_compact_percent;

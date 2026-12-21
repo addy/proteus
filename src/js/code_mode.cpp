@@ -6,9 +6,16 @@
 #include "store/query_engine.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 namespace proteus {
 
@@ -81,7 +88,19 @@ std::string format_mcp_accessor(const std::string& server, const std::string& to
     return out;
 }
 
+struct PendingHostCall {
+    JSValue resolve = JS_UNDEFINED;
+    JSValue reject = JS_UNDEFINED;
+    std::string tool_name;
+    std::string args_json;
+    ToolExecutionResult result;
+    std::atomic<bool> done{false};
+    std::thread worker;
+};
+
 struct SandboxState {
+    static constexpr size_t kMaxConcurrentHostCalls = 8;
+
     Store* store = nullptr;
     McpManager* mcp = nullptr;
     CodeModeToolDispatcher* dispatcher = nullptr;
@@ -94,23 +113,31 @@ struct SandboxState {
     int64_t deadline_ms = 0;
     size_t max_output_bytes = 49152;
     const std::function<bool()>* should_cancel = nullptr;
-    bool cancelled = false;
-    bool timed_out = false;
-    int nested_calls = 0;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> timed_out{false};
+    std::atomic<int> nested_calls{0};
     int nested_depth = 0;
     int max_nested_depth = 3;
     std::string logs;
+
+    std::mutex async_mu;
+    std::condition_variable async_cv;
+    std::atomic<int> completed_count{0};
+    std::vector<std::shared_ptr<PendingHostCall>> active_calls;
+    std::deque<std::shared_ptr<PendingHostCall>> queued_calls;
 };
 
 int qjs_interrupt_handler(JSContext* /*ctx*/, void* opaque) {
     auto* st = static_cast<SandboxState*>(opaque);
     if (!st) return 0;
     if (st->should_cancel && (*st->should_cancel)()) {
-        st->cancelled = true;
+        st->cancelled.store(true);
+        st->async_cv.notify_all();
         return 1;
     }
     if (st->deadline_ms > 0 && unix_now_ms() >= st->deadline_ms) {
-        st->timed_out = true;
+        st->timed_out.store(true);
+        st->async_cv.notify_all();
         return 1;
     }
     return 0;
@@ -180,6 +207,36 @@ JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
     return JS_Throw(ctx, err);
 }
 
+void launch_host_call_worker(SandboxState* st, const std::shared_ptr<PendingHostCall>& call) {
+    call->worker = std::thread([st, call]() {
+        call->result = (*st->dispatcher)(call->tool_name, call->args_json, st->parent_call_id);
+        call->done.store(true);
+        st->completed_count.fetch_add(1);
+        std::lock_guard<std::mutex> lk(st->async_mu);
+        st->async_cv.notify_all();
+    });
+}
+
+JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) {
+    std::string trimmed = trim(res.output);
+    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
+        JSValue parsed = JS_ParseJSON(ctx, trimmed.c_str(), trimmed.size(), "<tool>");
+        if (!JS_IsException(parsed)) {
+            return parsed;
+        }
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    return JS_NewStringLen(ctx, res.output.data(), res.output.size());
+}
+
+JSValue js_make_error_val(JSContext* ctx, const std::string& msg) {
+    JSValue err = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, err, "message",
+                              JS_NewStringLen(ctx, msg.data(), msg.size()),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    return err;
+}
+
 JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->dispatcher || !(*st->dispatcher)) {
@@ -194,22 +251,63 @@ JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, J
                                 : "{}";
     if (args_json.empty()) args_json = "{}";
 
-    ++st->nested_calls;
+    st->nested_calls.fetch_add(1);
     ToolExecutionResult res = (*st->dispatcher)(tool_name, args_json, st->parent_call_id);
     if (res.is_error) {
         return js_throw_error(ctx, res.output);
     }
+    return tool_result_to_js_value(ctx, res);
+}
 
-    // Parse JSON outputs into native JS objects when valid JSON; otherwise return string.
-    std::string trimmed = trim(res.output);
-    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
-        JSValue parsed = JS_ParseJSON(ctx, trimmed.c_str(), trimmed.size(), "<tool>");
-        if (!JS_IsException(parsed)) {
-            return parsed;
-        }
-        JS_FreeValue(ctx, JS_GetException(ctx));
+JSValue js_host_call_tool_async(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->dispatcher || !(*st->dispatcher)) {
+        return js_throw_error(ctx, "Host tool dispatcher unavailable");
     }
-    return JS_NewStringLen(ctx, res.output.data(), res.output.size());
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "__host_call_async requires (toolName, argsJson)");
+    }
+    std::string tool_name = js_val_to_string(ctx, argv[0]);
+    std::string args_json = (argc >= 2 && !JS_IsUndefined(argv[1]))
+                                ? js_val_to_string(ctx, argv[1])
+                                : "{}";
+    if (args_json.empty()) args_json = "{}";
+
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+        return promise;
+    }
+
+    // Preserve thread-local recursion depth checks for nested promoted-tool execution.
+    if (st->nested_depth > 0) {
+        st->nested_calls.fetch_add(1);
+        ToolExecutionResult res = (*st->dispatcher)(tool_name, args_json, st->parent_call_id);
+        JSValue arg = res.is_error ? js_make_error_val(ctx, res.output)
+                                   : tool_result_to_js_value(ctx, res);
+        JSValue fn = res.is_error ? resolving[1] : resolving[0];
+        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, arg);
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+        return promise;
+    }
+
+    st->nested_calls.fetch_add(1);
+    auto call = std::make_shared<PendingHostCall>();
+    call->resolve = resolving[0];
+    call->reject = resolving[1];
+    call->tool_name = std::move(tool_name);
+    call->args_json = std::move(args_json);
+
+    if (st->active_calls.size() < SandboxState::kMaxConcurrentHostCalls) {
+        st->active_calls.push_back(call);
+        launch_host_call_worker(st, call);
+    } else {
+        st->queued_calls.push_back(std::move(call));
+    }
+    return promise;
 }
 
 JSValue js_host_list_mcp_tools(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
@@ -481,7 +579,7 @@ globalThis.console = {
 const __invoke_host_call = (toolName, args) => {
   try {
     const argsJson = typeof args === "string" ? args : JSON.stringify(args ?? {});
-    return Promise.resolve(__host_call(toolName, argsJson));
+    return __host_call_async(toolName, argsJson);
   } catch (e) {
     return Promise.reject(e);
   }
@@ -556,21 +654,55 @@ std::vector<ToolSpec> code_mode_tool_specs() {
         {
             "tool_search",
             "Search available built-in, plugin, and MCP tools and return concise TypeScript call signatures for Code Mode.",
-            R"JSON({"type":"object","properties":{"query":{"type":"string","description":"Keyword or substring to search (empty lists all)"},"server":{"type":"string","description":"Optional MCP server name filter"},"max_results":{"type":"integer","description":"Maximum declarations to return (default 25)"}},"required":[]})JSON",
+            R"JSON({"type":"object","properties":{"query":{"type":"string","description":"Keyword or substring to search (empty lists all)"},"server":{"type":"string","description":"Optional MCP server name filter"},"max_results":{"type":"integer","description":"Maximum declarations to return (default 15)"},"verbose":{"type":"boolean","description":"Include full untruncated descriptions and repeat already-declared tools (default false)"}},"required":[]})JSON",
         },
         {
             "code_exec",
-            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`.",
-            R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000)"}},"required":["code"]})JSON",
+            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`. Independent calls inside `Promise.all(...)` execute concurrently.",
+            R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await, Promise.all concurrency, and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000)"}},"required":["code"]})JSON",
         },
     };
 }
+
+namespace {
+
+std::string compact_tool_description(std::string_view desc, bool verbose) {
+    std::string out;
+    out.reserve(verbose ? desc.size() : std::min<size_t>(desc.size(), 180));
+    bool in_ws = false;
+    for (unsigned char c : desc) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!out.empty() && !in_ws) {
+                out.push_back(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+            in_ws = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    constexpr size_t kCompactDescMax = 160;
+    if (!verbose && out.size() > kCompactDescMax) {
+        size_t cut = out.rfind(' ', kCompactDescMax);
+        if (cut == std::string::npos || cut < kCompactDescMax / 2) cut = kCompactDescMax;
+        // Never split a UTF-8 multibyte sequence.
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+        out.resize(cut);
+        out += "...";
+    }
+    return out;
+}
+
+}  // namespace
 
 std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_and_plugin_tools,
                                          const std::vector<McpToolInfo>& mcp_tools,
                                          std::string_view query,
                                          std::string_view server_filter,
-                                         int max_results) {
+                                         int max_results,
+                                         bool verbose,
+                                         std::set<std::string>* seen_tools) {
     std::string qlow = to_lower(trim(query));
     std::string slow = to_lower(trim(server_filter));
     if (max_results < 1) max_results = 1;
@@ -594,16 +726,28 @@ std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_an
     };
 
     std::string out;
+    std::vector<std::string> skipped_seen;
     int count = 0;
+
+    auto emit_decl = [&](const std::string& accessor, const std::string& decl_line) {
+        if (!verbose && seen_tools && seen_tools->count(accessor) > 0) {
+            skipped_seen.push_back(accessor);
+            ++count;
+            return;
+        }
+        out += decl_line;
+        if (seen_tools) seen_tools->insert(accessor);
+        ++count;
+    };
 
     if (slow.empty()) {
         for (const auto& t : builtin_and_plugin_tools) {
             if (count >= max_results) break;
             if (!matches_query(t.name + " " + t.description)) continue;
+            std::string accessor = "tools." + t.name;
             std::string ts_args = schema_str_to_ts(t.input_schema_json);
-            out += "tools." + t.name + "(args: " + ts_args + "): Promise<any>; // " +
-                   t.description + "\n";
-            ++count;
+            std::string desc = compact_tool_description(t.description, verbose);
+            emit_decl(accessor, accessor + "(args: " + ts_args + "): Promise<any>; // " + desc + "\n");
         }
     }
 
@@ -611,43 +755,58 @@ std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_an
         if (count >= max_results) break;
         if (!slow.empty() && to_lower(m.server_name) != slow) continue;
         if (!matches_query(m.server_name + " " + m.name + " " + m.description)) continue;
+        std::string accessor = format_mcp_accessor(m.server_name, m.name);
         std::string ts_args = schema_str_to_ts(m.input_schema_json);
-        out += format_mcp_accessor(m.server_name, m.name) + "(args: " + ts_args +
-               "): Promise<any>; // [" + m.server_name + "] " + m.description + "\n";
-        ++count;
+        std::string desc = compact_tool_description(m.description, verbose);
+        emit_decl(accessor,
+                  accessor + "(args: " + ts_args + "): Promise<any>; // [" + m.server_name +
+                      "] " + desc + "\n");
     }
 
     if (slow.empty() && count < max_results) {
         const std::string q_desc =
             "session.query sql sqlite read-only tool_audit messages session_kv repo_files repo_symbols";
         if (matches_query(q_desc)) {
-            out += "session.query(sql: string, params?: any[], limits?: { max_rows?: number }): "
-                   "Promise<{ columns: string[]; rows: Record<string, any>[]; truncated: boolean; duration_ms: number }>; "
-                   "// Read-only :memory: SQL over tool_audit, messages, session_kv, repo_files, repo_symbols\n";
-            ++count;
+            emit_decl(
+                "session.query",
+                "session.query(sql: string, params?: any[], limits?: { max_rows?: number }): "
+                "Promise<{ columns: string[]; rows: Record<string, any>[]; truncated: boolean; duration_ms: number }>; "
+                "// Read-only :memory: SQL over tool_audit, messages, session_kv, repo_files, repo_symbols\n");
         }
         if (count < max_results && matches_query("session.querySchema sql schema tables columns")) {
-            out += "session.querySchema(): { tables: Array<{ name: string; description: string; columns: Array<{ name: string; type: string }> }>; notes: string }; "
-                   "// Describe session.query tables\n";
-            ++count;
+            emit_decl(
+                "session.querySchema",
+                "session.querySchema(): { tables: Array<{ name: string; description: string; columns: Array<{ name: string; type: string }> }>; notes: string }; "
+                "// Describe session.query tables\n");
         }
         if (count < max_results && matches_query("session.promoteTool promote micro-tool save persist tool")) {
-            out += "session.promoteTool(spec: { name: string; description: string; schema?: object; scope?: \"session\" | \"project\" | \"user\"; expose?: \"codemode\" | \"direct\"; read_only?: boolean; overwrite?: boolean; code: string }): Promise<any>; "
-                   "// Promote a reusable TS/JS micro-tool (governed by tool:promote permission)\n";
-            ++count;
+            emit_decl(
+                "session.promoteTool",
+                "session.promoteTool(spec: { name: string; description: string; schema?: object; scope?: \"session\" | \"project\" | \"user\"; expose?: \"codemode\" | \"direct\"; read_only?: boolean; overwrite?: boolean; code: string }): Promise<any>; "
+                "// Promote a reusable TS/JS micro-tool (governed by tool:promote permission)\n");
         }
         if (count < max_results && matches_query("session.listPromotedTools list promoted micro-tools")) {
-            out += "session.listPromotedTools(): Promise<any[]>; // List promoted micro-tools\n";
-            ++count;
+            emit_decl(
+                "session.listPromotedTools",
+                "session.listPromotedTools(): Promise<any[]>; // List promoted micro-tools\n");
         }
         if (count < max_results && matches_query("session.deletePromotedTool delete remove promoted micro-tool")) {
-            out += "session.deletePromotedTool(name: string, scope?: \"session\" | \"project\" | \"user\"): Promise<{ deleted: boolean; name: string; scope: string }>; "
-                   "// Delete a promoted micro-tool\n";
-            ++count;
+            emit_decl(
+                "session.deletePromotedTool",
+                "session.deletePromotedTool(name: string, scope?: \"session\" | \"project\" | \"user\"): Promise<{ deleted: boolean; name: string; scope: string }>; "
+                "// Delete a promoted micro-tool\n");
         }
     }
 
     if (count == 0) return "(no matching tools found)";
+    if (!skipped_seen.empty()) {
+        out += "// Already declared earlier in this session (pass verbose: true for full signatures): ";
+        for (size_t i = 0; i < skipped_seen.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += skipped_seen[i];
+        }
+        out += "\n";
+    }
     return out;
 }
 
@@ -746,6 +905,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     JS_SetPropertyStr(ctx, global, "__host_log", JS_NewCFunction(ctx, js_host_log, "__host_log", 1));
     JS_SetPropertyStr(ctx, global, "__host_call",
                       JS_NewCFunction(ctx, js_host_call_tool, "__host_call", 2));
+    JS_SetPropertyStr(ctx, global, "__host_call_async",
+                      JS_NewCFunction(ctx, js_host_call_tool_async, "__host_call_async", 2));
     JS_SetPropertyStr(ctx, global, "__host_list_mcp_tools",
                       JS_NewCFunction(ctx, js_host_list_mcp_tools, "__host_list_mcp_tools", 1));
     JS_SetPropertyStr(ctx, global, "__kv_get", JS_NewCFunction(ctx, js_kv_get, "__kv_get", 1));
@@ -821,49 +982,143 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                               JS_EVAL_TYPE_GLOBAL);
 
     CodeModeExecutionResult out;
+    auto cleanup_async_calls = [&]() {
+        for (auto& call : state.active_calls) {
+            if (call->worker.joinable()) call->worker.join();
+            if (!JS_IsUndefined(call->resolve)) {
+                JS_FreeValue(ctx, call->resolve);
+                call->resolve = JS_UNDEFINED;
+            }
+            if (!JS_IsUndefined(call->reject)) {
+                JS_FreeValue(ctx, call->reject);
+                call->reject = JS_UNDEFINED;
+            }
+        }
+        state.active_calls.clear();
+        for (auto& call : state.queued_calls) {
+            if (!JS_IsUndefined(call->resolve)) {
+                JS_FreeValue(ctx, call->resolve);
+                call->resolve = JS_UNDEFINED;
+            }
+            if (!JS_IsUndefined(call->reject)) {
+                JS_FreeValue(ctx, call->reject);
+                call->reject = JS_UNDEFINED;
+            }
+        }
+        state.queued_calls.clear();
+    };
     auto abort_reason = [&]() -> std::string {
-        if (state.cancelled) return "Code Mode cancelled by user";
-        if (state.timed_out) {
+        if (state.cancelled.load()) return "Code Mode cancelled by user";
+        if (state.timed_out.load()) {
             return "Code Mode timed out after " + std::to_string(opts.timeout_ms) + " ms";
         }
         return "";
+    };
+    auto check_abort = [&]() -> bool {
+        if (state.should_cancel && (*state.should_cancel)()) {
+            state.cancelled.store(true);
+            return true;
+        }
+        if (state.deadline_ms > 0 && unix_now_ms() >= state.deadline_ms) {
+            state.timed_out.store(true);
+            return true;
+        }
+        return state.cancelled.load() || state.timed_out.load();
     };
     if (JS_IsException(promise)) {
         std::string ab = abort_reason();
         std::string err = !ab.empty() ? ab : js_exception_to_string(ctx);
         out.is_error = true;
-        out.cancelled = state.cancelled;
-        out.timed_out = state.timed_out;
+        out.cancelled = state.cancelled.load();
+        out.timed_out = state.timed_out.load();
         out.output = state.logs.empty() ? ("Error: " + err) : (state.logs + "\nError: " + err);
     } else {
-        // Pump QuickJS microtask queue until promise settles, cancels, or timeout trips.
+        // Pump QuickJS microtasks + concurrent async host-call completions until settled,
+        // cancelled, or timed out.
         while (true) {
-            if (state.should_cancel && (*state.should_cancel)()) {
-                state.cancelled = true;
+            if (check_abort()) {
                 out.is_error = true;
-                out.cancelled = true;
-                out.output = state.logs + "\nError: Code Mode cancelled by user";
+                out.cancelled = state.cancelled.load();
+                out.timed_out = state.timed_out.load();
+                out.output = state.logs.empty() ? ("Error: " + abort_reason())
+                                                : (state.logs + "\nError: " + abort_reason());
                 break;
             }
-            JSContext* job_ctx = nullptr;
-            int rc = JS_ExecutePendingJob(rt, &job_ctx);
-            if (rc == 0) break;
-            if (rc < 0) {
-                std::string ab = abort_reason();
-                std::string err = !ab.empty() ? ab : js_exception_to_string(job_ctx ? job_ctx : ctx);
-                out.is_error = true;
-                out.cancelled = state.cancelled;
-                out.timed_out = state.timed_out;
-                out.output = state.logs + "\nError: " + err;
+
+            // 1. Drain all currently queued QuickJS microtasks.
+            bool job_failed = false;
+            while (true) {
+                if (check_abort()) {
+                    out.is_error = true;
+                    out.cancelled = state.cancelled.load();
+                    out.timed_out = state.timed_out.load();
+                    out.output = state.logs.empty() ? ("Error: " + abort_reason())
+                                                    : (state.logs + "\nError: " + abort_reason());
+                    job_failed = true;
+                    break;
+                }
+                JSContext* job_ctx = nullptr;
+                int rc = JS_ExecutePendingJob(rt, &job_ctx);
+                if (rc == 0) break;
+                if (rc < 0) {
+                    std::string ab = abort_reason();
+                    std::string err =
+                        !ab.empty() ? ab : js_exception_to_string(job_ctx ? job_ctx : ctx);
+                    out.is_error = true;
+                    out.cancelled = state.cancelled.load();
+                    out.timed_out = state.timed_out.load();
+                    out.output = state.logs.empty() ? ("Error: " + err)
+                                                    : (state.logs + "\nError: " + err);
+                    job_failed = true;
+                    break;
+                }
+            }
+            if (job_failed) break;
+
+            // 2. Settle any completed concurrent host calls back into QuickJS on this thread.
+            bool settled_any = false;
+            for (auto it = state.active_calls.begin(); it != state.active_calls.end();) {
+                auto& call = *it;
+                if (!call->done.load()) {
+                    ++it;
+                    continue;
+                }
+                if (call->worker.joinable()) call->worker.join();
+                state.completed_count.fetch_sub(1);
+                JSValue arg = call->result.is_error
+                                  ? js_make_error_val(ctx, call->result.output)
+                                  : tool_result_to_js_value(ctx, call->result);
+                JSValue fn = call->result.is_error ? call->reject : call->resolve;
+                JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
+                JS_FreeValue(ctx, r);
+                JS_FreeValue(ctx, arg);
+                JS_FreeValue(ctx, call->resolve);
+                call->resolve = JS_UNDEFINED;
+                JS_FreeValue(ctx, call->reject);
+                call->reject = JS_UNDEFINED;
+                it = state.active_calls.erase(it);
+                settled_any = true;
+            }
+            while (state.active_calls.size() < SandboxState::kMaxConcurrentHostCalls &&
+                   !state.queued_calls.empty()) {
+                auto next = std::move(state.queued_calls.front());
+                state.queued_calls.pop_front();
+                state.active_calls.push_back(next);
+                launch_host_call_worker(&state, next);
+            }
+            if (settled_any) continue;
+
+            // 3. If no async calls remain in flight, all microtasks are drained -> done!
+            if (state.active_calls.empty() && state.queued_calls.empty()) {
                 break;
             }
-            if (state.cancelled || state.timed_out) {
-                out.is_error = true;
-                out.cancelled = state.cancelled;
-                out.timed_out = state.timed_out;
-                out.output = state.logs + "\nError: " + abort_reason();
-                break;
-            }
+
+            // 4. Wait briefly for any worker completion (wakes immediately on finish, or 25ms for cancel/deadline).
+            std::unique_lock<std::mutex> lk(state.async_mu);
+            state.async_cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
+                return state.completed_count.load() > 0 || state.cancelled.load() ||
+                       state.timed_out.load();
+            });
         }
 
         if (!out.is_error) {
@@ -881,8 +1136,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 }
                 JS_FreeValue(ctx, reason);
                 out.is_error = true;
-                out.cancelled = state.cancelled;
-                out.timed_out = state.timed_out;
+                out.cancelled = state.cancelled.load();
+                out.timed_out = state.timed_out.load();
                 out.output = state.logs.empty() ? ("Error: " + msg)
                                                 : (state.logs + "\nError: " + msg);
             } else if (pst == JS_PROMISE_FULFILLED) {
@@ -933,8 +1188,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             } else {
                 if (opts.capture_return_json) {
                     out.is_error = true;
-                    out.cancelled = state.cancelled;
-                    out.timed_out = state.timed_out;
+                    out.cancelled = state.cancelled.load();
+                    out.timed_out = state.timed_out.load();
                     std::string err_msg = !abort_reason().empty()
                                               ? abort_reason()
                                               : "verify script promise did not settle";
@@ -947,11 +1202,13 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         }
     }
 
+    cleanup_async_calls();
+
     if (out.output.size() > opts.max_output_bytes) {
         out.output.resize(opts.max_output_bytes);
         out.output += "\n...(output truncated)";
     }
-    out.nested_tool_calls = state.nested_calls;
+    out.nested_tool_calls = state.nested_calls.load();
 
     JS_FreeValue(ctx, promise);
     JS_FreeContext(ctx);

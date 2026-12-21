@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <set>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -76,6 +77,7 @@ struct HookEngine::Impl {
     std::map<std::string, std::string> status_slots;
     std::vector<ToolSpec> plugin_tools;
     std::vector<PluginCommandInfo> plugin_commands;
+    std::set<std::string> registered_js_events;
     std::string last_ui_notify;
 };
 
@@ -300,6 +302,7 @@ globalThis.__proteus_create_agent = function(pluginName) {
     on(eventName, fn) {
       if (!globalThis.__proteus_hooks[eventName]) globalThis.__proteus_hooks[eventName] = [];
       globalThis.__proteus_hooks[eventName].push({ plugin: pluginName, fn });
+      __plugin_register_hook(String(eventName));
     },
     registerTool(spec) {
       if (!spec || !spec.name || typeof spec.execute !== "function") {
@@ -407,6 +410,15 @@ static JSValue js_plugin_set_status_slot(JSContext* ctx, JSValueConst, int argc,
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
     if (impl && argc >= 2) {
         impl->status_slots[js_to_str(ctx, argv[0])] = js_to_str(ctx, argv[1]);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_plugin_register_hook(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
+    if (impl && argc >= 1) {
+        std::string ev = js_to_str(ctx, argv[0]);
+        if (!ev.empty()) impl->registered_js_events.insert(std::move(ev));
     }
     return JS_UNDEFINED;
 }
@@ -658,6 +670,8 @@ Status HookEngine::ensure_js_runtime_locked() {
     JSValue g = JS_GetGlobalObject(impl_->ctx);
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_set_status_slot",
                       JS_NewCFunction(impl_->ctx, js_plugin_set_status_slot, "__plugin_set_status_slot", 2));
+    JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_hook",
+                      JS_NewCFunction(impl_->ctx, js_plugin_register_hook, "__plugin_register_hook", 1));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_get_env",
                       JS_NewCFunction(impl_->ctx, js_plugin_get_env, "__plugin_get_env", 1));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_tool",
@@ -690,6 +704,7 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
     std::lock_guard<std::mutex> lk(mu_);
     auto st = ensure_js_runtime_locked();
     if (!st.ok()) return st;
+    JS_UpdateStackTop(impl_->rt);
 
     impl_->current_plugin = plugin_name;
     impl_->deadline_ms = unix_now_ms() + 10000;
@@ -1149,10 +1164,11 @@ HookOutcome HookEngine::fire(HookEvent ev,
     std::string cur_payload = payload_json;
     const char* ev_name = hook_event_name(ev);
 
-    // 1. Run in-process QuickJS-NG plugin hooks
+    // 1. Run in-process QuickJS-NG plugin hooks (skip JS dispatch if no plugin listens to this event)
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (impl_ && impl_->ctx) {
+        if (impl_ && impl_->ctx && impl_->registered_js_events.count(ev_name) > 0) {
+            JS_UpdateStackTop(impl_->rt);
             impl_->deadline_ms = unix_now_ms() + 10000;
             JSValue g = JS_GetGlobalObject(impl_->ctx);
             JSValue fire_fn = JS_GetPropertyStr(impl_->ctx, g, "__proteus_fire");
@@ -1230,6 +1246,7 @@ ToolExecutionResult HookEngine::execute_plugin_tool(const std::string& name,
                                                     const std::string& args_json) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!impl_ || !impl_->ctx) return {"Error: plugin runtime not initialized", true, "", "allow"};
+    JS_UpdateStackTop(impl_->rt);
 
     impl_->deadline_ms = unix_now_ms() + 30000;
     JSValue g = JS_GetGlobalObject(impl_->ctx);
@@ -1270,6 +1287,7 @@ Result<std::string> HookEngine::invoke_plugin_command(const std::string& name,
                                                       const std::string& arg_text) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!impl_ || !impl_->ctx) return Result<std::string>::Err("Plugin runtime not initialized");
+    JS_UpdateStackTop(impl_->rt);
 
     impl_->last_ui_notify.clear();
     impl_->deadline_ms = unix_now_ms() + 30000;
@@ -1311,6 +1329,20 @@ std::vector<LoadedPluginInfo> HookEngine::loaded_plugins() const {
 size_t HookEngine::shell_hook_count() const {
     std::lock_guard<std::mutex> lk(mu_);
     return shell_hooks_.size();
+}
+
+bool HookEngine::has_tool_hooks() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (impl_ && (impl_->registered_js_events.count("PreToolUse") > 0 ||
+                  impl_->registered_js_events.count("PostToolUse") > 0)) {
+        return true;
+    }
+    for (const auto& s : shell_hooks_) {
+        if (s.event == HookEvent::PreToolUse || s.event == HookEvent::PostToolUse) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace proteus

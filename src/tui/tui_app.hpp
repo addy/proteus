@@ -490,6 +490,8 @@ private:
     std::atomic<bool> mcp_auth_cancel_{false};
     std::atomic<uint64_t> mcp_auth_gen_{0};
     std::thread mcp_auth_worker_;
+    std::atomic<bool> prewarm_cancel_{false};
+    std::thread prewarm_worker_;
     std::mutex ev_mu_;
     std::deque<UiEvent> ev_queue_;
     std::mutex modal_bridge_mu_;

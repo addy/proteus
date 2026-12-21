@@ -214,6 +214,7 @@ private:
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
     void persist_message(const Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     void persist_steps_locked();
+    void refresh_model_context_window();
 
     AgentConfig cfg_;
     const HttpClient* http_ = nullptr;
@@ -235,6 +236,8 @@ private:
     std::vector<OverlayFile> loaded_instructions_;
     std::set<std::string> loaded_instruction_dirs_;
     std::mutex inst_mu_;
+    mutable std::mutex tool_search_mu_;
+    std::set<std::string> seen_tool_search_decls_;
     mutable std::mutex steps_mu_;
     std::vector<PlanStep> steps_;
     mutable std::mutex mod_files_mu_;

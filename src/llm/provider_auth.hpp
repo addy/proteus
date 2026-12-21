@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,7 +42,20 @@ struct CopilotDevicePrompt {
     int expires_in = 900;
 };
 
+struct CopilotModelLimits {
+    int64_t max_context_window_tokens = 0;
+    int64_t max_prompt_tokens = 0;
+    int64_t max_output_tokens = 0;
+    std::vector<std::string> supported_endpoints;
+
+    int64_t effective_context_window() const {
+        if (max_prompt_tokens > 0) return max_prompt_tokens;
+        return max_context_window_tokens;
+    }
+};
+
 constexpr const char* kCopilotOAuthStoreKey = "provider:copilot";
+constexpr const char* kCopilotSessionCacheStoreKey = "provider:copilot:session_cache";
 
 // Low-level crypto helpers (powered by statically-linked mbedTLS, exposed for tests).
 std::string hex_encode_lower(const unsigned char* data, size_t len);
@@ -79,7 +93,8 @@ std::vector<std::pair<std::string, std::string>> build_copilot_headers(bool is_a
 Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
                                                const std::string& github_token,
                                                const std::string& enterprise_domain = "",
-                                               bool insecure_skip_verify = false);
+                                               bool insecure_skip_verify = false,
+                                               std::function<bool()> should_cancel = nullptr);
 
 // Interactive GitHub OAuth Device Code flow (`proteus auth copilot`).
 Result<CopilotTokenSet> copilot_login_device_flow(
@@ -95,12 +110,16 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
                                               Store* store,
                                               const std::string& explicit_token = "",
                                               const std::string& enterprise_domain = "",
-                                              bool insecure_skip_verify = false);
+                                              bool insecure_skip_verify = false,
+                                              std::function<bool()> should_cancel = nullptr);
+
+// Looks up cached Copilot /models limits for `model` (populated by fetch_provider_models).
+std::optional<CopilotModelLimits> lookup_copilot_model_limits(std::string_view model);
 
 // Fast non-network summary for `proteus --info`.
 std::string copilot_auth_status_summary(Store* store, const ProviderConfig& pcfg);
 
-// Clears in-memory AWS & Copilot credential caches (useful for tests or logout).
+// Clears in-memory AWS & Copilot credential/model caches (useful for tests or logout).
 void clear_provider_auth_caches();
 
 // Lists available models from GET /models for bedrock-mantle, copilot, or openai-compatible providers.
@@ -108,6 +127,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        Store* store,
                                                        const std::string& provider_name,
                                                        const ProviderConfig& pcfg,
-                                                       bool insecure_skip_verify = false);
+                                                       bool insecure_skip_verify = false,
+                                                       std::function<bool()> should_cancel = nullptr);
 
 }  // namespace proteus

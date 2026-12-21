@@ -350,6 +350,7 @@ TuiApp::~TuiApp() {
         tr->set_auto_turns_deferred(false);
     }
     cancel_requested_.store(true);
+    prewarm_cancel_.store(true);
     mcp_auth_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
     mcp_auth_gen_.fetch_add(1);
@@ -360,6 +361,7 @@ TuiApp::~TuiApp() {
     join_worker();
     join_models_worker();
     join_mcp_auth_worker();
+    if (prewarm_worker_.joinable()) prewarm_worker_.join();
 }
 
 void TuiApp::sync_from_session() {
@@ -646,6 +648,29 @@ int TuiApp::run() {
             /*skip_cached_codemode=*/true);
     }
 
+    // Pre-warm Copilot session token, /models limits cache, and keep-alive TLS socket in the background
+    // so Turn 1 starts immediately without paying token-exchange or handshake latency.
+    if (ctx_.agent && ctx_.http &&
+        ctx_.agent->config().auth_kind == ProviderAuthKind::GitHubCopilot) {
+        const AgentConfig acfg = ctx_.agent->config();
+        ProviderConfig pcfg;
+        pcfg.base_url = acfg.base_url;
+        pcfg.api_key = acfg.api_key;
+        pcfg.model = acfg.model;
+        pcfg.enterprise_domain = acfg.enterprise_domain;
+        pcfg.headers = acfg.extra_headers;
+        pcfg.auth_mode = "copilot";
+        prewarm_cancel_.store(false);
+        prewarm_worker_ = std::thread([this, pcfg, insecure = acfg.insecure_skip_verify]() {
+            auto cancel_fn = [this]() { return prewarm_cancel_.load(); };
+            auto tok = resolve_copilot_token(*ctx_.http, ctx_.store, pcfg.api_key,
+                                             pcfg.enterprise_domain, insecure, cancel_fn);
+            if (!tok.ok() || prewarm_cancel_.load()) return;
+            (void)fetch_provider_models(*ctx_.http, ctx_.store, "copilot", pcfg, insecure,
+                                        cancel_fn);
+        });
+    }
+
     term_.query_size(last_cols_, last_rows_);
     CellBuffer buf(last_cols_, last_rows_);
     renderer_.invalidate();
@@ -824,6 +849,7 @@ int TuiApp::run() {
         tr->set_ui_callback(nullptr);
     }
     cancel_requested_.store(true);
+    prewarm_cancel_.store(true);
     mcp_auth_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
     mcp_auth_gen_.fetch_add(1);
@@ -833,6 +859,7 @@ int TuiApp::run() {
     join_worker();
     join_models_worker();
     join_mcp_auth_worker();
+    if (prewarm_worker_.joinable()) prewarm_worker_.join();
     term_.leave();
     return 0;
 }

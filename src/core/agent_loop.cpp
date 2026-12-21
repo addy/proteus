@@ -545,7 +545,8 @@ static std::string relative_subpath_if_inside(const std::string& root, const std
 }
 
 static bool is_parallel_readonly_tool(const std::string& name) {
-    return name == "read" || name == "glob" || name == "grep" || name == "web_fetch";
+    return name == "read" || name == "glob" || name == "grep" || name == "web_fetch" ||
+           name == "tool_search";
 }
 
 static Result<std::pair<int, std::string>> run_git_capture(
@@ -934,6 +935,10 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         std::lock_guard<std::mutex> mlk(mod_files_mu_);
         last_modified_files_.clear();
     }
+    {
+        std::lock_guard<std::mutex> tlk(tool_search_mu_);
+        seen_tool_search_decls_.clear();
+    }
     read_ledger_.clear();
     syntax_checker_.clear();
     total_requests_ = 0;
@@ -1082,10 +1087,28 @@ void AgentLoop::close_session() {
         std::lock_guard<std::mutex> lock(mod_files_mu_);
         last_modified_files_.clear();
     }
+    {
+        std::lock_guard<std::mutex> tlk(tool_search_mu_);
+        seen_tool_search_decls_.clear();
+    }
     if (!spill_dir_.empty()) {
         remove_spill_dir(spill_dir_);
         spill_dir_.clear();
     }
+}
+
+void AgentLoop::refresh_model_context_window() {
+    if (cfg_.context_window_explicit) return;
+    if (cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
+        if (auto lim = lookup_copilot_model_limits(cfg_.model); lim.has_value()) {
+            int64_t eff = lim->effective_context_window();
+            if (eff > 0) {
+                cfg_.context_window = eff;
+                return;
+            }
+        }
+    }
+    cfg_.context_window = default_context_window_for_model(cfg_.provider, cfg_.model);
 }
 
 void AgentLoop::set_model(std::string model) {
@@ -1093,9 +1116,7 @@ void AgentLoop::set_model(std::string model) {
     if (cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
         cfg_.provider = infer_copilot_protocol(cfg_.model, "auto");
     }
-    if (!cfg_.context_window_explicit && cfg_.provider == ProviderKind::Gemini) {
-        cfg_.context_window = default_context_window_for_model(cfg_.provider, cfg_.model);
-    }
+    refresh_model_context_window();
 }
 
 void AgentLoop::set_reasoning_effort(std::string effort) {
@@ -1144,9 +1165,11 @@ void AgentLoop::set_provider(const std::string& provider_name,
     cfg_.enterprise_domain = pcfg.enterprise_domain;
     cfg_.extra_headers = pcfg.headers;
     if (!cfg_.context_window_explicit) {
-        cfg_.context_window = (pcfg.context_window > 0)
-                                  ? pcfg.context_window
-                                  : default_context_window_for_model(kind, eff_model);
+        if (pcfg.context_window > 0) {
+            cfg_.context_window = pcfg.context_window;
+        } else {
+            refresh_model_context_window();
+        }
     }
     cfg_.api_key.clear();
     if (!pcfg.api_key.empty()) {
@@ -1224,6 +1247,7 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         if (!http_) return Result<McpSamplingResponse>::Err("HttpClient unavailable");
 
         CompletionRequest creq = make_base_completion_request();
+        creq.force_agent_initiator = true;
         creq.system_prompt = sreq.system_prompt;
         creq.max_tokens = sreq.max_tokens > 0 ? sreq.max_tokens : 1024;
         creq.messages.push_back(Message{Role::User, sreq.user_prompt_preview, {}, {}});
@@ -2178,8 +2202,13 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
         std::string query = d ? j_str(yyjson_doc_get_root(d), "query") : "";
         std::string server = d ? j_str(yyjson_doc_get_root(d), "server") : "";
-        int max_res = d ? static_cast<int>(j_i64(yyjson_doc_get_root(d), "max_results", 25)) : 25;
-        if (d) yyjson_doc_free(d);
+        int max_res = d ? static_cast<int>(j_i64(yyjson_doc_get_root(d), "max_results", 15)) : 15;
+        bool verbose = false;
+        if (d) {
+            yyjson_val* vv = yyjson_obj_get(yyjson_doc_get_root(d), "verbose");
+            if (yyjson_is_bool(vv)) verbose = yyjson_get_bool(vv);
+            yyjson_doc_free(d);
+        }
 
         std::vector<ToolSpec> non_mcp = builtin_tool_specs();
         if (hooks_) {
@@ -2189,7 +2218,12 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
             non_mcp.push_back(std::move(pt));
         }
         std::vector<McpToolInfo> mcp_tools = mcp_ ? mcp_->all_tools() : std::vector<McpToolInfo>{};
-        std::string decls = search_tools_ts_declarations(non_mcp, mcp_tools, query, server, max_res);
+        std::string decls;
+        {
+            std::lock_guard<std::mutex> tlk(tool_search_mu_);
+            decls = search_tools_ts_declarations(non_mcp, mcp_tools, query, server, max_res,
+                                                 verbose, &seen_tool_search_decls_);
+        }
         return apply_post_hook({std::move(decls), false, "", "allow"});
     }
 
@@ -2204,6 +2238,8 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                 return {"Permission denied: " + dec.reason, true, "", decision_label};
             }
         }
+        // Reset timer after permission check so tool_audit.duration_ms excludes approval wait time.
+        t0 = unix_now_ms();
 
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
         std::string code = d ? j_str(yyjson_doc_get_root(d), "code") : "";
@@ -2223,13 +2259,18 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
             }
             if (rem < opts.timeout_ms) opts.timeout_ms = static_cast<int>(rem);
         }
+        const int64_t exec_deadline_ms = unix_now_ms() + opts.timeout_ms;
+        auto exec_cancel = [should_cancel, exec_deadline_ms]() -> bool {
+            if (should_cancel && should_cancel()) return true;
+            return unix_now_ms() >= exec_deadline_ms;
+        };
         opts.should_cancel = should_cancel;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, should_cancel](const std::string& nested_tool,
-                                  const std::string& nested_args,
-                                  const std::string& parent_id) {
-                return dispatch_tool_governed(nested_tool, nested_args, parent_id, should_cancel);
+            [this, exec_cancel](const std::string& nested_tool,
+                                const std::string& nested_args,
+                                const std::string& parent_id) {
+                return dispatch_tool_governed(nested_tool, nested_args, parent_id, exec_cancel);
             },
             cfg_.workspace_dir);
         engine.set_promoted_tools(
@@ -2423,6 +2464,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                 return {msg, true, "", decision_label};
             }
         }
+        t0 = unix_now_ms();
 
         thread_local int tl_promoted_depth = 0;
         constexpr int kMaxPromotedNestedDepth = 3;
@@ -2636,6 +2678,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     std::string summary_text;
     if (use_llm && http_ && !cfg_.model.empty()) {
         CompletionRequest creq = make_base_completion_request();
+        creq.force_agent_initiator = true;
         creq.system_prompt =
             "Summarize the conversation history concisely using these exact structured sections:\n"
             "## Goal\n"
@@ -2699,6 +2742,10 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     }
     messages_ = std::move(compacted);
     read_ledger_.on_compact();
+    {
+        std::lock_guard<std::mutex> tlk(tool_search_mu_);
+        seen_tool_search_decls_.clear();
+    }
     turns_since_last_fold_ = 0;
     next_prune_at_tokens_ = 0;
     last_context_tokens_ = 0;
@@ -3120,6 +3167,13 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     for (int turn = 0; cfg_.max_turns <= 0 || turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
+        if (turn == 0 && !cfg_.context_window_explicit &&
+            cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
+            if (auto lim = lookup_copilot_model_limits(cfg_.model); lim.has_value()) {
+                int64_t eff = lim->effective_context_window();
+                if (eff > 0) cfg_.context_window = eff;
+            }
+        }
 
         if (cfg_.enable_feedback) {
             int64_t now_s = unix_now_sec();
@@ -3164,6 +3218,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         last_request_sec_ = unix_now_sec();
 
         CompletionRequest creq = make_base_completion_request();
+        // Only the initial top-level user prompt should consume X-Initiator: user;
+        // follow-up tool loops, recovery/verify/finish nudges, and subagents use X-Initiator: agent.
+        creq.force_agent_initiator = (turn > 0) || (cfg_.subagent_depth > 0);
         creq.system_prompt = sys_prompt;
         creq.messages = messages_;
         creq.tools = collect_tools();
@@ -3408,39 +3465,80 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         Message tool_msg;
         tool_msg.role = Role::Tool;
-        const bool can_parallel =
-            (!hooks_ || (hooks_->loaded_plugins().empty() && hooks_->shell_hook_count() == 0));
+        const bool can_parallel = (!hooks_ || !hooks_->has_tool_hooks());
+
+        auto can_parallel_batch_call = [&](const ToolCall& tc) -> bool {
+            if (is_parallel_readonly_tool(tc.name)) {
+                if (tc.name == "tool_search") return true;
+                if (tc.name == "read") {
+                    std::string p = extract_path_from_args(tc.args_json);
+                    if (p.empty()) return false;
+                    std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
+                    if (permissions_) {
+                        bool locked_ask = false;
+                        PermissionRequest preq{"read", abs_p, "Read " + p, ""};
+                        PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
+                        if (eff == PermissionEffect::Deny) return false;
+                        if (eff != PermissionEffect::Allow && (!permissions_->yolo() || locked_ask)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if (permissions_) {
+                    bool locked_ask = false;
+                    PermissionRequest preq =
+                        build_builtin_permission_request(cfg_.workspace_dir, tc.name, tc.args_json);
+                    PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
+                    if (eff == PermissionEffect::Deny) return false;
+                    if (eff != PermissionEffect::Allow && (!permissions_->yolo() || locked_ask)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (tc.name == "shell") {
+                std::string cmd;
+                if (yyjson_doc* sd = yyjson_read(tc.args_json.c_str(), tc.args_json.size(), 0)) {
+                    cmd = j_str(yyjson_doc_get_root(sd), "command");
+                    yyjson_doc_free(sd);
+                }
+                if (cmd.empty() || !is_readonly_shell_command(cmd)) return false;
+                if (permissions_) {
+                    bool locked_ask = false;
+                    PermissionRequest preq =
+                        build_builtin_permission_request(cfg_.workspace_dir, tc.name, tc.args_json);
+                    PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
+                    if (eff == PermissionEffect::Deny) return false;
+                    if (eff == PermissionEffect::Allow) return true;
+                    if (locked_ask) return false;
+                    ApprovalMode m = permissions_->mode();
+                    return (m == ApprovalMode::Auto || m == ApprovalMode::Yolo);
+                }
+                return true;
+            }
+            if (tc.name == "code_exec" && !dry_run_.load()) {
+                if (!permissions_) return true;
+                bool locked_ask = false;
+                PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script",
+                                       tc.args_json};
+                PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
+                if (eff == PermissionEffect::Deny) return false;
+                return (eff == PermissionEffect::Allow) || (permissions_->yolo() && !locked_ask);
+            }
+            return false;
+        };
 
         for (size_t idx = 0; idx < assistant_msg.tool_calls.size();) {
             if (cbs.should_cancel && cbs.should_cancel()) {
                 return Result<TurnSummary>::Err("Cancelled by user");
             }
 
-            // Parallel batching for 2..8 consecutive read-only `read`/`glob`/`grep` calls that are pre-allowed.
+            // Parallel batching for 2..8 consecutive pre-allowed read-only/code_exec calls.
             size_t batch_end = idx;
-            if (can_parallel && is_parallel_readonly_tool(assistant_msg.tool_calls[idx].name)) {
+            if (can_parallel && can_parallel_batch_call(assistant_msg.tool_calls[idx])) {
                 while (batch_end < assistant_msg.tool_calls.size() && (batch_end - idx) < 8) {
-                    const auto& tc = assistant_msg.tool_calls[batch_end];
-                    if (!is_parallel_readonly_tool(tc.name)) break;
-                    if (tc.name == "read") {
-                        std::string p = extract_path_from_args(tc.args_json);
-                        if (p.empty()) break;
-                        std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
-                        if (permissions_) {
-                            PermissionRequest preq{"read", abs_p, "Read " + p, ""};
-                            if (permissions_->evaluate(preq) != PermissionEffect::Allow &&
-                                !permissions_->yolo()) {
-                                break;
-                            }
-                        }
-                    } else if (permissions_) {
-                        PermissionRequest preq =
-                            build_builtin_permission_request(cfg_.workspace_dir, tc.name, tc.args_json);
-                        if (permissions_->evaluate(preq) != PermissionEffect::Allow &&
-                            !permissions_->yolo()) {
-                            break;
-                        }
-                    }
+                    if (!can_parallel_batch_call(assistant_msg.tool_calls[batch_end])) break;
                     ++batch_end;
                 }
             }
