@@ -348,41 +348,14 @@ static std::vector<std::string> split_lines(std::string_view text) {
     return lines;
 }
 
-static std::string make_simple_diff(const std::string& path,
-                                    std::string_view old_text,
-                                    std::string_view new_text) {
-    auto a = split_lines(old_text);
-    auto b = split_lines(new_text);
-    size_t prefix = 0;
-    while (prefix < a.size() && prefix < b.size() && a[prefix] == b[prefix]) ++prefix;
-
-    size_t suffix = 0;
-    while (suffix < a.size() - prefix && suffix < b.size() - prefix &&
-           a[a.size() - 1 - suffix] == b[b.size() - 1 - suffix]) {
-        ++suffix;
-    }
-
-    size_t ctx_start = (prefix > 2) ? (prefix - 2) : 0;
-    size_t a_end = a.size() - suffix;
-    size_t b_end = b.size() - suffix;
-    size_t ctx_after = suffix < 2 ? suffix : 2;
-
-    std::string out = "--- " + path + "\n+++ " + path + "\n";
-    char hdr[128];
-    std::snprintf(hdr, sizeof(hdr), "@@ -%zu,%zu +%zu,%zu @@\n",
-                  ctx_start + 1, (a_end - ctx_start) + ctx_after,
-                  ctx_start + 1, (b_end - ctx_start) + ctx_after);
-    out += hdr;
-
-    for (size_t i = ctx_start; i < prefix; ++i) out += " " + a[i] + "\n";
-    size_t shown = 0;
-    for (size_t i = prefix; i < a_end && shown < 80; ++i, ++shown) out += "-" + a[i] + "\n";
-    if (a_end - prefix > 80) out += "-(...truncated)\n";
-    shown = 0;
-    for (size_t i = prefix; i < b_end && shown < 80; ++i, ++shown) out += "+" + b[i] + "\n";
-    if (b_end - prefix > 80) out += "+(...truncated)\n";
-    for (size_t i = 0; i < ctx_after; ++i) out += " " + a[a_end + i] + "\n";
-    return out;
+static std::string make_tool_diff_preview(const std::string& path,
+                                          std::string_view old_text,
+                                          std::string_view new_text) {
+    UnifiedDiffOptions opts;
+    opts.context_lines = 2;
+    opts.max_changed_lines_per_side = 80;
+    opts.max_output_bytes = 0;  // Uncapped for TUI diff previews
+    return build_unified_diff(path, old_text, new_text, opts);
 }
 
 static bool is_default_ignored_dir_name(std::string_view name) {
@@ -1514,7 +1487,7 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     size_t start_idx = static_cast<size_t>(offset - 1);
     if (start_idx >= lines.size()) {
         if (lines.empty() && rt.read_ledger && stamp.valid) {
-            rt.read_ledger->record_read(path, stamp, sha256_hex(*content.value), 1, 0, 0);
+            rt.read_ledger->record_read(path, stamp, sha256_hex(*content.value), 1, 0, 0, *content.value);
         }
         return {"(EOF: file has " + std::to_string(lines.size()) + " lines)", false, "", "allow"};
     }
@@ -1553,7 +1526,7 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     if (rt.read_ledger && stamp.valid) {
         size_t recorded_end = truncated ? shown_end : end_idx;
         rt.read_ledger->record_read(path, stamp, sha256_hex(*content.value),
-                                    start_idx + 1, recorded_end, lines.size());
+                                    start_idx + 1, recorded_end, lines.size(), *content.value);
     }
     return {std::move(out), false, "", "allow"};
 }
@@ -1614,7 +1587,7 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
         }
     }
 
-    std::string diff = make_simple_diff(raw_path, old_content, content);
+    std::string diff = make_tool_diff_preview(raw_path, old_content, content);
     return {std::move(msg), false, std::move(diff), "allow"};
 }
 
@@ -1847,7 +1820,7 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         rt.read_ledger->record_harness_write(path, updated);
     }
 
-    std::string diff = make_simple_diff(raw_path, orig, updated);
+    std::string diff = make_tool_diff_preview(raw_path, orig, updated);
     size_t added_lines = 0;
     size_t removed_lines = 0;
     for (const auto& dl : split_lines(diff)) {

@@ -70,8 +70,8 @@ std::string get_cwd_str() {
 }
 
 std::string default_db_path(const proteus::OverlayFS& overlay) {
-    if (!overlay.user_root().empty()) {
-        return proteus::join_path(overlay.user_root(), "state.db");
+    if (!overlay.raw_user_root().empty()) {
+        return proteus::join_path(overlay.raw_user_root(), "state.db");
     }
     return ".proteus/state.db";
 }
@@ -93,17 +93,33 @@ void print_usage() {
         "  proteus.com --chat [opts]                    Lightweight line-mode REPL (/compact, /status, plugins)\n"
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
         "  proteus.com models [provider]                List available models from a provider (/models)\n"
-        "  proteus.com mcp <list|tools|resources|read-resource|prompts|call> ...\n"
+        "  proteus.com mcp <list|tools|resources|read-resource|prompts|call|dump-schemas> ...\n"
         "  proteus.com serve-mcp [serve-opts]           Run stdio MCP server exposing native tools\n"
         "  proteus.com auth <copilot|server> | auth logout <copilot|server>\n\n"
         "Pack options:\n"
         "  --source <ape>             Source APE binary (defaults to running proteus.com)\n"
+        "  --manifest <spec.json>     Declarative Apparatus build recipe (CLI flags override)\n"
         "  --add-skill <dir|SKILL.md> Bundle a skill into /zip/skills/ (repeatable)\n"
         "  --add-hook <file>          Bundle a .js/.ts plugin or hooks.json into /zip/ (repeatable)\n"
         "  --add-mcp <mcp.json>       Bundle default /zip/mcp.json\n"
         "  --set-prompt <system.md>   Override bundled /zip/prompts/system.md\n"
         "  --set-config <config.json> Override bundled /zip/config.json\n"
         "  --add-file <src:dest>      Bundle an arbitrary file into /zip/<dest> (repeatable)\n"
+        "  --apparatus-name <name>    Set /zip/apparatus.json name\n"
+        "  --apparatus-version <ver>  Set /zip/apparatus.json version\n"
+        "  --apparatus-description <t> Set /zip/apparatus.json description\n"
+        "  --apparatus-banner <text>  Custom startup/--info banner text\n"
+        "  --lock-policy <policy.json> Embed locked /zip/policy.json rules\n"
+        "  --read-only                Disable write/edit & enforce readonly shell (locks yolo)\n"
+        "  --lock-yolo                Forbid --yolo, --mode yolo, and /mode yolo\n"
+        "  --lock-mode                Forbid downgrading approval mode below locked policy\n"
+        "  --lock-overlay <none|project|all> Restrict user/project overlay overrides\n"
+        "  --default-mode <ask|auto|yolo>    Default runtime approval mode\n"
+        "  --default-print            Default to headless print mode when given a prompt\n"
+        "  --disable-tool <name>      Disable a tool in locked Apparatus policy (repeatable)\n"
+        "  --embed-mcp-cache <json>   Embed credential-free /zip/mcp-schemas.json cache\n"
+        "  --allow-secrets-unsafe     Bypass literal-secret preflight check when packing\n"
+        "  --verify <file.com>        Inspect & verify Apparatus manifest, certs, and SHA-256\n"
         "  -o, --output <out.com>     Output standalone APE path\n\n"
         "Agent options:\n"
         "  --provider <anthropic|openai|openai-responses|gemini|bedrock-mantle|copilot>\n"
@@ -155,7 +171,9 @@ std::string read_stdin_all() {
 }
 
 int cmd_pack(int argc, char** argv) {
-    proteus::PackOptions opts;
+    proteus::PackOptions cli_opts;
+    std::string manifest_path;
+    std::string verify_path;
     auto need = [&](int& i, const char* flag) -> std::string {
         if (i + 1 >= argc) {
             std::fprintf(stderr, "Error: %s requires a value\n", flag);
@@ -165,13 +183,29 @@ int cmd_pack(int argc, char** argv) {
     };
     for (int i = 2; i < argc; ++i) {
         std::string_view a(argv[i]);
-        if (a == "-o" || a == "--output") opts.output_path = need(i, "-o");
-        else if (a == "--source") opts.source_ape_path = need(i, "--source");
-        else if (a == "--add-skill") opts.add_skills.push_back(need(i, "--add-skill"));
-        else if (a == "--add-hook") opts.add_hooks.push_back(need(i, "--add-hook"));
-        else if (a == "--add-mcp") opts.add_mcp_json = need(i, "--add-mcp");
-        else if (a == "--set-prompt") opts.set_prompt_md = need(i, "--set-prompt");
-        else if (a == "--set-config") opts.set_config_json = need(i, "--set-config");
+        if (a == "-o" || a == "--output") cli_opts.output_path = need(i, "-o");
+        else if (a == "--source") cli_opts.source_ape_path = need(i, "--source");
+        else if (a == "--manifest") manifest_path = need(i, "--manifest");
+        else if (a == "--verify" || a == "--verify-pack") verify_path = need(i, "--verify");
+        else if (a == "--add-skill") cli_opts.add_skills.push_back(need(i, "--add-skill"));
+        else if (a == "--add-hook") cli_opts.add_hooks.push_back(need(i, "--add-hook"));
+        else if (a == "--add-mcp") cli_opts.add_mcp_json = need(i, "--add-mcp");
+        else if (a == "--set-prompt") cli_opts.set_prompt_md = need(i, "--set-prompt");
+        else if (a == "--set-config") cli_opts.set_config_json = need(i, "--set-config");
+        else if (a == "--apparatus-name") cli_opts.apparatus_name = need(i, "--apparatus-name");
+        else if (a == "--apparatus-version") cli_opts.apparatus_version = need(i, "--apparatus-version");
+        else if (a == "--apparatus-description") cli_opts.apparatus_description = need(i, "--apparatus-description");
+        else if (a == "--apparatus-banner") cli_opts.apparatus_banner = need(i, "--apparatus-banner");
+        else if (a == "--lock-policy") cli_opts.lock_policy_json = need(i, "--lock-policy");
+        else if (a == "--embed-mcp-cache") cli_opts.embed_mcp_cache_json = need(i, "--embed-mcp-cache");
+        else if (a == "--lock-overlay") cli_opts.lock_overlay = need(i, "--lock-overlay");
+        else if (a == "--default-mode") cli_opts.default_mode = need(i, "--default-mode");
+        else if (a == "--default-print") cli_opts.default_print = true;
+        else if (a == "--disable-tool") cli_opts.disable_tools.push_back(need(i, "--disable-tool"));
+        else if (a == "--read-only") cli_opts.read_only = true;
+        else if (a == "--lock-yolo") cli_opts.lock_yolo = true;
+        else if (a == "--lock-mode") cli_opts.lock_mode = true;
+        else if (a == "--allow-secrets-unsafe") cli_opts.allow_secrets_unsafe = true;
         else if (a == "--add-file") {
             std::string spec = need(i, "--add-file");
             // Split on last ':' (safe for Windows drive letters like C:\foo:bar/baz)
@@ -180,7 +214,7 @@ int cmd_pack(int argc, char** argv) {
                 std::fprintf(stderr, "Error: --add-file expects <local_path>:<zip_dest_path>\n");
                 return 2;
             }
-            opts.extra_files.emplace_back(spec.substr(0, colon), spec.substr(colon + 1));
+            cli_opts.extra_files.emplace_back(spec.substr(0, colon), spec.substr(colon + 1));
         } else if (a == "-h" || a == "--help") {
             print_usage();
             return 0;
@@ -188,6 +222,105 @@ int cmd_pack(int argc, char** argv) {
             std::fprintf(stderr, "Unknown pack option: %s\n", argv[i]);
             return 2;
         }
+    }
+
+    if (!verify_path.empty()) {
+        auto ins = proteus::inspect_ape_binary(verify_path);
+        if (!ins.ok()) {
+            std::fprintf(stderr, "Verify failed: %s\n", ins.error->message.c_str());
+            return 1;
+        }
+        const auto& info = *ins.value;
+        std::fprintf(stdout,
+                     "APE Verification: %s\n"
+                     "  Total size:   %zu bytes (%zu /zip/ entries)\n"
+                     "  CA bundle:    %s (%zu bytes)\n"
+                     "  Policy lock:  %s\n"
+                     "  MCP schemas:  %s\n",
+                     info.path.c_str(), info.total_bytes, info.total_entries,
+                     info.has_ca_bundle ? "OK" : "MISSING", info.ca_bundle_bytes,
+                     info.has_policy ? "present (/zip/policy.json)" : "none",
+                     info.has_mcp_schemas ? "present (/zip/mcp-schemas.json)" : "none");
+        if (info.has_apparatus) {
+            const auto& m = info.apparatus;
+            std::fprintf(stdout,
+                         "  Apparatus:    %s %s\n"
+                         "  Base Proteus: %s\n"
+                         "  Overlay lock: %s\n"
+                         "  Flags:        read_only=%s lock_yolo=%s lock_mode=%s default_print=%s\n",
+                         m.name.empty() ? "(unnamed)" : m.name.c_str(),
+                         m.version.c_str(),
+                         m.base_proteus_version.c_str(),
+                         proteus::overlay_lock_name(m.lock_overlay),
+                         m.read_only ? "true" : "false",
+                         m.lock_yolo ? "true" : "false",
+                         m.lock_mode ? "true" : "false",
+                         m.default_print ? "true" : "false");
+            if (!m.description.empty()) {
+                std::fprintf(stdout, "  Description:  %s\n", m.description.c_str());
+            }
+            if (!m.banner.empty()) {
+                std::fprintf(stdout, "  Banner:       %s\n", m.banner.c_str());
+            }
+            if (!m.disabled_tools.empty()) {
+                std::fprintf(stdout, "  Disabled:     ");
+                for (size_t i = 0; i < m.disabled_tools.size(); ++i) {
+                    std::fprintf(stdout, "%s%s", i ? ", " : "", m.disabled_tools[i].c_str());
+                }
+                std::fprintf(stdout, "\n");
+            }
+        } else {
+            std::fprintf(stdout, "  Apparatus:    MISSING (no /zip/apparatus.json)\n");
+        }
+        std::fprintf(stdout, "  Skills:       %zu\n", info.skills.size());
+        for (const auto& s : info.skills) std::fprintf(stdout, "    - %s\n", s.c_str());
+        std::fprintf(stdout, "  Hooks:        %zu\n", info.hooks.size());
+        for (const auto& h : info.hooks) std::fprintf(stdout, "    - %s\n", h.c_str());
+        std::fprintf(stdout, "  SHA-256:      %s\n",
+                     (info.has_apparatus && info.digests_valid)
+                         ? "OK"
+                         : (info.has_apparatus ? "MISMATCH" : "UNVERIFIED (missing manifest)"));
+        for (const auto& mm : info.digest_mismatches) {
+            std::fprintf(stderr, "  Digest error: %s\n", mm.c_str());
+        }
+        return (info.has_apparatus && info.has_ca_bundle && info.digests_valid) ? 0 : 1;
+    }
+
+    proteus::PackOptions opts = cli_opts;
+    if (!manifest_path.empty()) {
+        auto mres = proteus::load_pack_manifest_file(manifest_path);
+        if (!mres.ok()) {
+            std::fprintf(stderr, "Manifest error: %s\n", mres.error->message.c_str());
+            return 1;
+        }
+        opts = std::move(*mres.value);
+        // Apply CLI overrides on top of manifest values.
+        if (!cli_opts.source_ape_path.empty()) opts.source_ape_path = cli_opts.source_ape_path;
+        if (!cli_opts.output_path.empty()) opts.output_path = cli_opts.output_path;
+        if (!cli_opts.add_mcp_json.empty()) opts.add_mcp_json = cli_opts.add_mcp_json;
+        if (!cli_opts.set_prompt_md.empty()) opts.set_prompt_md = cli_opts.set_prompt_md;
+        if (!cli_opts.set_config_json.empty()) opts.set_config_json = cli_opts.set_config_json;
+        if (!cli_opts.apparatus_name.empty()) opts.apparatus_name = cli_opts.apparatus_name;
+        if (!cli_opts.apparatus_version.empty()) opts.apparatus_version = cli_opts.apparatus_version;
+        if (!cli_opts.apparatus_description.empty()) opts.apparatus_description = cli_opts.apparatus_description;
+        if (!cli_opts.apparatus_banner.empty()) opts.apparatus_banner = cli_opts.apparatus_banner;
+        if (!cli_opts.lock_policy_json.empty()) opts.lock_policy_json = cli_opts.lock_policy_json;
+        if (!cli_opts.embed_mcp_cache_json.empty()) opts.embed_mcp_cache_json = cli_opts.embed_mcp_cache_json;
+        if (!cli_opts.lock_overlay.empty()) opts.lock_overlay = cli_opts.lock_overlay;
+        if (!cli_opts.default_mode.empty()) opts.default_mode = cli_opts.default_mode;
+        if (cli_opts.default_print) opts.default_print = true;
+        if (cli_opts.read_only) opts.read_only = true;
+        if (cli_opts.lock_yolo) opts.lock_yolo = true;
+        if (cli_opts.lock_mode) opts.lock_mode = true;
+        if (cli_opts.allow_secrets_unsafe) opts.allow_secrets_unsafe = true;
+        for (const auto& s : cli_opts.add_skills) opts.add_skills.push_back(s);
+        for (const auto& h : cli_opts.add_hooks) opts.add_hooks.push_back(h);
+        for (const auto& f : cli_opts.extra_files) opts.extra_files.push_back(f);
+        for (const auto& dt : cli_opts.disable_tools) opts.disable_tools.push_back(dt);
+    }
+
+    if (opts.allow_secrets_unsafe) {
+        std::fprintf(stderr, "Warning: --allow-secrets-unsafe enabled; skipping secret-leak guard.\n");
     }
 
     auto res = proteus::pack_ape_binary(opts);
@@ -206,6 +339,12 @@ int cmd_pack(int argc, char** argv) {
                  res.value->preserved_entries,
                  res.value->added_entries,
                  res.value->total_output_bytes);
+    if (res.value->wrote_apparatus_manifest) {
+        std::fprintf(stdout, "  Apparatus:    /zip/apparatus.json written\n");
+        if (!res.value->policy_sha256.empty()) {
+            std::fprintf(stdout, "  Policy SHA256:%s\n", res.value->policy_sha256.c_str());
+        }
+    }
     return 0;
 }
 
@@ -245,10 +384,34 @@ int cmd_info(const proteus::OverlayFS& overlay,
     std::fprintf(stdout, "  SQLite DB:    %s\n", db_path.c_str());
     std::fprintf(stdout, "  Layers:\n");
     std::fprintf(stdout, "    [zip]       %s\n", overlay.zip_root().c_str());
-    std::fprintf(stdout, "    [user]      %s\n",
-                 overlay.user_root().empty() ? "(none)" : overlay.user_root().c_str());
-    std::fprintf(stdout, "    [proj]      %s\n",
-                 overlay.project_root().empty() ? "(none)" : overlay.project_root().c_str());
+    if (overlay.lock_mode() == proteus::OverlayLock::All) {
+        std::fprintf(stdout, "    [user]      (locked/ignored by lock_overlay=all)\n");
+    } else {
+        std::fprintf(stdout, "    [user]      %s\n",
+                     overlay.user_root().empty() ? "(none)" : overlay.user_root().c_str());
+    }
+    if (overlay.lock_mode() != proteus::OverlayLock::None) {
+        std::fprintf(stdout, "    [proj]      (locked/ignored by lock_overlay=%s)\n",
+                     proteus::overlay_lock_name(overlay.lock_mode()));
+    } else {
+        std::fprintf(stdout, "    [proj]      %s\n",
+                     overlay.project_root().empty() ? "(none)" : overlay.project_root().c_str());
+    }
+    if (overlay.apparatus_manifest().has_value()) {
+        const auto& am = *overlay.apparatus_manifest();
+        std::fprintf(stdout, "  Apparatus:    %s%s%s\n",
+                     am.name.empty() ? "(unnamed)" : am.name.c_str(),
+                     am.version.empty() ? "" : (" " + am.version).c_str(),
+                     am.description.empty() ? "" : (" — " + am.description).c_str());
+        if (!am.banner.empty()) {
+            std::fprintf(stdout, "  Banner:       %s\n", am.banner.c_str());
+        }
+        std::fprintf(stdout, "  Policy Lock:  read_only=%s lock_yolo=%s lock_mode=%s lock_overlay=%s\n",
+                     am.read_only ? "true" : "false",
+                     am.lock_yolo ? "true" : "false",
+                     am.lock_mode ? "true" : "false",
+                     proteus::overlay_lock_name(am.lock_overlay));
+    }
 
     auto ca = overlay.load_ca_bundle(ca_override);
     if (ca.ok()) {
@@ -436,9 +599,11 @@ int cmd_probe_https(const proteus::HttpClient& http, const std::string& url, boo
 
 int cmd_mcp_subcommand(const std::vector<std::string>& pos,
                        proteus::McpManager& mcp,
-                       proteus::Store& store) {
+                       proteus::Store& store,
+                       const std::string& output_path) {
     if (pos.size() < 2) {
-        std::fprintf(stderr, "Usage: proteus.com mcp <list|tools|resources|read-resource|prompts|call> ...\n");
+        std::fprintf(stderr,
+                     "Usage: proteus.com mcp <list|tools|resources|read-resource|prompts|call|dump-schemas> ...\n");
         return 2;
     }
     const std::string& sub = pos[1];
@@ -571,6 +736,41 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         auto res = mcp.execute_tool(pos[2], pos[3], args);
         std::fprintf(res.is_error ? stderr : stdout, "%s\n", res.output.c_str());
         return res.is_error ? 1 : 0;
+    }
+
+    if (sub == "dump-schemas") {
+        auto targets = connect_targets(pos.size() >= 3 ? pos[2] : "");
+        if (targets.empty()) return 1;
+        auto live = mcp.live_tools_by_server();
+        std::map<std::string, std::vector<proteus::McpToolInfo>> filtered;
+        for (const auto& srv : targets) {
+            if (auto it = live.find(srv); it != live.end()) {
+                filtered[srv] = it->second;
+            }
+        }
+        std::string json = proteus::serialize_mcp_schemas_json(filtered);
+        if (!output_path.empty()) {
+            FILE* f = std::fopen(output_path.c_str(), "wb");
+            if (!f) {
+                std::fprintf(stderr, "Error: cannot open output file: %s\n", output_path.c_str());
+                return 1;
+            }
+            size_t wrote = std::fwrite(json.data(), 1, json.size(), f);
+            std::fclose(f);
+            if (wrote != json.size()) {
+                std::fprintf(stderr, "Error: failed writing schema cache to %s\n",
+                             output_path.c_str());
+                return 1;
+            }
+            size_t tool_count = 0;
+            for (const auto& [_, list] : filtered) tool_count += list.size();
+            std::fprintf(stderr, "Wrote %zu MCP tool schema(s) from %zu server(s) to %s\n",
+                         tool_count, filtered.size(), output_path.c_str());
+        } else {
+            std::fwrite(json.data(), 1, json.size(), stdout);
+            std::fputc('\n', stdout);
+        }
+        return 0;
     }
 
     std::fprintf(stderr, "Unknown mcp subcommand: %s\n", sub.c_str());
@@ -932,6 +1132,7 @@ int main(int argc, char** argv) {
     std::string resume_session_id;
     std::string explicit_session_id;
     std::string output_format = "text";
+    std::string output_path_arg;
     int max_tokens = 16384;
     int max_turns = -1;
 
@@ -1056,6 +1257,8 @@ int main(int argc, char** argv) {
             ca_override = need_val(i, "--ca-bundle");
         } else if (arg == "--output-format") {
             output_format = need_val(i, "--output-format");
+        } else if (arg == "-o" || arg == "--output") {
+            output_path_arg = need_val(i, "--output");
         } else if (arg == "--no-tools") {
             no_tools = true;
         } else if (arg == "--no-mcp") {
@@ -1081,13 +1284,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (show_version) {
-        auto plat = proteus::get_platform_info();
-        std::fprintf(stdout, "proteus %s (%s/%s)\n",
-                     kVersion, plat.os_name.c_str(), plat.arch_name.c_str());
-        return 0;
-    }
-
     if (!cwd_arg.empty()) {
         if (chdir(cwd_arg.c_str()) != 0) {
             std::fprintf(stderr, "Error: cannot chdir to %s\n", cwd_arg.c_str());
@@ -1096,6 +1292,19 @@ int main(int argc, char** argv) {
     }
 
     auto overlay = proteus::OverlayFS::create_default();
+    if (show_version) {
+        auto plat = proteus::get_platform_info();
+        if (overlay.has_apparatus()) {
+            const auto& am = *overlay.apparatus_manifest();
+            std::fprintf(stdout, "%s %s (proteus %s, %s/%s)\n",
+                         am.name.c_str(), am.version.c_str(),
+                         kVersion, plat.os_name.c_str(), plat.arch_name.c_str());
+        } else {
+            std::fprintf(stdout, "proteus %s (%s/%s)\n",
+                         kVersion, plat.os_name.c_str(), plat.arch_name.c_str());
+        }
+        return 0;
+    }
     std::string db_path = db_override.empty() ? default_db_path(overlay) : db_override;
     std::string workspace = get_cwd_str();
 
@@ -1126,15 +1335,65 @@ int main(int argc, char** argv) {
     proteus::PermissionEngine perms(&store);
     perms.load_defaults(workspace);
     (void)perms.load_from_store();
+
+    // Load locked Apparatus policy strictly from /zip/ BEFORE applying CLI --mode / --yolo.
+    if (overlay.apparatus_manifest().has_value()) {
+        const auto& am = *overlay.apparatus_manifest();
+        if (!am.default_mode.empty()) {
+            auto pm = proteus::parse_approval_mode(am.default_mode);
+            if (pm.ok()) perms.set_mode(*pm.value);
+        }
+        for (const auto& dt : am.disabled_tools) {
+            if (std::find(disabled_tools.begin(), disabled_tools.end(), dt) == disabled_tools.end()) {
+                disabled_tools.push_back(dt);
+            }
+        }
+        if (am.read_only) {
+            perms.set_read_only(true);
+            for (const char* ro_t : {"write", "edit"}) {
+                if (std::find(disabled_tools.begin(), disabled_tools.end(), ro_t) ==
+                    disabled_tools.end()) {
+                    disabled_tools.emplace_back(ro_t);
+                }
+            }
+        }
+        if (am.lock_yolo || am.lock_mode) {
+            perms.set_policy_locked(true, am.lock_yolo || am.read_only, am.lock_mode);
+        }
+    }
+    if (auto pol = overlay.read_zip_file("policy.json"); pol.ok()) {
+        auto pst = perms.load_policy_from_json(*pol.value, &disabled_tools);
+        if (!pst.ok()) {
+            std::fprintf(stderr, "Error loading locked /zip/policy.json: %s\n",
+                         pst.error->message.c_str());
+            return 1;
+        }
+    }
+    if (!disabled_tools.empty()) {
+        perms.set_disabled_tools(disabled_tools);
+    }
+
     if (!mode_arg.empty()) {
         auto parsed = proteus::parse_approval_mode(mode_arg);
         if (!parsed.ok()) {
             std::fprintf(stderr, "Error: %s\n", parsed.error->message.c_str());
             return 2;
         }
-        perms.set_mode(*parsed.value);
+        auto mst = perms.try_set_mode(*parsed.value);
+        if (!mst.ok()) {
+            std::fprintf(stderr, "Warning: %s Keeping mode '%s'.\n",
+                         mst.error->message.c_str(),
+                         proteus::approval_mode_name(perms.mode()));
+        }
     }
-    if (yolo) perms.set_yolo(true);
+    if (yolo) {
+        auto yst = perms.try_set_yolo(true);
+        if (!yst.ok()) {
+            std::fprintf(stderr, "Warning: %s Keeping mode '%s'.\n",
+                         yst.error->message.c_str(),
+                         proteus::approval_mode_name(perms.mode()));
+        }
+    }
     perms.set_sandbox_enabled(sandbox);
     perms.set_non_interactive(!isatty(STDIN_FILENO));
 
@@ -1202,7 +1461,7 @@ int main(int argc, char** argv) {
     }
 
     if (!positional.empty() && positional[0] == "mcp") {
-        return cmd_mcp_subcommand(positional, mcp, store);
+        return cmd_mcp_subcommand(positional, mcp, store, output_path_arg);
     }
     if (!positional.empty() && positional[0] == "auth") {
         return cmd_auth_subcommand(positional, http, mcp, store, enterprise_arg, insecure);
@@ -1214,7 +1473,16 @@ int main(int argc, char** argv) {
     }
 
     if (!has_print && !chat_mode && !tui_mode) {
-        if (!initial_prompt.empty() || (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
+        if (overlay.apparatus_manifest().has_value() &&
+            overlay.apparatus_manifest()->default_print &&
+            (!positional.empty() || !isatty(STDIN_FILENO))) {
+            has_print = true;
+            if (!positional.empty()) {
+                prompt = positional[0];
+            } else {
+                prompt = "-";
+            }
+        } else if (!initial_prompt.empty() || (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
             tui_mode = true;
         } else {
             print_usage();
@@ -1382,7 +1650,8 @@ int main(int argc, char** argv) {
         mcp.set_sampling_handler(agent.make_mcp_sampling_handler());
         mcp.set_elicitation_handler(agent.make_mcp_elicitation_handler());
         if (!tui_mode) {
-            auto connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000);
+            auto connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000,
+                                             /*skip_cached_codemode=*/true);
             size_t auth_needed = 0;
             for (const auto& [_, st] : mcp.status_snapshot()) {
                 if (st.state == proteus::McpServerState::AuthRequired) ++auth_needed;
@@ -1504,9 +1773,20 @@ int main(int argc, char** argv) {
         std::fputs("\x1b[22;0t\x1b]0;proteus\x07", stdout);
         std::fflush(stdout);
     }
-    std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
-                 kVersion, agent.session_id().c_str(),
-                 acfg.provider_label().c_str(), acfg.model.c_str());
+    if (overlay.has_apparatus()) {
+        const auto& am = *overlay.apparatus_manifest();
+        std::fprintf(stderr, "%s %s (Proteus %s) interactive session %s (%s / %s)\n",
+                     am.name.c_str(), am.version.c_str(),
+                     kVersion, agent.session_id().c_str(),
+                     acfg.provider_label().c_str(), acfg.model.c_str());
+        if (!am.banner.empty()) {
+            std::fprintf(stderr, "%s\n", am.banner.c_str());
+        }
+    } else {
+        std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
+                     kVersion, agent.session_id().c_str(),
+                     acfg.provider_label().c_str(), acfg.model.c_str());
+    }
     std::fprintf(stderr, "Commands: /model, /effort, /mode, /tasks, /compact, /status, /hooks, /exit");
     for (const auto& pc : hooks.plugin_commands()) {
         std::fprintf(stderr, ", /%s", pc.name.c_str());
@@ -1541,8 +1821,14 @@ int main(int argc, char** argv) {
             auto pm = proteus::parse_approval_mode(proteus::trim(input.substr(6)));
             if (!pm.ok()) std::fprintf(stderr, "%s\n", pm.error->message.c_str());
             else {
-                perms.set_mode(*pm.value);
-                std::fprintf(stderr, "Mode: %s\n", proteus::approval_mode_name(*pm.value));
+                auto mst = perms.try_set_mode(*pm.value);
+                if (!mst.ok()) {
+                    std::fprintf(stderr, "Error: %s (mode remains: %s)\n",
+                                 mst.error->message.c_str(),
+                                 proteus::approval_mode_name(perms.mode()));
+                } else {
+                    std::fprintf(stderr, "Mode: %s\n", proteus::approval_mode_name(*pm.value));
+                }
             }
             continue;
         }

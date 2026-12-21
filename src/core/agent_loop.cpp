@@ -1376,7 +1376,8 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                    const std::string& nested_args,
                    const std::string& parent_id) {
                 return dispatch_tool_governed(nested_tool, nested_args, parent_id);
-            });
+            },
+            cfg_.workspace_dir);
         auto cm = engine.execute(code, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
 
@@ -2194,12 +2195,13 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         // Notify the model if any previously read files changed externally on disk.
         if (cfg_.enable_feedback && !tool_msg.tool_results.empty()) {
-            auto stale = read_ledger_.detect_stale_reads();
-            if (!stale.empty()) {
-                std::string note = "Previously read file(s) changed externally on disk; re-read before editing:\n";
-                for (const auto& s : stale) note += "- " + s + "\n";
-                tool_msg.tool_results.back().content +=
-                    "\n" + wrap_harness_note(session_tag_, "note", trim(note));
+            auto deltas = read_ledger_.detect_stale_read_deltas();
+            if (!deltas.empty()) {
+                std::string note = format_stale_read_deltas_note(deltas, session_tag_);
+                if (!note.empty()) {
+                    tool_msg.tool_results.back().content +=
+                        "\n" + wrap_harness_note(session_tag_, "note", note);
+                }
             }
         }
 

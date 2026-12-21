@@ -214,6 +214,96 @@ Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     return Result<std::map<std::string, McpServerConfig>>::Ok(std::move(out));
 }
 
+std::string serialize_mcp_schemas_json(
+    const std::map<std::string, std::vector<McpToolInfo>>& tools_by_server) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_val* servers = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_val(doc, root, "servers", servers);
+
+    // Keep parsed schema docs alive until serialization finishes.
+    std::vector<yyjson_doc*> schema_docs;
+
+    for (const auto& [sname, tools] : tools_by_server) {
+        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        for (const auto& t : tools) {
+            yyjson_mut_val* obj = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, obj, "name", t.name.c_str());
+            yyjson_mut_obj_add_strcpy(doc, obj, "description", t.description.c_str());
+            if (!t.input_schema_json.empty()) {
+                yyjson_doc* sd = yyjson_read(t.input_schema_json.c_str(),
+                                             t.input_schema_json.size(), 0);
+                if (sd) {
+                    yyjson_mut_val* copied = yyjson_val_mut_copy(doc, yyjson_doc_get_root(sd));
+                    if (copied) {
+                        yyjson_mut_obj_add_val(doc, obj, "inputSchema", copied);
+                    } else {
+                        yyjson_mut_obj_add_val(doc, obj, "inputSchema", yyjson_mut_obj(doc));
+                    }
+                    schema_docs.push_back(sd);
+                } else {
+                    yyjson_mut_obj_add_val(doc, obj, "inputSchema", yyjson_mut_obj(doc));
+                }
+            } else {
+                yyjson_mut_obj_add_val(doc, obj, "inputSchema", yyjson_mut_obj(doc));
+            }
+            yyjson_mut_arr_append(arr, obj);
+        }
+        yyjson_mut_obj_add_val(doc, servers, sname.c_str(), arr);
+    }
+
+    std::string out = mut_to_json(doc);
+    yyjson_mut_doc_free(doc);
+    for (yyjson_doc* sd : schema_docs) yyjson_doc_free(sd);
+    return out;
+}
+
+Result<std::map<std::string, std::vector<McpToolInfo>>> parse_mcp_schemas_json(
+    std::string_view json_str_in) {
+    yyjson_doc* doc = yyjson_read(json_str_in.data(), json_str_in.size(), 0);
+    if (!doc) {
+        return Result<std::map<std::string, std::vector<McpToolInfo>>>::Err(
+            "Invalid JSON in mcp-schemas.json");
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* servers = yyjson_is_obj(root) ? yyjson_obj_get(root, "servers") : nullptr;
+    if (!yyjson_is_obj(servers)) {
+        yyjson_doc_free(doc);
+        return Result<std::map<std::string, std::vector<McpToolInfo>>>::Err(
+            "mcp-schemas.json must contain a 'servers' object");
+    }
+
+    std::map<std::string, std::vector<McpToolInfo>> out;
+    size_t si = 0, sn = 0;
+    yyjson_val* skey = nullptr;
+    yyjson_val* sval = nullptr;
+    yyjson_obj_foreach(servers, si, sn, skey, sval) {
+        if (!yyjson_is_str(skey) || !yyjson_is_arr(sval)) continue;
+        std::string sname = yyjson_get_str(skey);
+        auto& list = out[sname];
+        size_t ti = 0, tn = 0;
+        yyjson_val* tv = nullptr;
+        yyjson_arr_foreach(sval, ti, tn, tv) {
+            if (!yyjson_is_obj(tv)) continue;
+            McpToolInfo info;
+            info.server_name = sname;
+            info.name = j_str(tv, "name");
+            info.description = j_str(tv, "description");
+            if (yyjson_val* sch = yyjson_obj_get(tv, "inputSchema")) {
+                info.input_schema_json = val_to_json(sch);
+            } else if (yyjson_val* sch2 = yyjson_obj_get(tv, "input_schema")) {
+                info.input_schema_json = val_to_json(sch2);
+            } else {
+                info.input_schema_json = "{}";
+            }
+            if (!info.name.empty()) list.push_back(std::move(info));
+        }
+    }
+    yyjson_doc_free(doc);
+    return Result<std::map<std::string, std::vector<McpToolInfo>>>::Ok(std::move(out));
+}
+
 // --- McpClient ---
 
 McpClient::McpClient(McpServerConfig cfg, const HttpClient* http, OAuthManager* oauth)
@@ -1079,7 +1169,53 @@ Status McpManager::load_configs(const OverlayFS& overlay,
         st.state = cfg.disabled ? McpServerState::Disabled : McpServerState::Disconnected;
         statuses_[name] = std::move(st);
     }
+    if (!strict_explicit) {
+        schema_cache_.clear();
+        if (auto raw = overlay.read_zip_file("mcp-schemas.json"); raw.ok()) {
+            auto parsed = parse_mcp_schemas_json(*raw.value);
+            if (parsed.ok()) schema_cache_ = std::move(*parsed.value);
+        }
+    }
     return Status::Ok();
+}
+
+size_t McpManager::load_schema_cache_from_overlay(const OverlayFS& overlay) {
+    auto raw = overlay.read_zip_file("mcp-schemas.json");
+    if (!raw.ok()) return 0;
+    auto res = load_schema_cache_json(*raw.value);
+    return res.ok() ? *res.value : 0;
+}
+
+Result<size_t> McpManager::load_schema_cache_json(std::string_view json_str_in) {
+    auto parsed = parse_mcp_schemas_json(json_str_in);
+    if (!parsed.ok()) return Result<size_t>::Err(parsed.error->message);
+    size_t count = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    schema_cache_ = std::move(*parsed.value);
+    for (const auto& [_, list] : schema_cache_) count += list.size();
+    return Result<size_t>::Ok(count);
+}
+
+size_t McpManager::cached_schema_tool_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t count = 0;
+    for (const auto& [_, list] : schema_cache_) count += list.size();
+    return count;
+}
+
+bool McpManager::is_cached_codemode(const std::string& name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto cit = configs_.find(name);
+    if (cit == configs_.end() || cit->second.disabled || cit->second.expose != "codemode") {
+        return false;
+    }
+    auto sit = schema_cache_.find(name);
+    return sit != schema_cache_.end() && !sit->second.empty();
+}
+
+std::map<std::string, std::vector<McpToolInfo>> McpManager::live_tools_by_server() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cached_tools_;
 }
 
 void McpManager::add_server_config(McpServerConfig cfg) {
@@ -1094,16 +1230,52 @@ void McpManager::add_server_config(McpServerConfig cfg) {
 Status McpManager::connect_server(const std::string& name,
                                   bool allow_interactive_oauth,
                                   int init_timeout_ms) {
+    return connect_server_impl(name, allow_interactive_oauth, init_timeout_ms,
+                               /*already_in_flight=*/false);
+}
+
+Status McpManager::connect_server_impl(const std::string& name,
+                                       bool allow_interactive_oauth,
+                                       int init_timeout_ms,
+                                       bool already_in_flight) {
     McpServerConfig cfg;
     McpClient::SamplingHandler samp;
     McpClient::ElicitationHandler elic;
     std::shared_ptr<McpClient> prev_client;
 
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
+        // If another thread is already connecting this server, wait for it instead of
+        // spawning a duplicate stdio process or overwriting the live client entry.
+        if (!already_in_flight && in_flight_connects_.count(name) > 0) {
+            int wait_ms = init_timeout_ms > 0 ? init_timeout_ms : 15000;
+            connect_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+                return in_flight_connects_.count(name) == 0 || shutting_down_.load();
+            });
+            if (shutting_down_.load()) {
+                return Status::Err("MCP manager shutting down");
+            }
+            if (clients_.count(name) > 0) {
+                return Status::Ok();
+            }
+            if (in_flight_connects_.count(name) > 0) {
+                return Status::Err("Timed out waiting for in-flight MCP connection: " + name);
+            }
+        }
+
         auto it = configs_.find(name);
-        if (it == configs_.end()) return Status::Err("Unknown MCP server: " + name);
+        if (it == configs_.end()) {
+            if (already_in_flight) {
+                in_flight_connects_.erase(name);
+                connect_cv_.notify_all();
+            }
+            return Status::Err("Unknown MCP server: " + name);
+        }
         if (it->second.disabled) {
+            if (already_in_flight) {
+                in_flight_connects_.erase(name);
+                connect_cv_.notify_all();
+            }
             statuses_[name] = McpServerStatus{McpServerState::Disabled, "", "", 0};
             return Status::Err("MCP server is disabled: " + name);
         }
@@ -1114,9 +1286,20 @@ Status McpManager::connect_server(const std::string& name,
             prev_client = std::move(cit->second);
             clients_.erase(cit);
         }
+        in_flight_connects_.insert(name);
         statuses_[name].state = McpServerState::Connecting;
         statuses_[name].error.clear();
     }
+
+    struct InFlightGuard {
+        McpManager* mgr;
+        std::string srv;
+        ~InFlightGuard() {
+            std::lock_guard<std::mutex> lk(mgr->mu_);
+            mgr->in_flight_connects_.erase(srv);
+            mgr->connect_cv_.notify_all();
+        }
+    } flight_guard{this, name};
 
     if (prev_client) {
         prev_client->disconnect();
@@ -1177,12 +1360,18 @@ Status McpManager::connect_server(const std::string& name,
 
 std::vector<std::string> McpManager::connect_all(std::vector<std::string>* errors_out,
                                                  bool allow_interactive_oauth,
-                                                 int init_timeout_ms) {
+                                                 int init_timeout_ms,
+                                                 bool skip_cached_codemode) {
     std::vector<std::string> targets;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& [name, cfg] : configs_) {
-            if (!cfg.disabled) targets.push_back(name);
+            if (cfg.disabled) continue;
+            if (skip_cached_codemode && cfg.expose == "codemode") {
+                auto sit = schema_cache_.find(name);
+                if (sit != schema_cache_.end() && !sit->second.empty()) continue;
+            }
+            targets.push_back(name);
         }
     }
     if (targets.empty()) return {};
@@ -1223,16 +1412,22 @@ std::vector<std::string> McpManager::connect_all(std::vector<std::string>* error
 
 void McpManager::connect_all_async(std::function<void(const std::string& name)> on_update,
                                    bool allow_interactive_oauth,
-                                   int init_timeout_ms) {
+                                   int init_timeout_ms,
+                                   bool skip_cached_codemode) {
     std::vector<std::string> targets;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& [name, cfg] : configs_) {
-            if (!cfg.disabled) {
-                targets.push_back(name);
-                statuses_[name].state = McpServerState::Connecting;
-                statuses_[name].error.clear();
+            if (cfg.disabled) continue;
+            if (skip_cached_codemode && cfg.expose == "codemode") {
+                auto sit = schema_cache_.find(name);
+                if (sit != schema_cache_.end() && !sit->second.empty()) continue;
             }
+            if (in_flight_connects_.count(name) > 0) continue;
+            in_flight_connects_.insert(name);
+            targets.push_back(name);
+            statuses_[name].state = McpServerState::Connecting;
+            statuses_[name].error.clear();
         }
     }
     if (targets.empty()) return;
@@ -1246,11 +1441,18 @@ void McpManager::connect_all_async(std::function<void(const std::string& name)> 
         workers.reserve(n_workers);
         for (size_t w = 0; w < n_workers; ++w) {
             workers.emplace_back([&]() {
-                while (!shutting_down_.load()) {
+                while (true) {
                     size_t i = next_idx.fetch_add(1);
                     if (i >= targets.size()) break;
                     const std::string& name = targets[i];
-                    (void)connect_server(name, allow_interactive_oauth, init_timeout_ms);
+                    if (shutting_down_.load()) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        in_flight_connects_.erase(name);
+                        connect_cv_.notify_all();
+                        continue;
+                    }
+                    (void)connect_server_impl(name, allow_interactive_oauth, init_timeout_ms,
+                                              /*already_in_flight=*/true);
                     if (on_update && !shutting_down_.load()) {
                         on_update(name);
                     }
@@ -1302,6 +1504,7 @@ void McpManager::shutdown() {
             if (c) to_stop.push_back(c);
         }
     }
+    connect_cv_.notify_all();
     for (auto& c : to_stop) c->disconnect();
     join_bg_threads();
     {
@@ -1354,6 +1557,14 @@ std::vector<McpToolInfo> McpManager::all_tools() {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<McpToolInfo> out;
     for (const auto& [_, list] : cached_tools_) {
+        for (const auto& t : list) out.push_back(t);
+    }
+    // Surface embedded schema cache entries ONLY for active (configured & enabled) servers
+    // that have not connected live yet.
+    for (const auto& [sname, list] : schema_cache_) {
+        if (cached_tools_.count(sname) > 0) continue;
+        auto cfg_it = configs_.find(sname);
+        if (cfg_it == configs_.end() || cfg_it->second.disabled) continue;
         for (const auto& t : list) out.push_back(t);
     }
     return out;
@@ -1415,6 +1626,24 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
     }
 
     auto c = get_client_shared(server_name);
+    if (!c) {
+        // Lazy connect on first actual call when server is configured (e.g. from embedded cache).
+        bool can_lazy_connect = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = configs_.find(server_name);
+            can_lazy_connect = (it != configs_.end() && !it->second.disabled);
+        }
+        if (can_lazy_connect) {
+            auto cst = connect_server(server_name, /*allow_interactive_oauth=*/false, 15000);
+            if (!cst.ok()) {
+                return {"Error: lazy MCP connect failed for '" + server_name + "': " +
+                            cst.error->message,
+                        true, "", decision_label};
+            }
+            c = get_client_shared(server_name);
+        }
+    }
     if (!c) {
         return {"Error: MCP server not connected: " + server_name, true, "", decision_label};
     }

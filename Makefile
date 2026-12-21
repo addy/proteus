@@ -118,6 +118,7 @@ LIB_SRCS    := \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \
 	src/store/store.cpp \
+	src/store/query_engine.cpp \
 	src/security/permissions.cpp \
 	src/tools/feedback.cpp \
 	src/tools/tools.cpp \

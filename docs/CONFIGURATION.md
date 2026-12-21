@@ -182,28 +182,64 @@ Override any subset of keys by placing a custom `themes/default.json` in `~/.pro
 
 ## Custom Binaries with `proteus pack`
 
-Mint a customized, self-contained universal APE binary without recompiling:
+Mint a customized, self-contained universal APE **Apparatus** binary without recompiling:
 
 ```sh
 proteus pack \
+  --apparatus-name my-agent \
+  --apparatus-version 1.0.0 \
+  --apparatus-banner "My Team Agent (read-only)" \
   --add-skill ./my-skill \
   --add-mcp ./team-mcp.json \
+  --embed-mcp-cache ./mcp-schemas.json \
   --add-hook ./policy-guard.ts \
   --set-prompt ./custom-system.md \
   --set-config ./team-config.json \
+  --lock-policy ./policy.json \
+  --read-only \
+  --lock-overlay project \
   --add-file ./queries.sql:skills/my-skill/queries.sql \
   -o proteus-custom.com
+
+proteus pack --verify proteus-custom.com
 ```
+
+Or check in a declarative `apparatus-spec.json` and run `proteus pack --manifest apparatus-spec.json` (CLI flags override manifest values; relative paths resolve against the manifest's directory). See **[Apparatus Recipes](recipes/README.md)** for 5 copy-paste-ready guides and a GitHub Actions release workflow.
 
 | Flag | Description |
 |---|---|
 | `--source <ape>` | Source APE binary (defaults to the running `proteus.com`) |
+| `--manifest <spec.json>` | Declarative Apparatus build recipe (CLI flags override) |
 | `--add-skill <dir\|SKILL.md>` | Bundle a skill into `/zip/skills/` (repeatable) |
 | `--add-hook <file>` | Bundle a `.js`/`.ts` plugin or `hooks.json` into `/zip/` (repeatable) |
 | `--add-mcp <mcp.json>` | Bundle default `/zip/mcp.json` |
+| `--embed-mcp-cache <json>` | Bundle credential-free `/zip/mcp-schemas.json` for offline `tool_search` |
 | `--set-prompt <system.md>` | Override bundled `/zip/prompts/system.md` |
 | `--set-config <config.json>` | Override bundled `/zip/config.json` |
 | `--add-file <src:dest>` | Bundle an arbitrary file at `/zip/<dest>` (repeatable) |
+| `--apparatus-name <name>` | Set `/zip/apparatus.json` name |
+| `--apparatus-version <ver>` | Set `/zip/apparatus.json` version |
+| `--apparatus-description <t>` | Set `/zip/apparatus.json` description |
+| `--apparatus-banner <text>` | Custom banner displayed in `--info` and `--chat` startup |
+| `--lock-policy <policy.json>` | Embed locked `/zip/policy.json` rules enforced at runtime |
+| `--read-only` | Disable `write`/`edit`, enforce read-only `shell`, and lock `yolo` |
+| `--lock-yolo` | Refuse `--yolo`, `--mode yolo`, and `/mode yolo` |
+| `--lock-mode` | Prevent downgrading approval mode below locked policy |
+| `--lock-overlay <none\|project\|all>` | Ignore `./.proteus/` (`project`) or both `./.proteus/` and `~/.proteus/` (`all`) |
+| `--default-mode <ask\|auto\|yolo>` | Set default runtime approval mode |
+| `--default-print` | Default to headless `--print` mode when given a positional prompt or piped stdin |
+| `--disable-tool <name>` | Disable a tool in locked Apparatus policy (repeatable) |
+| `--allow-secrets-unsafe` | Bypass the default literal-secret preflight check on packed JSON |
+| `--verify <file.com>` | Inspect Apparatus manifest, policy lock, CA bundle, and SHA-256 entry digests (alias: `--verify-pack`) |
 | `-o, --output <out.com>` | Output path for the new standalone APE binary |
 
-`pack` copies the source binary prefix byte-for-byte up to its ZIP boundary and rebuilds the central directory cleanly, so it never mutates the running executable (safe on Windows).
+### Secret-Leak Preflight Guard & Offline MCP Schema Cache
+
+- By default, `proteus pack` inspects all packed JSON entries (`config.json`, `mcp.json`, `mcp-schemas.json`, `policy.json`, and extra `.json` files) and refuses literal values for `api_key`, `apikey`, `token`, `access_token`, `refresh_token`, `secret`, `client_secret`, `password`, `passwd`, `authorization`, `x-api-key`, `private_key`, or `bearer` unless they are empty or `${ENV_VAR}` placeholders (including `Bearer ${ENV_VAR}`). Pass `--allow-secrets-unsafe` only when intentionally packing non-secret local fixtures.
+- Generate a credential-free MCP schema cache with:
+  ```sh
+  proteus mcp dump-schemas --mcp-config ./mcp.json -o ./mcp-schemas.json
+  ```
+  Only `{ "servers": { "<name>": [ { "name", "description", "inputSchema" } ] } }` is emitted — URLs, headers, env vars, and OAuth tokens are excluded. At runtime, `tool_search` discovers cached schemas before servers connect, and the first `code_exec` call lazily connects the server.
+
+`pack` copies the source binary prefix byte-for-byte up to its ZIP boundary, writes SHA-256 digests for all added entries into `/zip/apparatus.json`, and rebuilds the central directory cleanly so it never mutates the running executable (safe on Windows).

@@ -24,7 +24,7 @@ All file and search tools are implemented in pure C++ with zero external depende
 
 - **Parallel read-only batching:** Up to **8 consecutive pre-allowed read-only calls (`read`, `glob`, `grep`, `web_fetch`)** execute concurrently with pre/post `FileStamp` tear detection on reads while preserving output order.
 - **Write-before-read guard:** `write` refuses to overwrite a non-empty existing file unless the model has read its current contents (and requires re-reading after `/compact` or external modifications).
-- **Repeated-read dedup & stale-read notes:** Re-reading an unchanged line range returns a concise dedup notice (requesting twice in a row returns full content). External changes to previously read files trigger a stale-read warning before the next turn.
+- **Repeated-read dedup & stale-read diff notes:** Re-reading an unchanged line range returns a concise dedup notice (requesting twice in a row returns full content). `ReadLedger` stores in-memory `miniz`-compressed rolling snapshots for fully read text files (up to 512 KiB/file, 4 MiB total compressed with LRU eviction, cleared on `/compact`). External changes inject a compact, anti-spoofing-sanitized unified diff via shared `build_unified_diff()` (falling back to a strict re-read-before-edit warning for truncated, oversized, binary, deleted, line-ending-only, or evicted/partial-read files).
 - **Parse-only post-edit syntax checks:** After `edit` or `write`, Proteus checks JSON (`yyjson`), Python (`py_compile`), shell (`sh -n`), JavaScript (`node --check`), Ruby (`ruby -c`), PHP (`php -l`), or C/C++ (`-fsyntax-only` using `compile_commands.json`). Notes are emitted **only on failure or when clearing a prior failure**.
 - **Output cleaning, spill logs & folding:** Shell output strips ANSI/CSI/OSC sequences, resolves `\r` redraws, collapses 3+ identical lines, and spills outputs over 10 KB to a session-private log file while keeping head, error/warning/test lines, and tail. Step-gated pruning (capped at `100k` min / `40k` step so 1M-window models also stay lean) folds both aged tool outputs and aged `write`/`edit` `tool_call` payloads while preserving prompt-cache stability.
 - **Anti-spoofing tags:** Harness notes and `AGENTS.md` injections use a random per-session nonce (`<proteus-note TAG>`); matching tags inside untrusted file/command output are stripped.
@@ -50,7 +50,8 @@ Instead of injecting every MCP tool schema into the LLM prompt, Proteus exposes 
 
 - **TypeScript type stripping:** Built-in newline-preserving stripper handles interfaces, type aliases, parameter/return/catch annotations, generics, and `as` casts so line numbers stay accurate.
 - **Hard isolation:** Fresh `JSRuntime` per call with no `os`/`std`/filesystem/network globals, 64 MiB memory cap, 1 MiB stack cap, and interrupt-driven timeout enforcement (default 30s, max 120s).
-- **Bindings:** `await tools.<name>(args)`, `await mcp.<server>.<tool>(args)`, `await mcp.readResource(...)`, and SQLite-backed `session.state.{get,set,del,keys}`.
+- **Bindings:** `await tools.<name>(args)`, `await mcp.<server>.<tool>(args)`, `await mcp.readResource(...)`, SQLite-backed `session.state.{get,set,del,keys}`, read-only `await session.query(sql, params?, limits?)`, and `session.querySchema()`.
+- **Virtual SQL (`session.query`):** Runs a single read-only `SELECT`/`WITH` query against a fresh ephemeral `:memory:` SQLite database populated lazily with `tool_audit`, `messages`, `session_kv`, `repo_files`, and `repo_symbols` (bounded row/byte/deadline limits; `oauth_tokens`, `permission_rules`, other sessions, `.git`, `.ssh`, `.aws`, `.env*`, and `.gitignore`d files are excluded).
 - **Full governance:** Every nested `tools.*` / `mcp.*` call passes through `PreToolUse` hooks, `PermissionEngine`, and SQLite `tool_audit` (linked via `parent_call_id`).
 
 ## Approvals, Permissions & Safety
@@ -70,3 +71,13 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 - **Sanitized inline approval docks:** Escapes C0/C1 control codes and Unicode bidi/zero-width overrides, shows colored unified diffs, and enforces a 250 ms accidental-Enter guard.
 - **Child environment scrubbing:** Shell commands and stdio MCP servers automatically strip LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, etc.). Set `PROTEUS_PASS_KEYS=VAR1,VAR2` to explicitly forward specific variables, or declare per-server `env` in `mcp.json`.
 - **Opt-in OS sandbox (`--sandbox`):** Invokes Cosmopolitan `pledge`/`unveil` on Linux (Landlock/seccomp) and OpenBSD. On Windows and macOS, Proteus enforces the permission engine + QuickJS sandbox and indicates rules-only mode.
+
+### Apparatus Policy Locks
+
+When an APE binary contains `/zip/apparatus.json` and/or `/zip/policy.json` (minted with `proteus pack`), those settings are loaded strictly from `/zip/` before CLI flags or SQLite rules are applied:
+
+- **Locked `Deny` / `Ask` rules:** Take precedence over persistent SQLite `Allow` rules, session approvals, and `yolo` mode.
+- **`lock_yolo` / `lock_mode`:** Reject `--yolo`, `--mode yolo`, and `/mode` downgrades in CLI, `--chat`, and TUI with a warning/error while preserving the locked mode. Stricter mode changes (e.g. `auto` → `ask`) remain allowed.
+- **`read_only`:** Unconditionally blocks `write`, `edit`, and any `shell` command failing `is_readonly_shell_command()` (even if `--yolo` is passed), and locks `yolo` off.
+- **`disabled_tools`:** Removes listed tools from the advertised schema and denies calls deterministically.
+- **`lock_overlay`:** `"project"` ignores `./.proteus/` overrides (`config.json`, `mcp.json`, `hooks.json`, `hooks/*`, `prompts/system.md`, `skills/`) while keeping `~/.proteus/` and project `AGENTS.md` active; `"all"` ignores both `./.proteus/` and `~/.proteus/` overrides so only `/zip/` applies (SQLite `state.db` and CLI/env auth still work).
