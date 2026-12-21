@@ -548,7 +548,8 @@ int TuiApp::run() {
             push_ui_event(std::move(ev));
             launch_browser_url(auth_url);
         });
-        // Connect configured MCP servers asynchronously in parallel so TUI renders immediately.
+        // Connect configured MCP servers asynchronously in parallel so TUI renders immediately
+        // (skipping codemode servers that already have cached schemas in /zip/mcp-schemas.json).
         ctx_.mcp->connect_all_async(
             [this](const std::string&) {
                 UiEvent ev;
@@ -556,7 +557,8 @@ int TuiApp::run() {
                 push_ui_event(std::move(ev));
             },
             /*allow_interactive_oauth=*/false,
-            /*init_timeout_ms=*/12000);
+            /*init_timeout_ms=*/12000,
+            /*skip_cached_codemode=*/true);
     }
 
     term_.query_size(last_cols_, last_rows_);
@@ -571,8 +573,8 @@ int TuiApp::run() {
         term_.set_program_status("working");
         bool has_enabled_mcp = false;
         if (ctx_.mcp) {
-            for (const auto& [_, cfg] : ctx_.mcp->configs()) {
-                if (!cfg.disabled) {
+            for (const auto& [name, cfg] : ctx_.mcp->configs()) {
+                if (!cfg.disabled && !ctx_.mcp->is_cached_codemode(name)) {
                     has_enabled_mcp = true;
                     break;
                 }
@@ -618,7 +620,7 @@ int TuiApp::run() {
             if (ctx_.mcp) {
                 auto snap = ctx_.mcp->status_snapshot();
                 for (const auto& [name, cfg] : ctx_.mcp->configs()) {
-                    if (cfg.disabled) continue;
+                    if (cfg.disabled || ctx_.mcp->is_cached_codemode(name)) continue;
                     auto it = snap.find(name);
                     bool pending = (it == snap.end() ||
                                     it->second.state == McpServerState::Connecting ||
@@ -1940,8 +1942,12 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (ctx_.permissions) {
-            ctx_.permissions->set_mode(*parsed.value);
-            add_notice("Approval mode set to " + std::string(approval_mode_name(*parsed.value)));
+            auto mst = ctx_.permissions->try_set_mode(*parsed.value);
+            if (!mst.ok()) {
+                add_notice(mst.error->message, true);
+            } else {
+                add_notice("Approval mode set to " + std::string(approval_mode_name(*parsed.value)));
+            }
         }
         return;
     }

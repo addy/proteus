@@ -26,6 +26,84 @@ const char* layer_name(Layer layer) {
     return "unknown";
 }
 
+const char* overlay_lock_name(OverlayLock lock) {
+    switch (lock) {
+        case OverlayLock::None:    return "none";
+        case OverlayLock::Project: return "project";
+        case OverlayLock::All:     return "all";
+    }
+    return "none";
+}
+
+Result<OverlayLock> parse_overlay_lock(std::string_view sv) {
+    std::string s = to_lower(trim(sv));
+    if (s.empty() || s == "none") return Result<OverlayLock>::Ok(OverlayLock::None);
+    if (s == "project") return Result<OverlayLock>::Ok(OverlayLock::Project);
+    if (s == "all") return Result<OverlayLock>::Ok(OverlayLock::All);
+    return Result<OverlayLock>::Err(
+        "Invalid lock_overlay value (expected none, project, or all): " + std::string(sv));
+}
+
+Result<ApparatusManifest> parse_apparatus_manifest(std::string_view json_str_in) {
+    yyjson_doc* doc = yyjson_read(json_str_in.data(), json_str_in.size(), 0);
+    if (!doc) {
+        return Result<ApparatusManifest>::Err("Invalid JSON in apparatus manifest");
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return Result<ApparatusManifest>::Err("Apparatus manifest root must be a JSON object");
+    }
+
+    ApparatusManifest m;
+    m.schema_version = static_cast<int>(json_i64(root, "schema_version", 1));
+    m.name = json_str(root, "name");
+    m.version = json_str(root, "version");
+    m.description = json_str(root, "description");
+    m.banner = json_str(root, "banner");
+    m.base_proteus_version = json_str(root, "base_proteus_version");
+    m.built_at = json_str(root, "built_at");
+    m.read_only = json_bool(root, "read_only", false);
+    m.lock_yolo = json_bool(root, "lock_yolo", false);
+    m.lock_mode = json_bool(root, "lock_mode", false);
+    m.default_mode = json_str(root, "default_mode");
+    m.default_print = json_bool(root, "default_print", false);
+    m.embedded_mcp_cache = json_bool(root, "embedded_mcp_cache", false);
+    m.policy_sha256 = json_str(root, "policy_sha256");
+
+    std::string lo = json_str(root, "lock_overlay");
+    if (!lo.empty()) {
+        auto parsed_lo = parse_overlay_lock(lo);
+        if (!parsed_lo.ok()) {
+            yyjson_doc_free(doc);
+            return Result<ApparatusManifest>::Err(parsed_lo.error->message);
+        }
+        m.lock_overlay = *parsed_lo.value;
+    }
+
+    if (yyjson_val* dt = yyjson_obj_get(root, "disabled_tools"); yyjson_is_arr(dt)) {
+        size_t i = 0, n = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(dt, i, n, v) {
+            if (yyjson_is_str(v)) m.disabled_tools.emplace_back(yyjson_get_str(v));
+        }
+    }
+
+    if (yyjson_val* entries = yyjson_obj_get(root, "entries_sha256"); yyjson_is_obj(entries)) {
+        size_t i = 0, n = 0;
+        yyjson_val* k = nullptr;
+        yyjson_val* v = nullptr;
+        yyjson_obj_foreach(entries, i, n, k, v) {
+            if (yyjson_is_str(k) && yyjson_is_str(v)) {
+                m.entries_sha256[yyjson_get_str(k)] = yyjson_get_str(v);
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return Result<ApparatusManifest>::Ok(std::move(m));
+}
+
 void sort_strings(std::vector<std::string>& v) {
     std::sort(v.begin(), v.end());
 }
@@ -225,7 +303,36 @@ OverlayFS OverlayFS::create_default(std::string_view cwd_override) {
 OverlayFS::OverlayFS(std::string zip_root, std::string user_root, std::string project_root)
     : zip_root_(std::move(zip_root)),
       user_root_(std::move(user_root)),
-      project_root_(std::move(project_root)) {}
+      project_root_(std::move(project_root)) {
+    load_apparatus_from_zip();
+}
+
+void OverlayFS::load_apparatus_from_zip() {
+    if (zip_root_.empty()) return;
+    auto raw = read_raw_file(join_path(zip_root_, "apparatus.json"));
+    if (!raw.ok()) return;
+    auto parsed = parse_apparatus_manifest(*raw.value);
+    if (!parsed.ok()) return;
+    lock_mode_ = parsed.value->lock_overlay;
+    apparatus_ = std::move(*parsed.value);
+}
+
+const std::string& OverlayFS::user_root() const {
+    if (lock_mode_ == OverlayLock::All) return empty_root_;
+    return user_root_;
+}
+
+const std::string& OverlayFS::project_root() const {
+    if (lock_mode_ != OverlayLock::None) return empty_root_;
+    return project_root_;
+}
+
+Result<std::string> OverlayFS::read_zip_file(std::string_view rel_path) const {
+    if (zip_root_.empty()) {
+        return Result<std::string>::Err("Zip root not configured");
+    }
+    return read_raw_file(join_path(zip_root_, rel_path));
+}
 
 Result<std::string> OverlayFS::read_raw_file(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -258,9 +365,9 @@ Result<OverlayFile> OverlayFS::read_overlay_file(std::string_view rel_path) cons
         Layer layer;
     };
     const Candidate candidates[] = {
-        {&project_root_, Layer::Project},
-        {&user_root_,    Layer::User},
-        {&zip_root_,     Layer::Zip},
+        {&project_root(), Layer::Project},
+        {&user_root(),    Layer::User},
+        {&zip_root_,      Layer::Zip},
     };
 
     for (const auto& c : candidates) {
@@ -341,8 +448,8 @@ std::vector<Skill> OverlayFS::list_skills() const {
     std::map<std::string, Skill> merged;
     // Ascending precedence so Project > User > Zip.
     scan_skills_in_layer(zip_root_, Layer::Zip, merged);
-    scan_skills_in_layer(user_root_, Layer::User, merged);
-    scan_skills_in_layer(project_root_, Layer::Project, merged);
+    scan_skills_in_layer(user_root(), Layer::User, merged);
+    scan_skills_in_layer(project_root(), Layer::Project, merged);
 
     std::vector<Skill> result;
     result.reserve(merged.size());
@@ -352,7 +459,25 @@ std::vector<Skill> OverlayFS::list_skills() const {
     return result;
 }
 
-static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
+static std::string overlay_expand_env_vars(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '$' && i + 2 < in.size() && in[i + 1] == '{') {
+            size_t close = in.find('}', i + 2);
+            if (close != std::string_view::npos) {
+                std::string name(in.substr(i + 2, close - i - 2));
+                if (const char* v = std::getenv(name.c_str())) out += v;
+                i = close;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool expand_env) {
     yyjson_doc* doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
     if (!doc) return;
 
@@ -405,7 +530,8 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key_env"); yyjson_is_str(v))
                     pcfg.api_key_env = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key"); yyjson_is_str(v))
-                    pcfg.api_key = yyjson_get_str(v);
+                    pcfg.api_key = expand_env ? overlay_expand_env_vars(yyjson_get_str(v))
+                                              : std::string(yyjson_get_str(v));
                 if (yyjson_val* v = yyjson_obj_get(val, "api_mode"); yyjson_is_str(v))
                     pcfg.api_mode = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "auth_mode"); yyjson_is_str(v))
@@ -428,7 +554,9 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                     yyjson_val* hv = nullptr;
                     yyjson_obj_foreach(hdrs, hi, hmax, hk, hv) {
                         if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
-                            pcfg.headers[yyjson_get_str(hk)] = yyjson_get_str(hv);
+                            pcfg.headers[yyjson_get_str(hk)] =
+                                expand_env ? overlay_expand_env_vars(yyjson_get_str(hv))
+                                           : std::string(yyjson_get_str(hv));
                         }
                     }
                 }
@@ -486,12 +614,15 @@ Result<AppConfig> OverlayFS::load_config() const {
         cfg.providers["copilot"] = std::move(p);
     }
 
-    const std::string* roots[] = {&zip_root_, &user_root_, &project_root_};
-    for (const std::string* root : roots) {
+    const std::string* roots[] = {&zip_root_, &user_root(), &project_root()};
+    for (size_t i = 0; i < 3; ++i) {
+        const std::string* root = roots[i];
         if (root->empty()) continue;
         auto raw = read_raw_file(join_path(*root, "config.json"));
         if (raw.ok()) {
-            merge_config_json(*raw.value, cfg);
+            // Only expand ${ENV_VAR} placeholders from the trusted /zip/ Apparatus layer
+            // so untrusted project configs (./.proteus/config.json) cannot exfiltrate env vars.
+            merge_config_json(*raw.value, cfg, /*expand_env=*/(i == 0));
         }
     }
     return Result<AppConfig>::Ok(std::move(cfg));
@@ -576,8 +707,8 @@ std::vector<OverlayFile> OverlayFS::load_instruction_files(const std::string& wo
     size_t total_bytes = 0;
 
     // 1. User global instructions (~/.proteus/AGENTS.md or CLAUDE.md)
-    if (!user_root_.empty()) {
-        (void)try_read_dir_instruction(user_root_, user_root_, Layer::User, total_bytes, out);
+    if (!user_root().empty()) {
+        (void)try_read_dir_instruction(user_root(), user_root(), Layer::User, total_bytes, out);
     }
 
     if (workspace_dir.empty()) return out;

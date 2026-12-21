@@ -1,5 +1,8 @@
 #include "security/permissions.hpp"
 
+#include "core/json_compact.hpp"
+
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -580,6 +583,228 @@ Status apply_child_os_sandbox(const std::string& workspace_dir, bool read_only) 
 
 PermissionEngine::PermissionEngine(Store* store) : store_(store) {}
 
+namespace perm_detail {
+
+static int approval_mode_rank(ApprovalMode m) {
+    switch (m) {
+        case ApprovalMode::Yolo: return 0;
+        case ApprovalMode::Auto: return 1;
+        case ApprovalMode::Ask:  return 2;
+    }
+    return 1;
+}
+
+static bool is_disabled_tool_match(const std::vector<std::string>& disabled,
+                                   const std::string& tool_name) {
+    for (const auto& t : disabled) {
+        if (t == tool_name) return true;
+        if (t.find('*') != std::string::npos || t.find('?') != std::string::npos) {
+            if (glob_match(t, tool_name)) return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace perm_detail
+
+Status PermissionEngine::try_set_mode(ApprovalMode mode) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (lock_yolo_ && mode == ApprovalMode::Yolo) {
+        return Status::Err("Approval mode 'yolo' is disabled by locked Apparatus policy.");
+    }
+    if (lock_mode_ &&
+        perm_detail::approval_mode_rank(mode) < perm_detail::approval_mode_rank(locked_mode_)) {
+        return Status::Err(std::string("Cannot downgrade approval mode from locked '") +
+                           approval_mode_name(locked_mode_) + "' to '" +
+                           approval_mode_name(mode) + "'.");
+    }
+    mode_ = mode;
+    return Status::Ok();
+}
+
+void PermissionEngine::set_mode(ApprovalMode mode) {
+    auto st = try_set_mode(mode);
+    if (!st.ok()) {
+        std::fprintf(stderr, "[policy] %s\n", st.error->message.c_str());
+    }
+}
+
+Status PermissionEngine::try_set_yolo(bool yolo) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (yolo) {
+        if (lock_yolo_) {
+            return Status::Err("Flag --yolo is disabled by locked Apparatus policy.");
+        }
+        if (lock_mode_ && perm_detail::approval_mode_rank(ApprovalMode::Yolo) <
+                              perm_detail::approval_mode_rank(locked_mode_)) {
+            return Status::Err(std::string("Cannot enable yolo when mode is locked to '") +
+                               approval_mode_name(locked_mode_) + "'.");
+        }
+        mode_ = ApprovalMode::Yolo;
+    } else if (mode_ == ApprovalMode::Yolo) {
+        mode_ = ApprovalMode::Auto;
+    }
+    return Status::Ok();
+}
+
+void PermissionEngine::set_yolo(bool yolo) {
+    auto st = try_set_yolo(yolo);
+    if (!st.ok()) {
+        std::fprintf(stderr, "[policy] %s\n", st.error->message.c_str());
+    }
+}
+
+void PermissionEngine::set_policy_locked(bool locked, bool lock_yolo, bool lock_mode) {
+    std::lock_guard<std::mutex> lock(mu_);
+    policy_locked_ = locked;
+    lock_yolo_ = lock_yolo;
+    lock_mode_ = lock_mode;
+    if (lock_yolo_ && mode_ == ApprovalMode::Yolo) {
+        mode_ = ApprovalMode::Auto;
+    }
+    if (lock_mode_) {
+        locked_mode_ = mode_;
+    }
+}
+
+void PermissionEngine::set_read_only(bool read_only) {
+    std::lock_guard<std::mutex> lock(mu_);
+    read_only_ = read_only;
+    if (read_only_) {
+        lock_yolo_ = true;
+        if (mode_ == ApprovalMode::Yolo) mode_ = ApprovalMode::Auto;
+    }
+}
+
+void PermissionEngine::set_disabled_tools(std::vector<std::string> tools) {
+    std::lock_guard<std::mutex> lock(mu_);
+    locked_disabled_tools_ = std::move(tools);
+}
+
+void PermissionEngine::add_locked_rule(PermissionRule rule) {
+    std::lock_guard<std::mutex> lock(mu_);
+    rule.scope = "locked";
+    locked_rules_.push_back(std::move(rule));
+}
+
+Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
+                                               std::vector<std::string>* disabled_tools_out) {
+    yyjson_doc* doc = yyjson_read(json_str_in.data(), json_str_in.size(), 0);
+    if (!doc) {
+        return Status::Err("Invalid JSON in policy.json");
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return Status::Err("policy.json root must be a JSON object");
+    }
+
+    std::string mode_s = json_str(root, "mode");
+    bool has_lock_yolo = json_bool(root, "lock_yolo", false);
+    bool has_lock_mode = json_bool(root, "lock_mode", false);
+    bool has_read_only = json_bool(root, "read_only", false);
+
+    ApprovalMode parsed_mode = ApprovalMode::Auto;
+    bool mode_set = false;
+    if (!mode_s.empty()) {
+        auto pm = parse_approval_mode(mode_s);
+        if (!pm.ok()) {
+            yyjson_doc_free(doc);
+            return Status::Err("policy.json: " + pm.error->message);
+        }
+        parsed_mode = *pm.value;
+        mode_set = true;
+    }
+
+    auto read_rules = [&](const char* key, PermissionEffect eff,
+                          std::vector<PermissionRule>& out) -> Status {
+        yyjson_val* arr = yyjson_obj_get(root, key);
+        if (!arr) return Status::Ok();
+        if (!yyjson_is_arr(arr)) {
+            return Status::Err(std::string("policy.json '") + key + "' must be an array");
+        }
+        size_t i = 0, n = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(arr, i, n, v) {
+            if (!yyjson_is_obj(v)) continue;
+            std::string tool = json_str(v, "tool");
+            std::string target = json_str(v, "target");
+            if (tool.empty()) continue;
+            out.push_back(PermissionRule{eff, std::move(tool), std::move(target), "locked"});
+        }
+        return Status::Ok();
+    };
+
+    std::vector<PermissionRule> new_rules;
+    Status st = read_rules("deny", PermissionEffect::Deny, new_rules);
+    if (st.ok()) st = read_rules("ask", PermissionEffect::Ask, new_rules);
+    if (st.ok()) st = read_rules("allow", PermissionEffect::Allow, new_rules);
+    if (!st.ok()) {
+        yyjson_doc_free(doc);
+        return st;
+    }
+
+    std::vector<std::string> new_disabled;
+    if (yyjson_val* dt = yyjson_obj_get(root, "disabled_tools"); yyjson_is_arr(dt)) {
+        size_t i = 0, n = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(dt, i, n, v) {
+            if (yyjson_is_str(v)) new_disabled.emplace_back(yyjson_get_str(v));
+        }
+    }
+    yyjson_doc_free(doc);
+
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& r : new_rules) locked_rules_.push_back(std::move(r));
+    for (auto& d : new_disabled) {
+        if (std::find(locked_disabled_tools_.begin(), locked_disabled_tools_.end(), d) ==
+            locked_disabled_tools_.end()) {
+            locked_disabled_tools_.push_back(d);
+        }
+        if (disabled_tools_out &&
+            std::find(disabled_tools_out->begin(), disabled_tools_out->end(), d) ==
+                disabled_tools_out->end()) {
+            disabled_tools_out->push_back(d);
+        }
+    }
+
+    if (mode_set) {
+        if (!lock_mode_ ||
+            perm_detail::approval_mode_rank(parsed_mode) >=
+                perm_detail::approval_mode_rank(locked_mode_)) {
+            mode_ = parsed_mode;
+            if (lock_mode_) locked_mode_ = mode_;
+        }
+    }
+    if (has_read_only) read_only_ = true;
+    if (read_only_) {
+        lock_yolo_ = true;
+        for (const char* ro_t : {"write", "edit"}) {
+            if (std::find(locked_disabled_tools_.begin(), locked_disabled_tools_.end(), ro_t) ==
+                locked_disabled_tools_.end()) {
+                locked_disabled_tools_.emplace_back(ro_t);
+            }
+            if (disabled_tools_out &&
+                std::find(disabled_tools_out->begin(), disabled_tools_out->end(), ro_t) ==
+                    disabled_tools_out->end()) {
+                disabled_tools_out->emplace_back(ro_t);
+            }
+        }
+    }
+    if (has_lock_yolo || read_only_) lock_yolo_ = true;
+    if (lock_yolo_ && mode_ == ApprovalMode::Yolo) mode_ = ApprovalMode::Auto;
+    if (has_lock_mode) {
+        if (!lock_mode_ ||
+            perm_detail::approval_mode_rank(mode_) >=
+                perm_detail::approval_mode_rank(locked_mode_)) {
+            locked_mode_ = mode_;
+        }
+        lock_mode_ = true;
+    }
+    policy_locked_ = true;
+    return Status::Ok();
+}
+
 void PermissionEngine::load_defaults(const std::string& workspace_dir) {
     std::lock_guard<std::mutex> lock(mu_);
     rules_.clear();
@@ -654,12 +879,51 @@ bool PermissionEngine::rule_matches(const PermissionRule& rule,
 }
 
 PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const {
+    return evaluate_with_meta(req, nullptr);
+}
+
+PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& req,
+                                                      bool* locked_ask_out) const {
+    if (locked_ask_out) *locked_ask_out = false;
     std::lock_guard<std::mutex> lock(mu_);
+
+    // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
+    for (const auto& r : locked_rules_) {
+        if (r.effect == PermissionEffect::Deny && rule_matches(r, req)) {
+            return PermissionEffect::Deny;
+        }
+    }
+    if (perm_detail::is_disabled_tool_match(locked_disabled_tools_, req.tool_name)) {
+        return PermissionEffect::Deny;
+    }
+    if (read_only_) {
+        if (req.tool_name == "write" || req.tool_name == "edit") {
+            return PermissionEffect::Deny;
+        }
+        if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
+            return PermissionEffect::Deny;
+        }
+    }
 
     // 1. Explicit Deny always wins.
     for (const auto& r : rules_) {
         if (r.effect == PermissionEffect::Deny && rule_matches(r, req)) {
             return PermissionEffect::Deny;
+        }
+    }
+
+    // 1b. Locked Ask beats non-locked Allow rules (cannot be silenced by SQLite/user config/yolo).
+    for (const auto& r : locked_rules_) {
+        if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
+            if (locked_ask_out) *locked_ask_out = true;
+            return PermissionEffect::Ask;
+        }
+    }
+
+    // 1c. Locked Allow rules grant access without prompting.
+    for (const auto& r : locked_rules_) {
+        if (r.effect == PermissionEffect::Allow && rule_matches(r, req)) {
+            return PermissionEffect::Allow;
         }
     }
 
@@ -743,25 +1007,41 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
 }
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
-    PermissionEffect eff = evaluate(req);
+    bool is_locked_ask = false;
+    PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
     if (eff == PermissionEffect::Deny) {
+        if (read_only()) {
+            if (req.tool_name == "write" || req.tool_name == "edit") {
+                return PermissionDecision{false, "deny",
+                                          "Blocked by read-only Apparatus policy"};
+            }
+            if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
+                return PermissionDecision{false, "deny",
+                                          "Blocked non-readonly shell command in read-only Apparatus"};
+            }
+        }
         return PermissionDecision{false, "deny", "Blocked by deny permission rule"};
     }
     if (eff == PermissionEffect::Allow) {
         return PermissionDecision{true, "allow", ""};
     }
     ApprovalMode cur_mode = mode();
-    if (cur_mode == ApprovalMode::Yolo) {
-        return PermissionDecision{true, "yolo", ""};
-    }
-    if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" &&
-        is_readonly_shell_command(req.target)) {
-        return PermissionDecision{true, "allow_auto_ro", ""};
+    if (!is_locked_ask) {
+        if (cur_mode == ApprovalMode::Yolo) {
+            return PermissionDecision{true, "yolo", ""};
+        }
+        if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" &&
+            is_readonly_shell_command(req.target)) {
+            return PermissionDecision{true, "allow_auto_ro", ""};
+        }
     }
 
     if (non_interactive_ && !ask_cb_) {
-        return PermissionDecision{false, "deny",
-                                  "Tool requires interactive approval (pass --yolo or add an allow rule)"};
+        return PermissionDecision{
+            false, "deny",
+            is_locked_ask
+                ? "Tool requires interactive approval (locked ask rule)"
+                : "Tool requires interactive approval (pass --yolo or add an allow rule)"};
     }
 
     AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
