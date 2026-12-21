@@ -44,6 +44,7 @@ proteus/
 ├── Makefile                    # dev, release, release-host, test, bench, install, compile-commands
 ├── scripts/
 │   ├── fetch_deps.sh           # Pinned download/extract for cosmocc & C libs + cacert.pem
+│   ├── deps.sha256             # The SHA-256 of every file that fetch_deps.sh downloads
 │   ├── link_compact.py         # Release NO-EH linker wrapper (strips dead .eh_frame, fixupobj/apelink/pecheck)
 │   ├── pack_zip.py             # Level-9 /zip/ asset packer (PEM comment stripping, excludes brand/ & oauth-client.json)
 │   ├── install_local.sh        # Installs launcher (caches Mach-O APE loader on macOS arm64)

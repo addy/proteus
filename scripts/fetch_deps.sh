@@ -5,24 +5,22 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TP_DIR="$ROOT_DIR/third_party"
 CACHE_DIR="$TP_DIR/.cache"
 CERT_DIR="$ROOT_DIR/assets/certs"
+SUMS_FILE="$ROOT_DIR/scripts/deps.sha256"
 
 FORCE=0
-FETCH_ALL=0
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
-    --all)   FETCH_ALL=1 ;;
     -h|--help)
-      echo "Usage: $0 [--all] [--force]"
-      echo "  default: fetches Milestone 1 deps (cosmocc, mbedtls, yyjson, miniz, cacert.pem)"
-      echo "  --all:   also fetches M2-M4 deps (quickjs-ng, sqlite, libgrapheme)"
-      echo "  --force: re-download and re-extract existing dependencies"
+      echo "Usage: $0 [--force]"
+      echo "  Downloads and unpacks cosmocc, the C libraries and cacert.pem."
+      echo "  --force: do it again even if they are already there"
       exit 0
       ;;
   esac
 done
 
-# Pinned versions (override via env vars if needed)
+# Pinned versions (override via env vars if needed). Every file needs its checksum in deps.sha256.
 COSMOCC_VER="${COSMOCC_VER:-4.0.2}"
 COSMOCC_URL="${COSMOCC_URL:-https://cosmo.zip/pub/cosmocc/cosmocc-${COSMOCC_VER}.zip}"
 
@@ -39,7 +37,8 @@ SQLITE_YEAR="${SQLITE_YEAR:-2026}"
 SQLITE_VER="${SQLITE_VER:-3530000}"
 SQLITE_URL="${SQLITE_URL:-https://sqlite.org/${SQLITE_YEAR}/sqlite-amalgamation-${SQLITE_VER}.zip}"
 
-CACERT_URL="${CACERT_URL:-https://curl.se/ca/cacert.pem}"
+CACERT_DATE="${CACERT_DATE:-2026-12-03}"
+CACERT_URL="${CACERT_URL:-https://curl.se/ca/cacert-${CACERT_DATE}.pem}"
 
 # QuickJS-NG & libgrapheme
 QUICKJS_VER="${QUICKJS_VER:-v0.18.0}"
@@ -50,18 +49,6 @@ LIBGRAPHEME_URL="${LIBGRAPHEME_URL:-https://dl.suckless.org/libgrapheme/libgraph
 
 mkdir -p "$TP_DIR" "$CACHE_DIR" "$CERT_DIR"
 
-download() {
-  local url="$1"
-  local dest="$2"
-  if [[ "$FORCE" -eq 1 || ! -s "$dest" ]]; then
-    echo "==> Downloading $url"
-    curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$dest.tmp"
-    mv "$dest.tmp" "$dest"
-  else
-    echo "==> Cached: $(basename "$dest")"
-  fi
-}
-
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print $1}'
@@ -70,16 +57,76 @@ sha256_file() {
   fi
 }
 
+listed_sha256() {
+  awk -v name="$1" '$2 == name {print $1}' "$SUMS_FILE"
+}
+
+# Fails unless the file has the checksum that deps.sha256 lists for this name.
+check_sha256() {
+  local file="$1" name="$2" expected actual
+  expected="$(listed_sha256 "$name")"
+  actual="$(sha256_file "$file")"
+  if [[ -n "$expected" && "$actual" == "$expected" ]]; then
+    return 0
+  fi
+  echo "Error: $file doesn't have the SHA-256 listed for $name in scripts/deps.sha256." >&2
+  echo "  listed: ${expected:-nothing}" >&2
+  echo "  actual: ${actual:-unknown}" >&2
+  return 1
+}
+
+# Makes sure that a checked copy of the file is in the cache.
+fetch() {
+  local url="$1" name="$2"
+  local file="$CACHE_DIR/$name"
+  if [[ "$FORCE" -eq 0 && -s "$file" ]]; then
+    if ! check_sha256 "$file" "$name"; then
+      echo "Delete it to download it again." >&2
+      exit 1
+    fi
+    echo "==> Cached: $name"
+    return
+  fi
+  echo "==> Downloading $url"
+  curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$file.tmp"
+  if ! check_sha256 "$file.tmp" "$name"; then
+    rm -f "$file.tmp"
+    exit 1
+  fi
+  mv "$file.tmp" "$file"
+}
+
+# Unpacks a checked archive into third_party/<folder>. The folder remembers the checksum of its
+# archive, so a new version replaces it.
+install_dep() {
+  local folder="$1" url="$2" name="$3" unzip_option="${4:-}"
+  local dir="$TP_DIR/$folder" sum ready=0
+  sum="$(listed_sha256 "$name")"
+  if [[ "$FORCE" -eq 0 && -n "$sum" && -f "$dir/.sha256" && "$(cat "$dir/.sha256")" == "$sum" ]]; then
+    ready=1
+  fi
+  if [[ "$ready" -eq 0 || -e "$CACHE_DIR/$name" ]]; then
+    fetch "$url" "$name"
+  fi
+  if [[ "$ready" -eq 1 ]]; then
+    echo "==> Ready: $folder"
+    return
+  fi
+  echo "==> Unpacking $name..."
+  rm -rf "$dir.new" "$dir.old"
+  mkdir -p "$dir.new"
+  case "$name" in
+    *.zip) unzip -q ${unzip_option:+"$unzip_option"} "$CACHE_DIR/$name" -d "$dir.new" ;;
+    *) tar -xf "$CACHE_DIR/$name" --strip-components=1 -C "$dir.new" ;;
+  esac
+  echo "$sum" >"$dir.new/.sha256"
+  if [[ -e "$dir" ]]; then mv "$dir" "$dir.old"; fi
+  mv "$dir.new" "$dir"
+  rm -rf "$dir.old"
+}
+
 # 1. cosmocc
-if [[ "$FORCE" -eq 1 || ! -x "$TP_DIR/cosmocc/bin/cosmoc++" ]]; then
-  download "$COSMOCC_URL" "$CACHE_DIR/cosmocc-${COSMOCC_VER}.zip"
-  rm -rf "$TP_DIR/cosmocc"
-  mkdir -p "$TP_DIR/cosmocc"
-  echo "==> Extracting cosmocc ${COSMOCC_VER}..."
-  unzip -q "$CACHE_DIR/cosmocc-${COSMOCC_VER}.zip" -d "$TP_DIR/cosmocc"
-else
-  echo "==> Ready: cosmocc"
-fi
+install_dep cosmocc "$COSMOCC_URL" "cosmocc-${COSMOCC_VER}.zip"
 
 # On WSL2 with WSLInterop binfmt_misc (and no /proc/sys/fs/binfmt_misc/APE),
 # Linux tries to launch MZ-prefixed toolchain binaries under Windows.
@@ -124,71 +171,14 @@ PY
   fi
 fi
 
-# 2. mbedtls (official release tarball includes pre-generated sources)
-if [[ "$FORCE" -eq 1 || ! -d "$TP_DIR/mbedtls/library" ]]; then
-  download "$MBEDTLS_URL" "$CACHE_DIR/mbedtls-${MBEDTLS_VER}.tar.bz2"
-  rm -rf "$TP_DIR/mbedtls"
-  mkdir -p "$TP_DIR/mbedtls"
-  echo "==> Extracting mbedtls ${MBEDTLS_VER}..."
-  tar -xjf "$CACHE_DIR/mbedtls-${MBEDTLS_VER}.tar.bz2" --strip-components=1 -C "$TP_DIR/mbedtls"
-else
-  echo "==> Ready: mbedtls"
-fi
-
-# 3. yyjson
-if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/yyjson/src/yyjson.c" ]]; then
-  download "$YYJSON_URL" "$CACHE_DIR/yyjson-${YYJSON_VER}.tar.gz"
-  rm -rf "$TP_DIR/yyjson"
-  mkdir -p "$TP_DIR/yyjson"
-  echo "==> Extracting yyjson ${YYJSON_VER}..."
-  tar -xzf "$CACHE_DIR/yyjson-${YYJSON_VER}.tar.gz" --strip-components=1 -C "$TP_DIR/yyjson"
-else
-  echo "==> Ready: yyjson"
-fi
-
-# 4. miniz (amalgamated release zip)
-if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/miniz/miniz.c" ]]; then
-  download "$MINIZ_URL" "$CACHE_DIR/miniz-${MINIZ_VER}.zip"
-  rm -rf "$TP_DIR/miniz"
-  mkdir -p "$TP_DIR/miniz"
-  echo "==> Extracting miniz ${MINIZ_VER}..."
-  unzip -q "$CACHE_DIR/miniz-${MINIZ_VER}.zip" -d "$TP_DIR/miniz"
-else
-  echo "==> Ready: miniz"
-fi
-
-# 5. SQLite3 amalgamation
-if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/sqlite/sqlite3.c" ]]; then
-  download "$SQLITE_URL" "$CACHE_DIR/sqlite-amalgamation-${SQLITE_VER}.zip"
-  rm -rf "$TP_DIR/sqlite"
-  mkdir -p "$TP_DIR/sqlite"
-  echo "==> Extracting sqlite3 ${SQLITE_VER}..."
-  unzip -q -j "$CACHE_DIR/sqlite-amalgamation-${SQLITE_VER}.zip" -d "$TP_DIR/sqlite"
-else
-  echo "==> Ready: sqlite3"
-fi
-
-# 6. QuickJS-NG (Code Mode sandbox + in-process JS/TS plugins)
-if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/quickjs-ng/quickjs.c" ]]; then
-  download "$QUICKJS_URL" "$CACHE_DIR/quickjs-${QUICKJS_VER}.tar.gz"
-  rm -rf "$TP_DIR/quickjs-ng"
-  mkdir -p "$TP_DIR/quickjs-ng"
-  echo "==> Extracting quickjs-ng ${QUICKJS_VER}..."
-  tar -xzf "$CACHE_DIR/quickjs-${QUICKJS_VER}.tar.gz" --strip-components=1 -C "$TP_DIR/quickjs-ng"
-else
-  echo "==> Ready: quickjs-ng"
-fi
-
-# 7. libgrapheme (Unicode grapheme cluster segmentation for TUI)
-if [[ "$FORCE" -eq 1 || ! -f "$TP_DIR/libgrapheme/grapheme.h" ]]; then
-  download "$LIBGRAPHEME_URL" "$CACHE_DIR/libgrapheme-${LIBGRAPHEME_VER}.tar.gz"
-  rm -rf "$TP_DIR/libgrapheme"
-  mkdir -p "$TP_DIR/libgrapheme"
-  echo "==> Extracting libgrapheme ${LIBGRAPHEME_VER}..."
-  tar -xzf "$CACHE_DIR/libgrapheme-${LIBGRAPHEME_VER}.tar.gz" --strip-components=1 -C "$TP_DIR/libgrapheme"
-else
-  echo "==> Ready: libgrapheme"
-fi
+# 2. C libraries. The mbedtls release tarball includes generated sources; quickjs-ng is for Code Mode
+# and JS/TS plugins, libgrapheme for the width of characters in the TUI.
+install_dep mbedtls "$MBEDTLS_URL" "mbedtls-${MBEDTLS_VER}.tar.bz2"
+install_dep yyjson "$YYJSON_URL" "yyjson-${YYJSON_VER}.tar.gz"
+install_dep miniz "$MINIZ_URL" "miniz-${MINIZ_VER}.zip"
+install_dep sqlite "$SQLITE_URL" "sqlite-amalgamation-${SQLITE_VER}.zip" -j  # without its folder
+install_dep quickjs-ng "$QUICKJS_URL" "quickjs-${QUICKJS_VER}.tar.gz"
+install_dep libgrapheme "$LIBGRAPHEME_URL" "libgrapheme-${LIBGRAPHEME_VER}.tar.gz"
 
 # Generate libgrapheme's Unicode 15 grapheme cluster table (gen/character.h) once
 if [[ "$FORCE" -eq 1 || ! -s "$TP_DIR/libgrapheme/gen/character.h" ]]; then
@@ -211,16 +201,13 @@ if [[ "$FORCE" -eq 1 || ! -s "$TP_DIR/libgrapheme/gen/character.h" ]]; then
   )
 fi
 
-# 8. Mozilla CA bundle
-if [[ "$FORCE" -eq 1 || ! -s "$CERT_DIR/cacert.pem" ]]; then
-  download "$CACERT_URL" "$CERT_DIR/cacert.pem"
-else
-  echo "==> Ready: assets/certs/cacert.pem"
+# 3. Mozilla CA bundle
+cacert="cacert-${CACERT_DATE}.pem"
+if [[ "$FORCE" -eq 1 || -e "$CACHE_DIR/$cacert" ]] ||
+   ! check_sha256 "$CERT_DIR/cacert.pem" "$cacert" 2>/dev/null; then
+  fetch "$CACERT_URL" "$cacert"
+  cp "$CACHE_DIR/$cacert" "$CERT_DIR/cacert.pem"
 fi
+echo "==> Ready: assets/certs/cacert.pem"
 
-echo ""
-echo "Dependency checksums:"
-for f in "$CACHE_DIR"/* "$CERT_DIR/cacert.pem"; do
-  [[ -f "$f" ]] && printf "  %-32s %s\n" "$(basename "$f")" "$(sha256_file "$f")"
-done
-echo "Done."
+echo "Done. Every file has the SHA-256 listed in scripts/deps.sha256."

@@ -2,15 +2,61 @@
 """Tests of the scripts that build and check Proteus. `make test` runs them after the C++ tests."""
 
 import contextlib
+import hashlib
 import io
 import os
+import shutil
+import subprocess
 import sys
+import tarfile
+import tempfile
 import unittest
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import smoke  # noqa: E402
+
+WINDOWS = os.name == "nt"
+
+
+def write(path: str, content: str, executable: bool = False) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+    if executable:
+        os.chmod(path, 0o755)
+
+
+def read(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def change_one_byte(path: str) -> None:
+    with open(path, "r+b") as f:
+        middle = os.path.getsize(path) // 2
+        f.seek(middle)
+        byte = f.read(1)[0]
+        f.seek(middle)
+        f.write(bytes([byte ^ 1]))
+
+
+class ScratchTest(unittest.TestCase):
+    """A test with a folder of its own, self.dir."""
+
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="proteus-tooling-"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def path(self, *parts: str) -> str:
+        return os.path.join(self.dir, *parts)
+
+    def run_script(self, command: list, env: dict) -> tuple:
+        result = subprocess.run(command, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        return result.returncode, result.stdout.decode("utf-8", "replace")
 
 
 class SmokeResults(unittest.TestCase):
@@ -55,6 +101,121 @@ class SmokeResults(unittest.TestCase):
     def test_list_names_existing_checks(self):
         names = {function.__name__ for function in smoke.CHECKS}
         self.assertLessEqual(set(smoke.EXPECTED_FAILURES), names)
+
+
+@unittest.skipIf(WINDOWS, "dependencies are fetched on Linux and macOS")
+class FetchDeps(ScratchTest):
+    """scripts/fetch_deps.sh with small archives of its own, from file:// addresses."""
+
+    # name in the environment, archive, one file in it
+    ARCHIVES = (
+        ("COSMOCC", "cosmocc-1.zip", "bin/cosmoc++"),
+        ("MBEDTLS", "mbedtls-1.tar.bz2", "mbedtls-1/library/aes.c"),
+        ("YYJSON", "yyjson-1.tar.gz", "yyjson-1/src/yyjson.c"),
+        ("MINIZ", "miniz-1.zip", "miniz.c"),
+        ("SQLITE", "sqlite-amalgamation-1.zip", "sqlite-amalgamation-1/sqlite3.c"),
+        ("QUICKJS", "quickjs-1.tar.gz", "quickjs-1/quickjs.c"),
+        ("LIBGRAPHEME", "libgrapheme-1.tar.gz", "libgrapheme-1/gen/character.h"),
+        ("CACERT", "cacert-1.pem", ""),
+    )
+    UNPACKED = ("third_party/cosmocc/bin/cosmoc++", "third_party/mbedtls/library/aes.c",
+                "third_party/yyjson/src/yyjson.c", "third_party/miniz/miniz.c", "third_party/sqlite/sqlite3.c",
+                "third_party/quickjs-ng/quickjs.c", "third_party/libgrapheme/gen/character.h",
+                "assets/certs/cacert.pem")
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(self.path("scripts"))
+        shutil.copy(os.path.join(ROOT, "scripts", "fetch_deps.sh"), self.path("scripts"))
+        os.makedirs(self.path("server"))
+        self.env = {"CACERT_DATE": "1"}
+        for variable, archive, member in self.ARCHIVES:
+            self.make_archive(archive, member, "first")
+            self.env[f"{variable}_VER"] = "1"
+            self.env[f"{variable}_URL"] = "file://" + self.path("server", archive)
+        self.list_checksums()
+
+    def make_archive(self, archive: str, member: str, content: str) -> None:
+        path = self.path("server", archive)
+        data = f"{content} {archive}\n".encode() * 20
+        if archive.endswith(".zip"):
+            with zipfile.ZipFile(path, "w") as z:
+                info = zipfile.ZipInfo(member)
+                info.external_attr = 0o100755 << 16
+                z.writestr(info, data)
+        elif archive.endswith(".pem"):
+            with open(path, "wb") as f:
+                f.write(data)
+        else:
+            with tarfile.open(path, "w:" + archive.rsplit(".", 1)[1]) as t:
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+
+    def list_checksums(self, leave_out: str = "") -> None:
+        lines = []
+        for _, archive, _ in self.ARCHIVES:
+            with open(self.path("server", archive), "rb") as f:
+                lines.append(f"{hashlib.sha256(f.read()).hexdigest()}  {archive}\n")
+        write(self.path("scripts", "deps.sha256"), "".join(line for line in lines if leave_out not in line.split()))
+
+    def fetch(self) -> tuple:
+        return self.run_script(["bash", self.path("scripts", "fetch_deps.sh")], self.env)
+
+    def test_unpacks_everything_once(self):
+        code, output = self.fetch()
+        self.assertEqual(code, 0, output)
+        for name in self.UNPACKED:
+            self.assertIn("first", read(self.path(name)), name)
+        shutil.rmtree(self.path("server"))  # a second download would fail
+        code, output = self.fetch()
+        self.assertEqual(code, 0, output)
+        shutil.rmtree(self.path("third_party", ".cache"))
+        code, output = self.fetch()
+        self.assertEqual(code, 0, output)
+
+    def test_changed_byte_in_a_cached_file(self):
+        self.assertEqual(self.fetch()[0], 0)
+        for _, archive, _ in self.ARCHIVES:
+            with self.subTest(archive):
+                cached = self.path("third_party", ".cache", archive)
+                change_one_byte(cached)
+                code, output = self.fetch()
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(archive, output)
+                self.assertIn("SHA-256", output)
+                change_one_byte(cached)
+
+    def test_changed_byte_in_a_download(self):
+        for (_, archive, _), unpacked in zip(self.ARCHIVES, self.UNPACKED):
+            with self.subTest(archive):
+                served = self.path("server", archive)
+                change_one_byte(served)
+                code, output = self.fetch()
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(archive, output)
+                self.assertFalse(os.path.exists(self.path(unpacked)))
+                self.assertFalse(os.path.exists(self.path("third_party", ".cache", archive)))
+                change_one_byte(served)
+
+    def test_file_without_a_checksum(self):
+        for _, archive, _ in self.ARCHIVES:
+            with self.subTest(archive):
+                self.list_checksums(leave_out=archive)
+                code, output = self.fetch()
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(archive, output)
+
+    def test_new_version_replaces_the_old_one(self):
+        self.assertEqual(self.fetch()[0], 0)
+        shutil.rmtree(self.path("third_party", ".cache"))
+        for _, archive, member in self.ARCHIVES:
+            self.make_archive(archive, member, "second")
+        self.list_checksums()
+        code, output = self.fetch()
+        self.assertEqual(code, 0, output)
+        for name in self.UNPACKED:
+            self.assertIn("second", read(self.path(name)), name)
 
 
 if __name__ == "__main__":
