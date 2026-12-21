@@ -69,7 +69,7 @@ private:
                               Status& err);
     Status populate_tool_audit(sqlite3* mem_db, bool& source_truncated);
     Status populate_messages(sqlite3* mem_db);
-    Status populate_session_kv(sqlite3* mem_db);
+    Status populate_session_kv(sqlite3* mem_db, bool& source_truncated);
     Status populate_repo_files(sqlite3* mem_db,
                                const QueryLimits& limits,
                                int64_t deadline_ms,

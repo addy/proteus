@@ -4861,6 +4861,25 @@ void test_code_mode_virtual_sql() {
         EXPECT_TRUE(fdoc != nullptr);
         EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_doc_get_root(fdoc), "truncated")));
         yyjson_doc_free(fdoc);
+
+        // (g) Oversized session_kv (> 256 KiB) is truncated cleanly (never silently NULL) with truncated=true.
+        std::string huge_kv = "\"" + std::string(300 * 1024, 'z') + "\"";
+        EXPECT_TRUE(store.kv_set(sid1, "huge_val", huge_kv).ok());
+        auto kvres = qe4.execute_json(
+            "SELECT key, LENGTH(value_json) AS len FROM session_kv WHERE key = 'huge_val'");
+        EXPECT_TRUE(kvres.ok());
+        yyjson_doc* kdoc = yyjson_read(kvres.value->c_str(), kvres.value->size(), 0);
+        EXPECT_TRUE(kdoc != nullptr);
+        yyjson_val* kroot = yyjson_doc_get_root(kdoc);
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(kroot, "truncated")));
+        yyjson_val* kr0 = yyjson_arr_get(yyjson_obj_get(kroot, "rows"), 0);
+        EXPECT_TRUE(yyjson_get_sint(yyjson_obj_get(kr0, "len")) > 0);
+        yyjson_doc_free(kdoc);
+
+        // (h) Tiny max_result_bytes smaller than envelope itself returns error cleanly.
+        proteus::QueryLimits tiny;
+        tiny.max_result_bytes = 10;
+        EXPECT_TRUE(!qe4.execute_json("SELECT 1 AS a", "[]", tiny).ok());
     }
 }
 

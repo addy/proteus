@@ -431,26 +431,63 @@ int open_regular_within_root_nofollow(const std::string& root_abs,
     return -1;
 }
 
-void append_gitignore_patterns_for_dir(const std::string& root_abs,
+constexpr size_t kMaxSourceBindBytes = 256 * 1024;
+constexpr size_t kMaxGitignoreBytes = 256 * 1024;
+
+// Helper that binds UTF-8 text bounded to kMaxSourceBindBytes (setting source_truncated on cut)
+// and verifies the sqlite3_bind_text return code so oversized values never silently become NULL.
+Status bind_bounded_text(sqlite3_stmt* stmt,
+                         int idx,
+                         std::string_view text,
+                         bool& source_truncated) {
+    std::string_view sv = text;
+    if (sv.size() > kMaxSourceBindBytes) {
+        sv = utf8_safe_prefix(sv, kMaxSourceBindBytes);
+        source_truncated = true;
+    }
+    int rc = sqlite3_bind_text(stmt, idx, sv.data(), static_cast<int>(sv.size()), SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        return Status::Err("Failed to bind source text column", rc);
+    }
+    return Status::Ok();
+}
+
+// Returns false if a .gitignore exists in this directory but cannot be safely loaded
+// (e.g. symlink, unreadable, or > 256 KiB); caller must fail-closed by skipping this directory.
+bool append_gitignore_patterns_for_dir(const std::string& root_abs,
                                        const std::string& rel_prefix,
                                        std::vector<std::string>& pats) {
     std::string gi_rel = rel_prefix.empty() ? ".gitignore" : (rel_prefix + "/.gitignore");
+    std::string gi_abs = join_path(root_abs, gi_rel);
+    struct stat lst {};
+    if (lstat(gi_abs.c_str(), &lst) != 0) {
+        return true;  // No .gitignore present in this directory
+    }
     struct stat st {};
     int fd = open_regular_within_root_nofollow(root_abs, gi_rel, &st);
-    if (fd < 0) return;
-    if (st.st_size <= 0 || st.st_size > 256 * 1024) {
+    if (fd < 0) return false;  // Present but symlink/unreadable -> fail closed
+    if (st.st_size < 0 || static_cast<size_t>(st.st_size) > kMaxGitignoreBytes) {
         ::close(fd);
-        return;
+        return false;  // Oversized .gitignore -> fail closed rather than exposing ignored files
+    }
+    if (st.st_size == 0) {
+        ::close(fd);
+        return true;
     }
     std::string content;
     content.reserve(static_cast<size_t>(st.st_size));
     char buf[4096];
-    while (content.size() < 256 * 1024) {
+    while (content.size() <= kMaxGitignoreBytes) {
         ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n <= 0) break;
+        if (n < 0) {
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) break;
         content.append(buf, static_cast<size_t>(n));
     }
     ::close(fd);
+    if (content.size() > kMaxGitignoreBytes) return false;
 
     std::string pfx = rel_prefix.empty() ? "" : (rel_prefix + "/");
     for (const auto& line_raw : split_lines_qe(content)) {
@@ -471,6 +508,7 @@ void append_gitignore_patterns_for_dir(const std::string& root_abs,
             pats.push_back(pfx + "**/" + line + "/**");
         }
     }
+    return true;
 }
 
 bool is_ignored_rel_qe(const std::string& rel, const std::vector<std::string>& pats) {
@@ -557,9 +595,10 @@ void walk_repo_files_recursive(const std::string& root_abs,
                                int64_t& total_scan_bytes,
                                bool& timed_out,
                                bool& hit_cap,
+                               bool& stop_walk,
                                int depth = 0,
                                int max_depth = 64) {
-    if (timed_out) return;
+    if (timed_out || stop_walk) return;
     if (depth > max_depth) {
         hit_cap = true;
         return;
@@ -572,9 +611,13 @@ void walk_repo_files_recursive(const std::string& root_abs,
     DIR* dir = opendir(cur_dir.c_str());
     if (!dir) return;
 
-    // Load nested .gitignore rules relative to this directory.
+    // Load nested .gitignore rules relative to this directory (fail-closed if unreadable/oversized).
     std::vector<std::string> local_pats = parent_ignore_pats;
-    append_gitignore_patterns_for_dir(root_abs, rel_prefix, local_pats);
+    if (!append_gitignore_patterns_for_dir(root_abs, rel_prefix, local_pats)) {
+        closedir(dir);
+        hit_cap = true;
+        return;
+    }
 
     struct QeDirEnt {
         std::string name;
@@ -591,7 +634,7 @@ void walk_repo_files_recursive(const std::string& root_abs,
               [](const QeDirEnt& a, const QeDirEnt& b) { return a.name < b.name; });
 
     for (const auto& entry : entries) {
-        if (timed_out) break;
+        if (timed_out || stop_walk) break;
         if (unix_now_ms() > deadline_ms) {
             timed_out = true;
             break;
@@ -608,7 +651,7 @@ void walk_repo_files_recursive(const std::string& root_abs,
             if (depth < max_depth) {
                 walk_repo_files_recursive(root_abs, rel, local_pats, out_rows, max_files,
                                           deadline_ms, total_scan_bytes, timed_out, hit_cap,
-                                          depth + 1, max_depth);
+                                          stop_walk, depth + 1, max_depth);
             } else {
                 hit_cap = true;
             }
@@ -623,7 +666,7 @@ void walk_repo_files_recursive(const std::string& root_abs,
             if (depth < max_depth) {
                 walk_repo_files_recursive(root_abs, rel, local_pats, out_rows, max_files,
                                           deadline_ms, total_scan_bytes, timed_out, hit_cap,
-                                          depth + 1, max_depth);
+                                          stop_walk, depth + 1, max_depth);
             } else {
                 hit_cap = true;
             }
@@ -633,6 +676,7 @@ void walk_repo_files_recursive(const std::string& root_abs,
 
         if (out_rows.size() >= max_files) {
             hit_cap = true;
+            stop_walk = true;
             break;
         }
 
@@ -857,20 +901,19 @@ Status QueryEngine::populate_tool_audit(sqlite3* mem_db, bool& source_truncated)
     for (const auto& r : *rows.value) {
         sqlite3_reset(sg.stmt);
         sqlite3_clear_bindings(sg.stmt);
-        sqlite3_bind_text(sg.stmt, 1, r.id.data(), static_cast<int>(r.id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 2, r.parent_call_id.data(),
-                          static_cast<int>(r.parent_call_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 3, r.tool_name.data(),
-                          static_cast<int>(r.tool_name.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 4, r.decision.data(),
-                          static_cast<int>(r.decision.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(sg.stmt, 5, r.duration_ms);
-        sqlite3_bind_int64(sg.stmt, 6, r.is_error ? 1 : 0);
-        sqlite3_bind_text(sg.stmt, 7, r.args_json.data(),
-                          static_cast<int>(r.args_json.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 8, r.result_summary.data(),
-                          static_cast<int>(r.result_summary.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(sg.stmt, 9, r.created_at);
+        Status bs = qe_detail::bind_bounded_text(sg.stmt, 1, r.id, source_truncated);
+        if (bs.ok()) bs = qe_detail::bind_bounded_text(sg.stmt, 2, r.parent_call_id, source_truncated);
+        if (bs.ok()) bs = qe_detail::bind_bounded_text(sg.stmt, 3, r.tool_name, source_truncated);
+        if (bs.ok()) bs = qe_detail::bind_bounded_text(sg.stmt, 4, r.decision, source_truncated);
+        if (bs.ok()) sqlite3_bind_int64(sg.stmt, 5, r.duration_ms);
+        if (bs.ok()) sqlite3_bind_int64(sg.stmt, 6, r.is_error ? 1 : 0);
+        if (bs.ok()) bs = qe_detail::bind_bounded_text(sg.stmt, 7, r.args_json, source_truncated);
+        if (bs.ok()) bs = qe_detail::bind_bounded_text(sg.stmt, 8, r.result_summary, source_truncated);
+        if (bs.ok()) sqlite3_bind_int64(sg.stmt, 9, r.created_at);
+        if (!bs.ok()) {
+            (void)qe_detail::exec_simple(mem_db, "ROLLBACK;");
+            return bs;
+        }
         if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
             (void)qe_detail::exec_simple(mem_db, "ROLLBACK;");
             return Status::Err(sqlite3_errmsg(mem_db));
@@ -924,7 +967,7 @@ Status QueryEngine::populate_messages(sqlite3* mem_db) {
     return qe_detail::exec_simple(mem_db, "COMMIT;");
 }
 
-Status QueryEngine::populate_session_kv(sqlite3* mem_db) {
+Status QueryEngine::populate_session_kv(sqlite3* mem_db, bool& source_truncated) {
     Status s = qe_detail::exec_simple(
         mem_db,
         "CREATE TABLE session_kv(key TEXT, value_json TEXT);");
@@ -950,8 +993,12 @@ Status QueryEngine::populate_session_kv(sqlite3* mem_db) {
         const std::string& vj = **val.value;
         sqlite3_reset(sg.stmt);
         sqlite3_clear_bindings(sg.stmt);
-        sqlite3_bind_text(sg.stmt, 1, k.data(), static_cast<int>(k.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 2, vj.data(), static_cast<int>(vj.size()), SQLITE_TRANSIENT);
+        Status bs = qe_detail::bind_bounded_text(sg.stmt, 1, k, source_truncated);
+        if (bs.ok()) bs = qe_detail::bind_bounded_text(sg.stmt, 2, vj, source_truncated);
+        if (!bs.ok()) {
+            (void)qe_detail::exec_simple(mem_db, "ROLLBACK;");
+            return bs;
+        }
         if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
             (void)qe_detail::exec_simple(mem_db, "ROLLBACK;");
             return Status::Err(sqlite3_errmsg(mem_db));
@@ -986,9 +1033,10 @@ Result<std::vector<RepoFileRow>> QueryEngine::get_or_scan_repo_files(const Query
     int64_t total_scan_bytes = 0;
     bool timed_out = false;
     bool hit_cap = false;
+    bool stop_walk = false;
     qe_detail::walk_repo_files_recursive(workspace_dir_, "", root_pats, scanned,
                                          limits.max_repo_files, deadline_ms,
-                                         total_scan_bytes, timed_out, hit_cap);
+                                         total_scan_bytes, timed_out, hit_cap, stop_walk);
     if (timed_out) {
         return Result<std::vector<RepoFileRow>>::Err(
             "SQL query timed out during workspace file scan");
@@ -1194,7 +1242,7 @@ bool QueryEngine::ensure_tables_needed(sqlite3* mem_db,
         if (!err.ok()) return false;
     }
     if (tokens.count("session_kv")) {
-        err = populate_session_kv(mem_db);
+        err = populate_session_kv(mem_db, source_truncated);
         if (!err.ok()) return false;
     }
     if (tokens.count("repo_files")) {
@@ -1228,10 +1276,7 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
         std::string msg = dbg.db ? sqlite3_errmsg(dbg.db) : "Failed to open :memory: SQLite DB";
         return Result<std::string>::Err(std::move(msg));
     }
-    // Bound :memory: database allocations against randomblob()/recursive CTE memory exhaustion.
-    sqlite3_limit(dbg.db, SQLITE_LIMIT_LENGTH, 262144);
-    sqlite3_limit(dbg.db, SQLITE_LIMIT_SQL_LENGTH, static_cast<int>(qe_detail::kMaxSqlBytes));
-    sqlite3_limit(dbg.db, SQLITE_LIMIT_EXPR_DEPTH, 100);
+    // Bound :memory: database growth (4096 pages * 4 KiB = 16 MiB) before table population.
     (void)qe_detail::exec_simple(dbg.db, "PRAGMA max_page_count = 4096;");
 
     // 3. Lazily populate only referenced tables (honoring deadline_ms and tracking scan caps).
@@ -1240,6 +1285,12 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
     if (!ensure_tables_needed(dbg.db, sql, limits, deadline_ms, source_truncated, pop_err)) {
         return Result<std::string>::Err(pop_err.error->message, pop_err.error->code);
     }
+
+    // Apply SQLite allocation/depth caps before preparing & stepping caller-supplied SQL
+    // so randomblob()/recursive CTEs cannot exhaust memory.
+    sqlite3_limit(dbg.db, SQLITE_LIMIT_LENGTH, static_cast<int>(qe_detail::kMaxSourceBindBytes));
+    sqlite3_limit(dbg.db, SQLITE_LIMIT_SQL_LENGTH, static_cast<int>(qe_detail::kMaxSqlBytes));
+    sqlite3_limit(dbg.db, SQLITE_LIMIT_EXPR_DEPTH, 100);
 
     // 4. Prepare single statement and enforce read-only semantics.
     qe_detail::StmtGuard sg;
@@ -1435,6 +1486,9 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
         if (out.empty()) {
             return Result<std::string>::Err("Failed to serialize SQL query result as JSON");
         }
+    }
+    if (out.size() > limits.max_result_bytes) {
+        return Result<std::string>::Err("SQL query result exceeds max_result_bytes limit");
     }
     return Result<std::string>::Ok(std::move(out));
 }
