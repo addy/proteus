@@ -19,6 +19,9 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import smoke  # noqa: E402
 
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import check_docs  # noqa: E402
+
 WINDOWS = os.name == "nt"
 
 
@@ -279,6 +282,54 @@ class BuilderAddress(ScratchTest):
         self.assertEqual(code, 0, output)
         self.assertIn("firewall replace-rules", calls)
         self.assertIn("192.0.2.7/32", output)
+
+
+class CheckDocs(ScratchTest):
+    """scripts/check_docs.py, which compares the numbers in the docs with the real ones."""
+
+    DOCS = {
+        "README.md": "Single ~5.3 MiB zero-dependency\n"
+                     "| **proteus** *(fat, direct loader)* | **5.5 MB** | **11.2 ms** | **4.9 MB** |\n"
+                     "make test   # Run unit & integration suite (56 tests)\n",
+        "CONTRIBUTING.md": "make test   # Run unit & integration test suite (56 tests)\n",
+        "docs/BUILDING.md": "| Build and run the full unit & integration suite (**56 tests**) |\n"
+                            "| Compact fat universal APE (~5.29 MiB / 5.55 MB) |\n"
+                            "The 56-test suite in\n",
+        "docs/ARCHITECTURE.md": "`build/proteus.com`: **5.29 MiB / 5.55 MB**.\n",
+    }
+    TESTS, SIZE = 56, 5546204
+
+    def problems(self, tests: int = TESTS, size: int = SIZE, **changes: str) -> list:
+        for name, text in {**self.DOCS, **changes}.items():
+            write(self.path(name), text)
+        return check_docs.problems(self.dir, tests, size)
+
+    def test_right_numbers(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_other_test_count(self):
+        found = self.problems(tests=57)
+        self.assertEqual([line.split(": ")[0] for line in found],
+                         ["README.md:3", "CONTRIBUTING.md:1", "docs/BUILDING.md:1", "docs/BUILDING.md:3"])
+        self.assertIn("57", found[0])
+
+    def test_size_is_compared_as_precisely_as_it_is_stated(self):
+        self.assertEqual(self.problems(size=self.SIZE + 1), [])
+        found = self.problems(size=5540000)
+        self.assertEqual([line.split(" (in ")[0] for line in found],
+                         ["docs/BUILDING.md:2: 5.29 MiB should be 5.28 MiB", "docs/BUILDING.md:2: 5.55 MB should be 5.54 MB",
+                          "docs/ARCHITECTURE.md:1: 5.29 MiB should be 5.28 MiB", "docs/ARCHITECTURE.md:1: 5.55 MB should be 5.54 MB"])
+        self.assertEqual(len(self.problems(size=4800000)), 6)
+
+    def test_number_that_is_gone(self):
+        found = self.problems(**{"CONTRIBUTING.md": "make test\n"})
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("CONTRIBUTING.md", found[0])
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(ROOT, "docs")), "needs the docs")
+    def test_every_number_is_found_in_the_real_docs(self):
+        # Only whether they are there. If they are right is for the release workflow to say.
+        self.assertEqual([line for line in check_docs.problems(ROOT, 0, 0) if "check_docs.py" in line], [])
 
 
 if __name__ == "__main__":

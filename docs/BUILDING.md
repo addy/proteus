@@ -18,7 +18,7 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 | `make -j8 dev` | `build/proteus-dev.com` | Fast single-arch host dev build with debug symbols |
 | `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**56 tests**) |
 | `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~5.29 MiB / 5.55 MB) |
-| `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.3–2.5 MB) |
+| `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.7–3.0 MB) |
 | `make install` | `~/.local/bin/proteus` | Install launcher (on macOS arm64, caches the Mach-O APE loader) |
 | `make bench` | stdout | Benchmark Proteus against other installed CLI harnesses |
 | `make compile-commands` | `compile_commands.json` | Generate `clangd` compilation database |
@@ -36,7 +36,7 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 
 ## Platform Notes
 
-- **macOS (Apple Silicon):** `make install` caches Cosmopolitan's small Mach-O APE loader at `~/.local/libexec/proteus` so `proteus` launches directly with lower startup latency and shows up as `proteus` in process monitors. If running a downloaded `proteus.com` directly, clear quarantine (`xattr -d com.apple.quarantine proteus.com`) if needed and invoke `sh ./proteus.com`.
+- **macOS (Apple Silicon):** `make install` caches Cosmopolitan's small Mach-O APE loader at `~/.local/libexec/proteus` so `proteus` launches directly with lower startup latency and shows up as `proteus` in process monitors. To run a downloaded `proteus.com` directly, make it executable first (`chmod +x proteus.com`), clear quarantine (`xattr -d com.apple.quarantine proteus.com`) if needed, and invoke `sh ./proteus.com`.
 - **WSL2 (without APE `binfmt_misc`):** `Makefile` automatically runs tests via `third_party/cosmocc/bin/ape-x86_64.elf`.
 - **Windows:** `proteus.com` runs natively in Windows Terminal, PowerShell, and CMD. Copy `build\proteus.com` to a directory on `PATH` (e.g. `proteus.exe`). Build using WSL or a Linux host (`cosmocc` is cleanest on POSIX). For dramatically faster Windows `shell` tool calls and bash compatibility, see [Shell Configuration (`gash`)](CONFIGURATION.md#recommended-on-windows-gash).
 
@@ -74,6 +74,12 @@ Checks that are known to fail are listed in `EXPECTED_FAILURES`, each with the b
 `.github/workflows/ci.yml` runs for every pull request and every push to `main`. It runs the tests on Linux, builds the release file once, and smoke-tests that same file on Linux, macOS (Apple Silicon and Intel) and Windows. Windows also runs the test suite. A new push cancels the run of the older one.
 
 A `v*` tag starts `.github/workflows/release.yml`. It runs the same workflow and publishes the file that passed, after comparing its SHA-256.
+
+The release stops if the docs state another number of tests or program size than the ones it built. Compare them before you tag:
+
+```sh
+make test release && python3 scripts/check_docs.py
+```
 
 ## Benchmarking
 

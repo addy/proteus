@@ -49,7 +49,8 @@ proteus/
 │   ├── pack_zip.py             # Level-9 /zip/ asset packer (PEM comment stripping, excludes brand/ & oauth-client.json)
 │   ├── install_local.sh        # Installs launcher (caches Mach-O APE loader on macOS arm64)
 │   ├── gen_compile_commands.py # Emits compile_commands.json for clangd
-│   └── bench.py                # Startup latency & peak RSS benchmark runner
+│   ├── bench.py                # Startup latency & peak RSS benchmark runner
+│   └── check_docs.py           # Compares the test count & program size in the docs with the real ones
 ├── assets/                     # Default runtime files packed into /zip/ on build
 │   ├── config.json
 │   ├── prompts/system.md
@@ -100,7 +101,7 @@ proteus/
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
-    ├── test_main.cpp           # 56-test unit & integration suite
+    ├── test_main.cpp           # Unit & integration suite
     ├── smoke.py                # Quick checks of a finished program on Linux, macOS & Windows
     └── test_tooling.py         # Tests of the scripts
 ```
@@ -152,26 +153,37 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - **Fast `grep` & `glob`:** Literal `grep` pre-filters whole files with `memmem()` before touching line boundaries, regex `grep` reuses QuickJS-NG's `libregexp` on line slices, and workspace walks skip `lstat()` whenever `dirent.d_type` is populated.
 - **Compact release pipeline:** Combines Cosmopolitan `-mtiny`, Clang `-Oz` with `-mllvm -machine-outliner-reruns=3`, a release-only Unity C++ TU, out-of-line `yyjson` builders (`json_compact.cpp`), dead `.eh_frame`/demangler stripping (`scripts/link_compact.py`), and level-9 `/zip/` asset packing (`scripts/pack_zip.py`).
 
+### Measured Startup & Memory
+
+Medians for `proteus.com` v0.7.1. A range means that two series of runs differed.
+
+| | Windows 11 | Linux (WSL2) |
+| :--- | ---: | ---: |
+| `--version` | 9 ms | 1–2 ms |
+| `--info` | 14–19 ms | 3–15 ms |
+| `--print` against a local mock model | 40 ms | 12–24 ms |
+| Memory of an idle `serve-mcp` | 9 MB | 3 MB |
+| Memory of an idle TUI | 9 MB | 3–4 MB |
+| CPU use of an idle TUI | 2% of one core | 0% |
+
 ### Measured Fat-Binary Footprint
 
-Current v0.7.1 fat APE (`build/proteus.com`): **5,546,204 bytes (5.29 MiB / 5.55 MB)**.
+`build/proteus.com` v0.7.1: **5.29 MiB / 5.55 MB**. `make release-host` builds a file for one architecture: 3.0 MB for `x86_64`, 2.7 MB for `aarch64`.
 
-Per-component breakdown (profiled on v0.5.1 fat APE: **4,564,555 bytes / 4.35 MiB**; single-arch `x86_64`: **2,467,963 bytes / 2.35 MiB**; subsequent growth is entirely in the Core C++20 Harness from `BgTracker`, multimodal image support, and configurable shell):
+What is in the fat file, measured by symbol size. The parts add up to slightly more than the file:
 
 | Component | Role | Footprint (Fat `x86_64`+`aarch64`) |
 | :--- | :--- | ---: |
-| **Core C++20 Harness** *(Unity Clang `-Oz` + outliner)* | Loop, TUI, MCP, Providers, Tools, TS Stripper, `BgTracker` | ~1.21 MB |
-| `quickjs-ng` *(`-DNDEBUG -D__STDC_NO_ATOMICS__=1`)* | Code Mode sandbox, JS plugins, and `libregexp` grep | ~1.04 MB |
-| `sqlite3` *(amalgamation + `SQLITE_OMIT_*` + `sqlite_stubs.c`)* | Session, audit, KV, and token persistence | ~0.86 MB |
-| Cosmopolitan `-mtiny` (`libcosmo` + `libcxx` + APE loaders) | Portable 6-OS runtime, allocators, `pledge`/`unveil`, APE stubs | ~0.78 MB |
-| `mbedTLS` *(trimmed TLS 1.2/1.3 client, `RSA_NO_CRT`, HW AES)* | TLS 1.2/1.3, SHA-256 (PKCE & AWS SigV4), crypto | ~0.31 MB |
-| `yyjson` *(trimmed reader + mutable writer)* | Fast C JSON parser/serializer | ~0.13 MB |
-| `/zip/` runtime assets *(level-9 deflate, stripped `cacert.pem`)* | Mozilla CA bundle (~98 KB), PNG marks, skills, prompts, zoneinfo | ~0.14 MB |
-| `libgrapheme` | Unicode 15 grapheme cluster & width tables | ~0.07 MB |
+| **Core C++20 Harness** *(Unity Clang `-Oz` + outliner)* | Loop, TUI, MCP, Providers, Tools, TS Stripper, `BgTracker` | ~1.67 MB |
+| `sqlite3` *(amalgamation + `SQLITE_OMIT_*` + `sqlite_stubs.c`)* | Session, audit, KV, and token persistence | ~1.11 MB |
+| `quickjs-ng` *(`-DNDEBUG -D__STDC_NO_ATOMICS__=1`)* | Code Mode sandbox, JS plugins, and `libregexp` grep | ~1.10 MB |
+| Cosmopolitan `-mtiny` (`libcosmo`) and `libgrapheme` | Portable 6-OS runtime, allocators, `pledge`/`unveil`; Unicode 15 grapheme cluster & width tables | ~0.77 MB |
+| `mbedTLS` *(trimmed TLS 1.2/1.3 client, `RSA_NO_CRT`, HW AES)* | TLS 1.2/1.3, SHA-256 (PKCE & AWS SigV4), crypto | ~0.32 MB |
+| `yyjson` *(trimmed reader + mutable writer)* | Fast C JSON parser/serializer | ~0.22 MB |
+| `libcxx` | C++ standard library | ~0.18 MB |
+| `/zip/` runtime assets *(level-9 deflate, stripped `cacert.pem`)* | Mozilla CA bundle (~98 KB), PNG marks, skills, prompts, zoneinfo | ~0.15 MB |
 | `miniz` *(trimmed inflate/deflate/ZIP reader)* | APE `pack` + HTTP gzip | ~0.05 MB |
-| **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **4.35 MiB (4.56 MB)** |
-
-*(v0.6.0 adds `BgTracker`, watchers, async subagents, and live step tracking on top of the same compact pipeline.)*
+| **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **5.29 MiB / 5.55 MB** |
 
 ---
 

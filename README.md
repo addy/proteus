@@ -82,15 +82,15 @@ Apple Silicon (`Darwin arm64`, 15 warm runs of `--version` via `make bench`):
 
 | Harness | Disk Footprint | Startup (Median) | Peak RSS |
 |---|---:|---:|---:|
-| **proteus** *(single-arch)* | **2.3–2.5 MB** | **9.6 ms** | **4.9 MB** |
-| **proteus** *(fat, direct loader)* | **4.8 MB** | **11.2 ms** | **4.9 MB** |
-| **proteus** *(fat, `make install`)* | **4.8 MB** | **15.5 ms** | **4.9 MB** |
+| **proteus** *(single-arch)* | **2.7–3.0 MB** | **9.6 ms** | **4.9 MB** |
+| **proteus** *(fat, direct loader)* | **5.5 MB** | **11.2 ms** | **4.9 MB** |
+| **proteus** *(fat, `make install`)* | **5.5 MB** | **15.5 ms** | **4.9 MB** |
 | codex *(native binary)* | 285.1 MB | 19.7 ms | 20.8 MB |
 | claude | 316.9 MB | 20.0 ms | 24.4 MB |
 | copilot | 216.1 MB | 78.7 ms | 67.4 MB |
 | tau *(excl. Node runtime)* | 9.6 MB | 443.5 ms | 96.2 MB |
 
-See [Architecture](docs/ARCHITECTURE.md#5-performance--binary-size) for runtime and binary-size details.
+On Windows 11, Proteus starts in about 9 ms and an idle session uses 9 MB of memory. On Linux (WSL2) it takes 1–2 ms and 3–4 MB. See [Architecture](docs/ARCHITECTURE.md#5-performance--binary-size) for more measurements and what is in the binary.
 
 ## Build
 

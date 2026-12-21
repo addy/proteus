@@ -38,6 +38,11 @@ jobs:
           SHA256: ${{ needs.ci.outputs.sha256 }}
         run: echo "$SHA256  build/proteus.com" | sha256sum --check
 
+      - name: Compare the numbers in the docs with these programs
+        run: |
+          chmod +x build/*.com  # artifacts lose the executable bit
+          python3 scripts/check_docs.py
+
       - name: Prepare single-binary release artifact
         run: |
           mkdir -p dist
