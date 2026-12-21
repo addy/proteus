@@ -1551,8 +1551,8 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
         req.target = json_get_str(root, "url");
         req.summary = "Fetch URL";
     } else if (tool_name == "watch") {
-        std::string wk = json_get_str(root, "kind");
-        std::string tgt = json_get_str_alias(root, {"target", "task_id", "path", "id"});
+        std::string wk = to_lower(trim(json_get_str(root, "kind")));
+        std::string tgt = trim(json_get_str_alias(root, {"target", "task_id", "path", "id"}));
         std::string on_trig = to_lower(trim(json_get_str(root, "on_trigger", "notify")));
         std::string target_label = tgt.empty() ? wk : (wk + ":" + tgt);
         if (on_trig == "turn") {

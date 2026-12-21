@@ -956,6 +956,8 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
     }
     int64_t now = unix_now_ms();
     auto& w = *it->second;
+    bool had_reached_max = w.pending_reached_max_triggers ||
+                           (w.trigger_count >= w.max_triggers && w.in_flight_hooks == 0);
     w.file_snapshot = std::move(fresh);
     w.paused_for_turn = false;
     w.cooldown_pending = false;
@@ -967,7 +969,13 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
     w.pending_match.clear();
     w.pending_exit_code = -1;
     w.pending_reached_max_triggers = false;
-    w.next_fire_ms = now + w.interval_ms;
+    if (had_reached_max && w.state == BgItemState::Running) {
+        w.state = BgItemState::Completed;
+        w.finished_at_ms = now;
+        w.next_fire_ms = INT64_MAX;
+    } else {
+        w.next_fire_ms = now + w.interval_ms;
+    }
     w.updated_at_ms = now;
     monitor_cv_.notify_all();
     return true;
@@ -1465,6 +1473,9 @@ void BackgroundTracker::monitor_loop() {
                 // 2. Timer watcher.
                 if (w.watcher_kind == WatcherKind::Timer) {
                     any_active_monitored = true;
+                    if (w.next_fire_ms == INT64_MAX) {
+                        continue;
+                    }
                     if (now >= w.next_fire_ms) {
                         ++w.trigger_count;
                         w.updated_at_ms = now;
