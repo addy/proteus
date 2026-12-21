@@ -1404,7 +1404,10 @@ void BackgroundTracker::monitor_loop() {
             int64_t next_wake = now + 500;
             bool any_active_monitored = false;
 
-            for (const auto& id : insertion_order_) {
+            // Walk a copy: the file watcher below unlocks while it scans, and an item registered
+            // during that time can move insertion_order_'s storage.
+            const std::vector<std::string> ids = insertion_order_;
+            for (const auto& id : ids) {
                 auto it = items_.find(id);
                 if (it == items_.end()) continue;
                 auto& w = *it->second;
