@@ -8,7 +8,7 @@
 
 **The shape-shifting universal coding agent harness.**
 
-C++20 · Single ~5.5 MiB zero-dependency APE (`x86_64` + `aarch64`) · MCP & Code Mode
+C++20 · Single ~5.2 MiB zero-dependency APE (`x86_64` + `aarch64`) · MCP & Code Mode
 
 [Quick start](#quick-start) &nbsp;·&nbsp; [Docs](docs/README.md) &nbsp;·&nbsp; [Benchmarks](#benchmarks) &nbsp;·&nbsp; [Build](#build) &nbsp;·&nbsp; [Contributing](CONTRIBUTING.md)
 
@@ -21,9 +21,9 @@ Proteus is a terminal coding agent compiled into a single **Actually Portable Ex
 - **Fast, native coding loop** — Built-in `read` (`offset`/`limit`, `outline`, `symbol`), `write`, `edit`, `glob`, `grep`, `shell`, and `web_fetch` with parse-only syntax checks, stale-read tracking, and spill-log output shaping.
 - **Controlled execution** — `auto`, `ask`, and `yolo` approval modes, a read-only shell analyzer, API-key scrubbing for child processes, inline approval docks, and opt-in `--sandbox` (`pledge`/`unveil`).
 - **Interactive terminal UX** — Alternate-screen TUI with native terminal colors, live `/model` · `/provider` · `/effort` · `/mode` pickers, message queueing/steering, an above-the-prompt live step checklist (`Ctrl+G`), and a background task tray (`Ctrl+T`).
-- **Background work & watchers** — Async in-process subagents (with optional git worktrees), background shells, and reactive watchers (`output`, `exit`, `file`, `timer`) that push completions without polling.
-- **MCP & Code Mode** — Stdio and Streamable HTTP MCP with OAuth 2.1 DCR/PKCE, sampling/elicitation, JS/TS plugin hooks, and sandboxed QuickJS-NG `code_exec` scripts governed by the same permissions and audit log.
-- **Single-file customization** — 3-layer overlay (`/zip/` → `~/.proteus/` → `./.proteus/`) plus `proteus pack` to mint customized standalone binaries without recompiling.
+- **Background work & reactive loops** — Async in-process subagents (with optional git worktrees), background shells, and reactive watchers (`output`, `exit`, `file`, `timer`) with autonomous turns (`/on-fail`, `/on-change`, `/every`, `proteus watch`).
+- **MCP, Code Mode & verification** — Stdio & Streamable HTTP MCP (client + `proteus serve-mcp` server), OAuth 2.1 DCR/PKCE, JS/TS + direct-exec `/zip/` & `zero-ape` hooks, sandboxed QuickJS-NG `code_exec` with `session.query()` virtual SQL, persistent `session.promoteTool()` micro-tools, `.proteus/verify.ts` verification pipelines, and deterministic `--replay` / `--dry-run`.
+- **Single-file customization** — 3-layer overlay (`/zip/` → `~/.proteus/` → `./.proteus/`) plus `proteus pack` to mint customized, policy-locked Apparatus standalone binaries without recompiling.
 
 ## Quick start
 
@@ -99,7 +99,7 @@ Requires `make`, `curl`/`tar`/`unzip`, and `python3`. `make fetch` downloads `co
 ```sh
 make fetch            # Fetch toolchain, C libraries, and Mozilla CA bundle
 make -j8 dev          # Fast single-arch dev build -> build/proteus-dev.com
-make test             # Run unit & integration suite (43 tests)
+make test             # Run unit & integration suite (46 tests)
 make -j8 release      # Fat x86_64 + aarch64 release -> build/proteus.com
 make -j8 release-host # Compact single-arch release -> build/proteus-host.com
 ```
