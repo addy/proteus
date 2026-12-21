@@ -14,8 +14,8 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 |---|---|---|
 | `make fetch` | `third_party/`, `assets/certs/cacert.pem` | Fetch `cosmocc` and all vendored C dependencies |
 | `make -j8 dev` | `build/proteus-dev.com` | Fast single-arch host dev build with debug symbols |
-| `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**43 tests**) |
-| `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~5.5 MiB / 5.8 MB) |
+| `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**46 tests**) |
+| `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~5.20 MiB / 5.45 MB) |
 | `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.3–2.5 MB) |
 | `make install` | `~/.local/bin/proteus` | Install launcher (on macOS arm64, caches the Mach-O APE loader) |
 | `make bench` | stdout | Benchmark Proteus against other installed CLI harnesses |
@@ -46,7 +46,7 @@ Run the test suite on a native POSIX filesystem whenever possible:
 make test
 ```
 
-The 43-test suite in `tests/test_main.cpp` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine & read-only shell analyzer, built-in tools & parallel read/subagent worktrees, configurable shell resolution, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE, MCP server mode (`serve-mcp`), Code Mode & virtual SQL & TS stripper, dual hooks (incl. direct-exec, `/zip/` hook materialization & native `zero-ape` inspect/verify/patch), `pack`/Apparatus roundtrip, feedback/read ledger/folding, background tracker/watchers/async subagents, live step tracker, image pasting, and headless TUI frame rendering.
+The 46-test suite in `tests/test_main.cpp` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine & read-only shell analyzer, built-in tools & parallel read/subagent worktrees, configurable shell resolution & Windows Cosmopolitan process/gash handling, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE, MCP server mode (`serve-mcp`), Code Mode (`session.query()` virtual SQL, persistent `session.promoteTool()` micro-tools, `.proteus/verify.ts` verification pipelines, TS stripper), deterministic policy replay & `--dry-run` overlay, dual hooks (incl. direct-exec, `/zip/` hook materialization & native `zero-ape` inspect/verify/patch), `pack`/Apparatus policy-lock roundtrip, feedback/diff-only read ledger/folding, background tracker/reactive watcher loops/async subagents, live step tracker, image pasting, and headless TUI frame rendering.
 
 Note: `make test` automatically builds `build/proteus-dev.com` first so `pack_subcommand_roundtrip` has a real APE binary to repack.
 

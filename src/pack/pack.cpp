@@ -217,7 +217,7 @@ bool write_zip_central_directory(FILE* out,
 
 namespace pack_detail {
 
-static constexpr const char* kBaseProteusVersion = "0.6.5";
+static constexpr const char* kBaseProteusVersion = "0.7.0";
 
 static std::string dirname_of(std::string_view p) {
     std::string s = normalize_slashes(std::string(p));
