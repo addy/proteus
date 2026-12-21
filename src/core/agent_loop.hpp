@@ -145,8 +145,11 @@ public:
         dry_run_.store(enabled);
         cfg_.dry_run = enabled;
     }
-    DryRunOverlay& dry_run_overlay() { return dry_run_overlay_; }
-    const DryRunOverlay& dry_run_overlay() const { return dry_run_overlay_; }
+    DryRunOverlay& dry_run_overlay() { return *dry_run_overlay_; }
+    const DryRunOverlay& dry_run_overlay() const { return *dry_run_overlay_; }
+    void set_shared_dry_run_overlay(std::shared_ptr<DryRunOverlay> overlay) {
+        if (overlay) dry_run_overlay_ = std::move(overlay);
+    }
     Status apply_dry_run_changes();
     std::vector<PlanStep> steps() const;
     void set_steps(std::vector<PlanStep> steps);
@@ -244,7 +247,7 @@ private:
     SyntaxChecker syntax_checker_;
     PromotedToolRegistry promoted_tools_;
     std::atomic<bool> dry_run_{false};
-    DryRunOverlay dry_run_overlay_;
+    std::shared_ptr<DryRunOverlay> dry_run_overlay_ = std::make_shared<DryRunOverlay>();
     int total_requests_ = 0;
     int turns_since_last_fold_ = 0;
     int64_t last_request_sec_ = 0;

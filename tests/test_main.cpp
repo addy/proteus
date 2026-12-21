@@ -9369,9 +9369,31 @@ void test_replay_and_dry_run() {
 
         // Format checks (text & jsonl) + ANSI sanitization
         std::string txt = proteus::format_replay_report_text(rep);
-        EXPECT_TRUE(txt.find("CHANGED") != std::string::npos || txt.find("deny") != std::string::npos);
+        EXPECT_TRUE(txt.find("[DRIFT]") != std::string::npos);
+        EXPECT_TRUE(txt.find("[OK   ]") != std::string::npos);
+        proteus::ReplayReport ansi_rep;
+        ansi_rep.source_id = "ses_\x1b[31mred\x1b[0m";
+        ansi_rep.total_steps = 1;
+        ansi_rep.changed_decisions = 1;
+        ansi_rep.steps.push_back({1, "a1", "", "shell", "allow", "deny", "\x1b[2Jbad", true, true});
+        std::string ansi_txt = proteus::format_replay_report_text(ansi_rep);
+        EXPECT_TRUE(ansi_txt.find('\x1b') == std::string::npos);
         std::string jl = proteus::format_replay_report_jsonl(rep);
         EXPECT_TRUE(jl.find("\"changed_decisions\":4") != std::string::npos);
+
+        // Recorded allow variants (allow_once / allow_session / yolo) compare equal to allow (0 drift)
+        {
+            std::vector<proteus::CassetteEntry> allow_vars;
+            allow_vars.push_back({"av1", "", "read", R"({"path":"hello.txt"})", "allow_once", false, ""});
+            allow_vars.push_back({"av2", "", "read", R"({"path":"hello.txt"})", "allow_session", false, ""});
+            allow_vars.push_back({"av3", "", "read", R"({"path":"hello.txt"})", "yolo", false, ""});
+            auto av_res = proteus::replay_entries_policies(allow_vars, "var_test", ws, &perms, &hooks);
+            EXPECT_TRUE(av_res.ok());
+            if (av_res.ok()) {
+                EXPECT_EQ(av_res.value->changed_decisions, static_cast<size_t>(0));
+                EXPECT_EQ(av_res.value->matched_decisions, static_cast<size_t>(3));
+            }
+        }
 
         // Disabled tool policy check
         proteus::PermissionEngine open_perms(&store);
@@ -9747,6 +9769,31 @@ void test_replay_and_dry_run() {
         if (patch_raw.ok()) {
             EXPECT_TRUE(patch_raw.value->find("+hello tui") != std::string::npos);
         }
+
+        // Ctrl+D while dry-run dock is open must NOT discard staged changes (requires unmodified 'd')
+        send_cmd("/dry-run diff");
+        EXPECT_TRUE(agent.dry_run_overlay().has_changes());
+        {
+            proteus::tui::InputEvent ctrl_d;
+            ctrl_d.kind = proteus::tui::InputEvent::Kind::Key;
+            ctrl_d.key = proteus::tui::KeyCode::Char;
+            ctrl_d.mods = proteus::tui::kModCtrl;
+            ctrl_d.text = "d";
+            EXPECT_TRUE(app.handle_event(ctrl_d));
+            EXPECT_TRUE(agent.dry_run_overlay().has_changes());
+            proteus::tui::InputEvent esc_ev;
+            esc_ev.kind = proteus::tui::InputEvent::Kind::Key;
+            esc_ev.key = proteus::tui::KeyCode::Escape;
+            EXPECT_TRUE(app.handle_event(esc_ev));
+        }
+
+        // Dry-run shell read-only guard rejects mutating fd -x, tree -o, and 2-arg uniq
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("fd . -x rm -f foo"));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -o out.txt"));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("uniq in.txt out.txt"));
+        EXPECT_TRUE(proteus::is_readonly_shell_command("fd . src"));
+        EXPECT_TRUE(proteus::is_readonly_shell_command("tree src"));
+        EXPECT_TRUE(proteus::is_readonly_shell_command("uniq -c in.txt"));
 
         // /dry-run discard clears staged overlay
         send_cmd("/dry-run discard");

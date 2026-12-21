@@ -913,7 +913,7 @@ AgentLoop::AgentLoop(AgentConfig cfg,
       dry_run_(cfg_.dry_run) {}
 
 Status AgentLoop::apply_dry_run_changes() {
-    return dry_run_overlay_.apply_to_disk(cfg_.enable_feedback ? &read_ledger_ : nullptr);
+    return dry_run_overlay_->apply_to_disk(cfg_.enable_feedback ? &read_ledger_ : nullptr);
 }
 
 AgentLoop::~AgentLoop() { close_session(); }
@@ -1558,7 +1558,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
 
     if (dry_run_.load() && scope != ToolPromoteScope::Session) {
         std::string label = "tool:promote " + def.name + " (" + tool_promote_scope_name(scope) + ")";
-        dry_run_overlay_.record_skipped_command(label, "disk-scoped micro-tool promotion");
+        dry_run_overlay_->record_skipped_command(label, "disk-scoped micro-tool promotion");
         std::string msg = "[dry-run] Skipped disk-scoped micro-tool promotion: " +
                           sanitize_terminal_preview(def.name);
         log_audit("allow", msg, false);
@@ -1712,7 +1712,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
     if (dry_run_.load() && scope != ToolPromoteScope::Session) {
         std::string label =
             "tool:promote delete " + eff_name + " (" + tool_promote_scope_name(scope) + ")";
-        dry_run_overlay_.record_skipped_command(label, "disk-scoped micro-tool deletion");
+        dry_run_overlay_->record_skipped_command(label, "disk-scoped micro-tool deletion");
         std::string msg = "[dry-run] Skipped disk-scoped micro-tool deletion: " +
                           sanitize_terminal_preview(eff_name);
         log_audit("allow", msg, false);
@@ -1856,8 +1856,8 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     child_cfg.dry_run = dry_run_.load();
     child_cfg.subagent_depth = cfg_.subagent_depth + 1;
     if (dry_run_.load() && use_worktree) {
-        dry_run_overlay_.record_skipped_command("git worktree add (subagent)",
-                                                "mutating git worktree creation");
+        dry_run_overlay_->record_skipped_command("git worktree add (subagent)",
+                                                 "mutating git worktree creation");
         return {"[dry-run] Skipped git worktree creation for subagent", false, "", "allow"};
     }
     if (child_cfg.max_turns <= 0 || child_cfg.max_turns > 100) child_cfg.max_turns = 100;
@@ -1928,9 +1928,11 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     HookEngine* hooks_ptr = hooks_;
     std::string parent_sid = session_id_;
     std::string spill_dir_copy = spill_dir_;
+    std::shared_ptr<DryRunOverlay> shared_dry_run = dry_run_overlay_;
 
     auto make_runner = [&](std::function<bool()> parent_cancel) {
         return [child_cfg, sub_prompt, args_json, sub_id, parent_sid, spill_dir_copy,
+                shared_dry_run,
                 use_worktree, keep_worktree, wt_repo_root, wt_path, cancel_flag,
                 http_ptr, overlay_ptr, store_ptr, perms_ptr, shells_ptr, mcp_ptr,
                 hooks_ptr, tracker, parent_cancel = std::move(parent_cancel)]() -> ToolExecutionResult {
@@ -1949,6 +1951,9 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
 
             AgentLoop child(child_cfg, http_ptr, overlay_ptr, store_ptr, perms_ptr, shells_ptr,
                             mcp_ptr, hooks_ptr, tracker);
+            if (child_cfg.dry_run && shared_dry_run) {
+                child.set_shared_dry_run_overlay(shared_dry_run);
+            }
             auto st = child.init_session("", parent_sid);
             if (!st.ok()) {
                 res = {"Error initializing subagent: " + st.error->message, true, "", "allow"};
@@ -2317,7 +2322,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                     return denied;
                 }
             }
-            dry_run_overlay_.record_skipped_command(perm_tool_name, "mutating MCP tool call");
+            dry_run_overlay_->record_skipped_command(perm_tool_name, "mutating MCP tool call");
             ToolExecutionResult res{
                 "[dry-run] Skipped MCP tool call: " + sanitize_terminal_preview(dsrv + "." + dtool),
                 false, "", "allow"};
@@ -2487,7 +2492,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.default_shell_timeout_ms = cfg_.default_shell_timeout_ms;
     rt.shell = cfg_.shell;
     rt.enable_feedback = cfg_.enable_feedback;
-    rt.dry_run_overlay = dry_run_.load() ? &dry_run_overlay_ : nullptr;
+    rt.dry_run_overlay = dry_run_.load() ? dry_run_overlay_.get() : nullptr;
     rt.should_cancel = should_cancel;
     ToolExecutionResult res = execute_builtin_tool(rt, tool_name, effective_args, parent_call_id);
 

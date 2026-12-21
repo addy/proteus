@@ -483,7 +483,17 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
             }
         }
 
-        step.decision_changed = (step.replayed_decision != step.recorded_decision);
+        auto decision_class = [](std::string_view d) -> int {
+            if (replay_detail::is_allow_decision(d)) return 1;
+            if (replay_detail::is_deny_decision(d)) return 2;
+            if (d == "ask") return 3;
+            return 0;
+        };
+        int rec_cls = decision_class(step.recorded_decision);
+        int rep_cls = decision_class(step.replayed_decision);
+        step.decision_changed = (rec_cls != 0 && rep_cls != 0)
+                                    ? (rec_cls != rep_cls)
+                                    : (step.replayed_decision != step.recorded_decision);
         if (step.decision_changed) {
             ++report.changed_decisions;
             bool was_allow = replay_detail::is_allow_decision(step.recorded_decision);
@@ -870,23 +880,39 @@ Status DryRunOverlay::apply_to_disk(ReadLedger* read_ledger) {
         return Status::Err(std::move(msg));
     }
 
-    // Phase 2: atomically write every staged file and update ReadLedger.
+    // Phase 2: atomically write every staged file, unstaging each file as it succeeds so
+    // any mid-phase failure leaves only unapplied files staged and reports what was already written.
+    std::vector<std::string> applied_paths;
     for (const auto& vf : snap) {
         std::string err;
         if (!replay_detail::write_all_file_atomic(vf.abs_path, vf.new_content, err)) {
-            return Status::Err("Dry-run apply failed writing " +
-                               sanitize_terminal_preview(vf.abs_path) + ": " + err);
+            std::string msg = "Dry-run apply failed writing " +
+                              sanitize_terminal_preview(vf.abs_path) + ": " + err;
+            if (!applied_paths.empty()) {
+                msg += " (already applied and unstaged: ";
+                for (size_t i = 0; i < applied_paths.size(); ++i) {
+                    if (i > 0) msg += ", ";
+                    msg += sanitize_terminal_preview(applied_paths[i]);
+                }
+                msg += "; remaining staged files can be retried)";
+            }
+            return Status::Err(std::move(msg));
         }
         if (read_ledger) {
             read_ledger->record_harness_write(vf.abs_path, vf.new_content);
         }
+        applied_paths.push_back(vf.abs_path);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto it = files_.find(vf.abs_path);
+            if (it != files_.end()) {
+                size_t sz = it->second.new_content.size();
+                total_bytes_ = (total_bytes_ >= sz) ? (total_bytes_ - sz) : 0;
+                files_.erase(it);
+            }
+        }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        files_.clear();
-        total_bytes_ = 0;
-    }
     return Status::Ok();
 }
 

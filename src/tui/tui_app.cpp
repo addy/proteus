@@ -3288,7 +3288,7 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
         else keep_editing();
         return true;
     }
-    if (ev.key == KeyCode::Char) {
+    if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
         std::string lo = to_lower(ev.text);
         if (lo == "1" || lo == "a") { apply_now(); return true; }
         if (lo == "2" || lo == "s") { save_patch_now(); return true; }
