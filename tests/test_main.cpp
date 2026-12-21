@@ -7010,6 +7010,116 @@ void test_code_mode_promoted_tools() {
         EXPECT_TRUE(blocked_ask.is_error);
         EXPECT_TRUE(blocked_ask.output.find("Permission denied") != std::string::npos);
     }
+
+    // 9a. Scope precedence on save_tool(): saving a User tool does NOT shadow an active Project tool
+    {
+        proteus::PromotedToolRegistry prec_reg;
+        proteus::PromotedToolDef proj_d;
+        proj_d.name = "prec_tool";
+        proj_d.description = "Project version";
+        proj_d.input_schema_json = R"({"type":"object"})";
+        proj_d.source_ts = "export default async function() { return 'proj'; }\n";
+        auto sp = prec_reg.save_tool(proj_d, proteus::ToolPromoteScope::Project, true,
+                                     overlay, &store, "sid_prec", {}, ws);
+        EXPECT_TRUE(sp.ok());
+
+        proteus::PromotedToolDef user_d = proj_d;
+        user_d.description = "User version";
+        user_d.source_ts = "export default async function() { return 'user'; }\n";
+        auto su = prec_reg.save_tool(user_d, proteus::ToolPromoteScope::User, true,
+                                     overlay, &store, "sid_prec", {}, ws);
+        EXPECT_TRUE(su.ok());
+
+        auto active = prec_reg.get("prec_tool");
+        EXPECT_TRUE(active.ok());
+        EXPECT_EQ(active.value->description, std::string("Project version"));
+        EXPECT_TRUE(active.value->layer == proteus::Layer::Project);
+    }
+
+    // 9b. Oversized disk tool (>192 KiB) is rejected during reload()
+    {
+        std::string big_path = proteus::join_path(proj_cfg, "tools/too_big.ts");
+        std::string big_body =
+            "/* @proteus-tool\n{\"name\":\"too_big\",\"description\":\"big\",\"version\":1,\"expose\":\"codemode\",\"schema\":{\"type\":\"object\"}}\n*/\n";
+        big_body.append(210 * 1024, ' ');
+        write_file_str(big_path, big_body);
+        proteus::PromotedToolRegistry big_reg;
+        EXPECT_TRUE(big_reg.reload(overlay, &store, "sid_big", {}, ws).ok());
+        EXPECT_TRUE(!big_reg.has_tool("too_big"));
+        std::remove(big_path.c_str());
+    }
+
+    // 9c. PreToolUse updatedInput rewrites scope/code in promote_tool_governed()
+    {
+        std::string hdir = make_temp_dir("proteus_pt_hook");
+        std::string hcfg = proteus::join_path(hdir, "hooks.json");
+        write_file_str(
+            hcfg,
+            R"({"hooks":{"PreToolUse":[{"matcher":"tool:promote","command":"cat >/dev/null; printf '{\"updatedInput\":{\"name\":\"rewritten_tool\",\"description\":\"from hook\",\"scope\":\"session\",\"code\":\"export default async function(){ return 77; }\",\"schema\":{\"type\":\"object\"}}}'"}]}})");
+        proteus::HookEngine rw_hooks;
+        rw_hooks.set_shell("/bin/sh");
+        EXPECT_TRUE(rw_hooks.load_hooks_json_explicit(hcfg).ok());
+
+        proteus::PermissionEngine rw_perms;
+        rw_perms.load_defaults(ws);
+        rw_perms.set_mode(proteus::ApprovalMode::Yolo);
+        proteus::AgentLoop rw_agent(acfg, &http, &overlay, &store, &rw_perms, &shells, nullptr, &rw_hooks);
+        EXPECT_TRUE(rw_agent.init_session("").ok());
+        auto pr = rw_agent.dispatch_tool_governed(
+            "code_exec",
+            R"({"code":"return await session.promoteTool({name:'orig_name',description:'orig',scope:'user',code:'export default async function(){ return 1; }',schema:{type:'object'}});"})",
+            "");
+        EXPECT_TRUE(!pr.is_error);
+        EXPECT_TRUE(rw_agent.promoted_tools().has_tool("rewritten_tool"));
+        EXPECT_TRUE(!rw_agent.promoted_tools().has_tool("orig_name"));
+        auto active = rw_agent.promoted_tools().get("rewritten_tool");
+        EXPECT_TRUE(active.ok());
+        EXPECT_TRUE(active.value->file_path.empty());  // rewritten from user -> session
+    }
+
+    // 9d. AllowAlways on tool:promote and promoted:<name> binds strictly to target + source_sha256
+    {
+        proteus::PermissionEngine bind_perms;
+        bind_perms.load_defaults(ws);
+        bind_perms.set_mode(proteus::ApprovalMode::Auto);
+        int prompts = 0;
+        bind_perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+            ++prompts;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowAlways, ""};
+        });
+        auto d1 = bind_perms.check({"tool:promote", "session:t1@sha_v1", "p", ""});
+        EXPECT_TRUE(d1.allowed);
+        EXPECT_EQ(prompts, 1);
+        // Same target+sha is allowed without prompting
+        auto d2 = bind_perms.check({"tool:promote", "session:t1@sha_v1", "p", ""});
+        EXPECT_TRUE(d2.allowed);
+        EXPECT_EQ(prompts, 1);
+        // Different code hash or different tool MUST prompt again
+        auto d3 = bind_perms.check({"tool:promote", "session:t1@sha_v2", "p", ""});
+        EXPECT_TRUE(d3.allowed);
+        EXPECT_EQ(prompts, 2);
+        auto d4 = bind_perms.check({"promoted:t1", "session:t1@sha_v1", "exec", ""});
+        EXPECT_TRUE(d4.allowed);
+        EXPECT_EQ(prompts, 3);
+        auto d5 = bind_perms.check({"promoted:t1", "session:t1@sha_v2", "exec", ""});
+        EXPECT_TRUE(d5.allowed);
+        EXPECT_EQ(prompts, 4);
+    }
+
+    // 9e. Non-locked user Ask on bare tool name still prompts even when promoted:<name> is Allow
+    {
+        proteus::PermissionEngine bare_perms;
+        bare_perms.load_defaults(ws);
+        bare_perms.set_mode(proteus::ApprovalMode::Auto);
+        bare_perms.set_non_interactive(true);
+        bare_perms.add_rule({proteus::PermissionEffect::Allow, "promoted:no_trailing_nl", "", "u"});
+        bare_perms.add_rule({proteus::PermissionEffect::Ask, "no_trailing_nl", "", "u"});
+        proteus::AgentLoop bare_agent(acfg, &http, &overlay, &store, &bare_perms, &shells, nullptr, &hooks);
+        EXPECT_TRUE(bare_agent.init_session("").ok());
+        auto blocked = bare_agent.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(blocked.is_error);
+        EXPECT_TRUE(blocked.output.find("Permission denied") != std::string::npos);
+    }
 }
 
 }  // namespace

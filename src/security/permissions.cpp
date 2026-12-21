@@ -1065,11 +1065,15 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
     ApprovalResult ans = cb(req);
 
     // Derive a sensible target pattern for session/always approvals.
+    // Bind tool:promote and promoted:<name> strictly to req.target (which embeds scope/path
+    // and source_sha256) so approving one tool or version never auto-approves other tools or code edits.
     std::string target_pat;
     if (req.tool_name == "shell") {
         std::string cmd = trim(req.target);
         size_t sp = cmd.find(' ');
         target_pat = (sp == std::string::npos) ? cmd : cmd.substr(0, sp) + "*";
+    } else if (req.tool_name == "tool:promote" || req.tool_name.starts_with("promoted:")) {
+        target_pat = req.target;
     }
 
     switch (ans.choice) {

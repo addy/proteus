@@ -451,6 +451,11 @@ int cmd_info(const proteus::OverlayFS& overlay,
     }
 
     std::set<std::string> reserved_ptools;
+    for (const auto& bs : proteus::builtin_tool_specs("")) reserved_ptools.insert(bs.name);
+    for (const auto& cs : proteus::code_mode_tool_specs()) reserved_ptools.insert(cs.name);
+    reserved_ptools.insert("update_steps");
+    reserved_ptools.insert("subagent");
+    reserved_ptools.insert("mcp_read_resource");
     for (const auto& ps : hooks.plugin_tool_specs()) reserved_ptools.insert(ps.name);
     proteus::PromotedToolRegistry ptools;
     (void)ptools.reload(overlay, store, "", reserved_ptools, get_cwd_str());
@@ -466,7 +471,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      scope_lbl,
                      pt.version,
                      pt.expose.c_str(),
-                     pt.description.c_str());
+                     proteus::sanitize_terminal_preview(pt.description).c_str());
     }
 
     auto plugins = hooks.loaded_plugins();

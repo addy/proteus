@@ -297,6 +297,52 @@ std::string qjs_error_message_with_line(JSContext* ctx) {
     return msg.empty() ? "JavaScript/TypeScript syntax error" : msg;
 }
 
+constexpr size_t kMaxPromotedToolFileBytes = 192 * 1024;
+
+Result<std::string> read_bounded_tool_file(const std::string& path, bool check_fs_links) {
+    if (!check_fs_links) {
+        auto raw = OverlayFS::read_raw_file(path);
+        if (!raw.ok()) return raw;
+        if (raw.value->size() > kMaxPromotedToolFileBytes) {
+            return Result<std::string>::Err("Promoted tool file exceeds size limit");
+        }
+        return raw;
+    }
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return Result<std::string>::Err("Cannot open promoted tool file");
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return Result<std::string>::Err("Promoted tool is not a regular file");
+    }
+    if (st.st_size < 0 || static_cast<size_t>(st.st_size) > kMaxPromotedToolFileBytes) {
+        close(fd);
+        return Result<std::string>::Err("Promoted tool file exceeds size limit");
+    }
+    std::string data;
+    data.reserve(static_cast<size_t>(st.st_size));
+    char buf[8192];
+    while (true) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (data.size() + static_cast<size_t>(n) > kMaxPromotedToolFileBytes) {
+                close(fd);
+                return Result<std::string>::Err("Promoted tool file exceeds size limit");
+            }
+            data.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            return Result<std::string>::Err("Failed reading promoted tool file");
+        }
+    }
+    close(fd);
+    return Result<std::string>::Ok(std::move(data));
+}
+
 void scan_tools_layer(const std::string& layer_root,
                       Layer layer,
                       const std::set<std::string>& reserved_names,
@@ -343,7 +389,7 @@ void scan_tools_layer(const std::string& layer_root,
             if (real_full.empty() || !is_within_dir(real_full, real_tools)) continue;
         }
 
-        auto raw = OverlayFS::read_raw_file(full);
+        auto raw = read_bounded_tool_file(full, check_fs_links);
         if (!raw.ok()) continue;
 
         auto parsed = PromotedToolRegistry::parse_tool_file(*raw.value, full, layer);
@@ -381,6 +427,10 @@ Result<ToolPromoteScope> parse_tool_promote_scope(std::string_view sv) {
     if (s.empty() || s == "session") return Result<ToolPromoteScope>::Ok(ToolPromoteScope::Session);
     if (s == "project") return Result<ToolPromoteScope>::Ok(ToolPromoteScope::Project);
     if (s == "user") return Result<ToolPromoteScope>::Ok(ToolPromoteScope::User);
+    if (s == "zip") {
+        return Result<ToolPromoteScope>::Err(
+            "Bundled '/zip' promoted tools are read-only and cannot be modified or deleted");
+    }
     return Result<ToolPromoteScope>::Err(
         "Invalid promote scope '" + std::string(sv) + "' (expected session, project, or user)");
 }
@@ -839,7 +889,7 @@ Result<PromotedToolDef> PromotedToolRegistry::save_tool(const PromotedToolDef& i
                     "Promoted tool '" + out.name + "' already exists at " + file_path +
                     " (set overwrite: true to update)");
             }
-            auto raw = OverlayFS::read_raw_file(file_path);
+            auto raw = ptools::read_bounded_tool_file(file_path, /*check_fs_links=*/true);
             if (raw.ok()) {
                 auto prev = parse_tool_file(
                     *raw.value, file_path,
@@ -858,10 +908,9 @@ Result<PromotedToolDef> PromotedToolRegistry::save_tool(const PromotedToolDef& i
         if (resolved_target_out) *resolved_target_out = file_path;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        tools_[out.name] = out;
-    }
+    // Reload through canonical layer precedence (zip < user < project < session) so
+    // saving a lower-precedence scope never shadows a higher-precedence active tool.
+    (void)reload(overlay, store, session_id, reserved_names, workspace_dir);
     return Result<PromotedToolDef>::Ok(std::move(out));
 }
 
