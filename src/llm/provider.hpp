@@ -53,6 +53,30 @@ struct ToolResultMessage {
     bool is_error = false;
 };
 
+struct ImageAttachment {
+    std::string mime_type;    // e.g. "image/png", "image/jpeg", "image/webp", "image/gif"
+    std::string base64_data;  // Standard base64-encoded raw image bytes
+    std::string label;        // Display label (e.g. "Image #1" or filename)
+    size_t byte_size = 0;     // Original raw byte count
+};
+
+// Detects image MIME type from raw file magic bytes (PNG, JPEG, GIF, WebP); "" if unrecognized.
+std::string detect_image_mime(std::string_view raw_bytes);
+
+// Validates magic bytes & size (<= 20 MiB) and constructs a base64-encoded ImageAttachment.
+Result<ImageAttachment> make_image_attachment_from_bytes(std::string_view raw_bytes,
+                                                         std::string_view label = "");
+
+// Loads an image file from disk (handling quotes, file:// URIs, escaped spaces, and Windows paths).
+Result<ImageAttachment> load_image_attachment(std::string_view path);
+
+// If pasted text consists solely of one or more existing local image file paths (e.g. terminal drag-and-drop),
+// returns those resolved paths; otherwise returns an empty vector so normal text paste is unaffected.
+std::vector<std::string> extract_image_paths_from_paste(std::string_view pasted_text);
+
+// Formats a compact human-readable byte size like "142 KB" or "1.4 MB".
+std::string format_image_size(size_t bytes);
+
 struct Message {
     Role role = Role::User;
     std::string text;
@@ -62,6 +86,7 @@ struct Message {
     std::string thinking_signature;
     std::vector<std::string> reasoning_items_json;  // OpenAI Responses opaque reasoning items
     std::string reasoning_model;                    // Model that generated thinking/reasoning
+    std::vector<ImageAttachment> images;            // Multimodal user image attachments
 };
 
 struct CompletionRequest {

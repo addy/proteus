@@ -22,7 +22,7 @@
 namespace proteus::tui {
 
 struct TuiContext {
-    std::string version = "0.6.3";
+    std::string version = "0.6.4";
     AgentLoop* agent = nullptr;
     const HttpClient* http = nullptr;
     const OverlayFS* overlay = nullptr;
@@ -45,6 +45,7 @@ struct TranscriptItem {
     Kind kind = Kind::Notice;
     std::string text;
     std::string reasoning;
+    std::vector<std::string> image_labels;
     std::string tool_id;
     std::string tool_name;
     std::string tool_args;
@@ -99,8 +100,11 @@ public:
     // Runs the full interactive alternate-screen TUI until exit.
     int run();
 
-    // Sets an initial user prompt to auto-submit once TUI initializes (and MCPs connect).
+    // Sets an initial user prompt (and optional CLI --image attachments) for TUI launch.
     void set_initial_prompt(std::string prompt) { initial_prompt_ = std::move(prompt); }
+    void set_initial_images(std::vector<ImageAttachment> imgs) {
+        for (auto& img : imgs) attach_image(std::move(img));
+    }
 
     // Headless-testable rendering & event dispatch API.
     void render_frame(CellBuffer& buf, int cols, int rows);
@@ -109,7 +113,9 @@ public:
     // State inspection & test helpers.
     void sync_from_session();
     void add_notice(std::string text, bool is_error = false);
-    void add_user_item(std::string text);
+    void add_user_item(std::string text, std::vector<std::string> image_labels = {});
+    void attach_image(ImageAttachment img);
+    size_t pending_image_count() const { return pending_images_.size(); }
     void add_assistant_item(std::string text, std::string reasoning = "");
     void add_tool_item(std::string id, std::string name, std::string args, ToolExecutionResult res);
 
@@ -248,7 +254,7 @@ private:
     McpElicitationResponse request_elicitation_blocking(const McpElicitationRequest& req);
 
     // Worker lifecycle
-    void start_turn_worker(std::string prompt);
+    void start_turn_worker(std::string prompt, std::vector<ImageAttachment> images = {});
     void start_compact_worker(std::string focus);
     void start_mcp_auth_worker(std::string server_name);
     void join_worker();
@@ -276,6 +282,7 @@ private:
     bool handle_picker_dock_event(const InputEvent& ev);
     bool handle_bg_tray_event(const InputEvent& ev);
     bool handle_composer_event(const InputEvent& ev);
+    bool paste_from_clipboard();
     void submit_composer();
     void resolve_permission(UserApproval choice, std::string feedback = "");
     void resolve_elicitation(const std::string& action);
@@ -373,6 +380,8 @@ private:
     // Multi-line composer state
     std::string composer_;
     size_t cursor_ = 0;
+    std::vector<ImageAttachment> pending_images_;
+    size_t next_image_seq_ = 1;
     std::vector<std::string> history_;
     int history_idx_ = -1;
     std::vector<std::string> workspace_files_;
@@ -392,7 +401,11 @@ private:
     int session_selected_ = 0;
 
     // Message queueing while streaming
-    std::deque<std::string> queued_messages_;
+    struct QueuedPrompt {
+        std::string text;
+        std::vector<ImageAttachment> images;
+    };
+    std::deque<QueuedPrompt> queued_messages_;
     bool steer_requested_ = false;
 
     // Inline approval dock state (replaces centered permission modal)

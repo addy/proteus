@@ -16,10 +16,16 @@ extern "C" {
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
+
+extern char** environ;
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -1724,6 +1730,403 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
 
     maybe_flush_escape(got_stdin, woken);
     return woken;
+}
+
+namespace {
+
+bool clip_is_windows_host() {
+#ifdef __COSMOPOLITAN__
+    return IsWindows();
+#elif defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool clip_is_macos_host() {
+#ifdef __COSMOPOLITAN__
+    return IsXnu();
+#elif defined(__APPLE__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::string clip_temp_path(const char* ext) {
+    std::string dir = "/tmp";
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        if (const char* v = std::getenv(var); v && *v) {
+            dir = normalize_slashes(v);
+            while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+            break;
+        }
+    }
+    unsigned char raw[6]{};
+    if (getrandom(raw, sizeof(raw), 0) != static_cast<ssize_t>(sizeof(raw))) {
+        auto t = std::chrono::steady_clock::now().time_since_epoch().count();
+        std::memcpy(raw, &t, sizeof(raw));
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string suffix;
+    suffix.reserve(12);
+    for (unsigned char b : raw) {
+        suffix.push_back(kHex[b >> 4]);
+        suffix.push_back(kHex[b & 0x0F]);
+    }
+    return dir + "/proteus_clip_" + suffix + ext;
+}
+
+std::string clip_to_win_path(std::string_view p) {
+    std::string out(p);
+    if (out.size() >= 3 && out[0] == '/' &&
+        std::isalpha(static_cast<unsigned char>(out[1])) && out[2] == '/') {
+        out = std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(out[1])))) +
+              ":" + out.substr(2);
+    }
+    for (char& c : out) {
+        if (c == '/') c = '\\';
+    }
+    return out;
+}
+
+bool clip_read_file_capped(const std::string& path, std::string& out, size_t cap_bytes) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    if (static_cast<size_t>(st.st_size) > cap_bytes) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.assign(static_cast<size_t>(st.st_size), '\0');
+    size_t got = std::fread(out.data(), 1, out.size(), f);
+    std::fclose(f);
+    out.resize(got);
+    return !out.empty();
+}
+
+// Runs a short-lived clipboard helper binary via posix_spawnp with bounded wait.
+// Returns child exit code (>= 0), or -1 if spawn failed / timed out / signalled.
+int clip_run_helper(const std::vector<std::string>& args,
+                    int timeout_ms,
+                    std::string* stdout_out = nullptr,
+                    size_t stdout_cap = 20u * 1024u * 1024u) {
+    if (args.empty()) return -1;
+
+    int pipefd[2] = {-1, -1};
+    if (stdout_out) {
+        if (pipe(pipefd) != 0) return -1;
+        int fl = fcntl(pipefd[0], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+    }
+
+    int devnull = open("/dev/null", O_RDWR);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO);
+        if (!stdout_out) posix_spawn_file_actions_adddup2(&actions, devnull, STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&actions, devnull);
+    }
+    if (stdout_out) {
+        posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    }
+
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+
+    pid_t pid = -1;
+    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (devnull >= 0) close(devnull);
+    if (stdout_out) close(pipefd[1]);
+
+    if (rc != 0 || pid <= 0) {
+        if (stdout_out) close(pipefd[0]);
+        return -1;
+    }
+
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(100, timeout_ms));
+    int status = 0;
+    bool exited = false;
+    char buf[8192];
+
+    while (true) {
+        if (stdout_out && pipefd[0] >= 0) {
+            struct pollfd pfd {};
+            pfd.fd = pipefd[0];
+            pfd.events = POLLIN;
+            (void)poll(&pfd, 1, 20);
+            while (true) {
+                ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                if (n > 0) {
+                    size_t add = std::min(static_cast<size_t>(n),
+                                          stdout_cap > stdout_out->size()
+                                              ? (stdout_cap - stdout_out->size())
+                                              : 0u);
+                    if (add > 0) stdout_out->append(buf, add);
+                } else {
+                    break;
+                }
+            }
+        }
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            exited = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            break;
+        }
+        if (!stdout_out) usleep(15000);
+    }
+
+    if (stdout_out && pipefd[0] >= 0) {
+        while (true) {
+            ssize_t n = read(pipefd[0], buf, sizeof(buf));
+            if (n > 0) {
+                size_t add = std::min(static_cast<size_t>(n),
+                                      stdout_cap > stdout_out->size()
+                                          ? (stdout_cap - stdout_out->size())
+                                          : 0u);
+                if (add > 0) stdout_out->append(buf, add);
+            } else {
+                break;
+            }
+        }
+        close(pipefd[0]);
+    }
+
+    if (!exited) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+}  // namespace
+
+ClipboardReadResult read_os_clipboard(int timeout_ms) {
+    ClipboardReadResult res;
+    constexpr size_t kCap = 20u * 1024u * 1024u;
+
+    if (clip_is_windows_host()) {
+        std::string tmp_posix = clip_temp_path(".bin");
+        std::string tmp_win = clip_to_win_path(tmp_posix);
+        // Single-threaded apartment (.NET Clipboard API requires -STA).
+        // Exit codes: 0 = image written, 3 = empty, 4 = UTF-8 text written, 5 = error.
+        std::string ps =
+            "$ErrorActionPreference='Stop';"
+            "$p='" + tmp_win + "';"
+            "try {"
+            " Add-Type -AssemblyName System.Windows.Forms;"
+            " Add-Type -AssemblyName System.Drawing;"
+            " if ([System.Windows.Forms.Clipboard]::ContainsData('PNG')) {"
+            "  $ms=[System.Windows.Forms.Clipboard]::GetData('PNG');"
+            "  if ($ms -is [System.IO.MemoryStream]) {"
+            "   [System.IO.File]::WriteAllBytes($p,$ms.ToArray()); exit 0"
+            "  }"
+            " }"
+            " if ([System.Windows.Forms.Clipboard]::ContainsImage()) {"
+            "  $img=[System.Windows.Forms.Clipboard]::GetImage();"
+            "  if ($img -ne $null) {"
+            "   $img.Save($p,[System.Drawing.Imaging.ImageFormat]::Png); exit 0"
+            "  }"
+            " }"
+            " if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {"
+            "  $fl=[System.Windows.Forms.Clipboard]::GetFileDropList();"
+            "  foreach ($f in $fl) {"
+            "   if ($f -match '\\.(png|jpe?g|webp|gif)$' -and (Test-Path -LiteralPath $f)) {"
+            "    [System.IO.File]::Copy($f,$p,$true);"
+            "    [Console]::Out.Write([System.IO.Path]::GetFileName($f)); exit 0"
+            "   }"
+            "  }"
+            " }"
+            " if ([System.Windows.Forms.Clipboard]::ContainsText()) {"
+            "  $t=[System.Windows.Forms.Clipboard]::GetText();"
+            "  if ($t.Length -gt 0) {"
+            "   [System.IO.File]::WriteAllText($p,$t,(New-Object System.Text.UTF8Encoding $false)); exit 4"
+            "  }"
+            " }"
+            " exit 3"
+            "} catch { exit 5 }";
+
+        std::string out_label;
+        int code = clip_run_helper(
+            {"powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", ps},
+            timeout_ms, &out_label, 4096);
+        std::string bytes;
+        bool has_file = clip_read_file_capped(tmp_posix, bytes, kCap);
+        std::remove(tmp_posix.c_str());
+
+        if (code == 0 && has_file) {
+            res.kind = ClipboardKind::Image;
+            res.data = std::move(bytes);
+            res.label = trim(out_label);
+            return res;
+        }
+        if (code == 4 && has_file) {
+            res.kind = ClipboardKind::Text;
+            res.data = std::move(bytes);
+            return res;
+        }
+        if (code == 3) {
+            res.kind = ClipboardKind::Empty;
+            return res;
+        }
+        res.kind = ClipboardKind::Error;
+        res.error = "Unable to read Windows clipboard (use /image <path> or drag-and-drop)";
+        return res;
+    }
+
+    if (clip_is_macos_host()) {
+        std::string tmp_png = clip_temp_path(".png");
+        // 1. Fast path: pngpaste (if installed)
+        if (clip_run_helper({"pngpaste", tmp_png}, timeout_ms) == 0 &&
+            clip_read_file_capped(tmp_png, res.data, kCap)) {
+            std::remove(tmp_png.c_str());
+            res.kind = ClipboardKind::Image;
+            return res;
+        }
+        std::remove(tmp_png.c_str());
+
+        // 2. Built-in osascript (PNGf / JPEG / TIFF->sips / Finder image file)
+        std::string tmp_raw = clip_temp_path(".img");
+        std::string osa =
+            "try\n"
+            "  set d to the clipboard as «class PNGf»\n"
+            "  set f to open for access POSIX file \"" + tmp_png + "\" with write permission\n"
+            "  write d to f\n"
+            "  close access f\n"
+            "  return \"PNG\"\n"
+            "on error\n"
+            "  try\n"
+            "    set d to the clipboard as JPEG picture\n"
+            "    set f to open for access POSIX file \"" + tmp_raw + "\" with write permission\n"
+            "    write d to f\n"
+            "    close access f\n"
+            "    return \"RAW\"\n"
+            "  on error\n"
+            "    try\n"
+            "      set d to the clipboard as TIFF picture\n"
+            "      set f to open for access POSIX file \"" + tmp_raw + "\" with write permission\n"
+            "      write d to f\n"
+            "      close access f\n"
+            "      return \"TIFF\"\n"
+            "    on error\n"
+            "      try\n"
+            "        return \"FILE:\" & (POSIX path of (the clipboard as «class furl»))\n"
+            "      on error\n"
+            "        return \"NONE\"\n"
+            "      end try\n"
+            "    end try\n"
+            "  end try\n"
+            "end try";
+        std::string tag;
+        int orc = clip_run_helper({"osascript", "-e", osa}, timeout_ms, &tag, 4096);
+        tag = trim(tag);
+        if (orc == 0 && tag == "PNG" && clip_read_file_capped(tmp_png, res.data, kCap)) {
+            std::remove(tmp_png.c_str());
+            std::remove(tmp_raw.c_str());
+            res.kind = ClipboardKind::Image;
+            return res;
+        }
+        if (orc == 0 && tag == "RAW" && clip_read_file_capped(tmp_raw, res.data, kCap)) {
+            std::remove(tmp_png.c_str());
+            std::remove(tmp_raw.c_str());
+            res.kind = ClipboardKind::Image;
+            return res;
+        }
+        if (orc == 0 && tag == "TIFF") {
+            if (clip_run_helper({"sips", "-s", "format", "png", tmp_raw, "--out", tmp_png},
+                                timeout_ms) == 0 &&
+                clip_read_file_capped(tmp_png, res.data, kCap)) {
+                std::remove(tmp_png.c_str());
+                std::remove(tmp_raw.c_str());
+                res.kind = ClipboardKind::Image;
+                return res;
+            }
+        }
+        std::remove(tmp_png.c_str());
+        std::remove(tmp_raw.c_str());
+        if (orc == 0 && tag.starts_with("FILE:")) {
+            std::string fp = trim(tag.substr(5));
+            std::string lo = to_lower(fp);
+            if ((lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") ||
+                 lo.ends_with(".webp") || lo.ends_with(".gif")) &&
+                clip_read_file_capped(fp, res.data, kCap)) {
+                res.kind = ClipboardKind::Image;
+                size_t sl = fp.find_last_of('/');
+                res.label = (sl == std::string::npos) ? fp : fp.substr(sl + 1);
+                return res;
+            }
+        }
+
+        // 3. Fallback to plain text via pbpaste
+        std::string txt;
+        if (clip_run_helper({"pbpaste"}, timeout_ms, &txt, 1024u * 1024u) == 0 && !txt.empty()) {
+            res.kind = ClipboardKind::Text;
+            res.data = std::move(txt);
+            return res;
+        }
+        res.kind = ClipboardKind::Empty;
+        return res;
+    }
+
+    // Linux / BSD: Wayland (wl-paste) or X11 (xclip)
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    const char* display = std::getenv("DISPLAY");
+    if (wayland && *wayland) {
+        for (const char* mime : {"image/png", "image/jpeg", "image/webp", "image/gif"}) {
+            std::string bytes;
+            if (clip_run_helper({"wl-paste", "--no-newline", "--type", mime},
+                                timeout_ms, &bytes, kCap) == 0 &&
+                !bytes.empty()) {
+                res.kind = ClipboardKind::Image;
+                res.data = std::move(bytes);
+                return res;
+            }
+        }
+        std::string txt;
+        if (clip_run_helper({"wl-paste", "--no-newline"}, timeout_ms, &txt, 1024u * 1024u) == 0 &&
+            !txt.empty()) {
+            res.kind = ClipboardKind::Text;
+            res.data = std::move(txt);
+            return res;
+        }
+        res.kind = ClipboardKind::Empty;
+        return res;
+    }
+    if (display && *display) {
+        for (const char* mime : {"image/png", "image/jpeg", "image/webp", "image/gif"}) {
+            std::string bytes;
+            if (clip_run_helper({"xclip", "-selection", "clipboard", "-t", mime, "-o"},
+                                timeout_ms, &bytes, kCap) == 0 &&
+                !bytes.empty()) {
+                res.kind = ClipboardKind::Image;
+                res.data = std::move(bytes);
+                return res;
+            }
+        }
+        std::string txt;
+        if (clip_run_helper({"xclip", "-selection", "clipboard", "-o"},
+                            timeout_ms, &txt, 1024u * 1024u) == 0 &&
+            !txt.empty()) {
+            res.kind = ClipboardKind::Text;
+            res.data = std::move(txt);
+            return res;
+        }
+        res.kind = ClipboardKind::Empty;
+        return res;
+    }
+
+    res.kind = ClipboardKind::Error;
+    res.error = "No desktop clipboard available (use /image <path> or drag-and-drop)";
+    return res;
 }
 
 }  // namespace proteus::tui

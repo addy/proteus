@@ -145,7 +145,9 @@ public:
         McpClient::ElicitationHandler ui_prompt = nullptr);
 
     // Runs a full agentic turn (PrePrompt -> streaming LLM -> governed tools/Code Mode -> TurnEnd).
-    Result<TurnSummary> run_turn(const std::string& user_prompt, const AgentCallbacks& cbs);
+    Result<TurnSummary> run_turn(const std::string& user_prompt,
+                                 const AgentCallbacks& cbs,
+                                 std::vector<ImageAttachment> images = {});
 
     // Compacts older conversation turns, firing PreCompact hooks to preserve invariants.
     Result<CompactSummary> compact(const std::string& extra_instructions = "",

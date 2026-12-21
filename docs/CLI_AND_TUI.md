@@ -51,6 +51,7 @@
 | `--no-meter` | Disable context window usage meter |
 | `--verify`, `--finish-gate` | Enable finish-gate verification before completing a turn |
 | `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt |
+| `--image <path>` | Attach an image file (PNG/JPEG/WebP/GIF, up to 20 MB; repeatable) |
 | `-C, --cwd <dir>` | Change working directory before launching |
 | `--session <id>` / `--resume <id>` | Resume an existing SQLite session |
 | `--session-id <id>` | Start or resume a session with an explicit ID |
@@ -85,6 +86,7 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 - **Below-the-prompt background tray (`Ctrl+T`):** Summarizes active and recent background shells, async subagents, and reactive watchers.
 - **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
 - **Queue & steer while streaming:** Press `Enter` while a response streams to queue a follow-up, or `Ctrl+S` to interrupt and steer immediately.
+- **Image pasting & drag-and-drop:** Press `Ctrl+V` or `Alt+V` to paste a screenshot/image directly from the OS clipboard (Windows, macOS, Wayland/X11), drag-and-drop or paste a local image path, or use `/image <path>`. Attached images show as `[Image #1]` chips in the composer (`Backspace` on empty removes the last one) and encode natively for Anthropic, OpenAI Chat/Responses, Gemini, Bedrock, and Copilot.
 
 ### Keybindings
 
@@ -92,6 +94,8 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 |---|---|
 | `Enter` | Send prompt (or queue follow-up while streaming) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in multi-line composer |
+| `Ctrl+V` / `Alt+V` | Paste image (or text) from OS clipboard (`Alt+V` recommended in Windows Terminal) |
+| `Backspace` *(empty composer)* | Remove last attached image chip |
 | `Ctrl+S` *(while streaming)* | Interrupt current turn and steer with queued/typed prompt |
 | `↑` *(empty composer, queue active)* | Recall last queued message back into composer |
 | `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
@@ -115,6 +119,8 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/provider [name]` | Switch LLM provider |
 | `/effort [level]` | Set reasoning effort (`default`, `off`, `low`, `medium`, `high`, `max`) |
 | `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
+| `/paste` | Paste an image (or text) from the OS clipboard |
+| `/image <path\|clear>` | Attach a local image file (PNG/JPEG/WebP/GIF) or clear pending attachments |
 | `/tasks` *(alias `/bg`)* | Inspect background agents, shells & watchers |
 | `/steps` | Toggle or clear the above-the-prompt live step checklist |
 | `/compact` | Summarize older turns (fires `PreCompact` hooks) |

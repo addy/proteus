@@ -14,7 +14,7 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 |---|---|---|
 | `make fetch` | `third_party/`, `assets/certs/cacert.pem` | Fetch `cosmocc` and all vendored C dependencies |
 | `make -j8 dev` | `build/proteus-dev.com` | Fast single-arch host dev build with debug symbols |
-| `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**33 tests**) |
+| `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**34 tests**) |
 | `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~4.5 MB) |
 | `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.3–2.5 MB) |
 | `make install` | `~/.local/bin/proteus` | Install launcher (on macOS arm64, caches the Mach-O APE loader) |
@@ -46,7 +46,7 @@ Run the test suite on a native POSIX filesystem whenever possible:
 make test
 ```
 
-The 33-test suite in `tests/test_main.cpp` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4 & Copilot), caching/retries/reasoning replay, SQLite store, permission engine & read-only shell analyzer, built-in tools & parallel read/subagent worktrees, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE, Code Mode & TS stripper, dual hooks, `pack` roundtrip, feedback/read ledger/folding, background tracker/watchers/async subagents, live step tracker, and headless TUI frame rendering.
+The 34-test suite in `tests/test_main.cpp` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine & read-only shell analyzer, built-in tools & parallel read/subagent worktrees, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE, Code Mode & TS stripper, dual hooks, `pack` roundtrip, feedback/read ledger/folding, background tracker/watchers/async subagents, live step tracker, image pasting, and headless TUI frame rendering.
 
 Note: `make test` automatically builds `build/proteus-dev.com` first so `pack_subcommand_roundtrip` has a real APE binary to repack.
 

@@ -1,13 +1,263 @@
 #include "llm/provider.hpp"
 
 #include "core/json_compact.hpp"
+#include "mcp/oauth.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <poll.h>
+#include <sys/stat.h>
+
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
 
 namespace proteus {
+
+namespace {
+
+constexpr size_t kMaxImageAttachmentBytes = 20u * 1024u * 1024u;
+
+bool prov_is_windows_host() {
+#ifdef __COSMOPOLITAN__
+    return IsWindows();
+#elif defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::string prov_normalize_image_path(std::string_view raw) {
+    std::string s = trim(raw);
+    if (s.size() >= 2 &&
+        ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+        s = s.substr(1, s.size() - 2);
+    }
+    if (s.starts_with("file://")) {
+        s.erase(0, 7);
+        // Handle file:///C:/... on Windows
+        if (s.size() >= 3 && s[0] == '/' &&
+            std::isalpha(static_cast<unsigned char>(s[1])) && s[2] == ':') {
+            s.erase(0, 1);
+        }
+        // Minimal %20 decoding for common URI-encoded paths
+        std::string dec;
+        dec.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size() &&
+                std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+                std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+                auto hx = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                    return 10 + (c - 'A');
+                };
+                dec.push_back(static_cast<char>((hx(s[i + 1]) << 4) | hx(s[i + 2])));
+                i += 2;
+            } else {
+                dec.push_back(s[i]);
+            }
+        }
+        s = std::move(dec);
+    }
+    // Unescape POSIX shell-escaped spaces/chars when dragged into macOS/Linux terminals
+    if (!prov_is_windows_host()) {
+        std::string unesc;
+        unesc.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\\' && i + 1 < s.size() &&
+                (s[i + 1] == ' ' || s[i + 1] == '(' || s[i + 1] == ')' ||
+                 s[i + 1] == '\'' || s[i + 1] == '"' || s[i + 1] == '&')) {
+                unesc.push_back(s[++i]);
+            } else {
+                unesc.push_back(s[i]);
+            }
+        }
+        s = std::move(unesc);
+    }
+    // Expand leading ~/
+    if (s.starts_with("~/") || s.starts_with("~\\")) {
+        const char* home = std::getenv("HOME");
+        if (!home || !*home) home = std::getenv("USERPROFILE");
+        if (home && *home) {
+            s = std::string(home) + s.substr(1);
+        }
+    }
+    // Convert Windows drive paths (C:\... or C:/...) to Cosmopolitan /C/... paths on Windows
+    if (prov_is_windows_host()) {
+        for (char& c : s) {
+            if (c == '\\') c = '/';
+        }
+        if (s.size() >= 3 && std::isalpha(static_cast<unsigned char>(s[0])) &&
+            s[1] == ':' && s[2] == '/') {
+            char drv = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+            s = std::string("/") + drv + s.substr(2);
+        }
+    }
+    return s;
+}
+
+bool prov_has_image_ext(std::string_view p) {
+    std::string lo = to_lower(p);
+    return lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") ||
+           lo.ends_with(".webp") || lo.ends_with(".gif");
+}
+
+std::string prov_basename(std::string_view p) {
+    size_t sl = p.find_last_of("/\\");
+    return (sl == std::string_view::npos) ? std::string(p) : std::string(p.substr(sl + 1));
+}
+
+}  // namespace
+
+std::string detect_image_mime(std::string_view raw_bytes) {
+    if (raw_bytes.size() >= 8 &&
+        static_cast<unsigned char>(raw_bytes[0]) == 0x89 &&
+        raw_bytes[1] == 'P' && raw_bytes[2] == 'N' && raw_bytes[3] == 'G' &&
+        static_cast<unsigned char>(raw_bytes[4]) == 0x0D &&
+        static_cast<unsigned char>(raw_bytes[5]) == 0x0A &&
+        static_cast<unsigned char>(raw_bytes[6]) == 0x1A &&
+        static_cast<unsigned char>(raw_bytes[7]) == 0x0A) {
+        return "image/png";
+    }
+    if (raw_bytes.size() >= 3 &&
+        static_cast<unsigned char>(raw_bytes[0]) == 0xFF &&
+        static_cast<unsigned char>(raw_bytes[1]) == 0xD8 &&
+        static_cast<unsigned char>(raw_bytes[2]) == 0xFF) {
+        return "image/jpeg";
+    }
+    if (raw_bytes.size() >= 6 &&
+        (raw_bytes.substr(0, 6) == "GIF87a" || raw_bytes.substr(0, 6) == "GIF89a")) {
+        return "image/gif";
+    }
+    if (raw_bytes.size() >= 12 &&
+        raw_bytes.substr(0, 4) == "RIFF" && raw_bytes.substr(8, 4) == "WEBP") {
+        return "image/webp";
+    }
+    return "";
+}
+
+std::string format_image_size(size_t bytes) {
+    char buf[32];
+    if (bytes >= 1024u * 1024u) {
+        size_t tenths = (bytes * 10u) / (1024u * 1024u);
+        std::snprintf(buf, sizeof(buf), "%zu.%zu MB", tenths / 10u, tenths % 10u);
+    } else if (bytes >= 1024u) {
+        std::snprintf(buf, sizeof(buf), "%zu KB", (bytes + 512u) / 1024u);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%zu B", bytes);
+    }
+    return std::string(buf);
+}
+
+Result<ImageAttachment> make_image_attachment_from_bytes(std::string_view raw_bytes,
+                                                         std::string_view label) {
+    if (raw_bytes.empty()) {
+        return Result<ImageAttachment>::Err("Image data is empty");
+    }
+    if (raw_bytes.size() > kMaxImageAttachmentBytes) {
+        return Result<ImageAttachment>::Err(
+            "Image exceeds 20 MB limit (" + format_image_size(raw_bytes.size()) + ")");
+    }
+    std::string mime = detect_image_mime(raw_bytes);
+    if (mime.empty()) {
+        return Result<ImageAttachment>::Err(
+            "Unsupported image format (supported: PNG, JPEG, WebP, GIF)");
+    }
+    ImageAttachment out;
+    out.mime_type = std::move(mime);
+    out.base64_data = base64_encode(
+        reinterpret_cast<const unsigned char*>(raw_bytes.data()), raw_bytes.size());
+    out.label = std::string(label);
+    out.byte_size = raw_bytes.size();
+    return Result<ImageAttachment>::Ok(std::move(out));
+}
+
+Result<ImageAttachment> load_image_attachment(std::string_view path) {
+    std::string norm = prov_normalize_image_path(path);
+    if (norm.empty()) {
+        return Result<ImageAttachment>::Err("Empty image path");
+    }
+    struct stat st {};
+    if (stat(norm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return Result<ImageAttachment>::Err("Image file not found: " + std::string(path));
+    }
+    if (st.st_size <= 0) {
+        return Result<ImageAttachment>::Err("Image file is empty: " + std::string(path));
+    }
+    if (static_cast<size_t>(st.st_size) > kMaxImageAttachmentBytes) {
+        return Result<ImageAttachment>::Err(
+            "Image exceeds 20 MB limit (" + format_image_size(static_cast<size_t>(st.st_size)) + ")");
+    }
+    FILE* f = std::fopen(norm.c_str(), "rb");
+    if (!f) {
+        return Result<ImageAttachment>::Err("Cannot open image file: " + std::string(path));
+    }
+    std::string raw(static_cast<size_t>(st.st_size), '\0');
+    size_t got = std::fread(raw.data(), 1, raw.size(), f);
+    std::fclose(f);
+    raw.resize(got);
+    return make_image_attachment_from_bytes(raw, prov_basename(norm));
+}
+
+std::vector<std::string> extract_image_paths_from_paste(std::string_view pasted_text) {
+    std::string s = trim(pasted_text);
+    if (s.empty() || s.size() > 4096) return {};
+
+    // First try treating the entire pasted string as a single path (handles unquoted Windows paths with spaces).
+    auto try_one = [](std::string_view cand, std::string& resolved) -> bool {
+        std::string norm = prov_normalize_image_path(cand);
+        if (norm.empty() || !prov_has_image_ext(norm)) return false;
+        struct stat st {};
+        if (stat(norm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        resolved = std::move(norm);
+        return true;
+    };
+
+    std::string single;
+    if (try_one(s, single)) {
+        return {std::move(single)};
+    }
+
+    // Otherwise split into shell-style tokens (supporting quoted paths and backslash-escaped spaces).
+    std::vector<std::string> tokens;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size()) break;
+        std::string tok;
+        char quote = 0;
+        if (s[i] == '"' || s[i] == '\'') {
+            quote = s[i++];
+            while (i < s.size() && s[i] != quote) tok.push_back(s[i++]);
+            if (i < s.size() && s[i] == quote) ++i;
+        } else {
+            while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) {
+                if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == ' ' && !prov_is_windows_host()) {
+                    tok.push_back(' ');
+                    i += 2;
+                } else {
+                    tok.push_back(s[i++]);
+                }
+            }
+        }
+        if (!tok.empty()) tokens.push_back(std::move(tok));
+    }
+    if (tokens.empty()) return {};
+
+    std::vector<std::string> resolved;
+    resolved.reserve(tokens.size());
+    for (const auto& t : tokens) {
+        std::string r;
+        if (!try_one(t, r)) return {};  // All tokens must be real image files; never hijack normal text!
+        resolved.push_back(std::move(r));
+    }
+    return resolved;
+}
 
 std::string canonical_provider_name(std::string_view name) {
     std::string n = to_lower(trim(name));
@@ -414,7 +664,32 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 } else {
                     yyjson_mut_obj_add_str(doc, obj, "role",
                                            m.role == Role::Assistant ? "assistant" : "user");
-                    if (mark_cache) {
+                    if (m.role == Role::User && !m.images.empty()) {
+                        yyjson_mut_val* content = yyjson_mut_arr(doc);
+                        yyjson_mut_val* last_blk = nullptr;
+                        for (const auto& img : m.images) {
+                            yyjson_mut_val* ib = yyjson_mut_obj(doc);
+                            yyjson_mut_obj_add_str(doc, ib, "type", "image");
+                            yyjson_mut_val* src = yyjson_mut_obj(doc);
+                            yyjson_mut_obj_add_str(doc, src, "type", "base64");
+                            yyjson_mut_obj_add_str(doc, src, "media_type", img.mime_type.c_str());
+                            yyjson_mut_obj_add_str(doc, src, "data", img.base64_data.c_str());
+                            yyjson_mut_obj_add_val(doc, ib, "source", src);
+                            yyjson_mut_arr_append(content, ib);
+                            last_blk = ib;
+                        }
+                        const char* txt = m.text.empty() ? "See attached image(s)." : m.text.c_str();
+                        yyjson_mut_val* tb = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, tb, "type", "text");
+                        yyjson_mut_obj_add_str(doc, tb, "text", txt);
+                        yyjson_mut_arr_append(content, tb);
+                        last_blk = tb;
+                        if (mark_cache && last_blk) {
+                            yyjson_mut_obj_add_val(doc, last_blk, "cache_control",
+                                                   make_ephemeral_cache_control(doc));
+                        }
+                        yyjson_mut_obj_add_val(doc, obj, "content", content);
+                    } else if (mark_cache) {
                         yyjson_mut_val* content = yyjson_mut_arr(doc);
                         yyjson_mut_val* tb = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, tb, "type", "text");
@@ -499,7 +774,26 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_val* obj = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_str(doc, obj, "role",
                                            m.role == Role::Assistant ? "assistant" : "user");
-                    if (!m.text.empty() || m.tool_calls.empty()) {
+                    if (m.role == Role::User && !m.images.empty()) {
+                        yyjson_mut_val* parts = yyjson_mut_arr(doc);
+                        for (const auto& img : m.images) {
+                            yyjson_mut_val* ip = yyjson_mut_obj(doc);
+                            yyjson_mut_obj_add_str(doc, ip, "type", "image_url");
+                            yyjson_mut_val* iu = yyjson_mut_obj(doc);
+                            std::string data_url =
+                                "data:" + img.mime_type + ";base64," + img.base64_data;
+                            yyjson_mut_obj_add_strcpy(doc, iu, "url", data_url.c_str());
+                            yyjson_mut_obj_add_val(doc, ip, "image_url", iu);
+                            yyjson_mut_arr_append(parts, ip);
+                        }
+                        yyjson_mut_val* tp = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, tp, "type", "text");
+                        yyjson_mut_obj_add_str(
+                            doc, tp, "text",
+                            m.text.empty() ? "See attached image(s)." : m.text.c_str());
+                        yyjson_mut_arr_append(parts, tp);
+                        yyjson_mut_obj_add_val(doc, obj, "content", parts);
+                    } else if (!m.text.empty() || m.tool_calls.empty()) {
                         yyjson_mut_obj_add_str(doc, obj, "content", m.text.c_str());
                     } else {
                         yyjson_mut_obj_add_null(doc, obj, "content");
@@ -614,7 +908,27 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                             }
                         }
                     }
-                    if (!m.text.empty() || m.tool_calls.empty()) {
+                    if (m.role == Role::User && !m.images.empty()) {
+                        yyjson_mut_val* obj = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, obj, "role", "user");
+                        yyjson_mut_val* content = yyjson_mut_arr(doc);
+                        for (const auto& img : m.images) {
+                            yyjson_mut_val* ip = yyjson_mut_obj(doc);
+                            yyjson_mut_obj_add_str(doc, ip, "type", "input_image");
+                            std::string data_url =
+                                "data:" + img.mime_type + ";base64," + img.base64_data;
+                            yyjson_mut_obj_add_strcpy(doc, ip, "image_url", data_url.c_str());
+                            yyjson_mut_arr_append(content, ip);
+                        }
+                        yyjson_mut_val* tp = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, tp, "type", "input_text");
+                        yyjson_mut_obj_add_str(
+                            doc, tp, "text",
+                            m.text.empty() ? "See attached image(s)." : m.text.c_str());
+                        yyjson_mut_arr_append(content, tp);
+                        yyjson_mut_obj_add_val(doc, obj, "content", content);
+                        yyjson_mut_arr_append(input, obj);
+                    } else if (!m.text.empty() || m.tool_calls.empty()) {
                         yyjson_mut_val* obj = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, obj, "role",
                                                m.role == Role::Assistant ? "assistant" : "user");
@@ -747,9 +1061,22 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     const char* role_cstr = (m.role == Role::Assistant) ? "model" : "user";
                     yyjson_mut_val* parts = get_parts_for_role(role_cstr);
                     bool same_model = m.reasoning_model.empty() || m.reasoning_model == req.model;
+                    if (m.role == Role::User && !m.images.empty()) {
+                        for (const auto& img : m.images) {
+                            yyjson_mut_val* ip = yyjson_mut_obj(doc);
+                            yyjson_mut_val* idata = yyjson_mut_obj(doc);
+                            yyjson_mut_obj_add_str(doc, idata, "mimeType", img.mime_type.c_str());
+                            yyjson_mut_obj_add_str(doc, idata, "data", img.base64_data.c_str());
+                            yyjson_mut_obj_add_val(doc, ip, "inlineData", idata);
+                            yyjson_mut_arr_append(parts, ip);
+                        }
+                    }
                     if (!m.text.empty() || m.tool_calls.empty()) {
                         yyjson_mut_val* p = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, p, "text", m.text.c_str());
+                        const char* txt = (m.role == Role::User && !m.images.empty() && m.text.empty())
+                                              ? "See attached image(s)."
+                                              : m.text.c_str();
+                        yyjson_mut_obj_add_str(doc, p, "text", txt);
                         if (m.role == Role::Assistant && m.tool_calls.empty() &&
                             same_model && !m.thinking_signature.empty()) {
                             yyjson_mut_obj_add_str(doc, p, "thoughtSignature",

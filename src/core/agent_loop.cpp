@@ -388,6 +388,18 @@ std::string serialize_message_json(const Message& msg) {
         }
         yyjson_mut_obj_add_val(doc, root, "tool_results", trs);
     }
+    if (!msg.images.empty()) {
+        yyjson_mut_val* imgs = yyjson_mut_arr(doc);
+        for (const auto& img : msg.images) {
+            yyjson_mut_val* o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "mime_type", img.mime_type.c_str());
+            yyjson_mut_obj_add_str(doc, o, "base64_data", img.base64_data.c_str());
+            if (!img.label.empty()) yyjson_mut_obj_add_str(doc, o, "label", img.label.c_str());
+            yyjson_mut_obj_add_uint(doc, o, "byte_size", static_cast<uint64_t>(img.byte_size));
+            yyjson_mut_arr_append(imgs, o);
+        }
+        yyjson_mut_obj_add_val(doc, root, "images", imgs);
+    }
 
     std::string out = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
@@ -437,6 +449,20 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
             tr.content = j_str(item, "content");
             tr.is_error = j_bool(item, "is_error");
             msg.tool_results.push_back(std::move(tr));
+        }
+    }
+    if (yyjson_val* imgs = yyjson_obj_get(root, "images"); yyjson_is_arr(imgs)) {
+        size_t i = 0, max = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(imgs, i, max, item) {
+            ImageAttachment img;
+            img.mime_type = j_str(item, "mime_type");
+            img.base64_data = j_str(item, "base64_data");
+            img.label = j_str(item, "label");
+            img.byte_size = static_cast<size_t>(j_i64(item, "byte_size", 0));
+            if (!img.mime_type.empty() && !img.base64_data.empty()) {
+                msg.images.push_back(std::move(img));
+            }
         }
     }
 
@@ -1514,6 +1540,9 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     for (size_t i = 0; i < split; ++i) {
         const auto& m = messages_[i];
         full_transcript += "[" + role_to_str(m.role) + "] ";
+        if (!m.images.empty()) {
+            full_transcript += "[" + std::to_string(m.images.size()) + " attached image(s)] ";
+        }
         if (!m.text.empty()) full_transcript += m.text;
         for (const auto& tc : m.tool_calls) full_transcript += " (tool:" + tc.name + ")";
         for (const auto& tr : m.tool_results) {
@@ -1619,7 +1648,9 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
     return Result<CompactSummary>::Ok(std::move(out));
 }
 
-Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const AgentCallbacks& cbs) {
+Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
+                                        const AgentCallbacks& cbs,
+                                        std::vector<ImageAttachment> images) {
     if (session_id_.empty()) {
         auto st = init_session();
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message);
@@ -1681,11 +1712,16 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt, const Ag
     Message user_msg;
     user_msg.role = Role::User;
     user_msg.text = effective_prompt;
+    user_msg.images = std::move(images);
     messages_.push_back(user_msg);
     persist_message(user_msg);
 
     if (store_ && store_->is_open() && messages_.size() == 1) {
-        std::string title = effective_prompt.size() > 72 ? effective_prompt.substr(0, 72) : effective_prompt;
+        std::string title_src = effective_prompt;
+        if (title_src.empty() && !user_msg.images.empty()) {
+            title_src = "[Image] " + (user_msg.images[0].label.empty() ? "attachment" : user_msg.images[0].label);
+        }
+        std::string title = title_src.size() > 72 ? title_src.substr(0, 72) : title_src;
         (void)store_->update_session_title(session_id_, title);
     }
 

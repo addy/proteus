@@ -60,7 +60,7 @@ new_handler set_new_handler(new_handler) noexcept { return nullptr; }
 
 namespace {
 
-constexpr const char* kVersion = "0.6.3";
+constexpr const char* kVersion = "0.6.4";
 
 std::string get_cwd_str() {
     char buf[4096]{};
@@ -118,6 +118,7 @@ void print_usage() {
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
         "  -i, --initial-prompt <p>   Launch interactive TUI and auto-submit an initial prompt\n"
+        "  --image <path>             Attach an image file (PNG/JPEG/WebP/GIF; repeatable)\n"
         "  -C, --cwd <dir>            Change working directory before launching\n"
         "  --session <id>             Resume an existing SQLite session (alias: --resume)\n"
         "  --session-id <id>          Start or resume a SQLite session with an explicit ID\n"
@@ -726,6 +727,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> cli_headers;
     std::string system_arg;
     std::vector<std::string> append_system_files;
+    std::vector<std::string> cli_image_paths;
     std::vector<std::string> hooks_config_paths;
     std::vector<std::string> disabled_tools;
     std::string ca_override;
@@ -771,6 +773,8 @@ int main(int argc, char** argv) {
             prompt = need_val(i, "--print");
         } else if (arg == "-i" || arg == "--initial-prompt") {
             initial_prompt = need_val(i, "--initial-prompt");
+        } else if (arg == "--image") {
+            cli_image_paths.push_back(need_val(i, "--image"));
         } else if (arg == "-C" || arg == "--cwd") {
             cwd_arg = need_val(i, "--cwd");
         } else if (arg == "--chat") {
@@ -1202,6 +1206,19 @@ int main(int argc, char** argv) {
         tctx.hooks = &hooks;
 
         proteus::tui::TuiApp app(tctx);
+        if (!cli_image_paths.empty()) {
+            std::vector<proteus::ImageAttachment> init_imgs;
+            for (const auto& ip : cli_image_paths) {
+                auto img = proteus::load_image_attachment(ip);
+                if (!img.ok()) {
+                    std::fprintf(stderr, "Error loading --image %s: %s\n",
+                                 ip.c_str(), img.error->message.c_str());
+                    return 2;
+                }
+                init_imgs.push_back(std::move(*img.value));
+            }
+            app.set_initial_images(std::move(init_imgs));
+        }
         if (!initial_prompt.empty()) {
             app.set_initial_prompt(std::move(initial_prompt));
         }
@@ -1246,11 +1263,21 @@ int main(int argc, char** argv) {
 
     if (has_print) {
         if (prompt == "-") prompt = proteus::trim(read_stdin_all());
-        if (prompt.empty()) {
+        std::vector<proteus::ImageAttachment> cli_images;
+        for (const auto& ip : cli_image_paths) {
+            auto img = proteus::load_image_attachment(ip);
+            if (!img.ok()) {
+                std::fprintf(stderr, "Error loading --image %s: %s\n",
+                             ip.c_str(), img.error->message.c_str());
+                return 2;
+            }
+            cli_images.push_back(std::move(*img.value));
+        }
+        if (prompt.empty() && cli_images.empty()) {
             std::fprintf(stderr, "Error: prompt is empty\n");
             return 2;
         }
-        auto res = agent.run_turn(prompt, make_callbacks());
+        auto res = agent.run_turn(prompt, make_callbacks(), std::move(cli_images));
         if (!res.ok()) {
             std::fprintf(stderr, "\nError: %s\n", res.error->message.c_str());
             return 1;

@@ -331,6 +331,14 @@ void TuiApp::sync_from_session() {
             TranscriptItem it;
             it.kind = TranscriptItem::Kind::User;
             it.text = msg.text;
+            for (size_t ii = 0; ii < msg.images.size(); ++ii) {
+                const auto& img = msg.images[ii];
+                std::string lbl = img.label.empty()
+                                      ? ("Image #" + std::to_string(ii + 1))
+                                      : img.label;
+                if (img.byte_size > 0) lbl += " · " + format_image_size(img.byte_size);
+                it.image_labels.push_back("[" + lbl + "]");
+            }
             items_.push_back(std::move(it));
         } else if (msg.role == Role::Assistant) {
             if (!msg.text.empty()) {
@@ -384,13 +392,71 @@ void TuiApp::add_notice(std::string text, bool is_error) {
     if (follow_tail_) scroll_offset_ = 0;
 }
 
-void TuiApp::add_user_item(std::string text) {
+void TuiApp::add_user_item(std::string text, std::vector<std::string> image_labels) {
     TranscriptItem it;
     it.kind = TranscriptItem::Kind::User;
     it.text = std::move(text);
+    it.image_labels = std::move(image_labels);
     items_.push_back(std::move(it));
     follow_tail_ = true;
     scroll_offset_ = 0;
+}
+
+void TuiApp::attach_image(ImageAttachment img) {
+    size_t seq = next_image_seq_++;
+    if (img.label.empty()) {
+        img.label = "Image #" + std::to_string(seq);
+    } else if (!img.label.starts_with("Image #")) {
+        img.label = "Image #" + std::to_string(seq) + " · " + img.label;
+    }
+    std::string note = "Attached [" + img.label + " · " + format_image_size(img.byte_size) + "]";
+    pending_images_.push_back(std::move(img));
+    transient_status_ = std::move(note);
+}
+
+bool TuiApp::paste_from_clipboard() {
+    auto clip = read_os_clipboard(5000);
+    if (clip.kind == ClipboardKind::Image) {
+        auto img = make_image_attachment_from_bytes(clip.data, clip.label);
+        if (!img.ok()) {
+            add_notice(img.error->message, true);
+            return true;
+        }
+        attach_image(std::move(*img.value));
+        return true;
+    }
+    if (clip.kind == ClipboardKind::Text) {
+        auto img_paths = extract_image_paths_from_paste(clip.data);
+        if (!img_paths.empty()) {
+            for (const auto& p : img_paths) {
+                auto img = load_image_attachment(p);
+                if (img.ok()) attach_image(std::move(*img.value));
+                else add_notice(img.error->message, true);
+            }
+            return true;
+        }
+        // Normalize CRLF -> LF and insert clipboard text into composer
+        std::string norm;
+        norm.reserve(clip.data.size());
+        for (size_t i = 0; i < clip.data.size(); ++i) {
+            if (clip.data[i] == '\r') {
+                norm.push_back('\n');
+                if (i + 1 < clip.data.size() && clip.data[i + 1] == '\n') ++i;
+            } else {
+                norm.push_back(clip.data[i]);
+            }
+        }
+        composer_.insert(cursor_, norm);
+        cursor_ += norm.size();
+        update_autocomplete();
+        return true;
+    }
+    if (clip.kind == ClipboardKind::Empty) {
+        transient_status_ = "Clipboard is empty";
+        return true;
+    }
+    add_notice(clip.error.empty() ? "No image in clipboard." : clip.error, true);
+    return true;
 }
 
 void TuiApp::add_assistant_item(std::string text, std::string reasoning) {
@@ -519,7 +585,9 @@ int TuiApp::run() {
         } else {
             std::string p = std::move(initial_prompt_);
             initial_prompt_.clear();
-            start_turn_worker(std::move(p));
+            std::vector<ImageAttachment> init_imgs = std::move(pending_images_);
+            pending_images_.clear();
+            start_turn_worker(std::move(p), std::move(init_imgs));
         }
     } else {
         term_.set_program_status("idle");
@@ -568,7 +636,9 @@ int TuiApp::run() {
                 initial_prompt_waiting_mcp_ = false;
                 std::string p = std::move(initial_prompt_);
                 initial_prompt_.clear();
-                start_turn_worker(std::move(p));
+                std::vector<ImageAttachment> init_imgs = std::move(pending_images_);
+                pending_images_.clear();
+                start_turn_worker(std::move(p), std::move(init_imgs));
                 dirty_frame_ = true;
             }
         }
@@ -798,16 +868,21 @@ void TuiApp::join_models_worker() {
 void TuiApp::launch_next_queued_turn() {
     if (queued_messages_.empty() || !ctx_.agent) return;
     std::string combined;
+    std::vector<ImageAttachment> combined_imgs;
     while (!queued_messages_.empty()) {
-        if (!combined.empty()) combined += "\n\n";
-        combined += std::move(queued_messages_.front());
+        auto q = std::move(queued_messages_.front());
         queued_messages_.pop_front();
+        if (!q.text.empty()) {
+            if (!combined.empty()) combined += "\n\n";
+            combined += std::move(q.text);
+        }
+        for (auto& img : q.images) combined_imgs.push_back(std::move(img));
     }
     steer_requested_ = false;
-    start_turn_worker(std::move(combined));
+    start_turn_worker(std::move(combined), std::move(combined_imgs));
 }
 
-void TuiApp::start_turn_worker(std::string prompt) {
+void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> images) {
     if (busy_.load() || !ctx_.agent) return;
     join_worker();
     cancel_requested_.store(false);
@@ -836,13 +911,21 @@ void TuiApp::start_turn_worker(std::string prompt) {
     }
     if (term_.active()) term_.set_program_status("working");
 
-    add_user_item(prompt);
+    std::vector<std::string> img_labels;
+    img_labels.reserve(images.size());
+    for (size_t ii = 0; ii < images.size(); ++ii) {
+        const auto& img = images[ii];
+        std::string lbl = img.label.empty() ? ("Image #" + std::to_string(ii + 1)) : img.label;
+        if (img.byte_size > 0) lbl += " · " + format_image_size(img.byte_size);
+        img_labels.push_back("[" + lbl + "]");
+    }
+    add_user_item(prompt, std::move(img_labels));
     TranscriptItem asst;
     asst.kind = TranscriptItem::Kind::Assistant;
     asst.running = true;
     items_.push_back(std::move(asst));
 
-    worker_ = std::thread([this, p = std::move(prompt)]() {
+    worker_ = std::thread([this, p = std::move(prompt), imgs = std::move(images)]() mutable {
         AgentCallbacks cbs;
         cbs.should_cancel = [this]() { return cancel_requested_.load(); };
         cbs.on_text_delta = [this](std::string_view d) {
@@ -877,7 +960,7 @@ void TuiApp::start_turn_worker(std::string prompt) {
             push_ui_event(std::move(ev));
         };
 
-        auto res = ctx_.agent->run_turn(p, cbs);
+        auto res = ctx_.agent->run_turn(p, cbs, std::move(imgs));
         if (res.ok()) {
             UiEvent ev;
             ev.kind = UiEvent::Kind::TurnDone;
@@ -1196,9 +1279,13 @@ void TuiApp::drain_ui_events() {
                     if (!queued_messages_.empty() && composer_.empty()) {
                         std::string restored;
                         while (!queued_messages_.empty()) {
-                            if (!restored.empty()) restored += "\n\n";
-                            restored += std::move(queued_messages_.front());
+                            auto q = std::move(queued_messages_.front());
                             queued_messages_.pop_front();
+                            if (!q.text.empty()) {
+                                if (!restored.empty()) restored += "\n\n";
+                                restored += std::move(q.text);
+                            }
+                            for (auto& img : q.images) pending_images_.push_back(std::move(img));
                         }
                         composer_ = std::move(restored);
                         cursor_ = composer_.size();
@@ -1744,6 +1831,8 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/provider", "built-in", "Switch LLM provider (copilot, bedrock-mantle, anthropic, openai, gemini)"},
         {"/effort",   "built-in", "Set reasoning effort (default, off, low, medium, high, max)"},
         {"/mode",     "built-in", "Switch approval mode (auto, ask, yolo)"},
+        {"/paste",    "built-in", "Paste image from OS clipboard (Ctrl+V / Alt+V)"},
+        {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
         {"/compact",  "built-in", "Summarize older turns (fires PreCompact hooks)"},
         {"/sessions", "built-in", "Resume or switch SQLite session"},
         {"/new",      "built-in", "Start a brand-new SQLite session"},
@@ -1854,6 +1943,29 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             ctx_.permissions->set_mode(*parsed.value);
             add_notice("Approval mode set to " + std::string(approval_mode_name(*parsed.value)));
         }
+        return;
+    }
+    if (name == "/paste") {
+        (void)paste_from_clipboard();
+        return;
+    }
+    if (name == "/image" || name == "/img") {
+        if (arg.empty()) {
+            add_notice("Usage: /image <path>  (or /image clear, or press Ctrl+V / Alt+V / drag-and-drop)");
+            return;
+        }
+        if (arg == "clear") {
+            size_t n = pending_images_.size();
+            pending_images_.clear();
+            add_notice("Cleared " + std::to_string(n) + " pending image attachment(s).");
+            return;
+        }
+        auto img = load_image_attachment(arg);
+        if (!img.ok()) {
+            add_notice(img.error->message, true);
+            return;
+        }
+        attach_image(std::move(*img.value));
         return;
     }
     if (name == "/sidebar") {
@@ -2395,8 +2507,9 @@ bool TuiApp::handle_event(const InputEvent& ev) {
             }
             if (ev.text == "s" && busy_.load()) {
                 std::string draft = trim(composer_);
-                if (!draft.empty()) {
-                    queued_messages_.push_back(std::move(draft));
+                if (!draft.empty() || !pending_images_.empty()) {
+                    queued_messages_.push_back(QueuedPrompt{std::move(draft), std::move(pending_images_)});
+                    pending_images_.clear();
                     composer_.clear();
                     cursor_ = 0;
                     ac_open_ = false;
@@ -2820,6 +2933,16 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
 
 bool TuiApp::handle_composer_event(const InputEvent& ev) {
     if (ev.kind == InputEvent::Kind::Paste) {
+        // Auto-attach dragged-and-dropped or pasted local image file path(s) like Claude Code.
+        auto img_paths = extract_image_paths_from_paste(ev.text);
+        if (!img_paths.empty()) {
+            for (const auto& p : img_paths) {
+                auto img = load_image_attachment(p);
+                if (img.ok()) attach_image(std::move(*img.value));
+                else add_notice(img.error->message, true);
+            }
+            return true;
+        }
         // Normalize CRLF -> LF
         std::string norm;
         norm.reserve(ev.text.size());
@@ -2838,6 +2961,12 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
     }
 
     if (ev.kind != InputEvent::Kind::Key) return true;
+
+    // Ctrl+V or Alt+V -> paste image (or text) from OS clipboard (Alt+V works in Windows Terminal too)
+    if (ev.key == KeyCode::Char && (ev.mods & (kModCtrl | kModAlt)) &&
+        (ev.text == "v" || ev.text == "V")) {
+        return paste_from_clipboard();
+    }
 
     // Autocomplete navigation when popup is visible
     if (ac_open_ && !ac_items_.empty()) {
@@ -2885,6 +3014,10 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
             composer_.erase(prev, cursor_ - prev);
             cursor_ = prev;
             update_autocomplete();
+        } else if (composer_.empty() && !pending_images_.empty()) {
+            std::string removed = pending_images_.back().label;
+            pending_images_.pop_back();
+            transient_status_ = "Removed [" + removed + "]";
         }
         return true;
     }
@@ -2917,9 +3050,14 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         return true;
     }
     if (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "u") {
-        composer_.clear();
-        cursor_ = 0;
-        ac_open_ = false;
+        if (!composer_.empty()) {
+            composer_.clear();
+            cursor_ = 0;
+            ac_open_ = false;
+        } else if (!pending_images_.empty()) {
+            pending_images_.clear();
+            transient_status_ = "Cleared attached images";
+        }
         return true;
     }
     if (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "w") {
@@ -2935,8 +3073,10 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
     }
     if (ev.key == KeyCode::Up) {
         if (composer_.empty() && !queued_messages_.empty()) {
-            composer_ = std::move(queued_messages_.back());
+            auto q = std::move(queued_messages_.back());
             queued_messages_.pop_back();
+            composer_ = std::move(q.text);
+            for (auto& img : q.images) pending_images_.push_back(std::move(img));
             cursor_ = composer_.size();
             return true;
         }
@@ -2989,22 +3129,30 @@ void TuiApp::submit_composer() {
     cursor_ = 0;
     ac_open_ = false;
     history_idx_ = -1;
-    if (text.empty()) return;
+    if (text.empty() && pending_images_.empty()) return;
 
-    history_.push_back(text);
-    if (text[0] == '/' && text.find('\n') == std::string::npos) {
+    if (!text.empty()) history_.push_back(text);
+    if (!text.empty() && text[0] == '/' && text.find('\n') == std::string::npos &&
+        pending_images_.empty()) {
         execute_slash_command(text);
         return;
     }
+    std::vector<ImageAttachment> imgs = std::move(pending_images_);
+    pending_images_.clear();
+
     if (busy_.load()) {
-        queued_messages_.push_back(std::move(text));
+        queued_messages_.push_back(QueuedPrompt{std::move(text), std::move(imgs)});
         return;
     }
     if (!ctx_.agent) {
-        add_user_item(text);
+        std::vector<std::string> lbls;
+        for (const auto& img : imgs) {
+            lbls.push_back("[" + img.label + " · " + format_image_size(img.byte_size) + "]");
+        }
+        add_user_item(text, std::move(lbls));
         return;
     }
-    start_turn_worker(std::move(text));
+    start_turn_worker(std::move(text), std::move(imgs));
 }
 
 // ---------------------------------------------------------------------------
@@ -3296,7 +3444,8 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     } else {
         auto clay = layout_composer(composer_, cursor_);
         int comp_inner_h = std::clamp(static_cast<int>(clay.lines.size()), 1, 6);
-        dock_h = std::min(comp_inner_h + 2, std::max(3, rows / 3));
+        int attach_h = pending_images_.empty() ? 0 : 1;
+        dock_h = std::min(comp_inner_h + attach_h + 2, std::max(4, rows / 3));
     }
 
     int avail_for_tray = std::max(0, rows - header_h - status_h - queue_h - dock_h - 3);
@@ -3467,8 +3616,23 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
 
     // Claude Code-style user prompt: subtle surface band (or bold accent prompt on native terminal bg)
     if (it.kind == TranscriptItem::Kind::User) {
+        if (!it.image_labels.empty()) {
+            StyledLine img_row;
+            img_row.has_line_bg = true;
+            img_row.line_bg = theme_.surface;
+            img_row.spans.push_back(StyledSpan{"   ", make_style(theme_.accent, theme_.surface)});
+            for (size_t ii = 0; ii < it.image_labels.size(); ++ii) {
+                if (ii > 0) img_row.spans.push_back(StyledSpan{" ", make_style(theme_.muted, theme_.surface)});
+                img_row.spans.push_back(
+                    StyledSpan{it.image_labels[ii], make_style(theme_.accent, theme_.surface, kAttrBold)});
+            }
+            out.push_back(std::move(img_row));
+        }
         uint8_t user_attr = theme_.surface.is_default() ? kAttrBold : kAttrNone;
-        auto body = render_plain_wrapped(it.text, std::max(4, content_w - 3),
+        std::string display_text = (!it.text.empty() || it.image_labels.empty())
+                                       ? it.text
+                                       : "(attached image)";
+        auto body = render_plain_wrapped(display_text, std::max(4, content_w - 3),
                                          make_style(theme_.fg, theme_.surface, user_attr),
                                          true, theme_.surface);
         if (body.empty()) body.push_back(StyledLine{});
@@ -4182,7 +4346,12 @@ void TuiApp::draw_steps_strip(CellBuffer& buf, Rect r) {
 
 void TuiApp::draw_queue_strip(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, make_style(theme_.fg, theme_.surface));
-    std::string preview = queued_messages_.front();
+    const auto& qf = queued_messages_.front();
+    std::string preview;
+    if (!qf.images.empty()) {
+        preview = "[" + std::to_string(qf.images.size()) + " image(s)] ";
+    }
+    preview += qf.text;
     for (char& c : preview) {
         if (c == '\n' || c == '\r') c = ' ';
     }
@@ -4426,12 +4595,32 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
     int iw = std::max(1, r.w - 4);
     int ih = std::max(1, r.h - 2);
 
+    if (!pending_images_.empty() && ih >= 2) {
+        int ax = r.x + 3;
+        int ax_end = r.x + r.w - 1;
+        for (size_t i = 0; i < pending_images_.size() && ax < ax_end - 4; ++i) {
+            const auto& img = pending_images_[i];
+            std::string chip = "[" + img.label + " · " + format_image_size(img.byte_size) + "]";
+            if (i > 0) ax += buf.put_text(ax, iy, ax_end - ax, " ", make_style(theme_.muted, theme_.bg));
+            ax += buf.put_text(ax, iy, ax_end - ax, truncate_display(chip, ax_end - ax),
+                               make_style(theme_.accent, theme_.bg, kAttrBold));
+        }
+        std::string hint = "  Backspace remove";
+        if (ax + display_width(hint) < ax_end) {
+            buf.put_text(ax, iy, ax_end - ax, hint, make_style(theme_.muted, theme_.bg));
+        }
+        ++iy;
+        --ih;
+    }
+
     buf.put_text(px, iy, 2, "❯ ", make_style(theme_.accent, theme_.bg, kAttrBold));
 
     if (composer_.empty()) {
         std::string ph = busy_.load()
                              ? "Queue follow-up message…  (Enter queue · ^S steer · Esc cancel)"
-                             : "Ask Proteus anything…  (/model · /effort · /mode · /tasks · @file)";
+                             : (pending_images_.empty()
+                                    ? "Ask Proteus anything…  (/model · /mode · @file · ^V/Alt+V paste image)"
+                                    : "Add a message for the attached image(s), or press Enter to send…");
         buf.put_text(ix, iy, iw, truncate_display(ph, iw), make_style(theme_.muted, theme_.bg));
         if (modal_kind_ == ModalKind::None && !bg_tray_expanded_) {
             buf.set_cursor(ix, iy, true);

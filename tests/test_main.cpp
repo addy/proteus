@@ -4308,6 +4308,117 @@ void test_live_step_tracker_and_tui_strip() {
     EXPECT_TRUE(resumed_done.steps().empty());
 }
 
+void test_image_attachments_and_paste() {
+    using namespace proteus::tui;
+
+    // 1. Magic-byte MIME detection
+    const std::string png_bytes("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
+    const std::string jpg_bytes("\xFF\xD8\xFF\xE0\x00\x10JFIF", 10);
+    const std::string gif_bytes("GIF89a\x01\x00\x01\x00", 10);
+    const std::string webp_bytes("RIFF\x10\x00\x00\x00WEBP", 12);
+    EXPECT_EQ(proteus::detect_image_mime(png_bytes), std::string("image/png"));
+    EXPECT_EQ(proteus::detect_image_mime(jpg_bytes), std::string("image/jpeg"));
+    EXPECT_EQ(proteus::detect_image_mime(gif_bytes), std::string("image/gif"));
+    EXPECT_EQ(proteus::detect_image_mime(webp_bytes), std::string("image/webp"));
+    EXPECT_EQ(proteus::detect_image_mime("not an image"), std::string(""));
+
+    // 2. Load from disk + drag-and-drop paste path extraction
+    std::string dir = make_temp_dir("proteus_img");
+    std::string img1 = dir + "/shot.png";
+    std::string img2 = dir + "/photo.jpg";
+    write_file_str(img1, png_bytes);
+    write_file_str(img2, jpg_bytes);
+
+    auto loaded = proteus::load_image_attachment(img1);
+    EXPECT_TRUE(loaded.ok());
+    EXPECT_EQ(loaded.value->mime_type, std::string("image/png"));
+    EXPECT_EQ(loaded.value->label, std::string("shot.png"));
+    EXPECT_EQ(loaded.value->byte_size, png_bytes.size());
+    EXPECT_TRUE(!loaded.value->base64_data.empty());
+
+    auto p1 = proteus::extract_image_paths_from_paste("'" + img1 + "'");
+    EXPECT_EQ(p1.size(), static_cast<size_t>(1));
+    auto p2 = proteus::extract_image_paths_from_paste("\"" + img1 + "\" \"" + img2 + "\"");
+    EXPECT_EQ(p2.size(), static_cast<size_t>(2));
+    // Normal prose mentioning an image path must never be hijacked
+    auto p_text = proteus::extract_image_paths_from_paste("please inspect " + img1 + " thanks");
+    EXPECT_TRUE(p_text.empty());
+
+    // 3. Multimodal wire serialization across all 4 providers
+    proteus::Message umsg;
+    umsg.role = proteus::Role::User;
+    umsg.text = "What is in this screenshot?";
+    umsg.images.push_back(*loaded.value);
+
+    proteus::CompletionRequest creq;
+    creq.model = "test-model";
+    creq.messages.push_back(umsg);
+
+    creq.provider = proteus::ProviderKind::Anthropic;
+    auto a_req = proteus::build_provider_http_request(creq);
+    EXPECT_TRUE(a_req.ok());
+    EXPECT_TRUE(a_req.value->body.find("\"type\":\"image\"") != std::string::npos);
+    EXPECT_TRUE(a_req.value->body.find("\"media_type\":\"image/png\"") != std::string::npos);
+    EXPECT_TRUE(a_req.value->body.find(loaded.value->base64_data) != std::string::npos);
+
+    creq.provider = proteus::ProviderKind::OpenAIChat;
+    auto oc_req = proteus::build_provider_http_request(creq);
+    EXPECT_TRUE(oc_req.ok());
+    EXPECT_TRUE(oc_req.value->body.find("\"type\":\"image_url\"") != std::string::npos);
+    EXPECT_TRUE(oc_req.value->body.find("data:image/png;base64,") != std::string::npos);
+
+    creq.provider = proteus::ProviderKind::OpenAIResponses;
+    auto or_req = proteus::build_provider_http_request(creq);
+    EXPECT_TRUE(or_req.ok());
+    EXPECT_TRUE(or_req.value->body.find("\"type\":\"input_image\"") != std::string::npos);
+    EXPECT_TRUE(or_req.value->body.find("\"type\":\"input_text\"") != std::string::npos);
+    EXPECT_TRUE(or_req.value->body.find("data:image/png;base64,") != std::string::npos);
+
+    creq.provider = proteus::ProviderKind::Gemini;
+    auto g_req = proteus::build_provider_http_request(creq);
+    EXPECT_TRUE(g_req.ok());
+    EXPECT_TRUE(g_req.value->body.find("\"inlineData\"") != std::string::npos);
+    EXPECT_TRUE(g_req.value->body.find("\"mimeType\":\"image/png\"") != std::string::npos);
+    EXPECT_TRUE(g_req.value->body.find(loaded.value->base64_data) != std::string::npos);
+
+    // 4. TUI paste auto-attach, composer chip rendering, Backspace pop, and transcript badge
+    auto overlay = proteus::OverlayFS::create_default();
+    TuiContext ctx;
+    ctx.version = "0.6.3";
+    ctx.overlay = &overlay;
+    TuiApp app(ctx);
+    CellBuffer buf(100, 28);
+
+    InputEvent paste_ev;
+    paste_ev.kind = InputEvent::Kind::Paste;
+    paste_ev.text = img1;
+    EXPECT_TRUE(app.handle_event(paste_ev));
+    EXPECT_EQ(app.pending_image_count(), static_cast<size_t>(1));
+    EXPECT_TRUE(app.composer_text().empty());  // Path was attached as chip, not dumped as text!
+
+    app.render_frame(buf, 100, 28);
+    EXPECT_TRUE(buffer_contains(buf, "[Image #1"));
+    EXPECT_TRUE(buffer_contains(buf, "shot.png"));
+
+    // Backspace on empty composer pops the last image attachment
+    InputEvent bs;
+    bs.kind = InputEvent::Kind::Key;
+    bs.key = KeyCode::Backspace;
+    EXPECT_TRUE(app.handle_event(bs));
+    EXPECT_EQ(app.pending_image_count(), static_cast<size_t>(0));
+
+    // Re-attach and submit with Enter (even with empty text!) -> transcript renders image pill
+    EXPECT_TRUE(app.handle_event(paste_ev));
+    EXPECT_EQ(app.pending_image_count(), static_cast<size_t>(1));
+    InputEvent ent;
+    ent.kind = InputEvent::Kind::Key;
+    ent.key = KeyCode::Enter;
+    EXPECT_TRUE(app.handle_event(ent));
+    EXPECT_EQ(app.pending_image_count(), static_cast<size_t>(0));
+    app.render_frame(buf, 100, 28);
+    EXPECT_TRUE(buffer_contains(buf, "[Image #2"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4356,6 +4467,7 @@ int main(int argc, char** argv) {
     run_test("bg_tracker_watchers_and_async_subagents", test_bg_tracker_watchers_and_async_subagents);
     run_test("tui_bg_tray_below_prompt", test_tui_bg_tray_below_prompt);
     run_test("live_step_tracker_and_tui_strip", test_live_step_tracker_and_tui_strip);
+    run_test("image_attachments_and_paste", test_image_attachments_and_paste);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

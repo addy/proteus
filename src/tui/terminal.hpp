@@ -338,4 +338,22 @@ private:
     void* saved_termios_ = nullptr;
 };
 
+enum class ClipboardKind : uint8_t {
+    Empty = 0,
+    Image = 1,
+    Text = 2,
+    Error = 3,
+};
+
+struct ClipboardReadResult {
+    ClipboardKind kind = ClipboardKind::Empty;
+    std::string data;   // Raw image bytes (Image) or UTF-8 string (Text)
+    std::string label;  // Optional filename when copied from Finder / Explorer
+    std::string error;  // Diagnostic message when kind == Error
+};
+
+// Reads an image (or falls back to plain text) from the host OS clipboard
+// (Windows PowerShell STA / macOS pngpaste+osascript / Linux wl-paste+xclip).
+ClipboardReadResult read_os_clipboard(int timeout_ms = 5000);
+
 }  // namespace proteus::tui
