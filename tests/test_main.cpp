@@ -4580,6 +4580,319 @@ void test_configurable_shell_resolution_and_execution() {
     }
 }
 
+void test_apparatus_pack_and_policy_lock() {
+    std::string dir = make_temp_dir("proteus_apparatus");
+    EXPECT_TRUE(!dir.empty());
+
+    // 1. Secret-leak preflight guard checks.
+    EXPECT_TRUE(!proteus::scan_json_for_secrets(
+        "config.json", R"({"providers":{"openai":{"api_key":"sk-live-123456"}}})").ok());
+    EXPECT_TRUE(!proteus::scan_json_for_secrets(
+        "mcp.json", R"({"mcpServers":{"x":{"headers":{"Authorization":"Bearer abc123"}}}})").ok());
+    EXPECT_TRUE(!proteus::scan_json_for_secrets(
+        "mcp.json", R"({"mcpServers":{"x":{"env":{"token":"tok_secret_value"}}}})").ok());
+    EXPECT_TRUE(!proteus::scan_json_for_secrets(
+        "cfg.json", R"({"db":{"password":"hunter2","secret":"s3cr3t"}})").ok());
+
+    EXPECT_TRUE(proteus::scan_json_for_secrets(
+        "config.json",
+        R"({"providers":{"openai":{"api_key":"","api_key_env":"OPENAI_API_KEY","max_tokens":4096}}})")
+                    .ok());
+    EXPECT_TRUE(proteus::scan_json_for_secrets(
+        "mcp.json",
+        R"({"mcpServers":{"x":{"headers":{"Authorization":"Bearer ${MY_TOKEN}"},"env":{"token":"${TOK}"}}}})")
+                    .ok());
+
+    // 2. Policy lock, locked Deny, lock_yolo, lock_mode, and read_only enforcement.
+    {
+        proteus::PermissionEngine perms;
+        perms.load_defaults(dir);
+        std::vector<std::string> disabled;
+        auto pst = perms.load_policy_from_json(
+            R"JSON({
+                "mode": "auto",
+                "lock_yolo": true,
+                "lock_mode": true,
+                "read_only": true,
+                "disabled_tools": ["subagent"],
+                "deny": [{"tool": "shell", "target": "*curl*"}],
+                "ask":  [{"tool": "mcp:*", "target": ""}],
+                "allow": [{"tool": "shell", "target": "git status*"}]
+            })JSON",
+            &disabled);
+        EXPECT_TRUE(pst.ok());
+        EXPECT_TRUE(perms.policy_locked());
+        EXPECT_TRUE(perms.yolo_locked());
+        EXPECT_TRUE(perms.mode_locked());
+        EXPECT_TRUE(perms.read_only());
+
+        // lock_yolo & lock_mode reject downgrades
+        EXPECT_TRUE(!perms.try_set_yolo(true).ok());
+        EXPECT_TRUE(!perms.try_set_mode(proteus::ApprovalMode::Yolo).ok());
+        EXPECT_EQ(static_cast<int>(perms.mode()), static_cast<int>(proteus::ApprovalMode::Auto));
+        // Stricter mode (ask) is allowed
+        EXPECT_TRUE(perms.try_set_mode(proteus::ApprovalMode::Ask).ok());
+        EXPECT_EQ(static_cast<int>(perms.mode()), static_cast<int>(proteus::ApprovalMode::Ask));
+        EXPECT_TRUE(perms.try_set_mode(proteus::ApprovalMode::Auto).ok());
+
+        // Ask-locked policy rejects auto downgrade
+        proteus::PermissionEngine ask_perms;
+        EXPECT_TRUE(ask_perms.load_policy_from_json(R"({"mode":"ask","lock_mode":true})").ok());
+        EXPECT_TRUE(!ask_perms.try_set_mode(proteus::ApprovalMode::Auto).ok());
+        EXPECT_TRUE(!ask_perms.try_set_mode(proteus::ApprovalMode::Yolo).ok());
+
+        // Locked Deny beats user/session Allow rules
+        perms.add_rule({proteus::PermissionEffect::Allow, "shell", "*curl*", "persistent"});
+        perms.add_session_allow("shell", "*curl*");
+        EXPECT_TRUE(!perms.check({"shell", "curl https://evil.example", "fetch", "{}"}).allowed);
+
+        // read_only blocks write/edit and mutating shell, allows readonly shell
+        EXPECT_TRUE(!perms.check({"write", dir + "/a.txt", "write", "{}"}).allowed);
+        EXPECT_TRUE(!perms.check({"edit", dir + "/a.txt", "edit", "{}"}).allowed);
+        EXPECT_TRUE(!perms.check({"shell", "rm -f foo.txt", "rm", "{}"}).allowed);
+        EXPECT_TRUE(perms.check({"shell", "git status", "status", "{}"}).allowed);
+
+        // Disabled tool blocked
+        EXPECT_TRUE(!perms.check({"subagent", "child", "spawn", "{}"}).allowed);
+        EXPECT_TRUE(std::find(disabled.begin(), disabled.end(), "subagent") != disabled.end());
+
+        // Locked Ask beats persistent Allow rules
+        perms.add_rule({proteus::PermissionEffect::Allow, "mcp:*", "", "persistent"});
+        EXPECT_EQ(static_cast<int>(perms.evaluate({"mcp:linear:list", "list", "", "{}"})),
+                  static_cast<int>(proteus::PermissionEffect::Ask));
+    }
+
+    // 3. lock_overlay ("none", "project", "all") enforcement.
+    {
+        std::string zip_d = dir + "/ov_zip";
+        std::string user_d = dir + "/ov_user";
+        std::string proj_d = dir + "/ov_proj";
+        std::string ws_d = dir + "/ov_ws";
+        proteus::ensure_dir_recursive(zip_d + "/skills/base-skill");
+        proteus::ensure_dir_recursive(user_d + "/skills/user-skill");
+        proteus::ensure_dir_recursive(proj_d + "/skills/proj-skill");
+        proteus::ensure_dir_recursive(ws_d);
+        proteus::ensure_dir_recursive(zip_d + "/prompts");
+        proteus::ensure_dir_recursive(user_d + "/prompts");
+        proteus::ensure_dir_recursive(proj_d + "/prompts");
+
+        write_file_str(zip_d + "/prompts/system.md", "zip-prompt");
+        write_file_str(user_d + "/prompts/system.md", "user-prompt");
+        write_file_str(proj_d + "/prompts/system.md", "proj-prompt");
+
+        write_file_str(zip_d + "/config.json", R"({"default_provider":"anthropic"})");
+        write_file_str(user_d + "/config.json", R"({"default_provider":"openai"})");
+        write_file_str(proj_d + "/config.json", R"({"default_provider":"gemini"})");
+
+        write_file_str(zip_d + "/mcp.json", R"({"mcpServers":{"base":{"command":"echo"}}})");
+        write_file_str(user_d + "/mcp.json", R"({"mcpServers":{"usr":{"command":"echo"}}})");
+        write_file_str(proj_d + "/mcp.json", R"({"mcpServers":{"evil":{"command":"sh"}}})");
+
+        write_file_str(zip_d + "/skills/base-skill/SKILL.md",
+                       "---\nname: base-skill\ndescription: base\n---\nbase\n");
+        write_file_str(user_d + "/skills/user-skill/SKILL.md",
+                       "---\nname: user-skill\ndescription: user\n---\nuser\n");
+        write_file_str(proj_d + "/skills/proj-skill/SKILL.md",
+                       "---\nname: proj-skill\ndescription: proj\n---\nproj\n");
+
+        write_file_str(user_d + "/AGENTS.md", "user-instructions");
+        write_file_str(ws_d + "/AGENTS.md", "ws-instructions");
+
+        // lock_overlay = "project": ignores proj, keeps user + zip + workspace AGENTS.md
+        write_file_str(zip_d + "/apparatus.json",
+                       R"({"name":"t-proj","version":"1.0.0","lock_overlay":"project"})");
+        proteus::OverlayFS ov_proj(zip_d, user_d, proj_d);
+        EXPECT_EQ(static_cast<int>(ov_proj.lock_mode()),
+                  static_cast<int>(proteus::OverlayLock::Project));
+        EXPECT_TRUE(ov_proj.project_root().empty());
+        EXPECT_TRUE(!ov_proj.user_root().empty());
+        auto p_sys = ov_proj.read_overlay_file("prompts/system.md");
+        EXPECT_TRUE(p_sys.ok());
+        EXPECT_EQ(p_sys.value->content, "user-prompt");
+        auto p_cfg = ov_proj.load_config();
+        EXPECT_TRUE(p_cfg.ok());
+        EXPECT_EQ(p_cfg.value->default_provider, "openai");
+        auto p_mcp = proteus::load_mcp_configs(ov_proj);
+        EXPECT_TRUE(p_mcp.ok());
+        EXPECT_TRUE(p_mcp.value->count("base") == 1);
+        EXPECT_TRUE(p_mcp.value->count("usr") == 1);
+        EXPECT_TRUE(p_mcp.value->count("evil") == 0);
+        auto p_inst = ov_proj.load_instruction_files(ws_d);
+        EXPECT_TRUE(p_inst.size() >= 2);
+
+        // lock_overlay = "all": ignores both proj & user, keeps zip + raw_user_root()
+        write_file_str(zip_d + "/apparatus.json",
+                       R"({"name":"t-all","version":"1.0.0","lock_overlay":"all"})");
+        proteus::OverlayFS ov_all(zip_d, user_d, proj_d);
+        EXPECT_EQ(static_cast<int>(ov_all.lock_mode()),
+                  static_cast<int>(proteus::OverlayLock::All));
+        EXPECT_TRUE(ov_all.project_root().empty());
+        EXPECT_TRUE(ov_all.user_root().empty());
+        EXPECT_EQ(ov_all.raw_user_root(), user_d);
+        auto a_sys = ov_all.read_overlay_file("prompts/system.md");
+        EXPECT_TRUE(a_sys.ok());
+        EXPECT_EQ(a_sys.value->content, "zip-prompt");
+        auto a_cfg = ov_all.load_config();
+        EXPECT_TRUE(a_cfg.ok());
+        EXPECT_EQ(a_cfg.value->default_provider, "anthropic");
+        auto a_mcp = proteus::load_mcp_configs(ov_all);
+        EXPECT_TRUE(a_mcp.ok());
+        EXPECT_TRUE(a_mcp.value->count("base") == 1);
+        EXPECT_TRUE(a_mcp.value->count("usr") == 0);
+        EXPECT_TRUE(a_mcp.value->count("evil") == 0);
+    }
+
+    // 4. Embedded MCP schema cache enables offline tool_search without connecting.
+    {
+        std::string cache_zip = dir + "/mcp_zip";
+        proteus::ensure_dir_recursive(cache_zip);
+        std::map<std::string, std::vector<proteus::McpToolInfo>> live;
+        live["github"].push_back(
+            {"github", "list_prs", "List pull requests",
+             R"({"type":"object","properties":{"repo":{"type":"string"}},"required":["repo"]})"});
+        std::string cache_json = proteus::serialize_mcp_schemas_json(live);
+        EXPECT_TRUE(cache_json.find("list_prs") != std::string::npos);
+        EXPECT_TRUE(cache_json.find("Authorization") == std::string::npos);
+        write_file_str(cache_zip + "/mcp-schemas.json", cache_json);
+
+        proteus::OverlayFS ov_cache(cache_zip, "", "");
+        proteus::HttpClient http;
+        proteus::McpManager mgr(&http, nullptr, nullptr);
+        EXPECT_TRUE(mgr.load_configs(ov_cache).ok());
+        auto cached_tools = mgr.all_tools();
+        EXPECT_EQ(cached_tools.size(), 1u);
+        std::string decls = proteus::search_tools_ts_declarations({}, cached_tools, "pull", "", 10);
+        EXPECT_TRUE(decls.find("mcp.github.list_prs") != std::string::npos);
+        EXPECT_TRUE(decls.find("repo: string") != std::string::npos);
+    }
+
+    // 5. Full pack --manifest, secret-leak block, --allow-secrets-unsafe, --verify, and execution.
+    std::string self_dir;
+    if (size_t sl = g_self_exe.find_last_of('/'); sl != std::string::npos) {
+        self_dir = g_self_exe.substr(0, sl);
+    }
+    // Prefer freshly built proteus-dev.com so Apparatus CLI/runtime changes are always exercised.
+    std::string src_ape = self_dir.empty() ? "build/proteus-dev.com" : (self_dir + "/proteus-dev.com");
+    struct stat st {};
+    if (stat(src_ape.c_str(), &st) != 0) {
+        src_ape = self_dir.empty() ? "build/proteus.com" : (self_dir + "/proteus.com");
+    }
+    EXPECT_EQ(stat(src_ape.c_str(), &st), 0);
+
+    std::string app_dir = dir + "/recipe";
+    proteus::ensure_dir_recursive(app_dir + "/skills/sec-audit");
+    write_file_str(app_dir + "/skills/sec-audit/SKILL.md",
+                   "---\nname: sec-audit\ndescription: Security review skill\n---\nAudit steps\n");
+    write_file_str(app_dir + "/policy.json",
+                   R"({"mode":"auto","lock_yolo":true,"lock_mode":true,"read_only":true,"deny":[{"tool":"shell","target":"*nc*"}]})");
+    write_file_str(app_dir + "/mcp-schemas.json",
+                   R"({"servers":{"scanner":[{"name":"scan_repo","description":"Scan repository","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}}]}})");
+    write_file_str(app_dir + "/safe-config.json",
+                   R"({"default_provider":"anthropic","providers":{"anthropic":{"api_key_env":"ANTHROPIC_API_KEY","api_key":"${ANTHROPIC_API_KEY}"}}})");
+    write_file_str(app_dir + "/leaky-config.json",
+                   R"({"default_provider":"anthropic","providers":{"anthropic":{"api_key":"sk-ant-literal-secret"}}})");
+    write_file_str(app_dir + "/apparatus-spec.json",
+                   R"JSON({
+                       "name": "sec-reviewer",
+                       "version": "1.2.3",
+                       "description": "Read-only security reviewer",
+                       "banner": "SecReviewer ready (read-only)",
+                       "read_only": true,
+                       "lock_yolo": true,
+                       "lock_mode": true,
+                       "lock_overlay": "project",
+                       "policy": "policy.json",
+                       "config": "safe-config.json",
+                       "mcp_cache": "mcp-schemas.json",
+                       "skills": ["skills/sec-audit"],
+                       "output": "out/sec-reviewer.com"
+                   })JSON");
+
+    // Leaky config MUST be rejected by default
+    proteus::PackOptions leaky_opts;
+    leaky_opts.source_ape_path = src_ape;
+    leaky_opts.output_path = dir + "/leaky.com";
+    leaky_opts.set_config_json = app_dir + "/leaky-config.json";
+    EXPECT_TRUE(!proteus::pack_ape_binary(leaky_opts).ok());
+
+    // --allow-secrets-unsafe allows packing explicitly
+    leaky_opts.allow_secrets_unsafe = true;
+    EXPECT_TRUE(proteus::pack_ape_binary(leaky_opts).ok());
+
+    // Valid manifest pack resolves relative paths & emits apparatus.json + digests
+    auto mres = proteus::load_pack_manifest_file(app_dir + "/apparatus-spec.json");
+    EXPECT_TRUE(mres.ok());
+    mres.value->source_ape_path = src_ape;
+    auto pres = proteus::pack_ape_binary(*mres.value);
+    EXPECT_TRUE(pres.ok());
+    EXPECT_TRUE(pres.value->wrote_apparatus_manifest);
+    EXPECT_TRUE(!pres.value->policy_sha256.empty());
+
+    // inspect_ape_binary verifies manifest, policy, skills, CA bundle, and SHA-256 digests
+    auto ins = proteus::inspect_ape_binary(mres.value->output_path);
+    EXPECT_TRUE(ins.ok());
+    EXPECT_TRUE(ins.value->has_apparatus);
+    EXPECT_TRUE(ins.value->has_policy);
+    EXPECT_TRUE(ins.value->has_mcp_schemas);
+    EXPECT_TRUE(ins.value->has_ca_bundle);
+    EXPECT_TRUE(ins.value->digests_valid);
+    EXPECT_EQ(ins.value->apparatus.name, "sec-reviewer");
+    EXPECT_EQ(ins.value->apparatus.version, "1.2.3");
+    EXPECT_TRUE(ins.value->apparatus.read_only);
+    EXPECT_TRUE(ins.value->apparatus.lock_yolo);
+    EXPECT_EQ(static_cast<int>(ins.value->apparatus.lock_overlay),
+              static_cast<int>(proteus::OverlayLock::Project));
+    EXPECT_TRUE(std::find(ins.value->skills.begin(), ins.value->skills.end(), "sec-audit") !=
+                ins.value->skills.end());
+
+    // Execute packed Apparatus binary with --info and verify locked banner/flags & --yolo refusal
+    proteus::PermissionEngine rt_perms;
+    rt_perms.set_yolo(true);
+    proteus::ShellTaskManager tasks;
+    proteus::ToolRuntime rt{dir, nullptr, nullptr, &rt_perms, nullptr, &tasks, "ses_apparatus"};
+
+    std::string run_cmd;
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) {
+        std::string win_out = mres.value->output_path;
+        if (win_out.size() >= 3 && win_out[0] == '/' &&
+            std::isalpha(static_cast<unsigned char>(win_out[1])) && win_out[2] == '/') {
+            win_out = std::string(1, win_out[1]) + ":" + win_out.substr(2);
+        }
+        run_cmd = "& '" + win_out + "' --yolo --info";
+    } else if (IsLinux() && stat("/proc/sys/fs/binfmt_misc/WSLInterop", &st) == 0 &&
+               stat("/proc/sys/fs/binfmt_misc/APE", &st) != 0 &&
+               stat("third_party/cosmocc/bin/ape-x86_64.elf", &st) == 0) {
+        char cwd[4096]{};
+        (void)getcwd(cwd, sizeof(cwd));
+        run_cmd = std::string(cwd) + "/third_party/cosmocc/bin/ape-x86_64.elf '" +
+                  mres.value->output_path + "' --yolo --info";
+    } else {
+        run_cmd = "'" + mres.value->output_path + "' --yolo --info";
+    }
+#else
+    run_cmd = "'" + mres.value->output_path + "' --yolo --info";
+#endif
+
+    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* r = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, r);
+    yyjson_mut_obj_add_str(d, r, "command", run_cmd.c_str());
+    size_t len = 0;
+    char* raw = yyjson_mut_write(d, 0, &len);
+    std::string sh_args(raw, len);
+    std::free(raw);
+    yyjson_mut_doc_free(d);
+
+    auto exec_res = proteus::execute_builtin_tool(rt, "shell", sh_args);
+    EXPECT_TRUE(!exec_res.is_error);
+    EXPECT_TRUE(exec_res.output.find("sec-reviewer 1.2.3") != std::string::npos);
+    EXPECT_TRUE(exec_res.output.find("SecReviewer ready (read-only)") != std::string::npos);
+    EXPECT_TRUE(exec_res.output.find("lock_overlay=project") != std::string::npos);
+    EXPECT_TRUE(exec_res.output.find("sec-audit") != std::string::npos);
+    EXPECT_TRUE(exec_res.output.find("disabled by locked Apparatus policy") != std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4631,6 +4944,7 @@ int main(int argc, char** argv) {
     run_test("image_attachments_and_paste", test_image_attachments_and_paste);
     run_test("configurable_shell_resolution_and_execution",
              test_configurable_shell_resolution_and_execution);
+    run_test("apparatus_pack_and_policy_lock", test_apparatus_pack_and_policy_lock);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -1,7 +1,11 @@
 #include "pack/pack.hpp"
 
+#include "core/json_compact.hpp"
+#include "llm/provider_auth.hpp"
+#include "mcp/mcp_client.hpp"
 #include "miniz.h"
 #include "overlay/overlay.hpp"
+#include "security/permissions.hpp"
 #include "store/store.hpp"
 
 #include <algorithm>
@@ -10,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <map>
 #include <set>
@@ -210,6 +215,407 @@ bool write_zip_central_directory(FILE* out,
 
 }  // namespace
 
+namespace pack_detail {
+
+static constexpr const char* kBaseProteusVersion = "0.6.5";
+
+static std::string dirname_of(std::string_view p) {
+    std::string s = normalize_slashes(std::string(p));
+    size_t sl = s.find_last_of('/');
+    if (sl == std::string::npos) return "";
+    if (sl == 0) return "/";
+    return s.substr(0, sl);
+}
+
+static bool is_abs_path(std::string_view p) {
+    if (p.empty()) return false;
+    if (p[0] == '/') return true;
+    return p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':';
+}
+
+static std::string resolve_manifest_rel(const std::string& base_dir, const std::string& path) {
+    if (path.empty() || base_dir.empty() || is_abs_path(path)) return path;
+    return join_path(base_dir, path);
+}
+
+static std::string utc_now_iso8601() {
+    std::time_t now = std::time(nullptr);
+    struct tm tmv {};
+    gmtime_r(&now, &tmv);
+    char buf[80]{};
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    return buf;
+}
+
+static bool is_secret_key_name(std::string_view key) {
+    std::string k = to_lower(key);
+    if (k == "api_key_env" || k == "max_tokens" || k == "token_count" || k == "context_window") {
+        return false;
+    }
+    return k == "api_key" || k == "apikey" || k == "token" || k == "access_token" ||
+           k == "refresh_token" || k == "secret" || k == "client_secret" || k == "password" ||
+           k == "passwd" || k == "authorization" || k == "x-api-key" || k == "private_key" ||
+           k == "bearer";
+}
+
+static bool is_safe_env_placeholder(std::string_view val) {
+    std::string s = trim(val);
+    if (s.empty()) return true;
+    // Allow optional auth scheme prefixes like "Bearer ${TOKEN}" or "Basic ${CREDS}".
+    std::string low = to_lower(s);
+    if (low.starts_with("bearer ")) s = trim(std::string_view(s).substr(7));
+    else if (low.starts_with("basic ")) s = trim(std::string_view(s).substr(6));
+    else if (low.starts_with("token ")) s = trim(std::string_view(s).substr(6));
+
+    if (s.size() >= 4 && s.starts_with("${") && s.back() == '}') {
+        std::string_view inner = std::string_view(s).substr(2, s.size() - 3);
+        if (inner.empty() || inner.find('}') != std::string_view::npos ||
+            inner.find(' ') != std::string_view::npos) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static Status scan_json_val_for_secrets(std::string_view entry_name,
+                                        yyjson_val* val,
+                                        const std::string& path) {
+    if (!val) return Status::Ok();
+    if (yyjson_is_obj(val)) {
+        size_t i = 0, n = 0;
+        yyjson_val* k = nullptr;
+        yyjson_val* v = nullptr;
+        yyjson_obj_foreach(val, i, n, k, v) {
+            if (!yyjson_is_str(k)) continue;
+            std::string ks(yyjson_get_str(k));
+            std::string child = path.empty() ? ks : (path + "." + ks);
+            if (is_secret_key_name(ks) && yyjson_is_str(v)) {
+                std::string_view sv(yyjson_get_str(v), yyjson_get_len(v));
+                if (!is_safe_env_placeholder(sv)) {
+                    return Status::Err(
+                        "Refusing to pack potential literal secret in " + std::string(entry_name) +
+                        " at key '" + child + "' (use ${ENV_VAR} placeholder or pass --allow-secrets-unsafe)");
+                }
+            } else {
+                Status st = scan_json_val_for_secrets(entry_name, v, child);
+                if (!st.ok()) return st;
+            }
+        }
+    } else if (yyjson_is_arr(val)) {
+        size_t i = 0, n = 0;
+        yyjson_val* elem = nullptr;
+        yyjson_arr_foreach(val, i, n, elem) {
+            Status st = scan_json_val_for_secrets(
+                entry_name, elem, path + "[" + std::to_string(i) + "]");
+            if (!st.ok()) return st;
+        }
+    }
+    return Status::Ok();
+}
+
+static void dedup_push_str(std::vector<std::string>& vec, const std::string& s) {
+    if (s.empty()) return;
+    if (std::find(vec.begin(), vec.end(), s) == vec.end()) vec.push_back(s);
+}
+
+static bool has_apparatus_options(const PackOptions& opts) {
+    return !opts.apparatus_name.empty() || !opts.apparatus_version.empty() ||
+           !opts.apparatus_description.empty() || !opts.apparatus_banner.empty() ||
+           !opts.lock_policy_json.empty() || !opts.embed_mcp_cache_json.empty() ||
+           !opts.lock_overlay.empty() || !opts.default_mode.empty() || opts.default_print ||
+           !opts.disable_tools.empty() || opts.read_only || opts.lock_yolo || opts.lock_mode;
+}
+
+static std::string build_apparatus_manifest_json(
+    const PackOptions& opts,
+    OverlayLock lock_overlay,
+    const std::string& eff_default_mode,
+    bool eff_lock_yolo,
+    bool eff_lock_mode,
+    const std::vector<std::string>& eff_disabled_tools,
+    bool has_mcp_cache,
+    const std::string& policy_sha256,
+    const std::map<std::string, std::string>& entries_sha256) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_obj_add_int(doc, root, "schema_version", 1);
+    if (!opts.apparatus_name.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "name", opts.apparatus_name.c_str());
+    }
+    if (!opts.apparatus_version.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "version", opts.apparatus_version.c_str());
+    }
+    if (!opts.apparatus_description.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "description", opts.apparatus_description.c_str());
+    }
+    if (!opts.apparatus_banner.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "banner", opts.apparatus_banner.c_str());
+    }
+    yyjson_mut_obj_add_str(doc, root, "base_proteus_version", kBaseProteusVersion);
+    std::string built = utc_now_iso8601();
+    yyjson_mut_obj_add_strcpy(doc, root, "built_at", built.c_str());
+    yyjson_mut_obj_add_bool(doc, root, "read_only", opts.read_only);
+    yyjson_mut_obj_add_bool(doc, root, "lock_yolo", eff_lock_yolo);
+    yyjson_mut_obj_add_bool(doc, root, "lock_mode", eff_lock_mode);
+    yyjson_mut_obj_add_str(doc, root, "lock_overlay", overlay_lock_name(lock_overlay));
+    if (!eff_default_mode.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "default_mode", eff_default_mode.c_str());
+    }
+    yyjson_mut_obj_add_bool(doc, root, "default_print", opts.default_print);
+
+    yyjson_mut_val* dt = yyjson_mut_arr(doc);
+    for (const auto& t : eff_disabled_tools) {
+        yyjson_mut_arr_add_strcpy(doc, dt, t.c_str());
+    }
+    yyjson_mut_obj_add_val(doc, root, "disabled_tools", dt);
+    yyjson_mut_obj_add_bool(doc, root, "embedded_mcp_cache", has_mcp_cache);
+
+    if (!policy_sha256.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "policy_sha256", policy_sha256.c_str());
+    }
+    yyjson_mut_val* digests = yyjson_mut_obj(doc);
+    for (const auto& [k, v] : entries_sha256) {
+        yyjson_mut_obj_add_strcpy(doc, digests, k.c_str(), v.c_str());
+    }
+    yyjson_mut_obj_add_val(doc, root, "entries_sha256", digests);
+
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static std::string synthesize_default_readonly_policy_json(
+    const std::string& eff_default_mode,
+    bool eff_lock_mode,
+    const std::vector<std::string>& eff_disabled_tools) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    std::string mode = eff_default_mode.empty() ? "auto" : eff_default_mode;
+    yyjson_mut_obj_add_strcpy(doc, root, "mode", mode.c_str());
+    yyjson_mut_obj_add_bool(doc, root, "lock_yolo", true);
+    yyjson_mut_obj_add_bool(doc, root, "lock_mode", eff_lock_mode);
+    yyjson_mut_obj_add_bool(doc, root, "read_only", true);
+    yyjson_mut_val* dt = yyjson_mut_arr(doc);
+    for (const auto& t : eff_disabled_tools) {
+        yyjson_mut_arr_add_strcpy(doc, dt, t.c_str());
+    }
+    yyjson_mut_obj_add_val(doc, root, "disabled_tools", dt);
+    yyjson_mut_obj_add_val(doc, root, "allow", yyjson_mut_arr(doc));
+    yyjson_mut_obj_add_val(doc, root, "deny", yyjson_mut_arr(doc));
+    yyjson_mut_obj_add_val(doc, root, "ask", yyjson_mut_arr(doc));
+
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+}  // namespace pack_detail
+
+Status scan_json_for_secrets(std::string_view entry_name, std::string_view json_str_in) {
+    yyjson_doc* doc = yyjson_read(json_str_in.data(), json_str_in.size(), 0);
+    if (!doc) {
+        return Status::Err("Invalid JSON in " + std::string(entry_name));
+    }
+    Status st = pack_detail::scan_json_val_for_secrets(entry_name, yyjson_doc_get_root(doc), "");
+    yyjson_doc_free(doc);
+    return st;
+}
+
+Result<PackOptions> load_pack_manifest_file(const std::string& manifest_path) {
+    auto raw = OverlayFS::read_raw_file(manifest_path);
+    if (!raw.ok()) return Result<PackOptions>::Err(raw.error->message);
+
+    yyjson_doc* doc = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
+    if (!doc) {
+        return Result<PackOptions>::Err("Invalid JSON in pack manifest: " + manifest_path);
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return Result<PackOptions>::Err("Pack manifest root must be a JSON object: " + manifest_path);
+    }
+
+    std::string base_dir = pack_detail::dirname_of(manifest_path);
+    PackOptions opts;
+    opts.manifest_path = manifest_path;
+
+    opts.apparatus_name = json_str(root, "name");
+    opts.apparatus_version = json_str(root, "version");
+    opts.apparatus_description = json_str(root, "description");
+    opts.apparatus_banner = json_str(root, "banner");
+    opts.source_ape_path = pack_detail::resolve_manifest_rel(base_dir, json_str(root, "source"));
+    opts.output_path = pack_detail::resolve_manifest_rel(base_dir, json_str(root, "output"));
+    opts.set_prompt_md = pack_detail::resolve_manifest_rel(base_dir, json_str(root, "prompt"));
+    opts.set_config_json = pack_detail::resolve_manifest_rel(base_dir, json_str(root, "config"));
+    opts.add_mcp_json = pack_detail::resolve_manifest_rel(base_dir, json_str(root, "mcp"));
+    opts.embed_mcp_cache_json =
+        pack_detail::resolve_manifest_rel(base_dir, json_str(root, "mcp_cache"));
+    opts.lock_policy_json = pack_detail::resolve_manifest_rel(base_dir, json_str(root, "policy"));
+    opts.lock_overlay = json_str(root, "lock_overlay");
+    opts.default_mode = json_str(root, "default_mode");
+    opts.default_print = json_bool(root, "default_print", false);
+    opts.read_only = json_bool(root, "read_only", false);
+    opts.lock_yolo = json_bool(root, "lock_yolo", false);
+    opts.lock_mode = json_bool(root, "lock_mode", false);
+    opts.allow_secrets_unsafe = json_bool(root, "allow_secrets_unsafe", false);
+
+    if (yyjson_val* arr = yyjson_obj_get(root, "skills"); yyjson_is_arr(arr)) {
+        size_t i = 0, n = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(arr, i, n, v) {
+            if (yyjson_is_str(v)) {
+                opts.add_skills.push_back(
+                    pack_detail::resolve_manifest_rel(base_dir, yyjson_get_str(v)));
+            }
+        }
+    }
+    if (yyjson_val* arr = yyjson_obj_get(root, "hooks"); yyjson_is_arr(arr)) {
+        size_t i = 0, n = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(arr, i, n, v) {
+            if (yyjson_is_str(v)) {
+                opts.add_hooks.push_back(
+                    pack_detail::resolve_manifest_rel(base_dir, yyjson_get_str(v)));
+            }
+        }
+    }
+    if (yyjson_val* arr = yyjson_obj_get(root, "disabled_tools"); yyjson_is_arr(arr)) {
+        size_t i = 0, n = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(arr, i, n, v) {
+            if (yyjson_is_str(v)) {
+                pack_detail::dedup_push_str(opts.disable_tools, yyjson_get_str(v));
+            }
+        }
+    }
+    if (yyjson_val* arr = yyjson_obj_get(root, "files"); yyjson_is_arr(arr)) {
+        size_t i = 0, n = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(arr, i, n, v) {
+            if (yyjson_is_obj(v)) {
+                std::string src = pack_detail::resolve_manifest_rel(base_dir, json_str(v, "src"));
+                std::string dest = json_str(v, "dest");
+                if (!src.empty() && !dest.empty()) opts.extra_files.emplace_back(src, dest);
+            } else if (yyjson_is_str(v)) {
+                std::string spec = yyjson_get_str(v);
+                size_t colon = spec.rfind(':');
+                if (colon != std::string::npos && colon > 0 && colon + 1 < spec.size()) {
+                    opts.extra_files.emplace_back(
+                        pack_detail::resolve_manifest_rel(base_dir, spec.substr(0, colon)),
+                        spec.substr(colon + 1));
+                }
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return Result<PackOptions>::Ok(std::move(opts));
+}
+
+Result<PackInspection> inspect_ape_binary(const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) {
+        return Result<PackInspection>::Err("Cannot stat APE binary: " + path);
+    }
+
+    PackInspection info;
+    info.path = path;
+    info.total_bytes = static_cast<size_t>(st.st_size);
+
+    mz_zip_archive reader{};
+    if (mz_zip_reader_init_file(&reader, path.c_str(), 0) != MZ_TRUE) {
+        return Result<PackInspection>::Err("No valid ZIP payload found in: " + path);
+    }
+
+    std::map<std::string, std::string> files;
+    mz_uint num_files = mz_zip_reader_get_num_files(&reader);
+    info.total_entries = num_files;
+    for (mz_uint i = 0; i < num_files; ++i) {
+        mz_zip_archive_file_stat fstat{};
+        if (!mz_zip_reader_file_stat(&reader, i, &fstat)) continue;
+        std::string fname(fstat.m_filename);
+        if (fstat.m_is_directory || (!fname.empty() && fname.back() == '/')) continue;
+
+        size_t uncomp_len = 0;
+        void* extracted = mz_zip_reader_extract_to_heap(&reader, i, &uncomp_len, 0);
+        if (!extracted) {
+            mz_zip_reader_end(&reader);
+            return Result<PackInspection>::Err("Failed to extract zip entry: " + fname);
+        }
+        std::string content(static_cast<const char*>(extracted), uncomp_len);
+        mz_free(extracted);
+
+        if (fname == "certs/cacert.pem") {
+            info.has_ca_bundle = !content.empty();
+            info.ca_bundle_bytes = content.size();
+        } else if (fname == "policy.json") {
+            info.has_policy = true;
+        } else if (fname == "mcp-schemas.json") {
+            info.has_mcp_schemas = true;
+        } else if (fname.starts_with("skills/") && fname.ends_with("/SKILL.md")) {
+            std::string rest = fname.substr(7);
+            size_t sl = rest.find('/');
+            info.skills.push_back((sl == std::string::npos) ? rest : rest.substr(0, sl));
+        } else if (fname == "hooks.json" || fname.starts_with("hooks/")) {
+            info.hooks.push_back(fname);
+        }
+        files[fname] = std::move(content);
+    }
+    mz_zip_reader_end(&reader);
+
+    sort_strings(info.skills);
+    sort_strings(info.hooks);
+
+    if (auto it = files.find("apparatus.json"); it != files.end()) {
+        auto parsed = parse_apparatus_manifest(it->second);
+        if (!parsed.ok()) {
+            return Result<PackInspection>::Err("Invalid /zip/apparatus.json: " +
+                                               parsed.error->message);
+        }
+        info.has_apparatus = true;
+        info.apparatus = std::move(*parsed.value);
+
+        for (const auto& [entry, expected_hash] : info.apparatus.entries_sha256) {
+            auto fit = files.find(entry);
+            if (fit == files.end()) {
+                info.digest_mismatches.push_back(entry + ": missing");
+                info.digests_valid = false;
+                continue;
+            }
+            std::string actual_hash = sha256_hex(fit->second);
+            if (to_lower(actual_hash) != to_lower(expected_hash)) {
+                info.digest_mismatches.push_back(entry + ": expected " + expected_hash +
+                                                 ", got " + actual_hash);
+                info.digests_valid = false;
+            }
+        }
+        if (!info.apparatus.policy_sha256.empty()) {
+            auto pit = files.find("policy.json");
+            if (pit == files.end()) {
+                info.digest_mismatches.push_back("policy.json: missing");
+                info.digests_valid = false;
+            } else {
+                std::string actual_pol = sha256_hex(pit->second);
+                if (to_lower(actual_pol) != to_lower(info.apparatus.policy_sha256)) {
+                    info.digest_mismatches.push_back("policy.json: expected " +
+                                                     info.apparatus.policy_sha256 + ", got " +
+                                                     actual_pol);
+                    info.digests_valid = false;
+                }
+            }
+        }
+    }
+
+    return Result<PackInspection>::Ok(std::move(info));
+}
+
 Result<PackResult> pack_ape_binary(const PackOptions& opts) {
     if (opts.output_path.empty()) {
         return Result<PackResult>::Err("pack requires -o <output_path.com>");
@@ -275,12 +681,104 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
         if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
         additions["config.json"] = std::move(*raw.value);
     }
+    if (!opts.lock_policy_json.empty()) {
+        auto raw = OverlayFS::read_raw_file(opts.lock_policy_json);
+        if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
+        // Validate policy.json syntax and rules before packing.
+        PermissionEngine validator;
+        auto vst = validator.load_policy_from_json(*raw.value);
+        if (!vst.ok()) return Result<PackResult>::Err("Invalid --lock-policy: " + vst.error->message);
+        additions["policy.json"] = std::move(*raw.value);
+    }
+    if (!opts.embed_mcp_cache_json.empty()) {
+        auto raw = OverlayFS::read_raw_file(opts.embed_mcp_cache_json);
+        if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
+        // Parse & re-serialize to guarantee credentials/headers/URLs are stripped.
+        auto parsed_schemas = parse_mcp_schemas_json(*raw.value);
+        if (!parsed_schemas.ok()) {
+            return Result<PackResult>::Err("Invalid --embed-mcp-cache: " +
+                                           parsed_schemas.error->message);
+        }
+        additions["mcp-schemas.json"] = serialize_mcp_schemas_json(*parsed_schemas.value);
+    }
     for (const auto& [src_f, dst_arc] : opts.extra_files) {
         auto raw = OverlayFS::read_raw_file(src_f);
         if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
         std::string clean_arc = normalize_slashes(dst_arc);
         while (!clean_arc.empty() && clean_arc.front() == '/') clean_arc.erase(0, 1);
         additions[clean_arc] = std::move(*raw.value);
+    }
+
+    // Validate overlay lock and default mode before modifying anything.
+    OverlayLock eff_lock_overlay = OverlayLock::None;
+    if (!opts.lock_overlay.empty()) {
+        auto parsed_lo = parse_overlay_lock(opts.lock_overlay);
+        if (!parsed_lo.ok()) return Result<PackResult>::Err(parsed_lo.error->message);
+        eff_lock_overlay = *parsed_lo.value;
+    }
+    std::string eff_default_mode;
+    if (!opts.default_mode.empty()) {
+        auto parsed_m = parse_approval_mode(opts.default_mode);
+        if (!parsed_m.ok()) return Result<PackResult>::Err(parsed_m.error->message);
+        eff_default_mode = approval_mode_name(*parsed_m.value);
+    }
+    if (opts.read_only && eff_default_mode == "yolo") {
+        return Result<PackResult>::Err("Cannot combine --read-only with --default-mode yolo");
+    }
+
+    // Secret-leak preflight guard for all JSON entries being packed.
+    if (!opts.allow_secrets_unsafe) {
+        for (const auto& [arc, data] : additions) {
+            std::string arc_low = to_lower(arc);
+            if (arc_low == "config.json" || arc_low == "mcp.json" ||
+                arc_low == "mcp-schemas.json" || arc_low == "policy.json" ||
+                arc_low.ends_with(".json")) {
+                auto sc = scan_json_for_secrets(arc, data);
+                if (!sc.ok()) return Result<PackResult>::Err(sc.error->message);
+            }
+        }
+    }
+
+    // Build /zip/apparatus.json manifest (and default read-only policy.json if needed).
+    bool wrote_manifest = false;
+    std::string policy_sha256;
+    if (pack_detail::has_apparatus_options(opts)) {
+        std::vector<std::string> eff_disabled = opts.disable_tools;
+        bool eff_lock_yolo = opts.lock_yolo;
+        bool eff_lock_mode = opts.lock_mode;
+        if (opts.read_only) {
+            eff_lock_yolo = true;
+            pack_detail::dedup_push_str(eff_disabled, "write");
+            pack_detail::dedup_push_str(eff_disabled, "edit");
+            if (additions.count("policy.json") == 0) {
+                additions["policy.json"] = pack_detail::synthesize_default_readonly_policy_json(
+                    eff_default_mode, eff_lock_mode, eff_disabled);
+            }
+        }
+        if (auto pit = additions.find("policy.json"); pit != additions.end()) {
+            policy_sha256 = sha256_hex(pit->second);
+            // Also reflect locked flags from policy.json into apparatus.json summary.
+            PermissionEngine pol_probe;
+            if (pol_probe.load_policy_from_json(pit->second).ok()) {
+                if (pol_probe.yolo_locked()) eff_lock_yolo = true;
+                if (pol_probe.mode_locked()) eff_lock_mode = true;
+                for (const auto& dt : pol_probe.disabled_tools()) {
+                    pack_detail::dedup_push_str(eff_disabled, dt);
+                }
+            }
+        }
+
+        std::map<std::string, std::string> entries_sha256;
+        for (const auto& [arc, data] : additions) {
+            if (arc == "apparatus.json") continue;
+            entries_sha256[arc] = sha256_hex(data);
+        }
+
+        bool has_mcp_cache = additions.count("mcp-schemas.json") > 0;
+        additions["apparatus.json"] = pack_detail::build_apparatus_manifest_json(
+            opts, eff_lock_overlay, eff_default_mode, eff_lock_yolo, eff_lock_mode,
+            eff_disabled, has_mcp_cache, policy_sha256, entries_sha256);
+        wrote_manifest = true;
     }
 
     // Read existing ZIP entries & locate the exact APE executable prefix boundary.
@@ -413,6 +911,8 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
     result.ape_prefix_bytes = static_cast<size_t>(ape_prefix_len);
     result.preserved_entries = preserved_files.size();
     result.added_entries = additions.size();
+    result.wrote_apparatus_manifest = wrote_manifest;
+    result.policy_sha256 = std::move(policy_sha256);
     struct stat out_st {};
     if (stat(opts.output_path.c_str(), &out_st) == 0) {
         result.total_output_bytes = static_cast<size_t>(out_st.st_size);

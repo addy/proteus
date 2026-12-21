@@ -111,6 +111,15 @@ Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const std::string& explicit_mcp_json = "",
     bool strict_explicit = false);
 
+// Serializes MCP tool schemas into { "servers": { "<name>": [ { name, description, inputSchema } ] } }.
+// Deliberately strips server URLs, headers, env vars, and OAuth tokens.
+std::string serialize_mcp_schemas_json(
+    const std::map<std::string, std::vector<McpToolInfo>>& tools_by_server);
+
+// Parses an embedded mcp-schemas.json cache into server -> McpToolInfo entries.
+Result<std::map<std::string, std::vector<McpToolInfo>>> parse_mcp_schemas_json(
+    std::string_view json_str);
+
 class McpClient {
 public:
     using SamplingHandler =
@@ -227,6 +236,12 @@ public:
     Status load_configs(const OverlayFS& overlay,
                         const std::string& explicit_mcp_json = "",
                         bool strict_explicit = false);
+    // Loads cached MCP tool schemas from /zip/mcp-schemas.json (or raw JSON) so tool_search
+    // works before servers are connected; live connected schemas always override cached ones.
+    size_t load_schema_cache_from_overlay(const OverlayFS& overlay);
+    Result<size_t> load_schema_cache_json(std::string_view json_str);
+    size_t cached_schema_tool_count() const;
+    std::map<std::string, std::vector<McpToolInfo>> live_tools_by_server() const;
     void add_server_config(McpServerConfig cfg);
     const std::map<std::string, McpServerConfig>& configs() const { return configs_; }
 
@@ -291,6 +306,7 @@ private:
     std::map<std::string, std::shared_ptr<McpClient>> clients_;
     std::map<std::string, std::shared_ptr<McpClient>> connecting_clients_;
     std::map<std::string, std::vector<McpToolInfo>> cached_tools_;
+    std::map<std::string, std::vector<McpToolInfo>> schema_cache_;
     std::map<std::string, McpServerStatus> statuses_;
 
     std::atomic<bool> shutting_down_{false};

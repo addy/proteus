@@ -1940,8 +1940,12 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (ctx_.permissions) {
-            ctx_.permissions->set_mode(*parsed.value);
-            add_notice("Approval mode set to " + std::string(approval_mode_name(*parsed.value)));
+            auto mst = ctx_.permissions->try_set_mode(*parsed.value);
+            if (!mst.ok()) {
+                add_notice(mst.error->message, true);
+            } else {
+                add_notice("Approval mode set to " + std::string(approval_mode_name(*parsed.value)));
+            }
         }
         return;
     }

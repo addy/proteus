@@ -81,23 +81,47 @@ public:
 
     explicit PermissionEngine(Store* store = nullptr);
 
-    void set_mode(ApprovalMode mode) {
-        std::lock_guard<std::mutex> lock(mu_);
-        mode_ = mode;
-    }
+    void set_mode(ApprovalMode mode);
+    Status try_set_mode(ApprovalMode mode);
     ApprovalMode mode() const {
         std::lock_guard<std::mutex> lock(mu_);
         return mode_;
     }
 
-    void set_yolo(bool yolo) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (yolo) mode_ = ApprovalMode::Yolo;
-        else if (mode_ == ApprovalMode::Yolo) mode_ = ApprovalMode::Auto;
-    }
+    void set_yolo(bool yolo);
+    Status try_set_yolo(bool yolo);
     bool yolo() const {
         std::lock_guard<std::mutex> lock(mu_);
         return mode_ == ApprovalMode::Yolo;
+    }
+
+    // D04 Apparatus policy locking & read-only enforcement.
+    void set_policy_locked(bool locked, bool lock_yolo, bool lock_mode);
+    void set_read_only(bool read_only);
+    void set_disabled_tools(std::vector<std::string> tools);
+    void add_locked_rule(PermissionRule rule);
+    Status load_policy_from_json(std::string_view json_str,
+                                 std::vector<std::string>* disabled_tools_out = nullptr);
+
+    bool policy_locked() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return policy_locked_;
+    }
+    bool yolo_locked() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return lock_yolo_;
+    }
+    bool mode_locked() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return lock_mode_;
+    }
+    bool read_only() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return read_only_;
+    }
+    std::vector<std::string> disabled_tools() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return locked_disabled_tools_;
     }
 
     void set_sandbox_enabled(bool enabled) { sandbox_enabled_ = enabled; }
@@ -129,9 +153,16 @@ private:
 
     Store* store_ = nullptr;
     ApprovalMode mode_ = ApprovalMode::Auto;
+    ApprovalMode locked_mode_ = ApprovalMode::Auto;
+    bool policy_locked_ = false;
+    bool lock_yolo_ = false;
+    bool lock_mode_ = false;
+    bool read_only_ = false;
     bool sandbox_enabled_ = false;
     bool non_interactive_ = false;
     AskCallback ask_cb_;
+    std::vector<PermissionRule> locked_rules_;
+    std::vector<std::string> locked_disabled_tools_;
     std::vector<PermissionRule> rules_;
     std::vector<PermissionRule> session_rules_;
     mutable std::mutex mu_;

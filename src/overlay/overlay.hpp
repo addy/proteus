@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -19,6 +20,37 @@ enum class Layer {
 };
 
 const char* layer_name(Layer layer);
+
+enum class OverlayLock {
+    None,
+    Project,
+    All,
+};
+
+const char* overlay_lock_name(OverlayLock lock);
+Result<OverlayLock> parse_overlay_lock(std::string_view sv);
+
+struct ApparatusManifest {
+    int schema_version = 1;
+    std::string name;
+    std::string version;
+    std::string description;
+    std::string banner;
+    std::string base_proteus_version;
+    std::string built_at;
+    bool read_only = false;
+    bool lock_yolo = false;
+    bool lock_mode = false;
+    OverlayLock lock_overlay = OverlayLock::None;
+    std::string default_mode;
+    bool default_print = false;
+    std::vector<std::string> disabled_tools;
+    bool embedded_mcp_cache = false;
+    std::string policy_sha256;
+    std::map<std::string, std::string> entries_sha256;
+};
+
+Result<ApparatusManifest> parse_apparatus_manifest(std::string_view json_str);
 
 struct PlatformInfo {
     std::string os_name;
@@ -94,11 +126,22 @@ public:
     OverlayFS(std::string zip_root, std::string user_root, std::string project_root);
 
     const std::string& zip_root() const { return zip_root_; }
-    const std::string& user_root() const { return user_root_; }
-    const std::string& project_root() const { return project_root_; }
+    const std::string& user_root() const;
+    const std::string& project_root() const;
+    const std::string& raw_user_root() const { return user_root_; }
+    const std::string& raw_project_root() const { return project_root_; }
+
+    OverlayLock lock_mode() const { return lock_mode_; }
+    void set_lock_mode(OverlayLock mode) { lock_mode_ = mode; }
+
+    const std::optional<ApparatusManifest>& apparatus_manifest() const { return apparatus_; }
+    bool has_apparatus() const { return apparatus_.has_value() && !apparatus_->name.empty(); }
 
     // Reads a file directly from disk or /zip/...
     static Result<std::string> read_raw_file(const std::string& path);
+
+    // Reads a file strictly from the /zip/ layer (ignores user and project overrides).
+    Result<std::string> read_zip_file(std::string_view rel_path) const;
 
     // Resolves rel_path with precedence: Project -> User -> Zip.
     Result<OverlayFile> read_overlay_file(std::string_view rel_path) const;
@@ -126,6 +169,11 @@ private:
     std::string zip_root_;
     std::string user_root_;
     std::string project_root_;
+    std::string empty_root_;
+    OverlayLock lock_mode_ = OverlayLock::None;
+    std::optional<ApparatusManifest> apparatus_;
+
+    void load_apparatus_from_zip();
 
     void scan_skills_in_layer(const std::string& root,
                               Layer layer,

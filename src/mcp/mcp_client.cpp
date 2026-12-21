@@ -214,6 +214,96 @@ Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     return Result<std::map<std::string, McpServerConfig>>::Ok(std::move(out));
 }
 
+std::string serialize_mcp_schemas_json(
+    const std::map<std::string, std::vector<McpToolInfo>>& tools_by_server) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_val* servers = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_val(doc, root, "servers", servers);
+
+    // Keep parsed schema docs alive until serialization finishes.
+    std::vector<yyjson_doc*> schema_docs;
+
+    for (const auto& [sname, tools] : tools_by_server) {
+        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        for (const auto& t : tools) {
+            yyjson_mut_val* obj = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, obj, "name", t.name.c_str());
+            yyjson_mut_obj_add_strcpy(doc, obj, "description", t.description.c_str());
+            if (!t.input_schema_json.empty()) {
+                yyjson_doc* sd = yyjson_read(t.input_schema_json.c_str(),
+                                             t.input_schema_json.size(), 0);
+                if (sd) {
+                    yyjson_mut_val* copied = yyjson_val_mut_copy(doc, yyjson_doc_get_root(sd));
+                    if (copied) {
+                        yyjson_mut_obj_add_val(doc, obj, "inputSchema", copied);
+                    } else {
+                        yyjson_mut_obj_add_val(doc, obj, "inputSchema", yyjson_mut_obj(doc));
+                    }
+                    schema_docs.push_back(sd);
+                } else {
+                    yyjson_mut_obj_add_val(doc, obj, "inputSchema", yyjson_mut_obj(doc));
+                }
+            } else {
+                yyjson_mut_obj_add_val(doc, obj, "inputSchema", yyjson_mut_obj(doc));
+            }
+            yyjson_mut_arr_append(arr, obj);
+        }
+        yyjson_mut_obj_add_val(doc, servers, sname.c_str(), arr);
+    }
+
+    std::string out = mut_to_json(doc);
+    yyjson_mut_doc_free(doc);
+    for (yyjson_doc* sd : schema_docs) yyjson_doc_free(sd);
+    return out;
+}
+
+Result<std::map<std::string, std::vector<McpToolInfo>>> parse_mcp_schemas_json(
+    std::string_view json_str_in) {
+    yyjson_doc* doc = yyjson_read(json_str_in.data(), json_str_in.size(), 0);
+    if (!doc) {
+        return Result<std::map<std::string, std::vector<McpToolInfo>>>::Err(
+            "Invalid JSON in mcp-schemas.json");
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* servers = yyjson_is_obj(root) ? yyjson_obj_get(root, "servers") : nullptr;
+    if (!yyjson_is_obj(servers)) {
+        yyjson_doc_free(doc);
+        return Result<std::map<std::string, std::vector<McpToolInfo>>>::Err(
+            "mcp-schemas.json must contain a 'servers' object");
+    }
+
+    std::map<std::string, std::vector<McpToolInfo>> out;
+    size_t si = 0, sn = 0;
+    yyjson_val* skey = nullptr;
+    yyjson_val* sval = nullptr;
+    yyjson_obj_foreach(servers, si, sn, skey, sval) {
+        if (!yyjson_is_str(skey) || !yyjson_is_arr(sval)) continue;
+        std::string sname = yyjson_get_str(skey);
+        auto& list = out[sname];
+        size_t ti = 0, tn = 0;
+        yyjson_val* tv = nullptr;
+        yyjson_arr_foreach(sval, ti, tn, tv) {
+            if (!yyjson_is_obj(tv)) continue;
+            McpToolInfo info;
+            info.server_name = sname;
+            info.name = j_str(tv, "name");
+            info.description = j_str(tv, "description");
+            if (yyjson_val* sch = yyjson_obj_get(tv, "inputSchema")) {
+                info.input_schema_json = val_to_json(sch);
+            } else if (yyjson_val* sch2 = yyjson_obj_get(tv, "input_schema")) {
+                info.input_schema_json = val_to_json(sch2);
+            } else {
+                info.input_schema_json = "{}";
+            }
+            if (!info.name.empty()) list.push_back(std::move(info));
+        }
+    }
+    yyjson_doc_free(doc);
+    return Result<std::map<std::string, std::vector<McpToolInfo>>>::Ok(std::move(out));
+}
+
 // --- McpClient ---
 
 McpClient::McpClient(McpServerConfig cfg, const HttpClient* http, OAuthManager* oauth)
@@ -1079,7 +1169,43 @@ Status McpManager::load_configs(const OverlayFS& overlay,
         st.state = cfg.disabled ? McpServerState::Disabled : McpServerState::Disconnected;
         statuses_[name] = std::move(st);
     }
+    if (!strict_explicit) {
+        schema_cache_.clear();
+        if (auto raw = overlay.read_zip_file("mcp-schemas.json"); raw.ok()) {
+            auto parsed = parse_mcp_schemas_json(*raw.value);
+            if (parsed.ok()) schema_cache_ = std::move(*parsed.value);
+        }
+    }
     return Status::Ok();
+}
+
+size_t McpManager::load_schema_cache_from_overlay(const OverlayFS& overlay) {
+    auto raw = overlay.read_zip_file("mcp-schemas.json");
+    if (!raw.ok()) return 0;
+    auto res = load_schema_cache_json(*raw.value);
+    return res.ok() ? *res.value : 0;
+}
+
+Result<size_t> McpManager::load_schema_cache_json(std::string_view json_str_in) {
+    auto parsed = parse_mcp_schemas_json(json_str_in);
+    if (!parsed.ok()) return Result<size_t>::Err(parsed.error->message);
+    size_t count = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    schema_cache_ = std::move(*parsed.value);
+    for (const auto& [_, list] : schema_cache_) count += list.size();
+    return Result<size_t>::Ok(count);
+}
+
+size_t McpManager::cached_schema_tool_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t count = 0;
+    for (const auto& [_, list] : schema_cache_) count += list.size();
+    return count;
+}
+
+std::map<std::string, std::vector<McpToolInfo>> McpManager::live_tools_by_server() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cached_tools_;
 }
 
 void McpManager::add_server_config(McpServerConfig cfg) {
@@ -1356,6 +1482,11 @@ std::vector<McpToolInfo> McpManager::all_tools() {
     for (const auto& [_, list] : cached_tools_) {
         for (const auto& t : list) out.push_back(t);
     }
+    // Surface embedded schema cache entries for servers that have not connected live yet.
+    for (const auto& [sname, list] : schema_cache_) {
+        if (cached_tools_.count(sname) > 0) continue;
+        for (const auto& t : list) out.push_back(t);
+    }
     return out;
 }
 
@@ -1415,6 +1546,24 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
     }
 
     auto c = get_client_shared(server_name);
+    if (!c) {
+        // Lazy connect on first actual call when server is configured (e.g. from embedded cache).
+        bool can_lazy_connect = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = configs_.find(server_name);
+            can_lazy_connect = (it != configs_.end() && !it->second.disabled);
+        }
+        if (can_lazy_connect) {
+            auto cst = connect_server(server_name, /*allow_interactive_oauth=*/false, 15000);
+            if (!cst.ok()) {
+                return {"Error: lazy MCP connect failed for '" + server_name + "': " +
+                            cst.error->message,
+                        true, "", decision_label};
+            }
+            c = get_client_shared(server_name);
+        }
+    }
     if (!c) {
         return {"Error: MCP server not connected: " + server_name, true, "", decision_label};
     }

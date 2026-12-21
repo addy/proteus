@@ -70,3 +70,13 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 - **Sanitized inline approval docks:** Escapes C0/C1 control codes and Unicode bidi/zero-width overrides, shows colored unified diffs, and enforces a 250 ms accidental-Enter guard.
 - **Child environment scrubbing:** Shell commands and stdio MCP servers automatically strip LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, etc.). Set `PROTEUS_PASS_KEYS=VAR1,VAR2` to explicitly forward specific variables, or declare per-server `env` in `mcp.json`.
 - **Opt-in OS sandbox (`--sandbox`):** Invokes Cosmopolitan `pledge`/`unveil` on Linux (Landlock/seccomp) and OpenBSD. On Windows and macOS, Proteus enforces the permission engine + QuickJS sandbox and indicates rules-only mode.
+
+### Apparatus Policy Locks
+
+When an APE binary contains `/zip/apparatus.json` and/or `/zip/policy.json` (minted with `proteus pack`), those settings are loaded strictly from `/zip/` before CLI flags or SQLite rules are applied:
+
+- **Locked `Deny` / `Ask` rules:** Take precedence over persistent SQLite `Allow` rules, session approvals, and `yolo` mode.
+- **`lock_yolo` / `lock_mode`:** Reject `--yolo`, `--mode yolo`, and `/mode` downgrades in CLI, `--chat`, and TUI with a warning/error while preserving the locked mode. Stricter mode changes (e.g. `auto` → `ask`) remain allowed.
+- **`read_only`:** Unconditionally blocks `write`, `edit`, and any `shell` command failing `is_readonly_shell_command()` (even if `--yolo` is passed), and locks `yolo` off.
+- **`disabled_tools`:** Removes listed tools from the advertised schema and denies calls deterministically.
+- **`lock_overlay`:** `"project"` ignores `./.proteus/` overrides (`config.json`, `mcp.json`, `hooks.json`, `hooks/*`, `prompts/system.md`, `skills/`) while keeping `~/.proteus/` and project `AGENTS.md` active; `"all"` ignores both `./.proteus/` and `~/.proteus/` overrides so only `/zip/` applies (SQLite `state.db` and CLI/env auth still work).
