@@ -115,7 +115,53 @@ static std::string rel_display_path(const std::string& workspace_dir,
 
 static bool path_exists_any(const std::string& abs_path) {
     struct stat st {};
-    return stat(abs_path.c_str(), &st) == 0;
+    return lstat(abs_path.c_str(), &st) == 0;
+}
+
+static std::string replay_norm_no_trailing_slash(std::string p) {
+    p = normalize_slashes(std::move(p));
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+}
+
+static bool replay_is_within_dir(std::string_view dir, std::string_view path) {
+    if (dir.empty()) return false;
+    if (path == dir) return true;
+    if (path.size() > dir.size() && path.starts_with(dir)) {
+        if (dir == "/") return true;
+        return path[dir.size()] == '/';
+    }
+    return false;
+}
+
+static bool replay_resolve_realpath(const std::string& path, std::string& out) {
+    char* rp = realpath(path.c_str(), nullptr);
+    if (!rp) return false;
+    out = replay_norm_no_trailing_slash(rp);
+    std::free(rp);
+    return true;
+}
+
+static bool replay_has_dotdot_component(std::string_view p) {
+    size_t i = 0;
+    while (i < p.size()) {
+        size_t sl = p.find('/', i);
+        std::string_view seg = (sl == std::string_view::npos) ? p.substr(i) : p.substr(i, sl - i);
+        if (seg == "..") return true;
+        if (sl == std::string_view::npos) break;
+        i = sl + 1;
+    }
+    return false;
+}
+
+static bool replay_is_abs_path(std::string_view p) {
+    if (p.empty()) return false;
+    if (p[0] == '/') return true;
+    if (p.size() >= 3 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':' &&
+        (p[2] == '/' || p[2] == '\\')) {
+        return true;
+    }
+    return false;
 }
 
 static std::string effect_to_replay_decision(PermissionEffect eff,
@@ -382,7 +428,8 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
 
     auto is_disabled = [&](const std::string& tname) -> bool {
         for (const auto& d : disabled_tools) {
-            if (d == tname) return true;
+            if (glob_match(d, tname)) return true;
+            if (tname.starts_with("promoted:") && glob_match(d, tname.substr(9))) return true;
         }
         return false;
     };
@@ -684,8 +731,8 @@ std::string DryRunOverlay::build_combined_patch(const std::string& workspace_dir
 
     UnifiedDiffOptions opts;
     opts.context_lines = 3;
-    opts.max_changed_lines_per_side = 500;
-    opts.max_output_bytes = 0;  // full patch across all staged files
+    opts.max_changed_lines_per_side = 0;  // unlimited so saved .patch files remain valid
+    opts.max_output_bytes = 0;            // full patch across all staged files
 
     std::string patch;
     for (const auto& [_, vf] : files_) {
@@ -697,6 +744,97 @@ std::string DryRunOverlay::build_combined_patch(const std::string& workspace_dir
         if (!patch.empty() && patch.back() != '\n') patch.push_back('\n');
     }
     return patch;
+}
+
+Status DryRunOverlay::save_patch_to_workspace(const std::string& workspace_dir,
+                                              const std::string& user_path,
+                                              std::string* resolved_out) const {
+    if (workspace_dir.empty()) {
+        return Status::Err("Cannot save patch: workspace directory is empty");
+    }
+    std::string raw = trim(user_path);
+    if (raw.empty()) raw = "dry-run.patch";
+    std::string raw_norm = normalize_slashes(raw);
+    if (replay_detail::replay_has_dotdot_component(raw_norm)) {
+        return Status::Err("Refusing to save patch outside workspace (path contains '..'): " +
+                           sanitize_terminal_preview(user_path));
+    }
+
+    std::string ws_norm = replay_detail::replay_norm_no_trailing_slash(workspace_dir);
+    std::string real_ws = ws_norm;
+    (void)replay_detail::replay_resolve_realpath(workspace_dir, real_ws);
+
+    std::string candidate = replay_detail::replay_is_abs_path(raw_norm)
+                                ? raw_norm
+                                : normalize_slashes(join_path(ws_norm, raw_norm));
+    candidate = replay_detail::replay_norm_no_trailing_slash(candidate);
+    if (candidate == ws_norm || candidate == real_ws) {
+        return Status::Err("Patch target must be a file path inside the workspace");
+    }
+    if (!replay_detail::replay_is_within_dir(ws_norm, candidate) &&
+        !replay_detail::replay_is_within_dir(real_ws, candidate)) {
+        return Status::Err("Refusing to save patch outside workspace: " +
+                           sanitize_terminal_preview(user_path));
+    }
+
+    // Walk up to deepest existing ancestor and resolve realpath() to reject escaping symlinks.
+    std::string probe = candidate;
+    std::vector<std::string> suffix;
+    std::string real_ancestor;
+    while (!probe.empty()) {
+        struct stat lst {};
+        if (lstat(probe.c_str(), &lst) == 0) {
+            if (S_ISLNK(lst.st_mode)) {
+                std::string target_real;
+                if (!replay_detail::replay_resolve_realpath(probe, target_real)) {
+                    return Status::Err("Refusing to save patch through dangling symlink: " +
+                                       sanitize_terminal_preview(user_path));
+                }
+                real_ancestor = std::move(target_real);
+            } else if (!replay_detail::replay_resolve_realpath(probe, real_ancestor)) {
+                return Status::Err("Cannot resolve patch target ancestor: " +
+                                   sanitize_terminal_preview(probe));
+            }
+            break;
+        }
+        size_t sl = probe.rfind('/');
+        if (sl == std::string::npos) break;
+        if (sl == 0) {
+            suffix.push_back(probe.substr(1));
+            probe = "/";
+        } else {
+            suffix.push_back(probe.substr(sl + 1));
+            probe.resize(sl);
+        }
+    }
+    if (real_ancestor.empty() || !replay_detail::replay_is_within_dir(real_ws, real_ancestor)) {
+        return Status::Err("Refusing to save patch outside workspace (symlink escape): " +
+                           sanitize_terminal_preview(user_path));
+    }
+
+    std::string final_path = real_ancestor;
+    for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
+        if (it->empty() || *it == ".") continue;
+        if (*it == "..") {
+            return Status::Err("Refusing to save patch outside workspace: " +
+                               sanitize_terminal_preview(user_path));
+        }
+        if (final_path != "/") final_path.push_back('/');
+        final_path += *it;
+    }
+    if (final_path == real_ws || !replay_detail::replay_is_within_dir(real_ws, final_path)) {
+        return Status::Err("Refusing to save patch outside workspace: " +
+                           sanitize_terminal_preview(user_path));
+    }
+
+    std::string patch = build_combined_patch(workspace_dir);
+    if (patch.empty()) {
+        return Status::Err("No staged dry-run file changes to save");
+    }
+    Status ws_st = write_file_atomic_checked(final_path, patch);
+    if (!ws_st.ok()) return ws_st;
+    if (resolved_out) *resolved_out = final_path;
+    return Status::Ok();
 }
 
 Status DryRunOverlay::apply_to_disk(ReadLedger* read_ledger) {

@@ -148,7 +148,7 @@ void print_usage() {
         "  --dry-run                  Preview edits in memory without modifying disk or running mutating shell/MCP\n"
         "  --replay <session_id>      Replay recorded SQLite session tool calls against current hooks & permissions\n"
         "  --replay-cassette <path>   Replay a JSONL cassette against current hooks & permissions\n"
-        "  --export-cassette <path>   Export a session's tool audit log as a JSONL cassette\n"
+        "  --export-cassette <session_id> -o <file.jsonl>  Export a session's tool audit log as a JSONL cassette\n"
         "  --fail-on-drift            Exit 1 if replay detects any permission/hook decision drift\n"
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
@@ -1835,12 +1835,15 @@ int main(int argc, char** argv) {
     }
 
     proteus::Store store;
-    if (!show_info && !list_skills && show_skill_name.empty()) {
+    bool cassette_replay_only = !replay_cassette_path.empty() && replay_session_id.empty() &&
+                                export_cassette_path.empty();
+    if (!show_info && !list_skills && show_skill_name.empty() &&
+        !(cassette_replay_only && db_override.empty())) {
         if (auto st = store.open(db_path); !st.ok()) {
             std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
                          db_path.c_str(), st.error->message.c_str());
         }
-    } else if (show_info) {
+    } else if (show_info || (cassette_replay_only && db_override.empty())) {
         struct stat st_db {};
         if (stat(db_path.c_str(), &st_db) == 0) {
             (void)store.open(db_path);
@@ -1980,22 +1983,33 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!export_cassette_path.empty()) {
-        std::string exp_sid = !replay_session_id.empty() ? replay_session_id
-                            : (!explicit_session_id.empty() ? explicit_session_id
-                                                            : resume_session_id);
+        std::string exp_sid;
+        std::string exp_out;
+        if (!output_path_arg.empty()) {
+            // Documented syntax: --export-cassette <session_id> -o <file.jsonl>
+            exp_sid = export_cassette_path;
+            exp_out = output_path_arg;
+        } else {
+            // Fallback syntax: --export-cassette <file.jsonl> paired with --replay / --session
+            exp_out = export_cassette_path;
+            exp_sid = !replay_session_id.empty() ? replay_session_id
+                    : (!explicit_session_id.empty() ? explicit_session_id
+                                                    : resume_session_id);
+        }
         if (exp_sid.empty()) {
             std::fprintf(stderr,
-                         "Error: --export-cassette requires --replay <session_id> or --session <id>\n");
+                         "Error: --export-cassette <session_id> requires -o <file.jsonl> "
+                         "(or pair --export-cassette <file.jsonl> with --replay <id> or --session <id>)\n");
             return 2;
         }
-        proteus::Status est = proteus::export_session_cassette(store, exp_sid, export_cassette_path);
+        proteus::Status est = proteus::export_session_cassette(store, exp_sid, exp_out);
         if (!est.ok()) {
             std::fprintf(stderr, "Error exporting cassette: %s\n", est.error->message.c_str());
             return 1;
         }
         std::fprintf(stderr, "Exported cassette for session %s -> %s\n",
                      proteus::sanitize_terminal_preview(exp_sid).c_str(),
-                     proteus::sanitize_terminal_preview(export_cassette_path).c_str());
+                     proteus::sanitize_terminal_preview(exp_out).c_str());
         if (replay_session_id.empty() && replay_cassette_path.empty()) {
             return 0;
         }
@@ -2494,10 +2508,12 @@ int main(int argc, char** argv) {
                 }
                 yyjson_mut_doc_free(d);
             } else {
-                std::fprintf(stderr, "\n%s\n", summary.c_str());
+                std::fprintf(stderr, "\n%s\n",
+                             proteus::sanitize_terminal_preview(summary).c_str());
                 std::string diffs = agent.dry_run_overlay().combined_unified_diff(workspace);
                 if (!diffs.empty()) {
-                    std::fprintf(stderr, "\n%s", diffs.c_str());
+                    std::fprintf(stderr, "\n%s",
+                                 proteus::sanitize_terminal_preview(diffs).c_str());
                 }
                 std::fflush(stderr);
             }

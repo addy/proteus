@@ -3083,7 +3083,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 (tc.name == "read" || tc.name == "edit" || tc.name == "write")) {
                 consec_edit_err_by_path[path_key] = 0;
             }
-            if (tc.name == "write" || tc.name == "edit") {
+            if ((tc.name == "write" || tc.name == "edit") && !dry_run_.load()) {
                 edited_since_last_verify = true;
                 verify_pipeline_dirty = true;
                 if (!path_key.empty()) {
@@ -3095,7 +3095,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                         last_modified_files_.push_back(std::move(rel));
                     }
                 }
-            } else if (tc.name == "shell" || tc.name == "code_exec") {
+            } else if ((tc.name == "shell" || tc.name == "code_exec") && !dry_run_.load()) {
                 // shell/code_exec satisfies the legacy prose finish-gate fallback,
                 // but does NOT clear verify_pipeline_dirty so verify.ts still runs.
                 edited_since_last_verify = false;

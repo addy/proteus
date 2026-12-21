@@ -1982,7 +1982,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
         {"/compact",  "built-in", "Summarize older turns (fires PreCompact hooks)"},
         {"/verify",   "built-in", "Run verify.ts verification pipeline on demand"},
-        {"/dry-run",  "built-in", "Preview edits without modifying disk (/dry-run [on|off|apply|discard|review])"},
+        {"/dry-run",  "built-in", "Preview edits without modifying disk (/dry-run [on|off|diff|apply|discard|save <path>])"},
         {"/sessions", "built-in", "Resume or switch SQLite session"},
         {"/new",      "built-in", "Start a brand-new SQLite session"},
         {"/sidebar",  "built-in", "Toggle right context sidebar (Ctrl+B)"},
@@ -2131,14 +2131,17 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             add_notice("Agent unavailable.", true);
             return;
         }
-        std::string sub = to_lower(trim(arg));
+        std::string raw_arg = trim(arg);
+        size_t sp = raw_arg.find_first_of(" \t");
+        std::string sub = to_lower(sp == std::string::npos ? raw_arg : raw_arg.substr(0, sp));
+        std::string rest = (sp == std::string::npos) ? "" : trim(raw_arg.substr(sp + 1));
         if (sub.empty()) {
             bool next = !ctx_.agent->dry_run();
             ctx_.agent->set_dry_run(next);
             if (!next && ctx_.agent->dry_run_overlay().has_changes()) {
                 add_notice("Dry-run disabled. " +
                            std::to_string(ctx_.agent->dry_run_overlay().staged_file_count()) +
-                           " staged file(s) remain — use /dry-run apply, /dry-run discard, or /dry-run review.");
+                           " staged file(s) remain — use /dry-run apply, /dry-run save <path>, /dry-run discard, or /dry-run diff.");
                 open_dry_run_dock();
             } else {
                 add_notice(next ? "Dry-run mode enabled (writes staged in memory; mutating shell/MCP skipped)."
@@ -2154,7 +2157,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         if (sub == "off") {
             ctx_.agent->set_dry_run(false);
             if (ctx_.agent->dry_run_overlay().has_changes()) {
-                add_notice("Dry-run disabled. Staged changes remain — use /dry-run apply, /dry-run discard, or /dry-run review.");
+                add_notice("Dry-run disabled. Staged changes remain — use /dry-run apply, /dry-run save <path>, /dry-run discard, or /dry-run diff.");
             } else {
                 add_notice("Dry-run mode disabled.");
             }
@@ -2167,6 +2170,22 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                 return;
             }
             open_dry_run_dock();
+            return;
+        }
+        if (sub == "save") {
+            if (!ctx_.agent->dry_run_overlay().has_changes()) {
+                add_notice("No staged dry-run file changes to save.");
+                return;
+            }
+            std::string target = rest.empty() ? "dry-run.patch" : rest;
+            std::string saved_path;
+            Status st = ctx_.agent->dry_run_overlay().save_patch_to_workspace(
+                ctx_.agent->config().workspace_dir, target, &saved_path);
+            if (!st.ok()) {
+                add_notice("Dry-run save failed: " + st.error->message, true);
+            } else {
+                add_notice("Saved dry-run patch to " + sanitize_terminal_preview(saved_path));
+            }
             return;
         }
         if (sub == "apply") {
@@ -2191,7 +2210,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             add_notice("Discarded " + std::to_string(n) + " staged dry-run file(s).");
             return;
         }
-        add_notice("Usage: /dry-run [on|off|review|apply|discard]", true);
+        add_notice("Usage: /dry-run [on|off|diff|apply|discard|save <path>]", true);
         return;
     }
     if (name == "/sidebar") {
@@ -2885,7 +2904,11 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
-    // Transcript PageUp/PageDown / Alt+Up/Down also work while inline docks are active!
+    if (dry_run_dock_active_) {
+        return handle_dry_run_dock_event(ev);
+    }
+
+    // Transcript PageUp/PageDown / Alt+Up/Down also work while permission dock is active!
     if (ev.kind == InputEvent::Kind::Key) {
         if (ev.key == KeyCode::PageUp || (ev.key == KeyCode::Up && (ev.mods & kModAlt))) {
             follow_tail_ = false;
@@ -2904,9 +2927,6 @@ bool TuiApp::handle_event(const InputEvent& ev) {
 
     if (perm_dock_active_) {
         return handle_permission_dock_event(ev);
-    }
-    if (dry_run_dock_active_) {
-        return handle_dry_run_dock_event(ev);
     }
     if (picker_kind_ != PickerKind::None) {
         return handle_picker_dock_event(ev);
@@ -3155,7 +3175,7 @@ void TuiApp::open_dry_run_dock() {
 }
 
 bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
-    if (ev.kind != InputEvent::Kind::Key) return false;
+    if (ev.kind != InputEvent::Kind::Key) return true;
     auto apply_now = [&]() {
         dry_run_dock_active_ = false;
         if (!ctx_.agent) return;
@@ -3167,6 +3187,21 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
             add_notice("Applied " + std::to_string(n) + " staged file(s) to disk.");
         }
     };
+    auto save_patch_now = [&]() {
+        if (!ctx_.agent) return;
+        if (!ctx_.agent->dry_run_overlay().has_changes()) {
+            add_notice("No staged dry-run file changes to save.");
+            return;
+        }
+        std::string saved_path;
+        Status st = ctx_.agent->dry_run_overlay().save_patch_to_workspace(
+            ctx_.agent->config().workspace_dir, "dry-run.patch", &saved_path);
+        if (!st.ok()) {
+            add_notice("Dry-run save failed: " + st.error->message, true);
+        } else {
+            add_notice("Saved dry-run patch to " + sanitize_terminal_preview(saved_path));
+        }
+    };
     auto discard_now = [&]() {
         dry_run_dock_active_ = false;
         if (!ctx_.agent) return;
@@ -3176,7 +3211,7 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
     };
     auto keep_editing = [&]() {
         dry_run_dock_active_ = false;
-        add_notice("Kept dry-run changes staged (use /dry-run apply or /dry-run discard).");
+        add_notice("Kept dry-run changes staged (use /dry-run apply, /dry-run save <path>, or /dry-run discard).");
     };
 
     if (ev.key == KeyCode::Escape) {
@@ -3184,11 +3219,11 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
         return true;
     }
     if (ev.key == KeyCode::Up) {
-        dry_run_dock_selected_ = (dry_run_dock_selected_ + 2) % 3;
+        dry_run_dock_selected_ = (dry_run_dock_selected_ + 3) % 4;
         return true;
     }
     if (ev.key == KeyCode::Down) {
-        dry_run_dock_selected_ = (dry_run_dock_selected_ + 1) % 3;
+        dry_run_dock_selected_ = (dry_run_dock_selected_ + 1) % 4;
         return true;
     }
     if (ev.key == KeyCode::PageUp) {
@@ -3201,28 +3236,31 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
     }
     if (ev.key == KeyCode::Enter) {
         if (dry_run_dock_selected_ == 0) apply_now();
-        else if (dry_run_dock_selected_ == 1) discard_now();
+        else if (dry_run_dock_selected_ == 1) save_patch_now();
+        else if (dry_run_dock_selected_ == 2) discard_now();
         else keep_editing();
         return true;
     }
     if (ev.key == KeyCode::Char) {
         std::string lo = to_lower(ev.text);
         if (lo == "1" || lo == "a") { apply_now(); return true; }
-        if (lo == "2" || lo == "d") { discard_now(); return true; }
-        if (lo == "3" || lo == "k") { keep_editing(); return true; }
+        if (lo == "2" || lo == "s") { save_patch_now(); return true; }
+        if (lo == "3" || lo == "d") { discard_now(); return true; }
+        if (lo == "4" || lo == "k") { keep_editing(); return true; }
     }
     return true;
 }
 
 int TuiApp::compute_dry_run_dock_height(int width, int max_h) const {
-    int base_h = 6;  // border + header + summary + 3 action rows
+    const int opt_rows = 4;
+    const int base_h = 4 + opt_rows;  // top border + header + summary + opt_rows + bottom border
     if (!dry_run_dock_diff_.empty()) {
         std::string safe_diff = sanitize_terminal_preview(dry_run_dock_diff_);
         auto dlines = render_unified_diff(safe_diff, std::max(6, width - 2), theme_);
         int want = base_h + std::min<int>(static_cast<int>(dlines.size()), 10);
-        return std::clamp(want, 6, std::max(6, max_h));
+        return std::clamp(want, base_h, std::max(base_h, max_h));
     }
-    return std::clamp(base_h, 6, std::max(6, max_h));
+    return std::clamp(base_h, base_h, std::max(base_h, max_h));
 }
 
 void TuiApp::draw_dry_run_dock(CellBuffer& buf, Rect r) {
@@ -3249,7 +3287,7 @@ void TuiApp::draw_dry_run_dock(CellBuffer& buf, Rect r) {
         ++y;
     }
 
-    int opt_rows = 3;
+    const int opt_rows = 4;
     int diff_avail = std::max(0, (inner_bottom - y) - opt_rows);
     if (diff_avail > 0 && !dry_run_dock_diff_.empty()) {
         std::string safe_diff = sanitize_terminal_preview(dry_run_dock_diff_);
@@ -3267,12 +3305,13 @@ void TuiApp::draw_dry_run_dock(CellBuffer& buf, Rect r) {
     }
 
     struct Opt { const char* label; const char* key; Rgb color; };
-    Opt opts[3] = {
+    Opt opts[4] = {
         {"1. Apply all changes",     "[a / Enter]", theme_.success},
-        {"2. Discard all changes",   "[d]",         theme_.error},
-        {"3. Keep editing in dry-run", "[k / Esc]", theme_.accent},
+        {"2. Save .patch file",      "[s]",         theme_.accent},
+        {"3. Discard all changes",   "[d]",         theme_.error},
+        {"4. Keep staged",           "[k / Esc]",   theme_.muted},
     };
-    for (int i = 0; i < 3 && y < inner_bottom; ++i, ++y) {
+    for (int i = 0; i < 4 && y < inner_bottom; ++i, ++y) {
         bool sel = (dry_run_dock_selected_ == i);
         CellStyle row_bg = make_style(sel ? opts[i].color : theme_.fg,
                                       sel ? theme_.selection_bg : theme_.panel_bg,
@@ -3280,7 +3319,7 @@ void TuiApp::draw_dry_run_dock(CellBuffer& buf, Rect r) {
         buf.fill_rect(Rect{r.x + 1, y, std::max(1, r.w - 2), 1}, row_bg);
         int lx = x;
         lx += buf.put_text(lx, y, 2, sel ? "▸ " : "  ", row_bg);
-        int lw = buf.put_text(lx, y, max_w - 14, opts[i].label, row_bg);
+        int lw = buf.put_text(lx, y, std::max(1, max_w - 14), opts[i].label, row_bg);
         int kw = display_width(opts[i].key);
         if (lx + lw + 2 + kw < r.x + r.w - 1) {
             buf.put_text(r.x + r.w - kw - 2, y, kw, opts[i].key,
@@ -5772,13 +5811,21 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
                    : (mode == ApprovalMode::Ask ? theme_.success : theme_.accent);
     x += buf.put_text(x, r.y, 6, mode_label, make_style(mode_col, theme_.panel_bg, kAttrBold));
 
-    if (ctx_.agent && ctx_.agent->dry_run() && x + 11 < right_limit) {
+    if (ctx_.agent && ctx_.agent->dry_run()) {
         size_t staged_n = ctx_.agent->dry_run_overlay().staged_file_count();
-        std::string badge = staged_n > 0 ? ("[DRY-RUN:" + std::to_string(staged_n) + "]")
-                                         : std::string("[DRY-RUN]");
-        x += buf.put_text(x, r.y, 1, " ", make_style(theme_.fg, theme_.panel_bg));
-        x += buf.put_text(x, r.y, std::min(static_cast<int>(badge.size()), right_limit - x),
-                          badge, make_style(theme_.warning, theme_.panel_bg, kAttrBold));
+        std::string badge = staged_n > 0
+                                ? ("[DRY-RUN · " + std::to_string(staged_n) + " file(s) staged]")
+                                : std::string("[DRY-RUN]");
+        int bw = display_width(badge);
+        if (x + 1 + bw <= right_limit) {
+            x += buf.put_text(x, r.y, 1, " ", make_style(theme_.fg, theme_.panel_bg));
+            x += buf.put_text(x, r.y, bw, badge,
+                              make_style(theme_.warning, theme_.panel_bg, kAttrBold));
+        } else if (x + 10 <= right_limit) {
+            x += buf.put_text(x, r.y, 1, " ", make_style(theme_.fg, theme_.panel_bg));
+            x += buf.put_text(x, r.y, right_limit - x, "[DRY-RUN]",
+                              make_style(theme_.warning, theme_.panel_bg, kAttrBold));
+        }
     }
 
     // Only surface high-signal status notes in the footer (no redundant thinking spinner / "Ready" noise).

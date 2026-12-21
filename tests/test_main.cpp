@@ -9510,6 +9510,212 @@ void test_replay_and_dry_run() {
         EXPECT_EQ(*proteus::OverlayFS::read_raw_file(file_new).value, std::string("created OK\n"));
         EXPECT_TRUE(!ov2.has_changes());
     }
+
+    // 8. Nested parent_call_id parity (session replay vs cassette roundtrip),
+    //    PreToolUse Deny hook (blocked_by_hook), Ask rule reporting, and glob disabled_tools
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(proteus::join_path(ws, "replay_ext.db")).ok());
+        auto sres = store.create_session(ws, "anthropic", "claude-test", "Replay Ext", "",
+                                         "ses_replay_ext");
+        EXPECT_TRUE(sres.ok());
+        if (!sres.ok()) return;
+        std::string sess_id = sres.value->id;
+
+        auto log_aud2 = [&](const std::string& id, const std::string& parent,
+                            const std::string& tool, const std::string& args,
+                            const std::string& decision) {
+            proteus::ToolAuditRecord r;
+            r.id = id;
+            r.session_id = sess_id;
+            r.parent_call_id = parent;
+            r.tool_name = tool;
+            r.args_json = args;
+            r.decision = decision;
+            r.duration_ms = 5;
+            r.result_summary = "ok";
+            r.is_error = false;
+            r.created_at = 1700000100;
+            EXPECT_TRUE(store.log_tool_audit(r).ok());
+        };
+        log_aud2("p_code", "", "code_exec", R"({"code":"return 1;"})", "allow");
+        log_aud2("c_read", "p_code", "read", R"({"path":"a.txt"})", "allow");
+        log_aud2("c_write", "p_code", "write", R"({"path":"blocked.txt","content":"x"})", "allow");
+        log_aud2("c_ask", "", "edit", R"({"path":"a.txt","target":"x","replacement":"y"})", "allow");
+        log_aud2("c_prom", "", "promoted:secret_op", R"({})", "allow");
+
+        // PreToolUse hook that denies "write"
+        proteus::HookEngine hooks;
+        std::string hook_cfg = proteus::join_path(ws, "deny_write_hooks.json");
+        std::string hook_json = R"JSON({
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "write",
+                "command": "printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"hook blocked write\"}}'"
+              }
+            ]
+          }
+        })JSON";
+        write_file_str(hook_cfg, hook_json);
+        EXPECT_TRUE(hooks.load_hooks_json_explicit(hook_cfg).ok());
+
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Ask);
+        std::vector<std::string> disabled = {"secret_*"};
+
+        auto srep = proteus::replay_session_policies(store, sess_id, ws, &perms, &hooks, disabled);
+        EXPECT_TRUE(srep.ok());
+        if (!srep.ok()) return;
+        EXPECT_EQ(srep.value->total_steps, static_cast<size_t>(5));
+        EXPECT_EQ(srep.value->steps[1].parent_call_id, std::string("p_code"));
+        EXPECT_EQ(srep.value->steps[2].parent_call_id, std::string("p_code"));
+        EXPECT_EQ(srep.value->steps[2].replayed_decision, std::string("deny"));
+        EXPECT_TRUE(srep.value->steps[2].blocked_by_hook);
+        EXPECT_EQ(srep.value->steps[3].replayed_decision, std::string("ask"));
+        EXPECT_EQ(srep.value->steps[4].replayed_decision, std::string("deny"));
+
+        // Export cassette -> replay cassette must match session replay (including parent_call_id)
+        std::string cas2 = proteus::join_path(ws, "ext_cassette.jsonl");
+        EXPECT_TRUE(proteus::export_session_cassette(store, sess_id, cas2).ok());
+        auto crep = proteus::replay_cassette_policies(cas2, ws, &perms, &hooks, disabled);
+        EXPECT_TRUE(crep.ok());
+        if (!crep.ok()) return;
+        EXPECT_EQ(crep.value->total_steps, srep.value->total_steps);
+        EXPECT_EQ(crep.value->changed_decisions, srep.value->changed_decisions);
+        for (size_t i = 0; i < srep.value->total_steps; ++i) {
+            EXPECT_EQ(crep.value->steps[i].parent_call_id, srep.value->steps[i].parent_call_id);
+            EXPECT_EQ(crep.value->steps[i].replayed_decision,
+                      srep.value->steps[i].replayed_decision);
+            EXPECT_EQ(crep.value->steps[i].blocked_by_hook, srep.value->steps[i].blocked_by_hook);
+        }
+    }
+
+    // 9. Windows backslash vs forward slash path normalization & dangling symlink drift detection
+    {
+        proteus::DryRunOverlay ov;
+        std::string bs_path = ws + "\\src\\norm_test.txt";
+        std::string fs_path = ws + "/src/norm_test.txt";
+        EXPECT_TRUE(ov.set_virtual_file(bs_path, "", false, {}, "first\n").ok());
+        EXPECT_TRUE(ov.has_virtual_file(fs_path));
+        EXPECT_EQ(ov.staged_file_count(), static_cast<size_t>(1));
+        EXPECT_TRUE(ov.set_virtual_file(fs_path, "", false, {}, "second\n").ok());
+        EXPECT_EQ(ov.staged_file_count(), static_cast<size_t>(1));
+        auto got = ov.get_virtual_file(bs_path);
+        EXPECT_TRUE(got.has_value());
+        EXPECT_EQ(*got, std::string("second\n"));
+
+        // Dangling symlink created externally at a newly staged path must abort apply_to_disk()
+        std::string sym_target = proteus::join_path(ws, "dangling_new.txt");
+        (void)unlink(sym_target.c_str());
+        EXPECT_EQ(symlink("/nonexistent/proteus_dangling_target", sym_target.c_str()), 0);
+        proteus::DryRunOverlay ov_sym;
+        EXPECT_TRUE(ov_sym.set_virtual_file(sym_target, "", false, {}, "payload\n").ok());
+        proteus::Status sym_st = ov_sym.apply_to_disk();
+        EXPECT_TRUE(!sym_st.ok());
+        (void)unlink(sym_target.c_str());
+    }
+
+    // 10. Headless TUI dry-run flow: /dry-run on, badge, /dry-run diff dock,
+    //     non-Key event doesn't exit, /dry-run save <path> (+ reject ../ escape), discard
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(proteus::join_path(ws, "tui_dr.db")).ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        perms.set_non_interactive(true);
+        perms.add_rule({proteus::PermissionEffect::Allow, "write", "", "test"});
+        proteus::HttpClient http;
+        proteus::AgentConfig acfg;
+        acfg.workspace_dir = ws;
+        acfg.provider = proteus::ProviderKind::Anthropic;
+        acfg.model = "claude-test";
+        acfg.api_key = "test-key";
+        proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, nullptr, nullptr);
+
+        proteus::tui::TuiContext tctx;
+        tctx.agent = &agent;
+        tctx.store = &store;
+        tctx.permissions = &perms;
+        proteus::tui::TuiApp app(tctx);
+
+        auto send_cmd = [&](const std::string& cmd) {
+            for (char c : cmd) {
+                proteus::tui::InputEvent ke;
+                ke.kind = proteus::tui::InputEvent::Kind::Key;
+                ke.key = proteus::tui::KeyCode::Char;
+                ke.text = std::string(1, c);
+                EXPECT_TRUE(app.handle_event(ke));
+            }
+            proteus::tui::InputEvent ent;
+            ent.kind = proteus::tui::InputEvent::Kind::Key;
+            ent.key = proteus::tui::KeyCode::Enter;
+            EXPECT_TRUE(app.handle_event(ent));
+        };
+
+        proteus::tui::CellBuffer buf(120, 36);
+        send_cmd("/dry-run on");
+        EXPECT_TRUE(agent.dry_run());
+        app.render_frame(buf, 120, 36);
+        EXPECT_TRUE(buffer_contains(buf, "[DRY-RUN]"));
+
+        // Stage a file via dry-run write
+        std::string tui_file = proteus::normalize_slashes(proteus::join_path(ws, "tui_staged.txt"));
+        auto wres = agent.dispatch_tool_governed(
+            "write", R"({"path":")" + tui_file + R"(","content":"hello tui\n"})");
+        EXPECT_TRUE(!wres.is_error);
+        EXPECT_EQ(agent.dry_run_overlay().staged_file_count(), static_cast<size_t>(1));
+
+        app.render_frame(buf, 120, 36);
+        EXPECT_TRUE(buffer_contains(buf, "[DRY-RUN · 1 file(s) staged]"));
+
+        // Open review dock via /dry-run diff
+        send_cmd("/dry-run diff");
+        app.render_frame(buf, 120, 36);
+        EXPECT_TRUE(buffer_contains(buf, "Dry-Run Review"));
+        EXPECT_TRUE(buffer_contains(buf, "2. Save .patch file"));
+        EXPECT_TRUE(buffer_contains(buf, "4. Keep staged"));
+
+        // Non-Key event (Paste) while dock is open MUST return true (must not exit TUI)
+        proteus::tui::InputEvent paste_ev;
+        paste_ev.kind = proteus::tui::InputEvent::Kind::Paste;
+        paste_ev.text = "ignored paste";
+        EXPECT_TRUE(app.handle_event(paste_ev));
+
+        // Esc closes dock keeping staged file
+        proteus::tui::InputEvent esc_ev;
+        esc_ev.kind = proteus::tui::InputEvent::Kind::Key;
+        esc_ev.key = proteus::tui::KeyCode::Escape;
+        EXPECT_TRUE(app.handle_event(esc_ev));
+        EXPECT_EQ(agent.dry_run_overlay().staged_file_count(), static_cast<size_t>(1));
+
+        // /dry-run save ../outside.patch MUST fail and not write outside workspace
+        std::string ws_norm_parent = proteus::normalize_slashes(ws);
+        size_t ws_last_sl = ws_norm_parent.find_last_of('/');
+        std::string ws_parent =
+            (ws_last_sl != std::string::npos) ? ws_norm_parent.substr(0, ws_last_sl) : ws_norm_parent;
+        std::string outside_patch = proteus::join_path(ws_parent, "outside_escape.patch");
+        (void)unlink(outside_patch.c_str());
+        send_cmd("/dry-run save ../outside_escape.patch");
+        EXPECT_TRUE(!proteus::OverlayFS::read_raw_file(outside_patch).ok());
+
+        // /dry-run save inside.patch MUST succeed with valid unified diff
+        std::string inside_patch = proteus::join_path(ws, "inside.patch");
+        send_cmd("/dry-run save inside.patch");
+        auto patch_raw = proteus::OverlayFS::read_raw_file(inside_patch);
+        EXPECT_TRUE(patch_raw.ok());
+        if (patch_raw.ok()) {
+            EXPECT_TRUE(patch_raw.value->find("+hello tui") != std::string::npos);
+        }
+
+        // /dry-run discard clears staged overlay
+        send_cmd("/dry-run discard");
+        EXPECT_TRUE(!agent.dry_run_overlay().has_changes());
+        app.render_frame(buf, 120, 36);
+        EXPECT_TRUE(buffer_contains(buf, "[DRY-RUN]"));
+    }
 }
 
 }  // namespace

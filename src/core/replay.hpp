@@ -134,6 +134,11 @@ public:
     std::string combined_unified_diff(const std::string& workspace_dir) const {
         return build_combined_patch(workspace_dir);
     }
+    // Atomically writes build_combined_patch(workspace_dir) to a path strictly inside workspace_dir
+    // (rejects '..', outside absolute paths, and escaping symlinks via ancestor realpath checks).
+    Status save_patch_to_workspace(const std::string& workspace_dir,
+                                   const std::string& user_path,
+                                   std::string* resolved_out = nullptr) const;
     std::string summary() const;
 
     // Atomically writes all virtual edits to disk (re-checking FileStamp for EVERY staged
