@@ -17,5 +17,7 @@ Thumbs.db
 .idea/
 .proteus/
 
-# Local agent instructions (contains private build host config)
+# Local agent instructions & remote build scripts (contain private build host config)
 AGENTS.md
+scripts/rex_build.ps1
+scripts/rex_build.sh
