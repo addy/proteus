@@ -1526,6 +1526,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Error: proteus watch requires --prompt \"<template>\"\n");
             return 2;
         }
+        if (!watch_pid.empty() && watch_only_on_failure) {
+            std::fprintf(stderr,
+                         "Error: --only-on-failure is not supported with external --pid targets "
+                         "(OS PID polling cannot inspect exit status); watch a tracked task ID or omit --only-on-failure\n");
+            return 2;
+        }
         auto cd_res = proteus::parse_duration_ms(watch_cooldown);
         if (!cd_res.ok()) {
             std::fprintf(stderr, "Error: invalid --cooldown: %s\n", cd_res.error->message.c_str());
@@ -1618,7 +1624,7 @@ int main(int argc, char** argv) {
         }
     }
     perms.set_sandbox_enabled(sandbox);
-    perms.set_non_interactive(watch_mode || has_print || !isatty(STDIN_FILENO));
+    perms.set_non_interactive(watch_mode || !isatty(STDIN_FILENO));
 
     proteus::McpManager mcp(&http, &store, &perms);
     if (auto st = mcp.load_configs(overlay, mcp_cfg_path, strict_mcp); !st.ok()) {
@@ -1974,14 +1980,22 @@ int main(int argc, char** argv) {
                          : !watch_cmd.empty() ? ("cmd:" + watch_cmd)
                          : !watch_pid.empty() ? ("pid:" + watch_pid)
                                               : ("timer:" + watch_every);
+        watch_req.summary = "Watch " + watch_req.target;
         proteus::PermissionRequest auto_req;
         auto_req.tool_name = "watch:auto_turn";
-        auto_req.target = watch_req.target;
+        auto_req.target = watch_req.target + "@" + proteus::sha256_hex(watch_prompt).substr(0, 12);
         auto_req.summary = "Run proteus watch loop";
         auto_req.details = watch_prompt;
-        if (perms.evaluate(watch_req) == proteus::PermissionEffect::Deny ||
-            perms.evaluate(auto_req) == proteus::PermissionEffect::Deny) {
-            std::fprintf(stderr, "Error: proteus watch is denied by permission policy.\n");
+        auto watch_dec = perms.check(watch_req);
+        if (!watch_dec.allowed) {
+            std::fprintf(stderr, "Error: proteus watch denied by permission policy: %s\n",
+                         watch_dec.reason.c_str());
+            return 1;
+        }
+        auto auto_dec = perms.check(auto_req);
+        if (!auto_dec.allowed) {
+            std::fprintf(stderr, "Error: proteus watch auto-turn denied by permission policy: %s\n",
+                         auto_dec.reason.c_str());
             return 1;
         }
 

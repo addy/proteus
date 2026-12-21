@@ -1048,11 +1048,15 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
     ApprovalResult ans = cb(req);
 
     // Derive a sensible target pattern for session/always approvals.
+    // Bind watch:auto_turn strictly to req.target (kind:target) so approving one watcher
+    // never blanket-approves arbitrary future autonomous triggers.
     std::string target_pat;
     if (req.tool_name == "shell") {
         std::string cmd = trim(req.target);
         size_t sp = cmd.find(' ');
         target_pat = (sp == std::string::npos) ? cmd : cmd.substr(0, sp) + "*";
+    } else if (req.tool_name == "watch:auto_turn") {
+        target_pat = req.target;
     }
 
     switch (ans.choice) {

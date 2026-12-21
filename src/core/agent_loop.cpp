@@ -1748,9 +1748,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
     }
 
-    // Inject any pending local background tracker notifications into the new turn.
+    // Inject any pending passive local background tracker notifications into the new turn
+    // (leave auto-turn events queued for the TUI / proteus watch loop to run).
     if (cfg_.subagent_depth == 0 && bg_tracker_) {
-        auto pending = bg_tracker_->drain_pending_events(!bg_tracker_->auto_turns_deferred());
+        auto pending = bg_tracker_->drain_pending_events(/*include_auto_turns=*/false);
         if (!pending.empty()) {
             std::string body = BackgroundTracker::format_events_note(pending);
             std::string note = session_tag_.empty()
@@ -2231,9 +2232,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             ++idx;
         }
 
-        // Inject any reactive local background completions/watcher triggers between tool turns.
+        // Inject any reactive passive local background completions/watcher triggers between tool turns
+        // (never consume WakeTurn auto-turn events here).
         if (cfg_.subagent_depth == 0 && bg_tracker_ && !tool_msg.tool_results.empty()) {
-            auto pending = bg_tracker_->drain_pending_events(!bg_tracker_->auto_turns_deferred());
+            auto pending = bg_tracker_->drain_pending_events(/*include_auto_turns=*/false);
             if (!pending.empty()) {
                 std::string body = BackgroundTracker::format_events_note(pending);
                 tool_msg.tool_results.back().content +=
@@ -2309,6 +2311,22 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
     if (!opts.shell_cmd.empty()) {
         if (!shell_tasks) {
             return Result<WatchLoopSummary>::Err("Shell task manager unavailable for --cmd");
+        }
+        const auto& dt = agent.config().disabled_tools;
+        if (std::find(dt.begin(), dt.end(), "shell") != dt.end()) {
+            return Result<WatchLoopSummary>::Err("Watched command denied: shell tool is disabled by policy");
+        }
+        if (PermissionEngine* perms = agent.permissions()) {
+            PermissionRequest sreq;
+            sreq.tool_name = "shell";
+            sreq.target = opts.shell_cmd;
+            sreq.summary = "Run watched background command";
+            sreq.details = opts.shell_cmd;
+            auto dec = perms->check(sreq);
+            if (!dec.allowed) {
+                return Result<WatchLoopSummary>::Err("Watched command denied by shell permission policy: " +
+                                                     dec.reason);
+            }
         }
         auto started = shell_tasks->start_background(
             opts.shell_cmd, agent.config().workspace_dir, opts.use_sandbox,

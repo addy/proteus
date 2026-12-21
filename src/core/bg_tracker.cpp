@@ -257,6 +257,7 @@ struct BackgroundTracker::TrackedItem {
     WatchTriggerSpec trigger;
     int auto_turns_dispatched = 0;
     int64_t last_auto_turn_ms = 0;
+    int64_t prev_last_auto_turn_ms = 0;
     bool cooldown_pending = false;
     int64_t cooldown_flush_at_ms = 0;
     int suppressed_count = 0;
@@ -859,6 +860,11 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
                     return Result<std::string>::Err(
                         "Unknown watch target '" + req.target + "' (expected tracked task ID or numeric PID)");
                 }
+                if (req.trigger.only_on_failure) {
+                    return Result<std::string>::Err(
+                        "--only-on-failure is not supported with external PID targets "
+                        "(OS PID polling cannot inspect exit status); watch a tracked task ID or omit --only-on-failure");
+                }
                 item->watch_pid = pid;
                 item->interval_ms = 250;
                 item->next_fire_ms = now + 250;
@@ -1394,6 +1400,10 @@ void BackgroundTracker::monitor_loop() {
                             w.detail = "fired #" + std::to_string(w.trigger_count) +
                                        " · next in " + format_duration_ms(w.interval_ms);
                             if (w.next_fire_ms < next_wake) next_wake = w.next_fire_ms;
+                        } else {
+                            // Disarm raw timer ticks once max_triggers is reached so cooldown
+                            // coalescing does not keep re-firing on every monitor pass.
+                            w.next_fire_ms = INT64_MAX;
                         }
                         handle_watcher_fire_locked(w, "timer", w.title, msg, msg, -1,
                                                    reached_max, now, emitted, gated_auto);
@@ -1639,6 +1649,7 @@ void BackgroundTracker::handle_watcher_fire_locked(TrackedItem& w,
 
     // 3. Emit autonomous WakeTurn event!
     ++w.auto_turns_dispatched;
+    w.prev_last_auto_turn_ms = w.last_auto_turn_ms;
     w.last_auto_turn_ms = now;
 
     BgEvent ev;
@@ -1915,24 +1926,27 @@ void BackgroundTracker::dispatch_external_notifications(const std::vector<BgEven
                 --wit->second->in_flight_hooks;
             }
             if (stopping_) continue;
+            // Drop late hook outcomes if the watcher was cancelled or removed while the hook ran.
+            if (wit == items_.end() || wit->second->state == BgItemState::Cancelled) {
+                continue;
+            }
             int64_t now = unix_now_ms();
             if (dec.vetoed) {
-                if (wit != items_.end()) {
-                    auto& w = *wit->second;
-                    // Roll back reserved auto-turn slot so vetoes do not burn budget.
-                    if (w.auto_turns_dispatched > 0) --w.auto_turns_dispatched;
-                    if (w.auto_turns_dispatched == 0) w.last_auto_turn_ms = 0;
-                    std::string note = "auto-turn vetoed by hook" +
-                                       (dec.reason.empty() ? "" : (": " + dec.reason));
-                    w.detail = note;
-                    push_tail_line(w.tail_lines, note);
-                    if (w.deferred_reach_max && w.in_flight_hooks == 0) {
-                        w.deferred_reach_max = false;
-                        if (w.state == BgItemState::Running) {
-                            w.state = BgItemState::Completed;
-                            w.finished_at_ms = now;
-                            w.updated_at_ms = now;
-                        }
+                auto& w = *wit->second;
+                // Roll back reserved auto-turn slot and pre-reservation cooldown timestamp so
+                // vetoes neither burn budget nor extend cooldown.
+                if (w.auto_turns_dispatched > 0) --w.auto_turns_dispatched;
+                w.last_auto_turn_ms = (w.auto_turns_dispatched == 0) ? 0 : w.prev_last_auto_turn_ms;
+                std::string note = "auto-turn vetoed by hook" +
+                                   (dec.reason.empty() ? "" : (": " + dec.reason));
+                w.detail = note;
+                push_tail_line(w.tail_lines, note);
+                if (w.deferred_reach_max && w.in_flight_hooks == 0) {
+                    w.deferred_reach_max = false;
+                    if (w.state == BgItemState::Running) {
+                        w.state = BgItemState::Completed;
+                        w.finished_at_ms = now;
+                        w.updated_at_ms = now;
                     }
                 }
                 BgEvent veto_ev;

@@ -418,6 +418,7 @@ private:
     struct PendingAutoTurn {
         std::string prompt;
         std::string watcher_id;
+        std::string session_id;
         int trigger_index = 0;
         int trigger_max = 0;
         std::string title;
@@ -425,6 +426,7 @@ private:
     };
     static constexpr size_t kMaxPendingAutoTurns = 3;
     std::deque<PendingAutoTurn> pending_auto_turns_;
+    std::string last_synced_session_id_;
     bool auto_turns_paused_ = false;
     std::string active_auto_turn_watcher_id_;
     bool has_active_auto_watcher() const;

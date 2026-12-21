@@ -1556,10 +1556,11 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
         std::string on_trig = to_lower(trim(json_get_str(root, "on_trigger", "notify")));
         std::string target_label = tgt.empty() ? wk : (wk + ":" + tgt);
         if (on_trig == "turn") {
+            std::string prompt = json_get_str(root, "prompt");
             req.tool_name = "watch:auto_turn";
-            req.target = target_label;
+            req.target = target_label + "@" + sha256_hex(prompt).substr(0, 12);
             req.summary = "Bind autonomous watcher trigger on " + target_label;
-            req.details = json_get_str(root, "prompt");
+            req.details = std::move(prompt);
         } else {
             req.target = target_label;
             req.summary = "Watch " + req.target;

@@ -290,6 +290,15 @@ static std::string strip_matching_quotes(std::string_view sv) {
 static bool split_first_token(std::string_view sv, std::string& first, std::string& rest) {
     std::string s = trim(std::string(sv));
     if (s.empty()) return false;
+    if (s[0] == '"' || s[0] == '\'') {
+        char q = s[0];
+        size_t close = s.find(q, 1);
+        if (close != std::string::npos) {
+            first = s.substr(1, close - 1);
+            rest = (close + 1 < s.size()) ? trim(s.substr(close + 1)) : "";
+            return !first.empty();
+        }
+    }
     size_t sp = 0;
     while (sp < s.size() && !std::isspace(static_cast<unsigned char>(s[sp]))) ++sp;
     first = s.substr(0, sp);
@@ -344,6 +353,22 @@ void TuiApp::sync_from_session() {
     steps_activity_.clear();
     steps_reasoning_tail_.clear();
     if (!ctx_.agent) return;
+    std::string cur_sid = ctx_.agent->session_id();
+    if (!last_synced_session_id_.empty() && cur_sid != last_synced_session_id_) {
+        pending_auto_turns_.clear();
+        active_auto_turn_watcher_id_.clear();
+        if (BackgroundTracker* tr = tracker()) {
+            for (const auto& s : tr->list_snapshots(/*include_dismissed=*/false)) {
+                if (s.kind == BgItemKind::Watcher &&
+                    s.trigger_action == WatchTriggerAction::WakeTurn &&
+                    s.state == BgItemState::Running) {
+                    (void)tr->cancel_item(s.id);
+                }
+            }
+            (void)tr->drain_auto_turn_events();
+        }
+    }
+    last_synced_session_id_ = cur_sid;
     steps_ = ctx_.agent->steps();
     bool has_open_step = false;
     for (const auto& s : steps_) {
@@ -2042,11 +2067,21 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             if (tr) {
                 if (target == "all") {
                     size_t n = tr->cancel_all();
+                    pending_auto_turns_.clear();
                     add_notice("Cancelled " + std::to_string(n) + " active background item(s).");
                 } else {
                     auto st = tr->cancel_item(target);
-                    if (!st.ok()) add_notice(st.error->message, true);
-                    else add_notice("Cancelled " + target);
+                    if (!st.ok()) {
+                        add_notice(st.error->message, true);
+                    } else {
+                        pending_auto_turns_.erase(
+                            std::remove_if(pending_auto_turns_.begin(), pending_auto_turns_.end(),
+                                           [&](const PendingAutoTurn& pt) {
+                                               return pt.watcher_id == target;
+                                           }),
+                            pending_auto_turns_.end());
+                        add_notice("Cancelled " + target);
+                    }
                 }
             }
             return;
@@ -3464,6 +3499,7 @@ void TuiApp::enqueue_auto_turn_event(const BgEvent& ev) {
     PendingAutoTurn pt;
     pt.prompt = ev.auto_turn_prompt;
     pt.watcher_id = ev.trigger_watcher_id;
+    pt.session_id = ctx_.agent ? ctx_.agent->session_id() : "";
     pt.trigger_index = ev.trigger_index;
     pt.trigger_max = ev.trigger_max;
     pt.title = ev.title;
@@ -3486,13 +3522,21 @@ bool TuiApp::auto_turn_denied_by_policy(const std::string& target,
     base_req.tool_name = "watch";
     base_req.target = target;
     base_req.summary = "Watch " + target;
-    if (ctx_.permissions->evaluate(base_req) == PermissionEffect::Deny) return true;
+    bool base_locked_ask = false;
+    PermissionEffect base_eff = ctx_.permissions->evaluate_with_meta(base_req, &base_locked_ask);
+    if (base_eff == PermissionEffect::Deny ||
+        (base_eff == PermissionEffect::Ask && base_locked_ask)) {
+        return true;
+    }
     PermissionRequest auto_req;
     auto_req.tool_name = "watch:auto_turn";
-    auto_req.target = target;
+    auto_req.target = target + "@" + sha256_hex(prompt).substr(0, 12);
     auto_req.summary = summary;
     auto_req.details = prompt;
-    return ctx_.permissions->evaluate(auto_req) == PermissionEffect::Deny;
+    bool auto_locked_ask = false;
+    PermissionEffect auto_eff = ctx_.permissions->evaluate_with_meta(auto_req, &auto_locked_ask);
+    return auto_eff == PermissionEffect::Deny ||
+           (auto_eff == PermissionEffect::Ask && auto_locked_ask);
 }
 
 void TuiApp::maybe_launch_bg_wakeup() {
@@ -3527,6 +3571,25 @@ void TuiApp::maybe_launch_bg_wakeup() {
                               "\n\nReview the background update(s) above and continue or report concisely.");
             return;
         }
+    }
+
+    // Prune any queued auto-turns from cancelled watchers or prior sessions before launching.
+    std::string cur_sid = ctx_.agent->session_id();
+    while (!pending_auto_turns_.empty()) {
+        const auto& front = pending_auto_turns_.front();
+        bool stale_session = !front.session_id.empty() && front.session_id != cur_sid;
+        bool watcher_cancelled = false;
+        if (!front.watcher_id.empty()) {
+            auto snap = tr->get_snapshot(front.watcher_id);
+            if (!snap.ok() || snap.value->state == BgItemState::Cancelled) {
+                watcher_cancelled = true;
+            }
+        }
+        if (stale_session || watcher_cancelled) {
+            pending_auto_turns_.pop_front();
+            continue;
+        }
+        break;
     }
 
     if (auto_turns_paused_ || pending_auto_turns_.empty()) return;

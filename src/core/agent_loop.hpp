@@ -126,6 +126,7 @@ public:
     void close_session();
 
     const AgentConfig& config() const { return cfg_; }
+    PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
     const std::vector<OverlayFile>& loaded_instructions() const { return loaded_instructions_; }

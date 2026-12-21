@@ -1875,6 +1875,10 @@ void test_caching_retries_effort_and_reasoning() {
         EXPECT_TRUE(srv >= 0);
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -2186,6 +2190,10 @@ void test_http_keepalive_and_grep_fast_path() {
         EXPECT_TRUE(srv >= 0);
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -2319,6 +2327,10 @@ void test_http_keepalive_and_grep_fast_path() {
         EXPECT_TRUE(srv >= 0);
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -7010,6 +7022,10 @@ void test_reactive_watcher_triggers_and_loops() {
         EXPECT_TRUE(srv >= 0);
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -7336,6 +7352,87 @@ void test_reactive_watcher_triggers_and_loops() {
             R"JSON({"kind":"timer","delay_ms":1000,"on_trigger":"turn","prompt":"hi"})JSON");
         EXPECT_TRUE(res.is_error);
         EXPECT_TRUE(res.output.find("Permission denied") != std::string::npos);
+    }
+
+    // 18. Regressions (Greptile/Vortex):
+    //     (a) --pid + only_on_failure rejected cleanly
+    //     (b) watch:auto_turn AllowAlways binds strictly to target+prompt hash
+    //     (c) run_reactive_watch_loop --cmd enforces shell permission policy
+    //     (d) timer reaching max_triggers disarms during cooldown without extra ticks
+    {
+        proteus::BackgroundTracker tr;
+        proteus::WatchRequest pid_req;
+        pid_req.kind = proteus::WatcherKind::ProcessExit;
+        pid_req.target = "999999";
+        pid_req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        pid_req.trigger.only_on_failure = true;
+        pid_req.trigger.prompt_template = "diagnose";
+        auto pid_res = tr.add_watcher(pid_req);
+        EXPECT_TRUE(!pid_res.ok());
+        EXPECT_TRUE(pid_res.error->message.find("only-on-failure") != std::string::npos);
+
+        // watch:auto_turn AllowAlways target scoping
+        std::string ws = make_temp_dir("proteus_d02_scope");
+        proteus::PermissionEngine p;
+        p.load_defaults(ws);
+        p.set_mode(proteus::ApprovalMode::Auto);
+        int prompts = 0;
+        p.set_ask_callback([&](const proteus::PermissionRequest&) {
+            ++prompts;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowAlways, ""};
+        });
+        auto r1 = proteus::build_builtin_permission_request(
+            ws, "watch", R"({"kind":"file","target":"src","on_trigger":"turn","prompt":"p1"})");
+        auto r2 = proteus::build_builtin_permission_request(
+            ws, "watch", R"({"kind":"file","target":"src","on_trigger":"turn","prompt":"p2"})");
+        EXPECT_TRUE(p.check(r1).allowed);
+        EXPECT_EQ(prompts, 1);
+        EXPECT_TRUE(p.check(r1).allowed);
+        EXPECT_EQ(prompts, 1);
+        EXPECT_TRUE(p.check(r2).allowed);
+        EXPECT_EQ(prompts, 2);
+
+        // --cmd in run_reactive_watch_loop must obey shell permission policy
+        proteus::Store st;
+        EXPECT_TRUE(st.open(":memory:").ok());
+        proteus::PermissionEngine deny_sh(&st);
+        deny_sh.load_defaults(ws);
+        deny_sh.set_non_interactive(true);
+        deny_sh.add_rule({proteus::PermissionEffect::Deny, "shell", "", "test"});
+        proteus::OverlayFS ov(ws, ws, ws);
+        proteus::HttpClient http;
+        proteus::ShellTaskManager shells;
+        shells.set_tracker(&tr);
+        proteus::AgentConfig acfg;
+        acfg.workspace_dir = ws;
+        proteus::AgentLoop al(acfg, &http, &ov, &st, &deny_sh, &shells, nullptr, nullptr, &tr);
+        proteus::WatchLoopOptions wopts;
+        wopts.shell_cmd = "echo should_not_run";
+        wopts.watch_req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wopts.watch_req.trigger.prompt_template = "check";
+        auto wres = proteus::run_reactive_watch_loop(al, tr, &shells, wopts, {});
+        EXPECT_TRUE(!wres.ok());
+        EXPECT_TRUE(wres.error->message.find("shell permission policy") != std::string::npos);
+
+        // Repeating timer reaching max_triggers=2 inside cooldown disarms instead of spinning
+        proteus::WatchRequest treq;
+        treq.kind = proteus::WatcherKind::Timer;
+        treq.delay_ms = 20;
+        treq.interval_ms = 20;
+        treq.repeat = true;
+        treq.max_triggers = 2;
+        treq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        treq.trigger.cooldown_ms = 350;
+        treq.trigger.max_auto_turns = 5;
+        treq.trigger.prompt_template = "tick";
+        auto twid = tr.add_watcher(treq);
+        EXPECT_TRUE(twid.ok());
+        usleep(160000);
+        auto tsnap = tr.get_snapshot(*twid.value);
+        EXPECT_TRUE(tsnap.ok());
+        EXPECT_EQ(tsnap.value->trigger_count, 2);
+        (void)tr.cancel_item(*twid.value);
+        tr.shutdown();
     }
 }
 
