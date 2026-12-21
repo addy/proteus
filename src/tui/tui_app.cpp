@@ -548,7 +548,8 @@ int TuiApp::run() {
             push_ui_event(std::move(ev));
             launch_browser_url(auth_url);
         });
-        // Connect configured MCP servers asynchronously in parallel so TUI renders immediately.
+        // Connect configured MCP servers asynchronously in parallel so TUI renders immediately
+        // (skipping codemode servers that already have cached schemas in /zip/mcp-schemas.json).
         ctx_.mcp->connect_all_async(
             [this](const std::string&) {
                 UiEvent ev;
@@ -556,7 +557,8 @@ int TuiApp::run() {
                 push_ui_event(std::move(ev));
             },
             /*allow_interactive_oauth=*/false,
-            /*init_timeout_ms=*/12000);
+            /*init_timeout_ms=*/12000,
+            /*skip_cached_codemode=*/true);
     }
 
     term_.query_size(last_cols_, last_rows_);

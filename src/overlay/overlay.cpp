@@ -477,7 +477,7 @@ static std::string overlay_expand_env_vars(std::string_view in) {
     return out;
 }
 
-static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
+static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool expand_env) {
     yyjson_doc* doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
     if (!doc) return;
 
@@ -530,7 +530,8 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key_env"); yyjson_is_str(v))
                     pcfg.api_key_env = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "api_key"); yyjson_is_str(v))
-                    pcfg.api_key = overlay_expand_env_vars(yyjson_get_str(v));
+                    pcfg.api_key = expand_env ? overlay_expand_env_vars(yyjson_get_str(v))
+                                              : std::string(yyjson_get_str(v));
                 if (yyjson_val* v = yyjson_obj_get(val, "api_mode"); yyjson_is_str(v))
                     pcfg.api_mode = yyjson_get_str(v);
                 if (yyjson_val* v = yyjson_obj_get(val, "auth_mode"); yyjson_is_str(v))
@@ -554,7 +555,8 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
                     yyjson_obj_foreach(hdrs, hi, hmax, hk, hv) {
                         if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
                             pcfg.headers[yyjson_get_str(hk)] =
-                                overlay_expand_env_vars(yyjson_get_str(hv));
+                                expand_env ? overlay_expand_env_vars(yyjson_get_str(hv))
+                                           : std::string(yyjson_get_str(hv));
                         }
                     }
                 }
@@ -613,11 +615,14 @@ Result<AppConfig> OverlayFS::load_config() const {
     }
 
     const std::string* roots[] = {&zip_root_, &user_root(), &project_root()};
-    for (const std::string* root : roots) {
+    for (size_t i = 0; i < 3; ++i) {
+        const std::string* root = roots[i];
         if (root->empty()) continue;
         auto raw = read_raw_file(join_path(*root, "config.json"));
         if (raw.ok()) {
-            merge_config_json(*raw.value, cfg);
+            // Only expand ${ENV_VAR} placeholders from the trusted /zip/ Apparatus layer
+            // so untrusted project configs (./.proteus/config.json) cannot exfiltrate env vars.
+            merge_config_json(*raw.value, cfg, /*expand_env=*/(i == 0));
         }
     }
     return Result<AppConfig>::Ok(std::move(cfg));

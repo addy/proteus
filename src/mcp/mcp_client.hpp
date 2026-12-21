@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -259,7 +260,8 @@ public:
     // Non-blocking background parallel connect for instant TUI startup.
     void connect_all_async(std::function<void(const std::string& name)> on_update = nullptr,
                            bool allow_interactive_oauth = false,
-                           int init_timeout_ms = 12000);
+                           int init_timeout_ms = 12000,
+                           bool skip_cached_codemode = false);
 
     // Disconnects a single server and updates its status (e.g. after OAuth logout).
     void disconnect_server(const std::string& name,
@@ -306,6 +308,8 @@ private:
     std::map<std::string, McpServerConfig> configs_;
     std::map<std::string, std::shared_ptr<McpClient>> clients_;
     std::map<std::string, std::shared_ptr<McpClient>> connecting_clients_;
+    std::set<std::string> in_flight_connects_;
+    std::condition_variable connect_cv_;
     std::map<std::string, std::vector<McpToolInfo>> cached_tools_;
     std::map<std::string, std::vector<McpToolInfo>> schema_cache_;
     std::map<std::string, McpServerStatus> statuses_;

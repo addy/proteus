@@ -267,16 +267,21 @@ int cmd_pack(int argc, char** argv) {
                 }
                 std::fprintf(stdout, "\n");
             }
+        } else {
+            std::fprintf(stdout, "  Apparatus:    MISSING (no /zip/apparatus.json)\n");
         }
         std::fprintf(stdout, "  Skills:       %zu\n", info.skills.size());
         for (const auto& s : info.skills) std::fprintf(stdout, "    - %s\n", s.c_str());
         std::fprintf(stdout, "  Hooks:        %zu\n", info.hooks.size());
         for (const auto& h : info.hooks) std::fprintf(stdout, "    - %s\n", h.c_str());
-        std::fprintf(stdout, "  SHA-256:      %s\n", info.digests_valid ? "OK" : "MISMATCH");
+        std::fprintf(stdout, "  SHA-256:      %s\n",
+                     (info.has_apparatus && info.digests_valid)
+                         ? "OK"
+                         : (info.has_apparatus ? "MISMATCH" : "UNVERIFIED (missing manifest)"));
         for (const auto& mm : info.digest_mismatches) {
             std::fprintf(stderr, "  Digest error: %s\n", mm.c_str());
         }
-        return (info.has_ca_bundle && info.digests_valid) ? 0 : 1;
+        return (info.has_apparatus && info.has_ca_bundle && info.digests_valid) ? 0 : 1;
     }
 
     proteus::PackOptions opts = cli_opts;

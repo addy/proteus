@@ -620,6 +620,15 @@ Result<PackInspection> inspect_ape_binary(const std::string& path) {
                 info.digests_valid = false;
             }
         }
+        if (!info.apparatus.entries_sha256.empty()) {
+            for (const auto& [entry, _] : files) {
+                if (entry == "apparatus.json") continue;
+                if (info.apparatus.entries_sha256.count(entry) == 0) {
+                    info.digest_mismatches.push_back(entry + ": unexpected untracked entry");
+                    info.digests_valid = false;
+                }
+            }
+        }
         if (!info.apparatus.policy_sha256.empty()) {
             auto pit = files.find("policy.json");
             if (pit == files.end()) {
@@ -763,56 +772,9 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
         }
     }
 
-    // Build /zip/apparatus.json manifest (and default read-only policy.json if needed).
-    bool wrote_manifest = false;
-    std::string policy_sha256;
-    if (pack_detail::has_apparatus_options(opts)) {
-        std::vector<std::string> eff_disabled = opts.disable_tools;
-        bool eff_read_only = opts.read_only;
-        bool eff_lock_yolo = opts.lock_yolo;
-        bool eff_lock_mode = opts.lock_mode;
-        if (eff_read_only) {
-            eff_lock_yolo = true;
-            pack_detail::dedup_push_str(eff_disabled, "write");
-            pack_detail::dedup_push_str(eff_disabled, "edit");
-            if (additions.count("policy.json") == 0) {
-                additions["policy.json"] = pack_detail::synthesize_default_readonly_policy_json(
-                    eff_default_mode, eff_lock_mode, eff_disabled);
-            }
-        }
-        if (auto pit = additions.find("policy.json"); pit != additions.end()) {
-            policy_sha256 = sha256_hex(pit->second);
-            // Also reflect locked flags from policy.json into apparatus.json summary.
-            PermissionEngine pol_probe;
-            if (pol_probe.load_policy_from_json(pit->second).ok()) {
-                if (pol_probe.read_only()) {
-                    eff_read_only = true;
-                    eff_lock_yolo = true;
-                    pack_detail::dedup_push_str(eff_disabled, "write");
-                    pack_detail::dedup_push_str(eff_disabled, "edit");
-                }
-                if (pol_probe.yolo_locked()) eff_lock_yolo = true;
-                if (pol_probe.mode_locked()) eff_lock_mode = true;
-                for (const auto& dt : pol_probe.disabled_tools()) {
-                    pack_detail::dedup_push_str(eff_disabled, dt);
-                }
-            }
-        }
-
-        std::map<std::string, std::string> entries_sha256;
-        for (const auto& [arc, data] : additions) {
-            if (arc == "apparatus.json") continue;
-            entries_sha256[arc] = sha256_hex(data);
-        }
-
-        bool has_mcp_cache = additions.count("mcp-schemas.json") > 0;
-        additions["apparatus.json"] = pack_detail::build_apparatus_manifest_json(
-            opts, eff_lock_overlay, eff_default_mode, eff_read_only, eff_lock_yolo, eff_lock_mode,
-            eff_disabled, has_mcp_cache, policy_sha256, entries_sha256);
-        wrote_manifest = true;
-    }
-
-    // Read existing ZIP entries & locate the exact APE executable prefix boundary.
+    // Read existing ZIP entries & locate the exact APE executable prefix boundary FIRST
+    // so repacking an existing Apparatus preserves locked manifest settings and refreshes
+    // SHA-256 digests across ALL entries (including preserved certs/cacert.pem).
     struct stat src_st {};
     if (stat(src_path.c_str(), &src_st) != 0) {
         return Result<PackResult>::Err("Cannot stat source APE: " + src_path);
@@ -853,6 +815,110 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
         if (num_files > 0 && min_ofs < src_file_size) {
             ape_prefix_len = min_ofs;
         }
+    }
+
+    // If repacking an existing Apparatus binary, merge its manifest defaults so locked
+    // settings (lock_overlay, read_only, lock_yolo, lock_mode, disabled_tools) are preserved
+    // and entry SHA-256 digests are refreshed whenever any tracked asset changes.
+    bool has_base_manifest = false;
+    ApparatusManifest base_manifest;
+    if (auto bit = preserved_files.find("apparatus.json"); bit != preserved_files.end()) {
+        auto parsed = parse_apparatus_manifest(bit->second);
+        if (parsed.ok()) {
+            base_manifest = std::move(*parsed.value);
+            has_base_manifest = true;
+        }
+    }
+
+    // Build / refresh /zip/apparatus.json manifest (and default read-only policy.json if needed).
+    bool wrote_manifest = false;
+    std::string policy_sha256;
+    if (pack_detail::has_apparatus_options(opts) || has_base_manifest) {
+        PackOptions eff_opts = opts;
+        if (has_base_manifest) {
+            if (eff_opts.apparatus_name.empty()) eff_opts.apparatus_name = base_manifest.name;
+            if (eff_opts.apparatus_version.empty()) eff_opts.apparatus_version = base_manifest.version;
+            if (eff_opts.apparatus_description.empty()) {
+                eff_opts.apparatus_description = base_manifest.description;
+            }
+            if (eff_opts.apparatus_banner.empty()) eff_opts.apparatus_banner = base_manifest.banner;
+            if (eff_opts.lock_overlay.empty()) eff_lock_overlay = base_manifest.lock_overlay;
+            if (eff_default_mode.empty()) eff_default_mode = base_manifest.default_mode;
+            if (!eff_opts.default_print) eff_opts.default_print = base_manifest.default_print;
+        }
+
+        std::vector<std::string> eff_disabled;
+        if (has_base_manifest) {
+            for (const auto& dt : base_manifest.disabled_tools) {
+                pack_detail::dedup_push_str(eff_disabled, dt);
+            }
+        }
+        for (const auto& dt : opts.disable_tools) {
+            pack_detail::dedup_push_str(eff_disabled, dt);
+        }
+
+        bool eff_read_only = opts.read_only || (has_base_manifest && base_manifest.read_only);
+        bool eff_lock_yolo = opts.lock_yolo || (has_base_manifest && base_manifest.lock_yolo);
+        bool eff_lock_mode = opts.lock_mode || (has_base_manifest && base_manifest.lock_mode);
+        if (eff_read_only && eff_default_mode == "yolo") {
+            return Result<PackResult>::Err("Cannot combine --read-only with --default-mode yolo");
+        }
+        if (eff_read_only) {
+            eff_lock_yolo = true;
+            pack_detail::dedup_push_str(eff_disabled, "write");
+            pack_detail::dedup_push_str(eff_disabled, "edit");
+            if (additions.count("policy.json") == 0 && preserved_files.count("policy.json") == 0) {
+                additions["policy.json"] = pack_detail::synthesize_default_readonly_policy_json(
+                    eff_default_mode, eff_lock_mode, eff_disabled);
+            }
+        }
+
+        const std::string* policy_data = nullptr;
+        if (auto pit = additions.find("policy.json"); pit != additions.end()) {
+            policy_data = &pit->second;
+        } else if (auto pit2 = preserved_files.find("policy.json"); pit2 != preserved_files.end()) {
+            policy_data = &pit2->second;
+        }
+        if (policy_data) {
+            policy_sha256 = sha256_hex(*policy_data);
+            // Also reflect locked flags from policy.json into apparatus.json summary.
+            PermissionEngine pol_probe;
+            if (pol_probe.load_policy_from_json(*policy_data).ok()) {
+                if (pol_probe.read_only()) {
+                    eff_read_only = true;
+                    eff_lock_yolo = true;
+                    pack_detail::dedup_push_str(eff_disabled, "write");
+                    pack_detail::dedup_push_str(eff_disabled, "edit");
+                }
+                if (pol_probe.yolo_locked()) eff_lock_yolo = true;
+                if (pol_probe.mode_locked()) eff_lock_mode = true;
+                for (const auto& dt : pol_probe.disabled_tools()) {
+                    pack_detail::dedup_push_str(eff_disabled, dt);
+                }
+            }
+        }
+
+        // Remove stale apparatus.json from preserved_files since we emit a fresh manifest below.
+        preserved_files.erase("apparatus.json");
+
+        // Record SHA-256 digests across ALL final /zip/ entries (both preserved and added,
+        // including certs/cacert.pem) so tampering or stripping any entry is detected by --verify.
+        std::map<std::string, std::string> entries_sha256;
+        for (const auto& [arc, data] : preserved_files) {
+            if (arc == "apparatus.json") continue;
+            entries_sha256[arc] = sha256_hex(data);
+        }
+        for (const auto& [arc, data] : additions) {
+            if (arc == "apparatus.json") continue;
+            entries_sha256[arc] = sha256_hex(data);
+        }
+
+        bool has_mcp_cache =
+            additions.count("mcp-schemas.json") > 0 || preserved_files.count("mcp-schemas.json") > 0;
+        additions["apparatus.json"] = pack_detail::build_apparatus_manifest_json(
+            eff_opts, eff_lock_overlay, eff_default_mode, eff_read_only, eff_lock_yolo,
+            eff_lock_mode, eff_disabled, has_mcp_cache, policy_sha256, entries_sha256);
+        wrote_manifest = true;
     }
 
     for (const auto& [arc, _] : additions) {

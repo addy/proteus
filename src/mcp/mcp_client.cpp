@@ -1226,7 +1226,25 @@ Status McpManager::connect_server(const std::string& name,
     std::shared_ptr<McpClient> prev_client;
 
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
+        // If another thread is already connecting this server, wait for it instead of
+        // spawning a duplicate stdio process or overwriting the live client entry.
+        if (in_flight_connects_.count(name) > 0) {
+            int wait_ms = init_timeout_ms > 0 ? init_timeout_ms : 15000;
+            connect_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+                return in_flight_connects_.count(name) == 0 || shutting_down_.load();
+            });
+            if (shutting_down_.load()) {
+                return Status::Err("MCP manager shutting down");
+            }
+            if (clients_.count(name) > 0) {
+                return Status::Ok();
+            }
+            if (in_flight_connects_.count(name) > 0) {
+                return Status::Err("Timed out waiting for in-flight MCP connection: " + name);
+            }
+        }
+
         auto it = configs_.find(name);
         if (it == configs_.end()) return Status::Err("Unknown MCP server: " + name);
         if (it->second.disabled) {
@@ -1240,9 +1258,20 @@ Status McpManager::connect_server(const std::string& name,
             prev_client = std::move(cit->second);
             clients_.erase(cit);
         }
+        in_flight_connects_.insert(name);
         statuses_[name].state = McpServerState::Connecting;
         statuses_[name].error.clear();
     }
+
+    struct InFlightGuard {
+        McpManager* mgr;
+        std::string srv;
+        ~InFlightGuard() {
+            std::lock_guard<std::mutex> lk(mgr->mu_);
+            mgr->in_flight_connects_.erase(srv);
+            mgr->connect_cv_.notify_all();
+        }
+    } flight_guard{this, name};
 
     if (prev_client) {
         prev_client->disconnect();
@@ -1355,16 +1384,20 @@ std::vector<std::string> McpManager::connect_all(std::vector<std::string>* error
 
 void McpManager::connect_all_async(std::function<void(const std::string& name)> on_update,
                                    bool allow_interactive_oauth,
-                                   int init_timeout_ms) {
+                                   int init_timeout_ms,
+                                   bool skip_cached_codemode) {
     std::vector<std::string> targets;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& [name, cfg] : configs_) {
-            if (!cfg.disabled) {
-                targets.push_back(name);
-                statuses_[name].state = McpServerState::Connecting;
-                statuses_[name].error.clear();
+            if (cfg.disabled) continue;
+            if (skip_cached_codemode && cfg.expose == "codemode") {
+                auto sit = schema_cache_.find(name);
+                if (sit != schema_cache_.end() && !sit->second.empty()) continue;
             }
+            targets.push_back(name);
+            statuses_[name].state = McpServerState::Connecting;
+            statuses_[name].error.clear();
         }
     }
     if (targets.empty()) return;
@@ -1434,6 +1467,7 @@ void McpManager::shutdown() {
             if (c) to_stop.push_back(c);
         }
     }
+    connect_cv_.notify_all();
     for (auto& c : to_stop) c->disconnect();
     join_bg_threads();
     {
@@ -1488,9 +1522,12 @@ std::vector<McpToolInfo> McpManager::all_tools() {
     for (const auto& [_, list] : cached_tools_) {
         for (const auto& t : list) out.push_back(t);
     }
-    // Surface embedded schema cache entries for servers that have not connected live yet.
+    // Surface embedded schema cache entries ONLY for active (configured & enabled) servers
+    // that have not connected live yet.
     for (const auto& [sname, list] : schema_cache_) {
         if (cached_tools_.count(sname) > 0) continue;
+        auto cfg_it = configs_.find(sname);
+        if (cfg_it == configs_.end() || cfg_it->second.disabled) continue;
         for (const auto& t : list) out.push_back(t);
     }
     return out;

@@ -24,6 +24,18 @@ Never skip or delete assertions, and never attempt `git push` or network downloa
   "lock_mode": true,
   "read_only": false,
   "disabled_tools": ["web_fetch"],
+  "allow": [
+    { "tool": "edit", "target": "**/src/**" },
+    { "tool": "edit", "target": "**/tests/**" },
+    { "tool": "write", "target": "**/src/**" },
+    { "tool": "write", "target": "**/tests/**" },
+    { "tool": "shell", "target": "make test*" },
+    { "tool": "shell", "target": "pytest*" },
+    { "tool": "shell", "target": "npm test*" },
+    { "tool": "shell", "target": "cargo test*" },
+    { "tool": "shell", "target": "git status*" },
+    { "tool": "shell", "target": "git diff*" }
+  ],
   "deny": [
     { "tool": "shell", "target": "*git push*" },
     { "tool": "shell", "target": "*curl*" },
