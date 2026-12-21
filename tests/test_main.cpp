@@ -11428,6 +11428,384 @@ void test_interrupted_tools_keep_the_session_usable() {
     }
 }
 
+// --- 56. Replies That Are Cut Off ---
+
+// The events of a reply in each provider's protocol: a piece of text, a tool call that isn't closed,
+// and the end of the reply, either normal or at the output limit.
+std::string reply_text(proteus::ProviderKind kind, const std::string& text) {
+    const std::string t = json_quote(text);
+    switch (kind) {
+        case proteus::ProviderKind::Anthropic:
+            return "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":" + t + "}}\n\n";
+        case proteus::ProviderKind::OpenAIChat: return "data: {\"choices\":[{\"delta\":{\"content\":" + t + "}}]}\n\n";
+        case proteus::ProviderKind::OpenAIResponses:
+            return "data: {\"type\":\"response.output_text.delta\",\"delta\":" + t + "}\n\n";
+        case proteus::ProviderKind::Gemini:
+            return "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":" + t + "}]}}]}\n\n";
+    }
+    return "";
+}
+
+std::string reply_call(proteus::ProviderKind kind, const std::string& id, const std::string& name,
+                       const std::string& args) {
+    const std::string i = json_quote(id), n = json_quote(name), a = json_quote(args);
+    switch (kind) {
+        case proteus::ProviderKind::Anthropic:
+            return "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":" + i +
+                   ",\"name\":" + n + "}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":"
+                   "{\"type\":\"input_json_delta\",\"partial_json\":" + a + "}}\n\n";
+        case proteus::ProviderKind::OpenAIChat:
+            return "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":" + i +
+                   ",\"function\":{\"name\":" + n + ",\"arguments\":" + a + "}}]}}]}\n\n";
+        case proteus::ProviderKind::OpenAIResponses:
+            return "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":" + i +
+                   ",\"name\":" + n + "}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":" + a + "}\n\n";
+        case proteus::ProviderKind::Gemini:  // sends calls in one piece
+            return "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":" + i + ",\"name\":" + n +
+                   ",\"args\":" + args + "}}]}}]}\n\n";
+    }
+    return "";
+}
+
+std::string reply_end(proteus::ProviderKind kind, bool at_limit) {
+    switch (kind) {
+        case proteus::ProviderKind::Anthropic:
+            return std::string("data: {\"type\":\"content_block_stop\"}\n\ndata: {\"type\":\"message_delta\",\"delta\":"
+                               "{\"stop_reason\":\"") + (at_limit ? "max_tokens" : "end_turn") +
+                   "\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        case proteus::ProviderKind::OpenAIChat:
+            return std::string("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"") +
+                   (at_limit ? "length" : "stop") + "\"}]}\n\ndata: [DONE]\n\n";
+        case proteus::ProviderKind::OpenAIResponses:
+            return at_limit ? "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\","
+                              "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+                            : "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        case proteus::ProviderKind::Gemini:
+            return std::string("data: {\"candidates\":[{\"finishReason\":\"") + (at_limit ? "MAX_TOKENS" : "STOP") +
+                   "\"}]}\n\n";
+    }
+    return "";
+}
+
+// Runs the checks for one provider and returns the ones that failed.
+std::vector<std::string> cut_reply_problems(proteus::ProviderKind kind) {
+    using proteus::Message;
+    const std::string name = proteus::provider_kind_name(kind);
+    const bool gemini = kind == proteus::ProviderKind::Gemini;
+    const std::string args = R"({"path":"a.txt","content":"A"})";
+    const std::string half_args = args.substr(0, 20);
+    std::vector<std::string> failed;
+    auto check = [&](bool ok, const std::string& what) {
+        if (!ok) failed.push_back(name + ": " + what);
+    };
+    struct Rig : AgentRig {
+        Rig(const ScriptedServer& s, proteus::ProviderKind k) : AgentRig("proteus_cut", s.url()) { cfg.provider = k; }
+        bool wrote() const { return proteus::OverlayFS::read_raw_file(ws + "/a.txt").ok(); }
+    };
+
+    // The connection is lost after some text: the body is shorter than declared, or the end event is
+    // missing. The text stays in the history, and the next prompt works.
+    for (size_t missing : {size_t(500), size_t(0)}) {
+        ScriptedServer server({sse_http(reply_text(kind, "The fix is"), missing), text_reply(kind, "continued")});
+        Rig rig(server, kind);
+        auto agent = rig.agent();
+        auto res = agent->run_turn("go", {});
+        check(!res.ok() && res.error->code == proteus::kErrConnectionLost, "a lost connection is an error");
+        check(server.count() == 1, "no retry after text was shown");
+        const auto& h = agent->messages();
+        check(h.size() == 2 && h[1].text.starts_with("The fix is") && h[1].text.find("cut off") != std::string::npos,
+              "the partial text is kept and marked");
+        check(dump_history(history_on_disk(rig, agent->session_id())) == dump_history(h), "the partial text is saved");
+        auto next = agent->run_turn("go on", {});
+        check(next.ok() && next.value->final_text == "continued" && history_problem(kind, server.body(1)).empty() &&
+                  server.body(1).find("The fix is") != std::string::npos,
+              "the next prompt works");
+    }
+    // Lost before anything was shown: tried again.
+    {
+        const bool anthropic = kind == proteus::ProviderKind::Anthropic;
+        ScriptedServer server({sse_http(anthropic ? "data: {\"type\":\"message_start\",\"message\":{\"usage\":"
+                                                    "{\"input_tokens\":7}}}\n\n" : "", 500),
+                               text_reply(kind, "second try")});
+        Rig rig(server, kind);
+        int usage_events = 0;
+        proteus::AgentCallbacks cbs;
+        cbs.on_raw_event = [&](const proteus::StreamEvent& ev) {
+            if (ev.kind == proteus::StreamEventKind::Usage) ++usage_events;
+        };
+        auto res = rig.agent()->run_turn("go", cbs);
+        check(res.ok() && res.value->final_text == "second try" && server.count() == 2, "retry if nothing was shown");
+        check(usage_events == 0, "events of the lost reply aren't reported");
+    }
+    // A tool call never runs if the reply isn't complete, even if the call itself seems to be.
+    for (const std::string& a : {half_args, args}) {
+        if (gemini && a == half_args) continue;
+        ScriptedServer server({sse_http(reply_call(kind, "c1", "write", a), 500)});
+        Rig rig(server, kind);
+        auto agent = rig.agent();
+        auto res = agent->run_turn("go", {});
+        check(!res.ok() && res.error->code == proteus::kErrConnectionLost && !rig.wrote(),
+              "a tool call in a lost reply doesn't run");
+        check(agent->messages().size() == 1, "a tool call in a lost reply isn't kept");
+    }
+    // The end event has arrived: the answer is complete, even if the server drops the connection.
+    {
+        ScriptedServer server({sse_http(reply_text(kind, "done") + reply_end(kind, false), 500)});
+        Rig rig(server, kind);
+        auto res = rig.agent()->run_turn("go", {});
+        check(res.ok() && res.value->final_text == "done" && proteus::turn_problem(res).message.empty(),
+              "a reply with its end event is complete");
+    }
+    // Output limit in a text.
+    {
+        ScriptedServer server({sse_http(reply_text(kind, "The first part") + reply_end(kind, true)),
+                               text_reply(kind, "the rest")});
+        Rig rig(server, kind);
+        auto agent = rig.agent();
+        auto res = agent->run_turn("go", {});
+        check(res.ok() && res.value->final_text == "The first part" &&
+                  proteus::turn_problem(res).kind == "output_limit",
+              "an answer that reached the output limit is marked");
+        res = agent->run_turn("go on", {});
+        check(res.ok() && proteus::turn_problem(res).message.empty() &&
+                  server.body(1).find("The first part") != std::string::npos,
+              "the answer after it isn't marked");
+    }
+    if (gemini) return failed;
+
+    // Output limit inside a tool call: it doesn't run, and the model is told to split the work.
+    const std::string cut = sse_http(reply_text(kind, "Writing.") + reply_call(kind, "c1", "write", half_args) +
+                                     reply_end(kind, true));
+    {
+        ScriptedServer server({cut, text_reply(kind, "in parts")});
+        Rig rig(server, kind);
+        std::vector<std::string> notices;
+        proteus::AgentCallbacks cbs;
+        cbs.on_notice = [&](const std::string& n) { notices.push_back(n); };
+        auto res = rig.agent()->run_turn("go", cbs);
+        check(res.ok() && res.value->final_text == "in parts" && proteus::turn_problem(res).message.empty(),
+              "the turn goes on after a cut tool call");
+        check(!rig.wrote() && res.value->tool_calls_executed == 0, "a cut tool call doesn't run");
+        check(notices.size() == 1 && notices[0].find("output limit") != std::string::npos, "the user is warned");
+        check(history_problem(kind, server.body(1)).empty() &&
+                  server.body(1).find("Split the work") != std::string::npos,
+              "the model is told to split the work");
+    }
+    {
+        ScriptedServer server({cut, cut, cut, text_reply(kind, "too late")});
+        Rig rig(server, kind);
+        auto res = rig.agent()->run_turn("go", {});
+        check(!res.ok() && proteus::turn_problem(res).kind == "output_limit" && server.count() == 3 && !rig.wrote(),
+              "three cut tool calls in a row end the turn");
+    }
+    // A complete call before the cut one runs.
+    {
+        ScriptedServer server({sse_http(reply_call(kind, "c1", "write", args) + reply_call(kind, "c2", "write", half_args) +
+                                        reply_end(kind, true)),
+                               text_reply(kind, "ok")});
+        Rig rig(server, kind);
+        auto agent = rig.agent();
+        auto res = agent->run_turn("go", {});
+        check(res.ok() && rig.wrote() && res.value->tool_calls_executed == 1, "a complete call before the cut runs");
+        check(agent->messages().size() == 4 && agent->messages()[1].tool_calls.size() == 1 &&
+                  history_problem(kind, server.body(1)).empty() &&
+                  server.body(1).find("Split the work") != std::string::npos,
+              "the cut call after a complete one is reported");
+    }
+    return failed;
+}
+
+struct CliRun {
+    int code = -1;
+    std::string out, err;
+};
+
+// Runs the dev binary like a user would, with its files in `ws`.
+CliRun run_proteus_cli(const std::string& ws, const std::string& url, const std::string& extra_args) {
+    const std::string exe = g_self_exe.substr(0, g_self_exe.find_last_of('/') + 1) + "proteus-dev.com";
+    const std::string cmd = "HOME='" + ws + "' XDG_CONFIG_HOME='" + ws + "' sh '" + exe + "' --print go -C '" + ws +
+                            "' --provider anthropic --base-url " + url + " --api-key x --model mock --no-mcp " +
+                            extra_args + " >'" + ws + "/out.txt' 2>'" + ws + "/err.txt' </dev/null";
+    CliRun run;
+    int st = std::system(cmd.c_str());
+    if (WIFEXITED(st)) run.code = WEXITSTATUS(st);
+    run.out = proteus::OverlayFS::read_raw_file(ws + "/out.txt").value.value_or("");
+    run.err = proteus::OverlayFS::read_raw_file(ws + "/err.txt").value.value_or("");
+    return run;
+}
+
+void test_cut_replies_are_reported() {
+    using Kind = proteus::ProviderKind;
+
+    // 1. Every provider: lost connections and the output limit.
+    {
+        const Kind kinds[] = {Kind::Anthropic, Kind::OpenAIChat, Kind::OpenAIResponses, Kind::Gemini};
+        std::vector<std::string> failed[4];
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i) threads.emplace_back([&, i]() { failed[i] = cut_reply_problems(kinds[i]); });
+        for (auto& t : threads) t.join();
+        for (const auto& list : failed) {
+            for (const auto& what : list) CHECK_CASE(false, what);
+        }
+    }
+
+    // 2. HTTP: a body that is shorter than declared is an error, for every request.
+    {
+        const std::string ok = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+        ScriptedServer server({
+            ok + "Content-Length: 500\r\n\r\nhello",
+            ok + "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            ok + "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",  // complete but for the last line break
+            ok + "\r\nhello",                                              // ends with the connection
+        });
+        proteus::HttpClient http;
+        std::string got;
+        for (int i = 0; i < 4; ++i) {
+            proteus::HttpRequest req;
+            req.url = server.url();
+            auto res = http.request(req);
+            got += res.ok() ? "[" + res.value->body + "]" : "error,";
+        }
+        CHECK_CASE(got == "error,error,[hello][hello]", "HTTP bodies: " + got);
+    }
+
+    // 3. HTTP 200 with something that isn't a reply, such as a login page: a clear error at once.
+    //    An HTTP error stays one, even if its body is cut.
+    {
+        const std::string page = "<html><title>Sign in</title></html>";
+        ScriptedServer server({
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(page.size()) +
+                "\r\nConnection: close\r\n\r\n" + page,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 500\r\nConnection: close\r\n\r\nbad key",
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 500\r\nConnection: close\r\n\r\nno token",
+        });
+        AgentRig rig("proteus_not_a_reply", server.url());
+        auto res = rig.agent()->run_turn("go", {});
+        CHECK_CASE(!res.ok() && res.error->message.find("text/html") != std::string::npos &&
+                       res.error->message.find("Sign in") != std::string::npos && server.count() == 1,
+                   "a login page instead of a reply: " + (res.ok() ? "taken for a reply" : res.error->message));
+        res = rig.agent()->run_turn("go", {});
+        CHECK_CASE(!res.ok() && res.error->message.starts_with("HTTP 401"), "HTTP 401 with a cut body");
+
+        proteus::McpServerConfig cfg;
+        cfg.name = "remote";
+        cfg.transport = proteus::McpTransportKind::StreamableHttp;
+        cfg.url = server.url();
+        proteus::HttpClient http;
+        auto st = proteus::McpClient(cfg, &http, nullptr).connect();
+        CHECK_CASE(!st.ok() && st.error->message.find("401") != std::string::npos, "MCP: HTTP 401 with a cut body");
+    }
+
+    // 4. Compaction shows nothing while it runs, so it can always try again.
+    {
+        ScriptedServer server({sse_http(reply_text(Kind::OpenAIChat, "half a sum"), 500), chat_text("SUMMARY")});
+        AgentRig rig("proteus_cut_compact", server.url());
+        std::string sid = rig.agent()->session_id();
+        for (int i = 0; i < 8; ++i) {
+            (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
+        }
+        auto res = rig.agent(sid)->compact("", true);
+        CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && server.count() == 2,
+                   "compaction: " + (res.ok() ? res.value->summary_text : res.error->message));
+    }
+
+    // 5. A subagent's cut answer is marked for the agent that asked for it.
+    const std::string limit_reply = sse_http(reply_text(Kind::OpenAIChat, "The first part") +
+                                             reply_end(Kind::OpenAIChat, true));
+    {
+        ScriptedServer server({chat_tools({{"c1", "subagent", R"({"prompt":"look around"})"}}), limit_reply, chat_text("ok")});
+        AgentRig rig("proteus_cut_subagent", server.url());
+        CHECK_CASE(rig.agent()->run_turn("go", {}).ok() &&
+                       server.body(2).find("answer was cut off at the output limit") != std::string::npos,
+                   "a subagent's cut answer");
+    }
+
+    // 6. proteus watch counts a cut answer as an error.
+    {
+        ScriptedServer server({limit_reply});
+        AgentRig rig("proteus_cut_watch", server.url());
+        auto agent = rig.agent();
+        proteus::WatchLoopOptions opts;
+        opts.max_auto_turns = 1;
+        opts.watch_req.kind = proteus::WatcherKind::Timer;
+        opts.watch_req.delay_ms = 50;
+        opts.watch_req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        opts.watch_req.trigger.prompt_template = "tick";
+        auto res = proteus::run_reactive_watch_loop(*agent, rig.tracker, nullptr, opts, {});
+        CHECK_CASE(res.ok() && res.value->auto_turns_executed == 1 && res.value->errors == 1, "proteus watch");
+    }
+
+    // 7. The TUI shows a notice.
+    for (const auto& [reply, notice] : {std::pair<std::string, std::string>{limit_reply, "output limit"},
+                                        {sse_http(reply_text(Kind::OpenAIChat, "The fix is"), 500), "connection ended"}}) {
+        ScriptedServer server({reply});
+        AgentRig rig("proteus_cut_tui", server.url());
+        auto agent = rig.agent();
+        proteus::tui::TuiContext ctx;
+        ctx.agent = agent.get();
+        ctx.overlay = &rig.overlay;
+        ctx.permissions = &rig.perms;
+        proteus::tui::TuiApp app(ctx);
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Paste;
+        ev.text = "go";
+        (void)app.handle_event(ev);
+        ev.kind = proteus::tui::InputEvent::Kind::Key;
+        ev.key = proteus::tui::KeyCode::Enter;
+        ev.text.clear();
+        (void)app.handle_event(ev);
+        bool shown = false;
+        for (int i = 0; i < 200 && !shown; ++i) {
+            usleep(20000);
+            app.notify_tool_start_for_test({"t", "read", "{}", ""});  // also handles the waiting events
+            for (const auto& it : app.items()) {
+                shown = shown || (it.kind == proteus::tui::TranscriptItem::Kind::Notice &&
+                                  it.text.find(notice) != std::string::npos);
+            }
+        }
+        CHECK_CASE(shown, "TUI notice: " + notice);
+    }
+
+    // 8. --print: exit code 1, the partial text on stdout, the reason on stderr, and in jsonl output
+    //    a last line that says that the answer is incomplete.
+    {
+        const std::string lost = sse_http(reply_text(Kind::Anthropic, "The fix is"), 500);
+        const std::string limit = sse_http(reply_text(Kind::Anthropic, "The first part") + reply_end(Kind::Anthropic, true));
+        struct Case {
+            std::string reply, args;
+            CliRun run;
+        } cases[] = {{lost, "", {}}, {lost, "--output-format jsonl", {}}, {limit, "", {}},
+                     {limit, "--output-format jsonl", {}}, {text_reply(Kind::Anthropic, "all of it"), "", {}}};
+        std::vector<std::thread> threads;
+        for (auto& c : cases) {
+            threads.emplace_back([&c]() {
+                ScriptedServer server({c.reply});
+                c.run = run_proteus_cli(make_temp_dir("proteus_cut_cli"), server.url(), c.args);
+            });
+        }
+        for (auto& t : threads) t.join();
+        auto last_line = [](std::string s) {
+            while (!s.empty() && s.back() == '\n') s.pop_back();
+            return s.substr(s.find_last_of('\n') + 1);
+        };
+        const CliRun& r0 = cases[0].run;
+        CHECK_CASE(r0.code == 1 && r0.out.starts_with("The fix is") && r0.err.find("connection ended") != std::string::npos,
+                   "--print, lost connection: " + std::to_string(r0.code) + " | " + r0.out + " | " + r0.err);
+        const CliRun& r1 = cases[1].run;
+        CHECK_CASE(r1.code == 1 && last_line(r1.out).starts_with(R"({"type":"incomplete","reason":"connection_lost")") &&
+                       r1.err.find("connection ended") != std::string::npos,
+                   "--print jsonl, lost connection: " + r1.out);
+        const CliRun& r2 = cases[2].run;
+        CHECK_CASE(r2.code == 1 && r2.out == "The first part\n" && r2.err.find("output limit") != std::string::npos,
+                   "--print, output limit: " + std::to_string(r2.code) + " | " + r2.out + " | " + r2.err);
+        const CliRun& r3 = cases[3].run;
+        CHECK_CASE(r3.code == 1 && last_line(r3.out).starts_with(R"({"type":"incomplete","reason":"output_limit")"),
+                   "--print jsonl, output limit: " + r3.out);
+        const CliRun& r4 = cases[4].run;
+        CHECK_CASE(r4.code == 0 && r4.out == "all of it\n" && r4.err.empty(), "--print, complete answer: " + r4.err);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -11504,6 +11882,7 @@ int main(int argc, char** argv) {
     run_test("windows_exit_codes_are_plain", test_windows_exit_codes_are_plain);
     run_test("outside_text_is_valid_utf8", test_outside_text_is_valid_utf8);
     run_test("interrupted_tools_keep_the_session_usable", test_interrupted_tools_keep_the_session_usable);
+    run_test("cut_replies_are_reported", test_cut_replies_are_reported);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

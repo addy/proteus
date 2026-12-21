@@ -31,7 +31,7 @@ Assets resolved through the overlay:
 
 Built-in provider behaviors:
 
-- **Prompt caching & retries:** Sends Anthropic `cache_control` breakpoints and OpenAI Responses `prompt_cache_key`. Retries `429`, `5xx`, and transient connection drops with exponential backoff + jitter (honoring `Retry-After`) before streaming begins.
+- **Prompt caching & retries:** Sends Anthropic `cache_control` breakpoints and OpenAI Responses `prompt_cache_key`. Retries `429`, `5xx`, and transient connection drops with exponential backoff + jitter (honoring `Retry-After`) until the first part of a reply was shown.
 - **Copilot optimization:** On TUI startup, asynchronously pre-warms the short-lived Copilot session token (persisted in SQLite `provider:copilot:session_cache` even when using fallback local auth), caches live `/models` context limits (`max_prompt_tokens` / `max_context_window_tokens`), and warms the keep-alive TLS connection. Sends `X-Initiator: agent` for all follow-up tool turns, subagents, `/compact`, MCP sampling, and internal verification/recovery nudges.
 - **Reasoning effort & replay:** `--effort <off|low|medium|high|max>` (or `/effort` in the TUI) controls thinking depth. Captures and replays Anthropic thinking blocks (with signatures) and OpenAI Responses encrypted reasoning items across multi-turn tool calls, dropping them cleanly if you switch models mid-session.
 - **Parallel tool calls:** Requests `parallel_tool_calls: true` on OpenAI Chat and Responses providers.

@@ -654,6 +654,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
             }
         }
 
+        status_out = 0;
         bool is_sse = false;
         std::string raw_body;
         std::string sse_result;
@@ -697,10 +698,10 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
                 return true;
             });
 
-        if (!meta_res.ok()) return Result<std::string>::Err(meta_res.error->message);
         if (status_out == 401) {
             return Result<std::string>::Err("HTTP 401 Unauthorized", 401);
         }
+        if (!meta_res.ok()) return Result<std::string>::Err(meta_res.error->message);
         if (status_out == 202 || !expect_response) {
             return Result<std::string>::Ok("{}");
         }

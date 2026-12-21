@@ -73,6 +73,7 @@ struct AgentCallbacks {
     std::function<void(const ToolCall&, const ToolExecutionResult&)> on_tool_end;
     std::function<void(const std::vector<struct PlanStep>&)> on_steps_updated;
     std::function<void(const StreamEvent&)> on_raw_event;
+    std::function<void(const std::string&)> on_notice;  // something to tell the user during the turn
     std::function<bool()> should_cancel;
 };
 
@@ -94,6 +95,7 @@ Result<StepStatus> parse_step_status(std::string_view sv);
 
 struct TurnSummary {
     std::string final_text;
+    std::string incomplete_reason;  // tells the user why final_text is cut off; empty if it isn't
     int turns_executed = 0;
     int tool_calls_executed = 0;
     int64_t total_input_tokens = 0;
@@ -101,6 +103,17 @@ struct TurnSummary {
     int64_t total_cache_read_tokens = 0;
     int64_t last_context_tokens = 0;
 };
+
+// What went wrong in a turn. `kind` is "connection_lost" or "output_limit" if the answer is
+// incomplete, and empty for other errors. Both are empty after a complete answer.
+struct TurnProblem {
+    std::string kind;
+    std::string message;
+};
+TurnProblem turn_problem(const Result<TurnSummary>& res);
+
+// The line that ends the jsonl output of an incomplete answer.
+std::string format_incomplete_jsonl(const TurnProblem& problem);
 
 struct CompactSummary {
     size_t messages_before = 0;
