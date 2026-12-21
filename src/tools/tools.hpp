@@ -20,6 +20,7 @@
 namespace proteus {
 
 class BackgroundTracker;
+class DryRunOverlay;
 
 struct ToolSpec {
     std::string name;
@@ -95,6 +96,7 @@ struct ToolRuntime {
     std::string shell;  // Shell preset ("auto", "gash", "powershell", "pwsh", "bash", "nu", "cmd") or path
     bool enable_feedback = true;
     BackgroundTracker* bg_tracker = nullptr;
+    DryRunOverlay* dry_run_overlay = nullptr;
     std::function<bool()> should_cancel;
     bool exclude_sensitive_files = false;
     bool insecure_skip_verify = false;

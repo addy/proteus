@@ -62,6 +62,7 @@ proteus/
 │   ├── core/
 │   │   ├── agent_loop.cpp/hpp  # AgentLoop, parallel reads, update_steps, compaction, finish gate
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
+│   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   └── result.hpp          # Result<T> / Status (no exceptions)
 │   ├── overlay/overlay.cpp/hpp # 3-layer VFS, SKILL.md YAML parser, hierarchical AGENTS.md discovery

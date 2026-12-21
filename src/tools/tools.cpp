@@ -2,6 +2,7 @@
 
 #include "core/bg_tracker.hpp"
 #include "core/process_util.hpp"
+#include "core/replay.hpp"
 #include "libregexp.h"
 #include "llm/provider_auth.hpp"
 #include "quickjs.h"
@@ -18,6 +19,7 @@
 #include <fcntl.h>
 #include <initializer_list>
 #include <poll.h>
+#include <set>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -1635,37 +1637,54 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     if (limit < 1) limit = 1;
     if (limit > 2000) limit = 2000;
 
-    FileStamp stamp = stat_file_stamp(path);
-    auto content = OverlayFS::read_raw_file(path);
-    if (!content.ok()) return {"Error: " + content.error->message, true, "", "allow"};
-    if (looks_binary(*content.value)) {
-        return {"Error: file appears to be binary (" + std::to_string(content.value->size()) +
+    bool from_virtual = false;
+    std::string raw_text;
+    FileStamp stamp;
+    if (rt.dry_run_overlay) {
+        if (auto vf = rt.dry_run_overlay->get_virtual_file(path); vf.has_value()) {
+            from_virtual = true;
+            raw_text = std::move(*vf);
+        }
+    }
+    if (!from_virtual) {
+        stamp = stat_file_stamp(path);
+        auto content = OverlayFS::read_raw_file(path);
+        if (!content.ok()) return {"Error: " + content.error->message, true, "", "allow"};
+        raw_text = std::move(*content.value);
+    }
+    if (looks_binary(raw_text)) {
+        return {"Error: file appears to be binary (" + std::to_string(raw_text.size()) +
                     " bytes)",
                 true, "", "allow"};
     }
 
-    auto lines = split_lines(*content.value);
+    auto lines = split_lines(raw_text);
 
     // Outline & symbol modes never count as full reads for the overwrite guard.
     if (outline) {
-        return {extract_file_outline(raw_path, lines), false, "", "allow"};
+        std::string res_out = extract_file_outline(raw_path, lines);
+        if (from_virtual) res_out += "\n[dry-run virtual buffer]";
+        return {std::move(res_out), false, "", "allow"};
     }
     if (!symbol.empty()) {
         auto sres = extract_file_symbol(raw_path, lines, symbol);
         if (!sres.ok()) return {"Error: " + sres.error->message, true, "", "allow"};
+        if (from_virtual) *sres.value += "\n[dry-run virtual buffer]";
         return {std::move(*sres.value), false, "", "allow"};
     }
 
     size_t start_idx = static_cast<size_t>(offset - 1);
     if (start_idx >= lines.size()) {
-        if (lines.empty() && rt.read_ledger && stamp.valid) {
-            rt.read_ledger->record_read(path, stamp, sha256_hex(*content.value), 1, 0, 0, *content.value);
+        if (!from_virtual && lines.empty() && rt.read_ledger && stamp.valid) {
+            rt.read_ledger->record_read(path, stamp, sha256_hex(raw_text), 1, 0, 0, raw_text);
         }
-        return {"(EOF: file has " + std::to_string(lines.size()) + " lines)", false, "", "allow"};
+        std::string eof_msg = "(EOF: file has " + std::to_string(lines.size()) + " lines)";
+        if (from_virtual) eof_msg += " [dry-run virtual buffer]";
+        return {std::move(eof_msg), false, "", "allow"};
     }
     size_t end_idx = std::min(lines.size(), start_idx + static_cast<size_t>(limit));
 
-    if (rt.read_ledger && rt.enable_feedback && stamp.valid &&
+    if (!from_virtual && rt.read_ledger && rt.enable_feedback && stamp.valid &&
         rt.read_ledger->check_and_mark_repeated_read(path, stamp, start_idx + 1, end_idx)) {
         std::string note = "Not shown again: lines " + std::to_string(start_idx + 1) + "-" +
                            std::to_string(end_idx) + " of " + raw_path +
@@ -1694,11 +1713,15 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
         out += "[Showing lines " + std::to_string(start_idx + 1) + "-" +
                std::to_string(shown_end) + " of " + std::to_string(lines.size()) + "]";
     }
+    if (from_virtual) {
+        out += (out.empty() || out.back() == '\n') ? "[dry-run virtual buffer]"
+                                                   : "\n[dry-run virtual buffer]";
+    }
 
-    if (rt.read_ledger && stamp.valid) {
+    if (!from_virtual && rt.read_ledger && stamp.valid) {
         size_t recorded_end = truncated ? shown_end : end_idx;
-        rt.read_ledger->record_read(path, stamp, sha256_hex(*content.value),
-                                    start_idx + 1, recorded_end, lines.size(), *content.value);
+        rt.read_ledger->record_read(path, stamp, sha256_hex(raw_text),
+                                    start_idx + 1, recorded_end, lines.size(), raw_text);
     }
     return {std::move(out), false, "", "allow"};
 }
@@ -1724,6 +1747,38 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
                 true, "", "allow"};
     }
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
+
+    if (rt.dry_run_overlay) {
+        bool already_staged = rt.dry_run_overlay->has_virtual_file(path);
+        std::string old_content;
+        bool existed_orig = false;
+        FileStamp orig_stamp;
+        if (already_staged) {
+            old_content = *rt.dry_run_overlay->get_virtual_file(path);
+        } else {
+            // Write-before-read guard still protects unread/stale real files on first touch.
+            if (rt.read_ledger) {
+                auto guard = rt.read_ledger->check_write_allowed(path);
+                if (!guard.ok()) {
+                    return {"Error: " + guard.error->message, true, "", "allow"};
+                }
+            }
+            orig_stamp = stat_file_stamp(path);
+            if (auto prev = OverlayFS::read_raw_file(path); prev.ok()) {
+                existed_orig = true;
+                old_content = std::move(*prev.value);
+            }
+        }
+        Status st = rt.dry_run_overlay->set_virtual_file(path, old_content, existed_orig,
+                                                         orig_stamp, content);
+        if (!st.ok()) {
+            return {"Error: " + st.error->message, true, "", "allow"};
+        }
+        std::string msg = "[dry-run] Would write " + std::to_string(content.size()) +
+                          " bytes to " + raw_path;
+        std::string diff = make_tool_diff_preview(raw_path, old_content, content);
+        return {std::move(msg), false, std::move(diff), "allow"};
+    }
 
     // Write-before-read guard protects against accidentally clobbering unread/stale files.
     if (rt.read_ledger) {
@@ -1809,9 +1864,21 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
     }
 
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
-    auto orig_res = OverlayFS::read_raw_file(path);
-    if (!orig_res.ok()) return {"Error: " + orig_res.error->message, true, "", "allow"};
-    const std::string& orig = *orig_res.value;
+    std::string orig;
+    FileStamp orig_stamp;
+    bool edit_from_virtual = false;
+    if (rt.dry_run_overlay) {
+        if (auto vf = rt.dry_run_overlay->get_virtual_file(path); vf.has_value()) {
+            edit_from_virtual = true;
+            orig = std::move(*vf);
+        }
+    }
+    if (!edit_from_virtual) {
+        if (rt.dry_run_overlay) orig_stamp = stat_file_stamp(path);
+        auto orig_res = OverlayFS::read_raw_file(path);
+        if (!orig_res.ok()) return {"Error: " + orig_res.error->message, true, "", "allow"};
+        orig = std::move(*orig_res.value);
+    }
     bool orig_is_crlf = (orig.find("\r\n") != std::string::npos);
     std::string orig_lf = orig_is_crlf ? normalize_to_lf(orig) : orig;
 
@@ -1983,6 +2050,28 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
 
     std::string updated = orig_is_crlf ? lf_to_crlf(updated_lf) : std::move(updated_lf);
 
+    if (rt.dry_run_overlay) {
+        Status st = rt.dry_run_overlay->set_virtual_file(path, orig, /*existed_originally=*/true,
+                                                         orig_stamp, updated);
+        if (!st.ok()) {
+            return {"Error: " + st.error->message, true, "", "allow"};
+        }
+        std::string diff = make_tool_diff_preview(raw_path, orig, updated);
+        size_t added_lines = 0;
+        size_t removed_lines = 0;
+        for (const auto& dl : split_lines(diff)) {
+            if (dl.starts_with("+") && !dl.starts_with("+++")) ++added_lines;
+            else if (dl.starts_with("-") && !dl.starts_with("---")) ++removed_lines;
+        }
+        std::string msg = "[dry-run] Would " +
+                          std::string(batch_mode ? "apply " : "replace ") +
+                          std::to_string(count) +
+                          std::string(batch_mode ? " edit(s) in " : " occurrence(s) in ") +
+                          raw_path + " (+" + std::to_string(added_lines) + "/-" +
+                          std::to_string(removed_lines) + " lines).";
+        return {std::move(msg), false, std::move(diff), "allow"};
+    }
+
     std::string werr;
     if (!atomic_write_file(path, updated, werr)) {
         return {"Error: " + werr, true, "", "allow"};
@@ -2121,7 +2210,9 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     struct stat st {};
     std::string real_base = rt.exclude_sensitive_files ? realpath_or_self(base) : "";
     std::string real_ws = rt.exclude_sensitive_files ? realpath_or_self(rt.workspace_dir) : "";
-    if (stat(base.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    bool base_is_virtual_file =
+        (rt.dry_run_overlay && rt.dry_run_overlay->has_virtual_file(base));
+    if (base_is_virtual_file || (stat(base.c_str(), &st) == 0 && S_ISREG(st.st_mode))) {
         bool skip = false;
         if (rt.exclude_sensitive_files) {
             skip = is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
@@ -2145,6 +2236,7 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
                                  rt.exclude_sensitive_files, rt.workspace_dir, real_base, real_ws);
         }
         home_capped = home_guard && (rels.size() >= file_cap);
+        std::set<std::string> seen_abs;
         for (auto& r : rels) {
             if (is_likely_binary_filename(r)) continue;
             if (!file_glob.empty() && !glob_match(file_glob, r)) {
@@ -2152,7 +2244,32 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
                 std::string fname = (sl == std::string::npos) ? r : r.substr(sl + 1);
                 if (!glob_match(file_glob, fname)) continue;
             }
-            targets.emplace_back(r, join_path(base, r));
+            std::string abs = join_path(base, r);
+            if (rt.dry_run_overlay) seen_abs.insert(normalize_slashes(abs));
+            targets.emplace_back(r, std::move(abs));
+        }
+        if (rt.dry_run_overlay && !base_is_sensitive) {
+            std::string base_norm = normalize_slashes(base);
+            while (base_norm.size() > 1 && base_norm.back() == '/') base_norm.pop_back();
+            std::string base_prefix = base_norm == "/" ? "/" : (base_norm + "/");
+            for (const auto& sp : rt.dry_run_overlay->staged_paths()) {
+                std::string sp_norm = normalize_slashes(sp);
+                if (seen_abs.count(sp_norm)) continue;
+                if (!sp_norm.starts_with(base_prefix)) continue;
+                std::string rel = sp_norm.substr(base_prefix.size());
+                if (rel.empty() || is_likely_binary_filename(rel)) continue;
+                if (rt.exclude_sensitive_files) {
+                    if (is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, sp_norm))) {
+                        continue;
+                    }
+                }
+                if (!file_glob.empty() && !glob_match(file_glob, rel)) {
+                    size_t sl = rel.find_last_of('/');
+                    std::string fname = (sl == std::string::npos) ? rel : rel.substr(sl + 1);
+                    if (!glob_match(file_glob, fname)) continue;
+                }
+                targets.emplace_back(std::move(rel), std::move(sp_norm));
+            }
         }
     }
 
@@ -2183,13 +2300,30 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
 
     for (const auto& [disp, abs] : targets) {
         if (matches >= max_results) break;
-        struct stat fst {};
-        if (stat(abs.c_str(), &fst) != 0 || fst.st_size <= 0 || fst.st_size > kMaxGrepFileBytes) {
-            continue;
+        std::string vbuf;
+        const std::string* data_ptr = nullptr;
+        std::string disk_buf;
+        if (rt.dry_run_overlay) {
+            if (auto vf = rt.dry_run_overlay->get_virtual_file(abs); vf.has_value()) {
+                vbuf = std::move(*vf);
+                if (vbuf.empty() || static_cast<int64_t>(vbuf.size()) > kMaxGrepFileBytes ||
+                    looks_binary(vbuf)) {
+                    continue;
+                }
+                data_ptr = &vbuf;
+            }
         }
-        auto raw = OverlayFS::read_raw_file(abs);
-        if (!raw.ok() || looks_binary(*raw.value)) continue;
-        const std::string& data = *raw.value;
+        if (!data_ptr) {
+            struct stat fst {};
+            if (stat(abs.c_str(), &fst) != 0 || fst.st_size <= 0 || fst.st_size > kMaxGrepFileBytes) {
+                continue;
+            }
+            auto raw = OverlayFS::read_raw_file(abs);
+            if (!raw.ok() || looks_binary(*raw.value)) continue;
+            disk_buf = std::move(*raw.value);
+            data_ptr = &disk_buf;
+        }
+        const std::string& data = *data_ptr;
 
         // Ultra-fast literal case-sensitive path: whole-buffer memmem() pre-filter + jump-by-hit!
         if (!use_regex && !ignore_case) {
@@ -2333,6 +2467,11 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                      {"background", "bool, run as background task"}},
                     {"command"}),
                 true, "", "allow"};
+    }
+    if (rt.dry_run_overlay && !is_readonly_shell_command(command)) {
+        rt.dry_run_overlay->record_skipped_command(command, "mutating shell command");
+        return {"[dry-run] Skipped mutating shell command: " + sanitize_terminal_preview(command),
+                false, "", "allow"};
     }
     std::string cwd = resolve_workspace_path(rt.workspace_dir, json_get_str(args, "cwd"));
     int64_t def_timeout_ms = (rt.default_shell_timeout_ms > 0) ? rt.default_shell_timeout_ms : 120000;

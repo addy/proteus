@@ -227,16 +227,72 @@ static bool is_safe_segment(const std::vector<std::string>& args) {
 
     static const std::set<std::string> kSimpleReadOnly = {
         "ls", "ll", "pwd", "echo", "printf", "cat", "head", "tail", "wc",
-        "cut", "tr", "uniq", "rev", "nl", "tac", "basename", "dirname",
+        "cut", "tr", "rev", "nl", "tac", "basename", "dirname",
         "realpath", "readlink", "stat", "file", "which", "type", "uname",
         "whoami", "id", "hostname", "date", "uptime", "df", "du", "free",
         "ps", "true", "false", "test", "[", "diff", "cmp", "comm", "join",
         "paste", "fold", "fmt", "column", "hexdump", "xxd", "od", "strings",
-        "shasum", "sha256sum", "md5", "md5sum", "cksum", "tree", "jq",
-        "bat", "fd", "ag", "grep", "egrep", "fgrep", "nproc",
+        "shasum", "sha256sum", "md5", "md5sum", "cksum", "jq",
+        "bat", "ag", "grep", "egrep", "fgrep", "nproc",
     };
 
     if (kSimpleReadOnly.count(bin)) {
+        return true;
+    }
+    if (bin == "fd") {
+        for (size_t i = 1; i < args.size(); ++i) {
+            const std::string& a = args[i];
+            if (a == "--") break;
+            if (a == "--exec" || a.starts_with("--exec=") ||
+                a == "--exec-batch" || a.starts_with("--exec-batch=")) {
+                return false;
+            }
+            // Reject -x/-X both standalone and inside clustered short flags (e.g. -Hx / -HX).
+            if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
+                if (a.find('x', 1) != std::string::npos || a.find('X', 1) != std::string::npos) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (bin == "tree") {
+        bool has_H = false;
+        bool has_R = false;
+        for (size_t i = 1; i < args.size(); ++i) {
+            const std::string& a = args[i];
+            if (a == "--") break;
+            if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
+                // Reject -o (output to file) anywhere in short clusters (e.g. -Co out.txt),
+                // and reject -R combined with -H (writes 00Tree.html into subdirectories).
+                if (a.find('o', 1) != std::string::npos) return false;
+                if (a.find('H', 1) != std::string::npos) has_H = true;
+                if (a.find('R', 1) != std::string::npos) has_R = true;
+            }
+        }
+        if (has_H && has_R) return false;
+        return true;
+    }
+    if (bin == "uniq") {
+        // `uniq [opts] [input [output]]` writes to its 2nd positional operand.
+        int positional = 0;
+        bool end_opts = false;
+        for (size_t i = 1; i < args.size(); ++i) {
+            const std::string& a = args[i];
+            if (!end_opts && a == "--") {
+                end_opts = true;
+                continue;
+            }
+            if (!end_opts && a.size() > 1 && a[0] == '-') {
+                if (a == "-f" || a == "-s" || a == "-w" ||
+                    a == "--skip-fields" || a == "--skip-chars" || a == "--check-chars") {
+                    ++i;  // skip option argument
+                }
+                continue;
+            }
+            ++positional;
+            if (positional >= 2) return false;
+        }
         return true;
     }
     if (bin == "git") {
