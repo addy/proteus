@@ -69,6 +69,12 @@ python3 tests/smoke.py build/proteus.com glob_braces    # only this one
 
 Checks that are known to fail are listed in `EXPECTED_FAILURES`, each with the branch that will fix it. When one of them passes, the run fails until its entry is removed.
 
+### Continuous Integration
+
+`.github/workflows/ci.yml` runs for every pull request and every push to `main`. It runs the tests on Linux, builds the release file once, and smoke-tests that same file on Linux, macOS (Apple Silicon and Intel) and Windows. Windows also runs the test suite. A new push cancels the run of the older one.
+
+A `v*` tag starts `.github/workflows/release.yml`. It runs the same workflow and publishes the file that passed, after comparing its SHA-256.
+
 ## Benchmarking
 
 ```sh
