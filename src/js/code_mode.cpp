@@ -86,12 +86,17 @@ struct SandboxState {
     McpManager* mcp = nullptr;
     CodeModeToolDispatcher* dispatcher = nullptr;
     QueryEngine* query_engine = nullptr;
+    PromotedToolRegistry* promoted_tools = nullptr;
+    CodeModePromoteCallback* promote_cb = nullptr;
+    CodeModeDeletePromotedCallback* delete_cb = nullptr;
     std::string session_id;
     std::string parent_call_id;
     int64_t deadline_ms = 0;
     size_t max_output_bytes = 49152;
     bool timed_out = false;
     int nested_calls = 0;
+    int nested_depth = 0;
+    int max_nested_depth = 3;
     std::string logs;
 };
 
@@ -219,10 +224,27 @@ JSValue js_host_list_mcp_tools(JSContext* ctx, JSValueConst /*this_val*/, int ar
     return ret;
 }
 
+JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
+    JSValue err = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, err, "message",
+                              JS_NewStringLen(ctx, msg.data(), msg.size()),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    return JS_Throw(ctx, err);
+}
+
+bool is_reserved_kv_key(const std::string& key) {
+    return key.starts_with(kPromotedToolKvPrefix);
+}
+
 JSValue js_kv_get(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->store || !st->store->is_open() || argc < 1) return JS_UNDEFINED;
     std::string key = js_val_to_string(ctx, argv[0]);
+    if (is_reserved_kv_key(key)) {
+        return js_throw_error(
+            ctx,
+            "Access to reserved promoted-tool key is forbidden; use session.listPromotedTools()");
+    }
     auto res = st->store->kv_get(st->session_id, key);
     if (!res.ok() || !res.value->has_value()) return JS_UNDEFINED;
     const std::string& raw = **res.value;
@@ -236,6 +258,11 @@ JSValue js_kv_set(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueCo
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->store || !st->store->is_open() || argc < 2) return JS_UNDEFINED;
     std::string key = js_val_to_string(ctx, argv[0]);
+    if (is_reserved_kv_key(key)) {
+        return js_throw_error(
+            ctx,
+            "Modifying promoted tools via session.state.set() is forbidden; use session.promoteTool()");
+    }
     JSValue j = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
     std::string val_json = "null";
     if (!JS_IsException(j) && JS_IsString(j)) {
@@ -252,6 +279,11 @@ JSValue js_kv_del(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueCo
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->store || !st->store->is_open() || argc < 1) return JS_FALSE;
     std::string key = js_val_to_string(ctx, argv[0]);
+    if (is_reserved_kv_key(key)) {
+        return js_throw_error(
+            ctx,
+            "Deleting promoted tools via session.state.del() is forbidden; use session.deletePromotedTool()");
+    }
     return st->store->kv_del(st->session_id, key).ok() ? JS_TRUE : JS_FALSE;
 }
 
@@ -261,18 +293,12 @@ JSValue js_kv_keys(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSVa
     if (!st || !st->store || !st->store->is_open()) return arr;
     auto res = st->store->kv_keys(st->session_id);
     if (!res.ok()) return arr;
-    for (uint32_t i = 0; i < res.value->size(); ++i) {
-        JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, (*res.value)[i].c_str()));
+    uint32_t out_i = 0;
+    for (const auto& k : *res.value) {
+        if (is_reserved_kv_key(k)) continue;
+        JS_SetPropertyUint32(ctx, arr, out_i++, JS_NewString(ctx, k.c_str()));
     }
     return arr;
-}
-
-JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
-    JSValue err = JS_NewError(ctx);
-    JS_DefinePropertyValueStr(ctx, err, "message",
-                              JS_NewStringLen(ctx, msg.data(), msg.size()),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    return JS_Throw(ctx, err);
 }
 
 JSValue js_session_query(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
@@ -339,6 +365,104 @@ JSValue js_session_query_schema(JSContext* ctx, JSValueConst /*this_val*/, int /
     return parsed;
 }
 
+const char* promoted_scope_label(const PromotedToolDef& d) {
+    if (d.file_path.empty()) return "session";
+    switch (d.layer) {
+        case Layer::Project: return "project";
+        case Layer::User: return "user";
+        case Layer::Zip: return "zip";
+        case Layer::Explicit: return "project";
+    }
+    return "project";
+}
+
+JSValue js_session_promote_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->promote_cb || !(*st->promote_cb)) {
+        return js_throw_error(ctx, "session.promoteTool unavailable");
+    }
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "session.promoteTool requires a spec object");
+    }
+    std::string spec_json = js_val_to_string(ctx, argv[0]);
+    auto res = (*st->promote_cb)(spec_json, st->session_id, st->parent_call_id);
+    if (!res.ok()) {
+        return js_throw_error(ctx, res.error->message);
+    }
+    const auto& d = *res.value;
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* obj = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, obj);
+    yyjson_mut_obj_add_strcpy(doc, obj, "name", d.name.c_str());
+    yyjson_mut_obj_add_strcpy(doc, obj, "description", d.description.c_str());
+    yyjson_mut_obj_add_strcpy(doc, obj, "scope", promoted_scope_label(d));
+    yyjson_mut_obj_add_strcpy(doc, obj, "expose", d.expose.c_str());
+    yyjson_mut_obj_add_int(doc, obj, "version", d.version);
+    yyjson_mut_obj_add_bool(doc, obj, "read_only", d.read_only);
+    yyjson_mut_obj_add_strcpy(doc, obj, "file_path", d.file_path.c_str());
+    yyjson_mut_obj_add_strcpy(doc, obj, "source_sha256", d.source_sha256.c_str());
+    std::string raw = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    JSValue parsed = JS_ParseJSON(ctx, raw.c_str(), raw.size(), "<session.promoteTool>");
+    if (JS_IsException(parsed)) return parsed;
+    return parsed;
+}
+
+JSValue js_session_list_promoted_tools(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* /*argv*/) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, arr);
+    if (st && st->promoted_tools) {
+        for (const auto& d : st->promoted_tools->list()) {
+            yyjson_mut_val* obj = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, obj, "name", d.name.c_str());
+            yyjson_mut_obj_add_strcpy(doc, obj, "description", d.description.c_str());
+            yyjson_mut_obj_add_strcpy(doc, obj, "scope", promoted_scope_label(d));
+            yyjson_mut_obj_add_strcpy(doc, obj, "expose", d.expose.c_str());
+            yyjson_mut_obj_add_int(doc, obj, "version", d.version);
+            yyjson_mut_obj_add_bool(doc, obj, "read_only", d.read_only);
+            yyjson_mut_obj_add_strcpy(doc, obj, "file_path", d.file_path.c_str());
+            yyjson_mut_obj_add_strcpy(doc, obj, "source_sha256", d.source_sha256.c_str());
+            yyjson_mut_arr_append(arr, obj);
+        }
+    }
+    std::string raw = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    JSValue parsed = JS_ParseJSON(ctx, raw.c_str(), raw.size(), "<session.listPromotedTools>");
+    if (JS_IsException(parsed)) return parsed;
+    return parsed;
+}
+
+JSValue js_session_delete_promoted_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    if (!st || !st->delete_cb || !(*st->delete_cb)) {
+        return js_throw_error(ctx, "session.deletePromotedTool unavailable");
+    }
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "session.deletePromotedTool requires (name, scope?)");
+    }
+    std::string name = js_val_to_string(ctx, argv[0]);
+    std::string scope = (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
+                            ? js_val_to_string(ctx, argv[1])
+                            : "session";
+    Status ds = (*st->delete_cb)(name, scope, st->session_id, st->parent_call_id);
+    if (!ds.ok()) {
+        return js_throw_error(ctx, ds.error->message);
+    }
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* obj = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, obj);
+    yyjson_mut_obj_add_bool(doc, obj, "deleted", true);
+    yyjson_mut_obj_add_strcpy(doc, obj, "name", name.c_str());
+    yyjson_mut_obj_add_strcpy(doc, obj, "scope", scope.c_str());
+    std::string raw = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    JSValue parsed = JS_ParseJSON(ctx, raw.c_str(), raw.size(), "<session.deletePromotedTool>");
+    if (JS_IsException(parsed)) return parsed;
+    return parsed;
+}
+
 constexpr const char* kBootstrapJs = R"JS(
 globalThis.console = {
   log: (...a) => __host_log(...a),
@@ -391,6 +515,21 @@ globalThis.session = {
     }
   },
   querySchema: () => __session_query_schema(),
+  promoteTool: (spec) => {
+    try {
+      return Promise.resolve(__session_promote_tool(JSON.stringify(spec ?? {})));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  },
+  listPromotedTools: () => Promise.resolve(__session_list_promoted_tools()),
+  deletePromotedTool: (name, scope) => {
+    try {
+      return Promise.resolve(__session_delete_promoted_tool(String(name ?? ""), String(scope ?? "session")));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  },
 };
 )JS";
 
@@ -405,7 +544,7 @@ std::vector<ToolSpec> code_mode_tool_specs() {
         },
         {
             "code_exec",
-            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, and `session.querySchema()`.",
+            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`.",
             R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000)"}},"required":["code"]})JSON",
         },
     };
@@ -476,6 +615,20 @@ std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_an
                    "// Describe session.query tables\n";
             ++count;
         }
+        if (count < max_results && matches_query("session.promoteTool promote micro-tool save persist tool")) {
+            out += "session.promoteTool(spec: { name: string; description: string; schema?: object; scope?: \"session\" | \"project\" | \"user\"; expose?: \"codemode\" | \"direct\"; read_only?: boolean; overwrite?: boolean; code: string }): Promise<any>; "
+                   "// Promote a reusable TS/JS micro-tool (governed by tool:promote permission)\n";
+            ++count;
+        }
+        if (count < max_results && matches_query("session.listPromotedTools list promoted micro-tools")) {
+            out += "session.listPromotedTools(): Promise<any[]>; // List promoted micro-tools\n";
+            ++count;
+        }
+        if (count < max_results && matches_query("session.deletePromotedTool delete remove promoted micro-tool")) {
+            out += "session.deletePromotedTool(name: string, scope?: \"session\" | \"project\" | \"user\"): Promise<{ deleted: boolean; name: string; scope: string }>; "
+                   "// Delete a promoted micro-tool\n";
+            ++count;
+        }
     }
 
     if (count == 0) return "(no matching tools found)";
@@ -491,10 +644,54 @@ CodeModeEngine::CodeModeEngine(Store* store,
       dispatcher_(std::move(dispatcher)),
       workspace_dir_(std::move(workspace_dir)) {}
 
+void CodeModeEngine::set_promoted_tools(PromotedToolRegistry* registry,
+                                        CodeModePromoteCallback promote_cb,
+                                        CodeModeDeletePromotedCallback delete_cb) {
+    promoted_tools_ = registry;
+    promote_cb_ = std::move(promote_cb);
+    delete_cb_ = std::move(delete_cb);
+}
+
 CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                                                 const std::string& session_id,
                                                 const std::string& parent_call_id,
                                                 const CodeModeOptions& opts) {
+    return execute_internal(script_src, session_id, parent_call_id, opts, nullptr);
+}
+
+CodeModeExecutionResult CodeModeEngine::execute_promoted(const PromotedToolDef& def,
+                                                         const std::string& args_json,
+                                                         const std::string& session_id,
+                                                         const std::string& parent_call_id,
+                                                         const CodeModeOptions& opts) {
+    if (opts.nested_depth > opts.max_nested_depth) {
+        return {"Error: Promoted tool recursion depth exceeded (max " +
+                    std::to_string(opts.max_nested_depth) + ")",
+                true, 0};
+    }
+    std::string js = rewrite_export_default(strip_typescript_types(def.source_ts),
+                                            "globalThis.__proteus_promoted_fn");
+    std::string wrapped = js +
+                          "\nif (typeof globalThis.__proteus_promoted_fn !== 'function') {\n"
+                          "  throw new TypeError('Promoted tool must export a default function');\n"
+                          "}\n"
+                          "const __pt_args = JSON.parse(globalThis.__proteus_promoted_args_json || '{}');\n"
+                          "return await globalThis.__proteus_promoted_fn(__pt_args, "
+                          "{ tools: globalThis.tools, mcp: globalThis.mcp, session: globalThis.session });\n";
+    std::string safe_args = args_json.empty() ? "{}" : args_json;
+    return execute_internal(wrapped, session_id, parent_call_id, opts, &safe_args);
+}
+
+CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& script_src,
+                                                         const std::string& session_id,
+                                                         const std::string& parent_call_id,
+                                                         const CodeModeOptions& opts,
+                                                         const std::string* promoted_args_json) {
+    if (opts.nested_depth > opts.max_nested_depth) {
+        return {"Error: Promoted tool recursion depth exceeded (max " +
+                    std::to_string(opts.max_nested_depth) + ")",
+                true, 0};
+    }
     JSRuntime* rt = JS_NewRuntime();
     if (!rt) return {"Error: failed to create QuickJS runtime", true, 0};
 
@@ -508,10 +705,15 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
     state.mcp = mcp_;
     state.dispatcher = &dispatcher_;
     state.query_engine = &query_engine;
+    state.promoted_tools = promoted_tools_;
+    state.promote_cb = &promote_cb_;
+    state.delete_cb = &delete_cb_;
     state.session_id = session_id;
     state.parent_call_id = parent_call_id;
     state.deadline_ms = unix_now_ms() + opts.timeout_ms;
     state.max_output_bytes = opts.max_output_bytes;
+    state.nested_depth = opts.nested_depth;
+    state.max_nested_depth = opts.max_nested_depth;
 
     JS_SetInterruptHandler(rt, qjs_interrupt_handler, &state);
 
@@ -537,6 +739,19 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                       JS_NewCFunction(ctx, js_session_query, "__session_query", 3));
     JS_SetPropertyStr(ctx, global, "__session_query_schema",
                       JS_NewCFunction(ctx, js_session_query_schema, "__session_query_schema", 0));
+    JS_SetPropertyStr(ctx, global, "__session_promote_tool",
+                      JS_NewCFunction(ctx, js_session_promote_tool, "__session_promote_tool", 1));
+    JS_SetPropertyStr(ctx, global, "__session_list_promoted_tools",
+                      JS_NewCFunction(ctx, js_session_list_promoted_tools,
+                                      "__session_list_promoted_tools", 0));
+    JS_SetPropertyStr(ctx, global, "__session_delete_promoted_tool",
+                      JS_NewCFunction(ctx, js_session_delete_promoted_tool,
+                                      "__session_delete_promoted_tool", 2));
+    if (promoted_args_json) {
+        JS_SetPropertyStr(ctx, global, "__proteus_promoted_args_json",
+                          JS_NewStringLen(ctx, promoted_args_json->data(),
+                                          promoted_args_json->size()));
+    }
     JS_FreeValue(ctx, global);
 
     JSValue boot = JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>",
@@ -551,7 +766,8 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
     JS_FreeValue(ctx, boot);
 
     // Strip TypeScript type annotations while preserving line numbers.
-    std::string js_code = strip_typescript_types(script_src);
+    // (execute_promoted already strips and rewrites `export default`.)
+    std::string js_code = promoted_args_json ? script_src : strip_typescript_types(script_src);
     std::string wrapped = "(async () => {\n" + js_code + "\n})()";
 
     JSValue promise = JS_Eval(ctx, wrapped.c_str(), wrapped.size(), "<code_exec>",

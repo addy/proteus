@@ -2,6 +2,7 @@
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
+#include "js/promoted_tools.hpp"
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
@@ -447,6 +448,30 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      s.name.c_str(),
                      proteus::layer_name(s.layer),
                      s.description.c_str());
+    }
+
+    std::set<std::string> reserved_ptools;
+    for (const auto& bs : proteus::builtin_tool_specs("")) reserved_ptools.insert(bs.name);
+    for (const auto& cs : proteus::code_mode_tool_specs()) reserved_ptools.insert(cs.name);
+    reserved_ptools.insert("update_steps");
+    reserved_ptools.insert("subagent");
+    reserved_ptools.insert("mcp_read_resource");
+    for (const auto& ps : hooks.plugin_tool_specs()) reserved_ptools.insert(ps.name);
+    proteus::PromotedToolRegistry ptools;
+    (void)ptools.reload(overlay, store, "", reserved_ptools, get_cwd_str());
+    auto promoted = ptools.list();
+    std::fprintf(stdout, "  Promoted:     %zu micro-tool(s)\n", promoted.size());
+    for (const auto& pt : promoted) {
+        const char* scope_lbl = pt.file_path.empty()
+                                    ? "session"
+                                    : (pt.layer == proteus::Layer::Project ? "project"
+                                                                           : proteus::layer_name(pt.layer));
+        std::fprintf(stdout, "    - %-18s [%s v%d %s] %s\n",
+                     pt.name.c_str(),
+                     scope_lbl,
+                     pt.version,
+                     pt.expose.c_str(),
+                     proteus::sanitize_terminal_preview(pt.description).c_str());
     }
 
     auto plugins = hooks.loaded_plugins();
