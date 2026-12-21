@@ -5,6 +5,7 @@ build/
 *.o
 *.a
 compile_commands.json
+__pycache__/
 
 # Downloaded third-party toolchains & sources
 third_party/

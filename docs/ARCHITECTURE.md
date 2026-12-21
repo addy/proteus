@@ -98,7 +98,10 @@ proteus/
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
-    └── test_main.cpp           # 56-test unit & integration suite
+    ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
+    ├── test_main.cpp           # 56-test unit & integration suite
+    ├── smoke.py                # Quick checks of a finished program on Linux, macOS & Windows
+    └── test_tooling.py         # Tests of the scripts
 ```
 
 ---
