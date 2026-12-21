@@ -52,6 +52,26 @@ Remote Streamable HTTP servers returning `401 Unauthorized` trigger discovery (`
 - **`sampling/createMessage`:** Gated by permissions and the `McpSampling` hook; shows server, prompt preview, requested model preferences, and token cap before dispatching to the active LLM provider.
 - **`elicitation/create`:** Renders a dynamic interactive form inside the TUI (string, number, boolean, enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook.
 
+## Running Proteus as an MCP Server
+
+Use `proteus serve-mcp` to expose Proteus's native pure-C++ tools (`read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, optional `shell`, and the QuickJS-NG `code_exec` / `tool_search` sandbox) plus overlay resources (`proteus://skill/<name>`, `proteus://instructions`, and redacted `proteus://config`) to any stdio MCP client — with **no LLM API key required**:
+
+```json
+{
+  "mcpServers": {
+    "proteus-tools": {
+      "command": "proteus",
+      "args": ["serve-mcp", "-C", "/path/to/repo", "--tools", "read,glob,grep,edit,code_exec"]
+    }
+  }
+}
+```
+
+- **Protocol:** Newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (CRLF-safe; all diagnostics strictly to `stderr`; 16 MiB line limit).
+- **Safe defaults:** `shell` is off unless `--allow-shell` is passed, `--read-only` blocks mutations both directly and through nested `code_exec` calls, and baseline deny rules protect `.env`, `.ssh`, `.aws`, and private keys even with `--yolo`.
+- **Governance:** Every tool call (including nested `code_exec` calls) routes through `HookEngine`, `PermissionEngine`, and SQLite `tool_audit` (pass `--db <path>` to persist audit logs and `session.state`).
+- **Config redaction:** `proteus://config` uses a strict allowlist and redacts `api_key` and `headers`.
+
 ## Lifecycle Hooks & Plugins
 
 Proteus supports two hook engines executed across project → user → `/zip/` layers.

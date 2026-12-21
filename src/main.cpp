@@ -5,6 +5,7 @@
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/mcp_server.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
@@ -93,6 +94,7 @@ void print_usage() {
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
         "  proteus.com models [provider]                List available models from a provider (/models)\n"
         "  proteus.com mcp <list|tools|resources|read-resource|prompts|call> ...\n"
+        "  proteus.com serve-mcp [serve-opts]           Run stdio MCP server exposing native tools\n"
         "  proteus.com auth <copilot|server> | auth logout <copilot|server>\n\n"
         "Pack options:\n"
         "  --source <ape>             Source APE binary (defaults to running proteus.com)\n"
@@ -695,12 +697,192 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
     return 0;
 }
 
+int cmd_serve_mcp(int argc, char** argv) {
+    proteus::McpServerOptions opts;
+    opts.server_version = kVersion;
+    std::string cwd_arg;
+    std::string mode_arg;
+    std::string ca_override;
+    bool yolo = false;
+    bool insecure = false;
+    std::vector<std::string> hooks_config_paths;
+
+    auto print_serve_usage = []() {
+        std::fprintf(
+            stderr,
+            "Usage: proteus serve-mcp [options]\n\n"
+            "Expose Proteus's pure-C++ tools and overlay resources as a stdio MCP server.\n"
+            "No LLM API key or provider config is required.\n\n"
+            "Options:\n"
+            "  -C, --cwd <dir>            Workspace root (default: current directory)\n"
+            "  --read-only                Expose only read, glob, grep, web_fetch (+ read-only code_exec)\n"
+            "  --allow-shell              Opt in to exposing shell (and shell_status/output/kill)\n"
+            "  --tools <csv>              Explicit tool allowlist (e.g. read,glob,grep,edit,code_exec)\n"
+            "  --disable-tool <name>      Exclude a specific tool (repeatable)\n"
+            "  --no-code-mode             Omit tool_search and code_exec\n"
+            "  --no-resources             Disable resources/list and resources/read\n"
+            "  --no-feedback              Disable ReadLedger, SyntaxChecker, and spill logs\n"
+            "  --mode <auto|ask|yolo>     Non-interactive permission mode (default: auto)\n"
+            "  --yolo                     Allow writes/shell in workspace (explicit deny rules still block)\n"
+            "  --sandbox                  Apply OS pledge/unveil sandbox when supported\n"
+            "  --db <path>                Optional SQLite path for tool_audit + session_kv\n"
+            "  --shell <name|path>        Override shell backend\n"
+            "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
+            "  --ca-bundle <path>         Override CA bundle (default: /zip/certs/cacert.pem)\n"
+            "  --insecure                 Skip TLS cert verification (local dev only)\n"
+            "  -h, --help                 Show this help message\n");
+    };
+
+    auto need = [&](int& i, const char* flag) -> std::string {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Error: %s requires a value\n", flag);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view a(argv[i]);
+        if (a == "-C" || a == "--cwd") {
+            cwd_arg = need(i, "--cwd");
+        } else if (a == "--read-only") {
+            opts.read_only = true;
+        } else if (a == "--allow-shell") {
+            opts.enable_shell = true;
+        } else if (a == "--tools") {
+            std::string csv = need(i, "--tools");
+            size_t start = 0;
+            while (start <= csv.size()) {
+                size_t comma = csv.find(',', start);
+                std::string tok = proteus::trim(
+                    comma == std::string::npos ? csv.substr(start) : csv.substr(start, comma - start));
+                if (!tok.empty()) opts.expose_tools.push_back(std::move(tok));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        } else if (a == "--disable-tool") {
+            opts.disable_tools.push_back(need(i, "--disable-tool"));
+        } else if (a == "--no-code-mode") {
+            opts.enable_code_exec = false;
+        } else if (a == "--no-resources") {
+            opts.enable_resources = false;
+        } else if (a == "--no-feedback") {
+            opts.enable_feedback = false;
+        } else if (a == "--mode") {
+            mode_arg = need(i, "--mode");
+        } else if (a == "--yolo") {
+            yolo = true;
+        } else if (a == "--sandbox") {
+            opts.enable_sandbox = true;
+        } else if (a == "--db") {
+            opts.db_path = need(i, "--db");
+        } else if (a == "--shell") {
+            opts.shell = need(i, "--shell");
+        } else if (a == "--hooks-config") {
+            hooks_config_paths.push_back(need(i, "--hooks-config"));
+        } else if (a == "--ca-bundle") {
+            ca_override = need(i, "--ca-bundle");
+        } else if (a == "--insecure") {
+            insecure = true;
+        } else if (a == "-h" || a == "--help") {
+            print_serve_usage();
+            return 0;
+        } else {
+            std::fprintf(stderr, "Unknown serve-mcp option: %s\n", argv[i]);
+            print_serve_usage();
+            return 2;
+        }
+    }
+
+    if (!cwd_arg.empty()) {
+        if (chdir(cwd_arg.c_str()) != 0) {
+            std::fprintf(stderr, "Error: cannot chdir to %s\n", cwd_arg.c_str());
+            return 2;
+        }
+    }
+
+    auto overlay = proteus::OverlayFS::create_default();
+    std::string workspace = get_cwd_str();
+    opts.workspace_dir = workspace;
+
+    if (opts.shell.empty()) {
+        if (const char* env_sh = std::getenv("PROTEUS_SHELL"); env_sh && *env_sh) {
+            opts.shell = env_sh;
+        } else if (auto cfg = overlay.load_config(); cfg.ok()) {
+            opts.shell = cfg.value->shell;
+        }
+    }
+
+    proteus::HttpClient http;
+    if (!insecure) {
+        if (auto ca = overlay.load_ca_bundle(ca_override); ca.ok()) {
+            http.set_ca_bundle_pem(std::move(ca.value->content));
+        }
+    }
+
+    proteus::Store store;
+    const std::string target_db = opts.db_path.empty() ? ":memory:" : opts.db_path;
+    if (auto st = store.open(target_db); !st.ok()) {
+        std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
+                     target_db.c_str(), st.error->message.c_str());
+    }
+
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(workspace);
+    (void)perms.load_from_store();
+    if (!mode_arg.empty()) {
+        auto parsed = proteus::parse_approval_mode(mode_arg);
+        if (!parsed.ok()) {
+            std::fprintf(stderr, "Error: %s\n", parsed.error->message.c_str());
+            return 2;
+        }
+        opts.approval_mode = *parsed.value;
+    }
+    if (yolo) opts.approval_mode = proteus::ApprovalMode::Yolo;
+    perms.set_mode(opts.approval_mode);
+    perms.set_sandbox_enabled(opts.enable_sandbox);
+    perms.set_non_interactive(true);
+    proteus::apply_mcp_server_baseline_rules(perms, workspace, opts.approval_mode);
+
+    proteus::HookEngine hooks;
+    hooks.set_shell(opts.shell);
+    for (const auto& hpath : hooks_config_paths) {
+        if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
+            std::fprintf(stderr, "Error loading hooks config (%s): %s\n",
+                         hpath.c_str(), st.error->message.c_str());
+            return 1;
+        }
+    }
+    std::vector<std::string> hook_warns;
+    (void)hooks.load_from_overlay(overlay, &hook_warns);
+    for (const auto& w : hook_warns) {
+        std::fprintf(stderr, "[hook warn] %s\n", w.c_str());
+    }
+
+    if (opts.enable_sandbox) {
+        (void)proteus::apply_child_os_sandbox(workspace, opts.read_only);
+    }
+
+    proteus::McpServer server(std::move(opts), &overlay, &http, &perms,
+                              store.is_open() ? &store : nullptr, &hooks);
+    auto st = server.serve_stdio(STDIN_FILENO, STDOUT_FILENO);
+    if (!st.ok()) {
+        std::fprintf(stderr, "serve-mcp error: %s\n", st.error->message.c_str());
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     // Dedicated fast path for `proteus.com pack ...` (has its own flags like -o / --add-skill).
     if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) {
         return cmd_pack(argc, argv);
+    }
+    // Dedicated fast path for `proteus.com serve-mcp ...` (zero LLM API key required).
+    if (argc >= 2 && std::strcmp(argv[1], "serve-mcp") == 0) {
+        return cmd_serve_mcp(argc, argv);
     }
 
     bool show_info = false;

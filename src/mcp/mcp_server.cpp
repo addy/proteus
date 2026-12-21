@@ -1,0 +1,937 @@
+#include "mcp/mcp_server.hpp"
+
+#include "core/json_compact.hpp"
+#include "js/code_mode.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <poll.h>
+#include <unistd.h>
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
+
+namespace proteus {
+
+namespace mcpsrv {
+
+constexpr size_t kMaxLineBytes = 16u * 1024u * 1024u;  // 16 MiB JSON-RPC line cap
+
+static bool mcpsrv_is_windows() {
+#ifdef __COSMOPOLITAN__
+    return IsWindows();
+#else
+    return false;
+#endif
+}
+constexpr const char* kDefaultProtocolVersion = "2025-03-26";
+
+static std::string mcpsrv_val_to_json(yyjson_val* v) {
+    if (!v) return "null";
+    size_t len = 0;
+    char* raw = yyjson_val_write(v, 0, &len);
+    std::string out;
+    if (raw) {
+        out.assign(raw, len);
+        std::free(raw);
+    }
+    return out;
+}
+
+static std::string mcpsrv_jsonrpc_result(std::string_view id_json, std::string_view result_json) {
+    std::string out;
+    out.reserve(32 + id_json.size() + result_json.size());
+    out += "{\"jsonrpc\":\"2.0\",\"id\":";
+    out.append(id_json);
+    out += ",\"result\":";
+    out.append(result_json);
+    out.push_back('}');
+    return out;
+}
+
+static std::string mcpsrv_jsonrpc_error(std::string_view id_json, int code, const std::string& msg) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_int(doc, root, "code", code);
+    yyjson_mut_obj_add_strcpy(doc, root, "message", msg.c_str());
+    std::string err_obj = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+
+    std::string out;
+    out.reserve(32 + id_json.size() + err_obj.size());
+    out += "{\"jsonrpc\":\"2.0\",\"id\":";
+    out.append(id_json);
+    out += ",\"error\":";
+    out += err_obj;
+    out.push_back('}');
+    return out;
+}
+
+static std::string mcpsrv_negotiate_protocol(std::string_view client_ver) {
+    if (client_ver == "2025-06-18" || client_ver == "2025-03-26" || client_ver == "2024-11-05") {
+        return std::string(client_ver);
+    }
+    return kDefaultProtocolVersion;
+}
+
+static bool mcpsrv_is_shell_tool(std::string_view name) {
+    return name == "shell" || name == "shell_status" ||
+           name == "shell_output" || name == "shell_kill";
+}
+
+static bool mcpsrv_is_mutation_tool(std::string_view name) {
+    return name == "write" || name == "edit" || name == "bg_cancel" || mcpsrv_is_shell_tool(name);
+}
+
+static bool mcpsrv_is_code_mode_tool(std::string_view name) {
+    return name == "tool_search" || name == "code_exec";
+}
+
+static bool mcpsrv_is_default_tool(std::string_view name) {
+    return name == "read" || name == "write" || name == "edit" ||
+           name == "glob" || name == "grep" || name == "web_fetch" ||
+           name == "tool_search" || name == "code_exec";
+}
+
+static bool mcpsrv_vec_contains(const std::vector<std::string>& v, std::string_view target) {
+    for (const auto& s : v) {
+        if (s == target) return true;
+    }
+    return false;
+}
+
+static std::string mcpsrv_temp_root() {
+    std::string tmp_root = "/tmp";
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        if (const char* v = std::getenv(var); v && *v) {
+            tmp_root = normalize_slashes(v);
+            break;
+        }
+    }
+    return tmp_root;
+}
+
+static void mcpsrv_remove_spill_dir(const std::string& dir) {
+    if (dir.empty()) return;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    std::vector<std::string> files;
+    while (struct dirent* ent = readdir(d)) {
+        std::string n(ent->d_name);
+        if (n == "." || n == "..") continue;
+        files.push_back(join_path(dir, n));
+    }
+    closedir(d);
+    for (const auto& f : files) (void)unlink(f.c_str());
+    (void)rmdir(dir.c_str());
+}
+
+static std::string mcpsrv_make_hook_payload(const std::string& session_id,
+                                            const std::string& tool_name,
+                                            const std::string& args_json,
+                                            const std::string& output,
+                                            bool is_error,
+                                            const std::string& parent_call_id,
+                                            const std::string& cwd) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_strcpy(doc, root, "sessionId", session_id.c_str());
+    yyjson_mut_obj_add_strcpy(doc, root, "session_id", session_id.c_str());
+    if (!cwd.empty()) yyjson_mut_obj_add_strcpy(doc, root, "cwd", cwd.c_str());
+    if (!tool_name.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "tool", tool_name.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "tool_name", tool_name.c_str());
+    }
+    if (!args_json.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "args", args_json.c_str());
+        if (yyjson_doc* ad = yyjson_read(args_json.c_str(), args_json.size(), 0)) {
+            yyjson_mut_val* cp = yyjson_val_mut_copy(doc, yyjson_doc_get_root(ad));
+            if (cp) yyjson_mut_obj_add_val(doc, root, "input", cp);
+            yyjson_mut_val* cp2 = yyjson_val_mut_copy(doc, yyjson_doc_get_root(ad));
+            if (cp2) yyjson_mut_obj_add_val(doc, root, "tool_input", cp2);
+            yyjson_doc_free(ad);
+        }
+    }
+    if (!output.empty()) yyjson_mut_obj_add_strcpy(doc, root, "output", output.c_str());
+    if (is_error) yyjson_mut_obj_add_bool(doc, root, "isError", true);
+    if (!parent_call_id.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "parentCallId", parent_call_id.c_str());
+    }
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static std::string mcpsrv_build_redacted_config(const OverlayFS* overlay,
+                                                const McpServerOptions& opts) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_obj_add_strcpy(doc, root, "workspace_dir", opts.workspace_dir.c_str());
+    yyjson_mut_obj_add_bool(doc, root, "read_only", opts.read_only);
+    yyjson_mut_obj_add_bool(doc, root, "enable_shell", opts.enable_shell);
+    yyjson_mut_obj_add_bool(doc, root, "enable_code_exec", opts.enable_code_exec);
+    yyjson_mut_obj_add_bool(doc, root, "enable_feedback", opts.enable_feedback);
+    yyjson_mut_obj_add_bool(doc, root, "enable_sandbox", opts.enable_sandbox);
+    yyjson_mut_obj_add_str(doc, root, "approval_mode", approval_mode_name(opts.approval_mode));
+
+    // Keep cfg_res alive until after serialize_mut(doc) and also copy dynamic map keys.
+    Result<AppConfig> cfg_res = overlay ? overlay->load_config() : Result<AppConfig>::Err("no overlay");
+    if (cfg_res.ok()) {
+        const AppConfig& cfg = *cfg_res.value;
+        yyjson_mut_obj_add_strcpy(doc, root, "default_provider", cfg.default_provider.c_str());
+        if (!cfg.default_effort.empty()) {
+            yyjson_mut_obj_add_strcpy(doc, root, "default_effort", cfg.default_effort.c_str());
+        }
+        yyjson_mut_obj_add_int(doc, root, "max_turns", cfg.max_turns);
+        yyjson_mut_obj_add_int(doc, root, "context_window", cfg.context_window);
+        yyjson_mut_obj_add_int(doc, root, "auto_compact_percent", cfg.auto_compact_percent);
+        yyjson_mut_obj_add_int(doc, root, "shell_timeout_ms", cfg.shell_timeout_ms);
+        if (!cfg.shell.empty()) {
+            yyjson_mut_obj_add_strcpy(doc, root, "shell", cfg.shell.c_str());
+        }
+        yyjson_mut_obj_add_bool(doc, root, "enable_meter", cfg.enable_meter);
+        yyjson_mut_obj_add_bool(doc, root, "finish_gate", cfg.finish_gate);
+
+        // Strict allowlist per provider: NEVER emit api_key, headers values, or secret tokens.
+        yyjson_mut_val* provs = yyjson_mut_obj(doc);
+        for (const auto& [name, p] : cfg.providers) {
+            yyjson_mut_val* po = yyjson_mut_obj(doc);
+            if (!p.base_url.empty()) yyjson_mut_obj_add_strcpy(doc, po, "base_url", p.base_url.c_str());
+            if (!p.model.empty()) yyjson_mut_obj_add_strcpy(doc, po, "model", p.model.c_str());
+            if (!p.effort.empty()) yyjson_mut_obj_add_strcpy(doc, po, "effort", p.effort.c_str());
+            if (!p.api_mode.empty()) yyjson_mut_obj_add_strcpy(doc, po, "api_mode", p.api_mode.c_str());
+            if (!p.auth_mode.empty()) yyjson_mut_obj_add_strcpy(doc, po, "auth_mode", p.auth_mode.c_str());
+            if (!p.api_key_env.empty()) {
+                yyjson_mut_obj_add_strcpy(doc, po, "api_key_env", p.api_key_env.c_str());
+            }
+            yyjson_mut_obj_add_str(doc, po, "api_key", "[REDACTED]");
+            if (!p.headers.empty()) {
+                yyjson_mut_obj_add_str(doc, po, "headers", "[REDACTED]");
+            }
+            if (!p.aws_region.empty()) {
+                yyjson_mut_obj_add_strcpy(doc, po, "aws_region", p.aws_region.c_str());
+            }
+            if (!p.aws_service.empty()) {
+                yyjson_mut_obj_add_strcpy(doc, po, "aws_service", p.aws_service.c_str());
+            }
+            if (p.context_window > 0) {
+                yyjson_mut_obj_add_int(doc, po, "context_window", p.context_window);
+            }
+            yyjson_mut_val* key_copy = yyjson_mut_strcpy(doc, name.c_str());
+            if (key_copy) yyjson_mut_obj_add(provs, key_copy, po);
+        }
+        yyjson_mut_obj_add_val(doc, root, "providers", provs);
+    }
+
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static Status mcpsrv_write_all(int fd, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, data + sent, len - sent);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return Status::Err(std::string("MCP server write failed: ") + std::strerror(errno));
+        }
+    }
+    return Status::Ok();
+}
+
+}  // namespace mcpsrv
+
+void apply_mcp_server_baseline_rules(PermissionEngine& perms,
+                                     const std::string& /*workspace_dir*/,
+                                     ApprovalMode approval_mode) {
+    // Explicit Deny rules for sensitive secrets so even --yolo cannot read/mutate them via serve-mcp.
+    static const char* kSensitiveTargets[] = {
+        "**/.env",
+        "**/.env.*",
+        ".env",
+        ".env.*",
+        "**/.ssh/**",
+        "**/.aws/**",
+        "**/id_rsa*",
+        "**/id_ed25519*",
+        "**/*.key",
+    };
+    static const char* kFileTools[] = {"read", "write", "edit", "grep"};
+    for (const char* tool : kFileTools) {
+        for (const char* pat : kSensitiveTargets) {
+            perms.add_rule({PermissionEffect::Deny, tool, pat, "serve_mcp_default"});
+        }
+    }
+    // In Auto mode, allow the QuickJS-NG sandbox itself; every nested tools.* call
+    // still passes through dispatch_tool() (read-only, allowlist, hooks, permissions, audit).
+    if (approval_mode == ApprovalMode::Auto) {
+        perms.add_rule({PermissionEffect::Allow, "code_exec", "", "default"});
+    }
+}
+
+McpServer::McpServer(McpServerOptions opts,
+                     const OverlayFS* overlay,
+                     const HttpClient* http,
+                     PermissionEngine* permissions,
+                     Store* store,
+                     HookEngine* hooks)
+    : opts_(std::move(opts)),
+      overlay_(overlay),
+      http_(http),
+      permissions_(permissions),
+      store_(store),
+      hooks_(hooks) {
+    shell_tasks_.set_tracker(&bg_tracker_);
+    session_tag_ = generate_session_tag();
+    if (store_ && store_->is_open()) {
+        auto created = store_->create_session(opts_.workspace_dir, "mcp-server",
+                                              opts_.server_name, "serve-mcp");
+        if (created.ok()) {
+            session_id_ = created.value->id;
+        }
+    }
+    if (session_id_.empty()) {
+        session_id_ = generate_id("mcp");
+    }
+    if (opts_.enable_feedback) {
+        spill_dir_ = mcpsrv::mcpsrv_temp_root() + "/proteus-mcp-spill-" +
+                     session_id_ + "-" + session_tag_;
+    }
+}
+
+McpServer::~McpServer() {
+    if (!spill_dir_.empty()) {
+        mcpsrv::mcpsrv_remove_spill_dir(spill_dir_);
+        spill_dir_.clear();
+    }
+}
+
+bool McpServer::is_tool_exposed(std::string_view name) const {
+    if (name.empty()) return false;
+    if (mcpsrv::mcpsrv_vec_contains(opts_.disable_tools, name)) return false;
+    if (mcpsrv::mcpsrv_is_code_mode_tool(name) && !opts_.enable_code_exec) return false;
+    if (mcpsrv::mcpsrv_is_shell_tool(name) && !opts_.enable_shell) return false;
+    if (opts_.read_only && mcpsrv::mcpsrv_is_mutation_tool(name)) return false;
+    if (name == "subagent" || name == "update_steps") return false;
+
+    if (!opts_.expose_tools.empty()) {
+        return mcpsrv::mcpsrv_vec_contains(opts_.expose_tools, name);
+    }
+    return mcpsrv::mcpsrv_is_default_tool(name) ||
+           (opts_.enable_shell && mcpsrv::mcpsrv_is_shell_tool(name));
+}
+
+std::vector<ToolSpec> McpServer::exposed_tool_specs() const {
+    std::vector<ToolSpec> candidates = builtin_tool_specs(opts_.shell);
+    if (opts_.enable_code_exec) {
+        for (auto& cm : code_mode_tool_specs()) {
+            candidates.push_back(std::move(cm));
+        }
+    }
+    if (hooks_) {
+        for (auto& pt : hooks_->plugin_tool_specs()) {
+            candidates.push_back(std::move(pt));
+        }
+    }
+
+    std::vector<ToolSpec> out;
+    for (auto& spec : candidates) {
+        if (is_tool_exposed(spec.name)) {
+            out.push_back(std::move(spec));
+        }
+    }
+    return out;
+}
+
+ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
+                                             const std::string& args_json,
+                                             const std::string& parent_call_id) {
+    int64_t t0 = unix_now_ms();
+    std::string effective_args = args_json.empty() ? "{}" : args_json;
+
+    auto log_audit_entry = [&](const std::string& call_id,
+                               const std::string& decision,
+                               const ToolExecutionResult& res) {
+        if (!store_ || !store_->is_open() || session_id_.empty()) return;
+        ToolAuditRecord aud;
+        aud.id = call_id;
+        aud.session_id = session_id_;
+        aud.parent_call_id = parent_call_id;
+        aud.tool_name = name;
+        aud.args_json = effective_args;
+        aud.decision = decision;
+        aud.duration_ms = unix_now_ms() - t0;
+        aud.result_summary = res.output.size() > 512 ? res.output.substr(0, 512) : res.output;
+        aud.is_error = res.is_error;
+        (void)store_->log_tool_audit(aud);
+    };
+
+    if (!is_tool_exposed(name)) {
+        std::string reason;
+        if (opts_.read_only && mcpsrv::mcpsrv_is_mutation_tool(name)) {
+            reason = "Tool '" + name + "' is blocked in --read-only mode.";
+        } else if (mcpsrv::mcpsrv_is_shell_tool(name) && !opts_.enable_shell) {
+            reason = "Tool '" + name + "' is disabled (start serve-mcp with --allow-shell to enable).";
+        } else if (mcpsrv::mcpsrv_vec_contains(opts_.disable_tools, name)) {
+            reason = "Tool '" + name + "' is disabled by --disable-tool.";
+        } else {
+            reason = "Tool '" + name + "' is not exposed by this MCP server.";
+        }
+        ToolExecutionResult denied{reason, true, "", "deny"};
+        log_audit_entry(generate_id("tc"), "deny", denied);
+        return denied;
+    }
+
+    std::string hook_cwd = opts_.workspace_dir;
+    if (name == "shell") {
+        if (yyjson_doc* sd = yyjson_read(effective_args.c_str(), effective_args.size(), 0)) {
+            std::string arg_cwd = json_str(yyjson_doc_get_root(sd), "cwd");
+            yyjson_doc_free(sd);
+            if (!arg_cwd.empty()) {
+                hook_cwd = resolve_workspace_path(opts_.workspace_dir, arg_cwd);
+            }
+        }
+    }
+
+    // 1. PreToolUse hooks
+    bool force_ask = false;
+    std::string force_ask_reason;
+    if (hooks_) {
+        std::string payload = mcpsrv::mcpsrv_make_hook_payload(
+            session_id_, name, effective_args, "", false, parent_call_id, hook_cwd);
+        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, name);
+        if (ho.updated_input.has_value()) {
+            effective_args = *ho.updated_input;
+        }
+        if (ho.action == HookAction::Deny) {
+            ToolExecutionResult denied{"Blocked by PreToolUse hook: " + ho.reason, true, "", "deny"};
+            log_audit_entry(generate_id("tc"), "deny", denied);
+            return denied;
+        }
+        if (ho.action == HookAction::Ask) {
+            force_ask = true;
+            force_ask_reason = ho.reason;
+        }
+    }
+
+    auto apply_post_hook = [&](ToolExecutionResult res) {
+        if (hooks_) {
+            std::string payload = mcpsrv::mcpsrv_make_hook_payload(
+                session_id_, name, effective_args, res.output, res.is_error, parent_call_id, hook_cwd);
+            auto ho = hooks_->fire(HookEvent::PostToolUse, payload, name);
+            if (ho.updated_output.has_value()) {
+                res.output = *ho.updated_output;
+            }
+            if (!ho.extra_context.empty()) {
+                if (!res.output.empty()) res.output += "\n\n";
+                res.output += ho.extra_context;
+            }
+        }
+        return res;
+    };
+
+    // Never prompt interactively on stdio in MCP server mode; fail closed unless --yolo.
+    if (force_ask && !(permissions_ && permissions_->yolo())) {
+        std::string msg = "Blocked by PreToolUse hook (ask in non-interactive serve-mcp): " +
+                          force_ask_reason;
+        ToolExecutionResult denied{msg, true, "", "deny"};
+        log_audit_entry(generate_id("tc"), "deny", denied);
+        return denied;
+    }
+
+    // 2. Code Mode tools: tool_search & code_exec
+    if (name == "tool_search") {
+        if (permissions_) {
+            PermissionRequest preq{"tool_search", "tools", "Search exposed MCP tools", effective_args};
+            auto dec = permissions_->check(preq);
+            if (!dec.allowed) {
+                ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "", dec.decision_label};
+                log_audit_entry(generate_id("tc"), dec.decision_label, denied);
+                return denied;
+            }
+        }
+        yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
+        std::string query = d ? json_str(yyjson_doc_get_root(d), "query") : "";
+        std::string server = d ? json_str(yyjson_doc_get_root(d), "server") : "";
+        int max_res = d ? static_cast<int>(json_i64(yyjson_doc_get_root(d), "max_results", 25)) : 25;
+        if (d) yyjson_doc_free(d);
+
+        std::string decls = search_tools_ts_declarations(
+            exposed_tool_specs(), {}, query, server, max_res);
+        ToolExecutionResult res{std::move(decls), false, "", "allow"};
+        log_audit_entry(generate_id("tc"), "allow", res);
+        return apply_post_hook(std::move(res));
+    }
+
+    if (name == "code_exec") {
+        std::string call_id = generate_id("ce");
+        std::string decision_label = "allow";
+        if (permissions_) {
+            PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", effective_args};
+            auto dec = permissions_->check(preq);
+            decision_label = dec.decision_label;
+            if (!dec.allowed) {
+                ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "", decision_label};
+                log_audit_entry(call_id, decision_label, denied);
+                return denied;
+            }
+        }
+
+        yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
+        std::string code = d ? json_str(yyjson_doc_get_root(d), "code") : "";
+        int timeout_ms = d ? static_cast<int>(json_i64(yyjson_doc_get_root(d), "timeout_ms", 30000)) : 30000;
+        if (d) yyjson_doc_free(d);
+        if (code.empty()) {
+            ToolExecutionResult err{"Error: code_exec requires 'code'", true, "", decision_label};
+            log_audit_entry(call_id, decision_label, err);
+            return err;
+        }
+        if (timeout_ms < 200) timeout_ms = 200;
+        if (timeout_ms > 120000) timeout_ms = 120000;
+
+        CodeModeOptions cm_opts;
+        cm_opts.timeout_ms = timeout_ms;
+        CodeModeEngine engine(
+            store_, nullptr,
+            [this](const std::string& nested_tool,
+                   const std::string& nested_args,
+                   const std::string& parent_id) {
+                return dispatch_tool(nested_tool, nested_args, parent_id);
+            });
+        auto cm = engine.execute(code, session_id_, call_id, cm_opts);
+        ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
+        log_audit_entry(call_id, decision_label, res);
+        return apply_post_hook(std::move(res));
+    }
+
+    // 3. Plugin-registered JS tools
+    if (hooks_ && hooks_->has_plugin_tool(name)) {
+        std::string decision_label = "allow";
+        if (permissions_) {
+            PermissionRequest preq{name, "plugin", "Execute plugin tool " + name, effective_args};
+            auto dec = permissions_->check(preq);
+            decision_label = dec.decision_label;
+            if (!dec.allowed) {
+                ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "", decision_label};
+                log_audit_entry(generate_id("tc"), decision_label, denied);
+                return denied;
+            }
+        }
+        ToolExecutionResult res = hooks_->execute_plugin_tool(name, effective_args);
+        log_audit_entry(generate_id("tc"), decision_label, res);
+        return apply_post_hook(std::move(res));
+    }
+
+    // 4. Built-in pure-C++ coding tools (execute_builtin_tool handles permissions + tool_audit)
+    ToolRuntime rt;
+    rt.workspace_dir = opts_.workspace_dir;
+    rt.overlay = overlay_;
+    rt.http = http_;
+    rt.permissions = permissions_;
+    rt.store = store_;
+    rt.shell_tasks = &shell_tasks_;
+    rt.bg_tracker = &bg_tracker_;
+    rt.session_id = session_id_;
+    rt.read_ledger = opts_.enable_feedback ? &read_ledger_ : nullptr;
+    rt.syntax_checker = opts_.enable_feedback ? &syntax_checker_ : nullptr;
+    rt.spill_dir = spill_dir_;
+    rt.session_tag = session_tag_;
+    rt.shell = opts_.shell;
+    rt.enable_feedback = opts_.enable_feedback;
+
+    ToolExecutionResult res = execute_builtin_tool(rt, name, effective_args, parent_call_id);
+    if (opts_.enable_feedback && !session_tag_.empty() &&
+        name != "write" && name != "edit" &&
+        !res.output.starts_with("<proteus-note " + session_tag_ + ">")) {
+        res.output = strip_spoofed_tags(res.output, session_tag_);
+    }
+    return apply_post_hook(std::move(res));
+}
+
+std::string McpServer::handle_initialize(std::string_view id_json, yyjson_val* params) {
+    std::string client_ver = params ? json_str(params, "protocolVersion") : "";
+    std::string proto = mcpsrv::mcpsrv_negotiate_protocol(client_ver);
+
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_obj_add_strcpy(doc, root, "protocolVersion", proto.c_str());
+
+    yyjson_mut_val* caps = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_val(doc, caps, "tools", yyjson_mut_obj(doc));
+    if (opts_.enable_resources) {
+        yyjson_mut_obj_add_val(doc, caps, "resources", yyjson_mut_obj(doc));
+    }
+    yyjson_mut_obj_add_val(doc, root, "capabilities", caps);
+
+    yyjson_mut_val* sinfo = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strcpy(doc, sinfo, "name", opts_.server_name.c_str());
+    yyjson_mut_obj_add_strcpy(doc, sinfo, "version",
+                              opts_.server_version.empty() ? "0.6.5" : opts_.server_version.c_str());
+    yyjson_mut_obj_add_val(doc, root, "serverInfo", sinfo);
+
+    std::string result_json = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    initialized_ = true;
+    return mcpsrv::mcpsrv_jsonrpc_result(id_json, result_json);
+}
+
+std::string McpServer::handle_ping(std::string_view id_json) {
+    return mcpsrv::mcpsrv_jsonrpc_result(id_json, "{}");
+}
+
+std::string McpServer::handle_tools_list(std::string_view id_json) {
+    auto specs = exposed_tool_specs();
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_val* tools = yyjson_mut_arr(doc);
+    for (const auto& sp : specs) {
+        yyjson_mut_val* item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, item, "name", sp.name.c_str());
+        yyjson_mut_obj_add_strcpy(doc, item, "description", sp.description.c_str());
+
+        yyjson_doc* sch_doc = yyjson_read(sp.input_schema_json.c_str(),
+                                          sp.input_schema_json.size(), 0);
+        if (sch_doc) {
+            yyjson_mut_val* sch_copy = yyjson_val_mut_copy(doc, yyjson_doc_get_root(sch_doc));
+            if (sch_copy) {
+                yyjson_mut_obj_add_val(doc, item, "inputSchema", sch_copy);
+            }
+            yyjson_doc_free(sch_doc);
+        } else {
+            yyjson_mut_val* fallback = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, fallback, "type", "object");
+            yyjson_mut_obj_add_val(doc, fallback, "properties", yyjson_mut_obj(doc));
+            yyjson_mut_obj_add_val(doc, item, "inputSchema", fallback);
+        }
+        yyjson_mut_arr_append(tools, item);
+    }
+    yyjson_mut_obj_add_val(doc, root, "tools", tools);
+
+    std::string result_json = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return mcpsrv::mcpsrv_jsonrpc_result(id_json, result_json);
+}
+
+std::string McpServer::handle_tools_call(std::string_view id_json, yyjson_val* params) {
+    if (!params || !yyjson_is_obj(params)) {
+        return mcpsrv::mcpsrv_jsonrpc_error(id_json, -32602, "Invalid params: expected object");
+    }
+    std::string tool_name = json_str(params, "name");
+    if (tool_name.empty()) {
+        return mcpsrv::mcpsrv_jsonrpc_error(id_json, -32602, "Invalid params: missing tool 'name'");
+    }
+
+    std::string args_json = "{}";
+    yyjson_val* args_val = yyjson_obj_get(params, "arguments");
+    if (args_val && !yyjson_is_null(args_val)) {
+        if (!yyjson_is_obj(args_val)) {
+            return mcpsrv::mcpsrv_jsonrpc_error(id_json, -32602,
+                                                "Invalid params: 'arguments' must be an object");
+        }
+        args_json = mcpsrv::mcpsrv_val_to_json(args_val);
+    }
+
+    ToolExecutionResult res = dispatch_tool(tool_name, args_json, "");
+
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_val* content = yyjson_mut_arr(doc);
+    yyjson_mut_val* part = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, part, "type", "text");
+    yyjson_mut_obj_add_strcpy(doc, part, "text", res.output.c_str());
+    yyjson_mut_arr_append(content, part);
+    yyjson_mut_obj_add_val(doc, root, "content", content);
+    yyjson_mut_obj_add_bool(doc, root, "isError", res.is_error);
+
+    std::string result_json = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return mcpsrv::mcpsrv_jsonrpc_result(id_json, result_json);
+}
+
+std::string McpServer::handle_resources_list(std::string_view id_json) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_val* resources = yyjson_mut_arr(doc);
+
+    if (overlay_) {
+        auto skills = overlay_->list_skills();
+        for (const auto& s : skills) {
+            std::string uri = "proteus://skill/" + s.name;
+            yyjson_mut_val* item = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, item, "uri", uri.c_str());
+            yyjson_mut_obj_add_strcpy(doc, item, "name", s.name.c_str());
+            if (!s.description.empty()) {
+                yyjson_mut_obj_add_strcpy(doc, item, "description", s.description.c_str());
+            }
+            yyjson_mut_obj_add_str(doc, item, "mimeType", "text/markdown");
+            yyjson_mut_arr_append(resources, item);
+        }
+    }
+
+    {
+        yyjson_mut_val* item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, item, "uri", "proteus://instructions");
+        yyjson_mut_obj_add_str(doc, item, "name", "instructions");
+        yyjson_mut_obj_add_str(doc, item, "description", "Discovered AGENTS.md / CLAUDE.md files");
+        yyjson_mut_obj_add_str(doc, item, "mimeType", "text/markdown");
+        yyjson_mut_arr_append(resources, item);
+    }
+
+    {
+        yyjson_mut_val* item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, item, "uri", "proteus://config");
+        yyjson_mut_obj_add_str(doc, item, "name", "config");
+        yyjson_mut_obj_add_str(doc, item, "description", "Redacted effective Proteus configuration");
+        yyjson_mut_obj_add_str(doc, item, "mimeType", "application/json");
+        yyjson_mut_arr_append(resources, item);
+    }
+
+    yyjson_mut_obj_add_val(doc, root, "resources", resources);
+    std::string result_json = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return mcpsrv::mcpsrv_jsonrpc_result(id_json, result_json);
+}
+
+std::string McpServer::handle_resources_read(std::string_view id_json, yyjson_val* params) {
+    if (!params || !yyjson_is_obj(params)) {
+        return mcpsrv::mcpsrv_jsonrpc_error(id_json, -32602, "Invalid params: expected object");
+    }
+    std::string uri = json_str(params, "uri");
+    if (uri.empty()) {
+        return mcpsrv::mcpsrv_jsonrpc_error(id_json, -32602, "Invalid params: missing 'uri'");
+    }
+
+    std::string text;
+    std::string mime = "text/plain";
+    bool found = false;
+
+    if (uri == "proteus://config") {
+        text = mcpsrv::mcpsrv_build_redacted_config(overlay_, opts_);
+        mime = "application/json";
+        found = true;
+    } else if (uri == "proteus://instructions") {
+        mime = "text/markdown";
+        found = true;
+        if (overlay_) {
+            auto files = overlay_->load_instruction_files(opts_.workspace_dir);
+            for (const auto& f : files) {
+                if (!text.empty()) text += "\n\n---\n\n";
+                text += "## " + f.resolved_path + "\n\n" + f.content;
+            }
+        }
+    } else if (uri.starts_with("proteus://skill/")) {
+        std::string skill_name = uri.substr(std::strlen("proteus://skill/"));
+        if (overlay_) {
+            auto skills = overlay_->list_skills();
+            for (const auto& s : skills) {
+                if (s.name == skill_name) {
+                    mime = "text/markdown";
+                    text = "---\nname: " + s.name + "\n";
+                    if (!s.description.empty()) text += "description: " + s.description + "\n";
+                    if (!s.version.empty()) text += "version: " + s.version + "\n";
+                    text += "layer: " + std::string(layer_name(s.layer)) + "\n---\n\n" + s.body;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!found) {
+        return mcpsrv::mcpsrv_jsonrpc_error(id_json, -32002, "Resource not found: " + uri);
+    }
+
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    yyjson_mut_val* contents = yyjson_mut_arr(doc);
+    yyjson_mut_val* part = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strcpy(doc, part, "uri", uri.c_str());
+    yyjson_mut_obj_add_strcpy(doc, part, "mimeType", mime.c_str());
+    yyjson_mut_obj_add_strcpy(doc, part, "text", text.c_str());
+    yyjson_mut_arr_append(contents, part);
+    yyjson_mut_obj_add_val(doc, root, "contents", contents);
+
+    std::string result_json = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return mcpsrv::mcpsrv_jsonrpc_result(id_json, result_json);
+}
+
+std::string McpServer::handle_message_json(std::string_view json_line) {
+    std::string trimmed = trim(json_line);
+    if (trimmed.empty()) return "";
+    if (trimmed.size() > mcpsrv::kMaxLineBytes) {
+        return mcpsrv::mcpsrv_jsonrpc_error("null", -32600,
+                                            "Invalid Request: message exceeds 16 MiB limit");
+    }
+
+    yyjson_doc* doc = yyjson_read(trimmed.data(), trimmed.size(), 0);
+    if (!doc) {
+        return mcpsrv::mcpsrv_jsonrpc_error("null", -32700, "Parse error");
+    }
+
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return mcpsrv::mcpsrv_jsonrpc_error("null", -32600,
+                                            "Invalid Request: expected JSON object");
+    }
+
+    yyjson_val* id_val = yyjson_obj_get(root, "id");
+    bool has_id = (id_val != nullptr);
+    std::string id_json = has_id ? mcpsrv::mcpsrv_val_to_json(id_val) : "null";
+
+    yyjson_val* method_val = yyjson_obj_get(root, "method");
+    if (!method_val || !yyjson_is_str(method_val)) {
+        yyjson_doc_free(doc);
+        return mcpsrv::mcpsrv_jsonrpc_error(id_json, -32600,
+                                            "Invalid Request: missing string 'method'");
+    }
+
+    std::string method = yyjson_get_str(method_val);
+    yyjson_val* params = yyjson_obj_get(root, "params");
+
+    // Notifications carry no `id` and never emit a JSON-RPC response.
+    if (!has_id) {
+        yyjson_doc_free(doc);
+        return "";
+    }
+
+    std::string reply;
+    if (method == "initialize") {
+        reply = handle_initialize(id_json, params);
+    } else if (method == "ping") {
+        reply = handle_ping(id_json);
+    } else if (method == "tools/list") {
+        reply = handle_tools_list(id_json);
+    } else if (method == "tools/call") {
+        reply = handle_tools_call(id_json, params);
+    } else if (method == "resources/list") {
+        if (!opts_.enable_resources) {
+            reply = mcpsrv::mcpsrv_jsonrpc_error(id_json, -32601, "Method not found: " + method);
+        } else {
+            reply = handle_resources_list(id_json);
+        }
+    } else if (method == "resources/read") {
+        if (!opts_.enable_resources) {
+            reply = mcpsrv::mcpsrv_jsonrpc_error(id_json, -32601, "Method not found: " + method);
+        } else {
+            reply = handle_resources_read(id_json, params);
+        }
+    } else {
+        reply = mcpsrv::mcpsrv_jsonrpc_error(id_json, -32601, "Method not found: " + method);
+    }
+
+    yyjson_doc_free(doc);
+    return reply;
+}
+
+Status McpServer::serve_stdio(int in_fd, int out_fd, const std::function<bool()>& should_stop) {
+    if (in_fd < 0 || out_fd < 0) {
+        return Status::Err("Invalid stdio file descriptor for McpServer");
+    }
+
+    auto emit_line = [&](const std::string& resp) -> Status {
+        if (resp.empty()) return Status::Ok();
+        std::lock_guard<std::mutex> lk(out_mu_);
+        std::string framed;
+        framed.reserve(resp.size() + 1);
+        framed += resp;
+        framed.push_back('\n');
+        return mcpsrv::mcpsrv_write_all(out_fd, framed.data(), framed.size());
+    };
+
+    auto process_line = [&](std::string& line_buf, bool& oversized) -> Status {
+        if (oversized) {
+            oversized = false;
+            line_buf.clear();
+            return emit_line(mcpsrv::mcpsrv_jsonrpc_error(
+                "null", -32600, "Invalid Request: line exceeds 16 MiB limit"));
+        }
+        if (!line_buf.empty() && line_buf.back() == '\r') {
+            line_buf.pop_back();
+        }
+        std::string resp = handle_message_json(line_buf);
+        line_buf.clear();
+        return emit_line(resp);
+    };
+
+    std::string line_buf;
+    bool oversized = false;
+    char buf[4096];
+
+    // On Windows (or when no should_stop callback is supplied), Cosmopolitan's poll()
+    // can return POLLNVAL/0 indefinitely on redirected files, NUL, or anonymous stdin pipes.
+    // Use direct blocking read() when !should_stop || Windows, and break on POLLNVAL otherwise.
+    const bool use_poll = static_cast<bool>(should_stop) && !mcpsrv::mcpsrv_is_windows();
+    while (!should_stop || !should_stop()) {
+        if (use_poll) {
+            struct pollfd pfd {};
+            pfd.fd = in_fd;
+            pfd.events = POLLIN;
+            int pr = poll(&pfd, 1, 50);
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return Status::Err(std::string("MCP server poll() failed: ") + std::strerror(errno));
+            }
+            if (pfd.revents & POLLNVAL) {
+                break;
+            }
+            if (!(pfd.revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        }
+
+        ssize_t n = read(in_fd, buf, sizeof(buf));
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; ++i) {
+                char c = buf[i];
+                if (c == '\n') {
+                    Status st = process_line(line_buf, oversized);
+                    if (!st.ok()) return st;
+                } else if (!oversized) {
+                    if (line_buf.size() >= mcpsrv::kMaxLineBytes) {
+                        oversized = true;
+                        line_buf.clear();
+                    } else {
+                        line_buf.push_back(c);
+                    }
+                }
+            }
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && errno == EAGAIN) {
+            continue;
+        } else {
+            break;
+        }
+    }
+
+    // Flush a final unterminated line (or oversized error) on EOF.
+    if (oversized || !line_buf.empty()) {
+        Status st = process_line(line_buf, oversized);
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+}  // namespace proteus

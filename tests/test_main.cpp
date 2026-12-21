@@ -1,10 +1,12 @@
 #include "core/agent_loop.hpp"
+#include "core/json_compact.hpp"
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "js/ts_stripper.hpp"
 #include "llm/provider.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/mcp_server.hpp"
 #include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
@@ -4580,6 +4582,360 @@ void test_configurable_shell_resolution_and_execution() {
     }
 }
 
+void test_mcp_server_stdio() {
+    std::string ws = make_temp_dir("proteus_mcpsrv_ws");
+    std::string user_root = make_temp_dir("proteus_mcpsrv_user");
+    std::string proj_root = proteus::join_path(ws, ".proteus");
+    EXPECT_TRUE(!ws.empty() && !user_root.empty());
+    (void)proteus::ensure_dir_recursive(proteus::join_path(proj_root, "skills/demo-skill"));
+
+    write_file_str(proteus::join_path(ws, "sample.cpp"),
+                   "int alpha_helper(int x) {\n"
+                   "    return x + 1;\n"
+                   "}\n"
+                   "class BetaWidget {\n"
+                   "public:\n"
+                   "    void run_beta() {}\n"
+                   "};\n");
+    write_file_str(proteus::join_path(ws, ".env"), "SUPER_SECRET_ENV=do-not-read\n");
+    write_file_str(proteus::join_path(ws, "AGENTS.md"), "# Test Workspace Rules\nAlways verify.\n");
+    write_file_str(proteus::join_path(proj_root, "skills/demo-skill/SKILL.md"),
+                   "---\n"
+                   "name: demo-skill\n"
+                   "description: Demo MCP resource skill\n"
+                   "version: 1.0.0\n"
+                   "---\n"
+                   "Follow demo instructions carefully.\n");
+    write_file_str(proteus::join_path(user_root, "config.json"),
+                   R"({
+                     "default_provider": "openai",
+                     "providers": {
+                       "openai": {
+                         "base_url": "https://api.example.invalid/v1",
+                         "model": "gpt-test",
+                         "api_key": "sk-secret-must-redact",
+                         "api_key_env": "OPENAI_API_KEY",
+                         "headers": {"Authorization": "Bearer secret-header-token"}
+                       }
+                     },
+                     "extra_secret_token": "tok-should-never-appear"
+                   })");
+
+    proteus::OverlayFS overlay("", user_root, proj_root);
+    proteus::HttpClient http;
+    proteus::Store store;
+    EXPECT_TRUE(store.open(":memory:").ok());
+
+    auto has_tool_named = [](const std::string& json_resp, const std::string& name) -> bool {
+        yyjson_doc* d = yyjson_read(json_resp.c_str(), json_resp.size(), 0);
+        if (!d) return false;
+        yyjson_val* res = yyjson_obj_get(yyjson_doc_get_root(d), "result");
+        yyjson_val* arr = res ? yyjson_obj_get(res, "tools") : nullptr;
+        bool found = false;
+        if (yyjson_is_arr(arr)) {
+            size_t i = 0, max = 0;
+            yyjson_val* item = nullptr;
+            yyjson_arr_foreach(arr, i, max, item) {
+                yyjson_val* nv = yyjson_obj_get(item, "name");
+                if (yyjson_is_str(nv) && name == yyjson_get_str(nv)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        yyjson_doc_free(d);
+        return found;
+    };
+
+    // 1-3, 5-6, 8-9: Default options server
+    {
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        perms.set_non_interactive(true);
+        proteus::apply_mcp_server_baseline_rules(perms, ws, proteus::ApprovalMode::Auto);
+
+        proteus::McpServerOptions opts;
+        opts.workspace_dir = ws;
+        opts.server_version = "0.6.5";
+        proteus::McpServer srv(opts, &overlay, &http, &perms, &store);
+
+        // 1. initialize
+        std::string init_resp = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}})");
+        {
+            yyjson_doc* d = yyjson_read(init_resp.c_str(), init_resp.size(), 0);
+            EXPECT_TRUE(d != nullptr);
+            yyjson_val* r = yyjson_obj_get(yyjson_doc_get_root(d), "result");
+            EXPECT_TRUE(r != nullptr);
+            EXPECT_TRUE(proteus::json_str(r, "protocolVersion") == "2025-06-18");
+            yyjson_val* caps = yyjson_obj_get(r, "capabilities");
+            EXPECT_TRUE(caps && yyjson_obj_get(caps, "tools") && yyjson_obj_get(caps, "resources"));
+            yyjson_val* sinfo = yyjson_obj_get(r, "serverInfo");
+            EXPECT_TRUE(sinfo && proteus::json_str(sinfo, "name") == "proteus");
+            EXPECT_TRUE(proteus::json_str(sinfo, "version") == "0.6.5");
+            yyjson_doc_free(d);
+        }
+
+        // notifications/initialized emits no response
+        EXPECT_TRUE(srv.handle_message_json(
+                        R"({"jsonrpc":"2.0","method":"notifications/initialized"})")
+                        .empty());
+
+        // 2. ping
+        std::string ping_resp = srv.handle_message_json(R"({"jsonrpc":"2.0","id":2,"method":"ping"})");
+        EXPECT_TRUE(ping_resp.find("\"result\":{}") != std::string::npos);
+
+        // 3. tools/list default includes read/glob/grep/code_exec and excludes shell/subagent
+        std::string list_resp =
+            srv.handle_message_json(R"({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}})");
+        EXPECT_TRUE(has_tool_named(list_resp, "read"));
+        EXPECT_TRUE(has_tool_named(list_resp, "glob"));
+        EXPECT_TRUE(has_tool_named(list_resp, "grep"));
+        EXPECT_TRUE(has_tool_named(list_resp, "code_exec"));
+        EXPECT_TRUE(has_tool_named(list_resp, "tool_search"));
+        EXPECT_TRUE(!has_tool_named(list_resp, "shell"));
+        EXPECT_TRUE(!has_tool_named(list_resp, "subagent"));
+
+        // 5. tools/call read (outline: true) and grep
+        std::string read_resp = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.cpp","outline":true}}})");
+        {
+            yyjson_doc* d = yyjson_read(read_resp.c_str(), read_resp.size(), 0);
+            EXPECT_TRUE(d != nullptr);
+            yyjson_val* r = yyjson_obj_get(yyjson_doc_get_root(d), "result");
+            EXPECT_TRUE(r && !proteus::json_bool(r, "isError", true));
+            yyjson_val* content = yyjson_obj_get(r, "content");
+            EXPECT_TRUE(yyjson_is_arr(content) && yyjson_arr_size(content) == 1);
+            std::string text = proteus::json_str(yyjson_arr_get_first(content), "text");
+            EXPECT_TRUE(text.find("alpha_helper") != std::string::npos);
+            yyjson_doc_free(d);
+        }
+
+        std::string grep_resp = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"grep","arguments":{"pattern":"BetaWidget"}}})");
+        {
+            yyjson_doc* d = yyjson_read(grep_resp.c_str(), grep_resp.size(), 0);
+            EXPECT_TRUE(d != nullptr);
+            yyjson_val* r = yyjson_obj_get(yyjson_doc_get_root(d), "result");
+            EXPECT_TRUE(r && !proteus::json_bool(r, "isError", true));
+            yyjson_val* content = yyjson_obj_get(r, "content");
+            std::string text = proteus::json_str(yyjson_arr_get_first(content), "text");
+            EXPECT_TRUE(text.find("sample.cpp") != std::string::npos);
+            yyjson_doc_free(d);
+        }
+
+        // 6. tools/call on disallowed tool returns isError: true
+        std::string shell_denied = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"shell","arguments":{"command":"echo hi"}}})");
+        {
+            yyjson_doc* d = yyjson_read(shell_denied.c_str(), shell_denied.size(), 0);
+            EXPECT_TRUE(d != nullptr);
+            yyjson_val* r = yyjson_obj_get(yyjson_doc_get_root(d), "result");
+            EXPECT_TRUE(r && proteus::json_bool(r, "isError", false));
+            std::string text = proteus::json_str(yyjson_arr_get_first(yyjson_obj_get(r, "content")), "text");
+            EXPECT_TRUE(text.find("--allow-shell") != std::string::npos);
+            yyjson_doc_free(d);
+        }
+
+        // 8. resources/list & resources/read (skill markdown, instructions, redacted config)
+        std::string rlist =
+            srv.handle_message_json(R"({"jsonrpc":"2.0","id":7,"method":"resources/list"})");
+        EXPECT_TRUE(rlist.find("proteus://skill/demo-skill") != std::string::npos);
+        EXPECT_TRUE(rlist.find("proteus://instructions") != std::string::npos);
+        EXPECT_TRUE(rlist.find("proteus://config") != std::string::npos);
+
+        std::string skill_read = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"proteus://skill/demo-skill"}})");
+        EXPECT_TRUE(skill_read.find("Follow demo instructions carefully.") != std::string::npos);
+
+        std::string inst_read = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"proteus://instructions"}})");
+        EXPECT_TRUE(inst_read.find("Test Workspace Rules") != std::string::npos);
+
+        std::string cfg_read = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"proteus://config"}})");
+        EXPECT_TRUE(cfg_read.find("gpt-test") != std::string::npos);
+        EXPECT_TRUE(cfg_read.find("sk-secret-must-redact") == std::string::npos);
+        EXPECT_TRUE(cfg_read.find("secret-header-token") == std::string::npos);
+        EXPECT_TRUE(cfg_read.find("tok-should-never-appear") == std::string::npos);
+        EXPECT_TRUE(cfg_read.find("[REDACTED]") != std::string::npos);
+
+        // Unknown resource returns -32002
+        std::string missing_res = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"proteus://skill/nonexistent"}})");
+        EXPECT_TRUE(missing_res.find("-32002") != std::string::npos);
+
+        // 9. Malformed JSON -> -32700, unknown method -> -32601, bad params -> -32602
+        EXPECT_TRUE(srv.handle_message_json("{not valid json").find("-32700") != std::string::npos);
+        EXPECT_TRUE(srv.handle_message_json(R"({"jsonrpc":"2.0","id":12,"method":"bogus/method"})")
+                        .find("-32601") != std::string::npos);
+        EXPECT_TRUE(srv.handle_message_json(R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{}})")
+                        .find("-32602") != std::string::npos);
+    }
+
+    // 4 & 7: --read-only excludes write/edit/shell AND blocks nested tools.write inside code_exec
+    {
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        perms.set_non_interactive(true);
+        proteus::apply_mcp_server_baseline_rules(perms, ws, proteus::ApprovalMode::Auto);
+
+        proteus::McpServerOptions opts;
+        opts.workspace_dir = ws;
+        opts.read_only = true;
+        opts.enable_shell = true;  // --read-only must still win!
+        proteus::McpServer srv(opts, &overlay, &http, &perms, &store);
+
+        std::string list_resp =
+            srv.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+        EXPECT_TRUE(has_tool_named(list_resp, "read"));
+        EXPECT_TRUE(has_tool_named(list_resp, "code_exec"));
+        EXPECT_TRUE(!has_tool_named(list_resp, "write"));
+        EXPECT_TRUE(!has_tool_named(list_resp, "edit"));
+        EXPECT_TRUE(!has_tool_named(list_resp, "shell"));
+
+        // Nested tools.read succeeds, nested tools.write is blocked!
+        std::string ce_read = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"const r = await tools.read({ path: 'sample.cpp' }); return r.includes('alpha_helper') ? 'nested_read_ok' : 'bad';"}}})");
+        EXPECT_TRUE(ce_read.find("nested_read_ok") != std::string::npos);
+        EXPECT_TRUE(ce_read.find("\"isError\":false") != std::string::npos);
+
+        std::string ce_write = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"await tools.write({ path: 'hack.txt', content: 'nope' }); return 'WROTE';"}}})");
+        EXPECT_TRUE(ce_write.find("\"isError\":true") != std::string::npos);
+        EXPECT_TRUE(ce_write.find("--read-only") != std::string::npos);
+        EXPECT_TRUE(ce_write.find("WROTE") == std::string::npos);
+        struct stat st_hack {};
+        EXPECT_TRUE(stat(proteus::join_path(ws, "hack.txt").c_str(), &st_hack) != 0);
+
+        // Verify tool_audit recorded nested calls with parent_call_id linked to code_exec
+        auto audit = store.list_tool_audit(srv.session_id(), 50);
+        EXPECT_TRUE(audit.ok());
+        bool saw_linked_read = false;
+        bool saw_linked_write_deny = false;
+        for (const auto& rec : *audit.value) {
+            if (rec.tool_name == "read" && rec.parent_call_id.starts_with("ce_")) {
+                saw_linked_read = true;
+            }
+            if (rec.tool_name == "write" && rec.parent_call_id.starts_with("ce_") &&
+                rec.decision == "deny") {
+                saw_linked_write_deny = true;
+            }
+        }
+        EXPECT_TRUE(saw_linked_read);
+        EXPECT_TRUE(saw_linked_write_deny);
+    }
+
+    // Security: baseline deny rules block .env even in --yolo mode; PreToolUse hook deny blocks calls
+    {
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Yolo);
+        perms.set_non_interactive(true);
+        proteus::apply_mcp_server_baseline_rules(perms, ws, proteus::ApprovalMode::Yolo);
+
+        proteus::HookEngine hooks;
+        EXPECT_TRUE(hooks.load_js_plugin_source(
+                             "deny-grep",
+                             R"(export default function(agent) {
+                                  agent.on('PreToolUse', (ctx) => {
+                                    if (ctx.tool === 'grep') return { decision: 'deny', reason: 'hook-blocked' };
+                                  });
+                                })")
+                        .ok());
+
+        proteus::McpServerOptions opts;
+        opts.workspace_dir = ws;
+        opts.approval_mode = proteus::ApprovalMode::Yolo;
+        opts.enable_shell = true;
+        opts.enable_code_exec = false;
+        opts.enable_resources = false;
+        proteus::McpServer srv(opts, &overlay, &http, &perms, &store, &hooks);
+
+        std::string list_resp =
+            srv.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+        EXPECT_TRUE(has_tool_named(list_resp, "shell"));
+        EXPECT_TRUE(!has_tool_named(list_resp, "code_exec"));
+        EXPECT_TRUE(!has_tool_named(list_resp, "tool_search"));
+
+        EXPECT_TRUE(srv.handle_message_json(R"({"jsonrpc":"2.0","id":2,"method":"resources/list"})")
+                        .find("-32601") != std::string::npos);
+
+        std::string env_resp = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":".env"}}})");
+        EXPECT_TRUE(env_resp.find("\"isError\":true") != std::string::npos);
+        EXPECT_TRUE(env_resp.find("SUPER_SECRET_ENV") == std::string::npos);
+
+        std::string grep_blocked = srv.handle_message_json(
+            R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"grep","arguments":{"pattern":"alpha"}}})");
+        EXPECT_TRUE(grep_blocked.find("hook-blocked") != std::string::npos);
+        EXPECT_TRUE(grep_blocked.find("\"isError\":true") != std::string::npos);
+    }
+
+    // 10. Pipe-based serve_stdio() handles multiple sequential messages (incl. CRLF + blank lines) and exits on EOF
+    {
+        int to_srv[2]{-1, -1};
+        int from_srv[2]{-1, -1};
+        EXPECT_TRUE(pipe(to_srv) == 0 && pipe(from_srv) == 0);
+
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        perms.set_non_interactive(true);
+        proteus::apply_mcp_server_baseline_rules(perms, ws, proteus::ApprovalMode::Auto);
+
+        proteus::McpServerOptions opts;
+        opts.workspace_dir = ws;
+        opts.server_version = "0.6.5";
+        proteus::McpServer srv(opts, &overlay, &http, &perms, &store);
+
+        proteus::Status serve_st;
+        std::thread server_thread([&]() {
+            serve_st = srv.serve_stdio(to_srv[0], from_srv[1]);
+            close(from_srv[1]);
+        });
+
+        const std::string batch =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\r\n"
+            "\r\n"
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n"
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n";
+        ssize_t wn = write(to_srv[1], batch.data(), batch.size());
+        EXPECT_TRUE(wn == static_cast<ssize_t>(batch.size()));
+        close(to_srv[1]);
+
+        std::string collected;
+        char rbuf[4096];
+        while (true) {
+            ssize_t rn = read(from_srv[0], rbuf, sizeof(rbuf));
+            if (rn > 0) collected.append(rbuf, static_cast<size_t>(rn));
+            else break;
+        }
+        close(from_srv[0]);
+        close(to_srv[0]);
+        server_thread.join();
+
+        EXPECT_TRUE(serve_st.ok());
+        std::vector<std::string> lines;
+        size_t pos = 0;
+        while (pos < collected.size()) {
+            size_t nl = collected.find('\n', pos);
+            std::string ln = (nl == std::string::npos) ? collected.substr(pos)
+                                                       : collected.substr(pos, nl - pos);
+            if (!ln.empty()) lines.push_back(std::move(ln));
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        EXPECT_EQ(lines.size(), static_cast<size_t>(3));
+        EXPECT_TRUE(lines[0].find("\"protocolVersion\":\"2025-03-26\"") != std::string::npos);
+        EXPECT_TRUE(lines[1].find("\"result\":{}") != std::string::npos);
+        EXPECT_TRUE(has_tool_named(lines[2], "code_exec"));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4631,6 +4987,7 @@ int main(int argc, char** argv) {
     run_test("image_attachments_and_paste", test_image_attachments_and_paste);
     run_test("configurable_shell_resolution_and_execution",
              test_configurable_shell_resolution_and_execution);
+    run_test("mcp_server_stdio", test_mcp_server_stdio);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
