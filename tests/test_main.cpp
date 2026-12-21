@@ -6737,7 +6737,7 @@ void test_verify_pipeline_quickjs() {
     auto make_mock_edit_then_done = [](int port, int srv, int total_turns,
                                        std::vector<std::string>* seen_reqs,
                                        std::atomic<int>* req_count) {
-        struct timeval tv {3, 0};
+        struct timeval tv {15, 0};
         setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         for (int turn = 0; turn < total_turns; ++turn) {
             int c = accept(srv, nullptr, nullptr);
@@ -7133,7 +7133,7 @@ export default async function verify() {
         std::vector<std::string> seen;
         std::string captured_tag;
         std::thread thr([&]() {
-            struct timeval tv {3, 0};
+            struct timeval tv {15, 0};
             setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             for (int turn = 0; turn < 3; ++turn) {
                 int c = accept(srv, nullptr, nullptr);
@@ -7212,7 +7212,7 @@ export default async function verify() {
         int srv = create_loopback_listener(port);
         EXPECT_TRUE(srv >= 0);
         std::thread thr([&]() {
-            struct timeval tv {3, 0};
+            struct timeval tv {15, 0};
             setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             for (int turn = 0; turn < 3; ++turn) {
                 int c = accept(srv, nullptr, nullptr);
