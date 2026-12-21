@@ -2,6 +2,7 @@
 """Compact APE release linker that discards dead .eh_frame/.gcc_except_table sections
 from Cosmopolitan's tiny libc/libcxx archives when linking -fno-exceptions binaries."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import platform
 import re
@@ -67,7 +68,7 @@ def main() -> int:
     elfs: list[str] = []
     apelink_loaders: list[str] = []
 
-    if args.mode in ("fat", "x86_64"):
+    def build_x86() -> tuple[str, list[str]]:
         lib_tiny = os.path.join(cosmo_root, "x86_64-linux-cosmo", "lib", "tiny")
         lib_base = os.path.join(cosmo_root, "x86_64-linux-cosmo", "lib")
         lds = os.path.join(args.work_dir, "ape-noeh.lds")
@@ -92,10 +93,9 @@ def main() -> int:
             "-lcxx", "-lcosmo",
         ])
         subprocess.check_call([*run_prefix, os.path.join(cosmo_bin, "fixupobj"), x86_out])
-        elfs.append(x86_out)
-        apelink_loaders += ["-l", os.path.join(cosmo_bin, "ape-x86_64.elf")]
+        return x86_out, ["-l", os.path.join(cosmo_bin, "ape-x86_64.elf")]
 
-    if args.mode in ("fat", "aarch64"):
+    def build_arm() -> tuple[str, list[str]]:
         lib_tiny = os.path.join(cosmo_root, "aarch64-linux-cosmo", "lib", "tiny")
         lib_base = os.path.join(cosmo_root, "aarch64-linux-cosmo", "lib")
         lds = os.path.join(args.work_dir, "aarch64-noeh.lds")
@@ -120,11 +120,27 @@ def main() -> int:
             "-lcxx", "-lcosmo",
         ])
         subprocess.check_call([*run_prefix, os.path.join(cosmo_bin, "fixupobj"), arm_out])
-        elfs.append(arm_out)
-        apelink_loaders += [
+        return arm_out, [
             "-l", os.path.join(cosmo_bin, "ape-aarch64.elf"),
             "-M", os.path.join(cosmo_bin, "ape-m1.c"),
         ]
+
+    if args.mode == "fat":
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fx = pool.submit(build_x86)
+            fa = pool.submit(build_arm)
+            x86_out, x86_loaders = fx.result()
+            arm_out, arm_loaders = fa.result()
+        elfs.extend([x86_out, arm_out])
+        apelink_loaders.extend(x86_loaders + arm_loaders)
+    elif args.mode == "x86_64":
+        x86_out, x86_loaders = build_x86()
+        elfs.append(x86_out)
+        apelink_loaders.extend(x86_loaders)
+    elif args.mode == "aarch64":
+        arm_out, arm_loaders = build_arm()
+        elfs.append(arm_out)
+        apelink_loaders.extend(arm_loaders)
 
     subprocess.check_call([
         *run_prefix, os.path.join(cosmo_bin, "apelink"),

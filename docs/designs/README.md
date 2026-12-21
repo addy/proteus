@@ -62,7 +62,7 @@ Assuming the **Linear MCP** server is configured in both `agy` (Archon) and `pro
    - Read the Linear issue + linked design doc via Linear MCP and `read`.
    - Transition issue state: `Todo` → `In Progress` when worktree starts.
    - If a design assumption diverges from current `HEAD`, post a brief comment on the Linear issue before deviating (or escalate to Archon if scope expands).
-   - Record commit SHA / branch / test results (exact `make remote-test` / `rex_build.ps1 test` summary and binary size delta) as a Linear comment.
+   - Record commit SHA / branch / test results (exact `make remote-test` / `hetzner_build.ps1 test` summary and binary size delta) as a Linear comment.
    - Transition issue state: `In Progress` → `In Review` once tests pass and living docs are updated.
 3. **Archon Review & Merge Gate (per issue):**
    - Verify diff against the design doc's **Acceptance Criteria**.
@@ -123,19 +123,21 @@ Every Familiar MUST respect these Proteus invariants:
    - Child environments stay scrubbed via `build_sanitized_env_storage()`.
 5. **Cross-OS Compatibility:**
    - Support Linux, macOS, BSD, and Windows. Remember Windows SQLite uses `PRAGMA journal_mode=DELETE` (no WAL `-shm` assumptions).
-   - Cosmopolitan APE binaries cannot run inside the standard Windows sandbox (`{Illegal System DLL Relocation}`); prefer `make remote-test` / `.\scripts\rex_build.ps1 test` on `vultr`.
+   - Cosmopolitan APE binaries cannot run inside the standard Windows sandbox (`{Illegal System DLL Relocation}`); prefer `make remote-test` / `.\scripts\hetzner_build.ps1 test` (ephemeral Hetzner `hel1` builder — worktree-safe; reuse the warm builder during a session and run `down` when finished).
 6. **Living Documentation:**
    - Update only the living docs (`docs/*.md`, `README.md`) matching behavior *actually merged* in that PR, verified against source. Do not document unimplemented sibling designs as shipped.
 7. **Baseline Build & Test Commands:**
    ```powershell
-   # Windows PowerShell (remote vultr build server, preferred)
-   .\scripts\rex_build.ps1 test
-   .\scripts\rex_build.ps1 release
+   # Windows PowerShell (Hetzner hel1 builder, worktree-safe)
+   .\scripts\hetzner_build.ps1 test
+   .\scripts\hetzner_build.ps1 release
+   .\scripts\hetzner_build.ps1 down    # Safe teardown when done (skips if sibling builds active)
    ```
    ```sh
    # WSL / Linux / macOS
    make remote-test
    make remote-release
+   make remote-down
    ```
 
 ---
