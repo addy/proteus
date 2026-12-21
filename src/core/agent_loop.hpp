@@ -213,6 +213,9 @@ private:
     std::vector<PlanStep> steps_;
     mutable std::mutex mod_files_mu_;
     std::vector<std::string> last_modified_files_;
+    std::set<std::string>* active_turn_modified_files_ = nullptr;
+    bool* active_turn_verify_dirty_ = nullptr;
+    bool* active_turn_edited_since_verify_ = nullptr;
     std::function<void(const std::vector<PlanStep>&)> active_steps_cb_;
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;

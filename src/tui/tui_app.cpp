@@ -1052,6 +1052,9 @@ void TuiApp::start_verify_worker(std::string script_override) {
         if (!v.ran) {
             ev.is_error = false;
             ev.text = "No verify.ts / verify.js found (checked ./.proteus/, ~/.proteus/, /zip/).";
+        } else if (v.cancelled) {
+            ev.is_error = false;
+            ev.text = "Verification cancelled.";
         } else if (v.passed) {
             ev.is_error = false;
             ev.text = v.script_error ? ("Verification passed with fail-open warning (" + v.source_path + ").")

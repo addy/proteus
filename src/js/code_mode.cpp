@@ -354,8 +354,9 @@ globalThis.console = {
   error: (...a) => __host_log("[error]", ...a),
 };
 
-const __invoke_host_call = (toolName, argsJson) => {
+const __invoke_host_call = (toolName, args) => {
   try {
+    const argsJson = typeof args === "string" ? args : JSON.stringify(args ?? {});
     return Promise.resolve(__host_call(toolName, argsJson));
   } catch (e) {
     return Promise.reject(e);
@@ -365,13 +366,13 @@ const __invoke_host_call = (toolName, argsJson) => {
 globalThis.tools = new Proxy({}, {
   get(_, toolName) {
     if (typeof toolName !== "string") return undefined;
-    return (args) => __invoke_host_call(toolName, JSON.stringify(args ?? {}));
+    return (args) => __invoke_host_call(toolName, args);
   }
 });
 
 globalThis.mcp = new Proxy({
-  call: (server, tool, args) => __invoke_host_call("mcp__" + server + "__" + tool, JSON.stringify(args ?? {})),
-  readResource: (server, uri) => __invoke_host_call("mcp_read_resource", JSON.stringify({ server, uri })),
+  call: (server, tool, args) => __invoke_host_call("mcp__" + server + "__" + tool, args),
+  readResource: (server, uri) => __invoke_host_call("mcp_read_resource", { server, uri }),
   listTools: (server) => JSON.parse(__host_list_mcp_tools(server ?? "")),
 }, {
   get(target, serverName) {
@@ -379,7 +380,7 @@ globalThis.mcp = new Proxy({
     return new Proxy({}, {
       get(_, toolName) {
         if (typeof toolName !== "string") return undefined;
-        return (args) => __invoke_host_call("mcp__" + serverName + "__" + toolName, JSON.stringify(args ?? {}));
+        return (args) => __invoke_host_call("mcp__" + serverName + "__" + toolName, args);
       }
     });
   }
@@ -754,6 +755,7 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
     if (exec_res.cancelled) {
         v.passed = false;
         v.script_error = true;
+        v.cancelled = true;
         v.summary = "Verification pipeline cancelled by user";
         return v;
     }
@@ -795,6 +797,11 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
         return v;
     }
 
+    constexpr size_t kMaxVerifyIssues = 50;
+    constexpr size_t kMaxVerifyFileBytes = 256;
+    constexpr size_t kMaxVerifyMessageBytes = 512;
+    constexpr size_t kMaxVerifySummaryBytes = 4096;
+
     yyjson_val* root = yyjson_doc_get_root(doc);
     if (yyjson_is_bool(root)) {
         v.passed = yyjson_get_bool(root);
@@ -803,6 +810,10 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
         std::string s = yyjson_get_str(root);
         if (!s.empty()) {
             v.passed = false;
+            if (s.size() > kMaxVerifySummaryBytes) {
+                s.resize(kMaxVerifySummaryBytes);
+                s += "...(truncated)";
+            }
             v.summary = std::move(s);
         } else {
             v.passed = true;
@@ -810,6 +821,10 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
     } else if (yyjson_is_obj(root)) {
         if (yyjson_val* s = yyjson_obj_get(root, "summary"); yyjson_is_str(s)) {
             v.summary = yyjson_get_str(s);
+            if (v.summary.size() > kMaxVerifySummaryBytes) {
+                v.summary.resize(kMaxVerifySummaryBytes);
+                v.summary += "...(truncated)";
+            }
         }
         bool has_error_issue = false;
         if (yyjson_val* arr = yyjson_obj_get(root, "issues"); yyjson_is_arr(arr)) {
@@ -817,22 +832,36 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
             yyjson_val* item = nullptr;
             yyjson_arr_foreach(arr, idx, max, item) {
                 if (!yyjson_is_obj(item)) continue;
+                std::string sev = "error";
+                if (yyjson_val* sv_val = yyjson_obj_get(item, "severity"); yyjson_is_str(sv_val)) {
+                    std::string sv = to_lower(trim(yyjson_get_str(sv_val)));
+                    if (!sv.empty()) sev = std::move(sv);
+                }
+                if (sev == "error") has_error_issue = true;
+                if (v.issues.size() >= kMaxVerifyIssues) {
+                    ++v.truncated_issues;
+                    continue;
+                }
                 VerifyIssue issue;
+                issue.severity = std::move(sev);
                 if (yyjson_val* f = yyjson_obj_get(item, "file"); yyjson_is_str(f)) {
                     issue.file = yyjson_get_str(f);
+                    if (issue.file.size() > kMaxVerifyFileBytes) {
+                        issue.file.resize(kMaxVerifyFileBytes);
+                        issue.file += "...";
+                    }
                 }
                 if (yyjson_val* ln = yyjson_obj_get(item, "line"); yyjson_is_int(ln)) {
                     int64_t lv = yyjson_get_sint(ln);
                     if (lv > 0) issue.line = static_cast<int>(lv);
                 }
-                if (yyjson_val* sev = yyjson_obj_get(item, "severity"); yyjson_is_str(sev)) {
-                    std::string sv = to_lower(trim(yyjson_get_str(sev)));
-                    if (!sv.empty()) issue.severity = std::move(sv);
-                }
                 if (yyjson_val* msg = yyjson_obj_get(item, "message"); yyjson_is_str(msg)) {
                     issue.message = yyjson_get_str(msg);
+                    if (issue.message.size() > kMaxVerifyMessageBytes) {
+                        issue.message.resize(kMaxVerifyMessageBytes);
+                        issue.message += "...(truncated)";
+                    }
                 }
-                if (issue.severity == "error") has_error_issue = true;
                 v.issues.push_back(std::move(issue));
             }
         }
@@ -842,8 +871,15 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
             v.passed = !has_error_issue;
         }
     } else {
-        v.passed = true;
-        v.summary = raw;
+        v.script_error = true;
+        v.summary = "verify.ts returned unsupported verdict type (expected boolean, string, or verdict object)";
+        v.passed = !fail_closed;
+        if (!fail_closed) {
+            VerifyIssue wi;
+            wi.severity = "warning";
+            wi.message = v.summary + " (fail-open; use --verify-fail-closed to block)";
+            v.issues.push_back(std::move(wi));
+        }
     }
 
     yyjson_doc_free(doc);

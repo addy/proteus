@@ -870,8 +870,13 @@ bool PermissionEngine::rule_matches(const PermissionRule& rule,
     }
     if (!rule.target_pattern.empty()) {
         std::string norm_target = normalize_slashes(req.target);
-        if (!glob_match(rule.target_pattern, norm_target) &&
-            !glob_match(rule.target_pattern, req.target)) {
+        if (rule.target_pattern.starts_with("exact:")) {
+            std::string_view expected = std::string_view(rule.target_pattern).substr(6);
+            if (norm_target != expected && req.target != expected) {
+                return false;
+            }
+        } else if (!glob_match(rule.target_pattern, norm_target) &&
+                   !glob_match(rule.target_pattern, req.target)) {
             return false;
         }
     }
@@ -1054,7 +1059,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
         size_t sp = cmd.find(' ');
         target_pat = (sp == std::string::npos) ? cmd : cmd.substr(0, sp) + "*";
     } else if (req.tool_name == "verify_script") {
-        target_pat = normalize_slashes(req.target);
+        target_pat = "exact:" + normalize_slashes(req.target);
     }
 
     switch (ans.choice) {

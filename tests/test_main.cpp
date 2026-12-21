@@ -6996,7 +6996,9 @@ export default async function verify() {
             std::string outside_script = proteus::join_path(base, "outside_verify.ts");
             write_file_str(outside_script, "export default () => ({ pass: true, summary: 'escaped' });\n");
             std::string link_path = proteus::join_path(sym_proj, "verify.ts");
-            if (symlink(outside_script.c_str(), link_path.c_str()) == 0) {
+            int sym_rc = symlink(outside_script.c_str(), link_path.c_str());
+            EXPECT_TRUE(sym_rc == 0);
+            if (sym_rc == 0) {
                 proteus::OverlayFS ov_sym(zip_dir, user_dir, sym_proj);
                 auto c = acfg;
                 c.workspace_dir = sym_ws;
@@ -7288,6 +7290,66 @@ export default async function verify() {
         cancel_thr.join();
         EXPECT_TRUE(cr.is_error);
         EXPECT_TRUE(cr.cancelled);
+    }
+
+    // Greptile & Vortex regressions:
+    // (a) Non-verdict return (array) treated as script_error respecting fail_closed
+    // (b) Issue list capped at 50 and oversized fields truncated
+    // (c) tools.x(circular).catch(...) catches Promise rejection instead of sync throw
+    // (d) Exact literal verify_script approval blocks ? wildcard match AND script content changes
+    {
+        proteus::CodeModeExecutionResult r_arr;
+        r_arr.return_json = R"([{"severity":"error","message":"oops"}])";
+        auto va_closed = proteus::parse_verify_verdict(r_arr, "v.ts", 5, true);
+        EXPECT_TRUE(va_closed.script_error);
+        EXPECT_TRUE(!va_closed.passed);
+
+        // Issue flood cap
+        std::string flood = R"({"pass":false,"issues":[)";
+        for (int i = 0; i < 80; ++i) {
+            if (i > 0) flood += ",";
+            flood += R"({"file":"f.cpp","message":")" + std::string(1000, 'A') + R"("})";
+        }
+        flood += "]}";
+        proteus::CodeModeExecutionResult r_flood;
+        r_flood.return_json = std::move(flood);
+        auto vf = proteus::parse_verify_verdict(r_flood, "v.ts", 5, true);
+        EXPECT_TRUE(!vf.passed);
+        EXPECT_EQ(vf.issues.size(), static_cast<size_t>(50));
+        EXPECT_EQ(vf.truncated_issues, static_cast<size_t>(30));
+        EXPECT_TRUE(vf.issues[0].message.size() <= 540);
+
+        // Circular arg rejected as Promise instead of sync throw
+        proteus::CodeModeEngine eng(nullptr, nullptr, nullptr, ws);
+        auto cr_cat = eng.execute(
+            "const o = {}; o.self = o; "
+            "const caught = await tools.read(o).then(() => 'no', () => 'caught'); "
+            "console.log(caught);",
+            "s_circ_arg", "ce_circ_arg");
+        EXPECT_TRUE(!cr_cat.is_error);
+        EXPECT_TRUE(cr_cat.output.find("caught") != std::string::npos);
+
+        // Literal exact matching prevents /work/repo? from matching /work/repoA,
+        // and content SHA suffix prevents modified script from reusing approval
+        proteus::PermissionEngine ep;
+        ep.load_defaults(ws);
+        ep.set_mode(proteus::ApprovalMode::Auto);
+        int ep_prompts = 0;
+        ep.set_ask_callback([&](const proteus::PermissionRequest&) {
+            ++ep_prompts;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowAlways, ""};
+        });
+        proteus::PermissionRequest rq_wild{"verify_script", "/work/repo?/.proteus/verify.ts@sha1", "Run", ""};
+        proteus::PermissionRequest rq_other{"verify_script", "/work/repoA/.proteus/verify.ts@sha1", "Run", ""};
+        proteus::PermissionRequest rq_mod{"verify_script", "/work/repo?/.proteus/verify.ts@sha2", "Run", ""};
+        EXPECT_TRUE(ep.check(rq_wild).allowed);
+        EXPECT_EQ(ep_prompts, 1);
+        EXPECT_TRUE(ep.check(rq_wild).allowed);
+        EXPECT_EQ(ep_prompts, 1);
+        EXPECT_TRUE(ep.check(rq_other).allowed);
+        EXPECT_EQ(ep_prompts, 2);
+        EXPECT_TRUE(ep.check(rq_mod).allowed);
+        EXPECT_EQ(ep_prompts, 3);
     }
 }
 
