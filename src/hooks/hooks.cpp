@@ -1,5 +1,7 @@
 #include "hooks/hooks.hpp"
 
+#include "core/process_util.hpp"
+
 #include "js/ts_stripper.hpp"
 #include "quickjs.h"
 #include "security/permissions.hpp"
@@ -654,17 +656,32 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     }
 
     std::vector<std::string> argv_s;
+    std::string temp_script;
     if (!shell_.empty()) {
         ResolvedShell rs = resolve_shell_spec(shell_, hooks_is_windows_host());
-        argv_s.reserve(rs.prefix_args.size() + 2);
-        argv_s.push_back(rs.program);
-        for (const auto& a : rs.prefix_args) argv_s.push_back(a);
-        argv_s.push_back(spec.command);
+        Status prep = prepare_shell_argv(rs, spec.command, "", hooks_is_windows_host(),
+                                         argv_s, temp_script);
+        if (!prep.ok()) {
+            close(in_pipe[0]); close(in_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
+            close(err_pipe[0]); close(err_pipe[1]);
+            if (spec.fail_closed) {
+                out.action = HookAction::Deny;
+                out.reason = "Fail-closed hook prep failed: " + prep.error->message;
+            }
+            return out;
+        }
     } else if (hooks_is_windows_host()) {
         argv_s = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", spec.command};
     } else {
         argv_s = {"/bin/sh", "-c", spec.command};
     }
+    auto cleanup_script = [&]() {
+        if (!temp_script.empty()) {
+            std::remove(temp_script.c_str());
+            temp_script.clear();
+        }
+    };
     std::vector<char*> argv;
     for (auto& s : argv_s) argv.push_back(s.data());
     argv.push_back(nullptr);
@@ -692,6 +709,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(err_pipe[0]);
+        cleanup_script();
         if (spec.fail_closed) {
             out.action = HookAction::Deny;
             out.reason = "Fail-closed hook spawn failed: " + std::string(std::strerror(rc));
@@ -718,11 +736,14 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     std::string stdout_buf, stderr_buf;
     char buf[2048];
 
+    int status = 0;
+    bool reaped = false;
+    bool wrapper_reaped_before_timeout = false;
     while (out_open || err_open) {
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            kill(pid, SIGKILL);
+            terminate_process_tree(pid, hooks_is_windows_host());
             break;
         }
         struct pollfd pfds[2]{};
@@ -732,36 +753,115 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         if (err_open) { err_idx = nfds; pfds[nfds++] = {err_pipe[0], POLLIN, 0}; }
         int prc = poll(pfds, nfds, static_cast<int>(rem > 200 ? 200 : rem));
         if (prc > 0) {
-            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP))) {
+            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
                 ssize_t n = read(out_pipe[0], buf, sizeof(buf));
                 if (n > 0) stdout_buf.append(buf, static_cast<size_t>(n));
                 else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
                     out_open = false;
+                else if (pfds[out_idx].revents & (POLLHUP | POLLERR | POLLNVAL))
+                    out_open = false;
             }
-            if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP))) {
+            if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
                 ssize_t n = read(err_pipe[0], buf, sizeof(buf));
                 if (n > 0) stderr_buf.append(buf, static_cast<size_t>(n));
                 else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
                     err_open = false;
+                else if (pfds[err_idx].revents & (POLLHUP | POLLERR | POLLNVAL))
+                    err_open = false;
             }
+        } else if (prc == 0 || (prc < 0 && errno != EINTR)) {
+            if (prc < 0) {
+                if (out_open) {
+                    ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+                    if (n > 0) stdout_buf.append(buf, static_cast<size_t>(n));
+                    else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                        out_open = false;
+                }
+                if (err_open) {
+                    ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+                    if (n > 0) stderr_buf.append(buf, static_cast<size_t>(n));
+                    else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                        err_open = false;
+                }
+            }
+            if (!reaped && waitpid(pid, &status, WNOHANG) == pid) {
+                reaped = true;
+                wrapper_reaped_before_timeout = true;
+            }
+            // Drain any immediately available bytes without closing on EAGAIN: a helper
+            // child spawned by the hook wrapper may still hold the pipe open to emit its
+            // decision JSON before exiting (bounded by the overall hook deadline above).
+            if (reaped) {
+                while (out_open) {
+                    ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+                    if (n > 0) {
+                        stdout_buf.append(buf, static_cast<size_t>(n));
+                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        out_open = false;
+                    } else {
+                        break;
+                    }
+                }
+                while (err_open) {
+                    ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+                    if (n > 0) {
+                        stderr_buf.append(buf, static_cast<size_t>(n));
+                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        err_open = false;
+                    } else {
+                        break;
+                    }
+                }
+                // Explicit exit-code-2 denial is already decided: don't wait on detached pipe holders.
+                if (decode_wait_status(status) == 2) {
+                    break;
+                }
+            }
+            if (prc < 0) usleep(10000);
         }
     }
 
     close(out_pipe[0]);
     close(err_pipe[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (!reaped) {
+        waitpid(pid, &status, 0);
+        if (!timed_out) wrapper_reaped_before_timeout = true;
+    }
+    cleanup_script();
+    int exit_code = decode_wait_status(status);
+
+    // Claude Code / Agy convention: exit code 2 blocks with stderr reason — honor it even
+    // if a background child kept the pipes open until the drain deadline.
+    if (wrapper_reaped_before_timeout && exit_code == 2) {
+        out.action = HookAction::Deny;
+        out.reason = trim(stderr_buf).empty() ? "Blocked by shell hook (exit 2)" : trim(stderr_buf);
+        return out;
+    }
 
     if (timed_out) {
+        // Honor any already-emitted JSON deny decision; only preserve Ask when not fail_closed
+        // (a fail_closed hook that stalls after emitting Ask must still Deny on timeout).
+        std::string trimmed_partial = trim(stdout_buf);
+        if (!trimmed_partial.empty()) {
+            yyjson_doc* check = yyjson_read(trimmed_partial.c_str(), trimmed_partial.size(), 0);
+            if (check) {
+                yyjson_doc_free(check);
+                apply_hook_decision_json(trimmed_partial, out);
+                if (out.action == HookAction::Deny ||
+                    (!spec.fail_closed && out.action == HookAction::Ask)) {
+                    return out;
+                }
+            }
+        }
         if (spec.fail_closed) {
             out.action = HookAction::Deny;
             out.reason = "Fail-closed hook timed out (" + spec.command + ")";
+        } else {
+            out = HookOutcome{};
         }
         return out;
     }
 
-    // Claude Code / Agy convention: exit code 2 blocks with stderr reason.
     if (exit_code == 2) {
         out.action = HookAction::Deny;
         out.reason = trim(stderr_buf).empty() ? "Blocked by shell hook (exit 2)" : trim(stderr_buf);

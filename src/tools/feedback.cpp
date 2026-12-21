@@ -1,5 +1,7 @@
 #include "tools/feedback.hpp"
 
+#include "core/process_util.hpp"
+
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "overlay/overlay.hpp"
@@ -139,7 +141,7 @@ Result<std::pair<int, std::string>> run_parse_checker_cmd(
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            kill(pid, SIGKILL);
+            terminate_process_tree(pid);
             break;
         }
         struct pollfd pfd {};
@@ -154,8 +156,18 @@ Result<std::pair<int, std::string>> run_parse_checker_cmd(
                 break;
             } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 break;
+            } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                break;
             }
-        } else if (pr == 0) {
+        } else if (pr == 0 || (pr < 0 && errno != EINTR)) {
+            if (pr < 0) {
+                ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                if (n > 0) {
+                    if (out.size() < 8192) out.append(buf, static_cast<size_t>(n));
+                } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    break;
+                }
+            }
             int st = 0;
             if (waitpid(pid, &st, WNOHANG) == pid) {
                 while (true) {
@@ -167,16 +179,17 @@ Result<std::pair<int, std::string>> run_parse_checker_cmd(
                     }
                 }
                 close(pipefd[0]);
-                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                int code = decode_wait_status(st);
                 return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
             }
+            if (pr < 0) usleep(10000);
         }
     }
     close(pipefd[0]);
     int st = 0;
     waitpid(pid, &st, 0);
     if (timed_out) return Result<std::pair<int, std::string>>::Err("timeout");
-    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    int code = decode_wait_status(st);
     return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
 }
 

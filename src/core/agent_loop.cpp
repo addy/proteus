@@ -1,4 +1,6 @@
 #include "core/agent_loop.hpp"
+
+#include "core/process_util.hpp"
 #include "llm/provider_auth.hpp"
 
 #include "core/json_compact.hpp"
@@ -190,7 +192,7 @@ static Result<std::pair<int, std::string>> run_git_capture(
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            kill(pid, SIGKILL);
+            terminate_process_tree(pid);
             break;
         }
         struct pollfd pfd {};
@@ -208,8 +210,21 @@ static Result<std::pair<int, std::string>> run_git_capture(
                 break;
             } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 break;
+            } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                break;
             }
-        } else if (pr == 0) {
+        } else if (pr == 0 || (pr < 0 && errno != EINTR)) {
+            if (pr < 0) {
+                ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                if (n > 0) {
+                    if (out.size() < kMaxCapture) {
+                        size_t take = std::min<size_t>(static_cast<size_t>(n), kMaxCapture - out.size());
+                        out.append(buf, take);
+                    }
+                } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    break;
+                }
+            }
             int st = 0;
             if (waitpid(pid, &st, WNOHANG) == pid) {
                 while (true) {
@@ -224,16 +239,17 @@ static Result<std::pair<int, std::string>> run_git_capture(
                     }
                 }
                 close(pipefd[0]);
-                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                int code = decode_wait_status(st);
                 return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
             }
+            if (pr < 0) usleep(10000);
         }
     }
     close(pipefd[0]);
     int st = 0;
     waitpid(pid, &st, 0);
     if (timed_out) return Result<std::pair<int, std::string>>::Err("git command timed out");
-    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    int code = decode_wait_status(st);
     return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
 }
 

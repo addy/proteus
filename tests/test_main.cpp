@@ -1,5 +1,6 @@
 #include "core/agent_loop.hpp"
 #include "core/json_compact.hpp"
+#include "core/process_util.hpp"
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
@@ -6455,6 +6456,168 @@ void test_read_ledger_diff_updates() {
     }
 }
 
+void test_windows_process_wait_and_gash_script() {
+    // 1. POSIX wait status decoding
+    EXPECT_EQ(proteus::decode_wait_status(0, false), 0);
+    EXPECT_EQ(proteus::decode_wait_status(1 << 8, false), 1);
+    EXPECT_EQ(proteus::decode_wait_status(2 << 8, false), 2);
+    EXPECT_EQ(proteus::decode_wait_status(127 << 8, false), 127);
+    EXPECT_EQ(proteus::decode_wait_status(9, false), 137);   // SIGKILL
+    EXPECT_EQ(proteus::decode_wait_status(15, false), 143);  // SIGTERM
+
+    // 2. Windows Cosmopolitan wait status decoding (native Win32 unshifted + Cosmo shifted + NTSTATUS)
+    EXPECT_EQ(proteus::decode_wait_status(0, true), 0);
+    EXPECT_EQ(proteus::decode_wait_status(1, true), 1);
+    EXPECT_EQ(proteus::decode_wait_status(2, true), 2);
+    EXPECT_EQ(proteus::decode_wait_status(127, true), 127);
+    EXPECT_EQ(proteus::decode_wait_status(128, true), 128);
+    EXPECT_EQ(proteus::decode_wait_status(255, true), 255);
+    EXPECT_EQ(proteus::decode_wait_status(1 << 8, true), 1);
+    EXPECT_EQ(proteus::decode_wait_status(2 << 8, true), 2);
+    EXPECT_EQ(proteus::decode_wait_status(127 << 8, true), 127);
+    EXPECT_EQ(proteus::decode_wait_status(static_cast<int>(0xC000013Au), true), 130);
+    EXPECT_EQ(proteus::decode_wait_status(static_cast<int>(0xC0000005u), true), 139);
+    EXPECT_EQ(proteus::decode_wait_status(static_cast<int>(0xC0000094u), true), 136);
+
+    // 3. Windows shell path conversion for native Win32 shells (gash.exe)
+    EXPECT_EQ(proteus::to_windows_shell_path("/c/Users/addy/proj"), std::string("C:/Users/addy/proj"));
+    EXPECT_EQ(proteus::to_windows_shell_path("C:\\Users\\addy\\proj"), std::string("C:/Users/addy/proj"));
+    EXPECT_EQ(proteus::to_windows_shell_path("/tmp/proteus.sh"), std::string("/tmp/proteus.sh"));
+
+    // 4. Windows gash prepares a temporary .sh script file instead of passing -c <cmd>
+    {
+        std::string tmp = make_temp_dir("proteus_gash_prep");
+        auto rs = proteus::resolve_shell_spec("gash", true);
+        std::vector<std::string> argv_out;
+        std::string script_path;
+        std::string cmd = "git commit -m \"hello 'world'\" && echo \"ok\"";
+        auto st = proteus::prepare_shell_argv(rs, cmd, tmp, true, argv_out, script_path);
+        EXPECT_TRUE(st.ok());
+        EXPECT_TRUE(!script_path.empty());
+        EXPECT_EQ(argv_out.size(), static_cast<size_t>(2));
+        EXPECT_EQ(argv_out[0], std::string("gash.exe"));
+        EXPECT_EQ(argv_out[1], proteus::to_windows_shell_path(script_path));
+        EXPECT_TRUE(argv_out[1].find('\\') == std::string::npos);
+
+        FILE* f = std::fopen(script_path.c_str(), "rb");
+        EXPECT_TRUE(f != nullptr);
+        std::string body;
+        if (f) {
+            char buf[512];
+            size_t n = std::fread(buf, 1, sizeof(buf), f);
+            body.assign(buf, n);
+            std::fclose(f);
+        }
+        EXPECT_EQ(body, cmd + "\n");
+        std::remove(script_path.c_str());
+    }
+
+    // 5. Non-Windows gash / POSIX sh keeps -c <cmd> without temp script
+    {
+        auto rs = proteus::resolve_shell_spec("/bin/sh", false);
+        std::vector<std::string> argv_out;
+        std::string script_path;
+        auto st = proteus::prepare_shell_argv(rs, "echo \"hi\"", "", false, argv_out, script_path);
+        EXPECT_TRUE(st.ok());
+        EXPECT_TRUE(script_path.empty());
+        EXPECT_EQ(argv_out.size(), static_cast<size_t>(3));
+        EXPECT_EQ(argv_out[1], std::string("-c"));
+        EXPECT_EQ(argv_out[2], std::string("echo \"hi\""));
+    }
+
+    // 6. Windows gash shell tool description includes forward-slash guidance
+    {
+        std::string desc = proteus::describe_shell_tool("gash", true);
+        EXPECT_TRUE(desc.find("C:/Users/...") != std::string::npos);
+        EXPECT_TRUE(desc.find("/c/...") != std::string::npos);
+    }
+
+    // 7. Real shell execution verifies quoted strings, exact exit codes, and /dev/null stdin
+    {
+        std::string ws = make_temp_dir("proteus_shell_quotes");
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.permissions = &perms;
+        rt.spill_dir = ws;
+        rt.shell = "/bin/sh";
+
+        auto r_quote = proteus::execute_builtin_tool(
+            rt, "shell", R"({"command":"printf '%s' \"hello 'nested' world\""})");
+        EXPECT_TRUE(!r_quote.is_error);
+        EXPECT_TRUE(r_quote.output.find("exit_code: 0") != std::string::npos);
+        EXPECT_TRUE(r_quote.output.find("hello 'nested' world") != std::string::npos);
+
+        auto r_exit2 = proteus::execute_builtin_tool(rt, "shell", R"({"command":"exit 2"})");
+        EXPECT_TRUE(r_exit2.is_error);
+        EXPECT_TRUE(r_exit2.output.find("exit_code: 2") != std::string::npos);
+
+        // cat must get immediate EOF from /dev/null rather than blocking on parent stdin
+        auto r_eof = proteus::execute_builtin_tool(
+            rt, "shell", R"({"command":"cat","timeout_ms":3000})");
+        EXPECT_TRUE(!r_eof.is_error);
+        EXPECT_TRUE(r_eof.output.find("exit_code: 0") != std::string::npos);
+    }
+
+    // 8. Relative temp_dir in prepare_shell_argv resolves to an absolute script path
+    {
+        auto rs = proteus::resolve_shell_spec("gash", true);
+        std::vector<std::string> argv_out;
+        std::string script_path;
+        auto st = proteus::prepare_shell_argv(rs, "echo rel_ok", ".", true, argv_out, script_path);
+        EXPECT_TRUE(st.ok());
+        EXPECT_TRUE(!script_path.empty());
+        bool is_abs = script_path[0] == '/' ||
+                      (script_path.size() >= 2 && script_path[1] == ':');
+        EXPECT_TRUE(is_abs);
+        EXPECT_EQ(argv_out.size(), static_cast<size_t>(2));
+        bool arg_abs = argv_out[1][0] == '/' ||
+                       (argv_out[1].size() >= 2 && argv_out[1][1] == ':');
+        EXPECT_TRUE(arg_abs);
+        std::remove(script_path.c_str());
+    }
+
+    // 9. Hook wrapper exiting before a background helper prints decision JSON still enforces deny
+    {
+        std::string hdir = make_temp_dir("proteus_hook_helper");
+        std::string hcfg = proteus::join_path(hdir, "hooks.json");
+        write_file_str(
+            hcfg,
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; (sleep 0.4; printf '{\"decision\":\"deny\",\"reason\":\"delayed helper deny\"}') &","timeoutMs":5000}]}})");
+        proteus::HookEngine hooks;
+        hooks.set_shell("/bin/sh");
+        EXPECT_TRUE(hooks.load_hooks_json_explicit(hcfg).ok());
+        auto ho = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
+        EXPECT_TRUE(ho.action == proteus::HookAction::Deny);
+        EXPECT_TRUE(ho.reason.find("delayed helper deny") != std::string::npos);
+
+        // Exit-2 hook with a lingering background pipe holder exceeding timeoutMs must still deny
+        std::string hcfg2 = proteus::join_path(hdir, "hooks_exit2.json");
+        write_file_str(
+            hcfg2,
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; sleep 3 & echo exit2_holder_deny >&2; exit 2","timeoutMs":600}]}})");
+        proteus::HookEngine hooks2;
+        hooks2.set_shell("/bin/sh");
+        EXPECT_TRUE(hooks2.load_hooks_json_explicit(hcfg2).ok());
+        auto ho2 = hooks2.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
+        EXPECT_TRUE(ho2.action == proteus::HookAction::Deny);
+        EXPECT_TRUE(ho2.reason.find("exit2_holder_deny") != std::string::npos);
+
+        // failClosed hook that emits Ask and then stalls past timeoutMs must Deny (not Ask)
+        std::string hcfg3 = proteus::join_path(hdir, "hooks_fc_ask.json");
+        write_file_str(
+            hcfg3,
+            R"({"hooks":{"PreToolUse":[{"command":"cat >/dev/null; printf '{\"decision\":\"ask\",\"reason\":\"maybe\"}'; sleep 3","timeoutMs":400,"failClosed":true}]}})");
+        proteus::HookEngine hooks3;
+        hooks3.set_shell("/bin/sh");
+        EXPECT_TRUE(hooks3.load_hooks_json_explicit(hcfg3).ok());
+        auto ho3 = hooks3.fire(proteus::HookEvent::PreToolUse, R"({"tool_name":"shell"})", "shell");
+        EXPECT_TRUE(ho3.action == proteus::HookAction::Deny);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6510,6 +6673,7 @@ int main(int argc, char** argv) {
     run_test("code_mode_virtual_sql", test_code_mode_virtual_sql);
     run_test("apparatus_pack_and_policy_lock", test_apparatus_pack_and_policy_lock);
     run_test("mcp_server_stdio", test_mcp_server_stdio);
+    run_test("windows_process_wait_and_gash_script", test_windows_process_wait_and_gash_script);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

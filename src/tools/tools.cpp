@@ -1,6 +1,7 @@
 #include "tools/tools.hpp"
 
 #include "core/bg_tracker.hpp"
+#include "core/process_util.hpp"
 #include "libregexp.h"
 #include "llm/provider_auth.hpp"
 #include "quickjs.h"
@@ -719,9 +720,12 @@ static std::string make_shell_output_path(const ToolRuntime& rt, const std::stri
     if (!rt.spill_dir.empty()) {
         return join_path(rt.spill_dir, id + ".log");
     }
-    const char* tmpdir = std::getenv("TMPDIR");
-    std::string base = (tmpdir && *tmpdir) ? tmpdir : "/tmp";
-    return join_path(base, "proteus_" + id + ".log");
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        if (const char* v = std::getenv(var); v && *v) {
+            return join_path(normalize_slashes(v), "proteus_" + id + ".log");
+        }
+    }
+    return join_path("/tmp", "proteus_" + id + ".log");
 }
 
 struct BoundedFileRead {
@@ -780,7 +784,9 @@ static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
                                                  const std::string& cwd,
                                                  bool use_sandbox,
                                                  const std::string& out_path,
-                                                 const std::string& shell_spec = "") {
+                                                 const std::string& shell_spec = "",
+                                                 const std::string& temp_dir = "",
+                                                 std::string* temp_script_out = nullptr) {
     int out_fd = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out_fd < 0) {
         return Result<pid_t>::Err("open(" + out_path + ") failed: " + std::strerror(errno));
@@ -790,10 +796,18 @@ static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
     ResolvedShell rs = resolve_shell_spec(shell_spec);
     std::string shell_prog = rs.program;
     std::vector<std::string> argv_storage;
-    argv_storage.reserve(rs.prefix_args.size() + 2);
-    argv_storage.push_back(rs.program);
-    for (const auto& a : rs.prefix_args) argv_storage.push_back(a);
-    argv_storage.push_back(command);
+    std::string script_path;
+    Status prep = prepare_shell_argv(rs, command, temp_dir, is_windows_host(), argv_storage, script_path);
+    if (!prep.ok()) {
+        close(out_fd);
+        return Result<pid_t>::Err(prep.error->message);
+    }
+    auto cleanup_script = [&]() {
+        if (!script_path.empty()) {
+            std::remove(script_path.c_str());
+            script_path.clear();
+        }
+    };
 
     std::vector<char*> argv;
     argv.reserve(argv_storage.size() + 1);
@@ -806,14 +820,22 @@ static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
     for (auto& s : env_storage) envp.push_back(s.data());
     envp.push_back(nullptr);
 
+    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
     if (use_sandbox && os_sandbox_supported()) {
         pid_t pid = fork();
         if (pid < 0) {
+            if (devnull >= 0) close(devnull);
             close(out_fd);
+            cleanup_script();
             return Result<pid_t>::Err(std::string("fork() failed: ") + std::strerror(errno));
         }
         if (pid == 0) {
             (void)setpgid(0, 0);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
             dup2(out_fd, STDOUT_FILENO);
             dup2(out_fd, STDERR_FILENO);
             close(out_fd);
@@ -824,12 +846,18 @@ static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
             _exit(127);
         }
         (void)setpgid(pid, pid);
+        if (devnull >= 0) close(devnull);
         close(out_fd);
+        if (temp_script_out) *temp_script_out = std::move(script_path);
         return Result<pid_t>::Ok(pid);
     }
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
+        posix_spawn_file_actions_addclose(&actions, devnull);
+    }
     posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, out_fd, STDERR_FILENO);
     posix_spawn_file_actions_addclose(&actions, out_fd);
@@ -854,24 +882,29 @@ static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
 
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
+    if (devnull >= 0) close(devnull);
     close(out_fd);
 
     if (rc != 0) {
+        cleanup_script();
         return Result<pid_t>::Err("posix_spawnp(" + shell_prog + ") failed: " +
                                    std::strerror(rc));
     }
+    if (temp_script_out) *temp_script_out = std::move(script_path);
     return Result<pid_t>::Ok(pid);
 }
 
 struct SpawnedProcess {
     pid_t pid = -1;
     int read_fd = -1;
+    std::string script_path;
 };
 
 static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
                                                   const std::string& cwd,
                                                   bool use_sandbox,
-                                                  const std::string& shell_spec = "") {
+                                                  const std::string& shell_spec = "",
+                                                  const std::string& temp_dir = "") {
     int pipefd[2]{-1, -1};
     if (pipe(pipefd) != 0) {
         return Result<SpawnedProcess>::Err(std::string("pipe() failed: ") + std::strerror(errno));
@@ -881,10 +914,19 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
     ResolvedShell rs = resolve_shell_spec(shell_spec);
     std::string shell_prog = rs.program;
     std::vector<std::string> argv_storage;
-    argv_storage.reserve(rs.prefix_args.size() + 2);
-    argv_storage.push_back(rs.program);
-    for (const auto& a : rs.prefix_args) argv_storage.push_back(a);
-    argv_storage.push_back(command);
+    std::string script_path;
+    Status prep = prepare_shell_argv(rs, command, temp_dir, is_windows_host(), argv_storage, script_path);
+    if (!prep.ok()) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return Result<SpawnedProcess>::Err(prep.error->message);
+    }
+    auto cleanup_script = [&]() {
+        if (!script_path.empty()) {
+            std::remove(script_path.c_str());
+            script_path.clear();
+        }
+    };
 
     std::vector<char*> argv;
     argv.reserve(argv_storage.size() + 1);
@@ -898,17 +940,26 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
     for (auto& s : env_storage) envp.push_back(s.data());
     envp.push_back(nullptr);
 
+    // Always detach child stdin to /dev/null so interactive TUI console input is never stolen.
+    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
     // If opt-in OS sandbox is active on Linux/OpenBSD, fork so we can call pledge/unveil in child.
     if (use_sandbox && os_sandbox_supported()) {
         pid_t pid = fork();
         if (pid < 0) {
+            if (devnull >= 0) close(devnull);
             close(pipefd[0]);
             close(pipefd[1]);
+            cleanup_script();
             return Result<SpawnedProcess>::Err(std::string("fork() failed: ") +
                                                std::strerror(errno));
         }
         if (pid == 0) {
             close(pipefd[0]);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
             dup2(pipefd[1], STDOUT_FILENO);
             dup2(pipefd[1], STDERR_FILENO);
             close(pipefd[1]);
@@ -918,13 +969,18 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
             execvp(argv[0], argv.data());
             _exit(127);
         }
+        if (devnull >= 0) close(devnull);
         close(pipefd[1]);
-        return Result<SpawnedProcess>::Ok(SpawnedProcess{pid, pipefd[0]});
+        return Result<SpawnedProcess>::Ok(SpawnedProcess{pid, pipefd[0], std::move(script_path)});
     }
 
     // Standard portable path (works on Linux, macOS, Windows, BSDs via posix_spawn).
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
+        posix_spawn_file_actions_addclose(&actions, devnull);
+    }
     posix_spawn_file_actions_addclose(&actions, pipefd[0]);
     posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
@@ -945,14 +1001,16 @@ static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
     }
 
     posix_spawn_file_actions_destroy(&actions);
+    if (devnull >= 0) close(devnull);
     close(pipefd[1]);
 
     if (rc != 0) {
         close(pipefd[0]);
+        cleanup_script();
         return Result<SpawnedProcess>::Err("posix_spawnp(" + shell_prog + ") failed: " +
                                            std::strerror(rc));
     }
-    return Result<SpawnedProcess>::Ok(SpawnedProcess{pid, pipefd[0]});
+    return Result<SpawnedProcess>::Ok(SpawnedProcess{pid, pipefd[0], std::move(script_path)});
 }
 
 static void append_capped(std::string& dst, std::string_view chunk, size_t max_bytes) {
@@ -969,7 +1027,7 @@ static void append_capped(std::string& dst, std::string_view chunk, size_t max_b
 
 BackgroundTask::~BackgroundTask() {
     if (running.load() && pid > 0) {
-        kill(pid, SIGKILL);
+        terminate_process_tree(pid, is_windows_host());
     }
     if (reader_thread.joinable()) {
         reader_thread.join();
@@ -1005,8 +1063,9 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
     }
 
     int read_fd = sp.value->read_fd;
+    std::string script_path = std::move(sp.value->script_path);
     BackgroundTask* raw = task.get();
-    task->reader_thread = std::thread([raw, read_fd, tracker, id]() {
+    task->reader_thread = std::thread([raw, read_fd, script_path = std::move(script_path), tracker, id]() {
         char buf[4096];
         while (true) {
             ssize_t n = read(read_fd, buf, sizeof(buf));
@@ -1030,9 +1089,11 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
         int code = -1;
         if (raw->pid > 0) {
             waitpid(raw->pid, &status, 0);
-            if (WIFEXITED(status)) code = WEXITSTATUS(status);
-            else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+            code = decode_wait_status(status);
             raw->exit_code.store(code);
+        }
+        if (!script_path.empty()) {
+            std::remove(script_path.c_str());
         }
         raw->finished_at_ms = unix_now_ms();
         raw->running.store(false);
@@ -1093,7 +1154,7 @@ Status ShellTaskManager::kill_task(const std::string& task_id) {
     auto& t = *it->second;
     if (t.running.load() && t.pid > 0) {
         t.killed.store(true);
-        kill(t.pid, SIGKILL);
+        terminate_process_tree(t.pid, is_windows_host());
     }
     return Status::Ok();
 }
@@ -1240,11 +1301,92 @@ ResolvedShell resolve_shell_spec(std::string_view spec) {
     return resolve_shell_spec(spec, is_windows_host());
 }
 
+Status prepare_shell_argv(const ResolvedShell& rs,
+                          const std::string& command,
+                          const std::string& temp_dir,
+                          bool windows_host,
+                          std::vector<std::string>& argv_out,
+                          std::string& temp_script_out) {
+    argv_out.clear();
+    temp_script_out.clear();
+
+    // On Windows, native Win32 gash.exe fails with syntax errors when double quotes are passed
+    // through Cosmopolitan posix_spawnp("-c", cmd). Running a temporary script file avoids all
+    // Win32 command-line quoting corruption while preserving exact POSIX shell semantics.
+    if (windows_host && rs.kind == "gash") {
+        std::string base = temp_dir;
+        if (base.empty()) {
+            for (const char* var : {"TEMP", "TMP", "TMPDIR"}) {
+                if (const char* v = std::getenv(var); v && *v) {
+                    base = normalize_slashes(v);
+                    break;
+                }
+            }
+        }
+        if (base.empty()) base = "/tmp";
+        base = normalize_slashes(base);
+        if (!is_absolute_path(base)) {
+            char cwd_buf[4096]{};
+            if (getcwd(cwd_buf, sizeof(cwd_buf)) && cwd_buf[0] != '\0') {
+                base = normalize_slashes(join_path(cwd_buf, base));
+            }
+        }
+        std::string script_path = join_path(base, "proteus_" + generate_id("sh") + ".sh");
+        (void)ensure_parent_dirs(script_path);
+        {
+            char rbuf[4096]{};
+            if (realpath(base.c_str(), rbuf)) {
+                script_path = join_path(normalize_slashes(rbuf),
+                                        "proteus_" + generate_id("sh") + ".sh");
+            }
+        }
+        int fd = open(script_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return Status::Err("Failed to create temporary shell script " + script_path + ": " +
+                               std::strerror(errno));
+        }
+        (void)chmod(script_path.c_str(), 0600);
+        std::string payload = command;
+        if (!payload.empty() && payload.back() != '\n') payload.push_back('\n');
+        size_t written = 0;
+        while (written < payload.size()) {
+            ssize_t n = write(fd, payload.data() + written, payload.size() - written);
+            if (n > 0) {
+                written += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                int err = errno;
+                close(fd);
+                std::remove(script_path.c_str());
+                return Status::Err("Failed to write temporary shell script " + script_path + ": " +
+                                   std::strerror(err));
+            }
+        }
+        close(fd);
+
+        argv_out.reserve(2);
+        argv_out.push_back(rs.program);
+        argv_out.push_back(to_windows_shell_path(script_path));
+        temp_script_out = std::move(script_path);
+        return Status::Ok();
+    }
+
+    argv_out.reserve(rs.prefix_args.size() + 2);
+    argv_out.push_back(rs.program);
+    for (const auto& a : rs.prefix_args) argv_out.push_back(a);
+    argv_out.push_back(command);
+    return Status::Ok();
+}
+
 std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) {
     ResolvedShell rs = resolve_shell_spec(shell_spec, windows_host);
     std::string lead;
     if (windows_host && rs.kind == "gash") {
-        lead = "Execute a non-interactive POSIX/bash shell command via gash on Windows (supports &&, ||, pipes, $(...), and Git for Windows Unix tools; invoke .ps1 scripts via `powershell -File`).";
+        lead = "Execute a non-interactive POSIX/bash shell command via gash on Windows "
+               "(supports &&, ||, pipes, $(...), quotes, and Git for Windows Unix tools). "
+               "Use forward slashes for Windows paths (e.g. C:/Users/...); do NOT use unquoted backslashes (C:\\...) or MSYS /c/... drive paths (gash is native Win32). "
+               "Use POSIX commands rather than PowerShell cmdlets unless invoking `powershell.exe -NoProfile -File ...` or `-Command ...`.";
     } else if (windows_host && rs.kind == "bash") {
         lead = "Execute a non-interactive POSIX/bash shell command via Git Bash on Windows (supports &&, ||, pipes, and Unix tools).";
     } else if (rs.kind == "powershell") {
@@ -2238,7 +2380,9 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     if (!is_windows_host()) {
         std::string out_path = make_shell_output_path(rt, generate_id("sh"));
         (void)ensure_parent_dirs(out_path);
-        auto sp = spawn_shell_process_to_file(command, cwd, use_sandbox, out_path, rt.shell);
+        std::string script_path;
+        auto sp = spawn_shell_process_to_file(command, cwd, use_sandbox, out_path, rt.shell,
+                                              rt.spill_dir, &script_path);
         if (!sp.ok()) {
             std::remove(out_path.c_str());
             return {"Error: " + sp.error->message, true, "", "allow"};
@@ -2273,9 +2417,9 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
             usleep(static_cast<unsigned int>(sleep_ms * 1000));
         }
 
+        if (!script_path.empty()) std::remove(script_path.c_str());
         int64_t elapsed_ms = unix_now_ms() - t_start;
-        int code = WIFEXITED(status) ? WEXITSTATUS(status)
-                                     : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+        int code = decode_wait_status(status, false);
 
         BoundedFileRead bfr = read_file_bounded(out_path, 524288, 262144, 262144);
         if (!bfr.truncated) {
@@ -2290,11 +2434,18 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     }
 
     // Windows: pipe-based spawn path.
-    auto sp = spawn_shell_process(command, cwd, use_sandbox, rt.shell);
+    auto sp = spawn_shell_process(command, cwd, use_sandbox, rt.shell, rt.spill_dir);
     if (!sp.ok()) return {"Error: " + sp.error->message, true, "", "allow"};
 
     pid_t pid = sp.value->pid;
     int fd = sp.value->read_fd;
+    std::string script_path = std::move(sp.value->script_path);
+    auto cleanup_script = [&]() {
+        if (!script_path.empty()) {
+            std::remove(script_path.c_str());
+            script_path.clear();
+        }
+    };
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
@@ -2308,13 +2459,13 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     while (true) {
         if (rt.should_cancel && rt.should_cancel()) {
             cancelled = true;
-            kill(pid, SIGKILL);
+            terminate_process_tree(pid, true);
             break;
         }
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            kill(pid, SIGKILL);
+            terminate_process_tree(pid, true);
             break;
         }
         struct pollfd pfd {};
@@ -2330,6 +2481,8 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                 break;
             } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 break;
+            } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                break;
             }
         } else if (prc == 0) {
             int status = 0;
@@ -2343,20 +2496,46 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                     }
                 }
                 close(fd);
+                cleanup_script();
                 int64_t elapsed_ms = unix_now_ms() - t_start;
-                int code = WIFEXITED(status) ? WEXITSTATUS(status)
-                                             : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+                int code = decode_wait_status(status, true);
                 return format_shell_result(code, false, elapsed_ms, output, "", 0, false);
             }
+        } else {
+            if (errno == EINTR) continue;
+            // Fallback if poll() fails on a Windows anonymous pipe: non-blocking drain + waitpid.
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 262144);
+            } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                break;
+            }
+            int status = 0;
+            if (waitpid(pid, &status, WNOHANG) == pid) {
+                while (true) {
+                    ssize_t dn = read(fd, buf, sizeof(buf));
+                    if (dn > 0) {
+                        append_capped(output, std::string_view(buf, static_cast<size_t>(dn)), 262144);
+                    } else {
+                        break;
+                    }
+                }
+                close(fd);
+                cleanup_script();
+                int64_t elapsed_ms = unix_now_ms() - t_start;
+                int code = decode_wait_status(status, true);
+                return format_shell_result(code, false, elapsed_ms, output, "", 0, false);
+            }
+            usleep(10000);
         }
     }
 
     close(fd);
     int status = 0;
     waitpid(pid, &status, 0);
+    cleanup_script();
     int64_t elapsed_ms = unix_now_ms() - t_start;
-    int code = WIFEXITED(status) ? WEXITSTATUS(status)
-                                 : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+    int code = decode_wait_status(status, true);
 
     if (cancelled) {
         return {"Error: command cancelled by user" + format_elapsed_suffix(elapsed_ms),
