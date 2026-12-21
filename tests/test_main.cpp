@@ -7351,6 +7351,54 @@ export default async function verify() {
         EXPECT_TRUE(ep.check(rq_mod).allowed);
         EXPECT_EQ(ep_prompts, 3);
     }
+
+    // 13. Path-based locked Deny on "**/.proteus/verify.ts" blocks script even in yolo mode,
+    //     and a symlinked .proteus parent directory escaping the workspace is rejected.
+    {
+        std::string ws_deny = make_temp_dir("proteus_vp_path_deny");
+        proteus::ensure_dir(proteus::join_path(ws_deny, ".proteus"));
+        write_file_str(proteus::join_path(ws_deny, ".proteus/verify.ts"),
+                       "export default async function() { return true; }\n");
+        proteus::OverlayFS ov_d;
+        ov_d.set_project_root(proteus::join_path(ws_deny, ".proteus"));
+        proteus::PermissionEngine p_d;
+        p_d.load_defaults(ws_deny);
+        p_d.set_mode(proteus::ApprovalMode::Yolo);
+        p_d.add_locked_rule(
+            {proteus::PermissionEffect::Deny, "verify_script", "**/.proteus/verify.ts", "policy"});
+        proteus::AgentConfig dcfg;
+        dcfg.workspace_dir = ws_deny;
+        dcfg.verify_enabled = true;
+        proteus::AgentLoop dloop(dcfg, &http, &ov_d, &store, &p_d, &shells, nullptr, nullptr);
+        auto vd = dloop.run_verify_pipeline({}, "", "", {}, 1, 1);
+        EXPECT_TRUE(vd.ran);
+        EXPECT_TRUE(!vd.passed);
+        EXPECT_TRUE(vd.script_error);
+        EXPECT_TRUE(vd.summary.find("Permission denied") != std::string::npos);
+
+        // Parent directory symlink (.proteus -> external dir) escaping workspace is rejected
+        std::string ws_par = make_temp_dir("proteus_vp_parent_sym");
+        std::string ws_ext = make_temp_dir("proteus_vp_ext_dir");
+        write_file_str(proteus::join_path(ws_ext, "verify.ts"),
+                       "export default async function() { return true; }\n");
+        std::string par_link = proteus::join_path(ws_par, ".proteus");
+        int prc = symlink(ws_ext.c_str(), par_link.c_str());
+        EXPECT_TRUE(prc == 0);
+        proteus::OverlayFS ov_p;
+        ov_p.set_project_root(par_link);
+        proteus::PermissionEngine p_p;
+        p_p.load_defaults(ws_par);
+        p_p.set_mode(proteus::ApprovalMode::Yolo);
+        proteus::AgentConfig pcfg;
+        pcfg.workspace_dir = ws_par;
+        pcfg.verify_enabled = true;
+        proteus::AgentLoop ploop(pcfg, &http, &ov_p, &store, &p_p, &shells, nullptr, nullptr);
+        auto vp_res = ploop.run_verify_pipeline({}, "", "", {}, 1, 1);
+        EXPECT_TRUE(vp_res.ran);
+        EXPECT_TRUE(!vp_res.passed);
+        EXPECT_TRUE(vp_res.script_error);
+        EXPECT_TRUE(vp_res.summary.find("escaping overlay root") != std::string::npos);
+    }
 }
 
 }  // namespace

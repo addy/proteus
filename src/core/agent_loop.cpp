@@ -91,32 +91,28 @@ static VpFileCheck vp_check_safe_regular_file(const std::string& path,
         if (err_out) *err_out = "Cannot stat verify script: " + path;
         return VpFileCheck::Rejected;
     }
-    if (S_ISLNK(lst.st_mode)) {
-        char rbuf[4096]{};
-        char root_buf[4096]{};
-        if (!realpath(path.c_str(), rbuf) || !realpath(allowed_root.c_str(), root_buf)) {
-            if (err_out) *err_out = "Rejected dangling verify script symlink: " + path;
-            return VpFileCheck::Rejected;
-        }
-        std::string rp = normalize_slashes(rbuf);
-        std::string ar = normalize_slashes(root_buf);
-        if (!vp_path_eq_or_under(rp, ar)) {
-            if (err_out) *err_out = "Rejected verify script symlink escaping overlay root: " + path;
-            return VpFileCheck::Rejected;
-        }
-        struct stat st {};
-        if (stat(rp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-            if (err_out) *err_out = "Rejected non-regular verify script symlink target: " + path;
-            return VpFileCheck::Rejected;
-        }
-        if (resolved_out) *resolved_out = rp;
-        return VpFileCheck::SafeFile;
-    }
-    if (!S_ISREG(lst.st_mode)) {
+    if (!S_ISLNK(lst.st_mode) && !S_ISREG(lst.st_mode)) {
         if (err_out) *err_out = "Rejected non-regular verify script path: " + path;
         return VpFileCheck::Rejected;
     }
-    if (resolved_out) *resolved_out = path;
+    char rbuf[4096]{};
+    char root_buf[4096]{};
+    if (!realpath(path.c_str(), rbuf) || !realpath(allowed_root.c_str(), root_buf)) {
+        if (err_out) *err_out = "Rejected unresolvable verify script path: " + path;
+        return VpFileCheck::Rejected;
+    }
+    std::string rp = normalize_slashes(rbuf);
+    std::string ar = normalize_slashes(root_buf);
+    if (!vp_path_eq_or_under(rp, ar)) {
+        if (err_out) *err_out = "Rejected verify script escaping overlay root: " + path;
+        return VpFileCheck::Rejected;
+    }
+    struct stat st {};
+    if (stat(rp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (err_out) *err_out = "Rejected non-regular verify script target: " + path;
+        return VpFileCheck::Rejected;
+    }
+    if (resolved_out) *resolved_out = rp;
     return VpFileCheck::SafeFile;
 }
 
@@ -211,9 +207,13 @@ static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
     if (!overlay) return out;
 
     const char* names[] = {"verify.ts", "verify.js"};
-    auto try_layer = [&](const std::string& root, Layer layer, bool allow_zip_virtual) -> bool {
+    auto try_layer = [&](const std::string& root,
+                         const std::string& containment_root,
+                         Layer layer,
+                         bool allow_zip_virtual) -> bool {
         if (root.empty()) return false;
         std::string norm_root = normalize_slashes(root);
+        std::string norm_contain = containment_root.empty() ? norm_root : normalize_slashes(containment_root);
         bool is_zip_virt = allow_zip_virtual && (norm_root == "/zip" || norm_root.starts_with("/zip/"));
         for (const char* fname : names) {
             std::string cand = join_path(norm_root, fname);
@@ -230,7 +230,7 @@ static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
             }
             std::string resolved;
             std::string err;
-            VpFileCheck chk = vp_check_safe_regular_file(cand, norm_root, &resolved, &err);
+            VpFileCheck chk = vp_check_safe_regular_file(cand, norm_contain, &resolved, &err);
             if (chk == VpFileCheck::Missing) continue;
             if (chk == VpFileCheck::Rejected) {
                 out.explicit_missing = true;
@@ -254,17 +254,20 @@ static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
         return false;
     };
 
-    // 2. Project overlay (.proteus/verify.ts then verify.js)
+    // 2. Project overlay (.proteus/verify.ts then verify.js), anchored to workspace_dir
+    //    so a symlinked .proteus directory cannot escape the project root.
     if (!overlay->overlay_locked() && !overlay->project_root().empty()) {
-        if (try_layer(overlay->project_root(), Layer::Project, false)) return out;
+        const std::string& proj_contain =
+            workspace_dir.empty() ? overlay->project_root() : workspace_dir;
+        if (try_layer(overlay->project_root(), proj_contain, Layer::Project, false)) return out;
     }
     // 3. User overlay (~/.proteus/verify.ts then verify.js)
     if (overlay->lock_mode() != OverlayLock::All && !overlay->user_root().empty()) {
-        if (try_layer(overlay->user_root(), Layer::User, false)) return out;
+        if (try_layer(overlay->user_root(), overlay->user_root(), Layer::User, false)) return out;
     }
     // 4. Baked-in /zip/ overlay (verify.ts then verify.js)
     if (!overlay->zip_root().empty()) {
-        if (try_layer(overlay->zip_root(), Layer::Zip, true)) return out;
+        if (try_layer(overlay->zip_root(), overlay->zip_root(), Layer::Zip, true)) return out;
     }
     return out;
 }
@@ -2189,16 +2192,33 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     bool is_zip_virt = disc.layer == Layer::Zip &&
                        (disc.path == "/zip" || disc.path.starts_with("/zip/"));
     if (permissions_ && !is_zip_virt) {
+        std::string norm_path = normalize_slashes(disc.path);
         std::string script_sha = sha256_hex(disc.content);
         std::string preview = disc.content.size() > 4096 ? disc.content.substr(0, 4096) : disc.content;
         std::string details = "sha256: " + script_sha + "\n\n" + sanitize_terminal_preview(preview);
-        PermissionRequest preq{
+        // Evaluate path-based policy rules (e.g. locked Deny or locked Ask on
+        // "**/.proteus/verify.ts") against the plain script path without "@<sha>" first
+        // so glob rules still match, while content-bound approvals use "<path>@<sha>".
+        PermissionRequest path_req{
             "verify_script",
-            normalize_slashes(disc.path) + "@" + script_sha,
+            norm_path,
             "Run verification pipeline (sha256:" + script_sha.substr(0, 12) + ")",
-            std::move(details),
+            details,
         };
-        auto dec = permissions_->check(preq);
+        bool path_locked_ask = false;
+        PermissionEffect path_eff = permissions_->evaluate_with_meta(path_req, &path_locked_ask);
+        PermissionDecision dec;
+        if (path_eff == PermissionEffect::Deny || path_locked_ask) {
+            dec = permissions_->check(path_req);
+        } else {
+            PermissionRequest preq{
+                "verify_script",
+                norm_path + "@" + script_sha,
+                "Run verification pipeline (sha256:" + script_sha.substr(0, 12) + ")",
+                std::move(details),
+            };
+            dec = permissions_->check(preq);
+        }
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             VerifyVerdict v;
