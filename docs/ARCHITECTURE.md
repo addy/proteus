@@ -64,7 +64,7 @@ proteus/
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
-│   │   ├── win_process.cpp/hpp # Watching a PID (process handles on Windows)
+│   │   ├── win_process.cpp/hpp # Windows: watching a PID with a process handle, plain exit codes
 │   │   └── result.hpp          # Result<T> / Status (no exceptions)
 │   ├── overlay/overlay.cpp/hpp # 3-layer VFS, SKILL.md YAML parser, hierarchical AGENTS.md discovery
 │   ├── net/
@@ -97,7 +97,7 @@ proteus/
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
-    └── test_main.cpp           # 43-test unit & integration suite
+    └── test_main.cpp           # 53-test unit & integration suite
 ```
 
 ---

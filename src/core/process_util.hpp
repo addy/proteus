@@ -36,9 +36,10 @@ inline bool process_is_windows_host() {
 //
 // On POSIX, standard WIFEXITED / WIFSIGNALED semantics apply.
 // On Windows under Cosmopolitan Libc, __proc_harvest() returns Win32 GetExitCodeProcess()
-// directly in status: Cosmopolitan children shift exit codes left by 8 (code << 8),
-// whereas native Win32 children (gash.exe, git.exe, powershell.exe, cmd.exe, etc.)
-// return raw unshifted exit codes (0..255) or NTSTATUS exception codes (0xC0000000+).
+// directly in status: Cosmopolitan children, including Proteus up to 0.7.1, shift exit codes
+// left by 8 (code << 8), whereas native Win32 children (gash.exe, git.exe, powershell.exe,
+// cmd.exe, etc.) and later Proteus versions (see native_exit_code()) return raw unshifted exit
+// codes (0..255) or NTSTATUS exception codes (0xC0000000+).
 inline int decode_wait_status(int status, bool windows_host) {
     if (!windows_host) {
         if (WIFEXITED(status)) return WEXITSTATUS(status);
