@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +16,7 @@
 #include <fcntl.h>
 #include <set>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_set>
 
@@ -25,8 +28,46 @@ constexpr int kMaxToolAuditRows = 5000;
 constexpr size_t kMessagePreviewBytes = 512;
 constexpr int64_t kFilesCacheTtlMs = 10000;
 constexpr int64_t kMaxLineCountBytes = 2 * 1024 * 1024;
+constexpr int64_t kMaxTotalScanBytes = 64 * 1024 * 1024;
 constexpr int64_t kMaxSymbolFileBytes = 512 * 1024;
 constexpr size_t kMaxOutlineEntriesPerFile = 200;
+
+struct QueryWatchdog {
+    sqlite3* db = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool timed_out = false;
+    std::thread thr;
+
+    QueryWatchdog(sqlite3* target_db, int64_t remaining_ms) : db(target_db) {
+        int64_t wait_ms = remaining_ms > 0 ? remaining_ms : 1;
+        thr = std::thread([this, wait_ms]() {
+            std::unique_lock<std::mutex> lk(mu);
+            if (!cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [this]() { return done; })) {
+                timed_out = true;
+                if (db) sqlite3_interrupt(db);
+            }
+        });
+    }
+
+    ~QueryWatchdog() { stop(); }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (done) return;
+            done = true;
+        }
+        cv.notify_one();
+        if (thr.joinable()) thr.join();
+    }
+
+    bool did_timeout() {
+        std::lock_guard<std::mutex> lk(mu);
+        return timed_out;
+    }
+};
 
 struct DbGuard {
     sqlite3* db = nullptr;
@@ -41,6 +82,40 @@ struct StmtGuard {
         if (stmt) sqlite3_finalize(stmt);
     }
 };
+
+struct MutDocGuard {
+    yyjson_mut_doc* doc = nullptr;
+    ~MutDocGuard() {
+        if (doc) yyjson_mut_doc_free(doc);
+    }
+};
+
+// Returns a valid UTF-8 prefix of `sv` with byte length <= `max_bytes`.
+std::string_view utf8_safe_prefix(std::string_view sv, size_t max_bytes) {
+    if (sv.size() <= max_bytes) return sv;
+    size_t cut = max_bytes;
+    // Step back over any UTF-8 continuation bytes (10xxxxxx).
+    while (cut > 0 && (static_cast<unsigned char>(sv[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    if (cut == 0) return {};
+    // Verify if the last codepoint starting before `cut` is complete.
+    size_t start = cut - 1;
+    while (start > 0 && (static_cast<unsigned char>(sv[start]) & 0xC0u) == 0x80u) {
+        --start;
+    }
+    unsigned char lead = static_cast<unsigned char>(sv[start]);
+    size_t expected = 1;
+    if ((lead & 0x80u) == 0) expected = 1;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    else return sv.substr(0, start);
+    if (start + expected > cut) {
+        return sv.substr(0, start);
+    }
+    return sv.substr(0, cut);
+}
 
 bool is_ident_char(char c) {
     unsigned char u = static_cast<unsigned char>(c);
@@ -243,7 +318,7 @@ std::string file_ext_lower(std::string_view name) {
 bool is_sensitive_name(std::string_view name) {
     std::string low = to_lower(name);
     if (low == ".git" || low == ".ssh" || low == ".aws") return true;
-    if (low == ".env" || low.starts_with(".env.")) return true;
+    if (low.starts_with(".env")) return true;
     return false;
 }
 
@@ -294,22 +369,108 @@ std::vector<std::string> split_lines_qe(std::string_view text) {
     return lines;
 }
 
-std::vector<std::string> load_gitignore_patterns_qe(const std::string& dir) {
-    std::vector<std::string> pats;
-    auto raw = OverlayFS::read_raw_file(join_path(dir, ".gitignore"));
-    if (!raw.ok()) return pats;
-    for (const auto& line_raw : split_lines_qe(*raw.value)) {
+// Opens a regular file at `rel_path` under `root_abs` without following symlinks
+// in ANY path component (parent directories or leaf), preventing symlink escape races.
+int open_regular_within_root_nofollow(const std::string& root_abs,
+                                      std::string_view rel_path,
+                                      struct stat* out_st) {
+    if (root_abs.empty() || rel_path.empty()) return -1;
+    int dir_flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    dir_flags |= O_DIRECTORY;
+#endif
+    int dirfd = ::open(root_abs.c_str(), dir_flags);
+    if (dirfd < 0) return -1;
+
+    size_t pos = 0;
+    while (pos < rel_path.size()) {
+        size_t slash = rel_path.find('/', pos);
+        bool is_leaf = (slash == std::string_view::npos);
+        std::string_view comp = is_leaf ? rel_path.substr(pos) : rel_path.substr(pos, slash - pos);
+        if (comp.empty() || comp == "." || comp == "..") {
+            ::close(dirfd);
+            return -1;
+        }
+        std::string comp_str(comp);
+        if (!is_leaf) {
+            int sub_flags = O_RDONLY;
+#ifdef O_DIRECTORY
+            sub_flags |= O_DIRECTORY;
+#endif
+#ifdef O_NOFOLLOW
+            sub_flags |= O_NOFOLLOW;
+#endif
+            int next_fd = ::openat(dirfd, comp_str.c_str(), sub_flags);
+            ::close(dirfd);
+            if (next_fd < 0) return -1;
+            struct stat dst {};
+            if (::fstat(next_fd, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+                ::close(next_fd);
+                return -1;
+            }
+            dirfd = next_fd;
+            pos = slash + 1;
+        } else {
+            int file_flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+            file_flags |= O_NOFOLLOW;
+#endif
+            int fd = ::openat(dirfd, comp_str.c_str(), file_flags);
+            ::close(dirfd);
+            if (fd < 0) return -1;
+            struct stat fst {};
+            if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+                ::close(fd);
+                return -1;
+            }
+            if (out_st) *out_st = fst;
+            return fd;
+        }
+    }
+    ::close(dirfd);
+    return -1;
+}
+
+void append_gitignore_patterns_for_dir(const std::string& root_abs,
+                                       const std::string& rel_prefix,
+                                       std::vector<std::string>& pats) {
+    std::string gi_rel = rel_prefix.empty() ? ".gitignore" : (rel_prefix + "/.gitignore");
+    struct stat st {};
+    int fd = open_regular_within_root_nofollow(root_abs, gi_rel, &st);
+    if (fd < 0) return;
+    if (st.st_size <= 0 || st.st_size > 256 * 1024) {
+        ::close(fd);
+        return;
+    }
+    std::string content;
+    content.reserve(static_cast<size_t>(st.st_size));
+    char buf[4096];
+    while (content.size() < 256 * 1024) {
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        content.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+
+    std::string pfx = rel_prefix.empty() ? "" : (rel_prefix + "/");
+    for (const auto& line_raw : split_lines_qe(content)) {
         std::string line = trim(line_raw);
         if (line.empty() || line[0] == '#' || line[0] == '!') continue;
         while (line.size() > 1 && line.back() == '/') line.pop_back();
         if (line.starts_with("./")) line = line.substr(2);
-        if (line.starts_with("/")) line = line.substr(1);
-        pats.push_back(line);
-        pats.push_back("**/" + line);
-        pats.push_back(line + "/**");
-        pats.push_back("**/" + line + "/**");
+        bool anchored = false;
+        if (line.starts_with("/")) {
+            anchored = true;
+            line = line.substr(1);
+        }
+        if (line.empty()) continue;
+        pats.push_back(pfx + line);
+        pats.push_back(pfx + line + "/**");
+        if (!anchored) {
+            pats.push_back(pfx + "**/" + line);
+            pats.push_back(pfx + "**/" + line + "/**");
+        }
     }
-    return pats;
 }
 
 bool is_ignored_rel_qe(const std::string& rel, const std::vector<std::string>& pats) {
@@ -319,15 +480,24 @@ bool is_ignored_rel_qe(const std::string& rel, const std::vector<std::string>& p
     return false;
 }
 
-bool probe_binary_and_count_lines(const std::string& abs_path,
+bool probe_binary_and_count_lines(const std::string& root_abs,
+                                  const std::string& rel_path,
                                   int64_t size_bytes,
                                   bool name_is_binary,
+                                  int64_t deadline_ms,
+                                  int64_t& total_scan_bytes,
+                                  bool& timed_out,
+                                  bool& hit_scan_cap,
                                   int64_t& out_lines) {
     out_lines = 0;
     if (name_is_binary) return true;
     if (size_bytes <= 0) return false;
+    if (total_scan_bytes >= kMaxTotalScanBytes) {
+        hit_scan_cap = true;
+        return false;
+    }
 
-    int fd = ::open(abs_path.c_str(), O_RDONLY);
+    int fd = open_regular_within_root_nofollow(root_abs, rel_path, nullptr);
     if (fd < 0) return false;
 
     char buf[8192];
@@ -336,10 +506,16 @@ bool probe_binary_and_count_lines(const std::string& abs_path,
     int64_t newlines = 0;
     char last_byte = '\n';
     int64_t total_read = 0;
+    int chunk_count = 0;
 
     while (true) {
+        if ((++chunk_count & 15) == 0 && unix_now_ms() > deadline_ms) {
+            timed_out = true;
+            break;
+        }
         ssize_t n = ::read(fd, buf, sizeof(buf));
         if (n <= 0) break;
+        total_scan_bytes += n;
         if (first_chunk) {
             size_t probe = static_cast<size_t>(n < 4096 ? n : 4096);
             if (std::memchr(buf, '\0', probe) != nullptr) {
@@ -348,7 +524,8 @@ bool probe_binary_and_count_lines(const std::string& abs_path,
             }
             first_chunk = false;
         }
-        if (total_read >= kMaxLineCountBytes) {
+        if (total_read >= kMaxLineCountBytes || total_scan_bytes >= kMaxTotalScanBytes) {
+            if (total_scan_bytes >= kMaxTotalScanBytes) hit_scan_cap = true;
             break;
         }
         for (ssize_t i = 0; i < n; ++i) {
@@ -363,7 +540,8 @@ bool probe_binary_and_count_lines(const std::string& abs_path,
         out_lines = 0;
         return true;
     }
-    if (total_read > 0 && last_byte != '\n' && total_read < kMaxLineCountBytes) {
+    if (total_read > 0 && last_byte != '\n' && total_read < kMaxLineCountBytes &&
+        total_scan_bytes < kMaxTotalScanBytes) {
         ++newlines;
     }
     out_lines = newlines;
@@ -372,15 +550,31 @@ bool probe_binary_and_count_lines(const std::string& abs_path,
 
 void walk_repo_files_recursive(const std::string& root_abs,
                                const std::string& rel_prefix,
-                               const std::vector<std::string>& ignore_pats,
+                               const std::vector<std::string>& parent_ignore_pats,
                                std::vector<RepoFileRow>& out_rows,
                                size_t max_files,
+                               int64_t deadline_ms,
+                               int64_t& total_scan_bytes,
+                               bool& timed_out,
+                               bool& hit_cap,
                                int depth = 0,
                                int max_depth = 64) {
-    if (out_rows.size() >= max_files || depth > max_depth) return;
+    if (timed_out) return;
+    if (depth > max_depth) {
+        hit_cap = true;
+        return;
+    }
+    if (unix_now_ms() > deadline_ms) {
+        timed_out = true;
+        return;
+    }
     std::string cur_dir = rel_prefix.empty() ? root_abs : join_path(root_abs, rel_prefix);
     DIR* dir = opendir(cur_dir.c_str());
     if (!dir) return;
+
+    // Load nested .gitignore rules relative to this directory.
+    std::vector<std::string> local_pats = parent_ignore_pats;
+    append_gitignore_patterns_for_dir(root_abs, rel_prefix, local_pats);
 
     struct QeDirEnt {
         std::string name;
@@ -397,19 +591,26 @@ void walk_repo_files_recursive(const std::string& root_abs,
               [](const QeDirEnt& a, const QeDirEnt& b) { return a.name < b.name; });
 
     for (const auto& entry : entries) {
-        if (out_rows.size() >= max_files) break;
+        if (timed_out) break;
+        if (unix_now_ms() > deadline_ms) {
+            timed_out = true;
+            break;
+        }
         if (entry.d_type == DT_LNK) continue;
         if (is_sensitive_name(entry.name)) continue;
         if (entry.d_type == DT_DIR && is_ignored_dir_name(entry.name)) continue;
 
         std::string rel = rel_prefix.empty() ? entry.name : (rel_prefix + "/" + entry.name);
-        if (!ignore_pats.empty() && is_ignored_rel_qe(rel, ignore_pats)) continue;
+        if (!local_pats.empty() && is_ignored_rel_qe(rel, local_pats)) continue;
 
         std::string abs = join_path(root_abs, rel);
         if (entry.d_type == DT_DIR) {
             if (depth < max_depth) {
-                walk_repo_files_recursive(root_abs, rel, ignore_pats, out_rows, max_files,
+                walk_repo_files_recursive(root_abs, rel, local_pats, out_rows, max_files,
+                                          deadline_ms, total_scan_bytes, timed_out, hit_cap,
                                           depth + 1, max_depth);
+            } else {
+                hit_cap = true;
             }
             continue;
         }
@@ -420,20 +621,31 @@ void walk_repo_files_recursive(const std::string& root_abs,
         if (S_ISDIR(st.st_mode)) {
             if (is_ignored_dir_name(entry.name)) continue;
             if (depth < max_depth) {
-                walk_repo_files_recursive(root_abs, rel, ignore_pats, out_rows, max_files,
+                walk_repo_files_recursive(root_abs, rel, local_pats, out_rows, max_files,
+                                          deadline_ms, total_scan_bytes, timed_out, hit_cap,
                                           depth + 1, max_depth);
+            } else {
+                hit_cap = true;
             }
             continue;
         }
         if (!S_ISREG(st.st_mode)) continue;
 
+        if (out_rows.size() >= max_files) {
+            hit_cap = true;
+            break;
+        }
+
         RepoFileRow row;
-        row.path = std::move(rel);
+        row.path = rel;
         row.ext = file_ext_lower(row.path);
         row.size_bytes = static_cast<int64_t>(st.st_size);
         row.mtime_sec = static_cast<int64_t>(st.st_mtime);
         bool name_bin = is_likely_binary_filename(entry.name);
-        row.is_binary = probe_binary_and_count_lines(abs, row.size_bytes, name_bin, row.line_count);
+        row.is_binary = probe_binary_and_count_lines(root_abs, rel, row.size_bytes, name_bin,
+                                                      deadline_ms, total_scan_bytes, timed_out,
+                                                      hit_cap, row.line_count);
+        if (timed_out) break;
         out_rows.push_back(std::move(row));
     }
 }
@@ -556,7 +768,8 @@ QueryEngine::QueryEngine(Store* store, std::string session_id, std::string works
       workspace_dir_(std::move(workspace_dir)) {}
 
 std::string QueryEngine::schema_description_json() {
-    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    qe_detail::MutDocGuard doc_guard{yyjson_mut_doc_new(nullptr)};
+    yyjson_mut_doc* doc = doc_guard.doc;
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
 
@@ -613,7 +826,7 @@ std::string QueryEngine::schema_description_json() {
     return serialize_mut(doc);
 }
 
-Status QueryEngine::populate_tool_audit(sqlite3* mem_db) {
+Status QueryEngine::populate_tool_audit(sqlite3* mem_db, bool& source_truncated) {
     Status s = qe_detail::exec_simple(
         mem_db,
         "CREATE TABLE tool_audit("
@@ -623,8 +836,12 @@ Status QueryEngine::populate_tool_audit(sqlite3* mem_db) {
     if (!s.ok()) return s;
     if (!store_ || !store_->is_open() || session_id_.empty()) return Status::Ok();
 
-    auto rows = store_->list_tool_audit(session_id_, qe_detail::kMaxToolAuditRows);
+    auto rows = store_->list_tool_audit(session_id_, qe_detail::kMaxToolAuditRows + 1);
     if (!rows.ok()) return Status::Err(rows.error->message, rows.error->code);
+    if (rows.value->size() > static_cast<size_t>(qe_detail::kMaxToolAuditRows)) {
+        source_truncated = true;
+        rows.value->resize(static_cast<size_t>(qe_detail::kMaxToolAuditRows));
+    }
 
     s = qe_detail::exec_simple(mem_db, "BEGIN;");
     if (!s.ok()) return s;
@@ -687,7 +904,8 @@ Status QueryEngine::populate_messages(sqlite3* mem_db) {
     for (const auto& m : *rows.value) {
         sqlite3_reset(sg.stmt);
         sqlite3_clear_bindings(sg.stmt);
-        size_t preview_len = std::min(m.content_json.size(), qe_detail::kMessagePreviewBytes);
+        std::string_view preview =
+            qe_detail::utf8_safe_prefix(m.content_json, qe_detail::kMessagePreviewBytes);
         sqlite3_bind_text(sg.stmt, 1, m.id.data(), static_cast<int>(m.id.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(sg.stmt, 2, m.seq);
         sqlite3_bind_text(sg.stmt, 3, m.role.data(), static_cast<int>(m.role.size()),
@@ -695,7 +913,7 @@ Status QueryEngine::populate_messages(sqlite3* mem_db) {
         sqlite3_bind_int64(sg.stmt, 4, m.tokens_in);
         sqlite3_bind_int64(sg.stmt, 5, m.tokens_out);
         sqlite3_bind_int64(sg.stmt, 6, static_cast<int64_t>(m.content_json.size()));
-        sqlite3_bind_text(sg.stmt, 7, m.content_json.data(), static_cast<int>(preview_len),
+        sqlite3_bind_text(sg.stmt, 7, preview.data(), static_cast<int>(preview.size()),
                           SQLITE_TRANSIENT);
         sqlite3_bind_int64(sg.stmt, 8, m.created_at);
         if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
@@ -742,36 +960,55 @@ Status QueryEngine::populate_session_kv(sqlite3* mem_db) {
     return qe_detail::exec_simple(mem_db, "COMMIT;");
 }
 
-std::vector<RepoFileRow> QueryEngine::get_or_scan_repo_files(const QueryLimits& limits) {
-    if (workspace_dir_.empty()) return {};
+Result<std::vector<RepoFileRow>> QueryEngine::get_or_scan_repo_files(const QueryLimits& limits,
+                                                                     int64_t deadline_ms,
+                                                                     bool& out_truncated) {
+    out_truncated = false;
+    if (workspace_dir_.empty()) return Result<std::vector<RepoFileRow>>::Ok({});
     int64_t now_ms = unix_now_ms();
     {
         std::lock_guard<std::mutex> lock(cache_mu_);
         if (files_cached_at_ms_ > 0 && (now_ms - files_cached_at_ms_) < qe_detail::kFilesCacheTtlMs &&
-            (files_cached_limit_ >= limits.max_repo_files ||
-             cached_files_.size() < files_cached_limit_)) {
-            if (cached_files_.size() <= limits.max_repo_files) return cached_files_;
-            return std::vector<RepoFileRow>(cached_files_.begin(),
-                                            cached_files_.begin() +
-                                                static_cast<std::ptrdiff_t>(limits.max_repo_files));
+            (files_cached_limit_ >= limits.max_repo_files || !files_cached_truncated_)) {
+            if (cached_files_.size() <= limits.max_repo_files) {
+                out_truncated = files_cached_truncated_;
+                return Result<std::vector<RepoFileRow>>::Ok(cached_files_);
+            }
+            out_truncated = true;
+            return Result<std::vector<RepoFileRow>>::Ok(std::vector<RepoFileRow>(
+                cached_files_.begin(),
+                cached_files_.begin() + static_cast<std::ptrdiff_t>(limits.max_repo_files)));
         }
     }
 
-    auto ignore_pats = qe_detail::load_gitignore_patterns_qe(workspace_dir_);
+    std::vector<std::string> root_pats;
     std::vector<RepoFileRow> scanned;
-    qe_detail::walk_repo_files_recursive(workspace_dir_, "", ignore_pats, scanned,
-                                         limits.max_repo_files);
+    int64_t total_scan_bytes = 0;
+    bool timed_out = false;
+    bool hit_cap = false;
+    qe_detail::walk_repo_files_recursive(workspace_dir_, "", root_pats, scanned,
+                                         limits.max_repo_files, deadline_ms,
+                                         total_scan_bytes, timed_out, hit_cap);
+    if (timed_out) {
+        return Result<std::vector<RepoFileRow>>::Err(
+            "SQL query timed out during workspace file scan");
+    }
 
+    out_truncated = hit_cap;
     {
         std::lock_guard<std::mutex> lock(cache_mu_);
         cached_files_ = scanned;
-        files_cached_at_ms_ = now_ms;
+        files_cached_at_ms_ = unix_now_ms();
         files_cached_limit_ = limits.max_repo_files;
+        files_cached_truncated_ = hit_cap;
     }
-    return scanned;
+    return Result<std::vector<RepoFileRow>>::Ok(std::move(scanned));
 }
 
-Status QueryEngine::populate_repo_files(sqlite3* mem_db, const QueryLimits& limits) {
+Status QueryEngine::populate_repo_files(sqlite3* mem_db,
+                                        const QueryLimits& limits,
+                                        int64_t deadline_ms,
+                                        bool& source_truncated) {
     Status s = qe_detail::exec_simple(
         mem_db,
         "CREATE TABLE repo_files("
@@ -780,7 +1017,11 @@ Status QueryEngine::populate_repo_files(sqlite3* mem_db, const QueryLimits& limi
     if (!s.ok()) return s;
     if (workspace_dir_.empty()) return Status::Ok();
 
-    auto files = get_or_scan_repo_files(limits);
+    bool files_trunc = false;
+    auto files_res = get_or_scan_repo_files(limits, deadline_ms, files_trunc);
+    if (!files_res.ok()) return Status::Err(files_res.error->message, files_res.error->code);
+    if (files_trunc) source_truncated = true;
+    const auto& files = *files_res.value;
     s = qe_detail::exec_simple(mem_db, "BEGIN;");
     if (!s.ok()) return s;
 
@@ -792,6 +1033,10 @@ Status QueryEngine::populate_repo_files(sqlite3* mem_db, const QueryLimits& limi
     }
 
     for (const auto& f : files) {
+        if (unix_now_ms() > deadline_ms) {
+            (void)qe_detail::exec_simple(mem_db, "ROLLBACK;");
+            return Status::Err("SQL query timed out while populating repo_files");
+        }
         sqlite3_reset(sg.stmt);
         sqlite3_clear_bindings(sg.stmt);
         sqlite3_bind_text(sg.stmt, 1, f.path.data(), static_cast<int>(f.path.size()),
@@ -810,14 +1055,21 @@ Status QueryEngine::populate_repo_files(sqlite3* mem_db, const QueryLimits& limi
     return qe_detail::exec_simple(mem_db, "COMMIT;");
 }
 
-Status QueryEngine::populate_repo_symbols(sqlite3* mem_db, const QueryLimits& limits) {
+Status QueryEngine::populate_repo_symbols(sqlite3* mem_db,
+                                          const QueryLimits& limits,
+                                          int64_t deadline_ms,
+                                          bool& source_truncated) {
     Status s = qe_detail::exec_simple(
         mem_db,
         "CREATE TABLE repo_symbols(path TEXT, line INTEGER, signature TEXT);");
     if (!s.ok()) return s;
     if (workspace_dir_.empty()) return Status::Ok();
 
-    auto files = get_or_scan_repo_files(limits);
+    bool files_trunc = false;
+    auto files_res = get_or_scan_repo_files(limits, deadline_ms, files_trunc);
+    if (!files_res.ok()) return Status::Err(files_res.error->message, files_res.error->code);
+    if (files_trunc) source_truncated = true;
+    const auto& files = *files_res.value;
     s = qe_detail::exec_simple(mem_db, "BEGIN;");
     if (!s.ok()) return s;
 
@@ -829,16 +1081,36 @@ Status QueryEngine::populate_repo_symbols(sqlite3* mem_db, const QueryLimits& li
     }
 
     size_t scanned_count = 0;
+    int64_t total_sym_bytes = 0;
     for (const auto& f : files) {
-        if (scanned_count >= limits.max_symbol_files) break;
+        if (unix_now_ms() > deadline_ms) {
+            (void)qe_detail::exec_simple(mem_db, "ROLLBACK;");
+            return Status::Err("SQL query timed out while populating repo_symbols");
+        }
         if (f.is_binary || f.size_bytes <= 0 || f.size_bytes > qe_detail::kMaxSymbolFileBytes) {
             continue;
         }
+        if (scanned_count >= limits.max_symbol_files ||
+            total_sym_bytes >= qe_detail::kMaxTotalScanBytes) {
+            source_truncated = true;
+            break;
+        }
         ++scanned_count;
 
-        std::string abs = join_path(workspace_dir_, f.path);
-        FileStamp stamp = stat_file_stamp(abs);
-        if (!stamp.valid) continue;
+        // Open component-by-component with O_NOFOLLOW from workspace_dir_ so neither
+        // parent directories nor leaf files can escape the workspace via symlink swap.
+        struct stat fst {};
+        int fd = qe_detail::open_regular_within_root_nofollow(workspace_dir_, f.path, &fst);
+        if (fd < 0) continue;
+        if (fst.st_size <= 0 || fst.st_size > qe_detail::kMaxSymbolFileBytes) {
+            ::close(fd);
+            continue;
+        }
+
+        FileStamp stamp;
+        stamp.valid = true;
+        stamp.mtime_sec = static_cast<int64_t>(fst.st_mtime);
+        stamp.size = static_cast<int64_t>(fst.st_size);
 
         std::vector<RepoSymbolRow> syms;
         bool cache_hit = false;
@@ -852,14 +1124,41 @@ Status QueryEngine::populate_repo_symbols(sqlite3* mem_db, const QueryLimits& li
         }
 
         if (!cache_hit) {
-            auto raw = OverlayFS::read_raw_file(abs);
-            if (!raw.ok()) continue;
-            auto lines = qe_detail::split_lines_qe(*raw.value);
+            std::string raw;
+            raw.reserve(static_cast<size_t>(fst.st_size));
+            char buf[8192];
+            bool read_ok = true;
+            bool is_bin = false;
+            while (raw.size() <= static_cast<size_t>(qe_detail::kMaxSymbolFileBytes)) {
+                ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n < 0) {
+                    read_ok = false;
+                    break;
+                }
+                if (n == 0) break;
+                if (raw.empty()) {
+                    size_t probe = static_cast<size_t>(n < 4096 ? n : 4096);
+                    if (std::memchr(buf, '\0', probe) != nullptr) {
+                        is_bin = true;
+                        break;
+                    }
+                }
+                raw.append(buf, static_cast<size_t>(n));
+                total_sym_bytes += n;
+            }
+            ::close(fd);
+            if (!read_ok || is_bin ||
+                raw.size() > static_cast<size_t>(qe_detail::kMaxSymbolFileBytes)) {
+                continue;
+            }
+            auto lines = qe_detail::split_lines_qe(raw);
             std::string outline =
                 extract_file_outline(f.path, lines, qe_detail::kMaxOutlineEntriesPerFile);
             syms = qe_detail::parse_outline_symbols(outline);
             std::lock_guard<std::mutex> lock(cache_mu_);
             cached_symbols_[f.path] = CachedSymbols{stamp, syms};
+        } else {
+            ::close(fd);
         }
 
         for (const auto& sym : syms) {
@@ -882,10 +1181,12 @@ Status QueryEngine::populate_repo_symbols(sqlite3* mem_db, const QueryLimits& li
 bool QueryEngine::ensure_tables_needed(sqlite3* mem_db,
                                        std::string_view sql,
                                        const QueryLimits& limits,
+                                       int64_t deadline_ms,
+                                       bool& source_truncated,
                                        Status& err) {
     auto tokens = qe_detail::collect_ident_tokens(sql);
     if (tokens.count("tool_audit")) {
-        err = populate_tool_audit(mem_db);
+        err = populate_tool_audit(mem_db, source_truncated);
         if (!err.ok()) return false;
     }
     if (tokens.count("messages")) {
@@ -897,11 +1198,11 @@ bool QueryEngine::ensure_tables_needed(sqlite3* mem_db,
         if (!err.ok()) return false;
     }
     if (tokens.count("repo_files")) {
-        err = populate_repo_files(mem_db, limits);
+        err = populate_repo_files(mem_db, limits, deadline_ms, source_truncated);
         if (!err.ok()) return false;
     }
     if (tokens.count("repo_symbols")) {
-        err = populate_repo_symbols(mem_db, limits);
+        err = populate_repo_symbols(mem_db, limits, deadline_ms, source_truncated);
         if (!err.ok()) return false;
     }
     err = Status::Ok();
@@ -912,7 +1213,8 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
                                               const std::string& params_json,
                                               const QueryLimits& limits) {
     int64_t t0 = unix_now_ms();
-    int64_t deadline_ms = t0 + (limits.timeout_ms > 0 ? limits.timeout_ms : 5000);
+    int effective_timeout_ms = limits.timeout_ms > 0 ? limits.timeout_ms : 5000;
+    int64_t deadline_ms = t0 + effective_timeout_ms;
 
     // 1. Strict leading-token guard (must be SELECT or WITH).
     Status lead = qe_detail::validate_leading_keyword(sql);
@@ -926,10 +1228,16 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
         std::string msg = dbg.db ? sqlite3_errmsg(dbg.db) : "Failed to open :memory: SQLite DB";
         return Result<std::string>::Err(std::move(msg));
     }
+    // Bound :memory: database allocations against randomblob()/recursive CTE memory exhaustion.
+    sqlite3_limit(dbg.db, SQLITE_LIMIT_LENGTH, 262144);
+    sqlite3_limit(dbg.db, SQLITE_LIMIT_SQL_LENGTH, static_cast<int>(qe_detail::kMaxSqlBytes));
+    sqlite3_limit(dbg.db, SQLITE_LIMIT_EXPR_DEPTH, 100);
+    (void)qe_detail::exec_simple(dbg.db, "PRAGMA max_page_count = 4096;");
 
-    // 3. Lazily populate only referenced tables.
+    // 3. Lazily populate only referenced tables (honoring deadline_ms and tracking scan caps).
+    bool source_truncated = false;
     Status pop_err;
-    if (!ensure_tables_needed(dbg.db, sql, limits, pop_err)) {
+    if (!ensure_tables_needed(dbg.db, sql, limits, deadline_ms, source_truncated, pop_err)) {
         return Result<std::string>::Err(pop_err.error->message, pop_err.error->code);
     }
 
@@ -965,7 +1273,13 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
         return Result<std::string>::Err(bind_st.error->message, bind_st.error->code);
     }
 
-    // 6. Step rows with typed JSON serialization, row/byte caps, and deadline check.
+    // 6. Step rows with typed JSON serialization, strict byte/row caps, and background watchdog.
+    int64_t remaining_ms = deadline_ms - unix_now_ms();
+    if (remaining_ms <= 0) {
+        return Result<std::string>::Err(
+            "SQL query timed out after " + std::to_string(effective_timeout_ms) + " ms");
+    }
+
     int col_count = sqlite3_column_count(sg.stmt);
     std::vector<std::string> col_names;
     col_names.reserve(static_cast<size_t>(col_count));
@@ -974,7 +1288,8 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
         col_names.emplace_back(cn ? cn : ("col_" + std::to_string(i)));
     }
 
-    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    qe_detail::MutDocGuard doc_guard{yyjson_mut_doc_new(nullptr)};
+    yyjson_mut_doc* doc = doc_guard.doc;
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
 
@@ -985,73 +1300,90 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
     yyjson_mut_obj_add_val(doc, root, "columns", cols_arr);
 
     yyjson_mut_val* rows_arr = yyjson_mut_arr(doc);
-    bool truncated = false;
-    size_t row_count = 0;
-    size_t approx_bytes = 64;
-    for (const auto& cn : col_names) approx_bytes += cn.size() + 4;
+    yyjson_mut_obj_add_val(doc, root, "rows", rows_arr);
+    yyjson_mut_val* trunc_val = yyjson_mut_bool(doc, true);
+    yyjson_mut_obj_add_val(doc, root, "truncated", trunc_val);
+    yyjson_mut_val* dur_val = yyjson_mut_sint(doc, 9999999);
+    yyjson_mut_obj_add_val(doc, root, "duration_ms", dur_val);
 
+    // Measure exact serialized envelope size with empty rows.
+    size_t used_bytes = 0;
+    {
+        size_t env_len = 0;
+        char* env_raw = yyjson_mut_write(doc, 0, &env_len);
+        if (!env_raw) {
+            return Result<std::string>::Err("Failed to serialize query response envelope");
+        }
+        used_bytes = env_len;
+        std::free(env_raw);
+    }
+
+    bool truncated = source_truncated;
+    size_t row_count = 0;
+
+    qe_detail::QueryWatchdog watchdog(dbg.db, remaining_ms);
     while (true) {
-        if (unix_now_ms() > deadline_ms) {
-            sqlite3_interrupt(dbg.db);
-            yyjson_mut_doc_free(doc);
+        if (watchdog.did_timeout() || unix_now_ms() > deadline_ms) {
+            watchdog.stop();
             return Result<std::string>::Err(
-                "SQL query timed out after " +
-                std::to_string(limits.timeout_ms > 0 ? limits.timeout_ms : 5000) + " ms");
+                "SQL query timed out after " + std::to_string(effective_timeout_ms) + " ms");
         }
 
         int rc = sqlite3_step(sg.stmt);
         if (rc == SQLITE_DONE) break;
+        if (rc == SQLITE_INTERRUPT || watchdog.did_timeout()) {
+            watchdog.stop();
+            return Result<std::string>::Err(
+                "SQL query timed out after " + std::to_string(effective_timeout_ms) + " ms");
+        }
         if (rc != SQLITE_ROW) {
+            watchdog.stop();
             std::string msg = sqlite3_errmsg(dbg.db);
-            yyjson_mut_doc_free(doc);
             return Result<std::string>::Err(std::move(msg), rc);
         }
 
-        if (row_count >= limits.max_rows || approx_bytes >= limits.max_result_bytes) {
+        if (row_count >= limits.max_rows || used_bytes >= limits.max_result_bytes) {
             truncated = true;
             break;
         }
 
         yyjson_mut_val* row_obj = yyjson_mut_obj(doc);
-        size_t row_bytes = 4;
         for (int i = 0; i < col_count; ++i) {
             const char* key = col_names[static_cast<size_t>(i)].c_str();
-            row_bytes += col_names[static_cast<size_t>(i)].size() + 4;
             int col_type = sqlite3_column_type(sg.stmt, i);
             switch (col_type) {
                 case SQLITE_INTEGER:
                     yyjson_mut_obj_add_sint(doc, row_obj, key, sqlite3_column_int64(sg.stmt, i));
-                    row_bytes += 12;
                     break;
                 case SQLITE_FLOAT: {
                     double dv = sqlite3_column_double(sg.stmt, i);
                     if (qe_detail::is_finite_double(dv)) {
                         yyjson_mut_obj_add_real(doc, row_obj, key, dv);
-                        row_bytes += 16;
                     } else {
                         yyjson_mut_obj_add_null(doc, row_obj, key);
-                        row_bytes += 4;
                     }
                     break;
                 }
                 case SQLITE_TEXT: {
                     const unsigned char* txt = sqlite3_column_text(sg.stmt, i);
                     int nbytes = sqlite3_column_bytes(sg.stmt, i);
-                    std::string_view sv(reinterpret_cast<const char*>(txt ? txt : reinterpret_cast<const unsigned char*>("")),
-                                        nbytes > 0 ? static_cast<size_t>(nbytes) : 0);
+                    std::string_view sv(
+                        reinterpret_cast<const char*>(
+                            txt ? txt : reinterpret_cast<const unsigned char*>("")),
+                        nbytes > 0 ? static_cast<size_t>(nbytes) : 0);
                     if (sv.size() > limits.max_cell_bytes) {
-                        std::string cut(sv.substr(0, limits.max_cell_bytes));
+                        std::string_view safe_sv =
+                            qe_detail::utf8_safe_prefix(sv, limits.max_cell_bytes);
+                        std::string cut(safe_sv);
                         cut += "...";
                         yyjson_mut_obj_add_val(
                             doc, row_obj, key,
                             yyjson_mut_strncpy(doc, cut.data(), cut.size()));
-                        row_bytes += cut.size() + 4;
                         truncated = true;
                     } else {
                         yyjson_mut_obj_add_val(
                             doc, row_obj, key,
                             yyjson_mut_strncpy(doc, sv.data(), sv.size()));
-                        row_bytes += sv.size() + 2;
                     }
                     break;
                 }
@@ -1059,32 +1391,51 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
                     int blen = sqlite3_column_bytes(sg.stmt, i);
                     std::string label = "<blob " + std::to_string(blen) + " bytes>";
                     yyjson_mut_obj_add_strcpy(doc, row_obj, key, label.c_str());
-                    row_bytes += label.size() + 2;
                     break;
                 }
                 case SQLITE_NULL:
                 default:
                     yyjson_mut_obj_add_null(doc, row_obj, key);
-                    row_bytes += 4;
                     break;
             }
         }
 
-        if (row_count > 0 && approx_bytes + row_bytes > limits.max_result_bytes) {
+        // Measure actual serialized JSON size of this row (accounting for JSON escaping).
+        size_t row_json_len = 0;
+        char* row_json = yyjson_mut_val_write(row_obj, 0, &row_json_len);
+        if (!row_json) {
+            watchdog.stop();
+            return Result<std::string>::Err("Failed to serialize SQL query row as UTF-8 JSON");
+        }
+        std::free(row_json);
+
+        size_t delta = row_json_len + (row_count > 0 ? 1 : 0);
+        if (used_bytes + delta > limits.max_result_bytes) {
             truncated = true;
             break;
         }
         yyjson_mut_arr_append(rows_arr, row_obj);
-        approx_bytes += row_bytes;
+        used_bytes += delta;
         ++row_count;
     }
+    watchdog.stop();
 
-    yyjson_mut_obj_add_val(doc, root, "rows", rows_arr);
-    yyjson_mut_obj_add_bool(doc, root, "truncated", truncated);
-    yyjson_mut_obj_add_sint(doc, root, "duration_ms", unix_now_ms() - t0);
+    yyjson_mut_set_bool(trunc_val, truncated);
+    yyjson_mut_set_sint(dur_val, unix_now_ms() - t0);
 
     std::string out = serialize_mut(doc);
-    // Final strict check against max_result_bytes only marks truncated if estimate slightly missed
+    if (out.empty()) {
+        return Result<std::string>::Err("Failed to serialize SQL query result as JSON");
+    }
+    while (out.size() > limits.max_result_bytes && yyjson_mut_arr_size(rows_arr) > 0) {
+        yyjson_mut_arr_remove_last(rows_arr);
+        truncated = true;
+        yyjson_mut_set_bool(trunc_val, true);
+        out = serialize_mut(doc);
+        if (out.empty()) {
+            return Result<std::string>::Err("Failed to serialize SQL query result as JSON");
+        }
+    }
     return Result<std::string>::Ok(std::move(out));
 }
 

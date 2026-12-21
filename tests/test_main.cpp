@@ -4778,6 +4778,90 @@ void test_code_mode_virtual_sql() {
         EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(root, "blocked")));
         yyjson_doc_free(d);
     }
+
+    // 7. Greptile security regressions:
+    //    (a) Non-terminating recursive CTE is interrupted promptly by watchdog thread.
+    {
+        proteus::QueryLimits lim;
+        lim.timeout_ms = 150;
+        int64_t t0 = proteus::unix_now_ms();
+        auto r = qe.execute_json(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) "
+            "SELECT sum(x) FROM cnt",
+            "[]", lim);
+        int64_t elapsed = proteus::unix_now_ms() - t0;
+        EXPECT_TRUE(!r.ok());
+        EXPECT_TRUE(elapsed < 4000);
+    }
+
+    //    (b) .envrc is excluded (matching PermissionEngine's **/.env* boundary), and
+    //        post-scan symlink replacement in repo_symbols is safely skipped.
+    {
+        std::string ws2 = proteus::join_path(ws, "sec_ws");
+        proteus::ensure_dir_recursive(ws2);
+        std::string outside_secret = proteus::join_path(ws, "outside_secret.hpp");
+        write_file_str(outside_secret, "class LeakedOutsideSecret {};\n");
+        write_file_str(proteus::join_path(ws2, ".envrc"), "class EnvrcDecl {};\nexport SECRET=1\n");
+        std::string victim = proteus::join_path(ws2, "victim.hpp");
+        write_file_str(victim, "class VictimOriginal {};\n");
+
+        proteus::QueryEngine qe2(&store, sid1, ws2);
+        auto rf = qe2.execute_json("SELECT path FROM repo_files ORDER BY path");
+        EXPECT_TRUE(rf.ok());
+        EXPECT_TRUE(rf.value->find(".envrc") == std::string::npos);
+        EXPECT_TRUE(rf.value->find("victim.hpp") != std::string::npos);
+
+        // Swap victim.hpp for a symlink to outside_secret.hpp while repo_files cache is warm!
+        std::remove(victim.c_str());
+        if (::symlink(outside_secret.c_str(), victim.c_str()) == 0) {
+            auto rs = qe2.execute_json("SELECT path, signature FROM repo_symbols");
+            EXPECT_TRUE(rs.ok());
+            EXPECT_TRUE(rs.value->find("LeakedOutsideSecret") == std::string::npos);
+            EXPECT_TRUE(rs.value->find("EnvrcDecl") == std::string::npos);
+        }
+
+        // (c) Nested .gitignore hides files inside subdirectory.
+        proteus::ensure_dir_recursive(proteus::join_path(ws2, "private"));
+        write_file_str(proteus::join_path(ws2, "private/.gitignore"), "secret.hpp\n");
+        write_file_str(proteus::join_path(ws2, "private/secret.hpp"), "class NestedSecret {};\n");
+        write_file_str(proteus::join_path(ws2, "private/public.hpp"), "class NestedPublic {};\n");
+        write_file_str(proteus::join_path(ws2, "private/second.hpp"), "struct NestedSecond {};\n");
+        proteus::QueryEngine qe3(&store, sid1, ws2);
+        auto rnest = qe3.execute_json("SELECT path, signature FROM repo_symbols ORDER BY path");
+        EXPECT_TRUE(rnest.ok());
+        EXPECT_TRUE(rnest.value->find("NestedSecret") == std::string::npos);
+        EXPECT_TRUE(rnest.value->find("NestedPublic") != std::string::npos);
+
+        // (d) SQLite allocation cap rejects huge randomblob().
+        EXPECT_TRUE(!qe3.execute_json("SELECT randomblob(100000000)").ok());
+
+        // (e) Multi-byte UTF-8 truncation stays valid JSON and max_result_bytes is strictly bounded.
+        proteus::QueryLimits ulim;
+        ulim.max_cell_bytes = 4;
+        auto ures = qe3.execute_json("SELECT '\xE2\x82\xAC\xE2\x82\xAC' AS euro", "[]", ulim);
+        EXPECT_TRUE(ures.ok());
+        yyjson_doc* udoc = yyjson_read(ures.value->c_str(), ures.value->size(), 0);
+        EXPECT_TRUE(udoc != nullptr);
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_doc_get_root(udoc), "truncated")));
+        yyjson_doc_free(udoc);
+
+        proteus::QueryLimits blim;
+        blim.max_result_bytes = 128;
+        auto bres = qe3.execute_json("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' AS s", "[]", blim);
+        EXPECT_TRUE(bres.ok());
+        EXPECT_TRUE(bres.value->size() <= blim.max_result_bytes);
+
+        // (f) Source scan cap (max_repo_files) propagates truncated=true even on COUNT(*).
+        proteus::QueryLimits flim;
+        flim.max_repo_files = 1;
+        proteus::QueryEngine qe4(&store, sid1, ws2);
+        auto fres = qe4.execute_json("SELECT COUNT(*) AS n FROM repo_files", "[]", flim);
+        EXPECT_TRUE(fres.ok());
+        yyjson_doc* fdoc = yyjson_read(fres.value->c_str(), fres.value->size(), 0);
+        EXPECT_TRUE(fdoc != nullptr);
+        EXPECT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_doc_get_root(fdoc), "truncated")));
+        yyjson_doc_free(fdoc);
+    }
 }
 
 }  // namespace

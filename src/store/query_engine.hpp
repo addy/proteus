@@ -64,14 +64,24 @@ private:
     bool ensure_tables_needed(sqlite3* mem_db,
                               std::string_view sql,
                               const QueryLimits& limits,
+                              int64_t deadline_ms,
+                              bool& source_truncated,
                               Status& err);
-    Status populate_tool_audit(sqlite3* mem_db);
+    Status populate_tool_audit(sqlite3* mem_db, bool& source_truncated);
     Status populate_messages(sqlite3* mem_db);
     Status populate_session_kv(sqlite3* mem_db);
-    Status populate_repo_files(sqlite3* mem_db, const QueryLimits& limits);
-    Status populate_repo_symbols(sqlite3* mem_db, const QueryLimits& limits);
+    Status populate_repo_files(sqlite3* mem_db,
+                               const QueryLimits& limits,
+                               int64_t deadline_ms,
+                               bool& source_truncated);
+    Status populate_repo_symbols(sqlite3* mem_db,
+                                 const QueryLimits& limits,
+                                 int64_t deadline_ms,
+                                 bool& source_truncated);
 
-    std::vector<RepoFileRow> get_or_scan_repo_files(const QueryLimits& limits);
+    Result<std::vector<RepoFileRow>> get_or_scan_repo_files(const QueryLimits& limits,
+                                                            int64_t deadline_ms,
+                                                            bool& out_truncated);
 
     Store* store_ = nullptr;
     std::string session_id_;
@@ -80,6 +90,7 @@ private:
     std::mutex cache_mu_;
     int64_t files_cached_at_ms_ = 0;
     size_t files_cached_limit_ = 0;
+    bool files_cached_truncated_ = false;
     std::vector<RepoFileRow> cached_files_;
     std::map<std::string, CachedSymbols> cached_symbols_;
 };

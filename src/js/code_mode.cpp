@@ -308,6 +308,16 @@ JSValue js_session_query(JSContext* ctx, JSValueConst /*this_val*/, int argc, JS
             if (ldoc) yyjson_doc_free(ldoc);
         }
     }
+    // Never let a single SQL query outlive the parent code_exec sandbox deadline.
+    if (st->deadline_ms > 0) {
+        int64_t rem = st->deadline_ms - unix_now_ms();
+        if (rem <= 0) {
+            return js_throw_error(ctx, "Code Mode execution timed out");
+        }
+        if (rem < lim.timeout_ms) {
+            lim.timeout_ms = static_cast<int>(rem);
+        }
+    }
 
     auto res = st->query_engine->execute_json(sql, params_json, lim);
     if (!res.ok()) {
