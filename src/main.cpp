@@ -1,6 +1,8 @@
 #include "core/agent_loop.hpp"
 #include "core/result.hpp"
+#include "core/json_compact.hpp"
 #include "hooks/hooks.hpp"
+#include "hooks/zero_ape.hpp"
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
 #include "llm/provider.hpp"
@@ -93,6 +95,7 @@ void print_usage() {
         "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
         "  proteus.com --chat [opts]                    Lightweight line-mode REPL (/compact, /status, plugins)\n"
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
+        "  proteus.com hook <inspect|verify|patch> ...  Inspect, verify, or mint zero-ape hook binaries\n"
         "  proteus.com models [provider]                List available models from a provider (/models)\n"
         "  proteus.com mcp <list|tools|resources|read-resource|prompts|call|dump-schemas> ...\n"
         "  proteus.com serve-mcp [serve-opts]           Run stdio MCP server exposing native tools\n"
@@ -1172,6 +1175,210 @@ int cmd_serve_mcp(int argc, char** argv) {
     return 0;
 }
 
+void print_hook_usage() {
+    std::fprintf(
+        stdout,
+        "Usage:\n"
+        "  proteus hook inspect <hook.com> [--json]\n"
+        "  proteus hook verify  <hook.com> [--zero <path>] [--require-zero] [--json]\n"
+        "  proteus hook patch   --base <template.com> --x86 <leaf.hex|bin> [--arm <leaf.hex|bin>]\n"
+        "                       [--rules <rules.json>] [--zero <path>] [--skip-zero] [--require-zero]\n"
+        "                       -o <out.com>\n");
+}
+
+void print_zero_ape_inspection_json(const proteus::ZeroApeInspection& info,
+                                    const proteus::ZeroApeVerifyResult* ver = nullptr) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "file", info.path.c_str());
+    yyjson_mut_obj_add_uint(doc, root, "bytes", info.total_bytes);
+    yyjson_mut_obj_add_str(doc, root, "name", info.hook_name.c_str());
+    yyjson_mut_obj_add_bool(doc, root, "rule_slots_synced", info.rule_slots_synced);
+    yyjson_mut_obj_add_uint(doc, root, "rule_slot_count", info.rule_slot_offsets.size());
+
+    auto add_leaf = [&](const char* key, const proteus::ZeroApeLeafInfo& l) {
+        if (!l.present) return;
+        yyjson_mut_val* o = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_uint(doc, o, "slot_offset", l.slot_offset);
+        yyjson_mut_obj_add_uint(doc, o, "code_offset", l.code_offset);
+        yyjson_mut_obj_add_uint(doc, o, "used_bytes", l.used_bytes);
+        yyjson_mut_obj_add_uint(doc, o, "capacity", l.capacity);
+        yyjson_mut_obj_add_str(doc, o, "sha256", l.sha256.c_str());
+        yyjson_mut_obj_add_val(doc, root, key, o);
+    };
+    add_leaf("x86_64", info.x86_64);
+    add_leaf("aarch64", info.aarch64);
+
+    yyjson_mut_val* rules_arr = yyjson_mut_arr(doc);
+    for (const auto& r : info.rules) {
+        yyjson_mut_val* ro = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_uint(doc, ro, "verdict", r.verdict);
+        yyjson_mut_obj_add_str(doc, ro, "action", r.action.c_str());
+        yyjson_mut_obj_add_str(doc, ro, "json", r.json.c_str());
+        yyjson_mut_arr_append(rules_arr, ro);
+    }
+    yyjson_mut_obj_add_val(doc, root, "rules", rules_arr);
+
+    if (ver) {
+        yyjson_mut_obj_add_bool(doc, root, "ok", true);
+        yyjson_mut_obj_add_bool(doc, root, "zero_cli_used", ver->zero_cli_used);
+        if (!ver->zero_cli_path.empty()) {
+            yyjson_mut_obj_add_str(doc, root, "zero_cli_path", ver->zero_cli_path.c_str());
+        }
+        yyjson_mut_obj_add_bool(doc, root, "x86_verified", ver->x86_verified);
+        yyjson_mut_obj_add_bool(doc, root, "arm64_verified", ver->arm64_verified);
+    }
+
+    char* raw = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, nullptr);
+    if (raw) {
+        std::fprintf(stdout, "%s\n", raw);
+        std::free(raw);
+    }
+    yyjson_mut_doc_free(doc);
+}
+
+int cmd_hook(int argc, char** argv) {
+    if (argc < 3 || std::strcmp(argv[2], "--help") == 0 || std::strcmp(argv[2], "-h") == 0) {
+        print_hook_usage();
+        return argc < 3 ? 2 : 0;
+    }
+    std::string sub = argv[2];
+    auto need = [&](int& i, const char* flag) -> std::string {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Missing value for %s\n", flag);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+
+    if (sub == "inspect") {
+        std::string path;
+        bool as_json = false;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--json") as_json = true;
+            else if (a == "--help" || a == "-h") { print_hook_usage(); return 0; }
+            else if (!a.empty() && a[0] != '-') path = a;
+            else { std::fprintf(stderr, "Unknown hook inspect option: %s\n", argv[i]); return 2; }
+        }
+        if (path.empty()) { print_hook_usage(); return 2; }
+        auto res = proteus::inspect_zero_ape(path);
+        if (!res.ok()) {
+            std::fprintf(stderr, "hook inspect failed: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        if (as_json) {
+            print_zero_ape_inspection_json(*res.value);
+            return 0;
+        }
+        const auto& info = *res.value;
+        std::fprintf(stdout, "zero-ape binary: %s (%zu bytes)\n", info.path.c_str(), info.total_bytes);
+        if (!info.hook_name.empty()) {
+            std::fprintf(stdout, "  Name:    %s\n", info.hook_name.c_str());
+        }
+        if (info.x86_64.present) {
+            std::fprintf(stdout, "  x86_64:  %zu/%zu bytes @ 0x%zx  sha256=%s\n",
+                         info.x86_64.used_bytes, info.x86_64.capacity, info.x86_64.code_offset,
+                         info.x86_64.sha256.c_str());
+        }
+        if (info.aarch64.present) {
+            std::fprintf(stdout, "  aarch64: %zu/%zu bytes @ 0x%zx  sha256=%s\n",
+                         info.aarch64.used_bytes, info.aarch64.capacity, info.aarch64.code_offset,
+                         info.aarch64.sha256.c_str());
+        }
+        std::fprintf(stdout, "  Rules:   %zu active (%zu slot(s), %s)\n",
+                     info.rules.size(), info.rule_slot_offsets.size(),
+                     info.rule_slots_synced ? "synced" : "MISMATCH");
+        for (const auto& r : info.rules) {
+            std::fprintf(stdout, "    [%u] %-8s %s\n",
+                         static_cast<unsigned>(r.verdict), r.action.c_str(), r.json.c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "verify") {
+        std::string path;
+        std::string zero_bin;
+        bool require_zero = false;
+        bool as_json = false;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--zero") zero_bin = need(i, "--zero");
+            else if (a == "--require-zero") require_zero = true;
+            else if (a == "--json") as_json = true;
+            else if (a == "--help" || a == "-h") { print_hook_usage(); return 0; }
+            else if (!a.empty() && a[0] != '-') path = a;
+            else { std::fprintf(stderr, "Unknown hook verify option: %s\n", argv[i]); return 2; }
+        }
+        if (path.empty()) { print_hook_usage(); return 2; }
+        auto res = proteus::verify_zero_ape(path, zero_bin, require_zero);
+        if (!res.ok()) {
+            std::fprintf(stderr, "hook verify FAILED: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        if (as_json) {
+            print_zero_ape_inspection_json(res.value->inspection, &(*res.value));
+            return 0;
+        }
+        const auto& v = *res.value;
+        if (v.inspection.x86_64.present) {
+            std::fprintf(stdout, "PASS [x86_64]:  %zu/%zu bytes @ 0x%zx (%s)\n",
+                         v.inspection.x86_64.used_bytes, v.inspection.x86_64.capacity,
+                         v.inspection.x86_64.code_offset,
+                         v.x86_verified ? "zero verify-leaf OK" : "structural OK");
+        }
+        if (v.inspection.aarch64.present) {
+            std::fprintf(stdout, "PASS [aarch64]: %zu/%zu bytes @ 0x%zx (%s)\n",
+                         v.inspection.aarch64.used_bytes, v.inspection.aarch64.capacity,
+                         v.inspection.aarch64.code_offset,
+                         v.arm64_verified ? "zero verify-leaf OK" : "structural OK");
+        }
+        std::fprintf(stdout, "PASS [rules]:   %zu synchronized rule slot(s)\n",
+                     v.inspection.rule_slot_offsets.size());
+        return 0;
+    }
+
+    if (sub == "patch") {
+        proteus::ZeroApePatchOptions opts;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--base") opts.base_ape_path = need(i, "--base");
+            else if (a == "--x86") opts.x86_leaf_path = need(i, "--x86");
+            else if (a == "--arm") opts.arm_leaf_path = need(i, "--arm");
+            else if (a == "--rules") opts.rules_json_path = need(i, "--rules");
+            else if (a == "--zero") opts.zero_bin = need(i, "--zero");
+            else if (a == "--skip-zero") opts.skip_zero = true;
+            else if (a == "--require-zero") opts.require_zero = true;
+            else if (a == "-o" || a == "--output") opts.output_path = need(i, "-o");
+            else if (a == "--help" || a == "-h") { print_hook_usage(); return 0; }
+            else { std::fprintf(stderr, "Unknown hook patch option: %s\n", argv[i]); return 2; }
+        }
+        auto res = proteus::patch_zero_ape(opts);
+        if (!res.ok()) {
+            std::fprintf(stderr, "hook patch FAILED: %s\n", res.error->message.c_str());
+            return 1;
+        }
+        std::fprintf(stdout,
+                     "Minted zero-ape hook: %s (%zu bytes)\n"
+                     "  x86_64:   %zu bytes (sha256=%s)\n"
+                     "  aarch64:  %zu bytes%s\n"
+                     "  Rules:    %zu slot(s) patched\n"
+                     "  Verifier: %s (compiler=none)\n",
+                     res.value->output_path.c_str(), res.value->total_bytes,
+                     res.value->x86_bytes, res.value->x86_sha256.c_str(),
+                     res.value->arm64_bytes,
+                     res.value->arm64_sha256.empty() ? "" : (" (sha256=" + res.value->arm64_sha256 + ")").c_str(),
+                     res.value->rule_slots_patched,
+                     res.value->zero_verified ? "zero verify-leaf PASSED" : "structural only");
+        return 0;
+    }
+
+    std::fprintf(stderr, "Unknown hook subcommand: %s\n", sub.c_str());
+    print_hook_usage();
+    return 2;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1182,6 +1389,10 @@ int main(int argc, char** argv) {
     // Dedicated fast path for `proteus.com serve-mcp ...` (zero LLM API key required).
     if (argc >= 2 && std::strcmp(argv[1], "serve-mcp") == 0) {
         return cmd_serve_mcp(argc, argv);
+    }
+    // Dedicated fast path for `proteus.com hook <inspect|verify|patch> ...`.
+    if (argc >= 2 && std::strcmp(argv[1], "hook") == 0) {
+        return cmd_hook(argc, argv);
     }
 
     bool show_info = false;

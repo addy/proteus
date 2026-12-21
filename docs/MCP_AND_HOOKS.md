@@ -106,13 +106,32 @@ Plugins can:
 - Register custom tools (available to both LLM tool calls and Code Mode).
 - Register custom slash commands and status-bar/sidebar slots.
 
-### 2. External Shell JSON Hooks (`hooks.json`)
+### 2. External JSON Hooks (`hooks.json`)
 
 External hooks receive event JSON on `stdin` and return JSON decisions on `stdout`. Exit code `2` blocks the action using `stderr` as the reason.
 
 - Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
 - Supports `"timeoutMs"` and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing).
+- **Shell-free direct execution (`posix_spawnp`):**
+  - Provide `"args": [...]` or `"direct": true` (or `"shell": false`) to execute `"command"` directly without `/bin/sh -c` or `powershell.exe` (eliminates ~250 ms PowerShell startup overhead on Windows and avoids shell interpolation).
+  - Even without `"args"` or `"direct"`, any `"command"` without shell metacharacters that resolves to a `/zip/...` path, an executable regular file (POSIX), or a native `.exe`/`.com`/PE executable (Windows) automatically uses direct execution; interpreter scripts (such as `.ps1`, `.bat`, `.cmd`, or non-executable files) stay on the shell path unless `"direct": true` or `"args"` is specified. Set `"shell": true` (or `"direct": false`) to force shell execution (cannot be combined with `"args"`).
+- **Bundled `/zip/hooks/` binaries:** Pack standalone hook binaries (such as `zero-ape` `.com` hooks) with `proteus pack --add-hook my-hook.com --add-hook hooks.json -o out.com` and reference `"/zip/hooks/my-hook.com"` in `hooks.json`. Proteus materializes `/zip/` hook binaries once per `HookEngine` instance into a private, randomly named `0700` directory (`proteus_hooks_<id>` under `TMPDIR`/`TEMP`/`TMP`) as `<sha256-12>-<basename>` (with `.exe` suffix for APEs on Windows) and removes the files and directory on shutdown.
 - Load extra files explicitly with `--hooks-config <path>` (repeatable).
+
+### 3. Native `zero-ape` Hook Tooling (`proteus hook`)
+
+Proteus includes native support for inspecting, verifying, and compiler-free minting of [`zero-ape`](https://github.com/vercel-labs/zerolang) universal hook binaries (embedding `ZAPEx86_V2`, `ZAPEarm_V2`, and `ZAPErul_SLOT_V1` slots with explicit leaf lengths and trap-verified slack):
+
+```sh
+proteus hook inspect ./my-hook.com [--json]
+proteus hook verify  ./my-hook.com [--zero <path>] [--require-zero] [--json]
+proteus hook patch   --base ./template.com --x86 ./leaf_x86.hex --arm ./leaf_arm64.hex \
+                     --rules ./rules.json -o ./custom-hook.com
+```
+
+- `inspect` reports slot offsets, active leaf sizes, SHA-256 digests, and rule-table entries.
+- `verify` validates slot alignment and rule-table sync across fat arch images and runs `zero verify-leaf` on both extracted machine-code leaves when `zero` is installed (fail-closed with `--require-zero`).
+- `patch` parses Zerolang `.hex` (or raw `.bin`) leaves natively, verifies them with `zero` when present (unless `--skip-zero`), splices both arch slots and verdict rules atomically, and emits a standalone 6-OS × 2-arch hook binary with no C compiler or linker.
 
 ## Skills (`SKILL.md`)
 

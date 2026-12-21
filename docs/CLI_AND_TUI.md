@@ -18,6 +18,7 @@
 | `proteus auth <copilot\|server>` | Run interactive authentication (or `auth logout <copilot\|server>`) |
 | `proteus mcp <subcmd>` | Manage MCP servers: `list`, `tools`, `resources`, `read-resource`, `prompts`, `call` |
 | `proteus serve-mcp [opts]` | Run Proteus in-process as a stdio JSON-RPC 2.0 MCP server (no LLM API key required) |
+| `proteus hook <inspect\|verify\|patch> ...` | Inspect, verify (`zero verify-leaf`), or compiler-free mint `zero-ape` hook binaries |
 | `proteus pack [pack-opts] -o <out.com>` | Mint a customized standalone APE binary (see [Configuration](CONFIGURATION.md#custom-binaries-with-proteus-pack)) |
 
 > **macOS note:** When running the raw `.com` file directly under `zsh`, invoke `sh ./proteus.com --info` (or install the cached Mach-O loader via `make install`).

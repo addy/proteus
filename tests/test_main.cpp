@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
+#include "hooks/zero_ape.hpp"
 #include "js/code_mode.hpp"
 #include "js/ts_stripper.hpp"
 #include "llm/provider.hpp"
@@ -7148,11 +7149,394 @@ void test_code_mode_promoted_tools() {
     }
 }
 
+// --- 42. Direct-Exec External Hooks (args / auto-detect / /zip/ materialization) ---
+
+int run_mock_direct_hook(int argc, char** argv) {
+    std::string stdin_data;
+    char buf[1024];
+    ssize_t n = 0;
+    while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
+        stdin_data.append(buf, static_cast<size_t>(n));
+    }
+    std::string tag = (argc >= 3) ? argv[2] : "default";
+    if (stdin_data.find(".env") != std::string::npos) {
+        std::fprintf(stdout, "{\"decision\":\"deny\",\"reason\":\"direct-hook:%s\"}\n", tag.c_str());
+    }
+    return 0;
+}
+
+void test_direct_exec_and_zip_hooks() {
+    std::string ws = make_temp_dir("proteus_direct_hook");
+    EXPECT_TRUE(!ws.empty());
+
+    // 1. hooks.json with explicit "args": bypasses shell (no $VAR or ; interpretation!)
+    {
+        std::string hj = ws + "/hooks.json";
+        // Pass a literal argument containing shell metacharacters ($HOME;echo bad) to prove
+        // direct posix_spawnp does not invoke /bin/sh or powershell.exe.
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_val* hooks_obj = yyjson_mut_obj(doc);
+        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        yyjson_mut_val* ent = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, ent, "matcher", "read|shell");
+        yyjson_mut_obj_add_str(doc, ent, "command", g_self_exe.c_str());
+        yyjson_mut_val* args_arr = yyjson_mut_arr(doc);
+        yyjson_mut_arr_add_str(doc, args_arr, "--mock-direct-hook");
+        yyjson_mut_arr_add_str(doc, args_arr, "$NO_SHELL;ok");
+        yyjson_mut_obj_add_val(doc, ent, "args", args_arr);
+        yyjson_mut_obj_add_bool(doc, ent, "failClosed", true);
+        yyjson_mut_arr_append(arr, ent);
+        yyjson_mut_obj_add_val(doc, hooks_obj, "PreToolUse", arr);
+        yyjson_mut_obj_add_val(doc, root, "hooks", hooks_obj);
+        char* raw = yyjson_mut_write(doc, 0, nullptr);
+        EXPECT_TRUE(raw != nullptr);
+        write_file_str(hj, raw);
+        std::free(raw);
+        yyjson_mut_doc_free(doc);
+
+        proteus::HookEngine hooks;
+        EXPECT_TRUE(hooks.load_hooks_json_explicit(hj).ok());
+        EXPECT_EQ(hooks.shell_hook_count(), static_cast<size_t>(1));
+
+        auto denied = hooks.fire(proteus::HookEvent::PreToolUse,
+                                 R"({"tool":"read","input":{"path":"/app/.env"}})", "read");
+        EXPECT_EQ(denied.action, proteus::HookAction::Deny);
+        EXPECT_EQ(denied.reason, std::string("direct-hook:$NO_SHELL;ok"));
+
+        auto allowed = hooks.fire(proteus::HookEvent::PreToolUse,
+                                  R"({"tool":"read","input":{"path":"README.md"}})", "read");
+        EXPECT_TRUE(allowed.action != proteus::HookAction::Deny);
+    }
+
+    // 2. Auto direct-exec for a standalone executable file path (no "args" or "direct" needed)
+    {
+        std::string script_path = ws + "/auto_guard.sh";
+        write_file_str(script_path,
+                       "#!/bin/sh\n"
+                       "body=$(cat)\n"
+                       "case \"$body\" in\n"
+                       "  *rm\\ -rf*) printf '{\"decision\":\"deny\",\"reason\":\"auto-direct-rm\"}\\n' ;;\n"
+                       "esac\n");
+        EXPECT_EQ(chmod(script_path.c_str(), 0700), 0);
+
+        proteus::HookEngine hooks;
+        // Set a broken shell to prove auto direct-exec skips the shell completely!
+        hooks.set_shell("/nonexistent/broken-shell-must-not-run");
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = script_path;
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto denied = hooks.fire(proteus::HookEvent::PreToolUse,
+                                 R"({"tool":"shell","input":{"command":"rm -rf /tmp/x"}})", "shell");
+        EXPECT_EQ(denied.action, proteus::HookAction::Deny);
+        EXPECT_EQ(denied.reason, std::string("auto-direct-rm"));
+    }
+
+    // 3. Explicit "shell": true forces shell path even for an existing file path
+    {
+        std::string script_path = ws + "/force_shell.sh";
+        write_file_str(script_path, "#!/bin/sh\nexit 0\n");
+        EXPECT_EQ(chmod(script_path.c_str(), 0700), 0);
+
+        proteus::HookEngine hooks;
+        hooks.set_shell("/nonexistent/broken-shell-expected");
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = script_path;
+        spec.exec_mode = proteus::HookExecMode::Shell;
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
+        EXPECT_EQ(res.action, proteus::HookAction::Deny);
+        EXPECT_TRUE(res.reason.find("spawn failed") != std::string::npos);
+    }
+
+    // 4. Missing /zip/ hook fails closed with clear materialize error
+    {
+        proteus::HookEngine hooks;
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = "/zip/hooks/missing-zero-hook.com";
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
+        EXPECT_EQ(res.action, proteus::HookAction::Deny);
+        EXPECT_TRUE(res.reason.find("materialize failed") != std::string::npos);
+    }
+
+    // 5. Reject non-string args entries and args + shell:true / direct:false conflicts
+    {
+        std::string bad_args = ws + "/bad_args.json";
+        write_file_str(bad_args, R"JSON({
+            "hooks": {
+                "PreToolUse": [
+                    { "command": "/bin/echo", "args": ["--ok", 5] }
+                ]
+            }
+        })JSON");
+        proteus::HookEngine h1;
+        auto s1 = h1.load_hooks_json_explicit(bad_args);
+        EXPECT_TRUE(!s1.ok());
+        EXPECT_EQ(h1.shell_hook_count(), static_cast<size_t>(0));
+
+        std::string conflict_args = ws + "/conflict_args.json";
+        write_file_str(conflict_args, R"JSON({
+            "hooks": {
+                "PreToolUse": [
+                    { "command": "/bin/echo", "args": ["hi"], "shell": true }
+                ]
+            }
+        })JSON");
+        proteus::HookEngine h2;
+        auto s2 = h2.load_hooks_json_explicit(conflict_args);
+        EXPECT_TRUE(!s2.ok());
+        EXPECT_EQ(h2.shell_hook_count(), static_cast<size_t>(0));
+    }
+
+    // 6. Non-executable regular file stays on shell path in Auto mode (does not bypass interpreter)
+    {
+        std::string nonexec_script = ws + "/nonexec_guard.ps1";
+        write_file_str(nonexec_script, "echo hi\n");
+        EXPECT_EQ(chmod(nonexec_script.c_str(), 0600), 0);
+
+        proteus::HookEngine hooks;
+        hooks.set_shell("/nonexistent/shell-proves-auto-used-shell");
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = nonexec_script;
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
+        EXPECT_EQ(res.action, proteus::HookAction::Deny);
+        EXPECT_TRUE(res.reason.find("spawn failed") != std::string::npos);
+    }
+}
+
+// --- 41. Native zero-ape Inspect, Verify & Compiler-Free Patch ---
+
+void test_zero_ape_inspect_verify_and_patch() {
+    std::string ws = make_temp_dir("proteus_zero_ape");
+    EXPECT_TRUE(!ws.empty());
+
+    // 1. Hex parser checks (valid + offset mismatch + bad digit)
+    auto ok_hex = proteus::parse_zerolang_hex(
+        "0000: 31 c0 ; xor eax, eax\n"
+        "0002: c3    # ret\n");
+    EXPECT_TRUE(ok_hex.ok());
+    EXPECT_EQ(ok_hex.value->size(), static_cast<size_t>(3));
+    EXPECT_EQ((*ok_hex.value)[0], static_cast<uint8_t>(0x31));
+    EXPECT_EQ((*ok_hex.value)[2], static_cast<uint8_t>(0xC3));
+
+    auto bad_ofs = proteus::parse_zerolang_hex("0000: 31 c0\n0005: c3\n");
+    EXPECT_TRUE(!bad_ofs.ok());
+    auto bad_odd = proteus::parse_zerolang_hex("0000: 31 c\n");
+    EXPECT_TRUE(!bad_odd.ok());
+
+    // 2. Build a synthetic fat zero-ape image with V2 headers (12B magic + u16 cap + u16 used_len)
+    std::string tpl;
+    tpl.append("MZ_FAKE_FAT_APE_PREFIX_000000000");
+    // x86_64 slot: 12B magic + u16 cap(128) + u16 used(3) + 128B (0x31, 0xc0, 0xc3 + 0xCC padding)
+    const char x86_hdr[16] = {'Z','A','P','E','x','8','6','_','V','2','\0','\0',
+                              static_cast<char>(128), 0, 3, 0};
+    tpl.append(x86_hdr, 16);
+    tpl.push_back(static_cast<char>(0x31));
+    tpl.push_back(static_cast<char>(0xC0));
+    tpl.push_back(static_cast<char>(0xC3));
+    tpl.append(125, static_cast<char>(0xCC));
+    // rule slot 1 (x86_64 copy): 2112B
+    std::string rul_slot(2112, '\0');
+    std::memcpy(rul_slot.data(), "ZAPErul_SLOT_V1", 16);
+    std::memcpy(rul_slot.data() + 16, "tpl-guard 0.1.0\n", 16);
+    tpl.append(rul_slot);
+    // aarch64 slot: 12B magic + u16 cap(256) + u16 used(8) + 256B (movz x0,#0; ret + brk#0 padding)
+    const char arm_hdr[16] = {'Z','A','P','E','a','r','m','_','V','2','\0','\0',
+                              0, 1, 8, 0};
+    tpl.append(arm_hdr, 16);
+    const uint8_t arm_init[8] = {0x00, 0x00, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6};
+    tpl.append(reinterpret_cast<const char*>(arm_init), 8);
+    const uint8_t arm_trap[4] = {0x00, 0x00, 0x20, 0xD4};
+    for (int i = 0; i < 62; ++i) tpl.append(reinterpret_cast<const char*>(arm_trap), 4);
+    // rule slot 2 (aarch64 copy)
+    tpl.append(rul_slot);
+
+    std::string tpl_path = ws + "/template.com";
+    write_file_str(tpl_path, tpl);
+
+    auto ins1 = proteus::inspect_zero_ape(tpl_path);
+    EXPECT_TRUE(ins1.ok());
+    EXPECT_TRUE(ins1.value->x86_64.present && ins1.value->x86_64.used_bytes == 3);
+    EXPECT_TRUE(ins1.value->aarch64.present && ins1.value->aarch64.used_bytes == 8);
+    EXPECT_EQ(ins1.value->rule_slot_offsets.size(), static_cast<size_t>(2));
+    EXPECT_TRUE(ins1.value->rule_slots_synced);
+    EXPECT_EQ(ins1.value->hook_name, std::string("tpl-guard 0.1.0"));
+
+    // 3. Patch with new x86_64 + aarch64 .hex leaves and custom rules.json
+    std::string x86_hex = ws + "/new_x86.hex";
+    std::string arm_hex = ws + "/new_arm.hex";
+    std::string rules_p = ws + "/rules.json";
+    std::string out_ape = ws + "/patched.com";
+    write_file_str(x86_hex, "0000: b8 01 00 00 00 ; mov eax, 1\n0005: c3 ; ret\n");
+    write_file_str(arm_hex, "0000: 20 00 80 d2 ; movz x0, #1\n0004: c0 03 5f d6 ; ret\n");
+    write_file_str(rules_p, R"JSON({
+        "name": "custom-secrets 1.0.0",
+        "rules": {
+            "1": { "action": "deny", "reason": "blocked test secret" }
+        }
+    })JSON");
+
+    proteus::ZeroApePatchOptions popts;
+    popts.base_ape_path = tpl_path;
+    popts.x86_leaf_path = x86_hex;
+    popts.arm_leaf_path = arm_hex;
+    popts.rules_json_path = rules_p;
+    popts.output_path = out_ape;
+    popts.skip_zero = true;  // deterministic unit test even without `zero` CLI installed
+
+    auto pres = proteus::patch_zero_ape(popts);
+    EXPECT_TRUE(pres.ok());
+    EXPECT_EQ(pres.value->x86_bytes, static_cast<size_t>(6));
+    EXPECT_EQ(pres.value->arm64_bytes, static_cast<size_t>(8));
+    EXPECT_EQ(pres.value->rule_slots_patched, static_cast<size_t>(2));
+
+    auto ins2 = proteus::inspect_zero_ape(out_ape);
+    EXPECT_TRUE(ins2.ok());
+    EXPECT_EQ(ins2.value->x86_64.used_bytes, static_cast<size_t>(6));
+    EXPECT_EQ(ins2.value->aarch64.used_bytes, static_cast<size_t>(8));
+    EXPECT_TRUE(ins2.value->rule_slots_synced);
+    EXPECT_EQ(ins2.value->hook_name, std::string("custom-secrets 1.0.0"));
+    EXPECT_EQ(ins2.value->rules.size(), static_cast<size_t>(1));
+    EXPECT_EQ(ins2.value->rules[0].action, std::string("deny"));
+    EXPECT_TRUE(ins2.value->rules[0].json.find("blocked test secret") != std::string::npos);
+
+    // 4. Desynchronizing one rule slot causes verify_zero_ape to reject
+    auto raw_out = proteus::OverlayFS::read_raw_file(out_ape);
+    EXPECT_TRUE(raw_out.ok());
+    std::string bad_ape = *raw_out.value;
+    bad_ape[ins2.value->rule_slot_offsets[1] + 16] = 'X';
+    std::string bad_path = ws + "/desync.com";
+    write_file_str(bad_path, bad_ape);
+    auto vbad = proteus::verify_zero_ape(bad_path, "", false);
+    EXPECT_TRUE(!vbad.ok());
+    EXPECT_TRUE(vbad.error->message.find("mismatch") != std::string::npos);
+
+    // 5. Reject conflicting skip_zero + require_zero, empty .bin leaves, malformed rules,
+    //    missing explicit --zero, non-JSON verifier, duplicate markers, and missing rule slot
+    {
+        proteus::ZeroApePatchOptions conflict = popts;
+        conflict.skip_zero = true;
+        conflict.require_zero = true;
+        EXPECT_TRUE(!proteus::patch_zero_ape(conflict).ok());
+
+        std::string empty_bin = ws + "/empty.bin";
+        write_file_str(empty_bin, "");
+        proteus::ZeroApePatchOptions ex = popts;
+        ex.x86_leaf_path = empty_bin;
+        EXPECT_TRUE(!proteus::patch_zero_ape(ex).ok());
+
+        proteus::ZeroApePatchOptions ea = popts;
+        ea.arm_leaf_path = empty_bin;
+        EXPECT_TRUE(!proteus::patch_zero_ape(ea).ok());
+
+        for (const char* bad_rules_json : {
+                 R"({"rules":{"":{"action":"deny"}}})",
+                 R"({"rules":{" 1":{"action":"deny"}}})",
+                 R"({"rules":{"+1":{"action":"deny"}}})",
+                 R"({"rules":{"16":{"action":"deny"}}})",
+                 R"({"rules":{"abc":{"action":"deny"}}})",
+                 R"({"rules":{"1":"not-an-object"}})",
+             }) {
+            std::string br = ws + "/bad_rules.json";
+            write_file_str(br, bad_rules_json);
+            proteus::ZeroApePatchOptions rp = popts;
+            rp.rules_json_path = br;
+            rp.output_path = ws + "/should_not_exist.com";
+            EXPECT_TRUE(!proteus::patch_zero_ape(rp).ok());
+        }
+
+        // Explicit missing --zero must error even when require_zero == false
+        auto v_missing_zero = proteus::verify_zero_ape(out_ape, ws + "/does-not-exist-zero", false);
+        EXPECT_TRUE(!v_missing_zero.ok());
+
+        // Verifier exiting 0 without valid JSON {"ok": true} must be rejected
+        std::string fake_zero = ws + "/fake_zero.sh";
+        write_file_str(fake_zero, "#!/bin/sh\nexit 0\n");
+        EXPECT_EQ(chmod(fake_zero.c_str(), 0700), 0);
+        auto v_fake = proteus::verify_zero_ape(out_ape, fake_zero, true);
+        EXPECT_TRUE(!v_fake.ok());
+        EXPECT_TRUE(v_fake.error->message.find("invalid JSON") != std::string::npos);
+
+        // Duplicate x86 slot marker must be rejected by inspect & verify
+        std::string dup_ape = tpl + std::string(x86_hdr, 16) + std::string(128, static_cast<char>(0xCC));
+        std::string dup_path = ws + "/dup.com";
+        write_file_str(dup_path, dup_ape);
+        EXPECT_TRUE(!proteus::inspect_zero_ape(dup_path).ok());
+
+        // Leaf ending in 0xCC byte preserves exact used_len (not truncated by trap stripping)
+        std::string cc_hex = ws + "/ends_cc.hex";
+        std::string cc_out = ws + "/ends_cc.com";
+        write_file_str(cc_hex, "0000: b0 cc ; mov al, 0xcc\n");
+        proteus::ZeroApePatchOptions p_cc = popts;
+        p_cc.x86_leaf_path = cc_hex;
+        p_cc.output_path = cc_out;
+        EXPECT_TRUE(proteus::patch_zero_ape(p_cc).ok());
+        auto ins_cc = proteus::inspect_zero_ape(cc_out);
+        EXPECT_TRUE(ins_cc.ok());
+        EXPECT_EQ(ins_cc.value->x86_64.used_bytes, static_cast<size_t>(2));
+        EXPECT_EQ(ins_cc.value->x86_64.code[1], static_cast<uint8_t>(0xCC));
+
+        // Corrupting slack bytes past used_len must be rejected
+        auto raw_cc = proteus::OverlayFS::read_raw_file(cc_out);
+        EXPECT_TRUE(raw_cc.ok());
+        std::string bad_slack = *raw_cc.value;
+        bad_slack[ins_cc.value->x86_64.code_offset + 10] = static_cast<char>(0x90);
+        std::string bad_slack_path = ws + "/bad_slack.com";
+        write_file_str(bad_slack_path, bad_slack);
+        EXPECT_TRUE(!proteus::inspect_zero_ape(bad_slack_path).ok());
+
+        // POSIX filename containing literal backslash writes sibling temp file in parent dir
+        if (!proteus::process_is_windows_host()) {
+            std::string bs_out = ws + "/release\\hook.com";
+            proteus::ZeroApePatchOptions p_bs = popts;
+            p_bs.output_path = bs_out;
+            EXPECT_TRUE(proteus::patch_zero_ape(p_bs).ok());
+            EXPECT_TRUE(proteus::inspect_zero_ape(bs_out).ok());
+        }
+
+        // Fat APE missing one of its two rule table slots must be rejected by verify & patch
+        std::string one_rul = *raw_out.value;
+        one_rul[ins2.value->rule_slot_offsets[1]] = 'X';  // corrupt second magic
+        std::string one_rul_path = ws + "/one_rul.com";
+        write_file_str(one_rul_path, one_rul);
+        auto v_one = proteus::verify_zero_ape(one_rul_path, "", false);
+        EXPECT_TRUE(!v_one.ok());
+        EXPECT_TRUE(v_one.error->message.find("count mismatch") != std::string::npos);
+
+        proteus::ZeroApePatchOptions p_one = popts;
+        p_one.base_ape_path = one_rul_path;
+        p_one.output_path = ws + "/one_rul_out.com";
+        EXPECT_TRUE(!proteus::patch_zero_ape(p_one).ok());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mock-mcp-stdio") == 0) {
         return run_mock_mcp_stdio_server();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--mock-direct-hook") == 0) {
+        return run_mock_direct_hook(argc, argv);
     }
 
     auto plat = proteus::get_platform_info();
@@ -7205,6 +7589,8 @@ int main(int argc, char** argv) {
     run_test("mcp_server_stdio", test_mcp_server_stdio);
     run_test("windows_process_wait_and_gash_script", test_windows_process_wait_and_gash_script);
     run_test("code_mode_promoted_tools", test_code_mode_promoted_tools);
+    run_test("direct_exec_and_zip_hooks", test_direct_exec_and_zip_hooks);
+    run_test("zero_ape_inspect_verify_and_patch", test_zero_ape_inspect_verify_and_patch);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
