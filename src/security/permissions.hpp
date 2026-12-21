@@ -141,10 +141,16 @@ public:
 
     // Pure rule evaluation (without prompting user): Deny > Allow > Ask.
     PermissionEffect evaluate(const PermissionRequest& req) const;
-    PermissionEffect evaluate_with_meta(const PermissionRequest& req, bool* locked_ask_out) const;
+    PermissionEffect evaluate_with_meta(const PermissionRequest& req,
+                                        bool* locked_ask_out,
+                                        bool* explicit_ask_out = nullptr) const;
 
     // Full check including yolo, interactive prompt (if Ask), and persistent/session rule recording.
     PermissionDecision check(const PermissionRequest& req);
+
+    // Prompts for approval when a PreToolUse hook forces Ask.
+    // Respects ask_cb_ and fails closed when non_interactive_ && !ask_cb_.
+    ApprovalResult prompt_for_ask(const PermissionRequest& req) const;
 
     // Default interactive terminal prompt handler.
     static ApprovalResult default_cli_prompt(const PermissionRequest& req);

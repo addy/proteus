@@ -4,6 +4,7 @@
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
+#include "js/promoted_tools.hpp"
 #include "llm/provider.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
@@ -130,6 +131,8 @@ public:
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
     const std::vector<OverlayFile>& loaded_instructions() const { return loaded_instructions_; }
+    const PromotedToolRegistry& promoted_tools() const { return promoted_tools_; }
+    PromotedToolRegistry& promoted_tools() { return promoted_tools_; }
     BackgroundTracker* bg_tracker() const { return bg_tracker_; }
     std::vector<PlanStep> steps() const;
     void set_steps(std::vector<PlanStep> steps);
@@ -165,6 +168,14 @@ public:
 private:
     CompletionRequest make_base_completion_request() const;
     std::vector<ToolSpec> collect_tools() const;
+    std::set<std::string> reserved_tool_names() const;
+    Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
+                                                  const std::string& session_id,
+                                                  const std::string& parent_call_id);
+    Status delete_promoted_tool_governed(const std::string& name,
+                                         const std::string& scope_str,
+                                         const std::string& session_id,
+                                         const std::string& parent_call_id);
     std::string build_effective_system_prompt() const;
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);
@@ -197,6 +208,7 @@ private:
     std::function<void(const std::vector<PlanStep>&)> active_steps_cb_;
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;
+    PromotedToolRegistry promoted_tools_;
     int total_requests_ = 0;
     int turns_since_last_fold_ = 0;
     int64_t last_request_sec_ = 0;

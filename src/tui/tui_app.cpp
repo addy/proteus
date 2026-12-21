@@ -1918,6 +1918,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/steps",    "built-in", "Toggle or clear the above-the-prompt live step checklist (Ctrl+G)"},
         {"/expand",   "built-in", "Expand/collapse all tool & reasoning rows (Ctrl+O)"},
         {"/skills",   "built-in", "List discovered skills across /zip/, user, project"},
+        {"/promoted", "built-in", "List promoted Code Mode micro-tools (session/project/user/zip)"},
         {"/hooks",    "built-in", "List active JS/TS plugins and shell hooks"},
         {"/mcp",      "built-in", "Manage MCP servers (/mcp, /mcp auth <name>, /mcp reconnect)"},
         {"/clear",    "built-in", "Clear visible transcript view"},
@@ -2347,6 +2348,24 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         std::string msg = "Discovered " + std::to_string(skills.size()) + " skill(s):";
         for (const auto& s : skills) {
             msg += "\n  [" + std::string(layer_name(s.layer)) + "] " + s.name + " — " + s.description;
+        }
+        add_notice(std::move(msg));
+        return;
+    }
+    if (name == "/promoted") {
+        if (!ctx_.agent) {
+            add_notice("Promoted tools unavailable (no active agent session).");
+            return;
+        }
+        auto tools = ctx_.agent->promoted_tools().list();
+        std::string msg = "Promoted " + std::to_string(tools.size()) + " micro-tool(s):";
+        for (const auto& pt : tools) {
+            std::string scope = pt.file_path.empty() ? "session" : std::string(layer_name(pt.layer));
+            std::string sha_short = pt.source_sha256.size() > 12
+                                        ? pt.source_sha256.substr(0, 12)
+                                        : pt.source_sha256;
+            msg += "\n  [" + scope + " v" + std::to_string(pt.version) + " " + pt.expose +
+                   "] " + pt.name + " (sha256:" + sha_short + ") — " + pt.description;
         }
         add_notice(std::move(msg));
         return;

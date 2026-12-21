@@ -80,7 +80,8 @@ proteus/
 │   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback
 │   ├── js/
 │   │   ├── ts_stripper.cpp/hpp # Newline-preserving TypeScript type stripper
-│   │   └── code_mode.cpp/hpp   # Ephemeral QuickJS-NG sandbox, tool_search, tools.*/mcp.*/session.state
+│   │   ├── promoted_tools.cpp/hpp # Persistent TS/JS micro-tool registry, validation & overlay loader
+│   │   └── code_mode.cpp/hpp   # Ephemeral QuickJS-NG sandbox, tool_search, tools.*/mcp.*/session.*
 │   ├── hooks/hooks.cpp/hpp     # In-process QuickJS-NG plugin runtime + external hooks.json runner
 │   ├── store/
 │   │   ├── store.cpp/hpp       # SQLite3 sessions, messages, audit log, KV, OAuth tokens, saved rules
