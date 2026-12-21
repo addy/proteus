@@ -582,7 +582,8 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     spill_dir_ = get_temp_root() + "/proteus-spill-" + session_id_ + "-" + session_tag_;
 
     if (overlay_) {
-        (void)promoted_tools_.reload(*overlay_, store_, session_id_, reserved_tool_names());
+        (void)promoted_tools_.reload(*overlay_, store_, session_id_, reserved_tool_names(),
+                                     cfg_.workspace_dir);
     }
 
     if (cfg_.enable_instructions && overlay_) {
@@ -1065,7 +1066,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
         if (force_ask && !permissions_->yolo() &&
             decision_label != "allow_once" && decision_label != "allow_session" &&
             decision_label != "allow_always") {
-            ApprovalResult ans = PermissionEngine::default_cli_prompt(preq);
+            ApprovalResult ans = permissions_->prompt_for_ask(preq);
             if (ans.choice == UserApproval::Deny) {
                 std::string msg = "Permission denied (hook ask): " +
                                   (force_ask_reason.empty() ? ans.feedback : force_ask_reason);
@@ -1140,6 +1141,8 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
         }
     };
 
+    bool force_ask = false;
+    std::string force_ask_reason;
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", args_json,
                                                 "", false, parent_call_id, cfg_.workspace_dir);
@@ -1148,6 +1151,10 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
             std::string msg = "Blocked by PreToolUse hook: " + ho.reason;
             log_audit("deny", msg, true);
             return Status::Err(msg);
+        }
+        if (ho.action == HookAction::Ask) {
+            force_ask = true;
+            force_ask_reason = ho.reason;
         }
     }
 
@@ -1163,6 +1170,18 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
             std::string msg = "Permission denied: " + dec.reason;
             log_audit(decision_label, msg, true);
             return Status::Err(msg);
+        }
+        if (force_ask && !permissions_->yolo() &&
+            decision_label != "allow_once" && decision_label != "allow_session" &&
+            decision_label != "allow_always") {
+            ApprovalResult ans = permissions_->prompt_for_ask(preq);
+            if (ans.choice == UserApproval::Deny) {
+                std::string msg = "Permission denied (hook ask): " +
+                                  (force_ask_reason.empty() ? ans.feedback : force_ask_reason);
+                log_audit("deny", msg, true);
+                return Status::Err(msg);
+            }
+            decision_label = "allow_once";
         }
     }
 
@@ -1755,30 +1774,36 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
             PermissionRequest bare_req{tool_name, target,
                                        "Execute promoted micro-tool " + tool_name, effective_args};
             bool locked_ask = false;
+            bool bare_locked_ask = false;
             PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
-            PermissionEffect bare_eff = permissions_->evaluate(bare_req);
-            if (eff == PermissionEffect::Deny || bare_eff == PermissionEffect::Deny) {
-                std::string msg = "Permission denied: blocked by rule for promoted:" + tool_name;
+            PermissionEffect bare_eff = permissions_->evaluate_with_meta(bare_req, &bare_locked_ask);
+            auto log_promoted_deny = [&](const std::string& label, const std::string& msg) {
                 if (store_ && store_->is_open() && !session_id_.empty()) {
                     ToolAuditRecord aud;
                     aud.session_id = session_id_;
                     aud.parent_call_id = parent_call_id;
                     aud.tool_name = "promoted:" + tool_name;
                     aud.args_json = effective_args;
-                    aud.decision = "deny";
+                    aud.decision = label;
                     aud.duration_ms = unix_now_ms() - t0;
-                    aud.result_summary = msg;
+                    aud.result_summary = msg.size() > 512 ? msg.substr(0, 512) : msg;
                     aud.is_error = true;
                     (void)store_->log_tool_audit(aud);
                 }
+            };
+            if (eff == PermissionEffect::Deny || bare_eff == PermissionEffect::Deny) {
+                std::string msg = "Permission denied: blocked by rule for promoted:" + tool_name;
+                log_promoted_deny("deny", msg);
                 return {msg, true, "", "deny"};
             }
-            if (locked_ask && eff == PermissionEffect::Ask) {
-                auto dec = permissions_->check(preq);
-                decision_label = dec.decision_label;
-                if (!dec.allowed) {
-                    return {"Permission denied: " + dec.reason, true, "", decision_label};
-                }
+            const PermissionRequest& check_req =
+                (bare_locked_ask && bare_eff == PermissionEffect::Ask) ? bare_req : preq;
+            auto dec = permissions_->check(check_req);
+            decision_label = dec.decision_label;
+            if (!dec.allowed) {
+                std::string msg = "Permission denied: " + dec.reason;
+                log_promoted_deny(decision_label, msg);
+                return {msg, true, "", decision_label};
             }
         }
 

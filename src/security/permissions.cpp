@@ -1010,6 +1010,15 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
     return ApprovalResult{UserApproval::Deny, "Denied by user"};
 }
 
+ApprovalResult PermissionEngine::prompt_for_ask(const PermissionRequest& req) const {
+    if (non_interactive_ && !ask_cb_) {
+        return ApprovalResult{UserApproval::Deny,
+                              "Tool requires interactive approval (hook ask)"};
+    }
+    AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
+    return cb(req);
+}
+
 PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
     bool is_locked_ask = false;
     PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);

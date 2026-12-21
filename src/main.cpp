@@ -450,14 +450,20 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      s.description.c_str());
     }
 
+    std::set<std::string> reserved_ptools;
+    for (const auto& ps : hooks.plugin_tool_specs()) reserved_ptools.insert(ps.name);
     proteus::PromotedToolRegistry ptools;
-    (void)ptools.reload(overlay, store, "");
+    (void)ptools.reload(overlay, store, "", reserved_ptools, get_cwd_str());
     auto promoted = ptools.list();
     std::fprintf(stdout, "  Promoted:     %zu micro-tool(s)\n", promoted.size());
     for (const auto& pt : promoted) {
+        const char* scope_lbl = pt.file_path.empty()
+                                    ? "session"
+                                    : (pt.layer == proteus::Layer::Project ? "project"
+                                                                           : proteus::layer_name(pt.layer));
         std::fprintf(stdout, "    - %-18s [%s v%d %s] %s\n",
                      pt.name.c_str(),
-                     pt.file_path.empty() ? "session" : proteus::layer_name(pt.layer),
+                     scope_lbl,
                      pt.version,
                      pt.expose.c_str(),
                      pt.description.c_str());

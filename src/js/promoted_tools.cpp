@@ -698,7 +698,8 @@ Result<std::string> PromotedToolRegistry::resolve_target(const std::string& name
 Status PromotedToolRegistry::reload(const OverlayFS& overlay,
                                     Store* store,
                                     const std::string& session_id,
-                                    const std::set<std::string>& reserved_names) {
+                                    const std::set<std::string>& reserved_names,
+                                    const std::string& workspace_dir) {
     std::map<std::string, PromotedToolDef> loaded;
 
     // 1. /zip/tools/ (always allowed; read-only bundled Apparatus layer)
@@ -709,9 +710,11 @@ Status PromotedToolRegistry::reload(const OverlayFS& overlay,
         ptools::scan_tools_layer(overlay.user_root(), Layer::User, reserved_names, loaded);
     }
 
-    // 3. ./.proteus/tools/ (project_root() automatically returns empty when lock_overlay!=none)
+    // 3. ./.proteus/tools/ (fall back to <workspace_dir>/.proteus when .proteus did not exist at startup)
     if (!is_scope_locked(overlay, ToolPromoteScope::Project)) {
-        ptools::scan_tools_layer(overlay.project_root(), Layer::Project, reserved_names, loaded);
+        std::string proj_root =
+            ptools::effective_layer_root(ToolPromoteScope::Project, overlay, workspace_dir);
+        ptools::scan_tools_layer(proj_root, Layer::Project, reserved_names, loaded);
     }
 
     // 4. SQLite session_kv under "__promoted_tool:<name>"
@@ -784,6 +787,9 @@ Result<PromotedToolDef> PromotedToolRegistry::save_tool(const PromotedToolDef& i
     out.description = input_def.description;
     out.input_schema_json = std::move(schema_json);
     out.source_ts = input_def.source_ts;
+    if (!out.source_ts.empty() && out.source_ts.back() != '\n') {
+        out.source_ts.push_back('\n');
+    }
     out.expose = std::move(expose);
     out.read_only = input_def.read_only;
     out.version = 1;
@@ -923,7 +929,7 @@ Status PromotedToolRegistry::remove_tool(const std::string& name,
         std::lock_guard<std::mutex> lock(mu_);
         reserved_snap = last_reserved_names_;
     }
-    (void)reload(overlay, store, session_id, reserved_snap);
+    (void)reload(overlay, store, session_id, reserved_snap, workspace_dir);
     return Status::Ok();
 }
 

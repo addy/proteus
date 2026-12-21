@@ -82,7 +82,8 @@ public:
     Status reload(const OverlayFS& overlay,
                   Store* store,
                   const std::string& session_id,
-                  const std::set<std::string>& reserved_names = {});
+                  const std::set<std::string>& reserved_names = {},
+                  const std::string& workspace_dir = "");
 
     // Validates name, schema JSON, TS syntax (compile-only via QuickJS), locks, symlinks,
     // and persists tool. Refuses clobbering when overwrite==false; bumps version when overwrite==true.

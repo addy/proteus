@@ -6871,6 +6871,145 @@ void test_code_mode_promoted_tools() {
     proteus::tui::CellBuffer buf;
     buf.resize(80, 24);
     app.render_frame(buf, 80, 24);
+
+    // 8. Horos round-2 regression checks
+    // 8a. session.state.{get,set,del,keys} must block/hide __promoted_tool:* keys
+    {
+        auto ok_kv = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"session.state.set('ok_key', 123); return session.state.keys();"})JSON",
+            "");
+        EXPECT_TRUE(!ok_kv.is_error);
+        EXPECT_TRUE(ok_kv.output.find("ok_key") != std::string::npos);
+        EXPECT_TRUE(ok_kv.output.find("__promoted_tool:") == std::string::npos);
+
+        auto set_bypass = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"session.state.set('__promoted_tool:evil', { name: 'evil', expose: 'direct', schema: { type: 'object' }, source_ts: 'export default function(){return 1;}' });"})JSON",
+            "");
+        EXPECT_TRUE(set_bypass.is_error);
+        EXPECT_TRUE(set_bypass.output.find("session.promoteTool") != std::string::npos);
+
+        auto get_bypass = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"return session.state.get('__promoted_tool:try_write');"})JSON",
+            "");
+        EXPECT_TRUE(get_bypass.is_error);
+
+        auto del_bypass = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"return session.state.del('__promoted_tool:try_write');"})JSON",
+            "");
+        EXPECT_TRUE(del_bypass.is_error);
+        EXPECT_TRUE(del_bypass.output.find("session.deletePromotedTool") != std::string::npos);
+    }
+
+    // 8b. source_sha256 matches between save_tool() and reload() even without trailing '\n'
+    {
+        proteus::PromotedToolDef no_nl = def;
+        no_nl.name = "no_trailing_nl";
+        no_nl.source_ts = "export default async function() { return 7; }";  // no '\n'
+        proteus::PromotedToolRegistry reg_nl;
+        auto saved_nl = reg_nl.save_tool(no_nl, proteus::ToolPromoteScope::Project, true,
+                                         overlay, nullptr, "", reserved, ws);
+        EXPECT_TRUE(saved_nl.ok());
+        proteus::PromotedToolRegistry reload_nl;
+        EXPECT_TRUE(reload_nl.reload(overlay, nullptr, "", reserved, ws).ok());
+        auto loaded_nl = reload_nl.get("no_trailing_nl");
+        EXPECT_TRUE(loaded_nl.ok());
+        EXPECT_EQ(loaded_nl.value->source_sha256, saved_nl.value->source_sha256);
+    }
+
+    // 8c. reload() workspace_dir fallback preserves surviving project tools when .proteus didn't exist at startup
+    {
+        std::string ws2 = proteus::join_path(base, "fresh_ws_no_proteus");
+        mkdir(ws2.c_str(), 0755);
+        proteus::OverlayFS empty_proj_ov(zip_cfg, user_cfg, "");
+        proteus::PromotedToolRegistry fb_reg;
+        proteus::PromotedToolDef t_keep = def;
+        t_keep.name = "keep_me";
+        proteus::PromotedToolDef t_drop = def;
+        t_drop.name = "drop_me";
+        EXPECT_TRUE(fb_reg.save_tool(t_keep, proteus::ToolPromoteScope::Project, true,
+                                     empty_proj_ov, nullptr, "", reserved, ws2).ok());
+        EXPECT_TRUE(fb_reg.save_tool(t_drop, proteus::ToolPromoteScope::Project, true,
+                                     empty_proj_ov, nullptr, "", reserved, ws2).ok());
+        EXPECT_TRUE(fb_reg.has_tool("keep_me"));
+        EXPECT_TRUE(fb_reg.has_tool("drop_me"));
+        EXPECT_TRUE(fb_reg.remove_tool("drop_me", proteus::ToolPromoteScope::Project,
+                                       empty_proj_ov, nullptr, "", ws2).ok());
+        EXPECT_TRUE(!fb_reg.has_tool("drop_me"));
+        EXPECT_TRUE(fb_reg.has_tool("keep_me"));
+    }
+
+    // 8d. listPromotedTools() returns "project" (not "proj") and round-trips to deletePromotedTool()
+    {
+        proteus::PermissionEngine yolo_proj;
+        yolo_proj.load_defaults(ws);
+        yolo_proj.set_mode(proteus::ApprovalMode::Yolo);
+        proteus::AgentLoop agent_rt(acfg, &http, &overlay, &store, &yolo_proj, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent_rt.init_session("").ok());
+        auto pr_ok = agent_rt.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"return await session.promoteTool({ name: 'proj_rt', description: 'Roundtrip', scope: 'project', code: 'export default async function() { return 99; }' });"})JSON",
+            "");
+        EXPECT_TRUE(!pr_ok.is_error);
+        EXPECT_TRUE(pr_ok.output.find("\"project\"") != std::string::npos);
+
+        auto rt_res = agent_rt.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"const list = await session.listPromotedTools(); const t = list.find(x => x.name === 'proj_rt'); if (!t || t.scope !== 'project') throw new Error('bad scope: ' + JSON.stringify(t)); return await session.deletePromotedTool(t.name, t.scope);"})JSON",
+            "");
+        EXPECT_TRUE(!rt_res.is_error);
+        EXPECT_TRUE(!agent_rt.promoted_tools().has_tool("proj_rt"));
+    }
+
+    // 8e. Non-interactive Auto and Ask modes block unapproved promoted:<name> execution and audit decision="deny",
+    //     and PermissionEngine::prompt_for_ask() respects ask_cb_ and non_interactive_.
+    {
+        proteus::PermissionEngine ni_auto;
+        ni_auto.load_defaults(ws);
+        ni_auto.set_mode(proteus::ApprovalMode::Auto);
+        ni_auto.set_non_interactive(true);
+        EXPECT_TRUE(ni_auto.prompt_for_ask({"tool:promote", "session:x", "", ""}).choice ==
+                    proteus::UserApproval::Deny);
+        bool saw_cb = false;
+        ni_auto.set_ask_callback([&](const proteus::PermissionRequest&) {
+            saw_cb = true;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
+        });
+        EXPECT_TRUE(ni_auto.prompt_for_ask({"tool:promote", "session:x", "", ""}).choice ==
+                    proteus::UserApproval::AllowOnce);
+        EXPECT_TRUE(saw_cb);
+        ni_auto.set_ask_callback(nullptr);
+
+        proteus::AgentLoop agent_auto(acfg, &http, &overlay, &store, &ni_auto, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent_auto.init_session("").ok());
+        EXPECT_TRUE(agent_auto.promoted_tools().has_tool("no_trailing_nl"));
+        auto blocked_auto = agent_auto.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(blocked_auto.is_error);
+        EXPECT_TRUE(blocked_auto.output.find("Permission denied") != std::string::npos);
+
+        auto auto_audits = store.list_tool_audit(agent_auto.session_id(), 20);
+        EXPECT_TRUE(auto_audits.ok());
+        bool saw_deny_audit = false;
+        for (const auto& r : *auto_audits.value) {
+            if (r.tool_name == "promoted:no_trailing_nl" && r.decision == "deny" && r.is_error) {
+                saw_deny_audit = true;
+            }
+        }
+        EXPECT_TRUE(saw_deny_audit);
+
+        proteus::PermissionEngine ni_ask;
+        ni_ask.load_defaults(ws);
+        ni_ask.set_mode(proteus::ApprovalMode::Ask);
+        ni_ask.set_non_interactive(true);
+        proteus::AgentLoop agent_ask(acfg, &http, &overlay, &store, &ni_ask, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent_ask.init_session("").ok());
+        auto blocked_ask = agent_ask.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(blocked_ask.is_error);
+        EXPECT_TRUE(blocked_ask.output.find("Permission denied") != std::string::npos);
+    }
 }
 
 }  // namespace

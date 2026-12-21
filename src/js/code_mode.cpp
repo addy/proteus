@@ -224,10 +224,27 @@ JSValue js_host_list_mcp_tools(JSContext* ctx, JSValueConst /*this_val*/, int ar
     return ret;
 }
 
+JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
+    JSValue err = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, err, "message",
+                              JS_NewStringLen(ctx, msg.data(), msg.size()),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    return JS_Throw(ctx, err);
+}
+
+bool is_reserved_kv_key(const std::string& key) {
+    return key.starts_with(kPromotedToolKvPrefix);
+}
+
 JSValue js_kv_get(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->store || !st->store->is_open() || argc < 1) return JS_UNDEFINED;
     std::string key = js_val_to_string(ctx, argv[0]);
+    if (is_reserved_kv_key(key)) {
+        return js_throw_error(
+            ctx,
+            "Access to reserved promoted-tool key is forbidden; use session.listPromotedTools()");
+    }
     auto res = st->store->kv_get(st->session_id, key);
     if (!res.ok() || !res.value->has_value()) return JS_UNDEFINED;
     const std::string& raw = **res.value;
@@ -241,6 +258,11 @@ JSValue js_kv_set(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueCo
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->store || !st->store->is_open() || argc < 2) return JS_UNDEFINED;
     std::string key = js_val_to_string(ctx, argv[0]);
+    if (is_reserved_kv_key(key)) {
+        return js_throw_error(
+            ctx,
+            "Modifying promoted tools via session.state.set() is forbidden; use session.promoteTool()");
+    }
     JSValue j = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
     std::string val_json = "null";
     if (!JS_IsException(j) && JS_IsString(j)) {
@@ -257,6 +279,11 @@ JSValue js_kv_del(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueCo
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->store || !st->store->is_open() || argc < 1) return JS_FALSE;
     std::string key = js_val_to_string(ctx, argv[0]);
+    if (is_reserved_kv_key(key)) {
+        return js_throw_error(
+            ctx,
+            "Deleting promoted tools via session.state.del() is forbidden; use session.deletePromotedTool()");
+    }
     return st->store->kv_del(st->session_id, key).ok() ? JS_TRUE : JS_FALSE;
 }
 
@@ -266,18 +293,12 @@ JSValue js_kv_keys(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSVa
     if (!st || !st->store || !st->store->is_open()) return arr;
     auto res = st->store->kv_keys(st->session_id);
     if (!res.ok()) return arr;
-    for (uint32_t i = 0; i < res.value->size(); ++i) {
-        JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, (*res.value)[i].c_str()));
+    uint32_t out_i = 0;
+    for (const auto& k : *res.value) {
+        if (is_reserved_kv_key(k)) continue;
+        JS_SetPropertyUint32(ctx, arr, out_i++, JS_NewString(ctx, k.c_str()));
     }
     return arr;
-}
-
-JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
-    JSValue err = JS_NewError(ctx);
-    JS_DefinePropertyValueStr(ctx, err, "message",
-                              JS_NewStringLen(ctx, msg.data(), msg.size()),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    return JS_Throw(ctx, err);
 }
 
 JSValue js_session_query(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
@@ -344,6 +365,17 @@ JSValue js_session_query_schema(JSContext* ctx, JSValueConst /*this_val*/, int /
     return parsed;
 }
 
+const char* promoted_scope_label(const PromotedToolDef& d) {
+    if (d.file_path.empty()) return "session";
+    switch (d.layer) {
+        case Layer::Project: return "project";
+        case Layer::User: return "user";
+        case Layer::Zip: return "zip";
+        case Layer::Explicit: return "project";
+    }
+    return "project";
+}
+
 JSValue js_session_promote_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
     auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
     if (!st || !st->promote_cb || !(*st->promote_cb)) {
@@ -363,9 +395,7 @@ JSValue js_session_promote_tool(JSContext* ctx, JSValueConst /*this_val*/, int a
     yyjson_mut_doc_set_root(doc, obj);
     yyjson_mut_obj_add_strcpy(doc, obj, "name", d.name.c_str());
     yyjson_mut_obj_add_strcpy(doc, obj, "description", d.description.c_str());
-    yyjson_mut_obj_add_strcpy(doc, obj, "scope",
-                              d.file_path.empty() ? "session"
-                                                  : (d.layer == Layer::User ? "user" : "project"));
+    yyjson_mut_obj_add_strcpy(doc, obj, "scope", promoted_scope_label(d));
     yyjson_mut_obj_add_strcpy(doc, obj, "expose", d.expose.c_str());
     yyjson_mut_obj_add_int(doc, obj, "version", d.version);
     yyjson_mut_obj_add_bool(doc, obj, "read_only", d.read_only);
@@ -388,8 +418,7 @@ JSValue js_session_list_promoted_tools(JSContext* ctx, JSValueConst /*this_val*/
             yyjson_mut_val* obj = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strcpy(doc, obj, "name", d.name.c_str());
             yyjson_mut_obj_add_strcpy(doc, obj, "description", d.description.c_str());
-            yyjson_mut_obj_add_strcpy(doc, obj, "scope",
-                                      d.file_path.empty() ? "session" : layer_name(d.layer));
+            yyjson_mut_obj_add_strcpy(doc, obj, "scope", promoted_scope_label(d));
             yyjson_mut_obj_add_strcpy(doc, obj, "expose", d.expose.c_str());
             yyjson_mut_obj_add_int(doc, obj, "version", d.version);
             yyjson_mut_obj_add_bool(doc, obj, "read_only", d.read_only);
