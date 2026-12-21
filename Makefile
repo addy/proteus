@@ -144,13 +144,13 @@ LIB_SRCS    := \
 	src/tui/tui_app.cpp
 
 MAIN_SRC    := src/main.cpp
-TEST_SRC    := tests/test_main.cpp
+TEST_SRC    := $(sort $(wildcard tests/*.cpp))
 
 # Object file lists
 DEV_TP_OBJS   := $(patsubst %.c,$(DEV_DIR)/obj/%.o,$(TP_C_SRCS))
 DEV_LIB_OBJS  := $(patsubst %.cpp,$(DEV_DIR)/obj/%.o,$(LIB_SRCS))
 DEV_MAIN_OBJ  := $(DEV_DIR)/obj/$(MAIN_SRC:.cpp=.o)
-DEV_TEST_OBJ  := $(DEV_DIR)/obj/$(TEST_SRC:.cpp=.o)
+DEV_TEST_OBJ  := $(patsubst %.cpp,$(DEV_DIR)/obj/%.o,$(TEST_SRC))
 
 REL_TP_OBJS   := $(patsubst %.c,$(REL_DIR)/obj/%.o,$(TP_C_SRCS))
 UNITY_SRCS    := $(filter-out src/core/json_compact.cpp,$(LIB_SRCS)) $(MAIN_SRC)
@@ -161,7 +161,7 @@ REL_JSON_OBJ  := $(REL_DIR)/obj/src/core/json_compact.o
 # Zip packer (prefer cosmocc's bundled zip if present, else system zip)
 ZIP_TOOL := $(shell if [ -x "$(COSMO_BIN)/zip" ]; then echo "$(CURDIR)/$(COSMO_BIN)/zip"; elif command -v zip >/dev/null 2>&1; then command -v zip; else echo ""; fi)
 
-.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets \
+.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets FORCE \
 	remote-up remote-down remote-reap remote-status remote-ssh remote-setup remote-sync remote-dev remote-test remote-release remote-release-host remote-install remote-clean remote-prune \
 	hetzner-up hetzner-down hetzner-reap hetzner-status hetzner-ssh hetzner-setup hetzner-sync hetzner-dev hetzner-test hetzner-release hetzner-release-host hetzner-install hetzner-clean hetzner-prune
 
@@ -266,7 +266,12 @@ pack-assets:
 APE_RUN := $(shell if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ] && [ ! -f /proc/sys/fs/binfmt_misc/APE ]; then echo "$(COSMO_BIN)/ape-x86_64.elf"; fi)
 
 # --- Tests ---
-$(BUILD_DIR)/proteus-tests.com: $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a
+# The list of test files. It also changes when a file is removed, so that the program is linked again.
+$(DEV_DIR)/test-files: FORCE
+	@mkdir -p $(dir $@)
+	@echo "$(TEST_SRC)" | cmp -s - $@ || echo "$(TEST_SRC)" > $@
+
+$(BUILD_DIR)/proteus-tests.com: $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a $(DEV_DIR)/test-files
 	@mkdir -p $(dir $@)
 ifeq ($(DEV_ARCH),aarch64)
 	$(DEV_CXX) $(DEV_CXXFLAGS) $(DEV_LDFLAGS) $(DEV_TEST_OBJ) $(DEV_LIB_OBJS) $(DEV_DIR)/libdeps.a -o $(DEV_DIR)/proteus-tests.aarch64.elf
@@ -276,8 +281,9 @@ else
 endif
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 
+# `make test TESTS="name other_name"` runs only those tests.
 test: $(BUILD_DIR)/proteus-dev.com $(BUILD_DIR)/proteus-tests.com
-	$(APE_RUN) ./$(BUILD_DIR)/proteus-tests.com
+	$(APE_RUN) ./$(BUILD_DIR)/proteus-tests.com $(TESTS)
 
 install: $(BUILD_DIR)/proteus.com
 	sh scripts/install_local.sh $(CURDIR)/$(BUILD_DIR)/proteus.com

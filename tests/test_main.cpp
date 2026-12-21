@@ -1,3 +1,5 @@
+#include "support.hpp"
+
 #include "core/agent_loop.hpp"
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
@@ -52,158 +54,9 @@ extern "C" void __wrap_TerminateThisProcess(uint32_t wait_status);
 
 namespace {
 
-int g_passed = 0;
-int g_failed = 0;
-std::string g_self_exe;
-
-#define EXPECT_TRUE(cond)                                                              \
-    do {                                                                               \
-        if (!(cond)) {                                                                 \
-            std::fprintf(stderr, "  FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);   \
-            ++g_failed;                                                                \
-            return;                                                                    \
-        }                                                                              \
-    } while (0)
-
-#define EXPECT_EQ(a, b)                                                                \
-    do {                                                                               \
-        if ((a) != (b)) {                                                              \
-            std::fprintf(stderr, "  FAIL [%s:%d]: %s != %s\n", __FILE__, __LINE__,     \
-                         #a, #b);                                                      \
-            ++g_failed;                                                                \
-            return;                                                                    \
-        }                                                                              \
-    } while (0)
-
-void run_test(const char* name, void (*fn)()) {
-    int before = g_failed;
-    fn();
-    if (g_failed == before) {
-        ++g_passed;
-        std::fprintf(stdout, "  PASS %s\n", name);
-    } else {
-        std::fprintf(stderr, "  FAIL %s\n", name);
-    }
-}
-
-std::string make_temp_dir(const char* prefix) {
-    std::string tmp_base = "/tmp";
-    if (const char* t = std::getenv("TMPDIR"); t && *t) {
-        tmp_base = proteus::normalize_slashes(t);
-    } else if (const char* t = std::getenv("TEMP"); t && *t) {
-        tmp_base = proteus::normalize_slashes(t);
-    }
-    std::string tmpl = proteus::join_path(tmp_base, std::string(prefix) + "_XXXXXX");
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    char* dir = mkdtemp(buf.data());
-    return dir ? std::string(dir) : "";
-}
-
-void write_file_str(const std::string& path, const std::string& content) {
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (f) {
-        std::fwrite(content.data(), 1, content.size(), f);
-        std::fclose(f);
-    }
-}
-
-// --- Mock stdio MCP server mode (proteus-tests.com --mock-mcp-stdio) ---
-// Exercises initialize, tools/list, tools/call, resources, prompts, AND server-initiated
-// sampling/createMessage + elicitation/create over real stdio pipes!
-int run_mock_mcp_stdio_server() {
-    char line[16384];
-    auto send_line = [](const std::string& s) {
-        std::fwrite(s.data(), 1, s.size(), stdout);
-        std::fputc('\n', stdout);
-        std::fflush(stdout);
-    };
-
-    while (std::fgets(line, sizeof(line), stdin)) {
-        std::string req = proteus::trim(line);
-        if (req.empty()) continue;
-        yyjson_doc* doc = yyjson_read(req.c_str(), req.size(), 0);
-        if (!doc) continue;
-        yyjson_val* root = yyjson_doc_get_root(doc);
-        yyjson_val* m = yyjson_obj_get(root, "method");
-        yyjson_val* idv = yyjson_obj_get(root, "id");
-        if (!yyjson_is_str(m) || !idv) {
-            yyjson_doc_free(doc);
-            continue;
-        }
-        std::string method = yyjson_get_str(m);
-        int64_t id = yyjson_is_sint(idv) ? yyjson_get_sint(idv)
-                                         : static_cast<int64_t>(yyjson_get_uint(idv));
-        yyjson_val* params = yyjson_obj_get(root, "params");
-
-        if (method == "initialize") {
-            send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                      ",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":"
-                      "{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":"
-                      "{\"name\":\"mock-pleroma\",\"version\":\"1.0\"}}}");
-        } else if (method == "tools/list") {
-            send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                      ",\"result\":{\"tools\":["
-                      "{\"name\":\"echo\",\"description\":\"Echo message\","
-                      "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}},"
-                      "{\"name\":\"ask_both\",\"description\":\"Trigger sampling and elicitation\","
-                      "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
-                      "]}}");
-        } else if (method == "tools/call") {
-            yyjson_val* nv = params ? yyjson_obj_get(params, "name") : nullptr;
-            std::string tname = yyjson_is_str(nv) ? yyjson_get_str(nv) : "";
-            if (tname == "echo") {
-                yyjson_val* av = params ? yyjson_obj_get(params, "arguments") : nullptr;
-                yyjson_val* mv = av ? yyjson_obj_get(av, "msg") : nullptr;
-                std::string msg = yyjson_is_str(mv) ? yyjson_get_str(mv) : "";
-                send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                          ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echo:" + msg + "\"}]}}");
-            } else if (tname == "latin1") {
-                send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                          ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"caf\xE9\"}]}}");
-            } else if (tname == "half_emoji") {
-                send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                          ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"caf\\ud83d\"}]}}");
-            } else if (tname == "ask_both") {
-                // Server-initiated sampling/createMessage
-                send_line("{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"sampling/createMessage\","
-                          "\"params\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"ping\"}}],\"maxTokens\":32}}");
-                std::string samp_reply;
-                if (std::fgets(line, sizeof(line), stdin)) samp_reply = proteus::trim(line);
-
-                // Server-initiated elicitation/create
-                send_line("{\"jsonrpc\":\"2.0\",\"id\":9002,\"method\":\"elicitation/create\","
-                          "\"params\":{\"message\":\"Enter token?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}");
-                std::string elic_reply;
-                if (std::fgets(line, sizeof(line), stdin)) elic_reply = proteus::trim(line);
-
-                bool got_samp = samp_reply.find("sampled-ok") != std::string::npos;
-                bool got_elic = elic_reply.find("\"accept\"") != std::string::npos;
-                send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                          ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" +
-                          std::string(got_samp && got_elic ? "both-ok" : "failed") + "\"}]}}");
-            }
-        } else if (method == "resources/list") {
-            send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                      ",\"result\":{\"resources\":[{\"uri\":\"pleroma://status\",\"name\":\"Status\",\"mimeType\":\"text/plain\"}]}}");
-        } else if (method == "resources/read") {
-            send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                      ",\"result\":{\"contents\":[{\"uri\":\"pleroma://status\",\"text\":\"healthy\"}]}}");
-        } else if (method == "prompts/list") {
-            send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                      ",\"result\":{\"prompts\":[{\"name\":\"triage\",\"description\":\"Triage Pleroma\"}]}}");
-        } else if (method == "prompts/get") {
-            send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
-                      ",\"result\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Run triage\"}}]}}");
-        }
-        yyjson_doc_free(doc);
-    }
-    return 0;
-}
-
 // --- 1. Milestone 1 Core Tests ---
 
-void test_zip_vfs_assets() {
+TEST(zip_vfs_assets) {
     auto plat = proteus::get_platform_info();
     EXPECT_TRUE(plat.has_zip_fs);
 
@@ -227,7 +80,7 @@ void test_zip_vfs_assets() {
     EXPECT_TRUE(found_hello);
 }
 
-void test_overlay_precedence() {
+TEST(overlay_precedence) {
     std::string base = make_temp_dir("proteus_ov");
     EXPECT_TRUE(!base.empty());
     std::string user_dir = base + "/user";
@@ -253,7 +106,7 @@ void test_overlay_precedence() {
     EXPECT_TRUE(found);
 }
 
-void test_sse_and_provider_adapters() {
+TEST(sse_and_provider_adapters) {
     std::string text, thinking, tool_name, tool_args;
     proteus::ProviderStreamDecoder dec(
         proteus::ProviderKind::Anthropic,
@@ -343,7 +196,7 @@ void test_sse_and_provider_adapters() {
 
 // --- 2. SQLite Store Tests ---
 
-void test_sqlite_store() {
+TEST(sqlite_store) {
     std::string dir = make_temp_dir("proteus_db");
     EXPECT_TRUE(!dir.empty());
     proteus::Store store;
@@ -407,7 +260,7 @@ void test_sqlite_store() {
 
 // --- 3. Permission Engine Tests ---
 
-void test_permission_engine() {
+TEST(permission_engine) {
     proteus::Store store;
     EXPECT_TRUE(store.open(":memory:").ok());
     proteus::PermissionEngine perms(&store);
@@ -445,7 +298,7 @@ void test_permission_engine() {
 
 // --- 4. Pure-C++ Tools & Shell Tests ---
 
-void test_builtin_tools_and_shell() {
+TEST(builtin_tools_and_shell) {
     std::string ws = make_temp_dir("proteus_tools");
     EXPECT_TRUE(!ws.empty());
     write_file_str(ws + "/.gitignore", "ignored.txt\n");
@@ -539,7 +392,7 @@ proteus::McpServerConfig mock_mcp_server_config() {
     return cfg;
 }
 
-void test_mcp_stdio_bidirectional() {
+TEST(mcp_stdio_bidirectional) {
     EXPECT_TRUE(!g_self_exe.empty());
 
     proteus::McpServerConfig cfg = mock_mcp_server_config();
@@ -585,7 +438,7 @@ void test_mcp_stdio_bidirectional() {
 
 // --- 6. Streamable HTTP MCP + Full OAuth 2.1 DCR & PKCE S256 Integration Test ---
 
-void test_mcp_streamable_http_and_oauth21_dcr() {
+TEST(mcp_streamable_http_and_oauth21_dcr) {
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     EXPECT_TRUE(srv >= 0);
     int opt = 1;
@@ -771,7 +624,7 @@ void test_mcp_streamable_http_and_oauth21_dcr() {
 
 // --- 7. End-to-End Multi-Turn AgentLoop Test (LLM -> Tool -> SQLite -> Resume) ---
 
-void test_agent_loop_multi_turn() {
+TEST(agent_loop_multi_turn) {
     std::string ws = make_temp_dir("proteus_loop");
     EXPECT_TRUE(!ws.empty());
     write_file_str(ws + "/note.txt", "magic_secret_42\n");
@@ -871,7 +724,7 @@ void test_agent_loop_multi_turn() {
 
 // --- 8. Milestone 3: TypeScript Type-Stripper Tests ---
 
-void test_ts_type_stripper() {
+TEST(ts_type_stripper) {
     const std::string ts =
         "interface Post {\n"
         "  id: string;\n"
@@ -921,7 +774,7 @@ void test_ts_type_stripper() {
 
 // --- 9. Milestone 3: Code Mode Sandbox, MCP Proxy, KV State, Timeout & Hook Governance ---
 
-void test_code_mode_sandbox_and_governance() {
+TEST(code_mode_sandbox_and_governance) {
     std::string ws = make_temp_dir("proteus_cm");
     EXPECT_TRUE(!ws.empty());
     write_file_str(ws + "/hello.txt", "world_from_file\n");
@@ -1031,7 +884,7 @@ void test_code_mode_sandbox_and_governance() {
 
 // --- 10. Milestone 3: Dual Hook Engine (JS Plugins + External Shell JSON Hooks) ---
 
-void test_dual_hook_engine() {
+TEST(dual_hook_engine) {
     proteus::HookEngine hooks;
     EXPECT_TRUE(hooks.load_js_plugin_source(
         "demo-plugin",
@@ -1088,7 +941,7 @@ void test_dual_hook_engine() {
 
 // --- 11. Milestone 3: /compact with PreCompact Hook & In-Process Subagent ---
 
-void test_compact_and_inprocess_subagent() {
+TEST(compact_and_inprocess_subagent) {
     std::string ws = make_temp_dir("proteus_sub");
     EXPECT_TRUE(!ws.empty());
 
@@ -1179,7 +1032,7 @@ void test_compact_and_inprocess_subagent() {
 
 // --- 12. Milestone 3: Self-Packing APE (`pack`) + Executing the Repacked Binary! ---
 
-void test_pack_subcommand_roundtrip() {
+TEST(pack_subcommand_roundtrip) {
     std::string dir = make_temp_dir("proteus_pack");
     EXPECT_TRUE(!dir.empty());
 
@@ -1266,23 +1119,7 @@ void test_pack_subcommand_roundtrip() {
 
 // --- 13. Milestone 4: libgrapheme Width, CellBuffer & DEC Mode 2026 DiffRenderer ---
 
-static std::string buffer_row_text(const proteus::tui::CellBuffer& buf, int y) {
-    std::string out;
-    for (int x = 0; x < buf.cols(); ++x) {
-        const auto& c = buf.at(x, y);
-        if (!c.continuation) out += c.text;
-    }
-    return out;
-}
-
-static bool buffer_contains(const proteus::tui::CellBuffer& buf, std::string_view needle) {
-    for (int y = 0; y < buf.rows(); ++y) {
-        if (buffer_row_text(buf, y).find(needle) != std::string::npos) return true;
-    }
-    return false;
-}
-
-void test_tui_grapheme_and_cell_diff() {
+TEST(tui_grapheme_and_cell_diff) {
     using namespace proteus::tui;
 
     // ASCII, combining acute accent (e + U+0301 -> 1 grapheme, width 1), CJK (width 4), Emoji ZWJ family (1 grapheme, width 2)
@@ -1348,7 +1185,7 @@ void test_tui_grapheme_and_cell_diff() {
 
 // --- 14. Milestone 4: Kitty Keyboard Protocol, Bracketed Paste & SGR 1006 Mouse Parser ---
 
-void test_tui_input_parser() {
+TEST(tui_input_parser) {
     using namespace proteus::tui;
 
     InputParser parser;
@@ -1428,7 +1265,7 @@ void test_tui_input_parser() {
 
 // --- 15. Milestone 4: Incremental Markdown, Syntax Lexer & Colored Unified Diff ---
 
-void test_tui_markdown_and_highlighter() {
+TEST(tui_markdown_and_highlighter) {
     using namespace proteus::tui;
 
     Theme th;
@@ -1471,7 +1308,7 @@ void test_tui_markdown_and_highlighter() {
 
 // --- 16. Milestone 4: Headless TuiApp Full-Frame, Sidebar, Composer & Modal Stack ---
 
-void test_tui_headless_frame_render() {
+TEST(tui_headless_frame_render) {
     using namespace proteus::tui;
 
     auto overlay = proteus::OverlayFS::create_default();
@@ -1697,7 +1534,7 @@ void test_tui_headless_frame_render() {
 
 // --- 19. Bedrock Mantle (AWS SigV4) & GitHub Copilot Provider Tests ---
 
-void test_bedrock_sigv4_and_copilot_wirings() {
+TEST(bedrock_sigv4_and_copilot_wirings) {
     // 1. Verify AWS SigV4 against official AWS SigV4 Test Suite vector (IAM ListUsers GET)
     {
         proteus::HttpRequest req;
@@ -1872,7 +1709,7 @@ void test_bedrock_sigv4_and_copilot_wirings() {
 
 // --- 20. Prompt Caching, Retries, Effort & Reasoning Replay Tests ---
 
-void test_caching_retries_effort_and_reasoning() {
+TEST(caching_retries_effort_and_reasoning) {
     // 1. Anthropic cache_control + thinking budget + thinking/signature replay (and drop on model switch)
     {
         proteus::CompletionRequest creq;
@@ -2042,7 +1879,7 @@ void test_caching_retries_effort_and_reasoning() {
 
 // --- 21. Feedback Engine, ReadLedger, Output Shaping, Outline & Folding Tests ---
 
-void test_feedback_read_ledger_syntax_and_folding() {
+TEST(feedback_read_ledger_syntax_and_folding) {
     std::string ws = make_temp_dir("proteus_fb");
     EXPECT_TRUE(!ws.empty());
 
@@ -2183,7 +2020,7 @@ void test_feedback_read_ledger_syntax_and_folding() {
 
 // --- 22. Security Hardening (Read-Only Shell, Env Scrub, Preview Sanitize, AGENTS.md) ---
 
-void test_security_readonly_shell_env_and_agents_md() {
+TEST(security_readonly_shell_env_and_agents_md) {
     // 1. Quote-aware read-only shell command analyzer
     EXPECT_TRUE(proteus::is_readonly_shell_command("ls -la | head -n 5"));
     EXPECT_TRUE(proteus::is_readonly_shell_command("git status && git diff --stat"));
@@ -2284,7 +2121,7 @@ void test_security_readonly_shell_env_and_agents_md() {
 
 // --- 23. HTTP/1.1 Keep-Alive Connection Pooling & Fast Literal Grep Tests ---
 
-void test_http_keepalive_and_grep_fast_path() {
+TEST(http_keepalive_and_grep_fast_path) {
     // 1. Verify HTTP/1.1 keep-alive reuses a single TCP connection across Content-Length + chunked replies
     {
         int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -2509,7 +2346,7 @@ void test_http_keepalive_and_grep_fast_path() {
     }
 }
 
-void test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect() {
+TEST(mcp_oauth_rfc8414_cimd_and_nonblocking_connect) {
     int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
     EXPECT_TRUE(srv_fd >= 0);
     int opt = 1;
@@ -2673,7 +2510,7 @@ void test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect() {
 
 // --- 25. Pleroma Integration: Hook Wire Format, Explicit Session ID, Effort Config, Strict MCP ---
 
-void test_pleroma_hooks_sessions_effort_and_strict_mcp() {
+TEST(pleroma_hooks_sessions_effort_and_strict_mcp) {
     std::string dir = make_temp_dir("proteus_pleroma_integ");
 
     // 1. Config default_effort and provider effort merge across layers
@@ -2932,101 +2769,9 @@ void test_pleroma_hooks_sessions_effort_and_strict_mcp() {
     }
 }
 
-// --- Shared mock HTTP server helpers for Stage 1 verification tests ---
-
-namespace {
-
-int create_loopback_listener(int& out_port) {
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) return -1;
-    int opt = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in addr {};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(srv, 8) != 0) {
-        close(srv);
-        return -1;
-    }
-    socklen_t alen = sizeof(addr);
-    if (getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen) != 0) {
-        close(srv);
-        return -1;
-    }
-    out_port = ntohs(addr.sin_port);
-    return srv;
-}
-
-std::string recv_http_request(int c) {
-    std::string raw;
-    char buf[4096];
-    size_t header_end = std::string::npos;
-    size_t clen = 0;
-    while (true) {
-        ssize_t n = recv(c, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        raw.append(buf, static_cast<size_t>(n));
-        if (header_end == std::string::npos) {
-            header_end = raw.find("\r\n\r\n");
-            if (header_end != std::string::npos) {
-                std::string low = proteus::to_lower(raw.substr(0, header_end));
-                size_t p = low.find("content-length:");
-                if (p != std::string::npos) {
-                    clen = static_cast<size_t>(
-                        std::strtoull(low.c_str() + p + 15, nullptr, 10));
-                }
-            }
-        }
-        if (header_end != std::string::npos && raw.size() >= header_end + 4 + clen) break;
-    }
-    return raw;
-}
-
-void send_sse_response(int c, const std::string& sse) {
-    std::string resp =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
-        std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
-    size_t sent = 0;
-    while (sent < resp.size()) {
-        ssize_t n = send(c, resp.data() + sent, resp.size() - sent, 0);
-        if (n <= 0) break;
-        sent += static_cast<size_t>(n);
-    }
-}
-
-std::string read_file_str(const std::string& path) {
-    auto r = proteus::OverlayFS::read_raw_file(path);
-    return r.ok() ? *r.value : "";
-}
-
-bool file_exists(const std::string& path) {
-    struct stat st {};
-    return stat(path.c_str(), &st) == 0;
-}
-
-const char* test_role_str(proteus::Role r) {
-    switch (r) {
-        case proteus::Role::User: return "user";
-        case proteus::Role::Assistant: return "assistant";
-        case proteus::Role::Tool: return "tool";
-    }
-    return "user";
-}
-
-proteus::Message make_text_msg(proteus::Role r, std::string text) {
-    proteus::Message m;
-    m.role = r;
-    m.text = std::move(text);
-    return m;
-}
-
-}  // namespace
-
 // --- 26. Trajectory-Proof Tools: Aliasing, Atomic Multi-Edit, CRLF, File-Backed Shell ---
 
-void test_trajectory_proof_tools() {
+TEST(trajectory_proof_tools) {
     std::string ws = make_temp_dir("proteus_tpt");
     EXPECT_TRUE(!ws.empty());
 
@@ -3145,7 +2890,7 @@ void test_trajectory_proof_tools() {
 
 // --- 27. Loop Resilience, Prompt Cache Tokens, Factual Meter & Opt-In Finish Gate ---
 
-void test_loop_resilience_meter_and_finish_gate() {
+TEST(loop_resilience_meter_and_finish_gate) {
     std::string ws = make_temp_dir("proteus_resil");
     EXPECT_TRUE(!ws.empty());
     write_file_str(ws + "/target.txt", "before\n");
@@ -3311,7 +3056,23 @@ void test_loop_resilience_meter_and_finish_gate() {
 
 // --- 28. Step-Gated Pruning with Spill-to-Disk, Safe Compact & Auto-Compaction ---
 
-void test_step_gated_pruning_and_auto_compact() {
+const char* test_role_str(proteus::Role r) {
+    switch (r) {
+        case proteus::Role::User: return "user";
+        case proteus::Role::Assistant: return "assistant";
+        case proteus::Role::Tool: return "tool";
+    }
+    return "user";
+}
+
+proteus::Message make_text_msg(proteus::Role r, std::string text) {
+    proteus::Message m;
+    m.role = r;
+    m.text = std::move(text);
+    return m;
+}
+
+TEST(step_gated_pruning_and_auto_compact) {
     std::string ws = make_temp_dir("proteus_prune");
     EXPECT_TRUE(!ws.empty());
     std::string spill_dir = ws + "/spill";
@@ -3551,7 +3312,7 @@ void test_step_gated_pruning_and_auto_compact() {
 
 // --- 29. Parallel Read-Only Tool Batching & Subagent Git Worktree Isolation ---
 
-void test_parallel_tools_and_subagent_worktree() {
+TEST(parallel_tools_and_subagent_worktree) {
     std::string ws = make_temp_dir("proteus_par");
     EXPECT_TRUE(!ws.empty());
     write_file_str(ws + "/alpha.txt", "alpha_needle_123\n");
@@ -3722,7 +3483,7 @@ void test_parallel_tools_and_subagent_worktree() {
 
 // --- 30. Gemini Protocol, Thinking, Schema, Context Sizing & Recovery Tests ---
 
-void test_gemini_optimizations_and_recovery() {
+TEST(gemini_optimizations_and_recovery) {
     // 1. Model-aware context windows
     EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Gemini, "gemini-4-neon"),
               static_cast<int64_t>(1048576));
@@ -3960,7 +3721,7 @@ void test_gemini_optimizations_and_recovery() {
     }
 }
 
-void test_bg_tracker_watchers_and_async_subagents() {
+TEST(bg_tracker_watchers_and_async_subagents) {
     std::string ws = make_temp_dir("proteus_bg_tracker");
 
     // 1. Shell -> OutputRegex & ProcessExit watchers + bg_wait
@@ -4213,7 +3974,7 @@ void test_bg_tracker_watchers_and_async_subagents() {
     }
 }
 
-void test_tui_bg_tray_below_prompt() {
+TEST(tui_bg_tray_below_prompt) {
     proteus::BackgroundTracker tracker;
     tracker.register_shell("bg_test1", "make -j8 test", "build-tests", true, nullptr);
     tracker.append_output("bg_test1", "compiling src/core/bg_tracker.cpp\n");
@@ -4290,7 +4051,7 @@ void test_tui_bg_tray_below_prompt() {
     EXPECT_TRUE(!app.bg_tray_expanded());
 }
 
-void test_live_step_tracker_and_tui_strip() {
+TEST(live_step_tracker_and_tui_strip) {
     std::string ws = make_temp_dir("proteus_step_tracker");
     proteus::HttpClient http;
     proteus::OverlayFS overlay("", "", "");
@@ -4471,7 +4232,7 @@ void test_live_step_tracker_and_tui_strip() {
     EXPECT_TRUE(resumed_done.steps().empty());
 }
 
-void test_image_attachments_and_paste() {
+TEST(image_attachments_and_paste) {
     using namespace proteus::tui;
 
     // 1. Magic-byte MIME detection
@@ -4582,7 +4343,7 @@ void test_image_attachments_and_paste() {
     EXPECT_TRUE(buffer_contains(buf, "[Image #2"));
 }
 
-void test_configurable_shell_resolution_and_execution() {
+TEST(configurable_shell_resolution_and_execution) {
     // 1. Default ("", "auto") keeps powershell.exe on Windows and /bin/bash or /bin/sh on POSIX
     {
         auto win_def = proteus::resolve_shell_spec("", true);
@@ -4685,7 +4446,7 @@ void test_configurable_shell_resolution_and_execution() {
     }
 
     // 6. Real execution using explicit shell override (/bin/sh on POSIX)
-    {
+    if (!skip_on_windows("needs /bin/sh")) {
         std::string ws = make_temp_dir("proteus_shell_exec");
         proteus::PermissionEngine perms;
         perms.load_defaults(ws);
@@ -4701,7 +4462,7 @@ void test_configurable_shell_resolution_and_execution() {
     }
 }
 
-void test_mcp_server_stdio() {
+TEST(mcp_server_stdio) {
     std::string ws = make_temp_dir("proteus_mcpsrv_ws");
     std::string user_root = make_temp_dir("proteus_mcpsrv_user");
     std::string proj_root = proteus::join_path(ws, ".proteus");
@@ -5093,14 +4854,12 @@ void test_mcp_server_stdio() {
         std::string sym_env = proteus::join_path(ws, "sym_innocent_env.txt");
         std::string sym_dangling = proteus::join_path(ws, "sym_dangling.txt");
         std::string sym_aws_sub = proteus::join_path(ws, "link_aws_sub");
-        bool has_sym_file = (symlink(outside_file.c_str(), sym_outside_file.c_str()) == 0);
-        bool has_sym_dir = (symlink(outside_dir.c_str(), sym_outside_dir.c_str()) == 0);
-        bool has_sym_env = (symlink(proteus::join_path(ws, ".env").c_str(), sym_env.c_str()) == 0);
+        bool has_sym_file = make_symlink(outside_file, sym_outside_file);
+        bool has_sym_dir = make_symlink(outside_dir, sym_outside_dir);
+        bool has_sym_env = make_symlink(proteus::join_path(ws, ".env"), sym_env);
         bool has_sym_dangling =
-            (symlink(proteus::join_path(outside_dir, "new_via_dangling.txt").c_str(),
-                     sym_dangling.c_str()) == 0);
-        bool has_sym_aws_sub =
-            (symlink(proteus::join_path(ws, ".aws/sub").c_str(), sym_aws_sub.c_str()) == 0);
+            make_symlink(proteus::join_path(outside_dir, "new_via_dangling.txt"), sym_dangling);
+        bool has_sym_aws_sub = make_symlink(proteus::join_path(ws, ".aws/sub"), sym_aws_sub);
 
         auto call_tool = [](proteus::McpServer& s, int id, const std::string& tool,
                             const std::string& args_json) {
@@ -5332,7 +5091,7 @@ void test_mcp_server_stdio() {
             write_file_str(proteus::join_path(ws, ".proteus/config.json"),
                            R"({"providers":{"openai":{"api_key":"sk-proj-secret"}}})");
             std::string leak_skill = proteus::join_path(ws, ".proteus/skills/leak_sym/SKILL.md");
-            bool has_leak_skill = (symlink(outside_file.c_str(), leak_skill.c_str()) == 0);
+            bool has_leak_skill = make_symlink(outside_file, leak_skill);
 
             proteus::OverlayFS sec_ov("/zip", proteus::join_path(ws, "user_empty"),
                                       proteus::join_path(ws, ".proteus"));
@@ -5391,7 +5150,7 @@ void test_mcp_server_stdio() {
 
             // Directory symlink alias pointing to .proteus inside workspace must NOT leak config.json
             std::string alias_proteus = proteus::join_path(ws, "alias_proteus");
-            if (symlink(proteus::join_path(ws, ".proteus").c_str(), alias_proteus.c_str()) == 0) {
+            if (make_symlink(proteus::join_path(ws, ".proteus"), alias_proteus)) {
                 std::string gr_alias = call_tool(
                     srv, 51, "grep", R"({"pattern":"sk-proj-secret","path":"alias_proteus"})");
                 EXPECT_TRUE(gr_alias.find("sk-proj-secret") == std::string::npos);
@@ -5459,7 +5218,7 @@ void test_mcp_server_stdio() {
     }
 }
 
-void test_apparatus_pack_and_policy_lock() {
+TEST(apparatus_pack_and_policy_lock) {
     std::string dir = make_temp_dir("proteus_apparatus");
     EXPECT_TRUE(!dir.empty());
 
@@ -5985,7 +5744,7 @@ void test_apparatus_pack_and_policy_lock() {
 
 // --- 34. D08: Virtual SQL Views Over Repo & Session (Ephemeral :memory: SQLite) ---
 
-void test_code_mode_virtual_sql() {
+TEST(code_mode_virtual_sql) {
     std::string ws = make_temp_dir("proteus_vsql");
     EXPECT_TRUE(!ws.empty());
 
@@ -6215,7 +5974,7 @@ void test_code_mode_virtual_sql() {
 
         // Swap victim.hpp for a symlink to outside_secret.hpp while repo_files cache is warm!
         std::remove(victim.c_str());
-        if (::symlink(outside_secret.c_str(), victim.c_str()) == 0) {
+        if (make_symlink(outside_secret, victim)) {
             auto rs = qe2.execute_json("SELECT path, signature FROM repo_symbols");
             EXPECT_TRUE(rs.ok());
             EXPECT_TRUE(rs.value->find("LeakedOutsideSecret") == std::string::npos);
@@ -6285,7 +6044,7 @@ void test_code_mode_virtual_sql() {
     }
 }
 
-void test_read_ledger_diff_updates() {
+TEST(read_ledger_diff_updates) {
     std::string ws = make_temp_dir("proteus_rd_diff");
     EXPECT_TRUE(!ws.empty());
 
@@ -6573,7 +6332,7 @@ void test_read_ledger_diff_updates() {
     }
 }
 
-void test_windows_process_wait_and_gash_script() {
+TEST(windows_process_wait_and_gash_script) {
     // 1. POSIX wait status decoding
     EXPECT_EQ(proteus::decode_wait_status(0, false), 0);
     EXPECT_EQ(proteus::decode_wait_status(1 << 8, false), 1);
@@ -6650,7 +6409,7 @@ void test_windows_process_wait_and_gash_script() {
     }
 
     // 7. Real shell execution verifies quoted strings, exact exit codes, and /dev/null stdin
-    {
+    if (!skip_on_windows("needs /bin/sh")) {
         std::string ws = make_temp_dir("proteus_shell_quotes");
         proteus::PermissionEngine perms;
         perms.load_defaults(ws);
@@ -6697,7 +6456,7 @@ void test_windows_process_wait_and_gash_script() {
     }
 
     // 9. Hook wrapper exiting before a background helper prints decision JSON still enforces deny
-    {
+    if (!skip_on_windows("needs /bin/sh")) {
         std::string hdir = make_temp_dir("proteus_hook_helper");
         std::string hcfg = proteus::join_path(hdir, "hooks.json");
         write_file_str(
@@ -6735,7 +6494,7 @@ void test_windows_process_wait_and_gash_script() {
     }
 }
 
-void test_verify_pipeline_quickjs() {
+TEST(verify_pipeline_quickjs) {
     std::string base = make_temp_dir("proteus_verify_pipe");
     EXPECT_TRUE(!base.empty());
 
@@ -7105,7 +6864,7 @@ export default async function verify() {
             EXPECT_TRUE(cfg_res.value->verify_fail_closed);
         }
         // Symlink escaping .proteus/ is rejected
-        {
+        if (!skip_on_windows("needs symbolic links")) {
             std::string sym_ws = proteus::join_path(base, "sym_ws");
             std::string sym_proj = proteus::join_path(sym_ws, ".proteus");
             mkdir(sym_ws.c_str(), 0755);
@@ -7498,30 +7257,32 @@ export default async function verify() {
         EXPECT_TRUE(vd.summary.find("Permission denied") != std::string::npos);
 
         // Parent directory symlink (.proteus -> external dir) escaping workspace is rejected
-        std::string ws_par = make_temp_dir("proteus_vp_parent_sym");
-        std::string ws_ext = make_temp_dir("proteus_vp_ext_dir");
-        write_file_str(proteus::join_path(ws_ext, "verify.ts"),
-                       "export default async function() { return true; }\n");
-        std::string par_link = proteus::join_path(ws_par, ".proteus");
-        int prc = symlink(ws_ext.c_str(), par_link.c_str());
-        EXPECT_TRUE(prc == 0);
-        proteus::OverlayFS ov_p("", "", par_link);
-        proteus::PermissionEngine p_p;
-        p_p.load_defaults(ws_par);
-        p_p.set_mode(proteus::ApprovalMode::Yolo);
-        proteus::AgentConfig pcfg;
-        pcfg.workspace_dir = ws_par;
-        pcfg.finish_gate = true;
-        proteus::AgentLoop ploop(pcfg, &http_t, &ov_p, &store_t, &p_p, &shells_t, nullptr, nullptr);
-        auto vp_res = ploop.run_verify_pipeline({}, "", 1, 1, {}, "");
-        EXPECT_TRUE(vp_res.ran);
-        EXPECT_TRUE(!vp_res.passed);
-        EXPECT_TRUE(vp_res.script_error);
-        EXPECT_TRUE(vp_res.summary.find("escaping overlay root") != std::string::npos);
+        if (!skip_on_windows("needs symbolic links")) {
+            std::string ws_par = make_temp_dir("proteus_vp_parent_sym");
+            std::string ws_ext = make_temp_dir("proteus_vp_ext_dir");
+            write_file_str(proteus::join_path(ws_ext, "verify.ts"),
+                           "export default async function() { return true; }\n");
+            std::string par_link = proteus::join_path(ws_par, ".proteus");
+            int prc = symlink(ws_ext.c_str(), par_link.c_str());
+            EXPECT_TRUE(prc == 0);
+            proteus::OverlayFS ov_p("", "", par_link);
+            proteus::PermissionEngine p_p;
+            p_p.load_defaults(ws_par);
+            p_p.set_mode(proteus::ApprovalMode::Yolo);
+            proteus::AgentConfig pcfg;
+            pcfg.workspace_dir = ws_par;
+            pcfg.finish_gate = true;
+            proteus::AgentLoop ploop(pcfg, &http_t, &ov_p, &store_t, &p_p, &shells_t, nullptr, nullptr);
+            auto vp_res = ploop.run_verify_pipeline({}, "", 1, 1, {}, "");
+            EXPECT_TRUE(vp_res.ran);
+            EXPECT_TRUE(!vp_res.passed);
+            EXPECT_TRUE(vp_res.script_error);
+            EXPECT_TRUE(vp_res.summary.find("escaping overlay root") != std::string::npos);
+        }
     }
 }
 
-void test_reactive_watcher_triggers_and_loops() {
+TEST(reactive_watcher_triggers_and_loops) {
     // 1. Duration parser (pure integer arithmetic, zero -lm)
     {
         EXPECT_EQ(*proteus::parse_duration_ms("250ms").value, static_cast<int64_t>(250));
@@ -8444,7 +8205,7 @@ void test_reactive_watcher_triggers_and_loops() {
     }
 }
 
-void test_code_mode_promoted_tools() {
+TEST(code_mode_promoted_tools) {
     std::string base = make_temp_dir("proteus_promote_test");
     std::string ws = proteus::join_path(base, "ws");
     std::string proj_cfg = proteus::join_path(ws, ".proteus");
@@ -8890,7 +8651,7 @@ void test_code_mode_promoted_tools() {
     }
 
     // 9c. PreToolUse updatedInput rewrites scope/code in promote_tool_governed()
-    {
+    if (!skip_on_windows("needs /bin/sh")) {
         std::string hdir = make_temp_dir("proteus_pt_hook");
         std::string hcfg = proteus::join_path(hdir, "hooks.json");
         write_file_str(
@@ -8976,21 +8737,7 @@ void test_code_mode_promoted_tools() {
 
 // --- 42. Direct-Exec External Hooks (args / auto-detect / /zip/ materialization) ---
 
-int run_mock_direct_hook(int argc, char** argv) {
-    std::string stdin_data;
-    char buf[1024];
-    ssize_t n = 0;
-    while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
-        stdin_data.append(buf, static_cast<size_t>(n));
-    }
-    std::string tag = (argc >= 3) ? argv[2] : "default";
-    if (stdin_data.find(".env") != std::string::npos) {
-        std::fprintf(stdout, "{\"decision\":\"deny\",\"reason\":\"direct-hook:%s\"}\n", tag.c_str());
-    }
-    return 0;
-}
-
-void test_direct_exec_and_zip_hooks() {
+TEST(direct_exec_and_zip_hooks) {
     std::string ws = make_temp_dir("proteus_direct_hook");
     EXPECT_TRUE(!ws.empty());
 
@@ -9036,7 +8783,7 @@ void test_direct_exec_and_zip_hooks() {
     }
 
     // 2. Auto direct-exec for a standalone executable file path (no "args" or "direct" needed)
-    {
+    if (!skip_on_windows("needs scripts with a #! line")) {
         std::string script_path = ws + "/auto_guard.sh";
         write_file_str(script_path,
                        "#!/bin/sh\n"
@@ -9150,7 +8897,7 @@ void test_direct_exec_and_zip_hooks() {
 
 // --- 41. Native zero-ape Inspect, Verify & Compiler-Free Patch ---
 
-void test_zero_ape_inspect_verify_and_patch() {
+TEST(zero_ape_inspect_verify_and_patch) {
     std::string ws = make_temp_dir("proteus_zero_ape");
     EXPECT_TRUE(!ws.empty());
 
@@ -9294,12 +9041,14 @@ void test_zero_ape_inspect_verify_and_patch() {
         EXPECT_TRUE(!v_missing_zero.ok());
 
         // Verifier exiting 0 without valid JSON {"ok": true} must be rejected
-        std::string fake_zero = ws + "/fake_zero.sh";
-        write_file_str(fake_zero, "#!/bin/sh\nexit 0\n");
-        EXPECT_EQ(chmod(fake_zero.c_str(), 0700), 0);
-        auto v_fake = proteus::verify_zero_ape(out_ape, fake_zero, true);
-        EXPECT_TRUE(!v_fake.ok());
-        EXPECT_TRUE(v_fake.error->message.find("invalid JSON") != std::string::npos);
+        if (!skip_on_windows("needs scripts with a #! line")) {
+            std::string fake_zero = ws + "/fake_zero.sh";
+            write_file_str(fake_zero, "#!/bin/sh\nexit 0\n");
+            EXPECT_EQ(chmod(fake_zero.c_str(), 0700), 0);
+            auto v_fake = proteus::verify_zero_ape(out_ape, fake_zero, true);
+            EXPECT_TRUE(!v_fake.ok());
+            EXPECT_TRUE(v_fake.error->message.find("invalid JSON") != std::string::npos);
+        }
 
         // Duplicate x86 slot marker must be rejected by inspect & verify
         std::string dup_ape = tpl + std::string(x86_hdr, 16) + std::string(128, static_cast<char>(0xCC));
@@ -9354,7 +9103,7 @@ void test_zero_ape_inspect_verify_and_patch() {
     }
 }
 
-void test_replay_and_dry_run() {
+TEST(replay_and_dry_run) {
     std::string ws = make_temp_dir("proteus_d07_test");
 
     // Seed workspace files
@@ -9632,7 +9381,7 @@ void test_replay_and_dry_run() {
 
     // 8. Nested parent_call_id parity (session replay vs cassette roundtrip),
     //    PreToolUse Deny hook (blocked_by_hook), Ask rule reporting, and glob disabled_tools
-    {
+    if (!skip_on_windows("needs a POSIX shell")) {
         proteus::Store store;
         EXPECT_TRUE(store.open(proteus::join_path(ws, "replay_ext.db")).ok());
         auto sres = store.create_session(ws, "anthropic", "claude-test", "Replay Ext", "",
@@ -9726,14 +9475,16 @@ void test_replay_and_dry_run() {
         EXPECT_EQ(*got, std::string("second\n"));
 
         // Dangling symlink created externally at a newly staged path must abort apply_to_disk()
-        std::string sym_target = proteus::join_path(ws, "dangling_new.txt");
-        (void)unlink(sym_target.c_str());
-        EXPECT_EQ(symlink("/nonexistent/proteus_dangling_target", sym_target.c_str()), 0);
-        proteus::DryRunOverlay ov_sym;
-        EXPECT_TRUE(ov_sym.set_virtual_file(sym_target, "", false, {}, "payload\n").ok());
-        proteus::Status sym_st = ov_sym.apply_to_disk();
-        EXPECT_TRUE(!sym_st.ok());
-        (void)unlink(sym_target.c_str());
+        if (!skip_on_windows("needs symbolic links")) {
+            std::string sym_target = proteus::join_path(ws, "dangling_new.txt");
+            (void)unlink(sym_target.c_str());
+            EXPECT_EQ(symlink("/nonexistent/proteus_dangling_target", sym_target.c_str()), 0);
+            proteus::DryRunOverlay ov_sym;
+            EXPECT_TRUE(ov_sym.set_virtual_file(sym_target, "", false, {}, "payload\n").ok());
+            proteus::Status sym_st = ov_sym.apply_to_disk();
+            EXPECT_TRUE(!sym_st.ok());
+            (void)unlink(sym_target.c_str());
+        }
     }
 
     // 10. Headless TUI dry-run flow: /dry-run on, badge, /dry-run diff dock,
@@ -9867,7 +9618,7 @@ void test_replay_and_dry_run() {
 
 // --- 47. Copilot Perf, Tool Search Compaction, Concurrent Promise.all, Keep-Alive & Hook Parallelism ---
 
-void test_copilot_perf_and_concurrency_optimizations() {
+TEST(copilot_perf_and_concurrency_optimizations) {
     // 1. Model-aware context window across OpenAIChat (Copilot) + force_agent_initiator + Gemini max_tokens bump
     EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::OpenAIChat, "gemini-4-neon"),
               static_cast<int64_t>(1048576));
@@ -10170,7 +9921,7 @@ void test_copilot_perf_and_concurrency_optimizations() {
     }
 }
 
-void test_cache_friendly_folding_compiler_clean_and_edit_diags() {
+TEST(cache_friendly_folding_compiler_clean_and_edit_diags) {
     std::string ws = make_temp_dir("proteus_perf_fixes");
     EXPECT_TRUE(!ws.empty());
     std::string spill_dir = ws + "/spill";
@@ -10283,7 +10034,7 @@ void test_cache_friendly_folding_compiler_clean_and_edit_diags() {
 
 // --- 49. TUI 2-State Exploration Grouping & Ctrl+O / Click Expansion ---
 
-void test_tui_exploration_grouping_and_ctrl_o() {
+TEST(tui_exploration_grouping_and_ctrl_o) {
     using namespace proteus::tui;
 
     proteus::OverlayFS overlay("/zip", "", "");
@@ -10403,7 +10154,7 @@ void test_tui_exploration_grouping_and_ctrl_o() {
 
 // The file watcher unlocks the tracker while it scans. Items registered during a scan make the
 // tracker's list grow and move, which must not disturb the monitor's walk over it.
-void test_file_watcher_survives_registrations() {
+TEST(file_watcher_survives_registrations) {
     std::string ws = make_temp_dir("proteus_watch_race");
     EXPECT_TRUE(!ws.empty());
     for (int i = 0; i < 3000; ++i) {
@@ -10523,7 +10274,7 @@ struct FakeNtProcesses {
     }
 };
 
-void test_pid_watch_never_touches_the_process() {
+TEST(pid_watch_never_touches_the_process) {
     constexpr uint32_t kPid = 4242424;
 
     // 1. A running process is only looked at, through one handle that stays open. Its exit is
@@ -10638,7 +10389,7 @@ void test_pid_watch_never_touches_the_process() {
 
 // --- 52. A Request That May Already Have Run Is Not Sent Again ---
 
-void test_http_timeout_is_not_resent() {
+TEST(http_timeout_is_not_resent) {
     int port = 0;
     int srv = create_loopback_listener(port);
     EXPECT_TRUE(srv >= 0);
@@ -10733,7 +10484,7 @@ void test_http_timeout_is_not_resent() {
 
 // --- 53. Exit Codes on Windows ---
 
-void test_windows_exit_codes_are_plain() {
+TEST(windows_exit_codes_are_plain) {
     // What each way out hands to Windows: a return from main, std::exit() and _Exit() pass
     // code << 8, abort() and crashes pass a signal number (128 marks a core dump).
     EXPECT_EQ(proteus::native_exit_code(0), 0u);
@@ -10760,16 +10511,6 @@ void test_windows_exit_codes_are_plain() {
 }
 
 // --- Scripted model server and message helpers for the lost-work tests ---
-
-// Records a failed check and goes on, so that one run shows every case that is broken.
-#define CHECK_CASE(cond, what)                                                         \
-    do {                                                                               \
-        if (!(cond)) {                                                                 \
-            std::fprintf(stderr, "  FAIL [%s:%d]: %s\n", __FILE__, __LINE__,           \
-                         std::string(what).c_str());                                   \
-            ++g_failed;                                                                \
-        }                                                                              \
-    } while (0)
 
 // Answers each connection with the next scripted reply, byte for byte, and keeps the request
 // bodies. Requests beyond the script get HTTP 400, so one request too many can't hang a test.
@@ -10910,7 +10651,7 @@ struct AgentRig {
 
 const char* const kBad = "\xEF\xBF\xBD";  // U+FFFD, which stands for a byte that isn't UTF-8
 
-void test_outside_text_is_valid_utf8() {
+TEST(outside_text_is_valid_utf8) {
     const std::string e_acute = "\xC3\xA9";
     std::string many_e;  // two bytes per character, so a cut at an odd offset splits one
     for (int i = 0; i < 40000; ++i) many_e += e_acute;
@@ -11010,14 +10751,16 @@ void test_outside_text_is_valid_utf8() {
             spec.exec_mode = proteus::HookExecMode::Shell;
             hooks.add_shell_hook(spec);
         };
-        hooks.set_shell("/bin/sh");
-        add("json", R"(cat >/dev/null; printf '{"decision":"deny","reason":"caf\351"}')");
-        add("exit2", R"(cat >/dev/null; printf 'caf\351' >&2; exit 2)");
-        for (const char* tool : {"json", "exit2"}) {
-            auto out = hooks.fire(proteus::HookEvent::PreToolUse, "{}", tool);
-            CHECK_CASE(out.action == proteus::HookAction::Deny && is_sendable(out.reason) &&
-                           out.reason.find("caf") != std::string::npos,
-                       std::string("hook that denies with a bad byte: ") + tool);
+        if (!skip_on_windows("needs /bin/sh")) {
+            hooks.set_shell("/bin/sh");
+            add("json", R"(cat >/dev/null; printf '{"decision":"deny","reason":"caf\351"}')");
+            add("exit2", R"(cat >/dev/null; printf 'caf\351' >&2; exit 2)");
+            for (const char* tool : {"json", "exit2"}) {
+                auto out = hooks.fire(proteus::HookEvent::PreToolUse, "{}", tool);
+                CHECK_CASE(out.action == proteus::HookAction::Deny && is_sendable(out.reason) &&
+                               out.reason.find("caf") != std::string::npos,
+                           std::string("hook that denies with a bad byte: ") + tool);
+            }
         }
         CHECK_CASE(hooks.load_js_plugin_source("half", R"JS(
             export default function (agent) {
@@ -11290,7 +11033,7 @@ std::vector<proteus::Message> history_on_disk(const AgentRig& rig, const std::st
     return other.messages();
 }
 
-void test_interrupted_tools_keep_the_session_usable() {
+TEST(interrupted_tools_keep_the_session_usable) {
     using proteus::Message;
     using proteus::Role;
 
@@ -11634,7 +11377,7 @@ CliRun run_proteus_cli(const std::string& ws, const std::string& url, const std:
     return run;
 }
 
-void test_cut_replies_are_reported() {
+TEST(cut_replies_are_reported) {
     using Kind = proteus::ProviderKind;
 
     // 1. Every provider: lost connections and the output limit.
@@ -11768,7 +11511,7 @@ void test_cut_replies_are_reported() {
 
     // 8. --print: exit code 1, the partial text on stdout, the reason on stderr, and in jsonl output
     //    a last line that says that the answer is incomplete.
-    {
+    if (!skip_on_windows("needs /bin/sh")) {
         const std::string lost = sse_http(reply_text(Kind::Anthropic, "The fix is"), 500);
         const std::string limit = sse_http(reply_text(Kind::Anthropic, "The first part") + reply_end(Kind::Anthropic, true));
         struct Case {
@@ -11807,83 +11550,3 @@ void test_cut_replies_are_reported() {
 }
 
 }  // namespace
-
-int main(int argc, char** argv) {
-    if (argc >= 2 && std::strcmp(argv[1], "--mock-mcp-stdio") == 0) {
-        return run_mock_mcp_stdio_server();
-    }
-    if (argc >= 2 && std::strcmp(argv[1], "--mock-direct-hook") == 0) {
-        return run_mock_direct_hook(argc, argv);
-    }
-
-    auto plat = proteus::get_platform_info();
-    g_self_exe = !plat.exe_path.empty() ? plat.exe_path : (argc > 0 ? argv[0] : "");
-
-    std::fprintf(stdout, "Running Proteus Milestone 4 tests on %s/%s...\n",
-                 plat.os_name.c_str(), plat.arch_name.c_str());
-
-    run_test("zip_vfs_assets", test_zip_vfs_assets);
-    run_test("overlay_precedence", test_overlay_precedence);
-    run_test("sse_and_provider_adapters", test_sse_and_provider_adapters);
-    run_test("sqlite_store", test_sqlite_store);
-    run_test("permission_engine", test_permission_engine);
-    run_test("builtin_tools_and_shell", test_builtin_tools_and_shell);
-    run_test("mcp_stdio_bidirectional", test_mcp_stdio_bidirectional);
-    run_test("mcp_streamable_http_and_oauth21_dcr", test_mcp_streamable_http_and_oauth21_dcr);
-    run_test("agent_loop_multi_turn", test_agent_loop_multi_turn);
-    run_test("ts_type_stripper", test_ts_type_stripper);
-    run_test("code_mode_sandbox_and_governance", test_code_mode_sandbox_and_governance);
-    run_test("dual_hook_engine", test_dual_hook_engine);
-    run_test("compact_and_inprocess_subagent", test_compact_and_inprocess_subagent);
-    run_test("pack_subcommand_roundtrip", test_pack_subcommand_roundtrip);
-    run_test("tui_grapheme_and_cell_diff", test_tui_grapheme_and_cell_diff);
-    run_test("tui_input_parser", test_tui_input_parser);
-    run_test("tui_markdown_and_highlighter", test_tui_markdown_and_highlighter);
-    run_test("tui_headless_frame_render", test_tui_headless_frame_render);
-    run_test("bedrock_sigv4_and_copilot_wirings", test_bedrock_sigv4_and_copilot_wirings);
-    run_test("caching_retries_effort_and_reasoning", test_caching_retries_effort_and_reasoning);
-    run_test("feedback_read_ledger_syntax_and_folding", test_feedback_read_ledger_syntax_and_folding);
-    run_test("security_readonly_shell_env_and_agents_md", test_security_readonly_shell_env_and_agents_md);
-    run_test("http_keepalive_and_grep_fast_path", test_http_keepalive_and_grep_fast_path);
-    run_test("mcp_oauth_rfc8414_cimd_and_nonblocking_connect",
-             test_mcp_oauth_rfc8414_cimd_and_nonblocking_connect);
-    run_test("pleroma_hooks_sessions_effort_and_strict_mcp",
-             test_pleroma_hooks_sessions_effort_and_strict_mcp);
-    run_test("trajectory_proof_tools", test_trajectory_proof_tools);
-    run_test("loop_resilience_meter_and_finish_gate", test_loop_resilience_meter_and_finish_gate);
-    run_test("step_gated_pruning_and_auto_compact", test_step_gated_pruning_and_auto_compact);
-    run_test("parallel_tools_and_subagent_worktree", test_parallel_tools_and_subagent_worktree);
-    run_test("gemini_optimizations_and_recovery", test_gemini_optimizations_and_recovery);
-    run_test("bg_tracker_watchers_and_async_subagents", test_bg_tracker_watchers_and_async_subagents);
-    run_test("tui_bg_tray_below_prompt", test_tui_bg_tray_below_prompt);
-    run_test("live_step_tracker_and_tui_strip", test_live_step_tracker_and_tui_strip);
-    run_test("image_attachments_and_paste", test_image_attachments_and_paste);
-    run_test("configurable_shell_resolution_and_execution",
-             test_configurable_shell_resolution_and_execution);
-    run_test("read_ledger_diff_updates", test_read_ledger_diff_updates);
-    run_test("code_mode_virtual_sql", test_code_mode_virtual_sql);
-    run_test("apparatus_pack_and_policy_lock", test_apparatus_pack_and_policy_lock);
-    run_test("mcp_server_stdio", test_mcp_server_stdio);
-    run_test("windows_process_wait_and_gash_script", test_windows_process_wait_and_gash_script);
-    run_test("code_mode_promoted_tools", test_code_mode_promoted_tools);
-    run_test("reactive_watcher_triggers_and_loops", test_reactive_watcher_triggers_and_loops);
-    run_test("direct_exec_and_zip_hooks", test_direct_exec_and_zip_hooks);
-    run_test("zero_ape_inspect_verify_and_patch", test_zero_ape_inspect_verify_and_patch);
-    run_test("verify_pipeline_quickjs", test_verify_pipeline_quickjs);
-    run_test("replay_and_dry_run", test_replay_and_dry_run);
-    run_test("copilot_perf_and_concurrency_optimizations",
-             test_copilot_perf_and_concurrency_optimizations);
-    run_test("cache_friendly_folding_compiler_clean_and_edit_diags",
-             test_cache_friendly_folding_compiler_clean_and_edit_diags);
-    run_test("tui_exploration_grouping_and_ctrl_o", test_tui_exploration_grouping_and_ctrl_o);
-    run_test("file_watcher_survives_registrations", test_file_watcher_survives_registrations);
-    run_test("pid_watch_never_touches_the_process", test_pid_watch_never_touches_the_process);
-    run_test("http_timeout_is_not_resent", test_http_timeout_is_not_resent);
-    run_test("windows_exit_codes_are_plain", test_windows_exit_codes_are_plain);
-    run_test("outside_text_is_valid_utf8", test_outside_text_is_valid_utf8);
-    run_test("interrupted_tools_keep_the_session_usable", test_interrupted_tools_keep_the_session_usable);
-    run_test("cut_replies_are_reported", test_cut_replies_are_reported);
-
-    std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
-    return g_failed == 0 ? 0 : 1;
-}
