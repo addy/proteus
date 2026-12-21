@@ -5271,6 +5271,49 @@ void test_mcp_server_stdio() {
                 EXPECT_TRUE(rread.find("OUTSIDE_SECRET_ABS") == std::string::npos);
             }
 
+            // Directory symlink alias pointing to .proteus inside workspace must NOT leak config.json
+            std::string alias_proteus = proteus::join_path(ws, "alias_proteus");
+            if (symlink(proteus::join_path(ws, ".proteus").c_str(), alias_proteus.c_str()) == 0) {
+                std::string gr_alias = call_tool(
+                    srv, 51, "grep", R"({"pattern":"sk-proj-secret","path":"alias_proteus"})");
+                EXPECT_TRUE(gr_alias.find("sk-proj-secret") == std::string::npos);
+                std::string gl_alias =
+                    call_tool(srv, 52, "glob", R"({"pattern":"*","path":"alias_proteus"})");
+                EXPECT_TRUE(gl_alias.find("config.json") == std::string::npos);
+            }
+
+            // Locked Apparatus read-only policy blocks write/edit/shell even when --yolo is attempted
+            {
+                proteus::PermissionEngine ro_perms(&store);
+                ro_perms.load_defaults(ws);
+                ro_perms.set_read_only(true);
+                ro_perms.set_policy_locked(true, true, true);
+                ro_perms.set_disabled_tools({"write", "edit", "web_fetch"});
+                EXPECT_TRUE(!ro_perms.try_set_yolo(true).ok());
+                ro_perms.set_non_interactive(true);
+                proteus::apply_mcp_server_baseline_rules(ro_perms, ws, ro_perms.mode());
+
+                proteus::McpServerOptions ro_opts;
+                ro_opts.workspace_dir = ws;
+                ro_opts.enable_shell = true;
+                ro_opts.approval_mode = ro_perms.mode();
+                proteus::McpServer ro_srv(ro_opts, &sec_ov, &http, &ro_perms, &store);
+
+                std::string ro_list = ro_srv.handle_message_json(
+                    R"({"jsonrpc":"2.0","id":53,"method":"tools/list","params":{}})");
+                EXPECT_TRUE(!has_tool_named(ro_list, "write"));
+                EXPECT_TRUE(!has_tool_named(ro_list, "edit"));
+                EXPECT_TRUE(!has_tool_named(ro_list, "shell"));
+                EXPECT_TRUE(!has_tool_named(ro_list, "web_fetch"));
+                EXPECT_TRUE(has_tool_named(ro_list, "read"));
+
+                std::string ro_write = call_tool(
+                    ro_srv, 54, "write", R"({"path":"blocked.txt","content":"nope"})");
+                EXPECT_TRUE(ro_write.find("\"isError\":true") != std::string::npos);
+                std::string ro_sh = call_tool(ro_srv, 55, "shell", R"({"command":"echo hi"})");
+                EXPECT_TRUE(ro_sh.find("\"isError\":true") != std::string::npos);
+            }
+
             // Subdirectory of a Git repo must still expose ancestor AGENTS.md via proteus://instructions
             std::string git_repo = make_temp_dir("proteus_mcpsrv_git");
             std::string git_sub = proteus::join_path(git_repo, "packages/app");

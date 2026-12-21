@@ -739,7 +739,14 @@ bool McpServer::is_tool_exposed(std::string_view name) const {
     if (mcpsrv::mcpsrv_vec_contains(opts_.disable_tools, name)) return false;
     if (mcpsrv::mcpsrv_is_code_mode_tool(name) && !opts_.enable_code_exec) return false;
     if (mcpsrv::mcpsrv_is_shell_tool(name) && !opts_.enable_shell) return false;
-    if (opts_.read_only && mcpsrv::mcpsrv_is_mutation_tool(name)) return false;
+    bool effective_read_only = opts_.read_only || (permissions_ && permissions_->read_only());
+    if (effective_read_only &&
+        (mcpsrv::mcpsrv_is_mutation_tool(name) || mcpsrv::mcpsrv_is_shell_tool(name))) {
+        return false;
+    }
+    if (permissions_ && mcpsrv::mcpsrv_vec_contains(permissions_->disabled_tools(), name)) {
+        return false;
+    }
     if (name == "subagent" || name == "update_steps") return false;
 
     if (!opts_.expose_tools.empty()) {
@@ -796,8 +803,15 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
 
     if (!is_tool_exposed(name)) {
         std::string reason;
-        if (opts_.read_only && mcpsrv::mcpsrv_is_mutation_tool(name)) {
-            reason = "Tool '" + name + "' is blocked in --read-only mode.";
+        bool effective_read_only = opts_.read_only || (permissions_ && permissions_->read_only());
+        if (effective_read_only &&
+            (mcpsrv::mcpsrv_is_mutation_tool(name) || mcpsrv::mcpsrv_is_shell_tool(name))) {
+            reason = opts_.read_only
+                         ? ("Tool '" + name + "' is blocked in --read-only mode.")
+                         : ("Tool '" + name + "' is blocked by locked read-only policy.");
+        } else if (permissions_ &&
+                   mcpsrv::mcpsrv_vec_contains(permissions_->disabled_tools(), name)) {
+            reason = "Tool '" + name + "' is disabled by locked Apparatus policy.";
         } else if (mcpsrv::mcpsrv_is_shell_tool(name) && !opts_.enable_shell) {
             reason = "Tool '" + name + "' is disabled (start serve-mcp with --allow-shell to enable).";
         } else if (mcpsrv::mcpsrv_vec_contains(opts_.disable_tools, name)) {

@@ -1031,16 +1031,93 @@ int cmd_serve_mcp(int argc, char** argv) {
     proteus::PermissionEngine perms(&store);
     perms.load_defaults(workspace);
     (void)perms.load_from_store();
+
+    // Load locked Apparatus policy strictly from /zip/ BEFORE applying CLI --mode / --yolo.
+    std::vector<std::string> locked_disabled_tools;
+    auto add_disabled_tool = [&](const std::string& t) {
+        if (std::find(locked_disabled_tools.begin(), locked_disabled_tools.end(), t) ==
+            locked_disabled_tools.end()) {
+            locked_disabled_tools.push_back(t);
+        }
+        if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), t) ==
+            opts.disable_tools.end()) {
+            opts.disable_tools.push_back(t);
+        }
+    };
+    if (overlay.apparatus_manifest().has_value()) {
+        const auto& am = *overlay.apparatus_manifest();
+        if (!am.default_mode.empty()) {
+            auto pm = proteus::parse_approval_mode(am.default_mode);
+            if (pm.ok()) perms.set_mode(*pm.value);
+        }
+        for (const auto& dt : am.disabled_tools) {
+            add_disabled_tool(dt);
+        }
+        if (am.read_only) {
+            perms.set_read_only(true);
+            opts.read_only = true;
+            opts.enable_shell = false;
+            add_disabled_tool("write");
+            add_disabled_tool("edit");
+        }
+        if (am.lock_yolo || am.lock_mode) {
+            perms.set_policy_locked(true, am.lock_yolo || am.read_only, am.lock_mode);
+        }
+    }
+    if (auto pol = overlay.read_zip_file("policy.json"); pol.ok()) {
+        auto pst = perms.load_policy_from_json(*pol.value, &locked_disabled_tools);
+        if (!pst.ok()) {
+            std::fprintf(stderr, "Error loading locked /zip/policy.json: %s\n",
+                         pst.error->message.c_str());
+            return 1;
+        }
+        for (const auto& dt : locked_disabled_tools) {
+            if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), dt) ==
+                opts.disable_tools.end()) {
+                opts.disable_tools.push_back(dt);
+            }
+        }
+    }
+    if (perms.read_only()) {
+        opts.read_only = true;
+        opts.enable_shell = false;
+        add_disabled_tool("write");
+        add_disabled_tool("edit");
+    }
+    if (!locked_disabled_tools.empty()) {
+        perms.set_disabled_tools(locked_disabled_tools);
+    }
+    if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), "shell") !=
+        opts.disable_tools.end()) {
+        opts.enable_shell = false;
+    }
+    if (std::find(opts.disable_tools.begin(), opts.disable_tools.end(), "code_exec") !=
+        opts.disable_tools.end()) {
+        opts.enable_code_exec = false;
+    }
+
     if (!mode_arg.empty()) {
         auto parsed = proteus::parse_approval_mode(mode_arg);
         if (!parsed.ok()) {
             std::fprintf(stderr, "Error: %s\n", parsed.error->message.c_str());
             return 2;
         }
-        opts.approval_mode = *parsed.value;
+        auto mst = perms.try_set_mode(*parsed.value);
+        if (!mst.ok()) {
+            std::fprintf(stderr, "Warning: %s Keeping mode '%s'.\n",
+                         mst.error->message.c_str(),
+                         proteus::approval_mode_name(perms.mode()));
+        }
     }
-    if (yolo) opts.approval_mode = proteus::ApprovalMode::Yolo;
-    perms.set_mode(opts.approval_mode);
+    if (yolo) {
+        auto yst = perms.try_set_yolo(true);
+        if (!yst.ok()) {
+            std::fprintf(stderr, "Warning: %s Keeping mode '%s'.\n",
+                         yst.error->message.c_str(),
+                         proteus::approval_mode_name(perms.mode()));
+        }
+    }
+    opts.approval_mode = perms.mode();
     perms.set_sandbox_enabled(opts.enable_sandbox);
     perms.set_non_interactive(true);
     proteus::apply_mcp_server_baseline_rules(perms, workspace, opts.approval_mode);

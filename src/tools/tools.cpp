@@ -434,6 +434,14 @@ static bool is_ignored_rel(const std::string& rel, const std::vector<std::string
     return false;
 }
 
+static std::string realpath_or_self(const std::string& p) {
+    char rbuf[4096]{};
+    if (realpath(p.c_str(), rbuf)) {
+        return normalize_slashes(rbuf);
+    }
+    return normalize_slashes(p);
+}
+
 static std::string sensitive_path_for_check(const std::string& workspace_dir,
                                             const std::string& full_path) {
     std::string ws_norm = normalize_slashes(workspace_dir);
@@ -457,7 +465,9 @@ static void walk_files_recursive(const std::string& root_abs,
                                  int depth = 0,
                                  int max_depth = 64,
                                  bool exclude_sensitive = false,
-                                 const std::string& workspace_dir = "") {
+                                 const std::string& workspace_dir = "",
+                                 const std::string& real_root_abs = "",
+                                 const std::string& real_workspace_dir = "") {
     if (out_rel.size() >= max_files || depth > max_depth) return;
     std::string cur_dir = rel_prefix.empty() ? root_abs : join_path(root_abs, rel_prefix);
     DIR* dir = opendir(cur_dir.c_str());
@@ -488,13 +498,22 @@ static void walk_files_recursive(const std::string& root_abs,
                 workspace_dir.empty() ? rel
                                       : sensitive_path_for_check(workspace_dir, join_path(root_abs, rel));
             if (is_sensitive_secret_path(rel) || is_sensitive_secret_path(check_path)) continue;
+            if (!real_root_abs.empty()) {
+                const std::string& rws =
+                    real_workspace_dir.empty() ? workspace_dir : real_workspace_dir;
+                std::string real_check =
+                    rws.empty() ? join_path(real_root_abs, rel)
+                                : sensitive_path_for_check(rws, join_path(real_root_abs, rel));
+                if (is_sensitive_secret_path(real_check)) continue;
+            }
         }
         if (!ignore_pats.empty() && is_ignored_rel(rel, ignore_pats)) continue;
 
         if (entry.d_type == DT_DIR) {
             if (depth < max_depth) {
                 walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
-                                     depth + 1, max_depth, exclude_sensitive, workspace_dir);
+                                     depth + 1, max_depth, exclude_sensitive, workspace_dir,
+                                     real_root_abs, real_workspace_dir);
             }
         } else if (entry.d_type == DT_REG) {
             out_rel.push_back(std::move(rel));
@@ -507,7 +526,8 @@ static void walk_files_recursive(const std::string& root_abs,
                 if (is_default_ignored_dir_name(entry.name)) continue;
                 if (depth < max_depth) {
                     walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
-                                         depth + 1, max_depth, exclude_sensitive, workspace_dir);
+                                         depth + 1, max_depth, exclude_sensitive, workspace_dir,
+                                         real_root_abs, real_workspace_dir);
                 }
             } else if (S_ISREG(st.st_mode)) {
                 out_rel.push_back(std::move(rel));
@@ -1863,8 +1883,16 @@ static ToolExecutionResult run_glob_tool(const ToolRuntime& rt, yyjson_val* args
     int depth_cap = home_guard ? 3 : 64;
 
     std::vector<std::string> files;
-    walk_files_recursive(base, "", ignore, files, file_cap, 0, depth_cap,
-                         rt.exclude_sensitive_files, rt.workspace_dir);
+    std::string real_base = rt.exclude_sensitive_files ? realpath_or_self(base) : "";
+    std::string real_ws = rt.exclude_sensitive_files ? realpath_or_self(rt.workspace_dir) : "";
+    bool base_is_sensitive =
+        rt.exclude_sensitive_files &&
+        (is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
+         is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base)));
+    if (!base_is_sensitive) {
+        walk_files_recursive(base, "", ignore, files, file_cap, 0, depth_cap,
+                             rt.exclude_sensitive_files, rt.workspace_dir, real_base, real_ws);
+    }
 
     std::string out;
     size_t matched = 0;
@@ -1939,10 +1967,13 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     std::vector<std::pair<std::string, std::string>> targets;  // (display, abs)
     bool home_capped = false;
     struct stat st {};
+    std::string real_base = rt.exclude_sensitive_files ? realpath_or_self(base) : "";
+    std::string real_ws = rt.exclude_sensitive_files ? realpath_or_self(rt.workspace_dir) : "";
     if (stat(base.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
         bool skip = false;
         if (rt.exclude_sensitive_files) {
-            skip = is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base));
+            skip = is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
+                   is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base));
         }
         if (!skip) {
             targets.emplace_back(base, base);
@@ -1953,8 +1984,14 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
         size_t file_cap = home_guard ? 2000 : 10000;
         int depth_cap = home_guard ? 3 : 64;
         std::vector<std::string> rels;
-        walk_files_recursive(base, "", ignore, rels, file_cap, 0, depth_cap,
-                             rt.exclude_sensitive_files, rt.workspace_dir);
+        bool base_is_sensitive =
+            rt.exclude_sensitive_files &&
+            (is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
+             is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base)));
+        if (!base_is_sensitive) {
+            walk_files_recursive(base, "", ignore, rels, file_cap, 0, depth_cap,
+                                 rt.exclude_sensitive_files, rt.workspace_dir, real_base, real_ws);
+        }
         home_capped = home_guard && (rels.size() >= file_cap);
         for (auto& r : rels) {
             if (is_likely_binary_filename(r)) continue;
