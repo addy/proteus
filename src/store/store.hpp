@@ -103,6 +103,7 @@ public:
                                          int64_t tokens_in = 0,
                                          int64_t tokens_out = 0,
                                          const std::string& parent_msg_id = "");
+    Status update_message(const std::string& message_id, const std::string& content_json);
     Result<std::vector<MessageRecord>> load_messages(const std::string& session_id);
 
     // Tool audit log

@@ -517,6 +517,22 @@ Result<MessageRecord> Store::append_message(const std::string& session_id,
     return Result<MessageRecord>::Ok(std::move(rec));
 }
 
+Status Store::update_message(const std::string& message_id, const std::string& content_json) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    if (sqlite3_prepare_v2(db_, "UPDATE messages SET content_json = ? WHERE id = ?", -1, &sg.stmt,
+                           nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, content_json.c_str(), static_cast<int>(content_json.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, message_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
 Result<std::vector<MessageRecord>> Store::load_messages(const std::string& session_id) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Result<std::vector<MessageRecord>>::Err("Store not open");

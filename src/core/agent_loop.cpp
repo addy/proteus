@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
@@ -894,6 +896,48 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
     return Result<Message>::Ok(std::move(msg));
 }
 
+static ToolResultMessage unfinished_call_result(const ToolCall& call, const char* what_happened) {
+    return ToolResultMessage{call.id, call.name, what_happened, true};
+}
+
+void repair_history(std::vector<Message>& messages) {
+    std::vector<Message> repaired;
+    repaired.reserve(messages.size() + 1);
+    for (size_t i = 0; i < messages.size(); ++i) {
+        Message& msg = messages[i];
+        if (msg.role == Role::Tool) continue;  // no call before it
+        const bool has_calls = msg.role == Role::Assistant && !msg.tool_calls.empty();
+        if (msg.role == Role::Assistant && !has_calls &&
+            msg.text.find_first_not_of(" \t\r\n") == std::string::npos) {
+            continue;
+        }
+        repaired.push_back(std::move(msg));
+        if (!has_calls) continue;
+
+        std::vector<ToolResultMessage> found;
+        for (; i + 1 < messages.size() && messages[i + 1].role == Role::Tool; ++i) {
+            for (auto& r : messages[i + 1].tool_results) found.push_back(std::move(r));
+        }
+        Message results;
+        results.role = Role::Tool;
+        for (const auto& call : repaired.back().tool_calls) {
+            auto it = std::find_if(found.begin(), found.end(), [&](const ToolResultMessage& r) {
+                return r.tool_call_id == call.id;
+            });
+            if (it != found.end()) {
+                results.tool_results.push_back(std::move(*it));
+                found.erase(it);
+            } else {
+                results.tool_results.push_back(unfinished_call_result(
+                    call, "Error: this call was interrupted, so its result is unknown. It may have "
+                          "partly run: check what it changed before you repeat it."));
+            }
+        }
+        repaired.push_back(std::move(results));
+    }
+    messages = std::move(repaired);
+}
+
 AgentLoop::AgentLoop(AgentConfig cfg,
                      const HttpClient* http,
                      const OverlayFS* overlay,
@@ -982,6 +1026,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
                     last_msg_id_ = r.id;
                 }
             }
+            repair_history(messages_);
             if (auto kv = store_->kv_get(session_id_, "_proteus_steps");
                 kv.ok() && kv.value->has_value()) {
                 auto loaded = deserialize_steps_json(**kv.value);
@@ -1190,14 +1235,14 @@ void AgentLoop::set_provider(const std::string& provider_name,
     }
 }
 
-void AgentLoop::persist_message(const Message& msg, int64_t tokens_in, int64_t tokens_out) {
-    if (!store_ || !store_->is_open() || session_id_.empty()) return;
+std::string AgentLoop::persist_message(const Message& msg, int64_t tokens_in, int64_t tokens_out) {
+    if (!store_ || !store_->is_open() || session_id_.empty()) return "";
     std::string cjson = serialize_message_json(msg);
     auto res = store_->append_message(session_id_, role_to_str(msg.role), cjson,
                                       tokens_in, tokens_out, last_msg_id_);
-    if (res.ok()) {
-        last_msg_id_ = res.value->id;
-    }
+    if (!res.ok()) return "";
+    last_msg_id_ = res.value->id;
+    return last_msg_id_;
 }
 
 CompletionRequest AgentLoop::make_base_completion_request() const {
@@ -3263,6 +3308,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         // follow-up tool loops, recovery/verify/finish nudges, and subagents use X-Initiator: agent.
         creq.force_agent_initiator = (turn > 0) || (cfg_.subagent_depth > 0);
         creq.system_prompt = sys_prompt;
+        repair_history(messages_);
         creq.messages = messages_;
         creq.tools = collect_tools();
         creq.should_cancel = cbs.should_cancel;
@@ -3575,10 +3621,80 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             return false;
         };
 
+        // Results are saved while the other calls still run, so that they survive if Proteus is
+        // stopped before the last one ends. They all go into the same row.
+        std::string results_row;
+        auto save_results = [&](const Message& results) {
+            if (results_row.empty()) {
+                results_row = persist_message(results);
+            } else {
+                (void)store_->update_message(results_row, serialize_message_json(results));
+            }
+        };
+
+        auto add_result = [&](const ToolCall& tc, ToolExecutionResult& res) {
+            if (cbs.on_tool_end) cbs.on_tool_end(tc, res);
+            ++summary.tool_calls_executed;
+            ToolResultMessage tr_msg{tc.id, tc.name, to_valid_utf8(std::move(res.output)), res.is_error};
+            record_tool_outcome(tc, tr_msg);
+            tool_msg.tool_results.push_back(std::move(tr_msg));
+        };
+
+        // Runs `count` calls at the same time, starting with call `first`.
+        auto run_parallel = [&](size_t first, size_t count, const auto& run_call) {
+            const ToolCall* calls = &assistant_msg.tool_calls[first];
+            std::vector<ToolExecutionResult> results(count);
+            std::vector<bool> finished(count, false);
+            size_t finished_count = 0;
+            std::mutex mu;
+            std::condition_variable cv;
+            for (size_t k = 0; k < count; ++k) {
+                if (cbs.on_tool_start) cbs.on_tool_start(calls[k]);
+            }
+            std::vector<std::thread> workers;
+            workers.reserve(count);
+            for (size_t k = 0; k < count; ++k) {
+                workers.emplace_back([&, k]() {
+                    ToolExecutionResult res = run_call(calls[k]);
+                    std::lock_guard<std::mutex> lk(mu);
+                    results[k] = std::move(res);
+                    finished[k] = true;
+                    ++finished_count;
+                    cv.notify_one();
+                });
+            }
+            for (size_t saved_count = 0;;) {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return finished_count > saved_count; });
+                // Quick calls end together: no need to write to the disk for each of them.
+                cv.wait_for(lk, std::chrono::milliseconds(250), [&]() { return finished_count == count; });
+                if (finished_count == count) break;
+                saved_count = finished_count;
+                Message so_far = tool_msg;
+                for (size_t k = 0; k < count; ++k) {
+                    if (!finished[k]) continue;
+                    so_far.tool_results.push_back(ToolResultMessage{
+                        calls[k].id, calls[k].name, results[k].output, results[k].is_error});
+                }
+                lk.unlock();
+                save_results(so_far);
+            }
+            for (auto& w : workers) w.join();
+            for (size_t k = 0; k < count; ++k) add_result(calls[k], results[k]);
+        };
+
         for (size_t idx = 0; idx < assistant_msg.tool_calls.size();) {
             if (cbs.should_cancel && cbs.should_cancel()) {
+                for (; idx < assistant_msg.tool_calls.size(); ++idx) {
+                    tool_msg.tool_results.push_back(unfinished_call_result(
+                        assistant_msg.tool_calls[idx],
+                        "Error: interrupted by the user before this call started. It did not run."));
+                }
+                messages_.push_back(tool_msg);
+                save_results(tool_msg);
                 return Result<TurnSummary>::Err("Cancelled by user");
             }
+            if (idx > 0) save_results(tool_msg);
 
             // Parallel batching for 2..8 consecutive pre-allowed read-only/code_exec calls.
             size_t batch_end = idx;
@@ -3590,49 +3706,23 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
 
             if (batch_end - idx >= 2) {
-                size_t count = batch_end - idx;
-                std::vector<ToolExecutionResult> results(count);
-                std::vector<std::thread> workers;
-                workers.reserve(count);
-                for (size_t k = 0; k < count; ++k) {
-                    if (cbs.on_tool_start) cbs.on_tool_start(assistant_msg.tool_calls[idx + k]);
-                }
-                for (size_t k = 0; k < count; ++k) {
-                    workers.emplace_back([this, &assistant_msg, idx, k, &results, &cbs]() {
-                        const auto& tc = assistant_msg.tool_calls[idx + k];
-                        if (tc.name == "read") {
-                            std::string p = extract_path_from_args(tc.args_json);
-                            std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
-                            FileStamp before = stat_file_stamp(abs_p);
-                            ToolExecutionResult tr =
-                                dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
-                            FileStamp after = stat_file_stamp(abs_p);
-                            if (before.valid && after.valid && before != after) {
-                                // File mutated mid-read; clear dedup entry and retry once to avoid torn reads.
-                                read_ledger_.forget(abs_p);
-                                tr = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
-                            }
-                            results[k] = std::move(tr);
-                        } else {
-                            results[k] =
-                                dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
-                        }
-                    });
-                }
-                for (auto& w : workers) w.join();
-                for (size_t k = 0; k < count; ++k) {
-                    const auto& tc = assistant_msg.tool_calls[idx + k];
-                    if (cbs.on_tool_end) cbs.on_tool_end(tc, results[k]);
-                    ++summary.tool_calls_executed;
-                    ToolResultMessage tr_msg{
-                        tc.id,
-                        tc.name,
-                        to_valid_utf8(std::move(results[k].output)),
-                        results[k].is_error,
-                    };
-                    record_tool_outcome(tc, tr_msg);
-                    tool_msg.tool_results.push_back(std::move(tr_msg));
-                }
+                run_parallel(idx, batch_end - idx, [&](const ToolCall& tc) {
+                    if (tc.name != "read") {
+                        return dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+                    }
+                    std::string p = extract_path_from_args(tc.args_json);
+                    std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
+                    FileStamp before = stat_file_stamp(abs_p);
+                    ToolExecutionResult tr =
+                        dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+                    FileStamp after = stat_file_stamp(abs_p);
+                    if (before.valid && after.valid && before != after) {
+                        // File mutated mid-read; clear dedup entry and retry once to avoid torn reads.
+                        read_ledger_.forget(abs_p);
+                        tr = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+                    }
+                    return tr;
+                });
                 idx = batch_end;
                 continue;
             }
@@ -3656,33 +3746,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
 
             if (batch_end - idx >= 2) {
-                size_t count = batch_end - idx;
-                std::vector<ToolExecutionResult> results(count);
-                std::vector<std::thread> workers;
-                workers.reserve(count);
-                for (size_t k = 0; k < count; ++k) {
-                    if (cbs.on_tool_start) cbs.on_tool_start(assistant_msg.tool_calls[idx + k]);
-                }
-                for (size_t k = 0; k < count; ++k) {
-                    workers.emplace_back([this, &assistant_msg, &cbs, idx, k, &results]() {
-                        const auto& tc = assistant_msg.tool_calls[idx + k];
-                        results[k] = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
-                    });
-                }
-                for (auto& w : workers) w.join();
-                for (size_t k = 0; k < count; ++k) {
-                    const auto& tc = assistant_msg.tool_calls[idx + k];
-                    if (cbs.on_tool_end) cbs.on_tool_end(tc, results[k]);
-                    ++summary.tool_calls_executed;
-                    ToolResultMessage tr_msg{
-                        tc.id,
-                        tc.name,
-                        to_valid_utf8(std::move(results[k].output)),
-                        results[k].is_error,
-                    };
-                    record_tool_outcome(tc, tr_msg);
-                    tool_msg.tool_results.push_back(std::move(tr_msg));
-                }
+                run_parallel(idx, batch_end - idx, [&](const ToolCall& tc) {
+                    return dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+                });
                 idx = batch_end;
                 continue;
             }
@@ -3690,16 +3756,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             const auto& tc = assistant_msg.tool_calls[idx];
             if (cbs.on_tool_start) cbs.on_tool_start(tc);
             ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
-            if (cbs.on_tool_end) cbs.on_tool_end(tc, tr);
-            ++summary.tool_calls_executed;
-            ToolResultMessage tr_msg{
-                tc.id,
-                tc.name,
-                to_valid_utf8(std::move(tr.output)),
-                tr.is_error,
-            };
-            record_tool_outcome(tc, tr_msg);
-            tool_msg.tool_results.push_back(std::move(tr_msg));
+            add_result(tc, tr);
             ++idx;
         }
 
@@ -3756,7 +3813,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
 
         messages_.push_back(tool_msg);
-        persist_message(tool_msg);
+        save_results(tool_msg);
     }
 
     return Result<TurnSummary>::Err("Reached max_turns (" + std::to_string(cfg_.max_turns) +

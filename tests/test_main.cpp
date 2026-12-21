@@ -11179,6 +11179,255 @@ void test_outside_text_is_valid_utf8() {
     }
 }
 
+// --- 55. Interrupted Tools ---
+
+// The rules that the provider APIs enforce on a conversation: each tool call has one result before
+// anything else follows, and no assistant message is empty. Returns the first problem in a request.
+std::string history_problem(proteus::ProviderKind kind, const std::string& body) {
+    yyjson_doc* doc = yyjson_read(body.data(), body.size(), 0);
+    if (!doc) return "not JSON";
+    std::string problem;
+    std::vector<std::string> open_calls;
+    auto fail = [&](const std::string& what) {
+        if (problem.empty()) problem = what;
+    };
+    auto str = [](yyjson_val* obj, const char* key) -> std::string {
+        const char* s = yyjson_get_str(yyjson_obj_get(obj, key));
+        return s ? s : "";
+    };
+    auto on_result = [&](const std::string& id) {
+        auto it = std::find(open_calls.begin(), open_calls.end(), id);
+        if (it == open_calls.end()) fail("result without a call: " + id);
+        else open_calls.erase(it);
+    };
+    auto on_text = [&](bool assistant, const std::string& text) {
+        if (!open_calls.empty()) fail("call without a result: " + open_calls.front());
+        if (assistant && text.empty()) fail("empty assistant message");
+    };
+
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val *msg = nullptr, *part = nullptr;
+    size_t i = 0, n = 0, j = 0, m = 0;
+    switch (kind) {
+        case proteus::ProviderKind::Anthropic:
+            yyjson_arr_foreach(yyjson_obj_get(root, "messages"), i, n, msg) {
+                bool assistant = str(msg, "role") == "assistant";
+                yyjson_val* content = yyjson_obj_get(msg, "content");
+                if (yyjson_arr_size(content) == 0) on_text(assistant, str(msg, "content"));
+                yyjson_arr_foreach(content, j, m, part) {
+                    std::string type = str(part, "type");
+                    if (type == "tool_use") open_calls.push_back(str(part, "id"));
+                    else if (type == "tool_result") on_result(str(part, "tool_use_id"));
+                    else on_text(assistant, str(part, "text"));
+                }
+            }
+            break;
+        case proteus::ProviderKind::OpenAIChat:
+            yyjson_arr_foreach(yyjson_obj_get(root, "messages"), i, n, msg) {
+                std::string role = str(msg, "role"), text = str(msg, "content");
+                yyjson_val* calls = yyjson_obj_get(msg, "tool_calls");
+                if (role == "tool") on_result(str(msg, "tool_call_id"));
+                else if (!text.empty() || !calls) on_text(role == "assistant", text);
+                yyjson_arr_foreach(calls, j, m, part) open_calls.push_back(str(part, "id"));
+            }
+            break;
+        case proteus::ProviderKind::OpenAIResponses:
+            yyjson_arr_foreach(yyjson_obj_get(root, "input"), i, n, msg) {
+                std::string type = str(msg, "type");
+                if (type == "function_call") open_calls.push_back(str(msg, "call_id"));
+                else if (type == "function_call_output") on_result(str(msg, "call_id"));
+                else on_text(str(msg, "role") == "assistant", str(msg, "content"));
+            }
+            break;
+        case proteus::ProviderKind::Gemini:
+            yyjson_arr_foreach(yyjson_obj_get(root, "contents"), i, n, msg) {
+                yyjson_arr_foreach(yyjson_obj_get(msg, "parts"), j, m, part) {
+                    if (yyjson_val* call = yyjson_obj_get(part, "functionCall")) open_calls.push_back(str(call, "id"));
+                    else if (yyjson_val* res = yyjson_obj_get(part, "functionResponse")) on_result(str(res, "id"));
+                    else on_text(str(msg, "role") == "model", str(part, "text"));
+                }
+            }
+            break;
+    }
+    if (!open_calls.empty()) fail("call without a result: " + open_calls.front());
+    yyjson_doc_free(doc);
+    return problem;
+}
+
+// A complete reply that is just a text, in the given protocol.
+std::string text_reply(proteus::ProviderKind kind, const std::string& text) {
+    const std::string t = json_quote(text);
+    switch (kind) {
+        case proteus::ProviderKind::Anthropic:
+            return sse_http("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":" + t +
+                            "}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+                            "data: {\"type\":\"message_stop\"}\n\n");
+        case proteus::ProviderKind::OpenAIChat: return chat_text(text);
+        case proteus::ProviderKind::OpenAIResponses:
+            return sse_http("data: {\"type\":\"response.output_text.delta\",\"delta\":" + t + "}\n\n"
+                            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n");
+        case proteus::ProviderKind::Gemini:
+            return sse_http("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":" + t +
+                            "}]},\"finishReason\":\"STOP\"}]}\n\n");
+    }
+    return "";
+}
+
+std::string dump_history(const std::vector<proteus::Message>& messages) {
+    std::string out;
+    for (const auto& m : messages) {
+        out += std::to_string(static_cast<int>(m.role)) + proteus::serialize_message_json(m) + "\n";
+    }
+    return out;
+}
+
+// What another Proteus would load if this one were killed right now.
+std::vector<proteus::Message> history_on_disk(const AgentRig& rig, const std::string& session_id) {
+    proteus::Store store;
+    (void)store.open(rig.ws + "/state.db");
+    proteus::AgentLoop other(rig.cfg, nullptr, nullptr, &store, nullptr, nullptr, nullptr);
+    (void)other.init_session(session_id);
+    return other.messages();
+}
+
+void test_interrupted_tools_keep_the_session_usable() {
+    using proteus::Message;
+    using proteus::Role;
+
+    // 1. Sessions that 0.7.1 left behind load and go on, with every provider: killed during a tool,
+    //    a result with a bad byte (saved as an empty row), an empty reply, a result without a call.
+    for (auto kind : {proteus::ProviderKind::Anthropic, proteus::ProviderKind::OpenAIChat,
+                      proteus::ProviderKind::OpenAIResponses, proteus::ProviderKind::Gemini}) {
+        const std::string name = proteus::provider_kind_name(kind);
+        ScriptedServer server({text_reply(kind, "still here")});
+        AgentRig rig("proteus_broken_session", server.url());
+        rig.cfg.provider = kind;
+        std::string sid = rig.store.create_session(rig.ws, name, "mock").value->id;
+        const std::vector<std::pair<const char*, const char*>> rows = {
+            {"user", R"({"text":"one"})"},
+            {"assistant", R"({"text":"two tools","tool_calls":[{"id":"c1","name":"read","args_json":"{}"},{"id":"c2","name":"write","args_json":"{}"}]})"},
+            {"tool", R"({"tool_results":[{"tool_call_id":"c1","tool_name":"read","content":"FIRST RESULT","is_error":false}]})"},
+            {"user", R"({"text":"two"})"},
+            {"assistant", R"({"tool_calls":[{"id":"c3","name":"read","args_json":"{}"}]})"},
+            {"tool", ""},
+            {"assistant", "{}"},
+            {"user", R"({"text":"three"})"},
+            {"tool", R"({"tool_results":[{"tool_call_id":"gone","tool_name":"read","content":"ORPHAN","is_error":false}]})"},
+            {"assistant", R"({"tool_calls":[{"id":"c4","name":"shell","args_json":"{}"}]})"},
+        };
+        for (const auto& [role, content] : rows) (void)rig.store.append_message(sid, role, content);
+        auto agent = rig.agent(sid);
+        auto res = agent->run_turn("go on", {});
+        CHECK_CASE(res.ok() && res.value->final_text == "still here", name + ": the session goes on");
+        CHECK_CASE(history_problem(kind, server.body(0)).empty(),
+                   name + ": " + history_problem(kind, server.body(0)));
+        CHECK_CASE(server.body(0).find("FIRST RESULT") != std::string::npos &&
+                       server.body(0).find("ORPHAN") == std::string::npos,
+                   name + ": results that belong to a call are kept, others are not");
+        CHECK_CASE(server.body(0).find("may have partly run") != std::string::npos,
+                   name + ": the model learns that a call was interrupted");
+        CHECK_CASE(dump_history(history_on_disk(rig, sid)) == dump_history(agent->messages()),
+                   name + ": loading the session again gives the same history");
+    }
+
+    // 2. Esc between two tools: the first result is kept, the second call is marked, and the next
+    //    prompt works. Meanwhile, the first result is on disk while the second tool runs.
+    {
+        ScriptedServer server({
+            chat_tools({{"c1", "write", R"({"path":"a.txt","content":"A"})"},
+                        {"c2", "write", R"({"path":"b.txt","content":"B"})"},
+                        {"c3", "write", R"({"path":"c.txt","content":"C"})"}}),
+            chat_text("still here"),
+        });
+        AgentRig rig("proteus_esc", server.url());
+        auto agent = rig.agent();
+        std::vector<Message> during_c2;
+        bool cancelled = false;
+        proteus::AgentCallbacks cbs;
+        cbs.should_cancel = [&]() { return cancelled; };
+        cbs.on_tool_start = [&](const proteus::ToolCall& tc) {
+            if (tc.id == "c2") during_c2 = history_on_disk(rig, agent->session_id());
+        };
+        cbs.on_tool_end = [&](const proteus::ToolCall& tc, const proteus::ToolExecutionResult&) {
+            if (tc.id == "c2") cancelled = true;
+        };
+        CHECK_CASE(!agent->run_turn("write three files", cbs).ok(), "Esc ends the turn");
+        CHECK_CASE(during_c2.size() == 3 && during_c2[2].tool_results.size() == 3 &&
+                       during_c2[2].tool_results[0].content.starts_with("Wrote 1 bytes") &&
+                       during_c2[2].tool_results[1].content.find("may have partly run") != std::string::npos,
+                   "the first result is on disk while the second tool runs");
+        CHECK_CASE(proteus::OverlayFS::read_raw_file(rig.ws + "/b.txt").ok() &&
+                       !proteus::OverlayFS::read_raw_file(rig.ws + "/c.txt").ok(),
+                   "Esc stops before the third tool");
+        CHECK_CASE(dump_history(history_on_disk(rig, agent->session_id())) == dump_history(agent->messages()),
+                   "Esc: the history on disk is the one in memory");
+        cancelled = false;
+        CHECK_CASE(agent->run_turn("go on", cbs).ok(), "the prompt after Esc");
+        const auto& msgs = agent->messages();
+        CHECK_CASE(history_problem(rig.cfg.provider, server.body(1)).empty(),
+                   "after Esc: " + history_problem(rig.cfg.provider, server.body(1)));
+        CHECK_CASE(msgs.size() == 5 && msgs[2].tool_results.size() == 3 && !msgs[2].tool_results[1].is_error &&
+                       msgs[2].tool_results[2].is_error &&
+                       msgs[2].tool_results[2].content.find("did not run") != std::string::npos,
+                   "Esc: finished calls keep their result, the rest are marked");
+    }
+
+    // 3. Calls that run at the same time: a quick result is on disk before the slow call ends.
+    {
+        ScriptedServer server({
+            chat_tools({{"c1", "read", R"({"path":"a.txt"})"},
+                        {"c2", "code_exec", R"({"code":"const t = Date.now(); while (Date.now() - t < 1500) {} return 'slow';"})"}}),
+            chat_text("done"),
+        });
+        AgentRig rig("proteus_parallel_save", server.url());
+        write_file_str(rig.ws + "/a.txt", "QUICK\n");
+        auto agent = rig.agent();
+        std::atomic<bool> ended{false};
+        std::atomic<bool> saved_early{false};
+        std::thread watcher([&]() {
+            while (!ended.load() && !saved_early.load()) {
+                auto h = history_on_disk(rig, agent->session_id());
+                if (!ended.load() && h.size() == 3 && h[2].tool_results.size() == 2 &&
+                    h[2].tool_results[0].content.find("QUICK") != std::string::npos &&
+                    h[2].tool_results[1].is_error) {
+                    saved_early.store(true);
+                }
+                usleep(30000);
+            }
+        });
+        proteus::AgentCallbacks cbs;
+        cbs.on_tool_end = [&](const proteus::ToolCall&, const proteus::ToolExecutionResult&) { ended.store(true); };
+        CHECK_CASE(agent->run_turn("go", cbs).ok(), "turn with a parallel batch");
+        ended.store(true);
+        watcher.join();
+        CHECK_CASE(saved_early.load(), "a quick result is on disk while a slow call runs");
+        auto rows = rig.store.load_messages(agent->session_id());
+        CHECK_CASE(rows.value->size() == 4, "early saves don't add rows");
+        CHECK_CASE(dump_history(history_on_disk(rig, agent->session_id())) == dump_history(agent->messages()),
+                   "parallel batch: the history on disk is the one in memory");
+    }
+
+    // 4. repair_history: results follow the order of the calls, one for each, and repairing twice
+    //    changes nothing.
+    {
+        Message calls = make_text_msg(Role::Assistant, "");
+        calls.tool_calls = {{"a", "read", "{}", ""}, {"b", "read", "{}", ""}, {"a", "read", "{}", ""}};
+        Message res1, res2;
+        res1.role = res2.role = Role::Tool;
+        res1.tool_results = {{"b", "read", "B", false}, {"a", "read", "A1", false}};
+        res2.tool_results = {{"a", "read", "A2", false}, {"a", "read", "A3", false}};
+        std::vector<Message> h = {make_text_msg(Role::User, "u"), calls, res1, res2,
+                                  make_text_msg(Role::Assistant, " \n"), make_text_msg(Role::User, "v")};
+        proteus::repair_history(h);
+        CHECK_CASE(h.size() == 4 && h[2].tool_results.size() == 3 && h[2].tool_results[0].content == "A1" &&
+                       h[2].tool_results[1].content == "B" && h[2].tool_results[2].content == "A2",
+                   "one result per call, in the order of the calls");
+        std::string once = dump_history(h);
+        proteus::repair_history(h);
+        CHECK_CASE(dump_history(h) == once, "repairing twice changes nothing");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -11254,6 +11503,7 @@ int main(int argc, char** argv) {
     run_test("http_timeout_is_not_resent", test_http_timeout_is_not_resent);
     run_test("windows_exit_codes_are_plain", test_windows_exit_codes_are_plain);
     run_test("outside_text_is_valid_utf8", test_outside_text_is_valid_utf8);
+    run_test("interrupted_tools_keep_the_session_usable", test_interrupted_tools_keep_the_session_usable);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

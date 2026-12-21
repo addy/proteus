@@ -112,6 +112,12 @@ struct CompactSummary {
 std::string serialize_message_json(const Message& msg);
 Result<Message> deserialize_message_json(const std::string& role_str, const std::string& json);
 
+// Turns `messages` into a conversation that every provider accepts, however the session ended:
+// each tool call gets one result right after it, and a call without a result gets an error that says
+// it was interrupted. Results without a call and empty assistant messages are left out.
+// The same input always gives the same output, because providers cache the unchanged beginning.
+void repair_history(std::vector<Message>& messages);
+
 class AgentLoop {
 public:
     AgentLoop(AgentConfig cfg,
@@ -212,7 +218,8 @@ private:
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
-    void persist_message(const Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
+    // Returns the ID of the saved row, or "" if nothing was saved.
+    std::string persist_message(const Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     void persist_steps_locked();
     void refresh_model_context_window();
 
