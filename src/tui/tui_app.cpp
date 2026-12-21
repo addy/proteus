@@ -573,8 +573,8 @@ int TuiApp::run() {
         term_.set_program_status("working");
         bool has_enabled_mcp = false;
         if (ctx_.mcp) {
-            for (const auto& [_, cfg] : ctx_.mcp->configs()) {
-                if (!cfg.disabled) {
+            for (const auto& [name, cfg] : ctx_.mcp->configs()) {
+                if (!cfg.disabled && !ctx_.mcp->is_cached_codemode(name)) {
                     has_enabled_mcp = true;
                     break;
                 }
@@ -620,7 +620,7 @@ int TuiApp::run() {
             if (ctx_.mcp) {
                 auto snap = ctx_.mcp->status_snapshot();
                 for (const auto& [name, cfg] : ctx_.mcp->configs()) {
-                    if (cfg.disabled) continue;
+                    if (cfg.disabled || ctx_.mcp->is_cached_codemode(name)) continue;
                     auto it = snap.find(name);
                     bool pending = (it == snap.end() ||
                                     it->second.state == McpServerState::Connecting ||

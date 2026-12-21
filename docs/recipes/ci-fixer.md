@@ -29,12 +29,10 @@ Never skip or delete assertions, and never attempt `git push` or network downloa
     { "tool": "edit", "target": "**/tests/**" },
     { "tool": "write", "target": "**/src/**" },
     { "tool": "write", "target": "**/tests/**" },
-    { "tool": "shell", "target": "make test*" },
-    { "tool": "shell", "target": "pytest*" },
-    { "tool": "shell", "target": "npm test*" },
-    { "tool": "shell", "target": "cargo test*" },
-    { "tool": "shell", "target": "git status*" },
-    { "tool": "shell", "target": "git diff*" }
+    { "tool": "shell", "target": "make test" },
+    { "tool": "shell", "target": "pytest" },
+    { "tool": "shell", "target": "npm test" },
+    { "tool": "shell", "target": "cargo test" }
   ],
   "deny": [
     { "tool": "shell", "target": "*git push*" },

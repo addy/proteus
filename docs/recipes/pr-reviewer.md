@@ -28,11 +28,6 @@ with exact file paths and line numbers. Never attempt to modify files.
     { "tool": "shell", "target": "*curl*" },
     { "tool": "shell", "target": "*wget*" },
     { "tool": "shell", "target": "*git push*" }
-  ],
-  "allow": [
-    { "tool": "shell", "target": "git diff*" },
-    { "tool": "shell", "target": "git log*" },
-    { "tool": "shell", "target": "git status*" }
   ]
 }
 ```

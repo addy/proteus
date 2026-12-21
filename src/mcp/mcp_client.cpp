@@ -1203,6 +1203,16 @@ size_t McpManager::cached_schema_tool_count() const {
     return count;
 }
 
+bool McpManager::is_cached_codemode(const std::string& name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto cit = configs_.find(name);
+    if (cit == configs_.end() || cit->second.disabled || cit->second.expose != "codemode") {
+        return false;
+    }
+    auto sit = schema_cache_.find(name);
+    return sit != schema_cache_.end() && !sit->second.empty();
+}
+
 std::map<std::string, std::vector<McpToolInfo>> McpManager::live_tools_by_server() const {
     std::lock_guard<std::mutex> lk(mu_);
     return cached_tools_;
@@ -1220,6 +1230,14 @@ void McpManager::add_server_config(McpServerConfig cfg) {
 Status McpManager::connect_server(const std::string& name,
                                   bool allow_interactive_oauth,
                                   int init_timeout_ms) {
+    return connect_server_impl(name, allow_interactive_oauth, init_timeout_ms,
+                               /*already_in_flight=*/false);
+}
+
+Status McpManager::connect_server_impl(const std::string& name,
+                                       bool allow_interactive_oauth,
+                                       int init_timeout_ms,
+                                       bool already_in_flight) {
     McpServerConfig cfg;
     McpClient::SamplingHandler samp;
     McpClient::ElicitationHandler elic;
@@ -1229,7 +1247,7 @@ Status McpManager::connect_server(const std::string& name,
         std::unique_lock<std::mutex> lk(mu_);
         // If another thread is already connecting this server, wait for it instead of
         // spawning a duplicate stdio process or overwriting the live client entry.
-        if (in_flight_connects_.count(name) > 0) {
+        if (!already_in_flight && in_flight_connects_.count(name) > 0) {
             int wait_ms = init_timeout_ms > 0 ? init_timeout_ms : 15000;
             connect_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
                 return in_flight_connects_.count(name) == 0 || shutting_down_.load();
@@ -1246,8 +1264,18 @@ Status McpManager::connect_server(const std::string& name,
         }
 
         auto it = configs_.find(name);
-        if (it == configs_.end()) return Status::Err("Unknown MCP server: " + name);
+        if (it == configs_.end()) {
+            if (already_in_flight) {
+                in_flight_connects_.erase(name);
+                connect_cv_.notify_all();
+            }
+            return Status::Err("Unknown MCP server: " + name);
+        }
         if (it->second.disabled) {
+            if (already_in_flight) {
+                in_flight_connects_.erase(name);
+                connect_cv_.notify_all();
+            }
             statuses_[name] = McpServerStatus{McpServerState::Disabled, "", "", 0};
             return Status::Err("MCP server is disabled: " + name);
         }
@@ -1395,6 +1423,8 @@ void McpManager::connect_all_async(std::function<void(const std::string& name)> 
                 auto sit = schema_cache_.find(name);
                 if (sit != schema_cache_.end() && !sit->second.empty()) continue;
             }
+            if (in_flight_connects_.count(name) > 0) continue;
+            in_flight_connects_.insert(name);
             targets.push_back(name);
             statuses_[name].state = McpServerState::Connecting;
             statuses_[name].error.clear();
@@ -1411,11 +1441,18 @@ void McpManager::connect_all_async(std::function<void(const std::string& name)> 
         workers.reserve(n_workers);
         for (size_t w = 0; w < n_workers; ++w) {
             workers.emplace_back([&]() {
-                while (!shutting_down_.load()) {
+                while (true) {
                     size_t i = next_idx.fetch_add(1);
                     if (i >= targets.size()) break;
                     const std::string& name = targets[i];
-                    (void)connect_server(name, allow_interactive_oauth, init_timeout_ms);
+                    if (shutting_down_.load()) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        in_flight_connects_.erase(name);
+                        connect_cv_.notify_all();
+                        continue;
+                    }
+                    (void)connect_server_impl(name, allow_interactive_oauth, init_timeout_ms,
+                                              /*already_in_flight=*/true);
                     if (on_update && !shutting_down_.load()) {
                         on_update(name);
                     }

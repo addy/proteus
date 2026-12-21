@@ -242,6 +242,7 @@ public:
     size_t load_schema_cache_from_overlay(const OverlayFS& overlay);
     Result<size_t> load_schema_cache_json(std::string_view json_str);
     size_t cached_schema_tool_count() const;
+    bool is_cached_codemode(const std::string& name) const;
     std::map<std::string, std::vector<McpToolInfo>> live_tools_by_server() const;
     void add_server_config(McpServerConfig cfg);
     const std::map<std::string, McpServerConfig>& configs() const { return configs_; }
@@ -294,6 +295,10 @@ public:
     static std::string make_qualified_tool_name(std::string_view server, std::string_view tool);
 
 private:
+    Status connect_server_impl(const std::string& name,
+                               bool allow_interactive_oauth,
+                               int init_timeout_ms,
+                               bool already_in_flight);
     void join_bg_threads();
 
     const HttpClient* http_ = nullptr;
