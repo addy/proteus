@@ -379,6 +379,9 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg) {
             int64_t v = yyjson_get_sint(st);
             if (v > 0) cfg.shell_timeout_ms = v;
         }
+        if (yyjson_val* sh = yyjson_obj_get(root, "shell"); yyjson_is_str(sh)) {
+            cfg.shell = yyjson_get_str(sh);
+        }
         if (yyjson_val* em = yyjson_obj_get(root, "enable_meter"); yyjson_is_bool(em)) {
             cfg.enable_meter = yyjson_get_bool(em);
         }

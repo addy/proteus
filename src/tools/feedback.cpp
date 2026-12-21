@@ -756,7 +756,8 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
 
     struct Candidate {
         size_t msg_idx = 0;
-        size_t tr_idx = 0;
+        size_t item_idx = 0;
+        bool is_tool_call_arg = false;
         std::string replacement;
         std::string header_base;
         bool is_read_fallback = false;
@@ -768,6 +769,54 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     size_t first_msg = messages.size();
 
     for (size_t mi = 0; mi < cutoff_msg; ++mi) {
+        if (messages[mi].role == Role::Assistant) {
+            for (size_t ci = 0; ci < messages[mi].tool_calls.size(); ++ci) {
+                const auto& tc = messages[mi].tool_calls[ci];
+                if ((tc.name != "write" && tc.name != "edit") || tc.args_json.size() < 1500) {
+                    continue;
+                }
+                if (tc.args_json.find("\"_folded\"") != std::string::npos) continue;
+                yyjson_doc* adoc = yyjson_read(tc.args_json.c_str(), tc.args_json.size(), 0);
+                if (!adoc) continue;
+                yyjson_val* aroot = yyjson_doc_get_root(adoc);
+                std::string path;
+                if (yyjson_is_obj(aroot)) {
+                    for (const char* k : {"path", "file_path", "filePath", "filename"}) {
+                        yyjson_val* pv = yyjson_obj_get(aroot, k);
+                        if (yyjson_is_str(pv)) {
+                            path = yyjson_get_str(pv);
+                            break;
+                        }
+                    }
+                }
+                yyjson_doc_free(adoc);
+
+                yyjson_mut_doc* mdoc = yyjson_mut_doc_new(nullptr);
+                yyjson_mut_val* mroot = yyjson_mut_obj(mdoc);
+                yyjson_mut_doc_set_root(mdoc, mroot);
+                if (!path.empty()) {
+                    yyjson_mut_obj_add_strcpy(mdoc, mroot, "path", path.c_str());
+                }
+                std::string note = "earlier " + tc.name + " payload omitted (" +
+                                   std::to_string(tc.args_json.size()) +
+                                   " bytes; file is on disk)";
+                yyjson_mut_obj_add_strcpy(mdoc, mroot, "_folded", note.c_str());
+                char* js = yyjson_mut_write(mdoc, 0, nullptr);
+                std::string folded_json = js ? std::string(js) : "{}";
+                if (js) std::free(js);
+                yyjson_mut_doc_free(mdoc);
+
+                if (folded_json.size() + 200 < tc.args_json.size()) {
+                    int64_t saved =
+                        static_cast<int64_t>((tc.args_json.size() - folded_json.size()) / 4);
+                    total_saved += saved;
+                    if (mi < first_msg) first_msg = mi;
+                    cands.push_back(Candidate{mi, ci, true, std::move(folded_json), "", false,
+                                              tc.args_json.size(), saved});
+                }
+            }
+            continue;
+        }
         if (messages[mi].role != Role::Tool) continue;
         for (size_t ti = 0; ti < messages[mi].tool_results.size(); ++ti) {
             const auto& tr = messages[mi].tool_results[ti];
@@ -788,7 +837,7 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
                 int64_t saved = static_cast<int64_t>((tr.content.size() - folded.size()) / 4);
                 total_saved += saved;
                 if (mi < first_msg) first_msg = mi;
-                cands.push_back(Candidate{mi, ti, std::move(folded), std::move(hdr_base),
+                cands.push_back(Candidate{mi, ti, false, std::move(folded), std::move(hdr_base),
                                           is_read_fb, tr.content.size(), saved});
             }
         }
@@ -805,6 +854,9 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
         int64_t suffix_bytes = 0;
         for (size_t mi = first_msg; mi < messages.size(); ++mi) {
             suffix_bytes += static_cast<int64_t>(messages[mi].text.size());
+            for (const auto& tc : messages[mi].tool_calls) {
+                suffix_bytes += static_cast<int64_t>(tc.args_json.size());
+            }
             for (const auto& tr : messages[mi].tool_results) {
                 suffix_bytes += static_cast<int64_t>(tr.content.size());
             }
@@ -818,7 +870,11 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     }
 
     for (auto& c : cands) {
-        auto& content = messages[c.msg_idx].tool_results[c.tr_idx].content;
+        if (c.is_tool_call_arg) {
+            messages[c.msg_idx].tool_calls[c.item_idx].args_json = std::move(c.replacement);
+            continue;
+        }
+        auto& content = messages[c.msg_idx].tool_results[c.item_idx].content;
         if (!spill_dir.empty()) {
             std::string saved_path = spill_text_to_dir(content, spill_dir, "pruned");
             if (!saved_path.empty()) {

@@ -67,6 +67,7 @@ struct AppConfig {
     int64_t context_window = 200000;
     int auto_compact_percent = 85;
     int64_t shell_timeout_ms = 120000;
+    std::string shell;  // "", "auto", "gash", "bash", "powershell", "pwsh", "nu", "cmd", or explicit path
     bool enable_meter = true;
     bool finish_gate = false;
     std::map<std::string, ProviderConfig> providers;

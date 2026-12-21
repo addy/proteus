@@ -86,6 +86,8 @@ public:
     Status load_from_overlay(const OverlayFS& overlay, std::vector<std::string>* warnings_out = nullptr);
 
     // Programmatic registration (useful for tests or explicit CLI flags).
+    void set_shell(std::string shell) { shell_ = std::move(shell); }
+    const std::string& shell() const { return shell_; }
     Status load_js_plugin_source(const std::string& plugin_name,
                                  const std::string& source_code,
                                  const std::string& display_path = "<inline>",
@@ -124,6 +126,7 @@ private:
     Impl* impl_ = nullptr;
     std::vector<ShellHookSpec> shell_hooks_;
     std::vector<LoadedPluginInfo> plugins_;
+    std::string shell_;
 };
 
 }  // namespace proteus

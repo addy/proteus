@@ -8,10 +8,10 @@ All file and search tools are implemented in pure C++ with zero external depende
 |---|---|
 | `read` | Line-ranged reads (`offset`/`limit`), lexical declaration index (`outline: true`), declaration extraction (`symbol: "Name"`), and `/zip/` access |
 | `write` | Atomic create/overwrite via temp file + `rename()`, with parent directory creation |
-| `edit` | Exact-target replacement or atomic `edits[]` batch with unified diff previews |
-| `glob` | Recursive workspace walk honoring `.gitignore` (skips `lstat()` when `d_type` is populated) |
-| `grep` | Literal (`memmem()` whole-file pre-filter) and regex (`libregexp`) search honoring `.gitignore` |
-| `shell` | Non-interactive piped subprocess (`posix_spawn`) with timeouts, cancellation, and `background: true` handles (`shell_status`, `shell_output`, `shell_kill`) |
+| `edit` | Exact-target replacement or atomic `edits[]` batch returning a compact line-count summary to the LLM while preserving full unified diffs for the TUI |
+| `glob` | Recursive workspace walk honoring `.gitignore`, O(1) cache/build directory ignores, and a home-directory depth cap (skips `lstat()` when `d_type` is populated) |
+| `grep` | Literal (`memmem()` whole-file pre-filter) and regex (`libregexp`) search honoring `.gitignore`, skipping binary extensions and default cache/build directories |
+| `shell` | Non-interactive piped subprocess (`posix_spawn`) with configurable shell (`config.json` `"shell"` / `PROTEUS_SHELL` / `--shell`; defaults to `powershell.exe` on Windows, `/bin/bash` on POSIX — [`gash`](CONFIGURATION.md#recommended-on-windows-gash) recommended on Windows), timeouts, cancellation, and `background: true` handles (`shell_status`, `shell_output`, `shell_kill`) |
 | `web_fetch` | HTTPS GET via embedded `mbedTLS` with readable text extraction and byte cap |
 | `update_steps` | Updates the live step checklist strip displayed above the TUI prompt (`Ctrl+G`) |
 | `subagent` | Spawns an isolated in-process child agent loop (supports `background: true` and optional git `worktree: true`) |
@@ -22,11 +22,11 @@ All file and search tools are implemented in pure C++ with zero external depende
 
 ## Edit Integrity & Harness Feedback
 
-- **Parallel read batching:** Up to **4 consecutive pre-allowed `read` calls** execute concurrently with pre/post `FileStamp` tear detection while preserving output order.
+- **Parallel read-only batching:** Up to **8 consecutive pre-allowed read-only calls (`read`, `glob`, `grep`, `web_fetch`)** execute concurrently with pre/post `FileStamp` tear detection on reads while preserving output order.
 - **Write-before-read guard:** `write` refuses to overwrite a non-empty existing file unless the model has read its current contents (and requires re-reading after `/compact` or external modifications).
 - **Repeated-read dedup & stale-read notes:** Re-reading an unchanged line range returns a concise dedup notice (requesting twice in a row returns full content). External changes to previously read files trigger a stale-read warning before the next turn.
 - **Parse-only post-edit syntax checks:** After `edit` or `write`, Proteus checks JSON (`yyjson`), Python (`py_compile`), shell (`sh -n`), JavaScript (`node --check`), Ruby (`ruby -c`), PHP (`php -l`), or C/C++ (`-fsyntax-only` using `compile_commands.json`). Notes are emitted **only on failure or when clearing a prior failure**.
-- **Output cleaning, spill logs & folding:** Shell output strips ANSI/CSI/OSC sequences, resolves `\r` redraws, collapses 3+ identical lines, and spills outputs over 10 KB to a session-private log file while keeping head, error/warning/test lines, and tail. Older verbose tool outputs (> 4 turns old) fold using cache-aware thresholds.
+- **Output cleaning, spill logs & folding:** Shell output strips ANSI/CSI/OSC sequences, resolves `\r` redraws, collapses 3+ identical lines, and spills outputs over 10 KB to a session-private log file while keeping head, error/warning/test lines, and tail. Step-gated pruning (capped at `100k` min / `40k` step so 1M-window models also stay lean) folds both aged tool outputs and aged `write`/`edit` `tool_call` payloads while preserving prompt-cache stability.
 - **Anti-spoofing tags:** Harness notes and `AGENTS.md` injections use a random per-session nonce (`<proteus-note TAG>`); matching tags inside untrusted file/command output are stripped.
 - Pass `--no-feedback` to disable syntax checks, read ledger notes, and result folding (overwrite protection stays active).
 

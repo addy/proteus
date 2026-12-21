@@ -46,6 +46,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
   "max_turns": 0,
   "context_window": 200000,
   "auto_compact_percent": 85,
+  "shell": "auto",
   "shell_timeout_ms": 120000,
   "enable_meter": true,
   "finish_gate": false,
@@ -78,11 +79,68 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `max_turns` | `0` (unlimited) | Cap on agent loop turns per prompt (`0` = unlimited) |
 | `context_window` | `200000` | Default context window size in tokens |
 | `auto_compact_percent` | `85` | Auto-compact when context usage hits this percentage (`0` disables) |
+| `shell` | `"auto"` | Shell used by the `shell` tool and shell hooks (`auto`, `gash`, `bash`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path) |
 | `shell_timeout_ms` | `120000` | Default shell tool timeout in milliseconds |
 | `enable_meter` | `true` | Show context meter notes |
 | `finish_gate` | `false` | Require finish-gate verification before completing a turn |
 
 Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, and `context_window`.
+
+## Shell Configuration (Windows & POSIX)
+
+Proteus resolves the shell used for the `shell` tool and external shell hooks in this precedence order:
+
+1. `--shell <name|path>` CLI flag
+2. `PROTEUS_SHELL` environment variable
+3. `"shell"` in `config.json` (Project → User → Zip)
+4. `"auto"` default (`powershell.exe` on Windows; `/bin/bash` with `/bin/sh` fallback on POSIX)
+
+Proteus automatically tailors the `shell` tool description sent to the model so the LLM emits syntax matching the active shell. Run `proteus --info` to confirm which shell is active.
+
+### Supported Values
+
+| Value | Executable & Flags | Notes |
+|---|---|---|
+| `"auto"` *(default)* | Windows: `powershell.exe -NoProfile -NonInteractive -Command`<br>POSIX: `/bin/bash -c` (or `/bin/sh -c`) | Zero-setup default on every OS |
+| `"gash"` | `gash.exe -c` | **Recommended on Windows** — native Rust bash-compatible shell (see below) |
+| `"bash"` | Windows: Git Bash (`C:\Program Files\Git\bin\bash.exe`)<br>POSIX: `/bin/bash -c` | Standard bash; on Windows avoids WSL's `System32\bash.exe` |
+| `"powershell"` | `powershell.exe -NoProfile -NonInteractive -Command` | Windows PowerShell 5.1 |
+| `"pwsh"` | `pwsh.exe -NoProfile -NonInteractive -Command` | PowerShell 7+ |
+| `"nu"` / `"nushell"` | `nu.exe --no-config-file -c` | Nushell (fast startup, non-POSIX syntax) |
+| `"cmd"` | `cmd.exe /c` | Windows Command Prompt |
+| *Explicit path* | e.g. `C:\tools\gash.exe` or `/usr/local/bin/zsh` | Flags are inferred from the executable basename |
+
+### Recommended on Windows: [`gash`](https://github.com/hex2f/gash)
+
+Windows PowerShell 5.1 (`powershell.exe`) works out of the box everywhere, so Proteus keeps it as the Windows default — **however, every tool call pays ~150–270 ms of .NET startup overhead**, and LLMs frequently stumble on PowerShell 5.1 quirks (no `&&`, alias traps, quoting).
+
+For dramatically faster and more reliable Windows sessions, we recommend **[`gash`](https://github.com/hex2f/gash)** — a single-file, zero-dependency, native Rust bash-compatible shell for Windows that uses Git for Windows' Unix tools (`grep`, `sed`, `awk`, `head`, `tail`, `wc`) without Cygwin's slow `fork()` emulation:
+
+```powershell
+winget install hex2f.gash
+```
+
+Then set `"shell": "gash"` in `%APPDATA%\proteus\config.json` (or test it per-session with `--shell gash` / `PROTEUS_SHELL=gash`):
+
+```json
+{
+  "shell": "gash"
+}
+```
+
+Measured on Windows 11 (medians across warm runs):
+
+| Workload | `powershell.exe` (5.1) | `pwsh.exe` (7.7) | `nu.exe` (0.111) | Git Bash (5.2) | **`gash.exe` (0.2.1)** |
+|---|---:|---:|---:|---:|---:|
+| Startup noop (`echo hi`) | 155 ms | 175 ms | 20 ms | 22 ms | **6 ms** |
+| `git status --short` | 160 ms | 183 ms | 53 ms | 38 ms | **23 ms** |
+| Piped `git log -n 20 \| head -n 5` | 172 ms | 204 ms | 50 ms | 47 ms | **22 ms** |
+| Command subst `$(git rev-parse ...)` | 176 ms | 214 ms | 49 ms | 47 ms | **20 ms** |
+| 20× subshell loop | 158 ms | 176 ms | 19 ms | 272 ms | **6 ms** |
+
+- **Why `gash` over Git Bash:** Avoids Cygwin `fork()` cliffs on pipelines and `$(...)` (44× faster on subshell loops).
+- **Why `gash` over Nushell for coding agents:** Both start much faster than PowerShell, but `gash` is still 2–3× faster on external commands and uses standard POSIX/bash syntax that LLMs write with far fewer retries.
+- **Running `.ps1` scripts under `gash`:** Invoke PowerShell scripts explicitly via `powershell -File ./script.ps1`.
 
 ## Project Instructions (`AGENTS.md` / `CLAUDE.md`)
 

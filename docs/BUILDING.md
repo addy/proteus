@@ -14,7 +14,7 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 |---|---|---|
 | `make fetch` | `third_party/`, `assets/certs/cacert.pem` | Fetch `cosmocc` and all vendored C dependencies |
 | `make -j8 dev` | `build/proteus-dev.com` | Fast single-arch host dev build with debug symbols |
-| `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**34 tests**) |
+| `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**35 tests**) |
 | `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~4.5 MB) |
 | `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.3–2.5 MB) |
 | `make install` | `~/.local/bin/proteus` | Install launcher (on macOS arm64, caches the Mach-O APE loader) |
@@ -36,7 +36,7 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 
 - **macOS (Apple Silicon):** `make install` caches Cosmopolitan's small Mach-O APE loader at `~/.local/libexec/proteus` so `proteus` launches directly with lower startup latency and shows up as `proteus` in process monitors. If running a downloaded `proteus.com` directly, clear quarantine (`xattr -d com.apple.quarantine proteus.com`) if needed and invoke `sh ./proteus.com`.
 - **WSL2 (without APE `binfmt_misc`):** `Makefile` automatically runs tests via `third_party/cosmocc/bin/ape-x86_64.elf`.
-- **Windows:** `proteus.com` runs natively in Windows Terminal, PowerShell, and CMD. Copy `build\proteus.com` to a directory on `PATH` (e.g. `proteus.exe`). Build using WSL or a Linux host (`cosmocc` is cleanest on POSIX).
+- **Windows:** `proteus.com` runs natively in Windows Terminal, PowerShell, and CMD. Copy `build\proteus.com` to a directory on `PATH` (e.g. `proteus.exe`). Build using WSL or a Linux host (`cosmocc` is cleanest on POSIX). For dramatically faster Windows `shell` tool calls and bash compatibility, see [Shell Configuration (`gash`)](CONFIGURATION.md#recommended-on-windows-gash).
 
 ## Testing & Verification
 
@@ -46,7 +46,7 @@ Run the test suite on a native POSIX filesystem whenever possible:
 make test
 ```
 
-The 34-test suite in `tests/test_main.cpp` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine & read-only shell analyzer, built-in tools & parallel read/subagent worktrees, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE, Code Mode & TS stripper, dual hooks, `pack` roundtrip, feedback/read ledger/folding, background tracker/watchers/async subagents, live step tracker, image pasting, and headless TUI frame rendering.
+The 35-test suite in `tests/test_main.cpp` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine & read-only shell analyzer, built-in tools & parallel read/subagent worktrees, configurable shell resolution, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE, Code Mode & TS stripper, dual hooks, `pack` roundtrip, feedback/read ledger/folding, background tracker/watchers/async subagents, live step tracker, image pasting, and headless TUI frame rendering.
 
 Note: `make test` automatically builds `build/proteus-dev.com` first so `pack_subcommand_roundtrip` has a real APE binary to repack.
 

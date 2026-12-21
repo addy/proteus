@@ -654,7 +654,13 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     }
 
     std::vector<std::string> argv_s;
-    if (hooks_is_windows_host()) {
+    if (!shell_.empty()) {
+        ResolvedShell rs = resolve_shell_spec(shell_, hooks_is_windows_host());
+        argv_s.reserve(rs.prefix_args.size() + 2);
+        argv_s.push_back(rs.program);
+        for (const auto& a : rs.prefix_args) argv_s.push_back(a);
+        argv_s.push_back(spec.command);
+    } else if (hooks_is_windows_host()) {
         argv_s = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", spec.command};
     } else {
         argv_s = {"/bin/sh", "-c", spec.command};

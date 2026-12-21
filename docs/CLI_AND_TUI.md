@@ -62,6 +62,7 @@
 | Flag | Description |
 |---|---|
 | `--mode <auto\|ask\|yolo>` | Approval mode (default: `auto`) |
+| `--shell <name\|path>` | Override shell (`auto`, `gash`, `bash`, `powershell`, `pwsh`, `nu`, `cmd`, or path; also `PROTEUS_SHELL` / `config.json` `"shell"`) |
 | `--yolo` | Alias for `--mode yolo` (explicit `deny` rules and deny hooks still block) |
 | `--sandbox` | Enable opt-in OS sandbox (`pledge`/`unveil` on Linux/OpenBSD) |
 | `--mcp-config <path>` | Load an additional `mcp.json` file |

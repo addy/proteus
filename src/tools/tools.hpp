@@ -66,7 +66,8 @@ public:
                                          const std::string& cwd,
                                          bool use_sandbox,
                                          const std::string& label = "",
-                                         bool notify_on_complete = true);
+                                         bool notify_on_complete = true,
+                                         const std::string& shell = "");
     Result<std::string> get_status(const std::string& task_id) const;
     Result<std::string> get_output(const std::string& task_id, size_t max_bytes = 16384) const;
     Status kill_task(const std::string& task_id);
@@ -91,13 +92,28 @@ struct ToolRuntime {
     std::string spill_dir;
     std::string session_tag;
     int64_t default_shell_timeout_ms = 120000;
+    std::string shell;  // Shell preset ("auto", "gash", "powershell", "pwsh", "bash", "nu", "cmd") or path
     bool enable_feedback = true;
     BackgroundTracker* bg_tracker = nullptr;
     std::function<bool()> should_cancel;
 };
 
+struct ResolvedShell {
+    std::string program;
+    std::vector<std::string> prefix_args;
+    std::string kind;           // "gash", "bash", "sh", "zsh", "fish", "powershell", "pwsh", "nu", "cmd", "custom"
+    std::string display_label;  // Human-readable label for --info and tool description
+};
+
+// Resolves a shell spec ("", "auto", "gash", "bash", "powershell", "pwsh", "nu", "cmd", or path).
+ResolvedShell resolve_shell_spec(std::string_view spec, bool windows_host);
+ResolvedShell resolve_shell_spec(std::string_view spec);
+
+// Builds the `shell` tool description tailored to the active shell.
+std::string describe_shell_tool(std::string_view shell_spec, bool windows_host);
+
 // Returns schemas for all built-in Milestone 2 tools.
-std::vector<ToolSpec> builtin_tool_specs();
+std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec = "");
 
 // Builds a PermissionRequest for a built-in tool call before executing it.
 PermissionRequest build_builtin_permission_request(const std::string& workspace_dir,

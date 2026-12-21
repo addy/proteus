@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 
 #ifdef __COSMOPOLITAN__
@@ -384,8 +385,59 @@ static std::string make_simple_diff(const std::string& path,
     return out;
 }
 
+static bool is_default_ignored_dir_name(std::string_view name) {
+    static const std::unordered_set<std::string_view> kSkip = {
+        ".git", "node_modules", ".cache", ".bun", ".cargo", ".rustup", ".npm",
+        ".pnpm-store", ".yarn", ".venv", "venv", "__pycache__", ".mypy_cache",
+        ".pytest_cache", "target", "dist", "build", ".next", ".nuxt", ".turbo",
+        ".parcel-cache", ".gradle", ".idea", ".vscode", "AppData", "Library",
+        ".local", ".agents", ".Trash", "$RECYCLE.BIN",
+    };
+    return kSkip.find(name) != kSkip.end();
+}
+
+static bool is_likely_binary_filename(std::string_view name) {
+    size_t dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 >= name.size()) return false;
+    std::string ext = to_lower(name.substr(dot));
+    static const std::unordered_set<std::string> kBinExts = {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
+        ".pdf", ".zip", ".gz", ".bz2", ".xz", ".zst", ".tar", ".7z", ".rar",
+        ".exe", ".dll", ".so", ".dylib", ".com", ".o", ".a", ".obj", ".lib",
+        ".pdb", ".wasm", ".ttf", ".otf", ".woff", ".woff2", ".eot",
+        ".db", ".sqlite", ".sqlite3", ".pyc", ".pyo", ".class", ".jar",
+        ".mp3", ".mp4", ".wav", ".ogg", ".mov", ".avi", ".mkv", ".webm",
+    };
+    return kBinExts.find(ext) != kBinExts.end();
+}
+
+static bool is_windows_host();
+
+static bool is_home_directory_path(std::string_view abs_dir) {
+    std::string norm = normalize_slashes(std::string(abs_dir));
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    for (const char* var : {"HOME", "USERPROFILE"}) {
+        if (const char* v = std::getenv(var); v && *v) {
+            std::string h = normalize_slashes(v);
+            while (h.size() > 1 && h.back() == '/') h.pop_back();
+            if (is_windows_host()) {
+                if (h.size() >= 3 && std::isalpha(static_cast<unsigned char>(h[0])) &&
+                    h[1] == ':' && h[2] == '/') {
+                    h = std::string("/") +
+                        static_cast<char>(std::toupper(static_cast<unsigned char>(h[0]))) +
+                        h.substr(2);
+                }
+                if (to_lower(norm) == to_lower(h)) return true;
+            } else if (norm == h) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static std::vector<std::string> load_gitignore_patterns(const std::string& dir) {
-    std::vector<std::string> pats = {".git", ".git/**", "node_modules", "node_modules/**"};
+    std::vector<std::string> pats;
     auto raw = OverlayFS::read_raw_file(join_path(dir, ".gitignore"));
     if (!raw.ok()) return pats;
     for (const auto& line_raw : split_lines(*raw.value)) {
@@ -413,8 +465,10 @@ static void walk_files_recursive(const std::string& root_abs,
                                  const std::string& rel_prefix,
                                  const std::vector<std::string>& ignore_pats,
                                  std::vector<std::string>& out_rel,
-                                 size_t max_files) {
-    if (out_rel.size() >= max_files) return;
+                                 size_t max_files,
+                                 int depth = 0,
+                                 int max_depth = 64) {
+    if (out_rel.size() >= max_files || depth > max_depth) return;
     std::string cur_dir = rel_prefix.empty() ? root_abs : join_path(root_abs, rel_prefix);
     DIR* dir = opendir(cur_dir.c_str());
     if (!dir) return;
@@ -435,12 +489,17 @@ static void walk_files_recursive(const std::string& root_abs,
 
     for (const auto& entry : entries) {
         if (out_rel.size() >= max_files) break;
-        std::string rel = rel_prefix.empty() ? entry.name : (rel_prefix + "/" + entry.name);
-        if (is_ignored_rel(rel, ignore_pats)) continue;
-
         if (entry.d_type == DT_LNK) continue;
+        if (entry.d_type == DT_DIR && is_default_ignored_dir_name(entry.name)) continue;
+
+        std::string rel = rel_prefix.empty() ? entry.name : (rel_prefix + "/" + entry.name);
+        if (!ignore_pats.empty() && is_ignored_rel(rel, ignore_pats)) continue;
+
         if (entry.d_type == DT_DIR) {
-            walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files);
+            if (depth < max_depth) {
+                walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
+                                     depth + 1, max_depth);
+            }
         } else if (entry.d_type == DT_REG) {
             out_rel.push_back(std::move(rel));
         } else {
@@ -449,7 +508,11 @@ static void walk_files_recursive(const std::string& root_abs,
             if (lstat(abs.c_str(), &st) != 0) continue;
             if (S_ISLNK(st.st_mode)) continue;
             if (S_ISDIR(st.st_mode)) {
-                walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files);
+                if (is_default_ignored_dir_name(entry.name)) continue;
+                if (depth < max_depth) {
+                    walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
+                                         depth + 1, max_depth);
+                }
             } else if (S_ISREG(st.st_mode)) {
                 out_rel.push_back(std::move(rel));
             }
@@ -700,16 +763,21 @@ static BoundedFileRead read_file_bounded(const std::string& path,
 static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
                                                  const std::string& cwd,
                                                  bool use_sandbox,
-                                                 const std::string& out_path) {
+                                                 const std::string& out_path,
+                                                 const std::string& shell_spec = "") {
     int out_fd = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out_fd < 0) {
         return Result<pid_t>::Err("open(" + out_path + ") failed: " + std::strerror(errno));
     }
     (void)chmod(out_path.c_str(), 0600);
 
-    const char* sh = (access("/bin/bash", X_OK) == 0) ? "/bin/bash" : "/bin/sh";
-    std::string shell_prog = sh;
-    std::vector<std::string> argv_storage = {shell_prog, "-c", command};
+    ResolvedShell rs = resolve_shell_spec(shell_spec);
+    std::string shell_prog = rs.program;
+    std::vector<std::string> argv_storage;
+    argv_storage.reserve(rs.prefix_args.size() + 2);
+    argv_storage.push_back(rs.program);
+    for (const auto& a : rs.prefix_args) argv_storage.push_back(a);
+    argv_storage.push_back(command);
 
     std::vector<char*> argv;
     argv.reserve(argv_storage.size() + 1);
@@ -786,25 +854,21 @@ struct SpawnedProcess {
 
 static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
                                                   const std::string& cwd,
-                                                  bool use_sandbox) {
+                                                  bool use_sandbox,
+                                                  const std::string& shell_spec = "") {
     int pipefd[2]{-1, -1};
     if (pipe(pipefd) != 0) {
         return Result<SpawnedProcess>::Err(std::string("pipe() failed: ") + std::strerror(errno));
     }
 
-    // Prepare OS-appropriate shell argv.
-    std::string shell_prog;
+    // Prepare OS-appropriate (or user-configured) shell argv.
+    ResolvedShell rs = resolve_shell_spec(shell_spec);
+    std::string shell_prog = rs.program;
     std::vector<std::string> argv_storage;
-    if (is_windows_host()) {
-        shell_prog = "powershell.exe";
-        argv_storage = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command};
-    } else {
-        // Always execute tool commands with a POSIX/bash shell rather than $SHELL so
-        // non-POSIX user shells (e.g. fish, nushell, tcsh) never break standard shell syntax.
-        const char* sh = (access("/bin/bash", X_OK) == 0) ? "/bin/bash" : "/bin/sh";
-        shell_prog = sh;
-        argv_storage = {shell_prog, "-c", command};
-    }
+    argv_storage.reserve(rs.prefix_args.size() + 2);
+    argv_storage.push_back(rs.program);
+    for (const auto& a : rs.prefix_args) argv_storage.push_back(a);
+    argv_storage.push_back(command);
 
     std::vector<char*> argv;
     argv.reserve(argv_storage.size() + 1);
@@ -905,8 +969,9 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
                                                        const std::string& cwd,
                                                        bool use_sandbox,
                                                        const std::string& label,
-                                                       bool notify_on_complete) {
-    auto sp = spawn_shell_process(command, cwd, use_sandbox);
+                                                       bool notify_on_complete,
+                                                       const std::string& shell) {
+    auto sp = spawn_shell_process(command, cwd, use_sandbox, shell);
     if (!sp.ok()) return Result<std::string>::Err(sp.error->message);
 
     auto task = std::make_unique<BackgroundTask>();
@@ -1024,7 +1089,166 @@ std::vector<std::string> ShellTaskManager::list_ids() const {
     return out;
 }
 
-// --- Path & Tool Specs ---
+// --- Shell Resolution & Tool Specs ---
+
+static std::string shell_basename_lower(std::string_view p) {
+    size_t sep = p.find_last_of("/\\");
+    std::string base = (sep == std::string_view::npos) ? std::string(p) : std::string(p.substr(sep + 1));
+    base = to_lower(base);
+    if (base.size() > 4 && base.ends_with(".exe")) {
+        base.resize(base.size() - 4);
+    }
+    return base;
+}
+
+ResolvedShell resolve_shell_spec(std::string_view spec, bool windows_host) {
+    std::string raw = trim(spec);
+    std::string low = to_lower(raw);
+
+    if (low.empty() || low == "auto") {
+        if (windows_host) {
+            return ResolvedShell{
+                "powershell.exe",
+                {"-NoProfile", "-NonInteractive", "-Command"},
+                "powershell",
+                "powershell.exe (Windows PowerShell 5.1)",
+            };
+        }
+        // Always default to POSIX/bash rather than $SHELL so non-POSIX user shells
+        // (e.g. fish, nushell, tcsh) never break standard shell syntax.
+        const char* sh = (!is_windows_host() && access("/bin/bash", X_OK) == 0) ? "/bin/bash" : "/bin/sh";
+        std::string kind = (std::string_view(sh) == "/bin/bash") ? "bash" : "sh";
+        return ResolvedShell{sh, {"-c"}, kind, sh};
+    }
+
+    if (low == "gash" || low == "gash.exe") {
+        std::string prog = windows_host ? "gash.exe" : "gash";
+        return ResolvedShell{
+            prog,
+            {"-c"},
+            "gash",
+            windows_host ? "gash.exe (bash on Windows)" : "gash",
+        };
+    }
+
+    if (low == "powershell" || low == "powershell.exe") {
+        return ResolvedShell{
+            "powershell.exe",
+            {"-NoProfile", "-NonInteractive", "-Command"},
+            "powershell",
+            "powershell.exe (Windows PowerShell 5.1)",
+        };
+    }
+
+    if (low == "pwsh" || low == "pwsh.exe") {
+        std::string prog = windows_host ? "pwsh.exe" : "pwsh";
+        return ResolvedShell{
+            prog,
+            {"-NoProfile", "-NonInteractive", "-Command"},
+            "pwsh",
+            windows_host ? "pwsh.exe (PowerShell 7)" : "pwsh",
+        };
+    }
+
+    if (low == "nu" || low == "nu.exe" || low == "nushell") {
+        std::string prog = windows_host ? "nu.exe" : "nu";
+        return ResolvedShell{
+            prog,
+            {"--no-config-file", "-c"},
+            "nu",
+            windows_host ? "nu.exe (Nushell)" : "nu (Nushell)",
+        };
+    }
+
+    if (low == "cmd" || low == "cmd.exe") {
+        return ResolvedShell{"cmd.exe", {"/c"}, "cmd", "cmd.exe"};
+    }
+
+    if (low == "bash" || low == "bash.exe") {
+        if (windows_host) {
+            // Prefer Git Bash over System32\bash.exe (WSL launcher) when installed.
+            std::string prog = "bash.exe";
+            if (is_windows_host()) {
+                const char* candidates[] = {
+                    "C:/Program Files/Git/bin/bash.exe",
+                    "C:/Program Files/Git/usr/bin/bash.exe",
+                };
+                for (const char* cand : candidates) {
+                    if (access(cand, X_OK) == 0) {
+                        prog = cand;
+                        break;
+                    }
+                }
+            }
+            return ResolvedShell{prog, {"-c"}, "bash", "bash (Git Bash on Windows)"};
+        }
+        const char* prog = (!is_windows_host() && access("/bin/bash", X_OK) == 0) ? "/bin/bash" : "bash";
+        return ResolvedShell{prog, {"-c"}, "bash", prog};
+    }
+
+    // Explicit executable name or path: normalize backslashes for Cosmopolitan posix_spawnp
+    // and infer flags from the executable basename.
+    std::string prog = (raw.find('\\') != std::string::npos) ? normalize_slashes(raw) : raw;
+    std::string base = shell_basename_lower(raw);
+    if (base == "powershell") {
+        return ResolvedShell{prog, {"-NoProfile", "-NonInteractive", "-Command"}, "powershell", prog};
+    }
+    if (base == "pwsh") {
+        return ResolvedShell{prog, {"-NoProfile", "-NonInteractive", "-Command"}, "pwsh", prog};
+    }
+    if (base == "cmd") {
+        return ResolvedShell{prog, {"/c"}, "cmd", prog};
+    }
+    if (base == "nu" || base == "nushell") {
+        return ResolvedShell{prog, {"--no-config-file", "-c"}, "nu", prog};
+    }
+    if (base == "gash") {
+        return ResolvedShell{prog, {"-c"}, "gash", prog};
+    }
+    if (base == "bash") {
+        return ResolvedShell{prog, {"-c"}, "bash", prog};
+    }
+    if (base == "sh" || base == "dash" || base == "ash") {
+        return ResolvedShell{prog, {"-c"}, "sh", prog};
+    }
+    if (base == "zsh") {
+        return ResolvedShell{prog, {"-c"}, "zsh", prog};
+    }
+    if (base == "fish") {
+        return ResolvedShell{prog, {"-c"}, "fish", prog};
+    }
+    return ResolvedShell{prog, {"-c"}, "custom", prog};
+}
+
+ResolvedShell resolve_shell_spec(std::string_view spec) {
+    return resolve_shell_spec(spec, is_windows_host());
+}
+
+std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) {
+    ResolvedShell rs = resolve_shell_spec(shell_spec, windows_host);
+    std::string lead;
+    if (windows_host && rs.kind == "gash") {
+        lead = "Execute a non-interactive POSIX/bash shell command via gash on Windows (supports &&, ||, pipes, $(...), and Git for Windows Unix tools; invoke .ps1 scripts via `powershell -File`).";
+    } else if (windows_host && rs.kind == "bash") {
+        lead = "Execute a non-interactive POSIX/bash shell command via Git Bash on Windows (supports &&, ||, pipes, and Unix tools).";
+    } else if (rs.kind == "powershell") {
+        lead = "Execute a non-interactive Windows PowerShell 5.1 command (use ';' instead of '&&').";
+    } else if (rs.kind == "pwsh") {
+        lead = "Execute a non-interactive PowerShell 7 (pwsh) command.";
+    } else if (rs.kind == "nu") {
+        lead = "Execute a non-interactive Nushell command (use Nushell syntax, e.g. `^cmd` for externals and `;` to chain).";
+    } else if (rs.kind == "cmd") {
+        lead = "Execute a non-interactive Windows cmd.exe command.";
+    } else if (rs.kind == "fish") {
+        lead = "Execute a non-interactive fish shell command (" + rs.display_label + ").";
+    } else {
+        lead = "Execute a non-interactive POSIX/bash shell command (" + rs.display_label + ").";
+    }
+    return lead +
+           " Default timeout is 120s (max 3600s); pass 'timeout' (seconds) or 'timeout_ms' (milliseconds). "
+           "On POSIX, foreground stdout/stderr are file-backed so detached background subshells do not block completion. "
+           "Set background=true to spawn a tracked background task and return its task handle immediately (auto-notifies on completion).";
+}
 
 std::string resolve_workspace_path(const std::string& workspace_dir, std::string_view input_path) {
     if (input_path.empty()) return normalize_slashes(workspace_dir);
@@ -1035,7 +1259,7 @@ std::string resolve_workspace_path(const std::string& workspace_dir, std::string
     return normalize_slashes(join_path(workspace_dir, p));
 }
 
-std::vector<ToolSpec> builtin_tool_specs() {
+std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
     return {
         {
             "read",
@@ -1069,7 +1293,7 @@ std::vector<ToolSpec> builtin_tool_specs() {
         },
         {
             "shell",
-            "Execute a non-interactive POSIX/bash shell command (PowerShell on Windows). Default timeout is 120s (max 3600s); pass 'timeout' (seconds) or 'timeout_ms' (milliseconds). On POSIX, foreground stdout/stderr are file-backed so detached background subshells do not block completion. Set background=true to spawn a tracked background task and return its task handle immediately (auto-notifies on completion).",
+            describe_shell_tool(shell_spec, is_windows_host()),
             R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout":{"type":"number","description":"Timeout in seconds (default 120, max 3600)"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 3600000)"},"background":{"type":"boolean","description":"Run as a tracked background task and return a task handle immediately (default false)"},"label":{"type":"string","description":"Optional short display label for the background tracker"},"notify":{"type":"boolean","description":"Emit a reactive completion notification when a background shell finishes (default true)"}},"required":["command"]})JSON",
         },
         {
@@ -1569,10 +1793,19 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
     }
 
     std::string diff = make_simple_diff(raw_path, orig, updated);
+    size_t added_lines = 0;
+    size_t removed_lines = 0;
+    for (const auto& dl : split_lines(diff)) {
+        if (dl.starts_with("+") && !dl.starts_with("+++")) ++added_lines;
+        else if (dl.starts_with("-") && !dl.starts_with("---")) ++removed_lines;
+    }
+    // Keep full unified diff in `diff_preview` for the TUI, while returning a compact summary
+    // to the LLM so edits don't double-pay for the same code already present in tool_call args.
     std::string msg =
         (batch_mode ? ("Applied " + std::to_string(count) + " edit(s) in ")
                     : ("Replaced " + std::to_string(count) + " occurrence(s) in ")) +
-        raw_path + "\n" + diff;
+        raw_path + " (+" + std::to_string(added_lines) + "/-" + std::to_string(removed_lines) +
+        " lines).";
     if (rt.syntax_checker && rt.enable_feedback) {
         std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path);
         if (!note.empty()) {
@@ -1597,9 +1830,12 @@ static ToolExecutionResult run_glob_tool(const ToolRuntime& rt, yyjson_val* args
         json_get_str_alias(args,
                            {"path", "file_path", "filePath", "filename", "file", "absolute_path"}));
     auto ignore = load_gitignore_patterns(base);
+    bool home_guard = is_home_directory_path(base);
+    size_t file_cap = home_guard ? 2000 : 20000;
+    int depth_cap = home_guard ? 3 : 64;
 
     std::vector<std::string> files;
-    walk_files_recursive(base, "", ignore, files, 20000);
+    walk_files_recursive(base, "", ignore, files, file_cap, 0, depth_cap);
 
     std::string out;
     size_t matched = 0;
@@ -1612,6 +1848,9 @@ static ToolExecutionResult run_glob_tool(const ToolRuntime& rt, yyjson_val* args
                 break;
             }
         }
+    }
+    if (home_guard && files.size() >= file_cap) {
+        out += "...(capped at depth 3 / 2000 files in home directory; pass a narrower 'path')\n";
     }
     if (matched == 0) out = "(no matching files)";
     return {std::move(out), false, "", "allow"};
@@ -1669,14 +1908,20 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     std::string needle = ignore_case ? to_lower(pattern) : pattern;
 
     std::vector<std::pair<std::string, std::string>> targets;  // (display, abs)
+    bool home_capped = false;
     struct stat st {};
     if (stat(base.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
         targets.emplace_back(base, base);
     } else {
         auto ignore = load_gitignore_patterns(base);
+        bool home_guard = is_home_directory_path(base);
+        size_t file_cap = home_guard ? 2000 : 10000;
+        int depth_cap = home_guard ? 3 : 64;
         std::vector<std::string> rels;
-        walk_files_recursive(base, "", ignore, rels, 10000);
+        walk_files_recursive(base, "", ignore, rels, file_cap, 0, depth_cap);
+        home_capped = home_guard && (rels.size() >= file_cap);
         for (auto& r : rels) {
+            if (is_likely_binary_filename(r)) continue;
             if (!file_glob.empty() && !glob_match(file_glob, r)) {
                 size_t sl = r.find_last_of('/');
                 std::string fname = (sl == std::string::npos) ? r : r.substr(sl + 1);
@@ -1814,6 +2059,9 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     if (re_ctx) JS_FreeContext(re_ctx);
     if (re_rt) JS_FreeRuntime(re_rt);
     if (matches == 0) out = "(no matches)";
+    if (home_capped) {
+        out += "\n...(search capped at depth 3 / 2000 files in home directory; pass a narrower 'path')";
+    }
     return {std::move(out), false, "", "allow"};
 }
 
@@ -1827,6 +2075,7 @@ static ToolExecutionResult run_web_fetch_tool(const ToolRuntime& rt, yyjson_val*
 
     HttpRequest req;
     req.method = "GET";
+    req.should_cancel = rt.should_cancel;
     req.url = url;
     req.timeout_ms = 25000;
     auto res = rt.http->request(req);
@@ -1880,7 +2129,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         }
         std::string label = json_get_str(args, "label");
         bool notify = json_get_bool(args, "notify", true);
-        auto id = rt.shell_tasks->start_background(command, cwd, use_sandbox, label, notify);
+        auto id = rt.shell_tasks->start_background(command, cwd, use_sandbox, label, notify, rt.shell);
         if (!id.ok()) return {"Error: " + id.error->message, true, "", "allow"};
         return {"Started background shell task: " + *id.value, false, "", "allow"};
     }
@@ -1915,7 +2164,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     if (!is_windows_host()) {
         std::string out_path = make_shell_output_path(rt, generate_id("sh"));
         (void)ensure_parent_dirs(out_path);
-        auto sp = spawn_shell_process_to_file(command, cwd, use_sandbox, out_path);
+        auto sp = spawn_shell_process_to_file(command, cwd, use_sandbox, out_path, rt.shell);
         if (!sp.ok()) {
             std::remove(out_path.c_str());
             return {"Error: " + sp.error->message, true, "", "allow"};
@@ -1967,7 +2216,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     }
 
     // Windows: pipe-based spawn path.
-    auto sp = spawn_shell_process(command, cwd, use_sandbox);
+    auto sp = spawn_shell_process(command, cwd, use_sandbox, rt.shell);
     if (!sp.ok()) return {"Error: " + sp.error->message, true, "", "allow"};
 
     pid_t pid = sp.value->pid;
@@ -2046,8 +2295,6 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                                          const std::string& tool_name,
                                          const std::string& args_json,
                                          const std::string& parent_call_id) {
-    int64_t t0 = unix_now_ms();
-
     std::string decision_label = "allow";
     if (rt.permissions) {
         auto preq = build_builtin_permission_request(rt.workspace_dir, tool_name, args_json);
@@ -2063,7 +2310,7 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                 aud.tool_name = tool_name;
                 aud.args_json = args_json;
                 aud.decision = decision_label;
-                aud.duration_ms = unix_now_ms() - t0;
+                aud.duration_ms = 0;
                 aud.result_summary = denied.output;
                 aud.is_error = true;
                 (void)rt.store->log_tool_audit(aud);
@@ -2071,6 +2318,9 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
             return denied;
         }
     }
+
+    // Measure actual tool execution duration (excluding interactive human approval wait time).
+    int64_t t0 = unix_now_ms();
 
     yyjson_doc* doc = yyjson_read(args_json.c_str(), args_json.size(), 0);
     yyjson_val* args = doc ? yyjson_doc_get_root(doc) : nullptr;

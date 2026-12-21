@@ -137,7 +137,7 @@ static std::string relative_subpath_if_inside(const std::string& root, const std
 }
 
 static bool is_parallel_readonly_tool(const std::string& name) {
-    return name == "read" || name == "glob" || name == "grep";
+    return name == "read" || name == "glob" || name == "grep" || name == "web_fetch";
 }
 
 static Result<std::pair<int, std::string>> run_git_capture(
@@ -851,7 +851,7 @@ std::string AgentLoop::build_effective_system_prompt() const {
 std::vector<ToolSpec> AgentLoop::collect_tools() const {
     if (!cfg_.enable_tools) return {};
 
-    std::vector<ToolSpec> specs = builtin_tool_specs();
+    std::vector<ToolSpec> specs = builtin_tool_specs(cfg_.shell);
     for (auto& cm : code_mode_tool_specs()) specs.push_back(std::move(cm));
 
     if (cfg_.subagent_depth == 0) {
@@ -1460,6 +1460,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.spill_dir = spill_dir_;
     rt.session_tag = session_tag_;
     rt.default_shell_timeout_ms = cfg_.default_shell_timeout_ms;
+    rt.shell = cfg_.shell;
     rt.enable_feedback = cfg_.enable_feedback;
     rt.should_cancel = should_cancel;
     ToolExecutionResult res = execute_builtin_tool(rt, tool_name, effective_args, parent_call_id);
@@ -1801,8 +1802,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (cfg_.enable_feedback) {
             int64_t now_s = unix_now_sec();
             bool cache_cold = (last_request_sec_ > 0 && (now_s - last_request_sec_) > 300);
-            int64_t fold_min = std::max<int64_t>(60000, cfg_.context_window * 60 / 100);
-            int64_t step_tok = std::max<int64_t>(20000, cfg_.context_window * 20 / 100);
+            // Cap folding thresholds so 1M-window models (e.g. Gemini) still prune stale blobs
+            // instead of ballooning past 200k+ tokens/turn before folding ever triggers.
+            int64_t fold_min = std::clamp<int64_t>(cfg_.context_window * 60 / 100, 60000, 100000);
+            int64_t step_tok = std::clamp<int64_t>(cfg_.context_window * 20 / 100, 20000, 40000);
             auto fr = fold_aged_tool_results(messages_, cache_cold, turns_since_last_fold_,
                                              total_requests_, /*keep_recent=*/12, fold_min,
                                              spill_dir_, &next_prune_at_tokens_, step_tok);
@@ -2072,22 +2075,24 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     if (cbs.on_tool_start) cbs.on_tool_start(assistant_msg.tool_calls[idx + k]);
                 }
                 for (size_t k = 0; k < count; ++k) {
-                    workers.emplace_back([this, &assistant_msg, idx, k, &results]() {
+                    workers.emplace_back([this, &assistant_msg, idx, k, &results, &cbs]() {
                         const auto& tc = assistant_msg.tool_calls[idx + k];
                         if (tc.name == "read") {
                             std::string p = extract_path_from_args(tc.args_json);
                             std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
                             FileStamp before = stat_file_stamp(abs_p);
-                            ToolExecutionResult tr = dispatch_tool_governed(tc.name, tc.args_json);
+                            ToolExecutionResult tr =
+                                dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
                             FileStamp after = stat_file_stamp(abs_p);
                             if (before.valid && after.valid && before != after) {
                                 // File mutated mid-read; clear dedup entry and retry once to avoid torn reads.
                                 read_ledger_.forget(abs_p);
-                                tr = dispatch_tool_governed(tc.name, tc.args_json);
+                                tr = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
                             }
                             results[k] = std::move(tr);
                         } else {
-                            results[k] = dispatch_tool_governed(tc.name, tc.args_json);
+                            results[k] =
+                                dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
                         }
                     });
                 }

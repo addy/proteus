@@ -449,7 +449,8 @@ void test_builtin_tools_and_shell() {
     auto e = proteus::execute_builtin_tool(
         rt, "edit", R"({"path":"sub/hello.txt","target":"beta","replacement":"BETA_EDITED"})");
     EXPECT_TRUE(!e.is_error);
-    EXPECT_TRUE(e.output.find("+BETA_EDITED") != std::string::npos);
+    EXPECT_TRUE(e.output.find("Replaced 1 occurrence(s)") != std::string::npos);
+    EXPECT_TRUE(e.diff_preview.find("+BETA_EDITED") != std::string::npos);
 
     // glob (honors .gitignore)
     auto g = proteus::execute_builtin_tool(rt, "glob", R"({"pattern":"**/*.txt"})");
@@ -2274,6 +2275,12 @@ void test_http_keepalive_and_grep_fast_path() {
         std::string ws = make_temp_dir("proteus_grep");
         write_file_str(ws + "/a.txt", "first line\nNeedleHere on line 2\nthird line\nNeedleHere again\n");
         write_file_str(ws + "/b.txt", "nothing interesting in this file\n");
+        // Default ignored dirs (target/, .cache/) and binary extensions (.png) must be skipped
+        proteus::ensure_dir_recursive(ws + "/target");
+        proteus::ensure_dir_recursive(ws + "/.cache");
+        write_file_str(ws + "/target/ignored.txt", "NeedleHere inside target\n");
+        write_file_str(ws + "/.cache/ignored.txt", "NeedleHere inside cache\n");
+        write_file_str(ws + "/icon.png", "NeedleHere inside binary png\n");
 
         proteus::PermissionEngine perms;
         perms.load_defaults(ws);
@@ -2286,6 +2293,9 @@ void test_http_keepalive_and_grep_fast_path() {
         EXPECT_TRUE(g1.output.find("a.txt:2: NeedleHere on line 2") != std::string::npos);
         EXPECT_TRUE(g1.output.find("a.txt:4: NeedleHere again") != std::string::npos);
         EXPECT_TRUE(g1.output.find("b.txt") == std::string::npos);
+        EXPECT_TRUE(g1.output.find("target/") == std::string::npos);
+        EXPECT_TRUE(g1.output.find(".cache/") == std::string::npos);
+        EXPECT_TRUE(g1.output.find("icon.png") == std::string::npos);
 
         auto g2 = proteus::execute_builtin_tool(
             rt, "grep", R"({"pattern":"needlehere","ignore_case":true})");
@@ -2936,6 +2946,9 @@ void test_trajectory_proof_tools() {
         R"JSON({"path":"crlf.txt","edits":[{"target":"alpha = 1","replacement":"alpha = 10"},{"target":"beta = 2","replacement":"beta = 20"}]})JSON");
     EXPECT_TRUE(!multi_ok.is_error);
     EXPECT_TRUE(multi_ok.output.find("Applied 2 edit(s)") != std::string::npos);
+    EXPECT_TRUE(multi_ok.output.find("lines).") != std::string::npos);
+    EXPECT_TRUE(multi_ok.output.find("@@") == std::string::npos);          // Compact LLM result (no echoed diff)
+    EXPECT_TRUE(multi_ok.diff_preview.find("@@") != std::string::npos);    // Full diff preserved for TUI
     std::string crlf_after = read_file_str(crlf_path);
     EXPECT_EQ(crlf_after,
               std::string("header\r\nalpha = 10\r\nmiddle\r\nbeta = 20\r\nfooter\r\n"));
@@ -3172,6 +3185,14 @@ void test_step_gated_pruning_and_auto_compact() {
                    std::to_string(i) + " with verbose output padding line\n";
     }
     for (int i = 0; i < 16; ++i) {
+        if (i == 0) {
+            proteus::Message am;
+            am.role = proteus::Role::Assistant;
+            std::string big_file(4000, 'x');
+            am.tool_calls.push_back(
+                {"w_0", "write", "{\"path\":\"src/big.ts\",\"content\":\"" + big_file + "\"}", ""});
+            msgs.push_back(std::move(am));
+        }
         proteus::Message tm;
         tm.role = proteus::Role::Tool;
         tm.tool_results.push_back({"id_" + std::to_string(i), "shell", big_log, false});
@@ -3187,11 +3208,13 @@ void test_step_gated_pruning_and_auto_compact() {
                                                spill_dir,
                                                &next_prune,
                                                /*step_tokens=*/10000);
-    EXPECT_TRUE(fr1.folded_count == 4);
+    EXPECT_TRUE(fr1.folded_count == 5);  // 4 aged tool results + 1 aged write tool_call args_json
     EXPECT_TRUE(fr1.tokens_saved > 0);
     EXPECT_TRUE(next_prune > proteus::estimate_messages_tokens(msgs));
+    EXPECT_TRUE(msgs[0].tool_calls[0].args_json.find("\"_folded\"") != std::string::npos);
+    EXPECT_TRUE(msgs[0].tool_calls[0].args_json.find("src/big.ts") != std::string::npos);
 
-    const std::string& folded0 = msgs[0].tool_results[0].content;
+    const std::string& folded0 = msgs[1].tool_results[0].content;
     EXPECT_TRUE(folded0.starts_with("[Folded "));
     const std::string marker = "full output saved to ";
     size_t mp = folded0.find(marker);
@@ -4419,6 +4442,125 @@ void test_image_attachments_and_paste() {
     EXPECT_TRUE(buffer_contains(buf, "[Image #2"));
 }
 
+void test_configurable_shell_resolution_and_execution() {
+    // 1. Default ("", "auto") keeps powershell.exe on Windows and /bin/bash or /bin/sh on POSIX
+    {
+        auto win_def = proteus::resolve_shell_spec("", true);
+        EXPECT_EQ(win_def.program, std::string("powershell.exe"));
+        EXPECT_EQ(win_def.kind, std::string("powershell"));
+        EXPECT_EQ(win_def.prefix_args.size(), static_cast<size_t>(3));
+        EXPECT_EQ(win_def.prefix_args[2], std::string("-Command"));
+
+        auto win_auto = proteus::resolve_shell_spec("auto", true);
+        EXPECT_EQ(win_auto.program, std::string("powershell.exe"));
+
+        auto posix_auto = proteus::resolve_shell_spec("auto", false);
+        EXPECT_TRUE(posix_auto.program == "/bin/bash" || posix_auto.program == "/bin/sh");
+        EXPECT_EQ(posix_auto.prefix_args.size(), static_cast<size_t>(1));
+        EXPECT_EQ(posix_auto.prefix_args[0], std::string("-c"));
+    }
+
+    // 2. Named presets on Windows
+    {
+        auto gash = proteus::resolve_shell_spec("gash", true);
+        EXPECT_EQ(gash.program, std::string("gash.exe"));
+        EXPECT_EQ(gash.kind, std::string("gash"));
+        EXPECT_EQ(gash.prefix_args.size(), static_cast<size_t>(1));
+        EXPECT_EQ(gash.prefix_args[0], std::string("-c"));
+
+        auto pwsh = proteus::resolve_shell_spec("pwsh", true);
+        EXPECT_EQ(pwsh.program, std::string("pwsh.exe"));
+        EXPECT_EQ(pwsh.kind, std::string("pwsh"));
+        EXPECT_EQ(pwsh.prefix_args.size(), static_cast<size_t>(3));
+
+        auto nu = proteus::resolve_shell_spec("nushell", true);
+        EXPECT_EQ(nu.program, std::string("nu.exe"));
+        EXPECT_EQ(nu.kind, std::string("nu"));
+        EXPECT_EQ(nu.prefix_args.size(), static_cast<size_t>(2));
+        EXPECT_EQ(nu.prefix_args[0], std::string("--no-config-file"));
+        EXPECT_EQ(nu.prefix_args[1], std::string("-c"));
+
+        auto cmd = proteus::resolve_shell_spec("cmd", true);
+        EXPECT_EQ(cmd.program, std::string("cmd.exe"));
+        EXPECT_EQ(cmd.kind, std::string("cmd"));
+        EXPECT_EQ(cmd.prefix_args.size(), static_cast<size_t>(1));
+        EXPECT_EQ(cmd.prefix_args[0], std::string("/c"));
+    }
+
+    // 3. Explicit paths infer flags from executable basename and normalize backslashes
+    {
+        auto p_gash = proteus::resolve_shell_spec("C:\\Users\\test\\.local\\bin\\gash.exe", true);
+        EXPECT_EQ(p_gash.program, std::string("C:/Users/test/.local/bin/gash.exe"));
+        EXPECT_EQ(p_gash.kind, std::string("gash"));
+        EXPECT_EQ(p_gash.prefix_args.size(), static_cast<size_t>(1));
+        EXPECT_EQ(p_gash.prefix_args[0], std::string("-c"));
+
+        auto p_pwsh = proteus::resolve_shell_spec("C:\\Program Files\\PowerShell\\7\\pwsh.exe", true);
+        EXPECT_EQ(p_pwsh.kind, std::string("pwsh"));
+        EXPECT_EQ(p_pwsh.prefix_args.size(), static_cast<size_t>(3));
+
+        auto p_nu = proteus::resolve_shell_spec("C:\\tools\\nu.exe", true);
+        EXPECT_EQ(p_nu.kind, std::string("nu"));
+        EXPECT_EQ(p_nu.prefix_args[0], std::string("--no-config-file"));
+    }
+
+    // 4. Tailored tool descriptions reflect active shell syntax
+    {
+        std::string d_gash = proteus::describe_shell_tool("gash", true);
+        EXPECT_TRUE(d_gash.find("gash on Windows") != std::string::npos);
+        EXPECT_TRUE(d_gash.find("&&") != std::string::npos);
+
+        std::string d_ps = proteus::describe_shell_tool("auto", true);
+        EXPECT_TRUE(d_ps.find("Windows PowerShell 5.1") != std::string::npos);
+
+        std::string d_nu = proteus::describe_shell_tool("nu", true);
+        EXPECT_TRUE(d_nu.find("Nushell") != std::string::npos);
+
+        auto specs = proteus::builtin_tool_specs("/bin/sh");
+        bool found_shell = false;
+        for (const auto& s : specs) {
+            if (s.name == "shell") {
+                found_shell = true;
+                EXPECT_TRUE(s.description.find("/bin/sh") != std::string::npos);
+            }
+        }
+        EXPECT_TRUE(found_shell);
+    }
+
+    // 5. OverlayFS config.json merges "shell" across layers (User -> Project)
+    {
+        std::string root = make_temp_dir("proteus_shell_cfg");
+        proteus::ensure_dir_recursive(root + "/user");
+        proteus::ensure_dir_recursive(root + "/proj");
+        write_file_str(root + "/user/config.json", R"({"shell": "gash"})");
+        proteus::OverlayFS ov1("", root + "/user", root + "/proj");
+        auto cfg1 = ov1.load_config();
+        EXPECT_TRUE(cfg1.ok());
+        EXPECT_EQ(cfg1.value->shell, std::string("gash"));
+
+        write_file_str(root + "/proj/config.json", R"({"shell": "pwsh"})");
+        auto cfg2 = ov1.load_config();
+        EXPECT_TRUE(cfg2.ok());
+        EXPECT_EQ(cfg2.value->shell, std::string("pwsh"));
+    }
+
+    // 6. Real execution using explicit shell override (/bin/sh on POSIX)
+    {
+        std::string ws = make_temp_dir("proteus_shell_exec");
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.permissions = &perms;
+        rt.shell = "/bin/sh";
+
+        auto res = proteus::execute_builtin_tool(rt, "shell", R"({"command":"echo shell_ok"})");
+        EXPECT_TRUE(!res.is_error);
+        EXPECT_TRUE(res.output.find("shell_ok") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4468,6 +4610,8 @@ int main(int argc, char** argv) {
     run_test("tui_bg_tray_below_prompt", test_tui_bg_tray_below_prompt);
     run_test("live_step_tracker_and_tui_strip", test_live_step_tracker_and_tui_strip);
     run_test("image_attachments_and_paste", test_image_attachments_and_paste);
+    run_test("configurable_shell_resolution_and_execution",
+             test_configurable_shell_resolution_and_execution);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

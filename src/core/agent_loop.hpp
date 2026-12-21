@@ -44,6 +44,7 @@ struct AgentConfig {
     bool context_window_explicit = false;
     int auto_compact_percent = 85;
     int64_t default_shell_timeout_ms = 120000;
+    std::string shell;  // "", "auto", "gash", "bash", "powershell", "pwsh", "nu", "cmd", or path
     std::vector<std::string> allowed_tools;   // empty => all tools enabled
     std::vector<std::string> disabled_tools;  // explicitly blocked tools (e.g. "subagent")
     bool enable_tools = true;

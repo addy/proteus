@@ -60,7 +60,7 @@ new_handler set_new_handler(new_handler) noexcept { return nullptr; }
 
 namespace {
 
-constexpr const char* kVersion = "0.6.4";
+constexpr const char* kVersion = "0.6.5";
 
 std::string get_cwd_str() {
     char buf[4096]{};
@@ -117,6 +117,7 @@ void print_usage() {
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
+        "  --shell <name|path>        Override shell (auto|gash|bash|powershell|pwsh|nu|cmd|path)\n"
         "  -i, --initial-prompt <p>   Launch interactive TUI and auto-submit an initial prompt\n"
         "  --image <path>             Attach an image file (PNG/JPEG/WebP/GIF; repeatable)\n"
         "  -C, --cwd <dir>            Change working directory before launching\n"
@@ -213,7 +214,8 @@ int cmd_info(const proteus::OverlayFS& overlay,
              const std::string& db_path,
              const std::string& mcp_cfg_path,
              bool strict_mcp,
-             bool sandbox_enabled) {
+             bool sandbox_enabled,
+             const std::string& shell_override) {
     auto plat = proteus::get_platform_info();
     if (isatty(STDOUT_FILENO)) {
         std::fprintf(stdout,
@@ -312,6 +314,20 @@ int cmd_info(const proteus::OverlayFS& overlay,
     }
 
     auto cfg = overlay.load_config();
+    {
+        std::string eff_shell = shell_override;
+        if (eff_shell.empty()) {
+            if (const char* env_sh = std::getenv("PROTEUS_SHELL"); env_sh && *env_sh) {
+                eff_shell = env_sh;
+            } else if (cfg.ok()) {
+                eff_shell = cfg.value->shell;
+            }
+        }
+        auto rs = proteus::resolve_shell_spec(eff_shell);
+        std::fprintf(stdout, "  Shell:        %s%s\n",
+                     rs.display_label.c_str(),
+                     eff_shell.empty() ? " (default)" : (" (configured: " + eff_shell + ")").c_str());
+    }
     if (cfg.ok()) {
         if (!cfg.value->default_effort.empty()) {
             std::fprintf(stdout, "  Providers (default: %s, effort: %s):\n",
@@ -709,6 +725,7 @@ int main(int argc, char** argv) {
     int auto_compact_percent_cli = -1;
     std::string mode_arg;
     std::string effort_arg;
+    std::string shell_arg;
 
     std::string show_skill_name;
     std::string audit_session_id;
@@ -840,6 +857,8 @@ int main(int argc, char** argv) {
             effort_arg = need_val(i, "--effort");
         } else if (arg == "--mode") {
             mode_arg = need_val(i, "--mode");
+        } else if (arg == "--shell") {
+            shell_arg = need_val(i, "--shell");
         } else if (arg == "--session" || arg == "--resume") {
             resume_session_id = need_val(i, "--session");
         } else if (arg == "--session-id") {
@@ -962,7 +981,7 @@ int main(int argc, char** argv) {
 
     if (show_info) {
         return cmd_info(overlay, hooks, store.is_open() ? &store : nullptr,
-                        ca_override, db_path, mcp_cfg_path, strict_mcp, sandbox);
+                        ca_override, db_path, mcp_cfg_path, strict_mcp, sandbox, shell_arg);
     }
     if (list_skills || !show_skill_name.empty()) {
         return cmd_skills(overlay, show_skill_name);
@@ -1121,6 +1140,16 @@ int main(int argc, char** argv) {
         }
     }
     acfg.default_shell_timeout_ms = eff_shell_timeout;
+    std::string eff_shell = shell_arg;
+    if (eff_shell.empty()) {
+        if (const char* env_sh = std::getenv("PROTEUS_SHELL"); env_sh && *env_sh) {
+            eff_shell = env_sh;
+        } else {
+            eff_shell = cfg.shell;
+        }
+    }
+    acfg.shell = eff_shell;
+    hooks.set_shell(eff_shell);
     acfg.enable_meter = no_meter ? false : cfg.enable_meter;
     acfg.finish_gate = finish_gate_cli ? true : cfg.finish_gate;
     acfg.disabled_tools = disabled_tools;
