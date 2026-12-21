@@ -301,6 +301,11 @@ constexpr size_t kMaxPromotedToolFileBytes = 192 * 1024;
 
 Result<std::string> read_bounded_tool_file(const std::string& path, bool check_fs_links) {
     if (!check_fs_links) {
+        struct stat st {};
+        if (stat(path.c_str(), &st) == 0 &&
+            (st.st_size < 0 || static_cast<size_t>(st.st_size) > kMaxPromotedToolFileBytes)) {
+            return Result<std::string>::Err("Promoted tool file exceeds size limit");
+        }
         auto raw = OverlayFS::read_raw_file(path);
         if (!raw.ok()) return raw;
         if (raw.value->size() > kMaxPromotedToolFileBytes) {
@@ -864,6 +869,11 @@ Result<PromotedToolDef> PromotedToolRegistry::save_tool(const PromotedToolDef& i
         out.file_path.clear();
         out.layer = Layer::Explicit;
         std::string rec_json = serialize_session_record_json(out);
+        if (rec_json.size() > ptools::kMaxPromotedToolFileBytes) {
+            return Result<PromotedToolDef>::Err(
+                "Serialized promoted tool exceeds maximum size (" +
+                std::to_string(ptools::kMaxPromotedToolFileBytes) + " bytes)");
+        }
         Status wst = store->kv_set(session_id, key, rec_json);
         if (!wst.ok()) return Result<PromotedToolDef>::Err(wst.error->message);
         if (resolved_target_out) *resolved_target_out = "session:" + out.name;
@@ -903,6 +913,11 @@ Result<PromotedToolDef> PromotedToolRegistry::save_tool(const PromotedToolDef& i
         out.layer = (scope == ToolPromoteScope::User) ? Layer::User : Layer::Project;
 
         std::string serialized = serialize_tool_file(out);
+        if (serialized.size() > ptools::kMaxPromotedToolFileBytes) {
+            return Result<PromotedToolDef>::Err(
+                "Serialized promoted tool exceeds maximum file size (" +
+                std::to_string(ptools::kMaxPromotedToolFileBytes) + " bytes)");
+        }
         Status wst = ptools::atomic_write_no_symlink(layer_root, file_path, serialized);
         if (!wst.ok()) return Result<PromotedToolDef>::Err(wst.error->message);
         if (resolved_target_out) *resolved_target_out = file_path;

@@ -141,7 +141,9 @@ public:
 
     // Pure rule evaluation (without prompting user): Deny > Allow > Ask.
     PermissionEffect evaluate(const PermissionRequest& req) const;
-    PermissionEffect evaluate_with_meta(const PermissionRequest& req, bool* locked_ask_out) const;
+    PermissionEffect evaluate_with_meta(const PermissionRequest& req,
+                                        bool* locked_ask_out,
+                                        bool* explicit_ask_out = nullptr) const;
 
     // Full check including yolo, interactive prompt (if Ask), and persistent/session rule recording.
     PermissionDecision check(const PermissionRequest& req);

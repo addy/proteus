@@ -884,8 +884,10 @@ PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const 
 }
 
 PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& req,
-                                                      bool* locked_ask_out) const {
+                                                      bool* locked_ask_out,
+                                                      bool* explicit_ask_out) const {
     if (locked_ask_out) *locked_ask_out = false;
+    if (explicit_ask_out) *explicit_ask_out = false;
     std::lock_guard<std::mutex> lock(mu_);
 
     // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
@@ -920,6 +922,7 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
     for (const auto& r : locked_rules_) {
         if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
             if (locked_ask_out) *locked_ask_out = true;
+            if (explicit_ask_out) *explicit_ask_out = true;
             return PermissionEffect::Ask;
         }
     }
@@ -955,6 +958,7 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
 
     for (const auto& r : rules_) {
         if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
+            if (explicit_ask_out) *explicit_ask_out = true;
             return PermissionEffect::Ask;
         }
     }

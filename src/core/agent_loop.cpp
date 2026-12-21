@@ -1838,8 +1838,10 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                                        "Execute promoted micro-tool " + tool_name, effective_args};
             bool locked_ask = false;
             bool bare_locked_ask = false;
+            bool bare_explicit_ask = false;
             PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
-            PermissionEffect bare_eff = permissions_->evaluate_with_meta(bare_req, &bare_locked_ask);
+            PermissionEffect bare_eff =
+                permissions_->evaluate_with_meta(bare_req, &bare_locked_ask, &bare_explicit_ask);
             auto log_promoted_deny = [&](const std::string& label, const std::string& msg) {
                 if (store_ && store_->is_open() && !session_id_.empty()) {
                     ToolAuditRecord aud;
@@ -1860,7 +1862,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                 return {msg, true, "", "deny"};
             }
             const PermissionRequest& check_req =
-                ((bare_locked_ask || eff == PermissionEffect::Allow) &&
+                ((bare_locked_ask || (bare_explicit_ask && eff == PermissionEffect::Allow)) &&
                  bare_eff == PermissionEffect::Ask)
                     ? bare_req
                     : preq;

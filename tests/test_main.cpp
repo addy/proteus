@@ -7047,6 +7047,20 @@ void test_code_mode_promoted_tools() {
         EXPECT_TRUE(big_reg.reload(overlay, &store, "sid_big", {}, ws).ok());
         EXPECT_TRUE(!big_reg.has_tool("too_big"));
         std::remove(big_path.c_str());
+
+        // save_tool() rejects serialized payload >192 KiB BEFORE overwriting an existing valid tool
+        proteus::PromotedToolDef huge_desc;
+        huge_desc.name = "prec_tool";
+        huge_desc.description.assign(200 * 1024, 'x');
+        huge_desc.input_schema_json = R"({"type":"object"})";
+        huge_desc.source_ts = "export default async function() { return 1; }\n";
+        auto shuge = big_reg.save_tool(huge_desc, proteus::ToolPromoteScope::Project, true,
+                                       overlay, &store, "sid_big", {}, ws);
+        EXPECT_TRUE(!shuge.ok());
+        EXPECT_TRUE(big_reg.has_tool("prec_tool"));
+        auto kept = big_reg.get("prec_tool");
+        EXPECT_TRUE(kept.ok());
+        EXPECT_EQ(kept.value->description, std::string("Project version"));
     }
 
     // 9c. PreToolUse updatedInput rewrites scope/code in promote_tool_governed()
@@ -7119,6 +7133,18 @@ void test_code_mode_promoted_tools() {
         auto blocked = bare_agent.dispatch_tool_governed("no_trailing_nl", "{}", "");
         EXPECT_TRUE(blocked.is_error);
         EXPECT_TRUE(blocked.output.find("Permission denied") != std::string::npos);
+
+        // Conversely, an Allow rule on promoted:<name> with NO bare-name rule MUST succeed
+        // without re-prompting (regression for default Ask fallback on bare name).
+        proteus::PermissionEngine allow_perms;
+        allow_perms.load_defaults(ws);
+        allow_perms.set_mode(proteus::ApprovalMode::Auto);
+        allow_perms.set_non_interactive(true);
+        allow_perms.add_rule({proteus::PermissionEffect::Allow, "promoted:no_trailing_nl", "", "u"});
+        proteus::AgentLoop allow_agent(acfg, &http, &overlay, &store, &allow_perms, &shells, nullptr, &hooks);
+        EXPECT_TRUE(allow_agent.init_session("").ok());
+        auto allowed_res = allow_agent.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(!allowed_res.is_error);
     }
 }
 
