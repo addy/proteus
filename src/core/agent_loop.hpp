@@ -127,6 +127,7 @@ public:
     void close_session();
 
     const AgentConfig& config() const { return cfg_; }
+    PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
     const std::vector<OverlayFile>& loaded_instructions() const { return loaded_instructions_; }
@@ -217,5 +218,32 @@ private:
     int64_t last_context_tokens_ = 0;
     int64_t next_prune_at_tokens_ = 0;
 };
+
+struct WatchLoopOptions {
+    WatchRequest watch_req;
+    std::string shell_cmd;          // optional --cmd "<cmd>" to spawn & watch
+    std::string shell_preset;
+    bool use_sandbox = false;
+    int max_auto_turns = 5;
+    std::function<bool()> should_cancel;
+    std::function<void(const BgEvent&)> on_trigger_start;
+    std::function<void(const BgEvent&, const Result<TurnSummary>&)> on_trigger_done;
+};
+
+struct WatchLoopSummary {
+    int auto_turns_executed = 0;
+    int errors = 0;
+    bool cancelled = false;
+    std::string watcher_id;
+    std::string spawned_task_id;
+};
+
+// Daemonless foreground reactive loop backing `proteus watch` (and unit tests).
+// Runs sequentially without nested run_turn() recursion; rebaselines file watchers after each turn.
+Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
+                                                 BackgroundTracker& tracker,
+                                                 ShellTaskManager* shell_tasks,
+                                                 const WatchLoopOptions& opts,
+                                                 const AgentCallbacks& turn_cbs);
 
 }  // namespace proteus

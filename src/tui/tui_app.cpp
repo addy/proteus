@@ -278,6 +278,50 @@ ComposerLayout layout_composer(const std::string& text, size_t cursor) {
     return lay;
 }
 
+static std::string strip_matching_quotes(std::string_view sv) {
+    std::string s = trim(std::string(sv));
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
+                          (s.front() == '\'' && s.back() == '\''))) {
+        return s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+static bool split_first_token(std::string_view sv, std::string& first, std::string& rest) {
+    std::string s = trim(std::string(sv));
+    if (s.empty()) return false;
+    if (s[0] == '"' || s[0] == '\'') {
+        char q = s[0];
+        size_t close = s.find(q, 1);
+        if (close != std::string::npos) {
+            first = s.substr(1, close - 1);
+            rest = (close + 1 < s.size()) ? trim(s.substr(close + 1)) : "";
+            return !first.empty();
+        }
+    }
+    size_t sp = 0;
+    while (sp < s.size() && !std::isspace(static_cast<unsigned char>(s[sp]))) ++sp;
+    first = s.substr(0, sp);
+    rest = (sp < s.size()) ? trim(s.substr(sp)) : "";
+    return !first.empty();
+}
+
+static bool token_looks_like_glob(std::string_view tok) {
+    if (tok.empty()) return false;
+    if (tok.front() == '"' || tok.front() == '\'') return false;
+    if (tok.find('*') != std::string_view::npos || tok.find('?') != std::string_view::npos) {
+        return true;
+    }
+    // Only treat bracket expressions as globs when paired with path/extension syntax (e.g.
+    // "src/[a-z].ts"), not bare prompt tags like "[urgent]".
+    size_t lb = tok.find('[');
+    if (lb != std::string_view::npos && tok.find(']', lb + 1) != std::string_view::npos &&
+        (tok.find('/') != std::string_view::npos || tok.find('.') != std::string_view::npos)) {
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -285,12 +329,16 @@ ComposerLayout layout_composer(const std::string& text, size_t cursor) {
 // ---------------------------------------------------------------------------
 
 TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
+    if (BackgroundTracker* tr = tracker()) {
+        tr->set_auto_turns_deferred(true);
+    }
     sync_from_session();
 }
 
 TuiApp::~TuiApp() {
     if (BackgroundTracker* tr = tracker()) {
         tr->set_ui_callback(nullptr);
+        tr->set_auto_turns_deferred(false);
     }
     cancel_requested_.store(true);
     mcp_auth_cancel_.store(true);
@@ -313,6 +361,15 @@ void TuiApp::sync_from_session() {
     steps_activity_.clear();
     steps_reasoning_tail_.clear();
     if (!ctx_.agent) return;
+    std::string cur_sid = ctx_.agent->session_id();
+    if (!last_synced_session_id_.empty() && cur_sid != last_synced_session_id_) {
+        pending_auto_turns_.clear();
+        active_auto_turn_watcher_id_.clear();
+        if (BackgroundTracker* tr = tracker()) {
+            (void)tr->clear_auto_turn_watchers();
+        }
+    }
+    last_synced_session_id_ = cur_sid;
     steps_ = ctx_.agent->steps();
     bool has_open_step = false;
     for (const auto& s : steps_) {
@@ -392,11 +449,13 @@ void TuiApp::add_notice(std::string text, bool is_error) {
     if (follow_tail_) scroll_offset_ = 0;
 }
 
-void TuiApp::add_user_item(std::string text, std::vector<std::string> image_labels) {
+void TuiApp::add_user_item(std::string text, std::vector<std::string> image_labels,
+                           std::string badge) {
     TranscriptItem it;
     it.kind = TranscriptItem::Kind::User;
     it.text = std::move(text);
     it.image_labels = std::move(image_labels);
+    it.badge = std::move(badge);
     items_.push_back(std::move(it));
     follow_tail_ = true;
     scroll_offset_ = 0;
@@ -884,7 +943,8 @@ void TuiApp::launch_next_queued_turn() {
     start_turn_worker(std::move(combined), std::move(combined_imgs));
 }
 
-void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> images) {
+void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> images,
+                               std::string user_badge) {
     if (busy_.load() || !ctx_.agent) return;
     join_worker();
     cancel_requested_.store(false);
@@ -921,7 +981,7 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
         if (img.byte_size > 0) lbl += " · " + format_image_size(img.byte_size);
         img_labels.push_back("[" + lbl + "]");
     }
-    add_user_item(prompt, std::move(img_labels));
+    add_user_item(prompt, std::move(img_labels), std::move(user_badge));
     TranscriptItem asst;
     asst.kind = TranscriptItem::Kind::Assistant;
     asst.running = true;
@@ -1251,6 +1311,12 @@ void TuiApp::drain_ui_events() {
                         steps_finished_ms_ = unix_now_ms();
                     }
                 }
+                if (!active_auto_turn_watcher_id_.empty()) {
+                    if (BackgroundTracker* tr = tracker()) {
+                        (void)tr->rebaseline_file_watcher(active_auto_turn_watcher_id_);
+                    }
+                    active_auto_turn_watcher_id_.clear();
+                }
                 if (!queued_messages_.empty()) {
                     launch_next_queued_turn();
                 } else {
@@ -1264,6 +1330,12 @@ void TuiApp::drain_ui_events() {
                 for (auto& it : items_) it.running = false;
                 busy_.store(false);
                 transient_status_.clear();
+                if (!active_auto_turn_watcher_id_.empty()) {
+                    if (BackgroundTracker* tr = tracker()) {
+                        (void)tr->rebaseline_file_watcher(active_auto_turn_watcher_id_);
+                    }
+                    active_auto_turn_watcher_id_.clear();
+                }
                 if (steer_requested_ && !queued_messages_.empty()) {
                     steer_requested_ = false;
                     add_notice("Interrupted — steering with queued prompt.");
@@ -1840,6 +1912,10 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/new",      "built-in", "Start a brand-new SQLite session"},
         {"/sidebar",  "built-in", "Toggle right context sidebar (Ctrl+B)"},
         {"/tasks",    "built-in", "Inspect background agents, shells & watchers (Ctrl+T, alias /bg)"},
+        {"/on-fail",  "built-in", "Auto-run prompt on task failure (/on-fail <bg_id> <prompt>)"},
+        {"/on-change","built-in", "Auto-run prompt on file change (/on-change <path> [glob] <prompt>)"},
+        {"/every",    "built-in", "Auto-run prompt on interval (/every <interval> <prompt>)"},
+        {"/triggers", "built-in", "List or control auto-turn triggers (/triggers [pause|resume|clear])"},
         {"/steps",    "built-in", "Toggle or clear the above-the-prompt live step checklist (Ctrl+G)"},
         {"/expand",   "built-in", "Expand/collapse all tool & reasoning rows (Ctrl+O)"},
         {"/skills",   "built-in", "List discovered skills across /zip/, user, project"},
@@ -1993,11 +2069,21 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             if (tr) {
                 if (target == "all") {
                     size_t n = tr->cancel_all();
+                    pending_auto_turns_.clear();
                     add_notice("Cancelled " + std::to_string(n) + " active background item(s).");
                 } else {
                     auto st = tr->cancel_item(target);
-                    if (!st.ok()) add_notice(st.error->message, true);
-                    else add_notice("Cancelled " + target);
+                    if (!st.ok()) {
+                        add_notice(st.error->message, true);
+                    } else {
+                        pending_auto_turns_.erase(
+                            std::remove_if(pending_auto_turns_.begin(), pending_auto_turns_.end(),
+                                           [&](const PendingAutoTurn& pt) {
+                                               return pt.watcher_id == target;
+                                           }),
+                            pending_auto_turns_.end());
+                        add_notice("Cancelled " + target);
+                    }
                 }
             }
             return;
@@ -2018,6 +2104,174 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         toggle_bg_tray(/*force_open=*/false);
+        return;
+    }
+    if (name == "/on-fail") {
+        BackgroundTracker* tr = tracker();
+        if (!tr) {
+            add_notice("Background tracker unavailable.", true);
+            return;
+        }
+        std::string bg_id, rest;
+        if (!split_first_token(arg, bg_id, rest) || strip_matching_quotes(rest).empty()) {
+            add_notice("Usage: /on-fail <bg_id> <prompt>", true);
+            return;
+        }
+        std::string prompt = strip_matching_quotes(rest);
+        if (auto_turn_denied_by_policy("exit:" + bg_id, "Bind /on-fail auto-turn on " + bg_id, prompt)) {
+            add_notice("Auto-turn denied by permission policy.", true);
+            return;
+        }
+        WatchRequest wreq;
+        wreq.kind = WatcherKind::ProcessExit;
+        wreq.target = bg_id;
+        wreq.trigger.action = WatchTriggerAction::WakeTurn;
+        wreq.trigger.only_on_failure = true;
+        wreq.trigger.prompt_template = prompt;
+        wreq.trigger.max_auto_turns = 5;
+        wreq.trigger.cooldown_ms = 5000;
+        auto wid = tr->add_watcher(wreq);
+        if (!wid.ok()) {
+            add_notice("Failed to add /on-fail trigger: " + wid.error->message, true);
+        } else {
+            add_notice("Bound /on-fail trigger " + *wid.value + " on " + bg_id + " [AUTO 0/5].");
+        }
+        return;
+    }
+    if (name == "/on-change") {
+        BackgroundTracker* tr = tracker();
+        if (!tr) {
+            add_notice("Background tracker unavailable.", true);
+            return;
+        }
+        std::string path, rest;
+        if (!split_first_token(arg, path, rest) || rest.empty()) {
+            add_notice("Usage: /on-change <path> [glob] <prompt>", true);
+            return;
+        }
+        std::string glob_pat, prompt_raw = rest;
+        std::string maybe_glob, after_glob;
+        if (split_first_token(rest, maybe_glob, after_glob) &&
+            token_looks_like_glob(maybe_glob) && !after_glob.empty()) {
+            glob_pat = std::move(maybe_glob);
+            prompt_raw = std::move(after_glob);
+        }
+        std::string prompt = strip_matching_quotes(prompt_raw);
+        if (prompt.empty()) {
+            add_notice("Usage: /on-change <path> [glob] <prompt>", true);
+            return;
+        }
+        if (auto_turn_denied_by_policy("file:" + path, "Bind /on-change auto-turn on " + path, prompt)) {
+            add_notice("Auto-turn denied by permission policy.", true);
+            return;
+        }
+        WatchRequest wreq;
+        wreq.kind = WatcherKind::FileChange;
+        wreq.target = path;
+        wreq.pattern = glob_pat;
+        wreq.workspace_dir = ctx_.agent ? ctx_.agent->config().workspace_dir : "";
+        wreq.repeat = true;
+        wreq.max_triggers = 50;
+        wreq.interval_ms = 500;
+        wreq.trigger.action = WatchTriggerAction::WakeTurn;
+        wreq.trigger.prompt_template = prompt;
+        wreq.trigger.max_auto_turns = 5;
+        wreq.trigger.cooldown_ms = 2000;
+        auto wid = tr->add_watcher(wreq);
+        if (!wid.ok()) {
+            add_notice("Failed to add /on-change trigger: " + wid.error->message, true);
+        } else {
+            add_notice("Bound /on-change trigger " + *wid.value + " on " + path +
+                       (glob_pat.empty() ? "" : (" (" + glob_pat + ")")) + " [AUTO 0/5].");
+        }
+        return;
+    }
+    if (name == "/every") {
+        BackgroundTracker* tr = tracker();
+        if (!tr) {
+            add_notice("Background tracker unavailable.", true);
+            return;
+        }
+        std::string dur_tok, rest;
+        if (!split_first_token(arg, dur_tok, rest) || strip_matching_quotes(rest).empty()) {
+            add_notice("Usage: /every <interval> <prompt>", true);
+            return;
+        }
+        auto dur_ms = parse_duration_ms(dur_tok);
+        if (!dur_ms.ok()) {
+            add_notice(dur_ms.error->message, true);
+            return;
+        }
+        std::string prompt = strip_matching_quotes(rest);
+        if (auto_turn_denied_by_policy("timer:" + dur_tok, "Bind /every auto-turn (" + dur_tok + ")", prompt)) {
+            add_notice("Auto-turn denied by permission policy.", true);
+            return;
+        }
+        WatchRequest wreq;
+        wreq.kind = WatcherKind::Timer;
+        wreq.delay_ms = *dur_ms.value;
+        wreq.interval_ms = *dur_ms.value;
+        wreq.repeat = true;
+        wreq.max_triggers = 50;
+        wreq.trigger.action = WatchTriggerAction::WakeTurn;
+        wreq.trigger.prompt_template = prompt;
+        wreq.trigger.max_auto_turns = 5;
+        wreq.trigger.cooldown_ms = 250;
+        auto wid = tr->add_watcher(wreq);
+        if (!wid.ok()) {
+            add_notice("Failed to add /every trigger: " + wid.error->message, true);
+        } else {
+            add_notice("Bound /every " + dur_tok + " trigger " + *wid.value + " [AUTO 0/5].");
+        }
+        return;
+    }
+    if (name == "/triggers") {
+        BackgroundTracker* tr = tracker();
+        std::string sub = to_lower(trim(arg));
+        if (sub == "pause") {
+            auto_turns_paused_ = true;
+            add_notice("Auto-turns paused. Use /triggers resume to re-enable.");
+            return;
+        }
+        if (sub == "resume") {
+            auto_turns_paused_ = false;
+            add_notice("Auto-turns resumed.");
+            maybe_launch_bg_wakeup();
+            return;
+        }
+        if (sub == "clear") {
+            size_t cancelled = tr ? tr->clear_auto_turn_watchers() : 0;
+            size_t dropped = pending_auto_turns_.size();
+            pending_auto_turns_.clear();
+            auto_turns_paused_ = false;
+            add_notice("Cleared " + std::to_string(cancelled) + " auto-turn trigger(s) and " +
+                       std::to_string(dropped) + " queued auto-turn(s).");
+            return;
+        }
+        std::string msg = std::string("Auto-turns: ") + (auto_turns_paused_ ? "PAUSED" : "active");
+        if (!pending_auto_turns_.empty()) {
+            msg += " · " + std::to_string(pending_auto_turns_.size()) + " queued";
+        }
+        size_t found = 0;
+        if (tr) {
+            for (const auto& s : tr->list_snapshots(/*include_dismissed=*/false)) {
+                if (s.kind != BgItemKind::Watcher ||
+                    s.trigger_action != WatchTriggerAction::WakeTurn) {
+                    continue;
+                }
+                ++found;
+                msg += "\n  " + s.id + " [" + watcher_kind_name(s.watcher_kind) + "] " +
+                       "[AUTO " + std::to_string(s.auto_turns_dispatched) + "/" +
+                       std::to_string(s.max_auto_turns) + "] " +
+                       bg_item_state_name(s.state) + " · " + s.title;
+                if (s.only_on_failure) msg += " (only_on_failure)";
+                if (!s.detail.empty()) msg += " — " + s.detail;
+            }
+        }
+        if (found == 0) {
+            msg += "\n  (no auto-turn triggers configured)";
+        }
+        add_notice(std::move(msg));
         return;
     }
     if (name == "/steps") {
@@ -2555,7 +2809,19 @@ bool TuiApp::handle_event(const InputEvent& ev) {
             if (busy_.load()) {
                 steer_requested_ = false;
                 cancel_requested_.store(true);
-                transient_status_ = "Cancelling…";
+                if (!active_auto_turn_watcher_id_.empty() || !pending_auto_turns_.empty() ||
+                    has_active_auto_watcher()) {
+                    auto_turns_paused_ = true;
+                    transient_status_ = "Cancelling · auto-turns paused…";
+                    add_notice("Auto-turns paused (/triggers resume to re-enable).");
+                } else {
+                    transient_status_ = "Cancelling…";
+                }
+                return true;
+            }
+            if (!auto_turns_paused_ && (!pending_auto_turns_.empty() || has_active_auto_watcher())) {
+                auto_turns_paused_ = true;
+                add_notice("Auto-turns paused (/triggers resume to re-enable).");
                 return true;
             }
             return true;
@@ -3224,27 +3490,142 @@ BackgroundTracker* TuiApp::tracker() const {
     return nullptr;
 }
 
+bool TuiApp::has_active_auto_watcher() const {
+    BackgroundTracker* tr = tracker();
+    if (!tr) return false;
+    for (const auto& s : tr->list_snapshots(/*include_dismissed=*/false)) {
+        if (s.kind == BgItemKind::Watcher &&
+            s.trigger_action == WatchTriggerAction::WakeTurn &&
+            s.state == BgItemState::Running) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TuiApp::enqueue_auto_turn_event(const BgEvent& ev) {
+    if (BackgroundTracker* tr = tracker(); tr && !ev.trigger_watcher_id.empty()) {
+        auto snap = tr->get_snapshot(ev.trigger_watcher_id);
+        if (!snap.ok() || snap.value->state == BgItemState::Cancelled) {
+            return;
+        }
+    }
+    if (pending_auto_turns_.size() >= kMaxPendingAutoTurns) {
+        std::string dropped_id = pending_auto_turns_.front().watcher_id;
+        pending_auto_turns_.pop_front();
+        add_notice("Auto-turn queue full (" + std::to_string(kMaxPendingAutoTurns) +
+                   "): dropped oldest queued trigger" +
+                   (dropped_id.empty() ? "" : (" (" + dropped_id + ")")) + ".");
+    }
+    PendingAutoTurn pt;
+    pt.prompt = ev.auto_turn_prompt;
+    pt.watcher_id = ev.trigger_watcher_id;
+    pt.session_id = ctx_.agent ? ctx_.agent->session_id() : "";
+    pt.trigger_index = ev.trigger_index;
+    pt.trigger_max = ev.trigger_max;
+    pt.title = ev.title;
+    pt.pause_on_user_input = ev.pause_on_user_input;
+    pending_auto_turns_.push_back(std::move(pt));
+}
+
+bool TuiApp::auto_turn_denied_by_policy(const std::string& target,
+                                        const std::string& summary,
+                                        const std::string& prompt) const {
+    if (ctx_.agent) {
+        const auto& dt = ctx_.agent->config().disabled_tools;
+        if (std::find(dt.begin(), dt.end(), "watch") != dt.end() ||
+            std::find(dt.begin(), dt.end(), "watch:auto_turn") != dt.end()) {
+            return true;
+        }
+    }
+    if (!ctx_.permissions) return false;
+    PermissionRequest base_req;
+    base_req.tool_name = "watch";
+    base_req.target = target;
+    base_req.summary = "Watch " + target;
+    bool base_locked_ask = false;
+    PermissionEffect base_eff = ctx_.permissions->evaluate_with_meta(base_req, &base_locked_ask);
+    if (base_eff == PermissionEffect::Deny ||
+        (base_eff == PermissionEffect::Ask && base_locked_ask)) {
+        return true;
+    }
+    PermissionRequest auto_req;
+    auto_req.tool_name = "watch:auto_turn";
+    auto_req.target = target + "@" + sha256_hex(prompt).substr(0, 12);
+    auto_req.summary = summary;
+    auto_req.details = prompt;
+    bool auto_locked_ask = false;
+    PermissionEffect auto_eff = ctx_.permissions->evaluate_with_meta(auto_req, &auto_locked_ask);
+    return auto_eff == PermissionEffect::Deny ||
+           (auto_eff == PermissionEffect::Ask && auto_locked_ask);
+}
+
 void TuiApp::maybe_launch_bg_wakeup() {
     BackgroundTracker* tr = tracker();
     if (!tr || !ctx_.agent) return;
+
+    // Always drain auto-turn events into the bounded UI queue so they are never lost while
+    // composing or streaming, WITHOUT stealing passive background events meant for run_turn().
+    auto auto_evs = tr->drain_auto_turn_events();
+    for (const auto& ev : auto_evs) {
+        enqueue_auto_turn_event(ev);
+    }
+
+    bool can_wake_now = !busy_.load() && !perm_dock_active_ &&
+                        picker_kind_ == PickerKind::None &&
+                        modal_kind_ == ModalKind::None &&
+                        queued_messages_.empty() && composer_.empty();
+
+    // Only drain passive background events when idle and able to wake immediately; otherwise
+    // leave them in BackgroundTracker for AgentLoop::run_turn() to inject as <proteus-note>.
+    if (can_wake_now && pending_auto_turns_.empty() && tr->has_pending_wakeup()) {
+        auto passive_evs = tr->drain_pending_events(/*include_auto_turns=*/false);
+        if (!passive_evs.empty()) {
+            std::string note = BackgroundTracker::format_events_note(passive_evs);
+            std::string headline = (passive_evs.size() == 1)
+                                       ? ("⚡ Background update: " + passive_evs.front().title + " (" +
+                                          bg_item_state_name(passive_evs.front().state) + ")")
+                                       : ("⚡ " + std::to_string(passive_evs.size()) +
+                                          " background update(s) ready — waking Proteus");
+            add_notice(std::move(headline));
+            start_turn_worker("[Reactive Background Notification]\n" + note +
+                              "\n\nReview the background update(s) above and continue or report concisely.");
+            return;
+        }
+    }
+
+    // Prune any queued auto-turns from cancelled watchers or prior sessions before launching.
+    std::string cur_sid = ctx_.agent->session_id();
+    pending_auto_turns_.erase(
+        std::remove_if(pending_auto_turns_.begin(), pending_auto_turns_.end(),
+                       [&](const PendingAutoTurn& pt) {
+                           if (!pt.session_id.empty() && pt.session_id != cur_sid) return true;
+                           if (!pt.watcher_id.empty()) {
+                               auto snap = tr->get_snapshot(pt.watcher_id);
+                               if (!snap.ok() || snap.value->state == BgItemState::Cancelled) {
+                                   return true;
+                               }
+                           }
+                           return false;
+                       }),
+        pending_auto_turns_.end());
+
+    if (auto_turns_paused_ || pending_auto_turns_.empty()) return;
     if (busy_.load() || perm_dock_active_ || picker_kind_ != PickerKind::None ||
-        modal_kind_ != ModalKind::None || !queued_messages_.empty() ||
-        !composer_.empty()) {
+        modal_kind_ != ModalKind::None || !queued_messages_.empty()) {
         return;
     }
-    if (!tr->has_pending_wakeup()) return;
-    auto evs = tr->drain_pending_events();
-    if (evs.empty()) return;
+    if (pending_auto_turns_.front().pause_on_user_input && !composer_.empty()) {
+        return;
+    }
 
-    std::string note = BackgroundTracker::format_events_note(evs);
-    std::string headline = (evs.size() == 1)
-                               ? ("⚡ Background update: " + evs.front().title + " (" +
-                                  bg_item_state_name(evs.front().state) + ")")
-                               : ("⚡ " + std::to_string(evs.size()) +
-                                  " background update(s) ready — waking Proteus");
-    add_notice(std::move(headline));
-    start_turn_worker("[Reactive Background Notification]\n" + note +
-                      "\n\nReview the background update(s) above and continue or report concisely.");
+    PendingAutoTurn pt = std::move(pending_auto_turns_.front());
+    pending_auto_turns_.pop_front();
+    active_auto_turn_watcher_id_ = pt.watcher_id;
+    (void)tr->set_watcher_paused(active_auto_turn_watcher_id_, true);
+    std::string badge = "[auto " + std::to_string(pt.trigger_index) + "/" +
+                        std::to_string(pt.trigger_max) + " · " + pt.watcher_id + "]";
+    start_turn_worker(std::move(pt.prompt), {}, std::move(badge));
 }
 
 std::vector<BgItemSnapshot> TuiApp::collect_bg_tray_items(bool apply_filter) const {
@@ -3343,6 +3724,12 @@ bool TuiApp::handle_bg_tray_event(const InputEvent& ev) {
             const auto& sel = items[static_cast<size_t>(bg_tray_selected_)];
             if (sel.state == BgItemState::Running) {
                 (void)tr->cancel_item(sel.id);
+                pending_auto_turns_.erase(
+                    std::remove_if(pending_auto_turns_.begin(), pending_auto_turns_.end(),
+                                   [&](const PendingAutoTurn& pt) {
+                                       return pt.watcher_id == sel.id;
+                                   }),
+                    pending_auto_turns_.end());
                 transient_status_ = "Cancelled " + sel.id;
             }
             return true;
@@ -3641,6 +4028,15 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
 
     // Claude Code-style user prompt: subtle surface band (or bold accent prompt on native terminal bg)
     if (it.kind == TranscriptItem::Kind::User) {
+        if (!it.badge.empty()) {
+            StyledLine badge_row;
+            badge_row.has_line_bg = true;
+            badge_row.line_bg = theme_.surface;
+            badge_row.spans.push_back(StyledSpan{"   ", make_style(theme_.accent, theme_.surface)});
+            badge_row.spans.push_back(
+                StyledSpan{it.badge, make_style(theme_.accent, theme_.surface, kAttrBold)});
+            out.push_back(std::move(badge_row));
+        }
         if (!it.image_labels.empty()) {
             StyledLine img_row;
             img_row.has_line_bg = true;
@@ -4768,7 +5164,12 @@ void TuiApp::draw_bg_tray_compact(CellBuffer& buf, Rect r) {
             body = "◈ " + s.title;
             if (!s.detail.empty()) body += " · " + collapse_ws_one_line(s.detail);
         } else {
-            body = std::string("watch ") + watcher_kind_name(s.watcher_kind) + " · " + s.title;
+            body = std::string("watch ") + watcher_kind_name(s.watcher_kind);
+            if (s.trigger_action == WatchTriggerAction::WakeTurn) {
+                body += " [AUTO " + std::to_string(s.auto_turns_dispatched) + "/" +
+                        std::to_string(s.max_auto_turns) + "]";
+            }
+            body += " · " + s.title;
             if (!s.detail.empty()) body += " · " + collapse_ws_one_line(s.detail);
         }
 
@@ -4897,6 +5298,11 @@ void TuiApp::draw_bg_tray_expanded(CellBuffer& buf, Rect r) {
                                   : (it.state == BgItemState::Failed ? theme_.error : theme_.muted));
             std::string kind_badge = (it.kind == BgItemKind::Subagent) ? "◈ "
                                      : (it.kind == BgItemKind::Watcher ? "◎ " : "$ ");
+            if (it.kind == BgItemKind::Watcher &&
+                it.trigger_action == WatchTriggerAction::WakeTurn) {
+                kind_badge += "[AUTO " + std::to_string(it.auto_turns_dispatched) + "/" +
+                              std::to_string(it.max_auto_turns) + "] ";
+            }
             int cx = r.x + 2;
             cx += buf.put_text(cx, ry, 2, icon + " ", make_style(icol, rbg, kAttrBold | rev));
             int dw = display_width(dur);
@@ -4930,6 +5336,14 @@ void TuiApp::draw_bg_tray_expanded(CellBuffer& buf, Rect r) {
                 meta += " · " + std::string(watcher_kind_name(sel.watcher_kind)) +
                         " (" + std::to_string(sel.trigger_count) + "/" +
                         std::to_string(sel.max_triggers) + ")";
+                if (sel.trigger_action == WatchTriggerAction::WakeTurn) {
+                    meta += " [AUTO " + std::to_string(sel.auto_turns_dispatched) + "/" +
+                            std::to_string(sel.max_auto_turns) + "]";
+                    if (sel.only_on_failure) meta += " · only_on_failure";
+                    if (sel.suppressed_count > 0) {
+                        meta += " · " + std::to_string(sel.suppressed_count) + " coalesced";
+                    }
+                }
             }
             buf.put_text(det_x, det_y, det_w, truncate_display(meta, det_w),
                          make_style(theme_.accent, theme_.panel_bg, kAttrBold));
@@ -5054,9 +5468,14 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
     std::string st_text;
     if (perm_dock_active_) {
         st_text = "awaiting approval";
+    } else if (auto_turns_paused_) {
+        st_text = "auto-turns paused";
     } else if (transient_status_ == "Cancelling…" || transient_status_ == "Steering…" ||
-               transient_status_ == "Compacting session…" || transient_status_ == "Connecting MCP…" ||
-               (!busy_.load() && !transient_status_.empty())) {
+               transient_status_ == "Compacting session…" || transient_status_ == "Connecting MCP…") {
+        st_text = transient_status_;
+    } else if (!pending_auto_turns_.empty()) {
+        st_text = std::to_string(pending_auto_turns_.size()) + " auto-turn queued · Ctrl+T";
+    } else if (!busy_.load() && !transient_status_.empty()) {
         st_text = transient_status_;
     }
     if (!st_text.empty() && x + 4 < right_limit) {
@@ -5087,7 +5506,7 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
 
     if (modal_kind_ == ModalKind::SlashPalette) {
         int mw = std::min(cols - 4, 68);
-        int mh = std::min(rows - 4, 24);
+        int mh = std::min(rows - 2, 28);
         Rect mr{(cols - mw) / 2, (rows - mh) / 2, mw, mh};
         CellStyle ttl = make_style(theme_.accent, theme_.panel_bg, kAttrBold);
         buf.draw_box(mr, make_style(theme_.accent, theme_.panel_bg),
