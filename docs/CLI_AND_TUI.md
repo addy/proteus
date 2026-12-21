@@ -56,6 +56,11 @@
 | `--verify-script <path>` | Explicit `verify.ts`/`verify.js` script path (implicitly enables `--verify`) |
 | `--verify-retries <n>` | Max verification pipeline retries (default `2`, range `0`–`5`) |
 | `--verify-fail-closed` | Block completion if `verify.ts` throws or times out |
+| `--dry-run` | Stage `write`/`edit` in an in-memory overlay (16 MiB cap); skip mutating shell, MCP, and disk micro-tool promotions |
+| `--replay <session_id>` | Replay recorded SQLite `tool_audit` calls against current hooks, `disabled_tools`, and permission rules (offline, zero LLM calls) |
+| `--replay-cassette <path>` | Replay a portable JSONL cassette against current hooks, `disabled_tools`, and permission rules |
+| `--export-cassette <path>` | Export a session's `tool_audit` log as a JSONL cassette (pair with `--replay <id>` or `--session <id>`) |
+| `--fail-on-drift` | Exit `1` from `--replay` / `--replay-cassette` if any recorded decision changed |
 | `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt |
 | `--image <path>` | Attach an image file (PNG/JPEG/WebP/GIF, up to 20 MB; repeatable) |
 | `-C, --cwd <dir>` | Change working directory before launching |
@@ -179,6 +184,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/steps` | Toggle or clear the above-the-prompt live step checklist |
 | `/compact` | Summarize older turns (fires `PreCompact` hooks) |
 | `/verify` | Run discovered `verify.ts`/`verify.js` pipeline on demand without spending an LLM turn |
+| `/dry-run [on\|off\|review\|apply\|discard]` | Toggle dry-run overlay mode, inspect staged unified diffs in an inline review dock, atomically apply (with `FileStamp` drift check), or discard |
 | `/sessions` | Resume or switch SQLite session |
 | `/new` | Start a new SQLite session |
 | `/sidebar` | Toggle right context sidebar |

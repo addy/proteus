@@ -145,6 +145,7 @@ public:
     const std::vector<PlanStep>& steps() const { return steps_; }
     bool has_modal() const { return modal_kind_ != ModalKind::None; }
     bool has_permission_dock() const { return perm_dock_active_; }
+    bool has_dry_run_dock() const { return dry_run_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
     size_t queued_count() const { return queued_messages_.size(); }
     const std::string& composer_text() const { return composer_; }
@@ -287,6 +288,7 @@ private:
     // Input handlers
     bool handle_modal_event(const InputEvent& ev);
     bool handle_permission_dock_event(const InputEvent& ev);
+    bool handle_dry_run_dock_event(const InputEvent& ev);
     bool handle_picker_dock_event(const InputEvent& ev);
     bool handle_bg_tray_event(const InputEvent& ev);
     bool handle_composer_event(const InputEvent& ev);
@@ -303,6 +305,7 @@ private:
     void draw_steps_strip(CellBuffer& buf, Rect r);
     void draw_queue_strip(CellBuffer& buf, Rect r);
     void draw_permission_dock(CellBuffer& buf, Rect r);
+    void draw_dry_run_dock(CellBuffer& buf, Rect r);
     void draw_picker_dock(CellBuffer& buf, Rect r);
     void draw_bg_tray_compact(CellBuffer& buf, Rect r);
     void draw_bg_tray_expanded(CellBuffer& buf, Rect r);
@@ -310,6 +313,7 @@ private:
     void draw_status_bar(CellBuffer& buf, Rect r);
     void draw_modal(CellBuffer& buf, int cols, int rows);
     int compute_permission_dock_height(int width, int max_h) const;
+    int compute_dry_run_dock_height(int width, int max_h) const;
     int compute_picker_dock_height(int max_h) const;
     int compute_steps_strip_height(int max_h) const;
     int compute_bg_tray_height(int max_h) const;
@@ -445,6 +449,15 @@ private:
     bool perm_deny_typing_ = false;
     std::string perm_deny_feedback_;
     std::shared_ptr<PendingPermission> pending_perm_;
+
+    void open_dry_run_dock();
+
+    // Inline dry-run review dock state (/dry-run)
+    bool dry_run_dock_active_ = false;
+    int dry_run_dock_selected_ = 0;  // 0=Apply, 1=Discard, 2=Keep
+    int dry_run_dock_scroll_ = 0;
+    std::string dry_run_dock_diff_;
+    std::string dry_run_dock_summary_;
 
     // Inline picker dock state (/model, /provider, /effort, /mode)
     PickerKind picker_kind_ = PickerKind::None;

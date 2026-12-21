@@ -1,4 +1,5 @@
 #include "core/agent_loop.hpp"
+#include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
 #include "hooks/hooks.hpp"
@@ -144,6 +145,11 @@ void print_usage() {
         "  --verify-script <path>     Explicit verify.ts/verify.js path (implies --verify)\n"
         "  --verify-retries <n>       Max verify pipeline retries (default: 2, range: 0-5)\n"
         "  --verify-fail-closed       Block completion if verify script throws or times out\n"
+        "  --dry-run                  Preview edits in memory without modifying disk or running mutating shell/MCP\n"
+        "  --replay <session_id>      Replay recorded SQLite session tool calls against current hooks & permissions\n"
+        "  --replay-cassette <path>   Replay a JSONL cassette against current hooks & permissions\n"
+        "  --export-cassette <path>   Export a session's tool audit log as a JSONL cassette\n"
+        "  --fail-on-drift            Exit 1 if replay detects any permission/hook decision drift\n"
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
         "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
@@ -1503,6 +1509,11 @@ int main(int argc, char** argv) {
     int verify_retries_cli = -1;
     bool verify_fail_closed_cli = false;
     bool no_meter = false;
+    bool dry_run_cli = false;
+    bool fail_on_drift = false;
+    std::string replay_session_id;
+    std::string replay_cassette_path;
+    std::string export_cassette_path;
     int64_t context_window_cli = 0;
     int auto_compact_percent_cli = -1;
     std::string mode_arg;
@@ -1682,6 +1693,16 @@ int main(int argc, char** argv) {
             verify_retries_cli = static_cast<int>(v);
         } else if (arg == "--verify-fail-closed") {
             verify_fail_closed_cli = true;
+        } else if (arg == "--dry-run") {
+            dry_run_cli = true;
+        } else if (arg == "--fail-on-drift") {
+            fail_on_drift = true;
+        } else if (arg == "--replay") {
+            replay_session_id = need_val(i, "--replay");
+        } else if (arg == "--replay-cassette") {
+            replay_cassette_path = need_val(i, "--replay-cassette");
+        } else if (arg == "--export-cassette") {
+            export_cassette_path = need_val(i, "--export-cassette");
         } else if (arg == "--effort") {
             effort_arg = need_val(i, "--effort");
         } else if (arg == "--mode") {
@@ -1954,6 +1975,53 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (!replay_session_id.empty() && !replay_cassette_path.empty()) {
+        std::fprintf(stderr, "Error: --replay and --replay-cassette are mutually exclusive\n");
+        return 2;
+    }
+    if (!export_cassette_path.empty()) {
+        std::string exp_sid = !replay_session_id.empty() ? replay_session_id
+                            : (!explicit_session_id.empty() ? explicit_session_id
+                                                            : resume_session_id);
+        if (exp_sid.empty()) {
+            std::fprintf(stderr,
+                         "Error: --export-cassette requires --replay <session_id> or --session <id>\n");
+            return 2;
+        }
+        proteus::Status est = proteus::export_session_cassette(store, exp_sid, export_cassette_path);
+        if (!est.ok()) {
+            std::fprintf(stderr, "Error exporting cassette: %s\n", est.error->message.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "Exported cassette for session %s -> %s\n",
+                     proteus::sanitize_terminal_preview(exp_sid).c_str(),
+                     proteus::sanitize_terminal_preview(export_cassette_path).c_str());
+        if (replay_session_id.empty() && replay_cassette_path.empty()) {
+            return 0;
+        }
+    }
+    if (!replay_session_id.empty() || !replay_cassette_path.empty()) {
+        auto rres = !replay_session_id.empty()
+                        ? proteus::replay_session_policies(store, replay_session_id, workspace,
+                                                           &perms, &hooks, disabled_tools)
+                        : proteus::replay_cassette_policies(replay_cassette_path, workspace, &perms,
+                                                            &hooks, disabled_tools);
+        if (!rres.ok()) {
+            std::fprintf(stderr, "Error replaying policy check: %s\n",
+                         rres.error->message.c_str());
+            return 1;
+        }
+        if (output_format == "jsonl") {
+            std::string jl = proteus::format_replay_report_jsonl(*rres.value);
+            std::fwrite(jl.data(), 1, jl.size(), stdout);
+        } else {
+            std::string txt = proteus::format_replay_report_text(*rres.value);
+            std::fwrite(txt.data(), 1, txt.size(), stdout);
+        }
+        std::fflush(stdout);
+        return (fail_on_drift && rres.value->changed_decisions > 0) ? 1 : 0;
+    }
+
     if (!positional.empty() && positional[0] == "mcp") {
         return cmd_mcp_subcommand(positional, mcp, store, output_path_arg);
     }
@@ -2102,6 +2170,7 @@ int main(int argc, char** argv) {
     acfg.enable_feedback = !no_feedback;
     acfg.enable_instructions = !no_instructions;
     acfg.insecure_skip_verify = insecure;
+    acfg.dry_run = dry_run_cli;
 
     if (!api_key_arg.empty()) acfg.api_key = api_key_arg;
     else if (!pcfg.api_key.empty()) acfg.api_key = pcfg.api_key;
@@ -2402,6 +2471,36 @@ int main(int argc, char** argv) {
         if (!jsonl && !res.value->final_text.empty()) {
             std::fputc('\n', stdout);
             std::fflush(stdout);
+        }
+        if (agent.dry_run()) {
+            std::string summary = agent.dry_run_overlay().summary();
+            if (jsonl) {
+                yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+                yyjson_mut_val* r = yyjson_mut_obj(d);
+                yyjson_mut_doc_set_root(d, r);
+                yyjson_mut_obj_add_str(d, r, "type", "dry_run_summary");
+                yyjson_mut_obj_add_uint(d, r, "staged_files",
+                                        agent.dry_run_overlay().staged_file_count());
+                yyjson_mut_obj_add_uint(d, r, "skipped_commands",
+                                        agent.dry_run_overlay().skipped_commands().size());
+                yyjson_mut_obj_add_strcpy(d, r, "summary", summary.c_str());
+                size_t len = 0;
+                char* s = yyjson_mut_write(d, 0, &len);
+                if (s) {
+                    std::fwrite(s, 1, len, stdout);
+                    std::fputc('\n', stdout);
+                    std::fflush(stdout);
+                    std::free(s);
+                }
+                yyjson_mut_doc_free(d);
+            } else {
+                std::fprintf(stderr, "\n%s\n", summary.c_str());
+                std::string diffs = agent.dry_run_overlay().combined_unified_diff(workspace);
+                if (!diffs.empty()) {
+                    std::fprintf(stderr, "\n%s", diffs.c_str());
+                }
+                std::fflush(stderr);
+            }
         }
         return 0;
     }

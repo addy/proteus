@@ -587,7 +587,7 @@ Result<std::vector<ToolAuditRecord>> Store::list_tool_audit(const std::string& s
     const char* sql =
         "SELECT id, session_id, parent_call_id, tool_name, args_json, decision, duration_ms, "
         "result_summary, is_error, created_at FROM tool_audit WHERE session_id = ? "
-        "ORDER BY created_at ASC LIMIT ?";
+        "ORDER BY created_at ASC, rowid ASC LIMIT ?";
     if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
         return Result<std::vector<ToolAuditRecord>>::Err(sqlite3_errmsg(db_));
     }

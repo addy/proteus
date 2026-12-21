@@ -1,6 +1,7 @@
 #include "core/agent_loop.hpp"
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
+#include "core/replay.hpp"
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "hooks/zero_ape.hpp"
@@ -9256,6 +9257,261 @@ void test_zero_ape_inspect_verify_and_patch() {
     }
 }
 
+void test_replay_and_dry_run() {
+    std::string ws = make_temp_dir("proteus_d07_test");
+
+    // Seed workspace files
+    std::string file_a = proteus::join_path(ws, "a.txt");
+    std::string file_b = proteus::join_path(ws, "b.txt");
+    std::string file_new = proteus::join_path(ws, "virtual_new.txt");
+    write_file_str(file_a, "alpha line\nkeep me\n");
+    write_file_str(file_b, "beta one\n");
+
+    // 1. Replay SQLite session detects allow -> deny drift (builtin, watch:auto_turn base deny, mcp, promoted)
+    // 2. Cassette export/load roundtrip matches SQLite replay identically
+    {
+        proteus::Store store;
+        std::string db_path = proteus::join_path(ws, "replay.db");
+        auto ost = store.open(db_path);
+        EXPECT_TRUE(ost.ok());
+        if (!ost.ok()) return;
+
+        auto ses_res = store.create_session(ws, "mock", "mock-model", "D07 replay test");
+        EXPECT_TRUE(ses_res.ok());
+        if (!ses_res.ok()) return;
+        const std::string sess_id = ses_res.value->id;
+
+        auto log_aud = [&](const std::string& tool, const std::string& args,
+                           const std::string& dec, int64_t ts) {
+            proteus::ToolAuditRecord r;
+            r.session_id = sess_id;
+            r.tool_name = tool;
+            r.args_json = args;
+            r.decision = dec;
+            r.duration_ms = 5;
+            r.result_summary = "ok";
+            r.is_error = false;
+            r.created_at = ts;
+            EXPECT_TRUE(store.log_tool_audit(r).ok());
+        };
+        log_aud("read", R"({"path":"a.txt"})", "allow", 1001);
+        log_aud("shell", R"({"command":"rm -rf /tmp/foo"})", "allow", 1002);
+        log_aud("watch", R"({"kind":"timer","interval_ms":1000,"on_trigger":"turn","prompt":"hi"})",
+                "allow", 1003);
+        log_aud("mcp:demo:deploy", R"({"env":"prod"})", "allow", 1004);
+        log_aud("promoted:my_helper", R"({"x":1})", "allow", 1005);
+
+        // Baseline policy: default rules + deny rules -> replay with drift check
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        perms.set_non_interactive(true);
+        perms.add_rule({proteus::PermissionEffect::Deny, "shell", "rm -rf**", "test"});
+        perms.add_rule({proteus::PermissionEffect::Deny, "watch", "", "test"});
+        perms.add_rule({proteus::PermissionEffect::Deny, "mcp:demo:deploy", "", "test"});
+        perms.add_rule({proteus::PermissionEffect::Deny, "promoted:my_helper", "", "test"});
+
+        proteus::HookEngine hooks;
+        auto rep_res = proteus::replay_session_policies(store, sess_id, ws, &perms, &hooks);
+        EXPECT_TRUE(rep_res.ok());
+        if (!rep_res.ok()) return;
+        const auto& rep = *rep_res.value;
+        EXPECT_EQ(rep.total_steps, static_cast<size_t>(5));
+        EXPECT_EQ(rep.matched_decisions, static_cast<size_t>(1));  // read stays allow
+        EXPECT_EQ(rep.changed_decisions, static_cast<size_t>(4));  // shell, watch, mcp, promoted -> deny
+        EXPECT_EQ(rep.steps[0].replayed_decision, std::string("allow"));
+        EXPECT_TRUE(!rep.steps[0].decision_changed);
+        EXPECT_EQ(rep.steps[1].replayed_decision, std::string("deny"));
+        EXPECT_EQ(rep.steps[2].replayed_decision, std::string("deny"));
+        EXPECT_EQ(rep.steps[3].replayed_decision, std::string("deny"));
+        EXPECT_EQ(rep.steps[4].replayed_decision, std::string("deny"));
+        for (size_t i = 1; i < rep.steps.size(); ++i) {
+            EXPECT_TRUE(rep.steps[i].decision_changed);
+        }
+
+        // Format checks (text & jsonl) + ANSI sanitization
+        std::string txt = proteus::format_replay_report_text(rep);
+        EXPECT_TRUE(txt.find("CHANGED") != std::string::npos || txt.find("deny") != std::string::npos);
+        std::string jl = proteus::format_replay_report_jsonl(rep);
+        EXPECT_TRUE(jl.find("\"changed_decisions\":4") != std::string::npos);
+
+        // Disabled tool policy check
+        proteus::PermissionEngine open_perms(&store);
+        open_perms.set_mode(proteus::ApprovalMode::Yolo);
+        open_perms.set_non_interactive(true);
+        auto dis_res = proteus::replay_session_policies(store, sess_id, ws, &open_perms, &hooks,
+                                                        {"read"});
+        EXPECT_TRUE(dis_res.ok());
+        if (dis_res.ok()) {
+            EXPECT_EQ(dis_res.value->steps[0].replayed_decision, std::string("deny"));
+        }
+
+        // Export & reload cassette roundtrip
+        std::string cas_path = proteus::join_path(ws, "session.cassette.jsonl");
+        EXPECT_TRUE(proteus::export_session_cassette(store, sess_id, cas_path).ok());
+        auto cas_res = proteus::replay_cassette_policies(cas_path, ws, &perms, &hooks);
+        EXPECT_TRUE(cas_res.ok());
+        if (cas_res.ok()) {
+            EXPECT_EQ(cas_res.value->total_steps, rep.total_steps);
+            EXPECT_EQ(cas_res.value->changed_decisions, rep.changed_decisions);
+            EXPECT_EQ(cas_res.value->matched_decisions, rep.matched_decisions);
+            EXPECT_EQ(cas_res.value->steps[2].tool_name, std::string("watch"));
+            EXPECT_EQ(cas_res.value->steps[2].replayed_decision, std::string("deny"));
+        }
+    }
+
+    // 3. DryRunOverlay: write & edit stage in memory, disk untouched, virtual read & grep see staged content
+    {
+        proteus::DryRunOverlay ov;
+        proteus::ReadLedger ledger;
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.read_ledger = &ledger;
+        rt.dry_run_overlay = &ov;
+
+        // Read existing file first so write-before-read guard is satisfied
+        auto r0 = proteus::execute_builtin_tool(rt, "read", R"({"path":"a.txt"})");
+        EXPECT_TRUE(!r0.is_error);
+
+        // Edit existing file in dry-run
+        auto e1 = proteus::execute_builtin_tool(
+            rt, "edit",
+            R"({"path":"a.txt","target":"alpha line","replacement":"omega NEEDLE line"})");
+        EXPECT_TRUE(!e1.is_error);
+        EXPECT_TRUE(e1.output.find("[dry-run]") != std::string::npos);
+        EXPECT_TRUE(e1.diff_preview.find("-alpha line") != std::string::npos);
+        EXPECT_TRUE(e1.diff_preview.find("+omega NEEDLE line") != std::string::npos);
+
+        // Write brand new virtual file
+        auto w1 = proteus::execute_builtin_tool(
+            rt, "write",
+            R"({"path":"virtual_new.txt","content":"hello VIRTUAL_NEEDLE world\n"})");
+        EXPECT_TRUE(!w1.is_error);
+        EXPECT_TRUE(w1.output.find("[dry-run]") != std::string::npos);
+
+        // Disk MUST remain untouched
+        auto disk_a = proteus::OverlayFS::read_raw_file(file_a);
+        EXPECT_TRUE(disk_a.ok());
+        if (disk_a.ok()) EXPECT_EQ(*disk_a.value, std::string("alpha line\nkeep me\n"));
+        EXPECT_TRUE(!proteus::OverlayFS::read_raw_file(file_new).ok());
+
+        // Subsequent virtual read sees staged content
+        auto vr_a = proteus::execute_builtin_tool(rt, "read", R"({"path":"a.txt"})");
+        EXPECT_TRUE(!vr_a.is_error);
+        EXPECT_TRUE(vr_a.output.find("omega NEEDLE line") != std::string::npos);
+        EXPECT_TRUE(vr_a.output.find("[dry-run virtual buffer]") != std::string::npos);
+
+        auto vr_new = proteus::execute_builtin_tool(rt, "read", R"({"path":"virtual_new.txt"})");
+        EXPECT_TRUE(!vr_new.is_error);
+        EXPECT_TRUE(vr_new.output.find("VIRTUAL_NEEDLE") != std::string::npos);
+
+        // Subsequent virtual write preserves original baseline
+        auto w2 = proteus::execute_builtin_tool(
+            rt, "write",
+            R"({"path":"a.txt","content":"omega NEEDLE v2\nkeep me\n"})");
+        EXPECT_TRUE(!w2.is_error);
+        EXPECT_TRUE(w2.diff_preview.find("-omega NEEDLE line") != std::string::npos);
+        std::string full_diff = ov.combined_unified_diff(ws);
+        EXPECT_TRUE(full_diff.find("-alpha line") != std::string::npos);
+        EXPECT_TRUE(full_diff.find("+omega NEEDLE v2") != std::string::npos);
+
+        // Grep reflects both modified staged file and newly created virtual file
+        auto g1 = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"NEEDLE"})");
+        EXPECT_TRUE(!g1.is_error);
+        EXPECT_TRUE(g1.output.find("a.txt") != std::string::npos);
+        EXPECT_TRUE(g1.output.find("virtual_new.txt") != std::string::npos);
+        EXPECT_TRUE(g1.output.find("omega NEEDLE v2") != std::string::npos);
+
+        // 4. Shell: read-only executes normally, mutating shell is skipped & recorded
+        std::string sentinel = proteus::join_path(ws, "should_not_exist.txt");
+        std::string mut_args = "{\"command\":\"echo boom > " + proteus::normalize_slashes(sentinel) + "\"}";
+        auto sh_mut = proteus::execute_builtin_tool(rt, "shell", mut_args);
+        EXPECT_TRUE(!sh_mut.is_error);
+        EXPECT_TRUE(sh_mut.output.find("[dry-run] Skipped mutating shell command") != std::string::npos);
+        EXPECT_TRUE(!proteus::OverlayFS::read_raw_file(sentinel).ok());
+        EXPECT_EQ(ov.skipped_commands().size(), static_cast<size_t>(1));
+
+        auto sh_ro = proteus::execute_builtin_tool(rt, "shell", R"({"command":"echo readonly-ok"})");
+        EXPECT_TRUE(!sh_ro.is_error);
+        EXPECT_TRUE(sh_ro.output.find("readonly-ok") != std::string::npos);
+        EXPECT_EQ(ov.skipped_commands().size(), static_cast<size_t>(1));
+
+        // 5. 16 MiB virtual RAM cap returns explicit Status::Err
+        std::string huge(proteus::DryRunOverlay::kMaxTotalBytes + 1, 'x');
+        proteus::Status cap_st = ov.set_virtual_file(
+            proteus::join_path(ws, "huge.bin"), "", false, {}, huge);
+        EXPECT_TRUE(!cap_st.ok());
+        EXPECT_TRUE(cap_st.error->message.find("16 MiB") != std::string::npos);
+    }
+
+    // 6. AgentLoop dry_run skips mutating MCP tool calls and disk-scoped promote_tool_governed
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(proteus::join_path(ws, "agent.db")).ok());
+        proteus::OverlayFS overlay("", proteus::join_path(ws, "user_cfg"),
+                                   proteus::join_path(ws, ".proteus"));
+        proteus::PermissionEngine perms(&store);
+        perms.set_mode(proteus::ApprovalMode::Yolo);
+        perms.set_non_interactive(true);
+        proteus::HttpClient http;
+        proteus::AgentConfig cfg;
+        cfg.workspace_dir = ws;
+        cfg.dry_run = true;
+        proteus::AgentLoop agent(cfg, &http, &overlay, &store, &perms, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(agent.init_session().ok());
+
+        auto mcp_res = agent.dispatch_tool_governed("mcp__mock__create_issue", R"({"title":"t"})");
+        EXPECT_TRUE(!mcp_res.is_error);
+        EXPECT_TRUE(mcp_res.output.find("[dry-run] Skipped MCP tool call") != std::string::npos);
+        EXPECT_EQ(agent.dry_run_overlay().skipped_commands().size(), static_cast<size_t>(1));
+
+        auto prom_res = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"return await session.promoteTool({ name: 'disk_helper', scope: 'project', description: 'test', code: 'export default async function() { return 42; }' });"})JSON");
+        EXPECT_TRUE(prom_res.is_error);
+        EXPECT_TRUE(prom_res.output.find("[dry-run]") != std::string::npos);
+        EXPECT_EQ(agent.dry_run_overlay().skipped_commands().size(), static_cast<size_t>(2));
+    }
+
+    // 7. apply_to_disk() succeeds when FileStamp matches and aborts atomically on external drift
+    {
+        proteus::DryRunOverlay ov;
+        proteus::FileStamp sa = proteus::stat_file_stamp(file_a);
+        proteus::FileStamp sb = proteus::stat_file_stamp(file_b);
+        EXPECT_TRUE(ov.set_virtual_file(file_a, "alpha line\nkeep me\n", true, sa,
+                                        "alpha UPDATED\nkeep me\n").ok());
+        EXPECT_TRUE(ov.set_virtual_file(file_b, "beta one\n", true, sb,
+                                        "beta UPDATED\n").ok());
+
+        // Externally modify file_b -> apply_to_disk MUST abort and leave file_a untouched!
+        write_file_str(file_b, "beta EXTERNAL DRIFT\n");
+        proteus::Status drift_st = ov.apply_to_disk();
+        EXPECT_TRUE(!drift_st.ok());
+        EXPECT_TRUE(drift_st.error->message.find("external modification") != std::string::npos);
+        EXPECT_TRUE(drift_st.error->message.find("b.txt") != std::string::npos);
+        EXPECT_EQ(*proteus::OverlayFS::read_raw_file(file_a).value,
+                  std::string("alpha line\nkeep me\n"));
+        EXPECT_EQ(*proteus::OverlayFS::read_raw_file(file_b).value,
+                  std::string("beta EXTERNAL DRIFT\n"));
+
+        // Now re-stage with current FileStamp -> apply_to_disk writes all files atomically
+        proteus::DryRunOverlay ov2;
+        proteus::FileStamp sa2 = proteus::stat_file_stamp(file_a);
+        proteus::FileStamp sb2 = proteus::stat_file_stamp(file_b);
+        EXPECT_TRUE(ov2.set_virtual_file(file_a, "alpha line\nkeep me\n", true, sa2,
+                                         "alpha FINAL\n").ok());
+        EXPECT_TRUE(ov2.set_virtual_file(file_b, "beta EXTERNAL DRIFT\n", true, sb2,
+                                         "beta FINAL\n").ok());
+        EXPECT_TRUE(ov2.set_virtual_file(file_new, "", false, {}, "created OK\n").ok());
+        proteus::Status ok_st = ov2.apply_to_disk();
+        EXPECT_TRUE(ok_st.ok());
+        EXPECT_EQ(*proteus::OverlayFS::read_raw_file(file_a).value, std::string("alpha FINAL\n"));
+        EXPECT_EQ(*proteus::OverlayFS::read_raw_file(file_b).value, std::string("beta FINAL\n"));
+        EXPECT_EQ(*proteus::OverlayFS::read_raw_file(file_new).value, std::string("created OK\n"));
+        EXPECT_TRUE(!ov2.has_changes());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -9320,6 +9576,7 @@ int main(int argc, char** argv) {
     run_test("direct_exec_and_zip_hooks", test_direct_exec_and_zip_hooks);
     run_test("zero_ape_inspect_verify_and_patch", test_zero_ape_inspect_verify_and_patch);
     run_test("verify_pipeline_quickjs", test_verify_pipeline_quickjs);
+    run_test("replay_and_dry_run", test_replay_and_dry_run);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/bg_tracker.hpp"
+#include "core/replay.hpp"
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
@@ -14,6 +15,7 @@
 #include "tools/feedback.hpp"
 #include "tools/tools.hpp"
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <set>
@@ -57,6 +59,7 @@ struct AgentConfig {
     bool verify_fail_closed = false;  // treat script runtime/timeout errors as failure
     bool enable_instructions = true;
     bool insecure_skip_verify = false;
+    bool dry_run = false;
 
     std::string provider_label() const {
         return provider_name.empty() ? std::string(provider_kind_name(provider)) : provider_name;
@@ -137,6 +140,14 @@ public:
     const PromotedToolRegistry& promoted_tools() const { return promoted_tools_; }
     PromotedToolRegistry& promoted_tools() { return promoted_tools_; }
     BackgroundTracker* bg_tracker() const { return bg_tracker_; }
+    bool dry_run() const { return dry_run_.load(); }
+    void set_dry_run(bool enabled) {
+        dry_run_.store(enabled);
+        cfg_.dry_run = enabled;
+    }
+    DryRunOverlay& dry_run_overlay() { return dry_run_overlay_; }
+    const DryRunOverlay& dry_run_overlay() const { return dry_run_overlay_; }
+    Status apply_dry_run_changes();
     std::vector<PlanStep> steps() const;
     void set_steps(std::vector<PlanStep> steps);
 
@@ -232,6 +243,8 @@ private:
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;
     PromotedToolRegistry promoted_tools_;
+    std::atomic<bool> dry_run_{false};
+    DryRunOverlay dry_run_overlay_;
     int total_requests_ = 0;
     int turns_since_last_fold_ = 0;
     int64_t last_request_sec_ = 0;

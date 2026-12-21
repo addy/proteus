@@ -909,7 +909,12 @@ AgentLoop::AgentLoop(AgentConfig cfg,
       shell_tasks_(shell_tasks),
       mcp_(mcp),
       hooks_(hooks),
-      bg_tracker_(bg_tracker) {}
+      bg_tracker_(bg_tracker),
+      dry_run_(cfg_.dry_run) {}
+
+Status AgentLoop::apply_dry_run_changes() {
+    return dry_run_overlay_.apply_to_disk(cfg_.enable_feedback ? &read_ledger_ : nullptr);
+}
 
 AgentLoop::~AgentLoop() { close_session(); }
 
@@ -1551,6 +1556,15 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
         }
     }
 
+    if (dry_run_.load() && scope != ToolPromoteScope::Session) {
+        std::string label = "tool:promote " + def.name + " (" + tool_promote_scope_name(scope) + ")";
+        dry_run_overlay_.record_skipped_command(label, "disk-scoped micro-tool promotion");
+        std::string msg = "[dry-run] Skipped disk-scoped micro-tool promotion: " +
+                          sanitize_terminal_preview(def.name);
+        log_audit("allow", msg, false);
+        return Result<PromotedToolDef>::Err(msg);
+    }
+
     auto saved = promoted_tools_.save_tool(def, scope, overwrite, *overlay_, store_, session_id,
                                            reserved, cfg_.workspace_dir, nullptr);
     if (!saved.ok()) {
@@ -1695,6 +1709,16 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
         }
     }
 
+    if (dry_run_.load() && scope != ToolPromoteScope::Session) {
+        std::string label =
+            "tool:promote delete " + eff_name + " (" + tool_promote_scope_name(scope) + ")";
+        dry_run_overlay_.record_skipped_command(label, "disk-scoped micro-tool deletion");
+        std::string msg = "[dry-run] Skipped disk-scoped micro-tool deletion: " +
+                          sanitize_terminal_preview(eff_name);
+        log_audit("allow", msg, false);
+        return Status::Err(msg);
+    }
+
     Status rs = promoted_tools_.remove_tool(eff_name, scope, *overlay_, store_, session_id,
                                             cfg_.workspace_dir);
     if (!rs.ok()) {
@@ -1829,7 +1853,13 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     }
 
     AgentConfig child_cfg = cfg_;
+    child_cfg.dry_run = dry_run_.load();
     child_cfg.subagent_depth = cfg_.subagent_depth + 1;
+    if (dry_run_.load() && use_worktree) {
+        dry_run_overlay_.record_skipped_command("git worktree add (subagent)",
+                                                "mutating git worktree creation");
+        return {"[dry-run] Skipped git worktree creation for subagent", false, "", "allow"};
+    }
     if (child_cfg.max_turns <= 0 || child_cfg.max_turns > 100) child_cfg.max_turns = 100;
     if (!model_override.empty()) {
         child_cfg.model = model_override;
@@ -2259,6 +2289,53 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     }
 
     // 5. MCP tools & resources
+    if (dry_run_.load()) {
+        std::string dsrv, dtool;
+        if (McpManager::parse_qualified_tool_name(tool_name, dsrv, dtool)) {
+            std::string perm_tool_name = "mcp:" + dsrv + ":" + dtool;
+            if (permissions_) {
+                PermissionRequest preq;
+                preq.tool_name = perm_tool_name;
+                preq.target = dsrv + "/" + dtool;
+                preq.summary = "Call MCP tool " + dsrv + "." + dtool;
+                preq.details = effective_args;
+                if (permissions_->evaluate(preq) == PermissionEffect::Deny) {
+                    ToolExecutionResult denied{"Permission denied: blocked by deny rule", true, "",
+                                               "deny"};
+                    if (store_ && store_->is_open() && !session_id_.empty()) {
+                        ToolAuditRecord aud;
+                        aud.session_id = session_id_;
+                        aud.parent_call_id = parent_call_id;
+                        aud.tool_name = perm_tool_name;
+                        aud.args_json = effective_args;
+                        aud.decision = "deny";
+                        aud.duration_ms = unix_now_ms() - t0;
+                        aud.result_summary = denied.output;
+                        aud.is_error = true;
+                        (void)store_->log_tool_audit(aud);
+                    }
+                    return denied;
+                }
+            }
+            dry_run_overlay_.record_skipped_command(perm_tool_name, "mutating MCP tool call");
+            ToolExecutionResult res{
+                "[dry-run] Skipped MCP tool call: " + sanitize_terminal_preview(dsrv + "." + dtool),
+                false, "", "allow"};
+            if (store_ && store_->is_open() && !session_id_.empty()) {
+                ToolAuditRecord aud;
+                aud.session_id = session_id_;
+                aud.parent_call_id = parent_call_id;
+                aud.tool_name = perm_tool_name;
+                aud.args_json = effective_args;
+                aud.decision = "allow";
+                aud.duration_ms = unix_now_ms() - t0;
+                aud.result_summary = res.output;
+                aud.is_error = false;
+                (void)store_->log_tool_audit(aud);
+            }
+            return apply_post_hook(std::move(res));
+        }
+    }
     if (mcp_) {
         std::string srv, tool;
         if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
@@ -2410,6 +2487,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.default_shell_timeout_ms = cfg_.default_shell_timeout_ms;
     rt.shell = cfg_.shell;
     rt.enable_feedback = cfg_.enable_feedback;
+    rt.dry_run_overlay = dry_run_.load() ? &dry_run_overlay_ : nullptr;
     rt.should_cancel = should_cancel;
     ToolExecutionResult res = execute_builtin_tool(rt, tool_name, effective_args, parent_call_id);
 
@@ -2441,7 +2519,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         }
     }
     // Record successful writes/edits (including nested Code Mode calls) for verify.ts.
-    if (!res.is_error && (tool_name == "write" || tool_name == "edit")) {
+    if (!res.is_error && !dry_run_.load() && (tool_name == "write" || tool_name == "edit")) {
         std::string touched = extract_path_from_args(effective_args);
         std::string abs_path = touched.empty()
                                    ? ""

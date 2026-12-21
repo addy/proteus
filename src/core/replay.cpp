@@ -1,0 +1,793 @@
+#include "core/replay.hpp"
+
+#include "mcp/mcp_client.hpp"
+#include "overlay/overlay.hpp"
+#include "tools/tools.hpp"
+
+#include "yyjson.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace proteus {
+namespace replay_detail {
+
+static std::string replay_j_str(yyjson_val* obj, const char* key, const char* def = "") {
+    if (!obj || !yyjson_is_obj(obj)) return def;
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!v || !yyjson_is_str(v)) return def;
+    const char* s = yyjson_get_str(v);
+    size_t n = yyjson_get_len(v);
+    return s ? std::string(s, n) : std::string(def);
+}
+
+static bool replay_j_bool(yyjson_val* obj, const char* key, bool def = false) {
+    if (!obj || !yyjson_is_obj(obj)) return def;
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    return (v && yyjson_is_bool(v)) ? yyjson_get_bool(v) : def;
+}
+
+static std::string serialize_mut(yyjson_mut_doc* doc) {
+    size_t len = 0;
+    char* s = yyjson_mut_write(doc, 0, &len);
+    if (!s) return "{}";
+    std::string out(s, len);
+    std::free(s);
+    return out;
+}
+
+static std::string canonical_replay_tool_name(const std::string& tool_name) {
+    std::string srv, tool;
+    if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
+        return "mcp:" + srv + ":" + tool;
+    }
+    return tool_name;
+}
+
+static bool parse_mcp_colon_name(const std::string& tool_name,
+                                 std::string& srv_out,
+                                 std::string& tool_out) {
+    if (!tool_name.starts_with("mcp:")) return false;
+    std::string rest = tool_name.substr(4);
+    size_t col = rest.find(':');
+    if (col == std::string::npos || col == 0 || col + 1 >= rest.size()) return false;
+    srv_out = rest.substr(0, col);
+    tool_out = rest.substr(col + 1);
+    return true;
+}
+
+static std::string make_replay_hook_payload(const std::string& session_id,
+                                            const std::string& tool_name,
+                                            const std::string& args_json,
+                                            const std::string& parent_call_id,
+                                            const std::string& cwd) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_strcpy(doc, root, "sessionId", session_id.c_str());
+    yyjson_mut_obj_add_strcpy(doc, root, "session_id", session_id.c_str());
+    if (!cwd.empty()) yyjson_mut_obj_add_strcpy(doc, root, "cwd", cwd.c_str());
+    if (!tool_name.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "tool", tool_name.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "tool_name", tool_name.c_str());
+    }
+    if (!args_json.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "args", args_json.c_str());
+        if (yyjson_doc* ad = yyjson_read(args_json.c_str(), args_json.size(), 0)) {
+            yyjson_mut_val* cp = yyjson_val_mut_copy(doc, yyjson_doc_get_root(ad));
+            if (cp) yyjson_mut_obj_add_val(doc, root, "input", cp);
+            yyjson_mut_val* cp2 = yyjson_val_mut_copy(doc, yyjson_doc_get_root(ad));
+            if (cp2) yyjson_mut_obj_add_val(doc, root, "tool_input", cp2);
+            yyjson_doc_free(ad);
+        }
+    }
+    if (!parent_call_id.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "parentCallId", parent_call_id.c_str());
+    }
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static bool is_allow_decision(std::string_view d) {
+    return d == "allow" || d == "allow_once" || d == "allow_session" ||
+           d == "allow_always" || d == "allow_auto_ro" || d == "yolo";
+}
+
+static bool is_deny_decision(std::string_view d) {
+    return d == "deny" || d == "denied" || d == "block" || d == "blocked";
+}
+
+static std::string rel_display_path(const std::string& workspace_dir,
+                                    const std::string& abs_path) {
+    std::string ws = normalize_slashes(workspace_dir);
+    std::string ap = normalize_slashes(abs_path);
+    while (ws.size() > 1 && ws.back() == '/') ws.pop_back();
+    if (!ws.empty() && ap.size() > ws.size() && ap.starts_with(ws) && ap[ws.size()] == '/') {
+        return ap.substr(ws.size() + 1);
+    }
+    return ap;
+}
+
+static bool path_exists_any(const std::string& abs_path) {
+    struct stat st {};
+    return stat(abs_path.c_str(), &st) == 0;
+}
+
+static std::string effect_to_replay_decision(PermissionEffect eff,
+                                             const PermissionRequest& preq,
+                                             bool is_locked_ask,
+                                             const PermissionEngine* permissions) {
+    if (eff == PermissionEffect::Deny) return "deny";
+    if (eff == PermissionEffect::Allow) return "allow";
+    if (!is_locked_ask && permissions) {
+        ApprovalMode m = permissions->mode();
+        if (m == ApprovalMode::Yolo) return "yolo";
+        if (m == ApprovalMode::Auto && preq.tool_name == "shell" &&
+            is_readonly_shell_command(preq.target)) {
+            return "allow_auto_ro";
+        }
+    }
+    return "ask";
+}
+
+static std::string extract_promote_target(const std::string& workspace_dir,
+                                          const std::string& args_json) {
+    std::string name;
+    std::string scope = "session";
+    if (yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0)) {
+        yyjson_val* root = yyjson_doc_get_root(d);
+        name = replay_j_str(root, "name");
+        std::string sc = replay_j_str(root, "scope");
+        if (!sc.empty()) scope = sc;
+        yyjson_doc_free(d);
+    }
+    if (name.empty()) return scope + ":";
+    if (scope == "session") return "session:" + name;
+    if (scope == "project") {
+        std::string base = normalize_slashes(join_path(workspace_dir, ".proteus/tools/" + name + ".ts"));
+        return base;
+    }
+    return scope + ":" + name;
+}
+
+static std::string evaluate_replay_permission(const std::string& workspace_dir,
+                                              const std::string& tool_name,
+                                              const std::string& args_json,
+                                              const PermissionEngine* permissions) {
+    if (!permissions) return "allow";
+
+    std::string srv, mtool;
+    if (McpManager::parse_qualified_tool_name(tool_name, srv, mtool) ||
+        parse_mcp_colon_name(tool_name, srv, mtool)) {
+        PermissionRequest preq;
+        preq.tool_name = "mcp:" + srv + ":" + mtool;
+        preq.target = srv + "/" + mtool;
+        preq.summary = "Call MCP tool " + srv + "." + mtool;
+        preq.details = args_json;
+        bool is_locked_ask = false;
+        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+    }
+
+    if (tool_name == "code_exec") {
+        PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", args_json};
+        bool is_locked_ask = false;
+        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+    }
+
+    if (tool_name.starts_with("promoted:")) {
+        std::string pname = tool_name.substr(9);
+        std::string target = "session:" + pname;
+        PermissionRequest preq{tool_name, target, "Execute promoted micro-tool " + pname, args_json};
+        PermissionRequest bare_req{pname, target, "Execute promoted micro-tool " + pname, args_json};
+        bool locked_ask = false;
+        bool bare_locked_ask = false;
+        bool bare_explicit_ask = false;
+        PermissionEffect eff = permissions->evaluate_with_meta(preq, &locked_ask);
+        PermissionEffect bare_eff =
+            permissions->evaluate_with_meta(bare_req, &bare_locked_ask, &bare_explicit_ask);
+        if (eff == PermissionEffect::Deny || bare_eff == PermissionEffect::Deny) {
+            return "deny";
+        }
+        if ((bare_locked_ask || (bare_explicit_ask && eff == PermissionEffect::Allow)) &&
+            bare_eff == PermissionEffect::Ask) {
+            return effect_to_replay_decision(bare_eff, bare_req, bare_locked_ask, permissions);
+        }
+        return effect_to_replay_decision(eff, preq, locked_ask, permissions);
+    }
+
+    if (tool_name == "tool:promote") {
+        std::string target = extract_promote_target(workspace_dir, args_json);
+        PermissionRequest preq{"tool:promote", target, "Promote micro-tool", args_json};
+        bool is_locked_ask = false;
+        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+    }
+
+    PermissionRequest preq = build_builtin_permission_request(workspace_dir, tool_name, args_json);
+    if (tool_name == "watch" && preq.tool_name == "watch:auto_turn") {
+        std::string base_target = preq.target;
+        if (size_t at = base_target.rfind('@'); at != std::string::npos) {
+            base_target.resize(at);
+        }
+        PermissionRequest base_req;
+        base_req.tool_name = "watch";
+        base_req.target = base_target;
+        base_req.summary = "Watch " + base_target;
+        if (permissions->evaluate(base_req) == PermissionEffect::Deny) {
+            return "deny";
+        }
+    }
+    bool is_locked_ask = false;
+    PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
+    return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+}
+
+static std::string effective_hook_cwd(const std::string& workspace_dir,
+                                      const std::string& tool_name,
+                                      const std::string& args_json) {
+    if (tool_name != "shell") return workspace_dir;
+    yyjson_doc* sd = yyjson_read(args_json.c_str(), args_json.size(), 0);
+    if (!sd) return workspace_dir;
+    std::string arg_cwd = replay_j_str(yyjson_doc_get_root(sd), "cwd");
+    yyjson_doc_free(sd);
+    if (arg_cwd.empty()) return workspace_dir;
+    return resolve_workspace_path(workspace_dir, arg_cwd);
+}
+
+static bool write_all_file_atomic(const std::string& abs_path,
+                                  const std::string& content,
+                                  std::string& err_out) {
+    Status mk = ensure_parent_dirs(abs_path);
+    if (!mk.ok()) {
+        err_out = mk.error->message;
+        return false;
+    }
+    struct stat prev_st {};
+    bool had_prev = (stat(abs_path.c_str(), &prev_st) == 0 && S_ISREG(prev_st.st_mode));
+    std::string tmp_path = abs_path + ".proteus.tmp." + generate_id("dr");
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (f) {
+        size_t written = std::fwrite(content.data(), 1, content.size(), f);
+        int fl = std::fflush(f);
+        std::fclose(f);
+        if (written == content.size() && fl == 0) {
+            if (had_prev) chmod(tmp_path.c_str(), prev_st.st_mode & 07777);
+            if (std::rename(tmp_path.c_str(), abs_path.c_str()) == 0) {
+                return true;
+            }
+        }
+        std::remove(tmp_path.c_str());
+    }
+    // Fallback to direct write if atomic rename isn't possible (e.g. cross-device).
+    FILE* df = std::fopen(abs_path.c_str(), "wb");
+    if (!df) {
+        err_out = "cannot open for write: " + abs_path + " (" + std::strerror(errno) + ")";
+        return false;
+    }
+    size_t written = std::fwrite(content.data(), 1, content.size(), df);
+    std::fclose(df);
+    if (written != content.size()) {
+        err_out = "short write on " + abs_path;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace replay_detail
+
+Status write_file_atomic_checked(const std::string& abs_path, const std::string& content) {
+    std::string err;
+    if (!replay_detail::write_all_file_atomic(abs_path, content, err)) {
+        return Status::Err(err);
+    }
+    return Status::Ok();
+}
+
+Status export_session_cassette(Store& store,
+                               const std::string& session_id,
+                               const std::string& out_jsonl_path) {
+    if (!store.is_open()) return Status::Err("Store is not open");
+    if (session_id.empty()) return Status::Err("Session ID is empty");
+    if (out_jsonl_path.empty()) return Status::Err("Output cassette path is empty");
+
+    auto audit_res = store.list_tool_audit(session_id, 100000);
+    if (!audit_res.ok()) return Status::Err(audit_res.error->message);
+
+    std::string jsonl;
+    jsonl.reserve(audit_res.value->size() * 256);
+    for (const auto& rec : *audit_res.value) {
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_strcpy(doc, root, "id", rec.id.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "parent_call_id", rec.parent_call_id.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "tool_name", rec.tool_name.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "args_json", rec.args_json.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "decision", rec.decision.c_str());
+        yyjson_mut_obj_add_bool(doc, root, "is_error", rec.is_error);
+        yyjson_mut_obj_add_strcpy(doc, root, "output", rec.result_summary.c_str());
+        jsonl += replay_detail::serialize_mut(doc);
+        jsonl.push_back('\n');
+        yyjson_mut_doc_free(doc);
+    }
+
+    return write_file_atomic_checked(out_jsonl_path, jsonl);
+}
+
+Result<std::vector<CassetteEntry>> load_cassette_jsonl(const std::string& cassette_jsonl_path) {
+    auto raw = OverlayFS::read_raw_file(cassette_jsonl_path);
+    if (!raw.ok()) return Result<std::vector<CassetteEntry>>::Err(raw.error->message);
+
+    std::vector<CassetteEntry> entries;
+    const std::string& text = *raw.value;
+    size_t pos = 0;
+    size_t line_no = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        std::string line = trim(std::string_view(text.data() + pos, end - pos));
+        pos = (nl == std::string::npos) ? text.size() : (nl + 1);
+        ++line_no;
+        if (line.empty()) continue;
+
+        yyjson_doc* doc = yyjson_read(line.c_str(), line.size(), 0);
+        if (!doc) {
+            return Result<std::vector<CassetteEntry>>::Err(
+                "Invalid JSON in cassette at line " + std::to_string(line_no));
+        }
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        if (!root || !yyjson_is_obj(root)) {
+            yyjson_doc_free(doc);
+            return Result<std::vector<CassetteEntry>>::Err(
+                "Expected JSON object in cassette at line " + std::to_string(line_no));
+        }
+
+        CassetteEntry e;
+        e.id = replay_detail::replay_j_str(root, "id");
+        e.parent_call_id = replay_detail::replay_j_str(root, "parent_call_id");
+        e.tool_name = replay_detail::replay_j_str(root, "tool_name");
+        e.args_json = replay_detail::replay_j_str(root, "args_json", "{}");
+        if (e.args_json.empty()) e.args_json = "{}";
+        e.decision = replay_detail::replay_j_str(root, "decision", "allow");
+        e.is_error = replay_detail::replay_j_bool(root, "is_error", false);
+        e.output = replay_detail::replay_j_str(root, "output");
+        yyjson_doc_free(doc);
+
+        if (e.tool_name.empty()) {
+            return Result<std::vector<CassetteEntry>>::Err(
+                "Missing tool_name in cassette at line " + std::to_string(line_no));
+        }
+        entries.push_back(std::move(e));
+    }
+    return Result<std::vector<CassetteEntry>>::Ok(std::move(entries));
+}
+
+Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& entries,
+                                             const std::string& source_id,
+                                             const std::string& workspace_dir,
+                                             PermissionEngine* permissions,
+                                             HookEngine* hooks,
+                                             const std::vector<std::string>& disabled_tools) {
+    ReplayReport report;
+    report.source_id = source_id;
+    report.total_steps = entries.size();
+    report.steps.reserve(entries.size());
+
+    auto is_disabled = [&](const std::string& tname) -> bool {
+        for (const auto& d : disabled_tools) {
+            if (d == tname) return true;
+        }
+        return false;
+    };
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const CassetteEntry& e = entries[i];
+        std::string effective_args = e.args_json.empty() ? "{}" : e.args_json;
+        std::string hook_name = replay_detail::canonical_replay_tool_name(e.tool_name);
+        std::string hook_cwd =
+            replay_detail::effective_hook_cwd(workspace_dir, e.tool_name, effective_args);
+
+        ReplayStepResult step;
+        step.index = i;
+        step.audit_id = e.id;
+        step.parent_call_id = e.parent_call_id;
+        step.tool_name = e.tool_name;
+        step.recorded_decision = e.decision.empty() ? "allow" : e.decision;
+
+        bool hook_denied = false;
+        bool hook_ask = false;
+        if (is_disabled(e.tool_name) || is_disabled(hook_name)) {
+            hook_denied = true;
+            step.hook_reason = "disabled by policy";
+            step.replayed_decision = "deny";
+        } else if (hooks) {
+            std::string payload = replay_detail::make_replay_hook_payload(
+                source_id, hook_name, effective_args, e.parent_call_id, hook_cwd);
+            HookOutcome ho = hooks->fire(HookEvent::PreToolUse, payload, hook_name);
+            if (ho.updated_input.has_value()) {
+                effective_args = *ho.updated_input;
+            }
+            if (ho.action == HookAction::Deny) {
+                hook_denied = true;
+                step.blocked_by_hook = true;
+                step.hook_reason = ho.reason;
+                step.replayed_decision = "deny";
+            } else if (ho.action == HookAction::Ask) {
+                hook_ask = true;
+                step.hook_reason = ho.reason;
+            }
+        }
+
+        if (!hook_denied) {
+            std::string perm_dec = replay_detail::evaluate_replay_permission(
+                workspace_dir, e.tool_name, effective_args, permissions);
+            if (hook_ask && perm_dec != "deny" &&
+                !(permissions && permissions->yolo())) {
+                step.replayed_decision = "ask";
+            } else {
+                step.replayed_decision = std::move(perm_dec);
+            }
+        }
+
+        step.decision_changed = (step.replayed_decision != step.recorded_decision);
+        if (step.decision_changed) {
+            ++report.changed_decisions;
+            bool was_allow = replay_detail::is_allow_decision(step.recorded_decision);
+            bool was_deny = replay_detail::is_deny_decision(step.recorded_decision);
+            bool now_allow = replay_detail::is_allow_decision(step.replayed_decision);
+            bool now_deny = replay_detail::is_deny_decision(step.replayed_decision);
+            if (!was_deny && now_deny) {
+                ++report.newly_denied;
+            } else if (!was_allow && now_allow) {
+                ++report.newly_allowed;
+            }
+        } else {
+            ++report.matched_decisions;
+        }
+
+        report.steps.push_back(std::move(step));
+    }
+
+    return Result<ReplayReport>::Ok(std::move(report));
+}
+
+Result<ReplayReport> replay_session_policies(Store& store,
+                                             const std::string& session_id,
+                                             const std::string& workspace_dir,
+                                             PermissionEngine* permissions,
+                                             HookEngine* hooks,
+                                             const std::vector<std::string>& disabled_tools) {
+    if (!store.is_open()) return Result<ReplayReport>::Err("Store is not open");
+    if (session_id.empty()) return Result<ReplayReport>::Err("Session ID is empty");
+
+    auto audit_res = store.list_tool_audit(session_id, 100000);
+    if (!audit_res.ok()) return Result<ReplayReport>::Err(audit_res.error->message);
+
+    std::vector<CassetteEntry> entries;
+    entries.reserve(audit_res.value->size());
+    for (const auto& rec : *audit_res.value) {
+        CassetteEntry e;
+        e.id = rec.id;
+        e.parent_call_id = rec.parent_call_id;
+        e.tool_name = rec.tool_name;
+        e.args_json = rec.args_json;
+        e.decision = rec.decision;
+        e.is_error = rec.is_error;
+        e.output = rec.result_summary;
+        entries.push_back(std::move(e));
+    }
+
+    return replay_entries_policies(entries, session_id, workspace_dir, permissions, hooks,
+                                   disabled_tools);
+}
+
+Result<ReplayReport> replay_cassette_policies(const std::string& cassette_jsonl_path,
+                                              const std::string& workspace_dir,
+                                              PermissionEngine* permissions,
+                                              HookEngine* hooks,
+                                              const std::vector<std::string>& disabled_tools) {
+    auto entries_res = load_cassette_jsonl(cassette_jsonl_path);
+    if (!entries_res.ok()) return Result<ReplayReport>::Err(entries_res.error->message);
+    return replay_entries_policies(*entries_res.value, cassette_jsonl_path, workspace_dir,
+                                   permissions, hooks, disabled_tools);
+}
+
+std::string format_replay_report_text(const ReplayReport& report) {
+    std::string out;
+    out += "Replay source: " + sanitize_terminal_preview(report.source_id) + "\n";
+    out += "Steps: " + std::to_string(report.total_steps) +
+           " | matched: " + std::to_string(report.matched_decisions) +
+           " | changed: " + std::to_string(report.changed_decisions) +
+           " | newly_denied: " + std::to_string(report.newly_denied) +
+           " | newly_allowed: " + std::to_string(report.newly_allowed) + "\n";
+    for (const auto& s : report.steps) {
+        const char* marker = s.decision_changed ? "DRIFT" : "OK   ";
+        out += "  [" + std::string(marker) + "] #" + std::to_string(s.index) + " " +
+               sanitize_terminal_preview(s.tool_name);
+        if (!s.parent_call_id.empty()) {
+            out += " (via " + sanitize_terminal_preview(s.parent_call_id) + ")";
+        }
+        out += ": " + sanitize_terminal_preview(s.recorded_decision) + " -> " +
+               sanitize_terminal_preview(s.replayed_decision);
+        if (!s.hook_reason.empty()) {
+            out += " [" + sanitize_terminal_preview(s.hook_reason) + "]";
+        }
+        out.push_back('\n');
+    }
+    return out;
+}
+
+std::string format_replay_report_jsonl(const ReplayReport& report) {
+    std::string out;
+    for (const auto& s : report.steps) {
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_str(doc, root, "type", "replay_step");
+        yyjson_mut_obj_add_uint(doc, root, "index", s.index);
+        yyjson_mut_obj_add_strcpy(doc, root, "audit_id", s.audit_id.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "parent_call_id", s.parent_call_id.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "tool_name", s.tool_name.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "recorded_decision", s.recorded_decision.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "replayed_decision", s.replayed_decision.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "hook_reason", s.hook_reason.c_str());
+        yyjson_mut_obj_add_bool(doc, root, "decision_changed", s.decision_changed);
+        yyjson_mut_obj_add_bool(doc, root, "blocked_by_hook", s.blocked_by_hook);
+        out += replay_detail::serialize_mut(doc);
+        out.push_back('\n');
+        yyjson_mut_doc_free(doc);
+    }
+    yyjson_mut_doc* sdoc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* sroot = yyjson_mut_obj(sdoc);
+    yyjson_mut_doc_set_root(sdoc, sroot);
+    yyjson_mut_obj_add_str(sdoc, sroot, "type", "replay_summary");
+    yyjson_mut_obj_add_strcpy(sdoc, sroot, "source_id", report.source_id.c_str());
+    yyjson_mut_obj_add_uint(sdoc, sroot, "total_steps", report.total_steps);
+    yyjson_mut_obj_add_uint(sdoc, sroot, "matched_decisions", report.matched_decisions);
+    yyjson_mut_obj_add_uint(sdoc, sroot, "changed_decisions", report.changed_decisions);
+    yyjson_mut_obj_add_uint(sdoc, sroot, "newly_denied", report.newly_denied);
+    yyjson_mut_obj_add_uint(sdoc, sroot, "newly_allowed", report.newly_allowed);
+    out += replay_detail::serialize_mut(sdoc);
+    out.push_back('\n');
+    yyjson_mut_doc_free(sdoc);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// DryRunOverlay
+// ---------------------------------------------------------------------------
+
+std::string DryRunOverlay::normalize_key(const std::string& abs_path) {
+    return normalize_slashes(abs_path);
+}
+
+size_t DryRunOverlay::entry_bytes_locked(const VirtualFileInfo& vf) const {
+    return vf.original_content.size() + vf.new_content.size();
+}
+
+Status DryRunOverlay::set_virtual_file(const std::string& abs_path,
+                                       std::string original_content,
+                                       bool existed_originally,
+                                       std::string new_content) {
+    std::string key = normalize_key(abs_path);
+    FileStamp st = existed_originally ? stat_file_stamp(key) : FileStamp{};
+    return set_virtual_file(key, std::move(original_content), existed_originally, st,
+                            std::move(new_content));
+}
+
+Status DryRunOverlay::set_virtual_file(const std::string& abs_path,
+                                       std::string original_content,
+                                       bool existed_originally,
+                                       const FileStamp& original_stamp,
+                                       std::string new_content) {
+    std::string key = normalize_key(abs_path);
+    std::lock_guard<std::mutex> lock(mu_);
+
+    auto it = files_.find(key);
+    if (it != files_.end()) {
+        size_t old_bytes = entry_bytes_locked(it->second);
+        size_t base_bytes = (total_bytes_ >= old_bytes) ? (total_bytes_ - old_bytes) : 0;
+        size_t orig_sz = it->second.original_content.size();
+        size_t new_sz = new_content.size();
+        if (orig_sz > kMaxTotalBytes || new_sz > kMaxTotalBytes - orig_sz ||
+            base_bytes > kMaxTotalBytes - (orig_sz + new_sz)) {
+            return Status::Err(
+                "Dry-run virtual overlay exceeded 16 MiB memory limit");
+        }
+        size_t projected = base_bytes + orig_sz + new_sz;
+        it->second.new_content = std::move(new_content);
+        total_bytes_ = projected;
+        return Status::Ok();
+    }
+
+    if (original_content.size() > kMaxTotalBytes ||
+        new_content.size() > kMaxTotalBytes - original_content.size() ||
+        total_bytes_ > kMaxTotalBytes - (original_content.size() + new_content.size())) {
+        return Status::Err(
+            "Dry-run virtual overlay exceeded 16 MiB memory limit");
+    }
+    size_t add_bytes = original_content.size() + new_content.size();
+
+    VirtualFileInfo vf;
+    vf.abs_path = key;
+    vf.original_content = std::move(original_content);
+    vf.new_content = std::move(new_content);
+    vf.original_stamp = original_stamp;
+    vf.existed_originally = existed_originally;
+    total_bytes_ += add_bytes;
+    files_.emplace(std::move(key), std::move(vf));
+    return Status::Ok();
+}
+
+std::optional<std::string> DryRunOverlay::get_virtual_file(const std::string& abs_path) const {
+    std::string key = normalize_key(abs_path);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = files_.find(key);
+    if (it == files_.end()) return std::nullopt;
+    return it->second.new_content;
+}
+
+bool DryRunOverlay::has_virtual_file(const std::string& abs_path) const {
+    std::string key = normalize_key(abs_path);
+    std::lock_guard<std::mutex> lock(mu_);
+    return files_.find(key) != files_.end();
+}
+
+bool DryRunOverlay::existed_originally(const std::string& abs_path) const {
+    std::string key = normalize_key(abs_path);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = files_.find(key);
+    return (it != files_.end()) ? it->second.existed_originally : false;
+}
+
+bool DryRunOverlay::has_changes() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return !files_.empty();
+}
+
+size_t DryRunOverlay::staged_file_count() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return files_.size();
+}
+
+size_t DryRunOverlay::total_virtual_bytes() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return total_bytes_;
+}
+
+std::vector<std::string> DryRunOverlay::staged_paths() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<std::string> out;
+    out.reserve(files_.size());
+    for (const auto& [k, _] : files_) out.push_back(k);
+    return out;
+}
+
+std::vector<DryRunOverlay::VirtualFileInfo> DryRunOverlay::snapshot_files() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<VirtualFileInfo> out;
+    out.reserve(files_.size());
+    for (const auto& [_, vf] : files_) out.push_back(vf);
+    return out;
+}
+
+std::string DryRunOverlay::build_combined_patch(const std::string& workspace_dir) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (files_.empty()) return "";
+
+    UnifiedDiffOptions opts;
+    opts.context_lines = 3;
+    opts.max_changed_lines_per_side = 500;
+    opts.max_output_bytes = 0;  // full patch across all staged files
+
+    std::string patch;
+    for (const auto& [_, vf] : files_) {
+        std::string disp = replay_detail::rel_display_path(workspace_dir, vf.abs_path);
+        std::string diff = build_unified_diff(disp, vf.original_content, vf.new_content, opts);
+        if (diff.empty()) continue;
+        if (!patch.empty() && patch.back() != '\n') patch.push_back('\n');
+        patch += diff;
+        if (!patch.empty() && patch.back() != '\n') patch.push_back('\n');
+    }
+    return patch;
+}
+
+Status DryRunOverlay::apply_to_disk(ReadLedger* read_ledger) {
+    std::vector<VirtualFileInfo> snap;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (files_.empty()) return Status::Ok();
+        snap.reserve(files_.size());
+        for (const auto& [_, vf] : files_) snap.push_back(vf);
+    }
+
+    // Phase 1: verify EVERY staged file's disk state BEFORE writing ANY file.
+    std::vector<std::string> conflicts;
+    for (const auto& vf : snap) {
+        if (vf.existed_originally) {
+            FileStamp cur = stat_file_stamp(vf.abs_path);
+            if (!cur.valid || cur != vf.original_stamp) {
+                conflicts.push_back(vf.abs_path);
+            }
+        } else {
+            if (replay_detail::path_exists_any(vf.abs_path)) {
+                conflicts.push_back(vf.abs_path);
+            }
+        }
+    }
+
+    if (!conflicts.empty()) {
+        std::string msg = "Dry-run apply aborted: external modification detected on ";
+        for (size_t i = 0; i < conflicts.size(); ++i) {
+            if (i > 0) msg += ", ";
+            msg += sanitize_terminal_preview(conflicts[i]);
+        }
+        return Status::Err(std::move(msg));
+    }
+
+    // Phase 2: atomically write every staged file and update ReadLedger.
+    for (const auto& vf : snap) {
+        std::string err;
+        if (!replay_detail::write_all_file_atomic(vf.abs_path, vf.new_content, err)) {
+            return Status::Err("Dry-run apply failed writing " +
+                               sanitize_terminal_preview(vf.abs_path) + ": " + err);
+        }
+        if (read_ledger) {
+            read_ledger->record_harness_write(vf.abs_path, vf.new_content);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        files_.clear();
+        total_bytes_ = 0;
+    }
+    return Status::Ok();
+}
+
+void DryRunOverlay::record_skipped_command(const std::string& cmd, const std::string& reason) {
+    std::lock_guard<std::mutex> lock(mu_);
+    skipped_cmds_.push_back(SkippedCommand{cmd, reason});
+}
+
+std::vector<std::string> DryRunOverlay::skipped_commands() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<std::string> out;
+    out.reserve(skipped_cmds_.size());
+    for (const auto& s : skipped_cmds_) out.push_back(s.command);
+    return out;
+}
+
+std::vector<DryRunOverlay::SkippedCommand> DryRunOverlay::skipped_command_entries() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return skipped_cmds_;
+}
+
+std::string DryRunOverlay::summary() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::string out = "[dry-run] " + std::to_string(files_.size()) +
+                      " staged file(s), " + std::to_string(skipped_cmds_.size()) +
+                      " skipped command(s)/call(s), " + std::to_string(total_bytes_) +
+                      " virtual bytes";
+    for (const auto& sc : skipped_cmds_) {
+        out += "\n  - skipped: " + sanitize_terminal_preview(sc.command) +
+               " (" + sanitize_terminal_preview(sc.reason) + ")";
+    }
+    return out;
+}
+
+void DryRunOverlay::clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    files_.clear();
+    skipped_cmds_.clear();
+    total_bytes_ = 0;
+}
+
+}  // namespace proteus
