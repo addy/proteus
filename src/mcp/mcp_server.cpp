@@ -326,43 +326,102 @@ static std::string mcpsrv_rel_under_root(std::string_view candidate, std::string
     return c.substr(r.size() + 1);
 }
 
-static bool mcpsrv_resolve_real_with_ancestors(const std::string& collapsed_abs,
+static std::string mcpsrv_norm_no_collapse(std::string_view input) {
+    std::string p = normalize_slashes(std::string(input));
+    if (mcpsrv_is_windows() && p.size() >= 2 &&
+        std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':' &&
+        (p.size() == 2 || p[2] == '/')) {
+        std::string drv = std::string("/") +
+                          static_cast<char>(std::toupper(static_cast<unsigned char>(p[0])));
+        p = (p.size() == 2) ? drv : (drv + p.substr(2));
+    }
+    std::string out;
+    out.reserve(p.size());
+    bool prev_slash = false;
+    for (char ch : p) {
+        if (ch == '/') {
+            if (prev_slash) continue;
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        out.push_back(ch);
+    }
+    while (out.size() > 1 && out.back() == '/') out.pop_back();
+    return out;
+}
+
+static bool mcpsrv_resolve_real_with_ancestors(const std::string& raw_abs,
+                                               const std::string& canon_ws,
                                                std::string& out_real,
                                                std::string& err_out) {
+    constexpr int kMaxIterations = 8;
+    std::string cur = raw_abs;
     char rbuf[4096]{};
-    if (realpath(collapsed_abs.c_str(), rbuf)) {
-        out_real = mcpsrv_collapse_lexical(rbuf);
-        return true;
-    }
 
-    std::string cur = collapsed_abs;
-    std::vector<std::string> tail;
-    while (true) {
-        struct stat lst {};
-        if (lstat(cur.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
-            err_out = "Access denied: path traverses an unresolvable symlink";
-            return false;
-        }
-        size_t sl = cur.find_last_of('/');
-        if (sl == std::string::npos) break;
-        std::string leaf = cur.substr(sl + 1);
-        std::string parent = (sl == 0) ? "/" : cur.substr(0, sl);
-        if (!leaf.empty()) tail.push_back(std::move(leaf));
-        if (parent == cur) break;
-        cur = std::move(parent);
-
+    for (int iter = 0; iter < kMaxIterations; ++iter) {
+        // Resolve existing paths directly via realpath() BEFORE any lexical collapsing,
+        // matching POSIX kernel symlink-before-'..' resolution.
         if (realpath(cur.c_str(), rbuf)) {
-            std::string rebuilt = mcpsrv_collapse_lexical(rbuf);
-            for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
-                if (rebuilt != "/") rebuilt.push_back('/');
-                rebuilt += *it;
-            }
-            out_real = mcpsrv_collapse_lexical(rebuilt);
+            out_real = mcpsrv_collapse_lexical(rbuf);
             return true;
         }
+
+        // Walk ancestors right-to-left, rejecting unresolvable/dangling symlinks.
+        std::string probe = cur;
+        std::vector<std::string> tail;
+        bool resolved_ancestor = false;
+        while (true) {
+            struct stat lst {};
+            if (lstat(probe.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+                err_out = "Access denied: path traverses an unresolvable symlink";
+                return false;
+            }
+            size_t sl = probe.find_last_of('/');
+            if (sl == std::string::npos) break;
+            std::string leaf = probe.substr(sl + 1);
+            std::string parent = (sl == 0) ? "/" : probe.substr(0, sl);
+            if (!leaf.empty()) tail.push_back(std::move(leaf));
+            if (parent == probe) break;
+            probe = std::move(parent);
+
+            if (realpath(probe.c_str(), rbuf)) {
+                std::string canon_anc = mcpsrv_collapse_lexical(rbuf);
+                if (!mcpsrv_is_within_root(canon_anc, canon_ws)) {
+                    err_out = "Access denied: path escapes workspace directory (" + cur + ")";
+                    return false;
+                }
+                std::string rebuilt = canon_anc;
+                for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+                    if (rebuilt != "/") rebuilt.push_back('/');
+                    rebuilt += *it;
+                    // Ensure intermediate '..' segments never step outside canon_ws
+                    // (prevents mkdir-outside-ws via ensure_parent_dirs on write).
+                    std::string step_collapsed = mcpsrv_collapse_lexical(rebuilt);
+                    if (!mcpsrv_is_within_root(step_collapsed, canon_ws)) {
+                        err_out = "Access denied: path escapes workspace directory (" + cur + ")";
+                        return false;
+                    }
+                    rebuilt = std::move(step_collapsed);
+                }
+                std::string next = mcpsrv_collapse_lexical(rebuilt);
+                if (next == cur) {
+                    out_real = std::move(next);
+                    return true;
+                }
+                cur = std::move(next);
+                resolved_ancestor = true;
+                break;
+            }
+        }
+
+        if (!resolved_ancestor) {
+            err_out = "Access denied: unable to canonicalize target path";
+            return false;
+        }
     }
 
-    err_out = "Access denied: unable to canonicalize target path";
+    err_out = "Access denied: path resolution exceeded maximum iterations";
     return false;
 }
 
@@ -392,20 +451,20 @@ static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
         }
     }
 
-    std::string joined_collapsed;
-    if (mcpsrv_is_abs(raw_norm)) {
-        joined_collapsed = mcpsrv_collapse_lexical(raw_norm);
-    } else {
-        joined_collapsed = mcpsrv_collapse_lexical(join_path(ws_collapsed, raw_norm));
-    }
-
-    // Permit /zip and /zip/... strictly for read-only `read` (after collapsing `..`).
-    if (joined_collapsed == "/zip" || joined_collapsed.starts_with("/zip/")) {
+    // Permit /zip and /zip/... strictly for read-only `read`, only when the original
+    // normalized path itself starts with /zip (prevents ../../../zip/... mismatch) AND
+    // stays under /zip after collapsing '..'.
+    std::string raw_collapsed = mcpsrv_collapse_lexical(raw_norm);
+    if (raw_norm == "/zip" || raw_norm.starts_with("/zip/")) {
+        if (raw_collapsed != "/zip" && !raw_collapsed.starts_with("/zip/")) {
+            err_out = "Access denied: path escapes /zip (" + std::string(raw_path) + ")";
+            return false;
+        }
         if (tool_name != "read") {
             err_out = "Access denied: /zip paths are only permitted for read";
             return false;
         }
-        std::string rel_zip = (joined_collapsed.size() > 5) ? joined_collapsed.substr(5) : "";
+        std::string rel_zip = (raw_collapsed.size() > 5) ? raw_collapsed.substr(5) : "";
         if (is_sensitive_secret_path(rel_zip)) {
             err_out = "Access denied: sensitive path is blocked";
             return false;
@@ -413,8 +472,15 @@ static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
         return true;
     }
 
+    // Build joined_raw WITHOUT collapsing '..' so realpath() resolves symlinks before '..'.
+    std::string raw_win_norm = mcpsrv_norm_no_collapse(raw_norm);
+    std::string joined_raw = mcpsrv_is_abs(raw_norm)
+                                 ? raw_win_norm
+                                 : mcpsrv_norm_no_collapse(join_path(ws_collapsed, raw_win_norm));
+    std::string joined_collapsed = mcpsrv_collapse_lexical(joined_raw);
+
     std::string resolved_real;
-    if (!mcpsrv_resolve_real_with_ancestors(joined_collapsed, resolved_real, err_out)) {
+    if (!mcpsrv_resolve_real_with_ancestors(joined_raw, canon_ws, resolved_real, err_out)) {
         return false;
     }
 

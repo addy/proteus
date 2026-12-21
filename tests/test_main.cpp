@@ -4954,7 +4954,7 @@ void test_mcp_server_stdio() {
 
         // Additional sensitive files inside workspace
         (void)proteus::ensure_dir_recursive(proteus::join_path(ws, ".ssh"));
-        (void)proteus::ensure_dir_recursive(proteus::join_path(ws, ".aws"));
+        (void)proteus::ensure_dir_recursive(proteus::join_path(ws, ".aws/sub"));
         write_file_str(proteus::join_path(ws, ".ENV"), "SUPER_SECRET_UPPER_ENV=1\n");
         write_file_str(proteus::join_path(ws, ".envrc"), "SUPER_SECRET_ENVRC=1\n");
         write_file_str(proteus::join_path(ws, ".ssh/id_rsa"), "SUPER_SECRET_SSH_RSA=1\n");
@@ -4968,16 +4968,20 @@ void test_mcp_server_stdio() {
         write_file_str(proteus::join_path(ws, "id_ecdsa"), "SUPER_SECRET_ECDSA=1\n");
         write_file_str(proteus::join_path(ws, "id_dsa"), "SUPER_SECRET_DSA=1\n");
 
+        std::string ws_basename = parent_dir.substr(parent_dir.find_last_of('/') + 1);
         std::string sym_outside_file = proteus::join_path(ws, "sym_outside_file.txt");
         std::string sym_outside_dir = proteus::join_path(ws, "sym_outside_dir");
         std::string sym_env = proteus::join_path(ws, "sym_innocent_env.txt");
         std::string sym_dangling = proteus::join_path(ws, "sym_dangling.txt");
+        std::string sym_aws_sub = proteus::join_path(ws, "link_aws_sub");
         bool has_sym_file = (symlink(outside_file.c_str(), sym_outside_file.c_str()) == 0);
         bool has_sym_dir = (symlink(outside_dir.c_str(), sym_outside_dir.c_str()) == 0);
         bool has_sym_env = (symlink(proteus::join_path(ws, ".env").c_str(), sym_env.c_str()) == 0);
         bool has_sym_dangling =
             (symlink(proteus::join_path(outside_dir, "new_via_dangling.txt").c_str(),
                      sym_dangling.c_str()) == 0);
+        bool has_sym_aws_sub =
+            (symlink(proteus::join_path(ws, ".aws/sub").c_str(), sym_aws_sub.c_str()) == 0);
 
         auto call_tool = [](proteus::McpServer& s, int id, const std::string& tool,
                             const std::string& args_json) {
@@ -5071,17 +5075,31 @@ void test_mcp_server_stdio() {
             EXPECT_TRUE(r_rewritten.find("\"isError\":true") != std::string::npos);
             EXPECT_TRUE(r_rewritten.find("OUTSIDE_SECRET_SIBLING") == std::string::npos);
 
-            // /zip traversal blocked; /zip write/glob/grep blocked
+            // /zip traversal blocked; /zip write/glob/grep blocked; relative ../../../zip/ blocked
             EXPECT_TRUE(call_tool(srv, 12, "read", "{\"path\":\"/zip/../etc/passwd\"}")
                             .find("\"isError\":true") != std::string::npos);
             EXPECT_TRUE(call_tool(srv, 13, "glob", "{\"path\":\"/zip\",\"pattern\":\"*\"}")
                             .find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(call_tool(srv, 24, "read", "{\"path\":\"../../../../../../zip/foo\"}")
+                            .find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(call_tool(srv, 25, "write",
+                                  "{\"path\":\"../evil_parent/../" + ws_basename +
+                                      "/via_outside.txt\",\"content\":\"bad\"}")
+                            .find("\"isError\":true") != std::string::npos);
 
-            // Symlinks escaping workspace (and symlink to .env) blocked
+            // Symlinks escaping workspace (and symlink + '..', nonexistent + '..', symlink to .env/.aws) blocked
             if (has_sym_file) {
                 std::string r_sym = call_tool(srv, 14, "read", "{\"path\":\"sym_outside_file.txt\"}");
                 EXPECT_TRUE(r_sym.find("\"isError\":true") != std::string::npos);
                 EXPECT_TRUE(r_sym.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+                std::string r_nonex_sym =
+                    call_tool(srv, 26, "read", "{\"path\":\"nonexistent_dir/../sym_outside_file.txt\"}");
+                EXPECT_TRUE(r_nonex_sym.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(r_nonex_sym.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+                std::string w_nonex_sym = call_tool(
+                    srv, 27, "write",
+                    "{\"path\":\"nonexistent_dir/../sym_outside_file.txt\",\"content\":\"bad\"}");
+                EXPECT_TRUE(w_nonex_sym.find("\"isError\":true") != std::string::npos);
             }
             if (has_sym_dir) {
                 std::string w_sym_dir = call_tool(
@@ -5091,6 +5109,27 @@ void test_mcp_server_stdio() {
                 std::string g_sym_dir =
                     call_tool(srv, 16, "glob", "{\"path\":\"sym_outside_dir\",\"pattern\":\"*\"}");
                 EXPECT_TRUE(g_sym_dir.find("\"isError\":true") != std::string::npos);
+
+                // symlink + '..' bypass attempts MUST be blocked across all tools
+                std::string r_sym_dd = call_tool(
+                    srv, 28, "read", "{\"path\":\"sym_outside_dir/../" + sibling_name + "\"}");
+                EXPECT_TRUE(r_sym_dd.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(r_sym_dd.find("OUTSIDE_SECRET_SIBLING") == std::string::npos);
+                std::string w_sym_dd = call_tool(
+                    srv, 29, "write",
+                    "{\"path\":\"sym_outside_dir/../pwned.txt\",\"content\":\"bad\"}");
+                EXPECT_TRUE(w_sym_dd.find("\"isError\":true") != std::string::npos);
+                std::string g_sym_dd =
+                    call_tool(srv, 30, "glob", "{\"path\":\"sym_outside_dir/..\",\"pattern\":\"*\"}");
+                EXPECT_TRUE(g_sym_dd.find("\"isError\":true") != std::string::npos);
+                std::string gr_sym_dd = call_tool(
+                    srv, 31, "grep",
+                    "{\"path\":\"sym_outside_dir/../" + sibling_name + "\",\"pattern\":\"OUTSIDE\"}");
+                EXPECT_TRUE(gr_sym_dd.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(gr_sym_dd.find("OUTSIDE_SECRET_SIBLING") == std::string::npos);
+                std::string sh_sym_dd =
+                    call_tool(srv, 32, "shell", "{\"command\":\"pwd\",\"cwd\":\"sym_outside_dir/..\"}");
+                EXPECT_TRUE(sh_sym_dd.find("\"isError\":true") != std::string::npos);
             }
             if (has_sym_env) {
                 std::string r_sym_env =
@@ -5102,6 +5141,16 @@ void test_mcp_server_stdio() {
                 std::string w_dangling = call_tool(
                     srv, 18, "write", "{\"path\":\"sym_dangling.txt\",\"content\":\"bad\"}");
                 EXPECT_TRUE(w_dangling.find("\"isError\":true") != std::string::npos);
+                std::string w_nonex_dangling = call_tool(
+                    srv, 33, "write",
+                    "{\"path\":\"nonexistent_dir/../sym_dangling.txt\",\"content\":\"bad\"}");
+                EXPECT_TRUE(w_nonex_dangling.find("\"isError\":true") != std::string::npos);
+            }
+            if (has_sym_aws_sub) {
+                std::string r_aws_dd =
+                    call_tool(srv, 34, "read", "{\"path\":\"link_aws_sub/../credentials\"}");
+                EXPECT_TRUE(r_aws_dd.find("\"isError\":true") != std::string::npos);
+                EXPECT_TRUE(r_aws_dd.find("SUPER_SECRET_AWS") == std::string::npos);
             }
 
             // Direct access to sensitive files/dirs (incl. case variants) blocked
