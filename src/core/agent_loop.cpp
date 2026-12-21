@@ -991,11 +991,19 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
 
     spill_dir_ = get_temp_root() + "/proteus-spill-" + session_id_ + "-" + session_tag_;
 
+    if (overlay_) {
+        (void)promoted_tools_.reload(*overlay_, store_, session_id_, reserved_tool_names(),
+                                     cfg_.workspace_dir);
+    }
+
     if (cfg_.enable_instructions && overlay_) {
         loaded_instructions_ = overlay_->load_instruction_files(cfg_.workspace_dir);
     }
 
     session_started_ = true;
+    if (cfg_.subagent_depth == 0 && bg_tracker_) {
+        bg_tracker_->set_session_tag(session_tag_);
+    }
     if (cfg_.subagent_depth == 0 && hooks_ && bg_tracker_) {
         HookEngine* hooks_ptr = hooks_;
         std::string sid = session_id_;
@@ -1012,10 +1020,41 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
             yyjson_mut_obj_add_str(doc, root, "state", bg_item_state_name(ev.state));
             yyjson_mut_obj_add_str(doc, root, "title", ev.title.c_str());
             yyjson_mut_obj_add_str(doc, root, "summary", ev.summary.c_str());
+            yyjson_mut_obj_add_bool(doc, root, "auto_turn", ev.auto_turn);
             std::string payload = serialize_mut(doc);
             yyjson_mut_doc_free(doc);
             (void)hooks_ptr->fire(HookEvent::BackgroundEvent, payload, ev.item_id);
         });
+        bg_tracker_->set_auto_turn_hook_callback(
+            [hooks_ptr, sid, ws](const BgEvent& ev) -> BackgroundTracker::AutoTurnHookDecision {
+                yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+                yyjson_mut_val* root = yyjson_mut_obj(doc);
+                yyjson_mut_doc_set_root(doc, root);
+                yyjson_mut_obj_add_str(doc, root, "sessionId", sid.c_str());
+                yyjson_mut_obj_add_str(doc, root, "session_id", sid.c_str());
+                yyjson_mut_obj_add_str(doc, root, "cwd", ws.c_str());
+                yyjson_mut_obj_add_str(doc, root, "item_id", ev.item_id.c_str());
+                yyjson_mut_obj_add_str(doc, root, "kind", bg_item_kind_name(ev.kind));
+                yyjson_mut_obj_add_str(doc, root, "state", bg_item_state_name(ev.state));
+                yyjson_mut_obj_add_str(doc, root, "title", ev.title.c_str());
+                yyjson_mut_obj_add_str(doc, root, "summary", ev.summary.c_str());
+                yyjson_mut_obj_add_bool(doc, root, "auto_turn", true);
+                yyjson_mut_obj_add_str(doc, root, "prompt", ev.auto_turn_prompt.c_str());
+                yyjson_mut_obj_add_str(doc, root, "trigger_watcher_id", ev.trigger_watcher_id.c_str());
+                yyjson_mut_obj_add_int(doc, root, "trigger_index", ev.trigger_index);
+                yyjson_mut_obj_add_int(doc, root, "trigger_max", ev.trigger_max);
+                std::string payload = serialize_mut(doc);
+                yyjson_mut_doc_free(doc);
+                auto ho = hooks_ptr->fire(HookEvent::BackgroundEvent, payload, ev.item_id);
+                BackgroundTracker::AutoTurnHookDecision dec;
+                if (ho.action == HookAction::Deny) {
+                    dec.vetoed = true;
+                    dec.reason = ho.reason;
+                } else if (ho.updated_input.has_value() && !ho.updated_input->empty()) {
+                    dec.rewritten_prompt = *ho.updated_input;
+                }
+                return dec;
+            });
     }
     if (hooks_) {
         std::string payload = make_hook_payload(session_id_, "", "{}", "", false, "",
@@ -1304,6 +1343,10 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
         for (auto& pt : hooks_->plugin_tool_specs()) specs.push_back(std::move(pt));
     }
 
+    for (auto& pt : promoted_tools_.tool_specs(/*include_codemode_only=*/false)) {
+        specs.push_back(std::move(pt));
+    }
+
     if (mcp_) {
         for (auto& s : mcp_->direct_tool_specs()) specs.push_back(std::move(s));
         if (!mcp_->configs().empty()) {
@@ -1337,6 +1380,337 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
         return filtered;
     }
     return specs;
+}
+
+std::set<std::string> AgentLoop::reserved_tool_names() const {
+    std::set<std::string> out;
+    for (const auto& s : builtin_tool_specs(cfg_.shell)) out.insert(s.name);
+    for (const auto& s : code_mode_tool_specs()) out.insert(s.name);
+    out.insert("update_steps");
+    out.insert("subagent");
+    out.insert("mcp_read_resource");
+    if (hooks_) {
+        for (const auto& s : hooks_->plugin_tool_specs()) out.insert(s.name);
+    }
+    return out;
+}
+
+Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec_json,
+                                                           const std::string& session_id,
+                                                           const std::string& parent_call_id) {
+    int64_t t0 = unix_now_ms();
+    if (!overlay_) {
+        return Result<PromotedToolDef>::Err("OverlayFS unavailable for tool promotion");
+    }
+
+    auto reserved = reserved_tool_names();
+    auto parse_and_validate_spec = [&](const std::string& raw_json,
+                                       PromotedToolDef& def_out,
+                                       ToolPromoteScope& scope_out,
+                                       bool& overwrite_out,
+                                       std::string& target_out) -> Status {
+        yyjson_doc* doc = yyjson_read(raw_json.c_str(), raw_json.size(), 0);
+        if (!doc) {
+            return Status::Err("session.promoteTool received invalid JSON");
+        }
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        if (!yyjson_is_obj(root)) {
+            yyjson_doc_free(doc);
+            return Status::Err("session.promoteTool spec must be a JSON object");
+        }
+
+        PromotedToolDef d;
+        d.name = j_str(root, "name");
+        d.description = j_str(root, "description");
+        std::string scope_str = j_str(root, "scope");
+        if (scope_str.empty()) scope_str = "session";
+        d.expose = j_str(root, "expose");
+        if (d.expose.empty()) d.expose = "codemode";
+        d.read_only = j_bool(root, "read_only", false);
+        bool ovw = j_bool(root, "overwrite", false);
+        d.source_ts = j_str(root, "code");
+        if (d.source_ts.empty()) d.source_ts = j_str(root, "source_ts");
+        if (yyjson_val* schema = yyjson_obj_get(root, "schema")) {
+            size_t slen = 0;
+            char* sraw = yyjson_val_write(schema, 0, &slen);
+            if (sraw) {
+                d.input_schema_json.assign(sraw, slen);
+                std::free(sraw);
+            }
+        }
+        yyjson_doc_free(doc);
+
+        auto scope_res = parse_tool_promote_scope(scope_str);
+        if (!scope_res.ok()) return Status::Err(scope_res.error->message);
+        ToolPromoteScope sc = *scope_res.value;
+
+        Status nst = PromotedToolRegistry::validate_tool_name(d.name, reserved);
+        if (!nst.ok()) return nst;
+        if (d.expose != "codemode" && d.expose != "direct") {
+            return Status::Err("Invalid expose mode '" + d.expose +
+                               "' (expected 'codemode' or 'direct')");
+        }
+        Status sst = PromotedToolRegistry::validate_schema_json(d.input_schema_json);
+        if (!sst.ok()) return sst;
+        Status cst = PromotedToolRegistry::validate_source_syntax(d.source_ts);
+        if (!cst.ok()) return cst;
+
+        auto target_res =
+            PromotedToolRegistry::resolve_target(d.name, sc, *overlay_, cfg_.workspace_dir);
+        if (!target_res.ok()) return Status::Err(target_res.error->message);
+
+        if (sc != ToolPromoteScope::Session && PromotedToolRegistry::is_apparatus_read_only(*overlay_)) {
+            return Status::Err("Refusing to save disk-scoped promoted tool in read-only Apparatus");
+        }
+
+        std::string norm_src = d.source_ts;
+        if (!norm_src.empty() && norm_src.back() != '\n') norm_src.push_back('\n');
+        target_out = *target_res.value + "@" + sha256_hex(norm_src);
+        def_out = std::move(d);
+        scope_out = sc;
+        overwrite_out = ovw;
+        return Status::Ok();
+    };
+
+    std::string effective_spec = spec_json;
+    PromotedToolDef def;
+    ToolPromoteScope scope = ToolPromoteScope::Session;
+    bool overwrite = false;
+    std::string target;
+    if (Status pst = parse_and_validate_spec(effective_spec, def, scope, overwrite, target);
+        !pst.ok()) {
+        return Result<PromotedToolDef>::Err(pst.error->message);
+    }
+
+    auto log_audit = [&](const std::string& decision, const std::string& summary, bool is_err) {
+        if (store_ && store_->is_open() && !session_id.empty()) {
+            ToolAuditRecord aud;
+            aud.session_id = session_id;
+            aud.parent_call_id = parent_call_id;
+            aud.tool_name = "tool:promote";
+            aud.args_json = effective_spec;
+            aud.decision = decision;
+            aud.duration_ms = unix_now_ms() - t0;
+            aud.result_summary = summary.size() > 512 ? summary.substr(0, 512) : summary;
+            aud.is_error = is_err;
+            (void)store_->log_tool_audit(aud);
+        }
+    };
+
+    bool force_ask = false;
+    std::string force_ask_reason;
+    if (hooks_) {
+        std::string payload = make_hook_payload(session_id, "tool:promote", effective_spec,
+                                                "", false, parent_call_id, cfg_.workspace_dir);
+        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, "tool:promote");
+        if (ho.updated_input.has_value()) {
+            effective_spec = *ho.updated_input;
+            if (Status rpst = parse_and_validate_spec(effective_spec, def, scope, overwrite, target);
+                !rpst.ok()) {
+                log_audit("deny", rpst.error->message, true);
+                return Result<PromotedToolDef>::Err(rpst.error->message);
+            }
+        }
+        if (ho.action == HookAction::Deny) {
+            std::string msg = "Blocked by PreToolUse hook: " + ho.reason;
+            log_audit("deny", msg, true);
+            return Result<PromotedToolDef>::Err(msg);
+        }
+        if (ho.action == HookAction::Ask) {
+            force_ask = true;
+            force_ask_reason = ho.reason;
+        }
+    }
+
+    std::string decision_label = "allow";
+    if (permissions_) {
+        std::string summary =
+            (scope == ToolPromoteScope::Session ? "Register session micro-tool "
+                                                : "Persist micro-tool ") +
+            def.name + " (" + tool_promote_scope_name(scope) + ")";
+        PermissionRequest preq{"tool:promote", target, summary,
+                               sanitize_terminal_preview(def.source_ts)};
+        auto dec = permissions_->check(preq);
+        decision_label = dec.decision_label;
+        if (!dec.allowed) {
+            std::string msg = "Permission denied: " + dec.reason;
+            log_audit(decision_label, msg, true);
+            return Result<PromotedToolDef>::Err(msg);
+        }
+        if (force_ask && !permissions_->yolo() &&
+            decision_label != "allow_once" && decision_label != "allow_session" &&
+            decision_label != "allow_always") {
+            ApprovalResult ans = permissions_->prompt_for_ask(preq);
+            if (ans.choice == UserApproval::Deny) {
+                std::string msg = "Permission denied (hook ask): " +
+                                  (force_ask_reason.empty() ? ans.feedback : force_ask_reason);
+                log_audit("deny", msg, true);
+                return Result<PromotedToolDef>::Err(msg);
+            }
+            decision_label = "allow_once";
+        }
+    }
+
+    auto saved = promoted_tools_.save_tool(def, scope, overwrite, *overlay_, store_, session_id,
+                                           reserved, cfg_.workspace_dir, nullptr);
+    if (!saved.ok()) {
+        log_audit(decision_label, saved.error->message, true);
+        return saved;
+    }
+
+    std::string summary = "promoted " + saved.value->name + " v" +
+                          std::to_string(saved.value->version) + " scope=" +
+                          tool_promote_scope_name(scope) + " sha256=" +
+                          saved.value->source_sha256;
+    log_audit(decision_label, summary, false);
+    if (hooks_) {
+        std::string payload = make_hook_payload(session_id, "tool:promote", effective_spec,
+                                                summary, false, parent_call_id, cfg_.workspace_dir);
+        (void)hooks_->fire(HookEvent::PostToolUse, payload, "tool:promote");
+    }
+    return saved;
+}
+
+Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
+                                                const std::string& scope_str,
+                                                const std::string& session_id,
+                                                const std::string& parent_call_id) {
+    int64_t t0 = unix_now_ms();
+    if (!overlay_) {
+        return Status::Err("OverlayFS unavailable for deleting promoted tool");
+    }
+    std::string eff_name = name;
+    auto scope_res = parse_tool_promote_scope(scope_str);
+    if (!scope_res.ok()) return Status::Err(scope_res.error->message);
+    ToolPromoteScope scope = *scope_res.value;
+
+    Status nst = PromotedToolRegistry::validate_tool_name(eff_name);
+    if (!nst.ok()) return nst;
+
+    auto target_res =
+        PromotedToolRegistry::resolve_target(eff_name, scope, *overlay_, cfg_.workspace_dir);
+    if (!target_res.ok()) return Status::Err(target_res.error->message);
+    std::string target = *target_res.value;
+
+    yyjson_mut_doc* adoc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* aroot = yyjson_mut_obj(adoc);
+    yyjson_mut_doc_set_root(adoc, aroot);
+    yyjson_mut_obj_add_str(adoc, aroot, "action", "delete");
+    yyjson_mut_obj_add_strcpy(adoc, aroot, "name", eff_name.c_str());
+    yyjson_mut_obj_add_strcpy(adoc, aroot, "scope", tool_promote_scope_name(scope));
+    std::string args_json = serialize_mut(adoc);
+    yyjson_mut_doc_free(adoc);
+
+    auto log_audit = [&](const std::string& decision, const std::string& summary, bool is_err) {
+        if (store_ && store_->is_open() && !session_id.empty()) {
+            ToolAuditRecord aud;
+            aud.session_id = session_id;
+            aud.parent_call_id = parent_call_id;
+            aud.tool_name = "tool:promote";
+            aud.args_json = args_json;
+            aud.decision = decision;
+            aud.duration_ms = unix_now_ms() - t0;
+            aud.result_summary = summary.size() > 512 ? summary.substr(0, 512) : summary;
+            aud.is_error = is_err;
+            (void)store_->log_tool_audit(aud);
+        }
+    };
+
+    bool force_ask = false;
+    std::string force_ask_reason;
+    if (hooks_) {
+        std::string payload = make_hook_payload(session_id, "tool:promote", args_json,
+                                                "", false, parent_call_id, cfg_.workspace_dir);
+        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, "tool:promote");
+        if (ho.updated_input.has_value()) {
+            args_json = *ho.updated_input;
+            yyjson_doc* udoc = yyjson_read(args_json.c_str(), args_json.size(), 0);
+            if (!udoc || !yyjson_is_obj(yyjson_doc_get_root(udoc))) {
+                if (udoc) yyjson_doc_free(udoc);
+                std::string msg = "PreToolUse updatedInput for deletePromotedTool is invalid JSON";
+                log_audit("deny", msg, true);
+                return Status::Err(msg);
+            }
+            yyjson_val* uroot = yyjson_doc_get_root(udoc);
+            std::string un = j_str(uroot, "name");
+            std::string us = j_str(uroot, "scope");
+            yyjson_doc_free(udoc);
+            if (!un.empty()) eff_name = std::move(un);
+            if (!us.empty()) {
+                auto us_res = parse_tool_promote_scope(us);
+                if (!us_res.ok()) {
+                    log_audit("deny", us_res.error->message, true);
+                    return Status::Err(us_res.error->message);
+                }
+                scope = *us_res.value;
+            }
+            Status unst = PromotedToolRegistry::validate_tool_name(eff_name);
+            if (!unst.ok()) {
+                log_audit("deny", unst.error->message, true);
+                return unst;
+            }
+            auto ut_res = PromotedToolRegistry::resolve_target(eff_name, scope, *overlay_,
+                                                               cfg_.workspace_dir);
+            if (!ut_res.ok()) {
+                log_audit("deny", ut_res.error->message, true);
+                return Status::Err(ut_res.error->message);
+            }
+            target = *ut_res.value;
+        }
+        if (ho.action == HookAction::Deny) {
+            std::string msg = "Blocked by PreToolUse hook: " + ho.reason;
+            log_audit("deny", msg, true);
+            return Status::Err(msg);
+        }
+        if (ho.action == HookAction::Ask) {
+            force_ask = true;
+            force_ask_reason = ho.reason;
+        }
+    }
+
+    std::string decision_label = "allow";
+    if (permissions_) {
+        PermissionRequest preq{"tool:promote", target,
+                               "Delete promoted micro-tool " + eff_name + " (" +
+                                   tool_promote_scope_name(scope) + ")",
+                               ""};
+        auto dec = permissions_->check(preq);
+        decision_label = dec.decision_label;
+        if (!dec.allowed) {
+            std::string msg = "Permission denied: " + dec.reason;
+            log_audit(decision_label, msg, true);
+            return Status::Err(msg);
+        }
+        if (force_ask && !permissions_->yolo() &&
+            decision_label != "allow_once" && decision_label != "allow_session" &&
+            decision_label != "allow_always") {
+            ApprovalResult ans = permissions_->prompt_for_ask(preq);
+            if (ans.choice == UserApproval::Deny) {
+                std::string msg = "Permission denied (hook ask): " +
+                                  (force_ask_reason.empty() ? ans.feedback : force_ask_reason);
+                log_audit("deny", msg, true);
+                return Status::Err(msg);
+            }
+            decision_label = "allow_once";
+        }
+    }
+
+    Status rs = promoted_tools_.remove_tool(eff_name, scope, *overlay_, store_, session_id,
+                                            cfg_.workspace_dir);
+    if (!rs.ok()) {
+        log_audit(decision_label, rs.error->message, true);
+        return rs;
+    }
+
+    std::string summary =
+        "deleted " + eff_name + " scope=" + std::string(tool_promote_scope_name(scope));
+    log_audit(decision_label, summary, false);
+    if (hooks_) {
+        std::string payload = make_hook_payload(session_id, "tool:promote", args_json,
+                                                summary, false, parent_call_id, cfg_.workspace_dir);
+        (void)hooks_->fire(HookEvent::PostToolUse, payload, "tool:promote");
+    }
+    return Status::Ok();
 }
 
 std::vector<PlanStep> AgentLoop::steps() const {
@@ -1676,6 +2050,9 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     int64_t t0 = unix_now_ms();
     std::string effective_args = args_json.empty() ? "{}" : args_json;
     std::string hook_name = canonical_hook_tool_name(tool_name);
+    if (promoted_tools_.has_tool(tool_name)) {
+        hook_name = "promoted:" + tool_name;
+    }
 
     if (!cfg_.disabled_tools.empty() &&
         (std::find(cfg_.disabled_tools.begin(), cfg_.disabled_tools.end(), tool_name) !=
@@ -1773,6 +2150,9 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         if (hooks_) {
             for (auto& pt : hooks_->plugin_tool_specs()) non_mcp.push_back(std::move(pt));
         }
+        for (auto& pt : promoted_tools_.tool_specs(/*include_codemode_only=*/true)) {
+            non_mcp.push_back(std::move(pt));
+        }
         std::vector<McpToolInfo> mcp_tools = mcp_ ? mcp_->all_tools() : std::vector<McpToolInfo>{};
         std::string decls = search_tools_ts_declarations(non_mcp, mcp_tools, query, server, max_res);
         return apply_post_hook({std::move(decls), false, "", "allow"});
@@ -1817,6 +2197,19 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                 return dispatch_tool_governed(nested_tool, nested_args, parent_id, should_cancel);
             },
             cfg_.workspace_dir);
+        engine.set_promoted_tools(
+            &promoted_tools_,
+            [this](const std::string& spec_json,
+                   const std::string& sid,
+                   const std::string& parent_id) {
+                return promote_tool_governed(spec_json, sid, parent_id);
+            },
+            [this](const std::string& name,
+                   const std::string& scope,
+                   const std::string& sid,
+                   const std::string& parent_id) {
+                return delete_promoted_tool_governed(name, scope, sid, parent_id);
+            });
         auto cm = engine.execute(code, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
 
@@ -1883,6 +2276,121 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                                        ? ToolExecutionResult{std::move(*res.value), false, "", "allow"}
                                        : ToolExecutionResult{"Error: " + res.error->message, true, "", "allow"});
         }
+    }
+
+    // 5b. Promoted Code Mode micro-tools
+    if (promoted_tools_.has_tool(tool_name)) {
+        auto pdef = promoted_tools_.get(tool_name);
+        if (!pdef.ok()) {
+            return apply_post_hook({"Error: " + pdef.error->message, true, "", "deny"});
+        }
+        std::string decision_label = "allow";
+        if (permissions_) {
+            std::string base_target = pdef.value->file_path.empty() ? ("session:" + tool_name)
+                                                                    : pdef.value->file_path;
+            std::string target = base_target + "@" + pdef.value->source_sha256;
+            PermissionRequest preq{"promoted:" + tool_name, target,
+                                   "Execute promoted micro-tool " + tool_name, effective_args};
+            PermissionRequest bare_req{tool_name, target,
+                                       "Execute promoted micro-tool " + tool_name, effective_args};
+            bool locked_ask = false;
+            bool bare_locked_ask = false;
+            bool bare_explicit_ask = false;
+            PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
+            PermissionEffect bare_eff =
+                permissions_->evaluate_with_meta(bare_req, &bare_locked_ask, &bare_explicit_ask);
+            auto log_promoted_deny = [&](const std::string& label, const std::string& msg) {
+                if (store_ && store_->is_open() && !session_id_.empty()) {
+                    ToolAuditRecord aud;
+                    aud.session_id = session_id_;
+                    aud.parent_call_id = parent_call_id;
+                    aud.tool_name = "promoted:" + tool_name;
+                    aud.args_json = effective_args;
+                    aud.decision = label;
+                    aud.duration_ms = unix_now_ms() - t0;
+                    aud.result_summary = msg.size() > 512 ? msg.substr(0, 512) : msg;
+                    aud.is_error = true;
+                    (void)store_->log_tool_audit(aud);
+                }
+            };
+            if (eff == PermissionEffect::Deny || bare_eff == PermissionEffect::Deny) {
+                std::string msg = "Permission denied: blocked by rule for promoted:" + tool_name;
+                log_promoted_deny("deny", msg);
+                return {msg, true, "", "deny"};
+            }
+            const PermissionRequest& check_req =
+                ((bare_locked_ask || (bare_explicit_ask && eff == PermissionEffect::Allow)) &&
+                 bare_eff == PermissionEffect::Ask)
+                    ? bare_req
+                    : preq;
+            auto dec = permissions_->check(check_req);
+            decision_label = dec.decision_label;
+            if (!dec.allowed) {
+                std::string msg = "Permission denied: " + dec.reason;
+                log_promoted_deny(decision_label, msg);
+                return {msg, true, "", decision_label};
+            }
+        }
+
+        thread_local int tl_promoted_depth = 0;
+        constexpr int kMaxPromotedNestedDepth = 3;
+        if (tl_promoted_depth >= kMaxPromotedNestedDepth) {
+            return apply_post_hook(
+                {"Error: Promoted tool recursion depth exceeded (max " +
+                     std::to_string(kMaxPromotedNestedDepth) + ")",
+                 true, "", "deny"});
+        }
+        struct PromotedDepthGuard {
+            int& d;
+            explicit PromotedDepthGuard(int& v) : d(v) { ++d; }
+            ~PromotedDepthGuard() { --d; }
+        } depth_guard(tl_promoted_depth);
+
+        std::string call_id = generate_id("pt");
+        CodeModeOptions opts;
+        opts.nested_depth = tl_promoted_depth;
+        opts.max_nested_depth = kMaxPromotedNestedDepth;
+        CodeModeEngine engine(
+            store_, mcp_,
+            [this](const std::string& nested_tool,
+                   const std::string& nested_args,
+                   const std::string& parent_id) {
+                return dispatch_tool_governed(nested_tool, nested_args, parent_id);
+            },
+            cfg_.workspace_dir);
+        engine.set_promoted_tools(
+            &promoted_tools_,
+            [this](const std::string& spec_json,
+                   const std::string& sid,
+                   const std::string& parent_id) {
+                return promote_tool_governed(spec_json, sid, parent_id);
+            },
+            [this](const std::string& name,
+                   const std::string& scope,
+                   const std::string& sid,
+                   const std::string& parent_id) {
+                return delete_promoted_tool_governed(name, scope, sid, parent_id);
+            });
+        auto cm = engine.execute_promoted(*pdef.value, effective_args, session_id_, call_id, opts);
+        ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
+
+        if (store_ && store_->is_open() && !session_id_.empty()) {
+            ToolAuditRecord aud;
+            aud.id = call_id;
+            aud.session_id = session_id_;
+            aud.parent_call_id = parent_call_id;
+            aud.tool_name = "promoted:" + tool_name;
+            aud.args_json = effective_args;
+            aud.decision = decision_label;
+            aud.duration_ms = unix_now_ms() - t0;
+            std::string prefix = "v" + std::to_string(pdef.value->version) +
+                                 " sha256=" + pdef.value->source_sha256 + " ";
+            std::string body = res.output.size() > 400 ? res.output.substr(0, 400) : res.output;
+            aud.result_summary = prefix + body;
+            aud.is_error = res.is_error;
+            (void)store_->log_tool_audit(aud);
+        }
+        return apply_post_hook(std::move(res));
     }
 
     // 6. Built-in pure-C++ coding tools
@@ -2386,9 +2894,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
     }
 
-    // Inject any pending local background tracker notifications into the new turn.
+    // Inject any pending passive local background tracker notifications into the new turn
+    // (leave auto-turn events queued for the TUI / proteus watch loop to run).
     if (cfg_.subagent_depth == 0 && bg_tracker_) {
-        auto pending = bg_tracker_->drain_pending_events();
+        auto pending = bg_tracker_->drain_pending_events(/*include_auto_turns=*/false);
         if (!pending.empty()) {
             std::string body = BackgroundTracker::format_events_note(pending);
             std::string note = session_tag_.empty()
@@ -2415,7 +2924,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         (void)store_->update_session_title(session_id_, title);
     }
 
-    auto tools = collect_tools();
     std::string sys_prompt = build_effective_system_prompt();
     TurnSummary summary;
     int stop_blocks = 0;
@@ -2565,7 +3073,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         CompletionRequest creq = make_base_completion_request();
         creq.system_prompt = sys_prompt;
         creq.messages = messages_;
-        creq.tools = tools;
+        creq.tools = collect_tools();
         creq.should_cancel = cbs.should_cancel;
 
         Message assistant_msg;
@@ -2958,9 +3466,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             ++idx;
         }
 
-        // Inject any reactive local background completions/watcher triggers between tool turns.
+        // Inject any reactive passive local background completions/watcher triggers between tool turns
+        // (never consume WakeTurn auto-turn events here).
         if (cfg_.subagent_depth == 0 && bg_tracker_ && !tool_msg.tool_results.empty()) {
-            auto pending = bg_tracker_->drain_pending_events();
+            auto pending = bg_tracker_->drain_pending_events(/*include_auto_turns=*/false);
             if (!pending.empty()) {
                 std::string body = BackgroundTracker::format_events_note(pending);
                 tool_msg.tool_results.back().content +=
@@ -3015,6 +3524,140 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     return Result<TurnSummary>::Err("Reached max_turns (" + std::to_string(cfg_.max_turns) +
                                     ") without final response");
+}
+
+Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
+                                                 BackgroundTracker& tracker,
+                                                 ShellTaskManager* shell_tasks,
+                                                 const WatchLoopOptions& opts,
+                                                 const AgentCallbacks& turn_cbs) {
+    WatchLoopSummary summary;
+    WatchRequest wreq = opts.watch_req;
+    wreq.workspace_dir = wreq.workspace_dir.empty() ? agent.config().workspace_dir : wreq.workspace_dir;
+    wreq.trigger.action = WatchTriggerAction::WakeTurn;
+    int max_auto = std::clamp(opts.max_auto_turns > 0 ? opts.max_auto_turns : wreq.trigger.max_auto_turns,
+                              1, 50);
+    wreq.trigger.max_auto_turns = max_auto;
+    if (trim(wreq.trigger.prompt_template).empty()) {
+        return Result<WatchLoopSummary>::Err("Watch loop requires a non-empty prompt template");
+    }
+
+    if (!opts.shell_cmd.empty()) {
+        if (!shell_tasks) {
+            return Result<WatchLoopSummary>::Err("Shell task manager unavailable for --cmd");
+        }
+        const auto& dt = agent.config().disabled_tools;
+        if (std::find(dt.begin(), dt.end(), "shell") != dt.end()) {
+            return Result<WatchLoopSummary>::Err("Watched command denied: shell tool is disabled by policy");
+        }
+        if (PermissionEngine* perms = agent.permissions()) {
+            PermissionRequest sreq;
+            sreq.tool_name = "shell";
+            sreq.target = opts.shell_cmd;
+            sreq.summary = "Run watched background command";
+            sreq.details = opts.shell_cmd;
+            auto dec = perms->check(sreq);
+            if (!dec.allowed) {
+                return Result<WatchLoopSummary>::Err("Watched command denied by shell permission policy: " +
+                                                     dec.reason);
+            }
+        }
+        auto started = shell_tasks->start_background(
+            opts.shell_cmd, agent.config().workspace_dir, opts.use_sandbox,
+            "watch-cmd", /*notify=*/false, opts.shell_preset);
+        if (!started.ok()) {
+            return Result<WatchLoopSummary>::Err("Failed to start watched command: " + started.error->message);
+        }
+        summary.spawned_task_id = *started.value;
+        wreq.target = summary.spawned_task_id;
+        if (wreq.kind == WatcherKind::None) {
+            wreq.kind = wreq.pattern.empty() ? WatcherKind::ProcessExit : WatcherKind::OutputRegex;
+        }
+    }
+
+    // Keep auto-turns from being consumed passively inside AgentLoop::run_turn().
+    tracker.set_auto_turns_deferred(true);
+    struct DeferGuard {
+        BackgroundTracker& tr;
+        ~DeferGuard() { tr.set_auto_turns_deferred(false); }
+    } defer_guard{tracker};
+
+    auto wid_res = tracker.add_watcher(wreq);
+    if (!wid_res.ok()) {
+        if (!summary.spawned_task_id.empty() && shell_tasks) {
+            (void)shell_tasks->kill_task(summary.spawned_task_id);
+        }
+        return Result<WatchLoopSummary>::Err(wid_res.error->message);
+    }
+    summary.watcher_id = *wid_res.value;
+
+    auto cleanup = [&]() {
+        (void)tracker.cancel_item(summary.watcher_id);
+        if (!summary.spawned_task_id.empty() && shell_tasks) {
+            (void)shell_tasks->kill_task(summary.spawned_task_id);
+        }
+    };
+
+    while (true) {
+        if (opts.should_cancel && opts.should_cancel()) {
+            summary.cancelled = true;
+            break;
+        }
+        BgWaitResult wr = tracker.wait_for({summary.watcher_id}, /*wait_all=*/false, 200,
+                                           opts.should_cancel, /*include_auto_turns=*/true);
+        if (wr.cancelled) {
+            summary.cancelled = true;
+            break;
+        }
+        for (const auto& ev : wr.events) {
+            if (!ev.auto_turn || ev.trigger_watcher_id != summary.watcher_id) {
+                continue;
+            }
+            if (opts.on_trigger_start) opts.on_trigger_start(ev);
+            AgentCallbacks cbs = turn_cbs;
+            if (!cbs.should_cancel && opts.should_cancel) {
+                cbs.should_cancel = opts.should_cancel;
+            }
+            Result<TurnSummary> tres = Result<TurnSummary>::Err("turn not executed");
+            {
+                struct FileTurnPauseGuard {
+                    BackgroundTracker& tr;
+                    const std::string& wid;
+                    bool active;
+                    explicit FileTurnPauseGuard(BackgroundTracker& t, const std::string& id, bool act)
+                        : tr(t), wid(id), active(act) {
+                        if (active) (void)tr.set_watcher_paused(wid, true);
+                    }
+                    ~FileTurnPauseGuard() {
+                        if (active) (void)tr.rebaseline_file_watcher(wid);
+                    }
+                } pause_guard(tracker, summary.watcher_id, wreq.kind == WatcherKind::FileChange);
+                tres = agent.run_turn(ev.auto_turn_prompt, cbs);
+            }
+            ++summary.auto_turns_executed;
+            if (!tres.ok()) ++summary.errors;
+            if (opts.on_trigger_done) opts.on_trigger_done(ev, tres);
+            if (opts.should_cancel && opts.should_cancel()) {
+                summary.cancelled = true;
+                break;
+            }
+            if (summary.auto_turns_executed >= max_auto) {
+                break;
+            }
+        }
+        if (summary.cancelled || summary.auto_turns_executed >= max_auto) {
+            break;
+        }
+        auto snap = tracker.get_snapshot(summary.watcher_id);
+        if (!snap.ok()) break;
+        if (bg_state_is_terminal(snap.value->state) &&
+            !tracker.has_pending_events_or_hooks_for(summary.watcher_id)) {
+            break;
+        }
+    }
+
+    cleanup();
+    return Result<WatchLoopSummary>::Ok(std::move(summary));
 }
 
 }  // namespace proteus

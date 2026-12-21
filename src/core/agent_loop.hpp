@@ -4,6 +4,7 @@
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
+#include "js/promoted_tools.hpp"
 #include "llm/provider.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
@@ -129,9 +130,12 @@ public:
     void close_session();
 
     const AgentConfig& config() const { return cfg_; }
+    PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
     const std::vector<OverlayFile>& loaded_instructions() const { return loaded_instructions_; }
+    const PromotedToolRegistry& promoted_tools() const { return promoted_tools_; }
+    PromotedToolRegistry& promoted_tools() { return promoted_tools_; }
     BackgroundTracker* bg_tracker() const { return bg_tracker_; }
     std::vector<PlanStep> steps() const;
     void set_steps(std::vector<PlanStep> steps);
@@ -182,6 +186,14 @@ public:
 private:
     CompletionRequest make_base_completion_request() const;
     std::vector<ToolSpec> collect_tools() const;
+    std::set<std::string> reserved_tool_names() const;
+    Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
+                                                  const std::string& session_id,
+                                                  const std::string& parent_call_id);
+    Status delete_promoted_tool_governed(const std::string& name,
+                                         const std::string& scope_str,
+                                         const std::string& session_id,
+                                         const std::string& parent_call_id);
     std::string build_effective_system_prompt() const;
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);
@@ -219,6 +231,7 @@ private:
     std::function<void(const std::vector<PlanStep>&)> active_steps_cb_;
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;
+    PromotedToolRegistry promoted_tools_;
     int total_requests_ = 0;
     int turns_since_last_fold_ = 0;
     int64_t last_request_sec_ = 0;
@@ -228,5 +241,32 @@ private:
     int64_t last_context_tokens_ = 0;
     int64_t next_prune_at_tokens_ = 0;
 };
+
+struct WatchLoopOptions {
+    WatchRequest watch_req;
+    std::string shell_cmd;          // optional --cmd "<cmd>" to spawn & watch
+    std::string shell_preset;
+    bool use_sandbox = false;
+    int max_auto_turns = 5;
+    std::function<bool()> should_cancel;
+    std::function<void(const BgEvent&)> on_trigger_start;
+    std::function<void(const BgEvent&, const Result<TurnSummary>&)> on_trigger_done;
+};
+
+struct WatchLoopSummary {
+    int auto_turns_executed = 0;
+    int errors = 0;
+    bool cancelled = false;
+    std::string watcher_id;
+    std::string spawned_task_id;
+};
+
+// Daemonless foreground reactive loop backing `proteus watch` (and unit tests).
+// Runs sequentially without nested run_turn() recursion; rebaselines file watchers after each turn.
+Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
+                                                 BackgroundTracker& tracker,
+                                                 ShellTaskManager* shell_tasks,
+                                                 const WatchLoopOptions& opts,
+                                                 const AgentCallbacks& turn_cbs);
 
 }  // namespace proteus

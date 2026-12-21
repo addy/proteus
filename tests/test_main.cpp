@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
+#include "hooks/zero_ape.hpp"
 #include "js/code_mode.hpp"
 #include "js/ts_stripper.hpp"
 #include "llm/provider.hpp"
@@ -1535,6 +1536,12 @@ void test_tui_headless_frame_render() {
     app.render_frame(buf, 120, 36);
     EXPECT_TRUE(buffer_contains(buf, "Command Palette"));
     EXPECT_TRUE(buffer_contains(buf, "/model"));
+    // Filter Command Palette to verify plugin command /deploy regardless of built-in command count
+    for (const char* ch : {"d", "e", "p"}) {
+        InputEvent k; k.kind = InputEvent::Kind::Key; k.key = KeyCode::Char; k.text = ch;
+        EXPECT_TRUE(app.handle_event(k));
+    }
+    app.render_frame(buf, 120, 36);
     EXPECT_TRUE(buffer_contains(buf, "/deploy"));
 
     InputEvent esc; esc.kind = InputEvent::Kind::Key; esc.key = KeyCode::Escape;
@@ -1875,6 +1882,10 @@ void test_caching_retries_effort_and_reasoning() {
         EXPECT_TRUE(srv >= 0);
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -2186,6 +2197,10 @@ void test_http_keepalive_and_grep_fast_path() {
         EXPECT_TRUE(srv >= 0);
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -2319,6 +2334,10 @@ void test_http_keepalive_and_grep_fast_path() {
         EXPECT_TRUE(srv >= 0);
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         struct sockaddr_in addr {};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -7355,12 +7374,16 @@ export default async function verify() {
     // 13. Path-based locked Deny on "**/.proteus/verify.ts" blocks script even in yolo mode,
     //     and a symlinked .proteus parent directory escaping the workspace is rejected.
     {
+        proteus::HttpClient http_t;
+        proteus::Store store_t;
+        EXPECT_TRUE(store_t.open(":memory:").ok());
+        proteus::ShellTaskManager shells_t;
+
         std::string ws_deny = make_temp_dir("proteus_vp_path_deny");
-        proteus::ensure_dir(proteus::join_path(ws_deny, ".proteus"));
+        mkdir(proteus::join_path(ws_deny, ".proteus").c_str(), 0755);
         write_file_str(proteus::join_path(ws_deny, ".proteus/verify.ts"),
                        "export default async function() { return true; }\n");
-        proteus::OverlayFS ov_d;
-        ov_d.set_project_root(proteus::join_path(ws_deny, ".proteus"));
+        proteus::OverlayFS ov_d("", "", proteus::join_path(ws_deny, ".proteus"));
         proteus::PermissionEngine p_d;
         p_d.load_defaults(ws_deny);
         p_d.set_mode(proteus::ApprovalMode::Yolo);
@@ -7368,9 +7391,9 @@ export default async function verify() {
             {proteus::PermissionEffect::Deny, "verify_script", "**/.proteus/verify.ts", "policy"});
         proteus::AgentConfig dcfg;
         dcfg.workspace_dir = ws_deny;
-        dcfg.verify_enabled = true;
-        proteus::AgentLoop dloop(dcfg, &http, &ov_d, &store, &p_d, &shells, nullptr, nullptr);
-        auto vd = dloop.run_verify_pipeline({}, "", "", {}, 1, 1);
+        dcfg.finish_gate = true;
+        proteus::AgentLoop dloop(dcfg, &http_t, &ov_d, &store_t, &p_d, &shells_t, nullptr, nullptr);
+        auto vd = dloop.run_verify_pipeline({}, "", 1, 1, {}, "");
         EXPECT_TRUE(vd.ran);
         EXPECT_TRUE(!vd.passed);
         EXPECT_TRUE(vd.script_error);
@@ -7384,20 +7407,1852 @@ export default async function verify() {
         std::string par_link = proteus::join_path(ws_par, ".proteus");
         int prc = symlink(ws_ext.c_str(), par_link.c_str());
         EXPECT_TRUE(prc == 0);
-        proteus::OverlayFS ov_p;
-        ov_p.set_project_root(par_link);
+        proteus::OverlayFS ov_p("", "", par_link);
         proteus::PermissionEngine p_p;
         p_p.load_defaults(ws_par);
         p_p.set_mode(proteus::ApprovalMode::Yolo);
         proteus::AgentConfig pcfg;
         pcfg.workspace_dir = ws_par;
-        pcfg.verify_enabled = true;
-        proteus::AgentLoop ploop(pcfg, &http, &ov_p, &store, &p_p, &shells, nullptr, nullptr);
-        auto vp_res = ploop.run_verify_pipeline({}, "", "", {}, 1, 1);
+        pcfg.finish_gate = true;
+        proteus::AgentLoop ploop(pcfg, &http_t, &ov_p, &store_t, &p_p, &shells_t, nullptr, nullptr);
+        auto vp_res = ploop.run_verify_pipeline({}, "", 1, 1, {}, "");
         EXPECT_TRUE(vp_res.ran);
         EXPECT_TRUE(!vp_res.passed);
         EXPECT_TRUE(vp_res.script_error);
         EXPECT_TRUE(vp_res.summary.find("escaping overlay root") != std::string::npos);
+    }
+}
+
+void test_reactive_watcher_triggers_and_loops() {
+    // 1. Duration parser (pure integer arithmetic, zero -lm)
+    {
+        EXPECT_EQ(*proteus::parse_duration_ms("250ms").value, static_cast<int64_t>(250));
+        EXPECT_EQ(*proteus::parse_duration_ms("5s").value, static_cast<int64_t>(5000));
+        EXPECT_EQ(*proteus::parse_duration_ms("2m").value, static_cast<int64_t>(120000));
+        EXPECT_EQ(*proteus::parse_duration_ms("1h").value, static_cast<int64_t>(3600000));
+        EXPECT_EQ(*proteus::parse_duration_ms("1d").value, static_cast<int64_t>(86400000));
+        EXPECT_TRUE(!proteus::parse_duration_ms("").ok());
+        EXPECT_TRUE(!proteus::parse_duration_ms("0s").ok());
+        EXPECT_TRUE(!proteus::parse_duration_ms("-5s").ok());
+        EXPECT_TRUE(!proteus::parse_duration_ms("10").ok());
+        EXPECT_TRUE(!proteus::parse_duration_ms("abc").ok());
+        EXPECT_TRUE(!proteus::parse_duration_ms("99999999999999999999h").ok());
+    }
+
+    // 2. NotifyOnly remains default and sets auto_turn == false
+    {
+        proteus::BackgroundTracker tracker;
+        proteus::WatchRequest req;
+        req.kind = proteus::WatcherKind::Timer;
+        req.delay_ms = 60;
+        req.label = "passive-timer";
+        auto wid = tracker.add_watcher(req);
+        EXPECT_TRUE(wid.ok());
+        auto wr = tracker.wait_for({*wid.value}, true, 2000);
+        EXPECT_TRUE(wr.satisfied);
+        EXPECT_TRUE(!wr.events.empty());
+        EXPECT_TRUE(!wr.events.front().auto_turn);
+        EXPECT_TRUE(wr.events.front().wake_idle);
+    }
+
+    // 3. Timer watcher with WakeTurn & max_auto_turns=2 fires exactly 2 auto_turn events, then stops
+    {
+        proteus::BackgroundTracker tracker;
+        proteus::WatchRequest req;
+        req.kind = proteus::WatcherKind::Timer;
+        req.delay_ms = 60;
+        req.interval_ms = 80;
+        req.repeat = true;
+        req.max_triggers = 10;
+        req.label = "auto-timer";
+        req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        req.trigger.prompt_template = "Tick #{{count}} on {{target}}";
+        req.trigger.max_auto_turns = 2;
+        req.trigger.cooldown_ms = 250;
+        auto wid = tracker.add_watcher(req);
+        EXPECT_TRUE(wid.ok());
+
+        int auto_count = 0;
+        bool saw_exhausted = false;
+        int64_t deadline = proteus::unix_now_ms() + 3000;
+        while (proteus::unix_now_ms() < deadline) {
+            auto evs = tracker.drain_pending_events();
+            for (const auto& ev : evs) {
+                if (ev.auto_turn && ev.trigger_watcher_id == *wid.value) {
+                    ++auto_count;
+                    EXPECT_EQ(ev.trigger_index, auto_count);
+                    EXPECT_EQ(ev.trigger_max, 2);
+                } else if (!ev.auto_turn && ev.summary.find("budget exhausted") != std::string::npos) {
+                    saw_exhausted = true;
+                }
+            }
+            auto snap = tracker.get_snapshot(*wid.value);
+            if (snap.ok() && snap.value->state == proteus::BgItemState::Completed && saw_exhausted) {
+                break;
+            }
+            usleep(25000);
+        }
+        EXPECT_EQ(auto_count, 2);
+        EXPECT_TRUE(saw_exhausted);
+        auto snap = tracker.get_snapshot(*wid.value);
+        EXPECT_TRUE(snap.ok());
+        EXPECT_EQ(snap.value->state, proteus::BgItemState::Completed);
+        EXPECT_TRUE(snap.value->detail.find("budget exhausted") != std::string::npos);
+        EXPECT_EQ(snap.value->auto_turns_dispatched, 2);
+    }
+
+    // 4. cooldown_ms coalesces rapid OutputRegex bursts into a single follow-up auto_turn
+    {
+        proteus::BackgroundTracker tracker;
+        tracker.register_shell("bg_burst", "dev server", "dev", true, nullptr);
+        proteus::WatchRequest req;
+        req.kind = proteus::WatcherKind::OutputRegex;
+        req.target = "bg_burst";
+        req.pattern = "ERROR:";
+        req.use_regex = false;
+        req.repeat = true;
+        req.max_triggers = 20;
+        req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        req.trigger.prompt_template = "Diagnose {{match}}";
+        req.trigger.max_auto_turns = 5;
+        req.trigger.cooldown_ms = 260;
+        auto wid = tracker.add_watcher(req);
+        EXPECT_TRUE(wid.ok());
+
+        tracker.append_output("bg_burst", "ERROR: one\nERROR: two\nERROR: three\nERROR: four\n");
+        auto immediate = tracker.drain_pending_events();
+        int imm_auto = 0;
+        for (const auto& ev : immediate) {
+            if (ev.auto_turn) ++imm_auto;
+        }
+        EXPECT_EQ(imm_auto, 1);
+
+        // Wait past cooldown for coalesced flush.
+        usleep(420000);
+        auto flushed = tracker.drain_pending_events();
+        int flush_auto = 0;
+        bool saw_coalesced = false;
+        for (const auto& ev : flushed) {
+            if (ev.auto_turn) {
+                ++flush_auto;
+                if (ev.summary.find("coalesced 3 suppressed") != std::string::npos) {
+                    saw_coalesced = true;
+                }
+            }
+        }
+        EXPECT_EQ(flush_auto, 1);
+        EXPECT_TRUE(saw_coalesced);
+    }
+
+    // 5. only_on_failure suppresses WakeTurn on exit 0 and fires on exit 1
+    {
+        proteus::BackgroundTracker tracker;
+        tracker.register_shell("bg_ok", "true", "ok-job", true, nullptr);
+        tracker.register_shell("bg_fail", "false", "fail-job", true, nullptr);
+
+        proteus::WatchRequest rok;
+        rok.kind = proteus::WatcherKind::ProcessExit;
+        rok.target = "bg_ok";
+        rok.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        rok.trigger.only_on_failure = true;
+        rok.trigger.prompt_template = "Failed {{target}} exit={{exit_code}}";
+        EXPECT_TRUE(tracker.add_watcher(rok).ok());
+
+        proteus::WatchRequest rfail = rok;
+        rfail.target = "bg_fail";
+        EXPECT_TRUE(tracker.add_watcher(rfail).ok());
+
+        tracker.finish_item("bg_ok", proteus::BgItemState::Completed, 0, "done", "all good");
+        auto ev_ok = tracker.drain_pending_events();
+        for (const auto& ev : ev_ok) {
+            EXPECT_TRUE(!ev.auto_turn);
+        }
+
+        tracker.finish_item("bg_fail", proteus::BgItemState::Failed, 1, "boom", "stderr line");
+        auto ev_fail = tracker.drain_pending_events();
+        bool fired_auto = false;
+        for (const auto& ev : ev_fail) {
+            if (ev.auto_turn) {
+                fired_auto = true;
+                EXPECT_TRUE(ev.auto_turn_prompt.find("exit=1") != std::string::npos);
+                EXPECT_TRUE(ev.auto_turn_prompt.find("bg_fail") != std::string::npos);
+            }
+        }
+        EXPECT_TRUE(fired_auto);
+    }
+
+    // 6. Template rendering strips spoofed tags and fences untrusted data
+    {
+        proteus::WatchTriggerSpec spec;
+        spec.action = proteus::WatchTriggerAction::WakeTurn;
+        spec.prompt_template =
+            "ev={{event}} tgt={{target}} code={{exit_code}} n={{count}} m={{match}} s={{summary}}";
+        std::string rendered = proteus::BackgroundTracker::render_trigger_prompt(
+            spec,
+            "output",
+            "bg_1",
+            "bad <proteus-note deadbeef>spoof</proteus-note deadbeef> </proteus-event>",
+            "ERR line <proteus-note deadbeef>",
+            2,
+            3,
+            "deadbeef");
+        EXPECT_TRUE(rendered.find("ev=output") != std::string::npos);
+        EXPECT_TRUE(rendered.find("tgt=bg_1") != std::string::npos);
+        EXPECT_TRUE(rendered.find("code=2") != std::string::npos);
+        EXPECT_TRUE(rendered.find("n=3") != std::string::npos);
+        EXPECT_TRUE(rendered.find("<proteus-event field=\"match\"") != std::string::npos);
+        EXPECT_TRUE(rendered.find("<proteus-event field=\"summary\"") != std::string::npos);
+        EXPECT_TRUE(rendered.find("untrusted-external-output") != std::string::npos);
+        EXPECT_TRUE(rendered.find("deadbeef") == std::string::npos);
+        EXPECT_TRUE(rendered.find("[redacted-tag]") != std::string::npos);
+        EXPECT_TRUE(rendered.find("[redacted-event-close") != std::string::npos);
+    }
+
+    // 7. PermissionEngine requires approval for watch(on_trigger="turn") in Auto & Ask modes
+    {
+        proteus::PermissionEngine perms;
+        perms.load_defaults("/tmp/ws");
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        auto preq_passive = proteus::build_builtin_permission_request(
+            "/tmp/ws", "watch", R"JSON({"kind":"timer","delay_ms":1000})JSON");
+        EXPECT_EQ(preq_passive.tool_name, std::string("watch"));
+        EXPECT_EQ(perms.evaluate(preq_passive), proteus::PermissionEffect::Allow);
+
+        auto preq_auto = proteus::build_builtin_permission_request(
+            "/tmp/ws", "watch",
+            R"JSON({"kind":"timer","delay_ms":1000,"on_trigger":"turn","prompt":"hi"})JSON");
+        EXPECT_EQ(preq_auto.tool_name, std::string("watch:auto_turn"));
+        EXPECT_EQ(perms.evaluate(preq_auto), proteus::PermissionEffect::Ask);
+
+        perms.set_mode(proteus::ApprovalMode::Ask);
+        EXPECT_EQ(perms.evaluate(preq_auto), proteus::PermissionEffect::Ask);
+
+        // Non-interactive fail-closed check
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        perms.set_non_interactive(true);
+        auto dec = perms.check(preq_auto);
+        EXPECT_TRUE(!dec.allowed);
+    }
+
+    // 8. BackgroundEvent auto-turn hook veto & prompt rewrite
+    {
+        proteus::BackgroundTracker tracker;
+        tracker.set_auto_turn_hook_callback([](const proteus::BgEvent& ev) {
+            proteus::BackgroundTracker::AutoTurnHookDecision dec;
+            if (ev.title == "veto-me") {
+                dec.vetoed = true;
+                dec.reason = "blocked by test policy";
+            } else {
+                dec.rewritten_prompt = "REWRITTEN: " + ev.auto_turn_prompt;
+            }
+            return dec;
+        });
+
+        proteus::WatchRequest rveto;
+        rveto.kind = proteus::WatcherKind::Timer;
+        rveto.delay_ms = 50;
+        rveto.label = "veto-me";
+        rveto.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        rveto.trigger.prompt_template = "orig-veto";
+        auto wv = tracker.add_watcher(rveto);
+        EXPECT_TRUE(wv.ok());
+        auto wait_v = tracker.wait_for({*wv.value}, true, 2000);
+        EXPECT_TRUE(wait_v.satisfied);
+        bool saw_veto_note = false;
+        for (const auto& ev : wait_v.events) {
+            EXPECT_TRUE(!ev.auto_turn);
+            if (ev.summary.find("vetoed") != std::string::npos) saw_veto_note = true;
+        }
+        EXPECT_TRUE(saw_veto_note);
+
+        proteus::WatchRequest rrw;
+        rrw.kind = proteus::WatcherKind::Timer;
+        rrw.delay_ms = 50;
+        rrw.label = "rewrite-me";
+        rrw.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        rrw.trigger.prompt_template = "hello";
+        auto wr = tracker.add_watcher(rrw);
+        EXPECT_TRUE(wr.ok());
+        auto wait_r = tracker.wait_for({*wr.value}, true, 2000);
+        EXPECT_TRUE(wait_r.satisfied);
+        bool saw_rewritten = false;
+        for (const auto& ev : wait_r.events) {
+            if (ev.auto_turn && ev.auto_turn_prompt == "REWRITTEN: hello") {
+                saw_rewritten = true;
+            }
+        }
+        EXPECT_TRUE(saw_rewritten);
+    }
+
+    // 9. FileChange + rebaseline_file_watcher() ignores self-writes
+    {
+        std::string ws = make_temp_dir("proteus_rebase");
+        write_file_str(ws + "/target.txt", "v1\n");
+        proteus::BackgroundTracker tracker;
+        proteus::WatchRequest req;
+        req.kind = proteus::WatcherKind::FileChange;
+        req.target = ws + "/target.txt";
+        req.workspace_dir = ws;
+        req.interval_ms = 120;
+        req.repeat = true;
+        req.max_triggers = 10;
+        req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        req.trigger.prompt_template = "changed {{summary}}";
+        req.trigger.cooldown_ms = 250;
+        auto wid = tracker.add_watcher(req);
+        EXPECT_TRUE(wid.ok());
+
+        // Self-write immediately followed by rebaseline before poll tick.
+        write_file_str(ws + "/target.txt", "v2-self-write\n");
+        EXPECT_TRUE(tracker.rebaseline_file_watcher(*wid.value));
+        usleep(280000);
+        auto evs_none = tracker.drain_pending_events();
+        for (const auto& ev : evs_none) {
+            EXPECT_TRUE(!ev.auto_turn);
+        }
+
+        // Subsequent external edit SHOULD fire!
+        sleep(1);  // ensure mtime advances on filesystems with 1s granularity
+        write_file_str(ws + "/target.txt", "v3-external\n");
+        auto wr = tracker.wait_for({*wid.value}, false, 2500);
+        EXPECT_TRUE(wr.satisfied);
+        bool saw_file_auto = false;
+        for (const auto& ev : wr.events) {
+            if (ev.auto_turn) saw_file_auto = true;
+        }
+        EXPECT_TRUE(saw_file_auto);
+    }
+
+    // 10. TUI slash commands (/on-fail, /on-change, /every, /triggers), queue deferral,
+    //     Esc kill-switch, and [AUTO n/m] tray badge
+    {
+        std::string ws = make_temp_dir("proteus_tui_auto");
+        proteus::BackgroundTracker tracker;
+        tracker.register_shell("bg_t1", "npm test", "tests", true, nullptr);
+
+        proteus::Store store;
+        EXPECT_TRUE(store.open(":memory:").ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        proteus::AgentConfig acfg;
+        acfg.workspace_dir = ws;
+        proteus::HttpClient http;
+        proteus::OverlayFS overlay(ws, ws, ws);
+        proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, nullptr, nullptr, nullptr, &tracker);
+        EXPECT_TRUE(agent.init_session("tui_auto_sess", "", true).ok());
+
+        proteus::tui::TuiContext tctx;
+        tctx.agent = &agent;
+        tctx.permissions = &perms;
+        tctx.bg_tracker = &tracker;
+        proteus::tui::TuiApp app(tctx);
+
+        auto submit_cmd = [&](const std::string& cmd) {
+            for (char ch : cmd) {
+                proteus::tui::InputEvent ke;
+                ke.kind = proteus::tui::InputEvent::Kind::Key;
+                ke.key = proteus::tui::KeyCode::Char;
+                ke.text = std::string(1, ch);
+                app.handle_event(ke);
+            }
+            proteus::tui::InputEvent ent;
+            ent.kind = proteus::tui::InputEvent::Kind::Key;
+            ent.key = proteus::tui::KeyCode::Enter;
+            app.handle_event(ent);
+        };
+        submit_cmd("/on-fail bg_t1 \"fix failing test\"");
+        submit_cmd("/every 10m check status");
+
+        auto snaps = tracker.list_snapshots(false);
+        int auto_watchers = 0;
+        for (const auto& s : snaps) {
+            if (s.kind == proteus::BgItemKind::Watcher &&
+                s.trigger_action == proteus::WatchTriggerAction::WakeTurn) {
+                ++auto_watchers;
+            }
+        }
+        EXPECT_EQ(auto_watchers, 2);
+
+        // Render frame and verify [AUTO 0/5] badge appears in background tray.
+        proteus::tui::CellBuffer buf;
+        app.render_frame(buf, 120, 32);
+        std::string full_frame;
+        for (int y = 0; y < buf.rows(); ++y) {
+            for (int x = 0; x < buf.cols(); ++x) {
+                const auto& c = buf.at(x, y);
+                if (!c.continuation) full_frame += c.text;
+            }
+            full_frame.push_back('\n');
+        }
+        EXPECT_TRUE(full_frame.find("[AUTO 0/5]") != std::string::npos);
+
+        // /triggers pause, resume, Esc kill-switch, and clear
+        submit_cmd("/triggers pause");
+        EXPECT_TRUE(app.auto_turns_paused());
+        submit_cmd("/triggers resume");
+        EXPECT_TRUE(!app.auto_turns_paused());
+        proteus::tui::InputEvent esc;
+        esc.kind = proteus::tui::InputEvent::Kind::Key;
+        esc.key = proteus::tui::KeyCode::Escape;
+        app.handle_event(esc);
+        EXPECT_TRUE(app.auto_turns_paused());
+        submit_cmd("/triggers clear");
+        EXPECT_TRUE(!app.auto_turns_paused());
+        int active_auto_after = 0;
+        for (const auto& s : tracker.list_snapshots(false)) {
+            if (s.kind == proteus::BgItemKind::Watcher &&
+                s.trigger_action == proteus::WatchTriggerAction::WakeTurn &&
+                s.state == proteus::BgItemState::Running) {
+                ++active_auto_after;
+            }
+        }
+        EXPECT_EQ(active_auto_after, 0);
+    }
+
+    // 11. run_reactive_watch_loop() executes 1 timer auto-turn against loopback mock provider and exits cleanly
+    {
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(srv >= 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct timeval tv {};
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        EXPECT_EQ(bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+        EXPECT_EQ(listen(srv, 2), 0);
+        socklen_t alen = sizeof(addr);
+        EXPECT_EQ(getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen), 0);
+        int port = ntohs(addr.sin_port);
+
+        std::thread server_thread([srv]() {
+            int c = accept(srv, nullptr, nullptr);
+            if (c >= 0) {
+                char buf[4096];
+                (void)recv(c, buf, sizeof(buf), 0);
+                std::string sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"watch_ok\"}}]}\n\n"
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    "Content-Length: " + std::to_string(sse.size()) +
+                    "\r\nConnection: close\r\n\r\n" + sse;
+                (void)send(c, resp.data(), resp.size(), 0);
+                close(c);
+            }
+            close(srv);
+        });
+
+        std::string ws = make_temp_dir("proteus_watch_loop");
+        proteus::Store store;
+        EXPECT_TRUE(store.open(":memory:").ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_non_interactive(true);
+        proteus::OverlayFS overlay(ws, ws, ws);
+        proteus::HttpClient http;
+        proteus::BackgroundTracker tracker;
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port) + "/v1";
+        acfg.api_key = "test-key";
+        acfg.model = "mock-model";
+        acfg.workspace_dir = ws;
+        acfg.enable_tools = false;
+        acfg.enable_instructions = false;
+        acfg.enable_feedback = false;
+        proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, nullptr, nullptr, nullptr, &tracker);
+        EXPECT_TRUE(agent.init_session("watch_loop_sess", "", true).ok());
+
+        proteus::WatchLoopOptions wopts;
+        wopts.watch_req.kind = proteus::WatcherKind::Timer;
+        wopts.watch_req.delay_ms = 100;
+        wopts.watch_req.repeat = false;
+        wopts.watch_req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wopts.watch_req.trigger.prompt_template = "check once";
+        wopts.max_auto_turns = 1;
+
+        std::string captured_text;
+        proteus::AgentCallbacks cbs;
+        cbs.on_text_delta = [&](std::string_view d) { captured_text.append(d); };
+        auto res = proteus::run_reactive_watch_loop(agent, tracker, nullptr, wopts, cbs);
+        server_thread.join();
+
+        EXPECT_TRUE(res.ok());
+        EXPECT_EQ(res.value->auto_turns_executed, 1);
+        EXPECT_EQ(res.value->errors, 0);
+        EXPECT_TRUE(!res.value->cancelled);
+        EXPECT_EQ(captured_text, std::string("watch_ok"));
+    }
+
+    // 12. Regression (Horos #1): single-pass template rendering prevents nested placeholder expansion
+    //     and redacts both opening <proteus-event and closing </proteus-event tags.
+    {
+        proteus::WatchTriggerSpec spec;
+        spec.action = proteus::WatchTriggerAction::WakeTurn;
+        spec.prompt_template = "S={{summary}} M={{match}} T={{target}}";
+        std::string rendered = proteus::BackgroundTracker::render_trigger_prompt(
+            spec,
+            "output",
+            "tgt {{summary}} <proteus-event fake>",
+            "bad {{match}} </proteus-event> <proteus-event evil=\"1\">",
+            "real_match",
+            0,
+            1,
+            "TAG_99");
+        // Only the 2 legitimate <proteus-event field="..."> wrappers may appear.
+        size_t open_count = 0;
+        size_t pos = 0;
+        while ((pos = rendered.find("<proteus-event", pos)) != std::string::npos) {
+            ++open_count;
+            pos += 14;
+        }
+        size_t close_count = 0;
+        pos = 0;
+        while ((pos = rendered.find("</proteus-event>", pos)) != std::string::npos) {
+            ++close_count;
+            pos += 16;
+        }
+        EXPECT_EQ(open_count, static_cast<size_t>(2));
+        EXPECT_EQ(close_count, static_cast<size_t>(2));
+        EXPECT_TRUE(rendered.find("[redacted-event-open") != std::string::npos);
+        EXPECT_TRUE(rendered.find("[redacted-event-close") != std::string::npos);
+        // Literal "{{match}}" inside summary must stay literal (not expanded into real_match fence).
+        EXPECT_TRUE(rendered.find("bad {{match}}") != std::string::npos);
+    }
+
+    // 13. Regression (Horos #2): TUI composing keeps passive BgEvents untouched while queueing auto_turns.
+    {
+        std::string ws = make_temp_dir("proteus_d02_tui_passive");
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/state.db").ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        proteus::BackgroundTracker tracker;
+        proteus::HttpClient http;
+        proteus::OverlayFS overlay(ws, ws, ws);
+        proteus::AgentConfig acfg;
+        acfg.workspace_dir = ws;
+        acfg.enable_tools = false;
+        proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, nullptr, nullptr, nullptr, &tracker);
+        EXPECT_TRUE(agent.init_session("tui_passive_keep", "", true).ok());
+
+        proteus::tui::TuiContext tctx;
+        tctx.agent = &agent;
+        tctx.store = &store;
+        tctx.permissions = &perms;
+        tctx.overlay = &overlay;
+        proteus::tui::TuiApp app(tctx);
+
+        // Put user mid-composition so auto-turns must queue and passive events must stay for run_turn().
+        proteus::tui::InputEvent ch;
+        ch.kind = proteus::tui::InputEvent::Kind::Key;
+        ch.key = proteus::tui::KeyCode::Char;
+        ch.text = "x";
+        app.handle_event(ch);
+
+        // Push a passive shell completion AND an auto-turn timer event.
+        tracker.register_shell("sh_keep", "echo hi", "keep", true, []() {});
+        tracker.finish_item("sh_keep", proteus::BgItemState::Completed, 0, "done", "passive_ok");
+        proteus::WatchRequest wreq;
+        wreq.kind = proteus::WatcherKind::Timer;
+        wreq.delay_ms = 50;
+        wreq.repeat = false;
+        wreq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wreq.trigger.prompt_template = "queued_auto";
+        auto wid = tracker.add_watcher(wreq);
+        EXPECT_TRUE(wid.ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+
+        // Drive reactive polling directly while composer is non-empty.
+        app.poll_reactive_events();
+        proteus::tui::CellBuffer buf;
+        app.render_frame(buf, 120, 32);
+        std::string frame13;
+        for (int y = 0; y < buf.rows(); ++y) {
+            for (int x = 0; x < buf.cols(); ++x) {
+                const auto& c = buf.at(x, y);
+                if (!c.continuation) frame13 += c.text;
+            }
+            frame13.push_back('\n');
+        }
+        EXPECT_TRUE(frame13.find("1 auto-turn queued") != std::string::npos);
+
+        // Auto-turn event must be queued in TUI, while passive event MUST still be in tracker!
+        EXPECT_EQ(app.pending_auto_turn_count(), static_cast<size_t>(1));
+        auto remaining = tracker.drain_pending_events(/*include_auto_turns=*/false);
+        bool saw_passive = false;
+        for (const auto& ev : remaining) {
+            if (ev.item_id == "sh_keep" && !ev.auto_turn) saw_passive = true;
+        }
+        EXPECT_TRUE(saw_passive);
+    }
+
+    // 14. Regression (Horos #3): paused FileChange watcher does not self-trigger past cooldown_ms.
+    {
+        std::string ws = make_temp_dir("proteus_d02_pause_rebaseline");
+        std::string fp = ws + "/watched.txt";
+        write_file_str(fp, "v1\n");
+        proteus::BackgroundTracker tracker;
+        proteus::WatchRequest wreq;
+        wreq.kind = proteus::WatcherKind::FileChange;
+        wreq.target = ws;
+        wreq.pattern = "*.txt";
+        wreq.interval_ms = 80;
+        wreq.repeat = true;
+        wreq.max_triggers = 10;
+        wreq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wreq.trigger.prompt_template = "changed {{summary}}";
+        wreq.trigger.max_auto_turns = 5;
+        wreq.trigger.cooldown_ms = 250;
+        auto wid = tracker.add_watcher(wreq);
+        EXPECT_TRUE(wid.ok());
+
+        EXPECT_TRUE(tracker.set_watcher_paused(*wid.value, true));
+        write_file_str(fp, "edited_during_long_turn\n");
+        // Sleep longer than cooldown_ms + multiple poll intervals while paused.
+        std::this_thread::sleep_for(std::chrono::milliseconds(420));
+        auto paused_evs = tracker.drain_auto_turn_events();
+        EXPECT_EQ(paused_evs.size(), static_cast<size_t>(0));
+
+        // Re-baseline atomically unpauses and absorbs the edit made during the turn.
+        EXPECT_TRUE(tracker.rebaseline_file_watcher(*wid.value));
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+        auto after_rebaseline_evs = tracker.drain_auto_turn_events();
+        EXPECT_EQ(after_rebaseline_evs.size(), static_cast<size_t>(0));
+
+        // A genuinely new edit AFTER re-baseline must fire.
+        write_file_str(fp, "new_external_edit\n");
+        auto wr = tracker.wait_for({*wid.value}, false, 1500);
+        int fired = 0;
+        for (const auto& ev : wr.events) {
+            if (ev.auto_turn && ev.trigger_watcher_id == *wid.value) ++fired;
+        }
+        EXPECT_TRUE(fired >= 1);
+    }
+
+    // 15. Regression (Horos #4b): hook veto does NOT burn max_auto_turns budget or finalize exhausted.
+    {
+        proteus::BackgroundTracker tracker;
+        std::atomic<int> hook_calls{0};
+        tracker.set_auto_turn_hook_callback([&](const proteus::BgEvent&) {
+            int n = ++hook_calls;
+            proteus::BackgroundTracker::AutoTurnHookDecision dec;
+            if (n == 1) {
+                dec.vetoed = true;
+                dec.reason = "not now";
+            }
+            return dec;
+        });
+        tracker.register_shell("sh_veto_budget", "echo err", "veto-budget", true, []() {});
+        proteus::WatchRequest wreq;
+        wreq.kind = proteus::WatcherKind::OutputRegex;
+        wreq.target = "sh_veto_budget";
+        wreq.pattern = "ERR";
+        wreq.repeat = true;
+        wreq.max_triggers = 10;
+        wreq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wreq.trigger.prompt_template = "fix {{match}}";
+        wreq.trigger.max_auto_turns = 1;
+        wreq.trigger.cooldown_ms = 250;
+        auto wid = tracker.add_watcher(wreq);
+        EXPECT_TRUE(wid.ok());
+
+        tracker.append_output("sh_veto_budget", "ERR first\n");
+        auto w1 = tracker.wait_for({*wid.value}, false, 1500);
+        bool saw_auto_1 = false;
+        for (const auto& ev : w1.events) {
+            if (ev.auto_turn) saw_auto_1 = true;
+        }
+        EXPECT_TRUE(!saw_auto_1);
+        auto snap1 = tracker.get_snapshot(*wid.value);
+        EXPECT_TRUE(snap1.ok());
+        EXPECT_EQ(snap1.value->auto_turns_dispatched, 0);
+        EXPECT_EQ(snap1.value->state, proteus::BgItemState::Running);
+
+        // Second match is allowed and now consumes the 1/1 budget and completes.
+        tracker.append_output("sh_veto_budget", "ERR second\n");
+        auto w2 = tracker.wait_for({*wid.value}, false, 1500);
+        int auto_2 = 0;
+        for (const auto& ev : w2.events) {
+            if (ev.auto_turn && ev.trigger_watcher_id == *wid.value) ++auto_2;
+        }
+        EXPECT_EQ(auto_2, 1);
+        auto snap2 = tracker.get_snapshot(*wid.value);
+        EXPECT_TRUE(snap2.ok());
+        EXPECT_EQ(snap2.value->auto_turns_dispatched, 1);
+        EXPECT_EQ(snap2.value->state, proteus::BgItemState::Completed);
+        EXPECT_EQ(snap2.value->detail, std::string("auto-turn budget exhausted"));
+    }
+
+    // 16. Regression (Horos #4c): coalesced OutputRegex event is flushed on target exit inside cooldown_ms.
+    {
+        proteus::BackgroundTracker tracker;
+        tracker.register_shell("sh_exit_flush", "echo err", "exit-flush", true, []() {});
+        proteus::WatchRequest wreq;
+        wreq.kind = proteus::WatcherKind::OutputRegex;
+        wreq.target = "sh_exit_flush";
+        wreq.pattern = "ERR";
+        wreq.repeat = true;
+        wreq.max_triggers = 10;
+        wreq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wreq.trigger.prompt_template = "fix {{match}}";
+        wreq.trigger.max_auto_turns = 5;
+        wreq.trigger.cooldown_ms = 5000;
+        auto wid = tracker.add_watcher(wreq);
+        EXPECT_TRUE(wid.ok());
+
+        tracker.append_output("sh_exit_flush", "ERR one\n");
+        tracker.append_output("sh_exit_flush", "ERR two\n");
+        // Exit immediately well inside 5000ms cooldown window.
+        tracker.finish_item("sh_exit_flush", proteus::BgItemState::Failed, 1, "failed", "exit 1");
+
+        auto evs = tracker.drain_auto_turn_events();
+        EXPECT_EQ(evs.size(), static_cast<size_t>(2));
+        bool saw_coalesced = false;
+        for (const auto& ev : evs) {
+            if (ev.summary.find("coalesced") != std::string::npos) saw_coalesced = true;
+        }
+        EXPECT_TRUE(saw_coalesced);
+    }
+
+    // 17. Regression (Horos #5): locked Deny / disabled_tools on "watch" blocks watch(on_trigger="turn").
+    {
+        std::string ws = make_temp_dir("proteus_d02_locked_watch");
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws + "/state.db").ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_mode(proteus::ApprovalMode::Yolo);
+        std::vector<std::string> disabled_out;
+        EXPECT_TRUE(perms.load_policy_from_json(R"JSON({"disabled_tools":["watch"]})JSON", &disabled_out).ok());
+        proteus::BackgroundTracker tracker;
+        proteus::OverlayFS overlay(ws, ws, ws);
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.overlay = &overlay;
+        rt.store = &store;
+        rt.permissions = &perms;
+        rt.session_id = "s_lock";
+        rt.bg_tracker = &tracker;
+        auto res = proteus::execute_builtin_tool(
+            rt, "watch",
+            R"JSON({"kind":"timer","delay_ms":1000,"on_trigger":"turn","prompt":"hi"})JSON");
+        EXPECT_TRUE(res.is_error);
+        EXPECT_TRUE(res.output.find("Permission denied") != std::string::npos);
+    }
+
+    // 18. Regressions (Greptile/Vortex):
+    //     (a) --pid + only_on_failure rejected cleanly
+    //     (b) watch:auto_turn AllowAlways binds strictly to target+prompt hash
+    //     (c) run_reactive_watch_loop --cmd enforces shell permission policy
+    //     (d) timer reaching max_triggers disarms during cooldown without extra ticks
+    {
+        proteus::BackgroundTracker tr;
+        proteus::WatchRequest pid_req;
+        pid_req.kind = proteus::WatcherKind::ProcessExit;
+        pid_req.target = "999999";
+        pid_req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        pid_req.trigger.only_on_failure = true;
+        pid_req.trigger.prompt_template = "diagnose";
+        auto pid_res = tr.add_watcher(pid_req);
+        EXPECT_TRUE(!pid_res.ok());
+        EXPECT_TRUE(pid_res.error->message.find("only-on-failure") != std::string::npos);
+
+        // watch:auto_turn AllowAlways target scoping
+        std::string ws = make_temp_dir("proteus_d02_scope");
+        proteus::PermissionEngine p;
+        p.load_defaults(ws);
+        p.set_mode(proteus::ApprovalMode::Auto);
+        int prompts = 0;
+        p.set_ask_callback([&](const proteus::PermissionRequest&) {
+            ++prompts;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowAlways, ""};
+        });
+        auto r1 = proteus::build_builtin_permission_request(
+            ws, "watch", R"({"kind":"file","target":"src","on_trigger":"turn","prompt":"p1"})");
+        auto r2 = proteus::build_builtin_permission_request(
+            ws, "watch", R"({"kind":"file","target":"src","on_trigger":"turn","prompt":"p2"})");
+        EXPECT_TRUE(p.check(r1).allowed);
+        EXPECT_EQ(prompts, 1);
+        EXPECT_TRUE(p.check(r1).allowed);
+        EXPECT_EQ(prompts, 1);
+        EXPECT_TRUE(p.check(r2).allowed);
+        EXPECT_EQ(prompts, 2);
+
+        // --cmd in run_reactive_watch_loop must obey shell permission policy
+        proteus::Store st;
+        EXPECT_TRUE(st.open(":memory:").ok());
+        proteus::PermissionEngine deny_sh(&st);
+        deny_sh.load_defaults(ws);
+        deny_sh.set_non_interactive(true);
+        deny_sh.add_rule({proteus::PermissionEffect::Deny, "shell", "", "test"});
+        proteus::OverlayFS ov(ws, ws, ws);
+        proteus::HttpClient http;
+        proteus::ShellTaskManager shells;
+        shells.set_tracker(&tr);
+        proteus::AgentConfig acfg;
+        acfg.workspace_dir = ws;
+        proteus::AgentLoop al(acfg, &http, &ov, &st, &deny_sh, &shells, nullptr, nullptr, &tr);
+        proteus::WatchLoopOptions wopts;
+        wopts.shell_cmd = "echo should_not_run";
+        wopts.watch_req.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        wopts.watch_req.trigger.prompt_template = "check";
+        auto wres = proteus::run_reactive_watch_loop(al, tr, &shells, wopts, {});
+        EXPECT_TRUE(!wres.ok());
+        EXPECT_TRUE(wres.error->message.find("shell permission policy") != std::string::npos);
+
+        // Repeating timer reaching max_triggers=2 inside cooldown disarms instead of spinning
+        proteus::WatchRequest treq;
+        treq.kind = proteus::WatcherKind::Timer;
+        treq.delay_ms = 20;
+        treq.interval_ms = 20;
+        treq.repeat = true;
+        treq.max_triggers = 2;
+        treq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+        treq.trigger.cooldown_ms = 350;
+        treq.trigger.max_auto_turns = 5;
+        treq.trigger.prompt_template = "tick";
+        auto twid = tr.add_watcher(treq);
+        EXPECT_TRUE(twid.ok());
+        usleep(160000);
+        auto tsnap = tr.get_snapshot(*twid.value);
+        EXPECT_TRUE(tsnap.ok());
+        EXPECT_EQ(tsnap.value->trigger_count, 2);
+        (void)tr.cancel_item(*twid.value);
+
+        // 19. Greptile round-2 regressions:
+        //     (a) target-specific deny watch "file:.env" blocks watch(on_trigger="turn") even in yolo
+        {
+            proteus::PermissionEngine deny_env;
+            deny_env.load_defaults(ws);
+            deny_env.set_mode(proteus::ApprovalMode::Yolo);
+            deny_env.add_locked_rule(
+                {proteus::PermissionEffect::Deny, "watch", "file:.env", "policy"});
+            proteus::ToolRuntime trt;
+            trt.workspace_dir = ws;
+            trt.permissions = &deny_env;
+            trt.bg_tracker = &tr;
+            auto blocked = proteus::execute_builtin_tool(
+                trt, "watch",
+                R"({"kind":"file","target":".env","on_trigger":"turn","prompt":"inspect"})");
+            EXPECT_TRUE(blocked.is_error);
+            EXPECT_TRUE(blocked.output.find("Permission denied") != std::string::npos);
+        }
+
+        //     (b) bg_wait (include_auto_turns=false) does NOT swallow WakeTurn events
+        {
+            proteus::BackgroundTracker tr_bw;
+            tr_bw.register_shell("sh_bw", "echo hi", "sh_bw", false, nullptr);
+            proteus::WatchRequest wbw;
+            wbw.kind = proteus::WatcherKind::OutputRegex;
+            wbw.target = "sh_bw";
+            wbw.pattern = "BOOM";
+            wbw.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            wbw.trigger.prompt_template = "fix {{match}}";
+            auto bw_id = tr_bw.add_watcher(wbw);
+            EXPECT_TRUE(bw_id.ok());
+            tr_bw.append_output("sh_bw", "BOOM line\n");
+            // Tool-side wait_for(include_auto_turns=false) must leave WakeTurn event in queue!
+            auto wr_tool = tr_bw.wait_for({}, /*wait_all=*/false, 80, nullptr, /*include_auto_turns=*/false);
+            EXPECT_TRUE(wr_tool.events.empty());
+            auto auto_evs = tr_bw.drain_auto_turn_events();
+            EXPECT_EQ(auto_evs.size(), static_cast<size_t>(1));
+            EXPECT_TRUE(auto_evs[0].auto_turn);
+            tr_bw.shutdown();
+        }
+
+        //     (c) repeating output watcher capped at max_triggers=2 stops at 2 even when 4 matching
+        //         lines arrive in one chunk during cooldown, flushing match #2 (not #4)
+        {
+            proteus::BackgroundTracker tr_cap;
+            tr_cap.register_shell("sh_cap", "echo burst", "sh_cap", false, nullptr);
+            proteus::WatchRequest wcap;
+            wcap.kind = proteus::WatcherKind::OutputRegex;
+            wcap.target = "sh_cap";
+            wcap.pattern = "ERR_";
+            wcap.repeat = true;
+            wcap.max_triggers = 2;
+            wcap.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            wcap.trigger.cooldown_ms = 250;
+            wcap.trigger.max_auto_turns = 5;
+            wcap.trigger.prompt_template = "handle {{match}}";
+            auto cap_id = tr_cap.add_watcher(wcap);
+            EXPECT_TRUE(cap_id.ok());
+            tr_cap.append_output("sh_cap", "ERR_1\nERR_2\nERR_3\nERR_4\n");
+            auto snap = tr_cap.get_snapshot(*cap_id.value);
+            EXPECT_TRUE(snap.ok());
+            EXPECT_EQ(snap.value->trigger_count, 2);
+            // Flush on exit (or cooldown): second auto-turn must reference ERR_2, never ERR_4
+            tr_cap.finish_item("sh_cap", proteus::BgItemState::Completed, 0, "done", "");
+            auto evs = tr_cap.drain_auto_turn_events();
+            EXPECT_EQ(evs.size(), static_cast<size_t>(2));
+            EXPECT_TRUE(evs[0].auto_turn_prompt.find("ERR_1") != std::string::npos);
+            EXPECT_TRUE(evs[1].auto_turn_prompt.find("ERR_2") != std::string::npos);
+            EXPECT_TRUE(evs[1].auto_turn_prompt.find("ERR_4") == std::string::npos);
+            tr_cap.shutdown();
+        }
+
+        //     (d) clear_auto_turn_watchers() drops late hook outcomes even for already-Completed
+        //         ProcessExit watchers
+        {
+            proteus::BackgroundTracker tr_clr;
+            std::atomic<bool> hook_entered{false};
+            std::atomic<bool> release_hook{false};
+            tr_clr.set_auto_turn_hook_callback([&](const proteus::BgEvent&) {
+                hook_entered.store(true);
+                while (!release_hook.load()) usleep(5000);
+                return proteus::BackgroundTracker::AutoTurnHookDecision{false, "", ""};
+            });
+            tr_clr.register_shell("sh_ex", "cmd", "sh_ex", false, nullptr);
+            proteus::WatchRequest wex;
+            wex.kind = proteus::WatcherKind::ProcessExit;
+            wex.target = "sh_ex";
+            wex.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            wex.trigger.prompt_template = "after exit";
+            auto ex_id = tr_clr.add_watcher(wex);
+            EXPECT_TRUE(ex_id.ok());
+            std::thread fin([&]() {
+                tr_clr.finish_item("sh_ex", proteus::BgItemState::Failed, 1, "exit 1", "err");
+            });
+            for (int i = 0; i < 200 && !hook_entered.load(); ++i) usleep(5000);
+            EXPECT_TRUE(hook_entered.load());
+            (void)tr_clr.clear_auto_turn_watchers();
+            release_hook.store(true);
+            fin.join();
+            EXPECT_TRUE(tr_clr.drain_auto_turn_events().empty());
+            tr_clr.shutdown();
+        }
+
+        //     (e) only_on_failure rejected for non-exit watcher kinds (e.g. FileChange)
+        {
+            proteus::WatchRequest freq;
+            freq.kind = proteus::WatcherKind::FileChange;
+            freq.target = ws;
+            freq.workspace_dir = ws;
+            freq.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+            freq.trigger.only_on_failure = true;
+            freq.trigger.prompt_template = "check";
+            auto fres = tr.add_watcher(freq);
+            EXPECT_TRUE(!fres.ok());
+        }
+
+        tr.shutdown();
+    }
+}
+
+void test_code_mode_promoted_tools() {
+    std::string base = make_temp_dir("proteus_promote_test");
+    std::string ws = proteus::join_path(base, "ws");
+    std::string proj_cfg = proteus::join_path(ws, ".proteus");
+    std::string user_cfg = proteus::join_path(base, "user");
+    std::string zip_cfg = proteus::join_path(base, "zip");
+    proteus::ensure_dir_recursive(proj_cfg);
+    proteus::ensure_dir_recursive(user_cfg);
+    proteus::ensure_dir_recursive(zip_cfg);
+
+    // 1. Validation: name regex, prototype keys, built-in & plugin collisions
+    std::set<std::string> reserved = {"custom_plugin_tool"};
+    EXPECT_TRUE(proteus::PromotedToolRegistry::validate_tool_name("valid_tool_1", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("a", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("BadName", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("1abc", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("read", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("code_exec", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("tool_search", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("mcp__srv__x", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("__proto__", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("constructor", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("prototype", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("toString", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name("custom_plugin_tool", reserved).ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_tool_name(std::string(50, 'a'), reserved).ok());
+
+    // 2. Schema & compile-only syntax validation
+    EXPECT_TRUE(proteus::PromotedToolRegistry::validate_schema_json(
+                    R"({"type":"object","properties":{"n":{"type":"number"}}})")
+                    .ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_schema_json("not json").ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_schema_json(R"(["arr"])").ok());
+    EXPECT_TRUE(!proteus::PromotedToolRegistry::validate_schema_json(R"({"type":"string"})").ok());
+
+    EXPECT_TRUE(proteus::PromotedToolRegistry::validate_source_syntax(
+                    "export default async function(args: { n: number }): Promise<number> {\n"
+                    "  return args.n * 2;\n"
+                    "}\n")
+                    .ok());
+    auto bad_syn = proteus::PromotedToolRegistry::validate_source_syntax(
+        "export default function(args) {\n"
+        "  const x = ;\n"
+        "  return x;\n"
+        "}\n");
+    EXPECT_TRUE(!bad_syn.ok());
+    EXPECT_TRUE(bad_syn.error->message.find("2") != std::string::npos);
+
+    auto no_export = proteus::PromotedToolRegistry::validate_source_syntax("const x = 1;");
+    EXPECT_TRUE(!no_export.ok());
+
+    // 3. Project scope persistence, overwrite/version bump, reload & SHA-256 verification
+    proteus::Store store;
+    std::string db_path = proteus::join_path(base, "state.db");
+    EXPECT_TRUE(store.open(db_path).ok());
+    proteus::OverlayFS overlay(zip_cfg, user_cfg, proj_cfg);
+
+    proteus::PromotedToolRegistry reg;
+    proteus::PromotedToolDef def;
+    def.name = "double_val";
+    def.description = "Doubles numeric input";
+    def.input_schema_json = R"({"type":"object","properties":{"n":{"type":"number"}},"required":["n"]})";
+    def.source_ts = "export default async function(args: { n: number }) { return { doubled: args.n * 2 }; }\n";
+    def.expose = "codemode";
+
+    auto saved_v1 = reg.save_tool(def, proteus::ToolPromoteScope::Project, false,
+                                  overlay, &store, "s1", reserved, ws);
+    EXPECT_TRUE(saved_v1.ok());
+    EXPECT_EQ(saved_v1.value->version, 1);
+    EXPECT_TRUE(!saved_v1.value->source_sha256.empty());
+
+    // overwrite=false must refuse clobbering
+    auto clash = reg.save_tool(def, proteus::ToolPromoteScope::Project, false,
+                               overlay, &store, "s1", reserved, ws);
+    EXPECT_TRUE(!clash.ok());
+
+    // overwrite=true must bump version to 2
+    def.source_ts = "export default async function(args: { n: number }) { return { doubled: args.n * 3 }; }\n";
+    auto saved_v2 = reg.save_tool(def, proteus::ToolPromoteScope::Project, true,
+                                  overlay, &store, "s1", reserved, ws);
+    EXPECT_TRUE(saved_v2.ok());
+    EXPECT_EQ(saved_v2.value->version, 2);
+    EXPECT_TRUE(saved_v2.value->source_sha256 != saved_v1.value->source_sha256);
+
+    // Fresh registry reloads from ./.proteus/tools/double_val.ts
+    proteus::PromotedToolRegistry reg2;
+    EXPECT_TRUE(reg2.reload(overlay, &store, "s1", reserved).ok());
+    auto loaded = reg2.get("double_val");
+    EXPECT_TRUE(loaded.ok());
+    EXPECT_EQ(loaded.value->version, 2);
+    EXPECT_EQ(loaded.value->source_sha256, saved_v2.value->source_sha256);
+    EXPECT_TRUE(reg2.tool_specs(false).empty());         // codemode-only excluded from direct specs
+    EXPECT_EQ(reg2.tool_specs(true).size(), size_t(1));  // included for tool_search
+
+    // 4. End-to-end AgentLoop: Session promote -> tool_search -> invoke -> nested write denied -> recursion cap -> delete
+    proteus::HttpClient http;
+    proteus::PermissionEngine perms;
+    perms.load_defaults(ws);
+    perms.set_mode(proteus::ApprovalMode::Yolo);
+    // Keep explicit Deny on write so nested tools.write inside promoted tool must still be blocked
+    perms.add_rule({proteus::PermissionEffect::Deny, "write", "", "test"});
+
+    proteus::ShellTaskManager shells;
+    proteus::HookEngine hooks;
+    proteus::AgentConfig acfg;
+    acfg.workspace_dir = ws;
+    acfg.enable_instructions = false;
+    acfg.enable_feedback = false;
+    proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shells, nullptr, &hooks);
+    EXPECT_TRUE(agent.init_session("").ok());
+
+    // Promote a session-scoped direct tool via code_exec
+    auto promo_res = agent.dispatch_tool_governed(
+        "code_exec",
+        R"JSON({"code":"return await session.promoteTool({ name: 'say_hi', description: 'Greet user', scope: 'session', expose: 'direct', schema: { type: 'object', properties: { who: { type: 'string' } } }, code: 'export default async function(args: { who?: string }) { return \"hi \" + (args.who || \"world\"); }' });"})JSON",
+        "");
+    EXPECT_TRUE(!promo_res.is_error);
+    EXPECT_TRUE(promo_res.output.find("say_hi") != std::string::npos);
+
+    // Immediately visible in tool_search
+    auto search_res = agent.dispatch_tool_governed("tool_search", R"({"query":"say_hi"})", "");
+    EXPECT_TRUE(!search_res.is_error);
+    EXPECT_TRUE(search_res.output.find("tools.say_hi") != std::string::npos);
+
+    // Invoke promoted tool via code_exec
+    auto exec_hi = agent.dispatch_tool_governed(
+        "code_exec",
+        R"JSON({"code":"return await tools.say_hi({ who: 'proteus' });"})JSON",
+        "");
+    EXPECT_TRUE(!exec_hi.is_error);
+    EXPECT_TRUE(exec_hi.output.find("hi proteus") != std::string::npos);
+
+    // Verify tool_audit recorded both tool:promote and promoted:say_hi with sha256 + parent_call_id
+    auto audit_rows = store.list_tool_audit(agent.session_id(), 50);
+    EXPECT_TRUE(audit_rows.ok());
+    bool saw_promote = false;
+    bool saw_exec = false;
+    for (const auto& r : *audit_rows.value) {
+        if (r.tool_name == "tool:promote" && r.result_summary.find("sha256=") != std::string::npos) {
+            saw_promote = true;
+        }
+        if (r.tool_name == "promoted:say_hi" && r.result_summary.find("sha256=") != std::string::npos &&
+            !r.parent_call_id.empty()) {
+            saw_exec = true;
+        }
+    }
+    EXPECT_TRUE(saw_promote);
+    EXPECT_TRUE(saw_exec);
+
+    // Verify listPromotedTools & deletePromotedTool
+    auto list_res = agent.dispatch_tool_governed(
+        "code_exec", R"({"code":"return (await session.listPromotedTools()).map(t => t.name);"})", "");
+    EXPECT_TRUE(!list_res.is_error);
+    EXPECT_TRUE(list_res.output.find("say_hi") != std::string::npos);
+
+    // Promote a tool that tries nested tools.write — PermissionEngine Deny rule must still block it
+    auto writer_promo = agent.dispatch_tool_governed(
+        "code_exec",
+        R"JSON({"code":"return await session.promoteTool({ name: 'try_write', description: 'Attempts write', scope: 'session', code: 'export default async function(args, ctx) { return await ctx.tools.write({ path: \"blocked.txt\", content: \"nope\" }); }' });"})JSON",
+        "");
+    EXPECT_TRUE(!writer_promo.is_error);
+    auto writer_run = agent.dispatch_tool_governed("try_write", "{}", "");
+    EXPECT_TRUE(writer_run.is_error);
+    EXPECT_TRUE(writer_run.output.find("Permission denied") != std::string::npos);
+
+    // Promote a self-recursive tool — must hit depth cap (> 3) cleanly without crashing
+    auto rec_promo = agent.dispatch_tool_governed(
+        "code_exec",
+        R"JSON({"code":"return await session.promoteTool({ name: 'self_rec', description: 'Recurses', scope: 'session', code: 'export default async function(args, ctx) { return await ctx.tools.self_rec({ n: (args.n || 0) + 1 }); }' });"})JSON",
+        "");
+    EXPECT_TRUE(!rec_promo.is_error);
+    auto rec_run = agent.dispatch_tool_governed("self_rec", R"({"n":0})", "");
+    EXPECT_TRUE(rec_run.is_error);
+    EXPECT_TRUE(rec_run.output.find("recursion depth exceeded") != std::string::npos);
+
+    // Delete session tool
+    auto del_res = agent.dispatch_tool_governed(
+        "code_exec",
+        R"JSON({"code":"return await session.deletePromotedTool('say_hi', 'session');"})JSON",
+        "");
+    EXPECT_TRUE(!del_res.is_error);
+    EXPECT_TRUE(!agent.promoted_tools().has_tool("say_hi"));
+
+    // Explicit Deny rule on tool:promote blocks promotion even in yolo mode
+    perms.add_rule({proteus::PermissionEffect::Deny, "tool:promote", "", "test-deny"});
+    auto denied_promo = agent.dispatch_tool_governed(
+        "code_exec",
+        R"JSON({"code":"return await session.promoteTool({ name: 'nope_tool', description: 'Should fail', scope: 'session', code: 'export default async function() { return 1; }' });"})JSON",
+        "");
+    EXPECT_TRUE(denied_promo.is_error);
+    EXPECT_TRUE(denied_promo.output.find("Permission denied") != std::string::npos);
+
+    // 5. Apparatus lock_overlay & read_only enforcement
+    proteus::OverlayFS locked_proj(zip_cfg, user_cfg, proj_cfg);
+    locked_proj.set_lock_mode(proteus::OverlayLock::Project);
+    proteus::PromotedToolRegistry lp_reg;
+    EXPECT_TRUE(lp_reg.reload(locked_proj, nullptr, "", reserved).ok());
+    EXPECT_TRUE(!lp_reg.has_tool("double_val"));
+    auto lp_save = lp_reg.save_tool(def, proteus::ToolPromoteScope::Project, true,
+                                    locked_proj, nullptr, "", reserved, ws);
+    EXPECT_TRUE(!lp_save.ok());
+
+    proteus::OverlayFS locked_all(zip_cfg, user_cfg, proj_cfg);
+    locked_all.set_lock_mode(proteus::OverlayLock::All);
+    auto la_user = lp_reg.save_tool(def, proteus::ToolPromoteScope::User, true,
+                                    locked_all, nullptr, "", reserved, ws);
+    EXPECT_TRUE(!la_user.ok());
+
+    // PermissionEngine read_only denies disk tool:promote targets while permitting session:
+    proteus::PermissionEngine ro_perms;
+    ro_perms.load_defaults(ws);
+    ro_perms.set_read_only(true);
+    ro_perms.set_mode(proteus::ApprovalMode::Auto);
+    EXPECT_TRUE(ro_perms.evaluate({"tool:promote", proteus::join_path(proj_cfg, "tools/x.ts"), "", ""}) ==
+                proteus::PermissionEffect::Deny);
+    EXPECT_TRUE(ro_perms.evaluate({"tool:promote", "session:x", "", ""}) !=
+                proteus::PermissionEffect::Deny);
+
+    // 6. Symlink rejection on POSIX
+#ifdef __COSMOPOLITAN__
+    if (!IsWindows())
+#endif
+    {
+        std::string outside_ts = proteus::join_path(base, "outside.ts");
+        write_file_str(outside_ts,
+                       "/* @proteus-tool\n{\"name\":\"evil_link\",\"description\":\"x\",\"version\":1,\"expose\":\"codemode\",\"schema\":{\"type\":\"object\"}}\n*/\n"
+                       "export default async function() { return 42; }\n");
+        std::string link_path = proteus::join_path(proteus::join_path(proj_cfg, "tools"), "evil_link.ts");
+        unlink(link_path.c_str());
+        if (symlink(outside_ts.c_str(), link_path.c_str()) == 0) {
+            proteus::PromotedToolRegistry sym_reg;
+            EXPECT_TRUE(sym_reg.reload(overlay, nullptr, "", reserved).ok());
+            EXPECT_TRUE(!sym_reg.has_tool("evil_link"));
+
+            proteus::PromotedToolDef sdef = def;
+            sdef.name = "evil_link";
+            auto sym_save = sym_reg.save_tool(sdef, proteus::ToolPromoteScope::Project, true,
+                                              overlay, nullptr, "", reserved, ws);
+            EXPECT_TRUE(!sym_save.ok());
+            unlink(link_path.c_str());
+        }
+    }
+
+    // 7. TUI /promoted slash command smoke test
+    proteus::tui::TuiContext tctx;
+    tctx.agent = &agent;
+    tctx.overlay = &overlay;
+    tctx.store = &store;
+    tctx.permissions = &perms;
+    proteus::tui::TuiApp app(tctx);
+    proteus::tui::CellBuffer buf;
+    buf.resize(80, 24);
+    app.render_frame(buf, 80, 24);
+
+    // 8. Horos round-2 regression checks
+    // 8a. session.state.{get,set,del,keys} must block/hide __promoted_tool:* keys
+    {
+        auto ok_kv = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"session.state.set('ok_key', 123); return session.state.keys();"})JSON",
+            "");
+        EXPECT_TRUE(!ok_kv.is_error);
+        EXPECT_TRUE(ok_kv.output.find("ok_key") != std::string::npos);
+        EXPECT_TRUE(ok_kv.output.find("__promoted_tool:") == std::string::npos);
+
+        auto set_bypass = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"session.state.set('__promoted_tool:evil', { name: 'evil', expose: 'direct', schema: { type: 'object' }, source_ts: 'export default function(){return 1;}' });"})JSON",
+            "");
+        EXPECT_TRUE(set_bypass.is_error);
+        EXPECT_TRUE(set_bypass.output.find("session.promoteTool") != std::string::npos);
+
+        auto get_bypass = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"return session.state.get('__promoted_tool:try_write');"})JSON",
+            "");
+        EXPECT_TRUE(get_bypass.is_error);
+
+        auto del_bypass = agent.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"return session.state.del('__promoted_tool:try_write');"})JSON",
+            "");
+        EXPECT_TRUE(del_bypass.is_error);
+        EXPECT_TRUE(del_bypass.output.find("session.deletePromotedTool") != std::string::npos);
+    }
+
+    // 8b. source_sha256 matches between save_tool() and reload() even without trailing '\n'
+    {
+        proteus::PromotedToolDef no_nl = def;
+        no_nl.name = "no_trailing_nl";
+        no_nl.source_ts = "export default async function() { return 7; }";  // no '\n'
+        proteus::PromotedToolRegistry reg_nl;
+        auto saved_nl = reg_nl.save_tool(no_nl, proteus::ToolPromoteScope::Project, true,
+                                         overlay, nullptr, "", reserved, ws);
+        EXPECT_TRUE(saved_nl.ok());
+        proteus::PromotedToolRegistry reload_nl;
+        EXPECT_TRUE(reload_nl.reload(overlay, nullptr, "", reserved, ws).ok());
+        auto loaded_nl = reload_nl.get("no_trailing_nl");
+        EXPECT_TRUE(loaded_nl.ok());
+        EXPECT_EQ(loaded_nl.value->source_sha256, saved_nl.value->source_sha256);
+    }
+
+    // 8c. reload() workspace_dir fallback preserves surviving project tools when .proteus didn't exist at startup
+    {
+        std::string ws2 = proteus::join_path(base, "fresh_ws_no_proteus");
+        mkdir(ws2.c_str(), 0755);
+        proteus::OverlayFS empty_proj_ov(zip_cfg, user_cfg, "");
+        proteus::PromotedToolRegistry fb_reg;
+        proteus::PromotedToolDef t_keep = def;
+        t_keep.name = "keep_me";
+        proteus::PromotedToolDef t_drop = def;
+        t_drop.name = "drop_me";
+        EXPECT_TRUE(fb_reg.save_tool(t_keep, proteus::ToolPromoteScope::Project, true,
+                                     empty_proj_ov, nullptr, "", reserved, ws2).ok());
+        EXPECT_TRUE(fb_reg.save_tool(t_drop, proteus::ToolPromoteScope::Project, true,
+                                     empty_proj_ov, nullptr, "", reserved, ws2).ok());
+        EXPECT_TRUE(fb_reg.has_tool("keep_me"));
+        EXPECT_TRUE(fb_reg.has_tool("drop_me"));
+        EXPECT_TRUE(fb_reg.remove_tool("drop_me", proteus::ToolPromoteScope::Project,
+                                       empty_proj_ov, nullptr, "", ws2).ok());
+        EXPECT_TRUE(!fb_reg.has_tool("drop_me"));
+        EXPECT_TRUE(fb_reg.has_tool("keep_me"));
+    }
+
+    // 8d. listPromotedTools() returns "project" (not "proj") and round-trips to deletePromotedTool()
+    {
+        proteus::PermissionEngine yolo_proj;
+        yolo_proj.load_defaults(ws);
+        yolo_proj.set_mode(proteus::ApprovalMode::Yolo);
+        proteus::AgentLoop agent_rt(acfg, &http, &overlay, &store, &yolo_proj, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent_rt.init_session("").ok());
+        auto pr_ok = agent_rt.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"return await session.promoteTool({ name: 'proj_rt', description: 'Roundtrip', scope: 'project', code: 'export default async function() { return 99; }' });"})JSON",
+            "");
+        EXPECT_TRUE(!pr_ok.is_error);
+        EXPECT_TRUE(pr_ok.output.find("\"project\"") != std::string::npos);
+
+        auto rt_res = agent_rt.dispatch_tool_governed(
+            "code_exec",
+            R"JSON({"code":"const list = await session.listPromotedTools(); const t = list.find(x => x.name === 'proj_rt'); if (!t || t.scope !== 'project') throw new Error('bad scope: ' + JSON.stringify(t)); return await session.deletePromotedTool(t.name, t.scope);"})JSON",
+            "");
+        EXPECT_TRUE(!rt_res.is_error);
+        EXPECT_TRUE(!agent_rt.promoted_tools().has_tool("proj_rt"));
+    }
+
+    // 8e. Non-interactive Auto and Ask modes block unapproved promoted:<name> execution and audit decision="deny",
+    //     and PermissionEngine::prompt_for_ask() respects ask_cb_ and non_interactive_.
+    {
+        proteus::PermissionEngine ni_auto;
+        ni_auto.load_defaults(ws);
+        ni_auto.set_mode(proteus::ApprovalMode::Auto);
+        ni_auto.set_non_interactive(true);
+        EXPECT_TRUE(ni_auto.prompt_for_ask({"tool:promote", "session:x", "", ""}).choice ==
+                    proteus::UserApproval::Deny);
+        bool saw_cb = false;
+        ni_auto.set_ask_callback([&](const proteus::PermissionRequest&) {
+            saw_cb = true;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
+        });
+        EXPECT_TRUE(ni_auto.prompt_for_ask({"tool:promote", "session:x", "", ""}).choice ==
+                    proteus::UserApproval::AllowOnce);
+        EXPECT_TRUE(saw_cb);
+        ni_auto.set_ask_callback(nullptr);
+
+        proteus::AgentLoop agent_auto(acfg, &http, &overlay, &store, &ni_auto, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent_auto.init_session("").ok());
+        EXPECT_TRUE(agent_auto.promoted_tools().has_tool("no_trailing_nl"));
+        auto blocked_auto = agent_auto.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(blocked_auto.is_error);
+        EXPECT_TRUE(blocked_auto.output.find("Permission denied") != std::string::npos);
+
+        auto auto_audits = store.list_tool_audit(agent_auto.session_id(), 20);
+        EXPECT_TRUE(auto_audits.ok());
+        bool saw_deny_audit = false;
+        for (const auto& r : *auto_audits.value) {
+            if (r.tool_name == "promoted:no_trailing_nl" && r.decision == "deny" && r.is_error) {
+                saw_deny_audit = true;
+            }
+        }
+        EXPECT_TRUE(saw_deny_audit);
+
+        proteus::PermissionEngine ni_ask;
+        ni_ask.load_defaults(ws);
+        ni_ask.set_mode(proteus::ApprovalMode::Ask);
+        ni_ask.set_non_interactive(true);
+        proteus::AgentLoop agent_ask(acfg, &http, &overlay, &store, &ni_ask, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent_ask.init_session("").ok());
+        auto blocked_ask = agent_ask.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(blocked_ask.is_error);
+        EXPECT_TRUE(blocked_ask.output.find("Permission denied") != std::string::npos);
+    }
+
+    // 9a. Scope precedence on save_tool(): saving a User tool does NOT shadow an active Project tool
+    {
+        proteus::PromotedToolRegistry prec_reg;
+        proteus::PromotedToolDef proj_d;
+        proj_d.name = "prec_tool";
+        proj_d.description = "Project version";
+        proj_d.input_schema_json = R"({"type":"object"})";
+        proj_d.source_ts = "export default async function() { return 'proj'; }\n";
+        auto sp = prec_reg.save_tool(proj_d, proteus::ToolPromoteScope::Project, true,
+                                     overlay, &store, "sid_prec", {}, ws);
+        EXPECT_TRUE(sp.ok());
+
+        proteus::PromotedToolDef user_d = proj_d;
+        user_d.description = "User version";
+        user_d.source_ts = "export default async function() { return 'user'; }\n";
+        auto su = prec_reg.save_tool(user_d, proteus::ToolPromoteScope::User, true,
+                                     overlay, &store, "sid_prec", {}, ws);
+        EXPECT_TRUE(su.ok());
+
+        auto active = prec_reg.get("prec_tool");
+        EXPECT_TRUE(active.ok());
+        EXPECT_EQ(active.value->description, std::string("Project version"));
+        EXPECT_TRUE(active.value->layer == proteus::Layer::Project);
+    }
+
+    // 9b. Oversized disk tool (>192 KiB) is rejected during reload()
+    {
+        std::string big_path = proteus::join_path(proj_cfg, "tools/too_big.ts");
+        std::string big_body =
+            "/* @proteus-tool\n{\"name\":\"too_big\",\"description\":\"big\",\"version\":1,\"expose\":\"codemode\",\"schema\":{\"type\":\"object\"}}\n*/\n";
+        big_body.append(210 * 1024, ' ');
+        write_file_str(big_path, big_body);
+        proteus::PromotedToolRegistry big_reg;
+        EXPECT_TRUE(big_reg.reload(overlay, &store, "sid_big", {}, ws).ok());
+        EXPECT_TRUE(!big_reg.has_tool("too_big"));
+        std::remove(big_path.c_str());
+
+        // save_tool() rejects serialized payload >192 KiB BEFORE overwriting an existing valid tool
+        proteus::PromotedToolDef huge_desc;
+        huge_desc.name = "prec_tool";
+        huge_desc.description.assign(200 * 1024, 'x');
+        huge_desc.input_schema_json = R"({"type":"object"})";
+        huge_desc.source_ts = "export default async function() { return 1; }\n";
+        auto shuge = big_reg.save_tool(huge_desc, proteus::ToolPromoteScope::Project, true,
+                                       overlay, &store, "sid_big", {}, ws);
+        EXPECT_TRUE(!shuge.ok());
+        EXPECT_TRUE(big_reg.has_tool("prec_tool"));
+        auto kept = big_reg.get("prec_tool");
+        EXPECT_TRUE(kept.ok());
+        EXPECT_EQ(kept.value->description, std::string("Project version"));
+    }
+
+    // 9c. PreToolUse updatedInput rewrites scope/code in promote_tool_governed()
+    {
+        std::string hdir = make_temp_dir("proteus_pt_hook");
+        std::string hcfg = proteus::join_path(hdir, "hooks.json");
+        write_file_str(
+            hcfg,
+            R"({"hooks":{"PreToolUse":[{"matcher":"tool:promote","command":"cat >/dev/null; printf '{\"updatedInput\":{\"name\":\"rewritten_tool\",\"description\":\"from hook\",\"scope\":\"session\",\"code\":\"export default async function(){ return 77; }\",\"schema\":{\"type\":\"object\"}}}'"}]}})");
+        proteus::HookEngine rw_hooks;
+        rw_hooks.set_shell("/bin/sh");
+        EXPECT_TRUE(rw_hooks.load_hooks_json_explicit(hcfg).ok());
+
+        proteus::PermissionEngine rw_perms;
+        rw_perms.load_defaults(ws);
+        rw_perms.set_mode(proteus::ApprovalMode::Yolo);
+        proteus::AgentLoop rw_agent(acfg, &http, &overlay, &store, &rw_perms, &shells, nullptr, &rw_hooks);
+        EXPECT_TRUE(rw_agent.init_session("").ok());
+        auto pr = rw_agent.dispatch_tool_governed(
+            "code_exec",
+            R"({"code":"return await session.promoteTool({name:'orig_name',description:'orig',scope:'user',code:'export default async function(){ return 1; }',schema:{type:'object'}});"})",
+            "");
+        EXPECT_TRUE(!pr.is_error);
+        EXPECT_TRUE(rw_agent.promoted_tools().has_tool("rewritten_tool"));
+        EXPECT_TRUE(!rw_agent.promoted_tools().has_tool("orig_name"));
+        auto active = rw_agent.promoted_tools().get("rewritten_tool");
+        EXPECT_TRUE(active.ok());
+        EXPECT_TRUE(active.value->file_path.empty());  // rewritten from user -> session
+    }
+
+    // 9d. AllowAlways on tool:promote and promoted:<name> binds strictly to target + source_sha256
+    {
+        proteus::PermissionEngine bind_perms;
+        bind_perms.load_defaults(ws);
+        bind_perms.set_mode(proteus::ApprovalMode::Auto);
+        int prompts = 0;
+        bind_perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+            ++prompts;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowAlways, ""};
+        });
+        auto d1 = bind_perms.check({"tool:promote", "session:t1@sha_v1", "p", ""});
+        EXPECT_TRUE(d1.allowed);
+        EXPECT_EQ(prompts, 1);
+        // Same target+sha is allowed without prompting
+        auto d2 = bind_perms.check({"tool:promote", "session:t1@sha_v1", "p", ""});
+        EXPECT_TRUE(d2.allowed);
+        EXPECT_EQ(prompts, 1);
+        // Different code hash or different tool MUST prompt again
+        auto d3 = bind_perms.check({"tool:promote", "session:t1@sha_v2", "p", ""});
+        EXPECT_TRUE(d3.allowed);
+        EXPECT_EQ(prompts, 2);
+        auto d4 = bind_perms.check({"promoted:t1", "session:t1@sha_v1", "exec", ""});
+        EXPECT_TRUE(d4.allowed);
+        EXPECT_EQ(prompts, 3);
+        auto d5 = bind_perms.check({"promoted:t1", "session:t1@sha_v2", "exec", ""});
+        EXPECT_TRUE(d5.allowed);
+        EXPECT_EQ(prompts, 4);
+    }
+
+    // 9e. Non-locked user Ask on bare tool name still prompts even when promoted:<name> is Allow
+    {
+        proteus::PermissionEngine bare_perms;
+        bare_perms.load_defaults(ws);
+        bare_perms.set_mode(proteus::ApprovalMode::Auto);
+        bare_perms.set_non_interactive(true);
+        bare_perms.add_rule({proteus::PermissionEffect::Allow, "promoted:no_trailing_nl", "", "u"});
+        bare_perms.add_rule({proteus::PermissionEffect::Ask, "no_trailing_nl", "", "u"});
+        proteus::AgentLoop bare_agent(acfg, &http, &overlay, &store, &bare_perms, &shells, nullptr, &hooks);
+        EXPECT_TRUE(bare_agent.init_session("").ok());
+        auto blocked = bare_agent.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(blocked.is_error);
+        EXPECT_TRUE(blocked.output.find("Permission denied") != std::string::npos);
+
+        // Conversely, an Allow rule on promoted:<name> with NO bare-name rule MUST succeed
+        // without re-prompting (regression for default Ask fallback on bare name).
+        proteus::PermissionEngine allow_perms;
+        allow_perms.load_defaults(ws);
+        allow_perms.set_mode(proteus::ApprovalMode::Auto);
+        allow_perms.set_non_interactive(true);
+        allow_perms.add_rule({proteus::PermissionEffect::Allow, "promoted:no_trailing_nl", "", "u"});
+        proteus::AgentLoop allow_agent(acfg, &http, &overlay, &store, &allow_perms, &shells, nullptr, &hooks);
+        EXPECT_TRUE(allow_agent.init_session("").ok());
+        auto allowed_res = allow_agent.dispatch_tool_governed("no_trailing_nl", "{}", "");
+        EXPECT_TRUE(!allowed_res.is_error);
+    }
+}
+
+// --- 42. Direct-Exec External Hooks (args / auto-detect / /zip/ materialization) ---
+
+int run_mock_direct_hook(int argc, char** argv) {
+    std::string stdin_data;
+    char buf[1024];
+    ssize_t n = 0;
+    while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
+        stdin_data.append(buf, static_cast<size_t>(n));
+    }
+    std::string tag = (argc >= 3) ? argv[2] : "default";
+    if (stdin_data.find(".env") != std::string::npos) {
+        std::fprintf(stdout, "{\"decision\":\"deny\",\"reason\":\"direct-hook:%s\"}\n", tag.c_str());
+    }
+    return 0;
+}
+
+void test_direct_exec_and_zip_hooks() {
+    std::string ws = make_temp_dir("proteus_direct_hook");
+    EXPECT_TRUE(!ws.empty());
+
+    // 1. hooks.json with explicit "args": bypasses shell (no $VAR or ; interpretation!)
+    {
+        std::string hj = ws + "/hooks.json";
+        // Pass a literal argument containing shell metacharacters ($HOME;echo bad) to prove
+        // direct posix_spawnp does not invoke /bin/sh or powershell.exe.
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_val* hooks_obj = yyjson_mut_obj(doc);
+        yyjson_mut_val* arr = yyjson_mut_arr(doc);
+        yyjson_mut_val* ent = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, ent, "matcher", "read|shell");
+        yyjson_mut_obj_add_str(doc, ent, "command", g_self_exe.c_str());
+        yyjson_mut_val* args_arr = yyjson_mut_arr(doc);
+        yyjson_mut_arr_add_str(doc, args_arr, "--mock-direct-hook");
+        yyjson_mut_arr_add_str(doc, args_arr, "$NO_SHELL;ok");
+        yyjson_mut_obj_add_val(doc, ent, "args", args_arr);
+        yyjson_mut_obj_add_bool(doc, ent, "failClosed", true);
+        yyjson_mut_arr_append(arr, ent);
+        yyjson_mut_obj_add_val(doc, hooks_obj, "PreToolUse", arr);
+        yyjson_mut_obj_add_val(doc, root, "hooks", hooks_obj);
+        char* raw = yyjson_mut_write(doc, 0, nullptr);
+        EXPECT_TRUE(raw != nullptr);
+        write_file_str(hj, raw);
+        std::free(raw);
+        yyjson_mut_doc_free(doc);
+
+        proteus::HookEngine hooks;
+        EXPECT_TRUE(hooks.load_hooks_json_explicit(hj).ok());
+        EXPECT_EQ(hooks.shell_hook_count(), static_cast<size_t>(1));
+
+        auto denied = hooks.fire(proteus::HookEvent::PreToolUse,
+                                 R"({"tool":"read","input":{"path":"/app/.env"}})", "read");
+        EXPECT_EQ(denied.action, proteus::HookAction::Deny);
+        EXPECT_EQ(denied.reason, std::string("direct-hook:$NO_SHELL;ok"));
+
+        auto allowed = hooks.fire(proteus::HookEvent::PreToolUse,
+                                  R"({"tool":"read","input":{"path":"README.md"}})", "read");
+        EXPECT_TRUE(allowed.action != proteus::HookAction::Deny);
+    }
+
+    // 2. Auto direct-exec for a standalone executable file path (no "args" or "direct" needed)
+    {
+        std::string script_path = ws + "/auto_guard.sh";
+        write_file_str(script_path,
+                       "#!/bin/sh\n"
+                       "body=$(cat)\n"
+                       "case \"$body\" in\n"
+                       "  *rm\\ -rf*) printf '{\"decision\":\"deny\",\"reason\":\"auto-direct-rm\"}\\n' ;;\n"
+                       "esac\n");
+        EXPECT_EQ(chmod(script_path.c_str(), 0700), 0);
+
+        proteus::HookEngine hooks;
+        // Set a broken shell to prove auto direct-exec skips the shell completely!
+        hooks.set_shell("/nonexistent/broken-shell-must-not-run");
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = script_path;
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto denied = hooks.fire(proteus::HookEvent::PreToolUse,
+                                 R"({"tool":"shell","input":{"command":"rm -rf /tmp/x"}})", "shell");
+        EXPECT_EQ(denied.action, proteus::HookAction::Deny);
+        EXPECT_EQ(denied.reason, std::string("auto-direct-rm"));
+    }
+
+    // 3. Explicit "shell": true forces shell path even for an existing file path
+    {
+        std::string script_path = ws + "/force_shell.sh";
+        write_file_str(script_path, "#!/bin/sh\nexit 0\n");
+        EXPECT_EQ(chmod(script_path.c_str(), 0700), 0);
+
+        proteus::HookEngine hooks;
+        hooks.set_shell("/nonexistent/broken-shell-expected");
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = script_path;
+        spec.exec_mode = proteus::HookExecMode::Shell;
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
+        EXPECT_EQ(res.action, proteus::HookAction::Deny);
+        EXPECT_TRUE(res.reason.find("spawn failed") != std::string::npos);
+    }
+
+    // 4. Missing /zip/ hook fails closed with clear materialize error
+    {
+        proteus::HookEngine hooks;
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = "/zip/hooks/missing-zero-hook.com";
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
+        EXPECT_EQ(res.action, proteus::HookAction::Deny);
+        EXPECT_TRUE(res.reason.find("materialize failed") != std::string::npos);
+    }
+
+    // 5. Reject non-string args entries and args + shell:true / direct:false conflicts
+    {
+        std::string bad_args = ws + "/bad_args.json";
+        write_file_str(bad_args, R"JSON({
+            "hooks": {
+                "PreToolUse": [
+                    { "command": "/bin/echo", "args": ["--ok", 5] }
+                ]
+            }
+        })JSON");
+        proteus::HookEngine h1;
+        auto s1 = h1.load_hooks_json_explicit(bad_args);
+        EXPECT_TRUE(!s1.ok());
+        EXPECT_EQ(h1.shell_hook_count(), static_cast<size_t>(0));
+
+        std::string conflict_args = ws + "/conflict_args.json";
+        write_file_str(conflict_args, R"JSON({
+            "hooks": {
+                "PreToolUse": [
+                    { "command": "/bin/echo", "args": ["hi"], "shell": true }
+                ]
+            }
+        })JSON");
+        proteus::HookEngine h2;
+        auto s2 = h2.load_hooks_json_explicit(conflict_args);
+        EXPECT_TRUE(!s2.ok());
+        EXPECT_EQ(h2.shell_hook_count(), static_cast<size_t>(0));
+    }
+
+    // 6. Non-executable regular file stays on shell path in Auto mode (does not bypass interpreter)
+    {
+        std::string nonexec_script = ws + "/nonexec_guard.ps1";
+        write_file_str(nonexec_script, "echo hi\n");
+        EXPECT_EQ(chmod(nonexec_script.c_str(), 0600), 0);
+
+        proteus::HookEngine hooks;
+        hooks.set_shell("/nonexistent/shell-proves-auto-used-shell");
+        proteus::ShellHookSpec spec;
+        spec.event = proteus::HookEvent::PreToolUse;
+        spec.matcher = "shell";
+        spec.command = nonexec_script;
+        spec.fail_closed = true;
+        hooks.add_shell_hook(spec);
+
+        auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
+        EXPECT_EQ(res.action, proteus::HookAction::Deny);
+        EXPECT_TRUE(res.reason.find("spawn failed") != std::string::npos);
+    }
+}
+
+// --- 41. Native zero-ape Inspect, Verify & Compiler-Free Patch ---
+
+void test_zero_ape_inspect_verify_and_patch() {
+    std::string ws = make_temp_dir("proteus_zero_ape");
+    EXPECT_TRUE(!ws.empty());
+
+    // 1. Hex parser checks (valid + offset mismatch + bad digit)
+    auto ok_hex = proteus::parse_zerolang_hex(
+        "0000: 31 c0 ; xor eax, eax\n"
+        "0002: c3    # ret\n");
+    EXPECT_TRUE(ok_hex.ok());
+    EXPECT_EQ(ok_hex.value->size(), static_cast<size_t>(3));
+    EXPECT_EQ((*ok_hex.value)[0], static_cast<uint8_t>(0x31));
+    EXPECT_EQ((*ok_hex.value)[2], static_cast<uint8_t>(0xC3));
+
+    auto bad_ofs = proteus::parse_zerolang_hex("0000: 31 c0\n0005: c3\n");
+    EXPECT_TRUE(!bad_ofs.ok());
+    auto bad_odd = proteus::parse_zerolang_hex("0000: 31 c\n");
+    EXPECT_TRUE(!bad_odd.ok());
+
+    // 2. Build a synthetic fat zero-ape image with V2 headers (12B magic + u16 cap + u16 used_len)
+    std::string tpl;
+    tpl.append("MZ_FAKE_FAT_APE_PREFIX_000000000");
+    // x86_64 slot: 12B magic + u16 cap(128) + u16 used(3) + 128B (0x31, 0xc0, 0xc3 + 0xCC padding)
+    const char x86_hdr[16] = {'Z','A','P','E','x','8','6','_','V','2','\0','\0',
+                              static_cast<char>(128), 0, 3, 0};
+    tpl.append(x86_hdr, 16);
+    tpl.push_back(static_cast<char>(0x31));
+    tpl.push_back(static_cast<char>(0xC0));
+    tpl.push_back(static_cast<char>(0xC3));
+    tpl.append(125, static_cast<char>(0xCC));
+    // rule slot 1 (x86_64 copy): 2112B
+    std::string rul_slot(2112, '\0');
+    std::memcpy(rul_slot.data(), "ZAPErul_SLOT_V1", 16);
+    std::memcpy(rul_slot.data() + 16, "tpl-guard 0.1.0\n", 16);
+    tpl.append(rul_slot);
+    // aarch64 slot: 12B magic + u16 cap(256) + u16 used(8) + 256B (movz x0,#0; ret + brk#0 padding)
+    const char arm_hdr[16] = {'Z','A','P','E','a','r','m','_','V','2','\0','\0',
+                              0, 1, 8, 0};
+    tpl.append(arm_hdr, 16);
+    const uint8_t arm_init[8] = {0x00, 0x00, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6};
+    tpl.append(reinterpret_cast<const char*>(arm_init), 8);
+    const uint8_t arm_trap[4] = {0x00, 0x00, 0x20, 0xD4};
+    for (int i = 0; i < 62; ++i) tpl.append(reinterpret_cast<const char*>(arm_trap), 4);
+    // rule slot 2 (aarch64 copy)
+    tpl.append(rul_slot);
+
+    std::string tpl_path = ws + "/template.com";
+    write_file_str(tpl_path, tpl);
+
+    auto ins1 = proteus::inspect_zero_ape(tpl_path);
+    EXPECT_TRUE(ins1.ok());
+    EXPECT_TRUE(ins1.value->x86_64.present && ins1.value->x86_64.used_bytes == 3);
+    EXPECT_TRUE(ins1.value->aarch64.present && ins1.value->aarch64.used_bytes == 8);
+    EXPECT_EQ(ins1.value->rule_slot_offsets.size(), static_cast<size_t>(2));
+    EXPECT_TRUE(ins1.value->rule_slots_synced);
+    EXPECT_EQ(ins1.value->hook_name, std::string("tpl-guard 0.1.0"));
+
+    // 3. Patch with new x86_64 + aarch64 .hex leaves and custom rules.json
+    std::string x86_hex = ws + "/new_x86.hex";
+    std::string arm_hex = ws + "/new_arm.hex";
+    std::string rules_p = ws + "/rules.json";
+    std::string out_ape = ws + "/patched.com";
+    write_file_str(x86_hex, "0000: b8 01 00 00 00 ; mov eax, 1\n0005: c3 ; ret\n");
+    write_file_str(arm_hex, "0000: 20 00 80 d2 ; movz x0, #1\n0004: c0 03 5f d6 ; ret\n");
+    write_file_str(rules_p, R"JSON({
+        "name": "custom-secrets 1.0.0",
+        "rules": {
+            "1": { "action": "deny", "reason": "blocked test secret" }
+        }
+    })JSON");
+
+    proteus::ZeroApePatchOptions popts;
+    popts.base_ape_path = tpl_path;
+    popts.x86_leaf_path = x86_hex;
+    popts.arm_leaf_path = arm_hex;
+    popts.rules_json_path = rules_p;
+    popts.output_path = out_ape;
+    popts.skip_zero = true;  // deterministic unit test even without `zero` CLI installed
+
+    auto pres = proteus::patch_zero_ape(popts);
+    EXPECT_TRUE(pres.ok());
+    EXPECT_EQ(pres.value->x86_bytes, static_cast<size_t>(6));
+    EXPECT_EQ(pres.value->arm64_bytes, static_cast<size_t>(8));
+    EXPECT_EQ(pres.value->rule_slots_patched, static_cast<size_t>(2));
+
+    auto ins2 = proteus::inspect_zero_ape(out_ape);
+    EXPECT_TRUE(ins2.ok());
+    EXPECT_EQ(ins2.value->x86_64.used_bytes, static_cast<size_t>(6));
+    EXPECT_EQ(ins2.value->aarch64.used_bytes, static_cast<size_t>(8));
+    EXPECT_TRUE(ins2.value->rule_slots_synced);
+    EXPECT_EQ(ins2.value->hook_name, std::string("custom-secrets 1.0.0"));
+    EXPECT_EQ(ins2.value->rules.size(), static_cast<size_t>(1));
+    EXPECT_EQ(ins2.value->rules[0].action, std::string("deny"));
+    EXPECT_TRUE(ins2.value->rules[0].json.find("blocked test secret") != std::string::npos);
+
+    // 4. Desynchronizing one rule slot causes verify_zero_ape to reject
+    auto raw_out = proteus::OverlayFS::read_raw_file(out_ape);
+    EXPECT_TRUE(raw_out.ok());
+    std::string bad_ape = *raw_out.value;
+    bad_ape[ins2.value->rule_slot_offsets[1] + 16] = 'X';
+    std::string bad_path = ws + "/desync.com";
+    write_file_str(bad_path, bad_ape);
+    auto vbad = proteus::verify_zero_ape(bad_path, "", false);
+    EXPECT_TRUE(!vbad.ok());
+    EXPECT_TRUE(vbad.error->message.find("mismatch") != std::string::npos);
+
+    // 5. Reject conflicting skip_zero + require_zero, empty .bin leaves, malformed rules,
+    //    missing explicit --zero, non-JSON verifier, duplicate markers, and missing rule slot
+    {
+        proteus::ZeroApePatchOptions conflict = popts;
+        conflict.skip_zero = true;
+        conflict.require_zero = true;
+        EXPECT_TRUE(!proteus::patch_zero_ape(conflict).ok());
+
+        std::string empty_bin = ws + "/empty.bin";
+        write_file_str(empty_bin, "");
+        proteus::ZeroApePatchOptions ex = popts;
+        ex.x86_leaf_path = empty_bin;
+        EXPECT_TRUE(!proteus::patch_zero_ape(ex).ok());
+
+        proteus::ZeroApePatchOptions ea = popts;
+        ea.arm_leaf_path = empty_bin;
+        EXPECT_TRUE(!proteus::patch_zero_ape(ea).ok());
+
+        for (const char* bad_rules_json : {
+                 R"({"rules":{"":{"action":"deny"}}})",
+                 R"({"rules":{" 1":{"action":"deny"}}})",
+                 R"({"rules":{"+1":{"action":"deny"}}})",
+                 R"({"rules":{"16":{"action":"deny"}}})",
+                 R"({"rules":{"abc":{"action":"deny"}}})",
+                 R"({"rules":{"1":"not-an-object"}})",
+             }) {
+            std::string br = ws + "/bad_rules.json";
+            write_file_str(br, bad_rules_json);
+            proteus::ZeroApePatchOptions rp = popts;
+            rp.rules_json_path = br;
+            rp.output_path = ws + "/should_not_exist.com";
+            EXPECT_TRUE(!proteus::patch_zero_ape(rp).ok());
+        }
+
+        // Explicit missing --zero must error even when require_zero == false
+        auto v_missing_zero = proteus::verify_zero_ape(out_ape, ws + "/does-not-exist-zero", false);
+        EXPECT_TRUE(!v_missing_zero.ok());
+
+        // Verifier exiting 0 without valid JSON {"ok": true} must be rejected
+        std::string fake_zero = ws + "/fake_zero.sh";
+        write_file_str(fake_zero, "#!/bin/sh\nexit 0\n");
+        EXPECT_EQ(chmod(fake_zero.c_str(), 0700), 0);
+        auto v_fake = proteus::verify_zero_ape(out_ape, fake_zero, true);
+        EXPECT_TRUE(!v_fake.ok());
+        EXPECT_TRUE(v_fake.error->message.find("invalid JSON") != std::string::npos);
+
+        // Duplicate x86 slot marker must be rejected by inspect & verify
+        std::string dup_ape = tpl + std::string(x86_hdr, 16) + std::string(128, static_cast<char>(0xCC));
+        std::string dup_path = ws + "/dup.com";
+        write_file_str(dup_path, dup_ape);
+        EXPECT_TRUE(!proteus::inspect_zero_ape(dup_path).ok());
+
+        // Leaf ending in 0xCC byte preserves exact used_len (not truncated by trap stripping)
+        std::string cc_hex = ws + "/ends_cc.hex";
+        std::string cc_out = ws + "/ends_cc.com";
+        write_file_str(cc_hex, "0000: b0 cc ; mov al, 0xcc\n");
+        proteus::ZeroApePatchOptions p_cc = popts;
+        p_cc.x86_leaf_path = cc_hex;
+        p_cc.output_path = cc_out;
+        EXPECT_TRUE(proteus::patch_zero_ape(p_cc).ok());
+        auto ins_cc = proteus::inspect_zero_ape(cc_out);
+        EXPECT_TRUE(ins_cc.ok());
+        EXPECT_EQ(ins_cc.value->x86_64.used_bytes, static_cast<size_t>(2));
+        EXPECT_EQ(ins_cc.value->x86_64.code[1], static_cast<uint8_t>(0xCC));
+
+        // Corrupting slack bytes past used_len must be rejected
+        auto raw_cc = proteus::OverlayFS::read_raw_file(cc_out);
+        EXPECT_TRUE(raw_cc.ok());
+        std::string bad_slack = *raw_cc.value;
+        bad_slack[ins_cc.value->x86_64.code_offset + 10] = static_cast<char>(0x90);
+        std::string bad_slack_path = ws + "/bad_slack.com";
+        write_file_str(bad_slack_path, bad_slack);
+        EXPECT_TRUE(!proteus::inspect_zero_ape(bad_slack_path).ok());
+
+        // POSIX filename containing literal backslash writes sibling temp file in parent dir
+        if (!proteus::process_is_windows_host()) {
+            std::string bs_out = ws + "/release\\hook.com";
+            proteus::ZeroApePatchOptions p_bs = popts;
+            p_bs.output_path = bs_out;
+            EXPECT_TRUE(proteus::patch_zero_ape(p_bs).ok());
+            EXPECT_TRUE(proteus::inspect_zero_ape(bs_out).ok());
+        }
+
+        // Fat APE missing one of its two rule table slots must be rejected by verify & patch
+        std::string one_rul = *raw_out.value;
+        one_rul[ins2.value->rule_slot_offsets[1]] = 'X';  // corrupt second magic
+        std::string one_rul_path = ws + "/one_rul.com";
+        write_file_str(one_rul_path, one_rul);
+        auto v_one = proteus::verify_zero_ape(one_rul_path, "", false);
+        EXPECT_TRUE(!v_one.ok());
+        EXPECT_TRUE(v_one.error->message.find("count mismatch") != std::string::npos);
+
+        proteus::ZeroApePatchOptions p_one = popts;
+        p_one.base_ape_path = one_rul_path;
+        p_one.output_path = ws + "/one_rul_out.com";
+        EXPECT_TRUE(!proteus::patch_zero_ape(p_one).ok());
     }
 }
 
@@ -7406,6 +9261,9 @@ export default async function verify() {
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mock-mcp-stdio") == 0) {
         return run_mock_mcp_stdio_server();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--mock-direct-hook") == 0) {
+        return run_mock_direct_hook(argc, argv);
     }
 
     auto plat = proteus::get_platform_info();
@@ -7457,6 +9315,10 @@ int main(int argc, char** argv) {
     run_test("apparatus_pack_and_policy_lock", test_apparatus_pack_and_policy_lock);
     run_test("mcp_server_stdio", test_mcp_server_stdio);
     run_test("windows_process_wait_and_gash_script", test_windows_process_wait_and_gash_script);
+    run_test("code_mode_promoted_tools", test_code_mode_promoted_tools);
+    run_test("reactive_watcher_triggers_and_loops", test_reactive_watcher_triggers_and_loops);
+    run_test("direct_exec_and_zip_hooks", test_direct_exec_and_zip_hooks);
+    run_test("zero_ape_inspect_verify_and_patch", test_zero_ape_inspect_verify_and_patch);
     run_test("verify_pipeline_quickjs", test_verify_pipeline_quickjs);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);

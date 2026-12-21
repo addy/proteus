@@ -50,10 +50,18 @@ struct HookOutcome {
     std::string extra_context;
 };
 
+enum class HookExecMode {
+    Auto,
+    Direct,
+    Shell,
+};
+
 struct ShellHookSpec {
     HookEvent event = HookEvent::PreToolUse;
-    std::string matcher;  // pipe-separated globs e.g. "shell|mcp:pleroma:*"
+    std::string matcher;            // pipe-separated globs e.g. "shell|mcp:pleroma:*"
     std::string command;
+    std::vector<std::string> args;  // optional explicit argv (implies Direct exec unless Shell forced)
+    HookExecMode exec_mode = HookExecMode::Auto;
     int timeout_ms = 10000;
     bool fail_closed = false;
     Layer layer = Layer::Project;
@@ -118,14 +126,19 @@ public:
 
 private:
     Status ensure_js_runtime_locked();
+    Result<std::string> materialize_zip_hook(const std::string& zip_path) const;
     HookOutcome run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const;
-    void load_hooks_json_file(const std::string& path, Layer layer);
+    void load_hooks_json_file(const std::string& path, Layer layer,
+                              std::vector<std::string>* warnings_out = nullptr);
 
     McpManager* mcp_ = nullptr;
     mutable std::mutex mu_;
+    mutable std::mutex materialize_mu_;
     Impl* impl_ = nullptr;
     std::vector<ShellHookSpec> shell_hooks_;
     std::vector<LoadedPluginInfo> plugins_;
+    mutable std::string materialized_dir_;
+    mutable std::map<std::string, std::string> materialized_hooks_;
     std::string shell_;
 };
 

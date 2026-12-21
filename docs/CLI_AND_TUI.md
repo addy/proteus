@@ -18,6 +18,8 @@
 | `proteus auth <copilot\|server>` | Run interactive authentication (or `auth logout <copilot\|server>`) |
 | `proteus mcp <subcmd>` | Manage MCP servers: `list`, `tools`, `resources`, `read-resource`, `prompts`, `call` |
 | `proteus serve-mcp [opts]` | Run Proteus in-process as a stdio JSON-RPC 2.0 MCP server (no LLM API key required) |
+| `proteus watch [watch-opts] [opts]` | Run a daemonless foreground reactive loop triggering agent turns on events |
+| `proteus hook <inspect\|verify\|patch> ...` | Inspect, verify (`zero verify-leaf`), or compiler-free mint `zero-ape` hook binaries |
 | `proteus pack [pack-opts] -o <out.com>` | Mint a customized standalone APE binary (see [Configuration](CONFIGURATION.md#custom-binaries-with-proteus-pack)) |
 
 > **macOS note:** When running the raw `.com` file directly under `zsh`, invoke `sh ./proteus.com --info` (or install the cached Mach-O loader via `make install`).
@@ -105,6 +107,26 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--ca-bundle <path>` | `/zip/certs/cacert.pem` | Override CA bundle for `web_fetch` |
 | `--insecure` | `false` | Skip TLS certificate verification (local dev only) |
 
+### `watch` Flags (Daemonless Reactive Loops)
+
+`proteus watch` runs a foreground watcher-to-turn loop with no background daemon, graceful `SIGINT`/`SIGTERM` shutdown, and non-interactive fail-closed permissions (matching `--print`; pass `--yolo` or pre-approved rules to allow autonomous mutations).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--file <path>` | none | Watch a file or directory for changes |
+| `--glob <pattern>` | none | Optional glob filter for `--file` (e.g. `**/*.cpp`) |
+| `--cmd <command>` | none | Spawn a command and watch its output or exit |
+| `--output <pattern>` | none | Regex/substring pattern for `--cmd` output (alias `--pattern`) |
+| `--literal` / `--ignore-case` | `false` | Match `--output` literally or case-insensitively |
+| `--pid <pid>` | none | Watch an existing OS PID until exit |
+| `--every <duration>` | none | Recurring timer interval (`250ms`, `30s`, `5m`, `1h`, `1d`) |
+| `--prompt <template>` | required | Prompt template (`{{event}}`, `{{target}}`, `{{summary}}`, `{{match}}`, `{{exit_code}}`, `{{count}}`) |
+| `--only-on-failure` | `false` | For exit watchers, fire only on non-zero exit or failure/timeout |
+| `--cooldown <duration>` | `5s` | Minimum spacing between auto-turns to coalesce bursts (min `250ms`) |
+| `--max-turns-auto <n>` | `5` | Hard cap on auto-turns (clamped `1..50`) |
+| `--max-triggers <n>` | `50` | Max raw watcher triggers for repeating watches |
+| `--output-format <text\|jsonl>` | `text` | Emit JSONL events (`watch_trigger`, `watch_turn_done`, `watch_done`) |
+
 ## Interactive TUI
 
 Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. By default it inherits your terminal's background and foreground with the Pelagic Seafoam Truecolor palette, customizable via `themes/default.json`.
@@ -150,6 +172,10 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/paste` | Paste an image (or text) from the OS clipboard |
 | `/image <path\|clear>` | Attach a local image file (PNG/JPEG/WebP/GIF) or clear pending attachments |
 | `/tasks` *(alias `/bg`)* | Inspect background agents, shells & watchers |
+| `/on-fail <bg_id> <prompt>` | Auto-run prompt when a background task fails (`only_on_failure: true`) |
+| `/on-change <path> [glob] <prompt>` | Auto-run prompt when file(s) change |
+| `/every <interval> <prompt>` | Auto-run prompt on recurring interval (`30s`, `5m`, `1h`) |
+| `/triggers [pause\|resume\|clear]` | List, pause, resume, or clear autonomous watcher triggers (`Esc` also pauses) |
 | `/steps` | Toggle or clear the above-the-prompt live step checklist |
 | `/compact` | Summarize older turns (fires `PreCompact` hooks) |
 | `/verify` | Run discovered `verify.ts`/`verify.js` pipeline on demand without spending an LLM turn |

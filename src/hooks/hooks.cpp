@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 
 #include "js/ts_stripper.hpp"
+#include "llm/provider_auth.hpp"
 #include "quickjs.h"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
@@ -18,6 +19,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -214,6 +216,77 @@ bool hooks_is_windows_host() {
 #else
     return false;
 #endif
+}
+
+bool hook_has_shell_meta(std::string_view cmd, bool is_windows) {
+    for (char c : cmd) {
+        switch (c) {
+            case ' ': case '\t': case '\r': case '\n':
+            case '|': case '&': case ';': case '<': case '>':
+            case '(': case ')': case '$': case '`': case '\'':
+            case '"': case '*': case '?': case '!': case '~':
+            case '#': case '=': case '{': case '}':
+                return true;
+            case '\\':
+                if (!is_windows) return true;
+                break;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+bool is_windows_native_exe_file(const std::string& path) {
+    std::string lo = to_lower(path);
+    if (lo.ends_with(".exe") || lo.ends_with(".com")) return true;
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char hdr[2]{};
+    ssize_t n = read(fd, hdr, sizeof(hdr));
+    close(fd);
+    return n == 2 && hdr[0] == 'M' && hdr[1] == 'Z';
+}
+
+bool should_direct_exec_hook(const ShellHookSpec& spec, bool is_windows) {
+    if (spec.exec_mode == HookExecMode::Direct) return true;
+    if (spec.exec_mode == HookExecMode::Shell) return false;
+    if (!spec.args.empty()) return true;
+    std::string cmd = trim(spec.command);
+    if (cmd.empty() || hook_has_shell_meta(cmd, is_windows)) return false;
+    if (cmd.starts_with("/zip/")) return true;
+    struct stat st {};
+    if (stat(cmd.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (is_windows) {
+        // Keep interpreter scripts (.ps1, .bat, .cmd, .py, .sh, ...) on the shell path
+        // in Auto mode; only auto-direct-exec native PE/APE executables.
+        return is_windows_native_exe_file(cmd);
+    }
+    // On POSIX, require execute permission so non-executable scripts stay on the shell path.
+    return (st.st_mode & 0111) != 0;
+}
+
+std::string hook_temp_root() {
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        if (const char* v = std::getenv(var); v && *v) return v;
+    }
+    return "/tmp";
+}
+
+std::string sanitize_hook_basename(std::string_view path) {
+    size_t sl = path.find_last_of("/\\");
+    std::string_view bn = (sl == std::string_view::npos) ? path : path.substr(sl + 1);
+    std::string out;
+    out.reserve(bn.size());
+    for (char c : bn) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+            out.push_back(c);
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out.empty() ? "hook.bin" : out;
 }
 
 constexpr const char* kPluginRuntimeBootstrap = R"JS(
@@ -450,6 +523,19 @@ static Result<std::string> pump_and_extract_promise(JSRuntime* rt, JSContext* ct
 HookEngine::HookEngine(McpManager* mcp) : mcp_(mcp) {}
 
 HookEngine::~HookEngine() {
+    {
+        std::lock_guard<std::mutex> mlk(materialize_mu_);
+        for (const auto& kv : materialized_hooks_) {
+            if (!kv.second.empty()) {
+                (void)unlink(kv.second.c_str());
+            }
+        }
+        materialized_hooks_.clear();
+        if (!materialized_dir_.empty()) {
+            (void)rmdir(materialized_dir_.c_str());
+            materialized_dir_.clear();
+        }
+    }
     std::lock_guard<std::mutex> lk(mu_);
     if (impl_) {
         if (impl_->ctx) JS_FreeContext(impl_->ctx);
@@ -457,6 +543,102 @@ HookEngine::~HookEngine() {
         delete impl_;
         impl_ = nullptr;
     }
+}
+
+Result<std::string> HookEngine::materialize_zip_hook(const std::string& zip_path) const {
+    // Serialize cache lookup through atomic publication so parallel tool calls never race
+    // on first-time extraction of the same /zip/ hook.
+    std::lock_guard<std::mutex> mlk(materialize_mu_);
+
+    auto it = materialized_hooks_.find(zip_path);
+    if (it != materialized_hooks_.end()) {
+        struct stat st {};
+        if (stat(it->second.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            return Result<std::string>::Ok(it->second);
+        }
+    }
+
+    auto raw = OverlayFS::read_raw_file(zip_path);
+    if (!raw.ok()) {
+        return Result<std::string>::Err("Cannot read bundled hook '" + zip_path + "': " +
+                                        raw.error->message);
+    }
+
+    // Lazily create a private, unpredictable 0700 directory owned by this HookEngine instance
+    // so neither other local users nor sibling HookEngine instances can collide or pre-plant paths.
+    if (materialized_dir_.empty()) {
+        std::string root = hook_temp_root();
+        bool created = false;
+        int last_err = EEXIST;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            std::string cand = join_path(root, generate_id("proteus_hooks"));
+            if (mkdir(cand.c_str(), 0700) == 0) {
+                (void)chmod(cand.c_str(), 0700);
+                materialized_dir_ = std::move(cand);
+                created = true;
+                break;
+            }
+            last_err = errno;
+            if (last_err != EEXIST) break;
+        }
+        if (!created) {
+            return Result<std::string>::Err("Cannot create private hook cache dir: " +
+                                            std::string(std::strerror(last_err)));
+        }
+    }
+
+    std::string digest = sha256_hex(*raw.value).substr(0, 12);
+    std::string bn = sanitize_hook_basename(zip_path);
+    if (hooks_is_windows_host() && bn.ends_with(".com") &&
+        raw.value->size() >= 2 && (*raw.value)[0] == 'M' && (*raw.value)[1] == 'Z') {
+        bn.replace(bn.size() - 4, 4, ".exe");
+    }
+
+    std::string dest = join_path(materialized_dir_, digest + "-" + bn);
+    std::string tmp;
+    int fd = -1;
+    int last_err = EEXIST;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        tmp = join_path(materialized_dir_, "." + generate_id("tmp") + ".bin");
+        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+        if (fd >= 0) break;
+        last_err = errno;
+        if (last_err != EEXIST) break;
+    }
+    if (fd < 0) {
+        return Result<std::string>::Err("Cannot create temp hook file '" + tmp + "': " +
+                                        std::strerror(last_err));
+    }
+
+    size_t written = 0;
+    while (written < raw.value->size()) {
+        ssize_t n = write(fd, raw.value->data() + written, raw.value->size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            close(fd);
+            (void)unlink(tmp.c_str());
+            return Result<std::string>::Err("Failed writing temp hook file: " +
+                                            std::string(std::strerror(saved)));
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+        (void)unlink(tmp.c_str());
+        return Result<std::string>::Err("Failed closing temp hook file: " +
+                                        std::string(std::strerror(saved)));
+    }
+    (void)chmod(tmp.c_str(), 0700);
+    if (rename(tmp.c_str(), dest.c_str()) != 0) {
+        int saved = errno;
+        (void)unlink(tmp.c_str());
+        return Result<std::string>::Err("Failed finalizing temp hook file: " +
+                                        std::string(std::strerror(saved)));
+    }
+
+    materialized_hooks_[zip_path] = dest;
+    return Result<std::string>::Ok(dest);
 }
 
 Status HookEngine::ensure_js_runtime_locked() {
@@ -546,11 +728,16 @@ Status HookEngine::load_hooks_json_explicit(const std::string& path) {
     yyjson_doc* check = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
     if (!check) return Status::Err("Invalid hooks JSON: " + path);
     yyjson_doc_free(check);
-    load_hooks_json_file(path, Layer::Explicit);
+    std::vector<std::string> warnings;
+    load_hooks_json_file(path, Layer::Explicit, &warnings);
+    if (!warnings.empty()) {
+        return Status::Err(warnings.front());
+    }
     return Status::Ok();
 }
 
-void HookEngine::load_hooks_json_file(const std::string& path, Layer layer) {
+void HookEngine::load_hooks_json_file(const std::string& path, Layer layer,
+                                      std::vector<std::string>* warnings_out) {
     auto raw = OverlayFS::read_raw_file(path);
     if (!raw.ok()) return;
     yyjson_doc* doc = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
@@ -558,6 +745,10 @@ void HookEngine::load_hooks_json_file(const std::string& path, Layer layer) {
     yyjson_val* root = yyjson_doc_get_root(doc);
     yyjson_val* hooks_obj = yyjson_obj_get(root, "hooks");
     if (!yyjson_is_obj(hooks_obj)) hooks_obj = root;
+
+    auto warn = [&](const std::string& msg) {
+        if (warnings_out) warnings_out->push_back(path + ": " + msg);
+    };
 
     if (yyjson_is_obj(hooks_obj)) {
         size_t i = 0, m = 0;
@@ -577,6 +768,44 @@ void HookEngine::load_hooks_json_file(const std::string& path, Layer layer) {
                 ShellHookSpec spec;
                 spec.event = *ev_res.value;
                 spec.command = yyjson_get_str(cmd_v);
+
+                bool has_args = false;
+                bool entry_invalid = false;
+                if (yyjson_val* av = yyjson_obj_get(entry, "args"); av != nullptr) {
+                    if (!yyjson_is_arr(av)) {
+                        warn("hook '" + spec.command + "' has non-array 'args' field; skipping");
+                        entry_invalid = true;
+                    } else {
+                        has_args = true;
+                        size_t arg_i = 0, arg_m = 0;
+                        yyjson_val* arg_el = nullptr;
+                        yyjson_arr_foreach(av, arg_i, arg_m, arg_el) {
+                            if (!yyjson_is_str(arg_el)) {
+                                warn("hook '" + spec.command +
+                                     "' has non-string entry in 'args'; skipping");
+                                entry_invalid = true;
+                                break;
+                            }
+                            spec.args.emplace_back(yyjson_get_str(arg_el));
+                        }
+                        if (!entry_invalid) {
+                            spec.exec_mode = HookExecMode::Direct;
+                        }
+                    }
+                }
+                if (entry_invalid) continue;
+
+                if (yyjson_val* dv = yyjson_obj_get(entry, "direct"); yyjson_is_bool(dv)) {
+                    spec.exec_mode = yyjson_get_bool(dv) ? HookExecMode::Direct : HookExecMode::Shell;
+                } else if (yyjson_val* sv = yyjson_obj_get(entry, "shell"); yyjson_is_bool(sv)) {
+                    spec.exec_mode = yyjson_get_bool(sv) ? HookExecMode::Shell : HookExecMode::Direct;
+                }
+                if (has_args && spec.exec_mode == HookExecMode::Shell) {
+                    warn("hook '" + spec.command +
+                         "' cannot combine 'args' with shell=true / direct=false; skipping");
+                    continue;
+                }
+
                 if (yyjson_val* mv = yyjson_obj_get(entry, "matcher"); yyjson_is_str(mv))
                     spec.matcher = yyjson_get_str(mv);
                 if (yyjson_val* tv = yyjson_obj_get(entry, "timeoutMs"); yyjson_is_int(tv))
@@ -608,7 +837,7 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
         if (lr.root->empty()) continue;
 
         // 1. Load external hooks.json if present
-        load_hooks_json_file(join_path(*lr.root, "hooks.json"), lr.layer);
+        load_hooks_json_file(join_path(*lr.root, "hooks.json"), lr.layer, warnings_out);
 
         // 2. Scan hooks/*.js and hooks/*.ts
         std::string hdir = join_path(*lr.root, "hooks");
@@ -657,9 +886,29 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
 
     std::vector<std::string> argv_s;
     std::string temp_script;
-    if (!shell_.empty()) {
-        ResolvedShell rs = resolve_shell_spec(shell_, hooks_is_windows_host());
-        Status prep = prepare_shell_argv(rs, spec.command, "", hooks_is_windows_host(),
+    const bool is_win = hooks_is_windows_host();
+    if (should_direct_exec_hook(spec, is_win)) {
+        std::string prog = trim(spec.command);
+        if (prog.starts_with("/zip/")) {
+            auto mat = materialize_zip_hook(prog);
+            if (!mat.ok()) {
+                close(in_pipe[0]); close(in_pipe[1]);
+                close(out_pipe[0]); close(out_pipe[1]);
+                close(err_pipe[0]); close(err_pipe[1]);
+                if (spec.fail_closed) {
+                    out.action = HookAction::Deny;
+                    out.reason = "Fail-closed hook materialize failed: " + mat.error->message;
+                }
+                return out;
+            }
+            prog = *mat.value;
+        }
+        argv_s.reserve(1 + spec.args.size());
+        argv_s.push_back(std::move(prog));
+        for (const auto& a : spec.args) argv_s.push_back(a);
+    } else if (!shell_.empty()) {
+        ResolvedShell rs = resolve_shell_spec(shell_, is_win);
+        Status prep = prepare_shell_argv(rs, spec.command, "", is_win,
                                          argv_s, temp_script);
         if (!prep.ok()) {
             close(in_pipe[0]); close(in_pipe[1]);
@@ -671,7 +920,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
             }
             return out;
         }
-    } else if (hooks_is_windows_host()) {
+    } else if (is_win) {
         argv_s = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", spec.command};
     } else {
         argv_s = {"/bin/sh", "-c", spec.command};

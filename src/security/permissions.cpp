@@ -815,6 +815,7 @@ void PermissionEngine::load_defaults(const std::string& workspace_dir) {
     rules_.push_back({PermissionEffect::Ask, "read", "**/.env*", "default"});
     rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf /*", "default"});
     rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf ~*", "default"});
+    rules_.push_back({PermissionEffect::Ask, "tool:promote", "", "default"});
 
     // Safe read-only workspace inspection tools allowed by default.
     std::string ws_norm = normalize_slashes(workspace_dir);
@@ -888,8 +889,10 @@ PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const 
 }
 
 PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& req,
-                                                      bool* locked_ask_out) const {
+                                                      bool* locked_ask_out,
+                                                      bool* explicit_ask_out) const {
     if (locked_ask_out) *locked_ask_out = false;
+    if (explicit_ask_out) *explicit_ask_out = false;
     std::lock_guard<std::mutex> lock(mu_);
 
     // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
@@ -903,6 +906,9 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
     }
     if (read_only_) {
         if (req.tool_name == "write" || req.tool_name == "edit") {
+            return PermissionEffect::Deny;
+        }
+        if (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) {
             return PermissionEffect::Deny;
         }
         if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
@@ -921,6 +927,7 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
     for (const auto& r : locked_rules_) {
         if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
             if (locked_ask_out) *locked_ask_out = true;
+            if (explicit_ask_out) *explicit_ask_out = true;
             return PermissionEffect::Ask;
         }
     }
@@ -956,6 +963,7 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
 
     for (const auto& r : rules_) {
         if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
+            if (explicit_ask_out) *explicit_ask_out = true;
             return PermissionEffect::Ask;
         }
     }
@@ -1011,6 +1019,15 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
     return ApprovalResult{UserApproval::Deny, "Denied by user"};
 }
 
+ApprovalResult PermissionEngine::prompt_for_ask(const PermissionRequest& req) const {
+    if (non_interactive_ && !ask_cb_) {
+        return ApprovalResult{UserApproval::Deny,
+                              "Tool requires interactive approval (hook ask)"};
+    }
+    AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
+    return cb(req);
+}
+
 PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
     bool is_locked_ask = false;
     PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
@@ -1019,6 +1036,10 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
             if (req.tool_name == "write" || req.tool_name == "edit") {
                 return PermissionDecision{false, "deny",
                                           "Blocked by read-only Apparatus policy"};
+            }
+            if (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) {
+                return PermissionDecision{false, "deny",
+                                          "Blocked disk micro-tool promotion in read-only Apparatus"};
             }
             if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
                 return PermissionDecision{false, "deny",
@@ -1053,6 +1074,8 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
     ApprovalResult ans = cb(req);
 
     // Derive a sensible target pattern for session/always approvals.
+    // Bind tool:promote, promoted:<name>, and watch:auto_turn strictly to req.target (which embeds
+    // scope/path/kind and content/prompt hash) so approving one never blanket-approves others.
     std::string target_pat;
     if (req.tool_name == "shell") {
         std::string cmd = trim(req.target);
@@ -1060,6 +1083,9 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
         target_pat = (sp == std::string::npos) ? cmd : cmd.substr(0, sp) + "*";
     } else if (req.tool_name == "verify_script") {
         target_pat = "exact:" + normalize_slashes(req.target);
+    } else if (req.tool_name == "tool:promote" || req.tool_name.starts_with("promoted:") ||
+               req.tool_name == "watch:auto_turn") {
+        target_pat = req.target;
     }
 
     switch (ans.choice) {

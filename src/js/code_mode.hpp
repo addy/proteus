@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "js/promoted_tools.hpp"
 #include "mcp/mcp_client.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
@@ -23,6 +24,8 @@ struct CodeModeOptions {
     std::string ctx_json;                          // optional JSON injected as globalThis.ctx metadata
     bool capture_return_json = false;              // populate return_json with JSON-serialized return value
     bool export_default_fn = false;                // rewrite `export default` and invoke with `ctx`
+    int nested_depth = 0;                          // current promoted-tool nesting depth
+    int max_nested_depth = 3;                      // hard recursion cap for promoted tools
 };
 
 // Host dispatcher callback invoked whenever a Code Mode script calls tools.* or mcp.*.
@@ -31,6 +34,21 @@ using CodeModeToolDispatcher =
     std::function<ToolExecutionResult(const std::string& tool_name,
                                       const std::string& args_json,
                                       const std::string& parent_call_id)>;
+
+// Host callback invoked by session.promoteTool(spec).
+// Must enforce PermissionEngine("tool:promote"), HookEngine, and tool_audit!
+using CodeModePromoteCallback =
+    std::function<Result<PromotedToolDef>(const std::string& spec_json,
+                                          const std::string& session_id,
+                                          const std::string& parent_call_id)>;
+
+// Host callback invoked by session.deletePromotedTool(name, scope).
+// Must enforce PermissionEngine("tool:promote"), HookEngine, and tool_audit!
+using CodeModeDeletePromotedCallback =
+    std::function<Status(const std::string& name,
+                         const std::string& scope,
+                         const std::string& session_id,
+                         const std::string& parent_call_id)>;
 
 struct CodeModeExecutionResult {
     std::string output;
@@ -84,17 +102,38 @@ public:
                    CodeModeToolDispatcher dispatcher,
                    std::string workspace_dir = "");
 
+    // Attaches promoted micro-tool registry and governed promote/delete callbacks.
+    void set_promoted_tools(PromotedToolRegistry* registry,
+                            CodeModePromoteCallback promote_cb = nullptr,
+                            CodeModeDeletePromotedCallback delete_cb = nullptr);
+
     // Executes a JS or TS script inside a fresh, ephemeral QuickJS-NG sandbox with zero OS/FS globals.
     CodeModeExecutionResult execute(const std::string& script_src,
                                     const std::string& session_id,
                                     const std::string& parent_call_id,
                                     const CodeModeOptions& opts = {});
 
+    // Executes a promoted micro-tool's `export default` function with `(args, { tools, mcp, session })`.
+    CodeModeExecutionResult execute_promoted(const PromotedToolDef& def,
+                                             const std::string& args_json,
+                                             const std::string& session_id,
+                                             const std::string& parent_call_id,
+                                             const CodeModeOptions& opts = {});
+
 private:
+    CodeModeExecutionResult execute_internal(const std::string& script_src,
+                                             const std::string& session_id,
+                                             const std::string& parent_call_id,
+                                             const CodeModeOptions& opts,
+                                             const std::string* promoted_args_json);
+
     Store* store_ = nullptr;
     McpManager* mcp_ = nullptr;
     CodeModeToolDispatcher dispatcher_;
     std::string workspace_dir_;
+    PromotedToolRegistry* promoted_tools_ = nullptr;
+    CodeModePromoteCallback promote_cb_;
+    CodeModeDeletePromotedCallback delete_cb_;
 };
 
 }  // namespace proteus

@@ -126,7 +126,9 @@ LIB_SRCS    := \
 	src/mcp/mcp_client.cpp \
 	src/mcp/mcp_server.cpp \
 	src/js/ts_stripper.cpp \
+	src/js/promoted_tools.cpp \
 	src/hooks/hooks.cpp \
+	src/hooks/zero_ape.cpp \
 	src/js/code_mode.cpp \
 	src/pack/pack.cpp \
 	src/llm/provider_auth.cpp \
