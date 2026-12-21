@@ -12,10 +12,13 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <sys/types.h>
 #include <thread>
 #include <vector>
 
 namespace proteus {
+
+class PidExitWatch;
 
 enum class BgItemKind {
     Shell,
@@ -158,6 +161,7 @@ public:
     using UiNotifyCallback = std::function<void(bool has_wakeup_event)>;
     using EventHookCallback = std::function<void(const BgEvent&)>;
     using AutoTurnHookCallback = std::function<AutoTurnHookDecision(const BgEvent&)>;
+    using PidWatchFactory = std::function<std::unique_ptr<PidExitWatch>(pid_t)>;
 
     BackgroundTracker();
     ~BackgroundTracker();
@@ -172,6 +176,7 @@ public:
     void set_ui_callback(UiNotifyCallback cb);
     void set_event_hook_callback(EventHookCallback cb);
     void set_auto_turn_hook_callback(AutoTurnHookCallback cb);
+    void set_pid_watch_factory(PidWatchFactory factory);  // tests only
     void set_session_tag(std::string tag);
     void set_auto_turns_deferred(bool deferred);
     bool auto_turns_deferred() const;
@@ -335,6 +340,7 @@ private:
     UiNotifyCallback ui_cb_;
     EventHookCallback event_hook_cb_;
     AutoTurnHookCallback auto_turn_hook_cb_;
+    PidWatchFactory pid_watch_factory_;
     std::string session_tag_;
     bool auto_turns_deferred_ = false;
     uint64_t auto_turn_epoch_ = 1;
