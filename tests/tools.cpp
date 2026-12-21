@@ -551,11 +551,7 @@ TEST(trajectory_proof_tools) {
     EXPECT_TRUE(hint.find("→") != std::string::npos);
 
     // 6. POSIX file-backed shell: detached background subshell does not block on EOF + timeout guidance
-    bool win_host = false;
-#ifdef __COSMOPOLITAN__
-    win_host = IsWindows();
-#endif
-    if (!win_host) {
+    if (!skip_on_windows("needs a POSIX shell")) {
         auto cmd_alias = proteus::execute_builtin_tool(
             rt, "shell", R"JSON({"cmd":"echo aliased_cmd_ok","timeout":5})JSON");
         EXPECT_TRUE(!cmd_alias.is_error);

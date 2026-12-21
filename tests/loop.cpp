@@ -34,10 +34,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef __COSMOPOLITAN__
-#include <cosmo.h>
-#endif
-
 namespace {
 
 // --- End-to-End Multi-Turn AgentLoop Test (LLM -> Tool -> SQLite -> Resume) ---
@@ -743,11 +739,7 @@ TEST(parallel_tools_and_subagent_worktree) {
     }
 
     // 2. subagent with worktree: true inside a temporary git repo
-    bool win_host = false;
-#ifdef __COSMOPOLITAN__
-    win_host = IsWindows();
-#endif
-    if (!win_host) {
+    if (!skip_on_windows("needs a POSIX shell")) {
         std::string repo = make_temp_dir("proteus_wt_repo");
         EXPECT_TRUE(!repo.empty());
         write_file_str(repo + "/hello.txt", "original_value\n");

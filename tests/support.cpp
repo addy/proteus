@@ -189,7 +189,7 @@ bool skip_on_windows(const char* reason) {
 }
 
 bool make_symlink(const std::string& target, const std::string& link) {
-    if (proteus::process_is_windows_host()) return false;
+    if (skip_on_windows("needs symbolic links")) return false;
     return symlink(target.c_str(), link.c_str()) == 0;
 }
 
