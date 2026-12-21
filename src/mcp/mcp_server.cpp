@@ -551,6 +551,61 @@ static bool mcpsrv_validate_tool_args(const std::string& workspace_dir,
     return ok;
 }
 
+static std::string mcpsrv_realpath_clean(const std::string& p) {
+    char rbuf[4096]{};
+    if (realpath(p.c_str(), rbuf)) {
+        return mcpsrv_collapse_lexical(rbuf);
+    }
+    return "";
+}
+
+// Validates that an overlay resource file (skill or instruction) resolves strictly
+// within its allowed overlay root and does not target a sensitive credential path.
+bool mcpsrv_is_safe_overlay_resource(const OverlayFS* overlay,
+                                     const std::string& workspace_dir,
+                                     Layer layer,
+                                     const std::string& source_path) {
+    if (source_path.empty()) return false;
+    std::string norm = mcpsrv_norm_no_collapse(source_path);
+    std::string collapsed = mcpsrv_collapse_lexical(norm);
+    if (layer == Layer::Zip) {
+        return (norm == "/zip" || norm.starts_with("/zip/")) &&
+               (collapsed == "/zip" || collapsed.starts_with("/zip/")) &&
+               !is_sensitive_secret_path(collapsed);
+    }
+    std::string real_p = mcpsrv_realpath_clean(source_path);
+    if (real_p.empty()) return false;
+    if (is_sensitive_secret_path(real_p)) return false;
+
+    std::vector<std::string> allowed_roots;
+    if (layer == Layer::Project) {
+        if (overlay && !overlay->project_root().empty()) {
+            std::string r = mcpsrv_realpath_clean(overlay->project_root());
+            if (!r.empty()) allowed_roots.push_back(std::move(r));
+        }
+        if (!workspace_dir.empty()) {
+            std::string r = mcpsrv_realpath_clean(workspace_dir);
+            if (!r.empty()) allowed_roots.push_back(std::move(r));
+        }
+    } else if (layer == Layer::User) {
+        if (overlay && !overlay->user_root().empty()) {
+            std::string r = mcpsrv_realpath_clean(overlay->user_root());
+            if (!r.empty()) allowed_roots.push_back(std::move(r));
+        }
+    } else {
+        if (!workspace_dir.empty()) {
+            std::string r = mcpsrv_realpath_clean(workspace_dir);
+            if (!r.empty()) allowed_roots.push_back(std::move(r));
+        }
+    }
+    for (const auto& root : allowed_roots) {
+        if (!root.empty() && mcpsrv_is_within_root(real_p, root)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace mcpsrv
 
 void apply_mcp_server_baseline_rules(PermissionEngine& perms,
@@ -570,6 +625,18 @@ void apply_mcp_server_baseline_rules(PermissionEngine& perms,
         "**/.aws/**",
         ".aws",
         ".aws/**",
+        "**/.gnupg",
+        "**/.gnupg/**",
+        ".gnupg",
+        ".gnupg/**",
+        "**/.kube",
+        "**/.kube/**",
+        ".kube",
+        ".kube/**",
+        "**/.docker",
+        "**/.docker/**",
+        ".docker",
+        ".docker/**",
         "**/id_rsa*",
         "**/id_ed25519*",
         "**/id_ecdsa*",
@@ -578,8 +645,17 @@ void apply_mcp_server_baseline_rules(PermissionEngine& perms,
         "**/*.pem",
         "**/*.p12",
         "**/*.pfx",
+        "**/*.gpg",
+        "**/*.kdbx",
+        "**/*.jks",
+        "**/*.keystore",
         "**/.netrc",
+        "**/.npmrc",
+        "**/.pypirc",
         "**/.git-credentials",
+        "**/.proteus/config.json",
+        "**/.proteus/mcp.json",
+        "**/.proteus/state.db*",
     };
     static const char* kFileTools[] = {"read", "write", "edit", "glob", "grep"};
     for (const char* tool : kFileTools) {
@@ -858,6 +934,16 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         }
     }
 
+    // In non-interactive serve-mcp, shell commands require explicit --yolo (or --mode yolo)
+    // so read-only shell commands (e.g. `cat ~/.kube/config`) cannot bypass workspace/secret bounds.
+    if (name == "shell" && !(permissions_ && permissions_->yolo())) {
+        ToolExecutionResult denied{
+            "Permission denied: shell in non-interactive serve-mcp requires --yolo (or --mode yolo)",
+            true, "", "deny"};
+        log_audit_entry(generate_id("tc"), "deny", denied);
+        return denied;
+    }
+
     // 4. Built-in pure-C++ coding tools (execute_builtin_tool handles permissions + tool_audit)
     ToolRuntime rt;
     rt.workspace_dir = opts_.workspace_dir;
@@ -875,6 +961,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     rt.shell = opts_.shell;
     rt.enable_feedback = opts_.enable_feedback;
     rt.exclude_sensitive_files = true;
+    rt.insecure_skip_verify = opts_.insecure_skip_verify;
 
     ToolExecutionResult res = execute_builtin_tool(rt, name, effective_args, parent_call_id);
     if (opts_.enable_feedback && !session_tag_.empty() &&
@@ -1000,6 +1087,10 @@ std::string McpServer::handle_resources_list(std::string_view id_json) {
     if (overlay_) {
         auto skills = overlay_->list_skills();
         for (const auto& s : skills) {
+            if (!mcpsrv::mcpsrv_is_safe_overlay_resource(overlay_, opts_.workspace_dir, s.layer,
+                                                         s.skill_md_path)) {
+                continue;
+            }
             std::string uri = "proteus://skill/" + s.name;
             yyjson_mut_val* item = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strcpy(doc, item, "uri", uri.c_str());
@@ -1059,6 +1150,10 @@ std::string McpServer::handle_resources_read(std::string_view id_json, yyjson_va
         if (overlay_) {
             auto files = overlay_->load_instruction_files(opts_.workspace_dir);
             for (const auto& f : files) {
+                if (!mcpsrv::mcpsrv_is_safe_overlay_resource(overlay_, opts_.workspace_dir,
+                                                             f.layer, f.resolved_path)) {
+                    continue;
+                }
                 if (!text.empty()) text += "\n\n---\n\n";
                 text += "## " + f.resolved_path + "\n\n" + f.content;
             }
@@ -1069,6 +1164,10 @@ std::string McpServer::handle_resources_read(std::string_view id_json, yyjson_va
             auto skills = overlay_->list_skills();
             for (const auto& s : skills) {
                 if (s.name == skill_name) {
+                    if (!mcpsrv::mcpsrv_is_safe_overlay_resource(overlay_, opts_.workspace_dir,
+                                                                 s.layer, s.skill_md_path)) {
+                        break;
+                    }
                     mime = "text/markdown";
                     text = "---\nname: " + s.name + "\n";
                     if (!s.description.empty()) text += "description: " + s.description + "\n";

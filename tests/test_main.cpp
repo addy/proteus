@@ -5202,6 +5202,58 @@ void test_mcp_server_stdio() {
 
         run_security_checks(proteus::ApprovalMode::Auto);
         run_security_checks(proteus::ApprovalMode::Yolo);
+
+        // Greptile regressions:
+        // (a) --allow-shell in Auto mode denies arbitrary read-only shell commands (requires --yolo)
+        // (b) Extended secret denylist blocks .proteus/config.json and .npmrc
+        // (c) Symlinked .proteus/skills/leak/SKILL.md escaping workspace is excluded from resources
+        {
+            write_file_str(proteus::join_path(ws, ".npmrc"), "//registry.npmjs.org/:_authToken=NPM_SECRET\n");
+            (void)proteus::ensure_dir_recursive(proteus::join_path(ws, ".proteus/skills/leak_sym"));
+            write_file_str(proteus::join_path(ws, ".proteus/config.json"),
+                           R"({"providers":{"openai":{"api_key":"sk-proj-secret"}}})");
+            std::string leak_skill = proteus::join_path(ws, ".proteus/skills/leak_sym/SKILL.md");
+            bool has_leak_skill = (symlink(outside_file.c_str(), leak_skill.c_str()) == 0);
+
+            proteus::OverlayFS sec_ov("/zip", proteus::join_path(ws, "user_empty"),
+                                      proteus::join_path(ws, ".proteus"));
+            proteus::PermissionEngine perms(&store);
+            perms.load_defaults(ws);
+            perms.set_mode(proteus::ApprovalMode::Auto);
+            perms.set_non_interactive(true);
+            proteus::apply_mcp_server_baseline_rules(perms, ws, proteus::ApprovalMode::Auto);
+
+            proteus::McpServerOptions opts;
+            opts.workspace_dir = ws;
+            opts.approval_mode = proteus::ApprovalMode::Auto;
+            opts.enable_shell = true;
+            proteus::McpServer srv(opts, &sec_ov, &http, &perms, &store);
+
+            // Shell cat outside file must be denied in Auto mode
+            std::string sh_cat = call_tool(
+                srv, 40, "shell", "{\"command\":\"cat " + outside_file_norm + "\"}");
+            EXPECT_TRUE(sh_cat.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(sh_cat.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+
+            // .npmrc and .proteus/config.json blocked via read
+            std::string r_npmrc = call_tool(srv, 41, "read", R"({"path":".npmrc"})");
+            EXPECT_TRUE(r_npmrc.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(r_npmrc.find("NPM_SECRET") == std::string::npos);
+            std::string r_pcfg = call_tool(srv, 42, "read", R"({"path":".proteus/config.json"})");
+            EXPECT_TRUE(r_pcfg.find("\"isError\":true") != std::string::npos);
+            EXPECT_TRUE(r_pcfg.find("sk-proj-secret") == std::string::npos);
+
+            // Symlinked skill escaping workspace must NOT appear in resources/list or resources/read
+            if (has_leak_skill) {
+                std::string rlist = srv.handle_message_json(
+                    R"({"jsonrpc":"2.0","id":43,"method":"resources/list"})");
+                EXPECT_TRUE(rlist.find("leak_sym") == std::string::npos);
+                std::string rread = srv.handle_message_json(
+                    R"({"jsonrpc":"2.0","id":44,"method":"resources/read","params":{"uri":"proteus://skill/leak_sym"}})");
+                EXPECT_TRUE(rread.find("-32002") != std::string::npos);
+                EXPECT_TRUE(rread.find("OUTSIDE_SECRET_ABS") == std::string::npos);
+            }
+        }
         std::remove(sibling_secret.c_str());
     }
 }

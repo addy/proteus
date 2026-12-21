@@ -1264,6 +1264,7 @@ std::string resolve_workspace_path(const std::string& workspace_dir, std::string
 bool is_sensitive_secret_path(std::string_view path) {
     if (path.empty()) return false;
     std::string low = to_lower(normalize_slashes(std::string(path)));
+    std::string_view prev_seg;
     size_t i = 0;
     while (i < low.size()) {
         while (i < low.size() && low[i] == '/') ++i;
@@ -1271,13 +1272,22 @@ bool is_sensitive_secret_path(std::string_view path) {
         size_t j = low.find('/', i);
         if (j == std::string::npos) j = low.size();
         std::string_view seg(low.data() + i, j - i);
-        if (seg == ".ssh" || seg == ".aws" || seg == ".netrc" || seg == ".git-credentials" ||
-            seg.starts_with(".env") || seg.starts_with("id_rsa") ||
-            seg.starts_with("id_ed25519") || seg.starts_with("id_ecdsa") ||
-            seg.starts_with("id_dsa") || seg.ends_with(".key") || seg.ends_with(".pem") ||
-            seg.ends_with(".p12") || seg.ends_with(".pfx")) {
+        if (seg == ".ssh" || seg == ".aws" || seg == ".gnupg" || seg == ".kube" ||
+            seg == ".docker" || seg == ".netrc" || seg == ".npmrc" || seg == ".pypirc" ||
+            seg == ".git-credentials" || seg.starts_with(".env") ||
+            seg.starts_with("id_rsa") || seg.starts_with("id_ed25519") ||
+            seg.starts_with("id_ecdsa") || seg.starts_with("id_dsa") ||
+            seg.ends_with(".key") || seg.ends_with(".pem") || seg.ends_with(".p12") ||
+            seg.ends_with(".pfx") || seg.ends_with(".gpg") || seg.ends_with(".kdbx") ||
+            seg.ends_with(".jks") || seg.ends_with(".keystore")) {
             return true;
         }
+        if (prev_seg == ".proteus" &&
+            (seg == "config.json" || seg == "mcp.json" || seg == "state.db" ||
+             seg == "state.db-wal" || seg == "state.db-shm")) {
+            return true;
+        }
+        prev_seg = seg;
         i = j;
     }
     return false;
@@ -2120,6 +2130,7 @@ static ToolExecutionResult run_web_fetch_tool(const ToolRuntime& rt, yyjson_val*
     req.should_cancel = rt.should_cancel;
     req.url = url;
     req.timeout_ms = 25000;
+    req.insecure_skip_verify = rt.insecure_skip_verify;
     auto res = rt.http->request(req);
     if (!res.ok()) return {"Error: " + res.error->message, true, "", "allow"};
 

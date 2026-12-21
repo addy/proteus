@@ -814,6 +814,7 @@ int cmd_serve_mcp(int argc, char** argv) {
     }
 
     proteus::HttpClient http;
+    opts.insecure_skip_verify = insecure;
     if (!insecure) {
         if (auto ca = overlay.load_ca_bundle(ca_override); ca.ok()) {
             http.set_ca_bundle_pem(std::move(ca.value->content));

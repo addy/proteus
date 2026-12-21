@@ -32,6 +32,7 @@ struct McpServerOptions {
     bool enable_resources = true;            // expose overlay skills, AGENTS.md, redacted config as MCP resources
     bool enable_feedback = true;             // ReadLedger + SyntaxChecker + spill logs
     bool enable_sandbox = false;             // --sandbox (pledge/unveil)
+    bool insecure_skip_verify = false;       // --insecure (skip TLS cert verification in web_fetch)
     std::string shell;                       // passed to ToolRuntime
     std::string db_path;                     // optional audit SQLite DB (empty => in-memory/no DB)
     ApprovalMode approval_mode = ApprovalMode::Auto;
@@ -81,8 +82,8 @@ private:
     PermissionEngine* permissions_ = nullptr;
     Store* store_ = nullptr;
     HookEngine* hooks_ = nullptr;
-    ShellTaskManager shell_tasks_;
     BackgroundTracker bg_tracker_;
+    ShellTaskManager shell_tasks_;
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;
     std::string session_id_;

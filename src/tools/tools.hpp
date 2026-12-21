@@ -97,6 +97,7 @@ struct ToolRuntime {
     BackgroundTracker* bg_tracker = nullptr;
     std::function<bool()> should_cancel;
     bool exclude_sensitive_files = false;
+    bool insecure_skip_verify = false;
 };
 
 struct ResolvedShell {
