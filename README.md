@@ -8,7 +8,7 @@
 
 **The shape-shifting universal coding agent harness.**
 
-C++20 · Single ~5.2 MiB zero-dependency APE (`x86_64` + `aarch64`) · MCP & Code Mode
+C++20 · Single ~5.3 MiB zero-dependency APE (`x86_64` + `aarch64`) · MCP & Code Mode
 
 [Quick start](#quick-start) &nbsp;·&nbsp; [Docs](docs/README.md) &nbsp;·&nbsp; [Benchmarks](#benchmarks) &nbsp;·&nbsp; [Build](#build) &nbsp;·&nbsp; [Contributing](CONTRIBUTING.md)
 

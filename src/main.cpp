@@ -69,7 +69,7 @@ new_handler set_new_handler(new_handler) noexcept { return nullptr; }
 
 namespace {
 
-constexpr const char* kVersion = "0.7.0";
+constexpr const char* kVersion = "0.7.1";
 
 std::string get_cwd_str() {
     char buf[4096]{};

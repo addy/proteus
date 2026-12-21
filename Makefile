@@ -174,6 +174,10 @@ $(DEV_DIR)/obj/third_party/yyjson/src/yyjson.o: third_party/yyjson/src/yyjson.c
 	@mkdir -p $(dir $@)
 	$(DEV_CC) $(DEV_CFLAGS) -include stdio.h -c $< -o $@
 
+$(DEV_DIR)/obj/third_party/mbedtls/%.o: third_party/mbedtls/%.c src/net/proteus_mbedtls_user_config.h
+	@mkdir -p $(dir $@)
+	$(DEV_CC) $(DEV_CFLAGS) -c $< -o $@
+
 $(DEV_DIR)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(DEV_CC) $(DEV_CFLAGS) -c $< -o $@
@@ -208,6 +212,10 @@ $(REL_DIR)/obj/third_party/sqlite/sqlite3.o: third_party/sqlite/sqlite3.c
 $(REL_DIR)/obj/third_party/yyjson/src/yyjson.o: third_party/yyjson/src/yyjson.c
 	@mkdir -p $(dir $@)
 	$(COSMOCC) $(REL_CFLAGS) -include stdio.h -c $< -o $@
+
+$(REL_DIR)/obj/third_party/mbedtls/%.o: third_party/mbedtls/%.c src/net/proteus_mbedtls_user_config.h
+	@mkdir -p $(dir $@)
+	$(COSMOCC) $(REL_CFLAGS) -c $< -o $@
 
 $(REL_DIR)/obj/%.o: %.c
 	@mkdir -p $(dir $@)

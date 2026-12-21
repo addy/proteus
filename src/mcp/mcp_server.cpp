@@ -1033,7 +1033,7 @@ std::string McpServer::handle_initialize(std::string_view id_json, yyjson_val* p
     yyjson_mut_val* sinfo = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_strcpy(doc, sinfo, "name", opts_.server_name.c_str());
     yyjson_mut_obj_add_strcpy(doc, sinfo, "version",
-                              opts_.server_version.empty() ? "0.7.0" : opts_.server_version.c_str());
+                              opts_.server_version.empty() ? "0.7.1" : opts_.server_version.c_str());
     yyjson_mut_obj_add_val(doc, root, "serverInfo", sinfo);
 
     std::string result_json = serialize_mut(doc);
