@@ -1017,6 +1017,16 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
     constexpr size_t kMaxVerifyFileBytes = 256;
     constexpr size_t kMaxVerifyMessageBytes = 512;
     constexpr size_t kMaxVerifySummaryBytes = 4096;
+    auto truncate_utf8 = [](std::string& s, size_t max_bytes, const char* suffix) {
+        if (s.size() <= max_bytes) return;
+        size_t cut = max_bytes;
+        // Back up past UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint.
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        s.resize(cut);
+        s += suffix;
+    };
 
     yyjson_val* root = yyjson_doc_get_root(doc);
     if (yyjson_is_bool(root)) {
@@ -1026,10 +1036,7 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
         std::string s = yyjson_get_str(root);
         if (!s.empty()) {
             v.passed = false;
-            if (s.size() > kMaxVerifySummaryBytes) {
-                s.resize(kMaxVerifySummaryBytes);
-                s += "...(truncated)";
-            }
+            truncate_utf8(s, kMaxVerifySummaryBytes, "...(truncated)");
             v.summary = std::move(s);
         } else {
             v.passed = true;
@@ -1037,10 +1044,7 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
     } else if (yyjson_is_obj(root)) {
         if (yyjson_val* s = yyjson_obj_get(root, "summary"); yyjson_is_str(s)) {
             v.summary = yyjson_get_str(s);
-            if (v.summary.size() > kMaxVerifySummaryBytes) {
-                v.summary.resize(kMaxVerifySummaryBytes);
-                v.summary += "...(truncated)";
-            }
+            truncate_utf8(v.summary, kMaxVerifySummaryBytes, "...(truncated)");
         }
         bool has_error_issue = false;
         if (yyjson_val* arr = yyjson_obj_get(root, "issues"); yyjson_is_arr(arr)) {
@@ -1062,10 +1066,7 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
                 issue.severity = std::move(sev);
                 if (yyjson_val* f = yyjson_obj_get(item, "file"); yyjson_is_str(f)) {
                     issue.file = yyjson_get_str(f);
-                    if (issue.file.size() > kMaxVerifyFileBytes) {
-                        issue.file.resize(kMaxVerifyFileBytes);
-                        issue.file += "...";
-                    }
+                    truncate_utf8(issue.file, kMaxVerifyFileBytes, "...");
                 }
                 if (yyjson_val* ln = yyjson_obj_get(item, "line"); yyjson_is_int(ln)) {
                     int64_t lv = yyjson_get_sint(ln);
@@ -1073,10 +1074,7 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
                 }
                 if (yyjson_val* msg = yyjson_obj_get(item, "message"); yyjson_is_str(msg)) {
                     issue.message = yyjson_get_str(msg);
-                    if (issue.message.size() > kMaxVerifyMessageBytes) {
-                        issue.message.resize(kMaxVerifyMessageBytes);
-                        issue.message += "...(truncated)";
-                    }
+                    truncate_utf8(issue.message, kMaxVerifyMessageBytes, "...(truncated)");
                 }
                 v.issues.push_back(std::move(issue));
             }
