@@ -896,6 +896,39 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
     return Result<Message>::Ok(std::move(msg));
 }
 
+static bool is_blank_text(const std::string& text) {
+    return text.find_first_not_of(" \t\r\n") == std::string::npos;
+}
+
+static bool is_json_object_text(const std::string& text) {
+    yyjson_doc* doc = yyjson_read(text.c_str(), text.size(), 0);
+    const bool is_object = doc && yyjson_is_obj(yyjson_doc_get_root(doc));
+    if (doc) yyjson_doc_free(doc);
+    return is_object;
+}
+
+TurnProblem turn_problem(const Result<TurnSummary>& res) {
+    if (res.ok()) {
+        if (res.value->incomplete_reason.empty()) return {};
+        return {"output_limit", res.value->incomplete_reason};
+    }
+    const int code = res.error->code;
+    return {code == kErrConnectionLost ? "connection_lost" : code == kErrOutputLimit ? "output_limit" : "",
+            res.error->message};
+}
+
+std::string format_incomplete_jsonl(const TurnProblem& problem) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "incomplete");
+    yyjson_mut_obj_add_str(doc, root, "reason", problem.kind.c_str());
+    yyjson_mut_obj_add_str(doc, root, "message", problem.message.c_str());
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
 static ToolResultMessage unfinished_call_result(const ToolCall& call, const char* what_happened) {
     return ToolResultMessage{call.id, call.name, what_happened, true};
 }
@@ -907,10 +940,7 @@ void repair_history(std::vector<Message>& messages) {
         Message& msg = messages[i];
         if (msg.role == Role::Tool) continue;  // no call before it
         const bool has_calls = msg.role == Role::Assistant && !msg.tool_calls.empty();
-        if (msg.role == Role::Assistant && !has_calls &&
-            msg.text.find_first_not_of(" \t\r\n") == std::string::npos) {
-            continue;
-        }
+        if (msg.role == Role::Assistant && !has_calls && is_blank_text(msg.text)) continue;
         repaired.push_back(std::move(msg));
         if (!has_calls) continue;
 
@@ -1302,14 +1332,19 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         sampling_msg.text = sreq.user_prompt_preview;
         creq.messages.push_back(std::move(sampling_msg));
 
+        creq.hold_events = true;
+
         std::string text;
         std::string stop = "endTurn";
+        std::string stream_err;
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
             if (ev.kind == StreamEventKind::TextDelta) text += ev.text;
             if (ev.kind == StreamEventKind::Done && !ev.stop_reason.empty()) stop = ev.stop_reason;
+            if (ev.kind == StreamEventKind::Error) stream_err = ev.text;
             return true;
         });
         if (!st.ok()) return Result<McpSamplingResponse>::Err(st.error->message);
+        if (!stream_err.empty()) return Result<McpSamplingResponse>::Err("Provider error: " + stream_err);
         return Result<McpSamplingResponse>::Ok(McpSamplingResponse{std::move(text), cfg_.model, stop});
     };
 }
@@ -2073,6 +2108,9 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                     ++turns;
                     tracker->update_subagent_progress(sub_id, turns, tools_count, "thinking…");
                 };
+                child_cbs.on_notice = [tracker, sub_id](const std::string& text) {
+                    tracker->append_activity_line(sub_id, "⚠ " + text);
+                };
             }
 
             auto tr = child.run_turn(sub_prompt, child_cbs);
@@ -2091,6 +2129,10 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                 final_detail = "done (" + std::to_string(turns) + "t · " +
                                std::to_string(tools_count) + " tools)";
                 res = {tr.value->final_text, false, "", "allow"};
+                if (!tr.value->incomplete_reason.empty()) {
+                    res.output += "\n\n[The subagent's answer was cut off at the output limit. "
+                                  "Split the task, or ask for a shorter answer.]";
+                }
             }
 
             if (wt_guard.active) {
@@ -2748,13 +2790,21 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
         compact_msg.text = to_valid_utf8(std::move(prompt));
         creq.messages.push_back(std::move(compact_msg));
         creq.should_cancel = should_cancel;
+        creq.hold_events = true;
 
+        bool failed = false;
+        bool cut_off = false;
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
             if (should_cancel && should_cancel()) return false;
             if (ev.kind == StreamEventKind::TextDelta) summary_text += ev.text;
+            if (ev.kind == StreamEventKind::Error) failed = true;
+            if (ev.kind == StreamEventKind::Done) cut_off = is_output_limit_stop(ev.stop_reason);
             return true;
         });
-        if (!st.ok() || (should_cancel && should_cancel())) summary_text.clear();
+        if (!st.ok() || failed || (should_cancel && should_cancel())) summary_text.clear();
+        if (cut_off && !summary_text.empty()) {
+            summary_text += "\n\n[This summary was cut off at the output limit.]";
+        }
     }
 
     if (summary_text.empty()) {
@@ -3124,6 +3174,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     std::string sys_prompt = build_effective_system_prompt();
     TurnSummary summary;
     int stop_blocks = 0;
+    int cut_calls_in_a_row = 0;
     int malformed_tool_recoveries = 0;
     int empty_turn_recoveries = 0;
     int64_t turn_start_ms = unix_now_ms();
@@ -3387,8 +3438,19 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (cbs.should_cancel && cbs.should_cancel()) {
             return Result<TurnSummary>::Err("Cancelled by user");
         }
-        if (!st.ok()) return Result<TurnSummary>::Err(st.error->message, st.error->code);
-        if (!stream_err.empty()) return Result<TurnSummary>::Err("Provider error: " + stream_err);
+        if (!st.ok() || !stream_err.empty()) {
+            // Keep the text that was shown, so that the conversation can go on from there. Reasoning
+            // and tool calls are left out, because they may be incomplete.
+            if (!is_blank_text(assistant_msg.text)) {
+                Message partial;
+                partial.role = Role::Assistant;
+                partial.text = assistant_msg.text + "\n\n[This reply was cut off before it was complete.]";
+                messages_.push_back(partial);
+                persist_message(partial, turn_in, turn_out);
+            }
+            if (!st.ok()) return Result<TurnSummary>::Err(st.error->message, st.error->code);
+            return Result<TurnSummary>::Err("Provider error: " + stream_err);
+        }
 
         bool has_tool_thought_sig = false;
         for (const auto& tc : assistant_msg.tool_calls) {
@@ -3419,6 +3481,49 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         } else {
             summary.last_context_tokens =
                 std::max(last_context_tokens_, estimate_context_tokens(sys_prompt, messages_));
+        }
+
+        // The output limit can cut the last tool call in the middle. Such a call never runs.
+        const bool hit_output_limit = is_output_limit_stop(last_stop_reason);
+        std::string cut_call;
+        if (hit_output_limit && !assistant_msg.tool_calls.empty()) {
+            const ToolCall& last = assistant_msg.tool_calls.back();
+            if (last.args_json == "{}" || !is_json_object_text(last.args_json)) {
+                cut_call = last.name;
+                assistant_msg.tool_calls.pop_back();
+            }
+        }
+        cut_calls_in_a_row = cut_call.empty() ? 0 : cut_calls_in_a_row + 1;
+        std::string limit_note;  // for the model
+        if (hit_output_limit && (!cut_call.empty() || !assistant_msg.tool_calls.empty())) {
+            limit_note = "Your reply reached the output limit and was cut off. ";
+            std::string notice = "The reply reached the output limit and was cut off.";
+            if (!cut_call.empty()) {
+                limit_note += "The `" + cut_call + "` call at its end was incomplete and did not run. ";
+                notice += " Its last tool call (" + cut_call + ") was incomplete and did not run.";
+            }
+            limit_note += "Split the work into smaller steps, for example by writing a long file in "
+                          "several parts.";
+            if (cbs.on_notice) cbs.on_notice(notice);
+        }
+        if (!cut_call.empty() && (assistant_msg.tool_calls.empty() || cut_calls_in_a_row >= 3)) {
+            assistant_msg.tool_calls.clear();
+            if (!is_blank_text(assistant_msg.text)) {
+                messages_.push_back(assistant_msg);
+                persist_message(assistant_msg, turn_in, turn_out);
+            }
+            if (cut_calls_in_a_row >= 3) {
+                return Result<TurnSummary>::Err(
+                    "The output limit cut off the model's tool call three times in a row. Raise the "
+                    "limit with --max-tokens, or ask for smaller steps.",
+                    kErrOutputLimit);
+            }
+            Message nudge;
+            nudge.role = Role::User;
+            nudge.text = limit_note;
+            messages_.push_back(nudge);
+            persist_message(nudge);
+            continue;
         }
 
         // Self-recovery for Gemini malformed/unexpected tool calls or blank STOP/MAX_TOKENS turns.
@@ -3459,8 +3564,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
         }
 
-        messages_.push_back(assistant_msg);
-        persist_message(assistant_msg, turn_in, turn_out);
+        if (!assistant_msg.tool_calls.empty() || !is_blank_text(assistant_msg.text)) {
+            messages_.push_back(assistant_msg);
+            persist_message(assistant_msg, turn_in, turn_out);
+        }
 
         if (assistant_msg.tool_calls.empty()) {
             bool verify_enabled = cfg_.finish_gate || !cfg_.verify_script_path.empty();
@@ -3534,6 +3641,15 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 }
             }
             summary.final_text = assistant_msg.text;
+            summary.incomplete_reason.clear();
+            if (last_stop_reason == "model_context_window_exceeded") {
+                summary.incomplete_reason =
+                    "The answer was cut off because the context window is full. Use /compact and ask to "
+                    "continue, or start a new session.";
+            } else if (hit_output_limit) {
+                summary.incomplete_reason = "The answer was cut off at the output limit. Ask to continue, "
+                                            "or raise the limit with --max-tokens.";
+            }
             if (hooks_) {
                 std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text,
                                                         false, "", cfg_.workspace_dir,
@@ -3785,6 +3901,12 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
         }
 
+        if (!limit_note.empty() && !tool_msg.tool_results.empty()) {
+            tool_msg.tool_results.back().content +=
+                "\n" + (session_tag_.empty() ? limit_note
+                                             : wrap_harness_note(session_tag_, "note", limit_note));
+        }
+
         // Cache-friendly factual per-turn meter (never injected into system_prompt).
         if (cfg_.enable_feedback && cfg_.enable_meter && !tool_msg.tool_results.empty()) {
             int64_t est_ctx =
@@ -3929,7 +4051,7 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
                 tres = agent.run_turn(ev.auto_turn_prompt, cbs);
             }
             ++summary.auto_turns_executed;
-            if (!tres.ok()) ++summary.errors;
+            if (!tres.ok() || !tres.value->incomplete_reason.empty()) ++summary.errors;
             if (opts.on_trigger_done) opts.on_trigger_done(ev, tres);
             if (opts.should_cancel && opts.should_cancel()) {
                 summary.cancelled = true;

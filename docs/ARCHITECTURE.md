@@ -98,7 +98,7 @@ proteus/
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
-    └── test_main.cpp           # 55-test unit & integration suite
+    └── test_main.cpp           # 56-test unit & integration suite
 ```
 
 ---
@@ -150,7 +150,7 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 
 ### Measured Fat-Binary Footprint
 
-Current v0.7.1 fat APE (`build/proteus.com`): **5,507,868 bytes (5.25 MiB / 5.51 MB)**.
+Current v0.7.1 fat APE (`build/proteus.com`): **5,546,204 bytes (5.29 MiB / 5.55 MB)**.
 
 Per-component breakdown (profiled on v0.5.1 fat APE: **4,564,555 bytes / 4.35 MiB**; single-arch `x86_64`: **2,467,963 bytes / 2.35 MiB**; subsequent growth is entirely in the Core C++20 Harness from `BgTracker`, multimodal image support, and configurable shell):
 

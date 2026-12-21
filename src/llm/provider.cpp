@@ -1215,6 +1215,13 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
 
 // --- ProviderStreamDecoder ---
 
+bool is_output_limit_stop(std::string_view stop_reason) {
+    return stop_reason == "max_tokens" || stop_reason == "model_context_window_exceeded" ||  // Anthropic
+           stop_reason == "length" ||                                                        // OpenAI Chat
+           stop_reason == "max_output_tokens" ||                                             // OpenAI Responses
+           stop_reason == "MAX_TOKENS";                                                      // Gemini
+}
+
 ProviderStreamDecoder::ProviderStreamDecoder(ProviderKind kind, StreamEventCallback cb)
     : kind_(kind),
       cb_(std::move(cb)),
@@ -1240,29 +1247,17 @@ bool ProviderStreamDecoder::finish() {
         emitted_gemini_cache_ = pending_gemini_cache_;
         ok = emit(u);
     }
-    if (ok && !done_emitted_) {
-        if (active_tool_) {
-            StreamEvent end_ev;
-            end_ev.kind = StreamEventKind::ToolCallEnd;
-            end_ev.tool_id = active_tool_id_;
-            end_ev.tool_name = active_tool_name_;
-            active_tool_ = false;
-            emit(end_ev);
-        }
-        done_emitted_ = true;
-        StreamEvent done;
-        done.kind = StreamEventKind::Done;
-        return emit(done);
-    }
     return ok;
 }
 
 bool ProviderStreamDecoder::emit(const StreamEvent& ev) {
+    if (ev.kind == StreamEventKind::Done || ev.kind == StreamEventKind::Error) ended_ = true;
     if (!cb_) return true;
     return cb_(ev);
 }
 
 bool ProviderStreamDecoder::handle_sse(const SseEvent& ev) {
+    if (!ev.data.empty()) saw_event_ = true;
     switch (kind_) {
         case ProviderKind::Anthropic:       return handle_anthropic(ev);
         case ProviderKind::OpenAIChat:      return handle_openai_chat(ev);
@@ -1628,7 +1623,7 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
                 cont = emit(d);
             }
         }
-    } else if (type == "response.completed") {
+    } else if (type == "response.completed" || type == "response.incomplete") {
         yyjson_val* resp = yyjson_obj_get(root, "response");
         yyjson_val* usage = resp ? yyjson_obj_get(resp, "usage") : nullptr;
         if (usage) {
@@ -1645,7 +1640,8 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
             done_emitted_ = true;
             StreamEvent done;
             done.kind = StreamEventKind::Done;
-            done.stop_reason = json_str_or(resp, "status");
+            done.stop_reason = json_str_or(yyjson_obj_get(resp, "incomplete_details"), "reason");
+            if (done.stop_reason.empty()) done.stop_reason = json_str_or(resp, "status");
             cont = emit(done);
         }
     } else if (type == "error" || type == "response.failed") {
@@ -1890,22 +1886,38 @@ Status stream_completion(const HttpClient& http,
             }
         }
 
-        bool emitted_any = false;
+        // Events wait here until there is something to show: a retry would report them again.
+        std::vector<StreamEvent> held;
+        bool shown = false;
         bool user_cancelled = false;
-        ProviderStreamDecoder decoder(effective.provider, [&](const StreamEvent& ev) {
-            if (ev.kind == StreamEventKind::TextDelta ||
-                ev.kind == StreamEventKind::ReasoningDelta ||
-                ev.kind == StreamEventKind::ToolCallStart) {
-                emitted_any = true;
-            }
+        auto deliver = [&](const StreamEvent& ev) {
             bool cont = cb ? cb(ev) : true;
             if (!cont) user_cancelled = true;
             return cont;
+        };
+        auto deliver_held = [&]() {
+            for (const auto& ev : held) {
+                if (!deliver(ev)) return false;
+            }
+            held.clear();
+            return true;
+        };
+        ProviderStreamDecoder decoder(effective.provider, [&](const StreamEvent& ev) {
+            const bool visible = ev.kind == StreamEventKind::TextDelta ||
+                                 ev.kind == StreamEventKind::ReasoningDelta ||
+                                 ev.kind == StreamEventKind::ToolCallStart;
+            if (!shown && (!visible || effective.hold_events)) {
+                held.push_back(ev);
+                return true;
+            }
+            shown = true;
+            return deliver_held() && deliver(ev);
         });
 
         int status_code = 0;
         std::string status_text;
         std::string retry_after_hdr;
+        std::string content_type;
         std::string err_body;
 
         auto meta_res = http.request_stream(
@@ -1918,6 +1930,7 @@ Status stream_completion(const HttpClient& http,
                 status_code = meta.status_code;
                 status_text = meta.status_text;
                 retry_after_hdr = meta.get_header("retry-after");
+                content_type = to_lower(meta.get_header("content-type"));
                 return true;
             },
             [&](std::string_view chunk) {
@@ -1925,21 +1938,44 @@ Status stream_completion(const HttpClient& http,
                     user_cancelled = true;
                     return false;
                 }
-                if (status_code >= 200 && status_code < 300) {
-                    return decoder.feed(chunk);
-                }
-                if (err_body.size() < 8192) {
+                if ((status_code < 200 || status_code >= 300 || !decoder.saw_event()) &&
+                    err_body.size() < 8192) {
                     err_body.append(chunk);
                 }
-                return true;
+                return status_code < 200 || status_code >= 300 || decoder.feed(chunk);
             });
 
         if (user_cancelled || (effective.should_cancel && effective.should_cancel())) {
             return Status::Ok();
         }
 
-        bool can_retry = (attempt + 1 < max_attempts) && !emitted_any;
-        if (!meta_res.ok()) {
+        bool can_retry = (attempt + 1 < max_attempts) && !shown;
+        if (status_code >= 200 && status_code < 300) {
+            if (decoder.finish() && decoder.ended()) {
+                (void)deliver_held();
+                return Status::Ok();
+            }
+            if (user_cancelled) return Status::Ok();
+            if (meta_res.ok() && !decoder.saw_event() && !trim(err_body).empty() &&
+                content_type.find("text/event-stream") == std::string::npos) {
+                // For example the login page of a proxy. Asking again won't help.
+                std::string start = to_valid_utf8(trim(err_body));
+                if (start.size() > 300) start = std::string(utf8_prefix(start, 300)) + "...";
+                return Status::Err("HTTP " + std::to_string(status_code) + ", but the answer isn't from a "
+                                   "model (content type: " + (content_type.empty() ? "none" : content_type) +
+                                   "). Check the base URL and any proxy. It starts with: " + start);
+            }
+            if (can_retry) {
+                if (!sleep_cancelable(500 * (1 << attempt))) return Status::Ok();
+                continue;
+            }
+            std::string msg = "The connection ended before the reply was complete";
+            if (!meta_res.ok() && meta_res.error->code != kErrConnectionLost) {
+                msg += " (" + meta_res.error->message + ")";  // for example a timeout
+            }
+            return Status::Err(std::move(msg), kErrConnectionLost);
+        }
+        if (!meta_res.ok() && status_code == 0) {
             if (can_retry) {
                 int delay_ms = 500 * (1 << attempt);
                 if (!sleep_cancelable(delay_ms)) return Status::Ok();
@@ -1950,7 +1986,7 @@ Status stream_completion(const HttpClient& http,
         if (status_code < 200 || status_code >= 300) {
             // Automatic compatibility fallback for Gemini 400 errors (unsupported thinkingLevel or legacy proxy).
             if (effective.provider == ProviderKind::Gemini && status_code == 400 &&
-                !emitted_any && gemini_compat_retries < 2) {
+                gemini_compat_retries < 2) {
                 std::string low_err = to_lower(err_body);
                 bool rebuilt = false;
                 if (low_err.find("thinking level") != std::string::npos ||
@@ -1992,9 +2028,6 @@ Status stream_completion(const HttpClient& http,
             if (!err_body.empty()) msg += ": " + trim(err_body);
             return Status::Err(std::move(msg), status_code);
         }
-
-        decoder.finish();
-        return Status::Ok();
     }
     return Status::Err("Request failed after retries");
 }

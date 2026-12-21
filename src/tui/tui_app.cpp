@@ -1087,9 +1087,17 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             ev.steps = steps;
             push_ui_event(std::move(ev));
         };
+        cbs.on_notice = [this](const std::string& text) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::Notice;
+            ev.text = text;
+            ev.is_error = true;
+            push_ui_event(std::move(ev));
+        };
 
         auto res = ctx_.agent->run_turn(p, cbs, std::move(imgs));
         if (res.ok()) {
+            if (!res.value->incomplete_reason.empty()) cbs.on_notice(res.value->incomplete_reason);
             UiEvent ev;
             ev.kind = UiEvent::Kind::TurnDone;
             ev.tokens_in = res.value->total_input_tokens;

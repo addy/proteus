@@ -2324,7 +2324,23 @@ int main(int argc, char** argv) {
                 std::fflush(stderr);
             };
         }
+        cbs.on_notice = [](const std::string& text) {
+            std::fprintf(stderr, "\nWarning: %s\n", text.c_str());
+            std::fflush(stderr);
+        };
         return cbs;
+    };
+
+    // Reports a turn that failed or whose answer is incomplete. Returns whether all went well.
+    auto report_turn = [&](const proteus::Result<proteus::TurnSummary>& res) {
+        const proteus::TurnProblem problem = proteus::turn_problem(res);
+        if (problem.message.empty()) return true;
+        if (jsonl && !problem.kind.empty()) {
+            std::fprintf(stdout, "%s\n", proteus::format_incomplete_jsonl(problem).c_str());
+            std::fflush(stdout);
+        }
+        std::fprintf(stderr, "\nError: %s\n", problem.message.c_str());
+        return false;
     };
 
     if (watch_mode) {
@@ -2421,15 +2437,17 @@ int main(int argc, char** argv) {
         };
         wopts.on_trigger_done = [&](const proteus::BgEvent& ev,
                                     const proteus::Result<proteus::TurnSummary>& res) {
+            const proteus::TurnProblem problem = proteus::turn_problem(res);
             if (jsonl) {
                 std::string line = json_escape_watch_event(
-                    "watch_turn_done", ev, "status", res.ok() ? "ok" : "error");
+                    "watch_turn_done", ev, "status",
+                    !problem.kind.empty() ? "incomplete" : res.ok() ? "ok" : "error");
                 std::fwrite(line.data(), 1, line.size(), stdout);
                 std::fputc('\n', stdout);
                 std::fflush(stdout);
-            } else if (!res.ok()) {
+            } else if (!problem.message.empty()) {
                 std::fprintf(stderr, "[watch %s error] %s\n",
-                             ev.trigger_watcher_id.c_str(), res.error->message.c_str());
+                             ev.trigger_watcher_id.c_str(), problem.message.c_str());
                 std::fflush(stderr);
             } else if (!res.value->final_text.empty()) {
                 std::fputc('\n', stdout);
@@ -2486,14 +2504,12 @@ int main(int argc, char** argv) {
             return 2;
         }
         auto res = agent.run_turn(prompt, make_callbacks(), std::move(cli_images));
-        if (!res.ok()) {
-            std::fprintf(stderr, "\nError: %s\n", res.error->message.c_str());
-            return 1;
-        }
-        if (!jsonl && !res.value->final_text.empty()) {
+        if (!jsonl && res.ok() && !res.value->final_text.empty()) {
             std::fputc('\n', stdout);
             std::fflush(stdout);
         }
+        const bool turn_ok = report_turn(res);
+        if (!res.ok()) return 1;
         if (agent.dry_run()) {
             std::string summary = agent.dry_run_overlay().summary();
             if (jsonl) {
@@ -2526,7 +2542,7 @@ int main(int argc, char** argv) {
                 std::fflush(stderr);
             }
         }
-        return 0;
+        return turn_ok ? 0 : 1;
     }
 
     // Interactive CLI chat mode (--chat)
@@ -2654,12 +2670,11 @@ int main(int argc, char** argv) {
         }
 
         auto res = agent.run_turn(input, make_callbacks());
-        if (!res.ok()) {
-            std::fprintf(stderr, "\nError: %s\n", res.error->message.c_str());
-        } else if (!jsonl && !res.value->final_text.empty()) {
+        if (!jsonl && res.ok() && !res.value->final_text.empty()) {
             std::fputc('\n', stdout);
             std::fflush(stdout);
         }
+        (void)report_turn(res);
     }
     if (chat_push_title) {
         std::fputs("\x1b]0;\x07\x1b[23;0t", stdout);

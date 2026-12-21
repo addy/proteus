@@ -117,6 +117,9 @@ struct CompletionRequest {
     int max_retries = 3;
     int timeout_ms = 120000;
     bool insecure_skip_verify = false;
+    // Report no events until the reply is complete. For callers that don't show the reply while it
+    // arrives: a lost connection can then always be retried.
+    bool hold_events = false;
     std::function<bool()> should_cancel;
 };
 
@@ -147,6 +150,12 @@ struct StreamEvent {
 
 using StreamEventCallback = std::function<bool(const StreamEvent&)>;
 
+// Error code for a reply that the output limit cut off (see also kErrConnectionLost).
+constexpr int kErrOutputLimit = -4;
+
+// Whether a stop reason, of any provider, means that the reply reached the output limit.
+bool is_output_limit_stop(std::string_view stop_reason);
+
 // Pure request builder (decoupled from network for unit testing).
 Result<HttpRequest> build_provider_http_request(const CompletionRequest& req);
 
@@ -156,7 +165,12 @@ public:
     ProviderStreamDecoder(ProviderKind kind, StreamEventCallback cb);
 
     bool feed(std::string_view bytes);
+    // Handles what is left when the stream ends. It doesn't add an end that the provider didn't send.
     bool finish();
+
+    // Whether the provider said that the reply is over or that it failed.
+    bool ended() const { return ended_; }
+    bool saw_event() const { return saw_event_; }
 
 private:
     bool handle_sse(const SseEvent& ev);
@@ -169,6 +183,8 @@ private:
     ProviderKind kind_;
     StreamEventCallback cb_;
     SseParser sse_;
+    bool ended_ = false;
+    bool saw_event_ = false;
     bool done_emitted_ = false;
     bool active_tool_ = false;
     bool active_tool_has_args_ = false;

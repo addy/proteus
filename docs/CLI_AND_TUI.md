@@ -137,11 +137,24 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | The command or turn failed; the reason is on stderr |
+| `1` | The command or turn failed, or the answer is incomplete; the reason is on stderr |
 | `2` | Wrong usage, such as an unknown option, a missing value, or an empty prompt |
 | `128 + N` | Ended by signal `N`, for example `130` after `Ctrl+C` |
 
 The codes are the same on every platform. On Windows, version 0.7.1 and earlier returned them times 256 (`1` arrived as `256`), and Git Bash read that as success.
+
+### Incomplete Answers
+
+An answer is incomplete if the connection was lost before the provider ended it, or if the model reached its output limit. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, the last line says so:
+
+```json
+{"type":"incomplete","reason":"output_limit","message":"The answer was cut off at the output limit. Ask to continue, or raise the limit with --max-tokens."}
+```
+
+`reason` is `connection_lost` or `output_limit`. `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
+
+- **Lost connection:** Proteus tries again as long as nothing was shown yet. After that it keeps the partial text in the session, marked as cut off, so you can ask to continue. Tool calls in such a reply don't run.
+- **Output limit:** You can ask to continue, or raise the limit with `--max-tokens`. If the limit cut off a tool call, the call doesn't run. Proteus warns you and tells the model to split the work, and ends the turn with an error after three such replies in a row.
 
 ## Interactive TUI
 

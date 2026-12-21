@@ -295,6 +295,8 @@ public:
     }
 
     bool done() const { return state_ == State::Done; }
+    // Whether all data has arrived. Some servers leave out the empty line that ends the message.
+    bool has_all_data() const { return state_ == State::Done || state_ == State::FinalTrailer; }
     bool error() const { return state_ == State::Error; }
     bool aborted() const { return aborted_; }
     size_t leftover() const { return leftover_; }
@@ -1292,8 +1294,9 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         if (!cl.empty()) {
             has_content_length = true;
             content_length = static_cast<size_t>(std::strtoull(cl.c_str(), nullptr, 10));
-        } else if (req.method == "HEAD" || meta.status_code == 204 || meta.status_code == 304) {
-            has_content_length = true;
+        }
+        if (req.method == "HEAD" || meta.status_code == 204 || meta.status_code == 304) {
+            has_content_length = true;  // no body, whatever the header says
             content_length = 0;
         }
     }
@@ -1303,6 +1306,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                           (resp_conn.find("close") == std::string::npos);
     bool clean_body_end = false;
     std::string io_err;
+    const char* const kBodyEndedEarly = "Connection closed before the response was complete";
 
     if (is_chunked) {
         ChunkedDecoder dec;
@@ -1370,6 +1374,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                 return Result<HttpResponseMeta>::Err("Malformed chunked HTTP body");
             }
         }
+        if (!dec.has_all_data()) return Result<HttpResponseMeta>::Err(kBodyEndedEarly, kErrConnectionLost);
         clean_body_end = dec.done() && (dec.leftover() == 0);
     } else {
         size_t total_read = 0;
@@ -1402,6 +1407,9 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                 if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;
                 return Result<HttpResponseMeta>::Ok(std::move(meta));
             }
+        }
+        if (has_content_length && total_read < content_length) {
+            return Result<HttpResponseMeta>::Err(kBodyEndedEarly, kErrConnectionLost);
         }
         clean_body_end = has_content_length && (total_read == content_length) && !extra_bytes;
     }

@@ -69,6 +69,9 @@ struct HttpResponseMeta {
     std::string get_header(std::string_view name) const;
 };
 
+// Error code for a response whose connection ended before all of it had arrived.
+constexpr int kErrConnectionLost = -3;
+
 struct HttpResponse {
     HttpResponseMeta meta;
     std::string body;
