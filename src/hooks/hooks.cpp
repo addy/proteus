@@ -1,6 +1,7 @@
 #include "hooks/hooks.hpp"
 
 #include "core/process_util.hpp"
+#include "core/utf8.hpp"
 
 #include "js/ts_stripper.hpp"
 #include "llm/provider_auth.hpp"
@@ -87,14 +88,14 @@ std::string js_to_str(JSContext* ctx, JSValueConst v) {
     if (JS_IsUndefined(v) || JS_IsNull(v)) return "";
     if (JS_IsString(v)) {
         const char* s = JS_ToCString(ctx, v);
-        std::string out = s ? s : "";
+        std::string out = to_valid_utf8(s ? s : "");
         if (s) JS_FreeCString(ctx, s);
         return out;
     }
     JSValue j = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
     if (!JS_IsException(j) && JS_IsString(j)) {
         const char* s = JS_ToCString(ctx, j);
-        std::string out = s ? s : "";
+        std::string out = to_valid_utf8(s ? s : "");
         if (s) JS_FreeCString(ctx, s);
         JS_FreeValue(ctx, j);
         return out;
@@ -102,7 +103,7 @@ std::string js_to_str(JSContext* ctx, JSValueConst v) {
     if (JS_IsException(j)) JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeValue(ctx, j);
     const char* s = JS_ToCString(ctx, v);
-    std::string out = s ? s : "";
+    std::string out = to_valid_utf8(s ? s : "");
     if (s) JS_FreeCString(ctx, s);
     return out;
 }
@@ -1092,6 +1093,8 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         if (!timed_out) wrapper_reaped_before_timeout = true;
     }
     cleanup_script();
+    stdout_buf = clean_json_text(std::move(stdout_buf));
+    stderr_buf = to_valid_utf8(std::move(stderr_buf));
     int exit_code = decode_wait_status(status);
 
     // Claude Code / Agy convention: exit code 2 blocks with stderr reason — honor it even
@@ -1187,7 +1190,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
             impl_->deadline_ms = 0;
 
             if (res.ok()) {
-                apply_hook_decision_json(*res.value, combined);
+                apply_hook_decision_json(clean_json_text(std::move(*res.value)), combined);
                 if (combined.action == HookAction::Deny) return combined;
             }
         }

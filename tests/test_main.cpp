@@ -26,7 +26,9 @@
 
 #include "yyjson.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -156,6 +158,12 @@ int run_mock_mcp_stdio_server() {
                 std::string msg = yyjson_is_str(mv) ? yyjson_get_str(mv) : "";
                 send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
                           ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echo:" + msg + "\"}]}}");
+            } else if (tname == "latin1") {
+                send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                          ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"caf\xE9\"}]}}");
+            } else if (tname == "half_emoji") {
+                send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                          ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"caf\\ud83d\"}]}}");
             } else if (tname == "ask_both") {
                 // Server-initiated sampling/createMessage
                 send_line("{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"sampling/createMessage\","
@@ -507,9 +515,7 @@ void test_builtin_tools_and_shell() {
 
 // --- 5. Bidirectional stdio MCP Test (tools, resources, prompts, sampling, elicitation) ---
 
-void test_mcp_stdio_bidirectional() {
-    EXPECT_TRUE(!g_self_exe.empty());
-
+proteus::McpServerConfig mock_mcp_server_config() {
     proteus::McpServerConfig cfg;
     cfg.name = "mock-pleroma";
     cfg.transport = proteus::McpTransportKind::Stdio;
@@ -530,7 +536,13 @@ void test_mcp_stdio_bidirectional() {
     cfg.command = g_self_exe;
     cfg.args = {"--mock-mcp-stdio"};
 #endif
+    return cfg;
+}
 
+void test_mcp_stdio_bidirectional() {
+    EXPECT_TRUE(!g_self_exe.empty());
+
+    proteus::McpServerConfig cfg = mock_mcp_server_config();
     proteus::HttpClient http;
     proteus::McpClient client(cfg, &http, nullptr);
     client.set_sampling_handler([](const proteus::McpSamplingRequest& sreq) {
@@ -10747,6 +10759,426 @@ void test_windows_exit_codes_are_plain() {
 #endif
 }
 
+// --- Scripted model server and message helpers for the lost-work tests ---
+
+// Records a failed check and goes on, so that one run shows every case that is broken.
+#define CHECK_CASE(cond, what)                                                         \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            std::fprintf(stderr, "  FAIL [%s:%d]: %s\n", __FILE__, __LINE__,           \
+                         std::string(what).c_str());                                   \
+            ++g_failed;                                                                \
+        }                                                                              \
+    } while (0)
+
+// Answers each connection with the next scripted reply, byte for byte, and keeps the request
+// bodies. Requests beyond the script get HTTP 400, so one request too many can't hang a test.
+class ScriptedServer {
+public:
+    explicit ScriptedServer(std::vector<std::string> replies) : replies_(std::move(replies)) {
+        srv_ = create_loopback_listener(port_);
+        thread_ = std::thread([this]() { run(); });
+    }
+    ~ScriptedServer() {
+        stop_.store(true);
+        thread_.join();
+        close(srv_);
+    }
+
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+    size_t count() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return bodies_.size();
+    }
+    std::string body(size_t i) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return i < bodies_.size() ? bodies_[i] : "";
+    }
+
+private:
+    void run() {
+        while (!stop_.load()) {
+            struct pollfd pfd {srv_, POLLIN, 0};
+            if (poll(&pfd, 1, 20) <= 0) continue;
+            int c = accept(srv_, nullptr, nullptr);
+            if (c < 0) continue;
+            std::string raw = recv_http_request(c);
+            std::string reply = "HTTP/1.1 400 Unexpected request\r\nContent-Length: 0\r\n"
+                                "Connection: close\r\n\r\n";
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                size_t head = raw.find("\r\n\r\n");
+                bodies_.push_back(head == std::string::npos ? "" : raw.substr(head + 4));
+                if (bodies_.size() <= replies_.size()) reply = replies_[bodies_.size() - 1];
+            }
+            size_t sent = 0;
+            while (sent < reply.size()) {
+                ssize_t n = send(c, reply.data() + sent, reply.size() - sent, 0);
+                if (n <= 0) break;
+                sent += static_cast<size_t>(n);
+            }
+            close(c);
+        }
+    }
+
+    std::vector<std::string> replies_;
+    std::vector<std::string> bodies_;
+    std::mutex mu_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+    int port_ = 0;
+    int srv_ = -1;
+};
+
+std::string json_quote(const std::string& s) {
+    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_doc_set_root(d, yyjson_mut_strn(d, s.data(), s.size()));
+    size_t len = 0;
+    char* raw = yyjson_mut_write(d, 0, &len);
+    std::string out = raw ? std::string(raw, len) : "";
+    std::free(raw);
+    yyjson_mut_doc_free(d);
+    return out;
+}
+
+// JSON takes only valid UTF-8, so this is the check that decides whether text can be sent.
+bool is_sendable(const std::string& s) { return !json_quote(s).empty(); }
+
+bool is_valid_json(const std::string& s) {
+    yyjson_doc* d = yyjson_read(s.data(), s.size(), 0);
+    bool ok = d != nullptr;
+    if (d) yyjson_doc_free(d);
+    return ok;
+}
+
+std::string sse_http(const std::string& events, size_t missing_bytes = 0) {
+    return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+           std::to_string(events.size() + missing_bytes) + "\r\nConnection: close\r\n\r\n" + events;
+}
+
+// Complete OpenAI Chat replies: a text, or one tool call per {id, name, arguments}.
+std::string chat_text(const std::string& text) {
+    return sse_http("data: {\"choices\":[{\"delta\":{\"content\":" + json_quote(text) +
+                    "},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+}
+
+std::string chat_tools(const std::vector<std::array<std::string, 3>>& calls) {
+    std::string events;
+    for (const auto& c : calls) {
+        events += "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":" +
+                  json_quote(c[0]) + ",\"type\":\"function\",\"function\":{\"name\":" +
+                  json_quote(c[1]) + ",\"arguments\":" + json_quote(c[2]) + "}}]}}]}\n\n";
+    }
+    return sse_http(events + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                             "data: [DONE]\n\n");
+}
+
+// Everything an AgentLoop needs, with approvals off and a scratch folder and database.
+struct AgentRig {
+    std::string ws;
+    proteus::Store store;
+    proteus::HttpClient http;
+    proteus::PermissionEngine perms{&store};
+    proteus::ShellTaskManager tasks;
+    proteus::BackgroundTracker tracker;
+    proteus::HookEngine hooks;
+    proteus::OverlayFS overlay{"", "", ""};
+    proteus::AgentConfig cfg;
+
+    explicit AgentRig(const std::string& name, const std::string& base_url) {
+        ws = make_temp_dir(name.c_str());
+        (void)store.open(ws + "/state.db");
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        tasks.set_tracker(&tracker);
+        cfg.provider = proteus::ProviderKind::OpenAIChat;
+        cfg.base_url = base_url;
+        cfg.api_key = "test";
+        cfg.model = "mock";
+        cfg.workspace_dir = ws;
+        cfg.shell = "/bin/sh";
+    }
+    std::unique_ptr<proteus::AgentLoop> agent(const std::string& resume_id = "") {
+        auto a = std::make_unique<proteus::AgentLoop>(cfg, &http, &overlay, &store, &perms, &tasks,
+                                                      nullptr, &hooks, &tracker);
+        (void)a->init_session(resume_id);
+        return a;
+    }
+};
+
+// --- 54. Text That Isn't UTF-8 ---
+
+const char* const kBad = "\xEF\xBF\xBD";  // U+FFFD, which stands for a byte that isn't UTF-8
+
+void test_outside_text_is_valid_utf8() {
+    const std::string e_acute = "\xC3\xA9";
+    std::string many_e;  // two bytes per character, so a cut at an odd offset splits one
+    for (int i = 0; i < 40000; ++i) many_e += e_acute;
+
+    // 1. One bad byte in a tool result: the next request, the saved row, the next prompt and the
+    //    resumed session all work, and `read` tells the model that it changed the text.
+    {
+        ScriptedServer server({
+            chat_tools({{"c1", "read", R"({"path":"legacy.txt"})"}}),
+            chat_text("read it"),
+            chat_text("still here"),
+            chat_text("resumed"),
+        });
+        AgentRig rig("proteus_utf8", server.url());
+        write_file_str(rig.ws + "/legacy.txt", "caf\xE9 au lait\r\nplain\r\n");
+        auto agent = rig.agent();
+        CHECK_CASE(agent->run_turn("Read legacy.txt", {}).ok(), "turn with a bad byte in a result");
+        CHECK_CASE(is_valid_json(server.body(1)), "request after a bad byte in a result");
+        CHECK_CASE(server.body(1).find("caf" + std::string(kBad) + " au lait") != std::string::npos,
+                   "the rest of the line reaches the model");
+        CHECK_CASE(server.body(1).find("not valid UTF-8") != std::string::npos,
+                   "read says that it replaced bytes");
+        // A prompt can hold bad bytes too.
+        CHECK_CASE(agent->run_turn("caf\xE9?", {}).ok(), "prompt with a bad byte");
+        CHECK_CASE(is_valid_json(server.body(2)), "request for a prompt with a bad byte");
+        auto rows = rig.store.load_messages(agent->session_id());
+        bool rows_ok = rows.ok() && rows.value->size() == 6;
+        for (const auto& r : *rows.value) rows_ok = rows_ok && is_valid_json(r.content_json);
+        CHECK_CASE(rows_ok, "every message is saved as valid JSON");
+        auto resumed = rig.agent(agent->session_id());
+        CHECK_CASE(resumed->messages().size() == 6, "every message is loaded again");
+        CHECK_CASE(resumed->run_turn("go on", {}).ok(), "turn after resuming");
+    }
+
+    // 2. Every kind of tool output, including text that Proteus itself has to shorten.
+    {
+        AgentRig rig("proteus_utf8_tools", "http://127.0.0.1:9");
+        write_file_str(rig.ws + "/legacy.txt", "caf\xE9 au lait\n");
+        write_file_str(rig.ws + "/legacy.cpp", "int f\xE9() {\n    return 1;\n}\n");
+        write_file_str(rig.ws + "/long.txt", "x" + many_e);
+        auto agent = rig.agent();
+        struct Case {
+            const char* what;
+            const char* tool;
+            std::string args;
+        };
+        const Case cases[] = {
+            {"grep hit", "grep", R"({"pattern":"au lait"})"},
+            {"read outline", "read", R"({"path":"legacy.cpp","outline":true})"},
+            {"shell output", "shell", R"({"command":"printf 'caf\\351 au lait'"})"},
+            {"long shell output", "shell", R"({"command":"cat long.txt"})"},
+            {"half a surrogate pair from a script", "code_exec",
+             R"({"code":"return 'half: ' + '\\u{1F600}'.slice(0, 1);"})"},
+            {"long script output", "code_exec", R"({"code":"return 'x' + '\\u00e9'.repeat(40000);"})"},
+            {"long script log", "code_exec",
+             R"({"code":"console.log('x' + '\\u00e9'.repeat(40000)); return 1;"})"},
+            {"edit hint", "edit", R"({"path":"legacy.txt","target":"au  lait","replacement":"x"})"},
+        };
+        for (const auto& c : cases) {
+            auto res = agent->dispatch_tool_governed(c.tool, c.args);
+            CHECK_CASE(!res.output.empty() && is_sendable(res.output), c.what);
+        }
+        // The audit log keeps the first 512 bytes of each result; one bad row broke every query.
+        auto q = agent->dispatch_tool_governed(
+            "code_exec",
+            R"({"code":"return await session.query('SELECT result_summary FROM tool_audit');"})");
+        CHECK_CASE(!q.is_error && is_sendable(q.output), "session.query over the audit log: " + q.output.substr(0, 90));
+    }
+
+    // 3. Background output arrives in pieces that can end inside a character.
+    {
+        proteus::BackgroundTracker tracker;
+        tracker.register_shell("bg_utf8", "run", "", true, nullptr);
+        tracker.append_output("bg_utf8", "caf\xC3");
+        tracker.append_output("bg_utf8", "\xA9 ok\ncaf\xE9 bad\n");
+        tracker.append_output("bg_utf8", "x" + many_e.substr(0, 9001));  // one long, open line
+        tracker.append_output("bg_utf8", many_e.substr(1, 401) + "\n");
+        tracker.finish_item("bg_utf8", proteus::BgItemState::Completed, 0, "", "x" + many_e + "x");
+        auto snap = tracker.get_snapshot("bg_utf8");
+        auto detail = proteus::BackgroundTracker::format_item_detail(*snap.value, 100);
+        CHECK_CASE(is_sendable(detail), "background task details");
+        CHECK_CASE(detail.find("caf" + e_acute + " ok") != std::string::npos,
+                   "a character that arrives in two pieces stays whole");
+        CHECK_CASE(is_sendable(proteus::BackgroundTracker::format_events_note(tracker.drain_pending_events())),
+                   "background completion note");
+        CHECK_CASE(is_sendable(*tracker.get_output("bg_utf8", 1000).value), "end of the output");
+    }
+
+    // 4. Hooks: a decision with a bad byte still counts, and reasons and results are clean.
+    {
+        proteus::HookEngine hooks;
+        auto add = [&](const char* matcher, const char* command) {
+            proteus::ShellHookSpec spec;
+            spec.event = proteus::HookEvent::PreToolUse;
+            spec.matcher = matcher;
+            spec.command = command;
+            spec.exec_mode = proteus::HookExecMode::Shell;
+            hooks.add_shell_hook(spec);
+        };
+        hooks.set_shell("/bin/sh");
+        add("json", R"(cat >/dev/null; printf '{"decision":"deny","reason":"caf\351"}')");
+        add("exit2", R"(cat >/dev/null; printf 'caf\351' >&2; exit 2)");
+        for (const char* tool : {"json", "exit2"}) {
+            auto out = hooks.fire(proteus::HookEvent::PreToolUse, "{}", tool);
+            CHECK_CASE(out.action == proteus::HookAction::Deny && is_sendable(out.reason) &&
+                           out.reason.find("caf") != std::string::npos,
+                       std::string("hook that denies with a bad byte: ") + tool);
+        }
+        CHECK_CASE(hooks.load_js_plugin_source("half", R"JS(
+            export default function (agent) {
+              agent.on("PostToolUse", () => ({ updatedOutput: "half: " + "\u{1F600}".slice(0, 1) }));
+            })JS").ok(), "plugin loads");
+        auto post = hooks.fire(proteus::HookEvent::PostToolUse, "{}", "any");
+        CHECK_CASE(post.updated_output.has_value() && is_sendable(*post.updated_output),
+                   "plugin that returns half a surrogate pair");
+    }
+
+    // 5. Instruction files and skills: old encodings, UTF-16 from PowerShell, and both size limits.
+    {
+        const std::string text = "# Regeln\nGr\xC3\xBC\xC3\x9F" "e \xF0\x9F\x98\x80\n";
+        std::string utf16le, utf16be;
+        for (char16_t u : std::u16string(u"\uFEFF# Regeln\nGr\u00FC\u00DFe \U0001F600\n")) {
+            char lo = static_cast<char>(u & 0xFF), hi = static_cast<char>(u >> 8);
+            utf16le += {lo, hi};
+            utf16be += {hi, lo};
+        }
+        struct Case {
+            const char* what;
+            std::string content;
+            std::string expect;
+        };
+        const Case cases[] = {
+            {"Windows-1252", "Gr\xFC\xDF" "e", "Gr" + std::string(kBad) + kBad + "e"},
+            {"UTF-16LE", utf16le, proteus::trim(text)},
+            {"UTF-16BE", utf16be, proteus::trim(text)},
+            {"cut at 32 KB", "x" + many_e, ""},
+        };
+        for (const auto& c : cases) {
+            std::string dir = make_temp_dir("proteus_utf8_inst");
+            write_file_str(dir + "/AGENTS.md", c.content);
+            auto files = proteus::OverlayFS("", "", "").load_instruction_files(dir);
+            CHECK_CASE(files.size() == 1 && is_sendable(files[0].content) &&
+                           (c.expect.empty() || files[0].content == c.expect),
+                       std::string("AGENTS.md: ") + c.what);
+        }
+        // Two files of 32 KB leave less than the third one needs.
+        std::string root = make_temp_dir("proteus_utf8_total");
+        proteus::ensure_dir_recursive(root + "/.git");
+        proteus::ensure_dir_recursive(root + "/a/b");
+        write_file_str(root + "/AGENTS.md", many_e.substr(0, 32000));
+        write_file_str(root + "/a/AGENTS.md", many_e.substr(0, 32000));
+        write_file_str(root + "/a/b/AGENTS.md", "x" + many_e.substr(0, 9000));
+        auto files = proteus::OverlayFS("", "", "").load_instruction_files(root + "/a/b");
+        CHECK_CASE(files.size() == 3 && is_sendable(files.back().content), "AGENTS.md: cut at 64 KB in total");
+
+        auto skill = proteus::parse_skill_markdown("---\nname: legacy\ndescription: caf\xE9\n---\nna\xEFve\n",
+                                                   "legacy", "x/SKILL.md", "x", proteus::Layer::Project);
+        CHECK_CASE(skill.ok() && is_sendable(skill.value->description) && is_sendable(skill.value->body),
+                   "skill");
+    }
+
+    // 6. A request that can't be encoded is an error, for every protocol. It is never empty.
+    for (auto kind : {proteus::ProviderKind::Anthropic, proteus::ProviderKind::OpenAIChat,
+                      proteus::ProviderKind::OpenAIResponses, proteus::ProviderKind::Gemini}) {
+        proteus::CompletionRequest creq;
+        creq.provider = kind;
+        creq.model = "mock";
+        creq.messages.push_back(make_text_msg(proteus::Role::User, "caf\xE9"));
+        CHECK_CASE(!proteus::build_provider_http_request(creq).ok(),
+                   std::string("unencodable request: ") + proteus::provider_kind_name(kind));
+        creq.messages = {make_text_msg(proteus::Role::User, "hi")};
+        creq.prompt_cache_key = "x" + many_e.substr(0, 200);
+        CHECK_CASE(proteus::build_provider_http_request(creq).ok(), "long session ID");
+    }
+
+    // 7. Compaction shortens tool results before it sends them.
+    {
+        ScriptedServer server({chat_text("SUMMARY")});
+        AgentRig rig("proteus_utf8_compact", server.url());
+        auto agent = rig.agent();
+        std::string sid = agent->session_id();
+        for (int i = 0; i < 4; ++i) {
+            proteus::Message call = make_text_msg(proteus::Role::Assistant, "");
+            call.tool_calls.push_back({"c" + std::to_string(i), "read", "{}", ""});
+            proteus::Message result;
+            result.role = proteus::Role::Tool;
+            result.tool_results.push_back({"c" + std::to_string(i), "read", "x" + many_e.substr(0, 20000), false});
+            (void)rig.store.append_message(sid, "user", R"({"text":"go"})");
+            (void)rig.store.append_message(sid, "assistant", proteus::serialize_message_json(call));
+            (void)rig.store.append_message(sid, "tool", proteus::serialize_message_json(result));
+        }
+        auto res = rig.agent(sid)->compact("", true);
+        CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && is_valid_json(server.body(0)),
+                   "compaction request");
+    }
+
+    // 8. serve-mcp answers with valid JSON.
+    {
+        std::string ws = make_temp_dir("proteus_utf8_mcp");
+        proteus::ensure_dir_recursive(ws + "/.proteus/skills/legacy");
+        write_file_str(ws + "/legacy.txt", "caf\xE9 au lait\n");
+        write_file_str(ws + "/.proteus/skills/legacy/SKILL.md", "---\nname: legacy\n---\nna\xEFve\n");
+        proteus::OverlayFS overlay("", "", ws + "/.proteus");
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        proteus::McpServerOptions opts;
+        opts.workspace_dir = ws;
+        proteus::McpServer srv(opts, &overlay, &http, &perms, nullptr);
+        for (const char* req : {
+                 R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"path":"legacy.txt"}}})",
+                 R"({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"proteus://skill/legacy"}})"}) {
+            CHECK_CASE(is_valid_json(srv.handle_message_json(req)), std::string("serve-mcp reply to ") + req);
+        }
+    }
+
+    // 9. Up and Down in the composer land between characters.
+    {
+        using namespace proteus::tui;
+        proteus::OverlayFS overlay("/zip", "", "");
+        proteus::PermissionEngine perms;
+        TuiContext ctx;
+        ctx.overlay = &overlay;
+        ctx.permissions = &perms;
+        const std::string e5 = many_e.substr(0, 10);
+        struct Case {
+            const char* what;
+            std::string text;
+            std::vector<KeyCode> keys;
+        };
+        const Case cases[] = {
+            {"Up", e5 + "\nabcde", {KeyCode::Up}},
+            {"Down", "abc\n" + e5, {KeyCode::Up, KeyCode::Down}},
+        };
+        for (const auto& c : cases) {
+            TuiApp app(ctx);
+            InputEvent ev;
+            ev.kind = InputEvent::Kind::Paste;
+            ev.text = c.text;
+            (void)app.handle_event(ev);
+            ev.kind = InputEvent::Kind::Key;
+            ev.text.clear();
+            for (KeyCode k : c.keys) {
+                ev.key = k;
+                (void)app.handle_event(ev);
+            }
+            ev.key = KeyCode::Char;
+            ev.text = "X";
+            (void)app.handle_event(ev);
+            CHECK_CASE(app.composer_text().size() == c.text.size() + 1 && is_sendable(app.composer_text()),
+                       std::string("typing after ") + c.what);
+        }
+    }
+
+    // 10. An MCP server that sends a bad byte: the call is answered, not dropped.
+    {
+        proteus::McpServerConfig cfg = mock_mcp_server_config();
+        proteus::HttpClient http;
+        proteus::McpClient client(cfg, &http, nullptr);
+        CHECK_CASE(client.connect().ok(), "mock MCP server");
+        for (const char* tool : {"latin1", "half_emoji"}) {
+            auto res = client.call_tool(tool, "{}");
+            CHECK_CASE(res.ok() && *res.value == "caf" + std::string(kBad),
+                       std::string("MCP result: ") + tool);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10821,6 +11253,7 @@ int main(int argc, char** argv) {
     run_test("pid_watch_never_touches_the_process", test_pid_watch_never_touches_the_process);
     run_test("http_timeout_is_not_resent", test_http_timeout_is_not_resent);
     run_test("windows_exit_codes_are_plain", test_windows_exit_codes_are_plain);
+    run_test("outside_text_is_valid_utf8", test_outside_text_is_valid_utf8);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

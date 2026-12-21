@@ -2,6 +2,7 @@
 #include "tools/feedback.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -540,7 +541,8 @@ void McpClient::handle_incoming_message(const std::string& json_msg,
                                         std::string* inline_response_out,
                                         bool* inline_is_error_out,
                                         int64_t expected_id) {
-    yyjson_doc* doc = yyjson_read(json_msg.c_str(), json_msg.size(), 0);
+    const std::string clean = clean_json_text(json_msg);
+    yyjson_doc* doc = yyjson_read(clean.c_str(), clean.size(), 0);
     if (!doc) return;
     yyjson_val* root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) {
@@ -1665,7 +1667,7 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
         aud.args_json = args_json;
         aud.decision = decision_label;
         aud.duration_ms = unix_now_ms() - t0;
-        aud.result_summary = out.output.size() > 512 ? out.output.substr(0, 512) : out.output;
+        aud.result_summary = utf8_prefix(out.output, 512);
         aud.is_error = out.is_error;
         (void)store_->log_tool_audit(aud);
     }

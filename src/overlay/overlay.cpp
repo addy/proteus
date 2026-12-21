@@ -1,6 +1,7 @@
 #include "overlay/overlay.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -237,6 +238,9 @@ Result<Skill> parse_skill_markdown(std::string_view content,
     skill.skill_md_path = std::string(skill_md_path);
     skill.dir_path = std::string(dir_path);
     skill.layer = layer;
+
+    const std::string clean = to_valid_utf8(std::string(content));
+    content = clean;
 
     // Strip UTF-8 BOM if present.
     if (content.size() >= 3 &&
@@ -676,16 +680,16 @@ static bool try_read_dir_instruction(const std::string& dir,
         if (!is_safe_regular_file(full, boundary_root)) continue;
         auto raw = OverlayFS::read_raw_file(full);
         if (!raw.ok()) continue;
-        std::string text = trim(*raw.value);
+        std::string text = trim(to_valid_utf8(std::move(*raw.value)));
         if (text.empty()) return true;
         if (text.size() > kMaxInstructionFileBytes) {
-            text.resize(kMaxInstructionFileBytes);
+            utf8_truncate(text, kMaxInstructionFileBytes);
             text += "\n[... truncated at 32 KB ...]";
         }
         if (total_bytes + text.size() > kMaxInstructionTotalBytes) {
             size_t rem = kMaxInstructionTotalBytes - total_bytes;
             if (rem < 128) return true;
-            text.resize(rem);
+            utf8_truncate(text, rem);
             text += "\n[... truncated at 64 KB total budget ...]";
         }
         total_bytes += text.size();

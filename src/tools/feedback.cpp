@@ -1,6 +1,7 @@
 #include "tools/feedback.hpp"
 
 #include "core/process_util.hpp"
+#include "core/utf8.hpp"
 
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
@@ -359,6 +360,9 @@ std::string strip_spoofed_tags(std::string_view text, std::string_view tag) {
 }
 
 std::string clean_terminal_output(std::string_view raw) {
+    std::string converted;
+    if (has_utf16_bom(raw)) raw = converted = to_valid_utf8(std::string(raw));
+
     // 1. Strip ANSI/CSI/OSC escape sequences and resolve '\r' progress redraws (keeping '\n').
     enum class St { Text, Esc, Csi, Osc, OscEsc, Charset };
     St st = St::Text;
@@ -499,15 +503,11 @@ std::string clean_terminal_output(std::string_view raw) {
                 size_t run = j - i;
                 if (run >= 3) {
                     any_collapsed = true;
-                    std::string_view first = lines[i];
-                    if (first.size() > 200) first = first.substr(0, 200);
-                    compact.append(first);
+                    compact.append(utf8_prefix(lines[i], 200));
                     if (lines[i].size() > 200) compact += "...";
                     compact += "\n... [collapsed " + std::to_string(run - 2) +
                                " compiler command lines] ...\n";
-                    std::string_view last = lines[j - 1];
-                    if (last.size() > 200) last = last.substr(0, 200);
-                    compact.append(last);
+                    compact.append(utf8_prefix(lines[j - 1], 200));
                     if (lines[j - 1].size() > 200) compact += "...";
                     compact.push_back('\n');
                     i = j;
@@ -524,7 +524,7 @@ std::string clean_terminal_output(std::string_view raw) {
             out = std::move(compact);
         }
     }
-    return out;
+    return to_valid_utf8(std::move(out));
 }
 
 std::string shape_large_output(std::string_view cleaned,
@@ -552,12 +552,12 @@ std::string shape_large_output(std::string_view cleaned,
     size_t head_budget = max_chars * 40 / 100;
     size_t tail_budget = max_chars * 40 / 100;
 
-    size_t head_end = std::min(cleaned.size(), head_budget);
+    size_t head_end = utf8_prefix(cleaned, head_budget).size();
     if (size_t nl = cleaned.rfind('\n', head_end); nl != std::string_view::npos && nl > head_budget / 2) {
         head_end = nl + 1;
     }
 
-    size_t tail_start = (cleaned.size() > tail_budget) ? (cleaned.size() - tail_budget) : head_end;
+    size_t tail_start = cleaned.size() - utf8_suffix(cleaned, tail_budget).size();
     if (tail_start < head_end) tail_start = head_end;
     if (size_t nl = cleaned.find('\n', tail_start); nl != std::string_view::npos && nl + 1 < cleaned.size()) {
         tail_start = nl + 1;
@@ -572,7 +572,7 @@ std::string shape_large_output(std::string_view cleaned,
         size_t kept = 0;
         for (std::string_view ln : mlines) {
             if (kept >= 30 || middle_notes.size() >= 2400) break;
-            if (ln.size() > 260) ln = ln.substr(0, 260);
+            ln = utf8_prefix(ln, 260);
             if (is_notable_or_test_line(ln)) {
                 std::string s(ln);
                 if (seen.insert(s).second) {
@@ -1040,7 +1040,7 @@ std::string extract_file_outline(std::string_view path,
         std::snprintf(lnum, sizeof(lnum), "%zu: ", i + 1);
         out += lnum;
         if (t.size() > 140) {
-            out.append(t.data(), 140);
+            out.append(utf8_prefix(t, 140));
             out += "...";
         } else {
             out += t;
@@ -1231,7 +1231,7 @@ std::string build_unified_diff_impl(std::string_view display_path,
             if (nl != std::string::npos && nl + 1 <= cut) {
                 cut = nl + 1;
             }
-            out.resize(cut);
+            utf8_truncate(out, cut);
             out.append(kMarker);
         }
     }
@@ -1322,7 +1322,7 @@ std::string format_stale_read_deltas_note(const std::vector<StaleReadDelta>& del
             note += "- " + safe_path + " (changed externally; re-read before editing)\n";
         }
     }
-    return trim(note);
+    return to_valid_utf8(trim(note));
 }
 
 FileStamp stat_file_stamp(const std::string& abs_path) {
@@ -1884,7 +1884,7 @@ SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
     if (!out.passed) {
         std::string diag = trim(clean_terminal_output(res.value->second));
         if (diag.size() > 1500) {
-            diag.resize(1500);
+            utf8_truncate(diag, 1500);
             diag += "\n...(truncated)";
         }
         out.diagnostic = std::move(diag);

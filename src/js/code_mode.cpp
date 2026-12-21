@@ -1,5 +1,6 @@
 #include "js/code_mode.hpp"
 
+#include "core/utf8.hpp"
 #include "js/ts_stripper.hpp"
 #include "quickjs.h"
 #include "core/json_compact.hpp"
@@ -148,21 +149,21 @@ std::string js_val_to_string(JSContext* ctx, JSValueConst val) {
     if (JS_IsNull(val)) return "null";
     if (JS_IsString(val) || JS_IsError(val)) {
         const char* s = JS_ToCString(ctx, val);
-        std::string out = s ? s : "";
+        std::string out = to_valid_utf8(s ? s : "");
         if (s) JS_FreeCString(ctx, s);
         return out;
     }
     JSValue json = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
     if (!JS_IsException(json) && JS_IsString(json)) {
         const char* s = JS_ToCString(ctx, json);
-        std::string out = s ? s : "";
+        std::string out = to_valid_utf8(s ? s : "");
         if (s) JS_FreeCString(ctx, s);
         JS_FreeValue(ctx, json);
         return out;
     }
     JS_FreeValue(ctx, json);
     const char* s = JS_ToCString(ctx, val);
-    std::string out = s ? s : "";
+    std::string out = to_valid_utf8(s ? s : "");
     if (s) JS_FreeCString(ctx, s);
     return out;
 }
@@ -193,7 +194,7 @@ JSValue js_host_log(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValue
     }
     st->logs.push_back('\n');
     if (st->logs.size() > st->max_output_bytes) {
-        st->logs.resize(st->max_output_bytes);
+        utf8_truncate(st->logs, st->max_output_bytes);
         st->logs += "\n...(log truncated)\n";
     }
     return JS_UNDEFINED;
@@ -1152,7 +1153,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                         if (!JS_IsException(j) && JS_IsString(j)) {
                             const char* s = JS_ToCString(ctx, j);
                             if (s) {
-                                out.return_json = s;
+                                out.return_json = clean_json_text(s);
                                 JS_FreeCString(ctx, s);
                             } else {
                                 stringify_failed = true;
@@ -1205,7 +1206,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     cleanup_async_calls();
 
     if (out.output.size() > opts.max_output_bytes) {
-        out.output.resize(opts.max_output_bytes);
+        utf8_truncate(out.output, opts.max_output_bytes);
         out.output += "\n...(output truncated)";
     }
     out.nested_tool_calls = state.nested_calls.load();

@@ -1,10 +1,44 @@
+#include "core/utf8.hpp"
+
 #include "yyjson.h"
 
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace proteus {
+
+namespace {
+
+// Cleans the text in `doc` that isn't valid UTF-8, which yyjson refuses to write.
+void clean_json_strings(yyjson_mut_doc* doc) {
+    std::vector<yyjson_mut_val*> todo{yyjson_mut_doc_get_root(doc)};
+    while (!todo.empty()) {
+        yyjson_mut_val* val = todo.back();
+        todo.pop_back();
+        if (yyjson_mut_is_str(val)) {
+            size_t replaced = 0;
+            std::string text = to_valid_utf8({yyjson_mut_get_str(val), yyjson_mut_get_len(val)}, &replaced);
+            yyjson_mut_val* copy = replaced ? yyjson_mut_strncpy(doc, text.data(), text.size()) : nullptr;
+            if (copy) (void)yyjson_mut_set_strn(val, yyjson_mut_get_str(copy), text.size());
+        } else if (yyjson_mut_is_arr(val)) {
+            yyjson_mut_arr_iter it;
+            yyjson_mut_arr_iter_init(val, &it);
+            while (yyjson_mut_val* item = yyjson_mut_arr_iter_next(&it)) todo.push_back(item);
+        } else if (yyjson_mut_is_obj(val)) {
+            yyjson_mut_obj_iter it;
+            yyjson_mut_obj_iter_init(val, &it);
+            while (yyjson_mut_val* key = yyjson_mut_obj_iter_next(&it)) {
+                todo.push_back(key);
+                todo.push_back(yyjson_mut_obj_iter_get_val(key));
+            }
+        }
+    }
+}
+
+}  // namespace
 
 std::string json_str(yyjson_val* obj, const char* key) {
     if (!obj) return "";
@@ -30,6 +64,10 @@ bool json_bool(yyjson_val* obj, const char* key, bool def) {
 std::string serialize_mut(yyjson_mut_doc* doc) {
     size_t len = 0;
     char* raw = yyjson_mut_write(doc, 0, &len);
+    if (!raw) {
+        clean_json_strings(doc);
+        raw = yyjson_mut_write(doc, 0, &len);
+    }
     std::string out;
     if (raw) {
         out.assign(raw, len);

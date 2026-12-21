@@ -14,6 +14,7 @@ namespace proteus {
 std::string json_str(yyjson_val* obj, const char* key);
 int64_t json_i64(yyjson_val* obj, const char* key, int64_t def = 0);
 bool json_bool(yyjson_val* obj, const char* key, bool def = false);
+// Bytes in `doc` that aren't valid UTF-8 are written as U+FFFD.
 std::string serialize_mut(yyjson_mut_doc* doc);
 }  // namespace proteus
 

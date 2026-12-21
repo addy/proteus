@@ -1,6 +1,7 @@
 #include "mcp/mcp_server.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 #include "js/code_mode.hpp"
 
 #include <algorithm>
@@ -44,17 +45,6 @@ static std::string mcpsrv_val_to_json(yyjson_val* v) {
     return out;
 }
 
-static std::string mcpsrv_jsonrpc_result(std::string_view id_json, std::string_view result_json) {
-    std::string out;
-    out.reserve(32 + id_json.size() + result_json.size());
-    out += "{\"jsonrpc\":\"2.0\",\"id\":";
-    out.append(id_json);
-    out += ",\"result\":";
-    out.append(result_json);
-    out.push_back('}');
-    return out;
-}
-
 static std::string mcpsrv_jsonrpc_error(std::string_view id_json, int code, const std::string& msg) {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
@@ -70,6 +60,20 @@ static std::string mcpsrv_jsonrpc_error(std::string_view id_json, int code, cons
     out.append(id_json);
     out += ",\"error\":";
     out += err_obj;
+    out.push_back('}');
+    return out;
+}
+
+static std::string mcpsrv_jsonrpc_result(std::string_view id_json, std::string_view result_json) {
+    if (result_json.empty()) {
+        return mcpsrv_jsonrpc_error(id_json, -32603, "Internal error: the result can't be encoded as JSON");
+    }
+    std::string out;
+    out.reserve(32 + id_json.size() + result_json.size());
+    out += "{\"jsonrpc\":\"2.0\",\"id\":";
+    out.append(id_json);
+    out += ",\"result\":";
+    out.append(result_json);
     out.push_back('}');
     return out;
 }
@@ -796,7 +800,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         aud.args_json = effective_args;
         aud.decision = decision;
         aud.duration_ms = unix_now_ms() - t0;
-        aud.result_summary = res.output.size() > 512 ? res.output.substr(0, 512) : res.output;
+        aud.result_summary = utf8_prefix(res.output, 512);
         aud.is_error = res.is_error;
         (void)store_->log_tool_audit(aud);
     };

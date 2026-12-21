@@ -1,9 +1,8 @@
 #include "tui/tui_app.hpp"
-#include "llm/provider_auth.hpp"
 
-extern "C" {
 #include "core/json_compact.hpp"
-}
+#include "core/utf8.hpp"
+#include "llm/provider_auth.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -285,6 +284,19 @@ ComposerLayout layout_composer(const std::string& text, size_t cursor) {
         }
     }
     return lay;
+}
+
+// The byte offset in `line` of the character at column `col`, or the end of a shorter line.
+size_t offset_at_column(std::string_view line, int col) {
+    size_t off = 0;
+    int width = 0;
+    while (off < line.size()) {
+        size_t next = next_grapheme_offset(line, off);
+        width += display_width(line.substr(off, next - off));
+        if (width > col) break;
+        off = next;
+    }
+    return off;
 }
 
 static std::string strip_matching_quotes(std::string_view sv) {
@@ -1315,7 +1327,7 @@ void TuiApp::drain_ui_events() {
                 transient_status_ = "Reasoning…";
                 steps_reasoning_tail_ += ev.text;
                 if (steps_reasoning_tail_.size() > 600) {
-                    steps_reasoning_tail_.erase(0, steps_reasoning_tail_.size() - 600);
+                    steps_reasoning_tail_ = std::string(utf8_suffix(steps_reasoning_tail_, 600));
                 }
                 // Extract the latest non-empty paragraph/line for the live step tracker header.
                 std::string latest;
@@ -1606,7 +1618,7 @@ void TuiApp::drain_ui_events() {
                     if (ev.is_error) {
                         open_mcp_action_picker(srv);
                         std::string short_err = ev.text;
-                        if (short_err.size() > 64) short_err = short_err.substr(0, 61) + "…";
+                        if (short_err.size() > 64) short_err = std::string(utf8_prefix(short_err, 61)) + "…";
                         picker_loading_note_ = short_err + "  ·  Esc back";
                     } else {
                         open_mcp_picker(mcp_picker_auth_only_);
@@ -1899,7 +1911,7 @@ void TuiApp::refresh_mcp_picker_options() {
                     opt.icon = "✕ ";
                     opt.icon_tone = 3;
                     std::string err = ms.error.empty() ? "connection error" : ms.error;
-                    if (err.size() > 48) err = err.substr(0, 45) + "…";
+                    if (err.size() > 48) err = std::string(utf8_prefix(err, 45)) + "…";
                     opt.detail = "error · " + err;
                     break;
                 }
@@ -2882,11 +2894,9 @@ std::string TuiApp::serialize_elicitation_fields(const std::vector<ElicitationFi
             yyjson_mut_obj_add_strcpy(md, obj, f.key.c_str(), f.value.c_str());
         }
     }
-    char* raw = yyjson_mut_write(md, 0, nullptr);
-    std::string out = raw ? raw : "{}";
-    if (raw) std::free(raw);
+    std::string out = serialize_mut(md);
     yyjson_mut_doc_free(md);
-    return out;
+    return out.empty() ? "{}" : out;
 }
 
 // ---------------------------------------------------------------------------
@@ -3811,8 +3821,7 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         if (lay.cur_line > 0) {
             size_t target_line = static_cast<size_t>(lay.cur_line - 1);
             cursor_ = lay.line_starts[target_line] +
-                      std::min(lay.lines[target_line].size(),
-                               cursor_ - lay.line_starts[static_cast<size_t>(lay.cur_line)]);
+                      offset_at_column(lay.lines[target_line], lay.cur_col);
         } else if (!history_.empty()) {
             if (history_idx_ < 0) history_idx_ = static_cast<int>(history_.size()) - 1;
             else if (history_idx_ > 0) --history_idx_;
@@ -3826,8 +3835,7 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         if (lay.cur_line + 1 < static_cast<int>(lay.lines.size())) {
             size_t target_line = static_cast<size_t>(lay.cur_line + 1);
             cursor_ = lay.line_starts[target_line] +
-                      std::min(lay.lines[target_line].size(),
-                               cursor_ - lay.line_starts[static_cast<size_t>(lay.cur_line)]);
+                      offset_at_column(lay.lines[target_line], lay.cur_col);
         } else if (history_idx_ >= 0) {
             ++history_idx_;
             if (history_idx_ >= static_cast<int>(history_.size())) {
