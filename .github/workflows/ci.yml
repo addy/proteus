@@ -1,0 +1,101 @@
+name: CI
+
+# Builds the release file once, on Linux, and tests that same file on Linux, macOS and Windows.
+# release.yml calls this workflow and publishes the file it tested.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    outputs:
+      sha256:
+        description: SHA-256 of the proteus.com that was tested
+        value: ${{ jobs.build.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+# A new push cancels the run of the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # Only the archives: make fetch checks and unpacks them on every run.
+      - uses: actions/cache@v6
+        with:
+          path: third_party/.cache
+          key: deps-${{ hashFiles('scripts/fetch_deps.sh', 'scripts/deps.sha256') }}
+      - run: make fetch
+      - run: make -j"$(nproc)" test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tests
+          path: build/proteus-tests.com
+          if-no-files-found: error
+
+  build:
+    name: Release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: third_party/.cache
+          key: deps-${{ hashFiles('scripts/fetch_deps.sh', 'scripts/deps.sha256') }}
+      - run: make fetch
+      - run: make -j"$(nproc)" release
+      - id: checksum
+        run: echo "sha256=$(sha256sum build/proteus.com | cut -d ' ' -f 1)" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: proteus
+          path: build/proteus.com
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke test on ${{ matrix.os }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: proteus
+          path: build
+      # Artifacts lose the executable bit, and macOS can't start the program without it.
+      - run: chmod +x build/proteus.com
+      - run: python3 tests/smoke.py build/proteus.com
+
+  windows:
+    name: Smoke test and tests on Windows
+    needs: [test, build]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Both programs in one folder, because some tests use the proteus.com next to them.
+      - uses: actions/download-artifact@v8
+        with:
+          path: build
+          merge-multiple: true
+      - run: python tests/smoke.py build/proteus.com
+      - run: ./build/proteus-tests.com
+        if: ${{ !cancelled() }}
+      - run: python tests/test_tooling.py
+        if: ${{ !cancelled() }}

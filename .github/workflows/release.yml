@@ -12,35 +12,31 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Cache cosmocc and third-party dependencies
-        uses: actions/cache@v4
+      - name: Download the tested programs
+        uses: actions/download-artifact@v8
         with:
-          path: |
-            third_party
-            assets/certs/cacert.pem
-          key: proteus-deps-${{ hashFiles('scripts/fetch_deps.sh') }}
+          path: build
+          merge-multiple: true
 
-      - name: Fetch dependencies
-        run: make fetch
-
-      - name: Run unit and integration test suite
-        run: make -j$(nproc) test
-
-      - name: Build fat universal APE binary (x86_64 + aarch64)
-        run: |
-          make -j$(nproc) release
-          ./build/proteus.com --version
-          ./build/proteus.com --info
-          ls -lh build/proteus.com
+      - name: Check that proteus.com is the file that was tested
+        env:
+          SHA256: ${{ needs.ci.outputs.sha256 }}
+        run: echo "$SHA256  build/proteus.com" | sha256sum --check
 
       - name: Prepare single-binary release artifact
         run: |
@@ -75,6 +71,7 @@ jobs:
             gh release upload "$TAG" dist/proteus.com dist/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" dist/proteus.com dist/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" \
               --title "Proteus $TAG — Single Universal Binary" \
               --notes "$NOTES"
           fi
