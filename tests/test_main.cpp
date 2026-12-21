@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 #include "core/replay.hpp"
 #include "core/result.hpp"
+#include "core/win_process.hpp"
 #include "hooks/hooks.hpp"
 #include "hooks/zero_ape.hpp"
 #include "js/code_mode.hpp"
@@ -36,6 +37,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -10425,6 +10427,201 @@ void test_file_watcher_survives_registrations() {
     }
 }
 
+// --- 51. Watching a PID Through a Process Handle (Windows Logic) ---
+
+// A small model of Windows process objects: a PID can be opened while its process runs, or while
+// somebody still holds a handle to it. After that the PID is free for another process.
+struct FakeNtProcesses {
+    struct Proc {
+        uint32_t pid = 0;
+        bool ended = false;
+        bool denied = false;
+        int handles = 0;
+    };
+
+    std::mutex mu;
+    std::vector<Proc> procs;
+    std::map<int64_t, size_t> open_handles;
+    int64_t next_handle = 100;
+    uint32_t error = 0;
+    uint32_t forced_error = 0;
+    int opens = 0;
+    int bad_closes = 0;
+
+    void start(uint32_t pid, bool denied = false) {
+        std::lock_guard<std::mutex> lk(mu);
+        procs.push_back(Proc{pid, false, denied, 0});
+    }
+    void end(uint32_t pid) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& p : procs) {
+            if (p.pid == pid) p.ended = true;
+        }
+    }
+    size_t handle_count() {
+        std::lock_guard<std::mutex> lk(mu);
+        return open_handles.size();
+    }
+
+    proteus::PidWatchApi api() {
+        proteus::PidWatchApi a;
+        a.open = [this](uint32_t pid) -> int64_t {
+            std::lock_guard<std::mutex> lk(mu);
+            ++opens;
+            error = 87;  // ERROR_INVALID_PARAMETER: no such process
+            if (forced_error != 0) {
+                error = forced_error;
+                return 0;
+            }
+            for (size_t i = 0; i < procs.size(); ++i) {
+                Proc& p = procs[i];
+                if (p.pid != pid || (p.ended && p.handles == 0)) continue;
+                if (p.denied) {
+                    error = 5;  // ERROR_ACCESS_DENIED
+                    return 0;
+                }
+                ++p.handles;
+                open_handles[++next_handle] = i;
+                return next_handle;
+            }
+            return 0;
+        };
+        a.last_error = [this]() {
+            std::lock_guard<std::mutex> lk(mu);
+            return error;
+        };
+        a.has_ended = [this](int64_t h) {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = open_handles.find(h);
+            return it != open_handles.end() && procs[it->second].ended;
+        };
+        a.close = [this](int64_t h) {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = open_handles.find(h);
+            if (it == open_handles.end()) {
+                ++bad_closes;
+                return;
+            }
+            --procs[it->second].handles;
+            open_handles.erase(it);
+        };
+        return a;
+    }
+};
+
+void test_pid_watch_never_touches_the_process() {
+    constexpr uint32_t kPid = 4242424;
+
+    // 1. A running process is only looked at, through one handle that stays open. Its exit is
+    //    reported even though nobody else holds a handle, and the handle is closed once.
+    {
+        FakeNtProcesses nt;
+        nt.start(kPid);
+        proteus::PidExitWatch w(kPid, nt.api());
+        for (int i = 0; i < 5; ++i) EXPECT_TRUE(!w.has_exited());
+        EXPECT_EQ(nt.opens, 1);
+        EXPECT_EQ(nt.handle_count(), static_cast<size_t>(1));
+        nt.end(kPid);
+        EXPECT_TRUE(w.has_exited());
+        EXPECT_TRUE(w.has_exited());
+        EXPECT_EQ(nt.handle_count(), static_cast<size_t>(0));
+        EXPECT_EQ(nt.bad_closes, 0);
+    }
+
+    // 2. A new process that is given the same PID isn't mistaken for the old one.
+    {
+        FakeNtProcesses nt;
+        nt.start(kPid);
+        proteus::PidExitWatch w(kPid, nt.api());
+        EXPECT_TRUE(!w.has_exited());
+        nt.end(kPid);
+        nt.start(kPid);
+        EXPECT_TRUE(w.has_exited());
+    }
+
+    // 3. "Access denied" means the process exists. It has exited once nothing has that PID any
+    //    more, or once a process we are allowed to open has it.
+    {
+        FakeNtProcesses nt;
+        nt.start(kPid, /*denied=*/true);
+        proteus::PidExitWatch gone(kPid, nt.api());
+        proteus::PidExitWatch reused(kPid, nt.api());
+        EXPECT_TRUE(!gone.has_exited());
+        EXPECT_TRUE(!reused.has_exited());
+        nt.end(kPid);
+        EXPECT_TRUE(gone.has_exited());
+        nt.start(kPid);
+        EXPECT_TRUE(reused.has_exited());
+        EXPECT_EQ(nt.handle_count(), static_cast<size_t>(0));
+    }
+
+    // 4. A PID that doesn't exist has exited. Any other error proves nothing, so we ask again.
+    {
+        FakeNtProcesses nt;
+        proteus::PidExitWatch missing(kPid, nt.api());
+        EXPECT_TRUE(missing.has_exited());
+        nt.start(kPid);
+        nt.forced_error = 8;  // ERROR_NOT_ENOUGH_MEMORY
+        proteus::PidExitWatch w(kPid, nt.api());
+        EXPECT_TRUE(!w.has_exited());
+        nt.forced_error = 0;
+        EXPECT_TRUE(!w.has_exited());
+        nt.end(kPid);
+        EXPECT_TRUE(w.has_exited());
+    }
+
+    // 5. Through the tracker: the exit is reported, and the handle is closed when the watcher
+    //    ends, whether the process exited or the watcher was cancelled.
+    {
+        FakeNtProcesses nt;
+        nt.start(kPid);
+        nt.start(kPid + 1);
+        proteus::BackgroundTracker tracker;
+        tracker.set_pid_watch_factory([&nt](pid_t pid) {
+            return std::make_unique<proteus::PidExitWatch>(pid, nt.api());
+        });
+        proteus::WatchRequest req;
+        req.kind = proteus::WatcherKind::ProcessExit;
+        req.target = std::to_string(kPid);
+        auto exits = tracker.add_watcher(req);
+        req.target = std::to_string(kPid + 1);
+        auto cancelled = tracker.add_watcher(req);
+        EXPECT_TRUE(exits.ok() && cancelled.ok());
+        EXPECT_EQ(nt.handle_count(), static_cast<size_t>(2));
+
+        usleep(600000);  // more than two polls
+        EXPECT_EQ(tracker.get_snapshot(*exits.value).value->state, proteus::BgItemState::Running);
+        nt.end(kPid);
+        auto wr = tracker.wait_for({*exits.value}, true, 3000);
+        EXPECT_TRUE(wr.satisfied);
+        EXPECT_EQ(wr.items[0].state, proteus::BgItemState::Completed);
+        EXPECT_TRUE(wr.items[0].result_summary.find("exited") != std::string::npos);
+        EXPECT_EQ(wr.items[0].trigger_count, 1);
+
+        EXPECT_TRUE(tracker.cancel_item(*cancelled.value).ok());
+        int64_t deadline = proteus::unix_now_ms() + 3000;
+        while (nt.handle_count() > 0 && proteus::unix_now_ms() < deadline) usleep(20000);
+        EXPECT_EQ(nt.handle_count(), static_cast<size_t>(0));
+        EXPECT_EQ(nt.bad_closes, 0);
+    }
+
+    // 6. A real process on this host: it is left alone, and its exit is noticed.
+    {
+        pid_t child = fork();
+        if (child == 0) {
+            usleep(300000);
+            _exit(7);
+        }
+        EXPECT_TRUE(child > 0);
+        proteus::PidExitWatch w(child);
+        EXPECT_TRUE(!w.has_exited());
+        int status = 0;
+        EXPECT_EQ(waitpid(child, &status, 0), child);
+        EXPECT_EQ(proteus::decode_wait_status(status), 7);
+        EXPECT_TRUE(w.has_exited());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10496,6 +10693,7 @@ int main(int argc, char** argv) {
              test_cache_friendly_folding_compiler_clean_and_edit_diags);
     run_test("tui_exploration_grouping_and_ctrl_o", test_tui_exploration_grouping_and_ctrl_o);
     run_test("file_watcher_survives_registrations", test_file_watcher_survives_registrations);
+    run_test("pid_watch_never_touches_the_process", test_pid_watch_never_touches_the_process);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

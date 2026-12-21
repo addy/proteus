@@ -1,6 +1,7 @@
 #include "core/bg_tracker.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/win_process.hpp"
 #include "libregexp.h"
 #include "quickjs.h"
 #include "security/permissions.hpp"
@@ -10,14 +11,12 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <limits>
-#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -284,6 +283,7 @@ struct BackgroundTracker::TrackedItem {
     uint8_t* re_bc = nullptr;
     std::vector<uint8_t*> re_cap;
     pid_t watch_pid = -1;
+    std::unique_ptr<PidExitWatch> pid_watch;  // set with watch_pid, until the watcher ends
     size_t scanned_bytes = 0;  // total output bytes scanned by OutputRegex watcher
     size_t total_output_bytes = 0;  // cumulative bytes ever appended (monotonic even if buffer trims)
     std::string output_buf;
@@ -378,6 +378,11 @@ void BackgroundTracker::set_event_hook_callback(EventHookCallback cb) {
 void BackgroundTracker::set_auto_turn_hook_callback(AutoTurnHookCallback cb) {
     std::lock_guard<std::mutex> lock(mu_);
     auto_turn_hook_cb_ = std::move(cb);
+}
+
+void BackgroundTracker::set_pid_watch_factory(PidWatchFactory factory) {
+    std::lock_guard<std::mutex> lock(mu_);
+    pid_watch_factory_ = std::move(factory);
 }
 
 void BackgroundTracker::set_session_tag(std::string tag) {
@@ -871,6 +876,8 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
                         "(OS PID polling cannot inspect exit status); watch a tracked task ID or omit --only-on-failure");
                 }
                 item->watch_pid = pid;
+                item->pid_watch = pid_watch_factory_ ? pid_watch_factory_(pid)
+                                                     : std::make_unique<PidExitWatch>(pid);
                 item->interval_ms = 250;
                 item->next_fire_ms = now + 250;
             }
@@ -1411,7 +1418,10 @@ void BackgroundTracker::monitor_loop() {
                 auto it = items_.find(id);
                 if (it == items_.end()) continue;
                 auto& w = *it->second;
-                if (w.kind != BgItemKind::Watcher || w.state != BgItemState::Running) continue;
+                if (w.kind != BgItemKind::Watcher || w.state != BgItemState::Running) {
+                    w.pid_watch.reset();
+                    continue;
+                }
 
                 // 0. Flush any cooldown-coalesced auto-turn event once cooldown elapses.
                 if (w.cooldown_pending) {
@@ -1520,8 +1530,8 @@ void BackgroundTracker::monitor_loop() {
                 if (w.watcher_kind == WatcherKind::ProcessExit && w.watch_pid > 0) {
                     any_active_monitored = true;
                     if (now >= w.next_fire_ms) {
-                        bool alive = (kill(w.watch_pid, 0) == 0 || errno == EPERM);
-                        if (!alive) {
+                        if (w.pid_watch->has_exited()) {
+                            w.next_fire_ms = INT64_MAX;  // a process exits only once
                             ++w.trigger_count;
                             w.updated_at_ms = now;
                             w.detail = "PID " + std::to_string(w.watch_pid) + " exited";

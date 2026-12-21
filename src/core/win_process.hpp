@@ -1,0 +1,45 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <sys/types.h>
+
+namespace proteus {
+
+// The Win32 calls behind PidExitWatch. Tests supply their own, so the Windows logic runs on any host.
+struct PidWatchApi {
+    std::function<int64_t(uint32_t pid)> open;      // OpenProcess(SYNCHRONIZE); 0 on failure
+    std::function<uint32_t()> last_error;           // GetLastError()
+    std::function<bool(int64_t handle)> has_ended;  // WaitForSingleObject(handle, 0)
+    std::function<void(int64_t handle)> close;      // CloseHandle()
+};
+
+// Tells when a process that Proteus didn't start has exited, without affecting that process.
+//
+// kill(pid, 0) can't be used for this on Windows: Cosmopolitan passes signal 0 on to
+// TerminateProcess(), which ends any process that isn't a Cosmopolitan program. A handle is used
+// there instead. It is held until the process exits or the watch is destroyed, so another process
+// that is given the same PID later isn't mistaken for this one.
+class PidExitWatch {
+public:
+    explicit PidExitWatch(pid_t pid);
+    PidExitWatch(pid_t pid, PidWatchApi api);  // Windows logic, through the given calls
+    ~PidExitWatch();
+
+    PidExitWatch(const PidExitWatch&) = delete;
+    PidExitWatch& operator=(const PidExitWatch&) = delete;
+
+    bool has_exited();
+
+private:
+    void open_handle();
+    void close_handle();
+
+    pid_t pid_;
+    PidWatchApi api_;  // empty on POSIX
+    int64_t handle_ = 0;
+    bool denied_ = false;  // the process exists, but Windows won't let us wait for it
+    bool exited_ = false;
+};
+
+}  // namespace proteus

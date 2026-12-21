@@ -133,6 +133,7 @@ LIB_SRCS    := \
 	src/pack/pack.cpp \
 	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
+	src/core/win_process.cpp \
 	src/core/bg_tracker.cpp \
 	src/core/replay.cpp \
 	src/core/agent_loop.cpp \
