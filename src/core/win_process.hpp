@@ -42,4 +42,13 @@ private:
     bool exited_ = false;
 };
 
+// The exit code that other Windows programs should see for a Cosmopolitan wait status. exit(2) is
+// 2, where Cosmopolitan reports 512, and a death by signal N is 128 + N, as shells show it.
+uint32_t native_exit_code(uint32_t wait_status);
+
+// Call at the start of main(). Keeps the code that applies native_exit_code() in the binary, so
+// that a build without -Wl,--wrap=TerminateThisProcess fails to link instead of shifting exit
+// codes again.
+void require_native_exit_codes();
+
 }  // namespace proteus

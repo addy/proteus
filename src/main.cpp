@@ -2,6 +2,7 @@
 #include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
+#include "core/win_process.hpp"
 #include "hooks/hooks.hpp"
 #include "hooks/zero_ape.hpp"
 #include "js/code_mode.hpp"
@@ -1452,6 +1453,8 @@ int cmd_hook(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    proteus::require_native_exit_codes();
+
     // Dedicated fast path for `proteus.com pack ...` (has its own flags like -o / --add-skill).
     if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) {
         return cmd_pack(argc, argv);

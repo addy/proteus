@@ -77,7 +77,8 @@ CXX_FLAGS   := -mcosmo -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(T
 
 DEV_CFLAGS   := $(C_FLAGS) -g -ffunction-sections -fdata-sections
 DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g -ffunction-sections -fdata-sections -MMD -MP
-DEV_LDFLAGS  := -Wl,--gc-sections
+# --wrap: exit codes on Windows, see src/core/win_process.cpp (scripts/link_compact.py does the same)
+DEV_LDFLAGS  := -Wl,--gc-sections -Wl,--wrap=TerminateThisProcess
 
 SIZE_BASE    := -mtiny -DNDEBUG -Oz -fno-ident \
                 -ffunction-sections -fdata-sections \

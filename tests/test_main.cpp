@@ -44,6 +44,8 @@
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
+#include <libc/nt/runtime.h>
+extern "C" void __wrap_TerminateThisProcess(uint32_t wait_status);
 #endif
 
 namespace {
@@ -10717,6 +10719,34 @@ void test_http_timeout_is_not_resent() {
     EXPECT_TRUE(failed.empty());
 }
 
+// --- 53. Exit Codes on Windows ---
+
+void test_windows_exit_codes_are_plain() {
+    // What each way out hands to Windows: a return from main, std::exit() and _Exit() pass
+    // code << 8, abort() and crashes pass a signal number (128 marks a core dump).
+    EXPECT_EQ(proteus::native_exit_code(0), 0u);
+    EXPECT_EQ(proteus::native_exit_code(1u << 8), 1u);
+    EXPECT_EQ(proteus::native_exit_code(2u << 8), 2u);
+    EXPECT_EQ(proteus::native_exit_code(134u << 8), 134u);
+    EXPECT_EQ(proteus::native_exit_code(6), 134u);        // SIGABRT
+    EXPECT_EQ(proteus::native_exit_code(6u | 128u), 134u);
+    EXPECT_EQ(proteus::native_exit_code(11), 139u);       // SIGSEGV
+    EXPECT_EQ(proteus::native_exit_code(static_cast<uint32_t>(-1) << 8), 255u);
+
+    // Proteus reads its own exit codes back, from this version and from versions that shift them.
+    for (int code = 0; code <= 255; ++code) {
+        uint32_t old_status = static_cast<uint32_t>(code) << 8;
+        uint32_t new_status = proteus::native_exit_code(old_status);
+        EXPECT_EQ(proteus::decode_wait_status(static_cast<int>(old_status), true), code);
+        EXPECT_EQ(proteus::decode_wait_status(static_cast<int>(new_status), true), code);
+    }
+
+#if defined(__COSMOPOLITAN__) && defined(__x86_64__)
+    // The linker sends every TerminateThisProcess() call in the program to Proteus's version.
+    EXPECT_TRUE(&TerminateThisProcess == &__wrap_TerminateThisProcess);
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10790,6 +10820,7 @@ int main(int argc, char** argv) {
     run_test("file_watcher_survives_registrations", test_file_watcher_survives_registrations);
     run_test("pid_watch_never_touches_the_process", test_pid_watch_never_touches_the_process);
     run_test("http_timeout_is_not_resent", test_http_timeout_is_not_resent);
+    run_test("windows_exit_codes_are_plain", test_windows_exit_codes_are_plain);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

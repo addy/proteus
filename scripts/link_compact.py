@@ -90,6 +90,7 @@ def main() -> int:
             f"-L{lib_tiny}", f"-L{lib_base}",
             f"-Wl,-T,{lds}",
             "-Wl,-z,common-page-size=4096", "-Wl,-z,max-page-size=16384",
+            "-Wl,--wrap=TerminateThisProcess",  # exit codes on Windows: src/core/win_process.cpp
             *args.inputs,
             "-lcxx", "-lcosmo",
         ])

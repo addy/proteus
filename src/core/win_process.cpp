@@ -13,6 +13,16 @@
 extern "C" uint32_t WaitForSingleObject(int64_t handle, uint32_t milliseconds);
 #endif
 
+#if defined(__COSMOPOLITAN__) && defined(__x86_64__)
+// On Windows, Cosmopolitan ends the process here on every way out: exit() after it has run its
+// handlers and flushed, _Exit(), abort() and deaths by signal. The linker's --wrap flag sends all
+// those calls to our version.
+extern "C" [[noreturn]] void __real_TerminateThisProcess(uint32_t wait_status);
+extern "C" [[noreturn]] void __wrap_TerminateThisProcess(uint32_t wait_status) {
+    __real_TerminateThisProcess(proteus::native_exit_code(wait_status));
+}
+#endif
+
 namespace proteus {
 
 namespace {
@@ -74,6 +84,18 @@ bool PidExitWatch::has_exited() {
     }
     if (exited_) close_handle();
     return exited_;
+}
+
+uint32_t native_exit_code(uint32_t wait_status) {
+    const uint32_t signal_number = wait_status & 0x7Fu;
+    return signal_number != 0 ? 128u + signal_number : (wait_status >> 8) & 0xFFu;
+}
+
+void require_native_exit_codes() {
+#if defined(__COSMOPOLITAN__) && defined(__x86_64__)
+    static void (*volatile keep)(uint32_t) = __wrap_TerminateThisProcess;
+    (void)keep;
+#endif
 }
 
 }  // namespace proteus

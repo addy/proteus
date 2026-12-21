@@ -132,6 +132,17 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--max-triggers <n>` | `50` | Max raw watcher triggers for repeating watches |
 | `--output-format <text\|jsonl>` | `text` | Emit JSONL events (`watch_trigger`, `watch_turn_done`, `watch_done`) |
 
+## Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | The command or turn failed; the reason is on stderr |
+| `2` | Wrong usage, such as an unknown option, a missing value, or an empty prompt |
+| `128 + N` | Ended by signal `N`, for example `130` after `Ctrl+C` |
+
+The codes are the same on every platform. On Windows, version 0.7.1 and earlier returned them times 256 (`1` arrived as `256`), and Git Bash read that as success.
+
 ## Interactive TUI
 
 Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. By default it inherits your terminal's background and foreground with the Pelagic Seafoam Truecolor palette, customizable via `themes/default.json`.
