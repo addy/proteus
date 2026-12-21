@@ -7,7 +7,8 @@
 //     }
 //
 // Keep tests and their helpers inside an anonymous namespace, so that two files can use the same
-// names. `make test TESTS=name_of_the_test` runs a single test.
+// names. `make test TESTS=name_of_the_test` runs a single test. mock_model.hpp has a model server for
+// tests that need an agent.
 #pragma once
 
 // A test function without TEST() would never run, so it must not compile. The headers of the
@@ -22,6 +23,9 @@
 #include <string_view>
 #include <sys/types.h>
 
+namespace proteus {
+struct McpServerConfig;
+}
 namespace proteus::tui {
 class CellBuffer;
 }
@@ -92,6 +96,9 @@ void send_sse_response(int c, const std::string& sse);
 // receive timeout, any child process that ends can interrupt them, in every thread.
 int accept_client(int srv);
 ssize_t recv_some(int c, void* buf, size_t len);
+
+// Starts this test program as an MCP server that has a few tools for tests.
+proteus::McpServerConfig mock_mcp_server_config();
 
 std::string buffer_row_text(const proteus::tui::CellBuffer& buf, int y);
 bool buffer_contains(const proteus::tui::CellBuffer& buf, std::string_view needle);
