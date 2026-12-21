@@ -5235,13 +5235,29 @@ void test_mcp_server_stdio() {
             EXPECT_TRUE(sh_cat.find("\"isError\":true") != std::string::npos);
             EXPECT_TRUE(sh_cat.find("OUTSIDE_SECRET_ABS") == std::string::npos);
 
-            // .npmrc and .proteus/config.json blocked via read
+            // .npmrc and .proteus/config.json blocked via read, grep, and glob (including from .proteus)
             std::string r_npmrc = call_tool(srv, 41, "read", R"({"path":".npmrc"})");
             EXPECT_TRUE(r_npmrc.find("\"isError\":true") != std::string::npos);
             EXPECT_TRUE(r_npmrc.find("NPM_SECRET") == std::string::npos);
             std::string r_pcfg = call_tool(srv, 42, "read", R"({"path":".proteus/config.json"})");
             EXPECT_TRUE(r_pcfg.find("\"isError\":true") != std::string::npos);
             EXPECT_TRUE(r_pcfg.find("sk-proj-secret") == std::string::npos);
+
+            std::string gr_pcfg = call_tool(srv, 45, "grep", R"({"pattern":"sk-proj-secret"})");
+            EXPECT_TRUE(gr_pcfg.find("\"isError\":false") != std::string::npos);
+            EXPECT_TRUE(gr_pcfg.find("sk-proj-secret") == std::string::npos);
+            std::string gr_pdir =
+                call_tool(srv, 46, "grep", R"({"pattern":"sk-proj-secret","path":".proteus"})");
+            EXPECT_TRUE(gr_pdir.find("sk-proj-secret") == std::string::npos);
+            std::string gr_npm = call_tool(srv, 47, "grep", R"({"pattern":"NPM_SECRET"})");
+            EXPECT_TRUE(gr_npm.find("\"isError\":false") != std::string::npos);
+            EXPECT_TRUE(gr_npm.find("NPM_SECRET") == std::string::npos);
+            std::string gl_sec = call_tool(srv, 48, "glob", R"({"pattern":"**/*"})");
+            EXPECT_TRUE(gl_sec.find("\"isError\":false") != std::string::npos);
+            EXPECT_TRUE(gl_sec.find(".proteus/config.json") == std::string::npos);
+            EXPECT_TRUE(gl_sec.find(".npmrc") == std::string::npos);
+            std::string gl_pdir = call_tool(srv, 49, "glob", R"({"pattern":"*","path":".proteus"})");
+            EXPECT_TRUE(gl_pdir.find("config.json") == std::string::npos);
 
             // Symlinked skill escaping workspace must NOT appear in resources/list or resources/read
             if (has_leak_skill) {
@@ -5253,6 +5269,29 @@ void test_mcp_server_stdio() {
                 EXPECT_TRUE(rread.find("-32002") != std::string::npos);
                 EXPECT_TRUE(rread.find("OUTSIDE_SECRET_ABS") == std::string::npos);
             }
+
+            // Subdirectory of a Git repo must still expose ancestor AGENTS.md via proteus://instructions
+            std::string git_repo = make_temp_dir("proteus_mcpsrv_git");
+            std::string git_sub = proteus::join_path(git_repo, "packages/app");
+            (void)proteus::ensure_dir_recursive(proteus::join_path(git_repo, ".git"));
+            (void)proteus::ensure_dir_recursive(git_sub);
+            write_file_str(proteus::join_path(git_repo, "AGENTS.md"), "ROOT_REPO_INSTRUCTION_OK\n");
+            write_file_str(proteus::join_path(git_sub, "AGENTS.md"), "SUBDIR_INSTRUCTION_OK\n");
+
+            proteus::OverlayFS sub_ov("/zip", proteus::join_path(git_repo, "u_empty"),
+                                      proteus::join_path(git_sub, ".proteus"));
+            proteus::PermissionEngine sub_perms(&store);
+            sub_perms.load_defaults(git_sub);
+            sub_perms.set_mode(proteus::ApprovalMode::Auto);
+            sub_perms.set_non_interactive(true);
+            proteus::apply_mcp_server_baseline_rules(sub_perms, git_sub, proteus::ApprovalMode::Auto);
+            proteus::McpServerOptions sub_opts;
+            sub_opts.workspace_dir = git_sub;
+            proteus::McpServer sub_srv(sub_opts, &sub_ov, &http, &sub_perms, &store);
+            std::string instr_resp = sub_srv.handle_message_json(
+                R"({"jsonrpc":"2.0","id":50,"method":"resources/read","params":{"uri":"proteus://instructions"}})");
+            EXPECT_TRUE(instr_resp.find("ROOT_REPO_INSTRUCTION_OK") != std::string::npos);
+            EXPECT_TRUE(instr_resp.find("SUBDIR_INSTRUCTION_OK") != std::string::npos);
         }
         std::remove(sibling_secret.c_str());
     }

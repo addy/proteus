@@ -559,12 +559,29 @@ static std::string mcpsrv_realpath_clean(const std::string& p) {
     return "";
 }
 
+static std::string mcpsrv_find_git_root(const std::string& start_dir) {
+    std::string cur = normalize_slashes(start_dir);
+    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+        if (path_exists_dir(join_path(cur, ".git")) || path_exists_file(join_path(cur, ".git"))) {
+            return cur;
+        }
+        size_t slash = cur.find_last_of('/');
+        if (slash == std::string::npos || slash == 0) break;
+        if (slash == 2 && cur[1] == ':') break;
+        cur.resize(slash);
+    }
+    return normalize_slashes(start_dir);
+}
+
 // Validates that an overlay resource file (skill or instruction) resolves strictly
-// within its allowed overlay root and does not target a sensitive credential path.
+// within its allowed overlay root (or git discovery boundary for project instructions)
+// and does not target a sensitive credential path.
 bool mcpsrv_is_safe_overlay_resource(const OverlayFS* overlay,
                                      const std::string& workspace_dir,
                                      Layer layer,
-                                     const std::string& source_path) {
+                                     const std::string& source_path,
+                                     bool is_instruction = false) {
     if (source_path.empty()) return false;
     std::string norm = mcpsrv_norm_no_collapse(source_path);
     std::string collapsed = mcpsrv_collapse_lexical(norm);
@@ -585,7 +602,15 @@ bool mcpsrv_is_safe_overlay_resource(const OverlayFS* overlay,
         }
         if (!workspace_dir.empty()) {
             std::string r = mcpsrv_realpath_clean(workspace_dir);
-            if (!r.empty()) allowed_roots.push_back(std::move(r));
+            if (!r.empty()) allowed_roots.push_back(r);
+            if (is_instruction) {
+                std::string gr1 = mcpsrv_realpath_clean(mcpsrv_find_git_root(workspace_dir));
+                if (!gr1.empty()) allowed_roots.push_back(std::move(gr1));
+                if (!r.empty()) {
+                    std::string gr2 = mcpsrv_realpath_clean(mcpsrv_find_git_root(r));
+                    if (!gr2.empty()) allowed_roots.push_back(std::move(gr2));
+                }
+            }
         }
     } else if (layer == Layer::User) {
         if (overlay && !overlay->user_root().empty()) {
@@ -1151,7 +1176,8 @@ std::string McpServer::handle_resources_read(std::string_view id_json, yyjson_va
             auto files = overlay_->load_instruction_files(opts_.workspace_dir);
             for (const auto& f : files) {
                 if (!mcpsrv::mcpsrv_is_safe_overlay_resource(overlay_, opts_.workspace_dir,
-                                                             f.layer, f.resolved_path)) {
+                                                             f.layer, f.resolved_path,
+                                                             /*is_instruction=*/true)) {
                     continue;
                 }
                 if (!text.empty()) text += "\n\n---\n\n";
