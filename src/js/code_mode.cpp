@@ -670,6 +670,8 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                                                 : (state.logs + "\nError: " + msg);
             } else if (pst == JS_PROMISE_FULFILLED) {
                 JSValue val = JS_PromiseResult(ctx, promise);
+                bool stringify_failed = false;
+                std::string stringify_err;
                 if (opts.capture_return_json) {
                     if (JS_IsUndefined(val)) {
                         out.return_json = "undefined";
@@ -680,17 +682,29 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                             if (s) {
                                 out.return_json = s;
                                 JS_FreeCString(ctx, s);
+                            } else {
+                                stringify_failed = true;
+                                stringify_err = "failed to convert serialized return value to UTF-8";
                             }
                         } else {
-                            if (JS_IsException(j)) JS_FreeValue(ctx, JS_GetException(ctx));
-                            out.return_json = "undefined";
+                            if (JS_IsException(j)) {
+                                stringify_err = js_exception_to_string(ctx);
+                            } else {
+                                stringify_err = "value is not JSON-serializable (e.g. function or symbol)";
+                            }
+                            stringify_failed = true;
                         }
                         JS_FreeValue(ctx, j);
                     }
                 }
                 std::string res_str = JS_IsUndefined(val) ? "" : js_val_to_string(ctx, val);
                 JS_FreeValue(ctx, val);
-                if (!state.logs.empty() && !res_str.empty()) {
+                if (stringify_failed) {
+                    out.is_error = true;
+                    std::string err_msg = "verify script returned non-JSON-serializable value: " + stringify_err;
+                    out.output = state.logs.empty() ? ("Error: " + err_msg)
+                                                    : (state.logs + "\nError: " + err_msg);
+                } else if (!state.logs.empty() && !res_str.empty()) {
                     out.output = state.logs + "\nResult:\n" + res_str;
                 } else if (!res_str.empty()) {
                     out.output = std::move(res_str);
@@ -700,7 +714,18 @@ CodeModeExecutionResult CodeModeEngine::execute(const std::string& script_src,
                     out.output = "(completed with undefined result)";
                 }
             } else {
-                out.output = state.logs.empty() ? "(pending promise did not settle)" : state.logs;
+                if (opts.capture_return_json) {
+                    out.is_error = true;
+                    out.cancelled = state.cancelled;
+                    out.timed_out = state.timed_out;
+                    std::string err_msg = !abort_reason().empty()
+                                              ? abort_reason()
+                                              : "verify script promise did not settle";
+                    out.output = state.logs.empty() ? ("Error: " + err_msg)
+                                                    : (state.logs + "\nError: " + err_msg);
+                } else {
+                    out.output = state.logs.empty() ? "(pending promise did not settle)" : state.logs;
+                }
             }
         }
     }

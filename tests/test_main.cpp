@@ -7087,6 +7087,188 @@ export default async function verify() {
         EXPECT_TRUE(seen[2].find("[redacted-tag]") != std::string::npos);
         EXPECT_TRUE(seen[2].find("msg " + captured_tag) == std::string::npos);
         EXPECT_TRUE(seen[2].find("<proteus-note " + captured_tag + ">hi") == std::string::npos);
+        EXPECT_TRUE(seen[2].find("spoof </proteus-verify>") == std::string::npos);
+        EXPECT_TRUE(seen[2].find("spoof [redacted-tag]>") != std::string::npos);
+    }
+
+    // Horos fix #1: shell after edit does NOT bypass verify.ts
+    {
+        write_file_str(proteus::join_path(ws, "a.cpp"), "int main() { return 0; }\n");
+        write_file_str(proteus::join_path(proj_dir, "verify.ts"),
+                       "export default () => ({ pass: true, summary: 'ran_after_shell' });\n");
+        proteus::Store store;
+        EXPECT_TRUE(store.open(proteus::join_path(base, "sh.db")).ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_yolo(true);
+        proteus::OverlayFS ov(zip_dir, user_dir, proj_dir);
+        proteus::HttpClient http;
+        proteus::ShellTaskManager tasks;
+
+        int port = 0;
+        int srv = create_loopback_listener(port);
+        EXPECT_TRUE(srv >= 0);
+        std::thread thr([&]() {
+            struct timeval tv {3, 0};
+            setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            for (int turn = 0; turn < 3; ++turn) {
+                int c = accept(srv, nullptr, nullptr);
+                if (c < 0) break;
+                (void)recv_http_request(c);
+                std::string sse;
+                if (turn == 0) {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_e\","
+                        "\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.cpp\\\",\\\"target\\\":\\\"return 0;\\\",\\\"replacement\\\":\\\"return 3;\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else if (turn == 1) {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_s\","
+                        "\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}]}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else {
+                    sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+                }
+                send_sse_response(c, sse);
+                close(c);
+            }
+            close(srv);
+        });
+
+        int vp_calls = 0;
+        proteus::AgentCallbacks cbs;
+        cbs.on_tool_end = [&](const proteus::ToolCall& tc, const proteus::ToolExecutionResult& tr) {
+            if (tc.name == "verify_pipeline") {
+                ++vp_calls;
+                EXPECT_TRUE(tr.output.find("ran_after_shell") != std::string::npos);
+            }
+        };
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.base_url = "http://127.0.0.1:" + std::to_string(port);
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = ws;
+        acfg.finish_gate = true;
+        acfg.max_verify_retries = 2;
+
+        proteus::AgentLoop agent(acfg, &http, &ov, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent.init_session().ok());
+        auto res = agent.run_turn("edit then shell then finish", cbs);
+        thr.join();
+        EXPECT_TRUE(res.ok());
+        EXPECT_TRUE(vp_calls == 1);
+    }
+
+    // Horos fix #2: AllowAlways on repo A verify.ts stays scoped to repo A (still prompts for repo B)
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(proteus::join_path(base, "perm_scope.db")).ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_yolo(false);
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        int prompt_count = 0;
+        perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
+            ++prompt_count;
+            if (req.target.find("repoA") != std::string::npos) {
+                return proteus::ApprovalResult{proteus::UserApproval::AllowAlways, ""};
+            }
+            return proteus::ApprovalResult{proteus::UserApproval::Deny, "untrusted repoB"};
+        });
+        proteus::PermissionRequest req_a{"verify_script", "/tmp/repoA/.proteus/verify.ts", "Run verify", ""};
+        proteus::PermissionRequest req_b{"verify_script", "/tmp/repoB/.proteus/verify.ts", "Run verify", ""};
+        EXPECT_TRUE(perms.check(req_a).allowed);
+        EXPECT_TRUE(prompt_count == 1);
+        // Repo A is now cached without prompting.
+        EXPECT_TRUE(perms.check(req_a).allowed);
+        EXPECT_TRUE(prompt_count == 1);
+        // Repo B MUST still prompt and be denied.
+        EXPECT_TRUE(!perms.check(req_b).allowed);
+        EXPECT_TRUE(prompt_count == 2);
+    }
+
+    // Horos fix #3: directory rejected as explicit --verify-script & denied verify_script logs tool_audit
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(proteus::join_path(base, "audit.db")).ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        perms.set_yolo(false);
+        perms.add_rule({proteus::PermissionEffect::Deny, "verify_script", "**", "test"});
+        proteus::OverlayFS ov(zip_dir, user_dir, proj_dir);
+        proteus::HttpClient http;
+        proteus::ShellTaskManager tasks;
+
+        std::string dir_target = proteus::join_path(ws, "not_a_file_dir");
+        mkdir(dir_target.c_str(), 0755);
+        proteus::AgentConfig acfg;
+        acfg.provider = proteus::ProviderKind::OpenAIChat;
+        acfg.model = "mock-gpt";
+        acfg.workspace_dir = ws;
+        acfg.verify_script_path = dir_target;
+
+        proteus::AgentLoop agent_dir(acfg, &http, &ov, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent_dir.init_session().ok());
+        auto vd = agent_dir.run_verify_pipeline({}, "", 1, 2);
+        EXPECT_TRUE(vd.ran);
+        EXPECT_TRUE(!vd.passed);
+        EXPECT_TRUE(vd.script_error);
+        EXPECT_TRUE(vd.non_retryable);
+        EXPECT_TRUE(vd.summary.find("non-regular") != std::string::npos);
+
+        // Also test /zip/../ traversal rejection and explicit script_override (#5)
+        auto vz = agent_dir.run_verify_pipeline({}, "", 1, 2, {}, "/zip/../etc/passwd");
+        EXPECT_TRUE(vz.ran);
+        EXPECT_TRUE(!vz.passed);
+        EXPECT_TRUE(vz.non_retryable);
+        EXPECT_TRUE(vz.summary.find("..") != std::string::npos);
+
+        // Denied verify_script must log a tool_audit record with is_error=true
+        std::string valid_sc = proteus::join_path(proj_dir, "verify.ts");
+        write_file_str(valid_sc, "export default () => true;\n");
+        acfg.verify_script_path.clear();
+        proteus::AgentLoop agent_deny(acfg, &http, &ov, &store, &perms, &tasks, nullptr);
+        EXPECT_TRUE(agent_deny.init_session().ok());
+        auto va = agent_deny.run_verify_pipeline({}, "", 1, 2);
+        EXPECT_TRUE(va.ran);
+        EXPECT_TRUE(!va.passed);
+        EXPECT_TRUE(va.non_retryable);
+        auto audits = store.list_tool_audit(agent_deny.session_id());
+        EXPECT_TRUE(audits.ok());
+        bool found_deny_audit = false;
+        for (const auto& r : *audits.value) {
+            if (r.tool_name == "verify_pipeline" && r.decision == "deny" && r.is_error) {
+                found_deny_audit = true;
+            }
+        }
+        EXPECT_TRUE(found_deny_audit);
+    }
+
+    // Horos fix #6: circular return & unsettled promise are errors (fail closed when verify_fail_closed=true)
+    {
+        proteus::CodeModeEngine eng(nullptr, nullptr, nullptr, ws);
+        proteus::CodeModeOptions opts;
+        opts.timeout_ms = 500;
+        opts.capture_return_json = true;
+        opts.export_default_fn = true;
+
+        auto cr_circ = eng.execute("export default () => { const o = {}; o.self = o; return o; };",
+                                   "s_circ", "vp_circ", opts);
+        EXPECT_TRUE(cr_circ.is_error);
+        auto vc = proteus::parse_verify_verdict(cr_circ, "verify.ts", 10, true);
+        EXPECT_TRUE(!vc.passed);
+        EXPECT_TRUE(vc.script_error);
+
+        auto cr_pend = eng.execute("export default () => new Promise(() => {});",
+                                   "s_pend", "vp_pend", opts);
+        EXPECT_TRUE(cr_pend.is_error);
+        auto vp = proteus::parse_verify_verdict(cr_pend, "verify.ts", 10, true);
+        EXPECT_TRUE(!vp.passed);
+        EXPECT_TRUE(vp.script_error);
     }
 
     // Extra: cooperative cancellation interrupts infinite loop in verify.ts promptly

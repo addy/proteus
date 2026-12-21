@@ -52,6 +52,7 @@ struct VerifyVerdict {
     bool ran = false;
     bool passed = true;
     bool script_error = false;
+    bool non_retryable = false;
     std::string source_path;
     std::string summary;
     std::vector<VerifyIssue> issues;

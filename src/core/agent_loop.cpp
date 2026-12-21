@@ -124,21 +124,85 @@ static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
                                                     const std::string& workspace_dir,
                                                     const std::string& explicit_path) {
     VpDiscoveredScript out;
-    // 1. Explicit --verify-script override (fail clearly if missing or unreadable).
+    // 1. Explicit --verify-script / /verify <path> override (fail clearly if missing, non-regular, or unreadable).
     if (!explicit_path.empty()) {
+        if (explicit_path.find('\0') != std::string::npos) {
+            out.explicit_missing = true;
+            out.path = explicit_path;
+            out.error = "Explicit --verify-script path contains NUL byte";
+            return out;
+        }
         std::string norm = normalize_slashes(explicit_path);
-        std::string resolved = (norm == "/zip" || norm.starts_with("/zip/"))
-                                   ? norm
-                                   : resolve_workspace_path(workspace_dir, explicit_path);
-        auto raw = OverlayFS::read_raw_file(resolved);
-        if (!raw.ok()) {
+        bool is_zip_virt = (norm == "/zip" || norm.starts_with("/zip/"));
+        if (is_zip_virt) {
+            // Reject any ".." segment attempting to traverse out of /zip/.
+            size_t pos = 0;
+            while (pos < norm.size()) {
+                size_t slash = norm.find('/', pos);
+                std::string seg = (slash == std::string::npos)
+                                      ? norm.substr(pos)
+                                      : norm.substr(pos, slash - pos);
+                if (seg == "..") {
+                    out.explicit_missing = true;
+                    out.path = norm;
+                    out.error = "Rejected explicit /zip verify script with '..' traversal: " + norm;
+                    return out;
+                }
+                if (slash == std::string::npos) break;
+                pos = slash + 1;
+            }
+            auto raw = OverlayFS::read_raw_file(norm);
+            if (!raw.ok()) {
+                out.explicit_missing = true;
+                out.path = norm;
+                out.error = "Explicit --verify-script not found or unreadable: " + norm;
+                return out;
+            }
+            out.found = true;
+            out.path = std::move(norm);
+            out.content = std::move(*raw.value);
+            out.layer = Layer::Explicit;
+            return out;
+        }
+
+        std::string resolved = resolve_workspace_path(workspace_dir, explicit_path);
+        struct stat st {};
+        if (stat(resolved.c_str(), &st) != 0) {
             out.explicit_missing = true;
             out.path = resolved;
             out.error = "Explicit --verify-script not found or unreadable: " + resolved;
             return out;
         }
+        if (!S_ISREG(st.st_mode)) {
+            out.explicit_missing = true;
+            out.path = resolved;
+            out.error = "Rejected non-regular explicit --verify-script path: " + resolved;
+            return out;
+        }
+        char rbuf[4096]{};
+        if (!realpath(resolved.c_str(), rbuf)) {
+            out.explicit_missing = true;
+            out.path = resolved;
+            out.error = "Cannot canonicalize explicit --verify-script path: " + resolved;
+            return out;
+        }
+        std::string canon = normalize_slashes(rbuf);
+        struct stat cst {};
+        if (stat(canon.c_str(), &cst) != 0 || !S_ISREG(cst.st_mode)) {
+            out.explicit_missing = true;
+            out.path = canon;
+            out.error = "Rejected non-regular canonical explicit --verify-script path: " + canon;
+            return out;
+        }
+        auto raw = OverlayFS::read_raw_file(canon);
+        if (!raw.ok()) {
+            out.explicit_missing = true;
+            out.path = canon;
+            out.error = "Explicit --verify-script not found or unreadable: " + canon;
+            return out;
+        }
         out.found = true;
-        out.path = std::move(resolved);
+        out.path = std::move(canon);
         out.content = std::move(*raw.value);
         out.layer = Layer::Explicit;
         return out;
@@ -242,19 +306,35 @@ static std::string vp_format_card_output(const VerifyVerdict& v, int attempt, in
     return out;
 }
 
+static std::string vp_sanitize_field(std::string_view text, std::string_view session_tag) {
+    std::string s = strip_spoofed_tags(text, session_tag);
+    // Also redact untagged <proteus-verify / </proteus-verify sequences to prevent fence breakout.
+    const std::string_view needles[] = {"</proteus-verify", "<proteus-verify"};
+    for (std::string_view needle : needles) {
+        std::string lower = to_lower(s);
+        size_t pos = 0;
+        while ((pos = lower.find(needle, pos)) != std::string::npos) {
+            s.replace(pos, needle.size(), "[redacted-tag]");
+            lower.replace(pos, needle.size(), "[redacted-tag]");
+            pos += 14;
+        }
+    }
+    return s;
+}
+
 static std::string vp_format_failure_note(const VerifyVerdict& v,
                                           int attempt,
                                           int max_attempts,
                                           std::string_view session_tag) {
-    std::string safe_src = strip_spoofed_tags(v.source_path, session_tag);
+    std::string safe_src = vp_sanitize_field(v.source_path, session_tag);
     std::string body = "Verification pipeline failed (attempt " + std::to_string(attempt) + "/" +
                        std::to_string(max_attempts) + ", " + safe_src + ", " +
                        vp_format_duration(v.duration_ms) + "):\n";
     for (const auto& iss : v.issues) {
         std::string sev =
-            strip_spoofed_tags(iss.severity.empty() ? std::string("error") : iss.severity, session_tag);
-        std::string file = strip_spoofed_tags(iss.file, session_tag);
-        std::string msg = strip_spoofed_tags(iss.message, session_tag);
+            vp_sanitize_field(iss.severity.empty() ? std::string("error") : iss.severity, session_tag);
+        std::string file = vp_sanitize_field(iss.file, session_tag);
+        std::string msg = vp_sanitize_field(iss.message, session_tag);
         body += "- [" + sev + "] ";
         if (!file.empty()) {
             body += file;
@@ -263,7 +343,7 @@ static std::string vp_format_failure_note(const VerifyVerdict& v,
         }
         body += msg + "\n";
     }
-    std::string safe_sum = strip_spoofed_tags(v.summary, session_tag);
+    std::string safe_sum = vp_sanitize_field(v.summary, session_tag);
     if (!safe_sum.empty()) {
         if (safe_sum.size() > 4096) {
             safe_sum.resize(4096);
@@ -806,6 +886,10 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     {
         std::lock_guard<std::mutex> slk(steps_mu_);
         steps_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> mlk(mod_files_mu_);
+        last_modified_files_.clear();
     }
     read_ledger_.clear();
     syntax_checker_.clear();
@@ -1963,25 +2047,69 @@ std::vector<std::string> AgentLoop::last_modified_files() const {
     return last_modified_files_;
 }
 
+std::vector<std::string> AgentLoop::git_modified_files() const {
+    std::vector<std::string> files;
+    if (cfg_.workspace_dir.empty()) return files;
+    auto res = run_git_capture({"git", "-C", cfg_.workspace_dir, "status", "--porcelain"}, 5000);
+    if (!res.ok() || res.value->first != 0) return files;
+    const std::string& out = res.value->second;
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t nl = out.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? out.substr(pos) : out.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? out.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.size() < 4) continue;
+        std::string path = line.substr(3);
+        size_t arrow = path.find(" -> ");
+        if (arrow != std::string::npos) path = path.substr(arrow + 4);
+        path = trim(path);
+        if (path.size() >= 2 && path.front() == '"' && path.back() == '"') {
+            path = path.substr(1, path.size() - 2);
+        }
+        path = normalize_slashes(path);
+        if (!path.empty() && std::find(files.begin(), files.end(), path) == files.end()) {
+            files.push_back(std::move(path));
+        }
+    }
+    return files;
+}
+
 VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& modified_files,
                                              const std::string& final_text,
                                              int attempt,
                                              int max_attempts,
-                                             const AgentCallbacks& cbs) {
+                                             const AgentCallbacks& cbs,
+                                             const std::string& script_override) {
+    const std::string& effective_script =
+        !script_override.empty() ? script_override : cfg_.verify_script_path;
     VpDiscoveredScript disc =
-        vp_discover_verify_script(overlay_, cfg_.workspace_dir, cfg_.verify_script_path);
+        vp_discover_verify_script(overlay_, cfg_.workspace_dir, effective_script);
     if (disc.explicit_missing) {
         VerifyVerdict v;
         v.ran = true;
         v.passed = false;
         v.script_error = true;
-        v.source_path = disc.path.empty() ? cfg_.verify_script_path : disc.path;
+        v.non_retryable = true;
+        v.source_path = disc.path.empty() ? effective_script : disc.path;
         v.summary = disc.error;
         ToolCall vtc;
         vtc.id = generate_id("vp");
         vtc.name = "verify_pipeline";
         vtc.args_json = vp_build_args_json(v.source_path, attempt, max_attempts);
         if (cbs.on_tool_start) cbs.on_tool_start(vtc);
+        if (store_ && store_->is_open() && !session_id_.empty()) {
+            ToolAuditRecord aud;
+            aud.id = vtc.id;
+            aud.session_id = session_id_;
+            aud.tool_name = "verify_pipeline";
+            aud.args_json = vtc.args_json;
+            aud.decision = "deny";
+            aud.duration_ms = 0;
+            aud.result_summary = v.summary.size() > 512 ? v.summary.substr(0, 512) : v.summary;
+            aud.is_error = true;
+            (void)store_->log_tool_audit(aud);
+        }
         ToolExecutionResult vtr;
         vtr.output = vp_format_card_output(v, attempt, max_attempts);
         vtr.is_error = true;
@@ -2012,6 +2140,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
             v.ran = true;
             v.passed = false;
             v.script_error = true;
+            v.non_retryable = true;
             v.source_path = disc.path;
             v.summary = "Permission denied for verify script: " + dec.reason;
             ToolCall vtc;
@@ -2019,6 +2148,18 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
             vtc.name = "verify_pipeline";
             vtc.args_json = vp_build_args_json(disc.path, attempt, max_attempts);
             if (cbs.on_tool_start) cbs.on_tool_start(vtc);
+            if (store_ && store_->is_open() && !session_id_.empty()) {
+                ToolAuditRecord aud;
+                aud.id = vtc.id;
+                aud.session_id = session_id_;
+                aud.tool_name = "verify_pipeline";
+                aud.args_json = vtc.args_json;
+                aud.decision = decision_label;
+                aud.duration_ms = 0;
+                aud.result_summary = v.summary.size() > 512 ? v.summary.substr(0, 512) : v.summary;
+                aud.is_error = true;
+                (void)store_->log_tool_audit(aud);
+            }
             ToolExecutionResult vtr;
             vtr.output = vp_format_card_output(v, attempt, max_attempts);
             vtr.is_error = true;
@@ -2048,17 +2189,35 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     opts.capture_return_json = true;
     opts.export_default_fn = true;
 
+    int64_t t0 = unix_now_ms();
+    int64_t verify_deadline = t0 + opts.timeout_ms;
+    bool deadline_tripped = false;
+    auto nested_cancel = [&cbs, verify_deadline, &deadline_tripped]() -> bool {
+        if (cbs.should_cancel && cbs.should_cancel()) return true;
+        if (unix_now_ms() >= verify_deadline) {
+            deadline_tripped = true;
+            return true;
+        }
+        return false;
+    };
+
     CodeModeEngine engine(
         store_, mcp_,
-        [this, &cbs](const std::string& nested_tool,
-                     const std::string& nested_args,
-                     const std::string& parent_id) {
-            return dispatch_tool_governed(nested_tool, nested_args, parent_id, cbs.should_cancel);
+        [this, &nested_cancel](const std::string& nested_tool,
+                               const std::string& nested_args,
+                               const std::string& parent_id) {
+            return dispatch_tool_governed(nested_tool, nested_args, parent_id, nested_cancel);
         },
         cfg_.workspace_dir);
 
-    int64_t t0 = unix_now_ms();
     CodeModeExecutionResult exec_res = engine.execute(disc.content, session_id_, vtc.id, opts);
+    if (deadline_tripped && !(cbs.should_cancel && cbs.should_cancel())) {
+        exec_res.is_error = true;
+        exec_res.cancelled = false;
+        exec_res.timed_out = true;
+        exec_res.output =
+            "Error: Code Mode timed out after " + std::to_string(opts.timeout_ms) + " ms";
+    }
     int64_t dur_ms = unix_now_ms() - t0;
 
     VerifyVerdict verdict =
@@ -2177,6 +2336,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     int consec_same_err = 0;
     std::map<std::string, int> consec_edit_err_by_path;
     bool edited_since_last_verify = false;
+    bool verify_pipeline_dirty = false;
     std::set<std::string> modified_files;
     int verify_attempts = 0;
     bool verify_retry_pending = false;
@@ -2230,6 +2390,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
             if (tc.name == "write" || tc.name == "edit") {
                 edited_since_last_verify = true;
+                verify_pipeline_dirty = true;
                 if (!path_key.empty()) {
                     modified_files.insert(path_key);
                     std::lock_guard<std::mutex> lock(mod_files_mu_);
@@ -2240,6 +2401,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     }
                 }
             } else if (tc.name == "shell" || tc.name == "code_exec") {
+                // shell/code_exec satisfies the legacy prose finish-gate fallback,
+                // but does NOT clear verify_pipeline_dirty so verify.ts still runs.
                 edited_since_last_verify = false;
             }
         }
@@ -2442,7 +2605,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         if (assistant_msg.tool_calls.empty()) {
             bool verify_enabled = cfg_.finish_gate || !cfg_.verify_script_path.empty();
-            if (verify_enabled && (edited_since_last_verify || verify_retry_pending)) {
+            if (verify_enabled && (verify_pipeline_dirty || verify_retry_pending)) {
                 std::vector<std::string> mod_vec(modified_files.begin(), modified_files.end());
                 int next_attempt = verify_attempts + 1;
                 if (verify_attempts < max_verify_retries) {
@@ -2455,17 +2618,14 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                         }
                         if (!verdict.passed) {
                             ++verify_attempts;
-                            bool non_retryable =
-                                verdict.script_error &&
-                                (verdict.summary.starts_with("Permission denied for verify script:") ||
-                                 verdict.summary.starts_with("Explicit --verify-script") ||
-                                 verdict.summary.starts_with("Rejected "));
-                            if (non_retryable) {
+                            if (verdict.non_retryable) {
                                 // Do not repeatedly re-prompt or loop on denied/missing/rejected scripts.
                                 verify_retry_pending = false;
+                                verify_pipeline_dirty = false;
                                 edited_since_last_verify = false;
                             } else if (verify_attempts < max_verify_retries) {
                                 verify_retry_pending = true;
+                                verify_pipeline_dirty = true;
                                 edited_since_last_verify = false;
                                 Message gate;
                                 gate.role = Role::User;
@@ -2477,15 +2637,18 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                             } else {
                                 // Reached max_verify_retries — stop cleanly without looping.
                                 verify_retry_pending = false;
+                                verify_pipeline_dirty = false;
                                 edited_since_last_verify = false;
                             }
                         } else {
                             verify_retry_pending = false;
+                            verify_pipeline_dirty = false;
                             edited_since_last_verify = false;
                         }
                     } else if (cfg_.finish_gate && !prose_gate_fired && edited_since_last_verify) {
                         // No verify.ts/verify.js found -> fall back to existing prose nudge once.
                         prose_gate_fired = true;
+                        verify_pipeline_dirty = false;
                         std::string list;
                         for (const auto& f : modified_files) list += "- " + f + "\n";
                         Message gate;
@@ -2498,6 +2661,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                         messages_.push_back(gate);
                         persist_message(gate);
                         continue;
+                    } else {
+                        verify_pipeline_dirty = false;
                     }
                 }
             }

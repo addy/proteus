@@ -1053,6 +1053,8 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
         std::string cmd = trim(req.target);
         size_t sp = cmd.find(' ');
         target_pat = (sp == std::string::npos) ? cmd : cmd.substr(0, sp) + "*";
+    } else if (req.tool_name == "verify_script") {
+        target_pat = normalize_slashes(req.target);
     }
 
     switch (ans.choice) {

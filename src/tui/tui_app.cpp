@@ -191,6 +191,15 @@ std::string summarize_tool_args(const std::string& tool_name, const std::string&
         }
     } else if (tool_name == "mcp_read_resource") {
         out = get_s("server") + ":" + get_s("uri");
+    } else if (tool_name == "verify_pipeline") {
+        std::string sc = get_s("script");
+        yyjson_val* att = yyjson_obj_get(root, "attempt");
+        yyjson_val* mx = yyjson_obj_get(root, "max_attempts");
+        out = sc.empty() ? "verify.ts" : sc;
+        if (yyjson_is_int(att) && yyjson_is_int(mx) && yyjson_get_sint(mx) > 1) {
+            out += " (" + std::to_string(yyjson_get_sint(att)) + "/" +
+                   std::to_string(yyjson_get_sint(mx)) + ")";
+        }
     }
     yyjson_doc_free(d);
     if (out.empty()) out = args_json;
@@ -1005,15 +1014,16 @@ void TuiApp::start_compact_worker(std::string focus) {
     });
 }
 
-void TuiApp::start_verify_worker(std::string /*script_override*/) {
+void TuiApp::start_verify_worker(std::string script_override) {
     if (busy_.load() || !ctx_.agent) return;
     join_worker();
+    script_override = trim(script_override);
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Running verification pipeline…";
     if (term_.active()) term_.set_program_status("working");
 
-    worker_ = std::thread([this]() {
+    worker_ = std::thread([this, script_override = std::move(script_override)]() {
         AgentCallbacks cbs;
         cbs.on_tool_start = [this](const ToolCall& tc) {
             UiEvent ev;
@@ -1031,7 +1041,11 @@ void TuiApp::start_verify_worker(std::string /*script_override*/) {
         cbs.should_cancel = [this]() { return cancel_requested_.load(); };
 
         auto mod_files = ctx_.agent->last_modified_files();
-        VerifyVerdict v = ctx_.agent->run_verify_pipeline(mod_files, "", 1, 1, cbs);
+        if (mod_files.empty()) {
+            mod_files = ctx_.agent->git_modified_files();
+        }
+        VerifyVerdict v =
+            ctx_.agent->run_verify_pipeline(mod_files, "", 1, 1, cbs, script_override);
 
         UiEvent ev;
         ev.kind = UiEvent::Kind::VerifyDone;

@@ -165,15 +165,19 @@ public:
                                                const std::function<bool()>& should_cancel = nullptr);
 
     // Runs the discovered verify.ts/verify.js verification pipeline in QuickJS-NG.
-    // Returns ran=false when no script is found (and no explicit --verify-script failed).
+    // Returns ran=false when no script is found (and no explicit script failed).
     VerifyVerdict run_verify_pipeline(const std::vector<std::string>& modified_files,
                                       const std::string& final_text,
                                       int attempt,
                                       int max_attempts,
-                                      const AgentCallbacks& cbs = {});
+                                      const AgentCallbacks& cbs = {},
+                                      const std::string& script_override = "");
 
-    // Relative paths modified during the most recent turn (used by /verify in TUI).
+    // Relative paths modified during the current session (used by /verify in TUI).
     std::vector<std::string> last_modified_files() const;
+
+    // Fallback: modified files reported by `git status --porcelain` in workspace_dir.
+    std::vector<std::string> git_modified_files() const;
 
 private:
     CompletionRequest make_base_completion_request() const;
