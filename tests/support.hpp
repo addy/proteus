@@ -79,7 +79,8 @@ struct TestRegistration {
 bool skip_on_windows(const char* reason);
 
 // Creates a symbolic link and returns whether that worked. Windows allows it only with extra
-// rights, so there it always returns false: a test must not depend on who runs it.
+// rights, so there it always returns false and the test ends as SKIP. Otherwise the result would
+// depend on who runs it.
 bool make_symlink(const std::string& target, const std::string& link);
 
 std::string make_temp_dir(const char* prefix);

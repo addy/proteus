@@ -1510,9 +1510,6 @@ TEST(code_mode_promoted_tools) {
                 proteus::PermissionEffect::Deny);
 
     // 6. Symlink rejection on POSIX
-#ifdef __COSMOPOLITAN__
-    if (!IsWindows())
-#endif
     {
         std::string outside_ts = proteus::join_path(base, "outside.ts");
         write_file_str(outside_ts,
@@ -1520,7 +1517,7 @@ TEST(code_mode_promoted_tools) {
                        "export default async function() { return 42; }\n");
         std::string link_path = proteus::join_path(proteus::join_path(proj_cfg, "tools"), "evil_link.ts");
         unlink(link_path.c_str());
-        if (symlink(outside_ts.c_str(), link_path.c_str()) == 0) {
+        if (make_symlink(outside_ts, link_path)) {
             proteus::PromotedToolRegistry sym_reg;
             EXPECT_TRUE(sym_reg.reload(overlay, nullptr, "", reserved).ok());
             EXPECT_TRUE(!sym_reg.has_tool("evil_link"));

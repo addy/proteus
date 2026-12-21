@@ -50,7 +50,7 @@ make test TESTS="sqlite_store ts_type_stripper"   # run only these tests
 ./build/proteus-tests.com --list                  # print the names of all tests
 ```
 
-Every test ends as `PASS`, `SKIP` or `FAIL`. On Windows, a few tests leave out the parts that need a POSIX shell or symbolic links. They are reported as `SKIP` with the reason, and their other checks still run. The test program exits with 0 if no test failed, 1 if one did, and 2 if there is no test with a given name.
+Every test ends as `PASS`, `SKIP` or `FAIL`. On Windows, some tests leave out the parts that need a POSIX shell, symbolic links or the like. They are reported as `SKIP` with the reason, and their other checks still run. The test program exits with 0 if no test failed, 1 if one did, and 2 if there is no test with a given name.
 
 To add a test, write `TEST(name) { ... }` in the file in `tests/` that fits its topic, or in a new one. It needs no entry anywhere else. `tests/support.hpp` has the checks and helpers, and `tests/mock_model.hpp` has a model server that answers from a script. `make test` also runs `tests/test_tooling.py`, which tests the scripts.
 

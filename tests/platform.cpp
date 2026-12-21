@@ -636,7 +636,7 @@ TEST(pleroma_hooks_sessions_effort_and_strict_mcp) {
         EXPECT_TRUE(cfg2.ok());
         EXPECT_EQ(cfg2.value->max_turns, 42);
     }
-    if (!win_host) {
+    if (!skip_on_windows("needs a POSIX shell")) {
         const char* prev_shell = std::getenv("SHELL");
         std::string saved_shell = prev_shell ? prev_shell : "";
         setenv("SHELL", "/opt/homebrew/bin/fish", 1);
@@ -1571,7 +1571,7 @@ TEST(zero_ape_inspect_verify_and_patch) {
         EXPECT_TRUE(!proteus::inspect_zero_ape(bad_slack_path).ok());
 
         // POSIX filename containing literal backslash writes sibling temp file in parent dir
-        if (!proteus::process_is_windows_host()) {
+        if (!skip_on_windows("needs file names with a backslash")) {
             std::string bs_out = ws + "/release\\hook.com";
             proteus::ZeroApePatchOptions p_bs = popts;
             p_bs.output_path = bs_out;
