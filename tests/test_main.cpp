@@ -10383,6 +10383,48 @@ void test_tui_exploration_grouping_and_ctrl_o() {
     EXPECT_TRUE(!buffer_contains(buf, "sazerac/util.go"));
 }
 
+// --- 50. File Watcher Scan vs. Concurrent Registrations ---
+
+// The file watcher unlocks the tracker while it scans. Items registered during a scan make the
+// tracker's list grow and move, which must not disturb the monitor's walk over it.
+void test_file_watcher_survives_registrations() {
+    std::string ws = make_temp_dir("proteus_watch_race");
+    EXPECT_TRUE(!ws.empty());
+    for (int i = 0; i < 3000; ++i) {
+        write_file_str(ws + "/f" + std::to_string(i) + ".txt", "x");
+    }
+
+    // A short list moves most often as it grows, so every round uses a new tracker.
+    for (int round = 0; round < 20; ++round) {
+        proteus::BackgroundTracker tracker;
+        proteus::WatchRequest fw;
+        fw.kind = proteus::WatcherKind::FileChange;
+        fw.target = ws;
+        fw.interval_ms = 100;
+        fw.repeat = true;
+        auto wid = tracker.add_watcher(fw);
+        EXPECT_TRUE(wid.ok());
+        for (int i = 0; i < 6; ++i) {
+            tracker.register_shell("bg_before_" + std::to_string(i), "true", "", false, nullptr);
+        }
+
+        // Register from just before the first scan until it is over. The filler reuses storage
+        // the list has given up, so a walk that still reads it can't go unnoticed.
+        int64_t scan_at = tracker.get_snapshot(*wid.value).value->next_fire_ms;
+        while (proteus::unix_now_ms() < scan_at - 1) usleep(200);
+        std::vector<std::string> filler;
+        size_t added = 0;
+        while (proteus::unix_now_ms() < scan_at + 40) {
+            tracker.register_shell("bg_during_" + std::to_string(added++), "true", "", false, nullptr);
+            for (size_t bytes = 192; bytes <= 49152; bytes *= 2) {
+                filler.emplace_back(bytes, '\xff');
+            }
+            if (filler.size() > 512) filler.clear();
+        }
+        EXPECT_EQ(tracker.list_snapshots().size(), added + 7);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10453,6 +10495,7 @@ int main(int argc, char** argv) {
     run_test("cache_friendly_folding_compiler_clean_and_edit_diags",
              test_cache_friendly_folding_compiler_clean_and_edit_diags);
     run_test("tui_exploration_grouping_and_ctrl_o", test_tui_exploration_grouping_and_ctrl_o);
+    run_test("file_watcher_survives_registrations", test_file_watcher_survives_registrations);
 
     std::fprintf(stdout, "\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
