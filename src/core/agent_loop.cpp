@@ -1074,6 +1074,7 @@ void repair_history(std::vector<Message>& messages) {
         for (; i + 1 < messages.size() && messages[i + 1].role == Role::Tool; ++i) {
             for (auto& r : messages[i + 1].tool_results) found.push_back(std::move(r));
             results.row_id = messages[i + 1].row_id;
+            results.unsaved |= messages[i + 1].unsaved;
         }
         for (const auto& call : repaired.back().tool_calls) {
             auto it = std::find_if(found.begin(), found.end(), [&](const ToolResultMessage& r) {
@@ -1500,6 +1501,14 @@ bool AgentLoop::save_what_is_missing() {
             return false;
         }
         refused_row_.clear();
+        // A summary from the same turn can be in a row behind the prompt. It still counts.
+        const auto rows = store_->load_messages(session_id_);
+        if (rows.ok() && !messages_.empty() && std::none_of(rows.value->begin(), rows.value->end(), [&](const MessageRecord& row) {
+                return row.id == messages_[0].row_id;
+            })) {
+            messages_[0].row_id.clear();
+            messages_[0].unsaved = true;
+        }
     }
     const bool all = std::all_of(messages_.begin(), messages_.end(), [&](Message& m) { return !m.unsaved || write_message(m); });
     if (prefix_.unsaved) save_prefix();  // names the rows of messages, so it comes after them
@@ -3882,7 +3891,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         freeze_prefix();
     }
     add_message(user_msg);
-    const std::string begin_row = messages_[0].row_id;
     if (!user_msg.notes.empty()) save_session_state();
 
     if (store_ && store_->is_open() && messages_.size() == 1) {
@@ -4249,10 +4257,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             refused_row_ = messages_[end - 1].row_id;
             next_note_ = messages_[end - 1].notes;  // the model still has to get them
             messages_.resize(end - 1);
-            if (!messages_.empty() && messages_[0].row_id != begin_row) {  // a summary from this turn stays
-                messages_[0].row_id.clear();
-                messages_[0].unsaved = true;
-            }
             prefix_.unsaved = true;
             (void)save_what_is_missing();
             return Result<TurnSummary>::Err(
