@@ -1371,7 +1371,7 @@ TEST(a_very_long_list_of_sessions_is_no_problem) {
 struct SavedSession {
     std::string id;
     int days = 0;  // since it was used
-    std::string parent, prompt = "shared", tools = "shared";
+    std::string parent = "", prompt = "shared", tools = "shared";
     bool used = true;  // or it has only the row of the session
     size_t size = 3000;
 };
