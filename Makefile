@@ -139,6 +139,7 @@ TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(GRAPHEME_SR
 LIB_SRCS    := \
 	src/core/json_compact.cpp \
 	src/core/utf8.cpp \
+	src/core/text_regex.cpp \
 	src/core/file_read.cpp \
 	src/core/file_write.cpp \
 	src/core/glob_pattern.cpp \

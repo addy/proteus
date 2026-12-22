@@ -1027,8 +1027,8 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         },
         {
             "grep",
-            "Search file contents for a literal string or extended regex. Leaves out what .gitignore names and says so. Paths in the answer are relative to the workspace.",
-            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern"},"path":{"type":"string","description":"Optional directory or file path (defaults to workspace)"},"glob":{"type":"string","description":"Optional filter for files, such as *.{ts,tsx} or src/**/*.py. A ! in front leaves them out"},"regex":{"type":"boolean","description":"Interpret pattern as POSIX extended regex (default false)"},"ignore_case":{"type":"boolean","description":"Case-insensitive match (default false)"},"max_results":{"type":"integer","description":"Maximum matches to return (default 100)"}},"required":["pattern"]})JSON",
+            "Search the lines of files for plain text or a regex. Leaves out what .gitignore names and says so. Paths in the answer are relative to the workspace.",
+            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern"},"path":{"type":"string","description":"Optional directory or file path (defaults to workspace)"},"glob":{"type":"string","description":"Optional filter for files, such as *.{ts,tsx} or src/**/*.py. A ! in front leaves them out"},"regex":{"type":"boolean","description":"The pattern is a regex in JavaScript syntax, not plain text (default false)"},"ignore_case":{"type":"boolean","description":"Case-insensitive match (default false)"},"max_results":{"type":"integer","description":"Maximum matches to return (default 100)"}},"required":["pattern"]})JSON",
         },
         {
             "web_fetch",
@@ -1719,7 +1719,7 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
                                           {{"pattern", "required search pattern"},
                                            {"path", "optional directory or file path"},
                                            {"glob", "optional file glob filter"},
-                                           {"regex", "bool, POSIX extended regex"},
+                                           {"regex", "bool, regex in JavaScript syntax"},
                                            {"ignore_case", "bool, case-insensitive"},
                                            {"max_results", "int, default 100"}},
                                           {"pattern"}),
