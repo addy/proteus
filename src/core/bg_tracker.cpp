@@ -15,9 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <limits>
-#include <sys/stat.h>
 #include <unistd.h>
 
 namespace proteus {
@@ -28,7 +26,7 @@ constexpr size_t kMaxOutputBytes = 262144;
 constexpr size_t kMaxTailLines = 80;
 constexpr size_t kMaxEventHistory = 128;
 constexpr size_t kMaxPendingEvents = 64;
-constexpr size_t kMaxFileWatchEntries = 5000;
+constexpr int64_t kRestPerLook = 20;  // a file watcher rests this many times as long as it looked at its files
 
 static std::string one_line_trim(std::string_view sv, size_t max_len = 88) {
     std::string out;
@@ -78,6 +76,10 @@ static std::string format_duration_ms(int64_t ms) {
                       static_cast<long long>(hrs), static_cast<long long>(mins));
     }
     return std::string(buf);
+}
+
+static int64_t ms_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 }
 
 static bool contains_icase(std::string_view hay, std::string_view needle_lower) {
@@ -290,10 +292,24 @@ struct BackgroundTracker::TrackedItem {
     std::string result_summary;
     std::function<void()> cancel_fn;
 
-    // FileChange watcher baseline
-    std::string watch_root_path;
-    std::map<std::string, FileEntryStamp> file_snapshot;
+    // For a file watcher
+    std::shared_ptr<const FileWatch> file_watch;
+    WatchedFiles files;
+    std::string notes;
+    int64_t look_ms = 0;    // how long the last look at them took, with comparing
+    uint64_t baseline = 0;  // counts pauses and new baselines. A look from before one of them doesn't count
     bool paused_for_turn = false;
+
+    // After a look at the files: when the next one is due, and what there is to know about them.
+    void rest_from(int64_t now) {
+        const int64_t rest_ms = std::max(interval_ms, kRestPerLook * look_ms);
+        next_fire_ms = now + rest_ms;
+        notes = files.notes();
+        if (rest_ms >= 3000 && rest_ms > interval_ms) {
+            notes += (notes.empty() ? "" : "\n") + ("(there are so many that it looks at them only every " +
+                                                    format_duration_ms(rest_ms + look_ms) + ")");
+        }
+    }
     bool deferred_reach_max = false;
     size_t in_flight_hooks = 0;
 };
@@ -305,6 +321,7 @@ BackgroundTracker::~BackgroundTracker() {
 }
 
 void BackgroundTracker::shutdown() {
+    stop_looking_ = true;
     std::vector<std::function<void()>> cancels;
     std::thread mon;
     std::vector<std::thread> workers;
@@ -366,6 +383,11 @@ void BackgroundTracker::set_auto_turn_hook_callback(AutoTurnHookCallback cb) {
 void BackgroundTracker::set_pid_watch_factory(PidWatchFactory factory) {
     std::lock_guard<std::mutex> lock(mu_);
     pid_watch_factory_ = std::move(factory);
+}
+
+void BackgroundTracker::set_after_look(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(mu_);
+    after_look_ = std::move(callback);
 }
 
 void BackgroundTracker::set_session_tag(std::string tag) {
@@ -795,20 +817,23 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
         if (req.target.empty()) {
             return Result<std::string>::Err("watch(kind='file') requires 'target' file or directory path");
         }
-        std::string resolved = resolve_workspace_path(req.workspace_dir, req.target);
-        item->watch_root_path = resolved;
+        const auto watch = std::make_shared<const FileWatch>(resolve_workspace_path(req.workspace_dir, req.target),
+                                                             req.pattern, req.workspace_dir, req.file_limits);
+        if (!watch->valid()) return Result<std::string>::Err("the pattern has too many alternatives in {}");
+        const auto start = std::chrono::steady_clock::now();
+        item->files = watch->look([&] { return stop_looking_ || (req.should_cancel && req.should_cancel()); });
+        item->look_ms = ms_since(start);
+        if (item->files.cancelled()) return Result<std::string>::Err("interrupted");
+        item->file_watch = watch;
         item->interval_ms = std::clamp<int64_t>(req.interval_ms > 0 ? req.interval_ms : 500, 100, 60000);
-        item->next_fire_ms = now + item->interval_ms;
-        item->file_snapshot = scan_file_watch(resolved, req.pattern);
+        item->rest_from(unix_now_ms());
         item->title = req.label.empty()
                           ? ("file " + one_line_trim(req.target, 32) +
                              (req.pattern.empty() ? "" : (" (" + req.pattern + ")")))
                           : req.label;
-        item->command_or_prompt = "file:" + resolved + (req.pattern.empty() ? "" : (" glob=" + req.pattern));
-        item->detail = "watching " + std::to_string(item->file_snapshot.size()) + " file(s)";
-        push_tail_line(item->tail_lines,
-                       "baseline: " + std::to_string(item->file_snapshot.size()) +
-                           " file(s) under " + resolved);
+        item->command_or_prompt = "file:" + watch->path() + (req.pattern.empty() ? "" : (" glob=" + req.pattern));
+        item->detail = item->files.status();
+        push_tail_line(item->tail_lines, item->detail + " (" + watch->path() + ")");
     } else if (req.kind == WatcherKind::Timer) {
         int64_t delay = req.delay_ms > 0 ? req.delay_ms : req.interval_ms;
         if (delay <= 0) {
@@ -920,8 +945,7 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
 }
 
 bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
-    std::string root;
-    std::string pat;
+    std::shared_ptr<const FileWatch> watch;
     {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = items_.find(watcher_id);
@@ -929,10 +953,12 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
             it->second->watcher_kind != WatcherKind::FileChange) {
             return false;
         }
-        root = it->second->watch_root_path;
-        pat = it->second->pattern;
+        watch = it->second->file_watch;
+        ++it->second->baseline;
+        it->second->paused_for_turn = true;  // until the new baseline is there
     }
-    auto fresh = scan_file_watch(root, pat);
+    const auto start = std::chrono::steady_clock::now();
+    WatchedFiles fresh = watch->look([this] { return stop_looking_.load(); });
     bool completed_now = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -945,7 +971,8 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
         auto& w = *it->second;
         bool had_reached_max = w.pending_reached_max_triggers ||
                                (w.trigger_count >= w.max_triggers && w.in_flight_hooks == 0);
-        w.file_snapshot = std::move(fresh);
+        if (!fresh.cancelled()) (void)w.files.update(std::move(fresh));
+        w.look_ms = ms_since(start);
         w.paused_for_turn = false;
         w.cooldown_pending = false;
         w.cooldown_flush_at_ms = 0;
@@ -963,7 +990,7 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
             w.next_fire_ms = INT64_MAX;
             completed_now = true;
         } else {
-            w.next_fire_ms = now + w.interval_ms;
+            w.rest_from(now);
         }
         w.updated_at_ms = now;
         monitor_cv_.notify_all();
@@ -982,9 +1009,10 @@ bool BackgroundTracker::set_watcher_paused(const std::string& watcher_id, bool p
         return false;
     }
     it->second->paused_for_turn = paused;
+    ++it->second->baseline;
     it->second->updated_at_ms = unix_now_ms();
     if (!paused) {
-        it->second->next_fire_ms = it->second->updated_at_ms + it->second->interval_ms;
+        it->second->rest_from(it->second->updated_at_ms);
         monitor_cv_.notify_all();
     }
     return true;
@@ -1538,7 +1566,7 @@ void BackgroundTracker::monitor_loop() {
                     continue;
                 }
 
-                // 4. FileChange watcher (release lock while scanning filesystem? Keep short snapshot swap!).
+                // 4. FileChange watcher. Looking at the files needs no lock.
                 if (w.watcher_kind == WatcherKind::FileChange) {
                     any_active_monitored = true;
                     if (w.pending_reached_max_triggers || w.deferred_reach_max ||
@@ -1551,42 +1579,33 @@ void BackgroundTracker::monitor_loop() {
                         continue;
                     }
                     if (now >= w.next_fire_ms) {
-                        std::string root = w.watch_root_path;
-                        std::string pat = w.pattern;
-                        std::string wid = w.id;
+                        const std::string wid = w.id;
+                        const std::shared_ptr<const FileWatch> watch = w.file_watch;
+                        const uint64_t baseline = w.baseline;
+                        const std::function<void()> after_look = after_look_;
                         lock.unlock();
-                        auto fresh = scan_file_watch(root, pat);
+                        const auto start = std::chrono::steady_clock::now();
+                        WatchedFiles fresh = watch->look([this] { return stop_looking_.load(); });
+                        if (after_look) after_look();
                         lock.lock();
-                        if (stopping_) break;
+                        if (stopping_ || fresh.cancelled()) break;
+                        now = unix_now_ms();
                         auto wit = items_.find(wid);
                         if (wit == items_.end() || wit->second->state != BgItemState::Running) {
                             continue;
                         }
                         auto& cur = *wit->second;
-                        if (cur.paused_for_turn) {
-                            cur.next_fire_ms = unix_now_ms() + cur.interval_ms;
-                            if (cur.next_fire_ms < next_wake) next_wake = cur.next_fire_ms;
+                        // Meanwhile, Proteus may have changed files itself, and noted them as known. This look
+                        // can be older than that, so it says nothing.
+                        if (cur.baseline != baseline) {
+                            next_wake = std::min(next_wake, now + cur.interval_ms);
                             continue;
                         }
-                        std::vector<std::string> created, modified, deleted;
-                        for (const auto& [path, st] : fresh) {
-                            auto old = cur.file_snapshot.find(path);
-                            if (old == cur.file_snapshot.end()) {
-                                created.push_back(path);
-                            } else if (old->second != st) {
-                                modified.push_back(path);
-                            }
-                        }
-                        for (const auto& [path, _] : cur.file_snapshot) {
-                            if (fresh.find(path) == fresh.end()) {
-                                deleted.push_back(path);
-                            }
-                        }
-                        now = unix_now_ms();
-                        cur.file_snapshot = std::move(fresh);
-                        cur.next_fire_ms = now + cur.interval_ms;
+                        const FileChanges changes = cur.files.update(std::move(fresh));
+                        cur.look_ms = ms_since(start);
+                        cur.rest_from(now);
 
-                        if (!created.empty() || !modified.empty() || !deleted.empty()) {
+                        if (changes.count() > 0) {
                             ++cur.trigger_count;
                             cur.updated_at_ms = now;
                             std::string diff_msg;
@@ -1600,28 +1619,28 @@ void BackgroundTracker::monitor_loop() {
                                                 std::to_string(lst.size() - 12) + " more";
                                 }
                             };
-                            append_list("+", created);
-                            append_list("~", modified);
-                            append_list("-", deleted);
+                            append_list("+", changes.created);
+                            append_list("~", changes.modified);
+                            append_list("-", changes.deleted);
 
-                            size_t total_chg = created.size() + modified.size() + deleted.size();
+                            size_t total_chg = changes.count();
                             std::string headline = "File change detected (" + std::to_string(total_chg) +
                                                    " path(s)) for watcher " + cur.id + ":";
                             cur.result_summary = headline + "\n" + diff_msg;
                             push_tail_line(cur.tail_lines, headline);
-                            if (!created.empty()) push_tail_line(cur.tail_lines, "+ " + created.front());
-                            if (!modified.empty()) push_tail_line(cur.tail_lines, "~ " + modified.front());
-                            if (!deleted.empty()) push_tail_line(cur.tail_lines, "- " + deleted.front());
+                            if (!changes.created.empty()) push_tail_line(cur.tail_lines, "+ " + changes.created.front());
+                            if (!changes.modified.empty()) push_tail_line(cur.tail_lines, "~ " + changes.modified.front());
+                            if (!changes.deleted.empty()) push_tail_line(cur.tail_lines, "- " + changes.deleted.front());
 
                             bool reached_max = !(cur.repeat && cur.trigger_count < cur.max_triggers);
                             if (!reached_max) {
-                                cur.detail = std::to_string(cur.trigger_count) + " change(s) · watching " +
-                                             std::to_string(cur.file_snapshot.size()) + " file(s)";
+                                cur.detail = number_of(static_cast<size_t>(cur.trigger_count), "change", "changes") +
+                                             " · " + cur.files.status();
                                 if (cur.next_fire_ms < next_wake) next_wake = cur.next_fire_ms;
                             } else {
-                                cur.detail = std::to_string(total_chg) + " file(s) changed";
+                                cur.detail = number_of(total_chg, "file", "files") + " changed";
                             }
-                            handle_watcher_fire_locked(cur, "file", cur.watch_root_path,
+                            handle_watcher_fire_locked(cur, "file", watch->path(),
                                                        cur.result_summary, diff_msg, -1,
                                                        reached_max, now, emitted, gated_auto);
                             if (cur.cooldown_pending && cur.cooldown_flush_at_ms < next_wake) {
@@ -2169,64 +2188,8 @@ BgItemSnapshot BackgroundTracker::make_snapshot_locked(const TrackedItem& item) 
     s.dismissed = item.dismissed;
     s.tail_lines.assign(item.tail_lines.begin(), item.tail_lines.end());
     s.result_summary = item.result_summary;
+    s.notes = item.notes;
     return s;
-}
-
-std::map<std::string, BackgroundTracker::FileEntryStamp> BackgroundTracker::scan_file_watch(
-    const std::string& root_path,
-    const std::string& glob_pattern) {
-    std::map<std::string, FileEntryStamp> out;
-    struct stat st {};
-    if (stat(root_path.c_str(), &st) != 0) {
-        return out;  // Target doesn't exist yet; will trigger once created.
-    }
-    if (S_ISREG(st.st_mode)) {
-        out[root_path] = FileEntryStamp{
-            static_cast<int64_t>(st.st_size),
-            static_cast<int64_t>(st.st_mtime),
-            static_cast<uint64_t>(st.st_ino),
-        };
-        return out;
-    }
-    if (!S_ISDIR(st.st_mode)) return out;
-
-    std::function<void(const std::string&, const std::string&)> walk =
-        [&](const std::string& dir, const std::string& rel_prefix) {
-            if (out.size() >= kMaxFileWatchEntries) return;
-            DIR* d = opendir(dir.c_str());
-            if (!d) return;
-            std::vector<std::string> names;
-            while (struct dirent* ent = readdir(d)) {
-                std::string name(ent->d_name);
-                if (name == "." || name == "..") continue;
-                if (name == ".git" || name == "node_modules") continue;
-                names.push_back(std::move(name));
-            }
-            closedir(d);
-            sort_strings(names);
-            for (const auto& name : names) {
-                if (out.size() >= kMaxFileWatchEntries) return;
-                std::string abs = join_path(dir, name);
-                std::string rel = rel_prefix.empty() ? name : (rel_prefix + "/" + name);
-                struct stat fst {};
-                if (stat(abs.c_str(), &fst) != 0) continue;
-                if (S_ISDIR(fst.st_mode)) {
-                    walk(abs, rel);
-                } else if (S_ISREG(fst.st_mode)) {
-                    if (!glob_pattern.empty() && !glob_match(glob_pattern, rel) &&
-                        !glob_match(glob_pattern, name)) {
-                        continue;
-                    }
-                    out[rel] = FileEntryStamp{
-                        static_cast<int64_t>(fst.st_size),
-                        static_cast<int64_t>(fst.st_mtime),
-                        static_cast<uint64_t>(fst.st_ino),
-                    };
-                }
-            }
-        };
-    walk(root_path, "");
-    return out;
 }
 
 std::string BackgroundTracker::format_item_detail(const BgItemSnapshot& snap,
@@ -2243,6 +2206,7 @@ std::string BackgroundTracker::format_item_detail(const BgItemSnapshot& snap,
     out += "state: " + std::string(bg_item_state_name(snap.state)) + "\n";
     out += "title: " + snap.title + "\n";
     if (!snap.detail.empty()) out += "status: " + snap.detail + "\n";
+    if (!snap.notes.empty()) out += snap.notes + "\n";
     out += "elapsed: " + format_duration_ms(dur_ms) + "\n";
     if (snap.kind == BgItemKind::Shell) {
         out += "exit_code: " + std::to_string(snap.exit_code) + "\n";

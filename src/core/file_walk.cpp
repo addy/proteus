@@ -252,6 +252,35 @@ FileWalkReport walk_files(const std::string& folder, const FileWalkOptions& opti
     return file_walk_detail::Walk(folder.substr(0, end), options, visit).run();
 }
 
+std::string number_of(size_t n, std::string_view one, std::string_view many) {
+    return std::to_string(n) + " " + std::string(n == 1 ? one : many);
+}
+
+std::string some_names(const std::vector<std::string>& names, size_t max) {
+    std::string out;
+    for (size_t i = 0; i < names.size() && i < max; ++i) out += (i > 0 ? ", " : "") + names[i];
+    return names.size() > max ? out + ", …" : out;
+}
+
+std::vector<std::string> ignored_in_words(const FileWalkReport& report) {
+    std::vector<std::pair<size_t, std::string>> by_count;
+    size_t folders = 0;
+    for (const auto& [name, count] : report.ignored_folders) {
+        by_count.emplace_back(count, name);
+        folders += count;
+    }
+    std::stable_sort(by_count.begin(), by_count.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::string> names;
+    for (auto& [count, name] : by_count) names.push_back(std::move(name));
+    std::vector<std::string> out;
+    if (folders > 0) {
+        out.push_back(number_of(folders, "ignored folder", "ignored folders") + " (" + some_names(names, 3) + ")");
+    }
+    if (report.ignored_files > 0) out.push_back(number_of(report.ignored_files, "ignored file", "ignored files"));
+    return out;
+}
+
 bool has_binary_extension(std::string_view name) {
     static const std::unordered_set<std::string> kExtensions = {
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",

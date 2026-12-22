@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/file_watch.hpp"
 #include "core/result.hpp"
 
 #include <atomic>
@@ -100,6 +101,7 @@ struct BgItemSnapshot {
     bool dismissed = false;
     std::vector<std::string> tail_lines;
     std::string result_summary;
+    std::string notes;  // which files a file watcher leaves out, and why
 };
 
 struct BgEvent {
@@ -136,6 +138,8 @@ struct WatchRequest {
     int64_t interval_ms = 0;
     int64_t timeout_ms = 0;
     WatchTriggerSpec trigger;
+    FileWatchLimits file_limits;
+    std::function<bool()> should_cancel;  // asked while a file watcher looks at its files for the first time
 };
 
 struct BgWaitResult {
@@ -177,6 +181,8 @@ public:
     void set_event_hook_callback(EventHookCallback cb);
     void set_auto_turn_hook_callback(AutoTurnHookCallback cb);
     void set_pid_watch_factory(PidWatchFactory factory);  // tests only
+    // Tests only: called when a file watcher has looked at its files, before the result counts.
+    void set_after_look(std::function<void()> callback);
     void set_session_tag(std::string tag);
     void set_auto_turns_deferred(bool deferred);
     bool auto_turns_deferred() const;
@@ -270,16 +276,6 @@ public:
     static std::string format_events_note(const std::vector<BgEvent>& events);
 
 private:
-    struct FileEntryStamp {
-        int64_t size = 0;
-        int64_t mtime_sec = 0;
-        uint64_t ino = 0;
-        bool operator==(const FileEntryStamp& o) const {
-            return size == o.size && mtime_sec == o.mtime_sec && ino == o.ino;
-        }
-        bool operator!=(const FileEntryStamp& o) const { return !(*this == o); }
-    };
-
     struct TrackedItem;
 
     void ensure_monitor_started_locked();
@@ -320,8 +316,6 @@ private:
         dispatch_external_notifications(emitted_events, {}, ui_dirty, has_wakeup);
     }
     static BgItemSnapshot make_snapshot_locked(const TrackedItem& item);
-    static std::map<std::string, FileEntryStamp> scan_file_watch(const std::string& root_path,
-                                                                 const std::string& glob_pattern);
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
@@ -341,6 +335,8 @@ private:
     EventHookCallback event_hook_cb_;
     AutoTurnHookCallback auto_turn_hook_cb_;
     PidWatchFactory pid_watch_factory_;
+    std::function<void()> after_look_;
+    std::atomic<bool> stop_looking_{false};  // so that leaving doesn't wait for a file watcher
     std::string session_tag_;
     bool auto_turns_deferred_ = false;
     uint64_t auto_turn_epoch_ = 1;

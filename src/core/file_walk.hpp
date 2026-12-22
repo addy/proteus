@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace proteus {
 
@@ -46,6 +47,15 @@ struct FileWalkReport {
 // folder, somebody has asked for it by name. Then only .gitignore files in it count.
 FileWalkReport walk_files(const std::string& folder, const FileWalkOptions& options,
                           const std::function<bool(const std::string& rel)>& visit);
+
+// For messages: "1 file", "2 files".
+std::string number_of(size_t n, std::string_view one, std::string_view many);
+
+// What the walk ignored, for messages: "3 ignored folders (.venv, dist, target)", "1 ignored file".
+std::vector<std::string> ignored_in_words(const FileWalkReport& report);
+
+// Such as "a, b, c, …", with at most `max` names.
+std::string some_names(const std::vector<std::string>& names, size_t max);
 
 // True for names such as photo.png, whose content is never text.
 bool has_binary_extension(std::string_view name);

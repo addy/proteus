@@ -2466,6 +2466,11 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, handle_watch_signal);
         wopts.should_cancel = []() { return g_watch_sig_cancel != 0; };
 
+        wopts.on_started = [](const proteus::BgItemSnapshot& watcher) {
+            const std::string about = watcher.detail + (watcher.notes.empty() ? "" : "\n" + watcher.notes);
+            std::fprintf(stderr, "[watch %s] %s\n", watcher.id.c_str(), proteus::sanitize_terminal_preview(about).c_str());
+            std::fflush(stderr);
+        };
         wopts.on_trigger_start = [&](const proteus::BgEvent& ev) {
             if (jsonl) {
                 std::string line = json_escape_watch_event("watch_trigger", ev);

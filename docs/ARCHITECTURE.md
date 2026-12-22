@@ -73,6 +73,7 @@ proteus/
 │   │   ├── glob_pattern.cpp/hpp # Patterns for paths in searches and .gitignore: *, **, ?, [a-z], {a,b}
 │   │   ├── git_files.cpp/hpp   # What git ignores (.gitignore) and what it tracks (.git/index)
 │   │   ├── file_walk.cpp/hpp   # Visits the files below a folder as git sees them, and reports what it left out
+│   │   ├── file_watch.cpp/hpp  # What a file watcher looks at, and what has changed between two looks
 │   │   ├── program.cpp/hpp     # Finds and starts every other program: shells, MCP servers, hooks, git
 │   │   ├── version.hpp         # The version, for --version, servers and packed programs
 │   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes

@@ -4858,6 +4858,9 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
         return Result<WatchLoopSummary>::Err(wid_res.error->message);
     }
     summary.watcher_id = *wid_res.value;
+    if (const auto snap = tracker.get_snapshot(summary.watcher_id); opts.on_started && snap.ok()) {
+        opts.on_started(*snap.value);
+    }
 
     auto cleanup = [&]() {
         (void)tracker.cancel_item(summary.watcher_id);
