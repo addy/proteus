@@ -87,7 +87,7 @@ If the value of an option can't be right, such as `--max-turns abc` or `--output
 | `--continue` | Go on with the session that was used last in this folder, also with `--print`. See [Saved Sessions](#saved-sessions) |
 | `--resume [id]` / `--session <id>` | Resume a session. Without an ID, `--resume` opens the list of sessions in the TUI |
 | `--session-id <id>` | Start or resume a session with an explicit ID |
-| `--db <path>` | Override SQLite database path (default: `~/.proteus/state.db`; without a home folder, nothing is saved). If it can't be opened, that is an error |
+| `--db <path>` | Override SQLite database path (default: `state.db` in [your folder](CONFIGURATION.md#3-layer-overlay-filesystem); without a home folder, nothing is saved). If it can't be opened, that is an error |
 
 ### Tools, Safety, Output & TLS
 

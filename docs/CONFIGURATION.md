@@ -5,7 +5,7 @@
 Every runtime asset resolves across three layers, with higher layers overriding lower ones:
 
 1. **Embedded `/zip/`** — Baked directly inside the running `proteus.com` binary.
-2. **User global** — `$XDG_CONFIG_HOME/proteus/` (or `%APPDATA%/proteus/` on Windows; fallback `~/.proteus/`).
+2. **User global** — `%APPDATA%\proteus\` on Windows. On Linux and macOS, it is `~/.proteus/`, or `$XDG_CONFIG_HOME/proteus/` if that variable is set. These guides write `~/.proteus/` for all of them, and `proteus --info` shows the one that counts.
 3. **Project local** — `./.proteus/` (searched upward from the current working directory to the git root). Except for its skills, it is used only after you [trust the project](TOOLS_AND_SAFETY.md#project-trust).
 
 Outside a git repository, the upward search can end at your own `~/.proteus/`. Proteus never asks about it. Where it is also the user folder (the default on Linux and macOS), it loads once.

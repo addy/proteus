@@ -5,6 +5,7 @@
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 #include "tui/clipboard.hpp"
+#include "security/project_trust.hpp"
 #include "tui/editor.hpp"
 #include "tui/key_help_view.hpp"
 #include "tui/terminal_guard.hpp"
@@ -1456,9 +1457,9 @@ void TuiApp::start_verify_worker(std::string script_override) {
             ev.is_error = false;
             const bool withheld =
                 ctx_.overlay && ctx_.overlay->project_source() == ProjectSource::Withheld;
-            ev.text = withheld ? "No verify.ts / verify.js found (checked ~/.proteus/, /zip/). "
-                                 "This project's .proteus folder isn't trusted."
-                               : "No verify.ts / verify.js found (checked ./.proteus/, ~/.proteus/, /zip/).";
+            const std::string own = user_file("");
+            ev.text = std::string("No verify.ts / verify.js found (checked ") + (withheld ? "" : "./.proteus/, ") + (own.empty() ? "" : own + ", ") +
+                      "/zip/)." + (withheld ? " This project's .proteus folder isn't trusted." : "");
         } else if (v.cancelled) {
             ev.is_error = false;
             ev.text = "Verification cancelled.";
@@ -2340,6 +2341,11 @@ void TuiApp::open_mode_picker() {
     }
 }
 
+std::string TuiApp::user_file(const std::string& name) const {
+    if (!ctx_.overlay || ctx_.overlay->raw_user_root().empty()) return "";
+    return printable_path(join_path(ctx_.overlay->raw_user_root(), name));
+}
+
 void TuiApp::refresh_mcp_picker_options() {
     std::string prev_id;
     if (!picker_options_.empty() && picker_selected_ >= 0 &&
@@ -2349,7 +2355,7 @@ void TuiApp::refresh_mcp_picker_options() {
     picker_options_.clear();
     if (!ctx_.mcp || ctx_.mcp->configs().empty()) {
         picker_title_ = "MCP Servers (none configured)";
-        picker_loading_note_ = "Add servers to ~/.proteus/mcp.json  ·  Esc close";
+        picker_loading_note_ = "Esc close";
         picker_selected_ = 0;
         return;
     }
@@ -4759,7 +4765,17 @@ int TuiApp::compute_permission_dock_height(int width, int max_h) const {
     return std::clamp(h, 7, std::max(7, max_h));
 }
 
-int TuiApp::compute_picker_dock_height(int max_h) const {
+std::vector<StyledLine> TuiApp::empty_picker_text(int width) const {
+    std::string text = "(no matching items)";
+    if (picker_kind_ == PickerKind::History && picker_query_.empty()) text = "(none in this folder yet)";
+    if (picker_kind_ == PickerKind::Mcp && picker_options_.empty()) {
+        const std::string own = user_file("mcp.json");
+        text = "Add servers to " + (own.empty() ? "./.proteus/mcp.json" : own);
+    }
+    return render_plain_wrapped(text, std::max(8, width), make_style(theme_.muted, theme_.panel_bg, kAttrItalic), true, theme_.panel_bg);
+}
+
+int TuiApp::compute_picker_dock_height(int max_h, int columns) const {
     if (picker_kind_ == PickerKind::McpAuthWait) {
         return std::clamp(6, 5, std::max(5, max_h));
     }
@@ -4767,6 +4783,7 @@ int TuiApp::compute_picker_dock_height(int max_h) const {
     for (const auto& o : picker_options_) {
         if (picker_shows(o)) ++count;
     }
+    if (count == 0) count = static_cast<int>(empty_picker_text(columns - 4).size());
     if (picker_kind_ == PickerKind::History) count = history_rows_;
     int list_h = std::clamp(count, 1, 11);
     // top rule + header/filter + list + footer + bottom rule
@@ -5158,7 +5175,7 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     } else if (dry_run_dock_active_) {
         dock_h = compute_dry_run_dock_height(main_w, std::min(max_dock_h, 18));
     } else if (picker_kind_ != PickerKind::None) {
-        dock_h = compute_picker_dock_height(std::min(max_dock_h, 16));
+        dock_h = compute_picker_dock_height(std::min(max_dock_h, 16), main_w);
     } else {
         composer_.set_columns(composer_columns(main_w));
         const int attach_h = composer_.images().empty() ? 0 : 1;
@@ -6597,10 +6614,8 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
     if (sel_idx >= list_h) start = sel_idx - list_h + 1;
 
     if (filtered.empty()) {
-        if (y < y_end - 1) {
-            const bool none_yet = history && picker_query_.empty();
-            buf.put_text(x, y++, w, none_yet ? "(none in this folder yet)" : "(no matching items)",
-                         make_style(theme_.muted, theme_.panel_bg, kAttrItalic));
+        for (const auto& line : empty_picker_text(w)) {
+            if (y < y_end - 1) draw_styled_line(buf, x, y++, w, line, theme_.panel_bg);
         }
     } else {
         for (int row = 0; row < list_h && start + row < static_cast<int>(filtered.size()) && y < y_end - 1;
