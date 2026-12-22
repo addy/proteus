@@ -211,14 +211,19 @@ static std::string narrow(const char16_t* s, size_t n) {
     return out;
 }
 
-// The name the file system itself uses: real case, no 8.3 short names, junctions followed.
-static std::string system_name(const std::string& path) {
+static std::u16string system_path(const std::string& path) {
     std::u16string wide = widen(path);
-    if (wide.empty()) return "";
     for (char16_t& c : wide) {
         if (c == u'/') c = u'\\';
     }
     if (wide.size() >= 240) wide.insert(0, u"\\\\?\\");
+    return wide;
+}
+
+// The name the file system itself uses: real case, no 8.3 short names, all links followed.
+static std::string system_name(const std::string& path) {
+    const std::u16string wide = system_path(path);
+    if (wide.empty()) return "";
     int64_t h = CreateFile(wide.c_str(), 0, kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete,
                            nullptr, kNtOpenExisting, kNtFileFlagBackupSemantics, 0);
     if (h == -1) return "";
@@ -234,7 +239,7 @@ static std::string system_name(const std::string& path) {
 }
 
 static bool has_reparse_point(const std::string& path) {
-    std::u16string wide = widen(path);
+    const std::u16string wide = system_path(path);
     if (wide.empty()) return false;
     uint32_t attributes = GetFileAttributes(wide.c_str());
     return attributes != 0xFFFFFFFFu && (attributes & kNtFileAttributeReparsePoint) != 0;
@@ -251,17 +256,25 @@ static bool has_short_name(std::string_view p) {
     return false;
 }
 
+static bool has_link(std::string path) {
+    for (; !path.empty(); path = parent_of(path)) {
+        if (has_reparse_point(path)) return true;
+    }
+    return false;
+}
+
 static bool resolve_existing(const std::string& path, RealPath& out) {
+    // On Windows, this only says whether there is something. It takes a junction for a normal folder, so a link
+    // behind one can lead somewhere else than it thinks. But it never contacts a computer that a link names.
     char buf[4096]{};
     if (!realpath(path.c_str(), buf)) return false;
     out.path = collapse(buf);
     if (!on_windows()) return true;
-    if (out.path.starts_with("//")) return true;
-    if (std::string name = system_name(out.path); !name.empty()) {
+    if (std::string name = system_name(path); !name.empty()) {
         out.path = std::move(name);
     } else {
         out.path = collapse(windows_plain_name(out.path));
-        if (has_short_name(out.path)) out.certain = false;
+        if (has_short_name(out.path) || has_link(path)) out.certain = false;
     }
     return true;
 }
@@ -305,7 +318,9 @@ RealPath real_path(std::string_view absolute) {
         for (auto it = missing.rbegin(); it != missing.rend(); ++it) next = join_path(next, *it);
         next = collapse(on_windows() ? windows_plain_name(next) : next);
         out.certain = base.certain;
-        if (next == cur) {
+        // On a network drive, the system names the other computer, and realpath() can't follow that.
+        struct stat st {};
+        if (next == cur || (next.starts_with("//") && lstat(next.c_str(), &st) != 0)) {
             out.path = std::move(next);
             return out;
         }

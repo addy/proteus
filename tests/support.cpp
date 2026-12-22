@@ -11,6 +11,7 @@
 
 #include "yyjson.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
@@ -335,6 +336,18 @@ bool skip_on_macos(const char* reason) { return skip_if(IsXnu(), reason); }
 bool make_symlink(const std::string& target, const std::string& link) {
     if (skip_on_windows("needs symbolic links")) return false;
     return symlink(target.c_str(), link.c_str()) == 0;
+}
+
+bool make_folder_link(const std::string& target, const std::string& link) {
+    if (!proteus::process_is_windows_host()) return make_symlink(target, link);
+    proteus::ProgramStart start;
+    start.argv = {"cmd.exe", "/c", "mklink", "/J", proteus::native_path(link), proteus::native_path(target)};
+    for (std::string* path : {&start.argv[4], &start.argv[5]}) std::replace(path->begin(), path->end(), '/', '\\');
+    std::string output;
+    const auto end = proteus::run_program(std::move(start), 60000, [&](std::string_view text) { output += text; });
+    if (end.ok() && end.value->exit_code == 0) return true;
+    std::fprintf(stderr, "  %s: %s\n", link.c_str(), end.ok() ? output.c_str() : end.error->message.c_str());
+    return false;
 }
 
 std::string make_temp_dir(const char* prefix) {

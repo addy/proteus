@@ -12,6 +12,7 @@
 #include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
+#include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tui/terminal.hpp"
@@ -2865,6 +2866,100 @@ TEST(serve_mcp_only_offers_tools_that_can_work) {
         const std::string refused = ask_proteus(server, "tools/call", R"({"name":"edit","arguments":{"path":"a.txt","old_string":"a","new_string":"b"}})");
         CHECK_CASE(has(refused, "Tool requires interactive approval ("), std::string(c.what) + ": " + refused);
     }
+}
+
+// Where Proteus works as a server without questions. The files next to it are none of the client's business.
+struct ServedFolder {
+    std::string base = make_temp_dir("served"), ws = base + "/ws", other = base + "/other";
+    proteus::OverlayFS overlay{"/zip", base + "/user", ws + "/.proteus"};
+    AgentRig rig{"served_rig", "http://127.0.0.1:9"};
+    std::unique_ptr<proteus::McpServer> server;
+
+    ServedFolder() {
+        for (const std::string& folder : {ws + "/src/deep", ws + "/.aws", ws + "/.proteus/skills/own", other + "/sub"}) {
+            (void)proteus::ensure_dir_recursive(folder);
+        }
+        for (const std::string& folder : {base, other}) write_file_str(folder + "/a.txt", "OUTSIDE");
+        for (const std::string& folder : {ws, ws + "/src"}) write_file_str(folder + "/a.txt", "INSIDE");
+        write_file_str(ws + "/.aws/credentials", "SECRET");
+        for (const std::string& folder : {ws + "/.proteus/skills/own", other}) write_file_str(folder + "/SKILL.md", "---\ndescription: text\n---\nSIDE");
+        serve(ws);
+    }
+    void serve(const std::string& folder) {
+        rig.perms.set_mode(proteus::ApprovalMode::Yolo);
+        proteus::apply_mcp_server_baseline_rules(rig.perms, folder, proteus::ApprovalMode::Yolo);
+        proteus::McpServerOptions options;
+        options.workspace_dir = folder;
+        options.enable_shell = true;
+        server = std::make_unique<proteus::McpServer>(options, &overlay, &rig.http, &rig.perms, &rig.store);
+    }
+    // The answer to a call. `more` is JSON for the other arguments.
+    std::string call(const std::string& tool, const std::string& path, const std::string& more = "") {
+        const std::string name = tool == "shell" ? "cwd" : "path";
+        return ask_proteus(*server, "tools/call", R"({"name":")" + tool + R"(","arguments":{")" + name + "\":" + json_quote(path) + more + "}}");
+    }
+};
+
+TEST(serve_mcp_stays_in_the_workspace_behind_links) {
+    ServedFolder place;
+    const std::string &ws = place.ws, &other = place.other;
+    EXPECT_TRUE(make_folder_link(other, ws + "/away") && make_folder_link(ws + "/src", ws + "/near") && make_folder_link(ws + "/.aws", ws + "/plain") &&
+                make_folder_link(other + "/sub", ws + "/gone") && make_folder_link(ws, place.base + "/alias") &&
+                make_folder_link(other, ws + "/.proteus/skills/linked"));
+    EXPECT_EQ(rmdir((other + "/sub").c_str()), 0);
+    const std::string files = files_in(other);
+    const std::string text = R"(,"content":"NEW")", star = R"(,"pattern":"*")", out = R"(,"pattern":"SIDE")", hi = R"(,"command":"echo hi")";
+    struct Case {
+        std::string tool, path, more;
+        std::string shows;  // empty if the call has to be refused
+    };
+    for (const std::string& served : {ws, place.base + "/alias"}) {
+        place.serve(served);
+        for (const Case& c : std::vector<Case>{
+                 {"read", "away/a.txt", "", ""}, {"glob", "away", star, ""}, {"grep", "away", out, ""}, {"grep", "away/a.txt", out, ""}, {"shell", "away", hi, ""},
+                 {"write", "away/a.txt", text, ""}, {"write", "away/new.txt", text, ""}, {"write", "away/more/new.txt", text, ""}, {"write", "gone/new.txt", text, ""},
+                 {"read", "plain/credentials", "", ""}, {"read", "near/../../other/a.txt", "", ""}, {"write", "../more/../ws/new.txt", text, ""},
+                 {"write", "new/../../more/../ws/new.txt", text, ""}, {"read", other + "/a.txt", "", ""}, {"read", ws + "/away/a.txt", "", ""},
+                 {"read", "near/a.txt", "", "INSIDE"}, {"grep", ws + "/near", out, "INSIDE"}, {"read", place.base + "/alias/a.txt", "", "INSIDE"},
+                 {"glob", "near", star, "a.txt"}, {"grep", "near", out, "INSIDE"}, {"write", "near/new.txt", text, "Wrote"}, {"read", "src/new.txt", "", "NEW"},
+                 {"write", "more/new/../b.txt", text, "Wrote"}, {"read", "more/b.txt", "", "NEW"}}) {
+            const std::string answer = place.call(c.tool, c.path, c.more), what = served + ": " + c.tool + " " + c.path + ": " + answer;
+            CHECK_CASE(c.shows.empty() ? has(answer, "Access denied") && !has(answer, "SIDE") && !has(answer, "SECRET") : has(answer, c.shows), what);
+        }
+        CHECK_CASE(files_in(other) == files && read_file_str(other + "/a.txt") == "OUTSIDE" && !file_exists(place.base + "/more"), files_in(other));
+        const std::string skills = ask_proteus(*place.server, "resources/list", "{}");
+        CHECK_CASE(has(skills, "proteus://skill/own") && !has(skills, "proteus://skill/linked"), skills);
+        EXPECT_EQ(std::remove((ws + "/src/new.txt").c_str()), 0);
+        EXPECT_TRUE(std::remove((ws + "/more/b.txt").c_str()) == 0);
+    }
+}
+
+// On Windows, ".." in a link counts from the place of a junction, but from where a symbolic link leads to.
+TEST(links_behind_links_lead_where_the_system_goes) {
+    ServedFolder place;
+    const std::string &ws = place.ws, &other = place.other, hop = place.base + "/hop";
+    if (symlink("../a.txt", (other + "/sub/up.txt").c_str()) != 0 || symlink((other + "/sub").c_str(), hop.c_str()) != 0 ||
+        symlink((ws + "/src/deep").c_str(), (ws + "/down").c_str()) != 0) {
+        EXPECT_TRUE(skip_on_windows("needs the right to create symbolic links"));
+        return;
+    }
+    // From here to other/sub, and from there to other/a.txt. By the looks of the paths, it would be a.txt in the workspace.
+    EXPECT_TRUE(make_folder_link(hop, ws + "/joined"));
+    const std::string path = ws + "/joined/up.txt";
+    EXPECT_EQ(read_file_str(path), std::string("OUTSIDE"));
+    const auto real = proteus::real_path(path);
+    CHECK_CASE(real.certain && proteus::same_path(real.path, proteus::real_path(other + "/a.txt").path), real.path);
+    const std::string read = place.call("read", "joined/up.txt");
+    CHECK_CASE(has(read, "Access denied") && !has(read, "SIDE"), read);
+
+    EXPECT_EQ(std::remove((other + "/a.txt").c_str()), 0);
+    CHECK_CASE(!proteus::real_path(path).certain, proteus::real_path(path).path);
+    const std::string written = place.call("write", "joined/up.txt", R"(,"content":"NEW")");
+    CHECK_CASE(has(written, "Access denied") && !file_exists(other + "/a.txt"), written);
+
+    // Windows goes up first and looks at the link then.
+    const std::string up = place.call("read", "down/../../a.txt");
+    CHECK_CASE(has(up, proteus::process_is_windows_host() ? "Access denied" : "INSIDE") && !has(up, "OUTSIDE"), up);
 }
 
 // --- Which protocol both sides speak ---
