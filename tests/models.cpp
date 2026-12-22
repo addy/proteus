@@ -655,6 +655,70 @@ TEST(limits_that_a_provider_reports_are_used) {
     proteus::forget_reported_models();
 }
 
+TEST(model_errors_say_what_to_change) {
+    // From the provider's answer to the message for the user, over the whole way.
+    struct Case {
+        const char *what, *provider, *model, *status, *body, *expect;
+    };
+    const Case cases[] = {
+        {"retired", "anthropic", "claude-sonnet-4-20250514", "404 Not Found",
+         R"({"type":"error","error":{"type":"not_found_error","message":"model: claude-sonnet-4-20250514"}})",
+         "claude-sonnet-4-20250514 was shut down on 2026-06-15; use claude-sonnet-5-5 instead (--model, /model, or \"model\" in config.json)."},
+        {"unknown to Anthropic", "anthropic", "claude-opus-9", "404 Not Found",
+         R"({"type":"error","error":{"type":"not_found_error","message":"model: claude-opus-9"}})",
+         "The provider \"anthropic\" has no model \"claude-opus-9\" for this key; choose one that `proteus models anthropic` lists "
+         "(--model, /model, or \"model\" in config.json)."},
+        {"unknown to OpenAI", "openai", "gpt-9", "404 Not Found",
+         R"({"error":{"message":"The model `gpt-9` does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}})",
+         "The provider \"openai\" has no model \"gpt-9\" for this key; choose one that `proteus models openai` lists "
+         "(--model, /model, or \"model\" in config.json)."},
+        {"unknown to Google", "gemini", "gemini-9", "404 Not Found",
+         R"({"error":{"code":404,"message":"models/gemini-9 is not found for API version v1beta.","status":"NOT_FOUND"}})",
+         "The provider \"gemini\" has no model \"gemini-9\" for this key; choose one that `proteus models gemini` lists "
+         "(--model, /model, or \"model\" in config.json)."},
+        {"data retention", "anthropic", "claude-opus-5-6", "400 Bad Request",
+         R"({"type":"error","error":{"type":"invalid_request_error","message":"In order to access this model, your organization or workspace must have data retention enabled."}})",
+         "claude-opus-5-6 needs an organization with 30-day data retention; turn that on in the Claude Console, or use claude-sonnet-5-6, "
+         "which doesn't need it (--model, /model, or \"model\" in config.json)."},
+        // These aren't about the model, so they stay as they are.
+        {"data retention at OpenAI", "openai", "gpt-6.2-sol", "400 Bad Request", R"({"error":{"message":"Not available with zero data retention."}})",
+         R"(HTTP 400 Bad Request: {"error":{"message":"Not available with zero data retention."}})"},
+        {"wrong address", "openai", "gpt-6.2-sol", "404 Not Found", R"({"error":{"message":"no such page"}})",
+         R"(HTTP 404 Not Found: {"error":{"message":"no such page"}})"},
+        {"wrong key", "anthropic", "claude-sonnet-4-20250514", "401 Unauthorized", R"({"type":"error","error":{"type":"authentication_error","message":"bad key"}})",
+         R"(HTTP 401 Unauthorized: {"type":"error","error":{"type":"authentication_error","message":"bad key"}})"},
+    };
+    for (const Case& c : cases) {
+        ScriptedServer server({json_http(c.status, c.body)});
+        AgentRig rig("proteus_model_error", "");
+        proteus::ProviderConfig flags;
+        flags.base_url = server.url();
+        flags.api_key = "KEY";
+        flags.model = c.model;
+        choose_provider(rig.cfg, c.provider, flags);
+        const auto res = rig.agent()->run_turn("hi", {});
+        CHECK_CASE(!res.ok() && res.error->message == c.expect, std::string(c.what) + ": " + (res.ok() ? "no error" : res.error->message));
+    }
+
+    proteus::CompletionRequest req;
+    req.model = "gpt-4.1-mini";
+    req.provider_name = "openai";
+    const std::string body = R"({"error":{"message":"gone","code":"model_not_found"}})";
+    CHECK_CASE(proteus::explain_model_error(req, 404, body, "2027-01-13").find("has no model") != std::string::npos, "the day before the shutdown");
+    CHECK_CASE(proteus::explain_model_error(req, 404, body, "2027-01-14").starts_with("gpt-4.1-mini was shut down on 2027-01-14; use gpt-6-luna"),
+               "the day of the shutdown");
+
+    // Copilot's code for it, and tools in the wrong API.
+    CHECK_CASE(!proteus::explain_model_error(req, 400, R"({"error":{"message":"The requested model is not supported.","code":"model_not_supported"}})", "2026-12-21").empty(),
+               "unknown to Copilot");
+    proteus::ProviderConfig flags;
+    flags.api_mode = "chat";
+    auto chat = first_request(agent_config_for("openai", flags));
+    CHECK_CASE(proteus::explain_model_error(chat, 400, R"({"error":{"message":"Tools need /v1/responses."}})", "2026-12-21").find("remove --api-mode chat") != std::string::npos,
+               "tools in Chat Completions");
+    CHECK_CASE(proteus::explain_model_error(chat, 400, "<html>", "2026-12-21").empty(), "an answer that isn't JSON");
+}
+
 struct ProgramRun {
     int code = -1;
     std::string out, err;
@@ -824,6 +888,17 @@ TEST(providers_can_have_any_name) {
         CHECK_CASE(run.code == 0 && run.out == "hello\n" && server.head(0).starts_with("POST /v1/chat/completions ") &&
                        json_at(server.body(0), "model") == R"("local-model")",
                    std::string(as) + ": " + std::to_string(run.code) + " " + run.err);
+    }
+    // The command that an error suggests works.
+    {
+        ScriptedServer server({json_http("404 Not Found", R"({"error":{"message":"no such model","code":"model_not_found"}})"),
+                               json_http("200 OK", R"({"data":[{"id":"another-model"}]})")});
+        const std::string config = R"({"providers":{"My-Server":{"base_url":")" + server.url() + R"(/v1","model":"gone","api_key":"x"}}})";
+        const auto run = run_program(config, "", "--print hi --provider my-server");
+        const auto models = run_program(config, "", "models My-Server");
+        CHECK_CASE(run.code == 1 && run.err.find("`proteus models My-Server`") != std::string::npos && models.code == 0 &&
+                       models.out.find("another-model") != std::string::npos,
+                   "the suggested command: " + run.err + models.err);
     }
     for (const char* args : {"--print hi --provider antropic", "models antropic"}) {
         const auto run = run_program("", "", args);

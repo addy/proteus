@@ -159,9 +159,50 @@ constexpr std::pair<std::string_view, std::string_view> kMfOtherNames[] = {
     {"gemini-2.5-flash", "gemini-3.5-flash-lite"},
 };
 
+// Shut down, or with a date: platform.claude.com/docs/en/about-claude/model-deprecations and
+// developers.openai.com/api/docs/deprecations, 2026-12-21.
+constexpr RetiredModel kMfRetired[] = {
+    {"claude-opus-4-5", "2027-01-22", "claude-opus-5-6"},
+    {"claude-sonnet-4-5", "2026-11-30", "claude-sonnet-5-6"},
+    {"claude-opus-4-1", "2026-08-05", "claude-opus-4-8"},
+    {"claude-opus-4", "2026-06-15", "claude-opus-4-8"},
+    {"claude-sonnet-4", "2026-06-15", "claude-sonnet-5-5"},
+    {"claude-3-haiku", "2026-04-20", "claude-haiku-4-5"},
+    {"claude-3-7-sonnet", "2026-02-19", "claude-sonnet-5-5"},
+    {"claude-3-5-haiku", "2026-02-19", "claude-haiku-4-5"},
+    {"claude-3-opus", "2026-01-05", "claude-opus-4-8"},
+    {"claude-3-5-sonnet", "2025-10-28", "claude-sonnet-5-5"},
+    {"gpt-5.1", "2027-04-01", "gpt-6.2-sol"},
+    {"gpt-5.3-codex", "2027-04-01", "gpt-6.2-sol"},
+    {"gpt-5.4-nano", "2027-04-01", "gpt-6-luna"},
+    {"gpt-4.1", "2027-01-14", "gpt-6-luna"},
+    {"gpt-4.1-mini", "2027-01-14", "gpt-6-luna"},
+    {"gpt-4o", "2027-01-14", "gpt-6-luna"},
+    {"gpt-4o-mini", "2027-01-14", "gpt-6-luna"},
+    {"gpt-5", "2026-12-11", "gpt-6.2-sol"},
+    {"gpt-5-mini", "2026-12-11", "gpt-6.1-terra"},
+    {"gpt-5-nano", "2026-12-11", "gpt-6-luna"},
+    {"gpt-5-pro", "2026-12-11", "gpt-6.2-sol"},
+    {"o3", "2026-12-11", "gpt-6.2-sol"},
+    {"o3-pro", "2026-12-11", "gpt-6.2-sol"},
+    {"o1", "2026-10-23", "gpt-5.6-sol"},
+    {"o1-pro", "2026-10-23", "gpt-5.6-sol"},
+    {"o3-mini", "2026-10-23", "gpt-5.6-sol"},
+    {"o4-mini", "2026-10-23", "gpt-5.6-terra"},
+    {"gpt-4.1-nano", "2026-10-23", "gpt-5.6-luna"},
+    {"gpt-5-codex", "2026-07-23", "gpt-5.6-sol"},
+    {"gpt-5.1-codex", "2026-07-23", "gpt-5.6-sol"},
+    {"gpt-5.1-codex-max", "2026-07-23", "gpt-5.6-sol"},
+    {"gpt-5.1-codex-mini", "2026-07-23", "gpt-5.6-terra"},
+    {"gpt-5.2-codex", "2026-07-23", "gpt-5.6-sol"},
+};
+
 constexpr bool mf_names_lead_to_models() {
     for (const auto& [other, id] : kMfOtherNames) {
         if (mf_row_by_id(other) || !mf_row_by_id(id)) return false;
+    }
+    for (const RetiredModel& r : kMfRetired) {
+        if (!mf_row_by_id(r.replacement) || r.date.size() != 10) return false;
     }
     return true;
 }
@@ -391,6 +432,14 @@ std::optional<ReportedModel> reported_model(std::string_view provider, std::stri
 void forget_reported_models() {
     std::lock_guard<std::mutex> lk(g_mf_reported_mu);
     g_mf_reported.clear();
+}
+
+const RetiredModel* retired_model(std::string_view model, std::string_view today) {
+    const std::string name = mf_bare_name(model);
+    for (const RetiredModel& r : kMfRetired) {
+        if (r.id == name) return r.date <= today ? &r : nullptr;
+    }
+    return nullptr;
 }
 
 }  // namespace proteus
