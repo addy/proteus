@@ -1636,8 +1636,8 @@ TEST(code_mode_promoted_tools) {
         EXPECT_TRUE(!agent_rt.promoted_tools().has_tool("proj_rt"));
     }
 
-    // 8e. Non-interactive Auto and Ask modes block unapproved promoted:<name> execution and audit decision="deny",
-    //     and a hook's question respects ask_cb_ and non_interactive_.
+    // 8e. Where nobody can be asked, promoted:<name> runs in Auto mode. In Ask mode it's blocked, with decision="deny" in
+    //     the log. A hook's question respects ask_cb_ and non_interactive_.
     {
         proteus::PermissionEngine ni_auto;
         ni_auto.load_defaults(ws);
@@ -1657,19 +1657,7 @@ TEST(code_mode_promoted_tools) {
         proteus::AgentLoop agent_auto(acfg, &http, &overlay, &store, &ni_auto, &shells, nullptr, &hooks);
         EXPECT_TRUE(agent_auto.init_session("").ok());
         EXPECT_TRUE(agent_auto.promoted_tools().has_tool("no_trailing_nl"));
-        auto blocked_auto = agent_auto.dispatch_tool_governed("no_trailing_nl", "{}", "");
-        EXPECT_TRUE(blocked_auto.is_error);
-        EXPECT_TRUE(blocked_auto.output.find("Permission denied") != std::string::npos);
-
-        auto auto_audits = store.list_tool_audit(agent_auto.session_id(), 20);
-        EXPECT_TRUE(auto_audits.ok());
-        bool saw_deny_audit = false;
-        for (const auto& r : *auto_audits.value) {
-            if (r.tool_name == "promoted:no_trailing_nl" && r.decision == "deny" && r.is_error) {
-                saw_deny_audit = true;
-            }
-        }
-        EXPECT_TRUE(saw_deny_audit);
+        EXPECT_TRUE(!agent_auto.dispatch_tool_governed("no_trailing_nl", "{}", "").is_error);
 
         proteus::PermissionEngine ni_ask;
         ni_ask.load_defaults(ws);
@@ -1680,6 +1668,16 @@ TEST(code_mode_promoted_tools) {
         auto blocked_ask = agent_ask.dispatch_tool_governed("no_trailing_nl", "{}", "");
         EXPECT_TRUE(blocked_ask.is_error);
         EXPECT_TRUE(blocked_ask.output.find("Permission denied") != std::string::npos);
+
+        auto ask_audits = store.list_tool_audit(agent_ask.session_id(), 20);
+        EXPECT_TRUE(ask_audits.ok());
+        bool saw_deny_audit = false;
+        for (const auto& r : *ask_audits.value) {
+            if (r.tool_name == "promoted:no_trailing_nl" && r.decision == "deny" && r.is_error) {
+                saw_deny_audit = true;
+            }
+        }
+        EXPECT_TRUE(saw_deny_audit);
     }
 
     // 9a. Scope precedence on save_tool(): saving a User tool does NOT shadow an active Project tool
@@ -1766,7 +1764,7 @@ TEST(code_mode_promoted_tools) {
     {
         proteus::PermissionEngine bind_perms;
         bind_perms.load_defaults(ws);
-        bind_perms.set_mode(proteus::ApprovalMode::Auto);
+        bind_perms.set_mode(proteus::ApprovalMode::Ask);
         int prompts = 0;
         bind_perms.set_ask_callback([&](const proteus::PermissionRequest&) {
             ++prompts;

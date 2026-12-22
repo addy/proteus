@@ -13,6 +13,7 @@
 #include "mcp/mcp_client.hpp"
 #include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
+#include "security/project_trust.hpp"
 #include "store/query_engine.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
@@ -613,7 +614,8 @@ TEST(calls_in_a_script_ask_like_others) {
     mcp.add_server_config(server);
     rig.mcp = &mcp;
     const auto agent = rig.agent();
-    EXPECT_TRUE(!run_script(*agent, "await session.promoteTool({ name: 'helper', description: 'Helps.', code: 'export default async () => 1' });").is_error);
+    EXPECT_TRUE(!run_script(*agent, "await session.promoteTool({ name: 'helper', description: 'Helps.', code: 'export default async () => 1' });\n"
+                                    "await session.promoteTool({ name: 'writer', description: 'Writes.', code: 'export default (args, { tools }) => tools.write(args)' });").is_error);
 
     std::string asked;
     rig.perms.set_mode(proteus::ApprovalMode::Auto);
@@ -643,7 +645,8 @@ TEST(calls_in_a_script_ask_like_others) {
              {"tools.web_fetch({ url: 'http://127.0.0.1:9/' })", "web_fetch"},
              {"tools.subagent({ prompt: 'Go' })", "subagent"},
              {"tools.send_mail({})", "send_mail"},
-             {"tools.helper({})", "promoted:helper"},
+             {"tools.helper({})", ""},
+             {"tools.writer({ path: 'new.txt', content: 'x' })", "write"},
              {"mcp.library.find_book({})", "mcp:library:find_book"},
              {"mcp.call('library', 'find_book', {})", "mcp:library:find_book"},
              {"tools.mcp__library__find_book({})", "mcp:library:find_book"},
@@ -729,7 +732,45 @@ TEST(session_query_follows_the_rules_for_searching) {
     }
 }
 
-// Who forbids scripts, or wants to be asked about each of them, still does in auto mode.
+// In auto mode, the tools of a project run without a question of their own. So the user must have trusted these files.
+TEST(tools_of_a_project_wait_for_trust) {
+    AgentRig rig("proteus_project_tools", kNoServer);
+    const std::string folder = rig.ws + "/.proteus";
+    EXPECT_TRUE(proteus::ensure_dir_recursive(folder + "/tools").ok());
+    const auto put_tool = [&](const std::string& answer) {
+        write_file_str(folder + "/tools/helper.ts", "/* @proteus-tool\n{\"name\":\"helper\",\"description\":\"Helps\",\"version\":1,\"schema\":{\"type\":\"object\"}}\n*/\n"
+                                                    "export default () => '" + answer + "';\n");
+    };
+    rig.perms.set_mode(proteus::ApprovalMode::Auto);
+    int questions = 0;
+    rig.perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+        ++questions;
+        return proteus::ApprovalResult{proteus::UserApproval::Deny, ""};
+    });
+    // What the tool says in a new session, after this answer to the question whether the project is trusted
+    const auto after = [&](proteus::ProjectAnswer answer) {
+        rig.overlay = proteus::OverlayFS("", rig.ws + "/user", folder);
+        rig.overlay.withhold_project();
+        proteus::ProjectTrustOptions options;
+        options.ask = [answer](const proteus::ProjectQuestion&) { return answer; };
+        (void)proteus::apply_project_trust(rig.overlay, options);
+        return run_script(*rig.agent(), "return await tools.helper({});").output;
+    };
+    put_tool("first");
+    const std::string refused = after(proteus::ProjectAnswer::NotAsked);
+    CHECK_CASE(has(refused, "There is no tool named 'helper'."), "not trusted: " + refused);
+    const std::string trusted = after(proteus::ProjectAnswer::Trust);
+    CHECK_CASE(trusted == "first", "trusted: " + trusted);
+    // A file that changes later waits for the next start, and then for another answer.
+    put_tool("second");
+    const std::string next_session = run_script(*rig.agent(), "return await tools.helper({});").output;
+    CHECK_CASE(next_session == "first", "changed: " + next_session);
+    const std::string next_start = after(proteus::ProjectAnswer::NotAsked);
+    CHECK_CASE(has(next_start, "There is no tool named 'helper'."), "after the next start: " + next_start);
+    CHECK_CASE(questions == 0, std::to_string(questions) + " questions");
+}
+
+// Who forbids scripts, or wants to be asked about each of them, still does in auto mode. The same goes for saved tools.
 TEST(rules_about_scripts_come_before_the_mode) {
     using proteus::ApprovalMode;
     using proteus::PermissionEffect;
@@ -739,6 +780,7 @@ TEST(rules_about_scripts_come_before_the_mode) {
         std::function<void(AgentRig&)> set_up;
         const char* asked;
         const char* output;
+        bool saved_tool = false;
     };
     const auto rule = [](PermissionEffect effect, const char* tool, bool locked) {
         return [=](AgentRig& rig) {
@@ -748,10 +790,12 @@ TEST(rules_about_scripts_come_before_the_mode) {
     };
     const auto hook = [](const char* answer) {
         return [=](AgentRig& rig) {
-            (void)rig.hooks.load_js_plugin_source("hook", std::string("export default (agent) => agent.on('PreToolUse', (ctx) => ctx.tool === 'code_exec' ? ") + answer + " : undefined);");
+            (void)rig.hooks.load_js_plugin_source("hook", std::string("export default (agent) => agent.on('PreToolUse', () => (") + answer + "));");
         };
     };
     const char* const refused = "Permission denied: Blocked by deny permission rule";
+    const char* const tool_refused = "Permission denied: blocked by rule for promoted:helper";
+    const char* const tool_question = "Execute promoted micro-tool helper";
     for (const Case& c : {
              Case{"auto", ApprovalMode::Auto, nullptr, "", "done"},
              {"yolo", ApprovalMode::Yolo, nullptr, "", "done"},
@@ -764,8 +808,19 @@ TEST(rules_about_scripts_come_before_the_mode) {
              {"scripts switched off by a policy", ApprovalMode::Auto, [](AgentRig& rig) { rig.perms.set_disabled_tools({"code_exec"}); }, "", refused},
              {"a hook that asks", ApprovalMode::Auto, hook("{ decision: 'ask', reason: 'Really?' }"), "A hook asks: Really?", "done"},
              {"a hook that refuses", ApprovalMode::Auto, hook("{ decision: 'deny', reason: 'No scripts' }"), "", "No scripts"},
+             {"a saved tool in auto", ApprovalMode::Auto, nullptr, "", "done", true},
+             {"a saved tool in yolo", ApprovalMode::Yolo, nullptr, "", "done", true},
+             {"a saved tool in ask", ApprovalMode::Ask, nullptr, tool_question, "done", true},
+             {"a rule against saved tools", ApprovalMode::Auto, rule(PermissionEffect::Deny, "promoted:*", false), "", tool_refused, true},
+             {"a rule against the name of the tool", ApprovalMode::Auto, rule(PermissionEffect::Deny, "helper", false), "", tool_refused, true},
+             {"a rule to ask about saved tools", ApprovalMode::Auto, rule(PermissionEffect::Ask, "promoted:*", false), tool_question, "done", true},
+             {"a rule to ask about the name of the tool", ApprovalMode::Auto, rule(PermissionEffect::Ask, "helper", false), tool_question, "done", true},
+             {"a policy to ask about the tool", ApprovalMode::Auto, rule(PermissionEffect::Ask, "helper", true), tool_question, "done", true},
+             {"a hook that asks about the tool", ApprovalMode::Auto, hook("{ decision: 'ask', reason: 'Really?' }"), "A hook asks: Really?", "done", true},
          }) {
         AgentRig rig("proteus_script_rules", kNoServer);
+        const auto agent = rig.agent();
+        if (c.saved_tool) EXPECT_TRUE(!run_script(*agent, "await session.promoteTool({ name: 'helper', description: 'Helps.', code: 'export default () => \"done\"' });").is_error);
         if (c.set_up) c.set_up(rig);
         rig.perms.set_mode(c.mode);
         std::string asked;
@@ -773,18 +828,15 @@ TEST(rules_about_scripts_come_before_the_mode) {
             asked += req.summary;
             return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
         });
-        const auto agent = rig.agent();
-        const auto res = run_script(*agent, "return 'done';");
+        const auto res = c.saved_tool ? agent->dispatch_tool_governed("helper", "{}") : run_script(*agent, "return 'done';");
         CHECK_CASE(asked == c.asked && has(res.output, c.output), std::string(c.what) + ": \"" + asked + "\", " + res.output);
 
         // The replay of the log comes to the same decision.
         const auto replay = proteus::replay_session_policies(rig.store, agent->session_id(), rig.ws, &rig.perms, &rig.hooks);
-        EXPECT_TRUE(replay.ok());
-        CHECK_CASE(replay.value->steps.size() == 1, std::string(c.what) + ": the log has " + std::to_string(replay.value->steps.size()) + " rows");
-        for (const auto& step : replay.value->steps) {
-            const std::string expected = *c.asked ? "ask" : c.output != std::string("done") ? "deny" : c.mode == ApprovalMode::Yolo ? "yolo" : "allow";
-            CHECK_CASE(step.replayed_decision == expected, std::string(c.what) + ": the replay says " + step.replayed_decision);
-        }
+        EXPECT_TRUE(replay.ok() && !replay.value->steps.empty());
+        const std::string replayed = replay.value->steps.back().replayed_decision;
+        const std::string expected = *c.asked ? "ask" : c.output != std::string("done") ? "deny" : c.mode == ApprovalMode::Yolo ? "yolo" : "allow";
+        CHECK_CASE(replayed == expected, std::string(c.what) + ": the replay says " + replayed);
     }
 
     // Where nobody can be asked, scripts run in auto mode, but only with calls that need no question.
