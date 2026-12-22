@@ -614,6 +614,46 @@ TEST(esc_ends_mcp_calls) {
     CHECK_CASE(next.output == "two" && slow.count("echo") == 1 && slow.count("start") == 1, next.output);
 }
 
+TEST(a_start_says_which_mcp_servers_it_waits_for) {
+    StdioServer server({"slow start"});
+    proteus::McpServerConfig fast = mock_mcp_server_config();
+    fast.name = "fast";
+    server.mcp.add_server_config(fast);
+    std::string said;
+    const auto say = [&](const std::string& text) {
+        said += text;
+        server.wake_up();
+    };
+    {
+        const proteus::McpWaitNotice notice(server.mcp, say);
+        EXPECT_EQ(server.mcp.connect_all().size(), 2u);
+    }
+    // On a busy machine, the other one may not be ready after a second either.
+    CHECK_CASE(said == "Waiting for the MCP server notes…" || said == "Waiting for the MCP servers fast and notes…", said);
+    said.clear();
+    {
+        const proteus::McpWaitNotice notice(server.mcp, say);
+        usleep(1500000);  // there is nothing to wait for any more
+    }
+    EXPECT_EQ(said, "");
+
+    std::atomic<bool> over{false};
+    KeepAliveServer silent([&](const RpcMessage&, const KeepAliveServer::Connection&) -> std::optional<std::string> {
+        (void)wait_until([&] { return over.load(); });
+        return std::nullopt;
+    });
+    proteus::HttpClient http;
+    proteus::McpManager many(&http, nullptr, nullptr);
+    for (const char* name : {"a", "b", "c", "d", "e"}) {
+        proteus::McpServerConfig cfg = http_server_config(silent.url());
+        cfg.name = name;
+        many.add_server_config(cfg);
+    }
+    many.connect_all_async();
+    EXPECT_EQ(many.waiting_text(), "Waiting for the MCP servers a, b, c and 2 more…");
+    over.store(true);
+}
+
 // --- Questions of a server ---
 
 using SamplingAnswer = proteus::Result<proteus::McpSamplingResponse>;

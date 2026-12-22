@@ -798,7 +798,6 @@ int TuiApp::run() {
         if (has_enabled_mcp || modal_kind_ == ModalKind::SessionSwitcher) {
             initial_prompt_waiting_mcp_ = true;
             initial_prompt_wait_start_ms_ = unix_now_ms();
-            if (has_enabled_mcp) transient_status_ = "Connecting MCP…";
         } else {
             send_initial_prompt();
         }
@@ -850,6 +849,8 @@ int TuiApp::run() {
                 initial_prompt_waiting_mcp_ = false;
                 send_initial_prompt();
                 dirty_frame_ = true;
+            } else {
+                transient_status_ = ctx_.mcp->waiting_text();
             }
         }
 
@@ -6856,6 +6857,7 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
 
     // Only surface high-signal status notes in the footer (no redundant thinking spinner / "Ready" noise).
     std::string st_text;
+    int most_columns = 28;
     if (perm_dock_active_) {
         st_text = "awaiting approval";
     } else if (auto_turns_paused_) {
@@ -6864,8 +6866,11 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
         st_text = transient_status_;
     } else if (pause_until_ms_ > 0) {
         st_text = pause_text();
-    } else if (transient_status_ == "Compacting session…" || transient_status_ == "Connecting MCP…") {
+    } else if (transient_status_ == "Compacting session…") {
         st_text = transient_status_;
+    } else if (initial_prompt_waiting_mcp_) {
+        st_text = transient_status_;
+        most_columns = 100;
     } else if (plugin_busy_.load()) {
         st_text = "/" + plugin_command_ + " · Esc ends it";
     } else if (!pending_auto_turns_.empty()) {
@@ -6875,7 +6880,8 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
     }
     if (!st_text.empty() && x + 4 < right_limit) {
         x += buf.put_text(x, r.y, 3, " · ", make_style(theme_.border, theme_.panel_bg));
-        x += buf.put_text(x, r.y, std::min(28, right_limit - x), st_text,
+        const int columns = std::min(most_columns, right_limit - x);
+        x += buf.put_text(x, r.y, columns, truncate_display(st_text, columns),
                           make_style((busy_.load() || perm_dock_active_) ? theme_.accent : theme_.muted,
                                      theme_.panel_bg));
     }

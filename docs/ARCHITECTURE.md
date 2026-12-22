@@ -159,6 +159,7 @@ proteus/
     ├── network.cpp             # HTTPS on many threads, busy providers, addresses that don't answer, proxies
     ├── tls_server.hpp          # An HTTPS server for tests
     ├── mcp.cpp                 # MCP over stdio & HTTP, OAuth, serve-mcp
+    ├── mcp_servers.cpp         # MCP servers that end, are slow, ask or send a lot
     ├── bg.cpp                  # Background tasks & watchers
     ├── programs.cpp            # Finding & starting other programs
     ├── shell-and-watchers.cpp  # Watchers, and what a shell command does while & after it runs

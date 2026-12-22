@@ -691,6 +691,9 @@ int cmd_probe_https(const proteus::HttpClient& http, const std::string& url, boo
     return (res.value->meta.status_code >= 200 && res.value->meta.status_code < 400) ? 0 : 1;
 }
 
+// Goes to stderr, so that it doesn't get into an answer.
+void print_notice(const std::string& text) { std::fprintf(stderr, "%s\n", text.c_str()); }
+
 int cmd_mcp_subcommand(const std::vector<std::string>& pos,
                        proteus::McpManager& mcp,
                        const std::string& output_path) {
@@ -733,6 +736,7 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         if (!report.empty()) std::fprintf(stderr, "%s\n", report.c_str());
     };
     auto connect_targets = [&](const std::string& single) -> std::vector<std::string> {
+        const proteus::McpWaitNotice notice(mcp, print_notice);
         std::vector<std::string> ok;
         if (!single.empty()) {
             auto st = mcp.connect_server(single);
@@ -2277,8 +2281,12 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         mcp.set_sampling_handler(agent.make_mcp_sampling_handler());
         mcp.set_elicitation_handler(agent.make_mcp_elicitation_handler());
         if (!tui_mode) {
-            auto connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000,
-                                             /*skip_cached_codemode=*/true);
+            std::vector<std::string> connected;
+            {
+                const proteus::McpWaitNotice notice(mcp, [&](const std::string& text) { output.say("info", "proteus: ", text); });
+                connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000,
+                                            /*skip_cached_codemode=*/true);
+            }
             size_t auth_needed = 0;
             for (const auto& [name, st] : mcp.status_snapshot()) {
                 if (st.state == proteus::McpServerState::AuthRequired) ++auth_needed;
