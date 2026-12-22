@@ -61,6 +61,29 @@ bool json_bool(yyjson_val* obj, const char* key, bool def) {
     return yyjson_is_bool(v) ? yyjson_get_bool(v) : def;
 }
 
+std::string ascii_json(std::string_view json) {
+    std::string out;
+    out.reserve(json.size());
+    const auto add = [&](char32_t unit) {
+        out += "\\u";
+        for (int shift = 12; shift >= 0; shift -= 4) out += "0123456789abcdef"[unit >> shift & 15];
+    };
+    for (size_t pos = 0; pos < json.size();) {
+        if (static_cast<unsigned char>(json[pos]) < 0x80) {
+            out += json[pos++];
+            continue;
+        }
+        const char32_t c = utf8_next(json, pos);
+        if (c < 0x10000) {
+            add(c);
+        } else {
+            add(0xD800 + ((c - 0x10000) >> 10));
+            add(0xDC00 + ((c - 0x10000) & 0x3FF));
+        }
+    }
+    return out;
+}
+
 std::string serialize_mut(yyjson_mut_doc* doc) {
     size_t len = 0;
     char* raw = yyjson_mut_write(doc, 0, &len);

@@ -1,6 +1,7 @@
 #include "core/print_output.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider.hpp"
@@ -114,7 +115,7 @@ std::string print_out_lost() { return std::string("Can't write all of the output
 // After the last line, nothing is written any more.
 void print_out_write(const std::string& lines, bool last = false) {
     g_print_out_writing = true;
-    if (last ? g_print_out_open.exchange(nullptr) : g_print_out_open.load()) print_out_text(lines, stdout);
+    if (last ? g_print_out_open.exchange(nullptr) : g_print_out_open.load()) print_out_text(json_for_stdout(lines), stdout);
     g_print_out_writing = false;
 }
 
@@ -127,6 +128,8 @@ void print_out_event(PrintOutLine& line, const BgEvent& ev) {
 }
 
 }  // namespace
+
+std::string json_for_stdout(const std::string& json) { return process_is_windows_host() ? ascii_json(json) : json; }
 
 PrintOutput::PrintOutput(const std::vector<std::string>& args) {
     bool prints = !args.empty() && args[0] == "watch";

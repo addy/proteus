@@ -2091,7 +2091,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             return 1;
         }
         if (output_format == "jsonl") {
-            std::string jl = proteus::format_replay_report_jsonl(*rres.value);
+            std::string jl = proteus::json_for_stdout(proteus::format_replay_report_jsonl(*rres.value));
             std::fwrite(jl.data(), 1, jl.size(), stdout);
         } else {
             std::string txt = proteus::format_replay_report_text(*rres.value);

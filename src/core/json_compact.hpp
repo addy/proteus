@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 // Out-of-line wrappers for hot static-inline yyjson builders/accessors.
 // Collapses ~1,000+ inlined call sites across src/ into compact calls and
@@ -16,6 +17,8 @@ int64_t json_i64(yyjson_val* obj, const char* key, int64_t def = 0);
 bool json_bool(yyjson_val* obj, const char* key, bool def = false);
 // Bytes in `doc` that aren't valid UTF-8 are written as U+FFFD.
 std::string serialize_mut(yyjson_mut_doc* doc);
+// The same JSON in ASCII, with \u00fc for ü. `json` has to be UTF-8.
+std::string ascii_json(std::string_view json);
 }  // namespace proteus
 
 extern "C" {
