@@ -75,6 +75,7 @@ proteus/
 │   │   ├── http_client.cpp/hpp # mbedTLS 3.6 keep-alive pool, HTTP/1.1 + SSE + gzip
 │   │   └── proteus_mbedtls_user_config.h
 │   ├── llm/
+│   │   ├── model_facts.cpp/hpp # Table of models: limits, effort levels, prices, room for a conversation
 │   │   ├── provider.cpp/hpp    # Anthropic, OpenAI Chat/Responses, Gemini streaming adapters
 │   │   └── provider_auth.cpp/hpp # AWS SigV4 (Bedrock Mantle), Copilot OAuth Device Flow, /models
 │   ├── tools/

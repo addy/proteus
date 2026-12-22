@@ -197,7 +197,8 @@ static std::string mcpsrv_build_redacted_config(const OverlayFS* overlay,
             yyjson_mut_obj_add_strcpy(doc, root, "default_effort", cfg.default_effort.c_str());
         }
         yyjson_mut_obj_add_int(doc, root, "max_turns", cfg.max_turns);
-        yyjson_mut_obj_add_int(doc, root, "context_window", cfg.context_window);
+        if (cfg.context_window > 0) yyjson_mut_obj_add_int(doc, root, "context_window", cfg.context_window);
+        if (cfg.max_tokens > 0) yyjson_mut_obj_add_int(doc, root, "max_tokens", cfg.max_tokens);
         yyjson_mut_obj_add_int(doc, root, "auto_compact_percent", cfg.auto_compact_percent);
         yyjson_mut_obj_add_int(doc, root, "shell_timeout_ms", cfg.shell_timeout_ms);
         if (!cfg.shell.empty()) {
@@ -231,6 +232,7 @@ static std::string mcpsrv_build_redacted_config(const OverlayFS* overlay,
             if (p.context_window > 0) {
                 yyjson_mut_obj_add_int(doc, po, "context_window", p.context_window);
             }
+            if (p.max_tokens > 0) yyjson_mut_obj_add_int(doc, po, "max_tokens", p.max_tokens);
             yyjson_mut_val* key_copy = yyjson_mut_strcpy(doc, name.c_str());
             if (key_copy) yyjson_mut_obj_add(provs, key_copy, po);
         }

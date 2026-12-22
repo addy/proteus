@@ -602,6 +602,10 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
             int64_t v = yyjson_get_sint(cw);
             if (v > 0) cfg.context_window = v;
         }
+        if (yyjson_val* mo = yyjson_obj_get(root, "max_tokens"); yyjson_is_int(mo)) {
+            int64_t v = yyjson_get_sint(mo);
+            if (v > 0 && v <= INT32_MAX) cfg.max_tokens = static_cast<int>(v);
+        }
         if (yyjson_val* acp = yyjson_obj_get(root, "auto_compact_percent"); yyjson_is_int(acp)) {
             int64_t v = yyjson_get_sint(acp);
             if (v >= 0 && v <= 100) cfg.auto_compact_percent = static_cast<int>(v);
@@ -664,6 +668,10 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
                     int64_t n = yyjson_get_sint(v);
                     if (n > 0) pcfg.context_window = n;
                 }
+                if (yyjson_val* v = yyjson_obj_get(val, "max_tokens"); yyjson_is_int(v)) {
+                    int64_t n = yyjson_get_sint(v);
+                    if (n > 0 && n <= INT32_MAX) pcfg.max_tokens = static_cast<int>(n);
+                }
                 if (yyjson_val* hdrs = yyjson_obj_get(val, "headers"); yyjson_is_obj(hdrs)) {
                     size_t hi = 0, hmax = 0;
                     yyjson_val* hk = nullptr;
@@ -706,7 +714,6 @@ Result<AppConfig> OverlayFS::load_config() const {
         p.base_url = "https://generativelanguage.googleapis.com";
         p.model = "gemini-3.8-flash";
         p.api_key_env = "GEMINI_API_KEY";
-        p.context_window = 1048576;
         cfg.providers["gemini"] = std::move(p);
     }
     {

@@ -1,0 +1,455 @@
+// The models: what Proteus knows about them, the requests that follow from it, and replies that
+// aren't answers.
+#include "mock_model.hpp"
+
+#include "core/agent_loop.hpp"
+#include "llm/model_facts.hpp"
+#include "llm/provider.hpp"
+#include "llm/provider_auth.hpp"
+#include "overlay/overlay.hpp"
+#include "tui/tui_app.hpp"
+
+#include "yyjson.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using proteus::Effort;
+using ApiKind = proteus::ProviderKind;
+
+// The value at a path such as "tools.0.name", written as JSON. Empty if there is none.
+std::string json_at(const std::string& json, const std::string& path) {
+    yyjson_doc* doc = yyjson_read(json.data(), json.size(), 0);
+    yyjson_val* v = doc ? yyjson_doc_get_root(doc) : nullptr;
+    for (size_t pos = 0; v && pos <= path.size();) {
+        const size_t dot = std::min(path.find('.', pos), path.size());
+        const std::string key = path.substr(pos, dot - pos);
+        v = yyjson_is_arr(v) ? yyjson_arr_get(v, static_cast<size_t>(std::atoi(key.c_str()))) : yyjson_obj_get(v, key.c_str());
+        pos = dot + 1;
+    }
+    std::string out;
+    if (v) {
+        size_t len = 0;
+        char* raw = yyjson_val_write(v, 0, &len);
+        if (raw) out.assign(raw, len);
+        std::free(raw);
+    }
+    if (doc) yyjson_doc_free(doc);
+    return out;
+}
+
+std::string json_http(const std::string& status, const std::string& body) {
+    return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+           "\r\nConnection: close\r\n\r\n" + body;
+}
+
+// The events of a reply in each protocol: a text, a complete tool call, and the end with the
+// provider's stop reason.
+std::string sse_event(const std::string& json) { return "data: " + json + "\n\n"; }
+
+std::string wire_text(ApiKind kind, const std::string& quoted) {
+    switch (kind) {
+        case ApiKind::Anthropic:
+            return sse_event(R"({"type":"content_block_delta","delta":{"type":"text_delta","text":)" + quoted + "}}");
+        case ApiKind::OpenAIChat: return sse_event(R"({"choices":[{"delta":{"content":)" + quoted + "}}]}");
+        case ApiKind::OpenAIResponses: return sse_event(R"({"type":"response.output_text.delta","delta":)" + quoted + "}");
+        case ApiKind::Gemini: return sse_event(R"({"candidates":[{"content":{"parts":[{"text":)" + quoted + "}]}}]}");
+    }
+    return "";
+}
+
+std::string wire_call(ApiKind kind, const std::string& name, const std::string& args) {
+    const std::string n = json_quote(name), a = json_quote(args);
+    switch (kind) {
+        case ApiKind::Anthropic:
+            return sse_event(R"({"type":"content_block_start","content_block":{"type":"tool_use","id":"c1","name":)" + n + "}}") +
+                   sse_event(R"({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":)" + a + "}}") +
+                   sse_event(R"({"type":"content_block_stop"})");
+        case ApiKind::OpenAIChat:
+            return sse_event(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":)" + n +
+                             ",\"arguments\":" + a + "}}]}}]}");
+        case ApiKind::OpenAIResponses:
+            return sse_event(R"({"type":"response.output_item.added","item":{"type":"function_call","call_id":"c1","name":)" + n + "}}") +
+                   sse_event(R"({"type":"response.function_call_arguments.done","arguments":)" + a + "}");
+        case ApiKind::Gemini:
+            return sse_event(R"({"candidates":[{"content":{"parts":[{"functionCall":{"id":"c1","name":)" + n + ",\"args\":" +
+                             args + "}}]}}]}");
+    }
+    return "";
+}
+
+std::string wire_end(ApiKind kind) {
+    switch (kind) {
+        case ApiKind::Anthropic: return sse_event(R"({"type":"message_delta","delta":{"stop_reason":"end_turn"}})");
+        case ApiKind::OpenAIChat: return sse_event(R"({"choices":[{"delta":{},"finish_reason":"stop"}]})");
+        case ApiKind::OpenAIResponses: return sse_event(R"({"type":"response.completed","response":{"status":"completed"}})");
+        case ApiKind::Gemini: return sse_event(R"({"candidates":[{"finishReason":"STOP"}]})");
+    }
+    return "";
+}
+
+std::string wire_answer(ApiKind kind, const std::string& text) {
+    return sse_http(wire_text(kind, json_quote(text)) + wire_end(kind));
+}
+
+// Points an agent at a provider like `proteus --provider <name>` does, with the bundled config.json and the one
+// in `user_dir`.
+void choose_provider(proteus::AgentConfig& agent, const std::string& provider, const proteus::ProviderConfig& flags = {},
+                     const std::string& user_dir = "") {
+    const auto cfg = proteus::OverlayFS("/zip", user_dir, "").load_config();
+    proteus::use_provider(agent, provider, proteus::provider_settings(*cfg.value, provider, flags));
+}
+
+proteus::AgentConfig agent_config_for(const std::string& provider, const proteus::ProviderConfig& flags = {},
+                                      const std::string& user_dir = "") {
+    proteus::AgentConfig agent;
+    choose_provider(agent, provider, flags, user_dir);
+    return agent;
+}
+
+// The first request of a session, for a given agent.
+proteus::CompletionRequest first_request(const proteus::AgentConfig& agent, const std::string& effort = "") {
+    proteus::CompletionRequest req = proteus::request_with_settings(agent);
+    req.reasoning_effort = effort;
+    req.system_prompt = "SYSTEM";
+    req.prompt_cache_key = "ses_1";
+    req.tools = {proteus::ToolSpec{"read", "Read a file", R"({"type":"object"})"}};
+    proteus::Message msg;
+    msg.text = "hi";
+    req.messages.push_back(msg);
+    return req;
+}
+
+std::string first_body(const std::string& provider, const std::string& model, const std::string& effort,
+                       const std::string& api_mode = "", const std::string& base_url = "") {
+    proteus::ProviderConfig flags;
+    flags.model = model;
+    flags.api_mode = api_mode;
+    flags.base_url = base_url;
+    auto http = proteus::build_provider_http_request(first_request(agent_config_for(provider, flags), effort));
+    return http.ok() ? http.value->body : "";
+}
+
+TEST(model_facts_are_found_by_every_name) {
+    using proteus::model_facts;
+
+    // With a date, a vendor, a region or Copilot's dots, a model is still the same one.
+    const std::pair<const char*, const char*> same[] = {
+        {"claude-opus-5-6", "us.anthropic.claude-opus-5-6-20261221-v1:0"},
+        {"claude-opus-5-5", "anthropic.claude-opus-5-5"},
+        {"claude-opus-4-6", "claude-opus-4.6"},
+        {"claude-haiku-4-5", "claude-haiku-4-5-20251001"},
+        {"claude-haiku-4-5", "claude-haiku-4-5@20251001"},
+        {"gpt-6.2-sol", "openai/gpt-6.2-sol"},
+        {"gpt-6.3-astra", "openai.gpt-6.3-astra"},
+        {"gpt-5.4", "gpt-5.4-2026-03-05"},
+        {"gpt-5.6-sol", "gpt-5.6"},
+        {"gemini-3.8-flash", "models/Gemini-3.8-Flash "},
+        {"gemini-3.8-flash", "gemini-2.5-pro"},  // Google answers with the newer model
+    };
+    for (const auto& [name, other] : same) {
+        const auto a = model_facts("x", name), b = model_facts("x", other);
+        CHECK_CASE(a.known && b.known && a.prices.input == b.prices.input && a.max_prompt == b.max_prompt &&
+                       a.efforts == b.efforts && a.room == b.room,
+                   std::string("the same model: ") + other);
+    }
+    for (const char* other : {"claude-opus-5", "claude-opus-5-60", "gpt-5.4-mega", "gpt-6.2", "claude", "mock", ""}) {
+        CHECK_CASE(!model_facts("x", other).known || std::string(other) == "claude-opus-5", std::string("not in the table: ") + other);
+    }
+    CHECK_CASE(model_facts("x", "claude-opus-5").prices.input == 5 && model_facts("x", "claude-opus-5-6").prices.input == 4,
+               "similar names stay apart");
+
+    // How long a conversation gets. 85% of that is where it is compacted.
+    struct Case {
+        const char *provider, *model;
+        int64_t window, prompt, room;
+        int max_output, cache_seconds;
+    };
+    const Case cases[] = {
+        {"anthropic", "claude-opus-5-6", 1000000, 1000000, 235000, 128000, 300},
+        {"anthropic", "claude-haiku-5-5", 1000000, 1000000, 88000, 128000, 300},  // five times the price above 100K
+        {"anthropic", "claude-haiku-4-5", 200000, 200000, 200000, 64000, 300},
+        {"openai", "gpt-6.2-sol", 1050000, 922000, 235000, 128000, 1800},
+        {"gemini", "gemini-3.8-flash", 1048576, 1048576, 1048576, 65536, 300},
+        {"gemini", "gemini-3.1-pro-preview", 1048576, 1048576, 176000, 65536, 300},  // more expensive above 200K
+        // Not in the table: values that no model of the family is below.
+        {"openai", "mock", 128000, 128000, 128000, 0, 300},
+        {"anthropic", "claude-next-7", 200000, 200000, 200000, 0, 300},
+        // Copilot, before it has reported its own limits.
+        {"copilot", "claude-opus-5-6", 128000, 128000, 128000, 0, 300},
+    };
+    for (const Case& c : cases) {
+        const auto f = model_facts(c.provider, c.model);
+        CHECK_CASE(f.context_window == c.window && f.max_prompt == c.prompt && f.room == c.room &&
+                       f.max_output == c.max_output && f.cache_seconds == c.cache_seconds,
+                   std::string("limits of ") + c.model + ": " + std::to_string(f.max_prompt) + ", " +
+                       std::to_string(f.room) + ", " + std::to_string(f.max_output));
+    }
+
+    // Prices: long prompts cost more, for the whole request, and so does OpenAI on Bedrock.
+    const auto near = [](double a, double b) { return a - b < 1e-9 && b - a < 1e-9; };
+    const auto sol = model_facts("openai", "gpt-6.2-sol");
+    CHECK_CASE(prices_for_prompt(sol, 272000).input == 2 && prices_for_prompt(sol, 272001).input == 4 &&
+                   prices_for_prompt(sol, 272001).cache_read == 0.2 && prices_for_prompt(sol, 272001).output == 15,
+               "the price of a long prompt");
+    CHECK_CASE(near(model_facts("bedrock-mantle", "openai.gpt-6.3-astra").prices.output, 44), "the price on Bedrock");
+}
+
+TEST(effort_is_sent_as_the_model_takes_it) {
+    struct Case {
+        const char *provider, *model, *effort, *path, *expect;
+    };
+    const char* const kNone = "";
+    const Case cases[] = {
+        // Claude: adaptive thinking and a level. Where thinking can't be turned off, `off` is the lowest level.
+        {"anthropic", "claude-opus-5-6", "", "output_config", kNone},
+        {"anthropic", "claude-opus-5-6", "off", "output_config", R"({"effort":"low"})"},
+        {"anthropic", "claude-opus-5-6", "off", "thinking", R"({"type":"adaptive","display":"summarized"})"},
+        {"anthropic", "claude-opus-5-6", "xhigh", "output_config", R"({"effort":"xhigh"})"},
+        {"anthropic", "claude-opus-5-6", "max", "output_config", R"({"effort":"max"})"},
+        {"anthropic", "claude-opus-4-8", "off", "thinking", R"({"type":"disabled"})"},
+        {"anthropic", "claude-opus-4-8", "off", "output_config", kNone},
+        {"anthropic", "claude-opus-4-6", "xhigh", "output_config", R"({"effort":"high"})"},  // has no xhigh
+        {"anthropic", "claude-opus-4-6", "max", "output_config", R"({"effort":"max"})"},
+        {"anthropic", "claude-next-7", "max", "output_config", R"({"effort":"high"})"},  // not in the table
+        {"anthropic", "claude-haiku-4-5", "high", "thinking", R"({"type":"enabled","budget_tokens":12288})"},
+        {"anthropic", "claude-haiku-4-5", "high", "output_config", kNone},
+        {"anthropic", "claude-haiku-4-5", "off", "thinking", kNone},
+        {"anthropic", "claude-haiku-4-5", "", "thinking", kNone},
+        // OpenAI
+        {"openai", "gpt-6.2-sol", "max", "reasoning", R"({"effort":"max","summary":"auto"})"},
+        {"openai", "gpt-6.2-sol", "off", "reasoning", R"({"effort":"low","summary":"auto"})"},
+        {"openai", "gpt-6.2-sol", "", "reasoning", kNone},
+        {"openai", "gpt-6-luna", "off", "reasoning", R"({"effort":"none"})"},
+        {"openai", "gpt-6-luna", "off", "include", kNone},
+        {"openai", "gpt-5.5", "max", "reasoning.effort", R"("xhigh")"},  // has no max
+        {"openai", "gpt-4.1", "high", "reasoning", kNone},               // doesn't reason
+        {"openai", "gpt-4.1", "high", "include", kNone},
+        // Gemini
+        {"gemini", "gemini-4-carbon", "max", "generationConfig.thinkingConfig.thinkingLevel", R"("high")"},
+        {"gemini", "gemini-4-neon", "max", "generationConfig.thinkingConfig.thinkingLevel", R"("xhigh")"},
+        {"gemini", "gemini-3.6-flash", "off", "generationConfig.thinkingConfig", R"({"thinkingLevel":"minimal"})"},
+        {"gemini", "gemini-3.8-flash", "off", "generationConfig.thinkingConfig", R"({"thinkingLevel":"low"})"},
+        {"gemini", "gemini-2.5-flash-lite", "off", "generationConfig.thinkingConfig", kNone},
+        {"gemini", "gemini-2.5-flash-lite", "high", "generationConfig.thinkingConfig", R"({"thinkingBudget":12288,"includeThoughts":true})"},
+        // Other models behind Anthropic's API, which always needs a limit
+        {"anthropic", "gpt-6.2-sol", "", "max_tokens", "128000"},
+        {"anthropic", "gpt-6.2-sol", "high", "thinking", R"({"type":"enabled","budget_tokens":12288})"},
+        {"anthropic", "gpt-6.2-sol", "off", "thinking", kNone},
+        {"anthropic", "gpt-9", "", "max_tokens", "16384"},
+    };
+    for (const Case& c : cases) {
+        const std::string mode = std::string(c.provider) == "openai" ? "responses" : "";
+        const std::string got = json_at(first_body(c.provider, c.model, c.effort, mode), c.path);
+        CHECK_CASE(got == c.expect, std::string(c.model) + " at \"" + c.effort + "\", " + c.path + ": " + got);
+    }
+
+}
+
+TEST(tui_shows_what_the_model_takes) {
+    AgentRig rig("proteus_tui_effort", "http://127.0.0.1:9");
+    rig.cfg.provider = ApiKind::Anthropic;
+    rig.cfg.provider_name = "anthropic";
+    rig.cfg.model = "claude-opus-4-6";  // has max, but no xhigh
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &rig.overlay;
+    ctx.permissions = &rig.perms;
+    proteus::tui::TuiApp app(ctx);
+    const auto send = [&](const std::string& command) {
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Paste;
+        ev.text = command;
+        (void)app.handle_event(ev);
+        ev.kind = proteus::tui::InputEvent::Kind::Key;
+        ev.key = proteus::tui::KeyCode::Enter;
+        ev.text.clear();
+        (void)app.handle_event(ev);
+    };
+    const auto last_notice = [&]() { return app.items().empty() ? std::string() : app.items().back().text; };
+
+    send("/effort xhigh");
+    CHECK_CASE(last_notice() == "Reasoning effort set to xhigh (this model gets high)", "a level the model doesn't have: " + last_notice());
+    send("/effort max");
+    CHECK_CASE(last_notice() == "Reasoning effort set to max", "a level it has: " + last_notice());
+    agent->set_model("mock");
+    send("/effort off");
+    CHECK_CASE(last_notice().find("none is sent") != std::string::npos, "a level that nobody knows: " + last_notice());
+    agent->set_model("claude-opus-4-6");
+    send("/effort");
+    proteus::tui::CellBuffer buf(120, 36);
+    app.render_frame(buf, 120, 36);
+    CHECK_CASE(buffer_contains(buf, "The model's default (high)") && buffer_contains(buf, "Maximum reasoning budget") &&
+                   !buffer_contains(buf, "Deeper reasoning for long, hard tasks"),  // xhigh
+               "the picker shows the levels of the model");
+}
+
+TEST(configured_limits_win) {
+    std::string dir = make_temp_dir("proteus_limits");
+    write_file_str(dir + "/config.json",
+                   R"({"max_tokens":9000,"context_window":300000,"providers":{"anthropic":{"context_window":50000,"max_tokens":7000}}})");
+    auto model_of = [](const proteus::AgentConfig& cfg) {
+        return proteus::AgentLoop(cfg, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr).model();
+    };
+    const auto claude = model_of(agent_config_for("anthropic", {}, dir));
+    CHECK_CASE(claude.max_prompt == 50000 && claude.room == 50000 && claude.default_output == 7000, "limits of the provider");
+    const auto gpt = model_of(agent_config_for("openai", {}, dir));
+    CHECK_CASE(gpt.max_prompt == 300000 && gpt.room == 300000 && gpt.default_output == 9000, "limits for all providers");
+
+    // A flag wins over both, and it stays when the provider changes.
+    proteus::ProviderConfig flags;
+    flags.max_tokens = 4000;
+    flags.context_window = 80000;
+    proteus::AgentConfig agent = agent_config_for("anthropic", flags, dir);
+    agent.max_tokens_explicit = agent.context_window_explicit = true;
+    CHECK_CASE(model_of(agent).default_output == 4000 && model_of(agent).room == 80000, "limits from the command line");
+    choose_provider(agent, "openai", {}, dir);
+    CHECK_CASE(model_of(agent).default_output == 4000 && model_of(agent).room == 80000, "flags after a change of provider");
+}
+
+TEST(requests_on_the_side_keep_to_the_limits) {
+    // The output limit of the request that summarises a conversation: 4,096 tokens, and room for thinking.
+    struct Case {
+        const char *what, *provider, *model;
+        int users, reported;
+        const char* expect;
+    };
+    const Case cases[] = {
+        {"a model in the table", "anthropic", "claude-opus-5-6", 0, 0, "20480"},
+        {"a model that doesn't think", "openai", "gpt-4.1", 0, 0, "4096"},
+        {"an unknown model", "openai", "local-model", 0, 0, "16384"},
+        {"the user's limit", "openai", "local-model", 8192, 0, "8192"},
+        {"the user's limit for a known model", "anthropic", "claude-opus-5-6", 8192, 0, "8192"},
+        {"a limit above the model's own", "anthropic", "claude-next-7", 50000, 10000, "10000"},
+        {"the provider's limit", "anthropic", "claude-next-7", 0, 10000, "10000"},
+    };
+    for (const Case& c : cases) {
+        const bool claude = std::string(c.provider) == "anthropic";
+        ScriptedServer server({wire_answer(claude ? ApiKind::Anthropic : ApiKind::OpenAIChat, "SUMMARY")});
+        AgentRig rig("proteus_side_request", "");
+        proteus::ProviderConfig flags;
+        flags.base_url = server.url();
+        flags.model = c.model;
+        flags.max_tokens = c.users;
+        choose_provider(rig.cfg, c.provider, flags);
+        if (c.reported > 0) {
+            proteus::ReportedModel report;
+            report.max_output = c.reported;
+            proteus::remember_reported_model(c.provider, c.model, report);
+        }
+        std::string sid = rig.agent()->session_id();
+        for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
+        const auto res = rig.agent(sid)->compact("", true);
+        const std::string limit = json_at(server.body(0), "max_tokens") + json_at(server.body(0), "max_completion_tokens");
+        CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && limit == c.expect, std::string("summary, ") + c.what + ": " + limit);
+        proteus::forget_reported_models();
+    }
+
+    // A request that an MCP server asks for: its own limit, and room for thinking, up to what the model can do.
+    for (const auto& [asked, expect] : {std::pair<int, const char*>{1000, "17384"}, {128000, "128000"}, {INT32_MAX, "128000"}}) {
+        ScriptedServer server({wire_answer(ApiKind::Anthropic, "hello")});
+        AgentRig rig("proteus_sampling", "");
+        proteus::ProviderConfig flags;
+        flags.base_url = server.url();
+        flags.model = "claude-opus-5-6";
+        choose_provider(rig.cfg, "anthropic", flags);
+        auto agent = rig.agent();
+        proteus::McpSamplingRequest req;
+        req.max_tokens = asked;
+        req.user_prompt_preview = "hi";
+        const auto res = agent->make_mcp_sampling_handler()(req);
+        CHECK_CASE(res.ok() && json_at(server.body(0), "max_tokens") == expect,
+                   "sampling, " + std::to_string(asked) + ": " + json_at(server.body(0), "max_tokens"));
+    }
+}
+
+TEST(conversations_are_compacted_where_it_suits_the_model) {
+    struct Case {
+        ApiKind kind;
+        const char* model;
+        int64_t tokens, user_window;
+        bool compacts;
+    };
+    const Case cases[] = {
+        {ApiKind::Anthropic, "claude-opus-5-6", 190000, 0, false},
+        {ApiKind::Anthropic, "claude-opus-5-6", 210000, 0, true},  // although its window has 1M tokens
+        {ApiKind::Anthropic, "claude-opus-5-6", 210000, 1000000, false},
+        {ApiKind::Anthropic, "claude-haiku-5-5", 80000, 0, true},
+        {ApiKind::OpenAIResponses, "gpt-6.2-sol", 210000, 0, true},
+        {ApiKind::Gemini, "gemini-3.8-flash", 500000, 0, false},
+    };
+    for (const Case& c : cases) {
+        const std::string n = std::to_string(c.tokens);
+        const std::string usage =
+            c.kind == ApiKind::Anthropic ? sse_event(R"({"type":"message_start","message":{"usage":{"input_tokens":)" + n + "}}}")
+            : c.kind == ApiKind::Gemini  ? sse_event(R"({"usageMetadata":{"promptTokenCount":)" + n + "}}")
+                                         : "";
+        std::string end = wire_end(c.kind);
+        if (c.kind == ApiKind::OpenAIResponses) {
+            end = sse_event(R"({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":)" + n + "}}}");
+        }
+        ScriptedServer server({sse_http(usage + wire_call(c.kind, "read", R"({"path":"a.txt"})") + end),
+                               wire_answer(c.kind, "one"), wire_answer(c.kind, "two")});
+        AgentRig rig("proteus_room", server.url());
+        rig.cfg.provider = c.kind;
+        rig.cfg.model = c.model;
+        rig.cfg.context_window = c.user_window;
+        std::string sid = rig.agent()->session_id();
+        for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
+        const bool ok = rig.agent(sid)->run_turn("go", {}).ok();
+        const bool compacted = server.body(1).find("Conversation to compact:") != std::string::npos;
+        CHECK_CASE(ok && compacted == c.compacts, std::string(c.model) + " at " + n + " tokens, user's window " + std::to_string(c.user_window));
+    }
+}
+
+TEST(limits_that_a_provider_reports_are_used) {
+    proteus::HttpClient http;
+    proteus::ProviderConfig pcfg;
+    pcfg.api_key = "KEY";
+
+    // Anthropic's model list has a path, a key header and a version header of its own.
+    {
+        ScriptedServer server({json_http("200 OK", R"({"data":[{"type":"model","id":"claude-next-7","max_input_tokens":2000000,"max_tokens":256000,)"
+                                                   R"("capabilities":{"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},)"
+                                                   R"("high":{"supported":true},"max":{"supported":true},"xhigh":null},"thinking":{"supported":true,)"
+                                                   R"("types":{"adaptive":{"supported":true},"disabled":{"supported":true},"enabled":{"supported":false}}}}},)"
+                                                   R"({"type":"model","id":"claude-old-1","max_input_tokens":null,"max_tokens":null}],"has_more":false})")});
+        pcfg.base_url = server.url();
+        const auto models = proteus::fetch_provider_models(http, nullptr, "anthropic", pcfg);
+        const std::string head = proteus::to_lower(server.head(0));
+        CHECK_CASE(models.ok() && models.value->size() == 2, "Anthropic's model list");
+        CHECK_CASE(head.starts_with("get /v1/models?limit=1000 ") && head.find("x-api-key: key") != std::string::npos &&
+                       head.find("anthropic-version: 2023-06-01") != std::string::npos && head.find("authorization") == std::string::npos,
+                   "request for Anthropic's model list: " + head);
+        const auto f = proteus::model_facts("anthropic", "claude-next-7");
+        CHECK_CASE(f.max_prompt == 2000000 && f.room == 235000 && f.max_output == 256000 && f.default_output == 256000 && f.accepts(Effort::Max) &&
+                       !f.accepts(Effort::XHigh) && f.accepts(Effort::Off),
+                   "limits from Anthropic");
+        CHECK_CASE(json_at(first_body("anthropic", "claude-next-7", "off"), "thinking") == R"({"type":"disabled"})", "levels from Anthropic");
+        CHECK_CASE(proteus::model_facts("anthropic", "claude-old-1").max_prompt == 200000, "limits that Anthropic doesn't report");
+    }
+    // Google
+    {
+        ScriptedServer server({json_http("200 OK", R"({"models":[{"name":"models/gemini-9-x","inputTokenLimit":2097152,"outputTokenLimit":1048576,)"
+                                                   R"("supportedGenerationMethods":["generateContent"],"thinking":false}]})")});
+        pcfg.base_url = server.url();
+        (void)proteus::fetch_provider_models(http, nullptr, "gemini", pcfg);
+        const auto f = proteus::model_facts("gemini", "gemini-9-x");
+        CHECK_CASE(f.max_prompt == 2097152 && f.max_output == 1048576 && f.efforts == 0, "limits from Google");
+        CHECK_CASE(json_at(first_body("gemini", "gemini-9-x", "high"), "generationConfig") == R"({"maxOutputTokens":65536})",
+                   "a Gemini model that doesn't think");
+    }
+    proteus::forget_reported_models();
+}
+
+}  // namespace

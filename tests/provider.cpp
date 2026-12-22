@@ -6,6 +6,7 @@
 #include "core/result.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
+#include "llm/model_facts.hpp"
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
@@ -104,7 +105,6 @@ TEST(sse_and_provider_adapters) {
         greq.provider = proteus::ProviderKind::Gemini;
         greq.model = "gemini-helium";
         greq.reasoning_effort = "high";
-        greq.max_tokens = 8192;
         proteus::Message am;
         am.role = proteus::Role::Assistant;
         am.tool_calls.push_back(proteus::ToolCall{"gcall_1", "read", "{\"path\":\"a.txt\"}", cap_sig});
@@ -116,12 +116,12 @@ TEST(sse_and_provider_adapters) {
         EXPECT_TRUE(req.value->body.find("\"includeThoughts\":true") != std::string::npos);
         EXPECT_TRUE(req.value->body.find("\"maxOutputTokens\":65536") != std::string::npos);
 
-        // Gemini 2.5 uses thinkingBudget (not thinkingLevel)
+        // Google answers requests for Gemini 2.5 Flash with a newer model, which takes a level too.
         greq.model = "gemini-2.5-flash";
         auto lreq = proteus::build_provider_http_request(greq);
         EXPECT_TRUE(lreq.ok());
-        EXPECT_TRUE(lreq.value->body.find("thinkingLevel") == std::string::npos);
-        EXPECT_TRUE(lreq.value->body.find("\"thinkingBudget\":16384") != std::string::npos);
+        EXPECT_TRUE(lreq.value->body.find("\"thinkingLevel\":\"high\"") != std::string::npos);
+        EXPECT_TRUE(lreq.value->body.find("thinkingBudget") == std::string::npos);
     }
 }
 
@@ -303,7 +303,7 @@ TEST(bedrock_sigv4_and_copilot_wirings) {
 // --- Prompt Caching, Retries, Effort & Reasoning Replay Tests ---
 
 TEST(caching_retries_effort_and_reasoning) {
-    // 1. Anthropic cache_control + thinking budget + thinking/signature replay (and drop on model switch)
+    // 1. Anthropic cache_control + thinking + thinking/signature replay (and drop on model switch)
     {
         proteus::CompletionRequest creq;
         creq.provider = proteus::ProviderKind::Anthropic;
@@ -327,7 +327,8 @@ TEST(caching_retries_effort_and_reasoning) {
         auto hreq = proteus::build_provider_http_request(creq);
         EXPECT_TRUE(hreq.ok());
         EXPECT_TRUE(hreq.value->body.find("\"cache_control\":{\"type\":\"ephemeral\"}") != std::string::npos);
-        EXPECT_TRUE(hreq.value->body.find("\"budget_tokens\":") != std::string::npos);
+        EXPECT_TRUE(hreq.value->body.find("\"thinking\":{\"type\":\"adaptive\"") != std::string::npos);
+        EXPECT_TRUE(hreq.value->body.find("\"output_config\":{\"effort\":\"high\"}") != std::string::npos);
         EXPECT_TRUE(hreq.value->body.find("\"signature\":\"sig_abc_123\"") != std::string::npos);
         EXPECT_TRUE(hreq.value->body.find("Let me check main.cpp first.") != std::string::npos);
 
@@ -367,11 +368,12 @@ TEST(caching_retries_effort_and_reasoning) {
         EXPECT_TRUE(hreq.value->body.find("\"encrypted_content\":\"enc_xyz\"") != std::string::npos);
     }
 
-    // 2b. High-effort OpenAI Chat auto-bumps max_tokens to 32768 & decodes cached_tokens
+    // 2b. OpenAI Chat takes the output limit from the model table & decodes cached_tokens
     {
         proteus::CompletionRequest creq;
         creq.provider = proteus::ProviderKind::OpenAIChat;
         creq.model = "gemini-4-neon";
+        creq.base_url = "https://proxy.example/v1";
         creq.reasoning_effort = "high";
         proteus::Message m1;
         m1.role = proteus::Role::User;
@@ -379,7 +381,7 @@ TEST(caching_retries_effort_and_reasoning) {
         creq.messages = {m1};
         auto hreq = proteus::build_provider_http_request(creq);
         EXPECT_TRUE(hreq.ok());
-        EXPECT_TRUE(hreq.value->body.find("\"max_tokens\":32768") != std::string::npos);
+        EXPECT_TRUE(hreq.value->body.find("\"max_tokens\":65536") != std::string::npos);
         EXPECT_TRUE(hreq.value->body.find("\"reasoning_effort\":\"high\"") != std::string::npos);
 
         int64_t cached = 0;
@@ -473,14 +475,9 @@ TEST(caching_retries_effort_and_reasoning) {
 
 TEST(gemini_optimizations_and_recovery) {
     // 1. Model-aware context windows
-    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Gemini, "gemini-4-neon"),
-              static_cast<int64_t>(1048576));
-    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Gemini, "gemini-3.8-flash"),
-              static_cast<int64_t>(1048576));
-    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Gemini, "gemma-4-31b-it"),
-              static_cast<int64_t>(262144));
-    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::Anthropic, "claude-sonnet-4"),
-              static_cast<int64_t>(200000));
+    EXPECT_EQ(proteus::model_facts("gemini", "gemini-4-neon").context_window, static_cast<int64_t>(1048576));
+    EXPECT_EQ(proteus::model_facts("gemini", "gemini-3.8-flash").context_window, static_cast<int64_t>(1048576));
+    EXPECT_EQ(proteus::model_facts("anthropic", "claude-sonnet-4").context_window, static_cast<int64_t>(200000));
 
     // 2. parametersJsonSchema, VALIDATED toolConfig, ID round-trip, thoughtSignature on text & cross-model fallback,
     //    and strict user/model contents normalization (leading model anchor + adjacent user merge)
@@ -489,7 +486,6 @@ TEST(gemini_optimizations_and_recovery) {
         greq.provider = proteus::ProviderKind::Gemini;
         greq.model = "gemini-4-neon";
         greq.reasoning_effort = "max";
-        greq.max_tokens = 16384;
         greq.tools.push_back(proteus::ToolSpec{
             "mcp_demo",
             "Demo MCP tool",
@@ -577,12 +573,13 @@ TEST(gemini_optimizations_and_recovery) {
         EXPECT_TRUE(r38_off.ok());
         EXPECT_TRUE(r38_off.value->body.find("\"thinkingLevel\":\"low\"") != std::string::npos);
 
-        // gemini-4-argon caps maxOutputTokens at 32768
-        greq.model = "gemini-4-argon";
-        greq.reasoning_effort = "high";
-        auto r_argon = proteus::build_provider_http_request(greq);
-        EXPECT_TRUE(r_argon.ok());
-        EXPECT_TRUE(r_argon.value->body.find("\"maxOutputTokens\":32768") != std::string::npos);
+        // gemini-4-carbon has no level above high, and its output isn't capped lower than the others'
+        greq.model = "gemini-4-carbon";
+        greq.reasoning_effort = "max";
+        auto r_carbon = proteus::build_provider_http_request(greq);
+        EXPECT_TRUE(r_carbon.ok());
+        EXPECT_TRUE(r_carbon.value->body.find("\"thinkingLevel\":\"high\"") != std::string::npos);
+        EXPECT_TRUE(r_carbon.value->body.find("\"maxOutputTokens\":65536") != std::string::npos);
 
         // Default effort still enables includeThoughts:true without forcing thinkingLevel
         greq.model = "gemini-4-neon";
@@ -712,11 +709,8 @@ TEST(gemini_optimizations_and_recovery) {
 // --- Copilot Perf, Tool Search Compaction, Concurrent Promise.all, Keep-Alive & Hook Parallelism ---
 
 TEST(copilot_perf_and_concurrency_optimizations) {
-    // 1. Model-aware context window across OpenAIChat (Copilot) + force_agent_initiator + Gemini max_tokens bump
-    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::OpenAIChat, "gemini-4-neon"),
-              static_cast<int64_t>(1048576));
-    EXPECT_EQ(proteus::default_context_window_for_model(proteus::ProviderKind::OpenAIChat, "gemma-4-31b-it"),
-              static_cast<int64_t>(262144));
+    // 1. Cautious limits as long as Copilot hasn't reported its own + force_agent_initiator
+    EXPECT_EQ(proteus::model_facts("copilot", "gemini-4-neon").max_prompt, static_cast<int64_t>(128000));
     {
         proteus::CompletionRequest req;
         req.provider = proteus::ProviderKind::OpenAIChat;
@@ -725,7 +719,6 @@ TEST(copilot_perf_and_concurrency_optimizations) {
         req.api_key = "tid=abc;proxy-ep=proxy.individual.githubcopilot.com";
         req.omit_v1_prefix = true;
         req.add_copilot_headers = true;
-        req.max_tokens = 16384;
         {
             proteus::Message um;
             um.role = proteus::Role::User;
@@ -803,15 +796,13 @@ TEST(copilot_perf_and_concurrency_optimizations) {
 
         EXPECT_TRUE(models.ok());
         EXPECT_TRUE(saw_gzip_header);
-        auto lim = proteus::lookup_copilot_model_limits("gemini-4-neon");
-        EXPECT_TRUE(lim.has_value());
-        EXPECT_EQ(lim->max_context_window_tokens, static_cast<int64_t>(1048576));
-        EXPECT_EQ(lim->max_prompt_tokens, static_cast<int64_t>(128000));
-        EXPECT_EQ(lim->effective_context_window(), static_cast<int64_t>(128000));
-        EXPECT_EQ(lim->max_output_tokens, static_cast<int64_t>(64000));
-        EXPECT_EQ(lim->supported_endpoints.size(), static_cast<size_t>(1));
+        auto facts = proteus::model_facts("copilot", "gemini-4-neon");
+        EXPECT_EQ(facts.context_window, static_cast<int64_t>(1048576));
+        EXPECT_EQ(facts.max_prompt, static_cast<int64_t>(128000));
+        EXPECT_EQ(facts.max_output, 64000);
+        EXPECT_EQ(proteus::reported_model("copilot", "gemini-4-neon")->endpoints.size(), static_cast<size_t>(1));
         proteus::clear_provider_auth_caches();
-        EXPECT_TRUE(!proteus::lookup_copilot_model_limits("gemini-4-neon").has_value());
+        EXPECT_TRUE(!proteus::reported_model("copilot", "gemini-4-neon").has_value());
     }
 
     // 3. tool_search compact single-line descriptions + session deduplication + verbose mode

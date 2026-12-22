@@ -36,7 +36,7 @@
 | `--base-url <url>` | Override provider API base URL |
 | `--api-key <key>` | Provide an API key directly |
 | `--api-mode <mode>` | `auto`, `chat`, `responses`, or `anthropic` |
-| `--effort <level>` | Reasoning/thinking effort: `off`, `low`, `medium`, `high`, or `max` |
+| `--effort <level>` | Reasoning/thinking effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max`; see [Models](CONFIGURATION.md#models) |
 | `--aws-profile <profile>` | AWS CLI/SSO profile for `bedrock-mantle` |
 | `--aws-region <region>` | AWS region for `bedrock-mantle` |
 | `--enterprise <domain>` | GitHub Enterprise domain for `copilot` |
@@ -48,9 +48,9 @@
 |---|---|
 | `--system <text>` | Override the system prompt |
 | `--append-system-prompt-file <path>` | Append file contents to the system prompt (repeatable) |
-| `--max-tokens <n>` | Override max output tokens |
+| `--max-tokens <n>` | Output limit per reply, including the model's thinking (default: what suits the model) |
 | `--max-turns <n>` | Cap agent loop turns (`0` = unlimited) |
-| `--context-window <n>` | Override model context window size in tokens |
+| `--context-window <n>` | How many tokens a conversation can have (default: what suits the model) |
 | `--auto-compact-percent <n>` | Auto-compaction threshold (`0–100`; `0` disables) |
 | `--no-meter` | Disable context window usage meter |
 | `--verify`, `--finish-gate` | Enable finish-gate verification (`verify.ts` pipeline if present, else prose nudge) before completing a turn |
@@ -214,7 +214,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 |---|---|
 | `/model [id]` | Switch active LLM model (fetches provider `/models`) |
 | `/provider [name]` | Switch LLM provider |
-| `/effort [level]` | Set reasoning effort (`default`, `off`, `low`, `medium`, `high`, `max`) |
+| `/effort [level]` | Set reasoning effort (`default`, `off`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has |
 | `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
 | `/paste` | Paste an image (or text) from the OS clipboard |
 | `/image <path\|clear>` | Attach a local image file (PNG/JPEG/WebP/GIF) or clear pending attachments |

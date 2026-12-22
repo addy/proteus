@@ -1206,18 +1206,129 @@ void AgentLoop::close_session() {
     }
 }
 
-void AgentLoop::refresh_model_context_window() {
-    if (cfg_.context_window_explicit) return;
-    if (cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
-        if (auto lim = lookup_copilot_model_limits(cfg_.model); lim.has_value()) {
-            int64_t eff = lim->effective_context_window();
-            if (eff > 0) {
-                cfg_.context_window = eff;
-                return;
-            }
-        }
+ProviderConfig provider_settings(const AppConfig& cfg, const std::string& provider_name,
+                                 const ProviderConfig& flags) {
+    const std::string canon = canonical_provider_name(provider_name);
+    ProviderConfig settings;
+    if (auto it = cfg.providers.find(canon); it != cfg.providers.end()) {
+        settings = it->second;
+    } else if (auto raw = cfg.providers.find(provider_name); raw != cfg.providers.end()) {
+        settings = raw->second;
+    } else if (auto openai = cfg.providers.find("openai");
+               canon == "openai-responses" && openai != cfg.providers.end()) {
+        settings = openai->second;
     }
-    cfg_.context_window = default_context_window_for_model(cfg_.provider, cfg_.model);
+    if (settings.effort.empty()) settings.effort = cfg.default_effort;
+    if (settings.context_window <= 0) settings.context_window = cfg.context_window;
+    if (settings.max_tokens <= 0) settings.max_tokens = cfg.max_tokens;
+
+    const bool bedrock = canon == "bedrock-mantle" || settings.auth_mode == "aws_sigv4";
+    if (bedrock && !flags.aws_region.empty()) {
+        settings.base_url = "https://bedrock-mantle." + flags.aws_region + ".api.aws/openai/v1";
+    }
+    auto take = [](std::string& setting, const std::string& flag) {
+        if (!flag.empty()) setting = flag;
+    };
+    take(settings.model, flags.model);
+    take(settings.base_url, flags.base_url);
+    take(settings.api_key, flags.api_key);
+    take(settings.api_mode, flags.api_mode);
+    take(settings.effort, flags.effort);
+    take(settings.aws_profile, flags.aws_profile);
+    take(settings.aws_region, flags.aws_region);
+    take(settings.enterprise_domain, flags.enterprise_domain);
+    if (flags.context_window > 0) settings.context_window = flags.context_window;
+    if (flags.max_tokens > 0) settings.max_tokens = flags.max_tokens;
+    for (const auto& [name, value] : flags.headers) settings.headers[name] = value;
+    return settings;
+}
+
+// The name that decides about the limits, whatever the provider is called in config.json.
+static std::string provider_for_model(const AgentConfig& cfg) {
+    if (cfg.auth_kind == ProviderAuthKind::GitHubCopilot) return "copilot";
+    if (cfg.auth_kind == ProviderAuthKind::AwsSigV4) return "bedrock-mantle";
+    return cfg.provider_label();
+}
+
+void use_provider(AgentConfig& agent, const std::string& provider_name, const ProviderConfig& settings) {
+    agent.provider_name = canonical_provider_name(provider_name);
+    agent.base_url = settings.base_url;
+    agent.model = settings.model;
+    const auto kind = parse_provider_kind(agent.provider_name);
+    const std::string api_mode = to_lower(settings.api_mode);
+    agent.provider = kind.ok() ? *kind.value : ProviderKind::OpenAIChat;
+    agent.auth_kind = ProviderAuthKind::ApiKey;
+    if (agent.provider_name == "bedrock-mantle" || settings.auth_mode == "aws_sigv4") {
+        agent.auth_kind = ProviderAuthKind::AwsSigV4;
+        agent.provider = api_mode == "chat" || api_mode == "openai-chat" ? ProviderKind::OpenAIChat
+                         : api_mode == "anthropic"                       ? ProviderKind::Anthropic
+                                                                         : ProviderKind::OpenAIResponses;
+    } else if (agent.provider_name == "copilot" || settings.auth_mode == "copilot") {
+        agent.auth_kind = ProviderAuthKind::GitHubCopilot;
+        agent.provider = infer_copilot_protocol(agent.model, api_mode);
+    } else if (agent.provider == ProviderKind::OpenAIChat && api_mode == "responses") {
+        agent.provider = ProviderKind::OpenAIResponses;
+    } else if (agent.provider == ProviderKind::OpenAIResponses && api_mode == "chat") {
+        agent.provider = ProviderKind::OpenAIChat;
+    }
+    agent.aws_profile = settings.aws_profile;
+    agent.aws_region = settings.aws_region;
+    agent.aws_service = settings.aws_service.empty() ? "bedrock-mantle" : settings.aws_service;
+    agent.enterprise_domain = settings.enterprise_domain;
+    agent.extra_headers = settings.headers;
+    if (!agent.context_window_explicit) agent.context_window = settings.context_window;
+    if (!agent.max_tokens_explicit) agent.max_tokens = settings.max_tokens;
+
+    agent.api_key = settings.api_key;
+    auto take_key = [&](const char* variable) {
+        const char* value = agent.api_key.empty() && *variable ? std::getenv(variable) : nullptr;
+        if (value) agent.api_key = value;
+    };
+    take_key(settings.api_key_env.c_str());
+    if (agent.provider == ProviderKind::Gemini) {
+        take_key("GEMINI_API_KEY");
+        take_key("GOOGLE_API_KEY");
+    }
+}
+
+ModelFacts AgentLoop::model() const {
+    ModelFacts facts = model_facts(provider_for_model(cfg_), cfg_.model);
+    if (cfg_.context_window > 0) {
+        facts.context_window = facts.max_prompt = facts.room = cfg_.context_window;
+    }
+    if (cfg_.max_tokens > 0) facts.default_output = cfg_.max_tokens;
+    return facts;
+}
+
+void AgentLoop::ask_for_model_limits(const std::function<bool()>& should_cancel) {
+    // Copilot has limits of its own. Anthropic and Google know models that are newer than our table.
+    // A server at another address may not have a model list at all.
+    const std::string provider = provider_for_model(cfg_);
+    const bool copilot = cfg_.auth_kind == ProviderAuthKind::GitHubCopilot;
+    const bool newer_model = cfg_.auth_kind == ProviderAuthKind::ApiKey && !model().known &&
+                             (cfg_.provider == ProviderKind::Anthropic || cfg_.provider == ProviderKind::Gemini) &&
+                             is_official_address(cfg_.provider, cfg_.base_url);
+    if (http_ && (copilot || newer_model) && limits_asked_for_ != cfg_.model && !reported_model(provider, cfg_.model)) {
+        limits_asked_for_ = cfg_.model;
+        ProviderConfig settings;
+        settings.base_url = cfg_.base_url;
+        settings.api_key = cfg_.api_key;
+        settings.enterprise_domain = cfg_.enterprise_domain;
+        settings.headers = cfg_.extra_headers;
+        (void)fetch_provider_models(*http_, store_, provider, settings, cfg_.insecure_skip_verify, should_cancel);
+    }
+}
+
+// The output limit for a request on the side, like a summary: the answer plus room for thinking, which the
+// limit covers too, but never more than a normal request could get.
+int AgentLoop::output_limit_for(int64_t answer_tokens, const std::string& effort) const {
+    const ModelFacts facts = model();
+    int64_t limit = answer_tokens + (will_think(facts, effort) ? 16384 : 0);
+    int64_t most = facts.max_output > 0 ? facts.max_output : default_output_limit(facts, effort);  // 0: not known
+    if (cfg_.max_tokens > 0) {
+        most = facts.max_output > 0 ? std::min<int64_t>(most, cfg_.max_tokens) : cfg_.max_tokens;
+    }
+    return static_cast<int>(std::min<int64_t>(limit, most > 0 ? most : INT32_MAX));
 }
 
 void AgentLoop::set_model(std::string model) {
@@ -1225,7 +1336,6 @@ void AgentLoop::set_model(std::string model) {
     if (cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
         cfg_.provider = infer_copilot_protocol(cfg_.model, "auto");
     }
-    refresh_model_context_window();
 }
 
 void AgentLoop::set_reasoning_effort(std::string effort) {
@@ -1235,66 +1345,8 @@ void AgentLoop::set_reasoning_effort(std::string effort) {
     }
 }
 
-void AgentLoop::set_provider(const std::string& provider_name,
-                             const ProviderConfig& pcfg,
-                             const std::string& model_override) {
-    std::string canon = canonical_provider_name(provider_name);
-    auto kind_res = parse_provider_kind(canon);
-    ProviderKind kind = kind_res.ok() ? *kind_res.value : ProviderKind::OpenAIChat;
-    std::string eff_model = model_override.empty() ? pcfg.model : model_override;
-    std::string eff_api_mode = pcfg.api_mode;
-
-    ProviderAuthKind auth_kind = ProviderAuthKind::ApiKey;
-    if (canon == "bedrock-mantle" || pcfg.auth_mode == "aws_sigv4") {
-        auth_kind = ProviderAuthKind::AwsSigV4;
-        if (to_lower(eff_api_mode) == "chat" || to_lower(eff_api_mode) == "openai-chat") {
-            kind = ProviderKind::OpenAIChat;
-        } else if (to_lower(eff_api_mode) == "anthropic") {
-            kind = ProviderKind::Anthropic;
-        } else {
-            kind = ProviderKind::OpenAIResponses;
-        }
-    } else if (canon == "copilot" || pcfg.auth_mode == "copilot") {
-        auth_kind = ProviderAuthKind::GitHubCopilot;
-        kind = infer_copilot_protocol(eff_model, eff_api_mode);
-    } else if (kind == ProviderKind::OpenAIChat && to_lower(eff_api_mode) == "responses") {
-        kind = ProviderKind::OpenAIResponses;
-    } else if (kind == ProviderKind::OpenAIResponses && to_lower(eff_api_mode) == "chat") {
-        kind = ProviderKind::OpenAIChat;
-    }
-
-    cfg_.provider = kind;
-    cfg_.auth_kind = auth_kind;
-    cfg_.provider_name = canon;
-    cfg_.base_url = pcfg.base_url;
-    cfg_.model = eff_model;
-    cfg_.aws_profile = pcfg.aws_profile;
-    cfg_.aws_region = pcfg.aws_region;
-    cfg_.aws_service = pcfg.aws_service.empty() ? "bedrock-mantle" : pcfg.aws_service;
-    cfg_.enterprise_domain = pcfg.enterprise_domain;
-    cfg_.extra_headers = pcfg.headers;
-    if (!cfg_.context_window_explicit) {
-        if (pcfg.context_window > 0) {
-            cfg_.context_window = pcfg.context_window;
-        } else {
-            refresh_model_context_window();
-        }
-    }
-    cfg_.api_key.clear();
-    if (!pcfg.api_key.empty()) {
-        cfg_.api_key = pcfg.api_key;
-    } else if (!pcfg.api_key_env.empty()) {
-        if (const char* ev = std::getenv(pcfg.api_key_env.c_str()); ev && *ev) {
-            cfg_.api_key = ev;
-        }
-    }
-    if (cfg_.api_key.empty() && kind == ProviderKind::Gemini) {
-        if (const char* ev = std::getenv("GEMINI_API_KEY"); ev && *ev) {
-            cfg_.api_key = ev;
-        } else if (const char* gv = std::getenv("GOOGLE_API_KEY"); gv && *gv) {
-            cfg_.api_key = gv;
-        }
-    }
+void AgentLoop::set_provider(const std::string& name, const ProviderConfig& settings) {
+    use_provider(cfg_, name, settings);
 }
 
 std::string AgentLoop::persist_message(const Message& msg, int64_t tokens_in, int64_t tokens_out) {
@@ -1307,25 +1359,30 @@ std::string AgentLoop::persist_message(const Message& msg, int64_t tokens_in, in
     return last_msg_id_;
 }
 
-CompletionRequest AgentLoop::make_base_completion_request() const {
+CompletionRequest request_with_settings(const AgentConfig& cfg) {
     CompletionRequest creq;
-    creq.provider = cfg_.provider;
-    creq.auth_kind = cfg_.auth_kind;
-    creq.provider_name = cfg_.provider_name;
-    creq.base_url = cfg_.base_url;
-    creq.api_key = cfg_.api_key;
-    creq.model = cfg_.model;
-    creq.aws_profile = cfg_.aws_profile;
-    creq.aws_region = cfg_.aws_region;
-    creq.aws_service = cfg_.aws_service;
-    creq.enterprise_domain = cfg_.enterprise_domain;
-    creq.extra_headers = cfg_.extra_headers;
+    creq.provider = cfg.provider;
+    creq.auth_kind = cfg.auth_kind;
+    creq.provider_name = cfg.provider_name;
+    creq.base_url = cfg.base_url;
+    creq.api_key = cfg.api_key;
+    creq.model = cfg.model;
+    creq.aws_profile = cfg.aws_profile;
+    creq.aws_region = cfg.aws_region;
+    creq.aws_service = cfg.aws_service;
+    creq.enterprise_domain = cfg.enterprise_domain;
+    creq.extra_headers = cfg.extra_headers;
+    creq.reasoning_effort = cfg.reasoning_effort;
+    creq.max_tokens = cfg.max_tokens;
+    creq.insecure_skip_verify = cfg.insecure_skip_verify;
+    return creq;
+}
+
+CompletionRequest AgentLoop::make_base_completion_request() const {
+    CompletionRequest creq = request_with_settings(cfg_);
     creq.store = store_;
-    creq.reasoning_effort = cfg_.reasoning_effort;
     creq.prompt_cache_key = session_id_;
     creq.enable_prompt_cache = true;
-    creq.max_tokens = cfg_.max_tokens;
-    creq.insecure_skip_verify = cfg_.insecure_skip_verify;
     return creq;
 }
 
@@ -1358,7 +1415,7 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         CompletionRequest creq = make_base_completion_request();
         creq.force_agent_initiator = true;
         creq.system_prompt = sreq.system_prompt;
-        creq.max_tokens = sreq.max_tokens > 0 ? sreq.max_tokens : 1024;
+        creq.max_tokens = output_limit_for(sreq.max_tokens > 0 ? sreq.max_tokens : 1024, cfg_.reasoning_effort);
         Message sampling_msg;
         sampling_msg.role = Role::User;
         sampling_msg.text = sreq.user_prompt_preview;
@@ -2814,7 +2871,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
             "Preserve exact file paths, symbol names, errors, and user constraints.";
         // Keep compaction fast and prevent deep-thinking tokens from starving the summary budget.
         creq.reasoning_effort = "low";
-        creq.max_tokens = 4096;
+        creq.max_tokens = output_limit_for(4096, "low");
         std::string prompt = "Conversation to compact:\n" + transcript;
         if (!extra_instructions.empty()) prompt += "\nExtra focus: " + extra_instructions;
         Message compact_msg;
@@ -3224,6 +3281,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     const int max_verify_retries = std::clamp(cfg_.max_verify_retries, 0, 5);
     const int max_verify_attempts = std::max(1, max_verify_retries);
 
+    ask_for_model_limits(cbs.should_cancel);
+    const ModelFacts model = this->model();
+    const bool can_raise_limit = model.default_output > 0 && (model.max_output == 0 || model.default_output < model.max_output);
+    const std::string raise_limit = can_raise_limit ? ", or raise the limit with --max-tokens" : "";
+
     struct TurnTrackGuard {
         AgentLoop* self;
         TurnTrackGuard(AgentLoop* s, std::set<std::string>* mf, bool* vd, bool* ed) : self(s) {
@@ -3307,31 +3369,21 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     for (int turn = 0; cfg_.max_turns <= 0 || turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
-        if (turn == 0 && !cfg_.context_window_explicit &&
-            cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
-            if (auto lim = lookup_copilot_model_limits(cfg_.model); lim.has_value()) {
-                int64_t eff = lim->effective_context_window();
-                if (eff > 0) cfg_.context_window = eff;
-            }
-        }
 
         if (cfg_.enable_feedback) {
             int64_t now_s = unix_now_sec();
-            // Gemini implicit caches often evict after ~105-180s of idle time (e.g., slow builds
-            // or review waits). Treat both elapsed idle time and an observed cache miss on the
-            // previous turn as cold so folding happens while free instead of busting warm caches.
-            int64_t cold_ttl_sec = (cfg_.provider == ProviderKind::Gemini) ? 105 : 300;
-            bool cache_cold = (last_request_sec_ > 0 && (now_s - last_request_sec_) > cold_ttl_sec) ||
+            // Treat both elapsed idle time and an observed cache miss on the previous turn as cold,
+            // so folding happens while free instead of busting warm caches.
+            bool cache_cold = (last_request_sec_ > 0 && (now_s - last_request_sec_) > model.cache_seconds) ||
                               last_turn_cache_miss_;
             // On 1M-window Gemini (20:1 cached discount), folding warm prefixes at 100k-160k
             // almost always costs more in cache-miss penalties than keeping them cached. Use a
             // high warm threshold while warm, and fold opportunistically at 60k when already cold.
-            int64_t warm_fold_min = (cfg_.provider == ProviderKind::Gemini && cfg_.context_window >= 500000)
-                                        ? 360000
-                                        : std::clamp<int64_t>(cfg_.context_window * 60 / 100, 80000, 180000);
-            int64_t warm_step_tok = (cfg_.provider == ProviderKind::Gemini && cfg_.context_window >= 500000)
-                                        ? 120000
-                                        : std::clamp<int64_t>(cfg_.context_window * 20 / 100, 30000, 60000);
+            // Other models compact at 200k at the latest, so folding has to come well before that.
+            const bool large_gemini = cfg_.provider == ProviderKind::Gemini && model.max_prompt >= 500000;
+            const int64_t window = std::min<int64_t>(model.max_prompt, 200000);
+            int64_t warm_fold_min = large_gemini ? 360000 : std::clamp<int64_t>(window * 60 / 100, 80000, 180000);
+            int64_t warm_step_tok = large_gemini ? 120000 : std::clamp<int64_t>(window * 20 / 100, 30000, 60000);
             FoldResult fr;
             if (cache_cold) {
                 int64_t cold_fold_min = std::min<int64_t>(60000, warm_fold_min);
@@ -3365,11 +3417,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
         }
 
-        if (cfg_.auto_compact_percent > 0 && cfg_.context_window > 0 && messages_.size() > 6 &&
+        if (cfg_.auto_compact_percent > 0 && messages_.size() > 6 &&
             (!did_auto_compact || turns_since_auto_compact >= 4)) {
             int64_t ctx_tokens =
                 std::max(last_context_tokens_, estimate_context_tokens(sys_prompt, messages_));
-            if (ctx_tokens >= (cfg_.context_window * cfg_.auto_compact_percent) / 100) {
+            if (ctx_tokens >= model.room * cfg_.auto_compact_percent / 100) {
                 (void)compact("Auto-compaction triggered near context window limit; preserve all "
                               "active file paths, decisions, and next steps.",
                               /*use_llm=*/true,
@@ -3546,8 +3598,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
             if (cut_calls_in_a_row >= 3) {
                 return Result<TurnSummary>::Err(
-                    "The output limit cut off the model's tool call three times in a row. Raise the "
-                    "limit with --max-tokens, or ask for smaller steps.",
+                    "The output limit cut off the model's tool call three times in a row. Ask for smaller "
+                    "steps" + raise_limit + ".",
                     kErrOutputLimit);
             }
             Message nudge;
@@ -3679,8 +3731,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     "The answer was cut off because the context window is full. Use /compact and ask to "
                     "continue, or start a new session.";
             } else if (hit_output_limit) {
-                summary.incomplete_reason = "The answer was cut off at the output limit. Ask to continue, "
-                                            "or raise the limit with --max-tokens.";
+                summary.incomplete_reason =
+                    "The answer was cut off at the output limit. Ask to continue" + raise_limit + ".";
             }
             if (hooks_) {
                 std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text,
@@ -3945,14 +3997,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 std::max(last_context_tokens_, estimate_context_tokens(sys_prompt, messages_));
             int64_t ctx_k = (est_ctx + 500) / 1000;
             std::string line = "turn " + std::to_string(summary.turns_executed);
-            if (cfg_.context_window > 0) {
-                int64_t win_k = (cfg_.context_window + 500) / 1000;
-                int64_t pct = (est_ctx * 100) / cfg_.context_window;
-                line += " | ctx ~" + std::to_string(ctx_k) + "k/" + std::to_string(win_k) +
-                        "k (" + std::to_string(pct) + "%)";
-            } else {
-                line += " | ctx ~" + std::to_string(ctx_k) + "k";
-            }
+            line += " | ctx ~" + std::to_string(ctx_k) + "k/" + std::to_string((model.room + 500) / 1000) + "k (" +
+                    std::to_string(est_ctx * 100 / model.room) + "%)";
             if (summary.total_input_tokens > 0 && summary.total_cache_read_tokens > 0) {
                 int64_t cache_pct = std::min<int64_t>(
                     100, (summary.total_cache_read_tokens * 100) / summary.total_input_tokens);

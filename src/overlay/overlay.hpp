@@ -91,14 +91,16 @@ struct ProviderConfig {
     std::string aws_service;        // AWS SigV4 service (default "bedrock-mantle")
     std::string enterprise_domain;  // Optional GitHub Enterprise domain for copilot
     std::map<std::string, std::string> headers;  // Extra HTTP headers (e.g. OpenAI-Project)
-    int64_t context_window = 0;     // Optional per-provider override (0 = inherit AppConfig)
+    int64_t context_window = 0;     // In tokens; 0: the one from AppConfig
+    int max_tokens = 0;             // Output limit; 0: the one from AppConfig
 };
 
 struct AppConfig {
     std::string default_provider = "openai";
     std::string default_effort;
     int max_turns = -1;  // -1 = unset (default 0 = unlimited); >0 caps turns
-    int64_t context_window = 200000;
+    int64_t context_window = 0;     // 0: what suits the model
+    int max_tokens = 0;             // output limit; 0: what suits the model
     int auto_compact_percent = 85;
     int64_t shell_timeout_ms = 120000;
     std::string shell;  // "", "auto", "gash", "bash", "powershell", "pwsh", "nu", "cmd", or explicit path
