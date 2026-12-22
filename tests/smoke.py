@@ -516,6 +516,22 @@ def terminal_that_is_gone(box):
 
 
 @check
+def idle_terminal_interface(box):
+    """While nothing happens, the terminal interface waits. It doesn't look for keys again and again."""
+    if SYSTEM != "windows":
+        raise Skip("elsewhere, the system wakes it when there are keys")
+    with Terminal(box.command("--tui", *start_mock_model()), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        for _ in range(10):  # it may have work to do at first
+            before = terminal.program.requests()
+            time.sleep(1)
+            requests = terminal.program.requests() - before
+            if requests < 60:
+                return
+        raise AssertionError(f"{requests} requests in the last second")
+
+
+@check
 def copying(box):
     """/copy copies the last answer, /copy 2 its second code block. A selected code block is only the code."""
     code = "if True:\n    print('5 €')"

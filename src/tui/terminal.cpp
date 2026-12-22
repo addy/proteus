@@ -33,8 +33,11 @@ extern "C" {
 #include <cosmo.h>
 #include <libc/nt/console.h>
 #include <libc/nt/enum/consolemodeflags.h>
+#include <libc/nt/events.h>
 #include <libc/nt/runtime.h>
 #include <libc/nt/struct/inputrecord.h>
+// From libc/nt/synchronization.h, which C++ can't include: its C11 atomics macros break <atomic>.
+extern "C" uint32_t WaitForMultipleObjects(uint32_t count, const int64_t* handles, bool32 all, uint32_t milliseconds);
 #endif
 
 namespace proteus::tui {
@@ -43,8 +46,16 @@ namespace {
 
 std::atomic<bool> g_sigwinch_flag{false};
 std::atomic<int> g_wake_write_fd{-1};
+std::atomic<int64_t> g_wake_event{0};  // instead on Windows, where nothing waits for the console and a pipe at once
 
-void wake_from_signal() {
+// Ends the wait in poll_events(). Signal handlers call it, too.
+void wake_terminal() {
+#ifdef __COSMOPOLITAN__
+    if (const int64_t event = g_wake_event.load(std::memory_order_relaxed); event != 0) {
+        (void)SetEvent(event);
+        return;
+    }
+#endif
     int fd = g_wake_write_fd.load(std::memory_order_relaxed);
     if (fd >= 0) {
         char b = 'W';
@@ -55,7 +66,7 @@ void wake_from_signal() {
 
 void sigwinch_handler(int) {
     g_sigwinch_flag.store(true, std::memory_order_relaxed);
-    wake_from_signal();
+    wake_terminal();
 }
 
 uint8_t hex_nibble(char c, bool& ok) {
@@ -1383,12 +1394,16 @@ Status TerminalSession::enter(std::string_view title) {
 
     // Only push/set terminal title when caller requested one (lets multiplexers like Pleroma/Rex keep theirs).
     title_pushed_ = !title.empty();
-    if (!guard_terminal(undo_text(), wake_from_signal)) return Status::Err("tcgetattr failed");
+    if (!guard_terminal(undo_text(), wake_terminal)) return Status::Err("tcgetattr failed");
     if (!set_own_modes()) {
         release_terminal();
         return Status::Err("tcsetattr(raw) failed");
     }
 
+#ifdef __COSMOPOLITAN__
+    // Never closed: a thread or a signal may still use it when the terminal has been given back.
+    if (nt_console_active_ && g_wake_event.load() == 0) g_wake_event.store(CreateEvent(nullptr, false, false, nullptr));
+#endif
     if (pipe(wake_fds_) == 0) {
         for (int i = 0; i < 2; ++i) {
             int fl = fcntl(wake_fds_[i], F_GETFL, 0);
@@ -1628,13 +1643,7 @@ void TerminalSession::write_all(std::string_view data) const {
     }
 }
 
-void TerminalSession::wake() const {
-    if (wake_fds_[1] >= 0) {
-        char b = 'U';
-        ssize_t r = write(wake_fds_[1], &b, 1);
-        (void)r;
-    }
-}
+void TerminalSession::wake() const { wake_terminal(); }
 
 void TerminalSession::discard_input() {
     buffered_events_.clear();
@@ -1694,6 +1703,7 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
 #ifdef __COSMOPOLITAN__
     if (IsWindows() && nt_console_active_) {
         int64_t hin = GetStdHandle(kNtStdInputHandle);
+        const int64_t handles[] = {hin, g_wake_event.load(std::memory_order_relaxed)};
         auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(std::max(0, eff_timeout));
         bool woken = false;
@@ -1701,13 +1711,6 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
 
         while (true) {
             bool got_stdin = false;
-            if (wake_fds_[0] >= 0) {
-                char drain[64];
-                while (read(wake_fds_[0], drain, sizeof(drain)) > 0) {
-                    woken = true;
-                }
-            }
-
             uint32_t avail = 0;
             if (GetNumberOfConsoleInputEvents(hin, &avail) && avail > 0) {
                 struct NtInputRecord recs[64];
@@ -1780,9 +1783,15 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
 
             maybe_flush_escape(got_stdin, woken);
             if (woken) return true;
-            auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) break;
-            usleep(4000);
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0) break;
+            const uint32_t ended_by = WaitForMultipleObjects(2, handles, false, static_cast<uint32_t>(left.count()));
+            // A signal doesn't end this wait. Its handler runs with the next call that looks for signals, such as this one.
+            sigset_t none;
+            sigemptyset(&none);
+            (void)sigprocmask(SIG_BLOCK, &none, nullptr);
+            if (ended_by == 1) return true;  // wake_terminal()
+            if (ended_by == UINT32_MAX) usleep(4000);  // it can't wait for these, so it looks again soon
         }
 
         maybe_flush_escape(false, woken);

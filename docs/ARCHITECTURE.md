@@ -265,7 +265,7 @@ Medians for `proteus.com` v0.8.0. A range means that two series of runs differed
 | `--print` with one tool call, against a local mock model | 72–75 ms | 40 ms |
 | Memory of an idle `serve-mcp` | 10 MB | 3 MB |
 | Memory of an idle TUI | 10 MB | 4 MB |
-| CPU use of an idle TUI | 2% of one core | 0% |
+| CPU use of an idle TUI | 0.1% of one core | 0% |
 
 ### Measured Fat-Binary Footprint
 
