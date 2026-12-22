@@ -891,12 +891,6 @@ Result<std::string> McpClient::give_up(const CallPtr& call, bool by_user) {
     } else if (call->started || call->sent) {
         tell_server_to_stop(*call, by_user ? "The user cancelled the call" : "The client's time limit is over");
     }
-    // If nobody knows which call a question belongs to, it may be for one that goes on.
-    const bool others_wait = std::any_of(calls_.begin(), calls_.end(), [](const auto& c) { return !c.second->done; });
-    for (auto& question : questions_) {
-        if (question->for_call == 0 ? !others_wait : question->for_call == call->id) question->over.store(true);
-    }
-
     if (by_user) return Result<std::string>::Err(kMcpcCancelledText, call->sent ? kMcpcGivenUp : kMcpcCancelled);
     if (call->sent) return Result<std::string>::Err(call->limit.why_over(mcpc_now_ms()), kMcpcNoAnswer);
     return Result<std::string>::Err("The server didn't read the request within " + mcpc_time_text(call->timeout_ms), kMcpcNotRead);
@@ -938,6 +932,13 @@ void McpClient::end_question(Question& question) {
     calls_cv_.notify_all();
 }
 
+void McpClient::end_questions_of(int64_t call) {
+    for (auto& question : questions_) {
+        const bool can_be_for_it = question->calls.erase(call) > 0;
+        if (can_be_for_it && question->calls.empty()) end_question(*question);
+    }
+}
+
 void McpClient::close_question(const QuestionPtr& question) {
     std::lock_guard<std::mutex> lk(calls_mu_);
     end_question(*question);
@@ -965,6 +966,11 @@ void McpClient::handle_server_request(const std::string& id_json,
     {
         std::lock_guard<std::mutex> lk(calls_mu_);
         if (stopped_.load()) return;  // disconnect() has ended the others, and would wait for this one
+        if (for_call != 0) question->calls.insert(for_call);
+        for (const auto& [id, call] : calls_) {
+            const bool can_ask = call->method == "tools/call" || call->method == "resources/read" || call->method == "prompts/get";
+            if (for_call == 0 && can_ask && !call->done) question->calls.insert(id);
+        }
         questions_.push_back(question);
     }
     const bool started = answering_.start([this, question, sampling, params_json] {
@@ -1434,6 +1440,7 @@ Result<std::string> McpClient::rpc_request(const std::string& method,
                                                             : http_post_jsonrpc(request, call, should_cancel);
     std::lock_guard<std::mutex> lk(calls_mu_);
     calls_.erase(call->id);
+    end_questions_of(call->id);
     return answer;
 }
 

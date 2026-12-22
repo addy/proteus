@@ -261,6 +261,7 @@ private:
     struct Question {
         std::string id;        // as JSON
         int64_t for_call = 0;  // the call that it came for. Only the answer to a call over HTTP tells. 0 if nobody knows
+        std::set<int64_t> calls;  // one of these it is for: that one, or those that were open when it came
         std::atomic<bool> over{false};       // nobody waits for the answer any more
         std::atomic<bool> withdrawn{false};  // because the server said so. Then it gets none
     };
@@ -321,6 +322,7 @@ private:
     // From now on, the server doesn't wait for us any more, and its time runs again. Needs calls_mu_.
     void end_question(Question& question);
     void close_question(const QuestionPtr& question);
+    void end_questions_of(int64_t call);  // after the end of the call. Needs calls_mu_
     bool waits_for_us(int64_t call) const;  // whether we work on a question that may belong to this call. Needs calls_mu_
     void reply_to_server(const std::string& reply_json);
 
