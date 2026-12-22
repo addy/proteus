@@ -32,7 +32,7 @@ struct OAuthConfig {
     std::string callback_host = "127.0.0.1";  // "127.0.0.1" or "localhost"
     std::string redirect_uri;                 // optional explicit redirect_uri override
     std::map<std::string, std::string> extra_headers;  // e.g. X-Grafana-URL
-    const std::atomic<bool>* cancel_flag = nullptr;    // optional cancellation flag for TUI exit
+    std::function<bool()> should_cancel = nullptr;     // true once the user doesn't want to sign in any more
 };
 
 // The server a login is for. A login is used only at the address it was made for.
@@ -69,6 +69,8 @@ struct OAuthAccess {
 struct OAuthDiscovery {
     std::string resource_url;
     std::string auth_server_url;
+    std::string issuer;         // how the login server names itself
+    bool names_itself = false;  // in its answer to a login, too (RFC 9207)
     std::string authorization_endpoint;
     std::string token_endpoint;
     std::string registration_endpoint;
@@ -146,7 +148,8 @@ public:
         const std::string& mcp_endpoint_url,
         const std::string& www_authenticate_header,
         bool insecure_skip_verify = false,
-        const std::map<std::string, std::string>& extra_headers = {}) const;
+        const std::map<std::string, std::string>& extra_headers = {},
+        const std::function<bool()>& should_cancel = nullptr) const;
 
 private:
     Result<OAuthTokenSet> parse_token_response(const std::string& body,

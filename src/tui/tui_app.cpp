@@ -1429,7 +1429,7 @@ void TuiApp::start_mcp_auth_worker(std::string server_name) {
         if (ocfg.extra_headers.empty() && !cfg.headers.empty()) {
             ocfg.extra_headers = cfg.headers;
         }
-        ocfg.cancel_flag = &mcp_auth_cancel_;
+        ocfg.should_cancel = [this] { return mcp_auth_cancel_.load(); };
         auto auth_res = ctx_.mcp->oauth().authenticate(cfg.oauth_server(), "", ocfg);
         bool cancelled = mcp_auth_cancel_.load() || cancel_requested_.load();
 

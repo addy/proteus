@@ -1302,6 +1302,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
     if (ocfg.extra_headers.empty() && !cfg_.headers.empty()) {
         ocfg.extra_headers = cfg_.headers;
     }
+    ocfg.should_cancel = [&] { return !may_post() || (should_cancel && should_cancel()); };
     auto auth_res = oauth_->authenticate(cfg_.oauth_server(), www_auth, ocfg);
     if (!auth_res.ok()) {
         return Answer::Err("MCP OAuth failed for '" + cfg_.name + "': " +

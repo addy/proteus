@@ -291,19 +291,43 @@ static std::string basic_auth_header(const std::string& client_id,
     return "Basic " + base64_encode(reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
 }
 
-struct LoopbackServer {
-    int fd4 = -1;
-    int fd6 = -1;
+constexpr int kOauthRenewalMs = 30000;       // for the login server
+constexpr int kOauthOtherRenewalMs = 40000;  // for another running Proteus that renews the same login
+constexpr int kOauthLastMs = 5000;           // for the login server, when Proteus ends
+constexpr int kOauthLoginOver = 400;         // or another status from 400 to 499: the user has to sign in again
+constexpr size_t kOauthMostBody = 1024 * 1024;  // bytes of a login server's answer
+constexpr size_t kOauthMostError = 500;         // of them, in a message
+constexpr size_t kOauthMostAddress = 8000;
+constexpr size_t kOauthMostVisit = 64 * 1024;   // bytes of a request from the browser
+constexpr size_t kOauthMostVisitors = 32;       // connections at the same time. The oldest one has to go
+constexpr const char* kOauthCancelledText = "OAuth login cancelled";
+
+int64_t oauth_now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static std::string oauth_page(const char* status, const char* title, const char* text) {
+    const std::string html = std::string("<html><body style='font-family:sans-serif;padding:2rem'><h2>") + title + "</h2><p>" + text + "</p></body></html>";
+    return std::string("HTTP/1.1 ") + status + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + std::to_string(html.size()) +
+           "\r\nConnection: close\r\n\r\n" + html;
+}
+
+// Where the login server sends the browser back to.
+class LoopbackServer {
+public:
+    using Params = std::map<std::string, std::string>;
     int port = 0;
 
     ~LoopbackServer() {
-        if (fd4 >= 0) close(fd4);
-        if (fd6 >= 0) close(fd6);
+        for (const int fd : listeners_) close(fd);
+        for (const auto& visitor : visitors_) close(visitor.fd);
     }
 
     Status bind_listen(int requested_port, bool also_ipv6 = false) {
-        fd4 = socket(AF_INET, SOCK_STREAM, 0);
+        const int fd4 = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd4 < 0) return Status::Err("OAuth loopback socket() failed");
+        listeners_.push_back(fd4);
 
         int opt = 1;
         setsockopt(fd4, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -315,9 +339,7 @@ struct LoopbackServer {
         if (bind(fd4, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
             return Status::Err(std::string("OAuth loopback bind() failed: ") + std::strerror(errno));
         }
-        if (listen(fd4, 4) != 0) {
-            return Status::Err("OAuth loopback listen() failed");
-        }
+        if (!listen_on(fd4)) return Status::Err("OAuth loopback listen() failed");
         socklen_t alen = sizeof(addr);
         if (getsockname(fd4, reinterpret_cast<struct sockaddr*>(&addr), &alen) != 0) {
             return Status::Err("OAuth loopback getsockname() failed");
@@ -326,130 +348,104 @@ struct LoopbackServer {
 
         // Best-effort IPv6 loopback listener on the same port so http://localhost:<port>/callback
         // works even when the browser resolves localhost to ::1 on macOS/Linux.
-        if (also_ipv6) {
-            int s6 = socket(AF_INET6, SOCK_STREAM, 0);
-            if (s6 >= 0) {
-                int v6only = 1;
-                setsockopt(s6, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-                setsockopt(s6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-                struct sockaddr_in6 a6 {};
-                a6.sin6_family = AF_INET6;
-                a6.sin6_addr = in6addr_loopback;
-                a6.sin6_port = htons(static_cast<uint16_t>(port));
-                if (bind(s6, reinterpret_cast<struct sockaddr*>(&a6), sizeof(a6)) == 0 &&
-                    listen(s6, 4) == 0) {
-                    fd6 = s6;
-                } else {
-                    close(s6);
-                }
+        const int s6 = also_ipv6 ? socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
+        if (s6 >= 0) {
+            int v6only = 1;
+            setsockopt(s6, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            setsockopt(s6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+            struct sockaddr_in6 a6 {};
+            a6.sin6_family = AF_INET6;
+            a6.sin6_addr = in6addr_loopback;
+            a6.sin6_port = htons(static_cast<uint16_t>(port));
+            if (bind(s6, reinterpret_cast<struct sockaddr*>(&a6), sizeof(a6)) == 0 && listen_on(s6)) {
+                listeners_.push_back(s6);
+            } else {
+                close(s6);
             }
         }
         return Status::Ok();
     }
 
-    Result<std::map<std::string, std::string>> wait_callback(
-        int timeout_sec,
-        const std::atomic<bool>* cancel_flag = nullptr) {
-        int64_t deadline = unix_now_ms() + static_cast<int64_t>(timeout_sec) * 1000;
-        while (true) {
-            if (cancel_flag && cancel_flag->load()) {
-                return Result<std::map<std::string, std::string>>::Err("OAuth login cancelled");
-            }
-            int64_t rem = deadline - unix_now_ms();
-            if (rem <= 0) {
-                return Result<std::map<std::string, std::string>>::Err(
-                    "Timed out waiting for OAuth browser callback");
-            }
-            struct pollfd pfds[2]{};
-            nfds_t nfds = 0;
-            if (fd4 >= 0) {
-                pfds[nfds].fd = fd4;
-                pfds[nfds].events = POLLIN;
-                ++nfds;
-            }
-            if (fd6 >= 0) {
-                pfds[nfds].fd = fd6;
-                pfds[nfds].events = POLLIN;
-                ++nfds;
-            }
-            int rc = poll(pfds, nfds, static_cast<int>(rem > 50 ? 50 : rem));
-            if (rc <= 0) continue;
+    // Waits until the browser comes to this path, or to /callback, with this state. `read` makes the result out of the
+    // parameters. Browsers also open connections in reserve and ask for icons, and other programs can connect, too.
+    Result<std::string> wait_for_browser(const std::string& path, const std::string& state, int timeout_sec,
+                                         const std::function<bool()>& should_cancel,
+                                         const std::function<Result<std::string>(const Params&)>& read) {
+        const int64_t until = oauth_now_ms() + static_cast<int64_t>(timeout_sec) * 1000;
+        for (;;) {
+            if (should_cancel && should_cancel()) return Result<std::string>::Err(kOauthCancelledText);
+            const int64_t left = until - oauth_now_ms();
+            if (left <= 0) return Result<std::string>::Err("Timed out waiting for OAuth browser callback");
+            std::vector<struct pollfd> fds;
+            for (const auto& visitor : visitors_) fds.push_back({visitor.fd, POLLIN, 0});
+            for (const int fd : listeners_) fds.push_back({fd, POLLIN, 0});
+            if (poll(fds.data(), fds.size(), static_cast<int>(std::min<int64_t>(left, 50))) <= 0) continue;
 
-            int listen_fd = -1;
-            for (nfds_t i = 0; i < nfds; ++i) {
-                if (pfds[i].revents & POLLIN) {
-                    listen_fd = pfds[i].fd;
-                    break;
-                }
+            const size_t known = visitors_.size();
+            for (size_t i = 0; i < known; ++i) {
+                Visitor& visitor = visitors_[i];
+                if (fds[i].revents == 0 || !hear(visitor)) continue;
+                std::optional<Result<std::string>> result;
+                const std::string answer = answer_to(visitor.request, path, state, read, result);
+                (void)send(visitor.fd, answer.data(), answer.size(), 0);
+                if (result) return *result;
+                visitor.is_over = true;
             }
-            if (listen_fd < 0) continue;
-
-            int client = accept(listen_fd, nullptr, nullptr);
-            if (client < 0) continue;
-
-            char buf[8192]{};
-            ssize_t n = recv(client, buf, sizeof(buf) - 1, 0);
-            if (n <= 0) {
-                close(client);
-                continue;
+            for (size_t i = 0; i < listeners_.size(); ++i) {
+                const int fd = fds[known + i].revents & POLLIN ? accept4(listeners_[i], nullptr, nullptr, SOCK_CLOEXEC) : -1;
+                if (fd >= 0) visitors_.push_back({fd});
             }
-            std::string_view req(buf, static_cast<size_t>(n));
-            size_t line_end = req.find("\r\n");
-            std::string_view req_line =
-                (line_end == std::string_view::npos) ? req : req.substr(0, line_end);
-            size_t sp1 = req_line.find(' ');
-            size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos
-                                                         : req_line.find(' ', sp1 + 1);
-            std::string_view target =
-                (sp1 != std::string_view::npos && sp2 != std::string_view::npos)
-                    ? req_line.substr(sp1 + 1, sp2 - sp1 - 1)
-                    : "";
-
-            // Ignore favicon requests from browsers.
-            if (!target.starts_with("/callback")) {
-                const char* nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                (void)send(client, nf, std::strlen(nf), 0);
-                close(client);
-                continue;
+            if (visitors_.size() > kOauthMostVisitors) visitors_.front().is_over = true;
+            for (const auto& visitor : visitors_) {
+                if (visitor.is_over) close(visitor.fd);
             }
-
-            auto params = parse_query_params(target);
-            bool ok = params.count("code") > 0;
-            const char* html = ok
-                ? "<html><body style='font-family:sans-serif;padding:2rem'>"
-                  "<h2>Proteus authenticated</h2>"
-                  "<p>Authorization succeeded. You may close this browser tab and return to your terminal.</p>"
-                  "</body></html>"
-                : "<html><body style='font-family:sans-serif;padding:2rem'>"
-                  "<h2>Proteus authorization failed</h2>"
-                  "<p>Check your terminal for error details.</p>"
-                  "</body></html>";
-
-            char resp[1024];
-            int rlen = std::snprintf(
-                resp, sizeof(resp),
-                "HTTP/1.1 %s\r\nContent-Type: text/html; charset=utf-8\r\n"
-                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                ok ? "200 OK" : "400 Bad Request", std::strlen(html), html);
-            (void)send(client, resp, static_cast<size_t>(rlen), 0);
-            close(client);
-            return Result<std::map<std::string, std::string>>::Ok(std::move(params));
+            std::erase_if(visitors_, [](const Visitor& visitor) { return visitor.is_over; });
         }
     }
+
+private:
+    struct Visitor {
+        int fd = -1;
+        std::string request{};
+        bool is_over = false;
+    };
+
+    static bool listen_on(int fd) {
+        const int flags = fcntl(fd, F_GETFL, 0);
+        return listen(fd, 16) == 0 && flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    }
+
+    // Reads what there is. Returns whether that completes the request.
+    static bool hear(Visitor& visitor) {
+        char part[4096];
+        const ssize_t n = recv(visitor.fd, part, sizeof(part), 0);
+        if (n > 0) visitor.request.append(part, static_cast<size_t>(n));
+        visitor.is_over = visitor.request.size() > kOauthMostVisit || n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN);
+        return !visitor.is_over && visitor.request.find("\r\n\r\n") != std::string::npos;
+    }
+
+    static std::string answer_to(const std::string& request, const std::string& path, const std::string& state,
+                                 const std::function<Result<std::string>(const Params&)>& read,
+                                 std::optional<Result<std::string>>& result) {
+        const std::string_view line = std::string_view(request).substr(0, request.find("\r\n"));
+        const std::string_view target = line.starts_with("GET ") ? line.substr(4, line.find(' ', 4) - 4) : "";
+        std::string_view to = target.substr(0, target.find('?'));
+        while (to.size() > 1 && to.ends_with('/')) to.remove_suffix(1);
+        if (to.empty() || (to != path && to != "/callback")) {
+            return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        const Params params = parse_query_params(target);
+        if (const auto it = params.find("state"); it == params.end() || it->second != state) {
+            return oauth_page("400 Bad Request", "Proteus waits for another login", "Go on in the browser tab that it has opened last.");
+        }
+        result = read(params);
+        return result->ok() ? oauth_page("200 OK", "Proteus authenticated", "Authorization succeeded. You may close this browser tab and return to your terminal.")
+                            : oauth_page("400 Bad Request", "Proteus authorization failed", "Check your terminal for error details.");
+    }
+
+    std::vector<int> listeners_;
+    std::vector<Visitor> visitors_;
 };
-
-constexpr int kOauthRenewalMs = 30000;       // for the login server
-constexpr int kOauthOtherRenewalMs = 40000;  // for another running Proteus that renews the same login
-constexpr int kOauthLastMs = 5000;           // for the login server, when Proteus ends
-constexpr int kOauthLoginOver = 400;         // or another status from 400 to 499: the user has to sign in again
-constexpr size_t kOauthMostBody = 1024 * 1024;  // bytes of a login server's answer
-constexpr size_t kOauthMostError = 500;         // of them, in a message
-constexpr size_t kOauthMostAddress = 8000;
-
-int64_t oauth_now_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
 
 // Lets one running Proteus at a time renew a login. The system releases the lock if that one ends.
 class OAuthRenewalLock {
@@ -838,7 +834,9 @@ Result<OAuthDiscovery> OAuthManager::discover(
     const std::string& mcp_endpoint_url,
     const std::string& www_authenticate_header,
     bool insecure_skip_verify,
-    const std::map<std::string, std::string>& extra_headers) const {
+    const std::map<std::string, std::string>& extra_headers,
+    const std::function<bool()>& should_cancel) const {
+    const auto is_cancelled = [&] { return should_cancel && should_cancel(); };
     auto u_res = parse_url(mcp_endpoint_url);
     if (!u_res.ok()) return Result<OAuthDiscovery>::Err(u_res.error->message);
     std::string origin = origin_of(*u_res.value);
@@ -853,6 +851,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
         probe.method = "POST";
         probe.url = mcp_endpoint_url;
         probe.timeout_ms = 10000;
+        probe.should_cancel = should_cancel;
         probe.insecure_skip_verify = insecure_skip_verify;
         probe.headers.emplace_back("Content-Type", "application/json");
         probe.headers.emplace_back("Accept", "application/json, text/event-stream");
@@ -888,7 +887,9 @@ Result<OAuthDiscovery> OAuthManager::discover(
     }
 
     for (const auto& prm_url : prm_candidates) {
+        if (is_cancelled()) break;
         HttpRequest req;
+        req.should_cancel = should_cancel;
         req.most_body = kOauthMostBody;
         req.method = "GET";
         req.url = prm_url;
@@ -942,18 +943,21 @@ Result<OAuthDiscovery> OAuthManager::discover(
     std::string as_path = as_url_res.ok() ? path_only_of(*as_url_res.value) : "";
 
     std::vector<std::string> meta_urls;
+    const std::string at_the_origin = as_origin + "/.well-known/";
     if (!as_path.empty() && as_path != "/") {
-        push_unique(meta_urls, as_origin + "/.well-known/oauth-authorization-server" + as_path);
-        push_unique(meta_urls, as_origin + "/.well-known/openid-configuration" + as_path);
+        push_unique(meta_urls, at_the_origin + "oauth-authorization-server" + as_path);
+        push_unique(meta_urls, at_the_origin + "openid-configuration" + as_path);
         push_unique(meta_urls, disc.auth_server_url + "/.well-known/openid-configuration");
         push_unique(meta_urls, disc.auth_server_url + "/.well-known/oauth-authorization-server");
     }
-    push_unique(meta_urls, as_origin + "/.well-known/oauth-authorization-server");
-    push_unique(meta_urls, as_origin + "/.well-known/openid-configuration");
+    push_unique(meta_urls, at_the_origin + "oauth-authorization-server");
+    push_unique(meta_urls, at_the_origin + "openid-configuration");
     push_unique(meta_urls, chal.authorization_uri);
 
     for (const auto& murl : meta_urls) {
+        if (is_cancelled()) return Result<OAuthDiscovery>::Err(kOauthCancelledText);
         HttpRequest req;
+        req.should_cancel = should_cancel;
         req.most_body = kOauthMostBody;
         req.method = "GET";
         req.url = murl;
@@ -968,6 +972,11 @@ Result<OAuthDiscovery> OAuthManager::discover(
                 disc.authorization_endpoint = json_str(root, "authorization_endpoint");
                 disc.token_endpoint = json_str(root, "token_endpoint");
                 disc.registration_endpoint = json_str(root, "registration_endpoint");
+                // It can only speak for the address that we have asked, up to a slash at the end.
+                const bool for_the_origin = murl == at_the_origin + "oauth-authorization-server" || murl == at_the_origin + "openid-configuration";
+                const std::string asked = for_the_origin ? as_origin : disc.auth_server_url, said = json_str(root, "issuer");
+                disc.issuer = said == asked || said == asked + "/" ? said : asked;
+                disc.names_itself = json_bool(root, "authorization_response_iss_parameter_supported", false);
                 disc.client_id_metadata_document_supported =
                     json_bool(root, "client_id_metadata_document_supported", false);
                 disc.token_endpoint_auth_methods.clear();
@@ -1002,16 +1011,17 @@ Result<OAuthDiscovery> OAuthManager::discover(
         }
     }
 
-    return Result<OAuthDiscovery>::Err(
-        "Failed to discover OAuth 2.1 authorization_endpoint / token_endpoint from " +
-        disc.auth_server_url);
+    return Result<OAuthDiscovery>::Err(is_cancelled() ? kOauthCancelledText
+                                                      : "Failed to discover OAuth 2.1 authorization_endpoint / token_endpoint from " +
+                                                            disc.auth_server_url);
 }
 
 Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
                                                  const std::string& www_authenticate_header,
                                                  const OAuthConfig& cfg) const {
+    const auto is_cancelled = [&] { return cfg.should_cancel && cfg.should_cancel(); };
     auto disc_res = discover(server.url, www_authenticate_header, cfg.insecure_skip_verify,
-                             cfg.extra_headers);
+                             cfg.extra_headers, cfg.should_cancel);
     if (!disc_res.ok()) return Result<OAuthTokenSet>::Err(disc_res.error->message);
     const OAuthDiscovery& disc = *disc_res.value;
 
@@ -1055,6 +1065,8 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
             yyjson_mut_val* root = yyjson_mut_obj(doc);
             yyjson_mut_doc_set_root(doc, root);
             yyjson_mut_obj_add_str(doc, root, "client_name", "Proteus Agent");
+            // A program on the user's computer. Without this, some login servers only allow https in redirect_uris.
+            yyjson_mut_obj_add_str(doc, root, "application_type", "native");
             yyjson_mut_obj_add_str(doc, root, "token_endpoint_auth_method",
                                    token_auth_method.c_str());
 
@@ -1076,12 +1088,14 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
             dcr_req.method = "POST";
             dcr_req.url = disc.registration_endpoint;
             dcr_req.insecure_skip_verify = cfg.insecure_skip_verify;
+            dcr_req.should_cancel = cfg.should_cancel;
             dcr_req.headers.emplace_back("Content-Type", "application/json");
             dcr_req.headers.emplace_back("Accept", "application/json");
             dcr_req.body = serialize_mut(doc);
             yyjson_mut_doc_free(doc);
 
             auto dcr_resp = http_.request(dcr_req);
+            if (is_cancelled()) return Result<OAuthTokenSet>::Err(kOauthCancelledText);
             if (!dcr_resp.ok()) {
                 return Result<OAuthTokenSet>::Err("OAuth DCR failed: " + dcr_resp.error->message);
             }
@@ -1149,30 +1163,35 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
         launch_browser_url(auth_url);
     }
 
-    // Step 5: Receive callback code
-    auto cb = loopback.wait_callback(cfg.auth_timeout_sec, cfg.cancel_flag);
-    if (!cb.ok()) return Result<OAuthTokenSet>::Err(cb.error->message);
-    const auto& params = *cb.value;
-
-    if (auto it = params.find("error"); it != params.end()) {
-        std::string desc = params.count("error_description") ? params.at("error_description") : "";
-        return Result<OAuthTokenSet>::Err("OAuth authorization denied: " + mcp_line(it->second) +
-                                          (desc.empty() ? "" : (" (" + mcp_line(desc) + ")")));
-    }
-    auto st_it = params.find("state");
-    if (st_it == params.end() || st_it->second != state) {
-        return Result<OAuthTokenSet>::Err("OAuth state mismatch (possible CSRF)");
-    }
-    auto code_it = params.find("code");
-    if (code_it == params.end() || code_it->second.empty()) {
-        return Result<OAuthTokenSet>::Err("OAuth callback missing code");
-    }
+    // Step 5: The browser comes back with the code
+    const auto code_in = [&disc](const LoopbackServer::Params& answer) {
+        const auto field = [&](const char* name) {
+            const auto it = answer.find(name);
+            return it == answer.end() ? std::string() : it->second;
+        };
+        // First of all, whose answer it is (RFC 9207).
+        const std::string from = field("iss"), error = field("error"), description = field("error_description");
+        if (from.empty() && disc.names_itself) {
+            return Result<std::string>::Err("The login server didn't name itself in its answer, although it says that it does. The answer wasn't used");
+        }
+        if (!from.empty() && from != disc.issuer) {
+            return Result<std::string>::Err("The answer to the login came from " + mcp_line(from) + ", not from " + mcp_line(disc.issuer) + ". It wasn't used");
+        }
+        if (!error.empty()) {
+            return Result<std::string>::Err("OAuth authorization denied: " + mcp_line(error) + (description.empty() ? "" : " (" + mcp_line(description) + ")"));
+        }
+        const std::string code = field("code");
+        return code.empty() ? Result<std::string>::Err("OAuth callback missing code") : Result<std::string>::Ok(code);
+    };
+    const auto redirect = parse_url(redirect_uri);
+    const auto code = loopback.wait_for_browser(redirect.ok() ? path_only_of(*redirect.value) : "/callback", state, cfg.auth_timeout_sec, cfg.should_cancel, code_in);
+    if (!code.ok()) return Result<OAuthTokenSet>::Err(code.error->message);
 
     // Step 6: Exchange code + PKCE verifier for token
     bool use_basic = (token_auth_method == "client_secret_basic") &&
                      !client_id.empty() && !client_secret.empty();
     std::string form = "grant_type=authorization_code"
-                       "&code=" + url_encode(code_it->second) +
+                       "&code=" + url_encode(*code.value) +
                        "&redirect_uri=" + url_encode(redirect_uri) +
                        "&code_verifier=" + url_encode(verifier);
     if (!use_basic) {
@@ -1190,6 +1209,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
     tok_req.method = "POST";
     tok_req.url = disc.token_endpoint;
     tok_req.insecure_skip_verify = cfg.insecure_skip_verify;
+    tok_req.should_cancel = cfg.should_cancel;
     tok_req.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
     tok_req.headers.emplace_back("Accept", "application/json");
     if (use_basic) {
@@ -1199,6 +1219,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
     tok_req.send_once = true;  // the code is good for one request
 
     auto tok_resp = http_.request(tok_req);
+    if (!tok_resp.ok() && is_cancelled()) return Result<OAuthTokenSet>::Err(kOauthCancelledText);
     if (!tok_resp.ok()) {
         return Result<OAuthTokenSet>::Err("OAuth token exchange failed: " +
                                           tok_resp.error->message);
