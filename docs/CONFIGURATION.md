@@ -91,6 +91,8 @@ Your last choice ends when you change the default provider, model or effort in `
 
 If a provider needs a key and there is none, Proteus sends it nothing. The welcome screen shows the steps to a key, with the commands for your system and shell, and your prompt stays in the composer. Without the TUI, the steps are on stderr, and Proteus exits with `1`. If nobody has named a provider, all ways are there: `proteus auth copilot`, and the pages where Anthropic, Google and OpenAI make keys. Otherwise the steps are for the provider that you have named, and the ones that have a key come first, because switching is quicker.
 
+If you add the key to `config.json` or log in to Copilot from another terminal while Proteus runs, the next prompt uses it. A new environment variable needs a new start.
+
 Only the provider itself can tell if a key is missing at an address of your own (`base_url` or `--base-url`), and for Amazon Bedrock your AWS credentials can be in many places. So Proteus asks for nothing there.
 
 ## Proxies & Certificates

@@ -335,6 +335,7 @@ private:
     bool handle_dry_run_dock_event(const InputEvent& ev);
     bool handle_picker_dock_event(const InputEvent& ev);
     bool picker_shows(const PickerOption& option) const;  // whether it fits what was typed
+    std::vector<PickerOption> picker_matches() const;     // those that fit, names before the rest
     void open_history_picker();
     void search_history();
     bool handle_bg_tray_event(const InputEvent& ev);

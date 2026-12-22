@@ -513,12 +513,18 @@ void TuiApp::add_error(std::string text, std::string details) {
     items_.back().details = std::move(details);
 }
 
-// Finds out if the provider lacks a key. This reads files, so it isn't for every frame. The welcome screen shows the
-// steps to a key itself. Without it, they become a part of the conversation.
+// Finds out if the provider lacks a key. This reads files, so it isn't for every frame. A key that was missing may be in
+// config.json by now. The welcome screen shows the steps to one itself. Without it, they become a part of the
+// conversation.
 void TuiApp::check_key() {
     key_help_ = {};
     if (!ctx_.agent || ctx_.agent->config().key_source.kind != KeySource::Kind::Missing) return;
     const auto cfg = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
+    if (cfg.ok() && ctx_.agent->find_missing_key(*cfg.value)) {
+        const std::string name = ctx_.agent->config().provider_label();
+        add_notice(name + " is ready: " + key_note(name, provider_settings(*cfg.value, name), ctx_.agent->config().key_source));
+        return;
+    }
     key_help_ = key_help(ctx_.agent->config(), ctx_.choice, cfg.ok() ? *cfg.value : AppConfig{}, ctx_.store, this_key_place(true));
     if (!items_.empty()) push_key_help();
 }
@@ -2128,8 +2134,12 @@ void TuiApp::open_provider_picker() {
                 bool active = name == cur_prov;
                 if (active) picker_selected_ = static_cast<int>(picker_options_.size());
                 const ProviderConfig settings = provider_settings(*cfg.value, name);
-                // The key of this session can be from the command line.
-                const KeySource key = active ? ctx_.agent->config().key_source : find_key_source(name, settings, ctx_.store);
+                KeySource key = find_key_source(name, settings, ctx_.store);
+                if (active) {
+                    // The key of this session can be from the command line. If it has none, Enter takes a new one.
+                    const AgentConfig& now = ctx_.agent->config();
+                    if (now.key_source.kind != KeySource::Kind::Missing || now.base_url != settings.base_url) key = now.key_source;
+                }
                 picker_options_.push_back(PickerOption{
                     name, name, p.model.empty() ? p.base_url : p.model, active, "", 0, key_note(name, settings, key)});
             }
@@ -4101,6 +4111,18 @@ bool TuiApp::picker_shows(const PickerOption& option) const {
     return fuzzy_contains(option.label + " " + option.detail, picker_query_);
 }
 
+std::vector<TuiApp::PickerOption> TuiApp::picker_matches() const {
+    std::vector<PickerOption> matches;
+    for (const auto& option : picker_options_) {
+        if (picker_shows(option)) matches.push_back(option);
+    }
+    if (picker_kind_ == PickerKind::History) return matches;  // the newest ones come first
+    std::stable_sort(matches.begin(), matches.end(), [&](const PickerOption& a, const PickerOption& b) {
+        return suggestion_rank(a.label, picker_query_) < suggestion_rank(b.label, picker_query_);
+    });
+    return matches;
+}
+
 bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
     const bool pasted = ev.kind == InputEvent::Kind::Paste;
     if (ev.kind != InputEvent::Kind::Key && !pasted) return true;
@@ -4122,10 +4144,7 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
         return true;
     }
 
-    std::vector<PickerOption> filtered;
-    for (const auto& o : picker_options_) {
-        if (picker_shows(o)) filtered.push_back(o);
-    }
+    const std::vector<PickerOption> filtered = picker_matches();
 
     if (ev.key == KeyCode::Escape) {
         if (picker_kind_ == PickerKind::PermissionAction) {
@@ -4271,6 +4290,8 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
             const std::string chosen = filtered[static_cast<size_t>(idx)].id;
             if (kind == PickerKind::Model) {
                 execute_slash_command("/model " + chosen);
+            } else if (kind == PickerKind::Provider && filtered[static_cast<size_t>(idx)].active) {
+                check_key();  // nothing changes, but there may be a key by now
             } else if (kind == PickerKind::Provider) {
                 execute_slash_command("/provider " + chosen);
             } else if (kind == PickerKind::Effort) {
@@ -6258,10 +6279,7 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
         ++y;
     }
 
-    std::vector<PickerOption> filtered;
-    for (const auto& o : picker_options_) {
-        if (picker_shows(o)) filtered.push_back(o);
-    }
+    const std::vector<PickerOption> filtered = picker_matches();
     const bool history = picker_kind_ == PickerKind::History;
 
     int list_h = std::max(1, y_end - y - 1);
