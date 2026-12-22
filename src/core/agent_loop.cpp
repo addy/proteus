@@ -1498,6 +1498,19 @@ void AgentLoop::set_provider(const std::string& name, const ProviderConfig& sett
     limits_asked_for_.clear();
 }
 
+bool AgentLoop::find_missing_key(const AppConfig& cfg) {
+    if (cfg_.key_source.kind != KeySource::Kind::Missing) return false;
+    const std::string name = cfg_.provider_label();
+    const ProviderConfig settings = provider_settings(cfg, name);
+    const std::string key = find_api_key(name, settings);
+    const KeySource source = find_key_source(name, settings, store_);
+    const bool login = cfg_.auth_kind == ProviderAuthKind::GitHubCopilot;  // its token comes with the request
+    if (source.kind == KeySource::Kind::Missing || (key.empty() && !login) || settings.base_url != cfg_.base_url) return false;
+    cfg_.api_key = key;
+    cfg_.key_source = source;
+    return true;
+}
+
 // What its row in the database says about the session.
 SessionRecord AgentLoop::session_record() const {
     SessionRecord rec;

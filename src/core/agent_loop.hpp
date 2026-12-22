@@ -239,6 +239,9 @@ public:
     void set_model(std::string model);
     void set_reasoning_effort(std::string effort);
     void set_provider(const std::string& name, const ProviderConfig& settings);
+    // If the provider lacks a key, looks for one in `cfg` and in the logins again, and says whether it is there now. Only
+    // the key changes, and it has to belong to the address that this session uses.
+    bool find_missing_key(const AppConfig& cfg);
     // Saves provider, model and effort for when the session is resumed. Every prompt does that too.
     void save_settings();
 

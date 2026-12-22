@@ -1297,4 +1297,108 @@ TEST(provider_list_says_which_ones_have_a_key) {
     CHECK_CASE(row("copilot").starts_with("copilot  logged in · "), row("copilot"));
 }
 
+TEST(provider_list_puts_names_before_models) {
+    const NoKeys none;
+    Setup setup(R"({"providers":{"zeta":{"base_url":"http://127.0.0.1:9/v1","model":"gemini-like"}}})");
+    AgentRig rig("proteus_provider_order", "");
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &setup.store;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+    using proteus::tui::KeyCode;
+    // The names in the list, from top to bottom
+    const auto rows_for = [&](const std::string& typed) {
+        screen.send("/provider");
+        for (const char c : typed) screen.press(KeyCode::Char, std::string(1, c));
+        const std::string shown = screen.text();
+        std::string names;
+        for (size_t at = shown.find('\n', shown.find("Select Provider")) + 1; shown.find("navigate", at) != std::string::npos; at = shown.find('\n', at) + 1) {
+            const std::string line = shown.substr(at, shown.find('\n', at) - at);
+            if (contains(line, "navigate")) break;
+            const size_t name = line.find_first_not_of(" \xe2\x9d\xaf\x97\x8f");  // the marks in front: ❯ and ●
+            names += line.substr(name, line.find(' ', name) - name) + " ";
+        }
+        return names;
+    };
+
+    // The model of bedrock-mantle is called openai.gpt-…
+    EXPECT_EQ(rows_for("openai"), "openai bedrock-mantle ");
+    screen.press(KeyCode::Enter);
+    EXPECT_EQ(agent->config().provider_label(), "openai");
+    EXPECT_EQ(rows_for("gemini"), "gemini zeta ");
+    screen.press(KeyCode::Escape);
+    EXPECT_EQ(rows_for(""), "anthropic bedrock-mantle copilot gemini openai zeta ");
+}
+
+TEST(enter_on_the_active_provider_changes_nothing) {
+    const NoKeys none;
+    Setup setup;
+    const proteus::AppConfig cfg = *setup.overlay.load_config().value;
+    for (const char* key : {"SECRET-flag", ""}) {
+        // As with --model my-model --header "X-Mine: 1", and maybe --api-key
+        AgentRig rig("proteus_provider_enter", "");
+        ModelFlags flags;
+        flags.settings.api_key = key;
+        flags.settings.model = "my-model";
+        flags.settings.headers = {{"X-Mine", "1"}};
+        proteus::use_provider(rig.cfg, "openai", proteus::provider_settings(cfg, "openai", flags.settings), &setup.store);
+        auto agent = rig.agent();
+        proteus::tui::TuiContext ctx;
+        ctx.agent = agent.get();
+        ctx.overlay = &setup.overlay;
+        ctx.store = &setup.store;
+        ctx.permissions = &rig.perms;
+        Screen screen(ctx);
+        const auto choose_the_active_one = [&] {
+            screen.send("/provider");
+            CHECK_CASE(contains(screen.text(), "❯ ● openai  "), screen.text());
+            screen.press(proteus::tui::KeyCode::Enter);
+            const std::string shown = screen.text();
+            CHECK_CASE(!contains(shown, "Select Provider") && !contains(shown, "SECRET"), shown);
+            CHECK_CASE(agent->config().model == "my-model" && agent->config().extra_headers == flags.settings.headers, agent->config().model);
+            EXPECT_EQ(screen.notices("Switched provider"), 0u);
+            EXPECT_TRUE(proteus::last_choice(setup.store, setup.overlay).provider.empty());
+        };
+        choose_the_active_one();
+        EXPECT_EQ(agent->config().api_key, key);
+        if (*key) continue;
+
+        // The user may add the missing key while Proteus runs. It counts only for the address that it was saved for.
+        const auto save = [&](const std::string& entry) { write_file_str(setup.root + "/user/config.json", R"({"providers":{"openai":{)" + entry + "}}}"); };
+        save(R"("api_key":"SECRET-other","base_url":"https://other.example/v1")");
+        choose_the_active_one();
+        CHECK_CASE(agent->config().api_key.empty() && agent->config().key_source.kind == KeyKind::Missing, "the key of another address");
+        save(R"("api_key":"SECRET-new","model":"another-model")");
+        choose_the_active_one();
+        EXPECT_EQ(agent->config().api_key, "SECRET-new");
+        EXPECT_EQ(screen.notices("openai is ready: key from config.json"), 1u);
+        CHECK_CASE(!contains(screen.text(), "OPENAI_API_KEY"), "the steps to a key are no longer needed: " + screen.text());
+    }
+}
+
+TEST(a_new_key_is_found_when_a_prompt_is_sent) {
+    const NoKeys none;
+    const WithEnv nowhere("HTTPS_PROXY", "http://127.0.0.1:9");
+    Setup setup;
+    const proteus::AppConfig cfg = *setup.overlay.load_config().value;
+    AgentRig rig("proteus_new_key", "");
+    proteus::use_provider(rig.cfg, "openai", proteus::provider_settings(cfg, "openai"), &setup.store);
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &setup.store;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+    screen.send("THE PROMPT");
+    EXPECT_EQ(screen.app.composer_text(), "THE PROMPT");
+    write_file_str(setup.root + "/user/config.json", R"({"providers":{"openai":{"api_key":"SECRET"}}})");
+    screen.press(proteus::tui::KeyCode::Enter);
+    CHECK_CASE(screen.app.composer_text().empty() && agent->config().api_key == "SECRET", screen.text());
+    EXPECT_TRUE(screen.wait_until([&] { return screen.notices("The proxy 127.0.0.1:9") == 1; }));
+}
+
 }  // namespace
