@@ -3395,6 +3395,7 @@ TEST(serve_mcp_only_offers_tools_that_can_work) {
         std::vector<std::string> only = {};
         bool locked = false;    // the rules come from a policy
         bool approved = false;  // the user has allowed edits once, for a while
+        bool yolo_locked = false;
     };
     const std::vector<Case> cases = {
         {"by default", ApprovalMode::Auto, looks + scripts, left_out},
@@ -3409,6 +3410,8 @@ TEST(serve_mcp_only_offers_tools_that_can_work) {
         {"a rule against some calls", ApprovalMode::Yolo, looks + scripts + changes, "", {{PermissionEffect::Deny, "edit", "**/notes/**", "config"}}},
         {"a rule against a tool", ApprovalMode::Yolo, looks + scripts + "write edit ", "", {{PermissionEffect::Deny, "web_fetch", "", "config"}}},
         {"a policy that wants questions", ApprovalMode::Yolo, looks + scripts + "write web_fetch ", "", {{PermissionEffect::Ask, "edit", "", ""}}, false, {}, true},
+        {"rules that --yolo doesn't change", ApprovalMode::Auto, looks + scripts, "write", {{PermissionEffect::Deny, "web_fetch", "", ""}, {PermissionEffect::Ask, "edit", "", ""}}, false, {}, true},
+        {"a policy without --yolo", ApprovalMode::Auto, looks + scripts, left_out, {}, false, {}, false, false, true},
     };
     const auto sorted = [](const std::string& names) {
         std::istringstream words(names);
@@ -3426,6 +3429,7 @@ TEST(serve_mcp_only_offers_tools_that_can_work) {
         rig.perms.set_ask_callback(nullptr);
         for (const auto& rule : c.rules) c.locked ? rig.perms.add_locked_rule(rule) : rig.perms.add_rule(rule);
         proteus::apply_mcp_server_baseline_rules(rig.perms, rig.ws, c.mode);
+        rig.perms.set_policy_locked(c.yolo_locked, c.yolo_locked, false);
         proteus::McpServerOptions options;
         options.workspace_dir = rig.ws;
         options.enable_shell = c.shell;
@@ -3441,7 +3445,8 @@ TEST(serve_mcp_only_offers_tools_that_can_work) {
         yyjson_doc_free(doc);
         CHECK_CASE(sorted(offered) == sorted(c.offered), std::string(c.what) + ": " + offered);
         const std::string notice = server.start_notice();
-        CHECK_CASE(notice == (c.missing.empty() ? "" : "Not offered: " + c.missing + ". They need approval, and there is nobody to ask. --yolo allows them."), std::string(c.what) + ": " + notice);
+        const std::string why = std::string(". They need approval, and there is nobody to ask.") + (c.yolo_locked ? "" : " --yolo allows them.");
+        CHECK_CASE(notice == (c.missing.empty() ? "" : "Not offered: " + c.missing + why), std::string(c.what) + ": " + notice);
 
         // What isn't offered isn't declared for scripts either, and calls still say why they are refused.
         if (!has(c.offered, "tool_search") || has(c.offered, "edit")) continue;
