@@ -1320,7 +1320,7 @@ Status TerminalSession::enter(std::string_view title) {
             saved_nt_out_mode_ = out_mode;
             nt_console_active_ = true;
             last_nt_mouse_buttons_ = 0;
-            pending_utf16_high_ = 0;
+            key_text_.reset();
             uint32_t raw_in = (kNtEnableVirtualTerminalInput | kNtEnableMouseInput |
                                kNtEnableWindowInput | kNtEnableExtendedFlags);
             SetConsoleMode(hin, raw_in);
@@ -1369,7 +1369,7 @@ void TerminalSession::leave() {
         SetConsoleMode(hin, saved_nt_in_mode_);
         SetConsoleMode(hout, saved_nt_out_mode_);
         nt_console_active_ = false;
-        pending_utf16_high_ = 0;
+        key_text_.reset();
         last_nt_mouse_buttons_ = 0;
     }
 #endif
@@ -1453,13 +1453,9 @@ void TerminalSession::probe_capabilities(int timeout_ms) {
                 uint32_t want = (avail > 64) ? 64 : avail;
                 if (ReadConsoleInput(hin, recs, want, &got)) {
                     for (uint32_t i = 0; i < got; ++i) {
-                        if (recs[i].EventType == kNtKeyEvent &&
-                            recs[i].Event.KeyEvent.bKeyDown) {
-                            uint16_t ch = recs[i].Event.KeyEvent.uChar.UnicodeChar;
-                            if (ch > 0 && ch < 128) {
-                                resp.push_back(static_cast<char>(ch));
-                            }
-                        }
+                        if (recs[i].EventType != kNtKeyEvent) continue;
+                        const auto& key = recs[i].Event.KeyEvent;
+                        key_text_.add(key.bKeyDown, key.wVirtualKeyCode, key.uChar.UnicodeChar, resp);
                     }
                     if (has_da1_reply(resp)) break;
                 } else {
@@ -1506,6 +1502,21 @@ void TerminalSession::probe_capabilities(int timeout_ms) {
     }
 }
 
+void WindowsKeyText::add(bool down, uint16_t virtual_key, uint16_t utf16, std::string& utf8) {
+    constexpr uint16_t kAltKey = 0x12;
+    if (utf16 == 0 || (!down && virtual_key != kAltKey)) return;
+    if (utf16 >= 0xD800 && utf16 <= 0xDBFF) {
+        high_ = utf16;
+        return;
+    }
+    uint32_t cp = utf16;
+    if (utf16 >= 0xDC00 && utf16 <= 0xDFFF && high_ != 0) {
+        cp = 0x10000u + ((static_cast<uint32_t>(high_ - 0xD800u) << 10) | static_cast<uint32_t>(utf16 - 0xDC00u));
+    }
+    high_ = 0;
+    encode_cp_utf8(cp, utf8);
+}
+
 void TerminalSession::write_all(std::string_view data) const {
     const char* p = data.data();
     size_t left = data.size();
@@ -1534,7 +1545,7 @@ void TerminalSession::discard_input() {
     buffered_events_.clear();
     parser_ = InputParser{};
     pending_escape_since_ms_ = 0;
-    pending_utf16_high_ = 0;
+    key_text_.reset();
 #ifdef __COSMOPOLITAN__
     if (IsWindows()) {
         (void)FlushConsoleInputBuffer(GetStdHandle(kNtStdInputHandle));
@@ -1610,23 +1621,9 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
                 if (ReadConsoleInput(hin, recs, want, &got)) {
                     for (uint32_t i = 0; i < got; ++i) {
                         const auto& rec = recs[i];
-                        if (rec.EventType == kNtKeyEvent && rec.Event.KeyEvent.bKeyDown) {
-                            uint16_t u = rec.Event.KeyEvent.uChar.UnicodeChar;
-                            if (u == 0) continue;
-                            if (u >= 0xD800 && u <= 0xDBFF) {
-                                pending_utf16_high_ = u;
-                                continue;
-                            }
-                            uint32_t cp = u;
-                            if (u >= 0xDC00 && u <= 0xDFFF && pending_utf16_high_ != 0) {
-                                cp = 0x10000u +
-                                     ((static_cast<uint32_t>(pending_utf16_high_ - 0xD800u) << 10) |
-                                      static_cast<uint32_t>(u - 0xDC00u));
-                                pending_utf16_high_ = 0;
-                            } else {
-                                pending_utf16_high_ = 0;
-                            }
-                            encode_cp_utf8(cp, raw_utf8);
+                        if (rec.EventType == kNtKeyEvent) {
+                            const auto& key = rec.Event.KeyEvent;
+                            key_text_.add(key.bKeyDown, key.wVirtualKeyCode, key.uChar.UnicodeChar, raw_utf8);
                         } else if (rec.EventType == kNtWindowBufferSizeEvent) {
                             InputEvent rev;
                             rev.kind = InputEvent::Kind::Resize;

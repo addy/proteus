@@ -292,6 +292,17 @@ std::string kitty_encode_place(uint32_t image_id, uint32_t placement_id,
 std::string kitty_encode_delete(uint32_t image_id, uint32_t placement_id = 0,
                                 bool free_data = false);
 
+// The text in the key events of a Windows console. A character that isn't on the keyboard layout, such as a
+// dash, a curly quote or an emoji, arrives when Alt goes up, as if its number had been typed on the number pad.
+class WindowsKeyText {
+public:
+    void add(bool down, uint16_t virtual_key, uint16_t utf16, std::string& utf8);
+    void reset() { high_ = 0; }
+
+private:
+    uint16_t high_ = 0;  // the first half of a character that takes two events
+};
+
 // RAII alternate-screen TTY session with raw mode, SIGWINCH, and wakeable poll loop.
 class TerminalSession {
 public:
@@ -332,7 +343,7 @@ private:
     uint32_t saved_nt_in_mode_ = 0;
     uint32_t saved_nt_out_mode_ = 0;
     uint32_t last_nt_mouse_buttons_ = 0;
-    uint16_t pending_utf16_high_ = 0;
+    WindowsKeyText key_text_;
     int wake_fds_[2] = {-1, -1};
     int64_t pending_escape_since_ms_ = 0;
     InputParser parser_;
