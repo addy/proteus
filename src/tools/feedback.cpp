@@ -601,7 +601,7 @@ std::string fold_tool_output_text(std::string_view body, std::string_view header
 int64_t estimate_messages_tokens(const std::vector<Message>& messages) {
     int64_t est_bytes = 0;
     for (const auto& m : messages) {
-        est_bytes += static_cast<int64_t>(m.text.size() + m.thinking.size());
+        est_bytes += static_cast<int64_t>(m.text.size() + m.thinking.size() + m.notes.size());
         for (const auto& tc : m.tool_calls) est_bytes += static_cast<int64_t>(tc.args_json.size());
         for (const auto& tr : m.tool_results) est_bytes += static_cast<int64_t>(tr.content.size());
         est_bytes += static_cast<int64_t>(m.images.size()) * 4000;  // ~1k tokens/image estimate

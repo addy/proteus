@@ -579,6 +579,12 @@ static std::vector<ProvReplyBlock> prov_reply_blocks(const Message& m, ProviderK
     return out;
 }
 
+// A prompt with what Proteus adds to it. The prompt itself comes last.
+static std::string prov_prompt_text(const Message& m) {
+    const std::string text = m.text.empty() && !m.images.empty() ? "See attached image(s)." : m.text;
+    return m.notes.empty() ? text : m.notes + "\n\n" + text;
+}
+
 static bool prov_is_blank(std::string_view text) { return text.find_first_not_of(" \t\r\n") == std::string_view::npos; }
 
 static yyjson_mut_val* make_ephemeral_cache_control(yyjson_mut_doc* doc) {
@@ -741,6 +747,11 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_arr_append(tools, to);
                 }
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
+                if (req.no_tools) {
+                    yyjson_mut_val* choice = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, choice, "type", "none");
+                    yyjson_mut_obj_add_val(doc, root, "tool_choice", choice);
+                }
             }
 
             // Every message keeps its form for good: a list of blocks, whether it is the last one or not. Claude
@@ -770,6 +781,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         yyjson_mut_obj_add_str(doc, src, "data", img.base64_data.c_str());
                         yyjson_mut_obj_add_val(doc, add_block("image"), "source", src);
                     }
+                    if (!m.notes.empty()) yyjson_mut_obj_add_str(doc, add_block("text"), "text", m.notes.c_str());
                     const bool only_images = m.text.empty() && !m.images.empty();
                     last = add_block("text");
                     yyjson_mut_obj_add_str(doc, last, "text", only_images ? "See attached image(s)." : m.text.c_str());
@@ -783,6 +795,8 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                                           : m.reasoning_model == req.model && m.parts_provider == req.provider_name);
                     for (const auto& part : prov_reply_blocks(m, req.provider)) {
                         yyjson_mut_val* b = nullptr;
+                        const bool thinking = part.kind == ReplyPart::Kind::Thinking || part.kind == ReplyPart::Kind::Hidden;
+                        if (thinking && m.thinking_out) continue;
                         if (part.kind == ReplyPart::Kind::Text) {
                             if (own ? part.words.empty() : prov_is_blank(part.words)) continue;
                             b = last = add_block("text");
@@ -857,6 +871,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_arr_append(tools, to);
                 }
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
+                if (req.no_tools) yyjson_mut_obj_add_str(doc, root, "tool_choice", "none");
             }
 
             yyjson_mut_val* msgs = yyjson_mut_arr(doc);
@@ -893,13 +908,11 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         }
                         yyjson_mut_val* tp = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, tp, "type", "text");
-                        yyjson_mut_obj_add_str(
-                            doc, tp, "text",
-                            m.text.empty() ? "See attached image(s)." : m.text.c_str());
+                        yyjson_mut_obj_add_strcpy(doc, tp, "text", prov_prompt_text(m).c_str());
                         yyjson_mut_arr_append(parts, tp);
                         yyjson_mut_obj_add_val(doc, obj, "content", parts);
                     } else if (!m.text.empty() || m.tool_calls.empty()) {
-                        yyjson_mut_obj_add_str(doc, obj, "content", m.text.c_str());
+                        yyjson_mut_obj_add_strcpy(doc, obj, "content", prov_prompt_text(m).c_str());
                     } else {
                         yyjson_mut_obj_add_null(doc, obj, "content");
                     }
@@ -994,6 +1007,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_arr_append(tools, to);
                 }
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
+                if (req.no_tools) yyjson_mut_obj_add_str(doc, root, "tool_choice", "none");
             }
 
             yyjson_mut_val* input = yyjson_mut_arr(doc);
@@ -1052,16 +1066,14 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         }
                         yyjson_mut_val* tp = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, tp, "type", "input_text");
-                        yyjson_mut_obj_add_str(
-                            doc, tp, "text",
-                            m.text.empty() ? "See attached image(s)." : m.text.c_str());
+                        yyjson_mut_obj_add_strcpy(doc, tp, "text", prov_prompt_text(m).c_str());
                         yyjson_mut_arr_append(content, tp);
                         yyjson_mut_obj_add_val(doc, obj, "content", content);
                         yyjson_mut_arr_append(input, obj);
                     } else {
                         yyjson_mut_val* obj = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, obj, "role", "user");
-                        yyjson_mut_obj_add_str(doc, obj, "content", m.text.c_str());
+                        yyjson_mut_obj_add_strcpy(doc, obj, "content", prov_prompt_text(m).c_str());
                         yyjson_mut_arr_append(input, obj);
                     }
                 }
@@ -1109,10 +1121,10 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 yyjson_mut_arr_append(tools, wrap);
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
 
-                if (modern_gemini && !req.gemini_compat_mode) {
+                if (req.no_tools || (modern_gemini && !req.gemini_compat_mode)) {
                     yyjson_mut_val* tcfg = yyjson_mut_obj(doc);
                     yyjson_mut_val* fcc = yyjson_mut_obj(doc);
-                    yyjson_mut_obj_add_str(doc, fcc, "mode", "VALIDATED");
+                    yyjson_mut_obj_add_str(doc, fcc, "mode", req.no_tools ? "NONE" : "VALIDATED");
                     yyjson_mut_obj_add_val(doc, tcfg, "functionCallingConfig", fcc);
                     yyjson_mut_obj_add_val(doc, root, "toolConfig", tcfg);
                 }
@@ -1188,8 +1200,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     }
                     if (m.role == Role::User) {
                         yyjson_mut_val* p = yyjson_mut_obj(doc);
-                        const bool only_images = m.text.empty() && !m.images.empty();
-                        yyjson_mut_obj_add_str(doc, p, "text", only_images ? "See attached image(s)." : m.text.c_str());
+                        yyjson_mut_obj_add_strcpy(doc, p, "text", prov_prompt_text(m).c_str());
                         yyjson_mut_arr_append(parts, p);
                         continue;
                     }

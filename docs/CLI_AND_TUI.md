@@ -82,7 +82,7 @@
 | `--hooks-config <path>` | Load an explicit `hooks.json` file (repeatable) |
 | `--trust-project` | Use the project's `.proteus/` folder for this run, whatever you answered before. Saves nothing |
 | `--disable-tool <name>` | Disable a built-in tool such as `subagent` (repeatable) |
-| `--no-tools` / `--no-mcp` | Disable all tools or skip MCP connections |
+| `--no-tools` / `--no-mcp` | Disable all tools or skip MCP connections. A resumed session keeps its list of tools, but none of them runs |
 | `--no-feedback` | Disable post-edit syntax checks, read ledger & folding (overwrite guard stays on) |
 | `--no-instructions` | Disable `AGENTS.md` / `CLAUDE.md` discovery |
 | `--ca-bundle <path>` | Override CA bundle (default: `/zip/certs/cacert.pem`) |

@@ -167,6 +167,8 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - `messages` — `id`, `session_id`, `parent_msg_id`, `role`, `content_json`, `tokens_in`, `tokens_out`, `created_at`. The results of one reply's tool calls share a row, which is updated as the tools finish. `repair_history()` runs after loading and before each request: it gives each unanswered tool call an error result and leaves out results without a call and empty replies. It changes only the history in memory and always gives the same output for the same rows, so prompt caches stay valid.
 - `tool_audit` — `id`, `session_id`, `parent_call_id`, `tool_name`, `args_json`, `decision`, `duration_ms`, `result_summary`, `created_at`
 - `session_kv` — `session_id`, `key`, `value_json` (backs Code Mode `session.state`)
+- `session_prefix` — `session_id`, `system_prompt_id`, `tools_id`, `state_json`, `updated_at`: what every request of the session [begins with](#45-the-conversation). Scripts can't reach it, unlike `session_kv`.
+- `prefix_texts` — `id` (SHA-256), `text`: the system prompts and lists of tools, each stored once. The stored prompts leave out the session tag, so that sessions can share them.
 - `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer.
 - `permission_rules` — `scope` (`project:<path>`; `global` for rules from 0.7.1 or earlier, which no longer apply), `effect`, `tool_pattern`, `target_pattern`
 - `told_once` — `key`: messages that are shown only once
@@ -176,6 +178,9 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 Claude signs its thinking together with everything before it, and refuses a request in which any of that has changed. OpenAI drops the reasoning behind a change, and every provider caches only an unchanged beginning. So what was sent once stays as it was.
 
 - **Replies go back as they came.** A `Message` has a reply's text, thinking and tool calls, for the TUI, for hooks and for other providers. Its `parts` say how the provider had divided it: the blocks in their order, how much of the text or thinking each one covers, and the fields that only this provider understands, such as signatures, encrypted thinking, or OpenAI's `phase`. The API that a reply came through gets these blocks back. Any other API gets the text and the calls, and the first one gets its own blocks again when the user switches back. In `content_json`, `parts` is a key of its own that Proteus 0.7 ignores, and no text is stored twice.
+- **The beginning is frozen.** The first request decides the system prompt, the list of tools and the session tag (the nonce of harness notes), and `session_prefix` keeps them for the next start. Only the paragraph that Gemini gets is added later, because the provider can change.
+- **Changes are told at the end.** At each prompt and after each round of tools, `tell_changes()` compares the instruction files, MCP servers, tools and settings with what the model was last told. The differences go into `Message::notes` of the prompt, which the TUI doesn't show, or into the last tool result. A tool that came later isn't in the list, so the model calls it through `code_exec`. A tool that this run may not use stays in the list, and a call to it gets an error.
+- **A new beginning** is needed after a compaction, for a session that has none stored, and for one that got new tools but has no `code_exec` to reach them with. Claude's earlier thinking doesn't fit it, so `freeze_prefix()` leaves that out from then on (`Message::thinking_out`, saved in `state_json`).
 
 ---
 

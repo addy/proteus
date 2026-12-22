@@ -160,6 +160,7 @@ struct AgentRig {
     proteus::BackgroundTracker tracker;
     proteus::HookEngine hooks;
     proteus::OverlayFS overlay{"", "", ""};
+    proteus::McpManager* mcp = nullptr;
     proteus::AgentConfig cfg;
 
     explicit AgentRig(const std::string& name, const std::string& base_url) {
@@ -177,7 +178,7 @@ struct AgentRig {
     }
     std::unique_ptr<proteus::AgentLoop> agent(const std::string& resume_id = "") {
         auto a = std::make_unique<proteus::AgentLoop>(cfg, &http, &overlay, &store, &perms, &tasks,
-                                                      nullptr, &hooks, &tracker);
+                                                      mcp, &hooks, &tracker);
         (void)a->init_session(resume_id);
         return a;
     }

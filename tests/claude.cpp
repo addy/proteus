@@ -547,6 +547,21 @@ void use_api(AgentRig& rig, ApiKind kind) {
                                                        : "mock";
 }
 
+// Another Proteus with a copy of the database, as if this one were killed at this moment. A copy, because on Windows
+// two connections to one database in the same process can lock each other out for good.
+std::unique_ptr<AgentRig> after_a_kill(const AgentRig& rig, const std::string& url) {
+    auto next = std::make_unique<AgentRig>("proteus_after_kill", url);
+    next->store.close();
+    for (const char* suffix : {"-journal", "", "-wal", "-shm"}) (void)unlink((next->ws + "/state.db" + suffix).c_str());
+    for (const char* suffix : {"-journal", "", "-wal"}) {
+        const std::string from = rig.ws + "/state.db" + suffix;
+        if (file_exists(from)) write_file_str(next->ws + "/state.db" + suffix, read_file_str(from));
+    }
+    (void)next->store.open(next->ws + "/state.db");
+    next->cfg = rig.cfg;
+    return next;
+}
+
 // Points an agent at another provider, as /provider does.
 void change_provider(proteus::AgentLoop& agent, ApiKind kind, const std::string& url) {
     AgentRig rig("proteus_names", url);
@@ -624,6 +639,124 @@ TEST(a_session_can_change_its_model_in_every_direction) {
             }
         }
     }
+}
+
+TEST(what_changes_during_a_session_is_told_at_its_end) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            {think("Rhymes."), say("One.")},
+            {think("Again."), say("Two.")},
+            {think("Prose."), say("Three.")},
+            {think("New tools."), call("c1", "code_exec", R"JSON({"code":"return await tools['mcp__late__echo']({msg:'hi there'})"})JSON")},
+            {say("Four.")},
+            {think("Gone."), say("Five.")},
+            {say("Six.")},
+        });
+        AgentRig rig("proteus_told", server.url());
+        use_api(rig, kind);
+        const std::string instructions = rig.ws + "/AGENTS.md";
+        write_file_str(instructions, "Always answer in rhymes.");
+        proteus::McpManager mcp(&rig.http, nullptr, &rig.perms);
+        rig.mcp = &mcp;
+        auto agent = rig.agent();
+        auto ask = [&](const std::string& prompt) {
+            const auto res = agent->run_turn(prompt, {});
+            CHECK_CASE(res.ok(), api + prompt + " " + (res.ok() ? "" : res.error->message));
+            const auto log = server.log();
+            return log.empty() ? Exchange{} : log.back();
+        };
+        CHECK_CASE(has(ask("One?").request.system, "answer in rhymes"), api + "the instructions are in the system prompt");
+        CHECK_CASE(!has(ask("Two?").body, "proteus-update"), api + "nothing has changed yet");
+
+        write_file_str(instructions, "Always answer in prose.");
+        const Exchange edited = ask("Three?");
+        CHECK_CASE(has(edited.request.items.back(), "answer in prose") && has(edited.request.items.back(), "Three?"),
+                   api + "the new instructions come with the next prompt");
+        CHECK_CASE(agent->messages()[4].text == "Three?", api + "the user's prompt is still their own");
+
+        proteus::McpServerConfig late = mock_mcp_server_config();
+        late.name = "late";
+        late.expose = "direct";
+        mcp.add_server_config(late);
+        EXPECT_TRUE(mcp.connect_server("late").ok());
+        const Exchange called = ask("Four?");
+        CHECK_CASE(has(called.body, "mcp__late__echo") && !has(called.request.tools, "mcp__late__echo"), api + "a late server is announced");
+        CHECK_CASE(has(called.request.items.back(), "echo:hi there"), api + "its tools can be called: " + called.request.items.back());
+
+        const auto next = after_a_kill(rig, server.url());
+        (void)unlink(instructions.c_str());
+        agent = next->agent(agent->session_id());
+        const Exchange resumed = ask("Five?");
+        CHECK_CASE(has(resumed.request.items.back(), "no longer apply") && has(resumed.request.items.back(), "No longer available"),
+                   api + "what is gone after a restart: " + resumed.request.items.back());
+        CHECK_CASE(!has(ask("Six?").request.items.back(), "proteus-update"), api + "each change is told once");
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
+}
+
+TEST(a_run_without_tools_leaves_the_list_of_tools_alone) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        const std::string write_x = R"({"path":"x.txt","content":"x"})";
+        StrictServer server(kind, {
+            {think("Easy."), say("One.")},
+            {think("I need a file."), call("c1", "write", write_x)},
+            {say("Two.")},
+            {call("c2", "write", write_x)},
+            {say("Three.")},
+        });
+        AgentRig rig("proteus_no_tools", server.url());
+        use_api(rig, kind);
+        const std::string session = [&]() {
+            auto agent = rig.agent();
+            CHECK_CASE(agent->run_turn("One?", {}).ok(), api + "with tools");
+            return agent->session_id();
+        }();
+        rig.cfg.enable_tools = false;
+        CHECK_CASE(rig.agent(session)->run_turn("Two?", {}).ok(), api + "without tools");
+        const std::string body = canon(server.log().back().body);
+        CHECK_CASE(has(body, kind == ApiKind::Anthropic ? R"("tool_choice":{"type":"none"})"
+                             : kind == ApiKind::Gemini  ? R"("mode":"NONE")"
+                                                        : R"("tool_choice":"none")"),
+                   api + "the model is told not to call any");
+        rig.cfg.enable_tools = true;
+        rig.cfg.allowed_tools = {"read"};
+        CHECK_CASE(rig.agent(session)->run_turn("Three?", {}).ok(), api + "with one tool");
+        CHECK_CASE(!has(canon(server.log().back().body), "none\""), api + "tools are on again");
+        CHECK_CASE(!file_exists(rig.ws + "/x.txt"), api + "no call ran that the settings don't allow");
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
+}
+
+TEST(a_session_with_an_unknown_beginning_goes_on_without_its_old_thinking) {
+    StrictServer server(ApiKind::Anthropic, {
+        {think("New thinking."), say("Two.")},
+        {think("More of it."), say("Three.")},
+        {think("With tools."), say("Four.")},
+        {say("Five.")},
+    });
+    AgentRig rig("proteus_unknown_beginning", server.url());
+    use_api(rig, ApiKind::Anthropic);
+    rig.cfg.enable_tools = false;
+    const auto session = rig.store.create_session(rig.ws, "anthropic", rig.cfg.model);
+    EXPECT_TRUE(session.ok());
+    const std::string id = session.value->id;
+    EXPECT_TRUE(rig.store.append_message(id, "user", R"({"text":"One?"})").ok());
+    EXPECT_TRUE(rig.store.append_message(id, "assistant",
+                                         R"({"text":"One.","thinking":"Old.","reasoning_model":"claude-opus-5-6","parts_api":"anthropic",)"
+                                         R"("parts_provider":"anthropic","parts":[{"thinking":4,"more":{"signature":"old"}},{"text":4}]})").ok());
+    CHECK_CASE(rig.agent(id)->run_turn("Two?", {}).ok(), "the old session goes on");
+    CHECK_CASE(rig.agent(id)->run_turn("Three?", {}).ok(), "and again");
+    CHECK_CASE(has(server.log().back().body, "New thinking.") && !has(server.log().back().body, "\"old\""), "only its new thinking is sent");
+
+    // Without a way to call new tools, the model needs another list, and that is a new beginning too.
+    rig.cfg.enable_tools = true;
+    CHECK_CASE(rig.agent(id)->run_turn("Four?", {}).ok(), "a list of tools for a session that had none");
+    CHECK_CASE(has(server.log().back().request.tools, "code_exec") && !has(server.log().back().body, "New thinking."), "a new beginning");
+    CHECK_CASE(rig.agent(id)->run_turn("Five?", {}).ok(), "and on from there");
+    CHECK_CASE(has(server.log().back().body, "With tools."), "with the thinking since then");
+    for (const auto& x : server.log()) CHECK_CASE(x.refused.empty(), x.refused);
 }
 
 }  // namespace

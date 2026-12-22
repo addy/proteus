@@ -110,6 +110,11 @@ struct Message {
     std::string parts_api;       // provider_kind_name() of that API
     std::string parts_provider;  // the provider's name
     std::vector<ImageAttachment> images;            // Multimodal user image attachments
+    std::string notes;     // what Proteus tells the model along with a prompt; not shown to the user
+
+    // Not saved with the message:
+    std::string row_id;         // its row in the database, "" if it has none
+    bool thinking_out = false;  // something before its thinking has changed, so Claude doesn't get that any more
 };
 
 // Adds to the thinking of a reply that is arriving, and returns what was added: each thinking block starts
@@ -129,6 +134,7 @@ struct CompletionRequest {
     std::string system_prompt;
     std::vector<Message> messages;
     std::vector<ToolSpec> tools;
+    bool no_tools = false;  // the tools stay in the request, but the model may not call them
     std::string aws_profile;
     std::string aws_region;
     std::string aws_service;

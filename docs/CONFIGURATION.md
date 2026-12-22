@@ -190,6 +190,8 @@ Proteus automatically discovers and injects instruction files in order:
 
 Limits: **32 KB per file**, **64 KB total**. Write the files in UTF-8; UTF-16 with a byte order mark (what `>` writes in Windows PowerShell 5) is converted. Symlinks escaping the repository root are skipped. Injections are wrapped in a random per-session nonce tag (`<proteus-note TAG>`). Pass `--no-instructions` to disable.
 
+The files are read again at each prompt. If one has changed, the model gets its new text with that prompt, also in a session that you continue later. The system prompt stays as it was until the conversation is compacted.
+
 ## Themes (`themes/default.json`)
 
 The default **`pelagic`** theme inherits your terminal's native background and foreground while applying a consistent Truecolor palette across desktop and mobile terminals:

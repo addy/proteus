@@ -63,6 +63,8 @@ A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKE
 - `"direct"`: Injects the server's tool schemas directly into the LLM request.
 - `"both"`: Exposes tools both directly and inside Code Mode.
 
+The list of tools stays the same for a whole session, because Claude refuses a conversation whose beginning has changed. If a server connects after the first prompt, the model is told about its tools and calls them in Code Mode, whatever `expose` says. After a compaction, `"direct"` tools are in the list too.
+
 ### OAuth 2.1 (DCR + PKCE S256)
 
 Remote Streamable HTTP servers returning `401 Unauthorized` trigger discovery (`/.well-known/oauth-protected-resource` → `/.well-known/oauth-authorization-server`), Dynamic Client Registration (RFC 7591), PKCE S256 with a local loopback callback listener, and token persistence in SQLite (`0600`). Trigger or manage auth via:
