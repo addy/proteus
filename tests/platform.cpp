@@ -1338,7 +1338,7 @@ TEST(direct_exec_and_zip_hooks) {
 
         auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
         EXPECT_EQ(res.action, proteus::HookAction::Deny);
-        EXPECT_TRUE(res.reason.find("spawn failed") != std::string::npos);
+        EXPECT_TRUE(res.reason.find("can't start: ") != std::string::npos);
     }
 
     // 4. Missing /zip/ hook fails closed with clear materialize error
@@ -1353,7 +1353,7 @@ TEST(direct_exec_and_zip_hooks) {
 
         auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
         EXPECT_EQ(res.action, proteus::HookAction::Deny);
-        EXPECT_TRUE(res.reason.find("materialize failed") != std::string::npos);
+        EXPECT_TRUE(res.reason.find("can't start: ") != std::string::npos);
     }
 
     // 5. Reject non-string args entries and args + shell:true / direct:false conflicts
@@ -1402,7 +1402,7 @@ TEST(direct_exec_and_zip_hooks) {
 
         auto res = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell"})", "shell");
         EXPECT_EQ(res.action, proteus::HookAction::Deny);
-        EXPECT_TRUE(res.reason.find("spawn failed") != std::string::npos);
+        EXPECT_TRUE(res.reason.find("can't start: ") != std::string::npos);
     }
 }
 

@@ -1349,6 +1349,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     if (cfg_.subagent_depth == 0 && bg_tracker_) {
         bg_tracker_->set_session_tag(session_tag_);
     }
+    if (cfg_.subagent_depth == 0 && hooks_) hooks_->start_session();
     if (cfg_.subagent_depth == 0 && hooks_ && bg_tracker_) {
         HookEngine* hooks_ptr = hooks_;
         std::string sid = session_id_;

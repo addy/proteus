@@ -166,7 +166,7 @@ Use `proteus serve-mcp` to offer Proteus's native pure-C++ tools (`read`, `glob`
 
 ## Lifecycle Hooks & Plugins
 
-Proteus supports two hook engines executed across project → user → `/zip/` layers. A project's hooks and plugins run only after you [trust the project](TOOLS_AND_SAFETY.md#project-trust). Proteus uses them as they were when it started, so restart it after you change them.
+Proteus supports two hook engines executed across project → user → `/zip/` layers. Hooks run one after the other: first the plugins, then those in `hooks.json`. Each one gets what the ones before it have changed, and the first `deny` ends the matter. A project's hooks and plugins run only after you [trust the project](TOOLS_AND_SAFETY.md#project-trust). Proteus uses them as they were when it started, so restart it after you change them.
 
 ### Supported Hook Events
 
@@ -176,7 +176,7 @@ Proteus supports two hook engines executed across project → user → `/zip/` l
 
 `PreToolUse` and `PostToolUse` also run for a command that you type with `!`, as for the `shell` tool. They can refuse it, or change it, and then the model gets the command that really ran, too. `ask` doesn't ask then, because you typed the command.
 
-For autonomous watcher triggers (`watch` with `on_trigger: "turn"`, `/on-fail`, `/on-change`, `/every`, or `proteus watch`), `BackgroundEvent` fires **before** the auto-turn is queued or executed with `auto_turn: true`, `prompt`, `trigger_watcher_id`, `trigger_index`, and `trigger_max` in the payload. Returning a `deny` decision vetoes the auto-turn (logging an audit note instead), and returning `updated_input` rewrites the prompt sent to the model. Untrusted event fields (`{{summary}}`, `{{match}}`) are passed through `strip_spoofed_tags(..., session_tag)` and fenced inside `<proteus-event ... trust="untrusted-external-output">` blocks.
+For autonomous watcher triggers (`watch` with `on_trigger: "turn"`, `/on-fail`, `/on-change`, `/every`, or `proteus watch`), `BackgroundEvent` fires **before** the auto-turn is queued or executed with `auto_turn: true`, `prompt`, `trigger_watcher_id`, `trigger_index`, and `trigger_max` in the payload. Returning a `deny` decision vetoes the auto-turn (logging an audit note instead), and returning `updatedInput` rewrites the prompt sent to the model. Untrusted event fields (`{{summary}}`, `{{match}}`) are passed through `strip_spoofed_tags(..., session_tag)` and fenced inside `<proteus-event ... trust="untrusted-external-output">` blocks.
 
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)
 
@@ -216,13 +216,30 @@ External hooks receive event JSON on `stdin` and return JSON decisions on `stdou
 
 - **Which shell:** the one that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names in the settings. On Windows, the default `auto` means `powershell.exe` here, even if the model's commands run in `gash`. On POSIX, hooks run in `/bin/sh` if `shell` isn't set.
 - Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
-- Supports `"timeoutMs"` (default `10000`) and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing). The time limit covers everything from the start of the hook to its end, so a hook that doesn't read its input can't hold up Proteus. On Linux and macOS, programs that the hook has started go on when its time is up. When a signal ends the terminal interface or `proteus watch`, all hooks together have 2 seconds. A call, prompt or subagent that a hook was asked about doesn't go ahead then. If a `PostToolUse` hook isn't done in time, or the signal ends it as well, the output of the call is left out, and the model reads that instead.
+- **Time limit:** `"timeoutMs"` (default `10000`). It covers everything from the start of the hook to its end, so a hook that doesn't read its input can't hold up Proteus. On Linux and macOS, programs that the hook has started go on when its time is up.
+- **Strict hooks:** with `"failClosed": true`, a hook that fails refuses what it was asked about. See [When a Hook Fails](#when-a-hook-fails).
+- **When a signal ends Proteus:** if it ends the terminal interface or `proteus watch`, all hooks together have 2 seconds. A call, prompt or subagent that a hook was asked about doesn't go ahead then. If a `PostToolUse` hook isn't done in time, or the signal ends it as well, the output of the call is left out, and the model reads that instead.
 - **Shell-free direct execution:**
   - Provide `"args": [...]` or `"direct": true` (or `"shell": false`) to execute `"command"` directly without `/bin/sh -c` or `powershell.exe` (eliminates ~250 ms PowerShell startup overhead on Windows and avoids shell interpolation).
   - Even without `"args"` or `"direct"`, any `"command"` without shell metacharacters that resolves to a `/zip/...` path, an executable regular file (POSIX), or a native `.exe`/`.com`/PE executable (Windows) automatically uses direct execution; interpreter scripts (such as `.ps1`, `.bat`, `.cmd`, or non-executable files) stay on the shell path unless `"direct": true` or `"args"` is specified. Set `"shell": true` (or `"direct": false`) to force shell execution (cannot be combined with `"args"`).
 - **Bundled `/zip/hooks/` binaries:** Pack standalone hook binaries (such as `zero-ape` `.com` hooks) with `proteus pack --add-hook my-hook.com --add-hook hooks.json -o out.com` and reference `"/zip/hooks/my-hook.com"` in `hooks.json`. Proteus materializes `/zip/` hook binaries once per `HookEngine` instance into a private, randomly named `0700` directory (`proteus_hooks_<id>` under `TMPDIR`/`TEMP`/`TMP`) as `<sha256-12>-<basename>` (with `.exe` suffix for APEs on Windows) and removes the files and directory on shutdown.
 - Load extra files explicitly with `--hooks-config <path>` (repeatable). They are your own choice, so they run in projects you don't trust too.
-- **A file with a mistake:** if Proteus can't read a `hooks.json`, it doesn't start, because one of the hooks may be there to block something. The error has the line, the column and the reason. An event or a setting that Proteus doesn't know is only a warning, and the other hooks work. So is an entry that can't run, for example without a `"command"`, unless you have named the file with `--hooks-config` or pack it into a program. If the value of `"failClosed"` makes no sense, it counts as `true`. A plugin in `hooks/` that doesn't load is also only a warning, and Proteus starts without it. See [Mistakes in Your Files](CONFIGURATION.md#mistakes-in-your-files).
+- **A file with a mistake:** if Proteus can't read a `hooks.json`, it doesn't start, because one of the hooks may be there to block something. The error has the line, the column and the reason. An event or a setting that Proteus doesn't know is only a warning, and the other hooks work. So is an entry that can't run, for example without a `"command"`, unless you have named the file with `--hooks-config` or pack it into a program. If such an entry has `"failClosed"`, it refuses everything that it is asked about. A value of `"failClosed"` that makes no sense counts as `true`. A plugin in `hooks/` that doesn't load is also only a warning, and Proteus starts without it. See [Mistakes in Your Files](CONFIGURATION.md#mistakes-in-your-files).
+
+### When a Hook Fails
+
+Proteus reports a hook that doesn't work once per session: on stderr, as a `warning` line with `--output-format jsonl`, and as a notice in the TUI. The message says which hook it is, what has happened, and what follows from it.
+
+- **Failures of a hook in `hooks.json`:** it can't start, ends with another exit code than `0` and `2`, takes longer than `"timeoutMs"`, or gives an answer that Proteus can't read. If that is the time limit of all your hooks on Windows, PowerShell may take that long to start. Then set a higher `"timeoutMs"`, or start the program without a shell.
+- **Failures of a plugin's handler:** it throws an error, takes longer than 10 seconds, runs out of memory, waits for something that never happens, or gives an answer that Proteus can't read.
+- **What follows:** Proteus goes on without that hook, and all others still run. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a changed call, but can't be read, Proteus refuses the call.
+- **Strict hooks:** every failure refuses what the hook was asked about. Use this for hooks that guard something. In `hooks.json`, it is `"failClosed": true`, and then an answer that is neither empty nor JSON is a failure, too. In a plugin, it is an option of `agent.on`:
+
+  ```ts
+  agent.on("PreToolUse", checkCommand, { failClosed: true });
+  ```
+
+  When a strict `PostToolUse` hook fails, the tool has already run, so the model gets a note instead of its output. `SessionStart`, `SessionEnd`, `PreCompact` and `SubagentEnd` only tell what happens, so there is nothing to refuse.
 
 ### 3. Native `zero-ape` Hook Tooling (`proteus hook`)
 

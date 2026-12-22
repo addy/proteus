@@ -1274,6 +1274,7 @@ int cmd_serve_mcp(int argc, char** argv) {
     proteus::apply_mcp_server_baseline_rules(perms, workspace, opts.approval_mode);
 
     proteus::HookEngine hooks;
+    hooks.set_report_callback([](const std::string& text) { std::fprintf(stderr, "proteus: %s\n", text.c_str()); });
     hooks.set_shell(shell);
     std::vector<std::string> hook_warns;
     for (const auto& hpath : hooks_config_paths) {
@@ -2083,6 +2084,14 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
 
     proteus::HookEngine hooks(&mcp);
+    const std::function<void(const std::string&)> report_hook = [&output](const std::string& text) { output.say("warning", "proteus: ", text); };
+    if (!notice_in_tui) hooks.set_report_callback(report_hook);
+    // The hooks that run at the end of a session do so after the TUI is gone.
+    const struct ReportTheRest {
+        proteus::HookEngine& hooks;
+        const std::function<void(const std::string&)>& report;
+        ~ReportTheRest() { hooks.set_report_callback(report); }
+    } report_the_rest{hooks, report_hook};
     std::vector<std::string> hook_warns;
     for (const auto& hpath : hooks_config_paths) {
         if (auto st = hooks.load_hooks_json_explicit(hpath, &hook_warns); !st.ok()) {

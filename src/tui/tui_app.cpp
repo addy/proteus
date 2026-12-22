@@ -331,6 +331,15 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
             push_ui_event(std::move(ev));
         });
     }
+    if (ctx_.hooks) {
+        ctx_.hooks->set_report_callback([this](const std::string& text) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::Notice;
+            ev.text = text;
+            ev.is_error = true;
+            push_ui_event(std::move(ev));
+        });
+    }
     if (ctx_.agent && ctx_.store) {
         prompt_folder_ = path_key(real_path(ctx_.agent->config().workspace_dir).path);
         composer_.keep_history_in({[this]() -> std::optional<std::vector<std::string>> {
@@ -365,6 +374,7 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
 }
 
 TuiApp::~TuiApp() {
+    if (ctx_.hooks) ctx_.hooks->set_report_callback(nullptr);
     if (BackgroundTracker* tr = tracker()) {
         tr->set_ui_callback(nullptr);
         tr->set_auto_turns_deferred(false);

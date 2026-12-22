@@ -2,6 +2,7 @@
 #include "mock_model.hpp"
 #include "support.hpp"
 
+#include "core/json_compact.hpp"
 #include "core/json_file.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
@@ -551,8 +552,8 @@ TEST(misspelled_hooks_name_what_was_meant) {
         {R"({"hooks": {"PreToolUse": [{"command": "true", ^"matcher": ["shell", "edit"]}]}})", R"("matcher" has to be a text in quotes.)"},
         {R"({"hooks": {^"PreToolUse": {"command": "true"}}})", R"("PreToolUse" has to be a list, from [ to ].)"},
         {R"({"hooks": {^"PreToolUse": ["true"]}})", R"(entry 1 of "PreToolUse")"},
-        {R"({"hooks": {^"PreToolUse": [{"command": "true"}, {"matcher": "shell"}]}})", R"(entry 2 of "PreToolUse" has no "command")"},
-        {R"({"hooks": {^"PreToolUse": [{"command": ["true"]}]}})", R"(entry 1 of "PreToolUse" has no "command")"},
+        {R"({"hooks": {^"PreToolUse": [{"command": "true"}, {"matcher": "shell"}]}})", R"(entry 2 of "PreToolUse" can't run, because it has no "command".)"},
+        {R"({"hooks": {^"PreToolUse": [{"command": ["true"]}]}})", R"(entry 1 of "PreToolUse" can't run, because it has no "command".)"},
         {R"({"hooks": {^"PreToolUse": [{"command": "echo", "args": "hi"}]}})", R"("args")"},
         {R"({"hooks": {^"PreToolUse": [{"command": "echo", "args": ["hi"], "shell": true}]}})", R"("args")"},
     }, mistakes_in);
@@ -576,6 +577,233 @@ TEST(misspelled_hooks_name_what_was_meant) {
     write_file_str(path, R"({"hooks": {"PreToolUse": [{"command": "exit 3", "shell": true, "failClosed": "yes"}]}})");
     (void)hooks.load_hooks_json_explicit(path);
     EXPECT_EQ(hooks.fire(proteus::HookEvent::PreToolUse, "{}", "shell").action, proteus::HookAction::Deny);
+}
+
+// --- Hooks that fail ---
+
+// An entry of a hooks.json that starts this test program with `args`. `more` are other settings of the hook.
+std::string own_hook(const Args& args, const std::string& more = "") {
+    const Args argv = self(args);
+    std::string out = "{\"command\": " + json_quote(argv[0]) + ", \"args\": [";
+    for (size_t i = 1; i < argv.size(); ++i) out += (i > 1 ? ", " : "") + json_quote(argv[i]);
+    return out + "]" + (more.empty() ? "" : ", " + more) + "}";
+}
+
+// The hooks of a user, and what the user reads about them.
+struct Hooks {
+    std::string folder = make_temp_dir("proteus_hooks");
+    std::vector<std::string> warnings, reports;
+    proteus::HookEngine engine;
+
+    // Entries for PreToolUse, each in a line of its own, and the source of a plugin.
+    explicit Hooks(const Args& entries, const std::string& plugin = "") {
+        std::string text = "{\"hooks\": {\"PreToolUse\": [";
+        for (size_t i = 0; i < entries.size(); ++i) text += (i > 0 ? ",\n" : "\n") + entries[i];
+        write_file_str(folder + "/hooks.json", text + "]}}");
+        (void)proteus::ensure_dir_recursive(folder + "/hooks");
+        if (!plugin.empty()) write_file_str(folder + "/hooks/guard.ts", plugin);
+        const proteus::Status loaded = engine.load_from_overlay(proteus::OverlayFS("", folder, ""), &warnings);
+        if (!loaded.ok()) warnings.push_back(loaded.error->message);
+        engine.set_report_callback([this](const std::string& text) { reports.push_back(text); });
+    }
+    proteus::HookOutcome fire(const std::string& command = "ls") {
+        const std::string input = "{\"command\":" + json_quote(command) + "}";
+        return engine.fire(proteus::HookEvent::PreToolUse, "{\"tool\":\"shell\",\"args\":" + json_quote(input) + ",\"input\":" + input + "}", "shell");
+    }
+    // Everything that the user has read.
+    std::string told() const {
+        std::string all;
+        for (const auto* messages : {&warnings, &reports}) {
+            for (const auto& text : *messages) all += text + "\n";
+        }
+        return all;
+    }
+};
+
+TEST(hooks_that_fail_are_reported_once) {
+    struct Case {
+        std::string entry, says;
+        bool refuses = false;  // even without "failClosed"
+    };
+    const auto answer = [](const std::string& text) { return own_hook({"--answer", "0", text}); };
+    for (const Case& c : {
+             Case{R"({"command": "no-such-guard", "args": []})", "This PreToolUse hook can't start: "},
+             {own_hook({"--end-with", "3", "the disk\n  is full"}), "This PreToolUse hook ended with exit code 3: the disk is full."},
+             {own_hook({"--mock-slow-hook", "never"}, "\"timeoutMs\": 300"), "This PreToolUse hook timed out after 300 ms, so Proteus has stopped it. Its \"timeoutMs\" sets this limit."},
+             {answer(R"({"note": 1,})"), "This PreToolUse hook didn't answer in valid JSON (its output, line 1, column 11: "},
+             // It may have said no.
+             {answer(R"({"decision": "deny",})"), "didn't answer in valid JSON (its output, line 1, column 20: ", true},
+             {answer(R"({"updatedInput": {"command": "ls"})"), "didn't answer in valid JSON", true},
+             {answer(R"({"updatedInput": "ls -l"})"), "answered with an input for the tool that can't be read", true},
+             {answer(R"({"decision": "denied"})"), "answered with a decision that isn't allow, ask or deny.", true},
+         }) {
+        for (const bool strict : {false, true}) {
+            std::string entry = c.entry;
+            if (strict) entry.insert(1, "\"failClosed\": true, ");
+            Hooks hooks({entry});
+            const bool refuses = strict || c.refuses;
+            const std::string place = proteus::printable_path(hooks.folder + "/hooks.json") + ", line 2, column 2: ";
+            for (const char* time : {"first", "second"}) {
+                const auto r = hooks.fire();
+                CHECK_CASE(r.action == (refuses ? proteus::HookAction::Deny : proteus::HookAction::Continue), entry + ", " + time + ": " + r.reason);
+                CHECK_CASE(!refuses || (has(r.reason, place) && has(r.reason, c.says)), entry + ": " + r.reason);
+            }
+            CHECK_CASE(hooks.reports.size() == 1 && has(hooks.told(), place) && has(hooks.told(), c.says), entry + ": " + hooks.told());
+            CHECK_CASE(has(hooks.told(), refuses ? "refus" : "Proteus goes on without it") && has(hooks.told(), "once per session"), hooks.told());
+            if (strict) continue;
+            hooks.engine.start_session();
+            (void)hooks.fire();
+            CHECK_CASE(hooks.reports.size() == 2, entry + ": " + hooks.told());
+        }
+    }
+    // PowerShell also shows a line of the command, which can have a key in it.
+    for (const char* shown : {"guard : The term 'guard' is not\nrecognized.\nAt line:1 char:1\n+ guard --key sk-secret\n+ ~~~~~\n    + CategoryInfo : ObjectNotFound",
+                              "guard: \nLine |\n   2 |  guard --key sk-secret\n     |  ~~~~~\n     | The term 'guard' is not recognized."}) {
+        Hooks hooks({own_hook({"--end-with", "1", shown})});
+        (void)hooks.fire();
+        CHECK_CASE(has(hooks.told(), "ended with exit code 1: guard") && has(hooks.told(), "recognized.") && !has(hooks.told(), "sk-secret"), hooks.told());
+    }
+    // A hook that works has nothing to report, and neither has one that refuses.
+    Hooks fine({answer("{}"), answer(""), answer("Checked."), own_hook({"--answer", "2", ""})});
+    CHECK_CASE(fine.fire().action == proteus::HookAction::Deny && fine.told().empty(), fine.told());
+}
+
+TEST(what_a_hook_says_before_it_fails_counts) {
+    const std::string limit = "\"timeoutMs\": 1500";
+    using enum proteus::HookAction;
+    for (const auto& [code, answer, action, input] : {std::tuple{"1", R"({"decision": "deny", "reason": "no"})", Deny, ""},
+                                                      {"1", R"({"decision": "ask"})", Ask, ""},
+                                                      {"1", R"({"decision": "allow"})", Continue, ""},  // it hasn't finished its check
+                                                      {"1", R"({"updatedInput": {"command": "safe"}})", Continue, R"({"command":"safe"})"},
+                                                      {"never", R"({"decision": "allow", "updatedInput": {"command": "safe"}})", Continue, R"({"command":"safe"})"}}) {
+        Hooks hooks({own_hook({"--answer", code, answer}, limit)});
+        const auto r = hooks.fire();
+        CHECK_CASE(r.action == action && r.updated_input.value_or("") == input, std::string(answer) + ": " + r.updated_input.value_or("") + r.reason);
+        CHECK_CASE(hooks.reports.size() == 1, std::string(answer) + ": " + hooks.told());
+    }
+}
+
+TEST(hooks_that_cant_run_refuse_if_they_are_strict) {
+    for (const auto& [entry, why] : {std::pair{R"("matcher": "shell")", "it has no \"command\""}, {R"("command": "x", "args": "y")", "its \"args\" aren't a list"}}) {
+        for (const bool strict : {false, true}) {
+            Hooks hooks({std::string("{") + entry + (strict ? ", \"failClosed\": true}" : "}")});
+            CHECK_CASE(hooks.warnings.size() == 1 && has(hooks.warnings[0], why), hooks.told());
+            const auto r = hooks.fire();
+            CHECK_CASE((r.action == proteus::HookAction::Deny) == strict && has(r.reason, strict ? why : ""), entry + (": " + r.reason));
+        }
+    }
+}
+
+TEST(plugins_that_fail_are_reported_once) {
+    struct Case {
+        std::string body, says;
+        bool refuses = false;
+    };
+    for (const Case& c : {
+             Case{"throw new Error('no rules');", "Plugin 'guard': Its PreToolUse handler failed: Error: no rules."},
+             {"ctx.missing.name;", "failed: TypeError: "},
+             {"while (true) {}", "failed: It took longer than 400 ms."},
+             {"await 0; while (true) {}", "failed: It took longer than 400 ms."},
+             {"await new Promise(() => {});", "failed: It waits for something that never happens."},
+             {"return {decision: 'denied'};", "handler answered with a decision that isn't allow, ask or deny.", true},
+             {"return {updatedInput: 'ls -l'};", "handler answered with an input for the tool that can't be read", true},
+         }) {
+        for (const bool strict : {false, true}) {
+            // The other handlers go on.
+            Hooks hooks({}, "export default (agent) => {\n  agent.on('PreToolUse', async (ctx) => { " + c.body + " }" + (strict ? ", {failClosed: true}" : "") +
+                                ");\n  agent.on('PreToolUse', (ctx) => ctx.input.command === 'rm' ? {decision: 'deny', reason: 'guarded'} : undefined);\n};\n");
+            if (has(c.says, "400 ms")) hooks.engine.set_time_limits(400, 400);
+            const bool refuses = strict || c.refuses;
+            for (const char* command : {"ls", "rm"}) {
+                const auto r = hooks.fire(command);
+                const std::string expected = refuses ? c.says : command == std::string("rm") ? "guarded" : "";
+                CHECK_CASE((r.action == proteus::HookAction::Deny) == !expected.empty() && has(r.reason, expected), c.body + " " + command + ": " + r.reason);
+            }
+            CHECK_CASE(hooks.reports.size() == 1 && has(hooks.told(), c.says), c.body + ": " + hooks.told());
+        }
+    }
+    Hooks typos({}, "export default (agent) => {\n  agent.on('PreToolUsse', () => {});\n  agent.on('PreToolUse', () => {}, {failclosed: true});\n};\n");
+    CHECK_CASE(typos.reports.size() == 2 && has(typos.told(), "Plugin 'guard': There is no hook event \"PreToolUsse\". Did you mean \"PreToolUse\"?") &&
+                   has(typos.told(), "Plugin 'guard': agent.on() has no option \"failclosed\". Did you mean \"failClosed\"?"), typos.told());
+}
+
+// Otherwise a hook would check a command that isn't the one that runs.
+TEST(each_hook_gets_what_the_ones_before_have_changed) {
+    const std::string seen = make_temp_dir("proteus_hook_chain") + "/seen.txt";
+    Hooks hooks({own_hook({"--answer", "0", R"({"updatedInput": {"command": "three"}})", seen}), own_hook({"--answer", "0", "", seen})}, R"(export default (agent) => {
+        const next = (word) => (ctx) => {
+            const all = [ctx.input.command, ctx.tool_input?.command, JSON.parse(ctx.args).command].filter(Boolean);
+            return {updatedInput: {command: all.every((c) => c === all[0]) ? all[0] + word : "mixed"}};
+        };
+        agent.on("PreToolUse", next(" two"));
+        agent.on("PreToolUse", next(" and"));
+    };)");
+    const auto r = hooks.fire("one");
+    EXPECT_EQ(r.updated_input.value_or(""), std::string(R"({"command":"three"})"));
+    const std::string inputs = read_file_str(seen);
+    const size_t line = inputs.find('\n');
+    for (const auto& [input, command] : {std::pair{inputs.substr(0, line), "one two and"}, {inputs.substr(line + 1), "three"}}) {
+        yyjson_doc* doc = yyjson_read(input.data(), input.size() - (input.ends_with('\n') ? 1 : 0), 0);
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        const std::string expected = "{\"command\":\"" + std::string(command) + "\"}";
+        CHECK_CASE(proteus::json_str(yyjson_obj_get(root, "input"), "command") == command && proteus::json_str(yyjson_obj_get(root, "tool_input"), "command") == command &&
+                       proteus::json_str(root, "args") == expected, input);
+        yyjson_doc_free(doc);
+    }
+}
+
+// In every mode, also for hooks that run before there is a screen and after it is gone.
+TEST(everybody_reads_about_hooks_that_fail) {
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        const bool answered = has(body, "call_2");
+        if (answered) return chat_text("Done.");
+        return chat_tools({{has(body, "call_1") ? "call_2" : "call_1", "glob", R"({"pattern":"*"})"}});
+    });
+    const Home home(server.url());
+    write_file_str(home.user + "/hooks.json", R"({"hooks": {"PreToolUse": [{"command": "no-such-guard", "args": []}], "SessionEnd": [{"command": "no-such-log", "args": []}]}})");
+    const auto count = [](const std::string& text, std::string_view part) {
+        size_t n = 0;
+        for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+        return n;
+    };
+    const std::string before = "This PreToolUse hook can't start: ", after = "This SessionEnd hook can't start: ";
+    for (const Args& args : {Args{"--print", "go"}, Args{"--print", "go", "--output-format", "jsonl"}}) {
+        const Ran ran = home.run(args);
+        CHECK_CASE(ran.code == 0 && count(ran.err, before) == 1 && count(ran.err, after) == 1, ran.err);
+        const std::string last = "\"type\":\"result\"";
+        CHECK_CASE(args.size() < 3 || (count(ran.out, before) == 1 && has(ran.out, "\"type\":\"warning\"") && ran.out.rfind('\n', ran.out.size() - 2) < ran.out.rfind(last)), ran.out);
+    }
+
+    AgentRig rig("proteus_hooks_in_tui", server.url());
+    Args told;
+    for (const auto ev : {proteus::HookEvent::SessionStart, proteus::HookEvent::SessionEnd}) {
+        proteus::ShellHookSpec spec;
+        spec.event = ev;
+        spec.command = "no-such-guard";
+        spec.exec_mode = proteus::HookExecMode::Direct;
+        rig.hooks.add_shell_hook(spec);
+    }
+    {
+        const auto agent = rig.agent();
+        proteus::tui::TuiContext ctx;
+        ctx.agent = agent.get();
+        ctx.overlay = &rig.overlay;
+        ctx.store = &rig.store;
+        ctx.permissions = &rig.perms;
+        ctx.hooks = &rig.hooks;
+        {
+            proteus::tui::TuiApp app(ctx);
+            app.handle_waiting_events_for_test();
+            size_t notices = 0;
+            for (const auto& item : app.items()) notices += has(item.text, "The SessionStart hook \"no-such-guard\" can't start: ");
+            EXPECT_EQ(notices, size_t{1});
+        }
+        agent->close_session();
+    }
+    rig.hooks.set_report_callback([&](const std::string& text) { told.push_back(text); });
+    CHECK_CASE(told.size() == 1 && has(told[0], "The SessionEnd hook"), told.empty() ? "nothing" : told[0]);
+    rig.agent()->close_session();  // another session
+    CHECK_CASE(told.size() == 3 && has(told[1], "The SessionStart hook"), std::to_string(told.size()));
 }
 
 // Whoever starts the packed program can't change these files.
