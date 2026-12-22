@@ -624,6 +624,27 @@ def terminal_that_is_gone(box):
 
 
 @check
+def leaving_before_the_models_are_there(box):
+    """Leaving doesn't wait for a provider that takes its time with the list of models."""
+    asked = threading.Event()
+
+    class Model(MockModel):
+        def do_GET(self):
+            asked.set()
+            time.sleep(60)
+
+    with Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("/model\r")
+        terminal.wait_until(asked.is_set, "the question for the models")
+        start = time.monotonic()
+        expected = send_signal(terminal)
+        code = terminal.wait_for_exit()
+        took = time.monotonic() - start
+        assert code == expected and took < 8, (code, took)
+
+
+@check
 def idle_terminal_interface(box):
     """While nothing happens, the terminal interface waits. It doesn't look for keys again and again."""
     if SYSTEM != "windows":
