@@ -8,6 +8,7 @@
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/composer.hpp"
 #include "tui/markdown.hpp"
 #include "tui/session_list.hpp"
 #include "tui/terminal.hpp"
@@ -131,9 +132,10 @@ public:
     size_t pending_auto_turn_count() const { return pending_auto_turns_.size(); }
     void poll_reactive_events() { maybe_launch_bg_wakeup(); }
     void attach_image(ImageAttachment img);
-    size_t pending_image_count() const { return pending_images_.size(); }
+    size_t pending_image_count() const { return composer_.images().size(); }
     void add_assistant_item(std::string text, std::string reasoning = "");
     void add_tool_item(std::string id, std::string name, std::string args, ToolExecutionResult res);
+    void handle_waiting_events_for_test() { drain_ui_events(); }  // what run() does all the time
     void notify_tool_start_for_test(const ToolCall& tc);
     void notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionResult& res);
     void notify_tool_output_for_test(const ToolCall& tc, const std::string& lines);
@@ -172,7 +174,7 @@ public:
     bool has_dry_run_dock() const { return dry_run_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
     size_t queued_count() const { return queued_messages_.size(); }
-    const std::string& composer_text() const { return composer_; }
+    const std::string& composer_text() const { return composer_.text(); }
     const std::vector<TranscriptItem>& items() const { return items_; }
 
 private:
@@ -322,6 +324,7 @@ private:
     bool handle_picker_dock_event(const InputEvent& ev);
     bool handle_bg_tray_event(const InputEvent& ev);
     bool handle_composer_event(const InputEvent& ev);
+    bool handle_ctrl_c();
     bool paste_from_clipboard();
     void submit_composer();
     void resolve_permission(UserApproval choice, std::string feedback = "");
@@ -423,15 +426,17 @@ private:
     int kitty_cell_px_h_ = 0;
     std::string kitty_logo_png_;
 
-    // Multi-line composer state
-    std::string composer_;
-    size_t cursor_ = 0;
-    std::vector<ImageAttachment> pending_images_;
+    Composer composer_;
     size_t next_image_seq_ = 1;
-    std::vector<std::string> history_;
-    int history_idx_ = -1;
     std::vector<std::string> workspace_files_;
     bool workspace_files_loaded_ = false;
+
+    // Ctrl+C asks for a second one before the program ends.
+    static constexpr int64_t kLeaveAgainMs = 2000;
+    int64_t leave_asked_ms_ = 0;
+    bool leave_has_cleared_ = false;  // that Ctrl+C has emptied the composer
+    bool asked_to_leave() const;
+    std::string composer_hint() const;  // shown on the rule below the composer
 
     // Inline @file / /cmd autocomplete popup
     bool ac_open_ = false;
@@ -447,11 +452,7 @@ private:
     ModelFlags session_flags_;  // from the command line, for the list that --resume opens
 
     // Message queueing while streaming
-    struct QueuedPrompt {
-        std::string text;
-        std::vector<ImageAttachment> images;
-    };
-    std::deque<QueuedPrompt> queued_messages_;
+    std::deque<Prompt> queued_messages_;
     bool steer_requested_ = false;
 
     // Reactive watcher-to-turn queue & kill-switch
@@ -507,6 +508,7 @@ private:
     void answer_permission(int row);
 
     void open_dry_run_dock();
+    void keep_dry_run_changes();
 
     // Inline dry-run review dock state (/dry-run)
     bool dry_run_dock_active_ = false;

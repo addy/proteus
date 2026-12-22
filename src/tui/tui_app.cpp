@@ -287,19 +287,6 @@ ComposerLayout layout_composer(const std::string& text, size_t cursor) {
     return lay;
 }
 
-// The byte offset in `line` of the character at column `col`, or the end of a shorter line.
-size_t offset_at_column(std::string_view line, int col) {
-    size_t off = 0;
-    int width = 0;
-    while (off < line.size()) {
-        size_t next = next_grapheme_offset(line, off);
-        width += display_width(line.substr(off, next - off));
-        if (width > col) break;
-        off = next;
-    }
-    return off;
-}
-
 static std::string strip_matching_quotes(std::string_view sv) {
     std::string s = trim(std::string(sv));
     if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
@@ -509,7 +496,7 @@ void TuiApp::attach_image(ImageAttachment img) {
         img.label = "Image #" + std::to_string(seq) + " · " + img.label;
     }
     std::string note = "Attached [" + img.label + " · " + format_image_size(img.byte_size) + "]";
-    pending_images_.push_back(std::move(img));
+    composer_.attach(std::move(img));
     transient_status_ = std::move(note);
 }
 
@@ -534,19 +521,7 @@ bool TuiApp::paste_from_clipboard() {
             }
             return true;
         }
-        // Normalize CRLF -> LF and insert clipboard text into composer
-        std::string norm;
-        norm.reserve(clip.data.size());
-        for (size_t i = 0; i < clip.data.size(); ++i) {
-            if (clip.data[i] == '\r') {
-                norm.push_back('\n');
-                if (i + 1 < clip.data.size() && clip.data[i + 1] == '\n') ++i;
-            } else {
-                norm.push_back(clip.data[i]);
-            }
-        }
-        composer_.insert(cursor_, norm);
-        cursor_ += norm.size();
+        composer_.paste(clip.data);
         update_autocomplete();
         return true;
     }
@@ -737,9 +712,7 @@ int TuiApp::run() {
         } else {
             std::string p = std::move(initial_prompt_);
             initial_prompt_.clear();
-            std::vector<ImageAttachment> init_imgs = std::move(pending_images_);
-            pending_images_.clear();
-            start_turn_worker(std::move(p), std::move(init_imgs));
+            start_turn_worker(std::move(p), composer_.take_images());
         }
     } else {
         term_.set_program_status("idle");
@@ -789,9 +762,7 @@ int TuiApp::run() {
                 initial_prompt_waiting_mcp_ = false;
                 std::string p = std::move(initial_prompt_);
                 initial_prompt_.clear();
-                std::vector<ImageAttachment> init_imgs = std::move(pending_images_);
-                pending_images_.clear();
-                start_turn_worker(std::move(p), std::move(init_imgs));
+                start_turn_worker(std::move(p), composer_.take_images());
                 dirty_frame_ = true;
             }
         }
@@ -808,6 +779,10 @@ int TuiApp::run() {
         }
         maybe_launch_bg_wakeup();
         if (perm_dock_active_ && drawn_waiting_for_pause_ && !waiting_for_typing_pause()) dirty_frame_ = true;
+        if (leave_asked_ms_ > 0 && !asked_to_leave()) {
+            leave_asked_ms_ = 0;  // the hint about the second Ctrl+C goes away
+            dirty_frame_ = true;
+        }
 
         // First fragment paints immediately; coalesce rapid streaming delta bursts up to 12 ms.
         int64_t since_render = now_ms - last_render_ms_;
@@ -1045,21 +1020,13 @@ void TuiApp::launch_next_queued_turn() {
     start_turn_worker(std::move(combined), std::move(combined_imgs));
 }
 
-// Prompts that weren't sent go back into the input field, so that they aren't lost.
+// Prompts that weren't sent go back into the input field, before a draft that is there, so that they
+// aren't lost.
 void TuiApp::restore_queued_prompts() {
-    if (queued_messages_.empty() || !composer_.empty()) return;
-    std::string restored;
     while (!queued_messages_.empty()) {
-        auto q = std::move(queued_messages_.front());
-        queued_messages_.pop_front();
-        if (!q.text.empty()) {
-            if (!restored.empty()) restored += "\n\n";
-            restored += std::move(q.text);
-        }
-        for (auto& img : q.images) pending_images_.push_back(std::move(img));
+        composer_.put_back(std::move(queued_messages_.back()));
+        queued_messages_.pop_back();
     }
-    composer_ = std::move(restored);
-    cursor_ = composer_.size();
 }
 
 void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> images,
@@ -1901,7 +1868,7 @@ bool TuiApp::type_into_draft(const InputEvent& ev) {
         if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) return true;
         // Sending a message is fine while a turn runs: it waits in the queue. Commands aren't.
         if (ev.key == KeyCode::Enter && !(ev.mods & (kModShift | kModAlt)) &&
-            (!busy_.load() || composer_.starts_with('/'))) {
+            (!busy_.load() || composer_.text().starts_with('/'))) {
             return true;
         }
     }
@@ -2471,8 +2438,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (arg == "clear") {
-            size_t n = pending_images_.size();
-            pending_images_.clear();
+            size_t n = composer_.take_images().size();
             add_notice("Cleared " + std::to_string(n) + " pending image attachment(s).");
             return;
         }
@@ -3042,15 +3008,16 @@ void TuiApp::refresh_workspace_files() {
 void TuiApp::update_autocomplete() {
     ac_open_ = false;
     ac_items_.clear();
-    if (composer_.empty() || cursor_ == 0) return;
 
     // Find start of token before cursor
-    size_t tok = cursor_;
-    while (tok > 0 && composer_[tok - 1] != ' ' && composer_[tok - 1] != '\n' && composer_[tok - 1] != '\t') {
+    const std::string& text = composer_.text();
+    const size_t cursor = composer_.cursor();
+    size_t tok = cursor;
+    while (tok > 0 && text[tok - 1] != ' ' && text[tok - 1] != '\n' && text[tok - 1] != '\t') {
         --tok;
     }
-    if (tok >= cursor_) return;
-    std::string_view token(composer_.data() + tok, cursor_ - tok);
+    if (tok >= cursor) return;
+    std::string_view token(text.data() + tok, cursor - tok);
 
     if (tok == 0 && token[0] == '/') {
         for (const auto& pe : collect_palette_entries()) {
@@ -3079,9 +3046,7 @@ void TuiApp::update_autocomplete() {
 bool TuiApp::accept_autocomplete() {
     if (!ac_open_ || ac_items_.empty()) return false;
     int idx = std::clamp(ac_selected_, 0, static_cast<int>(ac_items_.size()) - 1);
-    const std::string& ins = ac_items_[static_cast<size_t>(idx)].insert_text;
-    composer_.replace(ac_token_start_, cursor_ - ac_token_start_, ins);
-    cursor_ = ac_token_start_ + ins.size();
+    composer_.replace(ac_token_start_, ac_items_[static_cast<size_t>(idx)].insert_text);
     ac_open_ = false;
     ac_items_.clear();
     return true;
@@ -3192,22 +3157,11 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
-    // Global Ctrl+C handling: close active dock/modal, cancel active turn, or exit cleanly
     if (ev.kind == InputEvent::Kind::Key && ev.key == KeyCode::Char &&
         (ev.mods & kModCtrl) && ev.text == "c") {
-        if (perm_dock_active_ || picker_kind_ != PickerKind::None || modal_kind_ != ModalKind::None) {
-            close_modal();
-            return true;
-        }
-        if (busy_.load()) {
-            steer_requested_ = false;
-            cancel_requested_.store(true);
-            transient_status_ = "Cancelling…";
-            return true;
-        }
-        running_ = false;
-        return false;
+        return handle_ctrl_c();
     }
+    if (ev.kind != InputEvent::Kind::Mouse) leave_asked_ms_ = 0;  // the user goes on
 
     // Global Ctrl+L force full repaint
     if (ev.kind == InputEvent::Kind::Key && ev.key == KeyCode::Char &&
@@ -3216,10 +3170,9 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
-    // Typing in the draft, a filter or a form. It must not answer a question that opens meanwhile.
-    if ((!perm_dock_active_ || modal_kind_ != ModalKind::None) &&
-        (ev.kind == InputEvent::Kind::Paste ||
-         (ev.kind == InputEvent::Kind::Key && (ev.key == KeyCode::Char || ev.key == KeyCode::Backspace)))) {
+    // Someone who writes or moves in the draft, a filter or a form must not answer a question that
+    // opens meanwhile, so every key counts.
+    if ((!perm_dock_active_ || modal_kind_ != ModalKind::None) && ev.kind != InputEvent::Kind::Mouse) {
         last_typed_ms_ = now_ms();
         perm_was_typing_ = true;  // for a question that is already open; a new one looks at the time
     }
@@ -3359,12 +3312,8 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 return true;
             }
             if (ev.text == "s" && busy_.load()) {
-                std::string draft = trim(composer_);
-                if (!draft.empty() || !pending_images_.empty()) {
-                    queued_messages_.push_back(QueuedPrompt{std::move(draft), std::move(pending_images_)});
-                    pending_images_.clear();
-                    composer_.clear();
-                    cursor_ = 0;
+                if (Prompt draft = composer_.take(); !draft.empty()) {
+                    queued_messages_.push_back(std::move(draft));
                     ac_open_ = false;
                 }
                 if (!queued_messages_.empty()) {
@@ -3403,6 +3352,50 @@ bool TuiApp::handle_event(const InputEvent& ev) {
     }
 
     return handle_composer_event(ev);
+}
+
+// Closes a dialog, stops a turn, or clears the composer. Only the second of two in a row ends the
+// program.
+bool TuiApp::handle_ctrl_c() {
+    if (perm_dock_active_ || picker_kind_ != PickerKind::None || modal_kind_ != ModalKind::None) {
+        close_modal();
+        return true;
+    }
+    if (busy_.load()) {
+        steer_requested_ = false;
+        cancel_requested_.store(true);
+        transient_status_ = "Cancelling…";
+        return true;
+    }
+    if (asked_to_leave()) {
+        (void)composer_.clear();
+        running_ = false;
+        return false;
+    }
+    leave_asked_ms_ = now_ms();
+    leave_has_cleared_ = false;
+    if (dry_run_dock_active_) {
+        keep_dry_run_changes();
+    } else {
+        leave_has_cleared_ = composer_.clear();
+        ac_open_ = false;
+    }
+    return true;
+}
+
+bool TuiApp::asked_to_leave() const {
+    const int64_t elapsed = now_ms() - leave_asked_ms_;
+    return leave_asked_ms_ > 0 && elapsed >= 0 && elapsed <= kLeaveAgainMs;
+}
+
+std::string TuiApp::composer_hint() const {
+    if (!asked_to_leave()) return "";
+    std::string hint = "Ctrl+C again to leave";
+    const size_t staged = ctx_.agent ? ctx_.agent->dry_run_overlay().staged_file_count() : 0;
+    if (staged > 0) {
+        hint += " without the changes to " + std::to_string(staged) + (staged == 1 ? " file" : " files");
+    }
+    return leave_has_cleared_ ? "↑ brings the text back  ·  " + hint : hint;
 }
 
 bool TuiApp::handle_modal_event(const InputEvent& ev) {
@@ -3554,6 +3547,11 @@ void TuiApp::open_dry_run_dock() {
         ctx_.agent->dry_run_overlay().combined_unified_diff(ctx_.agent->config().workspace_dir);
 }
 
+void TuiApp::keep_dry_run_changes() {
+    dry_run_dock_active_ = false;
+    add_notice("Kept dry-run changes staged (use /dry-run apply, /dry-run save <path>, or /dry-run discard).");
+}
+
 bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
     if (ev.kind != InputEvent::Kind::Key) return true;
     auto apply_now = [&]() {
@@ -3589,13 +3587,9 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
         ctx_.agent->dry_run_overlay().clear();
         add_notice("Discarded " + std::to_string(n) + " staged dry-run file(s).");
     };
-    auto keep_editing = [&]() {
-        dry_run_dock_active_ = false;
-        add_notice("Kept dry-run changes staged (use /dry-run apply, /dry-run save <path>, or /dry-run discard).");
-    };
 
     if (ev.key == KeyCode::Escape) {
-        keep_editing();
+        keep_dry_run_changes();
         return true;
     }
     if (ev.key == KeyCode::Up) {
@@ -3618,7 +3612,7 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
         if (dry_run_dock_selected_ == 0) apply_now();
         else if (dry_run_dock_selected_ == 1) save_patch_now();
         else if (dry_run_dock_selected_ == 2) discard_now();
-        else keep_editing();
+        else keep_dry_run_changes();
         return true;
     }
     if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
@@ -3626,7 +3620,7 @@ bool TuiApp::handle_dry_run_dock_event(const InputEvent& ev) {
         if (lo == "1" || lo == "a") { apply_now(); return true; }
         if (lo == "2" || lo == "s") { save_patch_now(); return true; }
         if (lo == "3" || lo == "d") { discard_now(); return true; }
-        if (lo == "4" || lo == "k") { keep_editing(); return true; }
+        if (lo == "4" || lo == "k") { keep_dry_run_changes(); return true; }
     }
     return true;
 }
@@ -4008,19 +4002,7 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
             }
             return true;
         }
-        // Normalize CRLF -> LF
-        std::string norm;
-        norm.reserve(ev.text.size());
-        for (size_t i = 0; i < ev.text.size(); ++i) {
-            if (ev.text[i] == '\r') {
-                norm.push_back('\n');
-                if (i + 1 < ev.text.size() && ev.text[i + 1] == '\n') ++i;
-            } else {
-                norm.push_back(ev.text[i]);
-            }
-        }
-        composer_.insert(cursor_, norm);
-        cursor_ += norm.size();
+        composer_.paste(ev.text);
         update_autocomplete();
         return true;
     }
@@ -4050,20 +4032,11 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         }
     }
 
-    // Shift+Enter / Alt+Enter / Ctrl+J -> newline inside multi-line composer
-    if ((ev.key == KeyCode::Enter && (ev.mods & (kModShift | kModAlt))) ||
-        (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "j")) {
-        composer_.insert(cursor_, 1, '\n');
-        ++cursor_;
-        ac_open_ = false;
-        return true;
-    }
-
     // Plain Enter -> accept autocomplete if exact slash prefix wasn't complete, else submit
-    if (ev.key == KeyCode::Enter) {
+    if (ev.key == KeyCode::Enter && !(ev.mods & (kModShift | kModAlt))) {
         if (ac_open_ && !ac_items_.empty()) {
             const auto& chosen = ac_items_[static_cast<size_t>(std::clamp(ac_selected_, 0, static_cast<int>(ac_items_.size()) - 1))];
-            if (chosen.display.starts_with("@") || trim(composer_) != chosen.display) {
+            if (chosen.display.starts_with("@") || trim(composer_.text()) != chosen.display) {
                 (void)accept_autocomplete();
                 return true;
             }
@@ -4073,150 +4046,57 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         return running_;
     }
 
-    if (ev.key == KeyCode::Backspace) {
-        if (cursor_ > 0) {
-            size_t prev = prev_grapheme_offset(composer_, cursor_);
-            composer_.erase(prev, cursor_ - prev);
-            cursor_ = prev;
-            update_autocomplete();
-        } else if (composer_.empty() && !pending_images_.empty()) {
-            std::string removed = pending_images_.back().label;
-            pending_images_.pop_back();
-            transient_status_ = "Removed [" + removed + "]";
-        }
-        return true;
-    }
-    if (ev.key == KeyCode::Delete) {
-        if (cursor_ < composer_.size()) {
-            size_t next = next_grapheme_offset(composer_, cursor_);
-            composer_.erase(cursor_, next - cursor_);
-            update_autocomplete();
-        }
-        return true;
-    }
-    if (ev.key == KeyCode::Left) {
-        cursor_ = prev_grapheme_offset(composer_, cursor_);
-        update_autocomplete();
-        return true;
-    }
-    if (ev.key == KeyCode::Right) {
-        cursor_ = next_grapheme_offset(composer_, cursor_);
-        update_autocomplete();
-        return true;
-    }
-    if (ev.key == KeyCode::Home || (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "a")) {
-        size_t nl = composer_.rfind('\n', cursor_ > 0 ? cursor_ - 1 : 0);
-        cursor_ = (cursor_ == 0 || nl == std::string::npos) ? 0 : (nl + 1);
-        return true;
-    }
-    if (ev.key == KeyCode::End || (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "e")) {
-        size_t nl = composer_.find('\n', cursor_);
-        cursor_ = (nl == std::string::npos) ? composer_.size() : nl;
-        return true;
-    }
-    if (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "u") {
-        if (!composer_.empty()) {
-            composer_.clear();
-            cursor_ = 0;
-            ac_open_ = false;
-        } else if (!pending_images_.empty()) {
-            pending_images_.clear();
-            transient_status_ = "Cleared attached images";
-        }
-        return true;
-    }
-    if (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "w") {
-        if (cursor_ > 0) {
-            size_t p = cursor_;
-            while (p > 0 && composer_[p - 1] == ' ') --p;
-            while (p > 0 && composer_[p - 1] != ' ' && composer_[p - 1] != '\n') --p;
-            composer_.erase(p, cursor_ - p);
-            cursor_ = p;
-            update_autocomplete();
-        }
-        return true;
-    }
-    if (ev.key == KeyCode::Up) {
-        if (composer_.empty() && !queued_messages_.empty()) {
-            auto q = std::move(queued_messages_.back());
-            queued_messages_.pop_back();
-            composer_ = std::move(q.text);
-            for (auto& img : q.images) pending_images_.push_back(std::move(img));
-            cursor_ = composer_.size();
-            return true;
-        }
-        auto lay = layout_composer(composer_, cursor_);
-        if (lay.cur_line > 0) {
-            size_t target_line = static_cast<size_t>(lay.cur_line - 1);
-            cursor_ = lay.line_starts[target_line] +
-                      offset_at_column(lay.lines[target_line], lay.cur_col);
-        } else if (!history_.empty()) {
-            if (history_idx_ < 0) history_idx_ = static_cast<int>(history_.size()) - 1;
-            else if (history_idx_ > 0) --history_idx_;
-            composer_ = history_[static_cast<size_t>(history_idx_)];
-            cursor_ = composer_.size();
-        }
-        return true;
-    }
-    if (ev.key == KeyCode::Down) {
-        auto lay = layout_composer(composer_, cursor_);
-        if (lay.cur_line + 1 < static_cast<int>(lay.lines.size())) {
-            size_t target_line = static_cast<size_t>(lay.cur_line + 1);
-            cursor_ = lay.line_starts[target_line] +
-                      offset_at_column(lay.lines[target_line], lay.cur_col);
-        } else if (history_idx_ >= 0) {
-            ++history_idx_;
-            if (history_idx_ >= static_cast<int>(history_.size())) {
-                history_idx_ = -1;
-                composer_.clear();
-            } else {
-                composer_ = history_[static_cast<size_t>(history_idx_)];
-            }
-            cursor_ = composer_.size();
-        }
-        return true;
-    }
-    if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
-        composer_.insert(cursor_, ev.text);
-        cursor_ += ev.text.size();
-        update_autocomplete();
+    if (ev.key == KeyCode::Up && composer_.text().empty() && !queued_messages_.empty()) {
+        composer_.put_back(std::move(queued_messages_.back()));  // to change it
+        queued_messages_.pop_back();
         return true;
     }
 
+    const size_t images = composer_.images().size();
+    const std::string last_image = images > 0 ? composer_.images().back().label : "";
+    switch (composer_.key(ev)) {
+        case Composer::Did::Nothing:
+            break;
+        case Composer::Did::Moved:
+        case Composer::Did::Changed:
+            update_autocomplete();
+            break;
+        case Composer::Did::Recalled:
+            ac_open_ = false;  // so that Up and Down go on through the history
+            return true;
+    }
+    if (composer_.images().size() + 1 == images) {
+        transient_status_ = "Removed [" + last_image + "]";
+    } else if (composer_.images().size() < images) {
+        transient_status_ = "Cleared attached images";
+    }
     return true;
 }
 
 void TuiApp::submit_composer() {
-    std::string text = trim(composer_);
-    composer_.clear();
-    cursor_ = 0;
+    Prompt prompt = composer_.take();
     ac_open_ = false;
-    history_idx_ = -1;
     last_typed_ms_ = 0;  // sent, so a question that opens now interrupts nobody
-    if (text.empty() && pending_images_.empty()) return;
+    if (prompt.empty()) return;
 
-    if (!text.empty()) history_.push_back(text);
-    if (!text.empty() && text[0] == '/' && text.find('\n') == std::string::npos &&
-        pending_images_.empty()) {
-        execute_slash_command(text);
+    if (prompt.text.starts_with('/') && prompt.text.find('\n') == std::string::npos &&
+        prompt.images.empty()) {
+        execute_slash_command(prompt.text);
         return;
     }
-    std::vector<ImageAttachment> imgs = std::move(pending_images_);
-    pending_images_.clear();
-
     if (busy_.load()) {
-        queued_messages_.push_back(QueuedPrompt{std::move(text), std::move(imgs)});
+        queued_messages_.push_back(std::move(prompt));
         return;
     }
     if (!ctx_.agent) {
         std::vector<std::string> lbls;
-        for (const auto& img : imgs) {
+        for (const auto& img : prompt.images) {
             lbls.push_back("[" + img.label + " · " + format_image_size(img.byte_size) + "]");
         }
-        add_user_item(text, std::move(lbls));
+        add_user_item(std::move(prompt.text), std::move(lbls));
         return;
     }
-    start_turn_worker(std::move(text), std::move(imgs));
+    start_turn_worker(std::move(prompt.text), std::move(prompt.images));
 }
 
 // ---------------------------------------------------------------------------
@@ -4293,7 +4173,7 @@ int TuiApp::compute_permission_dock_height(int width, int max_h) const {
     // Rules above and below, header, answers and the line with the keys.
     int h = 4 + static_cast<int>(permission_answer_rows(w - 8).size());
     if (!active_perm_req_.summary.empty()) ++h;
-    if (!composer_.empty()) ++h;
+    if (!composer_.text().empty()) ++h;
     const int lines = static_cast<int>(permission_preview_lines(std::max(6, w - 2)).size());
     const int room = std::min(10, std::max(1, max_h - h));
     h += lines <= room ? lines : room;
@@ -4403,7 +4283,7 @@ void TuiApp::maybe_launch_bg_wakeup() {
     bool can_wake_now = !busy_.load() && !perm_dock_active_ && !dry_run_dock_active_ &&
                         picker_kind_ == PickerKind::None &&
                         modal_kind_ == ModalKind::None &&
-                        queued_messages_.empty() && composer_.empty();
+                        queued_messages_.empty() && composer_.text().empty();
 
     // Only drain passive background events when idle and able to wake immediately; otherwise
     // leave them in BackgroundTracker for AgentLoop::run_turn() to inject as <proteus-note>.
@@ -4445,7 +4325,7 @@ void TuiApp::maybe_launch_bg_wakeup() {
         modal_kind_ != ModalKind::None || !queued_messages_.empty()) {
         return;
     }
-    if (pending_auto_turns_.front().pause_on_user_input && !composer_.empty()) {
+    if (pending_auto_turns_.front().pause_on_user_input && !composer_.text().empty()) {
         return;
     }
 
@@ -4688,9 +4568,9 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     } else if (picker_kind_ != PickerKind::None) {
         dock_h = compute_picker_dock_height(std::min(max_dock_h, 16));
     } else {
-        auto clay = layout_composer(composer_, cursor_);
+        auto clay = layout_composer(composer_.text(), composer_.cursor());
         int comp_inner_h = std::clamp(static_cast<int>(clay.lines.size()), 1, 6);
-        int attach_h = pending_images_.empty() ? 0 : 1;
+        int attach_h = composer_.images().empty() ? 0 : 1;
         dock_h = std::min(comp_inner_h + attach_h + 2, std::max(4, rows / 3));
     }
 
@@ -5884,7 +5764,7 @@ void TuiApp::draw_permission_dock(CellBuffer& buf, Rect r) {
     const bool waiting = waiting_for_typing_pause();
     drawn_waiting_for_pause_ = waiting;
     const auto answers = permission_answer_rows(w - 8);
-    const bool draft = !composer_.empty();
+    const bool draft = !composer_.text().empty();
     // Kept free at the bottom: the answers, the draft and the line with the keys.
     const int below = static_cast<int>(answers.size()) + (draft ? 1 : 0) + 1;
 
@@ -5950,8 +5830,7 @@ void TuiApp::draw_permission_dock(CellBuffer& buf, Rect r) {
     }
 
     if (draft && y < y_end) {
-        std::string last = composer_.substr(composer_.rfind('\n') == std::string::npos ? 0 : composer_.rfind('\n') + 1);
-        last = sanitize_terminal_preview(last);
+        std::string last = sanitize_terminal_preview(composer_.text().substr(composer_.text().rfind('\n') + 1));
         const int cap = std::max(4, w - 9);
         while (display_width(last) > cap) last.erase(0, next_grapheme_offset(last, 0));
         int lw = buf.put_text(x, y, 7, "Draft: ", make_style(theme_.muted, theme_.panel_bg));
@@ -6100,6 +5979,10 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
     buf.draw_hline(r.x, r.y, r.w, make_style(rule_col, theme_.bg));
     if (r.h >= 2) {
         buf.draw_hline(r.x, r.y + r.h - 1, r.w, make_style(rule_col, theme_.bg));
+        if (const std::string hint = composer_hint(); !hint.empty()) {
+            buf.put_text(r.x + 2, r.y + r.h - 1, r.w - 4, " " + truncate_display(hint, r.w - 6) + " ",
+                         make_style(theme_.warning, theme_.bg));
+        }
     }
 
     int px = r.x + 1;
@@ -6108,11 +5991,12 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
     int iw = std::max(1, r.w - 4);
     int ih = std::max(1, r.h - 2);
 
-    if (!pending_images_.empty() && ih >= 2) {
+    const auto& images = composer_.images();
+    if (!images.empty() && ih >= 2) {
         int ax = r.x + 3;
         int ax_end = r.x + r.w - 1;
-        for (size_t i = 0; i < pending_images_.size() && ax < ax_end - 4; ++i) {
-            const auto& img = pending_images_[i];
+        for (size_t i = 0; i < images.size() && ax < ax_end - 4; ++i) {
+            const auto& img = images[i];
             std::string chip = "[" + img.label + " · " + format_image_size(img.byte_size) + "]";
             if (i > 0) ax += buf.put_text(ax, iy, ax_end - ax, " ", make_style(theme_.muted, theme_.bg));
             ax += buf.put_text(ax, iy, ax_end - ax, truncate_display(chip, ax_end - ax),
@@ -6128,10 +6012,10 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
 
     buf.put_text(px, iy, 2, "❯ ", make_style(theme_.accent, theme_.bg, kAttrBold));
 
-    if (composer_.empty()) {
+    if (composer_.text().empty()) {
         std::string ph = busy_.load()
                              ? "Queue follow-up message…  (Enter queue · ^S steer · Esc cancel)"
-                             : (pending_images_.empty()
+                             : (images.empty()
                                     ? "Ask Proteus anything…  (/model · /mode · @file · ^V/Alt+V paste image)"
                                     : "Add a message for the attached image(s), or press Enter to send…");
         buf.put_text(ix, iy, iw, truncate_display(ph, iw), make_style(theme_.muted, theme_.bg));
@@ -6141,7 +6025,7 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
         return;
     }
 
-    auto lay = layout_composer(composer_, cursor_);
+    auto lay = layout_composer(composer_.text(), composer_.cursor());
     int start_line = 0;
     if (lay.cur_line >= ih) start_line = lay.cur_line - ih + 1;
 

@@ -127,6 +127,7 @@ proteus/
 │   └── tui/
 │       ├── terminal.cpp/hpp    # Cell buffer, DEC 2026 diff renderer, Kitty keys, libgrapheme
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
+│       ├── composer.cpp/hpp    # The prompt being written: what keys do to it, earlier prompts
 │       ├── trust_prompt.cpp/hpp # The question whether to trust a project
 │       ├── session_list.cpp/hpp # The list of saved sessions, with its filter
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
@@ -134,6 +135,7 @@ proteus/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
     ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
     ├── claude.cpp              # The conversation as providers get it, checked by strict servers for all four APIs
+    ├── composer.cpp            # What keys do to a prompt, driven through the whole interface
     ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
     ├── approvals.cpp           # Commands that only read, saved rules, the approval dialog, refused deletes
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools
