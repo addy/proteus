@@ -10,6 +10,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -378,6 +379,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mock-direct-hook") == 0) {
         return run_mock_direct_hook(argc, argv);
     }
+
+    // As in Proteus, where creating the HTTP client does this. A test that has none would otherwise end here
+    // when it writes to a program that has already exited.
+    std::signal(SIGPIPE, SIG_IGN);
 
     // Write out every line at once, so that a crash or a hang can't swallow the results before it.
     std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);

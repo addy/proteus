@@ -183,7 +183,7 @@ REL_JSON_OBJ  := $(REL_DIR)/obj/src/core/json_compact.o
 # Zip packer (prefer cosmocc's bundled zip if present, else system zip)
 ZIP_TOOL := $(shell if [ -x "$(COSMO_BIN)/zip" ]; then echo "$(CURDIR)/$(COSMO_BIN)/zip"; elif command -v zip >/dev/null 2>&1; then command -v zip; else echo ""; fi)
 
-.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets FORCE
+.PHONY: all fetch dev release release-host install bench test test-program test-tooling compile-commands clean pack-assets FORCE
 
 all: dev
 
@@ -302,11 +302,15 @@ endif
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
 
 # `make test TESTS="name other_name"` runs only those C++ tests.
-test: $(BUILD_DIR)/proteus-dev.com $(BUILD_DIR)/proteus-tests.com
-	$(APE_RUN) ./$(BUILD_DIR)/proteus-tests.com $(TESTS)
-ifndef TESTS
-	python3 tests/test_tooling.py
-endif
+test: test-program $(if $(TESTS),,test-tooling)
+
+test-program: $(BUILD_DIR)/proteus-dev.com $(BUILD_DIR)/proteus-tests.com
+	python3 tests/run_tests.py $(if $(APE_RUN),--loader $(APE_RUN)) $(BUILD_DIR)/proteus-tests.com $(TESTS)
+
+# Runs next to the C++ tests, so it prints everything at once at the end. It waits for the build, because
+# some of its tests have time limits.
+test-tooling: $(BUILD_DIR)/proteus-dev.com $(BUILD_DIR)/proteus-tests.com
+	@python3 tests/test_tooling.py > $(DEV_DIR)/test-tooling.log 2>&1; code=$$?; cat $(DEV_DIR)/test-tooling.log; exit $$code
 
 install: $(BUILD_DIR)/proteus.com
 	sh scripts/install_local.sh $(CURDIR)/$(BUILD_DIR)/proteus.com

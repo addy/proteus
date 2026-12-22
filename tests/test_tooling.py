@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Tests of the scripts that build and check Proteus. `make test` runs them after the C++ tests."""
+"""Tests of the scripts that build and check Proteus. `make test` runs them next to the C++ tests."""
 
 import contextlib
 import hashlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -104,6 +106,84 @@ class SmokeResults(unittest.TestCase):
     def test_list_names_existing_checks(self):
         names = {function.__name__ for function in smoke.CHECKS}
         self.assertLessEqual(set(smoke.EXPECTED_FAILURES), names)
+
+
+class RunTests(ScratchTest):
+    """tests/run_tests.py with a small program that behaves like the C++ test program."""
+
+    PROGRAM = """if True:
+        import os, subprocess, sys, time
+        names = "passes skips meets_first meets_second fails crashes says_nothing hangs leaves_a_program".split()
+        if sys.argv[1:] == ["--list"]:
+            sys.exit(print("\\n".join(names)))
+        name, = sys.argv[1:]
+        shared, own = os.environ["SHARED"], os.environ["TMPDIR"]
+        open(os.path.join(own, "own-file"), "x").close()  # fails if another test has the same folder
+        print("Running 1 of 9 tests on test/test...", flush=True)
+        if name.startswith("meets"):  # each of the two waits until the other one runs
+            open(os.path.join(shared, name), "w").close()
+            other = "meets_second" if name == "meets_first" else "meets_first"
+            while not os.path.exists(os.path.join(shared, other)):
+                time.sleep(0.05)
+        elif name == "crashes":
+            os._exit(3)
+        elif name == "says_nothing":
+            sys.exit(0)
+        elif name == "hangs":
+            time.sleep(60)
+        elif name == "leaves_a_program":
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"], stdin=subprocess.DEVNULL)
+        elif name == "fails":
+            print("  FAIL [tests/x.cpp:1]: 1 == 2")
+        result = {"fails": "FAIL", "skips": "SKIP"}.get(name, "PASS")
+        print(f"  {result} {name}" + (" (partly: a reason)" if result == "SKIP" else ""))
+        print(f"\\nSummary: {int(result == 'PASS')} passed, {int(result == 'FAIL')} failed, 0 skipped")
+        sys.exit(result == "FAIL")
+    """
+
+    def run_tests(self, *args: str) -> tuple:
+        write(self.path("program.py"), self.PROGRAM)
+        for name in ("shared", "tmp"):
+            os.makedirs(self.path(name), exist_ok=True)
+        folder = self.path("tmp")
+        return self.run_script([sys.executable, os.path.join(ROOT, "tests", "run_tests.py"), "--loader",
+                                sys.executable, self.path("program.py"), *args],
+                               {"SHARED": self.path("shared"), "TMPDIR": folder, "TEMP": folder, "TMP": folder})
+
+    def test_side_by_side(self):
+        code, output = self.run_tests("-j2", "passes", "skips", "meets_first", "meets_second")
+        self.assertEqual(code, 0, output)
+        for line in ("PASS passes", "SKIP skips (partly: a reason)", "PASS meets_first", "PASS meets_second"):
+            self.assertIn(f"  {line}", output)
+        self.assertIn("Running 4 of 9 tests, 2 at a time", output)
+        self.assertRegex(output, r"\nSummary: 3 passed, 0 failed, 1 skipped in ")
+        self.assertEqual(output.count("Summary:"), 1)
+        self.assertEqual(os.listdir(self.path("tmp")), [])
+
+    def test_failures(self):
+        code, output = self.run_tests("--timeout=5", "passes", "fails", "crashes", "says_nothing", "hangs")
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL [tests/x.cpp:1]: 1 == 2\n  FAIL fails\n", output.replace("\r", ""))
+        self.assertIn("FAIL crashes (ended with exit code 3)", output)
+        self.assertIn("FAIL says_nothing (ended with exit code 0)", output)
+        self.assertIn("FAIL hangs (stopped, because it wasn't done after 5 seconds)", output)
+        self.assertIn("Summary: 1 passed, 4 failed, 0 skipped", output)
+        # The folders of the failed tests are still there, and the list at the end says which is whose.
+        for name in ("fails", "crashes", "says_nothing", "hangs"):
+            folder = re.search(rf"^  {name}  (\S.*?)\r?$", output, re.M)[1]
+            self.assertEqual(os.listdir(folder), ["own-file"])
+
+    def test_does_not_wait_for_a_program_that_a_test_leaves_behind(self):
+        start = time.monotonic()
+        code, output = self.run_tests("leaves_a_program")
+        self.assertEqual(code, 0, output)
+        self.assertLess(time.monotonic() - start, 6)
+
+    def test_unknown_name(self):
+        code, output = self.run_tests("passes", "nonsense")
+        self.assertEqual(code, 2, output)
+        self.assertIn("No test is named nonsense.", output)
+        self.assertNotIn("PASS", output)
 
 
 @unittest.skipIf(WINDOWS, "dependencies are fetched on Linux and macOS")
