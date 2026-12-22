@@ -25,6 +25,8 @@
 #include "yyjson.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -32,6 +34,7 @@
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -67,6 +70,36 @@ TEST(zip_vfs_assets) {
         }
     }
     EXPECT_TRUE(found_hello);
+}
+
+// Cosmopolitan mixed up files in /zip with others that were opened or closed at the same moment.
+TEST(zip_files_while_others_close) {
+    const auto read_config = [] { return proteus::OverlayFS::read_raw_file("/zip/config.json").value.value_or(""); };
+    const std::string want = read_config();
+    EXPECT_TRUE(!want.empty());
+    std::atomic<bool> stop{false};
+    std::atomic<int> wrong_pipes{0};
+    std::vector<std::thread> others;
+    for (int i = 0; i < 3; ++i) {
+        others.emplace_back([&]() {
+            while (!stop.load()) {
+                int p[2]{-1, -1};
+                char c = 'x';
+                if (pipe(p) != 0 || write(p[1], &c, 1) != 1 || read(p[0], &c, 1) != 1) ++wrong_pipes;
+                close(p[0]);
+                close(p[1]);
+            }
+        });
+    }
+    int wrong_files = 0;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < end) {
+        if (read_config() != want) ++wrong_files;
+    }
+    stop = true;
+    for (auto& t : others) t.join();
+    CHECK_CASE(wrong_files == 0 && wrong_pipes.load() == 0,
+               std::to_string(wrong_files) + " files and " + std::to_string(wrong_pipes.load()) + " pipes were wrong");
 }
 
 TEST(overlay_precedence) {

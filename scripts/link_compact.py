@@ -9,6 +9,9 @@ import re
 import subprocess
 import sys
 
+# Closing files on Linux and macOS: src/core/zip_file_close.cpp
+WRAP_CLOSE = ["-Wl,--wrap=__zipos_close", "-Wl,--wrap=__releasefd"]
+
 
 def ape_runner(cosmo_bin: str) -> list[str]:
     """Return prefix command to execute APE host tools (handles Linux without binfmt_misc & macOS)."""
@@ -91,6 +94,7 @@ def main() -> int:
             f"-Wl,-T,{lds}",
             "-Wl,-z,common-page-size=4096", "-Wl,-z,max-page-size=16384",
             "-Wl,--wrap=TerminateThisProcess",  # exit codes on Windows: src/core/win_process.cpp
+            *WRAP_CLOSE,
             *args.inputs,
             "-lcxx", "-lcosmo",
         ])
@@ -118,6 +122,7 @@ def main() -> int:
             f"-L{lib_tiny}", f"-L{lib_base}",
             f"-Wl,-T,{lds}",
             "-Wl,-z,common-page-size=16384", "-Wl,-z,max-page-size=16384",
+            *WRAP_CLOSE,
             *arm_inputs,
             "-lcxx", "-lcosmo",
         ])
