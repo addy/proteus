@@ -6,6 +6,7 @@
 #include "llm/provider_auth.hpp"
 #include "tui/editor.hpp"
 #include "tui/key_help_view.hpp"
+#include "tui/terminal_guard.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -814,7 +815,7 @@ int TuiApp::run() {
         term_.set_program_status("idle");
     }
 
-    while (running_) {
+    while (running_ && ending_signal() == 0) {
         bool had_ui = false;
         bool had_non_delta = false;
         {
@@ -957,6 +958,7 @@ int TuiApp::run() {
             }
         }
     }
+    if (ending_signal() != 0) (void)composer_.clear();  // the history keeps what was typed, as after Ctrl+C
 
     if (BackgroundTracker* tr = tracker()) {
         tr->set_ui_callback(nullptr);
@@ -977,7 +979,7 @@ int TuiApp::run() {
     if (plugin_worker_.joinable()) plugin_worker_.join();
     if (prewarm_worker_.joinable()) prewarm_worker_.join();
     term_.leave();
-    return 0;
+    return ending_signal() != 0 ? 128 + ending_signal() : 0;
 }
 
 // ---------------------------------------------------------------------------

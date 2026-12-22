@@ -6,6 +6,7 @@
 #include "core/utf8.hpp"
 #include "store/store.hpp"
 #include "tools/text_format.hpp"
+#include "tui/terminal_guard.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -161,7 +162,10 @@ Result<std::string> edit_text(const std::string& text, const std::string& comman
         return R::Err("Can't open the editor. " + editor.error->message);
     }
     int exit_code = 0;
-    while (!editor.value->has_ended(&exit_code)) usleep(10000);
+    while (!editor.value->has_ended(&exit_code)) {
+        if (ending_signal() != 0) return R::Err("Proteus has to end.");  // the file stays, because the editor can still save it
+        usleep(10000);
+    }
 
     auto content = read_regular_file(path, kEditorMaxBytes);
     std::string problem;

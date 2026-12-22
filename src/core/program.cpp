@@ -672,6 +672,8 @@ void StartedProgram::release() {
     job_ = 0;
 }
 
+void end_programs_and_die(int sig) { prog_end_groups_and_die(sig); }
+
 bool open_pipe(int fds[2]) {
     // Writing to a program that has ended should be an error, and not the end of Proteus.
     static const auto before = signal(SIGPIPE, SIG_IGN);

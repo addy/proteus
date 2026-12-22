@@ -14,6 +14,7 @@ from __future__ import annotations
 import codecs
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -48,9 +49,12 @@ class Screen:
         self.row = self.column = 0
         self.top, self.bottom = 0, rows - 1  # the lines that scroll
         self.saved = (0, 0)
-        self.modes: set[str] = set()  # the numbers of those that are on
         self.unfinished = ""  # the beginning of a sequence whose rest hasn't arrived
         self.unknown: set[str] = set()
+        # What the program has changed for the keys, the mouse, the cursor and the screen: private modes by their
+        # number, and "keyboard" for the settings of the Kitty keyboard protocol
+        self.changed: set[str] = set()
+        self.keyboards = 0
 
     def text(self) -> str:
         return "\n".join("".join(line).rstrip() for line in self.lines)
@@ -145,12 +149,14 @@ class Screen:
             self.unknown.add(f"ESC {letter}")
 
     def _control(self, kind: str, numbers: str, letter: str) -> None:
-        if kind:
+        if kind:  # modes and questions change no text
             if kind == "?" and letter in "hl":
-                (self.modes.update if letter == "h" else self.modes.difference_update)(numbers.split(";"))
-                if "1049" in numbers.split(";"):
-                    self._show_alternate(letter == "h")
-            return  # the others and questions change no text
+                for mode in numbers.split(";"):
+                    self._set_mode(mode, letter == "h")
+            elif kind in "<>" and letter == "u":  # each ">" adds settings to a stack, and "<" takes them off again
+                self.keyboards = self.keyboards + 1 if kind == ">" else max(0, self.keyboards - int(numbers or 1))
+                self._mark_changed("keyboard", self.keyboards > 0)
+            return
         values = [int(number or 0) for number in re.split("[;:]", numbers)]
         count = max(1, values[0])  # most sequences take 0 for 1
         line, column = self.lines[self.row], min(self.column, self.columns - 1)
@@ -191,6 +197,14 @@ class Screen:
         elif letter not in "mcnthl":  # colors, questions and modes
             self.unknown.add(f"ESC [ {letter}")
 
+    def _set_mode(self, mode: str, on: bool) -> None:
+        if mode == "1049":
+            self._show_alternate(on)
+        self._mark_changed(mode, on != (mode in ("7", "25")))  # at first, long lines wrap and the cursor shows
+
+    def _mark_changed(self, what: str, changed: bool) -> None:
+        (self.changed.add if changed else self.changed.discard)(what)
+
     def _show_alternate(self, show: bool) -> None:
         if show and not self.normal:
             self.normal = self.lines, self.row, self.column
@@ -230,6 +244,16 @@ class UnixProgram:
 
     def exit_code(self) -> int | None:
         return self.process.poll()
+
+    def crash(self, _text: str) -> None:
+        """Ends the program as if it had used memory that isn't there."""
+        self.process.send_signal(signal.SIGSEGV)
+
+    def settings(self) -> list:
+        """The settings of the terminal, such as whether it shows what is typed."""
+        import termios
+
+        return termios.tcgetattr(self.terminal)
 
     def end(self) -> None:
         """Ends the program, if it still runs, and with it the output."""
@@ -275,6 +299,12 @@ class WindowsProgram:
         kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        kernel32.VirtualQueryEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+        kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                               ctypes.c_void_p]
+        kernel32.VirtualProtectEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD,
+                                              ctypes.c_void_p]
 
         def check(succeeded) -> None:
             if not succeeded:
@@ -333,6 +363,27 @@ class WindowsProgram:
             self.code = code.value
         return self.code
 
+    def crash(self, text: str) -> None:
+        """Takes the memory with this text away from the program, which crashes when it uses the text again."""
+        import struct
+
+        ctypes, kernel32 = self.ctypes, self.kernel32
+        COMMITTED, READ_AND_WRITE, NO_ACCESS, PAGE = 0x1000, 4, 1, 4096
+        region = ctypes.create_string_buffer(48)  # a MEMORY_BASIC_INFORMATION
+        start = pages = 0
+        while kernel32.VirtualQueryEx(self.process, start, region, len(region)):
+            base, size, state, access = struct.unpack("<Q16xQII", region.raw[:40])
+            start = base + size
+            if state != COMMITTED or access != READ_AND_WRITE or size > 1 << 28:
+                continue
+            memory = ctypes.create_string_buffer(size)
+            if not kernel32.ReadProcessMemory(self.process, base, memory, size, None):
+                continue
+            for found in re.finditer(re.escape(text.encode()), memory.raw):
+                page = (base + found.start()) // PAGE * PAGE
+                pages += bool(kernel32.VirtualProtectEx(self.process, page, PAGE, NO_ACCESS, ctypes.byref(ctypes.c_ulong())))
+        assert pages, f"the program has no {text!r} in its memory"
+
     def end(self) -> None:
         if self.exit_code() is None:
             self.kernel32.TerminateProcess(self.process, 1)
@@ -388,10 +439,14 @@ class Terminal:
         with self.lock:
             return self.screen.normal is not None
 
-    def modes(self) -> set[str]:
-        """The numbers of the modes that are on, without those that change with each frame."""
+    def changed_modes(self) -> set[str]:
+        """What the program has changed for the keys, the mouse, the cursor and the screen and not put back."""
         with self.lock:
-            return self.screen.modes - {"25", "2026"}
+            return set(self.screen.changed)
+
+    def modes(self) -> set[str]:
+        """The same without what changes with each frame."""
+        return self.changed_modes() - {"25", "2026"}
 
     def makes_signals(self) -> bool:
         """Whether Ctrl+C is a signal at the moment, and not a key. Only for Unix."""

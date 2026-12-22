@@ -304,7 +304,8 @@ private:
     uint16_t high_ = 0;  // the first half of a character that takes two events
 };
 
-// RAII alternate-screen TTY session with raw mode, SIGWINCH, and wakeable poll loop.
+// RAII alternate-screen TTY session with raw mode, SIGWINCH, and wakeable poll loop. If a signal ends Proteus, the
+// terminal is given back, too (see terminal_guard.hpp).
 class TerminalSession {
 public:
     TerminalSession() = default;
@@ -345,14 +346,12 @@ public:
     bool poll_events(int timeout_ms, std::vector<InputEvent>& out);
 
 private:
+    std::string undo_text() const;
     bool set_own_modes();
-    void restore_modes();
 
     bool active_ = false;
     bool title_pushed_ = false;
-    bool nt_console_active_ = false;  // Windows: saved_nt_in_mode_ and saved_nt_out_mode_ are what Proteus found
-    uint32_t saved_nt_in_mode_ = 0;
-    uint32_t saved_nt_out_mode_ = 0;
+    bool nt_console_active_ = false;
     uint32_t last_nt_mouse_buttons_ = 0;
     WindowsKeyText key_text_;
     int wake_fds_[2] = {-1, -1};
@@ -360,7 +359,6 @@ private:
     InputParser parser_;
     TerminalCapabilities caps_;
     std::vector<InputEvent> buffered_events_;
-    void* saved_termios_ = nullptr;
 };
 
 enum class ClipboardKind : uint8_t {
