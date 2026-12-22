@@ -2089,6 +2089,7 @@ void TuiApp::open_elicitation_preview(const McpElicitationRequest& req) {
     active_elicit_req_ = req;
     elicit_fields_ = parse_elicitation_schema(req.requested_schema_json);
     elicit_focus_ = 0;
+    form_view_ = {};
     form_opened_ = {};
     modal_kind_ = ModalKind::Elicitation;
     ac_open_ = false;
@@ -3783,6 +3784,10 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
         }
         return true;
     }
+    if (ev.kind == InputEvent::Kind::Mouse && modal_kind_ == ModalKind::Elicitation) {
+        if (ev.mouse_kind == MouseKind::WheelUp) form_view_.top -= 3;
+        if (ev.mouse_kind == MouseKind::WheelDown) form_view_.top += 3;
+    }
     if (ev.kind != InputEvent::Kind::Key && ev.kind != InputEvent::Kind::Paste) return true;
 
     if (modal_kind_ == ModalKind::SlashPalette) {
@@ -3830,33 +3835,44 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
             resolve_elicitation("decline");
             return true;
         }
-        if (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "s") {
-            resolve_elicitation("accept");
-            return true;
-        }
-        int n = static_cast<int>(elicit_fields_.size());
-        if (n == 0) {
-            if (ev.key == KeyCode::Enter) resolve_elicitation("accept");
-            return true;
-        }
-        if (ev.key == KeyCode::Tab || ev.key == KeyCode::Down) {
-            elicit_focus_ = (elicit_focus_ + 1) % n;
+        FormView& view = form_view_;
+        if (view.blocks.empty()) return true;  // nobody has seen it yet
+        const int n = static_cast<int>(view.blocks.size());
+        FormView::Block& block = view.blocks[static_cast<size_t>(elicit_focus_)];
+        const int size = block.to - block.from;
+        if (ev.key == KeyCode::PageUp || ev.key == KeyCode::PageDown) {
+            view.top += ev.key == KeyCode::PageUp ? -view.height : view.height;
             return true;
         }
         if (ev.key == KeyCode::BackTab || ev.key == KeyCode::Up) {
-            elicit_focus_ = (elicit_focus_ + n - 1) % n;
+            if (block.from < view.top) view.top -= view.height;
+            else elicit_focus_ = (elicit_focus_ + n - 1) % n;
             return true;
         }
-        if (ev.key == KeyCode::Enter) {
-            if (elicit_focus_ + 1 < n) {
-                ++elicit_focus_;
-            } else {
+        // If a field is too large for the screen, every key first shows more of it, until all of it was there.
+        if (block.seen < size && size > view.height && block.to > view.top + view.height) {
+            view.top += view.height;
+            return true;
+        }
+        const bool save = ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "s";
+        if (save || (ev.key == KeyCode::Enter && elicit_focus_ + 1 == n)) {
+            const auto hidden = std::find_if(view.blocks.begin(), view.blocks.end(), [](const auto& b) { return b.seen < b.to - b.from; });
+            if (hidden == view.blocks.end()) {
                 resolve_elicitation("accept");
+            } else {
+                elicit_focus_ = static_cast<int>(hidden - view.blocks.begin());
+                view.top = hidden->from + hidden->seen;
             }
             return true;
         }
+        if (ev.key == KeyCode::Tab || ev.key == KeyCode::Down || ev.key == KeyCode::Enter) {
+            elicit_focus_ = (elicit_focus_ + 1) % n;
+            return true;
+        }
+        if (elicit_fields_.empty()) return true;
 
-        ElicitationField& f = elicit_fields_[static_cast<size_t>(std::clamp(elicit_focus_, 0, n - 1))];
+        if (size > view.height) view.top = block.value;  // what the key changes has to be in sight
+        ElicitationField& f = elicit_fields_[static_cast<size_t>(elicit_focus_)];
         if (f.type == "boolean") {
             if (ev.key == KeyCode::Left || ev.key == KeyCode::Right ||
                 (ev.key == KeyCode::Char && (ev.text == " " || ev.text == "y" || ev.text == "n"))) {
@@ -3874,9 +3890,12 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
                 f.enum_idx = (f.enum_idx + f.enum_values.size() - 1) % f.enum_values.size();
                 f.value = f.enum_values[f.enum_idx];
             }
+            block.seen = std::min(block.seen, block.value - block.from);  // the new one has to be read, too
             return true;
         }
         // Text / number / integer field editing
+        view.typed = true;
+        if (block.seen >= size) block.seen = 1 << 30;  // what comes now are the user's own words
         if (ev.kind == InputEvent::Kind::Paste) {
             std::string clean = ev.text;
             for (char& c : clean) {
@@ -6988,62 +7007,89 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
     }
 
     if (modal_kind_ == ModalKind::Elicitation) {
-        int mw = std::min(cols - 4, 74);
-        int mh = std::min(rows - 4, std::max(10, static_cast<int>(elicit_fields_.size()) * 2 + 7));
-        Rect mr{(cols - mw) / 2, (rows - mh) / 2, mw, mh};
+        const int mw = std::min(cols - 4, 74), w = mw - 4;
+        const bool waiting = waiting_for_typing_pause();
+        drawn_waiting_for_pause_ = waiting;
+        const uint8_t weight = waiting ? kAttrDim : kAttrNone;
+        const int draft = composer_.text().empty() ? 0 : 1;
+
+        // Everything that the server says, line by line.
+        FormView& view = form_view_;
+        if (view.width != w) view = {};
+        view.width = w;
+        view.blocks.resize(std::max<size_t>(1, elicit_fields_.size()));
+        std::vector<StyledLine> lines = render_plain_wrapped(active_elicit_req_.message, w, make_style(theme_.fg, theme_.panel_bg), true, theme_.panel_bg);
+        lines.emplace_back();
+        view.blocks[0].to = static_cast<int>(lines.size());
+        int cursor_line = -1, cursor_column = 0;
+        for (size_t fi = 0; fi < elicit_fields_.size(); ++fi) {
+            const auto& f = elicit_fields_[fi];
+            const bool focused = !waiting && static_cast<int>(fi) == elicit_focus_;
+            if (fi > 0) view.blocks[fi].from = static_cast<int>(lines.size());
+            const auto add = [&](const std::string& text, const CellStyle& style) {
+                for (auto& line : render_plain_wrapped(text, w, style, true, theme_.panel_bg)) lines.push_back(std::move(line));
+            };
+            add(f.label + (f.required ? "*" : "") + " (" + f.type + "):",
+                make_style(focused ? theme_.accent : theme_.muted, theme_.panel_bg, focused ? kAttrBold : weight));
+            if (!f.description.empty()) add(f.description, make_style(theme_.muted, theme_.panel_bg, weight));
+
+            const bool use_rev = focused && theme_.selection_bg.is_default();
+            const Rgb fbg = focused ? theme_.selection_bg : theme_.code_bg;
+            const uint8_t rev = use_rev ? kAttrReverse : weight;
+            CellStyle style = make_style(use_rev ? theme_.accent : theme_.fg, fbg, rev);
+            std::string value = f.value;
+            const bool is_enum = f.type == "enum" && !f.enum_values.empty(), is_text = f.type != "boolean" && !is_enum;
+            if (f.type == "boolean") {
+                value = f.bool_val ? "[x] true  (Space toggle)" : "[ ] false (Space toggle)";
+                style = make_style(use_rev ? theme_.accent : (f.bool_val ? theme_.success : theme_.muted), fbg, rev);
+            } else if (is_enum) {
+                value = "◂ " + f.enum_values[std::min(f.enum_idx, f.enum_values.size() - 1)] + " ▸  (Space/Arrows)";
+                style = make_style(waiting ? theme_.muted : theme_.accent, fbg, waiting ? weight : kAttrBold | rev);
+            }
+            view.blocks[fi].value = static_cast<int>(lines.size());
+            for (auto& part : render_plain_wrapped(value, w - 2, style, true, fbg)) {
+                int columns = 1;
+                for (const auto& span : part.spans) columns += display_width(span.text);
+                part.spans.insert(part.spans.begin(), StyledSpan{" ", style});
+                part.spans.push_back(StyledSpan{std::string(static_cast<size_t>(std::max(0, w - columns)), ' '), style});
+                lines.push_back(std::move(part));
+                if (focused && is_text) cursor_line = static_cast<int>(lines.size()) - 1, cursor_column = columns;
+            }
+            view.blocks[fi].to = static_cast<int>(lines.size());
+        }
+
+        const int total = static_cast<int>(lines.size());
+        const int mh = std::min(std::max(rows - 4, 6), std::max(10, total + 4 + draft));
+        const Rect mr{(cols - mw) / 2, (rows - mh) / 2, mw, mh};
+        const int x = mr.x + 2, y = mr.y + 1;
         CellStyle ttl = make_style(theme_.accent, theme_.panel_bg, kAttrBold);
         buf.draw_box(mr, make_style(theme_.accent, theme_.panel_bg),
                      make_style(theme_.fg, theme_.panel_bg), true,
                      "MCP Elicitation (" + active_elicit_req_.server_name + ")", &ttl);
 
-        int x = mr.x + 2;
-        int w = mw - 4;
-        int y = mr.y + 1;
-        auto mlines = render_plain_wrapped(active_elicit_req_.message, w,
-                                           make_style(theme_.fg, theme_.panel_bg), true, theme_.panel_bg);
-        for (size_t k = 0; k < mlines.size() && k < 2 && y < mr.y + mh - 3; ++k) {
-            draw_styled_line(buf, x, y++, w, mlines[k], theme_.panel_bg);
+        // The field with the focus is always in sight. If it is too large for that, the keys move on within it.
+        view.height = std::max(1, mh - 3 - draft);
+        const auto& block = view.blocks[static_cast<size_t>(elicit_focus_)];
+        const int at_end = block.to - view.height;
+        view.top = std::clamp(view.top, view.typed ? at_end : std::min(block.from, at_end), std::max(block.from, at_end));
+        view.top = std::clamp(view.top, 0, std::max(0, total - view.height));
+        view.typed = false;
+        int hidden = 0;
+        for (auto& b : view.blocks) {
+            if (b.from + b.seen >= view.top) b.seen = std::max(b.seen, std::min(b.to, view.top + view.height) - b.from);
+            hidden += std::max(0, b.to - b.from - b.seen);
         }
-        ++y;
-
-        const bool waiting = waiting_for_typing_pause();
-        drawn_waiting_for_pause_ = waiting;
-        const uint8_t weight = waiting ? kAttrDim : kAttrNone;
-        const bool draft = !composer_.text().empty();
-        const int y_end = mr.y + mh - 2 - (draft ? 1 : 0);
-        for (size_t fi = 0; fi < elicit_fields_.size() && y + 1 < y_end; ++fi) {
-            const auto& f = elicit_fields_[fi];
-            bool focused = !waiting && (static_cast<int>(fi) == elicit_focus_);
-            std::string lbl = f.label + (f.required ? "*" : "") + " (" + f.type + "):";
-            buf.put_text(x, y++, w, truncate_display(lbl, w),
-                         make_style(focused ? theme_.accent : theme_.muted, theme_.panel_bg,
-                                    focused ? kAttrBold : weight));
-
-            bool use_rev = focused && theme_.selection_bg.is_default();
-            Rgb fbg = focused ? theme_.selection_bg : theme_.code_bg;
-            uint8_t rev = use_rev ? kAttrReverse : weight;
-            buf.fill_rect(Rect{x, y, w, 1}, make_style(focused ? theme_.accent : theme_.fg, fbg, rev));
-            if (f.type == "boolean") {
-                buf.put_text(x + 1, y, w - 2, f.bool_val ? "[x] true  (Space toggle)" : "[ ] false (Space toggle)",
-                             make_style(use_rev ? theme_.accent : (f.bool_val ? theme_.success : theme_.muted), fbg, rev));
-            } else if (f.type == "enum" && !f.enum_values.empty()) {
-                std::string cur = f.enum_values[std::min(f.enum_idx, f.enum_values.size() - 1)];
-                buf.put_text(x + 1, y, w - 2, "◂ " + cur + " ▸  (Space/Arrows)",
-                             make_style(waiting ? theme_.muted : theme_.accent, fbg, waiting ? weight : kAttrBold | rev));
-            } else {
-                buf.put_text(x + 1, y, w - 2, truncate_display(f.value, w - 2),
-                             make_style(use_rev ? theme_.accent : theme_.fg, fbg, rev));
-                if (focused) {
-                    int cx = std::min(x + w - 1, x + 1 + display_width(f.value));
-                    buf.set_cursor(cx, y, true);
-                }
-            }
-            ++y;
+        for (int i = 0; i < std::min(view.height, total - view.top); ++i) {
+            draw_styled_line(buf, x, y + i, w, lines[static_cast<size_t>(view.top + i)], theme_.panel_bg);
+        }
+        if (cursor_line >= view.top && cursor_line < view.top + view.height) {
+            buf.set_cursor(std::min(x + w - 1, x + cursor_column), y + cursor_line - view.top, true);
         }
 
+        const std::string more = "Enter goes on (" + std::to_string(hidden) + (hidden == 1 ? " more line)" : " more lines)");
         if (draft) draw_draft(buf, x, mr.y + mh - 3, w, waiting);
         buf.put_text(x, mr.y + mh - 2, w,
-                     waiting ? kTypingHint : "Tab next field • Enter/Ctrl+S Accept • Ctrl+D Decline • Esc Cancel",
+                     waiting ? kTypingHint : (hidden > 0 ? more : "Tab next field • Enter/Ctrl+S Accept") + " • Ctrl+D Decline • Esc Cancel",
                      make_style(theme_.muted, theme_.panel_bg));
     }
 }

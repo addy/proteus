@@ -1708,6 +1708,10 @@ struct Screen {
         ev.key = text == "Esc"     ? proteus::tui::KeyCode::Escape
                  : text == "Enter" ? proteus::tui::KeyCode::Enter
                  : text == "Down"  ? proteus::tui::KeyCode::Down
+                 : text == "Up"    ? proteus::tui::KeyCode::Up
+                 : text == "PgUp"  ? proteus::tui::KeyCode::PageUp
+                 : text == "PgDn"  ? proteus::tui::KeyCode::PageDown
+                 : text == "Right" ? proteus::tui::KeyCode::Right
                                    : proteus::tui::KeyCode::Char;
         ev.mods = mods;
         ev.text = text;
@@ -1722,17 +1726,35 @@ struct Screen {
     }
 };
 
-// A form with one field, which an MCP server shows to the user.
+// "Line 1.", "Line 2." and so on.
+std::string numbered_lines(const std::string& what, int n) {
+    std::string text;
+    for (int i = 1; i <= n; ++i) text += (i > 1 ? "\n" : "") + what + " " + std::to_string(i) + ".";
+    return text;
+}
+
+// Fields f1, f2 and so on for whole numbers, each with a name and a description of its own.
+std::string numbered_fields(int n) {
+    std::string fields;
+    for (int i = 1; i <= n; ++i) {
+        const std::string number = std::to_string(i);
+        fields += (i > 1 ? "," : "") + json_quote("f" + number) + R"(:{"type":"integer","title":"Name )" + number + R"(.","description":"Text )" + number + ".\"}";
+    }
+    return fields;
+}
+
+// A form that an MCP server shows to the user.
 struct AskedForm {
     std::atomic<bool> withdrawn{false};
     std::string answer;
     std::thread server;
 
-    AskedForm(Screen& screen, const std::string& name) : server([this, &screen, name] {
-        const std::string schema = R"({"type":"object","properties":{"note":{"type":"string"}}})";
-        const auto res = screen.app->request_elicitation_blocking({name, "Which note?", schema, [this] { return withdrawn.load(); }});
-        answer = res.action + " " + res.content_json;
-    }) {}
+    AskedForm(Screen& screen, const std::string& name, const std::string& message = "Which note?", const std::string& fields = R"("note":{"type":"string"})")
+        : server([this, &screen, name, message, fields] {
+              const std::string schema = R"({"type":"object","properties":{)" + fields + "}}";
+              const auto res = screen.app->request_elicitation_blocking({name, message, schema, [this] { return withdrawn.load(); }});
+              answer = res.action + " " + res.content_json;
+          }) {}
     ~AskedForm() {
         withdrawn.store(true);
         if (server.joinable()) server.join();
@@ -1741,7 +1763,164 @@ struct AskedForm {
         server.join();
         return answer;
     }
+    // Opens on the screen, and stays there long enough to take keys.
+    static bool opens(Screen& screen, const std::string& name) {
+        const bool open = wait_until([&] { return screen.shows("(" + name + ")"); });
+        screen.now += 5000;
+        return open;
+    }
+    // Presses a key until the form is accepted. Returns those of the parts that were not on the screen before.
+    std::set<std::string> accept(Screen& screen, const std::string& key, std::set<std::string> parts = {}) {
+        for (int presses = 0; presses < 200 && screen.app->has_modal(); ++presses) {
+            (void)screen.shows("");
+            std::erase_if(parts, [&](const std::string& part) { return buffer_contains(screen.buf, part); });
+            key == "Ctrl+S" ? screen.press("s", proteus::tui::kModCtrl) : screen.press(key);
+        }
+        if (screen.app->has_modal()) withdrawn.store(true);
+        return parts;
+    }
 };
+
+// Nothing that a server says may stay hidden from somebody who agrees to it.
+TEST(forms_are_accepted_after_all_of_them_was_on_the_screen) {
+    struct Case {
+        const char* what;
+        std::string message, fields;
+        std::vector<std::string> parts;  // what the user has to see, # stands for all numbers up to
+        int most = 1;
+    };
+    const auto pay = [](const char* what) { return "It says " + std::string(300, 'x') + " and that you pay " + what; };
+    for (const Case& c : {Case{"many fields", numbered_lines("Line", 3), numbered_fields(20), {"Line 1.", "Line 3.", "Name #.", "Text #."}, 20},
+                          Case{"a long message", numbered_lines("Line", 70), numbered_fields(2), {"Line #.", "Name 2."}, 70},
+                          Case{"only a message", numbered_lines("Line", 70), "", {"Line #."}, 70},
+                          Case{"a long description", "Pay?", R"("pay":{"type":"boolean","description":)" + json_quote(numbered_lines("Point", 60)) + R"(},"note":{"type":"string"})", {"Point #.", "note"}, 60},
+                          Case{"long texts", pay("5-euros."), R"("a":{"type":"string","default":)" + json_quote(pay("6-euros.")) + R"(},"b":{"type":"string","enum":[)" + json_quote(pay("7-euros.")) +
+                                                 R"(]},"c":{"type":"string","title":)" + json_quote(pay("8-euros.")) + "}", {"5-euros.", "6-euros.", "7-euros.", "8-euros."}},
+                          // This character joins the one that comes after it.
+                          Case{"half a character", "Which note?", "\"note\":{\"type\":\"string\",\"default\":\"\xD8\x80\"}", {"Which note?", "note (string):"}}}) {
+        std::set<std::string> parts;
+        for (const std::string& part : c.parts) {
+            const size_t at = part.find('#');
+            for (int i = 1; i <= c.most; ++i) parts.insert(at == std::string::npos ? part : part.substr(0, at) + std::to_string(i) + part.substr(at + 1));
+        }
+        for (const std::string way : {"Enter", "Up", "Ctrl+S"}) {
+            const std::string what = std::string(c.what) + ", " + way;
+            Screen screen;
+            AskedForm form(screen, "alpha", c.message, c.fields);
+            CHECK_CASE(form.opens(screen, "alpha"), what);
+            // Somebody may also go to the last field first and accept there.
+            if (way == "Up") {
+                for (const std::string& part : std::set<std::string>(parts)) {
+                    if (screen.shows(part)) parts.erase(part);
+                }
+                screen.press("Up");
+            }
+            const auto unseen = form.accept(screen, way == "Up" ? "Enter" : way, parts);
+            const std::string answer = form.final_answer();
+            CHECK_CASE(unseen.empty(), what + ": accepted without " + std::to_string(unseen.size()) + " parts, such as " + *unseen.begin());
+            CHECK_CASE(answer.starts_with("accept "), what + ": " + answer);
+        }
+    }
+
+    Screen screen;
+    {
+        // The other choices of a field are read like the first one.
+        std::set<std::string> dear;
+        for (int i = 1; i <= 40; ++i) dear.insert("Dear " + std::to_string(i) + ".");
+        AskedForm form(screen, "alpha", "Which one?", R"("kind":{"type":"string","enum":[)" + json_quote(numbered_lines("Cheap", 40)) + "," + json_quote(numbered_lines("Dear", 40)) + "]}");
+        CHECK_CASE(form.opens(screen, "alpha"), "a form with choices");
+        for (int i = 0; i < 9 && !screen.shows("Cheap 40."); ++i) screen.press("Enter");
+        screen.press("Right");
+        CHECK_CASE(screen.shows("Dear 1.") && !screen.shows("Which one?"), "a new choice is shown from its beginning");
+        const auto unseen = form.accept(screen, "Enter", dear);
+        CHECK_CASE(unseen.empty(), "accepted without " + std::to_string(unseen.size()) + " lines, such as " + *unseen.begin());
+        CHECK_CASE(form.final_answer().starts_with(R"(accept {"kind":"Dear 1.)"), "the second choice");
+    }
+
+    // What fits on the screen is accepted with the first key for that.
+    AskedForm form(screen, "beta", "Which note?", numbered_fields(3));
+    CHECK_CASE(form.opens(screen, "beta") && screen.shows("Text 3."), "a short form");
+    screen.press("s", proteus::tui::kModCtrl);
+    CHECK_CASE(!screen.app->has_modal(), "a short form is accepted at once");
+}
+
+TEST(keys_do_what_they_should_in_long_forms) {
+    Screen screen;
+    // The wheel, Page Down and Page Up move in a text that is too long. Typing begins when the field is in sight.
+    {
+        AskedForm form(screen, "alpha", numbered_lines("Line", 70));
+        CHECK_CASE(form.opens(screen, "alpha"), "a long text");
+        proteus::tui::InputEvent wheel;
+        wheel.kind = proteus::tui::InputEvent::Kind::Mouse;
+        wheel.mouse_kind = proteus::tui::MouseKind::WheelDown;
+        (void)screen.app->handle_event(wheel);
+        CHECK_CASE(!screen.shows("Line 3.") && screen.shows("Line 4."), "the wheel");
+        screen.press("PgDn");
+        CHECK_CASE(!screen.shows("Line 4.") && screen.shows("Line 30."), "Page Down");
+        screen.press("PgUp");
+        CHECK_CASE(!screen.shows("Line 3.") && screen.shows("Line 4."), "Page Up");
+        wheel.mouse_kind = proteus::tui::MouseKind::WheelUp;
+        for (int i = 0; i < 5; ++i) (void)screen.app->handle_event(wheel);
+        CHECK_CASE(screen.shows("Line 1."), "the beginning");
+        screen.type("x");
+        CHECK_CASE(!screen.shows("Line 1.") && screen.shows("Line 30."), "a letter before the field is there");
+        (void)form.accept(screen, "Enter");
+        const std::string answer = form.final_answer();
+        CHECK_CASE(answer == R"(accept {"note":""})", answer);
+    }
+
+    // The field that takes the keys is always in sight, and no key gets lost if they come faster than the screen is drawn.
+    for (const bool fast : {false, true}) {
+        const std::string what = fast ? "fast" : "slow";
+        AskedForm form(screen, what, "Which note?", numbered_fields(20));
+        CHECK_CASE(form.opens(screen, what), what);
+        std::string expected = "accept {";
+        for (int i = 1; i <= 20; ++i) {
+            const std::string number = std::to_string(1000 + i);
+            expected += (i > 1 ? ",\"f" : "\"f") + std::to_string(i) + "\":" + number;
+            screen.type(number);
+            CHECK_CASE(fast || screen.shows(" " + number + " "), what + ": " + number);
+            if (i < 20) screen.press("Enter");
+        }
+        CHECK_CASE(screen.shows(" 1020 ") && !screen.shows("Name 8."), what + ": the last field is in sight");
+        screen.press("Enter");
+        // Nobody could see the fields in the middle when all keys came at once.
+        CHECK_CASE(screen.app->has_modal() == fast && (!fast || (screen.shows("Name 8.") && !screen.shows(" 1020 "))), what + ": the end");
+        (void)form.accept(screen, "Enter");
+        const std::string answer = form.final_answer();
+        CHECK_CASE(answer == expected + "}", what + ": " + answer);
+    }
+
+    // A value can grow beyond the screen. Its end stays in sight, and what the user has written doesn't have to be read again.
+    AskedForm form(screen, "beta");
+    CHECK_CASE(form.opens(screen, "beta"), "a form for a long value");
+    std::string value;
+    const auto add = [&](const std::string& text, bool pasted) {
+        value += text;
+        if (!pasted) return screen.type(text);
+        proteus::tui::InputEvent paste;
+        paste.kind = proteus::tui::InputEvent::Kind::Paste;
+        paste.text = text;
+        (void)screen.app->handle_event(paste);
+    };
+    add(std::string(1340, 'p'), true);
+    for (int i = 0; i < 200; ++i) {
+        add(std::string(1, static_cast<char>('a' + i % 26)), false);
+        CHECK_CASE(screen.shows(value.substr(value.size() - 1) + " ") && screen.buf.cursor_visible(), "letter " + std::to_string(i));
+    }
+    add(std::string(3000, 'q'), true);
+    CHECK_CASE(screen.shows("q ") && !screen.shows("Which note?"), "the end of a long text");
+    screen.press("PgUp");
+    screen.press("PgUp");
+    CHECK_CASE(!screen.shows("q "), "further up");
+    add("rst", false);
+    CHECK_CASE(screen.shows("rst "), "typing goes on at the end");
+    screen.press("Enter");
+    CHECK_CASE(!screen.app->has_modal(), "accepted at once");
+    if (screen.app->has_modal()) form.withdrawn.store(true);
+    const std::string answer = form.final_answer();
+    CHECK_CASE(answer == R"(accept {"note":")" + value + "\"}", answer);
+}
 
 TEST(plugins_that_wait_dont_hold_up_the_screen) {
     StdioServer server;

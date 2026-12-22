@@ -450,7 +450,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 
 In tmux and in the console built into Windows, `Shift+Enter` arrives as `Enter`. Use `Ctrl+J` there.
 
-Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` accepts, `Ctrl+D` declines, and `Esc` cancels.
+Inside the forms of MCP servers, `Tab`/`↓` and `Shift+Tab`/`↑` move between the fields, and `Enter` goes to the next one. `Enter` on the last field and `Ctrl+S` accept the form. If a part of it hasn't been on the screen yet, they show that part first. `PgUp`/`PgDn` and the mouse wheel move in a text that is longer than the screen. `Ctrl+D` declines, and `Esc` cancels.
 
 ### Slash Commands
 
