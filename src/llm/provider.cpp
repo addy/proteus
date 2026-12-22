@@ -2365,7 +2365,7 @@ Status stream_completion(const HttpClient& http,
             if (meta_res.ok() && !decoder.saw_event() && !trim(err_body).empty() &&
                 content_type.find("text/event-stream") == std::string::npos) {
                 // For example the login page of a proxy. Asking again won't help.
-                std::string start = to_valid_utf8(trim(err_body));
+                std::string start = to_valid_utf8(trim(hide_keys(err_body, attempt_req)));
                 if (start.size() > 300) start = std::string(utf8_prefix(start, 300)) + "...";
                 return Status::Err("HTTP " + std::to_string(status_code) + ", but the answer isn't from a "
                                    "model (content type: " + (content_type.empty() ? "none" : content_type) +
