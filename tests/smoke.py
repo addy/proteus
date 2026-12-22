@@ -674,6 +674,32 @@ def notifications(box):
 
 
 @check
+def small_window(box):
+    """If the window gets small, the terminal interface uses what is left, and all of it again when the window grows."""
+    command = box.command("--tui", *start_mock_model())
+
+    def open_terminal(**size) -> Terminal:
+        return Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT, **size)
+
+    def write_draft(terminal: Terminal) -> str:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("a draft")
+        terminal.wait_for("a draft")
+        return terminal.text()
+
+    with open_terminal(columns=60, rows=6) as terminal:
+        small = write_draft(terminal)
+    with open_terminal() as terminal:
+        large = write_draft(terminal)
+        terminal.resize(60, 6)
+        terminal.wait_until(lambda: terminal.text() == small, "the same as in a window that was small from the start:\n" + small)
+        terminal.resize(12, 3)
+        terminal.wait_for("Proteus TUI")
+        terminal.resize(100, 30)
+        terminal.wait_until(lambda: terminal.text() == large, "the same as before:\n" + large)
+
+
+@check
 def running_command(box):
     """The terminal interface shows the last lines of a command while it runs."""
     box.write("slow.py", b"import os, time\nfor i in range(1, 6): print(f'Step {i} of 5', flush=True)\n"
