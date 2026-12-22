@@ -123,7 +123,7 @@ Proteus renews a login by itself when it has expired. Many login servers end a l
 - **Prompts:** `prompts/list` and `prompts/get` via `proteus mcp prompts`.
 - **Approvals:** Calling a tool is checked as `mcp:<server>:<tool>`, and reading a resource as `mcp:<server>:resource` with its URI as the target. Both are logged in `tool_audit` and skipped in a dry run.
 - **`sampling/createMessage`:** Gated by permissions and the `McpSampling` hook; shows server, prompt preview, requested model preferences, and token cap before dispatching to the active LLM provider.
-- **`elicitation/create`:** Renders a dynamic interactive form inside the TUI (string, number, boolean, enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook.
+- **`elicitation/create`:** Shows a form in the TUI (string, number, boolean and enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook. Without the TUI, the question appears on the terminal, with a bar in front of each line that comes from the server.
 - **One question at a time:** If servers ask several questions at once, the next one opens when you have answered the first. A form also waits until an open approval dialog is answered. If you are typing when it opens, your letters go on into the draft until you pause for 0.7 seconds. A question closes by itself when its call ends or the server takes it back. The transcript then says that the server doesn't wait for your answer any more.
 - **Questions to a plugin that waits:** If a plugin has a hook for these requests and is itself waiting for the server that asks, it can't decide, and the request is refused.
 

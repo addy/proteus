@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1583,8 +1584,10 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
     }
     TerminalQuestion terminal(req.cancelled);
     if (!terminal.is_open()) return McpElicitationResponse{"cancel", "{}"};
-    const auto safe = [](const std::string& text) { return sanitize_terminal_preview(text); };
-    std::fprintf(stderr, "\n[MCP Elicitation from '%s']\n  %s\n", safe(req.server_name).c_str(), safe(req.message).c_str());
+    std::fprintf(stderr, "\n[MCP Elicitation from '%s']\n", mcp_line(req.server_name).c_str());
+    // The bar tells the server's lines from ours.
+    std::istringstream message(sanitize_terminal_preview(req.message));
+    for (std::string text; std::getline(message, text);) std::fprintf(stderr, "  | %s\n", text.c_str());
     std::fprintf(stderr, "  Respond? [a]ccept / [d]ecline / [c]ancel: ");
 
     auto line = terminal.read_line();
@@ -1609,8 +1612,8 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
                 const char* fname = yyjson_get_str(k);
                 std::string ftype = j_str(v, "type");
                 std::string fdesc = j_str(v, "description");
-                std::fprintf(stderr, "  %s (%s)%s: ", safe(fname).c_str(), safe(ftype).c_str(),
-                             fdesc.empty() ? "" : (" - " + safe(fdesc)).c_str());
+                std::fprintf(stderr, "  %s (%s)%s: ", mcp_line(fname).c_str(), mcp_line(ftype).c_str(),
+                             fdesc.empty() ? "" : (" - " + mcp_line(fdesc)).c_str());
                 line = terminal.read_line();
                 if (!line) break;
                 std::string val = trim(*line);
