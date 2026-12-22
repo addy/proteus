@@ -130,6 +130,28 @@ TEST(a_subagent_cannot_pass_on_more_tools_than_it_has) {
     CHECK_CASE(!file_exists(rig.ws + "/b.txt"), "the other one doesn't run");
 }
 
+// --- The system prompt ---
+
+TEST(the_system_prompt_says_when_to_use_a_script) {
+    ScriptedServer server({chat_text("Done."), chat_text("Done."), chat_text("Done."), chat_text("Done.")});
+    AgentRig rig("proteus_prompt_scripts", server.url());
+    int requests = 0;
+    const auto is_mentioned = [&] {
+        (void)rig.agent()->run_turn("Hi", {});
+        return has(server.body(requests++), "## Code Mode\\n");
+    };
+    CHECK_CASE(is_mentioned(), "without an MCP server");
+    rig.cfg.disabled_tools = {"code_exec"};
+    CHECK_CASE(!is_mentioned(), "if `code_exec` is switched off");
+    rig.cfg.disabled_tools.clear();
+    rig.cfg.allowed_tools = {"read"};
+    CHECK_CASE(!is_mentioned(), "if it isn't on the list of tools");
+    rig.cfg.allowed_tools.clear();
+    rig.cfg.enable_tools = false;
+    CHECK_CASE(!is_mentioned(), "without tools");
+    CHECK_CASE(static_cast<int>(server.count()) == requests, "every prompt was sent");
+}
+
 // --- TypeScript and JavaScript ---
 
 TEST(everyday_typescript_runs) {
