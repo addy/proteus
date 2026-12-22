@@ -1,6 +1,7 @@
 #include "llm/provider.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/process_util.hpp"
 #include "core/utf8.hpp"
 #include "mcp/oauth.hpp"
 
@@ -89,18 +90,7 @@ std::string prov_normalize_image_path(std::string_view raw) {
             s = std::string(home) + s.substr(1);
         }
     }
-    // Convert Windows drive paths (C:\... or C:/...) to Cosmopolitan /C/... paths on Windows
-    if (prov_is_windows_host()) {
-        for (char& c : s) {
-            if (c == '\\') c = '/';
-        }
-        if (s.size() >= 3 && std::isalpha(static_cast<unsigned char>(s[0])) &&
-            s[1] == ':' && s[2] == '/') {
-            char drv = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
-            s = std::string("/") + drv + s.substr(2);
-        }
-    }
-    return s;
+    return own_path(s);
 }
 
 bool prov_has_image_ext(std::string_view p) {

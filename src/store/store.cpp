@@ -1,5 +1,7 @@
 #include "store/store.hpp"
 
+#include "core/process_util.hpp"
+
 #include "sqlite3.h"
 
 #include <cerrno>
@@ -48,6 +50,8 @@ int64_t unix_now_ms() {
 Status ensure_dir_recursive(const std::string& dir_path) {
     if (dir_path.empty() || dir_path == "." || dir_path == "/") return Status::Ok();
     std::string norm = normalize_slashes(dir_path);
+    struct stat whole {};
+    if (stat(norm.c_str(), &whole) == 0 && S_ISDIR(whole.st_mode)) return Status::Ok();
 
     size_t pos = 0;
     if (norm[0] == '/') pos = 1;
@@ -262,7 +266,8 @@ CREATE TABLE IF NOT EXISTS told_once (
 
 Store::~Store() { close(); }
 
-Status Store::open(const std::string& db_path) {
+Status Store::open(const std::string& path) {
+    const std::string db_path = own_path(path);
     std::lock_guard<std::mutex> lock(mu_);
     if (db_) {
         sqlite3_close(db_);
@@ -281,11 +286,14 @@ Status Store::open(const std::string& db_path) {
     int rc = sqlite3_open(db_path.c_str(), &db_);
     if (rc != SQLITE_OK) {
         std::string err = db_ ? sqlite3_errmsg(db_) : "sqlite3_open failed";
+        if (const int reason = db_ ? sqlite3_system_errno(db_) : 0; reason != 0) {
+            err += std::string(" (") + std::strerror(reason) + ")";
+        }
         if (db_) {
             sqlite3_close(db_);
             db_ = nullptr;
         }
-        return Status::Err("SQLite open failed: " + err, rc);
+        return Status::Err(err, rc);
     }
 
     if (db_path != ":memory:") {
