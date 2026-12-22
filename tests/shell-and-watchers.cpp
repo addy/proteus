@@ -340,6 +340,42 @@ TEST(a_file_watcher_forgets_a_look_that_proteus_overtook) {
     CHECK_CASE(has(ws.next_report(*id.value), "~ a.txt"), "but the next one of somebody else");
 }
 
+// --- Output watchers and waiting ---
+
+TEST(an_output_watcher_sees_a_question_without_a_line_end) {
+    Workspace ws("proteus_watch_question");
+    ws.tracker.register_shell("bg_ask", "ask", "ask", true, nullptr);
+    auto watch = [&](const std::string& pattern) {
+        proteus::WatchRequest req;
+        req.kind = proteus::WatcherKind::OutputRegex;
+        req.target = "bg_ask";
+        req.pattern = pattern;
+        req.repeat = true;
+        const auto id = ws.tracker.add_watcher(req);
+        return id.ok() ? *id.value : "";
+    };
+    const std::string question = watch("Continue\\?");
+    const std::string whole = watch("^Continue\\? \\[y/N\\] y$");
+    const std::string never = watch("no such text");
+    const int64_t start = proteus::unix_now_ms();
+    ws.tracker.append_output("bg_ask", "Checking\nContinue? [y/N] ");
+    const std::string report = ws.next_report(question);
+    CHECK_CASE(has(report, "Continue? [y/N]"), "the question is reported while the command waits: " + report);
+    CHECK_CASE(proteus::unix_now_ms() - start >= 500, "but only after a moment, because the line could still go on");
+    const auto tail = ws.look_up("bg_ask").tail_lines;
+    CHECK_CASE(!tail.empty() && has(tail.back(), "Continue? [y/N]"), "bg_inspect shows it as well");
+
+    ws.tracker.append_output("bg_ask", "y\n");
+    const std::string line = ws.next_report(whole);
+    CHECK_CASE(has(line, "Continue? [y/N] y"), "the finished line is looked at as a whole: " + line);
+    CHECK_CASE(ws.look_up(question).trigger_count == 1, "one line, one report");
+
+    ws.tracker.append_output("bg_ask", "Continue? Goodbye");
+    ws.tracker.finish_item("bg_ask", proteus::BgItemState::Completed, 0, "", "");
+    CHECK_CASE(ws.look_up(question).trigger_count == 2, "the last line counts even if the command ends right after it");
+    CHECK_CASE(ws.look_up(never).trigger_count == 0 && ws.look_up(whole).trigger_count == 1, "nothing else matched");
+}
+
 // --- Windows ---
 
 TEST(windows_folders_are_listed_completely) {

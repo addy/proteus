@@ -27,6 +27,7 @@ constexpr size_t kMaxTailLines = 80;
 constexpr size_t kMaxEventHistory = 128;
 constexpr size_t kMaxPendingEvents = 64;
 constexpr int64_t kRestPerLook = 20;  // a file watcher rests this many times as long as it looked at its files
+constexpr int64_t kOpenLineMs = 500;  // without output for so long, a line without an end counts as well
 
 static std::string one_line_trim(std::string_view sv, size_t max_len = 88) {
     std::string out;
@@ -285,7 +286,9 @@ struct BackgroundTracker::TrackedItem {
     pid_t watch_pid = -1;
     std::unique_ptr<PidExitWatch> pid_watch;  // set with watch_pid, until the watcher ends
     size_t scanned_bytes = 0;  // total output bytes scanned by OutputRegex watcher
+    size_t tried_bytes = 0;    // the same for a last line without an end, which is looked at again when it goes on
     size_t total_output_bytes = 0;  // cumulative bytes ever appended (monotonic even if buffer trims)
+    int64_t last_output_ms = 0;
     std::string output_buf;
     std::string partial_line;
     std::deque<std::string> tail_lines;
@@ -632,10 +635,10 @@ void BackgroundTracker::append_output(const std::string& id, std::string_view ch
             item.state == BgItemState::Running) {
             item.detail = one_line_trim(item.tail_lines.back(), 60);
         }
-        item.updated_at_ms = unix_now_ms();
+        item.updated_at_ms = item.last_output_ms = unix_now_ms();
         ui_dirty = true;
 
-        check_output_watchers_locked(id, emitted, gated_auto, ui_dirty);
+        check_output_watchers_locked(id, /*open_line_counts=*/false, emitted, gated_auto, ui_dirty);
         for (const auto& ev : emitted) {
             if (ev.wake_idle) has_wakeup = true;
         }
@@ -670,8 +673,8 @@ void BackgroundTracker::finish_item(const std::string& id,
             push_tail_line(item.tail_lines, item.partial_line);
             item.partial_line.clear();
         }
-        // Final scan of any trailing partial line before marking terminal.
-        check_output_watchers_locked(id, emitted, gated_auto, ui_dirty);
+        // Nothing more is coming, so the last line counts even without an end.
+        check_output_watchers_locked(id, /*open_line_counts=*/true, emitted, gated_auto, ui_dirty);
 
         item.state = final_state;
         if (final_state == BgItemState::Completed) {
@@ -892,7 +895,7 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
 
         // Immediate evaluation for OutputRegex (existing buffer) or already-finished ProcessExit.
         if (raw_w->watcher_kind == WatcherKind::OutputRegex) {
-            check_output_watchers_locked(raw_w->target_id, emitted, gated_auto, ui_dirty);
+            check_output_watchers_locked(raw_w->target_id, /*open_line_counts=*/false, emitted, gated_auto, ui_dirty);
             auto tit = items_.find(raw_w->target_id);
             if (raw_w->state == BgItemState::Running && !raw_w->cooldown_pending &&
                 tit != items_.end() && bg_state_is_terminal(tit->second->state)) {
@@ -928,6 +931,7 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
         if (raw_w->state == BgItemState::Running &&
             (raw_w->watcher_kind == WatcherKind::Timer ||
              raw_w->watcher_kind == WatcherKind::FileChange ||
+             raw_w->watcher_kind == WatcherKind::OutputRegex ||
              raw_w->watch_pid > 0 ||
              raw_w->timeout_at_ms > 0 ||
              raw_w->cooldown_pending)) {
@@ -1566,7 +1570,24 @@ void BackgroundTracker::monitor_loop() {
                     continue;
                 }
 
-                // 4. FileChange watcher. Looking at the files needs no lock.
+                // 4. OutputRegex watcher: a line without an end counts once nothing more has come for a moment.
+                // The program may be waiting for an answer.
+                if (w.watcher_kind == WatcherKind::OutputRegex) {
+                    any_active_monitored = true;
+                    const auto tit = items_.find(w.target_id);
+                    if (tit == items_.end()) continue;
+                    const size_t bytes = tit->second->total_output_bytes;
+                    if (w.scanned_bytes == bytes || w.tried_bytes == bytes) continue;
+                    const int64_t counts_at = tit->second->last_output_ms + kOpenLineMs;
+                    if (now >= counts_at) {
+                        check_output_watchers_locked(w.target_id, /*open_line_counts=*/true, emitted, gated_auto, ui_dirty);
+                    } else {
+                        next_wake = std::min(next_wake, counts_at);
+                    }
+                    continue;
+                }
+
+                // 5. FileChange watcher. Looking at the files needs no lock.
                 if (w.watcher_kind == WatcherKind::FileChange) {
                     any_active_monitored = true;
                     if (w.pending_reached_max_triggers || w.deferred_reach_max ||
@@ -1805,6 +1826,7 @@ void BackgroundTracker::handle_watcher_fire_locked(TrackedItem& w,
 }
 
 void BackgroundTracker::check_output_watchers_locked(const std::string& target_id,
+                                                     bool open_line_counts,
                                                      std::vector<BgEvent>& emitted_events,
                                                      std::vector<BgEvent>& gated_auto_events,
                                                      bool& ui_dirty) {
@@ -1812,6 +1834,7 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
     if (tit == items_.end()) return;
     const auto& target = *tit->second;
     int64_t now = unix_now_ms();
+    if (bg_state_is_terminal(target.state)) open_line_counts = true;
 
     // Base cumulative byte offset corresponding to target.output_buf[0].
     size_t buf_start_offset = target.total_output_bytes - target.output_buf.size();
@@ -1834,18 +1857,15 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
         size_t rel_start = scan_from - buf_start_offset;
         std::string_view unread(target.output_buf.data() + rel_start,
                                 target.output_buf.size() - rel_start);
-        bool target_done = bg_state_is_terminal(target.state);
 
         size_t pos = 0;
         while (pos < unread.size() && w.state == BgItemState::Running &&
                w.trigger_count < w.max_triggers && !w.pending_reached_max_triggers &&
                !w.deferred_reach_max) {
             size_t nl = unread.find('\n', pos);
-            if (nl == std::string_view::npos && !target_done) {
-                // Keep partial line until newline arrives or target finishes.
-                break;
-            }
-            size_t line_end = (nl == std::string_view::npos) ? unread.size() : nl;
+            const bool open = nl == std::string_view::npos;
+            if (open && (!open_line_counts || w.tried_bytes == target.total_output_bytes)) break;
+            size_t line_end = open ? unread.size() : nl;
             size_t clean_end = (line_end > pos && unread[line_end - 1] == '\r') ? (line_end - 1) : line_end;
             std::string line(unread.substr(pos, clean_end - pos));
             std::string cleaned = clean_terminal_output(line);
@@ -1879,8 +1899,10 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
                 matched = (cleaned.find(w.pattern) != std::string::npos);
             }
 
-            size_t next_pos = (nl == std::string_view::npos) ? unread.size() : (nl + 1);
-            w.scanned_bytes = scan_from + next_pos;
+            size_t next_pos = open ? unread.size() : (nl + 1);
+            // An open line can go on. Unless it matches already, it is looked at again as a whole.
+            if (open) w.tried_bytes = target.total_output_bytes;
+            if (!open || matched) w.scanned_bytes = scan_from + next_pos;
             pos = next_pos;
 
             if (matched) {
@@ -2186,7 +2208,10 @@ BgItemSnapshot BackgroundTracker::make_snapshot_locked(const TrackedItem& item) 
     s.notify_on_complete = item.notify_on_complete;
     s.is_sync = item.is_sync;
     s.dismissed = item.dismissed;
+    std::deque<std::string> open_line;
+    push_tail_line(open_line, item.partial_line);  // a program may be waiting for an answer to it
     s.tail_lines.assign(item.tail_lines.begin(), item.tail_lines.end());
+    s.tail_lines.insert(s.tail_lines.end(), open_line.begin(), open_line.end());
     s.result_summary = item.result_summary;
     s.notes = item.notes;
     return s;
