@@ -159,6 +159,22 @@ TEST(edit_and_write_change_the_file_behind_a_symlink) {
                "dry run: the real file has the change and the link is still a link");
 }
 
+// Windows takes ".." out of a path before it looks at links.
+TEST(a_relative_link_counts_from_the_folder_it_is_in) {
+    FileWorkspace ws("proteus_link_up");
+    ws.put("a.txt", "mode = 1\n");
+    ws.put("real/a.txt", "mode = 1\n");
+    ws.put("real/sub/b.txt", "");
+    if (symlink("../a.txt", ws.path("real/sub/up.txt").c_str()) != 0 ||
+        symlink(ws.path("real/sub").c_str(), ws.path("other").c_str()) != 0) {
+        EXPECT_TRUE(skip_on_windows("needs the right to create symbolic links"));
+        return;
+    }
+    const auto e = ws.run("edit", {{"path", "other/up.txt"}, {"target", "mode = 1"}, {"replacement", "mode = 2"}});
+    CHECK_CASE(!e.is_error && ws.get("real/a.txt") == "mode = 2\n", "the file behind the link has the change: " + e.output);
+    CHECK_CASE(ws.get("a.txt") == "mode = 1\n", "the one that is at other/../a.txt is still the same");
+}
+
 TEST(a_file_that_cannot_be_written_completely_stays_as_it_was) {
     if (skip_on_windows("needs a limit for the size of files")) return;
     FileWorkspace ws("proteus_full");
