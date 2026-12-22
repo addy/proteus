@@ -9,7 +9,7 @@
 | `proteus --tui [opts]` | Explicitly launch the interactive TUI |
 | `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn. What is [piped in](#piped-input) is added to the prompt; with `-`, it is the prompt. `--print=<prompt>` takes any text. See [The Prompt](#the-prompt) |
 | `proteus --chat [opts]` | Lightweight line-mode REPL |
-| `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, the shell and why it was picked, and providers |
+| `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, the shell and why it was picked, the approval mode, providers, and every setting with [what it comes from](CONFIGURATION.md#where-a-value-comes-from) |
 | `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
 | `proteus --show-skill <name>` | Print a skill's metadata and full markdown body |
 | `proteus --sessions` / `proteus sessions` | List saved sessions with ID, age, folder, model and title, those of this folder first |

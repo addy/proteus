@@ -70,6 +70,12 @@ void keep_github_tokens_home(AppConfig& cfg, const AppConfig& own, const std::st
                 settings + " for '" + provider + "' in " + printable_path(own_file) + "."));
         };
 
+        // Goes back to what the user has.
+        const auto take_mine = [&](const char* setting, std::string ProviderConfig::*text) {
+            p.*text = mine.*text;
+            copy_source(setting, mine.from, p.from);
+        };
+
         const bool is_copilot = canonical_provider_name(name) == "copilot";
         auto uses_copilot = [&](const ProviderConfig& c) { return is_copilot || c.auth_mode == "copilot"; };
         if (uses_copilot(p)) {
@@ -80,14 +86,14 @@ void keep_github_tokens_home(AppConfig& cfg, const AppConfig& own, const std::st
             const std::string domain = ght_domain_url(p.enterprise_domain);
             if (!allowed(domain, ght_domain_url(mine.enterprise_domain))) {
                 notice("GitHub Copilot login", domain, "enterprise_domain");
-                p.enterprise_domain = mine.enterprise_domain;
-                p.auth_mode = mine.auth_mode;
+                take_mine("enterprise_domain", &ProviderConfig::enterprise_domain);
+                take_mine("auth_mode", &ProviderConfig::auth_mode);
             }
             if (!allowed(p.base_url, mine.base_url)) {
                 notice("GitHub Copilot login", p.base_url,
                        is_copilot ? "base_url" : "base_url and auth_mode");
-                p.base_url = mine.base_url;
-                p.auth_mode = mine.auth_mode;
+                take_mine("base_url", &ProviderConfig::base_url);
+                take_mine("auth_mode", &ProviderConfig::auth_mode);
             }
             if (uses_copilot(p)) continue;
         }
@@ -100,12 +106,15 @@ void keep_github_tokens_home(AppConfig& cfg, const AppConfig& own, const std::st
                    p.base_url, "base_url and api_key_env");
             p.api_key.clear();
             p.api_key_env.clear();
+            p.from.erase("api_key");
+            p.from.erase("api_key_env");
         }
         for (auto h = p.headers.begin(); h != p.headers.end() && !same_server;) {
             const auto before = mine.headers.find(h->first);
             const bool own_token = before != mine.headers.end() && before->second == h->second &&
                                    ght_holds_token(h->second);
             if (own_token) notice("GitHub token (header " + h->first + ")", p.base_url, "base_url");
+            if (own_token) p.from.erase("headers." + h->first);
             h = own_token ? p.headers.erase(h) : std::next(h);
         }
     }

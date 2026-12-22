@@ -699,9 +699,129 @@ TEST(variables_name_the_values_that_work) {
     CHECK_CASE(ran.code == 0 && has(ran.err, "PROTEUS_SHELL can be auto, gash") && has(ran.err, "There is no \"nosuchshell\"."), ran.err);
     write_file_str(home.user + "/config.json", R"({"shell": "nosuchshell"})");
     ran = home.run(hi);
-    CHECK_CASE(ran.code == 0 && has(ran.err, "\"shell\" in config.json can be auto, gash"), ran.err);
+    CHECK_CASE(ran.code == 0 && has(ran.err, "\"shell\" in " + proteus::printable_path(home.user + "/config.json") + " can be auto, gash"), ran.err);
     ran = home.run(hi, {"PROTEUS_SHELL_TIMEOUT_MS=5000", "PROTEUS_SHELL=auto"});
     CHECK_CASE(ran.code == 0 && !has(ran.err, "has to be") && !has(ran.err, "can be"), ran.err);
+}
+
+// --- Where a value comes from ---
+
+// What --info says, with one space between the columns.
+std::string info_of(const Home& home, const Args& options, const Args& variables = {}) {
+    Args args = {"--info", "--trust-project"};
+    args.insert(args.end(), options.begin(), options.end());
+    const Ran ran = home.start(args, variables);
+    CHECK_CASE(ran.code == 0, std::to_string(ran.code) + " " + ran.err);
+    std::string text;
+    for (const char c : ran.out) {
+        if (c != ' ' || !text.ends_with(' ')) text += c;
+    }
+    return text;
+}
+
+TEST(info_names_the_source_of_each_setting) {
+    const Home home("");
+    write_file_str(home.user + "/config.json", R"({
+      "default_provider": "local", "default_effort": "low", "max_turns": 5, "auto_compact_percent": 60, "shell_timeout_ms": 1000,
+      "providers": {
+        "local": {"base_url": "http://127.0.0.1:9/v1", "model": "m1", "api_key": "SECRET", "headers": {"X-Team": "SECRET"}},
+        "anthropic": {"model": "m2"}
+      }
+    })");
+    write_file_str(home.project + "/config.json", R"({"max_turns": 7, "enable_meter": false, "providers": {"local": {"effort": "high"}}})");
+    const std::string user = proteus::printable_path(home.user + "/config.json");
+    char real[4096] = "";
+    CHECK_CASE(realpath(home.project.c_str(), real), home.project);
+    const std::string project = proteus::printable_path(std::string(real) + "/config.json");
+
+    const std::string info = info_of(home, {"--auto-compact-percent", "50", "--model", "m3"}, {"PROTEUS_SHELL_TIMEOUT_MS=2000"});
+    const std::vector<std::string> lines = {
+        "default_provider local " + user,
+        "default_effort low " + user,
+        "max_turns 7 " + project,
+        "context_window what suits the model default",
+        "auto_compact_percent 50 --auto-compact-percent",
+        "shell_timeout_ms 2000 PROTEUS_SHELL_TIMEOUT_MS",
+        "enable_meter false " + project,
+        "max_verify_retries 2 default",
+        "notifications true default",
+        "- local model=m3 key=set (config.json)",
+        "api_key, base_url, headers.X-Team from " + user,
+        "effort from " + project,
+        "model from --model",
+        "- anthropic model=m2 key=unset (ANTHROPIC_API_KEY)",
+        "model from " + user,
+    };
+    for (const std::string& line : lines) {
+        CHECK_CASE(has(info, " " + line + "\n"), line + "\n--- in ---\n" + info);
+    }
+    CHECK_CASE(!has(info, "SECRET"), info);
+}
+
+TEST(info_shows_what_the_options_change) {
+    const Home home("");
+    write_file_str(home.user + "/config.json", R"({"default_provider": "anthropic", "max_turns": 5, "shell": "sh", "finish_gate": false})");
+    const struct {
+        Args options;
+        std::vector<std::string> lines;
+    } cases[] = {
+        {{}, {std::string("Shell: sh ") + (proteus::process_is_windows_host() ? "(Git Bash on Windows) [" : "[") + proteus::printable_path(home.user + "/config.json") + "]", "Approvals: auto [default]"}},
+        {{"--max-turns", "3"}, {"max_turns 3 --max-turns"}},
+        {{"--max-turns", "0"}, {"max_turns unlimited --max-turns"}},
+        {{"--no-meter"}, {"enable_meter false --no-meter"}},
+        {{"--verify"}, {"finish_gate true --verify"}},
+        {{"--verify-script", "v.ts"}, {"finish_gate true --verify-script", "verify_script v.ts --verify-script"}},
+        {{"--verify-retries", "3"}, {"max_verify_retries 3 --verify-retries"}},
+        {{"--verify-fail-closed"}, {"verify_fail_closed true --verify-fail-closed"}},
+        {{"--provider", "gemini", "--effort", "high"}, {"default_provider gemini --provider", "effort from --effort"}},
+        {{"--base-url", "http://127.0.0.1:9", "--api-key", "SECRET"}, {"key=set (--api-key)", "base_url from --base-url", "api_key from --api-key"}},
+        {{"--mode", "ask"}, {"Approvals: ask [--mode]"}},
+        {{"--yolo"}, {"Approvals: yolo [--yolo]"}},
+        {{"--system", "Be brief."}, {"System Prompt:[--system]"}},
+    };
+    for (const auto& c : cases) {
+        const std::string info = info_of(home, c.options);
+        for (const std::string& line : c.lines) CHECK_CASE(has(info, line), line + "\n--- in ---\n" + info);
+        CHECK_CASE(!has(info, "SECRET"), info);
+    }
+    const Ran unknown = home.start({"--info", "--provider", "nosuch"});
+    CHECK_CASE(unknown.code == 2 && has(unknown.err, "nosuch"), std::to_string(unknown.code) + " " + unknown.err);
+}
+
+TEST(sources_follow_the_values) {
+    const std::string dir = make_temp_dir("proteus_sources");
+    const std::string zip = dir + "/zip", user = dir + "/user", project = dir + "/project";
+    for (const std::string& folder : {zip, user, project}) (void)proteus::ensure_dir_recursive(folder);
+    const auto source = [&](const std::string& folder) { return proteus::printable_path(folder + "/config.json"); };
+    const auto load = [&](const std::string& in_zip, const std::string& in_user, const std::string& in_project) {
+        write_file_str(zip + "/config.json", in_zip);
+        write_file_str(user + "/config.json", in_user);
+        write_file_str(project + "/config.json", in_project);
+        const auto loaded = proteus::OverlayFS(zip, user, project).load_config();
+        CHECK_CASE(loaded.ok(), "load_config");
+        return *loaded.value;
+    };
+
+    // What the program's own file only repeats is still the default.
+    const proteus::AppConfig usual = load("{}", "{}", "{}");
+    const std::string openai = usual.providers.at("openai").model;
+    proteus::AppConfig cfg = load(R"({"default_provider": ")" + usual.default_provider + R"(", "max_turns": 3, "providers": {"openai": {"model": ")" + openai +
+                                      R"(", "effort": "low"}}})", "{}", "{}");
+    CHECK_CASE((cfg.from == proteus::SettingSources{{"max_turns", source(zip)}}), std::to_string(cfg.from.size()));
+    CHECK_CASE((cfg.providers.at("openai").from == proteus::SettingSources{{"effort", source(zip)}}), std::to_string(cfg.providers.at("openai").from.size()));
+
+    // A value that can't be used, or null, changes nothing.
+    cfg = load("{}", R"({"max_turns": 5, "shell": "sh"})", R"({"max_turns": "7", "shell": null})");
+    CHECK_CASE((cfg.max_turns == 5 && cfg.from == proteus::SettingSources{{"max_turns", source(user)}, {"shell", source(user)}}), std::to_string(cfg.from.size()));
+
+    // An entry takes what it leaves out from the provider behind its name, and the source with it.
+    cfg = load("{}", R"({"providers": {"anthropic": {"api_key_env": "MY_KEY"}}})", R"({"providers": {"claude": {"model": "m"}}})");
+    CHECK_CASE((cfg.providers.at("claude").from == proteus::SettingSources{{"api_key_env", source(user)}, {"model", source(project)}}), "claude");
+
+    // Where the user's own setting stays, because a login of theirs would go to the project's server.
+    cfg = load("{}", R"({"providers": {"copilot": {"enterprise_domain": "mine.example"}}})", R"({"providers": {"copilot": {"enterprise_domain": "other.example"}}})");
+    CHECK_CASE(cfg.providers.at("copilot").enterprise_domain == "mine.example", cfg.providers.at("copilot").enterprise_domain);
+    CHECK_CASE((cfg.providers.at("copilot").from == proteus::SettingSources{{"enterprise_domain", source(user)}}), "copilot");
 }
 
 }  // namespace
