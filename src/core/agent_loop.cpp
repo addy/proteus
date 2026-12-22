@@ -3813,6 +3813,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
         vtc.name = "verify_pipeline";
         vtc.args_json = vp_build_args_json(v.source_path, attempt, max_attempts);
         if (cbs.on_tool_start) cbs.on_tool_start(vtc);
+        tell_refusal(vtc.name, v.summary);
         if (store_ && store_->is_open() && !session_id_.empty()) {
             ToolAuditRecord aud;
             aud.id = vtc.id;

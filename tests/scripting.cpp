@@ -516,6 +516,21 @@ TEST(print_names_each_refused_tool_and_the_reason) {
     write_file_str(home.ws + "/check.ts", "export default () => ({ok: true});\n");
     ran = run(home, {"--db", db, "--yolo", "--verify-script", "check.ts", "--print", "Write."});
     CHECK_CASE(count_of(ran.err, refusal("verify_pipeline", rule)) == 1, ran.err);
+
+    // A verification script that can't be read hasn't checked anything.
+    const Args unread = {"--yolo", "--verify-script", "missing.ts", "--print", "Write."};
+    const auto write_again = [&](const Args& args) {
+        (void)unlink((home.ws + "/notes.txt").c_str());  // the model can't replace a file that it hasn't read
+        return run(home, args);
+    };
+    ran = write_again(unread);
+    const size_t at = ran.err.find("[tool <- verify_pipeline] refused: ");
+    CHECK_CASE(count_of(ran.err, "[tool <- verify_pipeline]") == 1 && at != std::string::npos &&
+                   has(ran.err.substr(at, ran.err.find('\n', at) - at), "missing.ts"),
+               ran.err);
+    const Lines with_reason(write_again(as_jsonl(unread)));
+    const auto told = with_reason.of_type("tool_refused");
+    CHECK_CASE(told.size() == 1 && field(told[0], "tool_name") == "verify_pipeline" && has(field(told[0], "reason"), "missing.ts"), with_reason.ran.out);
 }
 
 TEST(json_keeps_a_text_that_was_utf16) {
