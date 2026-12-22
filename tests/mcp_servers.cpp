@@ -631,7 +631,8 @@ public:
         accepting_ = std::thread([this] {
             while (!stop_.load()) {
                 struct pollfd pfd {srv_, POLLIN, 0};
-                if (busy_.load() || poll(&pfd, 1, 20) <= 0) {
+                // Somebody can come while it waits, and it can have got busy meanwhile.
+                if (busy_.load() || poll(&pfd, 1, 20) <= 0 || busy_.load()) {
                     usleep(1000);
                     continue;
                 }
