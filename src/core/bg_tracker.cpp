@@ -671,6 +671,11 @@ void BackgroundTracker::finish_item(const std::string& id,
         check_output_watchers_locked(id, emitted, gated_auto, ui_dirty);
 
         item.state = final_state;
+        if (final_state == BgItemState::Completed) {
+            // Auto-clear successfully completed items from persistent UI trays/bars;
+            // they remain queryable via bg_list / bg_inspect (include_dismissed=true).
+            item.dismissed = true;
+        }
         item.exit_code = exit_code;
         item.finished_at_ms = now;
         item.updated_at_ms = now;
@@ -898,6 +903,7 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
             if (raw_w->state == BgItemState::Running && !raw_w->cooldown_pending &&
                 tit != items_.end() && bg_state_is_terminal(tit->second->state)) {
                 raw_w->state = BgItemState::Completed;
+                raw_w->dismissed = true;
                 raw_w->finished_at_ms = now;
                 raw_w->updated_at_ms = now;
                 raw_w->detail = "target ended without match";
@@ -958,36 +964,44 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
         pat = it->second->pattern;
     }
     auto fresh = scan_file_watch(root, pat);
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = items_.find(watcher_id);
-    if (it == items_.end() || it->second->kind != BgItemKind::Watcher ||
-        it->second->watcher_kind != WatcherKind::FileChange) {
-        return false;
+    bool completed_now = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = items_.find(watcher_id);
+        if (it == items_.end() || it->second->kind != BgItemKind::Watcher ||
+            it->second->watcher_kind != WatcherKind::FileChange) {
+            return false;
+        }
+        int64_t now = unix_now_ms();
+        auto& w = *it->second;
+        bool had_reached_max = w.pending_reached_max_triggers ||
+                               (w.trigger_count >= w.max_triggers && w.in_flight_hooks == 0);
+        w.file_snapshot = std::move(fresh);
+        w.paused_for_turn = false;
+        w.cooldown_pending = false;
+        w.cooldown_flush_at_ms = 0;
+        w.suppressed_count = 0;
+        w.pending_event_name.clear();
+        w.pending_target_label.clear();
+        w.pending_summary.clear();
+        w.pending_match.clear();
+        w.pending_exit_code = -1;
+        w.pending_reached_max_triggers = false;
+        if (had_reached_max && w.state == BgItemState::Running) {
+            w.state = BgItemState::Completed;
+            w.dismissed = true;
+            w.finished_at_ms = now;
+            w.next_fire_ms = INT64_MAX;
+            completed_now = true;
+        } else {
+            w.next_fire_ms = now + w.interval_ms;
+        }
+        w.updated_at_ms = now;
+        monitor_cv_.notify_all();
     }
-    int64_t now = unix_now_ms();
-    auto& w = *it->second;
-    bool had_reached_max = w.pending_reached_max_triggers ||
-                           (w.trigger_count >= w.max_triggers && w.in_flight_hooks == 0);
-    w.file_snapshot = std::move(fresh);
-    w.paused_for_turn = false;
-    w.cooldown_pending = false;
-    w.cooldown_flush_at_ms = 0;
-    w.suppressed_count = 0;
-    w.pending_event_name.clear();
-    w.pending_target_label.clear();
-    w.pending_summary.clear();
-    w.pending_match.clear();
-    w.pending_exit_code = -1;
-    w.pending_reached_max_triggers = false;
-    if (had_reached_max && w.state == BgItemState::Running) {
-        w.state = BgItemState::Completed;
-        w.finished_at_ms = now;
-        w.next_fire_ms = INT64_MAX;
-    } else {
-        w.next_fire_ms = now + w.interval_ms;
+    if (completed_now) {
+        dispatch_external_notifications({}, true, false);
     }
-    w.updated_at_ms = now;
-    monitor_cv_.notify_all();
     return true;
 }
 
@@ -1675,6 +1689,7 @@ void BackgroundTracker::finalize_exhausted_watcher_locked(TrackedItem& w,
                                                           int64_t now,
                                                           std::vector<BgEvent>& emitted_events) {
     w.state = BgItemState::Completed;
+    w.dismissed = true;
     w.finished_at_ms = now;
     w.updated_at_ms = now;
     w.cooldown_pending = false;
@@ -1712,6 +1727,7 @@ void BackgroundTracker::handle_watcher_fire_locked(TrackedItem& w,
     if (w.trigger.action != WatchTriggerAction::WakeTurn) {
         if (reached_max_triggers) {
             w.state = BgItemState::Completed;
+            w.dismissed = true;
             w.finished_at_ms = now;
             if (w.detail.empty()) w.detail = "fired #" + std::to_string(w.trigger_count);
         }
@@ -1795,6 +1811,7 @@ void BackgroundTracker::handle_watcher_fire_locked(TrackedItem& w,
         finalize_exhausted_watcher_locked(w, now, emitted_events);
     } else if (reached_max_triggers) {
         w.state = BgItemState::Completed;
+        w.dismissed = true;
         w.finished_at_ms = now;
     }
 }
@@ -1903,6 +1920,7 @@ void BackgroundTracker::check_exit_watchers_locked(const std::string& target_id,
         if (w.watcher_kind == WatcherKind::ProcessExit) {
             ++w.trigger_count;
             w.state = BgItemState::Completed;
+            w.dismissed = true;
             w.exit_code = exit_code;
             w.finished_at_ms = now;
             w.updated_at_ms = now;
@@ -1960,6 +1978,7 @@ void BackgroundTracker::check_exit_watchers_locked(const std::string& target_id,
             }
             // Target ended while output watcher was still active.
             w.state = BgItemState::Completed;
+            w.dismissed = true;
             w.finished_at_ms = now;
             w.updated_at_ms = now;
             w.detail = (w.trigger_count > 0)
@@ -2060,10 +2079,12 @@ void BackgroundTracker::dispatch_external_notifications(const std::vector<BgEven
                     w.deferred_reach_max = false;
                     if (w.state == BgItemState::Running) {
                         w.state = BgItemState::Completed;
+                        w.dismissed = true;
                         w.finished_at_ms = now;
                         w.updated_at_ms = now;
                     }
                 }
+                ui_dirty = true;
                 BgEvent veto_ev;
                 veto_ev.item_id = ev.item_id;
                 veto_ev.kind = ev.kind;
@@ -2100,6 +2121,7 @@ void BackgroundTracker::dispatch_external_notifications(const std::vector<BgEven
                         w.deferred_reach_max = false;
                         if (w.state == BgItemState::Running) {
                             w.state = BgItemState::Completed;
+                            w.dismissed = true;
                             w.finished_at_ms = now;
                             w.updated_at_ms = now;
                         }
