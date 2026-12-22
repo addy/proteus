@@ -9,6 +9,7 @@
 #include "overlay/overlay.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <fcntl.h>
 #include <functional>
 #include <string>
@@ -25,6 +26,7 @@ bool has(std::string_view text, std::string_view part) { return text.find(part) 
 struct Home {
     std::string base = make_temp_dir("proteus_scripting");
     std::string ws = base + "/work";
+    std::string program = program_to_test();
     std::vector<std::string> model;
 
     explicit Home(const std::string& url) : model{"--provider", "openai", "--base-url", url, "--model", "mock-model", "--api-key", "test"} {
@@ -50,16 +52,18 @@ using Args = std::vector<std::string>;
 
 // Runs the finished program without a shell, so this works on Windows, too. It reads from "in", or from the null device if
 // that is -1. "meanwhile" is called once it runs.
-Ran run(const Home& home, const Args& args, int in = -1, const std::function<void()>& meanwhile = {}) {
+Ran run(const Home& home, const Args& args, int in = -1, const std::function<void(proteus::StartedProgram&)>& meanwhile = {}) {
+    static std::atomic<int> runs{0};
+    const std::string number = std::to_string(++runs);
     proteus::ProgramStart start;
     if (!proteus::process_is_windows_host()) start.argv = {"/bin/sh"};
-    start.argv.push_back(program_to_test());
+    start.argv.push_back(home.program);
     start.argv.insert(start.argv.end(), home.model.begin(), home.model.end());
     start.argv.insert(start.argv.end(), args.begin(), args.end());
     start.env = home.environment();
     start.cwd = home.ws;
     start.own_group = start.ends_with_us = true;
-    const std::string out = home.base + "/out.txt", err = home.base + "/err.txt";
+    const std::string out = home.base + "/out" + number, err = home.base + "/err" + number;
     start.in = in;
     start.out = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     start.err = open(err.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -73,7 +77,7 @@ Ran run(const Home& home, const Args& args, int in = -1, const std::function<voi
         ran.err = program.error->message;
         return ran;
     }
-    if (meanwhile) meanwhile();
+    if (meanwhile) meanwhile(*program.value);
     while (!program.value->has_ended(&ran.code)) {
         if (proteus::unix_now_ms() - before > 120000) {
             program.value->kill_all();
@@ -99,7 +103,7 @@ void write_all(int fd, std::string_view text) {
 Ran run_with_pipe(const Home& home, const Args& args, const std::function<void(int fd)>& feed, bool stays_open = false) {
     int fds[2]{-1, -1};
     if (!proteus::open_pipe(fds)) return {};
-    Ran ran = run(home, args, fds[0], [&] {
+    Ran ran = run(home, args, fds[0], [&](proteus::StartedProgram&) {
         feed(fds[1]);
         if (!stays_open) close(fds[1]);
     });
@@ -247,6 +251,256 @@ TEST(input_that_is_too_large_is_an_error) {
     ran = run_with_text(home, {"--print", "Review this.", "--no-tools"}, text);
     CHECK_CASE(ran.code == 1 && has(prompt_in(server.body(1)), "\n" + text + "</piped-input>"), std::to_string(server.count()) + " requests, " + ran.err);
     CHECK_CASE(has(ran.err, "too long for the model") && has(ran.err, "293 KB"), ran.err);
+}
+
+// --- jsonl ---
+
+// The value of a field, as text. Empty if there is no such field.
+std::string field(const std::string& line, const char* name) {
+    yyjson_doc* doc = yyjson_read(line.data(), line.size(), 0);
+    yyjson_val* v = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), name) : nullptr;
+    std::string out;
+    if (yyjson_is_str(v)) out.assign(yyjson_get_str(v), yyjson_get_len(v));
+    else if (yyjson_is_bool(v)) out = yyjson_get_bool(v) ? "true" : "false";
+    else if (yyjson_is_int(v)) out = std::to_string(yyjson_get_sint(v));
+    yyjson_doc_free(doc);
+    return out;
+}
+
+// Runs the program with jsonl output. Every line has to be JSON.
+struct Lines {
+    Ran ran;
+    std::vector<std::string> all;
+
+    explicit Lines(Ran done) : ran(std::move(done)) {
+        for (size_t at = 0; at < ran.out.size();) {
+            const size_t end = std::min(ran.out.find('\n', at), ran.out.size());
+            all.push_back(ran.out.substr(at, end - at));
+            at = end + 1;
+            CHECK_CASE(is_valid_json(all.back()), "not a line of JSON: '" + all.back() + "'");
+        }
+    }
+    std::string first() const { return all.empty() ? "" : all.front(); }
+    std::string last() const { return all.empty() ? "" : all.back(); }
+    std::vector<std::string> of_type(const std::string& type) const {
+        std::vector<std::string> found;
+        for (const std::string& line : all) {
+            if (field(line, "type") == type) found.push_back(line);
+        }
+        return found;
+    }
+};
+
+Args as_jsonl(Args args) {
+    args.insert(args.begin(), {"--output-format", "jsonl"});
+    return args;
+}
+
+TEST(jsonl_has_the_session_each_tool_result_and_the_answer) {
+    const std::string usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":7,"
+                              "\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n";
+    ScriptedServer server({chat_tools({{"c1", "read", R"({"path":"notes.txt"})"}, {"c2", "read", R"({"path":"missing.txt"})"}}),
+                           sse_http("data: {\"choices\":[{\"delta\":{\"content\":\"Fine.\"},\"finish_reason\":\"stop\"}]}\n\n" + usage +
+                                    "data: [DONE]\n\n")});
+    const Home home(server.url());
+    write_file_str(home.ws + "/notes.txt", "Grüße\n");
+    const Lines lines(run(home, as_jsonl({"--print", "Review this."})));
+    CHECK_CASE(lines.ran.code == 0, lines.ran.err);
+
+    const std::string session = field(lines.first(), "session_id");
+    CHECK_CASE(field(lines.first(), "type") == "session" && !session.empty() && field(lines.first(), "provider") == "openai" &&
+                   field(lines.first(), "model") == "mock-model",
+               "first line: " + lines.first());
+    CHECK_CASE(has(run(home, {"--sessions"}).out, session), "the session " + session);
+
+    const auto results = lines.of_type("tool_result");
+    CHECK_CASE(results.size() == 2, lines.ran.out);
+    if (results.size() == 2) {
+        CHECK_CASE(field(results[0], "tool_id") == "c1" && field(results[0], "tool_name") == "read" &&
+                       field(results[0], "is_error") == "false" && has(field(results[0], "output"), "Grüße"),
+                   results[0]);
+        CHECK_CASE(field(results[1], "tool_id") == "c2" && field(results[1], "is_error") == "true" &&
+                       has(field(results[1], "output"), "missing.txt"),
+                   results[1]);
+    }
+
+    const std::string last = lines.last();
+    CHECK_CASE(field(last, "type") == "result" && field(last, "is_error") == "false" && field(last, "exit_code") == "0" &&
+                   field(last, "session_id") == session && field(last, "text") == "Fine." && field(last, "error").empty(),
+               "last line: " + last);
+    CHECK_CASE(field(last, "turns") == "2" && field(last, "tool_calls") == "2" && field(last, "input_tokens") == "100" &&
+                   field(last, "output_tokens") == "7" && field(last, "cache_read_tokens") == "60",
+               "last line: " + last);
+
+    // Scripts read these lines as they are.
+    for (const char* line : {R"({"type":"tool_call_start","tool_id":"c1","tool_name":"read"})", R"({"type":"text_delta","text":"Fine."})",
+                             R"({"type":"usage","input_tokens":100,"output_tokens":7,"cache_read_tokens":60})", R"({"type":"done","stop_reason":"stop"})"}) {
+        CHECK_CASE(has(lines.ran.out, "\n" + std::string(line) + "\n"), line);
+    }
+}
+
+TEST(the_last_line_of_jsonl_has_the_error) {
+    ScriptedServer server([](const std::string&, const std::string&) -> std::string {
+        return "HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbad key";
+    });
+    const Home home(server.url());
+    struct Case {
+        Args args;
+        int code;
+        std::string error;
+    };
+    const std::vector<Case> cases = {
+        {{"--print", "hi", "--max-tokens", "ten"}, 2, "--max-tokens"},
+        {{"--print", "hi", "--nonsense"}, 2, "Unknown argument: --nonsense"},
+        {{"--print", "hi", "--effort"}, 2, "--effort requires a value"},
+        {{"--print", "hi", "--effort", "hihg"}, 2, "hihg"},
+        {{"--print", "hi", "--mode", "nosuch"}, 2, "nosuch"},
+        {{"--print", "hi", "--cwd", "nosuch"}, 2, "nosuch"},
+        {{"--print", "hi", "--provider", "nosuch"}, 2, "nosuch"},
+        {{"--print", "hi", "--continue", "--resume", "nosuch"}, 2, "only one of"},
+        {{"--print", "hi", "--resume"}, 2, "--sessions prints the IDs"},
+        {{"--print", "hi", "--resume", "nosuch"}, 1, "nosuch"},
+        {{"--print", "hi", "--continue"}, 1, "session"},
+        {{"--print", "hi", "--db", home.ws}, 1, "database"},
+        {{"--print", "hi", "--mcp-config", "nosuch.json"}, 1, "MCP config"},
+        {{"--print", "hi", "--hooks-config", "nosuch.json"}, 1, "hooks config"},
+        {{"--print", "hi", "--append-system-prompt-file", "nosuch.txt"}, 1, "nosuch.txt"},
+        {{"--print", "hi", "--image", "nosuch.png"}, 2, "nosuch.png"},
+        {{"--print", " "}, 2, "prompt is empty"},
+        {{"--print", "hi"}, 1, "401"},
+        {{"-p", "hi"}, 1, "401"},
+    };
+    for (const Case& c : cases) {
+        std::string what;
+        for (const std::string& arg : c.args) what += arg + " ";
+        const Lines lines(run(home, as_jsonl(c.args)));
+        const std::string last = lines.last();
+        CHECK_CASE(lines.ran.code == c.code && field(last, "type") == "result" && field(last, "is_error") == "true" &&
+                       field(last, "exit_code") == std::to_string(c.code) && has(field(last, "error"), c.error),
+                   what + "| " + std::to_string(lines.ran.code) + " | " + last);
+        CHECK_CASE(has(lines.ran.err, c.error), what + "| stderr: " + lines.ran.err);
+        const bool has_session = field(lines.first(), "type") == "session";
+        CHECK_CASE(field(last, "session_id").empty() != has_session, what + "| " + lines.first());
+    }
+    // A packed program can print without --print.
+    Home packing = home, packed = home;
+    packing.model = {"pack"};
+    packed.program = home.base + "/packed.com";
+    CHECK_CASE(run(packing, {"--default-print", "-o", packed.program}).code == 0, "pack");
+    const Lines wrong(run(packed, as_jsonl({"hi", "--nonsense"})));
+    CHECK_CASE(wrong.ran.code == 2 && field(wrong.last(), "type") == "result" && has(field(wrong.last(), "error"), "--nonsense"), wrong.ran.out);
+    // Other output stays as it is.
+    CHECK_CASE(has(run(home, as_jsonl({"--print", "hi", "--version"})).out, "proteus ") &&
+                   !has(run(home, as_jsonl({"--print", "hi", "--version"})).out, "result"),
+               "--version");
+}
+
+TEST(jsonl_says_that_a_session_is_open_elsewhere) {
+    std::atomic<bool> asked{false}, answer{false};
+    ScriptedServer server([&](const std::string&, const std::string&) {
+        asked = true;
+        while (!answer) usleep(5000);
+        return chat_text("Fine.");
+    });
+    const Home home(server.url());
+    std::string other;
+    const Ran ran = run(home, {"--print", "hi", "--session-id", "both"}, -1, [&](proteus::StartedProgram&) {
+        while (!asked) usleep(5000);
+        other = Lines(run(home, as_jsonl({"--print", "hi", "--resume", "both"}))).last();
+        answer = true;
+    });
+    CHECK_CASE(ran.code == 0, ran.err);
+    CHECK_CASE(field(other, "type") == "result" && field(other, "exit_code") == "1" && has(field(other, "error"), "open"), other);
+}
+
+TEST(the_result_is_the_last_line_of_jsonl) {
+    // An answer that was cut off, in a dry run
+    {
+        ScriptedServer server({sse_http("data: {\"choices\":[{\"delta\":{\"content\":\"The first part\"},\"finish_reason\":\"length\"}]}\n\n"
+                                        "data: [DONE]\n\n")});
+        const Home home(server.url());
+        const Lines lines(run(home, as_jsonl({"--dry-run", "--print", "Review this."})));
+        const size_t n = lines.all.size();
+        CHECK_CASE(n > 3 && field(lines.all[n - 3], "type") == "incomplete" && field(lines.all[n - 2], "type") == "dry_run_summary", lines.ran.out);
+        const std::string last = lines.last();
+        CHECK_CASE(lines.ran.code == 1 && field(last, "type") == "result" && field(last, "is_error") == "true" &&
+                       field(last, "reason") == "output_limit" && has(field(last, "error"), "output limit") &&
+                       field(last, "text") == "The first part",
+                   last);
+    }
+    // A command that still runs in the background
+    {
+        ScriptedServer server({chat_tools({{"c1", "shell", R"({"command":"sleep 60","background":true})"}}), chat_text("Fine.")});
+        const Home home(server.url());
+        const Lines lines(run(home, as_jsonl({"--yolo", "--print", "Review this."})));
+        const auto warnings = lines.of_type("warning");
+        CHECK_CASE(warnings.size() == 1 && has(warnings[0], "sleep 60") && has(warnings[0], "in the background"), lines.ran.out + lines.ran.err);
+        CHECK_CASE(has(lines.ran.err, "Warning: Proteus ends and stops what still runs in the background: sleep 60"), lines.ran.err);
+        CHECK_CASE(lines.ran.code == 0 && field(lines.last(), "type") == "result" && field(lines.last(), "is_error") == "false", lines.last());
+    }
+}
+
+TEST(jsonl_has_a_last_line_after_a_signal) {
+    if (skip_on_windows("has no signals between programs")) return;
+    std::atomic<bool> asked{false}, answer{false};
+    ScriptedServer server([&](const std::string&, const std::string&) {
+        asked = true;
+        while (!answer) usleep(5000);
+        return chat_text("Fine.");
+    });
+    const Home home(server.url());
+    const Lines lines(run(home, as_jsonl({"--print", "Review this."}), -1, [&](proteus::StartedProgram& program) {
+        while (!asked) usleep(5000);
+        program.ask_to_stop();
+    }));
+    answer = true;
+    const std::string last = lines.last();
+    CHECK_CASE(lines.ran.code == 143 && field(last, "type") == "result" && field(last, "is_error") == "true" &&
+                   field(last, "exit_code") == "143" && has(field(last, "error"), "SIGTERM") &&
+                   field(last, "session_id") == field(lines.first(), "session_id"),
+               std::to_string(lines.ran.code) + " " + lines.ran.out);
+}
+
+Lines run_watch(const Home& home, const Args& args, const std::function<void(proteus::StartedProgram&)>& meanwhile = {}) {
+    Home first = home;
+    first.model.insert(first.model.begin(), "watch");  // has to be the first argument
+    return Lines(run(first, as_jsonl(args), -1, meanwhile));
+}
+
+TEST(watch_as_jsonl_has_a_result_for_each_turn) {
+    ScriptedServer server({chat_text("Fine."), "HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbad key"});
+    const Home home(server.url());
+    const Lines lines = run_watch(home, {"--yolo", "--every", "250ms", "--cooldown", "250ms", "--max-turns-auto", "2", "--prompt", "Look."});
+    const auto results = lines.of_type("result"), done = lines.of_type("watch_turn_done");
+    CHECK_CASE(field(lines.first(), "type") == "session", lines.first());
+    CHECK_CASE(results.size() == 2 && done.size() == 2 && lines.of_type("watch_trigger").size() == 2, lines.ran.out);
+    if (results.size() == 2 && done.size() == 2) {
+        CHECK_CASE(field(results[0], "text") == "Fine." && field(results[0], "is_error") == "false" && field(done[0], "status") == "ok", results[0]);
+        CHECK_CASE(has(field(results[1], "error"), "401") && field(results[1], "is_error") == "true" && field(done[1], "status") == "error", results[1]);
+    }
+    CHECK_CASE(field(lines.last(), "type") == "watch_done" && field(lines.last(), "errors") == "1", lines.last());
+    CHECK_CASE(has(lines.ran.err, "401"), lines.ran.err);
+
+    const Lines wrong = run_watch(home, {"--prompt", "Look."});
+    CHECK_CASE(wrong.ran.code == 2 && wrong.all.size() == 1 && field(wrong.last(), "type") == "result" && has(field(wrong.last(), "error"), "--every"),
+               wrong.ran.out);
+}
+
+TEST(watch_as_jsonl_names_a_file_whose_name_is_no_text) {
+    if (skip_on_windows("has only file names that are text") || skip_on_macos("needs file names that aren't UTF-8")) return;
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const Args args = {"--yolo", "--file", ".", "--glob", "*.txt", "--max-turns-auto", "1", "--prompt", "Look."};
+    const Lines lines = run_watch(home, args, [&](proteus::StartedProgram&) {
+        // Nobody says when Proteus has started to watch, so the file changes until it has seen that.
+        for (int i = 0; i < 600 && server.count() == 0; ++i) {
+            write_file_str(home.ws + "/gr\xFCn.txt", std::to_string(i));
+            usleep(50000);
+        }
+    });
+    const auto triggers = lines.of_type("watch_trigger"), done = lines.of_type("watch_turn_done");
+    CHECK_CASE(triggers.size() == 1 && has(field(triggers[0], "summary"), "gr�n.txt"), lines.ran.out + lines.ran.err);
+    CHECK_CASE(done.size() == 1 && has(field(done[0], "summary"), "gr�n.txt"), lines.ran.out);
 }
 
 }  // namespace

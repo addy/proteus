@@ -160,8 +160,10 @@ std::string prog_env_key(std::string_view entry) {
 // the end of the session. So Proteus passes them on. Only async-signal-safe calls are allowed there,
 // hence the fixed list.
 std::atomic<pid_t> g_prog_groups[256];
+std::atomic<void (*)(int)> g_prog_before_end{nullptr};
 
 void prog_end_groups_and_die(int sig) {
+    if (void (*call)(int) = g_prog_before_end) call(sig);
     bool any = false;
     for (auto& group : g_prog_groups) {
         if (const pid_t p = group.load(); p > 0 && kill(-p, SIGTERM) == 0) any = true;
@@ -681,6 +683,11 @@ std::string original_env_value(const std::string& name) {
     if (process_is_windows_host()) return windows_environment_value(name);
     const char* value = std::getenv(name.c_str());
     return value ? value : "";
+}
+
+void before_signal_ends_us(void (*call)(int sig)) {
+    g_prog_before_end = call;
+    prog_watch_signals();
 }
 
 Result<StartedProgram> start_program(const ProgramStart& start) {

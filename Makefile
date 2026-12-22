@@ -190,6 +190,7 @@ LIB_SRCS    := \
 	src/core/sessions.cpp \
 	src/core/saved_sessions.cpp \
 	src/core/piped_input.cpp \
+	src/core/print_output.cpp \
 	src/tui/terminal.cpp \
 	src/tui/markdown.cpp \
 	src/tui/composer.cpp \

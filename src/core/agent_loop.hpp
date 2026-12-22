@@ -142,7 +142,7 @@ struct TurnProblem {
 };
 TurnProblem turn_problem(const Result<TurnSummary>& res);
 
-// The line that ends the jsonl output of an incomplete answer.
+// The line of the jsonl output that says that an answer is incomplete.
 std::string format_incomplete_jsonl(const TurnProblem& problem);
 
 struct CompactSummary : Checkpoint {
