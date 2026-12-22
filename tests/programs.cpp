@@ -533,7 +533,8 @@ TEST(installed_shells_keep_texts_and_exit_codes) {
             CHECK_CASE(out.starts_with("exit_code: " + std::to_string(code)), name + ", " + command + ": " + out);
         }
         if (name == "cmd") EXPECT_TRUE(has(run("echo \"C:\\tmp\\\" b"), "\n\"C:\\tmp\\\" b"));
-        if (name == "bash" || name == "sh" || name == "gash") {  // a command that ends with a backslash
+        // A command that ends with a backslash. Bash 3.2, which macOS has, drops the last one itself.
+        if ((name == "bash" || name == "sh" || name == "gash") && !skip_on_macos("needs bash 4 or later")) {
             for (const std::string end : {"\\", "\\\\", "\\\\\\"}) {
                 const std::string out = run("printf '[%s]' x" + end);
                 CHECK_CASE(has(out, "[x" + end.substr(end.size() / 2) + "]"), name + " with x" + end + ": " + out);

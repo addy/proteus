@@ -1718,10 +1718,9 @@ struct CliRun {
     std::string out, err;
 };
 
-// Runs the dev binary like a user would, with its files in `ws`.
+// Runs the program like a user would, with its files in `ws`.
 CliRun run_proteus_cli(const std::string& ws, const std::string& url, const std::string& extra_args) {
-    const std::string exe = g_self_exe.substr(0, g_self_exe.find_last_of('/') + 1) + "proteus-dev.com";
-    const std::string cmd = "HOME='" + ws + "' XDG_CONFIG_HOME='" + ws + "' sh '" + exe + "' --print go -C '" + ws +
+    const std::string cmd = "HOME='" + ws + "' XDG_CONFIG_HOME='" + ws + "' sh '" + program_to_test() + "' --print go -C '" + ws +
                             "' --provider anthropic --base-url " + url + " --api-key x --model mock --no-mcp " +
                             extra_args + " >'" + ws + "/out.txt' 2>'" + ws + "/err.txt' </dev/null";
     CliRun run;

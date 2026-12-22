@@ -65,13 +65,13 @@ python3 tests/run_tests.py build/proteus-tests.com -j4   # run a program that is
 
 `make test` starts `tests/run_tests.py`, which gives every test a process and a temporary folder of its own and runs as many at once as there are processor cores (at least 2, at most 16). A test therefore can't rely on what an earlier one has left behind, and it has to pass while others keep the machine busy. The folder of a failed test is kept, and its path is in the list at the end. A test that isn't done after 5 minutes is stopped. Without the script, `./build/proteus-tests.com` runs the tests one after another in one process.
 
-Every test ends as `PASS`, `SKIP` or `FAIL`. On Windows, some tests leave out the parts that need a POSIX shell, symbolic links or the like. They are reported as `SKIP` with the reason, and their other checks still run. The test program exits with 0 if no test failed, 1 if one did, and 2 if there is no test with a given name.
+Every test ends as `PASS`, `SKIP` or `FAIL`. On Windows, some tests leave out the parts that need a POSIX shell, symbolic links or the like, and on macOS a few that need file names or a shell it doesn't have. They are reported as `SKIP` with the reason, and their other checks still run. The test program exits with 0 if no test failed, 1 if one did, and 2 if there is no test with a given name.
 
 To add a test, write `TEST(name) { ... }` in the file in `tests/` that fits its topic, or in a new one. It needs no entry anywhere else. `tests/support.hpp` has the checks and helpers, and `tests/mock_model.hpp` has a model server that answers from a script. `make test` also runs `tests/test_tooling.py`, which tests the scripts, at the same time.
 
 The 141-test suite in `tests/` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot `/models` limits & `X-Initiator`, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine (incl. concurrent approval serialization) & read-only shell analyzer, project trust (which files count, saved answers, the question), MCP logins & GitHub tokens that stay with their server, built-in tools & parallel read/subagent worktrees, configurable shell resolution & Windows Cosmopolitan process/gash handling, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE & SSE keep-alive pooling, MCP server mode (`serve-mcp`), Code Mode (compact/deduplicated `tool_search`, concurrent `Promise.all` `code_exec`, `session.query()` virtual SQL, persistent `session.promoteTool()` micro-tools, `.proteus/verify.ts` verification pipelines, TS stripper), deterministic policy replay & `--dry-run` overlay, dual hooks (incl. direct-exec, `/zip/` hook materialization, `has_tool_hooks()` fast-path & native `zero-ape` inspect/verify/patch), `pack`/Apparatus policy-lock roundtrip, feedback/diff-only read ledger/cache-aware folding/edit diagnostics, background tracker/reactive watcher loops/async subagents, live step tracker, image pasting, headless TUI frame rendering, and everything that once lost work: watched PIDs, resent requests, exit codes, text that isn't UTF-8, interrupted tools, and cut-off replies.
 
-Note: `make test` automatically builds `build/proteus-dev.com` first so `pack_subcommand_roundtrip` has a real APE binary to repack.
+Some tests start or repack the finished program next to the test program. That is `proteus-dev.com`, which `make test` builds first, or `proteus.com` where only that one is.
 
 ### Smoke Test
 
@@ -86,7 +86,7 @@ Checks that are known to fail are listed in `EXPECTED_FAILURES`, each with the b
 
 ### Continuous Integration
 
-`.github/workflows/ci.yml` runs for every pull request and every push to `main`. It runs the tests on Linux, builds the release file once, and smoke-tests that same file on Linux, macOS (Apple Silicon and Intel) and Windows. Windows also runs the test suite. A new push cancels the run of the older one.
+`.github/workflows/ci.yml` runs for every pull request and every push to `main`. It runs the tests on Linux, builds the release file once, and smoke-tests that same file on Linux, macOS (Apple Silicon and Intel) and Windows. Windows and an Intel Mac also run the test suite. A new push cancels the run of the older one.
 
 A `v*` tag starts `.github/workflows/release.yml`. It runs the same workflow and publishes the file that passed, after comparing its SHA-256.
 

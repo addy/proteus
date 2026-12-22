@@ -1,5 +1,5 @@
 // A project's .proteus folder, and what stays the user's own: logins, tokens, skills and the database.
-// Most tests start the real program (build/proteus-dev.com) with its own home folder and point
+// Most tests start the real program (see program_to_test()) with its own home folder and point
 // everything it could contact at local servers that record each request.
 #include "mock_model.hpp"
 #include "support.hpp"
@@ -238,9 +238,7 @@ void trust_clear_marks(const TrustSandbox& sb) {
 
 pid_t trust_spawn(const TrustSandbox& sb, const std::vector<std::string>& args,
                   posix_spawn_file_actions_t* actions, bool new_session) {
-    size_t slash = g_self_exe.find_last_of('/');
-    std::string prog = (slash == std::string::npos ? std::string("build") : g_self_exe.substr(0, slash)) +
-                       "/proteus-dev.com";
+    const std::string prog = program_to_test();
     std::vector<std::string> argv_s = {prog};
     argv_s.insert(argv_s.end(), args.begin(), args.end());
     std::vector<std::string> env_s = sb.env;
@@ -621,8 +619,10 @@ TEST(trust_question_in_tui_and_chat) {
         EXPECT_TRUE(!trust_project_ran(sb));
         EXPECT_EQ(theirs.hits() + own.hits(), static_cast<size_t>(0));
         EXPECT_TRUE(!file_exists(saved));
-        // It lists commands, servers, variables with their host, and replaced files.
+        // It lists commands, servers, variables with their host, and replaced files. Something long goes on
+        // in the next line, so spaces and line breaks don't count here.
         std::string shown = term.text();
+        std::erase_if(shown, [](char c) { return c == ' ' || c == '\r' || c == '\n'; });
         for (const std::string& part :
              {std::string("ran_start_hook"), std::string("ran_mcp"), theirs.url("/mcp"), theirs.url(),
               std::string("OPENAI_API_KEY"), std::string("PROJECT_WANTED_KEY"),
@@ -1020,7 +1020,8 @@ TEST(trust_question_names_each_key_and_host) {
     CHECK_CASE(odd.find("prompts/system.md") != std::string::npos, odd);
     CHECK_CASE(odd.find("certs/cacert.pem") != std::string::npos, odd);
     CHECK_CASE(odd.find("Runs: On SessionStart: echo \\n") != std::string::npos, odd);
-    if (!skip_on_windows("needs file names with control characters")) {
+    if (!skip_on_windows("needs file names with control characters") &&
+        !skip_on_macos("needs file names that aren't UTF-8")) {
         CHECK_CASE(odd.find("Other files: name\xEF\xBF\xBD") != std::string::npos, odd);
     }
     CHECK_CASE(odd.find('\x1b') == std::string::npos && odd.find("\xE2\x80\xAE") == std::string::npos, odd);
