@@ -5,32 +5,64 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <utility>
 
 namespace proteus {
 
-// How long a script may still run. Its time stands still while it only waits for MCP servers, because they have limits
-// of their own. The first second of each call counts, so that a script can't go on calling servers forever.
+// How long a script may still run. Its time stands still while it only waits for the user, or for MCP servers, because they
+// have limits of their own. The first second of each call to a server counts, so that a script can't go on calling servers
+// forever.
 class ScriptClock {
 public:
     static constexpr int64_t kNever = std::numeric_limits<int64_t>::max();
 
-    // While this exists, scripts that start on this thread belong to a call that the script of `outer` waits for. When
-    // they only wait for servers, that one does, too.
+    // While this exists, this thread runs a call that a script waits for. `clock` is the one of the call or of the script,
+    // and `is_over` says whether the script still waits. Scripts that start on this thread belong to the call: when they only
+    // wait for the user or for servers, it does, too.
     class Nested {
     public:
-        explicit Nested(ScriptClock& outer) : before_(std::exchange(outer_script_, &outer)) {}
-        ~Nested() { outer_script_ = before_; }
+        Nested(ScriptClock& clock, const std::function<bool()>& is_over)
+            : clock_(clock), is_over_(is_over), before_(std::exchange(innermost_, this)) {}
+        ~Nested() { innermost_ = before_; }
         Nested(const Nested&) = delete;
         Nested& operator=(const Nested&) = delete;
 
     private:
-        ScriptClock* before_;
+        friend class ScriptClock;
+        ScriptClock& clock_;
+        const std::function<bool()>& is_over_;
+        const Nested* before_;
+    };
+
+    // While this exists, the call that runs on this thread waits for an answer of the user's.
+    class Question {
+    public:
+        Question() {
+            if (!call_) return;
+            still_from_ = call_->clock_.still_from();
+            if (asked_at_ < still_from_) call_->clock_.stand_still(asked_at_);
+        }
+        ~Question() {
+            if (!call_ || asked_at_ >= still_from_) return;
+            call_->clock_.go_on();
+            if (still_from_ != kNever) call_->clock_.wait_for_server();  // what the call does with the answer
+        }
+        Question(const Question&) = delete;
+        Question& operator=(const Question&) = delete;
+
+        // True once the script is over, so that nobody waits for the answer. Empty without a script.
+        std::function<bool()> withdrawn() const { return call_ ? call_->is_over_ : std::function<bool()>{}; }
+
+    private:
+        const Nested* call_ = innermost_;
+        int64_t asked_at_ = unix_now_ms();
+        int64_t still_from_ = kNever;
     };
 
     void start(int64_t limit_ms) {
-        outer_ = outer_script_;
+        outer_ = innermost_ ? &innermost_->clock_ : nullptr;
         still_from_.store(kNever);
         ends_at_.store(unix_now_ms() + limit_ms);
     }
@@ -59,7 +91,7 @@ public:
     int64_t still_from() const { return still_from_.load(); }
 
 private:
-    static inline thread_local ScriptClock* outer_script_ = nullptr;
+    static inline thread_local const Nested* innermost_ = nullptr;
 
     std::atomic<int64_t> ends_at_{kNever};
     std::atomic<int64_t> still_from_{kNever};
