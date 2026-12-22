@@ -1585,6 +1585,10 @@ void AgentLoop::tell_unsaved(const AgentCallbacks& cbs) {
     if (!unsaved_notice_.empty() && cbs.on_notice) cbs.on_notice(std::exchange(unsaved_notice_, ""));
 }
 
+std::string AgentLoop::take_unsaved_notice() {
+    return std::exchange(unsaved_notice_, "");
+}
+
 CompletionRequest request_with_settings(const AgentConfig& cfg) {
     CompletionRequest creq;
     creq.provider = cfg.provider;

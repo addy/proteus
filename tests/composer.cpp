@@ -2033,6 +2033,23 @@ TEST(a_command_that_is_denied_stays_out) {
     EXPECT_EQ(title(), std::string("!echo open"));
 }
 
+TEST(the_user_hears_that_a_command_is_not_saved) {
+    ShellRig rig("proteus_command_unsaved", "http://127.0.0.1:9");
+    auto agent = rig.agent();
+    Keyboard kb(saving_context_of(rig, *agent));
+    sqlite3* db = nullptr;
+    EXPECT_TRUE(sqlite3_open((rig.ws + "/state.db").c_str(), &db) == SQLITE_OK &&
+                sqlite3_exec(db, "CREATE TRIGGER broken BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, 'disk is full'); END",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+    for (const bool first : {true, false}) {
+        kb.send("!echo hi");
+        EXPECT_TRUE(command_is_over(kb));
+        const std::string last = last_item(kb);
+        CHECK_CASE(contains(last, "This session could not be saved (disk is full)") == first, last);
+    }
+}
+
 TEST(commands_come_back_after_a_restart) {
     ScriptedServer server({chat_text("Two commands.")});
     ShellRig rig("proteus_command_resume", server.url());
