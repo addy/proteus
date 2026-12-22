@@ -121,6 +121,16 @@ static bool path_exists_dir(const std::string& path) {
     return S_ISDIR(st.st_mode);
 }
 
+// True when both paths lead to the same folder, whatever links, letter case or drive notation
+// they use.
+static bool overlay_same_dir(const std::string& a, const std::string& b) {
+    struct stat sa {};
+    struct stat sb {};
+    if (a.empty() || b.empty()) return false;
+    if (stat(a.c_str(), &sa) != 0 || stat(b.c_str(), &sb) != 0) return false;
+    return S_ISDIR(sa.st_mode) && sa.st_ino != 0 && sa.st_ino == sb.st_ino && sa.st_dev == sb.st_dev;
+}
+
 static std::string get_cwd_str() {
     char buf[4096];
     if (getcwd(buf, sizeof(buf)) != nullptr) {
@@ -301,7 +311,12 @@ Result<Skill> parse_skill_markdown(std::string_view content,
 }
 
 OverlayFS OverlayFS::create_default(std::string_view cwd_override) {
-    return OverlayFS("/zip", find_user_config_dir(), find_project_config_dir(cwd_override));
+    std::string user = find_user_config_dir();
+    std::string project = find_project_config_dir(cwd_override);
+    // Outside a repository the search can end at the home folder. Where that is also the user
+    // folder, it loads once.
+    if (overlay_same_dir(project, user)) project.clear();
+    return OverlayFS("/zip", std::move(user), std::move(project));
 }
 
 OverlayFS::OverlayFS(std::string zip_root, std::string user_root, std::string project_root)

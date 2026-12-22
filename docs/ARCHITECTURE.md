@@ -110,6 +110,7 @@ proteus/
     ├── bg.cpp                  # Background tasks & watchers
     ├── js.cpp                  # Type stripper, Code Mode, SQL views, promoted tools, verify.ts
     ├── tui.cpp                 # Drawing, input, Markdown, images
+    ├── trust.cpp               # A project's .proteus folder, & what stays the user's own
     ├── smoke.py                # Quick checks of a finished program on Linux, macOS & Windows
     └── test_tooling.py         # Tests of the scripts
 ```
