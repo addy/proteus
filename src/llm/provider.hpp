@@ -161,6 +161,7 @@ struct CompletionRequest {
     std::string provider_name;  // Display/config name (e.g. "bedrock-mantle", "copilot")
     std::string base_url;
     std::string api_key;
+    KeySource key_source;       // without a key that the provider needs, nothing is sent
     std::string model;
     std::string system_prompt;
     std::vector<Message> messages;

@@ -1600,6 +1600,7 @@ CompletionRequest request_with_settings(const AgentConfig& cfg) {
     creq.provider_name = cfg.provider_name;
     creq.base_url = cfg.base_url;
     creq.api_key = cfg.api_key;
+    creq.key_source = cfg.key_source;
     creq.model = cfg.model;
     creq.aws_profile = cfg.aws_profile;
     creq.aws_region = cfg.aws_region;

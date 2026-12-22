@@ -1278,6 +1278,14 @@ KeySource find_key_source(const std::string& name, const ProviderConfig& setting
     return {is_official_address(api, settings.base_url) ? Kind::Missing : Kind::Unknown, missing};
 }
 
+std::string describe_missing_key(const std::string& name, const KeySource& source) {
+    return name + " has no key" + (source.from.empty() ? ", and config.json names no variable for it." : ": " + source.from + " isn't set.");
+}
+
+std::string missing_key_error(const std::string& name, const KeySource& source) {
+    return describe_missing_key(name, source) + " Add a key and start Proteus again, or choose another provider with /provider.";
+}
+
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        Store* store,
                                                        const std::string& provider_name,
@@ -1299,13 +1307,17 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
 
     const std::string api_key = find_api_key(provider_name, pcfg);
 
+    const bool is_copilot = builtin == "copilot" || pcfg.auth_mode == "copilot";
+    if (const KeySource source = find_key_source(provider_name, pcfg, store); source.kind == KeySource::Kind::Missing && !is_copilot) {
+        return Result<std::vector<std::string>>::Err(missing_key_error(provider_name, source), kErrLasting);
+    }
+
     std::string bedrock_fallback_url;
     std::string bedrock_region;
     std::string bedrock_service;
     AwsCredentials bedrock_creds;
     bool use_bedrock_sigv4 = false;
 
-    const bool is_copilot = builtin == "copilot" || pcfg.auth_mode == "copilot";
     const bool is_bedrock = builtin == "bedrock-mantle" || pcfg.auth_mode == "aws_sigv4";
     const bool is_gemini = !is_copilot && !is_bedrock && api == ProviderKind::Gemini;
     const bool is_anthropic = !is_copilot && !is_bedrock && api == ProviderKind::Anthropic;

@@ -1121,11 +1121,11 @@ TEST(print_works_with_only_a_key) {
                    std::string("refusal in ") + format + " output: " + std::to_string(run.code) + " | " + run.out + " | " + run.err);
     }
 
-    // Settings that can't work are named before anything is sent.
+    // Settings that can't work are named before anything is sent. A server at an address of its own needs no key.
     CHECK_CASE(run_program("", "", "--print hi --effort hihg").code == 2, "a mistyped effort");
     CHECK_CASE(run_program("", "", "--print hi --max-tokens 10k").code == 2, "a mistyped output limit");
-    CHECK_CASE(run_program("", "", "--print ' '").code == 2, "a prompt of white space");
-    const auto chat = run_program("", "", "--chat", "/effort hihg\n/effort high\n/exit\n");
+    CHECK_CASE(run_program("", "", "--base-url http://127.0.0.1:9 --print ' '").code == 2, "a prompt of white space");
+    const auto chat = run_program("", "", "--base-url http://127.0.0.1:9 --chat", "/effort hihg\n/effort high\n/exit\n");
     CHECK_CASE(chat.err.find("Unknown effort 'hihg'") != std::string::npos && chat.err.find("Effort: hihg") == std::string::npos &&
                    chat.err.find("Effort: high") != std::string::npos,
                "/effort in --chat: " + chat.err);

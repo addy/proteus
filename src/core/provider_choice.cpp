@@ -50,8 +50,8 @@ ProviderChoice choose_provider(AppConfig& cfg, const OverlayFS& overlay, const M
         why = reason;
         cfg.default_provider = name;
     }
-    if (why.empty()) return {};
-    return {cfg.default_provider, why + ", and " + usual + " has no key"};
+    if (why.empty()) return {.no_key = true};
+    return {.provider = cfg.default_provider, .why = why + ", and " + usual + " has no key"};
 }
 
 std::string choice_notice(const ProviderChoice& choice) { return "Using " + choice.provider + ", because " + choice.why + "."; }

@@ -5,6 +5,7 @@
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 #include "tui/editor.hpp"
+#include "tui/key_help_view.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -342,6 +343,7 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
                                         shell_name_ != "nu");
     }
     sync_from_session();
+    check_key();
 }
 
 TuiApp::~TuiApp() {
@@ -485,17 +487,62 @@ void TuiApp::sync_from_session() {
 }
 
 void TuiApp::add_notice(std::string text, bool is_error) {
-    if (items_.empty() && !ctx_.choice.provider.empty()) {
-        // The welcome screen goes away, so what it says about the choice comes along.
-        const ProviderChoice choice = std::exchange(ctx_.choice, {});
-        if (ctx_.agent && ctx_.agent->config().provider_label() == choice.provider) add_notice(choice_notice(choice));
+    if (items_.empty()) {
+        // The welcome screen goes away, so what it says about the provider comes along.
+        if (!ctx_.choice.provider.empty()) {
+            const ProviderChoice choice = std::exchange(ctx_.choice, {});
+            if (ctx_.agent && ctx_.agent->config().provider_label() == choice.provider) push_notice(choice_notice(choice), false);
+        }
+        push_key_help();
     }
+    push_notice(std::move(text), is_error);
+}
+
+void TuiApp::push_notice(std::string text, bool is_error) {
     TranscriptItem it;
     it.kind = TranscriptItem::Kind::Notice;
     it.text = std::move(text);
     it.is_error = is_error;
     items_.push_back(std::move(it));
     if (follow_tail_) scroll_offset_ = 0;
+}
+
+// Finds out if the provider lacks a key. This reads files, so it isn't for every frame. The welcome screen shows the
+// steps to a key itself. Without it, they become a part of the conversation.
+void TuiApp::check_key() {
+    key_help_ = {};
+    if (!ctx_.agent || ctx_.agent->config().key_source.kind != KeySource::Kind::Missing) return;
+    const auto cfg = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
+    key_help_ = key_help(ctx_.agent->config(), ctx_.choice, cfg.ok() ? *cfg.value : AppConfig{}, ctx_.store, this_key_place(true));
+    if (!items_.empty()) push_key_help();
+}
+
+void TuiApp::push_key_help() {
+    const std::string steps = steps_text(key_help_);
+    if (key_help_.missing.empty() || (!items_.empty() && items_.back().text == steps)) return;
+    push_notice(key_help_.missing, true);
+    push_notice(steps, false);
+}
+
+// Before a prompt is sent. If this is true, the prompt stays in the composer, and the hint below it says why.
+bool TuiApp::lacks_key() {
+    if (!key_help_.missing.empty()) check_key();  // somebody may have logged in from another terminal
+    if (key_help_.missing.empty()) return false;
+    unsent_text_ = composer_.text();
+    unsent_hint_ = "Not sent, because there is no key yet  ·  The steps to one are above";
+    return true;
+}
+
+void TuiApp::send_initial_prompt() {
+    std::string prompt = std::exchange(initial_prompt_, {});
+    if (key_help_.missing.empty()) {
+        start_turn_worker(std::move(prompt), composer_.take_images());
+        return;
+    }
+    (void)composer_.put_back({std::move(prompt), composer_.take_images()});
+    transient_status_.clear();
+    if (term_.active()) term_.set_program_status("idle");
+    (void)lacks_key();
 }
 
 void TuiApp::add_user_item(std::string text, std::vector<std::string> image_labels,
@@ -732,9 +779,7 @@ int TuiApp::run() {
             initial_prompt_wait_start_ms_ = unix_now_ms();
             if (has_enabled_mcp) transient_status_ = "Connecting MCP…";
         } else {
-            std::string p = std::move(initial_prompt_);
-            initial_prompt_.clear();
-            start_turn_worker(std::move(p), composer_.take_images());
+            send_initial_prompt();
         }
     } else {
         term_.set_program_status("idle");
@@ -782,9 +827,7 @@ int TuiApp::run() {
             int64_t elapsed = unix_now_ms() - initial_prompt_wait_start_ms_;
             if (!any_connecting || (!stdio_connecting && elapsed >= 2500) || elapsed >= 3500) {
                 initial_prompt_waiting_mcp_ = false;
-                std::string p = std::move(initial_prompt_);
-                initial_prompt_.clear();
-                start_turn_worker(std::move(p), composer_.take_images());
+                send_initial_prompt();
                 dirty_frame_ = true;
             }
         }
@@ -1930,8 +1973,11 @@ void TuiApp::resume_session(const std::string& id) {
     total_tokens_out_ = 0;
     total_tokens_cache_read_ = 0;
     sync_from_session();
+    ctx_.choice = {};  // that was for the other session
+    key_help_ = {};
     add_notice("Resumed session " + id + " with " + model_in_use());
     if (!opened.value->empty()) add_notice(*opened.value, true);
+    check_key();
 }
 
 void TuiApp::open_permission_preview(const PermissionRequest& req) {
@@ -2499,8 +2545,11 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             }
             ctx_.agent->set_provider(*found.value, provider_settings(cfg, *found.value));
             const std::string kept = save_choice({.provider = *found.value});
+            ctx_.choice = {};  // now the user has named one
+            key_help_ = {};
             add_notice("Switched provider to " + ctx_.agent->config().provider_label() + "/" +
                        ctx_.agent->config().model + kept);
+            check_key();
         }
         return;
     }
@@ -4325,6 +4374,7 @@ void TuiApp::submit_composer() {
         execute_slash_command(composer_.take_command());
         return;
     }
+    if (!composer_.empty() && lacks_key()) return;
     Prompt prompt = composer_.take();
     if (prompt.empty()) return;
     if (busy_.load()) {
@@ -5570,6 +5620,12 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
             buf.put_text(tx, y++, tw, truncate_display(meta, tw), make_style(theme_.muted, theme_.bg));
         }
         ++y;
+        if (!key_help_.missing.empty()) {
+            const int in = static_cast<int>(indent.size());
+            draw_key_help(buf, Rect{tx + in, y, tw - in, y_end - y}, key_help_, theme_);
+            last_total_lines_ = 0;
+            return;
+        }
         if (y < y_end) {
             buf.put_text(tx, y++, tw,
                          truncate_display(indent + "/model · /provider · /effort · /mode · /mcp · @file", tw),

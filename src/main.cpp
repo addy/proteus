@@ -3,6 +3,7 @@
 #include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
+#include "core/key_help.hpp"
 #include "core/piped_input.hpp"
 #include "core/print_output.hpp"
 #include "core/process_util.hpp"
@@ -979,6 +980,12 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
     }
 
     const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, *name.value, flags);
+    proteus::AgentConfig agent;
+    proteus::use_provider(agent, *name.value, pcfg, &store);
+    if (const std::string report = proteus::key_report(agent, choice, cfg, &store); !report.empty()) {
+        std::fprintf(stderr, "proteus: %s\n", report.c_str());
+        return 1;
+    }
     auto res = proteus::fetch_provider_models(http, &store, *name.value, pcfg, insecure);
     if (!res.ok()) {
         std::fprintf(stderr, "Failed to list models for '%s': %s\n",
@@ -2146,7 +2153,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     // Not in scripts: what somebody picks in the TUI must not change their model.
     const bool has_user = tui_mode || (chat_mode && isatty(STDIN_FILENO));
     const bool picked = has_user && proteus::use_last_choice(store, overlay, cfg, model_flags);
-    const auto choice = picked ? proteus::ProviderChoice{} : proteus::choose_provider(cfg, overlay, model_flags, &store);
+    auto choice = picked ? proteus::ProviderChoice{} : proteus::choose_provider(cfg, overlay, model_flags, &store);
     const bool remembers = has_user && provider_flags.base_url.empty();  // another server may have other models
     const auto provider = proteus::find_provider(cfg, provider_arg.empty() ? cfg.default_provider : provider_arg);
     if (!provider.ok()) return output.fail(2, provider.error->message);
@@ -2241,9 +2248,11 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     if (!opened.ok()) return output.fail(1, opened.error->message);
     if (!tui_mode) output.session(agent);
     if (request.scripted && !opened.value->empty()) output.say("warning", "proteus: ", *opened.value);
-    // A saved session goes on with its own provider, so nothing was chosen for it.
-    const bool chosen = !choice.provider.empty() && agent.messages().empty();
-    if (chosen && !tui_mode) output.say("info", "proteus: ", proteus::choice_notice(choice));
+    if (!agent.messages().empty()) choice = {};  // a saved session goes on with its own provider
+    if (!tui_mode) {
+        if (!choice.provider.empty()) output.say("info", "proteus: ", proteus::choice_notice(choice));
+        if (const std::string report = proteus::key_report(agent.config(), choice, cfg, &store); !report.empty()) return output.fail(1, report);
+    }
 
     std::vector<std::string> mcp_errs;
     if (!no_mcp && !mcp.configs().empty()) {
@@ -2287,7 +2296,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         tctx.store = &store;
         tctx.remembers_choices = remembers;
         tctx.new_sessions = {*provider.value, pcfg};
-        if (chosen) tctx.choice = choice;
+        tctx.choice = choice;
         tctx.permissions = &perms;
         tctx.shell_tasks = &shell_tasks;
         tctx.bg_tracker = &bg_tracker;
