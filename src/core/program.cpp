@@ -161,6 +161,7 @@ std::string prog_env_key(std::string_view entry) {
 // hence the fixed list.
 std::atomic<pid_t> g_prog_groups[256];
 std::atomic<void (*)(int)> g_prog_before_end{nullptr};
+std::atomic<bool> g_prog_ends_soon{false};
 
 void prog_end_groups_and_die(int sig) {
     if (void (*call)(int) = g_prog_before_end) call(sig);
@@ -673,6 +674,10 @@ void StartedProgram::release() {
 }
 
 void end_programs_and_die(int sig) { prog_end_groups_and_die(sig); }
+
+void end_soon() { g_prog_ends_soon.store(true); }
+
+bool ends_soon() { return g_prog_ends_soon.load(); }
 
 bool open_pipe(int fds[2]) {
     // Writing to a program that has ended should be an error, and not the end of Proteus.

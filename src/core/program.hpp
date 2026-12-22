@@ -128,6 +128,10 @@ void before_signal_ends_us(void (*call)(int sig));
 // then ends Proteus with this one.
 void end_programs_and_die(int sig);
 
+// For signal handlers that let Proteus end in order instead. From then on, hooks have only a short time left.
+void end_soon();
+bool ends_soon();
+
 // A pipe whose ends other programs don't inherit, unless start_program() is given them.
 bool open_pipe(int fds[2]);
 

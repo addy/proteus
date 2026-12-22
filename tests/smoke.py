@@ -214,6 +214,15 @@ def start_mock_model(model: type[MockModel] = MockModel) -> list[str]:
             "--model", "mock", "--api-key", "unused"]
 
 
+def send_signal(terminal: Terminal) -> int:
+    """Asks the program to end. Returns the exit code that it should have then."""
+    if SYSTEM == "windows":
+        terminal.press("\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_")  # Ctrl+Break, as terminals send keys that have no text
+        return 131  # SIGQUIT, which Python doesn't know on Windows
+    terminal.program.process.send_signal(signal.SIGTERM)
+    return 128 + signal.SIGTERM
+
+
 # --- The program itself ---
 
 @check
@@ -441,9 +450,6 @@ def terminal_is_given_back(box):
         with contextlib.suppress(OSError):  # it may have ended by now
             terminal.press("!")
 
-    def press_ctrl_break(terminal: Terminal) -> None:
-        terminal.press("\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_")  # how a terminal sends keys that have no text to Windows
-
     def run_command(terminal: Terminal) -> None:
         terminal.press("Run work.py.")
         terminal.wait_for("Run work.py.")
@@ -465,7 +471,7 @@ def terminal_is_given_back(box):
 
     ends(crash, 139 if SYSTEM == "windows" else -signal.SIGSEGV)
     if SYSTEM == "windows":
-        ends(press_ctrl_break, 131)  # SIGQUIT, which Python doesn't know on Windows
+        ends(send_signal, 131)
         return
 
     def send(number: signal.Signals):
@@ -480,6 +486,46 @@ def terminal_is_given_back(box):
     # So does the question whether to trust a project. Nothing else has started by then, so the signal ends Proteus itself.
     box.write(".proteus/hooks.json", b'{"hooks": {"SessionStart": [{"command": "echo hi"}]}}')
     ends(send(signal.SIGTERM), -signal.SIGTERM, says="Continue without it")
+
+
+@check
+def hooks_after_a_signal(box):
+    """After a signal, hooks can't hold up the end for long. Quick ones still do their work, and no tool starts any more."""
+    box.write("hook.py", b"""import signal, sys, time
+if sys.platform == "win32":
+    signal.signal(signal.SIGBREAK, signal.SIG_IGN)  # Ctrl+Break reaches every program in the window
+open(sys.argv[1], "w").close()
+time.sleep(float(sys.argv[2]))
+""")
+
+    class Model(MockModel):
+        def answer(self, messages):
+            if "Answer." in messages[-1]["content"]:
+                return {"content": "An answer."}
+            return call_tool("shell", command="echo hi > ran")
+
+    def ends(prompt: str = "", during: str = "", **seconds: int) -> None:
+        hooks = {event: [{"command": sys.executable, "args": ["hook.py", event, str(s)]}] for event, s in seconds.items()}
+        box.write("hooks.json", json.dumps({"hooks": hooks}).encode())
+        options = ["--yolo", "--hooks-config", box.path("hooks.json"), *start_mock_model(Model)]
+        with Terminal(box.command("--tui", *options), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+            terminal.wait_for("Ask Proteus")
+            if prompt:
+                terminal.press(prompt + "\r")
+                terminal.wait_until(lambda: os.path.exists(box.path(during)), "the hook for " + during)
+            start = time.monotonic()
+            expected = send_signal(terminal)
+            code = terminal.wait_for_exit()
+            took = time.monotonic() - start
+            assert code == expected and took < 8, (seconds, code, took)
+
+    # Each of these hooks could take 10 seconds otherwise.
+    ends("Answer.", during="TurnEnd", TurnEnd=30, SessionEnd=30)
+    ends("Work.", during="PreToolUse", PreToolUse=30)
+    assert not os.path.exists(box.path("ran")), "the tool didn't wait for its hook"
+    assert not os.path.exists(box.path("SessionEnd")), "there was no time left for this hook"
+    ends(SessionEnd=0)
+    assert os.path.exists(box.path("SessionEnd")), "this hook had no time"
 
 
 @check

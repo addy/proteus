@@ -75,6 +75,15 @@ void guard_give_back() {
     (void)restore_terminal_modes();
 }
 
+// From now on Proteus only has to end. False if it knows that already.
+bool guard_start_to_end(int sig) {
+    int none = 0;
+    if (!g_guard_signal.compare_exchange_strong(none, sig)) return false;
+    g_guard_signal_ms.store(guard_now_ms());
+    end_soon();
+    return true;
+}
+
 void guard_die(int sig) {
     (void)signal(sig, SIG_DFL);
     (void)raise(sig);  // delivered when the handler returns
@@ -89,9 +98,7 @@ void guard_on_ending_signal(int sig) {
     if (getpid() != g_guard_pid) return guard_die(sig);  // a new process that hasn't started its program yet
     const int before = errno;
     const GuardState state = g_guard_state.load();
-    int none = 0;
-    if (state != GuardState::Off && g_guard_signal.compare_exchange_strong(none, sig)) {
-        g_guard_signal_ms.store(guard_now_ms());
+    if (state != GuardState::Off && guard_start_to_end(sig)) {
         guard_give_back();
         if (auto* wake = g_guard_wake.load()) wake();
     } else if (state == GuardState::Off || guard_now_ms() - g_guard_signal_ms.load() > kGuardPatienceMs) {
@@ -173,8 +180,7 @@ void release_terminal() {
 }
 
 void end_without_terminal() {
-    int none = 0;
-    if (g_guard_signal.compare_exchange_strong(none, SIGHUP)) g_guard_signal_ms.store(guard_now_ms());
+    (void)guard_start_to_end(SIGHUP);
     guard_give_back();
 }
 
