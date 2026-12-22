@@ -2145,8 +2145,8 @@ Status stream_completion(const HttpClient& http,
 
     std::string aws_region;
     std::string aws_service;
-    if (effective.auth_kind == ProviderAuthKind::GitHubCopilot) {
-        auto tok = resolve_copilot_token(http, effective.store, effective.api_key,
+    const auto use_copilot_token = [&]() {
+        auto tok = resolve_copilot_token(http, effective.store, req.api_key,
                                          effective.enterprise_domain,
                                          effective.insecure_skip_verify,
                                          effective.should_cancel);
@@ -2158,6 +2158,10 @@ Status stream_completion(const HttpClient& http,
             effective.base_url = copilot_base_url_from_token(tok.value->access_token,
                                                              tok.value->enterprise_domain);
         }
+        return Status::Ok();
+    };
+    if (effective.auth_kind == ProviderAuthKind::GitHubCopilot) {
+        if (Status st = use_copilot_token(); !st.ok()) return st;
         effective.omit_v1_prefix = true;
         effective.anthropic_bearer_auth = true;
         effective.add_copilot_headers = true;
@@ -2179,6 +2183,15 @@ Status stream_completion(const HttpClient& http,
     while (true) {
         if (effective.should_cancel && effective.should_cancel()) {
             return Status::Ok();
+        }
+        if (effective.auth_kind == ProviderAuthKind::GitHubCopilot) {
+            // It is cached, but it can run out while the request waits for a busy provider.
+            const std::string last_token = effective.api_key;
+            if (Status st = use_copilot_token(); !st.ok()) return st;
+            if (effective.api_key != last_token) {
+                http_req = build_provider_http_request(effective);
+                if (!http_req.ok()) return Status::Err(http_req.error->message);
+            }
         }
         HttpRequest attempt_req = *http_req.value;
         attempt_req.should_cancel = effective.should_cancel;
