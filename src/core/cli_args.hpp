@@ -15,4 +15,7 @@ bool is_own_option(std::string_view word);
 std::string option_instead_of_prompt(std::string_view flag, std::string_view option);
 std::string word_beside_prompt(std::string_view flag, std::string_view prompt, std::string_view word);
 
+// For an option that Proteus doesn't know. Its value isn't shown, because it can be a key.
+std::string unknown_argument(std::string_view word);
+
 }  // namespace proteus

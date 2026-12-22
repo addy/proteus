@@ -59,4 +59,9 @@ std::string word_beside_prompt(std::string_view flag, std::string_view prompt, s
            " is. Put the whole prompt in double quotes:" + cli_args_example(flag);
 }
 
+std::string unknown_argument(std::string_view word) {
+    const std::string_view name = cli_args_name(word);
+    return "Unknown argument: " + std::string(name) + (name.size() < word.size() ? "=..." : "");
+}
+
 }  // namespace proteus
