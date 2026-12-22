@@ -1239,6 +1239,7 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
 
     worker_ = std::thread([this, p = std::move(prompt), imgs = std::move(images),
                            watcher = active_auto_turn_watcher_id_]() mutable {
+        guard_this_thread();
         AgentCallbacks cbs;
         cbs.should_cancel = [this]() { return cancel_requested_.load(); };
         cbs.next_prompt = [this]() {
@@ -1347,6 +1348,7 @@ void TuiApp::start_compact_worker(std::string focus) {
     begin_work();
 
     worker_ = std::thread([this, f = std::move(focus)]() {
+        guard_this_thread();
         const auto res = ctx_.agent->compact(f, [this]() { return cancel_requested_.load(); });
         UiEvent ev;
         ev.kind = UiEvent::Kind::CompactDone;
@@ -1375,6 +1377,7 @@ void TuiApp::start_command_worker(std::string command) {
     items_.back().running = true;
 
     worker_ = std::thread([this, command = std::move(command)]() {
+        guard_this_thread();
         UiEvent ev;
         ev.kind = UiEvent::Kind::CommandDone;
         ev.tool_result = ctx_.agent->run_users_command(
@@ -1399,6 +1402,7 @@ void TuiApp::start_verify_worker(std::string script_override) {
     begin_work();
 
     worker_ = std::thread([this, script_override = std::move(script_override)]() {
+        guard_this_thread();
         AgentCallbacks cbs;
         cbs.on_tool_start = [this](const ToolCall& tc) {
             UiEvent ev;

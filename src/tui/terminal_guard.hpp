@@ -17,7 +17,11 @@ bool guard_terminal(std::string_view undo, void (*wake)());
 // Changes the text, after the TUI has changed something else.
 void set_terminal_undo(std::string_view undo);
 
-// Does the same without a signal, unless one has already done it, and ends the guard.
+// Gives this thread a stack for the handler of a crash, which it needs if its own one is full. The thread that calls
+// guard_terminal() has it. On Windows, the system ends Proteus at once if any other thread has no stack left.
+void guard_this_thread();
+
+// Gives the terminal back without a signal, unless one has already done it, and ends the guard.
 void release_terminal();
 
 // Only sets the modes from before, for a program that gets the terminal for a while. False if there is no terminal.

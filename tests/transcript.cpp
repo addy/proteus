@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -51,6 +52,14 @@ int run_in_terminal(const std::function<int()>& program, std::string& written) {
     close(slave);
     close(master);
     return status;
+}
+
+// Uses more and more of the stack, until nothing is left of it.
+int fill_stack(int depth) {
+    static volatile bool endless = true;
+    volatile char block[4096];
+    block[0] = static_cast<char>(depth);
+    return endless ? fill_stack(depth + 1) + block[0] : 0;
 }
 
 InputEvent key(KeyCode code, uint8_t mods = 0) {
@@ -231,6 +240,22 @@ TEST(a_second_signal_ends_proteus_at_once) {
     EXPECT_TRUE(written.find("it goes on") != std::string::npos && written.find("a late frame") == std::string::npos);
     const size_t normal_screen = written.find("\x1b[?1049l");
     EXPECT_TRUE(normal_screen != std::string::npos && written.find("\x1b[?1049l", normal_screen + 1) == std::string::npos);
+}
+
+TEST(a_full_stack_in_another_thread_gives_the_terminal_back) {
+    if (skip_on_windows("needs a POSIX terminal")) return;
+    std::string written;
+    const int status = run_in_terminal([] {
+        TerminalSession terminal;
+        if (!terminal.enter("title").ok()) return 2;
+        std::thread([] {
+            guard_this_thread();
+            (void)fill_stack(0);
+        }).join();
+        return 3;
+    }, written);
+    CHECK_CASE(WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS), std::to_string(status));
+    EXPECT_TRUE(written.find("\x1b[?1049l") != std::string::npos);
 }
 
 TEST(plugins_have_little_time_when_proteus_ends_soon) {
