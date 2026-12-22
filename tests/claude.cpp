@@ -893,7 +893,7 @@ TEST(a_run_without_tools_leaves_the_list_of_tools_alone) {
     }
 }
 
-TEST(the_last_turn_gives_an_answer) {
+TEST(the_turn_limit_ends_with_a_report) {
     const auto look = [](const char* id) { return call(id, "read", R"({"path":"missing.txt"})"); };
     for (const ApiKind kind : kApis) {
         const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
@@ -901,16 +901,16 @@ TEST(the_last_turn_gives_an_answer) {
             {look("c1")}, {look("c2")}, {think("Enough."), say("Found two.")},
             {look("c3")}, {think("Hm."), say("Half."), think("One more."), look("c4")},
             {look("c5")}, {think("One more."), look("c6")},
-            {say("Hello.")},
+            {look("c7")}, {say("Found it.")},
         });
-        AgentRig rig("proteus_last_turn", server.url());
+        AgentRig rig("proteus_turn_limit", server.url());
         use_api(rig, kind);
-        rig.cfg.max_turns = 3;
+        rig.cfg.max_turns = 2;
         auto agent = rig.agent();
         const auto res = agent->run_turn("Look around", {});
         auto problem = proteus::turn_problem(res);
         CHECK_CASE(res.ok() && res.value->final_text == "Found two." && res.value->turns_executed == 3, api + "the answer: " + problem.message);
-        CHECK_CASE(problem.kind == "turn_limit" && has(problem.message, "The turn limit (3) was reached"), api + "marked: " + problem.message);
+        CHECK_CASE(problem.kind == "turn_limit" && has(problem.message, "The turn limit (2) was reached"), api + "marked: " + problem.message);
         // The tools are still in the last request, but switched off, and the model knows why.
         const auto tools_off = [&](const Exchange& x) {
             return has(canon(x.body), kind == ApiKind::Anthropic ? R"("tool_choice":{"type":"none"})"
@@ -924,7 +924,7 @@ TEST(the_last_turn_gives_an_answer) {
         for (const auto& p : session_problems(kind, log)) CHECK_CASE(false, api + p);
 
         // A server that doesn't know the setting: the calls don't run, and the session stays usable.
-        rig.cfg.max_turns = 2;
+        rig.cfg.max_turns = 1;
         agent = rig.agent(agent->session_id());
         const auto half = agent->run_turn("Look again", {});
         problem = proteus::turn_problem(half);
@@ -932,36 +932,38 @@ TEST(the_last_turn_gives_an_answer) {
                    api + "with a call: " + problem.message);
         const auto none = agent->run_turn("Look again", {});
         problem = proteus::turn_problem(none);
-        CHECK_CASE(!none.ok() && problem.kind == "turn_limit" && has(problem.message, "The turn limit (2) was reached before"),
+        CHECK_CASE(!none.ok() && problem.kind == "turn_limit" && has(problem.message, "The turn limit (1) was reached before"),
                    api + "only a call: " + problem.message);
 
-        // With one turn, there is nothing that could be missing from the answer.
-        rig.cfg.max_turns = 1;
+        // An answer in the last turn that is allowed is a normal one.
+        rig.cfg.max_turns = 2;
         agent = rig.agent(agent->session_id());
-        const auto one = agent->run_turn("Hello?", {});
-        CHECK_CASE(one.ok() && one.value->final_text == "Hello." && proteus::turn_problem(one).message.empty(), api + "one turn");
-        CHECK_CASE(tools_off(server.log().back()), api + "one turn: the tools are off");
-        const std::string asked = server.log().back().request.items.back();
-        CHECK_CASE(has(asked, "You can't use tools for this prompt.") && !has(asked, "The turn limit is reached"), api + "one turn: " + asked);
+        const auto done = agent->run_turn("Look once more", {});
+        CHECK_CASE(done.ok() && done.value->final_text == "Found it." && proteus::turn_problem(done).message.empty(),
+                   api + "within the limit: " + proteus::turn_problem(done).message);
+        CHECK_CASE(!tools_off(server.log().back()), api + "within the limit: the tools are on");
         for (const auto& x : server.log()) CHECK_CASE(x.refused.empty(), api + x.refused);
     }
 
-    // The finish gate would like another turn. There is none, so the answer has to do.
-    {
-        StrictServer server(ApiKind::OpenAIChat, {{call("c1", "write", R"({"path":"x.txt","content":"x"})")}, {say("Done.")}});
-        AgentRig rig("proteus_last_turn_gate", server.url());
+    // The finish gate wants another turn, and the limit leaves only a report. Without one, the last answer has to do.
+    for (const bool reports : {true, false}) {
+        StrictServer server(ApiKind::OpenAIChat, {{call("c1", "write", R"({"path":"x.txt","content":"x"})")}, {say("Done.")},
+                                                  reports ? Reply{say("Not checked yet.")} : Reply{look("c2")}});
+        AgentRig rig("proteus_turn_limit_gate", server.url());
         rig.cfg.max_turns = 2;
         rig.cfg.finish_gate = true;
         const auto res = rig.agent()->run_turn("Write x", {});
-        CHECK_CASE(res.ok() && res.value->final_text == "Done." && proteus::turn_problem(res).kind == "turn_limit" && server.log().size() == 2,
+        CHECK_CASE(res.ok() && res.value->final_text == (reports ? "Not checked yet." : "Done.") &&
+                       proteus::turn_problem(res).kind == "turn_limit" && server.log().size() == 3,
                    "finish gate: " + proteus::turn_problem(res).message);
     }
     // What a subagent found gets to the agent that asked.
     {
-        StrictServer server(ApiKind::OpenAIChat, {{call("s1", "subagent", R"({"prompt":"look around"})")}, {look("c1")}, {say("Found one.")}, {say("Thanks.")}});
-        AgentRig rig("proteus_last_turn_subagent", server.url());
+        StrictServer server(ApiKind::OpenAIChat, {{call("s1", "subagent", R"({"prompt":"look around"})")}, {look("c1")}, {look("c2")}, {say("Found one.")}, {say("Thanks.")}});
+        AgentRig rig("proteus_turn_limit_subagent", server.url());
         rig.cfg.max_turns = 2;
-        CHECK_CASE(rig.agent()->run_turn("go", {}).ok(), "subagent");
+        const auto res = rig.agent()->run_turn("go", {});
+        CHECK_CASE(res.ok() && proteus::turn_problem(res).message.empty(), "subagent: " + proteus::turn_problem(res).message);
         const std::string body = server.log().back().body;
         CHECK_CASE(has(body, "Found one.") && has(body, "The subagent used up its 2 turns"), "subagent: " + body.substr(body.size() - std::min<size_t>(body.size(), 1500)));
     }
@@ -1639,11 +1641,15 @@ TEST(compacting_in_the_tui) {
 
 TEST(the_user_hears_once_that_a_session_is_not_saved) {
     const std::string notice = "This session could not be saved (disk is full).";
-    const auto script = [](bool with_calls = false) {
+    const auto script = [](int calls = 0) {
         std::vector<Reply> replies;
         for (int i = 1; i <= 9; ++i) replies.push_back({think("Hm."), say("Answer " + std::to_string(i))});
-        const auto save = [](const char* id) { return call(id, "write", R"({"path":")" + std::string(id) + R"(.txt","content":"x"})"); };
-        if (with_calls) replies.insert(replies.begin() + 1, Reply{think("Hm."), save("c1"), save("c2")});
+        Reply work = {think("Hm.")};
+        for (int i = 1; i <= calls; ++i) {
+            const std::string id = "c" + std::to_string(i);
+            work.push_back(call(id, "write", R"({"path":")" + id + R"(.txt","content":"x"})"));
+        }
+        if (calls > 0) replies.insert(replies.begin() + 1, work);
         return replies;
     };
     // Lets the database refuse one kind of change until `broken` is dropped.
@@ -1676,17 +1682,17 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         for (const auto& problem : session_problems(ApiKind::Anthropic, server.log())) CHECK_CASE(false, what + problem);
     };
 
-    const struct { const char *what, *change; int max_turns; } cases[] = {
-        {"new messages: ", "INSERT ON messages", 0},
-        {"calls and their results: ", "INSERT ON messages", 0},
-        {"the result of the second call: ", "UPDATE ON messages", 0},
-        {"a note for the last turn: ", "UPDATE ON messages", 1},
-        {"the beginning: ", "INSERT ON session_prefix", 0},
-        {"what the model was told: ", "UPDATE ON session_prefix", 0},
+    const struct { const char *what, *change; int calls, max_turns; } cases[] = {
+        {"new messages: ", "INSERT ON messages", 0, 0},
+        {"calls and their results: ", "INSERT ON messages", 2, 0},
+        {"the result of the second call: ", "UPDATE ON messages", 2, 0},
+        {"the note about the turn limit: ", "UPDATE ON messages", 1, 1},
+        {"the beginning: ", "INSERT ON session_prefix", 0, 0},
+        {"what the model was told: ", "UPDATE ON session_prefix", 0, 0},
     };
     for (const auto& c : cases) {
         what = c.what;
-        StrictServer server(ApiKind::Anthropic, script(has(what, "call")));
+        StrictServer server(ApiKind::Anthropic, script(c.calls));
         AgentRig rig("proteus_unsaved", server.url());
         use_api(rig, ApiKind::Anthropic);
         rig.cfg.max_turns = c.max_turns;

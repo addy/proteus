@@ -49,7 +49,7 @@
 | `--system <text>` | Override the system prompt |
 | `--append-system-prompt-file <path>` | Append file contents to the system prompt (repeatable) |
 | `--max-tokens <n>` | Output limit per reply, including the model's thinking (default: what suits the model) |
-| `--max-turns <n>` | How many requests a prompt may take (`0` = unlimited). The last one is for the answer, without tools |
+| `--max-turns <n>` | How many turns a prompt may take (`0` = unlimited). If the model isn't done by then, it gets one more request for a report, without tools |
 | `--context-window <n>` | How many tokens a conversation can have (default: what suits the model) |
 | `--auto-compact-percent <n>` | Auto-compaction threshold (`0–100`; `0` disables) |
 | `--no-meter` | Don't tell the model how full the conversation is |
@@ -158,7 +158,7 @@ An answer is incomplete if the connection was lost before the provider ended it,
 
 - **Lost connection:** Proteus tries again as long as nothing was shown yet. After that it keeps the partial text in the session, marked as cut off, so you can ask to continue. Tool calls in such a reply don't run. The same goes for a reply that you interrupt with `Esc`: the model knows what you have already read.
 - **Output limit:** You can ask to continue, or raise the limit with `--max-tokens`. If the limit cut off a tool call, the call doesn't run. Proteus warns you and tells the model to split the work, and ends the turn with an error after three such replies in a row.
-- **Turn limit (`--max-turns`):** In its last turn, the model can't use tools. It is told to give its final answer, with what it has done and what is still open. That answer counts as incomplete, because Proteus can't know if the model would have gone on. Ask to continue: the next prompt has all of its turns again. With `--max-turns 1`, the model can't use tools at all, and its answer is complete. A subagent has at most 100 turns, and its answer is marked in the same way for the agent that started it.
+- **Turn limit (`--max-turns`):** If the model wants to go on after its last turn, Proteus asks it once more, without tools, for a report: what it has done and what is still open. That answer counts as incomplete. One that comes within the limit is complete. Ask to continue: the next prompt has all of its turns again. A subagent has at most 100 turns, and its report is marked in the same way for the agent that started it.
 
 ### Refusals
 
