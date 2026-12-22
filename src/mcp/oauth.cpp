@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <set>
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -606,13 +607,18 @@ std::optional<OAuthTokenSet> OAuthManager::find_login(const OAuthServer& server)
 }
 
 Result<int> OAuthManager::forget_login(const OAuthServer& server) const {
-    auto removed = delete_token(oauth_store_key(server));
-    if (auto shared = find_login(server); removed.ok() && shared) {
-        auto more = delete_token(shared->store_key);
-        if (!more.ok()) return more;
-        *removed.value += *more.value;
+    std::set<std::string> keys = {oauth_store_key(server)};
+    if (const auto login = find_login(server)) keys.insert(login->store_key);
+    // An older version stored only the name, for servers of projects, too. So that may be the login for this one.
+    const auto old = server.name.starts_with("provider:") ? std::nullopt : load_token(server.name);
+    if (old && old->server_url.empty()) keys.insert(old->store_key);
+    int removed = 0;
+    for (const auto& key : keys) {
+        const auto one = delete_token(key);
+        if (!one.ok()) return one;
+        removed += *one.value;
     }
-    return removed;
+    return Result<int>::Ok(removed);
 }
 
 Result<int> OAuthManager::forget_logins(const std::string& name) const {

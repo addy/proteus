@@ -2368,6 +2368,23 @@ void TuiApp::open_mcp_picker(bool auth_only) {
     refresh_mcp_picker_options();
 }
 
+void TuiApp::sign_out_of_mcp_server(const std::string& name) {
+    const auto server = ctx_.mcp->configs().find(name);
+    if (server == ctx_.mcp->configs().end()) {
+        add_notice("Unknown MCP server: " + name, true);
+        return;
+    }
+    const auto removed = ctx_.mcp->oauth().forget_login(server->second.oauth_server());
+    if (!removed.ok()) {
+        add_notice("Couldn't sign out of MCP server '" + name + "': " + removed.error->message, true);
+    } else if (*removed.value == 0) {
+        add_notice("There is no stored login for MCP server '" + name + "'.");
+    } else {
+        ctx_.mcp->disconnect_server(name, McpServerState::AuthRequired);
+        add_notice("Signed out of MCP server '" + name + "'.");
+    }
+}
+
 void TuiApp::open_permissions_picker() {
     std::vector<SavedRule> rules;
     if (ctx_.permissions) rules = ctx_.permissions->saved_rules();
@@ -3171,15 +3188,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (arg.starts_with("logout ")) {
-            std::string srv = trim(arg.substr(7));
-            auto it = ctx_.mcp->configs().find(srv);
-            if (it == ctx_.mcp->configs().end()) {
-                add_notice("Unknown MCP server: " + srv, true);
-                return;
-            }
-            (void)ctx_.mcp->oauth().forget_login(it->second.oauth_server());
-            ctx_.mcp->disconnect_server(srv, McpServerState::AuthRequired);
-            add_notice("Signed out of MCP server '" + srv + "'.");
+            sign_out_of_mcp_server(trim(arg.substr(7)));
             return;
         }
         if (arg == "reconnect" || arg == "connect" || arg.starts_with("reconnect ") ||
@@ -4320,13 +4329,7 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
                     return true;
                 }
                 if (chosen == "logout") {
-                    if (ctx_.mcp) {
-                        if (auto it = ctx_.mcp->configs().find(srv); it != ctx_.mcp->configs().end()) {
-                            (void)ctx_.mcp->oauth().forget_login(it->second.oauth_server());
-                        }
-                        ctx_.mcp->disconnect_server(srv, McpServerState::AuthRequired);
-                    }
-                    add_notice("Signed out of MCP server '" + srv + "'.");
+                    if (ctx_.mcp) sign_out_of_mcp_server(srv);
                     open_mcp_picker(mcp_picker_auth_only_);
                     for (size_t i = 0; i < picker_options_.size(); ++i) {
                         if (picker_options_[i].id == srv) {

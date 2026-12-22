@@ -123,7 +123,7 @@ public:
     // The stored login that counts for this server, expired or not.
     std::optional<OAuthTokenSet> find_login(const OAuthServer& server) const;
 
-    // Signs out of this server. Returns how many logins that removed.
+    // Signs out of this server. Returns how many logins that removed. One without an address may be its login, too.
     Result<int> forget_login(const OAuthServer& server) const;
 
     // Removes every login stored for a server of this name, whichever project defined the server.

@@ -18,6 +18,7 @@
 #include "tui/tui_app.hpp"
 
 #include "miniz.h"
+#include "sqlite3.h"
 #include "yyjson.h"
 
 #include <algorithm>
@@ -1296,6 +1297,34 @@ TEST(logins_check_who_has_answered) {
         CHECK_CASE(has(page, c.error.empty() ? "200 " : "400 ") && has(page, c.error.empty() ? "Proteus authenticated" : "Proteus authorization failed"), std::string(c.what) + ": " + page);
         // A program on the user's computer, not a website.
         CHECK_CASE(has(server.registration, R"("application_type":"native")"), server.registration);
+    }
+}
+
+// Version 0.7.1 stored logins without the address of their server. Such a login may be the one that is meant.
+TEST(signing_out_finds_logins_of_older_versions) {
+    proteus::Store store;
+    EXPECT_TRUE(store.open(make_temp_dir("old_logins") + "/state.db").ok());
+    const proteus::OAuthManager oauth(nullptr, &store);
+    const std::string address = "https://notes.example/mcp", old = R"({"access_token":"t"})";
+    struct Case {
+        const char* what;
+        std::string stored_as, login;
+        proteus::OAuthServer server;
+        int removed;
+    };
+    const Case cases[] = {
+        {"a project's server", "notes", old, {"notes", address, true}, 1},
+        {"the user's own server", "notes", old, {"notes", address, false}, 1},
+        {"another address", "notes", R"({"access_token":"t","server_url":"https://other.example/mcp"})", {"notes", address, true}, 0},
+        {"another server", "docs", old, {"notes", address, true}, 0},
+        {"a provider", "provider:copilot", old, {"provider:copilot", address, true}, 0},
+    };
+    for (const Case& c : cases) {
+        EXPECT_TRUE(store.save_oauth_token(c.stored_as, c.login, 0).ok());
+        const auto removed = oauth.forget_login(c.server);
+        CHECK_CASE(removed.ok() && *removed.value == c.removed, std::string(c.what) + ": " + (removed.ok() ? std::to_string(*removed.value) : removed.error->message));
+        const auto left = store.delete_oauth_token(c.stored_as);
+        CHECK_CASE(left.ok() && *left.value == 1 - c.removed, std::string(c.what) + ": what is left");
     }
 }
 
@@ -3075,6 +3104,46 @@ TEST(the_views_of_mcp_follow_a_server_that_ends) {
     CHECK_CASE(screen.shows("(0/1 connected)") && screen.shows("Reconnect all"), "not back in the list of servers");
     usleep(300000);
     CHECK_CASE(state_of(server.mcp).starts_with("error"), "something else was selected: " + state_of(server.mcp));
+}
+
+TEST(signing_out_says_whether_there_was_a_login) {
+    const auto by_command = [](Screen& screen) {
+        screen.type("/mcp logout notes");
+        screen.press("Enter");
+    };
+    const auto by_view = [](Screen& screen) {
+        screen.type("/mcp");
+        for (const char* key : {"Enter", "Enter", "Down", "Down", "Enter"}) screen.press(key);
+        screen.press("Esc");
+    };
+    for (const std::function<void(Screen&)>& sign_out : {std::function<void(Screen&)>(by_command), std::function<void(Screen&)>(by_view)}) {
+        LoginServer server;
+        const std::string database = make_temp_dir("sign_out") + "/state.db";
+        {
+            SignedIn user(server, database);
+            Screen screen(nullptr, &user.mcp);
+            sign_out(screen);
+            CHECK_CASE(screen.shows("Signed out of MCP server 'notes'."), "there was a login");
+            CHECK_CASE(user.mcp.server_status("notes").state == proteus::McpServerState::AuthRequired && has(user.call(), kLoginNeeded), user.call());
+        }
+        {
+            SignedIn user(server, database);
+            Screen screen(nullptr, &user.mcp);
+            EXPECT_TRUE(user.store.delete_oauth_token("notes").ok());  // by another Proteus
+            sign_out(screen);
+            CHECK_CASE(screen.shows("There is no stored login for MCP server 'notes'.") && !screen.shows("Signed out"), "there was no login");
+            CHECK_CASE(state_of(user.mcp) == "connected", state_of(user.mcp));
+        }
+        sqlite3* db = nullptr;
+        EXPECT_EQ(sqlite3_open(database.c_str(), &db), SQLITE_OK);
+        EXPECT_EQ(sqlite3_exec(db, "CREATE TRIGGER keep BEFORE DELETE ON oauth_tokens BEGIN SELECT RAISE(ABORT, 'it is kept'); END", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close(db);
+        SignedIn user(server, database);
+        Screen screen(nullptr, &user.mcp);
+        sign_out(screen);
+        CHECK_CASE(screen.shows("Couldn't sign out of MCP server 'notes': ") && screen.shows("it is kept"), "the login is still there");
+        CHECK_CASE(state_of(user.mcp) == "connected" && user.call() == "hello", state_of(user.mcp));
+    }
 }
 
 // --- What servers over HTTP say outside of a call ---

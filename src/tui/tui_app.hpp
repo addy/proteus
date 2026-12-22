@@ -295,6 +295,7 @@ private:
     void start_verify_worker(std::string script_override);
     void start_command_worker(std::string command);
     void start_mcp_auth_worker(std::string server_name);
+    void sign_out_of_mcp_server(const std::string& name);
     void join_worker();
     void join_models_worker();
     void join_mcp_auth_worker();
