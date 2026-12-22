@@ -26,6 +26,8 @@ WINDOWS = os.name == "nt"
 # What the test program prints around the result of its one test.
 FRAME = re.compile(rb"^Running 1 of \d+ tests on .*\n|\n?^Summary: \d+ passed, \d+ failed, \d+ skipped\n", re.M)
 
+running_programs = set()
+
 
 def say(text: bytes) -> None:
     sys.stdout.buffer.write(text)
@@ -41,12 +43,14 @@ def run_test(command: list[str], name: str, folder: str, timeout: float) -> tupl
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen([*command, name], env=env, stdin=subprocess.DEVNULL, stdout=output,
                                    stderr=subprocess.STDOUT)
+        running_programs.add(process)
         try:
             code = process.wait(timeout)
         except subprocess.TimeoutExpired:
             process.kill()
             code = process.wait()
             problem = f"stopped, because it wasn't done after {timeout:g} seconds"
+        running_programs.discard(process)
         output.seek(0)
         text = FRAME.sub(b"", output.read().replace(b"\r\n", b"\n"))
 
@@ -100,7 +104,10 @@ def main() -> int:
                     failed.append(running[future])
                 say(text)
         except BaseException:
+            # For example Ctrl+C. Python ends only once the running tests have ended, so stop them.
             pool.shutdown(wait=False, cancel_futures=True)
+            for process in list(running_programs):
+                process.kill()
             raise
 
     seconds = time.monotonic() - start

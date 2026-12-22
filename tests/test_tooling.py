@@ -7,6 +7,7 @@ import io
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -130,6 +131,7 @@ class RunTests(ScratchTest):
         elif name == "says_nothing":
             sys.exit(0)
         elif name == "hangs":
+            open(os.path.join(shared, name), "w").close()
             time.sleep(60)
         elif name == "leaves_a_program":
             subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"], stdin=subprocess.DEVNULL)
@@ -141,14 +143,18 @@ class RunTests(ScratchTest):
         sys.exit(result == "FAIL")
     """
 
-    def run_tests(self, *args: str) -> tuple:
+    def setUp(self):
+        super().setUp()
         write(self.path("program.py"), self.PROGRAM)
         for name in ("shared", "tmp"):
-            os.makedirs(self.path(name), exist_ok=True)
+            os.makedirs(self.path(name))
         folder = self.path("tmp")
-        return self.run_script([sys.executable, os.path.join(ROOT, "tests", "run_tests.py"), "--loader",
-                                sys.executable, self.path("program.py"), *args],
-                               {"SHARED": self.path("shared"), "TMPDIR": folder, "TEMP": folder, "TMP": folder})
+        self.env = {"SHARED": self.path("shared"), "TMPDIR": folder, "TEMP": folder, "TMP": folder}
+        self.command = [sys.executable, os.path.join(ROOT, "tests", "run_tests.py"), "--loader",
+                        sys.executable, self.path("program.py")]
+
+    def run_tests(self, *args: str) -> tuple:
+        return self.run_script([*self.command, *args], self.env)
 
     def test_side_by_side(self):
         code, output = self.run_tests("-j2", "passes", "skips", "meets_first", "meets_second")
@@ -178,6 +184,19 @@ class RunTests(ScratchTest):
         code, output = self.run_tests("leaves_a_program")
         self.assertEqual(code, 0, output)
         self.assertLess(time.monotonic() - start, 6)
+
+    @unittest.skipIf(WINDOWS, "there, a signal can't be sent to only one program")
+    def test_an_interrupt_stops_the_running_tests(self):
+        run = subprocess.Popen([*self.command, "-j1", "hangs", "passes"], env={**os.environ, **self.env},
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               # A shell may have turned the signal off for what it runs in the background.
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        while not os.path.exists(self.path("shared", "hangs")) and run.poll() is None:
+            time.sleep(0.05)
+        run.send_signal(signal.SIGINT)
+        output = run.communicate(timeout=20)[0]
+        self.assertNotEqual(run.returncode, 0, output)
+        self.assertNotIn("PASS", output)
 
     def test_unknown_name(self):
         code, output = self.run_tests("passes", "nonsense")
