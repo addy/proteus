@@ -262,7 +262,14 @@ public:
                                                const std::string& args_json,
                                                const std::string& parent_call_id = "",
                                                const std::function<bool()>& should_cancel = nullptr,
-                                               const std::function<void(const std::string&)>& on_output = nullptr);
+                                               const std::function<void(const std::string&)>& on_output = nullptr,
+                                               bool typed_by_user = false);
+
+    // Runs a command that the user has typed. It has the rules and limits of the shell tool, but nobody asks whether it
+    // may run. Unless it is denied, it joins the conversation with its output, and the model gets both with the next
+    // prompt.
+    ToolExecutionResult run_users_command(const std::string& command, const std::function<bool()>& should_cancel = {},
+                                          const std::function<void(const std::string&)>& on_output = {});
 
     // Runs the discovered verify.ts/verify.js verification pipeline in QuickJS-NG.
     // Returns ran=false when no script is found (and no explicit script failed).
@@ -397,6 +404,9 @@ private:
     bool last_turn_cache_miss_ = false;
     std::string limits_asked_for_;  // the model whose limits the provider was last asked for
 };
+
+// The result of a command that the user ran, or nothing if the message is something else.
+std::optional<std::string> users_command_output(const Message& message);
 
 struct WatchLoopOptions {
     WatchRequest watch_req;

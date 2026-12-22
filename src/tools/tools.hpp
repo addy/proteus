@@ -124,6 +124,7 @@ struct ToolRuntime {
     std::function<bool(std::string_view)> has_tool;  // whether the model can use a tool, if it doesn't have all
     bool exclude_sensitive_files = false;
     const std::string* hook_question = nullptr;  // a hook wants the user to confirm this call
+    bool typed_by_user = false;  // the user typed this command, so there is no question about it
     bool insecure_skip_verify = false;
     SearchLimits search_limits;
 };

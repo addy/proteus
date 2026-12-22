@@ -2135,7 +2135,9 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                 return denied;
             }
         }
-        auto dec = rt.permissions->check(preq, rt.hook_question);
+        // Nobody asks about a command that the user has typed. What is denied stays denied.
+        const bool no_question = rt.typed_by_user && rt.permissions->evaluate(preq) != PermissionEffect::Deny;
+        auto dec = no_question ? PermissionDecision{true, "allow_once", ""} : rt.permissions->check(preq, rt.hook_question);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "",

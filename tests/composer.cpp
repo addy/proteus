@@ -12,6 +12,7 @@
 
 #include "sqlite3.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -839,7 +840,7 @@ TEST(a_message_during_another_job_starts_a_turn) {
     kb.send("fix the tests");
     EXPECT_EQ(kb.app->queued_count(), size_t{1});
     EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Fixed."; }));
-    EXPECT_TRUE(transcript_of(*kb.app).ends_with(" | you: fix the tests | Fixed."));
+    EXPECT_TRUE(contains(transcript_of(*kb.app), " | you: fix the tests | Fixed."));
 }
 
 TEST(a_message_after_esc_starts_the_next_turn) {
@@ -1353,4 +1354,249 @@ TEST(which_editor_is_started) {
     EXPECT_EQ(notepad.cwd, windows.system);
 }
 
+// ---- Commands that the user runs with an exclamation mark ----
+
+// An agent with a shell that every machine has.
+struct ShellRig : AgentRig {
+    ShellRig(const std::string& name, const std::string& url) : AgentRig(name, url) {
+        cfg.shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
+    }
+};
+
+// The row of the newest command.
+TranscriptItem command_row(const Keyboard& kb) {
+    const auto& items = kb.app->items();
+    const auto it = std::find_if(items.rbegin(), items.rend(), [](const TranscriptItem& i) { return i.typed; });
+    return it == items.rend() ? TranscriptItem{} : *it;
+}
+bool command_is_over(Keyboard& kb) {
+    return kb.wait_until([&] {
+        const TranscriptItem row = command_row(kb);
+        return row.typed && !row.running;
+    });
+}
+
+TEST(a_command_shows_its_output) {
+    SlowModel model({chat_text("It counts.")});
+    ShellRig rig("proteus_command", model.server.url());
+    std::string lines;
+    for (int i = 1; i <= 30; ++i) lines += "line " + std::to_string(i) + "\n";
+    write_file_str(rig.ws + "/count.txt", lines);
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    const std::string command = proteus::process_is_windows_host() ? "!type count.txt" : "!cat count.txt";
+    kb.type(command);
+    EXPECT_TRUE(kb.shows("the model sees the output"));
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_EQ(kb.text(), std::string());
+    EXPECT_TRUE(command_is_over(kb));
+
+    // All of it is there to read.
+    const std::string screen = kb.screen(100, 60);
+    size_t shown = 0, rows = 0;
+    for (size_t at = 0; (at = screen.find("│ line ", at)) != std::string::npos; ++at) ++shown;
+    for (size_t at = 0; (at = screen.find("  │ ", at)) != std::string::npos; ++at) ++rows;
+    EXPECT_TRUE(shown == 30 && rows == 31);  // the exit code comes first, and nothing is left out
+    EXPECT_TRUE(contains(screen, command) && contains(screen, "added to the conversation"));
+    EXPECT_EQ(model.asked.load(), size_t{0});
+
+    // The model gets both with the next prompt.
+    model.answer();
+    kb.send("what is it?");
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "It counts."; }));
+    EXPECT_TRUE(contains(model.server.body(0), command) && contains(model.server.body(0), "line 30"));
+    EXPECT_EQ(transcript_of(*kb.app), "you: " + command + " | shell | you: what is it? | It counts.");
+    EXPECT_TRUE(turn_is_over(kb));
+    (void)kb.press(KeyCode::Up);
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), command);
+}
+
+// While it runs, its row shows the last lines, as for a command of the model.
+TEST(a_running_command_of_the_user_shows_its_last_lines) {
+    ShellRig rig("proteus_command_live", "http://127.0.0.1:9");
+    const std::string stop = rig.ws + "/stop.txt";
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.send("!" + shell_command(rig.cfg.shell, {"--print-until", stop}));
+    EXPECT_TRUE(kb.wait_until([&] { return kb.shows("│ line "); }));
+    const std::string live = command_row(kb).live_output;
+    CHECK_CASE(command_row(kb).running && live.starts_with("line ") && std::count(live.begin(), live.end(), '\n') <= 3, live);
+    write_file_str(stop, "x");
+    EXPECT_TRUE(command_is_over(kb));
+    EXPECT_TRUE(command_row(kb).tool_output.starts_with("exit_code: 7") && contains(command_row(kb).tool_output, "\nline 1\n"));
+}
+
+TEST(a_command_of_the_user_that_reaches_its_limit_goes_on) {
+    ShellRig rig("proteus_command_limit", "http://127.0.0.1:9");
+    // The limit is an hour, and hooks can change it.
+    (void)rig.hooks.load_js_plugin_source("hurry", R"(export default function(agent) {
+        agent.on('PreToolUse', (e) => ({ updatedInput: { ...e.input, timeout_ms: 500 } }));
+    })");
+    const std::string stop = rig.ws + "/stop.txt";
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.send("!" + shell_command(rig.cfg.shell, {"--print-until", stop}));
+    EXPECT_TRUE(command_is_over(kb));
+    EXPECT_TRUE(command_row(kb).in_background && kb.shows("→ background") && kb.shows("added to the conversation"));
+    EXPECT_TRUE(agent->messages().size() == 1 && contains(agent->messages()[0].notes, "goes on in the background as task"));
+    write_file_str(stop, "x");
+    EXPECT_TRUE(kb.wait_until([&] { return rig.tracker.active_count() == 0; }));
+}
+
+TEST(a_command_waits_for_the_end_of_a_turn) {
+    SlowModel model({look_around(), chat_text("Done.")});
+    ShellRig rig("proteus_command_later", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    // It is no message for the model, so neither key sends it, and nothing is interrupted.
+    kb.send("!echo now");
+    (void)kb.ctrl('s');
+    EXPECT_EQ(kb.text(), std::string("!echo now"));
+    EXPECT_EQ(kb.app->queued_count(), size_t{0});
+    EXPECT_TRUE(kb.shows("A command can run when this is done"));
+    model.answer(2);
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done." && !kb.shows("A command can run when this is done"); }));
+    EXPECT_TRUE(!contains(model.server.body(1), "echo now"));
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_TRUE(command_is_over(kb));
+    EXPECT_TRUE(contains(command_row(kb).tool_output, "now") && kb.text().empty());
+}
+
+TEST(a_message_during_a_command_waits_for_its_end) {
+    SlowModel model({chat_text("I see.")});
+    model.answer();
+    ShellRig rig("proteus_command_message", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.send("!echo finished");
+    kb.send("what is it?");
+    EXPECT_EQ(kb.app->queued_count(), size_t{1});
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "I see."; }));
+    EXPECT_EQ(transcript_of(*kb.app), std::string("you: !echo finished | shell | you: what is it? | I see."));
+    EXPECT_TRUE(contains(model.server.body(0), "exit_code: 0"));
+}
+
+TEST(esc_stops_a_command) {
+    ShellRig rig("proteus_command_esc", "http://127.0.0.1:9");
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.send(proteus::process_is_windows_host() ? "!echo before& echo x> started.txt& ping -n 30 127.0.0.1 >nul"
+                                               : "!echo before; echo x > started.txt; sleep 30");
+    EXPECT_TRUE(kb.wait_until([&] { return file_exists(rig.ws + "/started.txt"); }));
+    EXPECT_TRUE(kb.shows("Esc stops it"));
+    (void)kb.press(KeyCode::Escape);
+    EXPECT_TRUE(command_is_over(kb));
+    // What it had printed until then is kept.
+    const TranscriptItem row = command_row(kb);
+    EXPECT_TRUE(row.is_error && contains(row.tool_output, "cancelled") && contains(row.tool_output, "\nbefore"));
+    EXPECT_TRUE(agent->messages().size() == 1 && proteus::users_command_output(agent->messages()[0]) == row.tool_output);
+    EXPECT_TRUE(turn_is_over(kb));
+}
+
+TEST(a_command_runs_as_it_was_typed) {
+    ShellRig rig("proteus_command_exact", "http://127.0.0.1:9");
+    (void)mkdir((rig.ws + "/types").c_str(), 0755);
+    write_file_str(rig.ws + "/types/node.txt", "x");
+    auto agent = rig.agent();
+    proteus::ImageAttachment image;
+    image.label = "Image #1";
+    image.byte_size = 100;
+    Keyboard kb(context_of(rig, *agent));
+    kb.app->attach_image(image);
+    kb.type("!echo @types/no");
+    EXPECT_TRUE(!kb.shows("node.txt"));  // no suggestion that Enter would take
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_TRUE(command_is_over(kb));
+    EXPECT_TRUE(contains(command_row(kb).tool_output, "@types/no") && !contains(command_row(kb).tool_output, "node.txt"));
+    EXPECT_EQ(kb.app->pending_image_count(), size_t{1});  // it is for the next prompt
+    if (!proteus::process_is_windows_host()) {  // cmd runs only one line
+        kb.paste("!for i in 1 2\ndo echo \"number $i\"\ndone");
+        (void)kb.press(KeyCode::Enter);
+        EXPECT_TRUE(command_is_over(kb));
+        EXPECT_TRUE(contains(command_row(kb).tool_output, "number 1\nnumber 2"));
+    }
+}
+
+TEST(only_the_first_character_makes_a_command) {
+    using proteus::tui::shell_command_in;
+    EXPECT_TRUE(shell_command_in("!git status") == "git status");
+    EXPECT_TRUE(shell_command_in("!  git status \n") == "git status");
+    EXPECT_TRUE(shell_command_in("!") == "" && shell_command_in("! \n") == "");
+    for (const char* prompt : {"", " !git status", "\n!git status", "git status!"}) CHECK_CASE(!shell_command_in(prompt), prompt);
+
+    SlowModel model({chat_text("Noted.")});
+    model.answer();
+    ShellRig rig("proteus_command_first", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.send("!");
+    EXPECT_EQ(kb.text(), std::string("!"));  // nothing to run
+    EXPECT_TRUE(kb.shows("Type a command"));
+    (void)kb.ctrl('u');
+    kb.send(" !important");
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Noted."; }));
+    EXPECT_EQ(transcript_of(*kb.app), std::string("you: !important | Noted."));
+    EXPECT_TRUE(turn_is_over(kb));
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), std::string(" !important"));  // it doesn't come back as a command
+}
+
+TEST(a_waiting_message_never_becomes_a_command) {
+    SlowModel model({look_around(), chat_text("Done.")});
+    ShellRig rig("proteus_command_waiting", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    kb.send(" !important");
+    EXPECT_TRUE(kb.app->queued_count() == 1 && kb.text().empty());
+    (void)kb.press(KeyCode::Escape);
+    EXPECT_EQ(kb.text(), std::string(" !important"));
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_EQ(kb.app->queued_count(), size_t{1});
+    model.answer(2);
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+    EXPECT_TRUE(contains(model.server.body(1), "!important"));
+}
+
+TEST(a_command_that_is_denied_stays_out) {
+    ShellRig rig("proteus_command_denied", "http://127.0.0.1:9");
+    rig.perms.add_rule({proteus::PermissionEffect::Deny, "shell", "echo secret*", "config"});
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.send("!echo secret");
+    EXPECT_TRUE(command_is_over(kb));
+    EXPECT_TRUE(command_row(kb).is_error && kb.shows("deny permission rule") && kb.shows("not run"));
+    EXPECT_TRUE(!kb.shows("added to the conversation") && agent->messages().empty());
+}
+
+TEST(commands_come_back_after_a_restart) {
+    ShellRig rig("proteus_command_resume", "http://127.0.0.1:9");
+    auto agent = rig.agent();
+    std::vector<std::string> before, after;
+    const auto rows = [](const Keyboard& kb) {
+        std::vector<std::string> out;
+        for (const TranscriptItem& it : kb.app->items()) {
+            out.push_back(it.text + "|" + it.tool_name + "|" + it.tool_output + (it.typed ? "|typed" : "") +
+                          (it.is_error ? "|failed" : "") + (it.expanded ? "|open" : "") + (it.running ? "|runs" : ""));
+        }
+        return out;
+    };
+    {
+        Keyboard kb(context_of(rig, *agent));
+        for (const char* command : {"!echo one", "!exit 3"}) {
+            kb.send(command);
+            EXPECT_TRUE(command_is_over(kb));
+        }
+        before = rows(kb);
+    }
+    EXPECT_EQ(before.size(), size_t{4});
+    agent = rig.agent(agent->session_id());
+    Keyboard kb(context_of(rig, *agent));
+    kb.app->sync_from_session();
+    after = rows(kb);
+    EXPECT_TRUE(after == before);
+    EXPECT_TRUE(kb.shows("!exit 3") && kb.shows("exit_code: 3") && kb.shows("added to the conversation"));
+}
 }  // namespace

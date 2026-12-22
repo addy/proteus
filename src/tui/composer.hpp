@@ -27,6 +27,9 @@ struct SlashText {
 };
 SlashText read_slash_text(std::string_view text, const std::vector<std::string>& commands);
 
+// The command in a text that begins with an exclamation mark, which can be empty. Nothing if the text is a prompt.
+std::optional<std::string> shell_command_in(std::string_view text);
+
 // Where the text of prompts stays when Proteus ends.
 struct PromptArchive {
     std::function<std::vector<std::string>()> load;  // the oldest first
