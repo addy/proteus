@@ -686,14 +686,16 @@ TEST(nothing_is_sent_without_a_key) {
     const std::string env = "SHELL=/bin/zsh HTTPS_PROXY=" + proxy.url() + " HTTP_PROXY=" + proxy.url();
     for (const char* args : {"--print hi", "--output-format jsonl --print hi", "--chat", "watch --every 1s --prompt hi", "models"}) {
         const auto run = run_program("", env, args);
-        CHECK_CASE(run.code == 1 && run.out.empty(), std::string(args) + ": " + std::to_string(run.code) + " " + run.out);
-        for (const char* part : {"proteus: No provider has a key yet.\n", "\n     proteus auth copilot\n", ">> ~/.zshrc\n"}) {
+        const std::string last = R"("is_error":true,"exit_code":1,"session_id":)", why = R"("error":"No provider has a key yet.\n)";
+        const bool said = contains(args, "jsonl") ? contains(run.out, last) && contains(run.out, why) : run.out.empty();
+        CHECK_CASE(run.code == 1 && said, std::string(args) + ": " + std::to_string(run.code) + " " + run.out);
+        for (const char* part : {"Error: No provider has a key yet.\n", "\n     proteus auth copilot\n", ">> ~/.zshrc\n"}) {
             CHECK_CASE(contains(run.err, part), std::string(args) + ", no \"" + part + "\": " + run.err);
         }
     }
     for (const char* args : {"--provider gemini --print hi", "models gemini"}) {
         const auto run = run_program("", env + " ANTHROPIC_API_KEY=SECRET", args);
-        CHECK_CASE(run.code == 1 && run.out.empty() && run.err.starts_with("proteus: gemini has no key: GEMINI_API_KEY isn't set.\n") &&
+        CHECK_CASE(run.code == 1 && run.out.empty() && run.err.starts_with("Error: gemini has no key: GEMINI_API_KEY isn't set.\n") &&
                        contains(run.err, "\n     --provider anthropic\n") && !contains(run.err, "SECRET"),
                    std::string(args) + ": " + run.err);
     }

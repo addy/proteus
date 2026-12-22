@@ -986,7 +986,7 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
     proteus::AgentConfig agent;
     proteus::use_provider(agent, *name.value, pcfg, &store);
     if (const std::string report = proteus::key_report(agent, choice, cfg, &store); !report.empty()) {
-        std::fprintf(stderr, "proteus: %s\n", report.c_str());
+        std::fprintf(stderr, "Error: %s\n", report.c_str());
         return 1;
     }
     auto res = proteus::fetch_provider_models(http, &store, *name.value, pcfg, insecure);
