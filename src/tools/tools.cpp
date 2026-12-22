@@ -2806,7 +2806,7 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                 return denied;
             }
         }
-        auto dec = rt.permissions->check(preq);
+        auto dec = rt.permissions->check(preq, rt.hook_question);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "",

@@ -2,7 +2,9 @@
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/process_util.hpp"
 #include "core/replay.hpp"
+#include "hooks/hooks.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
@@ -16,9 +18,12 @@
 #include "tui/terminal.hpp"
 #include "tui/tui_app.hpp"
 
+#include <atomic>
 #include <cstdlib>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1282,6 +1287,126 @@ TEST(approvals_mcp_resources) {
     EXPECT_EQ(report.value->steps[0].tool_name, std::string("mcp:docs:resource"));
     EXPECT_EQ(report.value->steps[0].replayed_decision, std::string("allow"));
     mcp.shutdown();
+}
+
+// A shell that every system has, and the command that makes a file in it.
+const char* host_shell() { return proteus::process_is_windows_host() ? "powershell" : "/bin/sh"; }
+std::string make_file(const std::string& name) {
+    return (proteus::process_is_windows_host() ? "New-Item " : "touch ") + name;
+}
+
+// A hook that answers "ask" opens the normal question, once, and the answer settles the call.
+TEST(approvals_hook_questions) {
+    std::string ws = make_temp_dir("proteus_hookask");
+    proteus::HttpClient http;
+    proteus::OverlayFS overlay("/zip", "", "");
+    proteus::ShellTaskManager shells;
+    proteus::HookEngine hooks;
+    EXPECT_TRUE(hooks.load_js_plugin_source("confirm", R"TS(
+        export default function (agent: any) {
+          agent.on("PreToolUse", async (ctx: any) => ({ decision: "ask", reason: "Confirm " + ctx.tool }));
+        }
+        )TS").ok());
+    proteus::AgentConfig cfg;
+    cfg.workspace_dir = ws;
+    cfg.shell = host_shell();
+    write_file_str(ws + "/a.txt", "hello\n");
+
+    // 1. One question with the real call in it, and nothing to save.
+    {
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        Answers user;
+        user.attach(perms);
+        proteus::AgentLoop agent(cfg, &http, &overlay, nullptr, &perms, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent.init_session("").ok());
+        user.next = proteus::UserApproval::AllowOnce;
+        auto run = [&](const std::string& cmd) {
+            return agent.dispatch_tool_governed("shell", "{\"command\":\"" + cmd + "\"}");
+        };
+        auto made = run(make_file("made.txt"));
+        EXPECT_TRUE(!made.is_error);
+        EXPECT_EQ(user.asked, 1);
+        EXPECT_EQ(user.last.tool_name, std::string("shell"));
+        EXPECT_EQ(user.last.target, make_file("made.txt"));
+        EXPECT_EQ(user.last.summary, std::string("A hook asks: Confirm shell"));
+        EXPECT_TRUE(user.last.remember.empty());
+        EXPECT_EQ(user.last.cannot_remember, std::string("a hook asks every time"));
+        EXPECT_TRUE(file_exists(ws + "/made.txt"));
+
+        // Also for calls that need no approval by themselves, and for a tool with its own check.
+        EXPECT_TRUE(!agent.dispatch_tool_governed("read", R"({"path":"a.txt"})").is_error);
+        EXPECT_EQ(user.asked, 2);
+        EXPECT_TRUE(!run("ls").is_error);
+        EXPECT_EQ(user.asked, 3);
+        EXPECT_TRUE(!agent.dispatch_tool_governed("tool_search", R"({"query":"read"})").is_error);
+        EXPECT_EQ(user.asked, 4);
+        EXPECT_TRUE(!agent.dispatch_tool_governed("code_exec", R"({"code":"return 6 * 7;"})").is_error);
+        EXPECT_EQ(user.asked, 5);
+
+        // "No" is no, and what the user says instead reaches the model.
+        perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+            return proteus::ApprovalResult{proteus::UserApproval::Deny, "use another file"};
+        });
+        auto refused = agent.dispatch_tool_governed("read", R"({"path":"a.txt"})");
+        EXPECT_TRUE(refused.is_error);
+        EXPECT_TRUE(refused.output.find("use another file") != std::string::npos);
+        EXPECT_TRUE(refused.output.find("hello") == std::string::npos);
+
+        // A deny rule comes first: no question at all.
+        user.asked = 0;
+        user.attach(perms);
+        perms.add_rule({proteus::PermissionEffect::Deny, "shell", make_file("*"), "test"});
+        EXPECT_TRUE(run(make_file("b.txt")).is_error);
+        EXPECT_EQ(user.asked, 0);
+    }
+
+    // 2. Without a terminal, the question is a refusal. In yolo mode it is a yes.
+    {
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        perms.set_non_interactive(true);
+        proteus::AgentLoop agent(cfg, &http, &overlay, nullptr, &perms, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent.init_session("").ok());
+        EXPECT_TRUE(agent.dispatch_tool_governed("read", R"({"path":"a.txt"})").is_error);
+        perms.set_yolo(true);
+        EXPECT_TRUE(!agent.dispatch_tool_governed("read", R"({"path":"a.txt"})").is_error);
+    }
+
+    // 3. Several calls at once: one question at a time, and every call gets its own answer.
+    {
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        std::atomic<int> open{0};
+        std::atomic<int> most{0};
+        std::atomic<int> asked{0};
+        perms.set_ask_callback([&](const proteus::PermissionRequest& r) {
+            int n = ++open;
+            if (n > most.load()) most.store(n);
+            ++asked;
+            poll(nullptr, 0, 30);
+            --open;
+            const bool yes = r.target.find("a.txt") != std::string::npos;
+            return proteus::ApprovalResult{yes ? proteus::UserApproval::AllowOnce : proteus::UserApproval::Deny, ""};
+        });
+        proteus::AgentLoop agent(cfg, &http, &overlay, nullptr, &perms, &shells, nullptr, &hooks);
+        EXPECT_TRUE(agent.init_session("").ok());
+        std::atomic<int> read_ok{0};
+        std::atomic<int> read_refused{0};
+        std::vector<std::thread> calls;
+        for (int i = 0; i < 6; ++i) {
+            calls.emplace_back([&, i] {
+                auto res = agent.dispatch_tool_governed(
+                    "read", i % 2 == 0 ? R"({"path":"a.txt","limit":1})" : R"({"path":"made.txt"})");
+                ++(res.is_error ? read_refused : read_ok);
+            });
+        }
+        for (auto& c : calls) c.join();
+        EXPECT_EQ(asked.load(), 6);
+        EXPECT_EQ(most.load(), 1);
+        EXPECT_EQ(read_ok.load(), 3);
+        EXPECT_EQ(read_refused.load(), 3);
+    }
 }
 
 }  // namespace

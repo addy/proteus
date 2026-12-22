@@ -1699,7 +1699,8 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
                                              const std::string& tool_name,
                                              const std::string& args_json,
                                              const std::string& session_id,
-                                             const std::string& parent_call_id) {
+                                             const std::string& parent_call_id,
+                                             const std::string* hook_question) {
     int64_t t0 = unix_now_ms();
     std::string perm_tool_name = "mcp:" + server_name + ":" + tool_name;
     std::string decision_label = "allow";
@@ -1710,7 +1711,7 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
         preq.target = server_name + "/" + tool_name;
         preq.summary = "Call MCP tool " + server_name + "." + tool_name;
         preq.details = args_json;
-        auto dec = permissions_->check(preq);
+        auto dec = permissions_->check(preq, hook_question);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "",

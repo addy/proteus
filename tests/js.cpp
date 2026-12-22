@@ -1635,21 +1635,20 @@ TEST(code_mode_promoted_tools) {
     }
 
     // 8e. Non-interactive Auto and Ask modes block unapproved promoted:<name> execution and audit decision="deny",
-    //     and PermissionEngine::prompt_for_ask() respects ask_cb_ and non_interactive_.
+    //     and a hook's question respects ask_cb_ and non_interactive_.
     {
         proteus::PermissionEngine ni_auto;
         ni_auto.load_defaults(ws);
         ni_auto.set_mode(proteus::ApprovalMode::Auto);
         ni_auto.set_non_interactive(true);
-        EXPECT_TRUE(ni_auto.prompt_for_ask({"tool:promote", "session:x", "", ""}).choice ==
-                    proteus::UserApproval::Deny);
+        const std::string hook_question = "Sure?";
+        EXPECT_TRUE(!ni_auto.check({"tool:promote", "session:x", "", ""}, &hook_question).allowed);
         bool saw_cb = false;
         ni_auto.set_ask_callback([&](const proteus::PermissionRequest&) {
             saw_cb = true;
             return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
         });
-        EXPECT_TRUE(ni_auto.prompt_for_ask({"tool:promote", "session:x", "", ""}).choice ==
-                    proteus::UserApproval::AllowOnce);
+        EXPECT_TRUE(ni_auto.check({"tool:promote", "session:x", "", ""}, &hook_question).allowed);
         EXPECT_TRUE(saw_cb);
         ni_auto.set_ask_callback(nullptr);
 
