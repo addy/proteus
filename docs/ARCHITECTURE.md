@@ -151,6 +151,7 @@ proteus/
 └── tests/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
     ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
+    ├── transcript.cpp          # What the TUI shows and what reaches the terminal
     ├── claude.cpp              # The conversation as providers get it, checked by strict servers for all four APIs
     ├── composer.cpp            # What keys do to a prompt, driven through the whole interface
     ├── first-run.cpp           # Which provider a new user gets, the steps to a key, errors of a provider, help, words on the command line
