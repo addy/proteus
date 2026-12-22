@@ -1401,7 +1401,9 @@ ProviderConfig provider_settings(const AppConfig& cfg, const std::string& name, 
     if (bedrock && !flags.aws_region.empty()) {
         settings.base_url = "https://bedrock-mantle." + flags.aws_region + ".api.aws/openai/v1";
     }
-    return with_changes(std::move(settings), flags);
+    settings = with_changes(std::move(settings), flags);
+    if (!flags.api_key.empty()) settings.api_key_from = "--api-key";
+    return settings;
 }
 
 // The name that decides about the API and the limits, whatever the provider is called in config.json.
@@ -1411,7 +1413,7 @@ static std::string provider_for_model(const AgentConfig& cfg) {
     return cfg.provider_label();
 }
 
-void use_provider(AgentConfig& agent, const std::string& name, const ProviderConfig& settings) {
+void use_provider(AgentConfig& agent, const std::string& name, const ProviderConfig& settings, Store* store) {
     agent.provider_name = name;
     const std::string builtin = canonical_provider_name(name);
     agent.auth_kind = builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4" ? ProviderAuthKind::AwsSigV4
@@ -1430,6 +1432,7 @@ void use_provider(AgentConfig& agent, const std::string& name, const ProviderCon
     if (!agent.max_tokens_explicit) agent.max_tokens = settings.max_tokens;
 
     agent.api_key = find_api_key(name, settings);
+    agent.key_source = find_key_source(name, settings, store);
 }
 
 ModelFacts AgentLoop::model() const {
@@ -1491,7 +1494,7 @@ void AgentLoop::set_reasoning_effort(std::string effort) {
 }
 
 void AgentLoop::set_provider(const std::string& name, const ProviderConfig& settings) {
-    use_provider(cfg_, name, settings);
+    use_provider(cfg_, name, settings, store_);
     limits_asked_for_.clear();
 }
 

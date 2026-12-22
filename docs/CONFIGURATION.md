@@ -73,12 +73,19 @@ A session takes its provider, model and effort from the first of these that name
 2. The session itself, if you [resume](CLI_AND_TUI.md#saved-sessions) it.
 3. What you picked last with `/provider`, `/model` or `/effort`, in the TUI or in `--chat` at a terminal. `--print`, `watch` and a `--chat` that reads from a pipe leave this out, so a script never changes its model because of something you did in the TUI.
 4. `config.json`.
+5. If none of these names a provider: `openai` if it has a key, and otherwise the first provider that has one.
+
+For the last step, what you have given Proteus itself comes first: a key or an `aws_profile` in `config.json`, or the login of `proteus auth copilot`. Then come keys in the environment. Among several, the name decides. If there is no key at all, Proteus takes a server from your `config.json` that has a `base_url` but no `api_key_env`, because it probably needs none. The welcome screen says which provider was chosen and why. Without the TUI, a line on stderr says it.
+
+Proteus chooses only once, at the start, and never changes the provider of a session by itself. It doesn't choose what is there for other programs: their login for GitHub Copilot, or your AWS credentials. Name the provider to use them, for example with `--provider copilot`.
 
 Your last choice ends when you change the default provider, model or effort in `config.json`, or the model, effort or `base_url` of the provider that you picked. `proteus --info` shows the choice. `/new` starts with it too, also after you have resumed a session with another model.
 
 - **With `--provider`, `--model`, `--base-url`, `--api-key` or `--api-mode`,** only the effort of your last choice counts.
 - **With `--base-url`,** nothing that you pick is remembered, because another server may have other models.
 - **A project** whose `config.json` has a `default_provider`, a `default_effort` or `providers` has a last choice of its own. So has a [packed program](#custom-binaries-with-proteus-pack) with other defaults.
+- **A packed program** with a name or other defaults never takes another provider by itself.
+- **With `--base-url`, `--api-key` or `--api-mode`,** the default provider stays, because these are meant for it.
 
 ## Proxies & Certificates
 
@@ -152,7 +159,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 
 | Key | Default | Description |
 |---|---|---|
-| `default_provider` | `"openai"` | Provider of new sessions, unless `--provider` or your [last choice](#which-model-a-session-gets) names another one |
+| `default_provider` | `"openai"`, or [the first one with a key](#which-model-a-session-gets) | Provider of new sessions, unless `--provider` or your [last choice](#which-model-a-session-gets) names another one |
 | `default_effort` | `""` (the model's own) | Default reasoning effort (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`) |
 | `max_turns` | `0` (unlimited) | How many turns a prompt may take (`0` = unlimited). If the model isn't done by then, it gets one more request for a report, without tools |
 | `context_window` | what suits the [model](#models) | How many tokens a conversation can have |
