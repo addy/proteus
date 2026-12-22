@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "security/approval_rules.hpp"
 #include "security/shell_command.hpp"
 #include "store/store.hpp"
 
@@ -52,6 +53,10 @@ struct PermissionRequest {
     std::string details;  // optional preview (diff, command, sampling prompt)
     ShellContext shell{};  // for shell commands: which shell runs it, and where
     FileTarget file{};
+
+    // Filled in before the user is asked: the rules that "always" and "for this session" would save.
+    std::vector<ApprovalRule> remember{};
+    std::string cannot_remember{};  // why there are none
 };
 
 // Replaces the target of a file tool's request with the file it really leads to. Requests for other
@@ -68,6 +73,15 @@ enum class UserApproval {
 struct ApprovalResult {
     UserApproval choice = UserApproval::Deny;
     std::string feedback;  // optional user message on deny
+};
+
+// A saved rule, as listed by /permissions.
+struct SavedRule {
+    enum class State { Project, Session, Old };
+    std::string id;  // what `/permissions remove` takes
+    State state = State::Project;
+    std::string tool;
+    std::string text;
 };
 
 struct PermissionDecision {
@@ -149,15 +163,25 @@ public:
     // Loads sensible baseline defaults (allow read/glob/grep, ask on writes/shell/mcp, protect secrets).
     void load_defaults(const std::string& workspace_dir);
 
-    // Loads persistent rules stored in SQLite.
+    // Loads the rules saved for this project. Call load_defaults() first.
     Status load_from_store();
+
+    // Rules for this project and this session, and those that no longer apply because an older
+    // version saved them.
+    std::vector<SavedRule> saved_rules() const;
+    // `which` is an id from saved_rules(), "old" or "all" (everything except the old ones).
+    // Returns how many were removed.
+    Result<int> remove_saved_rules(const std::string& which);
+    // Runs `/permissions <arg>` and returns what to print.
+    Result<std::string> permissions_command(std::string_view arg);
+    // A message about rules that no longer apply, the first time there are any; "" otherwise.
+    std::string old_rules_notice();
 
     void add_rule(PermissionRule rule);
 
     // A folder outside the workspace that may be read without asking, such as the one where Proteus
     // saves long command output.
     void add_readable_dir(const std::string& dir);
-    void add_session_allow(const std::string& tool_pattern, const std::string& target_pattern);
 
     // Whether a shell request is a command that only reads (see shell_command.hpp).
     bool only_reads(const PermissionRequest& req) const;
@@ -180,6 +204,10 @@ public:
 
 private:
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;
+    bool shell_allowed(const std::vector<PermissionRule>& rules, const PermissionRequest& req,
+                       bool skip_defaults) const;
+    PermissionRequest complete(const PermissionRequest& asked) const;
+    void save_rules(const std::vector<ApprovalRule>& rules, bool for_good);
 
     Store* store_ = nullptr;
     std::string default_shell_;
@@ -197,7 +225,9 @@ private:
     std::vector<PermissionRule> locked_rules_;
     std::vector<std::string> locked_disabled_tools_;
     std::vector<PermissionRule> rules_;
-    std::vector<PermissionRule> session_rules_;
+    std::vector<ApprovalRule> approvals_;  // answered "always" or "for this session"
+    std::vector<StoredPermissionRule> old_rules_;
+    std::string project_;
     mutable std::mutex mu_;
     mutable std::mutex ask_mu_;
 };

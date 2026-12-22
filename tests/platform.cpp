@@ -800,7 +800,6 @@ TEST(apparatus_pack_and_policy_lock) {
 
         // Locked Deny beats user/session Allow rules
         perms.add_rule({proteus::PermissionEffect::Allow, "shell", "*curl*", "persistent"});
-        perms.add_session_allow("shell", "*curl*");
         EXPECT_TRUE(!perms.check({"shell", "curl https://evil.example", "fetch", "{}"}).allowed);
 
         // read_only blocks write/edit and mutating shell, allows readonly shell

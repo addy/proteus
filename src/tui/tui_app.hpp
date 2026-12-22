@@ -134,6 +134,8 @@ public:
     void open_provider_picker();
     void open_effort_picker();
     void open_mode_picker();
+    void open_permissions_picker();
+    void open_permission_action_picker(const std::string& rule_id);
     void open_mcp_picker(bool auth_only = false);
     void open_mcp_action_picker(const std::string& server_name);
     void toggle_bg_tray(bool force_open = false);
@@ -171,6 +173,8 @@ private:
         Mcp,
         McpAction,
         McpAuthWait,
+        Permissions,
+        PermissionAction,
     };
 
     struct PickerOption {
@@ -475,6 +479,7 @@ private:
     std::atomic<uint64_t> models_fetch_gen_{0};
     std::thread models_worker_;
     std::string mcp_picker_server_;
+    std::string permission_picker_id_;
     bool mcp_picker_auth_only_ = false;
     std::string mcp_auth_target_;
     std::string mcp_auth_url_;

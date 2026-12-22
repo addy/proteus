@@ -2238,6 +2238,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    const std::string old_rules = perms.old_rules_notice();
+    if (!old_rules.empty() && !tui_mode) std::fprintf(stderr, "%s\n", old_rules.c_str());
+
     if (tui_mode) {
         proteus::tui::TuiContext tctx;
         tctx.version = kVersion;
@@ -2270,6 +2273,7 @@ int main(int argc, char** argv) {
         }
         if (!trust.notice.empty()) app.add_notice(trust.notice, false);
         for (const auto& line : held_back) app.add_notice(line, false);
+        if (!old_rules.empty()) app.add_notice(old_rules);
         for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
         for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
         return app.run();
@@ -2548,7 +2552,7 @@ int main(int argc, char** argv) {
                      kVersion, agent.session_id().c_str(),
                      acfg.provider_label().c_str(), acfg.model.c_str());
     }
-    std::fprintf(stderr, "Commands: /model, /effort, /mode, /tasks, /compact, /status, /hooks, /exit");
+    std::fprintf(stderr, "Commands: /model, /effort, /mode, /permissions, /tasks, /compact, /status, /hooks, /exit");
     for (const auto& pc : hooks.plugin_commands()) {
         std::fprintf(stderr, ", /%s", pc.name.c_str());
     }
@@ -2596,6 +2600,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "Mode: %s\n", proteus::approval_mode_name(*pm.value));
                 }
             }
+            continue;
+        }
+        if (input == "/permissions" || input.starts_with("/permissions ")) {
+            auto pres = perms.permissions_command(std::string_view(input).substr(12));
+            std::fprintf(stderr, "%s\n", pres.ok() ? pres.value->c_str() : pres.error->message.c_str());
             continue;
         }
         if (input == "/tasks" || input == "/bg") {

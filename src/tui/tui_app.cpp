@@ -1998,6 +1998,66 @@ void TuiApp::open_mcp_picker(bool auth_only) {
     refresh_mcp_picker_options();
 }
 
+void TuiApp::open_permissions_picker() {
+    std::vector<SavedRule> rules;
+    if (ctx_.permissions) rules = ctx_.permissions->saved_rules();
+    if (rules.empty()) {
+        picker_kind_ = PickerKind::None;
+        add_notice("No saved approvals. Answering a question with \"always\" saves one.");
+        return;
+    }
+    picker_kind_ = PickerKind::Permissions;
+    picker_title_ = "Saved Approvals";
+    picker_query_.clear();
+    picker_loading_note_.clear();
+    picker_selected_ = 0;
+    picker_options_.clear();
+    ac_open_ = false;
+    for (const SavedRule& r : rules) {
+        const char* where = r.state == SavedRule::State::Project   ? "this project"
+                            : r.state == SavedRule::State::Session ? "this session"
+                                                                   : "old, no longer applies";
+        PickerOption opt{r.id, sanitize_terminal_preview(r.text), r.tool + " · " + where, false, "", 0};
+        if (r.state == SavedRule::State::Old) {
+            opt.icon = "○ ";
+        } else {
+            opt.icon = "● ";
+            opt.icon_tone = 1;
+        }
+        picker_options_.push_back(std::move(opt));
+    }
+}
+
+void TuiApp::open_permission_action_picker(const std::string& rule_id) {
+    std::string text;
+    bool old = false;
+    int old_count = 0;
+    for (const PickerOption& o : picker_options_) {
+        if (o.id == rule_id) text = o.label;
+    }
+    if (ctx_.permissions) {
+        for (const SavedRule& r : ctx_.permissions->saved_rules()) {
+            if (r.state != SavedRule::State::Old) continue;
+            ++old_count;
+            old = old || r.id == rule_id;
+        }
+    }
+    picker_kind_ = PickerKind::PermissionAction;
+    permission_picker_id_ = rule_id;
+    picker_title_ = text;
+    picker_query_.clear();
+    picker_selected_ = 0;
+    picker_options_.clear();
+    picker_options_.push_back(PickerOption{
+        "remove", "Remove", old ? "It no longer applies" : "Proteus will ask again", false, "✕ ", 3});
+    if (old && old_count > 1) {
+        picker_options_.push_back(PickerOption{
+            "remove-old", "Remove all " + std::to_string(old_count) + " old ones", "None of them applies",
+            false, "✕ ", 3});
+    }
+    picker_options_.push_back(PickerOption{"back", "Back", "", false, "", 0});
+}
+
 void TuiApp::open_mcp_action_picker(const std::string& server_name) {
     if (!ctx_.mcp) return;
     auto it = ctx_.mcp->configs().find(server_name);
@@ -2084,6 +2144,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/provider", "built-in", "Switch LLM provider (copilot, bedrock-mantle, anthropic, openai, gemini)"},
         {"/effort",   "built-in", "Set reasoning effort (default, off, minimal, low, medium, high, xhigh, max)"},
         {"/mode",     "built-in", "Switch approval mode (auto, ask, yolo)"},
+        {"/permissions", "built-in", "List and remove saved approvals"},
         {"/paste",    "built-in", "Paste image from OS clipboard (Ctrl+V / Alt+V)"},
         {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
         {"/compact",  "built-in", "Summarize older turns (fires PreCompact hooks)"},
@@ -2207,6 +2268,16 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                 add_notice("Approval mode set to " + std::string(approval_mode_name(*parsed.value)));
             }
         }
+        return;
+    }
+    if (name == "/permissions") {
+        if (!ctx_.permissions) return;
+        if (arg.empty()) {
+            open_permissions_picker();
+            return;
+        }
+        auto res = ctx_.permissions->permissions_command(arg);
+        add_notice(res.ok() ? *res.value : res.error->message, !res.ok());
         return;
     }
     if (name == "/paste") {
@@ -3564,6 +3635,10 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
     }
 
     if (ev.key == KeyCode::Escape) {
+        if (picker_kind_ == PickerKind::PermissionAction) {
+            open_permissions_picker();
+            return true;
+        }
         if (picker_kind_ == PickerKind::McpAction) {
             std::string prev = mcp_picker_server_;
             open_mcp_picker(mcp_picker_auth_only_);
@@ -3598,6 +3673,23 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
         if (!filtered.empty()) {
             int idx = std::clamp(picker_selected_, 0, static_cast<int>(filtered.size()) - 1);
             const std::string chosen = filtered[static_cast<size_t>(idx)].id;
+            if (kind == PickerKind::Permissions) {
+                open_permission_action_picker(chosen);
+                return true;
+            }
+            if (kind == PickerKind::PermissionAction) {
+                if (chosen != "back" && ctx_.permissions) {
+                    auto res = ctx_.permissions->permissions_command(
+                        "remove " + (chosen == "remove-old" ? std::string("old") : permission_picker_id_));
+                    add_notice(res.ok() ? *res.value : res.error->message, !res.ok());
+                    if (ctx_.permissions->saved_rules().empty()) {
+                        picker_kind_ = PickerKind::None;
+                        return true;
+                    }
+                }
+                open_permissions_picker();
+                return true;
+            }
             if (kind == PickerKind::Mcp) {
                 if (chosen == "__reconnect_all__") {
                     if (ctx_.mcp) {
@@ -5514,12 +5606,16 @@ void TuiApp::draw_permission_dock(CellBuffer& buf, Rect r) {
     }
 
     // Vertical numbered choices (Claude Code style)
-    struct Opt { const char* text; const char* key; Rgb col; };
+    std::string rule = sanitize_terminal_preview(describe_rules(active_perm_req_.remember));
+    for (char& c : rule) {
+        if (c == '\n' || c == '\t') c = ' ';
+    }
+    struct Opt { std::string text; const char* key; Rgb col; };
     const Opt opts[4] = {
-        {"1. Yes, allow once",                  "[y]",       theme_.success},
-        {"2. Yes, allow for this session",      "[s]",       theme_.accent},
-        {"3. Yes, always allow",                "[a]",       theme_.warning},
-        {"4. No, tell Proteus what to do",      "[n / Esc]", theme_.error},
+        {"1. Yes, allow once",                                 "[y]",       theme_.success},
+        {"2. Yes, for this session: " + rule,                  "[s]",       theme_.accent},
+        {"3. Yes, always in this project: " + rule,            "[a]",       theme_.warning},
+        {"4. No, tell Proteus what to do",                     "[n / Esc]", theme_.error},
     };
     for (int i = 0; i < 4 && y < y_end; ++i, ++y) {
         bool sel = (i == perm_selected_);
@@ -5637,7 +5733,9 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
                 ic_col = theme_.success;
             }
             buf.put_text(x + 2, y, 2, ic, make_style(ic_col, rbg, kAttrBold | rev));
-            int label_cap = std::min(34, std::max(12, w / 2));
+            int label_cap = picker_kind_ == PickerKind::Permissions
+                                ? std::max(12, w - 36)
+                                : std::min(34, std::max(12, w / 2));
             int lw = buf.put_text(x + 4, y, label_cap, truncate_display(opt.label, label_cap),
                                   make_style(sel ? theme_.accent : theme_.fg, rbg,
                                              (sel ? kAttrBold : kAttrNone) | rev));

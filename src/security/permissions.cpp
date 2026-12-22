@@ -1,7 +1,9 @@
 #include "security/permissions.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/utf8.hpp"
 #include "security/path_policy.hpp"
+#include "security/shell_scan.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -260,6 +262,12 @@ static std::vector<std::string> names_of_file(const PermissionRequest& req,
     return names;
 }
 
+static const char* why_not_remembered(const PermissionRequest& req) {
+    if (req.tool_name == "shell") return "it runs outside the workspace";
+    if (req.file.resolved) return "it goes through a link that can't be followed";
+    return "there is no address to remember";
+}
+
 static bool path_matches(const std::string& pattern, const std::string& path) {
     std::string_view exact = std::string_view(pattern).starts_with("exact:")
                                  ? std::string_view(pattern).substr(6)
@@ -509,13 +517,155 @@ Status PermissionEngine::load_from_store() {
     auto res = store_->load_permission_rules();
     if (!res.ok()) return Status::Err(res.error->message);
 
+    std::string workspace;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        workspace = workspace_dir_;
+    }
+    std::string project = "project:" + project_key(workspace);
+
     std::lock_guard<std::mutex> lock(mu_);
+    project_ = std::move(project);
     for (const auto& r : *res.value) {
         auto eff = parse_permission_effect(r.effect);
         if (!eff.ok()) continue;
-        rules_.push_back(PermissionRule{*eff.value, r.tool_pattern, r.target_pattern, r.scope});
+        if (*eff.value != PermissionEffect::Allow) {
+            rules_.push_back(PermissionRule{*eff.value, r.tool_pattern, r.target_pattern, r.scope});
+            continue;
+        }
+        std::optional<ApprovalRule> rule = decode_rule(r.tool_pattern, r.target_pattern);
+        if (!rule) {
+            old_rules_.push_back(r);
+        } else if (r.scope == project_) {
+            rule->id = r.id;
+            approvals_.push_back(std::move(*rule));
+        }
     }
     return Status::Ok();
+}
+
+void PermissionEngine::save_rules(const std::vector<ApprovalRule>& rules, bool for_good) {
+    std::string project;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (project_.empty()) project_ = "project:" + project_key(workspace_dir_);
+        project = project_;
+    }
+    for (ApprovalRule rule : rules) {
+        rule.id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            bool known = false;
+            for (const auto& r : approvals_) known = known || (same_rule(r, rule) && (r.id != 0 || !for_good));
+            if (known) continue;
+        }
+        if (for_good && store_ && store_->is_open()) {
+            // A rule that would come back different, such as one with a path that isn't UTF-8, lasts
+            // for this session only.
+            const std::string stored = encode_rule_target(rule);
+            const std::optional<ApprovalRule> back = decode_rule(rule.tool, stored);
+            if (back && same_rule(*back, rule)) {
+                (void)store_->add_permission_rule(project, "allow", rule.tool, stored, &rule.id);
+            }
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        approvals_.push_back(std::move(rule));
+    }
+}
+
+std::vector<SavedRule> PermissionEngine::saved_rules() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<SavedRule> out;
+    for (const auto& r : approvals_) {
+        if (r.id != 0) out.push_back({std::to_string(r.id), SavedRule::State::Project, r.tool, describe_rule(r)});
+    }
+    int n = 0;
+    for (const auto& r : approvals_) {
+        if (r.id == 0) out.push_back({"s" + std::to_string(++n), SavedRule::State::Session, r.tool, describe_rule(r)});
+    }
+    for (const auto& r : old_rules_) {
+        out.push_back({std::to_string(r.id), SavedRule::State::Old, r.tool_pattern,
+                       r.target_pattern.empty() ? "anything" : r.target_pattern});
+    }
+    return out;
+}
+
+Result<int> PermissionEngine::remove_saved_rules(const std::string& which) {
+    using R = Result<int>;
+    int removed = 0;
+    for (const SavedRule& r : saved_rules()) {
+        const bool hit = which == "old"   ? r.state == SavedRule::State::Old
+                         : which == "all" ? r.state != SavedRule::State::Old
+                                          : r.id == which;
+        if (!hit) continue;
+        if (r.state != SavedRule::State::Session && store_ && store_->is_open()) {
+            Status st = store_->delete_permission_rule(std::atoll(r.id.c_str()));
+            if (!st.ok()) return R::Err(st.error->message);
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        auto same_id = [&](const auto& x) { return std::to_string(x.id) == r.id; };
+        if (r.state == SavedRule::State::Old) {
+            old_rules_.erase(std::remove_if(old_rules_.begin(), old_rules_.end(), same_id), old_rules_.end());
+        } else if (r.state == SavedRule::State::Project) {
+            approvals_.erase(std::remove_if(approvals_.begin(), approvals_.end(), same_id), approvals_.end());
+        } else {
+            // Session rules have no number of their own: find it by what it says.
+            for (auto it = approvals_.begin(); it != approvals_.end(); ++it) {
+                if (it->id == 0 && it->tool == r.tool && describe_rule(*it) == r.text) {
+                    approvals_.erase(it);
+                    break;
+                }
+            }
+        }
+        ++removed;
+        if (which != "old" && which != "all") break;
+    }
+    if (removed == 0 && which != "old" && which != "all") return R::Err("There is no saved approval " + which + ".");
+    return R::Ok(removed);
+}
+
+Result<std::string> PermissionEngine::permissions_command(std::string_view arg) {
+    using R = Result<std::string>;
+    std::string a = trim(arg);
+    if (a.starts_with("remove ") || a.starts_with("delete ") || a.starts_with("rm ")) {
+        auto res = remove_saved_rules(trim(std::string_view(a).substr(a.find(' '))));
+        if (!res.ok()) return R::Err(res.error->message);
+        return R::Ok("Removed " + std::to_string(*res.value) + (*res.value == 1 ? " approval." : " approvals."));
+    }
+    if (!a.empty() && a != "list") {
+        return R::Err("Usage: /permissions, /permissions remove <number>, /permissions remove old, "
+                      "/permissions remove all");
+    }
+    std::vector<SavedRule> rules = saved_rules();
+    std::string out;
+    auto section = [&](SavedRule::State state, const char* title) {
+        bool first = true;
+        for (const SavedRule& r : rules) {
+            if (r.state != state) continue;
+            if (first) out += std::string(out.empty() ? "" : "\n") + title + "\n";
+            first = false;
+            out += "  " + r.id + "  " + r.tool + ": " + sanitize_terminal_preview(r.text) + "\n";
+        }
+    };
+    section(SavedRule::State::Project, "Always allowed in this project:");
+    section(SavedRule::State::Session, "Allowed for this session:");
+    section(SavedRule::State::Old, "Old and inactive, saved by version 0.7.1 or earlier:");
+    if (out.empty()) return R::Ok("No saved approvals. Answering a question with \"always\" saves one.");
+    return R::Ok(out + "\nRemove one with /permissions remove <number>.");
+}
+
+std::string PermissionEngine::old_rules_notice() {
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        n = old_rules_.size();
+    }
+    if (n == 0 || !store_ || !store_->first_time("old-permission-rules")) return "";
+    return std::to_string(n) + (n == 1 ? " saved approval" : " saved approvals") +
+           " from version 0.7.1 or earlier no longer " + (n == 1 ? "applies" : "apply") +
+           ", because " + (n == 1 ? "it" : "they") +
+           " covered more than the question said. Proteus will ask again. /permissions lists " +
+           (n == 1 ? "it." : "them.");
 }
 
 void PermissionEngine::add_rule(PermissionRule rule) {
@@ -531,19 +681,17 @@ void PermissionEngine::add_readable_dir(const std::string& dir) {
     }
 }
 
-void PermissionEngine::add_session_allow(const std::string& tool_pattern,
-                                         const std::string& target_pattern) {
-    std::lock_guard<std::mutex> lock(mu_);
-    session_rules_.push_back(
-        PermissionRule{PermissionEffect::Allow, tool_pattern, target_pattern, "session"});
-}
-
 bool PermissionEngine::rule_matches(const PermissionRule& rule,
                                     const PermissionRequest& req) const {
     if (!rule.tool_pattern.empty() && !glob_match(rule.tool_pattern, req.tool_name)) {
         return false;
     }
     if (rule.target_pattern.empty()) return true;
+    if (req.tool_name == "shell" && rule.effect != PermissionEffect::Allow &&
+        !rule.target_pattern.starts_with("exact:") &&
+        shell_pattern_hits(rule.target_pattern, req.target, req.shell)) {
+        return true;
+    }
     if (req.file.resolved) {
         for (const std::string& name : perm_detail::names_of_file(req, workspace_dir_, rule.effect)) {
             if (perm_detail::path_matches(rule.target_pattern, name)) return true;
@@ -565,10 +713,70 @@ bool PermissionEngine::rule_matches(const PermissionRule& rule,
     return true;
 }
 
+// Fills in what the request leaves out: where it leads, and which shell runs it.
+PermissionRequest PermissionEngine::complete(const PermissionRequest& asked) const {
+    PermissionRequest req = asked;
+    std::string workspace;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        workspace = workspace_dir_;
+    }
+    resolve_file_request(req, workspace);
+    if (req.tool_name == "shell") {
+        if (req.shell.kind.empty()) req.shell.kind = default_shell_;
+        if (req.shell.workspace_dir.empty()) req.shell.workspace_dir = workspace;
+    }
+    return req;
+}
+
 bool PermissionEngine::only_reads(const PermissionRequest& req) const {
     ShellContext ctx = req.shell;
     if (ctx.kind.empty()) ctx.kind = default_shell_;
     return is_readonly_shell_command(req.target, ctx);
+}
+
+// Allow rules written as patterns. One without wildcards stands for that whole command. One with
+// wildcards has to match each part of a chain, unless the part only reads.
+bool PermissionEngine::shell_allowed(const std::vector<PermissionRule>& rules, const PermissionRequest& req,
+                                     bool skip_defaults) const {
+    std::vector<const PermissionRule*> patterns;
+    for (const auto& r : rules) {
+        if (r.effect != PermissionEffect::Allow || (skip_defaults && r.scope == "default")) continue;
+        if (!r.tool_pattern.empty() && !glob_match(r.tool_pattern, req.tool_name)) continue;
+        if (r.target_pattern.empty()) return true;
+        if (r.target_pattern.starts_with("exact:") ||
+            r.target_pattern.find_first_of("*?") == std::string::npos) {
+            if (rule_matches(r, req)) return true;
+        } else {
+            patterns.push_back(&r);
+        }
+    }
+    if (patterns.empty()) return false;
+    auto covered = [&](const std::string& part) {
+        for (const PermissionRule* r : patterns) {
+            if (glob_match(r->target_pattern, part) || glob_match(r->target_pattern, normalize_slashes(part))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool used = false;
+    ShellSteps chain = shell_command_steps(req.target, req.shell);
+    if (chain.understood) {
+        for (const ShellStep& step : chain.steps) {
+            const bool match = covered(step.source);
+            if (!match && !step.readonly) return false;
+            used = used || match;
+        }
+        return used;
+    }
+    // Variables, redirections to files and the like: every part has to match.
+    if (!splits_plainly(req.target, req.shell)) return false;
+    for (const ScannedCommand& part : scan_shell_commands(req.target, req.shell)) {
+        if (!covered(part.source)) return false;
+        used = true;
+    }
+    return used;
 }
 
 PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const {
@@ -580,15 +788,10 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
                                                       bool* explicit_ask_out) const {
     if (locked_ask_out) *locked_ask_out = false;
     if (explicit_ask_out) *explicit_ask_out = false;
-    std::unique_lock<std::mutex> lock(mu_);
-    PermissionRequest req = asked;
+    const PermissionRequest req = complete(asked);
     const bool file_tool = perm_detail::is_file_tool(req.tool_name);
-    if (file_tool && !req.file.resolved) {
-        std::string workspace = workspace_dir_;
-        lock.unlock();  // following links can take a while
-        resolve_file_request(req, workspace);
-        lock.lock();
-    }
+    const bool shell = req.tool_name == "shell";
+    std::lock_guard<std::mutex> lock(mu_);
 
     // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
     for (const auto& r : locked_rules_) {
@@ -628,25 +831,22 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     }
 
     // 1c. Locked Allow rules grant access without prompting.
-    for (const auto& r : locked_rules_) {
-        if (r.effect == PermissionEffect::Allow && rule_matches(r, req)) {
-            return PermissionEffect::Allow;
+    if (shell) {
+        if (shell_allowed(locked_rules_, req, false)) return PermissionEffect::Allow;
+    } else {
+        for (const auto& r : locked_rules_) {
+            if (r.effect == PermissionEffect::Allow && rule_matches(r, req)) {
+                return PermissionEffect::Allow;
+            }
         }
     }
 
     // 2. Explicit Ask overrides general defaults (e.g. sensitive paths like .env / .ssh)
     //    unless a user/session/config Allow rule explicitly approved this exact tool/target.
-    bool has_explicit_allow = false;
-    for (const auto& r : session_rules_) {
-        if (r.effect == PermissionEffect::Allow && rule_matches(r, req)) {
-            has_explicit_allow = true;
-            break;
-        }
-    }
-    if (!has_explicit_allow) {
+    bool has_explicit_allow = rules_cover(approvals_, req) || (shell && shell_allowed(rules_, req, true));
+    if (!shell && !has_explicit_allow) {
         for (const auto& r : rules_) {
-            if (r.effect == PermissionEffect::Allow && r.scope != "default" &&
-                rule_matches(r, req)) {
+            if (r.effect == PermissionEffect::Allow && r.scope != "default" && rule_matches(r, req)) {
                 has_explicit_allow = true;
                 break;
             }
@@ -667,6 +867,9 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
         }
     }
 
+    if (shell) {
+        return shell_allowed(rules_, req, false) ? PermissionEffect::Allow : PermissionEffect::Ask;
+    }
     for (const auto& r : rules_) {
         if (r.effect == PermissionEffect::Allow && rule_matches(r, req)) {
             return PermissionEffect::Allow;
@@ -694,13 +897,26 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
     if (!req.target.empty()) {
         std::fprintf(stderr, "  Target: %s\n", sanitize_terminal_preview(req.target).c_str());
     }
-    if (!req.details.empty()) {
-        std::string safe = sanitize_terminal_preview(req.details);
-        size_t lim = safe.size() < 400 ? safe.size() : 400;
-        std::fprintf(stderr, "  Preview:\n%.*s%s\n", static_cast<int>(lim), safe.data(),
-                     safe.size() > lim ? "\n  ..." : "");
+    if (!req.details.empty() && req.details != req.target) {
+        const std::string safe = sanitize_terminal_preview(req.details);
+        const std::string_view shown = utf8_prefix(safe, 4000);
+        std::fprintf(stderr, "  Preview:\n%.*s\n", static_cast<int>(shown.size()), shown.data());
+        if (shown.size() < safe.size()) {
+            const auto from = safe.begin() + static_cast<std::ptrdiff_t>(shown.size());
+            const long long hidden = std::count(from, safe.end(), '\n') + 1;
+            std::fprintf(stderr, "  ... %lld more line%s\n", hidden, hidden == 1 ? "" : "s");
+        }
     }
-    std::fprintf(stderr, "  Allow? [y]es once / [s]ession / [a]lways / [n]o: ");
+    if (req.remember.empty()) {
+        if (!req.cannot_remember.empty()) {
+            std::fprintf(stderr, "  Only this once: %s.\n", req.cannot_remember.c_str());
+        }
+        std::fprintf(stderr, "  Allow? [y]es / [n]o: ");
+    } else {
+        std::fprintf(stderr, "  Session and always cover: %s\n",
+                     sanitize_terminal_preview(describe_rules(req.remember)).c_str());
+        std::fprintf(stderr, "  Allow? [y]es once / for this [s]ession / [a]lways in this project / [n]o: ");
+    }
     std::fflush(stderr);
 
     FILE* in = std::fopen("/dev/tty", "r");
@@ -736,7 +952,8 @@ ApprovalResult PermissionEngine::prompt_for_ask(const PermissionRequest& req) co
     return cb(req);
 }
 
-PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
+PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
+    PermissionRequest req = complete(asked);
     bool is_locked_ask = false;
     PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
     if (eff == PermissionEffect::Deny) {
@@ -800,35 +1017,28 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
         }
     }
 
+    if (is_locked_ask) {
+        req.cannot_remember = "the policy asks every time";
+    } else {
+        req.remember = rules_for_request(req);
+        if (req.remember.empty()) req.cannot_remember = perm_detail::why_not_remembered(req);
+    }
+
     AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
     ApprovalResult ans = cb(req);
-
-    // Derive a sensible target pattern for session/always approvals.
-    // Bind tool:promote, promoted:<name>, and watch:auto_turn strictly to req.target (which embeds
-    // scope/path/kind and content/prompt hash) so approving one never blanket-approves others.
-    std::string target_pat;
-    if (req.tool_name == "shell") {
-        std::string cmd = trim(req.target);
-        size_t sp = cmd.find(' ');
-        target_pat = (sp == std::string::npos) ? cmd : cmd.substr(0, sp) + "*";
-    } else if (req.tool_name == "verify_script") {
-        target_pat = "exact:" + normalize_slashes(req.target);
-    } else if (req.tool_name == "tool:promote" || req.tool_name.starts_with("promoted:") ||
-               req.tool_name == "watch:auto_turn") {
-        target_pat = req.target;
+    if (req.remember.empty() &&
+        (ans.choice == UserApproval::AllowSession || ans.choice == UserApproval::AllowAlways)) {
+        ans.choice = UserApproval::AllowOnce;
     }
 
     switch (ans.choice) {
         case UserApproval::AllowOnce:
             return PermissionDecision{true, "allow_once", ""};
         case UserApproval::AllowSession:
-            add_session_allow(req.tool_name, target_pat);
+            save_rules(req.remember, /*for_good=*/false);
             return PermissionDecision{true, "allow_session", ""};
         case UserApproval::AllowAlways:
-            add_rule(PermissionRule{PermissionEffect::Allow, req.tool_name, target_pat, "global"});
-            if (store_ && store_->is_open()) {
-                (void)store_->add_permission_rule("global", "allow", req.tool_name, target_pat);
-            }
+            save_rules(req.remember, /*for_good=*/true);
             return PermissionDecision{true, "allow_always", ""};
         case UserApproval::Deny:
             return PermissionDecision{false, "deny",

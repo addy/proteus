@@ -251,6 +251,11 @@ CREATE TABLE IF NOT EXISTS permission_rules (
     target_pattern TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS told_once (
+    key TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+);
 )SQL";
 
 }  // namespace
@@ -800,7 +805,8 @@ Result<int> Store::delete_oauth_token(const std::string& server_id) {
 Status Store::add_permission_rule(const std::string& scope,
                                   const std::string& effect,
                                   const std::string& tool_pattern,
-                                  const std::string& target_pattern) {
+                                  const std::string& target_pattern,
+                                  int64_t* id_out) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Status::Err("Store not open");
 
@@ -817,7 +823,34 @@ Status Store::add_permission_rule(const std::string& scope,
     sqlite3_bind_text(sg.stmt, 4, target_pattern.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(sg.stmt, 5, unix_now_sec());
     if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    if (id_out) *id_out = sqlite3_last_insert_rowid(db_);
     return Status::Ok();
+}
+
+Status Store::delete_permission_rule(int64_t id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+    StmtGuard sg;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM permission_rules WHERE id = ?", -1, &sg.stmt, nullptr) !=
+        SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_int64(sg.stmt, 1, id);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+bool Store::first_time(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return false;
+    StmtGuard sg;
+    if (sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO told_once(key, created_at) VALUES(?, ?)", -1,
+                           &sg.stmt, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(sg.stmt, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 2, unix_now_sec());
+    return sqlite3_step(sg.stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
 }
 
 Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {

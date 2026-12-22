@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
+#include "security/shell_scan.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1829,9 +1830,15 @@ static bool part_is_readonly(const ShellPart& part, Check& c) {
     return p != nullptr && run_program(*p, w, 1, c);
 }
 
+// Whether what comes after this part may run in another folder.
 static bool is_cd(const ShellPart& part, const Check& c) {
-    std::string name = c.ps ? to_lower(part.words[0].text) : part.words[0].text;
-    return name == "cd" || (c.ps && listed("set-location sl chdir", name));
+    std::vector<std::string> words;
+    for (const ShellWord& w : part.words) words.push_back(w.text);
+    words = without_wrappers(std::move(words));  // builtin cd, X=1 cd
+    if (words.empty()) return false;
+    const std::string name = c.ctx.windows || c.ps ? to_lower(words[0]) : words[0];
+    if (listed("cd chdir pushd popd eval", name)) return true;
+    return c.ps && listed("set-location sl push-location pop-location invoke-expression iex cd.. cd\\ cd~", name);
 }
 
 // Judges each part in order, keeping track of the folder that `cd` leads to.
@@ -1862,6 +1869,23 @@ static void walk_parts(const ShellScript& script, Check& c, Visit visit) {
     }
 }
 
+// One spelling for a word that can be typed in several ways. Live wildcards and quoted ones differ.
+static std::string one_spelling(const ShellWord& w, bool first, bool ps) {
+    if (!w.quoted) return w.text;
+    bool plain = !w.text.empty();
+    for (char ch : w.text) {
+        plain = plain && (is_alnum(ch) || in("_./:@%+-", ch) || (ch == '=' && !first) ||
+                          (ch == '\\' && ps));
+    }
+    if (plain) return w.text;
+    std::string out = "'";
+    for (char ch : w.text) {
+        if (ch == '\'') out += ps ? "''" : "'\\''";
+        else out.push_back(ch);
+    }
+    return out + "'";
+}
+
 static Check make_check(const ShellContext& ctx) {
     Check c{ctx, dialect_of(ctx).syntax == Syntax::PowerShell, "", true, false};
     std::string ws = normalize_slashes(ctx.workspace_dir);
@@ -1875,7 +1899,13 @@ static Check make_check(const ShellContext& ctx) {
 
 // --- Which repository git would use ---
 
-static std::string first_line(const std::string& path) {
+static std::string relative_to(const std::string& base, const std::string& p) {
+    return is_absolute(p) ? p : join_path(base, p);
+}
+
+}  // namespace shcmd
+
+std::string read_first_line(const std::string& path) {
     char buf[4096]{};
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
         if (!std::fgets(buf, sizeof(buf), f)) buf[0] = '\0';
@@ -1884,43 +1914,38 @@ static std::string first_line(const std::string& path) {
     return trim(buf);
 }
 
-static std::string relative_to(const std::string& base, const std::string& p) {
-    return is_absolute(p) ? p : join_path(base, p);
-}
-
-static std::string git_dir_of(const std::string& start) {
+GitPlace find_git(const std::string& start) {
+    using namespace shcmd;
     std::string dir = real_path_or(start);
     for (int depth = 0; depth < 128 && !dir.empty(); ++depth) {
         std::string dot = join_path(dir, ".git");
-        if (has_mode(dot, S_IFDIR)) return real_path_or(dot);
+        if (has_mode(dot, S_IFDIR)) return {dir, real_path_or(dot)};
         if (has_mode(dot, S_IFREG)) {
-            std::string line = first_line(dot);
-            if (!line.starts_with("gitdir:")) return "";
-            return real_path_or(relative_to(dir, trim(line.substr(7))));
+            std::string line = read_first_line(dot);
+            if (!line.starts_with("gitdir:")) return {dir, ""};
+            return {dir, real_path_or(relative_to(dir, trim(line.substr(7))))};
         }
         // A folder laid out like the inside of .git is a repository too. It may keep its objects
         // somewhere else.
         if (has_mode(join_path(dir, "HEAD"), S_IFREG) &&
             (has_mode(join_path(dir, "commondir"), S_IFREG) ||
              (has_mode(join_path(dir, "objects"), S_IFDIR) && has_mode(join_path(dir, "refs"), S_IFDIR)))) {
-            return dir;
+            return {dir, dir};
         }
         size_t slash = dir.find_last_of('/');
         if (slash == std::string::npos || dir == "/") break;
         dir.resize(slash == 0 ? 1 : slash);
     }
-    return "";
+    return {};
 }
 
-}  // namespace shcmd
-
 bool same_git_repository(const std::string& workspace_dir, const std::string& dir) {
-    std::string ours = shcmd::git_dir_of(workspace_dir);
-    std::string theirs = shcmd::git_dir_of(dir);
+    std::string ours = find_git(workspace_dir).git_dir;
+    std::string theirs = find_git(dir).git_dir;
     if (ours == theirs) return true;
     if (ours.empty() || theirs.empty()) return false;
     // Linked worktrees and submodules live inside the main repository's .git.
-    if (std::string common = shcmd::first_line(join_path(ours, "commondir")); !common.empty()) {
+    if (std::string common = read_first_line(join_path(ours, "commondir")); !common.empty()) {
         ours = shcmd::real_path_or(shcmd::relative_to(ours, common));
     }
     return theirs == ours || theirs.starts_with(ours + "/");
@@ -1959,6 +1984,49 @@ bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx) {
         return all;
     });
     return all;
+}
+
+ShellSteps shell_command_steps(std::string_view cmd, const ShellContext& ctx) {
+    ShellSteps out;
+    ShellScript script = parse_shell_command(cmd, ctx);
+    if (!script.understood) return out;
+    shcmd::Check c = shcmd::make_check(ctx);
+    const std::string ws = ctx.workspace_dir.empty() ? "" : real_path(ctx.workspace_dir).path;
+    out.understood = true;
+    shcmd::walk_parts(script, c, [&](const ShellPart& part, const shcmd::Check& at, bool readonly, bool cd) {
+        ShellStep step;
+        step.source = part.source;
+        step.readonly = readonly;
+        step.changes_folder = cd;
+        for (const ShellWord& w : part.words) {
+            // A list of quoted words has no single spelling.
+            if (w.quoted && !w.list.empty()) out.understood = false;
+            step.words.push_back(shcmd::one_spelling(w, step.words.empty(), at.ps));
+        }
+        if (!at.moved) {
+            step.at_home = step.in_project = true;
+        } else if (at.cwd_known && !ws.empty()) {
+            std::string cwd = real_path(at.cwd).path;
+            step.at_home = same_path(ws, cwd);
+            step.in_project = path_within(ws, cwd);
+            // A folder in the project may hold a repository with settings of its own.
+            const std::string name = to_lower(part.words[0].text);
+            if (name == "git" || name == "git.exe") {
+                step.in_project = step.in_project && same_git_repository(ws, cwd);
+            }
+        }
+        out.steps.push_back(std::move(step));
+        return true;
+    });
+    return out;
+}
+
+std::string shell_syntax_name(const ShellContext& ctx) {
+    switch (shcmd::dialect_of(ctx).syntax) {
+        case shcmd::Syntax::Posix: return "posix";
+        case shcmd::Syntax::PowerShell: return "powershell";
+        default: return ctx.kind;
+    }
 }
 
 }  // namespace proteus

@@ -225,6 +225,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/provider [name]` | Switch LLM provider, also to one from `config.json` |
 | `/effort [level]` | Set reasoning effort (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has |
 | `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
+| `/permissions [remove <number>\|old\|all]` | List saved approvals and remove them |
 | `/paste` | Paste an image (or text) from the OS clipboard |
 | `/image <path\|clear>` | Attach a local image file (PNG/JPEG/WebP/GIF) or clear pending attachments |
 | `/tasks` *(alias `/bg`)* | Inspect background agents, shells & watchers |
