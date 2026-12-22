@@ -1155,6 +1155,38 @@ OAuthAccess McpClient::login_for_request(const std::string& refused, const std::
     return oauth_ && !own_header ? oauth_->access(cfg_.oauth_server(), refused, should_cancel) : OAuthAccess{};
 }
 
+// Whether a server that answers with 400 doesn't know the session any more. The specification has 404 for that, but some
+// say "Bad Request: No valid session ID provided". A call is sent again then, so nothing else counts: servers can have
+// sessions of their own, and may have carried out the call.
+static bool mcpc_knows_no_session(const std::string& body, int64_t call) {
+    std::string said = body;
+    if (yyjson_doc* doc = yyjson_read(body.data(), body.size(), 0)) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        yyjson_val* id = yyjson_obj_get(root, "id");
+        const bool answers_the_call = yyjson_is_int(id) && yyjson_get_sint(id) == call;
+        for (std::string text : {j_str(root, "message"), j_str(root, "error"), j_str(yyjson_obj_get(root, "error"), "message")}) {
+            if (!text.empty()) said = std::move(text);
+        }
+        yyjson_doc_free(doc);
+        if (answers_the_call) return false;
+    }
+    said = to_lower(trim(said));
+    for (const std::string_view start : {"error: ", "bad request: "}) {
+        if (said.starts_with(start)) said.erase(0, start.size());
+    }
+    if (said.ends_with('.')) said.pop_back();
+    const auto is_one_of = [&](std::initializer_list<const char*> texts) {
+        return std::any_of(texts.begin(), texts.end(), [&](const char* text) { return said == text; });
+    };
+    const auto starts_with_one_of = [&](std::initializer_list<const char*> texts) {
+        return std::any_of(texts.begin(), texts.end(), [&](const char* text) { return said.starts_with(text); });
+    };
+    return said.find("mcp-session-id") != std::string::npos ||
+           starts_with_one_of({"no valid session id", "invalid session id", "invalid or missing session id", "missing or invalid session id",
+                               "invalid or expired session id", "unknown session id", "session id not found"}) ||
+           is_one_of({"session not found", "session expired", "invalid session", "unknown session", "server not initialized"});
+}
+
 Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
                                                  const CallPtr& call,
                                                  const std::function<bool()>& should_cancel,
@@ -1253,11 +1285,8 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         }
         if (!meta_res.ok()) return Answer::Err(meta_res.error->message, sent ? kMcpcServerEnded : -1);
         if (status_out < 200 || status_out >= 300) {
-            // For a session that the server doesn't know, the specification asks for 404. Some servers
-            // answer with 400 and "No valid session ID provided".
             const bool forgotten =
-                in_session && (status_out == 404 ||
-                               (status_out == 400 && to_lower(raw_body).find("session") != std::string::npos));
+                in_session && (status_out == 404 || (status_out == 400 && mcpc_knows_no_session(raw_body, call ? call->id : 0)));
             return Answer::Err("MCP HTTP " + std::to_string(status_out) + ": " + mcp_line(raw_body, kMcpcMostErrorLine),
                                forgotten ? kMcpcNotReceived : status_out);
         }
