@@ -667,7 +667,8 @@ private:
     static constexpr uint64_t kMaxSaved = 1 << 30;
 
     void save(std::string_view text) {
-        if (!file_ || saved_ + text.size() > kMaxSaved) return;
+        text = text.substr(0, kMaxSaved - saved_);
+        if (!file_ || text.empty()) return;
         saved_ += text.size();
         if (std::fwrite(text.data(), 1, text.size(), file_) != text.size()) broken_ = true;
     }
