@@ -126,6 +126,7 @@ proteus/
 │   ├── js/
 │   │   ├── ts_stripper.cpp/hpp # Finds the types in TypeScript as TypeScript's parser does, and removes them
 │   │   ├── script_engine.cpp/hpp # Runs JS/TS for Code Mode, plugins, promoted tools and verify.ts
+│   │   ├── web_api.cpp/hpp     # URL, TextEncoder, TextDecoder and structuredClone for scripts
 │   │   ├── promoted_tools.cpp/hpp # Persistent TS/JS micro-tool registry, validation & overlay loader
 │   │   ├── script_clock.hpp    # How long a script may take, without the time that it only waits for MCP servers
 │   │   ├── tool_search.cpp/hpp # Finds tools and shows their schemas as TypeScript

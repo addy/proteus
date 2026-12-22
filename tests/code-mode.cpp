@@ -10,8 +10,10 @@
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 
+#include <chrono>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -329,4 +331,130 @@ TEST(plugins_promoted_tools_and_verify_scripts_can_be_typescript) {
     write_file_str(script, bad);
     const auto refused = agent->run_verify_pipeline({"a.txt"}, "", 1, 1, {}, script);
     CHECK_CASE(refused.script_error && has(refused.summary, "`enum E` isn't supported"), "verify.ts with an enum: " + refused.summary);
+}
+
+// --- What a script can use besides JavaScript itself ---
+
+TEST(scripts_have_timers) {
+    const Snippet snippets[] = {
+        {"const seen = [];\nsetTimeout(() => seen.push('late'), 30);\nsetTimeout((a, b) => seen.push(a + b), 1, 'so', 'on');\n"
+         "await new Promise((resolve) => setTimeout(resolve, 60));\nreturn seen.join();", "soon,late"},
+        {"const seen = [];\nfor (const n of [1, 2, 3]) setTimeout(() => { seen.push(n); Promise.resolve().then(() => seen.push('after ' + n)); });\n"
+         "await new Promise((resolve) => setTimeout(resolve, 20));\nreturn seen.join();", "1,after 1,2,after 2,3,after 3"},
+        {"let n = 0;\nawait new Promise((resolve) => {\n  const id = setInterval(() => { if (++n === 3) { clearInterval(id); resolve(); } }, 1);\n});\n"
+         "clearTimeout(setTimeout(() => (n = 100), 1));\nclearTimeout(undefined);\nawait new Promise((resolve) => setTimeout(resolve, 20));\nreturn n;", "3"},
+        {"const slow = new Promise(() => {});\nconst limit = new Promise((_, reject) => setTimeout(() => reject(new Error('too slow')), 5));\n"
+         "return await Promise.race([slow, limit]).catch((e) => e.message);", "too slow"},
+        // A timer that is still open when the script returns doesn't run.
+        {"setTimeout(() => console.log('late'), 1);\nsetInterval(() => console.log('again'), 1);\nreturn 'done';", "done"},
+        {"try { setTimeout('code', 1); } catch (e) { return e.message; }", "setTimeout needs a function"},
+    };
+    for (const Snippet& s : snippets) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(!res.is_error && res.output == s.result, std::string(s.code) + " -> " + res.output);
+    }
+
+    const auto broken = run_alone("setTimeout(() => { throw new Error('in the timer'); }, 1);\nawait new Promise((resolve) => setTimeout(resolve, 50));\nreturn 'fine';");
+    CHECK_CASE(broken.is_error && broken.output.starts_with("Error: Error: in the timer"), "an error in a timer: " + broken.output);
+
+    // Waiting takes from the time of the script.
+    proteus::CodeModeOptions options;
+    options.timeout_ms = 200;
+    const int64_t start = proteus::unix_now_ms();
+    const auto stopped = proteus::CodeModeEngine(nullptr, nullptr, nullptr)
+                             .execute("console.log('waiting');\nawait new Promise((resolve) => setTimeout(resolve, 60000));", "s", "c", options);
+    CHECK_CASE(stopped.timed_out && stopped.output == "waiting\n\nError: Code Mode timed out after 200 ms", "a long wait: " + stopped.output);
+    EXPECT_TRUE(proteus::unix_now_ms() - start < 10000);
+}
+
+TEST(timers_run_while_a_tool_does) {
+    proteus::CodeModeEngine engine(nullptr, nullptr, [](const std::string&, const std::string&, const std::string&, const std::function<bool()>&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        return proteus::ToolExecutionResult{"ok", false, "", ""};
+    });
+    const auto both = engine.execute("const order = [];\nconst wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n"
+                                     "await Promise.all([tools.slow().then(() => order.push('tool')), wait(20).then(() => order.push('timer'))]);\n"
+                                     "return order.join();", "s", "c");
+    CHECK_CASE(both.output == "timer,tool", both.output);
+    // The script has returned. It still waits for the tool, but not for the timer.
+    const auto returned = engine.execute("tools.slow().then(() => console.log('the tool is done'));\nsetTimeout(() => console.log('late'), 20);\nreturn 1;", "s", "c");
+    CHECK_CASE(returned.output == "the tool is done\n\nResult:\n1", returned.output);
+}
+
+TEST(scripts_have_what_browsers_and_node_have) {
+    const Snippet snippets[] = {
+        // console
+        {"console.debug('a', { b: 1 });", "a {\"b\":1}\n"},
+        {"console.table([{ a: 1, b: 'x|y' }, { a: { c: 2 } }]);", "| (index) | a | b |\n| --- | --- | --- |\n| 0 | 1 | x\\|y |\n| 1 | {\"c\":2} |  |\n"},
+        {"console.table({ x: { n: 1, m: 2 }, y: 'other' }, ['n']);", "| (index) | n | Values |\n| --- | --- | --- |\n| x | 1 |  |\n| y |  | other |\n"},
+        {"console.table(new Map([['k', [7, 8]]]));\nconsole.table('text');", "| (index) | 0 | 1 |\n| --- | --- | --- |\n| k | 7 | 8 |\ntext\n"},
+        // What the docs say is there, and what isn't
+        {"return ['atob', 'btoa', 'performance', 'queueMicrotask', 'URLSearchParams'].every((name) => name in globalThis) &&\n"
+         "  !['fetch', 'process', 'Buffer', 'Intl'].some((name) => name in globalThis) && performance.now() >= 0;", "true"},
+        // structuredClone
+        {"const a = { list: [1, { b: 2 }], when: new Date(5), map: new Map([['k', new Set([1])]]), bytes: new Uint8Array([1, 2]), re: /x/gi };\na.self = a;\n"
+         "const c = structuredClone(a);\nc.list[1].b = 3;\nreturn [a.list[1].b, c.list[1].b, c.when.getTime(), c.map.get('k').has(1), c.bytes[1], String(c.re), c.self === c].join();",
+         "2,3,5,true,2,/x/gi,true"},
+        {"try { structuredClone({ f() {} }); } catch (e) { return e.name + ' ' + e.message; }", "DataCloneError structuredClone can't copy this value: unsupported object class"},
+        // TextEncoder and TextDecoder
+        {"return [...new TextEncoder().encode('a\xc3\xa9\xf0\x9f\x98\x80\\0')].join();", "97,195,169,240,159,152,128,0"},
+        {"return new TextEncoder().encode('a\xc3\xa9').length + new TextEncoder().encode().length;", "3"},
+        {"const bytes = Uint8Array.from(atob('Z3LDvMOfZSDwn5iA'), (c) => c.charCodeAt(0));\nreturn new TextDecoder().decode(bytes);", "gr\xc3\xbc\xc3\x9f" "e \xf0\x9f\x98\x80"},
+        {"const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 65, 0xff, 66]);\nreturn new TextDecoder('UTF-8').decode(bytes.buffer) + new TextDecoder().decode(bytes.subarray(3, 4));", "A\xef\xbf\xbd" "BA"},
+        {"try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([65, 0xc3])); } catch (e) { return String(e); }", "TypeError: The bytes aren't valid UTF-8"},
+        {"try { new TextDecoder('utf-16'); } catch (e) { return String(e); }", "RangeError: TextDecoder only knows UTF-8, not utf-16"},
+        // URL
+        {"const u = new URL('HTTPS://Me:p%40ss@Example.com:8443/a/./b/../c d?q=1&q=two+words&e=%C3%A9#top');\n"
+         "return [u.protocol, u.username, u.password, u.host, u.hostname, u.port, u.origin, u.pathname, u.search, u.hash, u.searchParams.getAll('q')].join(' ');",
+         "https: Me p%40ss example.com:8443 example.com 8443 https://example.com:8443 /a/c%20d ?q=1&q=two+words&e=%C3%A9 #top 1,two words"},
+        {"const u = new URL('https://api.example.com/search');\nu.searchParams.set('q', 'a b&c=d');\nu.searchParams.append('page', 2);\nu.hash = 'x y';\nreturn `${u}`;",
+         "https://api.example.com/search?q=a+b%26c%3Dd&page=2#x%20y"},
+        {"const u = new URL('https://a.org:80/x?y=1');\nu.protocol = 'http';\nu.pathname = 'p q';\nu.search = '';\nreturn u.href + ' ' + u.searchParams.size;", "http://a.org/p%20q 0"},
+        {"const at = (path) => new URL(path, 'https://a.org/docs/guide/start.html?v=1').href;\nreturn [at('next.html'), at('../img/a.png'), at('/root'), at('?v=2'), at('#top'), at('//b.org/x')].join(' ');",
+         "https://a.org/docs/guide/next.html https://a.org/docs/img/a.png https://a.org/root https://a.org/docs/guide/start.html?v=2 https://a.org/docs/guide/start.html?v=1#top https://b.org/x"},
+        {"return [new URL('file:///C:/My Docs/../../a.txt').pathname, new URL('mailto:me@a.org').pathname, new URL('postgres://db:5432/x').host, new URL('http://[::1]:80/').host].join(' ');",
+         "/C:/a.txt me@a.org db:5432 [::1]"},
+        {"return JSON.stringify({ u: new URL('https://a.org') }) + URL.canParse('nope') + URL.parse('nope');", "{\"u\":\"https://a.org/\"}falsenull"},
+        {"const why = [];\nfor (const text of ['nope', 'https://', 'http://a b/', 'http://a:99999/']) { try { new URL(text); } catch (e) { why.push(e.name); } }\nreturn why.join();",
+         "TypeError,TypeError,TypeError,TypeError"},
+        {"const p = new URLSearchParams({ b: 'x y', a: '1' });\np.append('b', 'z');\np.sort();\np.delete('a');\nreturn p + ' ' + [...p.keys()] + ' ' + p.has('b', 'z') + ' ' + p.get('none') + ' ' + JSON.stringify(Object.fromEntries(p));",
+         "b=x+y&b=z b,b true null {\"b\":\"z\"}"},
+        {"return [new URLSearchParams('?a=1&b=%26'), new URLSearchParams([['k', 'v']]), new URLSearchParams(new Map([['m', 'n']]))].join(' ');", "a=1&b=%26 k=v m=n"},
+    };
+    for (const Snippet& s : snippets) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(!res.is_error && res.output == s.result, std::string(s.code) + " -> " + res.output);
+    }
+}
+
+TEST(what_a_script_cannot_do_gets_a_hint) {
+    const std::string no_modules = "isn't supported, because modules can't be loaded here. In a script, use `tools`, such as `await tools.read({ path: 'a.txt' })`.";
+    const Snippet snippets[] = {
+        {"import fs from 'fs';\nreturn 1;", "Error: SyntaxError: line 1: `import` "},
+        {"const a: number = 1;\nimport { b, type C } from './b'\nreturn a;", "Error: SyntaxError: line 2: `import` "},
+        {"import * as path from \"node:path\";", "Error: SyntaxError: line 1: `import` "},
+        {"import './setup';", "Error: SyntaxError: line 1: `import` "},
+        {"import fs = require('fs');", "Error: SyntaxError: line 1: `import` "},
+        {"const fs = await import('fs');", "Error: ReferenceError: `import` "},
+        {"const { execSync } = require('child_process');", "Error: Error: `require` "},
+    };
+    for (const Snippet& s : snippets) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(res.is_error && res.output.starts_with(s.result + no_modules), std::string(s.code) + " -> " + res.output);
+    }
+    const std::string use_return = " isn't supported in a script. Use `return` to give back the result.";
+    const Snippet exports[] = {
+        {"export default async function main() { return 1; }", "Error: SyntaxError: line 1: `export default`"},
+        {"const a = 1;\nexport default a;", "Error: SyntaxError: line 2: `export default`"},
+        {"export const a = 1;\nreturn a;", "Error: SyntaxError: line 1: `export`"},
+        {"const a = 1;\nexport { a };", "Error: SyntaxError: line 2: `export`"},
+    };
+    for (const Snippet& s : exports) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(res.is_error && res.output.starts_with(s.result + use_return), std::string(s.code) + " -> " + res.output);
+    }
+    // Plugins can't load modules either.
+    AgentRig rig("proteus_no_modules", kNoServer);
+    const auto plugin = rig.hooks.load_js_plugin_source("p", "import fs from 'fs';\nexport default () => {};\n", "p.ts");
+    CHECK_CASE(!plugin.ok() && has(plugin.error->message, "line 1: `import` isn't supported"), "a plugin: " + (plugin.ok() ? "" : plugin.error->message));
 }
