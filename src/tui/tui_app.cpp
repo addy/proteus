@@ -460,14 +460,15 @@ void TuiApp::sync_from_session() {
                 items_.push_back(std::move(row));
             }
         } else if (msg.role == Role::Assistant) {
-            if (!msg.text.empty() || !msg.thinking.empty()) {
+            if (std::string text = reply_text(msg); !text.empty() || !msg.thinking.empty()) {
                 TranscriptItem it;
                 it.kind = TranscriptItem::Kind::Assistant;
-                it.text = msg.text;
+                it.text = std::move(text);
                 it.reasoning = msg.thinking;
                 items_.push_back(std::move(it));
             }
             for (const auto& tc : msg.tool_calls) {
+                if (tc.name == "update_steps") continue;  // the list of steps shows what it has done
                 TranscriptItem it;
                 it.kind = TranscriptItem::Kind::ToolCard;
                 it.tool_id = tc.id;
@@ -477,6 +478,7 @@ void TuiApp::sync_from_session() {
             }
         } else if (msg.role == Role::Tool) {
             for (const auto& tr : msg.tool_results) {
+                if (tr.tool_name == "update_steps") continue;
                 bool matched = false;
                 for (auto rit = items_.rbegin(); rit != items_.rend(); ++rit) {
                     if (rit->kind == TranscriptItem::Kind::ToolCard && rit->tool_id == tr.tool_call_id) {
@@ -1189,6 +1191,7 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
     asst.kind = TranscriptItem::Kind::Assistant;
     asst.running = true;
     items_.push_back(std::move(asst));
+    next_text_ = NextText::SameLine;
 
     worker_ = std::thread([this, p = std::move(prompt), imgs = std::move(images),
                            watcher = active_auto_turn_watcher_id_]() mutable {
@@ -1215,6 +1218,12 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             UiEvent ev;
             ev.kind = UiEvent::Kind::ReasoningDelta;
             ev.text.assign(d.data(), d.size());
+            push_ui_event(std::move(ev));
+        };
+        cbs.on_raw_event = [this](const StreamEvent& raw) {
+            if (raw.kind != StreamEventKind::ToolCallStart && raw.kind != StreamEventKind::Done) return;
+            UiEvent ev;
+            ev.kind = raw.kind == StreamEventKind::Done ? UiEvent::Kind::ReplyEnd : UiEvent::Kind::TextEnd;
             push_ui_event(std::move(ev));
         };
         cbs.on_tool_start = [this](const ToolCall& tc) {
@@ -1545,7 +1554,9 @@ void TuiApp::drain_ui_events() {
 
     auto ensure_streaming_assistant = [&]() -> TranscriptItem& {
         if (!items_.empty() && items_.back().kind == TranscriptItem::Kind::Assistant && items_.back().running) {
-            return items_.back();
+            TranscriptItem& last = items_.back();
+            if (next_text_ != NextText::Item || (last.text.empty() && last.reasoning.empty())) return last;
+            last.running = false;
         }
         TranscriptItem it;
         it.kind = TranscriptItem::Kind::Assistant;
@@ -1569,12 +1580,20 @@ void TuiApp::drain_ui_events() {
         switch (ev.kind) {
             case UiEvent::Kind::TextDelta: {
                 auto& a = ensure_streaming_assistant();
-                a.text += ev.text;
+                if (next_text_ != NextText::Paragraph) a.text += ev.text;
+                if (next_text_ != NextText::Paragraph || add_paragraph(a.text, ev.text)) next_text_ = NextText::SameLine;
                 transient_status_ = "Streaming…";
                 break;
             }
+            case UiEvent::Kind::TextEnd:
+                if (next_text_ == NextText::SameLine) next_text_ = NextText::Paragraph;
+                break;
+            case UiEvent::Kind::ReplyEnd:
+                next_text_ = NextText::Item;
+                break;
             case UiEvent::Kind::ReasoningDelta: {
                 auto& a = ensure_streaming_assistant();
+                next_text_ = a.text.empty() ? NextText::SameLine : NextText::Paragraph;
                 a.reasoning += ev.text;
                 transient_status_ = "Reasoning…";
                 steps_reasoning_tail_ += ev.text;

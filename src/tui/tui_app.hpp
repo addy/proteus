@@ -143,6 +143,7 @@ public:
     void notify_tool_start_for_test(const ToolCall& tc);
     void notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionResult& res);
     void notify_tool_output_for_test(const ToolCall& tc, const std::string& lines);
+    void handle_ui_events_for_test() { drain_ui_events(); }  // what a turn has reported so far
 
     void open_slash_palette();
     void open_session_switcher();
@@ -225,6 +226,8 @@ private:
         enum class Kind {
             TextDelta,
             ReasoningDelta,
+            TextEnd,   // something else comes in the same reply, such as a tool call
+            ReplyEnd,
             ToolStart,
             ToolOutput,
             ToolEnd,
@@ -427,6 +430,8 @@ private:
     std::string pause_reason_;     // why a request waits for its next try
     int64_t pause_until_ms_ = 0;   // 0: it doesn't
     bool pause_has_item_ = false;  // the pause has added an item to show itself in
+    // How the next text or thinking of the turn goes on: in the same line, after an empty one, or in an item of its own.
+    enum class NextText { SameLine, Paragraph, Item } next_text_ = NextText::SameLine;
     std::string initial_prompt_;
     bool initial_prompt_waiting_mcp_ = false;
     int64_t initial_prompt_wait_start_ms_ = 0;

@@ -143,6 +143,32 @@ std::string counted_reply(const std::string& delta, const char* reason, int prom
                     ",\"completion_tokens\":10}}\n\ndata: [DONE]\n\n");
 }
 
+// A reply in Claude's API. "(steps)" is a call of update_steps, "(thinks)" some thinking, and all else a text.
+std::string claude_reply(const std::vector<std::string>& blocks) {
+    const auto event = [](const std::string& json) { return "data: " + json + "\n\n"; };
+    std::string out = event(R"({"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}})");
+    const char* reason = "end_turn";
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const std::string number = std::to_string(i), at = R"(,"index":)" + number;
+        std::string start = R"({"type":"text","text":""})";
+        std::string words = R"({"type":"text_delta","text":)" + json_quote(blocks[i]) + "}";
+        if (blocks[i] == "(steps)") {
+            reason = "tool_use";
+            start = R"({"type":"tool_use","id":"toolu_)" + number + R"(","name":"update_steps","input":{}})";
+            words = R"({"type":"input_json_delta","partial_json":)" +
+                    json_quote(R"({"steps":[{"title":"Look around","status":"in_progress"}]})") + "}";
+        } else if (blocks[i] == "(thinks)") {
+            start = R"({"type":"thinking","thinking":"","signature":""})";
+            words = R"({"type":"thinking_delta","thinking":"Hm."})";
+        }
+        out += event(R"({"type":"content_block_start")" + at + R"(,"content_block":)" + start + "}") +
+               event(R"({"type":"content_block_delta")" + at + R"(,"delta":)" + words + "}") +
+               event(R"({"type":"content_block_stop")" + at + "}");
+    }
+    return sse_http(out + event(R"({"type":"message_delta","delta":{"stop_reason":")" + std::string(reason) +
+                                R"("},"usage":{"output_tokens":20}})") + event(R"({"type":"message_stop"})"));
+}
+
 ToolExecutionResult tool_result(std::string output, bool is_error = false) {
     ToolExecutionResult result;
     result.output = std::move(output);
@@ -718,4 +744,45 @@ TEST(the_status_bar_shows_how_close_the_next_compaction_is) {
     const auto done = agent->compact();
     EXPECT_TRUE(done.ok() && !done.value->summary_text.empty() && agent->message_count() == agent->messages().size());
     EXPECT_TRUE(before >= 60000 && agent->context_size() < 50000);
+}
+
+TEST(texts_with_something_between_them_stand_apart) {
+    // Citations split a text into blocks as well, but nothing is between those.
+    ScriptedServer server({claude_reply({"One, ", "two.", "(steps)", "Three."}), claude_reply({"Four.\n", "(thinks)", "\nFive."})});
+    AgentRig rig("proteus_texts", server.url());
+    rig.cfg.provider = ProviderKind::Anthropic;
+    rig.cfg.provider_name = "anthropic";
+    rig.cfg.model = "claude-opus-5-6";
+    auto agent = rig.agent();
+    TuiContext ctx;
+    ctx.agent = agent.get();
+    const std::string expected = " ● One, two.\n\n   Three.\n\n ● Hm. · summary\n\n ● Four.\n\n   Five.";
+    const auto shown = [](const TestScreen& s) {
+        const int first = s.row_with("One, "), last = s.row_with("Five.");
+        return first < 0 || last < first ? "" : selection(s.buf, first, last);
+    };
+    std::string id;
+    {
+        TestScreen s(ctx);
+        s.rows = 40;
+        s.press(typed("Go"));
+        s.press(KeyCode::Enter);
+        for (int i = 0; i < 1500 && shown(s) != expected; ++i) {  // until the last row has stopped moving
+            usleep(10000);
+            s.app.handle_ui_events_for_test();
+            s.draw();
+        }
+        CHECK_CASE(shown(s) == expected, shown(s));
+        id = agent->session_id();
+    }
+
+    // The same after a restart
+    agent.reset();
+    agent = rig.agent(id);
+    ctx.agent = agent.get();
+    TestScreen later(ctx);
+    later.rows = 40;
+    later.app.sync_from_session();
+    later.draw();
+    CHECK_CASE(shown(later) == expected, shown(later));
 }
