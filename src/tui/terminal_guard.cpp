@@ -126,12 +126,7 @@ void guard_install_handlers() {
     if (installed) return;
     installed = true;
 
-    static char stack[64 * 1024];  // for a crash because the normal one is full
-    stack_t own_stack{};
-    own_stack.ss_sp = stack;
-    own_stack.ss_size = sizeof(stack);
-    (void)sigaltstack(&own_stack, nullptr);
-
+    guard_this_thread();
     struct sigaction action {};
     (void)sigfillset(&action.sa_mask);
     action.sa_handler = guard_on_ending_signal;
@@ -153,6 +148,14 @@ void set_terminal_undo(std::string_view undo) {
     std::memcpy(g_guard_undo[next], undo.data(), size);
     g_guard_undo[next][size] = '\0';
     g_guard_undo_used.store(next);
+}
+
+void guard_this_thread() {
+    static char stack[64 * 1024];  // one for all threads, because the first crash is the last
+    stack_t own_stack{};
+    own_stack.ss_sp = stack;
+    own_stack.ss_size = sizeof(stack);
+    (void)sigaltstack(&own_stack, nullptr);
 }
 
 bool guard_terminal(std::string_view undo, void (*wake)()) {
