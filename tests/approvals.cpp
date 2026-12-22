@@ -1821,4 +1821,66 @@ TEST(approvals_delete_guard) {
     EXPECT_TRUE(proteus::shell_pattern_hits("rm -rf $PT_BUILD/*", "sudo rm -rf $PT_BUILD/x", shell_in("bash")));
 }
 
+// A code_exec row is grouped under "Explored" only if everything the script did was a read.
+TEST(approvals_explored_rows) {
+    std::string ws = make_temp_dir("proteus_explored");
+    write_file_str(ws + "/a.txt", "hello\n");
+    proteus::HttpClient http;
+    proteus::OverlayFS overlay("/zip", "", "");
+    proteus::PermissionEngine perms;
+    perms.load_defaults(ws);
+    perms.set_yolo(true);
+    proteus::ShellTaskManager shells;
+    proteus::AgentConfig cfg;
+    cfg.workspace_dir = ws;
+    cfg.shell = host_shell();
+    proteus::AgentLoop agent(cfg, &http, &overlay, nullptr, &perms, &shells, nullptr);
+    EXPECT_TRUE(agent.init_session("").ok());
+    auto only_read = [&](const std::string& code) {
+        return agent.dispatch_tool_governed("code_exec", "{\"code\":\"" + code + "\"}").only_read;
+    };
+    EXPECT_TRUE(only_read("return 42;"));
+    EXPECT_TRUE(only_read("await tools.read({path:'a.txt'}); return await tools.shell({command:'ls'});"));
+    EXPECT_TRUE(only_read("return await Promise.all([tools.glob({pattern:'*'}), tools.grep({pattern:'h'})]);"));
+    EXPECT_TRUE(!only_read("await tools.read({path:'a.txt'}); await tools.write({path:'b.txt', content:'x'});"));
+    EXPECT_TRUE(!only_read("await Promise.all([tools.read({path:'a.txt'}), tools.shell({command:'" +
+                           make_file("c.txt") + "'})]);"));
+    EXPECT_TRUE(!only_read("await tools.edit({path:'a.txt', target:'hello', replacement:'bye'});"));
+    EXPECT_TRUE(!only_read("try { await tools.nonexistent({}); } catch (e) {} return 1;"));
+    // A write that was refused still belongs in view.
+    perms.add_rule({proteus::PermissionEffect::Deny, "write", "", "test"});
+    EXPECT_TRUE(!only_read("try { await tools.write({path:'d.txt', content:'x'}); } catch (e) {} return 1;"));
+
+    using namespace proteus::tui;
+    TuiContext ctx;
+    ctx.overlay = &overlay;
+    ctx.permissions = &perms;
+    TuiApp app(ctx);
+    CellBuffer buf(110, 40);
+    app.add_user_item("Look around, then write.");
+    app.add_tool_item("r1", "read", R"({"path":"a.txt"})", {"hello", false, "", "allow"});
+    app.add_tool_item("c1", "code_exec", R"({"code":"return 1;"})", {"1", false, "", "allow", true});
+    app.add_tool_item("c2", "code_exec", R"JS({"code":"await tools.write({path:'made-by-script.txt'})"})JS",
+                      {"ok", false, "", "allow", false});
+    app.render_frame(buf, 110, 40);
+    EXPECT_TRUE(buffer_contains(buf, "Explored  1 read · 1 code_exec"));
+    EXPECT_TRUE(buffer_contains(buf, "made-by-script.txt"));
+
+    // The same through the events of a running turn.
+    TuiApp live(ctx);
+    live.add_user_item("Go.");
+    for (int i = 0; i < 2; ++i) {
+        proteus::ToolCall tc;
+        tc.id = "live" + std::to_string(i);
+        tc.name = "code_exec";
+        tc.args_json = i == 0 ? R"({"code":"return 'quiet';"})" : R"({"code":"return 'loud';"})";
+        live.notify_tool_start_for_test(tc);
+        live.notify_tool_end_for_test(tc, {"x", false, "", "allow", i == 0});
+        live.add_tool_item("r" + std::to_string(i), "read", R"({"path":"a.txt"})", {"hello", false, "", "allow"});
+    }
+    live.render_frame(buf, 110, 40);
+    EXPECT_TRUE(!buffer_contains(buf, "quiet"));
+    EXPECT_TRUE(buffer_contains(buf, "loud"));
+}
+
 }  // namespace

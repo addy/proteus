@@ -206,7 +206,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `↑` *(empty composer, queue active)* | Recall last queued message back into composer |
 | `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
 | `@` | Workspace `@file` autocomplete |
-| `Ctrl+O` or click tool / group row | 2-state expand/collapse of grouped exploration runs (`▸ Explored ...`), tool outputs, diffs, Code Mode scripts, and thoughts (clicking a group row toggles just that group) |
+| `Ctrl+O` or click tool / group row | 2-state expand/collapse of grouped exploration runs (`▸ Explored ...`), tool outputs, diffs, Code Mode scripts, and thoughts (clicking a group row toggles just that group). A `code_exec` is part of a group only if everything the script did was a read |
 | `Ctrl+B` | Toggle right context sidebar |
 | `Ctrl+T` or click task row | Expand / collapse below-the-prompt background task tray (`/tasks`) |
 | `Ctrl+G` | Toggle / expand above-the-prompt live step checklist (`/steps`) |

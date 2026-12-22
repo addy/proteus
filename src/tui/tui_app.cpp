@@ -562,6 +562,7 @@ void TuiApp::add_tool_item(std::string id, std::string name, std::string args, T
     it.diff_preview = std::move(res.diff_preview);
     it.decision_label = std::move(res.decision_label);
     it.is_error = res.is_error;
+    it.only_read = res.only_read;
     it.running = false;
     it.expanded = !it.diff_preview.empty() || it.is_error;
     items_.push_back(std::move(it));
@@ -1446,6 +1447,7 @@ void TuiApp::drain_ui_events() {
                     target->diff_preview = ev.tool_result.diff_preview;
                     target->decision_label = ev.tool_result.decision_label;
                     target->is_error = ev.tool_result.is_error;
+                    target->only_read = ev.tool_result.only_read;
                     if (!target->diff_preview.empty() || target->is_error) {
                         target->expanded = true;
                     }
@@ -5036,11 +5038,13 @@ bool is_exploration_item_kind(const TranscriptItem& it, const ShellContext& shel
     }
     if (it.kind == TranscriptItem::Kind::ToolCard) {
         if (it.tool_name == "read" || it.tool_name == "grep" || it.tool_name == "glob" ||
-            it.tool_name == "tool_search" || it.tool_name == "web_fetch" ||
-            it.tool_name == "code_exec") {
+            it.tool_name == "tool_search" || it.tool_name == "web_fetch") {
             return true;
         }
+        // A script can write files and call anything, so its row stays in view unless it only read.
+        if (it.tool_name == "code_exec") return it.only_read;
         if (it.tool_name == "shell") {
+            if (it.only_read) return true;
             std::string cmd;
             if (yyjson_doc* d = yyjson_read(it.tool_args.c_str(), it.tool_args.size(), 0)) {
                 yyjson_val* cv = yyjson_obj_get(yyjson_doc_get_root(d), "command");
