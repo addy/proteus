@@ -1285,6 +1285,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     }
 
     load_instructions();
+    measure_context();
 
     session_started_ = true;
     if (cfg_.subagent_depth == 0 && bg_tracker_) {
@@ -1556,6 +1557,7 @@ void AgentLoop::add_message(Message msg, int64_t tokens_in, int64_t tokens_out) 
     msg.context_tokens = compaction_size_with(msg, tokens_in, tokens_out);
     save_message(msg, tokens_in, tokens_out);
     messages_.push_back(std::move(msg));
+    measure_context();
 }
 
 // Saves a message. What couldn't be saved before comes first, so that the rows are in order.
@@ -1824,6 +1826,16 @@ int64_t AgentLoop::context_tokens() const {
     // It can't be much less than the estimate. Proteus 0.7 saved only a part of Claude's count.
     return std::max(messages_[i - 1].context_tokens + estimate_tokens(std::span(messages_).subspan(i), false),
                     estimate_messages_tokens(messages_));
+}
+
+void AgentLoop::measure_context() {
+    // Before the first message, the prompt and the tools aren't put together yet. That would only cost time.
+    context_size_.store(messages_.empty() ? 0 : context_tokens());
+}
+
+int64_t AgentLoop::context_limit() const {
+    const ModelFacts facts = model();
+    return cfg_.auto_compact_percent > 0 ? facts.room * cfg_.auto_compact_percent / 100 : facts.max_prompt;
 }
 
 // Adds a note for the model to the message that it gets next. The last message can still take it, unless that is a
@@ -3940,6 +3952,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
         for (const auto& s : plan) note += "\n- [" + std::string(step_status_name(s.status)) + "] " + s.title;
     }
     add_to_next_message(note);
+    measure_context();
     if (!unsaved_notice_.empty()) out.remark += (out.remark.empty() ? "" : " ") + std::exchange(unsaved_notice_, "");
     return Res::Ok(std::move(out));
 }
@@ -4501,6 +4514,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     m->context_tokens = std::max<int64_t>(1, m->context_tokens - fr.tokens_saved);
                     break;
                 }
+                measure_context();
             } else {
                 ++turns_since_last_fold_;
             }
@@ -4509,9 +4523,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (cfg_.auto_compact_percent > 0 && messages_.size() > 6 &&
             (!did_auto_compact || turns_since_auto_compact >= 4)) {
             const int64_t size = context_tokens();
-            if (size >= model.room * cfg_.auto_compact_percent / 100) {
-                const auto res = compact_and_tell("The conversation has reached " + compaction_count(size) + " of " +
-                                                      compaction_count(model.room) + " tokens.", false);
+            if (size >= context_limit()) {
+                const auto res = compact_and_tell("The conversation has reached " + compaction_count(size) + " tokens.", false);
                 if (cbs.should_cancel && cbs.should_cancel()) {
                     return Result<TurnSummary>::Err("Cancelled by user");
                 }
@@ -4704,6 +4717,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 next_note_ = trim(next_note_.substr(note.size()));
             }
             messages_.resize(*first);
+            measure_context();
             prefix_.unsaved = true;
             (void)save_what_is_missing();
             return Result<TurnSummary>::Err(

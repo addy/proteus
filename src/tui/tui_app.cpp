@@ -78,6 +78,16 @@ std::string format_tokens(int64_t n) {
     return buf;
 }
 
+// How long the conversation is, and the length at which it is compacted: "86k/200k".
+std::string context_meter(int64_t size, int64_t limit) {
+    const auto rounded = [](int64_t n) {
+        if (n < 999500) return std::to_string(std::max<int64_t>((n + 500) / 1000, 1)) + "k";
+        const int64_t tenths = (n + 50000) / 100000;
+        return std::to_string(tenths / 10) + (tenths % 10 > 0 ? "." + std::to_string(tenths % 10) : "") + "M";
+    };
+    return rounded(size) + "/" + rounded(limit);
+}
+
 int cache_hit_percent(int64_t cache_read, int64_t tokens_in) {
     if (cache_read <= 0 || tokens_in <= 0) return 0;
     double pct = (static_cast<double>(cache_read) * 100.0) / static_cast<double>(tokens_in);
@@ -5995,6 +6005,10 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
                                     "  tok: " + format_tokens(total_tokens_in_ + total_tokens_out_),
                      make_style(theme_.muted, theme_.panel_bg));
     }
+    if (const int64_t size = ctx_.agent ? ctx_.agent->context_size() : 0; size > 0 && y < y_end) {
+        buf.put_text(x, y++, w, "ctx: " + context_meter(size, ctx_.agent->context_limit()),
+                     make_style(theme_.muted, theme_.panel_bg));
+    }
     if (total_tokens_cache_read_ > 0 && total_tokens_in_ > 0 && y < y_end) {
         buf.put_text(x, y++, w,
                      "cache: " +
@@ -6978,37 +6992,51 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, make_style(theme_.fg, theme_.panel_bg));
     int x = r.x + 1;
 
-    // Right side (Agy / Claude Code footer style): provider/model · effort · tokens (or proteus version)
-    std::string right;
+    // Right side: provider/model · effort · context · tokens · tasks. If there is too little space for all of it, the
+    // parts with the highest rank go first.
+    struct Part {
+        int rank;
+        std::string text;
+        Rgb color;
+    };
+    std::vector<Part> right;
     if (ctx_.agent) {
-        right = ctx_.agent->config().provider_label() + "/" + ctx_.agent->config().model;
-        if (!ctx_.agent->config().reasoning_effort.empty()) {
-            right += " · " + ctx_.agent->config().reasoning_effort;
+        const AgentConfig& cfg = ctx_.agent->config();
+        right.push_back({1, cfg.provider_label() + "/" + cfg.model, theme_.muted});
+        if (!cfg.reasoning_effort.empty()) right.push_back({3, cfg.reasoning_effort, theme_.muted});
+        if (const int64_t size = ctx_.agent->context_size(); size > 0) {
+            const int64_t limit = ctx_.agent->context_limit();
+            right.push_back({0, "ctx " + context_meter(size, limit), size * 10 >= limit * 7 ? theme_.warning : theme_.muted});
         }
         if (total_tokens_in_ > 0 || total_tokens_out_ > 0) {
-            std::string tok = format_tokens(total_tokens_in_ + total_tokens_out_) + " tok";
+            right.push_back({4, format_tokens(total_tokens_in_ + total_tokens_out_) + " tok", theme_.muted});
             if (total_tokens_cache_read_ > 0 && total_tokens_in_ > 0) {
-                std::string tok_cache = tok + " (" +
-                    std::to_string(cache_hit_percent(total_tokens_cache_read_, total_tokens_in_)) +
-                    "% cache)";
-                if (r.w >= display_width(right + " · " + tok_cache) + 24) {
-                    tok = std::move(tok_cache);
-                }
+                right.push_back({5, std::to_string(cache_hit_percent(total_tokens_cache_read_, total_tokens_in_)) + "% cached",
+                                 theme_.muted});
             }
-            right += " · " + tok;
         }
     } else {
-        right = "proteus " + ctx_.version;
+        right.push_back({1, "proteus " + ctx_.version, theme_.muted});
     }
     if (BackgroundTracker* tr = tracker()) {
         size_t vis_n = tr->visible_count();
         size_t act_n = tr->active_count();
         if (vis_n > 0) {
             size_t shown_n = act_n > 0 ? act_n : vis_n;
-            right += " · " + std::to_string(shown_n) + " task(s) · /tasks";
+            right.push_back({2, std::to_string(shown_n) + " task(s) · /tasks", theme_.muted});
         }
     }
-    int rw = display_width(right);
+    const auto width = [&right] {
+        int w = 0;
+        for (const Part& part : right) w += (w > 0 ? 3 : 0) + display_width(part.text);
+        return w;
+    };
+    while (right.size() > 1) {
+        const auto last = std::max_element(right.begin(), right.end(), [](const Part& a, const Part& b) { return a.rank < b.rank; });
+        if (r.w >= width() + (last->rank > 2 ? 26 : 8)) break;  // what is left for the status
+        right.erase(last);
+    }
+    const int rw = width();
     int right_limit = std::max(x + 10, r.x + r.w - rw - 2);
 
     ApprovalMode mode = ctx_.permissions ? ctx_.permissions->mode() : ApprovalMode::Auto;
@@ -7077,8 +7105,11 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
     }
 
     if (r.x + r.w - rw - 1 > x) {
-        buf.put_text(r.x + r.w - rw - 1, r.y, rw, right,
-                     make_style(theme_.muted, theme_.panel_bg));
+        x = r.x + r.w - rw - 1;
+        for (const Part& part : right) {
+            if (&part != &right.front()) x += buf.put_text(x, r.y, 3, " · ", make_style(theme_.muted, theme_.panel_bg));
+            x += buf.put_text(x, r.y, rw, part.text, make_style(part.color, theme_.panel_bg));
+        }
     }
 }
 

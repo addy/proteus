@@ -215,6 +215,10 @@ public:
     const std::string& output_folder() const { return spill_dir_; }  // for output that is too long. It goes with the session
     // What the model gets. After a compaction it begins with a summary.
     const std::vector<Message>& messages() const { return messages_; }
+    // How many tokens that is, about. Other threads may ask while a turn is running.
+    int64_t context_size() const { return context_size_.load(); }
+    // The size at which it is compacted. If that is turned off, it is the most that the model takes.
+    int64_t context_limit() const;
     // Everything that was said in the session, for the user. Summaries are where they were written.
     std::vector<Message> transcript() const;
     std::vector<std::string> instruction_paths() const;  // the AGENTS.md files that the model has
@@ -314,6 +318,7 @@ private:
     // The whole conversation with its frozen beginning.
     CompletionRequest make_session_request() const;
     int64_t context_tokens() const;
+    void measure_context();  // after every change of messages_
     int64_t estimate_tokens(std::span<const Message> messages, bool with_prefix) const;
     // For what turned out about a model at a provider.
     std::string model_here() const { return cfg_.provider_name + "/" + cfg_.model; }
@@ -429,6 +434,7 @@ private:
     SyntaxChecker syntax_checker_;
     PromotedToolRegistry promoted_tools_;
     std::atomic<bool> dry_run_{false};
+    std::atomic<int64_t> context_size_{0};
     std::shared_ptr<DryRunOverlay> dry_run_overlay_ = std::make_shared<DryRunOverlay>();
     int total_requests_ = 0;
     int turns_since_last_fold_ = 0;

@@ -1232,7 +1232,7 @@ TEST(automatic_compaction_tells_the_user) {
         CHECK_CASE(res.ok() && res.value->final_text == "Read.", what + (res.ok() ? res.value->final_text : res.error->message));
         // Each reply takes 50 tokens, and so does the summary.
         CHECK_CASE(res.ok() && res.value->total_output_tokens == (works ? 150 : 100), what + std::to_string(res.value->total_output_tokens) + " tokens");
-        CHECK_CASE(has(told, "of 26k tokens. Compacting it..."), what + told);
+        CHECK_CASE(has(told, "The conversation has reached 23k tokens. Compacting it..."), what + told);
         CHECK_CASE(has(told, "Compacted the conversation: ") == works && has(told, " tokens (7 → 5 messages).") == works, what + told);
         CHECK_CASE(has(warned, "could not be compacted and stays as it was") == !works, what + warned);
         CHECK_CASE(!has(told + warned, "SUMMARY"), what + "the summary was shown");
