@@ -1028,7 +1028,7 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         {
             "grep",
             "Search the lines of files for plain text or a regex. Leaves out what .gitignore names and says so. Paths in the answer are relative to the workspace.",
-            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern"},"path":{"type":"string","description":"Optional directory or file path (defaults to workspace)"},"glob":{"type":"string","description":"Optional filter for files, such as *.{ts,tsx} or src/**/*.py. A ! in front leaves them out"},"regex":{"type":"boolean","description":"The pattern is a regex in JavaScript syntax, not plain text (default false)"},"ignore_case":{"type":"boolean","description":"Case-insensitive match (default false)"},"max_results":{"type":"integer","description":"Maximum matches to return (default 100)"}},"required":["pattern"]})JSON",
+            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern"},"path":{"type":"string","description":"Optional directory or file path (defaults to workspace)"},"glob":{"type":"string","description":"Optional filter for files, such as *.{ts,tsx} or src/**/*.py. A ! in front leaves them out"},"regex":{"type":"boolean","description":"The pattern is a regex in JavaScript syntax, not plain text (default false)"},"ignore_case":{"type":"boolean","description":"Case-insensitive match (default false)"},"context":{"type":"integer","description":"Lines to show before and after each match (default 0, at most 20)"},"files_only":{"type":"boolean","description":"Only the names of files with a match (default false)"},"max_results":{"type":"integer","description":"Maximum matches to return (default 100, at most 500)"}},"required":["pattern"]})JSON",
         },
         {
             "web_fetch",
@@ -1721,14 +1721,20 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
                                            {"glob", "optional file glob filter"},
                                            {"regex", "bool, regex in JavaScript syntax"},
                                            {"ignore_case", "bool, case-insensitive"},
+                                           {"context", "int, lines around each match"},
+                                           {"files_only", "bool, only file names"},
                                            {"max_results", "int, default 100"}},
                                           {"pattern"}),
                 true, "", "allow"};
     }
-    req.glob = json_get_str(args, "glob");
+    // Some models use the names that these options have in other tools.
+    req.glob = json_get_str_alias(args, {"glob", "include"});
     req.regex = json_get_bool(args, "regex", false);
-    req.ignore_case = json_get_bool(args, "ignore_case", false);
-    req.max_results = static_cast<size_t>(std::clamp<int64_t>(json_get_i64(args, "max_results", 100), 1, 500));
+    req.ignore_case = json_get_bool(args, "ignore_case", json_get_bool(args, "-i"));
+    const int64_t context = std::max({json_get_i64_alias(args, {"context", "-C"}), json_get_i64(args, "-A"), json_get_i64(args, "-B")});
+    req.context = static_cast<size_t>(std::clamp<int64_t>(context, 0, 20));
+    req.files_only = json_get_bool(args, "files_only", json_get_str(args, "output_mode") == "files_with_matches");
+    req.max_results = static_cast<size_t>(std::clamp<int64_t>(json_get_i64_alias(args, {"max_results", "head_limit"}, 100), 1, 500));
     return grep_files(rt, req);
 }
 

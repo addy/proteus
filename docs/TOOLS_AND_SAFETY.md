@@ -25,12 +25,13 @@ All file and search tools are implemented in pure C++ with zero external depende
 `glob` and `grep` print paths relative to the workspace, or absolute ones outside of it, so that the next call can use them. A `path` that doesn't exist is an error. The last lines of the answer say what was left out, and why.
 
 - **Text and regexes** (`grep`): the pattern is plain text, or a regex if `regex` is true. Regexes have JavaScript's syntax and apply to one line at a time. Some habits from `grep` work, too: `[[:alpha:]]`, `\<word\>`, a leading `(?i)` and needless backslashes. An escape without a meaning is an error. If plain text that looks like a regex isn't found, the answer says so.
+- **Around a match** (`grep`): a match is shown as `src/a.cpp:12: text`. With `context`, up to 20 lines before and after it are shown as `src/a.cpp-13- text`, with `--` between groups. `files_only` gives only the names of the files.
 - **Patterns:** `*` and `?` stay inside one folder, `**` goes through all folders below. `{ts,tsx}` means one or the other, and `[tj]s` one of these characters; `[slug]` also stands for a folder with that name. If more files further down would fit, or only folders do, `glob` says so and names a pattern that finds them. The `glob` filter of `grep` fits file names or, if it has a slash, paths; a `!` in front leaves those files out. On Windows and macOS, patterns ignore case. [Permission rules](#approvals-permissions--safety) know only `**`, `*` and `?`.
 - **Ignored:** what git ignores, and folders that rarely hold sources, such as `node_modules` and `dist`. All `.gitignore` files count, from the top of the repository down to the file, also with `!` rules. Without a repository, they count from the workspace down. What git tracks is never left out. The answer has the number of ignored files and folders, and the most common names. An ignored folder is searched if it is named as `path`. `.git` is left out without a word.
 - **Large and binary files** (`grep`): files over 4 MiB, files with a null byte in the first 4 KiB, and names such as `photo.png`.
 - **Symbolic links:** `grep` doesn't follow them. `glob` lists links to files, but doesn't enter links to folders. Junctions on Windows count as links.
 - **Secret files** (`grep`): see [Safety controls](#safety-controls).
-- **Stopped early:** one search looks at up to 200,000 files and takes up to 10 seconds. In the home folder it is 2,000 files and three levels of folders. `glob` lists up to 500 files, `grep` shows up to `max_results` matches (100 by default, at most 500). `Esc` ends a search with the matches found so far.
+- **Stopped early:** one search looks at up to 200,000 files and takes up to 10 seconds. In the home folder it is 2,000 files and three levels of folders. `glob` lists up to 500 files, `grep` shows up to `max_results` matches or file names (100 by default, at most 500). `Esc` ends a search with the matches found so far.
 
 ## How Programs Are Started
 

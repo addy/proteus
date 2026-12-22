@@ -21,6 +21,8 @@ struct GrepRequest {
     std::string glob;  // only files that match this
     bool regex = false;
     bool ignore_case = false;
+    size_t context = 0;       // lines to show before and after each match
+    bool files_only = false;  // just the names of files with a match
     size_t max_results = 100;
 };
 
