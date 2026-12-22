@@ -102,7 +102,7 @@ Requires `make`, `curl`/`tar`/`unzip`, and `python3`. `make fetch` downloads `co
 ```sh
 make fetch            # Fetch toolchain, C libraries, and Mozilla CA bundle
 make -j8 dev          # Fast single-arch dev build -> build/proteus-dev.com
-make test             # Run unit & integration suite (368 tests)
+make test             # Run unit & integration suite (401 tests)
 make -j8 release      # Fat x86_64 + aarch64 release -> build/proteus.com
 make -j8 release-host # Compact single-arch release -> build/proteus-host.com
 ```
