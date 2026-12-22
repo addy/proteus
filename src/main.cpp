@@ -2421,6 +2421,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         std::signal(SIGINT, handle_watch_signal);
         std::signal(SIGTERM, handle_watch_signal);
         wopts.should_cancel = []() { return g_watch_sig_cancel != 0; };
+        output.ends_when([] { return g_watch_sig_cancel != 0; });
 
         wopts.on_started = [](const proteus::BgItemSnapshot& watcher) {
             const std::string about = watcher.detail + (watcher.notes.empty() ? "" : "\n" + watcher.notes);

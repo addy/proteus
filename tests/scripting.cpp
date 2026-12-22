@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1078,6 +1079,33 @@ TEST(watch_as_jsonl_has_a_result_for_each_turn) {
     const Lines wrong = run_watch(home, {"--prompt", "Look."});
     CHECK_CASE(wrong.ran.code == 2 && wrong.all.size() == 1 && field(wrong.last(), "type") == "result" && has(field(wrong.last(), "error"), "--every"),
                wrong.ran.out);
+}
+
+TEST(watch_ends_after_a_signal_although_nobody_reads) {
+    if (skip_on_windows("has no signal that asks a program to end")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text(std::string(300000, 'x')); });
+    Home home(server.url());
+    home.model.insert(home.model.begin(), "watch");
+    const Args args = {"--yolo", "--every", "250ms", "--prompt", "Look."};
+    for (const bool node : {false, true}) {  // Node doesn't let a program wait for room in the pipe
+        for (const bool json : {false, true}) {
+            int fds[2]{-1, -1};
+            EXPECT_TRUE(proteus::open_pipe(fds) && (!node || fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0));
+            const auto stop = [&](proteus::StartedProgram& program) {
+                // Until the pipe is full
+                for (int i = 0, bytes = 0, before = -1; i < 300 && (bytes < 4096 || bytes != before); ++i) {
+                    before = bytes;
+                    usleep(200000);
+                    (void)ioctl(fds[0], FIONREAD, &bytes);
+                }
+                (void)kill(program.pid(), SIGTERM);
+            };
+            const Ran ran = run(home, json ? as_jsonl(args) : args, -1, stop, fds[1]);
+            close(fds[0]);
+            CHECK_CASE(ran.code == 0 && ran.ms < 100000, std::string(node ? "Node, " : "") + (json ? "jsonl: " : "text: ") + std::to_string(ran.code) + " after " +
+                                                             std::to_string(ran.ms) + " ms " + ran.err);
+        }
+    }
 }
 
 TEST(watch_as_jsonl_names_a_file_whose_name_is_no_text) {

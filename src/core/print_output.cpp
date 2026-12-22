@@ -105,16 +105,31 @@ void print_out_expect_signals(const std::string& session_id) {
 // problem.
 std::atomic<int> g_print_out_lost{0};
 
+// Whether the user wants Proteus to end. Null in modes that a signal ends at once.
+std::atomic<bool (*)()> g_print_out_stop{nullptr};
+
+// Waits until the reader takes more. Returns false if Proteus is to end before that.
+bool print_out_wait(int fd, bool (*stop)()) {
+    struct pollfd out {fd, POLLOUT, 0};
+    while (true) {
+        const int ready = poll(&out, 1, stop ? 100 : -1);
+        if (ready > 0 || (ready < 0 && errno != EINTR)) return true;  // if something is wrong with it, write() says what
+        if (stop && stop()) return false;
+    }
+}
+
 void print_out_text(std::string_view text, FILE* to) {
     (void)std::fflush(to);
     const int fd = fileno(to);
+    const auto stop = g_print_out_stop.load();
     while (!text.empty()) {
-        const ssize_t n = write(fd, text.data(), text.size());
+        // A signal doesn't end a write() that waits for the reader. So it gets only what fits into every pipe with room.
+        if (stop && !print_out_wait(fd, stop)) return;
+        const ssize_t n = write(fd, text.data(), stop ? std::min<size_t>(text.size(), 512) : text.size());
         if (n >= 0) {
             text.remove_prefix(static_cast<size_t>(n));
         } else if (errno == EAGAIN) {  // a slow reader, and a pipe that another program, such as Node, doesn't let us wait for
-            struct pollfd out {fd, POLLOUT, 0};
-            (void)poll(&out, 1, -1);
+            if (!print_out_wait(fd, stop)) return;
         } else if (errno != EINTR) {
             if (to == stdout && errno != EPIPE) g_print_out_lost = errno;
             return;
@@ -140,6 +155,8 @@ void print_out_event(PrintOutLine& line, const BgEvent& ev) {
 }
 
 }  // namespace
+
+void PrintOutput::ends_when(bool (*stop)()) { g_print_out_stop = stop; }
 
 std::string json_for_stdout(const std::string& json) { return process_is_windows_host() ? ascii_json(json) : json; }
 
