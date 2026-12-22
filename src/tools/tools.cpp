@@ -2123,7 +2123,9 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                                          const std::string& args_json,
                                          const std::string& parent_call_id) {
     std::string decision_label = "allow";
-    if (rt.permissions) {
+    const std::vector<ToolSpec> specs = builtin_tool_specs(rt.shell);
+    const bool exists = std::any_of(specs.begin(), specs.end(), [&](const ToolSpec& spec) { return spec.name == tool_name; });
+    if (rt.permissions && exists) {
         auto preq = build_builtin_permission_request(rt.workspace_dir, tool_name, args_json, rt.shell);
         // When watch(on_trigger="turn") remaps preq.tool_name to "watch:auto_turn", also enforce
         // any locked Deny / disabled_tools policy targeting the base "watch" tool using the plain
@@ -2190,7 +2192,8 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
     }
 
     ToolExecutionResult res;
-    if (tool_name == "read") res = run_read_tool(rt, args);
+    if (!exists) res = {"Error: There is no tool named '" + tool_name + "'.", true, "", decision_label};
+    else if (tool_name == "read") res = run_read_tool(rt, args);
     else if (tool_name == "write") res = run_write_tool(rt, args);
     else if (tool_name == "edit") res = run_edit_tool(rt, args);
     else if (tool_name == "glob") res = run_glob_tool(rt, args);

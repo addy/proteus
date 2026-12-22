@@ -2314,7 +2314,7 @@ void TuiApp::open_mode_picker() {
     ApprovalMode cur = ctx_.permissions ? ctx_.permissions->mode() : ApprovalMode::Auto;
     struct Choice { ApprovalMode mode; const char* id; const char* desc; };
     const Choice choices[] = {
-        {ApprovalMode::Auto, "auto", "Auto-allow workspace reads & safe read-only shell; ask on edits/mutations"},
+        {ApprovalMode::Auto, "auto", "Auto-allow workspace reads, safe read-only shell & scripts; ask on edits/mutations"},
         {ApprovalMode::Ask,  "ask",  "Prompt before every shell command, file write/edit, and MCP call"},
         {ApprovalMode::Yolo, "yolo", "Auto-approve all Ask rules (explicit Deny rules & Deny hooks still block)"},
     };
