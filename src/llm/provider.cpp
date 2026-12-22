@@ -1996,8 +1996,8 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                     std::string tsig = json_str_or(p, "thoughtSignature");
                     if (tsig.empty()) tsig = json_str_or(p, "thought_signature");
 
-                    // A signature belongs to its own part, so the text before that part ends here.
-                    if (open_text_ && (is_fc || (!is_thought && !tsig.empty()))) {
+                    // Text comes in pieces. A thought, a call or a part with a signature of its own ends it.
+                    if (open_text_ && (is_fc || is_thought || !tsig.empty())) {
                         open_text_ = false;
                         cont = end_part(ReplyPart::Kind::Text);
                     }

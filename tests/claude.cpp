@@ -670,6 +670,7 @@ TEST(replies_go_back_as_they_came) {
             {think("Two files."), say("I'll read both."), call("c1", "read", R"({"path":"a.txt"})"), think("And then?"),
              call("c2", "read", R"({"path":"b.txt"})")},
             {think(""), hidden(), say("One more."), call("c3", "read", R"({"path":"a.txt"})")},
+            {say("Once more."), think("To be sure."), say("The first one."), call("c4", "read", R"({"path":"a.txt"})")},
             {think("The same."), say("They differ.")},
             {say("Bye.")},
         });
@@ -686,9 +687,9 @@ TEST(replies_go_back_as_they_came) {
         CHECK_CASE(agent->run_turn("Bye", {}).ok(), api + "the next prompt");
         for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
 
-        // The user sees each thought as a paragraph, also after a restart.
+        // Each thought of a reply is a paragraph, also after a restart. Another reply begins anew.
         if (kind != ApiKind::Anthropic) continue;
-        EXPECT_EQ(thinking, std::string("Two files.\n\nAnd then?The same."));
+        EXPECT_EQ(thinking, std::string("Two files.\n\nAnd then?" "To be sure." "The same."));
         const auto saved = proteus::deserialize_message_json("assistant", proteus::serialize_message_json(agent->messages()[1]));
         CHECK_CASE(saved.ok() && saved.value->thinking == "Two files.\n\nAnd then?", api + "the saved thinking");
         CHECK_CASE(saved.ok() && proteus::serialize_message_json(*saved.value) == proteus::serialize_message_json(agent->messages()[1]),
@@ -879,15 +880,14 @@ TEST(a_run_without_tools_leaves_the_list_of_tools_alone) {
         }();
         rig.cfg.enable_tools = false;
         CHECK_CASE(rig.agent(session)->run_turn("Two?", {}).ok(), api + "without tools");
-        const std::string body = canon(server.log().back().body);
-        CHECK_CASE(has(body, kind == ApiKind::Anthropic ? R"("tool_choice":{"type":"none"})"
-                             : kind == ApiKind::Gemini  ? R"("mode":"NONE")"
-                                                        : R"("tool_choice":"none")"),
-                   api + "the model is told not to call any");
+        const std::string tools_off = kind == ApiKind::Anthropic ? R"("tool_choice":{"type":"none"})"
+                                      : kind == ApiKind::Gemini  ? R"("mode":"NONE")"
+                                                                 : R"("tool_choice":"none")";
+        CHECK_CASE(has(canon(server.log().back().body), tools_off), api + "the model is told not to call any");
         rig.cfg.enable_tools = true;
         rig.cfg.allowed_tools = {"read"};
         CHECK_CASE(rig.agent(session)->run_turn("Three?", {}).ok(), api + "with one tool");
-        CHECK_CASE(!has(canon(server.log().back().body), "none\""), api + "tools are on again");
+        CHECK_CASE(!has(canon(server.log().back().body), tools_off), api + "tools are on again");
         CHECK_CASE(!file_exists(rig.ws + "/x.txt"), api + "no call ran that the settings don't allow");
         for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
     }

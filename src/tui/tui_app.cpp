@@ -5301,7 +5301,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
                 }
             }
             size_t pl_cnt = ctx_.hooks ? ctx_.hooks->loaded_plugins().size() : 0;
-            size_t inst_cnt = ctx_.agent ? ctx_.agent->loaded_instructions().size() : 0;
+            size_t inst_cnt = ctx_.agent ? ctx_.agent->instruction_paths().size() : 0;
             std::string ws = ctx_.agent ? ctx_.agent->config().workspace_dir : "";
             std::string mcp_label = mcp_cnt == 0
                                         ? "0 MCP"
@@ -5424,11 +5424,12 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
     }
     ++y;
 
-    if (ctx_.agent && !ctx_.agent->loaded_instructions().empty() && y < y_end) {
+    const std::vector<std::string> instructions = ctx_.agent ? ctx_.agent->instruction_paths() : std::vector<std::string>{};
+    if (!instructions.empty() && y < y_end) {
         section("INSTRUCTIONS");
-        for (const auto& inst : ctx_.agent->loaded_instructions()) {
+        for (const auto& path : instructions) {
             if (y >= y_end) break;
-            buf.put_text(x, y++, w, "• " + truncate_display(basename_of(inst.resolved_path), w - 2),
+            buf.put_text(x, y++, w, "• " + truncate_display(basename_of(path), w - 2),
                          make_style(theme_.fg, theme_.panel_bg));
         }
         ++y;

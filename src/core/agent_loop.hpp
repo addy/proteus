@@ -203,7 +203,7 @@ public:
     const std::vector<Message>& messages() const { return messages_; }
     // Everything that was said in the session, for the user. Summaries are where they were written.
     std::vector<Message> transcript() const;
-    std::vector<OverlayFile> loaded_instructions() const;
+    std::vector<std::string> instruction_paths() const;  // the AGENTS.md files that the model has
     const PromotedToolRegistry& promoted_tools() const { return promoted_tools_; }
     PromotedToolRegistry& promoted_tools() { return promoted_tools_; }
     BackgroundTracker* bg_tracker() const { return bg_tracker_; }
