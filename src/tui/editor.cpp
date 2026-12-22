@@ -43,6 +43,22 @@ private:
     struct sigaction interrupt_ {}, quit_ {};
 };
 
+// The words of a command on Windows. All of it can also be the path of one program.
+std::vector<std::string> editor_words(const std::string& command, const ProgramPlaces& places) {
+    if (find_program(command, places).ok()) return {command};
+    std::vector<std::string> words;
+    char quote = '\0';
+    bool in_word = false;
+    for (const char c : command) {
+        const bool blank = quote == '\0' && (c == ' ' || c == '\t');
+        if (!blank && !in_word) words.emplace_back();
+        in_word = !blank;
+        if (quote == '\0' ? c == '"' || c == '\'' : c == quote) quote = quote == '\0' ? c : '\0';
+        else if (!blank) words.back() += c;
+    }
+    return words;
+}
+
 // A new file that only the user can read.
 Status editor_write_file(const std::string& path, std::string_view content) {
     const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -74,19 +90,7 @@ ProgramStart editor_start(const std::string& command, const std::string& file, c
         return start;
     }
     std::vector<std::string>& words = start.argv;
-    if (find_program(command, places).ok()) {
-        words = {command};
-    } else {
-        char quote = '\0';
-        bool in_word = false;
-        for (const char c : command) {
-            const bool blank = quote == '\0' && (c == ' ' || c == '\t');
-            if (!blank && !in_word) words.emplace_back();
-            in_word = !blank;
-            if (quote == '\0' ? c == '"' || c == '\'' : c == quote) quote = quote == '\0' ? c : '\0';
-            else if (!blank) words.back() += c;
-        }
-    }
+    words = editor_words(command, places);
     // Windows 11 opens the Store's Notepad instead of this one. That happens inside the program that starts it, and an
     // exception there would end Proteus, although Windows handles it and opens the old Notepad. So cmd.exe starts it.
     // It can't work in a network folder, but Notepad doesn't need the folder.
@@ -105,7 +109,39 @@ ProgramStart editor_start(const std::string& command, const std::string& file, c
     return start;
 }
 
-Result<std::string> edit_text(const std::string& text, const std::string& command, const std::string& folder) {
+bool program_has_window(std::string_view start_of_file) {
+    const auto number_at = [&](size_t pos, size_t bytes) {
+        size_t n = 0;
+        for (size_t i = pos + bytes; i-- > pos;) {
+            n = n * 256 + (i < start_of_file.size() ? static_cast<unsigned char>(start_of_file[i]) : 0);
+        }
+        return n;
+    };
+    const size_t header = number_at(0x3c, 4);
+    constexpr std::string_view kSignature("PE\0\0", 4);
+    constexpr size_t kGraphical = 2;  // IMAGE_SUBSYSTEM_WINDOWS_GUI
+    return header < start_of_file.size() && start_of_file.substr(header).starts_with(kSignature) &&
+           number_at(header + 92, 2) == kGraphical;
+}
+
+bool editor_has_window(const std::string& command, const ProgramPlaces& places) {
+    if (!places.windows) return false;
+    const std::vector<std::string> words = editor_words(command, places);
+    const auto program = find_program(words.empty() ? "" : words[0], places);
+    if (!program.ok()) return false;
+    const auto has = [&](const char* option) { return std::find(words.begin() + 1, words.end(), option) != words.end(); };
+    const bool command_file = to_lower(*program.value).ends_with(".cmd");
+    if (has("--wait") || (has("-w") && command_file)) return true;  // `nano -w` means something else
+    const int fd = open(own_path(*program.value).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    std::string start(4096, '\0');
+    const ssize_t size = read(fd, start.data(), start.size());
+    close(fd);
+    return size > 0 && program_has_window(std::string_view(start).substr(0, static_cast<size_t>(size)));
+}
+
+Result<std::string> edit_text(const std::string& text, const std::string& command, const std::string& folder,
+                              bool has_window) {
     using R = Result<std::string>;
     const ProgramPlaces places = system_program_places();
     // The Notepad of Windows 11 would show and save a .md file as formatted text.
@@ -121,9 +157,11 @@ Result<std::string> edit_text(const std::string& text, const std::string& comman
     }
 
     ProgramStart start = editor_start(command, shown, folder, places);
-    start.in = STDIN_FILENO;
-    start.out = STDOUT_FILENO;
-    start.err = STDERR_FILENO;
+    if (!has_window) {  // for one with a window, even cmd.exe would change the modes of the terminal
+        start.in = STDIN_FILENO;
+        start.out = STDOUT_FILENO;
+        start.err = STDERR_FILENO;
+    }
     int exit_code = 0;
     {
         const EditorSignals signals;

@@ -1396,6 +1396,13 @@ TEST(keys_after_the_editor_answer_no_question) {
     EXPECT_EQ(kb.text(), std::string("Better wordsy"));
 }
 
+// Windows with some editors.
+proteus::ProgramPlaces windows_with_editors() {
+    return windows_machine("C:\\bin;C:\\Windows\\System32",
+                           {"C:\\bin\\code.cmd", "C:\\bin\\zed.exe", "C:\\bin\\nano.exe", "C:\\Program Files\\Vim\\vim.exe",
+                            "C:\\Windows\\System32\\notepad.exe"});
+}
+
 TEST(which_editor_is_started) {
     using proteus::tui::choose_editor;
     EXPECT_EQ(choose_editor("code --wait", "vim", false), std::string("code --wait"));
@@ -1403,17 +1410,7 @@ TEST(which_editor_is_started) {
     EXPECT_EQ(choose_editor(" ", "", true), std::string("notepad"));
     EXPECT_EQ(choose_editor("", " ", false), std::string());
 
-    proteus::ProgramPlaces windows;
-    windows.windows = true;
-    windows.system = "C:\\Windows\\System32";
-    windows.path = "C:\\bin;" + windows.system;
-    windows.pathext = ".EXE;.CMD";
-    windows.folder = "C:\\work";
-    windows.look_at = [](const std::string& file) {
-        const bool there = file == "C:\\bin\\code.cmd" || file == "C:\\Program Files\\Vim\\vim.exe" ||
-                           file == "C:\\Windows\\System32\\notepad.exe";
-        return there ? proteus::ProgramFile::CanStart : proteus::ProgramFile::Missing;
-    };
+    const proteus::ProgramPlaces windows = windows_with_editors();
     using Words = std::vector<std::string>;
     const auto start = [&](const std::string& command) {
         return proteus::tui::editor_start(command, "C:\\a b.md", "\\\\server\\work", windows);
@@ -1434,6 +1431,37 @@ TEST(which_editor_is_started) {
     EXPECT_EQ(notepad.raw_arguments,
               std::string(R"(/e:ON /v:OFF /d /s /c ""C:\Windows\System32\notepad.exe" "C:\a b.md"")"));
     EXPECT_EQ(notepad.cwd, windows.system);
+}
+
+// An editor with a window leaves the terminal alone, and Ctrl+C there must not reach other programs.
+TEST(which_editor_has_a_window) {
+    const auto program = [](char subsystem) {  // the parts of a Windows program that count
+        std::string file(1024, '\0');
+        file[0x3c] = static_cast<char>(0xf0);
+        file.replace(0xf0, 4, "PE\0\0", 4);
+        file[0xf0 + 92] = subsystem;
+        return file;
+    };
+    using proteus::tui::program_has_window;
+    EXPECT_TRUE(program_has_window(program(2)) && !program_has_window(program(3)));
+    for (const size_t size : {0, 1, 0x3c, 0x3d, 0xf0, 0xf2, 0xf4, 0xf0 + 92}) {
+        CHECK_CASE(!program_has_window(program(2).substr(0, size)), std::to_string(size));
+    }
+
+    using proteus::tui::editor_has_window;
+    proteus::ProgramPlaces places = windows_with_editors();
+    for (const std::string command : {"code --wait", "code -n -w", "'C:/bin/code.cmd' --wait", "zed --wait"}) {
+        CHECK_CASE(editor_has_window(command, places), command);
+    }
+    for (const std::string command : {"code", "nano -w", "\"C:\\Program Files\\Vim\\vim.exe\" -n", "missing --wait", ""}) {
+        CHECK_CASE(!editor_has_window(command, places), command);
+    }
+    places.windows = false;
+    EXPECT_TRUE(!editor_has_window("code --wait", places));  // elsewhere, Ctrl+C reaches only the editor
+    if (!proteus::process_is_windows_host()) return;
+    places = proteus::system_program_places();
+    EXPECT_TRUE(editor_has_window("notepad", places) && editor_has_window("NOTEPAD.EXE /A", places));
+    EXPECT_TRUE(!editor_has_window("cmd /c vim", places));
 }
 
 // ---- Commands that the user runs with an exclamation mark ----

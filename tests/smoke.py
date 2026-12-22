@@ -546,6 +546,56 @@ with open(sys.argv[1], "a", encoding="utf-8") as file:
 
 
 @check
+def ctrl_c_beside_an_editor(box):
+    """While an editor with a window of its own has the prompt, Ctrl+C in the terminal doesn't stop the running turn."""
+    box.write("editor.py", b"""import os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+open("editor-runs", "w").close()
+while not os.path.exists("close-editor"):
+    time.sleep(0.02)
+with open(sys.argv[1], "a") as file:
+    file.write("and more")
+""")
+    box.write("work.py", b"""import os, time
+open("work-runs", "w").close()
+try:
+    while not os.path.exists("finish-work"):
+        time.sleep(0.02)
+    print("All of it")
+except KeyboardInterrupt:
+    print("Only a part")
+""")
+    work, editor = f'"{sys.executable}" work.py', sys.executable
+    if SYSTEM == "windows":
+        work = "& " + work  # for PowerShell
+        editor = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")  # the Python for programs with windows
+        if not os.path.exists(editor):
+            raise Skip("this Python has no pythonw.exe")
+
+    class Model(MockModel):
+        def answer(self, messages):
+            results = [m["content"] for m in messages if m["role"] == "tool"]
+            return {"content": f"Done: {'All of it' in results[-1]}."} if results else call_tool("shell", command=work)
+
+    env = box.environment() | {"VISUAL": f'"{editor}" "{box.path("editor.py")}"'}
+    command = box.command("--tui", "--yolo", "--shell", "powershell" if SYSTEM == "windows" else "/bin/sh",
+                          *start_mock_model(Model))
+    with Terminal(command, box.workspace, env, timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("work\r")
+        terminal.wait_until(lambda: os.path.exists(box.path("work-runs")), "the command")
+        terminal.press("a draft\x18")  # Ctrl+X
+        terminal.wait_until(lambda: os.path.exists(box.path("editor-runs")), "the editor")
+        terminal.press("\x03")
+        time.sleep(0.5)  # whatever it stops needs a moment
+        box.write("close-editor", b"")
+        terminal.wait_for("and more")
+        box.write("finish-work", b"")
+        terminal.wait_for("Done: ")
+        assert "Done: True." in terminal.text(), terminal.text()
+
+
+@check
 def message_during_a_turn(box):
     """A message that is sent while the model works reaches it with the next request."""
     box.write("note.txt", b"plum\n")

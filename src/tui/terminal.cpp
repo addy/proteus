@@ -1369,11 +1369,11 @@ void TerminalSession::restore_modes() {
     (void)tcsetattr(STDIN_FILENO, TCSANOW, static_cast<termios*>(saved_termios_));
 }
 
-void TerminalSession::lend(std::string_view text) {
+void TerminalSession::lend(std::string_view text, bool only_screen) {
     if (!active_) return;
     if (caps_.kitty_graphics) write_all("\x1b_Ga=d,d=A,q=2\x1b\\");
     write_all(std::string(kTermPlainScreen) + "\x1b[2J\x1b[H" + std::string(text) + "\r\n");
-    restore_modes();
+    if (!only_screen) restore_modes();
 }
 
 void TerminalSession::take_back() {

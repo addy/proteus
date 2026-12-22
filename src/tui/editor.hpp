@@ -17,9 +17,15 @@ std::string choose_editor(const std::string& visual, const std::string& editor, 
 ProgramStart editor_start(const std::string& command, const std::string& file, const std::string& folder,
                           const ProgramPlaces& places);
 
+// Whether the editor has a window of its own and doesn't need the terminal. Only on Windows, a program says so in its
+// header. An editor that has to be told to wait, as in `code --wait`, has a window, too.
+bool editor_has_window(const std::string& command, const ProgramPlaces& places);
+bool program_has_window(std::string_view start_of_file);
+
 // Opens a text in the editor, and returns what was saved once the editor has ended. The editor works in `folder` and has
-// the terminal, so nothing else may use it meanwhile. After an error the text is to stay as it was. If something was
-// saved nevertheless, the error says where it is.
-Result<std::string> edit_text(const std::string& text, const std::string& command, const std::string& folder);
+// the terminal, unless it has a window, so nothing else may use the terminal meanwhile. After an error the text is to
+// stay as it was. If something was saved nevertheless, the error says where it is.
+Result<std::string> edit_text(const std::string& text, const std::string& command, const std::string& folder,
+                              bool has_window = false);
 
 }  // namespace proteus::tui
