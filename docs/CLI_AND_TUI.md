@@ -154,10 +154,19 @@ An answer is incomplete if the connection was lost before the provider ended it,
 {"type":"incomplete","reason":"output_limit","message":"The answer was cut off at the output limit. Ask to continue, or raise the limit with --max-tokens."}
 ```
 
-`reason` is `connection_lost` or `output_limit`. `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
+`reason` is `connection_lost`, `output_limit` or `refused` (see below). `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
 
 - **Lost connection:** Proteus tries again as long as nothing was shown yet. After that it keeps the partial text in the session, marked as cut off, so you can ask to continue. Tool calls in such a reply don't run.
 - **Output limit:** You can ask to continue, or raise the limit with `--max-tokens`. If the limit cut off a tool call, the call doesn't run. Proteus warns you and tells the model to split the work, and ends the turn with an error after three such replies in a row.
+
+### Refusals
+
+A provider can stop a reply because of its content, for example with a content filter. Proteus shows the reason it gives, and `--print` exits with `1`. Nothing of the stopped reply is kept, and none of its tool calls runs.
+
+- **Refused at once:** The prompt is taken out of the conversation, because the provider would refuse everything after it too. It stays in the database, but isn't sent again. In the TUI, press `Up` to edit it.
+- **Refused after tools have run:** The conversation is kept, so that nothing is lost about what was changed. Go on with another model (`/model`) or a new session (`/new`).
+
+If the model itself declines, its answer is kept and you can reply to it. `--print` still exits with `1`.
 
 ## Interactive TUI
 

@@ -114,6 +114,7 @@ Result<StepStatus> parse_step_status(std::string_view sv);
 struct TurnSummary {
     std::string final_text;
     std::string incomplete_reason;  // tells the user why final_text is cut off; empty if it isn't
+    bool declined = false;          // final_text says that the model won't do what was asked
     int turns_executed = 0;
     int tool_calls_executed = 0;
     int64_t total_input_tokens = 0;
@@ -123,7 +124,8 @@ struct TurnSummary {
 };
 
 // What went wrong in a turn. `kind` is "connection_lost" or "output_limit" if the answer is
-// incomplete, and empty for other errors. Both are empty after a complete answer.
+// incomplete, "refused" if the provider or the model refused, and empty for other errors.
+// Both are empty after a complete answer.
 struct TurnProblem {
     std::string kind;
     std::string message;

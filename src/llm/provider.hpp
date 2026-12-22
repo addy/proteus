@@ -90,6 +90,7 @@ struct Message {
     std::vector<std::string> reasoning_items_json;  // OpenAI Responses opaque reasoning items
     std::string reasoning_model;                    // Model that generated thinking/reasoning
     std::vector<ImageAttachment> images;            // Multimodal user image attachments
+    bool refused = false;  // a prompt that the provider refused: saved, but not part of the conversation
 };
 
 struct CompletionRequest {
@@ -160,6 +161,12 @@ constexpr int kErrOutputLimit = -4;
 // Whether a stop reason, of any provider, means that the reply reached the output limit.
 bool is_output_limit_stop(std::string_view stop_reason);
 
+// Error code for a reply that the provider stopped because of its content, for example Claude's
+// refusals and content filters. Its Error event has the provider's reason in `stop_reason`.
+// A model that declines in its own words is different: that is an answer, with kDeclinedStop.
+constexpr int kErrRefused = -5;
+constexpr const char* kDeclinedStop = "refusal";
+
 // One sentence that says what to change, for errors that a setting can fix: a model that is retired,
 // unknown or not allowed for the organization. Empty for all others. `today` is YYYY-MM-DD.
 std::string explain_model_error(const CompletionRequest& req, int http_status, const std::string& body,
@@ -198,6 +205,7 @@ private:
     bool active_tool_ = false;
     bool active_tool_has_args_ = false;
     bool saw_reasoning_opaque_ = false;
+    bool declined_ = false;  // OpenAI: the answer is a refusal in the model's own words
     bool has_pending_gemini_usage_ = false;
     bool gemini_usage_emitted_ = false;
     int64_t pending_gemini_in_ = 0;

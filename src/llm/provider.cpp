@@ -1218,6 +1218,31 @@ bool is_output_limit_stop(std::string_view stop_reason) {
            stop_reason == "MAX_TOKENS";                                                      // Gemini
 }
 
+namespace {
+
+// The end of a reply that the provider stopped because of its content. `reason` is the provider's word
+// for it, and `explanation` its text about it, if there is one.
+StreamEvent prov_refused_event(std::string reason, std::string what, const std::string& explanation) {
+    StreamEvent e;
+    e.kind = StreamEventKind::Error;
+    e.stop_reason = std::move(reason);
+    e.text = std::move(what);
+    if (!explanation.empty()) e.text += ": " + trim(explanation);
+    if (!e.text.ends_with('.')) e.text += '.';
+    return e;
+}
+
+// Error codes for input that breaks a policy. OpenAI's guide says not to send such input again. Sources,
+// 2026-12-21: developers.openai.com/api/docs/guides/error-codes and .../safety-checks/cybersecurity, OpenAI's
+// client Codex, and for "content_filter" learn.microsoft.com/azure/ai-foundry/openai/concepts/content-filter.
+bool prov_is_policy_code(std::string_view code) {
+    return code == "invalid_prompt" || code == "bio_policy" || code == "cyber_policy" ||
+           code == "misalignment_policy_violation" || code == "content_policy_violation" ||
+           code == "image_content_policy_violation" || code == "content_filter";
+}
+
+}  // namespace
+
 ProviderStreamDecoder::ProviderStreamDecoder(ProviderKind kind, StreamEventCallback cb)
     : kind_(kind),
       cb_(std::move(cb)),
@@ -1345,10 +1370,18 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
         std::string sr = json_str_or(delta, "stop_reason");
         if (cont && !sr.empty()) {
             done_emitted_ = true;
-            StreamEvent done;
-            done.kind = StreamEventKind::Done;
-            done.stop_reason = sr;
-            cont = emit(done);
+            if (sr == "refusal") {
+                yyjson_val* details = yyjson_obj_get(delta, "stop_details");
+                const std::string category = json_str_or(details, "category");
+                cont = emit(prov_refused_event(
+                    sr, "The model declined to answer" + (category.empty() ? "" : " (" + category + ")"),
+                    json_str_or(details, "explanation")));
+            } else {
+                StreamEvent done;
+                done.kind = StreamEventKind::Done;
+                done.stop_reason = sr;
+                cont = emit(done);
+            }
         }
     } else if (type == "message_stop") {
         if (!done_emitted_) {
@@ -1430,6 +1463,10 @@ bool ProviderStreamDecoder::handle_openai_chat(const SseEvent& ev) {
                 }
 
                 std::string content = json_str_or(delta, "content");
+                if (std::string refusal = json_str_or(delta, "refusal"); !refusal.empty()) {
+                    declined_ = true;
+                    content += refusal;
+                }
                 if (cont && !content.empty()) {
                     StreamEvent t;
                     t.kind = StreamEventKind::TextDelta;
@@ -1489,10 +1526,14 @@ bool ProviderStreamDecoder::handle_openai_chat(const SseEvent& ev) {
                 }
                 if (cont && !done_emitted_) {
                     done_emitted_ = true;
-                    StreamEvent done;
-                    done.kind = StreamEventKind::Done;
-                    done.stop_reason = std::move(finish_reason);
-                    cont = emit(done);
+                    if (finish_reason == "content_filter") {
+                        cont = emit(prov_refused_event(finish_reason, "The provider's content filter stopped the answer", ""));
+                    } else {
+                        StreamEvent done;
+                        done.kind = StreamEventKind::Done;
+                        done.stop_reason = declined_ ? kDeclinedStop : std::move(finish_reason);
+                        cont = emit(done);
+                    }
                 }
             }
         }
@@ -1524,7 +1565,8 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
     if (type.empty()) type = ev.event;
 
     bool cont = true;
-    if (type == "response.output_text.delta") {
+    if (type == "response.output_text.delta" || type == "response.refusal.delta") {
+        if (type == "response.refusal.delta") declined_ = true;
         StreamEvent d;
         d.kind = StreamEventKind::TextDelta;
         d.text = json_str_or(root, "delta");
@@ -1596,6 +1638,17 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
                 std::free(raw);
                 cont = emit(re);
             }
+        } else if (itype == "message") {
+            size_t pi = 0, pmax = 0;
+            yyjson_val* part = nullptr;
+            yyjson_arr_foreach(yyjson_obj_get(item, "content"), pi, pmax, part) {
+                if (declined_ || json_str_or(part, "type") != "refusal") continue;
+                declined_ = true;
+                StreamEvent d;
+                d.kind = StreamEventKind::TextDelta;
+                d.text = json_str_or(part, "refusal");
+                if (!d.text.empty()) cont = emit(d);
+            }
         } else if (active_tool_ && itype == "function_call") {
             if (!active_tool_has_args_) {
                 std::string full_args = json_str_or(item, "arguments");
@@ -1634,25 +1687,36 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
         }
         if (cont && !done_emitted_) {
             done_emitted_ = true;
-            StreamEvent done;
-            done.kind = StreamEventKind::Done;
-            done.stop_reason = json_str_or(yyjson_obj_get(resp, "incomplete_details"), "reason");
-            if (done.stop_reason.empty()) done.stop_reason = json_str_or(resp, "status");
-            cont = emit(done);
+            const std::string reason = json_str_or(yyjson_obj_get(resp, "incomplete_details"), "reason");
+            if (reason == "content_filter") {
+                cont = emit(prov_refused_event(reason, "The provider's content filter stopped the answer", ""));
+            } else if (!reason.empty() && !is_output_limit_stop(reason)) {
+                StreamEvent e;
+                e.kind = StreamEventKind::Error;
+                e.text = "The provider ended the answer early (" + reason + ")";
+                cont = emit(e);
+            } else {
+                StreamEvent done;
+                done.kind = StreamEventKind::Done;
+                done.stop_reason = !reason.empty() ? reason : declined_ ? kDeclinedStop : json_str_or(resp, "status");
+                cont = emit(done);
+            }
         }
     } else if (type == "error" || type == "response.failed") {
-        StreamEvent e;
-        e.kind = StreamEventKind::Error;
-        e.text = json_str_or(root, "message");
-        if (e.text.empty()) {
-            e.text = json_str_or(yyjson_obj_get(root, "error"), "message");
+        std::string message, code;
+        for (yyjson_val* err : {root, yyjson_obj_get(root, "error"),
+                                yyjson_obj_get(yyjson_obj_get(root, "response"), "error")}) {
+            if (message.empty()) message = json_str_or(err, "message");
+            if (code.empty()) code = json_str_or(err, "code");
         }
-        if (e.text.empty()) {
-            yyjson_val* resp = yyjson_obj_get(root, "response");
-            e.text = json_str_or(yyjson_obj_get(resp, "error"), "message");
+        if (prov_is_policy_code(code)) {
+            cont = emit(prov_refused_event(code, "The provider refused the request (" + code + ")", message));
+        } else {
+            StreamEvent e;
+            e.kind = StreamEventKind::Error;
+            e.text = message.empty() ? ev.data : message;
+            cont = emit(e);
         }
-        if (e.text.empty()) e.text = ev.data;
-        cont = emit(e);
     }
 
     yyjson_doc_free(doc);
@@ -1690,11 +1754,8 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
     if (yyjson_val* pf = yyjson_obj_get(root, "promptFeedback"); yyjson_is_obj(pf)) {
         std::string block = json_str_or(pf, "blockReason");
         if (!block.empty()) {
-            std::string bmsg = json_str_or(pf, "blockReasonMessage");
-            StreamEvent e;
-            e.kind = StreamEventKind::Error;
-            e.text = "Prompt blocked by Gemini (" + block + ")" + (bmsg.empty() ? "" : (": " + bmsg));
-            cont = emit(e);
+            cont = emit(prov_refused_event(block, "Gemini blocked the prompt (" + block + ")",
+                                           json_str_or(pf, "blockReasonMessage")));
             yyjson_doc_free(doc);
             return cont;
         }
@@ -1783,19 +1844,21 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                     emitted_gemini_cache_ = pending_gemini_cache_;
                     cont = emit(u);
                 }
-                if (cont) {
-                    if (finish == "SAFETY" || finish == "RECITATION" ||
-                        finish == "PROHIBITED_CONTENT" || finish == "BLOCKLIST" ||
-                        finish == "SPII") {
-                        std::string fm = json_str_or(c0, "finishMessage");
-                        StreamEvent e;
-                        e.kind = StreamEventKind::Error;
-                        e.text = "Gemini halted generation (" + finish + ")" +
-                                 (fm.empty() ? "" : (": " + fm));
-                        cont = emit(e);
-                    }
-                }
-                if (cont) {
+                // These end an answer. After the last two, run_turn asks for the tool call again.
+                const bool ends_answer = finish == "STOP" || finish == "FINISH_REASON_UNSPECIFIED" ||
+                                         is_output_limit_stop(finish) || finish == "MALFORMED_FUNCTION_CALL" ||
+                                         finish == "UNEXPECTED_TOOL_CALL";
+                // These are about the content (aistudio.google.com/api-reference/generate-content).
+                const bool about_content = finish == "SAFETY" || finish == "RECITATION" || finish == "BLOCKLIST" ||
+                                           finish == "PROHIBITED_CONTENT" || finish == "SPII" ||
+                                           finish == "LANGUAGE" || finish == "ESCALATION";
+                if (cont && !ends_answer) {
+                    done_emitted_ = true;
+                    StreamEvent e = prov_refused_event(finish, "Gemini stopped the answer (" + finish + ")",
+                                                       json_str_or(c0, "finishMessage"));
+                    if (!about_content) e.stop_reason.clear();
+                    cont = emit(e);
+                } else if (cont) {
                     done_emitted_ = true;
                     StreamEvent done;
                     done.kind = StreamEventKind::Done;
@@ -2086,6 +2149,16 @@ Status stream_completion(const HttpClient& http,
                 if (delay_ms <= 0) delay_ms = 500 * (1 << attempt) + (attempt * 500);
                 if (!sleep_cancelable(delay_ms)) return Status::Ok();
                 continue;
+            }
+            if (yyjson_doc* doc = yyjson_read(err_body.c_str(), err_body.size(), 0)) {
+                yyjson_val* err = yyjson_obj_get(yyjson_doc_get_root(doc), "error");
+                const std::string code = json_str_or(err, "code");
+                const std::string message = json_str_or(err, "message");
+                yyjson_doc_free(doc);
+                if (prov_is_policy_code(code)) {
+                    if (cb) (void)cb(prov_refused_event(code, "The provider refused the request (" + code + ")", message));
+                    return Status::Ok();
+                }
             }
             std::string msg = explain_model_error(effective, status_code, err_body, prov_utc_today());
             if (msg.empty()) {

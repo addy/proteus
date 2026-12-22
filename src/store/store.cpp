@@ -555,6 +555,7 @@ Result<std::vector<MessageRecord>> Store::load_messages(const std::string& sessi
         rec.seq = sqlite3_column_int64(sg.stmt, 3);
         rec.role = col_text(sg.stmt, 4);
         rec.content_json = col_text(sg.stmt, 5);
+        if (rec.content_json.starts_with("{\"refused\":true")) continue;  // from serialize_message_json()
         rec.tokens_in = sqlite3_column_int64(sg.stmt, 6);
         rec.tokens_out = sqlite3_column_int64(sg.stmt, 7);
         rec.created_at = sqlite3_column_int64(sg.stmt, 8);

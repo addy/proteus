@@ -9,6 +9,7 @@
 #include "overlay/overlay.hpp"
 #include "tui/tui_app.hpp"
 
+#include "sqlite3.h"
 #include "yyjson.h"
 
 #include <cstdint>
@@ -719,6 +720,198 @@ TEST(model_errors_say_what_to_change) {
     CHECK_CASE(proteus::explain_model_error(chat, 400, "<html>", "2026-12-21").empty(), "an answer that isn't JSON");
 }
 
+// All messages of a database, also those that aren't part of a conversation.
+std::string stored_messages(const std::string& path) {
+    std::string out;
+    sqlite3* db = nullptr;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_open(path.c_str(), &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT content_json FROM messages ORDER BY seq", -1, &stmt, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) out += std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))) + "\n";
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return out;
+}
+
+TEST(a_refusal_is_not_an_answer) {
+    const std::string claude_refusal = sse_event(
+        R"({"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal",)"
+        R"("category":"cyber","explanation":"This request was declined because it could enable cyber harm."}}})");
+    struct Case {
+        const char* what;
+        ApiKind kind;
+        std::string end;  // an event, or a whole HTTP answer
+        const char* expect;
+    };
+    const Case cases[] = {
+        {"Claude", ApiKind::Anthropic, claude_refusal,
+         "The model declined to answer (cyber): This request was declined because it could enable cyber harm. The prompt was taken out"},
+        {"Claude without a reason", ApiKind::Anthropic,
+         sse_event(R"({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":null}}})"),
+         "The model declined to answer. The prompt was taken out"},
+        {"filter in Chat", ApiKind::OpenAIChat, sse_event(R"({"choices":[{"delta":{},"finish_reason":"content_filter"}]})"),
+         "The provider's content filter stopped the answer."},
+        {"filter in Responses", ApiKind::OpenAIResponses,
+         sse_event(R"({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}})"),
+         "The provider's content filter stopped the answer."},
+        {"policy in Responses", ApiKind::OpenAIResponses,
+         sse_event(R"({"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_prompt","message":"Flagged by our policy."}}})"),
+         "The provider refused the request (invalid_prompt): Flagged by our policy."},
+        {"policy as an HTTP error", ApiKind::OpenAIResponses,
+         json_http("403 Forbidden", R"({"error":{"code":"misalignment_policy_violation","message":"Stopped for review."}})"),
+         "The provider refused the request (misalignment_policy_violation): Stopped for review."},
+        {"cyber policy", ApiKind::OpenAIResponses,
+         sse_event(R"({"type":"response.failed","response":{"status":"failed","error":{"code":"cyber_policy","message":"Flagged for review."}}})"),
+         "The provider refused the request (cyber_policy): Flagged for review."},
+        {"filter at Azure", ApiKind::OpenAIChat,
+         json_http("400 Bad Request", R"({"error":{"message":"The response was filtered","type":null,"param":"prompt","code":"content_filter","status":400}})"),
+         "The provider refused the request (content_filter): The response was filtered."},
+        {"filter in Gemini", ApiKind::Gemini,
+         sse_event(R"({"candidates":[{"finishReason":"SAFETY","finishMessage":"Flagged as harmful."}]})"),
+         "Gemini stopped the answer (SAFETY): Flagged as harmful."},
+        {"prompt blocked by Gemini", ApiKind::Gemini, sse_event(R"({"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}})"),
+         "Gemini blocked the prompt (PROHIBITED_CONTENT)."},
+    };
+    const std::string write_args = R"({"path":"a.txt","content":"A"})";
+
+    for (const Case& c : cases) {
+        const std::string name = c.what;
+        const std::string refusal = c.end.starts_with("HTTP/")
+                                        ? c.end
+                                        : sse_http(wire_text(c.kind, R"("PARTIAL")") + wire_call(c.kind, "write", write_args) + c.end);
+        // The first reply is refused: the prompt leaves the conversation, but its row stays.
+        {
+            ScriptedServer server({wire_answer(c.kind, "hello"), refusal, wire_answer(c.kind, "fine")});
+            AgentRig rig("proteus_refused", server.url());
+            rig.cfg.provider = c.kind;
+            auto agent = rig.agent();
+            (void)agent->run_turn("EARLIER", {});
+            const auto res = agent->run_turn("REFUSED PROMPT", {});
+            CHECK_CASE(!res.ok() && res.error->message.starts_with(c.expect) && proteus::turn_problem(res).kind == "refused",
+                       name + ": " + (res.ok() ? "taken for an answer" : res.error->message));
+            CHECK_CASE(!file_exists(rig.ws + "/a.txt"), name + ": a tool call of a refused reply doesn't run");
+            CHECK_CASE(agent->messages().size() == 2, name + ": the conversation is as before");
+            CHECK_CASE(rig.agent(agent->session_id())->messages().size() == 2, name + ": also after loading it again");
+            const std::string rows = stored_messages(rig.ws + "/state.db");
+            CHECK_CASE(rows.find("REFUSED PROMPT") != std::string::npos && rows.find("PARTIAL") == std::string::npos, name + ": rows");
+            const auto query = agent->dispatch_tool_governed(
+                "code_exec", R"({"code":"return await session.query('SELECT content_preview FROM messages');"})");
+            CHECK_CASE(query.output.find("EARLIER") != std::string::npos && query.output.find("REFUSED") == std::string::npos,
+                       name + ": session.query: " + query.output.substr(0, 200));
+            CHECK_CASE(agent->run_turn("something else", {}).ok() && server.body(2).find("EARLIER") != std::string::npos &&
+                           server.body(2).find("REFUSED PROMPT") == std::string::npos && server.body(2).find("PARTIAL") == std::string::npos,
+                       name + ": the next prompt");
+        }
+        // Tools have already run: what they did stays in the conversation.
+        {
+            ScriptedServer server({sse_http(wire_call(c.kind, "write", write_args) + wire_end(c.kind)), refusal, wire_answer(c.kind, "fine")});
+            AgentRig rig("proteus_refused_later", server.url());
+            rig.cfg.provider = c.kind;
+            auto agent = rig.agent();
+            const auto res = agent->run_turn("REFUSED PROMPT", {});
+            CHECK_CASE(!res.ok() && proteus::turn_problem(res).kind == "refused" &&
+                           res.error->message.find("The work done so far was kept") != std::string::npos,
+                       name + ", after a tool");
+            CHECK_CASE(file_exists(rig.ws + "/a.txt") && agent->messages().size() == 3 && agent->messages()[2].role == proteus::Role::Tool,
+                       name + ", after a tool: the conversation is kept");
+            CHECK_CASE(agent->run_turn("go on", {}).ok() && server.body(2).find("REFUSED PROMPT") != std::string::npos &&
+                           server.body(2).find("PARTIAL") == std::string::npos,
+                       name + ", after a tool: the next prompt");
+        }
+    }
+
+    // A model that declines in its own words has answered: the user can reply to it.
+    const std::pair<ApiKind, std::string> declined[] = {
+        {ApiKind::OpenAIChat, sse_event(R"({"choices":[{"delta":{"refusal":"I can't help with that."}}]})") + wire_end(ApiKind::OpenAIChat)},
+        {ApiKind::OpenAIResponses, sse_event(R"({"type":"response.refusal.delta","delta":"I can't help with that."})") +
+                                       sse_event(R"({"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"I can't help with that."}]}})") +
+                                       wire_end(ApiKind::OpenAIResponses)},
+        {ApiKind::OpenAIResponses, sse_event(R"({"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"I can't help with that."}]}})") +
+                                       wire_end(ApiKind::OpenAIResponses)},
+    };
+    for (const auto& [kind, events] : declined) {
+        ScriptedServer server({sse_http(events), wire_answer(kind, "fine")});
+        AgentRig rig("proteus_declined", server.url());
+        rig.cfg.provider = kind;
+        auto agent = rig.agent();
+        const auto res = agent->run_turn("THE PROMPT", {});
+        CHECK_CASE(res.ok() && res.value->final_text == "I can't help with that." && proteus::turn_problem(res).kind == "refused",
+                   std::string("declined: ") + (res.ok() ? res.value->final_text : res.error->message));
+        const auto next = agent->run_turn("why?", {});
+        CHECK_CASE(next.ok() && proteus::turn_problem(next).message.empty() && server.body(1).find("THE PROMPT") != std::string::npos &&
+                       server.body(1).find("I can't help with that.") != std::string::npos,
+                   "the prompt after a declined one");
+    }
+
+    // Other early stops aren't about the content. The prompt and the text so far stay.
+    const std::pair<ApiKind, std::string> stopped[] = {
+        {ApiKind::Gemini, sse_event(R"({"candidates":[{"finishReason":"OTHER"}]})")},
+        {ApiKind::OpenAIResponses,
+         sse_event(R"({"type":"response.incomplete","response":{"incomplete_details":{"reason":"reasoning_deadline_exceeded"}}})")},
+    };
+    for (const auto& [kind, end] : stopped) {
+        ScriptedServer server({sse_http(wire_text(kind, R"("PARTIAL")") + end)});
+        AgentRig rig("proteus_stopped", server.url());
+        rig.cfg.provider = kind;
+        auto agent = rig.agent();
+        const auto res = agent->run_turn("THE PROMPT", {});
+        CHECK_CASE(!res.ok() && proteus::turn_problem(res).kind.empty() && agent->messages().size() == 2 &&
+                       agent->messages()[1].text.starts_with("PARTIAL"),
+                   std::string("another early stop: ") + (res.ok() ? "taken for an answer" : res.error->message));
+    }
+
+    // A refusal is no summary either, and a subagent reports it to the agent that asked.
+    const std::string filter = sse_http(wire_text(ApiKind::OpenAIChat, R"("half a summary")") + cases[2].end);
+    {
+        ScriptedServer server({filter});
+        AgentRig rig("proteus_refused_compact", server.url());
+        std::string sid = rig.agent()->session_id();
+        for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
+        const auto res = rig.agent(sid)->compact("", true);
+        CHECK_CASE(res.ok() && res.value->summary_text.find("half a summary") == std::string::npos, "compaction");
+    }
+    {
+        ScriptedServer server({chat_tools({{"c1", "subagent", R"({"prompt":"look around"})"}}), filter, chat_text("ok")});
+        AgentRig rig("proteus_refused_subagent", server.url());
+        CHECK_CASE(rig.agent()->run_turn("go", {}).ok() && server.body(2).find("content filter stopped the answer") != std::string::npos, "subagent");
+    }
+
+    // The TUI names the keys that help, and Up brings the prompt back.
+    {
+        ScriptedServer server({sse_http(claude_refusal)});
+        AgentRig rig("proteus_refused_tui", server.url());
+        rig.cfg.provider = ApiKind::Anthropic;
+        auto agent = rig.agent();
+        proteus::tui::TuiContext ctx;
+        ctx.agent = agent.get();
+        ctx.overlay = &rig.overlay;
+        ctx.permissions = &rig.perms;
+        proteus::tui::TuiApp app(ctx);
+        const auto press = [&](proteus::tui::KeyCode key) {
+            proteus::tui::InputEvent ev;
+            ev.kind = proteus::tui::InputEvent::Kind::Key;
+            ev.key = key;
+            (void)app.handle_event(ev);
+        };
+        proteus::tui::InputEvent paste;
+        paste.kind = proteus::tui::InputEvent::Kind::Paste;
+        paste.text = "REFUSED PROMPT";
+        (void)app.handle_event(paste);
+        press(proteus::tui::KeyCode::Enter);
+        bool shown = false;
+        for (int i = 0; i < 200 && !shown; ++i) {
+            usleep(20000);
+            app.notify_tool_start_for_test({"t", "read", "{}", ""});  // also handles the waiting events
+            for (const auto& it : app.items()) {
+                shown = shown || (it.text.find("could enable cyber harm") != std::string::npos && it.text.find("Up: edit the prompt") != std::string::npos);
+            }
+        }
+        press(proteus::tui::KeyCode::Up);
+        CHECK_CASE(shown && app.composer_text() == "REFUSED PROMPT", "TUI: " + app.composer_text());
+    }
+}
+
 struct ProgramRun {
     int code = -1;
     std::string out, err;
@@ -790,6 +983,19 @@ TEST(print_works_with_only_a_key) {
     for (const Case& c : cases) {
         CHECK_CASE(c.run.code == 0 && c.run.out == "hello\n", c.provider + ": " + std::to_string(c.run.code) + " " + c.run.out + c.run.err);
         CHECK_CASE(c.problems.empty(), c.provider + ":" + c.problems);
+    }
+
+    // A refusal ends with exit code 1, its reason on stderr, and a last line in jsonl output.
+    const std::string refusal = sse_http(sse_event(
+        R"({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"bio","explanation":"Not allowed."}}})"));
+    for (const char* format : {"text", "jsonl"}) {
+        ScriptedServer server({refusal});
+        const auto run = run_program("", "ANTHROPIC_API_KEY=KEY",
+                                     std::string("--print hi --provider anthropic --output-format ") + format + " --base-url " + server.url());
+        const bool jsonl = std::string(format) == "jsonl";
+        CHECK_CASE(run.code == 1 && run.err.find("The model declined to answer (bio): Not allowed.") != std::string::npos &&
+                       (jsonl ? run.out.find(R"({"type":"incomplete","reason":"refused","message":"The model declined)") != std::string::npos : run.out.empty()),
+                   std::string("refusal in ") + format + " output: " + std::to_string(run.code) + " | " + run.out + " | " + run.err);
     }
 
     // Settings that can't work are named before anything is sent.

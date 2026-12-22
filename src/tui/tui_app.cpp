@@ -1098,7 +1098,7 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
 
         auto res = ctx_.agent->run_turn(p, cbs, std::move(imgs));
         if (res.ok()) {
-            if (!res.value->incomplete_reason.empty()) cbs.on_notice(res.value->incomplete_reason);
+            if (std::string problem = turn_problem(res).message; !problem.empty()) cbs.on_notice(problem);
             UiEvent ev;
             ev.kind = UiEvent::Kind::TurnDone;
             ev.tokens_in = res.value->total_input_tokens;
@@ -1109,6 +1109,9 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             UiEvent ev;
             ev.kind = UiEvent::Kind::TurnError;
             ev.text = res.error->message;
+            if (res.error->code == kErrRefused) {
+                ev.text += " (Up: edit the prompt, /model: change the model, /new: start a new session)";
+            }
             push_ui_event(std::move(ev));
         }
     });
