@@ -79,6 +79,7 @@ struct HookEngine::Impl {
     // Of the plugin that runs now
     ScriptClock clock;
     const std::function<bool()>* should_cancel = nullptr;
+    std::vector<ImageAttachment> images;  // that it has got from MCP servers
     bool is_cancelled() const { return should_cancel && *should_cancel && (*should_cancel)(); }
     bool has_to_stop() const { return is_cancelled() || clock.is_over(); }
 };
@@ -501,13 +502,17 @@ static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValu
     const auto set_called_server = [&](const std::string& name) {
         std::lock_guard<std::mutex> lk(impl->registered->mu);
         impl->registered->called_server = name;
+        return impl->registered->output_folder;
     };
-    set_called_server(srv);
+    const std::string folder = set_called_server(srv);
     impl->clock.wait_for_server();
-    auto res = impl->mcp->call_tool(srv, tool, args, [impl] { return impl->has_to_stop(); });
+    auto res = impl->mcp->call_tool(srv, tool, args, [impl] { return impl->has_to_stop(); }, folder);
     impl->clock.go_on();
     set_called_server("");
-    if (res.ok()) return JS_NewStringLen(ctx, res.value->data(), res.value->size());
+    if (res.ok()) {
+        for (auto& img : res.value->images) impl->images.push_back(std::move(img));
+        return JS_NewStringLen(ctx, res.value->text.data(), res.value->text.size());
+    }
     JSValue err = JS_NewError(ctx);  // JS_ThrowInternalError() would cut the text
     JS_DefinePropertyValueStr(ctx, err, "message", JS_NewStringLen(ctx, res.error->message.data(), res.error->message.size()),
                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
@@ -719,6 +724,7 @@ Result<std::string> HookEngine::call_js_locked(const char* function,
     JS_UpdateStackTop(impl_->rt);
     impl_->clock.start(limit_ms);
     impl_->should_cancel = &should_cancel;
+    impl_->images.clear();
 
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue fn = JS_GetPropertyStr(ctx, g, function);
@@ -1263,7 +1269,9 @@ ToolExecutionResult HookEngine::execute_plugin_tool(const std::string& name,
     std::lock_guard<std::mutex> lk(mu_);
     auto res = call_js_locked("__proteus_exec_tool", name, args_json, tool_limit_ms_, should_cancel);
     if (!res.ok()) return {"Plugin tool error: " + res.error->message, true, "", "allow"};
-    return {std::move(*res.value), false, "", "allow"};
+    ToolExecutionResult out{std::move(*res.value), false, "", "allow"};
+    out.images = std::move(impl_->images);
+    return out;
 }
 
 std::vector<PluginCommandInfo> HookEngine::plugin_commands() const {

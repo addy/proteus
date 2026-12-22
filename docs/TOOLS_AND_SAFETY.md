@@ -26,6 +26,7 @@ All file and search tools are implemented in pure C++ with zero external depende
 - **Large files:** one `read` shows up to 400 lines (with `limit` up to 2,000) and at most 48 KiB. It loads a file over 8 MiB part by part and stops after the lines it was asked for, so it can't tell how many lines there are. If it hasn't come to these lines after 10 seconds, it gives up and says so. `outline` and `symbol` need the whole file and work up to 64 MiB.
 - **Regular files only:** `read`, `edit` and `write` refuse folders, named pipes and devices.
 - **Size of a result:** the model gets at most 64 KiB from one tool call: the start and the end, lines in between that look like errors, and the name of a file in which the session keeps the full text. `web_fetch` has its own limit, `max_bytes` (at most 128 KiB). A `code_exec` script gets the full result of plugin and MCP tools.
+- **Images:** those from MCP servers are saved, and [shown to models that can see them](MCP_AND_HOOKS.md#what-a-server-returns).
 
 ## Searching
 

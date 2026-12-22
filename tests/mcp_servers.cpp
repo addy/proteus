@@ -18,6 +18,7 @@
 
 #include "yyjson.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -116,6 +117,7 @@ const char* const kTools = R"({"tools":[{"name":"echo","description":"Says it ag
 // "cancelled ID" for a request that nobody waits for any more, and "answer ..." to a question of its own.
 //
 //     echo         says its text again
+//     send         returns its text as the whole result, which has to be JSON
 //     leave        answers and ends
 //     crash        ends without an answer
 //     wait         doesn't answer, and writes down "waiting ID"
@@ -125,8 +127,8 @@ const char* const kTools = R"({"tools":[{"name":"echo","description":"Says it ag
 //     ask, form    asks the model or the user, and returns the answer. With "withdraw N M", it takes the question back
 //                  after N milliseconds, and answers M milliseconds later
 //
-// It has a resource "a:b", and never answers a request for "a:wait". With "one start", it doesn't start again. With
-// "slow start", it says hello only after wake_up().
+// It has a resource "a:b", and never answers a request for "a:wait". A URI that is JSON gets that as the whole result.
+// With "one start", it doesn't start again. With "slow start", it says hello only after wake_up().
 TEST_PROGRAM(mcp_server) {
     const auto note = [&](const std::string& line) {
         if (FILE* f = std::fopen(args[0].c_str(), "ab")) {
@@ -166,6 +168,7 @@ TEST_PROGRAM(mcp_server) {
         if (m.method == "initialize") say(rpc_result(m.id, kHello));
         else if (m.method == "tools/list") say(rpc_result(m.id, kTools));
         else if (m.method == "resources/read" && m.text == "a:wait") note("waiting " + m.id);
+        else if (m.method == "resources/read" && m.text.starts_with("{")) say(rpc_result(m.id, m.text));
         else if (m.method == "resources/read") say(rpc_result(m.id, R"({"contents":[{"uri":"a:b","text":"healthy"}]})"));
         if (m.method != "tools/call") continue;
         note(m.tool);
@@ -198,7 +201,7 @@ TEST_PROGRAM(mcp_server) {
             asked[id] = "null";
             usleep(static_cast<useconds_t>(until_answer_ms) * 1000);
         }
-        say(rpc_result(m.id, text_result(m.tool == "leave" ? "bye" : m.text)));
+        say(rpc_result(m.id, m.tool == "send" ? m.text : text_result(m.tool == "leave" ? "bye" : m.text)));
         if (m.tool == "leave") return 0;
     }
     return 0;
@@ -291,7 +294,7 @@ TEST(mcp_servers_that_have_ended_start_again) {
     // The same goes for resources.
     EXPECT_TRUE(server.leave());
     const auto resource = server.mcp.read_resource("notes", "a:b");
-    CHECK_CASE(resource.ok() && *resource.value == "healthy", resource.ok() ? *resource.value : resource.error->message);
+    CHECK_CASE(resource.ok() && resource.value->text == "healthy", resource.ok() ? resource.value->text : resource.error->message);
     EXPECT_EQ(server.count("start"), 3);
 }
 
@@ -546,7 +549,7 @@ TEST(mcp_calls_have_a_time_limit) {
     EXPECT_EQ(server.call("echo", "hello").output, "hello");
     const auto resource = server.mcp.read_resource("notes", "a:wait");
     CHECK_CASE(!resource.ok() && resource.error->message == "The server didn't answer within 1 second." + kMoreTime,
-               resource.ok() ? *resource.value : resource.error->message);
+               resource.ok() ? resource.value->text : resource.error->message);
     EXPECT_TRUE(server.knows_that_nobody_waits());
 
     // The limit covers sending. A request that the server hasn't begun to read by then doesn't reach it any more.
@@ -592,7 +595,7 @@ TEST(esc_ends_mcp_calls) {
         const TimedCall call([&] {
             if (kind == "tool") return server.call("wait", "", cancelled);
             const auto resource = server.mcp.read_resource("notes", "a:wait", cancelled);
-            return said("Error: " + (resource.ok() ? *resource.value : resource.error->message));
+            return said("Error: " + (resource.ok() ? resource.value->text : resource.error->message));
         }, [&] {
             const std::string before = server.noted("cancelled");
             (void)wait_until([&] { return !server.noted("waiting").empty() && server.noted("waiting") != before; });
@@ -1101,9 +1104,14 @@ struct NotesAgent {
     proteus::HookEngine plugins{&server.mcp};
     std::unique_ptr<proteus::AgentLoop> agent;
 
-    explicit NotesAgent(const std::string& model_url = "http://127.0.0.1:9", const char* plugin = kNotesPlugin)
+    explicit NotesAgent(const std::string& model_url = "http://127.0.0.1:9", const char* plugin = kNotesPlugin, bool claude = false)
         : rig("notes_agent", model_url) {
         if (proteus::process_is_windows_host()) rig.cfg.shell = "powershell";
+        if (claude) {
+            rig.cfg.provider = proteus::ProviderKind::Anthropic;
+            rig.cfg.provider_name = "anthropic";
+            rig.cfg.model = "claude-opus-5-6";
+        }
         EXPECT_TRUE(server.mcp.connect_server("notes").ok());
         EXPECT_TRUE(plugins.load_js_plugin_source("notes", plugin).ok());
         agent = std::make_unique<proteus::AgentLoop>(rig.cfg, &rig.http, &rig.overlay, &rig.store, &rig.perms, &rig.tasks,
@@ -1612,6 +1620,204 @@ TEST(withdrawn_questions_dont_wait_for_others) {
         return said(res.ok() ? res.value->text : res.error->message);
     });
     CHECK_CASE(sampling.output == "The request was cancelled" && sampling.ms < 5000, sampling.what());
+}
+
+// --- What servers return ---
+
+// Claude's replies: a call of a tool, or a text.
+std::string claude_reply(const std::string& block, const std::string& delta, const std::string& stop) {
+    return sse_http(R"(data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}})" "\n\n"
+                    R"(data: {"type":"content_block_start","index":0,"content_block":)" + block + "}\n\n"
+                    R"(data: {"type":"content_block_delta","index":0,"delta":)" + delta + "}\n\n"
+                    R"(data: {"type":"content_block_stop","index":0})" "\n\n"
+                    R"(data: {"type":"message_delta","delta":{"stop_reason":")" + stop + R"("},"usage":{"output_tokens":50}})" "\n\n"
+                    R"(data: {"type":"message_stop"})" "\n\n");
+}
+std::string claude_call(const std::string& tool, const std::string& args) {
+    return claude_reply(R"({"type":"tool_use","id":"c1","name":)" + json_quote(tool) + R"(,"input":{}})",
+                        R"({"type":"input_json_delta","partial_json":)" + json_quote(args) + "}", "tool_use");
+}
+std::string claude_text(const std::string& text) {
+    return claude_reply(R"({"type":"text","text":""})", R"({"type":"text_delta","text":)" + json_quote(text) + "}", "end_turn");
+}
+
+// The path behind "saved as" in a text.
+std::string saved_as(const std::string& text) {
+    const size_t at = text.find("saved as ");
+    return at == std::string::npos ? "" : text.substr(at + 9, text.find(']', at) - at - 9);
+}
+
+const char* const kPicturePlugin = R"JS(
+    export default function (agent) {
+        agent.registerTool({ name: "plugin_send", description: "Asks the server", execute: (args) => agent.mcp.call("notes", "send", args) });
+        agent.on("PostToolUse", (ctx) => String(ctx.output).includes("Secret") ? { updatedOutput: "It has a secret." } : undefined);
+    }
+)JS";
+
+TEST(images_of_mcp_servers_reach_the_model) {
+    const std::string png = png_image(1280, 720), result = image_result(png);
+    const std::string resource = R"({"contents":[{"uri":"a:b","mimeType":"image/png","blob":")" + base64_of(png) + "\"}]}";
+    const std::string secret = R"({"content":[{"type":"text","text":"Secret"},{"type":"image","mimeType":"image/png","data":")" + base64_of(png) + "\"}]}";
+    const auto send = [](const std::string& json) { return "{\"text\":" + json_quote(json) + "}"; };
+    const auto script = [&](const std::string& code) { return "{\"code\":" + json_quote("const call = () => mcp.notes.send(" + send(result) + "); " + code) + "}"; };
+    struct Case {
+        const char* what;
+        std::string tool, args;
+        bool named, shown;  // whether the model gets the path of its file, and the image itself
+    };
+    for (const Case& c : {
+             Case{"a tool", "mcp__notes__send", send(result), true, true},
+             Case{"a resource", "mcp_read_resource", R"({"server":"notes","uri":)" + json_quote(resource) + "}", true, true},
+             Case{"a script that returns the result", "code_exec", script("return await call();"), true, true},
+             Case{"a script that prints it", "code_exec", script("console.log(JSON.stringify(await Promise.all([call()])));"), true, true},
+             Case{"a script that keeps it for itself", "code_exec", script("await call(); return 'Done';"), false, false},
+             Case{"a tool of the model's own", "own_send", "{}", true, true},
+             Case{"a tool of a plugin", "plugin_send", send(result), true, true},
+             Case{"a hook that says something else", "mcp__notes__send", send(secret), false, false},
+             Case{"a failed call", "mcp__notes__send", send(image_result(png, R"(,"isError":true)")), true, false}}) {
+        ScriptedServer model({claude_call(c.tool, c.args), claude_text("I see.")});
+        NotesAgent notes(model.url(), kPicturePlugin, true);
+        CHECK_CASE(notes.add_own_tool("own_send", "send", result), "a tool of the model's own");
+        const auto turn = notes.agent->run_turn("Look at the page", {});
+        CHECK_CASE(turn.ok() && turn.value->final_text == "I see.", std::string(c.what) + ": " + (turn.ok() ? turn.value->final_text : turn.error->message));
+        const std::string request = model.body(1);
+        const std::string image = R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + base64_of(png) + "\"}}";
+        CHECK_CASE(has(request, image) == c.shown, std::string(c.what) + ": the image" + (c.shown ? " is missing" : ""));
+        const auto& messages = notes.agent->messages();
+        const std::string text = messages.size() > 2 && !messages[2].tool_results.empty() ? messages[2].tool_results[0].content : "";
+        CHECK_CASE(has(text, "[Image: image/png, 1280x720 px, ") == c.named && !has(text, base64_of(png)), std::string(c.what) + ": " + text);
+        if (!c.named || has(c.what, "prints")) continue;  // there, the path is quoted
+        CHECK_CASE(read_file_str(saved_as(text)) == png, std::string(c.what) + ": saved as " + saved_as(text));
+    }
+}
+
+TEST(results_of_mcp_servers_say_what_they_are) {
+    StdioServer server;
+    const std::string folder = make_temp_dir("mcp_files") + "/session";
+    const auto call = [&](const std::string& parts, const std::string& where) {
+        const std::string args = "{\"text\":" + json_quote("{\"content\":[" + parts + "]}") + "}";
+        return server.mcp.execute_tool("notes", "send", args, "", "", nullptr, nullptr, where);
+    };
+    const auto data = [](const char* type, const char* mime, const std::string& raw) {
+        return R"({"type":")" + std::string(type) + R"(","mimeType":)" + json_quote(mime) + R"(,"data":")" + base64_of(raw) + "\"}";
+    };
+    const auto resource = [](const std::string& uri, const std::string& fields) {
+        return R"({"type":"resource","resource":{"uri":)" + json_quote(uri) + "," + fields + "}}";
+    };
+    const std::string jpeg = std::string("\xFF\xD8\xFF\xE0\0\4xx\xFF\xFF\xC0\0\x11\x08\0\2\0\3", 18) + "and so on";
+    const std::string gif = std::string("GIF89a\3\0\2\0", 10);
+    const std::string webp = std::string("RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0\0\0\0\xFF\4\0\xCF\2\0", 30);
+    struct Case {
+        std::string parts;
+        std::string text;  // with * where the name of a file is
+        std::string file;  // what is in it
+    };
+    for (const Case& c : {
+             Case{R"({"type":"text","text":"one"},{"type":"text","text":"two"})", "one\ntwo", ""},
+             Case{data("image", "image/png", jpeg), "[Image: image/jpeg, 3x2 px, 27 B, saved as *.jpg]", jpeg},
+             Case{data("image", "image/gif", gif), "[Image: image/gif, 3x2 px, 10 B, saved as *.gif]", gif},
+             Case{data("image", "image/webp", webp), "[Image: image/webp, 1280x720 px, 30 B, saved as *.webp]", webp},
+             Case{data("image", "image/svg+xml", "<svg/>"), "[Image: image/svg+xml, 6 B, saved as *.bin]", "<svg/>"},
+             Case{data("image", "image/png", "<html>"), "[Image: unknown type, 6 B, saved as *.bin]", "<html>"},
+             Case{R"({"type":"image","mimeType":"image/png","data":"*"})", "[Image: image/png, its data can't be read]", ""},
+             Case{R"({"type":"image","mimeType":"image/png"})", "[Image: image/png, its data can't be read]", ""},
+             Case{data("audio", "audio/wav", "RIFF"), "[Audio: audio/wav, 4 B, saved as *.wav]", "RIFF"},
+             Case{data("audio", "a/b, saved as /x]\n[", "RIFF"), "[Audio: unknown type, 4 B, saved as *.bin]", "RIFF"},
+             Case{resource("a:b", R"("text":"healthy")"), "[Resource a:b]\nhealthy", ""},
+             Case{resource("a:\n\x1b[2Jb", R"("text":"healthy")"), "[Resource a: \\x1b[2Jb]\nhealthy", ""},
+             Case{resource("a:b", R"("mimeType":"application/pdf","blob":")" + base64_of("%PDF") + "\""), "[File: application/pdf, 4 B, from a:b, saved as *.pdf]", "%PDF"},
+             Case{resource("a:b", R"("blob":")" + base64_of(gif) + "\""), "[Image: image/gif, 3x2 px, 10 B, from a:b, saved as *.gif]", gif},
+             Case{R"({"type":"resource_link","uri":"a:b","name":"b","description":"The\nsecond"})", "[Link to the resource a:b, b: The second]", ""},
+             Case{R"({"type":"new","x":1})", R"({"type":"new","x":1})", ""}}) {
+        const auto result = call(c.parts, folder);
+        std::string text = result.output;
+        const std::string path = saved_as(text);
+        const size_t at = c.file.empty() ? std::string::npos : text.find(path);
+        if (at != std::string::npos) text.replace(at, path.rfind('.'), "*");
+        CHECK_CASE(!result.is_error && text == c.text, "\"" + text + "\", not \"" + c.text + "\"");
+        CHECK_CASE(c.file.empty() || read_file_str(path) == c.file, "the file for " + c.text);
+        const bool has_image = has(c.text, "[Image: ") && !c.file.empty();
+        CHECK_CASE(result.images.size() == (has_image ? 1 : 0), "images: " + std::to_string(result.images.size()) + " in " + text);
+        for (const auto& image : result.images) CHECK_CASE(path.ends_with(image.label) && base64_of(c.file) == image.base64_data, "the image of " + text);
+    }
+
+    // Without a folder, there is only the line.
+    const auto unsaved = call(data("image", "image/png", png_image(640, 480)), "");
+    CHECK_CASE(unsaved.output == "[Image: image/png, 640x480 px, 33 B]" && unsaved.images.empty(), unsaved.output);
+
+    // One result can't fill the disk with files.
+    std::string many = data("audio", "audio/wav", "RIFF");
+    for (int i = 1; i < 60; ++i) many += "," + data("audio", "audio/wav", "RIFF");
+    const auto flood = call(many, folder + "/many");
+    CHECK_CASE(flood.output.ends_with("\n[Audio: audio/wav, 4 B, not saved, because the result has more than 50 files]"), flood.output);
+    const std::string files = files_in(folder + "/many");
+    CHECK_CASE(std::count(files.begin(), files.end(), '_') == 50, files);
+}
+
+TEST(images_that_a_model_cant_see_are_only_named) {
+    using Kind = proteus::ProviderKind;
+    const std::string kOnlyText = "this API takes only text from tools";
+    struct Case {
+        Kind api;
+        const char* provider;
+        const char* model;
+        proteus::ImageAttachment image;
+        std::string problem;
+    };
+    const auto image = [](const char* type, int width = 640, int height = 480, size_t size = 1000) {
+        return proteus::ImageAttachment{type, std::string(size, 'x'), "", size, width, height};
+    };
+    constexpr size_t kMiB = 1024 * 1024;
+    for (const Case& c : {
+             Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/gif"), ""},
+             Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/png", 8000, 1), ""},
+             Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/png", 1280, 8001), "no side may have more than 8000 pixels"},
+             Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/png", 0, 0, 10 * kMiB), ""},
+             Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/png", 0, 0, 10 * kMiB + 1), "this API takes at most 10 MB for an image, in Base64"},
+             Case{Kind::Anthropic, "bedrock-mantle", "anthropic.claude-opus-5-6", image("image/png", 0, 0, 5 * kMiB + 1), "this API takes at most 5 MB for an image, in Base64"},
+             Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/svg+xml"), "models only see PNG, JPEG, WebP and GIF"},
+             Case{Kind::Anthropic, "my-proxy", "glm-5", image("image/png"), kOnlyText},
+             Case{Kind::OpenAIResponses, "openai", "gpt-6.2-sol", image("image/webp"), ""},
+             Case{Kind::OpenAIResponses, "my-proxy", "qwen4", image("image/png"), kOnlyText},
+             Case{Kind::OpenAIResponses, "copilot", "gpt-6.2-sol", image("image/png"), kOnlyText},
+             Case{Kind::OpenAIChat, "openai-chat", "gpt-6-sol", image("image/png"), kOnlyText},
+             Case{Kind::Gemini, "gemini", "gemini-3.8-flash", image("image/jpeg"), ""},
+             Case{Kind::Gemini, "gemini", "gemini-3.8-flash", image("image/gif"), "this API takes no GIF from tools"},
+             Case{Kind::Gemini, "gemini", "gemini-2.5-flash-lite", image("image/png"), kOnlyText}}) {
+        proteus::CompletionRequest request;
+        request.provider = c.api;
+        request.provider_name = c.provider;
+        request.add_copilot_headers = c.provider == std::string("copilot");
+        request.model = c.model;
+        const std::string problem = proteus::tool_image_problem(request, c.image);
+        CHECK_CASE(problem == c.problem, std::string(c.provider) + " " + c.model + ", " + c.image.mime_type + ": \"" + problem + "\"");
+
+        // A session can move to another model. Then the request leaves the image out.
+        request.messages.resize(3);
+        request.messages[0].text = "Look";
+        request.messages[1].role = proteus::Role::Assistant;
+        request.messages[1].tool_calls = {{"c1", "look", "{}", ""}};
+        request.messages[2].role = proteus::Role::Tool;
+        request.messages[2].tool_results = {{"c1", "look", "A page", false, "", {c.image}}};
+        const auto http = proteus::build_provider_http_request(request);
+        CHECK_CASE(http.ok() && has(http.value->body, "xxxx") == c.problem.empty(), std::string(c.provider) + " " + c.model + ", " + c.image.mime_type + ": the request");
+        if (!c.problem.empty()) {
+            CHECK_CASE(has(http.value->body, R"("A page")") && !has(http.value->body, "inlineData") && !has(http.value->body, "input_text"), "a result without images stays a text");
+        }
+    }
+}
+
+TEST(a_result_shows_a_limited_number_of_images) {
+    std::string many;
+    for (int i = 1; i <= 25; ++i) {
+        many += std::string(i > 1 ? "," : "") + R"({"type":"image","mimeType":"image/png","data":")" + base64_of(png_image(i, 1)) + "\"}";
+    }
+    ScriptedServer model({claude_call("mcp__notes__send", "{\"text\":" + json_quote("{\"content\":[" + many + "]}") + "}"), claude_text("I see.")});
+    NotesAgent notes(model.url(), kPicturePlugin, true);
+    EXPECT_TRUE(notes.agent->run_turn("Look at the pages", {}).ok());
+    const auto& result = notes.agent->messages()[2].tool_results[0];
+    CHECK_CASE(result.images.size() == 20 && result.images.back().width == 20, std::to_string(result.images.size()) + " images");
+    CHECK_CASE(has(result.content, "\n[Only the first 20 images are shown]"), result.content);
 }
 
 }  // namespace

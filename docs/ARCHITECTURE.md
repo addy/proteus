@@ -119,6 +119,7 @@ proteus/
 │   │   └── shell_scan.cpp/hpp # Finds every command in a command line, for deny and ask rules
 │   ├── mcp/
 │   │   ├── mcp_client.cpp/hpp  # stdio + Streamable HTTP transports, sampling & elicitation
+│   │   ├── mcp_content.cpp/hpp # What tools and resources return: text, images, other files
 │   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback, renewal of logins
 │   ├── js/
 │   │   ├── ts_stripper.cpp/hpp # Newline-preserving TypeScript type stripper

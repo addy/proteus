@@ -70,6 +70,18 @@ Proteus connects it again when the next call needs it, and that call works as if
 
 A call that was under way when the server ended or closed the connection fails. It isn't repeated, because the server may have carried it out. The error tells the model so.
 
+### What a Server Returns
+
+The model gets the text of a result as it is. Everything else becomes a line that says what it is, such as `[Image: image/png, 1280x720 px, 215 KB, saved as /tmp/…/image_1.png]`:
+
+- **Images, sounds and other files** are saved in the session's folder, at most 50 from one result. The folder is removed when the session ends.
+- **Images** are also shown to the model if it can see what tools return: Claude, OpenAI's models over the Responses API, and Gemini from version 3 on. One call can show 20 of them. If an image can't be shown, the result says why. Chat Completions and Copilot, for example, take only text from tools, and Claude takes PNG, JPEG, WebP and GIF with at most 8,000 pixels on a side and 10 MB in Base64 (5 MB at Bedrock).
+- **Resources** in a result are text with their address above it. A link to a resource shows its address, name and description.
+
+Scripts (`code_exec`) and plugins get the same text. The model sees an image of theirs if what they return contains its line. If a call has failed, its images are only named.
+
+`proteus mcp call` and `proteus mcp read-resource` print the same lines. They leave the files where the lines say.
+
 ### GitHub Tokens
 
 A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKEN}` in its `headers`, only at GitHub's own addresses or at a server that your own `mcp.json` also names. Otherwise the server stays off, and Proteus shows the host, the variable, and what to add to your `mcp.json` to allow it. If you have a server of the same name, yours is used then. A `stdio` server of a project you trust can get such a token, and the [question](CLI_AND_TUI.md#trusting-a-project) lists it.

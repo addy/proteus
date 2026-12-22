@@ -1301,6 +1301,19 @@ static Result<std::string> mcpc_with_timeout_hint(Result<std::string> res) {
     return res;
 }
 
+// Reads the parts of a result. If they say nothing, its JSON has to do.
+static McpContent mcpc_read_result(const std::string& json, const char* key, const std::string& folder, bool* is_error = nullptr) {
+    McpContent out;
+    if (yyjson_doc* doc = yyjson_read(json.data(), json.size(), 0)) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        out = read_mcp_content(yyjson_obj_get(root, key), folder);
+        if (is_error) *is_error = j_bool(root, "isError", false);
+        yyjson_doc_free(doc);
+    }
+    if (out.text.empty()) out.text = json;
+    return out;
+}
+
 Result<std::vector<McpToolInfo>> McpClient::list_tools() {
     auto res = rpc_request("tools/list", "{}");
     if (!res.ok()) return Result<std::vector<McpToolInfo>>::Err(res.error->message, res.error->code);
@@ -1326,9 +1339,10 @@ Result<std::vector<McpToolInfo>> McpClient::list_tools() {
     return Result<std::vector<McpToolInfo>>::Ok(std::move(out));
 }
 
-Result<std::string> McpClient::call_tool(const std::string& tool_name,
-                                         const std::string& args_json,
-                                         const std::function<bool()>& should_cancel) {
+Result<McpContent> McpClient::call_tool(const std::string& tool_name,
+                                        const std::string& args_json,
+                                        const std::function<bool()>& should_cancel,
+                                        const std::string& folder) {
     std::string a = args_json.empty() ? "{}" : args_json;
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
@@ -1341,33 +1355,11 @@ Result<std::string> McpClient::call_tool(const std::string& tool_name,
     std::string params = prefix + ",\"arguments\":" + a + "}";
 
     auto res = mcpc_with_timeout_hint(rpc_request("tools/call", params, cfg_.timeout_ms, should_cancel));
-    if (!res.ok()) return res;
+    if (!res.ok()) return Result<McpContent>::Err(res.error->message, res.error->code);
 
-    // Unwrap MCP content[] array into readable output while preserving structured content.
-    yyjson_doc* rdoc = yyjson_read(res.value->c_str(), res.value->size(), 0);
-    if (!rdoc) return res;
-    yyjson_val* rroot = yyjson_doc_get_root(rdoc);
-    bool is_err = j_bool(rroot, "isError", false);
-    yyjson_val* content = yyjson_obj_get(rroot, "content");
-    std::string text;
-    if (yyjson_is_arr(content)) {
-        size_t i = 0, max = 0;
-        yyjson_val* part = nullptr;
-        yyjson_arr_foreach(content, i, max, part) {
-            std::string ptype = j_str(part, "type");
-            if (ptype == "text") {
-                if (!text.empty()) text.push_back('\n');
-                text += j_str(part, "text");
-            } else {
-                if (!text.empty()) text.push_back('\n');
-                text += val_to_json(part);
-            }
-        }
-    }
-    if (text.empty()) text = *res.value;
-    yyjson_doc_free(rdoc);
-    if (is_err) return Result<std::string>::Err(text);
-    return Result<std::string>::Ok(std::move(text));
+    bool is_err = false;
+    McpContent content = mcpc_read_result(*res.value, "content", folder, &is_err);
+    return is_err ? Result<McpContent>::Err(std::move(content.text)) : Result<McpContent>::Ok(std::move(content));
 }
 
 Result<std::vector<McpResourceInfo>> McpClient::list_resources() {
@@ -1395,7 +1387,9 @@ Result<std::vector<McpResourceInfo>> McpClient::list_resources() {
     return Result<std::vector<McpResourceInfo>>::Ok(std::move(out));
 }
 
-Result<std::string> McpClient::read_resource(const std::string& uri, const std::function<bool()>& should_cancel) {
+Result<McpContent> McpClient::read_resource(const std::string& uri,
+                                            const std::function<bool()>& should_cancel,
+                                            const std::string& folder) {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -1404,24 +1398,8 @@ Result<std::string> McpClient::read_resource(const std::string& uri, const std::
     yyjson_mut_doc_free(doc);
 
     auto res = mcpc_with_timeout_hint(rpc_request("resources/read", params, cfg_.timeout_ms, should_cancel));
-    if (!res.ok()) return res;
-
-    yyjson_doc* rdoc = yyjson_read(res.value->c_str(), res.value->size(), 0);
-    if (!rdoc) return res;
-    yyjson_val* contents = yyjson_obj_get(yyjson_doc_get_root(rdoc), "contents");
-    std::string out;
-    if (yyjson_is_arr(contents)) {
-        size_t i = 0, max = 0;
-        yyjson_val* c = nullptr;
-        yyjson_arr_foreach(contents, i, max, c) {
-            if (!out.empty()) out.push_back('\n');
-            std::string t = j_str(c, "text");
-            out += t.empty() ? val_to_json(c) : t;
-        }
-    }
-    if (out.empty()) out = *res.value;
-    yyjson_doc_free(rdoc);
-    return Result<std::string>::Ok(std::move(out));
+    if (!res.ok()) return Result<McpContent>::Err(res.error->message, res.error->code);
+    return Result<McpContent>::Ok(mcpc_read_result(*res.value, "contents", folder));
 }
 
 Result<std::vector<McpPromptInfo>> McpClient::list_prompts() {
@@ -2063,12 +2041,14 @@ std::vector<ToolSpec> McpManager::direct_tool_specs() {
     return out;
 }
 
-Result<std::string> McpManager::call_tool(const std::string& server_name,
-                                          const std::string& tool_name,
-                                          const std::string& args_json,
-                                          const std::function<bool()>& should_cancel) {
-    auto answer = ask_server<std::string>(
-        server_name, should_cancel, [&](McpClient& client) { return client.call_tool(tool_name, args_json, should_cancel); });
+Result<McpContent> McpManager::call_tool(const std::string& server_name,
+                                         const std::string& tool_name,
+                                         const std::string& args_json,
+                                         const std::function<bool()>& should_cancel,
+                                         const std::string& folder) {
+    auto answer = ask_server<McpContent>(server_name, should_cancel, [&](McpClient& client) {
+        return client.call_tool(tool_name, args_json, should_cancel, folder);
+    });
     const int code = answer.ok() ? 0 : answer.error->code;
     if (code == kMcpcServerEnded) {
         answer.error->message += "\nThe call isn't repeated, because the server may have carried it out.";
@@ -2078,11 +2058,12 @@ Result<std::string> McpManager::call_tool(const std::string& server_name,
     return answer;
 }
 
-Result<std::string> McpManager::read_resource(const std::string& server_name,
-                                              const std::string& uri,
-                                              const std::function<bool()>& should_cancel) {
-    return ask_server<std::string>(server_name, should_cancel,
-                                   [&](McpClient& client) { return client.read_resource(uri, should_cancel); });
+Result<McpContent> McpManager::read_resource(const std::string& server_name,
+                                             const std::string& uri,
+                                             const std::function<bool()>& should_cancel,
+                                             const std::string& folder) {
+    return ask_server<McpContent>(server_name, should_cancel,
+                                  [&](McpClient& client) { return client.read_resource(uri, should_cancel, folder); });
 }
 
 ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
@@ -2091,7 +2072,8 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
                                              const std::string& session_id,
                                              const std::string& parent_call_id,
                                              const std::string* hook_question,
-                                             const std::function<bool()>& should_cancel) {
+                                             const std::function<bool()>& should_cancel,
+                                             const std::string& folder) {
     int64_t t0 = unix_now_ms();
     std::string perm_tool_name = "mcp:" + server_name + ":" + tool_name;
     std::string decision_label = "allow";
@@ -2126,11 +2108,12 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
     // Reset timer after interactive permission check so tool_audit.duration_ms reflects execution time.
     t0 = unix_now_ms();
 
-    auto call_res = call_tool(server_name, tool_name, args_json, should_cancel);
+    auto call_res = call_tool(server_name, tool_name, args_json, should_cancel, folder);
     ToolExecutionResult out =
         call_res.ok()
-            ? ToolExecutionResult{std::move(*call_res.value), false, "", decision_label}
+            ? ToolExecutionResult{std::move(call_res.value->text), false, "", decision_label}
             : ToolExecutionResult{"Error: " + call_res.error->message, true, "", decision_label};
+    if (call_res.ok()) out.images = std::move(call_res.value->images);
 
     if (store_ && store_->is_open() && !session_id.empty()) {
         ToolAuditRecord aud;

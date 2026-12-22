@@ -1271,7 +1271,7 @@ TEST(outside_text_is_valid_utf8) {
         CHECK_CASE(client.connect().ok(), "mock MCP server");
         for (const char* tool : {"latin1", "half_emoji"}) {
             auto res = client.call_tool(tool, "{}");
-            CHECK_CASE(res.ok() && *res.value == "caf" + std::string(kBad),
+            CHECK_CASE(res.ok() && res.value->text == "caf" + std::string(kBad),
                        std::string("MCP result: ") + tool);
         }
     }

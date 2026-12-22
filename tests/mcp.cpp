@@ -56,17 +56,17 @@ TEST(mcp_stdio_bidirectional) {
 
     auto echo = client.call_tool("echo", R"({"msg":"hello"})");
     EXPECT_TRUE(echo.ok());
-    EXPECT_EQ(*echo.value, std::string("echo:hello"));
+    EXPECT_EQ(echo.value->text, std::string("echo:hello"));
 
     // Triggers BOTH server-initiated sampling/createMessage AND elicitation/create!
     auto both = client.call_tool("ask_both", "{}");
     EXPECT_TRUE(both.ok());
-    EXPECT_EQ(*both.value, std::string("both-ok"));
+    EXPECT_EQ(both.value->text, std::string("both-ok"));
 
     auto res_list = client.list_resources();
     EXPECT_TRUE(res_list.ok() && res_list.value->size() == 1);
     auto rread = client.read_resource("pleroma://status");
-    EXPECT_TRUE(rread.ok() && *rread.value == "healthy");
+    EXPECT_TRUE(rread.ok() && rread.value->text == "healthy");
 
     auto plist = client.list_prompts();
     EXPECT_TRUE(plist.ok() && plist.value->size() == 1);

@@ -79,6 +79,8 @@ struct OAuthDiscovery {
 
 // Utility functions (exposed for unit tests).
 std::string base64_encode(const unsigned char* data, size_t len);
+// Takes both alphabets, with or without padding and line breaks. Nothing if there is anything else in the text.
+std::optional<std::string> base64_decode(std::string_view text);
 std::string base64url_encode(const unsigned char* data, size_t len);
 std::string generate_pkce_verifier();
 std::string compute_pkce_s256_challenge(std::string_view verifier);

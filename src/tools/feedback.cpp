@@ -465,11 +465,11 @@ void remove_output_folder(const std::string& folder) {
     (void)rmdir(folder.c_str());
 }
 
-FILE* create_output_file(const std::string& folder, std::string_view label, std::string* path) {
+FILE* create_output_file(const std::string& folder, std::string_view label, std::string* path, std::string_view extension) {
     if (folder.empty()) return nullptr;
     (void)ensure_dir_recursive(folder);
     (void)chmod(folder.c_str(), 0700);
-    *path = join_path(folder, generate_id(label) + ".log");
+    *path = join_path(folder, generate_id(label).append(extension));
     const int fd = open(path->c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     FILE* f = fd < 0 ? nullptr : fdopen(fd, "wb");
     if (!f && fd >= 0) close(fd);
@@ -477,9 +477,9 @@ FILE* create_output_file(const std::string& folder, std::string_view label, std:
     return f;
 }
 
-std::string save_output(std::string_view text, const std::string& folder, std::string_view label) {
+std::string save_output(std::string_view text, const std::string& folder, std::string_view label, std::string_view extension) {
     std::string path;
-    FILE* f = create_output_file(folder, label, &path);
+    FILE* f = create_output_file(folder, label, &path, extension);
     if (!f) return "";
     const bool written = std::fwrite(text.data(), 1, text.size(), f) == text.size();
     if (std::fclose(f) == 0 && written) return native_path(path);
@@ -593,12 +593,22 @@ std::string fold_tool_output_text(std::string_view body, std::string_view header
     return (out.size() * 2 <= body.size()) ? out : "";
 }
 
+// What most models count. The newest ones of Claude count up to three times as much for a large image.
+static int64_t image_tokens(const ImageAttachment& img) {
+    constexpr int64_t kMost = 1600;
+    const auto patches = [](int pixels) -> int64_t { return (static_cast<int64_t>(pixels) + 27) / 28; };
+    return img.width > 0 ? std::min(kMost, patches(img.width) * patches(img.height)) : kMost;
+}
+
 int64_t estimate_messages_tokens(std::span<const Message> messages) {
     int64_t est_bytes = 0;
     for (const auto& m : messages) {
         est_bytes += static_cast<int64_t>(m.text.size() + m.thinking.size() + m.notes.size());
         for (const auto& tc : m.tool_calls) est_bytes += static_cast<int64_t>(tc.args_json.size());
-        for (const auto& tr : m.tool_results) est_bytes += static_cast<int64_t>(tr.content.size());
+        for (const auto& tr : m.tool_results) {
+            est_bytes += static_cast<int64_t>(tr.content.size());
+            for (const auto& img : tr.images) est_bytes += 4 * image_tokens(img);
+        }
         est_bytes += static_cast<int64_t>(m.images.size()) * 4000;  // ~1k tokens/image estimate
     }
     return est_bytes / 4;

@@ -334,6 +334,7 @@ private:
         std::string text, note;
     };
     std::optional<PromptInTurn> add_prompt_in_turn(const AgentCallbacks& cbs);
+    void keep_shown_images(ToolExecutionResult& res) const;
     std::vector<ToolSpec> collect_tools() const;
     std::set<std::string> reserved_tool_names() const;
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,

@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace proteus {
@@ -58,13 +59,7 @@ struct ToolResultMessage {
     std::string content;
     bool is_error = false;
     std::string unfolded{};  // all of content, while that holds a shortened version
-};
-
-struct ImageAttachment {
-    std::string mime_type;    // e.g. "image/png", "image/jpeg", "image/webp", "image/gif"
-    std::string base64_data;  // Standard base64-encoded raw image bytes
-    std::string label;        // Display label (e.g. "Image #1" or filename)
-    size_t byte_size = 0;     // Original raw byte count
+    std::vector<ImageAttachment> images{};  // which the model sees next to the content
 };
 
 // What the user has written, with the images that belong to it.
@@ -77,6 +72,9 @@ struct Prompt {
 
 // Detects image MIME type from raw file magic bytes (PNG, JPEG, GIF, WebP); "" if unrecognized.
 std::string detect_image_mime(std::string_view raw_bytes);
+
+// Width and height from the header of such an image, or zeros if they aren't there.
+std::pair<int, int> image_dimensions(std::string_view raw_bytes);
 
 // Validates magic bytes & size (<= 20 MiB) and constructs a base64-encoded ImageAttachment.
 Result<ImageAttachment> make_image_attachment_from_bytes(std::string_view raw_bytes,
@@ -203,6 +201,9 @@ struct CompletionRequest {
     std::function<bool()> should_cancel;
     std::function<void(const RetryPause&)> on_pause;  // before a pause between two tries, and after it
 };
+
+// Why the model can't see an image that a tool returned, or "" if it can.
+std::string tool_image_problem(const CompletionRequest& req, const ImageAttachment& img);
 
 enum class StreamEventKind {
     TextDelta,

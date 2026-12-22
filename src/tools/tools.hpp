@@ -28,6 +28,14 @@ struct ToolSpec {
     std::string input_schema_json;  // JSON Schema object string
 };
 
+struct ImageAttachment {
+    std::string mime_type;      // e.g. "image/png", "image/jpeg", "image/webp", "image/gif"
+    std::string base64_data;    // Standard base64-encoded raw image bytes
+    std::string label;          // Display label (e.g. "Image #1" or filename)
+    size_t byte_size = 0;       // Original raw byte count
+    int width = 0, height = 0;  // in pixels, 0 if unknown
+};
+
 struct ToolExecutionResult {
     std::string output;
     bool is_error = false;
@@ -36,6 +44,7 @@ struct ToolExecutionResult {
     bool only_read = false;  // for shell and code_exec: known to have changed nothing
     bool in_background = false;  // for shell: the command runs on as a background task
     std::string changed_args{};  // what it ran with, if a PreToolUse hook changed the arguments
+    std::vector<ImageAttachment> images{};  // each has the name of its file as the label
 };
 
 struct BackgroundTask;
