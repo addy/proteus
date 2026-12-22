@@ -1,12 +1,18 @@
 #pragma once
 
+#include "core/background_work.hpp"
 #include "core/result.hpp"
 #include "net/http_client.hpp"
 #include "store/store.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +56,14 @@ struct OAuthTokenSet {
     std::string server_url;  // the server it is for; empty when saved by an older version
     std::string issuer;      // the authorization server it is from
     std::string store_key;   // where it is stored
+    std::string stored_as;   // what is stored there, or was when it was read
+};
+
+// What a request to a server can use of its login.
+struct OAuthAccess {
+    std::string token;    // empty without a login that counts
+    bool is_new = false;  // it comes straight from the login server, so asking for another one won't help
+    std::string problem;  // why the login server couldn't renew the login this time
 };
 
 struct OAuthDiscovery {
@@ -94,6 +108,9 @@ public:
     using AuthorizeUrlHandler = std::function<void(const std::string& authorize_url)>;
 
     OAuthManager(const HttpClient& http, Store* store = nullptr);
+    ~OAuthManager() { finish(); }
+    OAuthManager(const OAuthManager&) = delete;
+    OAuthManager& operator=(const OAuthManager&) = delete;
 
     void set_authorize_handler(AuthorizeUrlHandler fn) { auth_handler_ = std::move(fn); }
 
@@ -106,20 +123,21 @@ public:
     // Removes every login stored for a server of this name, whichever project defined the server.
     Result<int> forget_logins(const std::string& name) const;
 
-    // Checks stored token; refreshes automatically if expired and refresh_token is available.
-    Result<std::optional<OAuthTokenSet>> get_valid_token(const OAuthServer& server) const;
+    // The token for a request to this server. Renews the login if it has expired, or if the server has `refused`
+    // the token in it. Only one renewal of a login runs at a time, also if several running Proteus need one, and
+    // everyone uses what it brings. `should_cancel` ends the wait but not the renewal, because the old login may
+    // not count any more.
+    OAuthAccess access(const OAuthServer& server,
+                       const std::string& refused = "",
+                       const std::function<bool()>& should_cancel = nullptr);
 
-    // Attempts to refresh a stored token even if expires_at has not yet elapsed (e.g. after 401).
-    Result<std::optional<OAuthTokenSet>> try_refresh_stored_token(const OAuthServer& server) const;
+    // Waits up to 5 seconds for logins that are being renewed. None is renewed any more afterwards.
+    void finish();
 
     // Runs full RFC 9728 + RFC 8414 discovery, DCR/CIMD (if needed), PKCE S256 loopback auth, and token exchange.
     Result<OAuthTokenSet> authenticate(const OAuthServer& server,
                                        const std::string& www_authenticate_header,
                                        const OAuthConfig& cfg) const;
-
-    // Explicit refresh helper. Asks only the token endpoint that the login came from.
-    Result<OAuthTokenSet> refresh_token(const OAuthTokenSet& existing,
-                                        bool insecure_skip_verify = false) const;
 
     // Discovery helper (exposed for testing).
     Result<OAuthDiscovery> discover(
@@ -135,12 +153,35 @@ private:
                                                const std::string& token_endpoint,
                                                const std::string& fallback_refresh,
                                                const std::string& auth_method = "") const;
-    void save_token(const OAuthTokenSet& tok) const;
+    // Asks only the token endpoint that the login came from. The error has the HTTP status as its code.
+    Result<OAuthTokenSet> refresh_token(const OAuthTokenSet& existing, bool insecure_skip_verify) const;
+
+    struct Renewal {
+        bool done = false;
+        bool look_again = false;  // the stored login has changed
+        OAuthAccess access;
+    };
+    using RenewalPtr = std::shared_ptr<Renewal>;
+    RenewalPtr renew(const OAuthTokenSet& login, bool insecure_skip_verify);
+    Renewal make_renewal(const OAuthTokenSet& login, bool insecure_skip_verify) const;
+
+    // A login that replaces another one is saved only if that one is still stored. Returns false if it isn't.
+    bool save_token(OAuthTokenSet& tok) const;
     std::optional<OAuthTokenSet> load_token(const std::string& store_key) const;
+    std::string load_json(const std::string& store_key) const;
+    Result<int> delete_token(const std::string& store_key) const;
+    std::string lock_path(const std::string& store_key) const;
 
     const HttpClient& http_;
     Store* store_ = nullptr;
     AuthorizeUrlHandler auth_handler_;
+
+    mutable std::mutex mu_;
+    mutable std::map<std::string, std::string> unsaved_;  // logins that couldn't be saved. They count until the end
+    std::map<std::string, RenewalPtr> renewals_;          // under way, by store key
+    std::condition_variable renewed_cv_;
+    std::atomic<int64_t> leaving_at_{INT64_MAX};
+    BackgroundWork renewing_;
 };
 
 }  // namespace proteus

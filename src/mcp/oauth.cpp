@@ -8,15 +8,19 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -410,6 +414,44 @@ struct LoopbackServer {
     }
 };
 
+constexpr int kOauthRenewalMs = 30000;       // for the login server
+constexpr int kOauthOtherRenewalMs = 40000;  // for another running Proteus that renews the same login
+constexpr int kOauthLastMs = 5000;           // for the login server, when Proteus ends
+constexpr int kOauthLoginOver = 400;         // or another status from 400 to 499: the user has to sign in again
+
+int64_t oauth_now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Lets one running Proteus at a time renew a login. The system releases the lock if that one ends.
+class OAuthRenewalLock {
+public:
+    explicit OAuthRenewalLock(const std::string& path)
+        : fd_(path.empty() ? -1 : open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) {
+        // On Windows, Cosmopolitan locks as many bytes as the file has.
+        struct stat st {};
+        if (fd_ >= 0 && fstat(fd_, &st) == 0 && st.st_size == 0) (void)!pwrite(fd_, "\n", 1, 0);
+    }
+    ~OAuthRenewalLock() {
+        if (fd_ < 0) return;
+        (void)flock(fd_, LOCK_UN);
+        close(fd_);
+    }
+    OAuthRenewalLock(const OAuthRenewalLock&) = delete;
+    OAuthRenewalLock& operator=(const OAuthRenewalLock&) = delete;
+
+    // Returns false while another Proteus has it. Where files can't be locked, nobody waits.
+    bool take() const { return fd_ < 0 || flock(fd_, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK; }
+
+private:
+    int fd_ = -1;
+};
+
+bool oauth_has_expired(const OAuthTokenSet& login) {
+    return login.expires_at != 0 && unix_now_sec() >= login.expires_at - 60;
+}
+
 // The user's own servers are stored by name. Everything else has a row per address, which also keeps
 // it apart from the provider logins in the same table.
 std::string oauth_store_key(const OAuthServer& server) {
@@ -421,8 +463,7 @@ std::string oauth_store_key(const OAuthServer& server) {
 
 OAuthManager::OAuthManager(const HttpClient& http, Store* store) : http_(http), store_(store) {}
 
-void OAuthManager::save_token(const OAuthTokenSet& tok) const {
-    if (!store_ || !store_->is_open()) return;
+bool OAuthManager::save_token(OAuthTokenSet& tok) const {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -440,16 +481,67 @@ void OAuthManager::save_token(const OAuthTokenSet& tok) const {
     }
     yyjson_mut_obj_add_str(doc, root, "server_url", tok.server_url.c_str());
     yyjson_mut_obj_add_str(doc, root, "issuer", tok.issuer.c_str());
-    std::string json = serialize_mut(doc);
+    const std::string json = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
-    (void)store_->save_oauth_token(tok.store_key, json, tok.expires_at);
+    const std::string old = std::exchange(tok.stored_as, json);
+
+    std::unique_lock<std::mutex> lk(mu_);
+    const auto unsaved = unsaved_.find(tok.store_key);
+    const bool only_here = unsaved != unsaved_.end();
+    if (store_ && store_->is_open() && (old.empty() || !only_here)) {
+        lk.unlock();
+        auto saved = Result<bool>::Ok(true);
+        if (!old.empty()) {
+            saved = store_->replace_oauth_token(tok.store_key, old, json, tok.expires_at);
+        } else if (const auto st = store_->save_oauth_token(tok.store_key, json, tok.expires_at); !st.ok()) {
+            saved = Result<bool>::Err(st.error->message);
+        }
+        lk.lock();
+        if (saved.ok()) {
+            if (*saved.value) unsaved_.erase(tok.store_key);
+            return *saved.value;
+        }
+    } else if (!old.empty() && (!only_here || unsaved->second != old)) {
+        return false;
+    }
+    unsaved_[tok.store_key] = json;
+    return true;
+}
+
+std::string OAuthManager::load_json(const std::string& store_key) const {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (const auto it = unsaved_.find(store_key); it != unsaved_.end()) return it->second;
+    }
+    if (!store_ || !store_->is_open()) return "";
+    const auto rec = store_->load_oauth_token(store_key);
+    return rec.ok() && rec.value->has_value() ? (*rec.value)->token_json : "";
+}
+
+std::string OAuthManager::lock_path(const std::string& store_key) const {
+    if (!store_ || !store_->is_open() || store_->path() == ":memory:") return "";
+    uint64_t hash = 14695981039346656037ull;  // FNV-1a
+    for (const unsigned char c : store_key) hash = (hash ^ c) * 1099511628211ull;
+    char name[40]{};
+    std::snprintf(name, sizeof(name), "-login-%016llx.lock", static_cast<unsigned long long>(hash));
+    return store_->path() + name;
+}
+
+Result<int> OAuthManager::delete_token(const std::string& store_key) const {
+    int removed = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        removed = static_cast<int>(unsaved_.erase(store_key));
+    }
+    if (!store_ || !store_->is_open()) return Result<int>::Ok(removed);
+    if (const std::string lock = lock_path(store_key); !lock.empty()) unlink(lock.c_str());
+    const auto deleted = store_->delete_oauth_token(store_key);
+    if (!deleted.ok()) return deleted;
+    return Result<int>::Ok(std::max(removed, *deleted.value));
 }
 
 std::optional<OAuthTokenSet> OAuthManager::load_token(const std::string& store_key) const {
-    if (!store_ || !store_->is_open()) return std::nullopt;
-    auto rec = store_->load_oauth_token(store_key);
-    if (!rec.ok() || !rec.value->has_value()) return std::nullopt;
-    const std::string& raw = (*rec.value)->token_json;
+    const std::string raw = load_json(store_key);
     yyjson_doc* doc = yyjson_read(raw.c_str(), raw.size(), 0);
     if (!doc) return std::nullopt;
     yyjson_val* root = yyjson_doc_get_root(doc);
@@ -467,6 +559,7 @@ std::optional<OAuthTokenSet> OAuthManager::load_token(const std::string& store_k
     tok.server_url = json_str(root, "server_url");
     tok.issuer = json_str(root, "issuer");
     tok.store_key = store_key;
+    tok.stored_as = raw;
     yyjson_doc_free(doc);
     if (tok.access_token.empty()) return std::nullopt;
     return tok;
@@ -477,7 +570,7 @@ std::optional<OAuthTokenSet> OAuthManager::find_login(const OAuthServer& server)
     if (login && login->server_url.empty()) {
         // From an older version, which stored only the name. The user's own config has the address.
         login->server_url = server.url;
-        save_token(*login);
+        if (!save_token(*login)) login = load_token(oauth_store_key(server));
     }
     if (login && login->server_url == server.url) return login;
     if (server.from_project && !server.insecure_skip_verify) {
@@ -489,10 +582,9 @@ std::optional<OAuthTokenSet> OAuthManager::find_login(const OAuthServer& server)
 }
 
 Result<int> OAuthManager::forget_login(const OAuthServer& server) const {
-    if (!store_ || !store_->is_open()) return Result<int>::Ok(0);
-    auto removed = store_->delete_oauth_token(oauth_store_key(server));
+    auto removed = delete_token(oauth_store_key(server));
     if (auto shared = find_login(server); removed.ok() && shared) {
-        auto more = store_->delete_oauth_token(shared->store_key);
+        auto more = delete_token(shared->store_key);
         if (!more.ok()) return more;
         *removed.value += *more.value;
     }
@@ -509,7 +601,7 @@ Result<int> OAuthManager::forget_logins(const std::string& name) const {
         const auto login = load_token(key);
         const bool from_project = login && key == oauth_store_key({name, login->server_url, true});
         if (key != name && !from_project) continue;
-        auto one = store_->delete_oauth_token(key);
+        auto one = delete_token(key);
         if (!one.ok()) return one;
         removed += *one.value;
     }
@@ -531,7 +623,8 @@ Result<OAuthTokenSet> OAuthManager::parse_token_response(const std::string& body
         std::string desc = json_str(root, "error_description");
         yyjson_doc_free(doc);
         return Result<OAuthTokenSet>::Err("OAuth token error: " + err +
-                                          (desc.empty() ? "" : (" (" + desc + ")")));
+                                              (desc.empty() ? "" : (" (" + desc + ")")),
+                                          kOauthLoginOver);
     }
 
     OAuthTokenSet tok;
@@ -599,13 +692,27 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const OAuthTokenSet& existing,
                                  basic_auth_header(existing.client_id, existing.client_secret));
     }
     req.body = std::move(form);
+    // If the login server gets the same refresh token twice, it may think that somebody has stolen it.
+    req.send_once = true;
+    bool sent = false;
+    req.on_sent = [&sent] { sent = true; };
+    const int64_t until = oauth_now_ms() + kOauthRenewalMs;
+    bool late = false;
+    req.should_cancel = [&] {
+        const int64_t now = oauth_now_ms();
+        late = now >= until;
+        return late || now - leaving_at_.load() >= (sent ? kOauthLastMs : 0);
+    };
 
     auto resp = http_.request(req);
+    if (late) {
+        return Result<OAuthTokenSet>::Err("the login server didn't answer within " +
+                                          std::to_string(kOauthRenewalMs / 1000) + " seconds");
+    }
     if (!resp.ok()) return Result<OAuthTokenSet>::Err(resp.error->message);
-    if (resp.value->meta.status_code < 200 || resp.value->meta.status_code >= 300) {
-        return Result<OAuthTokenSet>::Err("OAuth refresh HTTP " +
-                                          std::to_string(resp.value->meta.status_code) + ": " +
-                                          resp.value->body);
+    const int status = resp.value->meta.status_code;
+    if (status < 200 || status >= 300) {
+        return Result<OAuthTokenSet>::Err("the login server says HTTP " + std::to_string(status), status);
     }
     auto parsed = parse_token_response(resp.value->body, existing.client_id, existing.client_secret,
                                        existing.token_endpoint, existing.refresh_token,
@@ -614,39 +721,89 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const OAuthTokenSet& existing,
         parsed.value->server_url = existing.server_url;
         parsed.value->issuer = existing.issuer;
         parsed.value->store_key = existing.store_key;
-        save_token(*parsed.value);
+        parsed.value->stored_as = existing.stored_as;
     }
     return parsed;
 }
 
-Result<std::optional<OAuthTokenSet>> OAuthManager::get_valid_token(const OAuthServer& server) const {
-    auto tok = find_login(server);
-    if (!tok.has_value()) {
-        return Result<std::optional<OAuthTokenSet>>::Ok(std::nullopt);
-    }
-    if (tok->expires_at == 0 || unix_now_sec() < (tok->expires_at - 60)) {
-        return Result<std::optional<OAuthTokenSet>>::Ok(*tok);
-    }
-    if (!tok->refresh_token.empty() && !tok->token_endpoint.empty()) {
-        auto refreshed = refresh_token(*tok, server.insecure_skip_verify);
-        if (refreshed.ok()) {
-            return Result<std::optional<OAuthTokenSet>>::Ok(*refreshed.value);
+OAuthAccess OAuthManager::access(const OAuthServer& server,
+                                 const std::string& refused,
+                                 const std::function<bool()>& should_cancel) {
+    for (int i = 0; i < 3; ++i) {  // others may change the login all the time
+        const auto login = find_login(server);
+        if (!login) return {};
+        OAuthAccess access;
+        if (login->access_token != refused) access.token = login->access_token;
+        if (!access.token.empty() && !oauth_has_expired(*login)) return access;
+        if (login->refresh_token.empty() || login->token_endpoint.empty()) return {};
+
+        const RenewalPtr renewal = renew(*login, server.insecure_skip_verify);
+        std::unique_lock<std::mutex> lk(mu_);
+        while (!renewal->done) {
+            renewed_cv_.wait_for(lk, std::chrono::milliseconds(25));
+            lk.unlock();
+            const bool cancelled = should_cancel && should_cancel();
+            lk.lock();
+            if (cancelled) return {};
         }
+        if (renewal->look_again) continue;
+        if (renewal->access.problem.empty()) return renewal->access;
+        access.problem = renewal->access.problem;  // the old token may still do
+        return access;
     }
-    return Result<std::optional<OAuthTokenSet>>::Ok(std::nullopt);
+    return {};
 }
 
-Result<std::optional<OAuthTokenSet>> OAuthManager::try_refresh_stored_token(
-    const OAuthServer& server) const {
-    auto tok = find_login(server);
-    if (!tok.has_value() || tok->refresh_token.empty() || tok->token_endpoint.empty()) {
-        return Result<std::optional<OAuthTokenSet>>::Ok(std::nullopt);
+OAuthManager::RenewalPtr OAuthManager::renew(const OAuthTokenSet& login, bool insecure_skip_verify) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (const auto it = renewals_.find(login.store_key); it != renewals_.end()) return it->second;
+    const auto renewal = std::make_shared<Renewal>();
+    const auto work = [this, renewal, login, insecure_skip_verify] {
+        Renewal result = make_renewal(login, insecure_skip_verify);
+        result.done = true;
+        std::lock_guard<std::mutex> lk(mu_);
+        *renewal = std::move(result);
+        renewals_.erase(login.store_key);
+        renewed_cv_.notify_all();
+    };
+    if (renewing_.start(work)) {
+        renewals_[login.store_key] = renewal;
+    } else {
+        renewal->done = true;  // Proteus ends
     }
-    auto refreshed = refresh_token(*tok, server.insecure_skip_verify);
-    if (!refreshed.ok()) {
-        return Result<std::optional<OAuthTokenSet>>::Err(refreshed.error->message);
+    return renewal;
+}
+
+OAuthManager::Renewal OAuthManager::make_renewal(const OAuthTokenSet& login, bool insecure_skip_verify) const {
+    Renewal renewal;
+    const OAuthRenewalLock lock(lock_path(login.store_key));
+    for (const int64_t until = oauth_now_ms() + kOauthOtherRenewalMs; !lock.take(); usleep(25000)) {
+        if (leaving_at_.load() != INT64_MAX) return renewal;
+        if (oauth_now_ms() >= until) {
+            renewal.access.problem = "another running Proteus has been trying to for " +
+                                     std::to_string(kOauthOtherRenewalMs / 1000) + " seconds";
+            return renewal;
+        }
     }
-    return Result<std::optional<OAuthTokenSet>>::Ok(*refreshed.value);
+    const auto has_changed = [&] { return load_json(login.store_key) != login.stored_as; };
+    renewal.look_again = has_changed();  // while this one waited
+    if (renewal.look_again) return renewal;
+
+    auto renewed = refresh_token(login, insecure_skip_verify);
+    if (renewed.ok()) {
+        renewal.access = {renewed.value->access_token, true, ""};
+        renewal.look_again = !save_token(*renewed.value);
+    } else if (const int code = renewed.error->code; code < 400 || code >= 500 || code == 408 || code == 429) {
+        renewal.access.problem = renewed.error->message;
+    } else {
+        renewal.look_again = has_changed();  // by an older version, which doesn't know the lock
+    }
+    return renewal;
+}
+
+void OAuthManager::finish() {
+    leaving_at_.store(oauth_now_ms());
+    renewing_.finish();
 }
 
 Result<OAuthDiscovery> OAuthManager::discover(
@@ -1003,6 +1160,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
         tok_req.headers.emplace_back("Authorization", basic_auth_header(client_id, client_secret));
     }
     tok_req.body = std::move(form);
+    tok_req.send_once = true;  // the code is good for one request
 
     auto tok_resp = http_.request(tok_req);
     if (!tok_resp.ok()) {

@@ -122,7 +122,8 @@ private:
             // Version control, Proteus' own database, and skills, which count_named() adds when needed.
             const std::string top = dir.empty() ? trust_fold(name) : "";
             if (top == ".git" || top == "skills" || top == "state.db" || top == "state.db-wal" ||
-                top == "state.db-shm" || top == "state.db-journal" || top == "state.db-locks") {
+                top == "state.db-shm" || top == "state.db-journal" || top == "state.db-locks" ||
+                top.starts_with("state.db-login-")) {
                 continue;
             }
             if (dir == "skills") {
