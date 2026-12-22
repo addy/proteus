@@ -215,7 +215,8 @@ public:
     const std::string& output_folder() const { return spill_dir_; }  // for output that is too long. It goes with the session
     // What the model gets. After a compaction it begins with a summary.
     const std::vector<Message>& messages() const { return messages_; }
-    // How many tokens that is, about. Other threads may ask while a turn is running.
+    // How many messages and, about, how many tokens that are. Other threads may ask while a turn is running.
+    size_t message_count() const { return message_count_.load(); }
     int64_t context_size() const { return context_size_.load(); }
     // The size at which it is compacted. If that is turned off, it is the most that the model takes.
     int64_t context_limit() const;
@@ -434,6 +435,7 @@ private:
     SyntaxChecker syntax_checker_;
     PromotedToolRegistry promoted_tools_;
     std::atomic<bool> dry_run_{false};
+    std::atomic<size_t> message_count_{0};
     std::atomic<int64_t> context_size_{0};
     std::shared_ptr<DryRunOverlay> dry_run_overlay_ = std::make_shared<DryRunOverlay>();
     int total_requests_ = 0;

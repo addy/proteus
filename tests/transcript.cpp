@@ -650,7 +650,7 @@ TEST(the_diff_of_an_edit_is_complete) {
 
 TEST(the_status_bar_shows_how_close_the_next_compaction_is) {
     TestScreen* screen = nullptr;
-    std::string while_working;
+    std::string while_working, messages;
     int requests = 0;
     ScriptedServer server([&](const std::string&, const std::string&) {
         ++requests;
@@ -661,6 +661,7 @@ TEST(the_status_bar_shows_how_close_the_next_compaction_is) {
         if (requests == 2) {
             screen->draw();  // on another thread than the turn, as in the real program
             while_working = screen->row(23);
+            messages = screen->row(screen->row_with("msgs: "));
         }
         return counted_reply(R"({"content":"Done."})", "stop", requests == 2 ? 59000 : 60000);
     });
@@ -679,11 +680,16 @@ TEST(the_status_bar_shows_how_close_the_next_compaction_is) {
     {
         TestScreen s(ctx);
         screen = &s;
-        s.draw();
-        EXPECT_TRUE(!s.shows("ctx "));  // nothing was said yet
+        s.cols = 120;
+        s.press(ctrl("b"));  // the sidebar
+        EXPECT_TRUE(!s.shows("ctx") && s.shows("msgs: 0 "));  // nothing was said yet
         EXPECT_TRUE(agent->run_turn("Read it.", {}).ok());
         EXPECT_TRUE(while_working.find("ctx 58k/85k") != std::string::npos);
+        EXPECT_TRUE(messages.find("msgs: 3 ") != std::string::npos);  // the prompt, the call and its result
         s.draw();
+        EXPECT_TRUE(s.shows("ctx: 59k/85k") && s.shows("msgs: 4 "));
+        s.cols = 80;
+        s.press(ctrl("b"));
         EXPECT_TRUE(s.shows("openai/mock · ctx 59k/85k "));
         EXPECT_TRUE(color(s, "ctx") == color(s, "openai"));
         EXPECT_TRUE(agent->run_turn("Again.", {}).ok());
@@ -694,9 +700,6 @@ TEST(the_status_bar_shows_how_close_the_next_compaction_is) {
         s.cols = 30;
         s.draw();
         EXPECT_EQ(s.row(23), " yolo             ctx 60k/85k ");
-        s.cols = 120;
-        s.press(ctrl("b"));
-        EXPECT_TRUE(s.shows("ctx: 60k/85k"));
     }
 
     // A session that goes on, and without automatic compaction: what the model takes is the limit then.
@@ -713,6 +716,6 @@ TEST(the_status_bar_shows_how_close_the_next_compaction_is) {
     for (int i = 0; i < 6; ++i) EXPECT_TRUE(agent->run_turn(std::string(40000, 'x'), {}).ok());
     const int64_t before = agent->context_size();
     const auto done = agent->compact();
-    EXPECT_TRUE(done.ok() && !done.value->summary_text.empty());
+    EXPECT_TRUE(done.ok() && !done.value->summary_text.empty() && agent->message_count() == agent->messages().size());
     EXPECT_TRUE(before >= 60000 && agent->context_size() < 50000);
 }
