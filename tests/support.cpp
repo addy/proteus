@@ -162,6 +162,8 @@ int run_mock_mcp_stdio_server(bool ends_early) {
                 std::fputs("That was all.\n", stderr);
                 send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
                           ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"printed 2 MB\"}]}}");
+            } else if (tname == "stops_reading") {
+                sleep(10);
             } else if (tname == "crash") {
                 std::fputs("MemoryError: too many notes\n", stderr);
                 std::exit(9);

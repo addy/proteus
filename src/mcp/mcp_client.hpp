@@ -228,7 +228,7 @@ private:
     ElicitationHandler elicitation_cb_;
 
     std::atomic<bool> connected_{false};
-    std::atomic<bool> stopped_{false};  // by disconnect()
+    std::atomic<bool> stopped_{false};  // by disconnect(), and for good
     std::atomic<bool> allow_interactive_oauth_{true};
     std::atomic<int64_t> next_id_{1};
     std::string server_info_;
