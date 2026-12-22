@@ -4,6 +4,7 @@
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/utf8.hpp"
+#include "core/version.hpp"
 #include "core/win_process.hpp"
 #include "hooks/hooks.hpp"
 #include "hooks/zero_ape.hpp"
@@ -75,7 +76,7 @@ new_handler set_new_handler(new_handler) noexcept { return nullptr; }
 
 namespace {
 
-constexpr const char* kVersion = "0.7.1";
+using proteus::kVersion;
 
 std::string get_cwd_str() {
     char buf[4096]{};

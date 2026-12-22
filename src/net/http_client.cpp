@@ -1,5 +1,6 @@
 #include "net/http_client.hpp"
 
+#include "core/version.hpp"
 #include "net/proxy.hpp"
 
 #include "mbedtls/ctr_drbg.h"
@@ -1062,7 +1063,7 @@ static Result<HttpResponseMeta> parse_response_headers(std::string_view header_b
 // How long a proxy may take to answer. It has to reach the server in that time.
 constexpr int kNetProxyAnswerMs = 30000;
 
-constexpr char kNetUserAgent[] = "User-Agent: proteus/0.5.1\r\n";
+static std::string net_user_agent() { return std::string("User-Agent: proteus/") + kVersion + "\r\n"; }
 
 static Status net_proxy_wants_login(const HttpProxy& proxy, const HttpResponseMeta& answer) {
     const std::string kinds = to_lower(answer.get_header("proxy-authenticate"));
@@ -1086,7 +1087,7 @@ static Status net_open_tunnel(int fd,
                               bool& cancelled) {
     const std::string server = net_authority(u, true);
     const std::string name = "The proxy " + proxy.name();
-    std::string wire = "CONNECT " + server + " HTTP/1.1\r\nHost: " + server + "\r\n" + kNetUserAgent;
+    std::string wire = "CONNECT " + server + " HTTP/1.1\r\nHost: " + server + "\r\n" + net_user_agent();
     if (!proxy.login.empty()) wire += "Proxy-Authorization: " + proxy.login + "\r\n";
     wire += "\r\n";
 
@@ -1365,7 +1366,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
 
     if (!has_host) wire += "Host: " + authority + "\r\n";
     if (ask_proxy && !proxy->login.empty()) wire += "Proxy-Authorization: " + proxy->login + "\r\n";
-    if (!has_ua) wire += kNetUserAgent;
+    if (!has_ua) wire += net_user_agent();
     if (!has_ae) wire += "Accept-Encoding: identity\r\n";
     if (!has_conn) wire += "Connection: keep-alive\r\n";
 

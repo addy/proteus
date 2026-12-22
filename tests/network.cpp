@@ -6,6 +6,7 @@
 
 #include "core/agent_loop.hpp"
 #include "core/process_util.hpp"
+#include "core/version.hpp"
 #include "llm/provider.hpp"
 #include "llm/retry.hpp"
 #include "mcp/oauth.hpp"
@@ -1306,6 +1307,31 @@ TEST(a_certificate_file_that_cannot_be_read_is_reported) {
                    run.out.find(" bytes)\n                " + notice + "\n") != std::string::npos &&
                    run.err.find("SSL_CERT_FILE") == std::string::npos,
                "--info: " + run.out + "\n" + run.err);
+}
+
+// --- The version ---
+
+TEST(servers_hear_the_version_of_the_program) {
+    int port = 0;
+    const int listener = create_loopback_listener(port);
+    std::string got;
+    std::thread server([&] {
+        const int client = accept_client(listener);
+        got = recv_http_request(client);
+        (void)send_text(client, http_answer("200 OK", "hi"));
+        close(client);
+    });
+    HttpRequest request;
+    request.url = "http://127.0.0.1:" + std::to_string(port) + "/";
+    const Answer answer = send_request(request);
+    server.join();
+    close(listener);
+    const std::string version = proteus::kVersion;
+    CHECK_CASE(answer.text == "hi" && got.find("\r\nUser-Agent: proteus/" + version + "\r\n") != std::string::npos, got);
+
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    const auto run = run_program("", "--version");
+    CHECK_CASE(run.out.starts_with("proteus " + version + " ("), "--version: " + run.out + run.err);
 }
 
 }  // namespace
