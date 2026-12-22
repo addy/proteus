@@ -63,6 +63,7 @@ A login belongs to the server it was made for. Proteus stores it with the server
 
 - **Resources:** `resources/list` and `resources/read` via `mcp.readResource(...)` in Code Mode and CLI `proteus mcp resources` / `read-resource`.
 - **Prompts:** `prompts/list` and `prompts/get` via `proteus mcp prompts`.
+- **Approvals:** Calling a tool is checked as `mcp:<server>:<tool>`, and reading a resource as `mcp:<server>:resource` with its URI as the target. Both are logged in `tool_audit` and skipped in a dry run.
 - **`sampling/createMessage`:** Gated by permissions and the `McpSampling` hook; shows server, prompt preview, requested model preferences, and token cap before dispatching to the active LLM provider.
 - **`elicitation/create`:** Renders a dynamic interactive form inside the TUI (string, number, boolean, enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook.
 
