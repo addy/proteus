@@ -4,6 +4,7 @@
 #include "core/json_compact.hpp"
 #include "core/utf8.hpp"
 #include "overlay/overlay.hpp"
+#include "security/path_policy.hpp"
 #include "sqlite3.h"
 
 #include <algorithm>
@@ -285,13 +286,6 @@ std::string file_ext_lower(std::string_view name) {
     size_t dot = base.rfind('.');
     if (dot == std::string_view::npos || dot == 0 || dot + 1 >= base.size()) return "";
     return to_lower(base.substr(dot));
-}
-
-bool is_sensitive_name(std::string_view name) {
-    std::string low = to_lower(name);
-    if (low == ".git" || low == ".ssh" || low == ".aws") return true;
-    if (low.starts_with(".env")) return true;
-    return false;
 }
 
 std::vector<std::string> split_lines_qe(std::string_view text) {
@@ -621,7 +615,7 @@ std::string QueryEngine::schema_description_json() {
 
     qe_detail::add_schema_table(
         doc, tables, "repo_files",
-        "Workspace files honoring .gitignore (skips .git, .ssh, .aws, .env*, build/cache dirs).",
+        "Workspace files honoring .gitignore (skips files that may hold secrets, such as .env* and keys, and build/cache dirs).",
         {{"path", "TEXT"},
          {"ext", "TEXT"},
          {"size_bytes", "INTEGER"},
@@ -806,8 +800,10 @@ Result<std::vector<RepoFileRow>> QueryEngine::get_or_scan_repo_files(const Query
     options.workspace = workspace_dir_;
     options.deadline_ms = deadline_ms;
     options.require_rules = true;
-    options.skip = [](const std::string& rel, bool) {
-        return qe_detail::is_sensitive_name(std::string_view(rel).substr(rel.rfind('/') + 1));
+    // The files that a search leaves out, too. Just opening and closing Proteus' own state.db would also drop SQLite's locks.
+    options.skip = [real_workspace = real_path(workspace_dir_).path,
+                    own_folder = real_path(user_config_dir()).path](const std::string& rel, bool) {
+        return is_sensitive_secret_path(rel) || is_own_secret_file(own_folder, join_path(real_workspace, rel));
     };
     const FileWalkReport walk = walk_files(workspace_dir_, options, [&](const std::string& rel) {
         if (scanned.size() >= limits.max_repo_files) return false;
@@ -1056,6 +1052,7 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
     }
 
     // 2. Open fresh isolated :memory: SQLite database (zero access to state.db).
+    prepare_sqlite();
     qe_detail::DbGuard dbg;
     if (sqlite3_open(":memory:", &dbg.db) != SQLITE_OK) {
         std::string msg = dbg.db ? sqlite3_errmsg(dbg.db) : "Failed to open :memory: SQLite DB";
