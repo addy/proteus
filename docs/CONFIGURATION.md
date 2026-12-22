@@ -8,6 +8,8 @@ Every runtime asset resolves across three layers, with higher layers overriding 
 2. **User global** — `$XDG_CONFIG_HOME/proteus/` (or `%APPDATA%/proteus/` on Windows; fallback `~/.proteus/`).
 3. **Project local** — `./.proteus/` (searched upward from the current working directory to the git root).
 
+Outside a git repository, the upward search can end at your own `~/.proteus/`. Where that is also the user folder (the default on Linux and macOS), it loads once.
+
 Assets resolved through the overlay:
 
 - `config.json` (deep-merged across layers)
