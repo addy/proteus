@@ -110,6 +110,8 @@ Proteus supports two hook engines executed across project → user → `/zip/` l
 
 `SessionStart`, `SessionEnd`, `PrePrompt`, `PreToolUse`, `PostToolUse`, `PreCompact`, `TurnEnd`, `McpSampling`, `McpElicitation`, `SubagentStart`, `SubagentEnd`, `BackgroundEvent`.
 
+`PrePrompt` runs for each of your messages, and that includes one that you send during a turn. If a hook denies such a message, the model doesn't get it and the turn goes on.
+
 For autonomous watcher triggers (`watch` with `on_trigger: "turn"`, `/on-fail`, `/on-change`, `/every`, or `proteus watch`), `BackgroundEvent` fires **before** the auto-turn is queued or executed with `auto_turn: true`, `prompt`, `trigger_watcher_id`, `trigger_index`, and `trigger_max` in the payload. Returning a `deny` decision vetoes the auto-turn (logging an audit note instead), and returning `updated_input` rewrites the prompt sent to the model. Untrusted event fields (`{{summary}}`, `{{match}}`) are passed through `strip_spoofed_tags(..., session_tag)` and fenced inside `<proteus-event ... trust="untrusted-external-output">` blocks.
 
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)

@@ -1,6 +1,7 @@
 #include "tui/composer.hpp"
 
 #include "core/result.hpp"
+#include "core/utf8.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -392,6 +393,63 @@ void Composer::put_back(Prompt prompt) {
     cursor_ += prompt.text.size();
     shown_.images.insert(shown_.images.begin(), std::make_move_iterator(prompt.images.begin()),
                          std::make_move_iterator(prompt.images.end()));
+}
+
+void WaitingPrompts::add(Prompt prompt) {
+    std::lock_guard<std::mutex> lk(mu_);
+    prompts_.push_back(std::move(prompt));
+}
+
+size_t WaitingPrompts::size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return prompts_.size();
+}
+
+std::string WaitingPrompts::preview() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (prompts_.empty()) return "";
+    const Prompt& oldest = prompts_.front();
+    std::string line = oldest.images.empty() ? "" : "[" + std::to_string(oldest.images.size()) + " image(s)] ";
+    line += utf8_prefix(oldest.text, 1000);  // wider than any screen
+    std::replace_if(line.begin(), line.end(), [](char c) { return c == '\n' || c == '\t'; }, ' ');
+    return line;
+}
+
+std::optional<Prompt> WaitingPrompts::take_newest() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (prompts_.empty()) return std::nullopt;
+    Prompt newest = std::move(prompts_.back());
+    prompts_.pop_back();
+    return newest;
+}
+
+std::optional<Prompt> WaitingPrompts::take() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return join();
+}
+
+std::optional<Prompt> WaitingPrompts::hand_over(const std::atomic<bool>& stop) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (stop.load()) return std::nullopt;
+    return join();
+}
+
+bool WaitingPrompts::interrupt(std::atomic<bool>& stop) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (prompts_.empty()) return false;
+    stop.store(true);
+    return true;
+}
+
+std::optional<Prompt> WaitingPrompts::join() {
+    if (prompts_.empty()) return std::nullopt;
+    Prompt all;
+    for (Prompt& p : prompts_) {
+        if (!p.text.empty()) all.text += (all.text.empty() ? "" : "\n\n") + p.text;
+        all.images.insert(all.images.end(), std::make_move_iterator(p.images.begin()), std::make_move_iterator(p.images.end()));
+    }
+    prompts_.clear();
+    return all;
 }
 
 }  // namespace proteus::tui

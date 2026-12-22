@@ -3890,6 +3890,58 @@ static void reply_drop_calls(Message& reply, size_t first) {
     }
 }
 
+// What the model gets for a text of the user. Hooks can change it, add to it, or block it.
+Result<std::string> AgentLoop::run_prompt_hooks(const std::string& typed) {
+    std::string prompt = to_valid_utf8(typed);
+    if (!hooks_) return Result<std::string>::Ok(std::move(prompt));
+    Message hook_prompt_msg;
+    hook_prompt_msg.role = Role::User;
+    hook_prompt_msg.text = prompt;
+    std::string payload = make_hook_payload(
+        session_id_, "prompt",
+        "{\"prompt\":" + serialize_message_json(hook_prompt_msg) + "}",
+        "", false, "", cfg_.workspace_dir, false, prompt);
+    auto ho = hooks_->fire(HookEvent::PrePrompt, payload, "PrePrompt");
+    if (ho.action == HookAction::Deny) {
+        return Result<std::string>::Err("Prompt blocked by PrePrompt hook: " + ho.reason);
+    }
+    if (ho.updated_input.has_value() && !ho.updated_input->empty()) {
+        prompt = *ho.updated_input;
+    }
+    if (!ho.extra_context.empty()) {
+        if (!prompt.empty()) prompt += "\n\n";
+        prompt += ho.extra_context;
+    }
+    return Result<std::string>::Ok(std::move(prompt));
+}
+
+// Adds what the user has written since the last request to the end of the conversation, where the next request has it.
+std::optional<AgentLoop::PromptInTurn> AgentLoop::add_prompt_in_turn(const AgentCallbacks& cbs) {
+    auto prompt = cbs.next_prompt ? cbs.next_prompt() : std::nullopt;
+    if (!prompt) return std::nullopt;
+    auto text = run_prompt_hooks(prompt->text);
+    if (!text.ok()) {
+        if (cbs.on_notice) cbs.on_notice(text.error->message);
+        return std::nullopt;
+    }
+    if (is_blank_text(*text.value)) {
+        if (prompt->images.empty()) return std::nullopt;
+        text.value->clear();
+    }
+    PromptInTurn added{*text.value, wrap_harness_note(session_tag_, "note",
+                                                      "The user wrote the following while you were working. Take it into account. "
+                                                      "Then go on with your task, unless it says something else.")};
+    Message msg;
+    msg.role = Role::User;
+    msg.text = std::move(*text.value);
+    msg.images = std::move(prompt->images);
+    msg.notes = added.note;
+    if (!next_note_.empty()) msg.notes += "\n\n" + next_note_;
+    add_message(std::move(msg));
+    if (!std::exchange(next_note_, "").empty()) save_session_state();
+    return added;
+}
+
 Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                         const AgentCallbacks& cbs,
                                         std::vector<ImageAttachment> images) {
@@ -3925,27 +3977,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         set_steps({});
     }
 
-    std::string effective_prompt = to_valid_utf8(user_prompt);
-    if (hooks_) {
-        Message hook_prompt_msg;
-        hook_prompt_msg.role = Role::User;
-        hook_prompt_msg.text = effective_prompt;
-        std::string payload = make_hook_payload(
-            session_id_, "prompt",
-            "{\"prompt\":" + serialize_message_json(hook_prompt_msg) + "}",
-            "", false, "", cfg_.workspace_dir, false, effective_prompt);
-        auto ho = hooks_->fire(HookEvent::PrePrompt, payload, "PrePrompt");
-        if (ho.action == HookAction::Deny) {
-            return Result<TurnSummary>::Err("Prompt blocked by PrePrompt hook: " + ho.reason);
-        }
-        if (ho.updated_input.has_value() && !ho.updated_input->empty()) {
-            effective_prompt = *ho.updated_input;
-        }
-        if (!ho.extra_context.empty()) {
-            if (!effective_prompt.empty()) effective_prompt += "\n\n";
-            effective_prompt += ho.extra_context;
-        }
-    }
+    auto prompt_text = run_prompt_hooks(user_prompt);
+    if (!prompt_text.ok()) return Result<TurnSummary>::Err(prompt_text.error->message);
+    std::string effective_prompt = std::move(*prompt_text.value);
 
     // Inject any pending passive local background tracker notifications into the new turn
     // (leave auto-turn events queued for the TUI / proteus watch loop to run).
@@ -3990,6 +4024,12 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     TurnSummary summary;
     int stop_blocks = 0;
+    // The newest prompt, and how far the turn was when it came.
+    struct {
+        PromptInTurn prompt;
+        int tool_calls = 0, stop_blocks = 0;
+    } newest{{user_msg.text, ""}};
+    bool from_user = true;  // the next request is the first one with that prompt
     int cut_calls_in_a_row = 0;
     int malformed_tool_recoveries = 0;
     int empty_turn_recoveries = 0;
@@ -4194,15 +4234,23 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                 "Give your final answer now: what you have done and found, and what is still open.");
         }
 
+        // A turn that is about to end takes nothing more from the user. The next one gets it.
+        if (!out_of_turns && !(cbs.should_cancel && cbs.should_cancel())) {
+            if (auto added = add_prompt_in_turn(cbs)) {
+                newest = {std::move(*added), summary.tool_calls_executed, stop_blocks};
+                from_user = true;
+            }
+        }
+
         ++total_requests_;
         last_request_sec_ = unix_now_sec();
 
         prepare_history();
         CompletionRequest creq = make_session_request();
         if (out_of_turns) creq.no_tools = true;
-        // Only the initial top-level user prompt should consume X-Initiator: user;
+        // Only what the user wrote should consume X-Initiator: user;
         // follow-up tool loops, recovery/verify/finish nudges, and subagents use X-Initiator: agent.
-        creq.force_agent_initiator = (turn > 0) || (cfg_.subagent_depth > 0);
+        creq.force_agent_initiator = !from_user || (cfg_.subagent_depth > 0);
         creq.should_cancel = cbs.should_cancel;
 
         Message assistant_msg;
@@ -4338,8 +4386,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         // whatever is asked next, so the prompt goes too, and with it our requests to try again. It stays
         // if tools have already run for it, or if a hook has sent back a complete answer.
         if (refused) {
-            size_t end = summary.tool_calls_executed > 0 || stop_blocks > 0 ? 0 : messages_.size();
-            while (end > 0 && !(messages_[end - 1].role == Role::User && messages_[end - 1].text == user_msg.text)) --end;
+            const bool answered = summary.tool_calls_executed > newest.tool_calls || stop_blocks > newest.stop_blocks;
+            size_t end = answered ? 0 : messages_.size();
+            while (end > 0 && !(messages_[end - 1].role == Role::User && messages_[end - 1].text == newest.prompt.text)) --end;
             if (end == 0) {
                 return Result<TurnSummary>::Err(
                     stream_err + " The work done so far was kept, but this model may refuse everything that "
@@ -4347,7 +4396,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     kErrRefusedLater);
             }
             refused_row_ = messages_[end - 1].row_id;
-            next_note_ = messages_[end - 1].notes;  // the model still has to get them
+            next_note_ = messages_[end - 1].notes;  // the model still has to get them, except the one about this prompt
+            if (const std::string& note = newest.prompt.note; !note.empty() && next_note_.starts_with(note)) {
+                next_note_ = trim(next_note_.substr(note.size()));
+            }
             messages_.resize(end - 1);
             prefix_.unsaved = true;
             (void)save_what_is_missing();
@@ -4361,6 +4413,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             return Result<TurnSummary>::Err("Provider error: " + stream_err);
         }
 
+        from_user = false;
         summary.total_input_tokens += turn_in;
         summary.total_output_tokens += turn_out;
         summary.total_cache_read_tokens += turn_cache_read;

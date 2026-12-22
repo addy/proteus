@@ -11,10 +11,12 @@
 #include "yyjson.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1598,16 +1600,17 @@ TEST(compacting_in_the_tui) {
         return shows(text);
     };
 
-    // Esc stops it, and a prompt that was waiting for its end comes back to the input field.
+    // Esc brings a prompt back that was waiting for its end. The next one stops it.
     app->sync_from_session();
     server.spoil_summary({say("SUMMARY"), stall()});
     enter("/compact");
     enter("TOO EARLY");
     EXPECT_EQ(app->queued_count(), static_cast<size_t>(1));
     press(proteus::tui::KeyCode::Escape);
+    EXPECT_EQ(app->composer_text(), std::string("TOO EARLY"));
+    press(proteus::tui::KeyCode::Escape);
     EXPECT_TRUE(wait_for("Compaction cancelled. The conversation stays as it was."));
     EXPECT_EQ(saved_form(agent->messages()), before);
-    EXPECT_EQ(app->composer_text(), std::string("TOO EARLY"));
     for (size_t i = app->composer_text().size(); i > 0; --i) press(proteus::tui::KeyCode::Backspace);
 
     // The older messages stay on the screen, and a prompt that was waiting is sent.
@@ -1850,6 +1853,125 @@ TEST(an_interrupted_answer_stays_in_the_conversation) {
         CHECK_CASE(agent->run_turn("Well?", {}).ok(), api + "after a thought");
         CHECK_CASE(!file_exists(rig.ws + "/x.txt"), api + "the call ran");
         for (const auto& x : server.log()) CHECK_CASE(x.refused.empty(), api + x.refused);
+    }
+}
+
+// Who wrote the messages, in order.
+std::string roles_of(const std::vector<Message>& messages) {
+    std::string out;
+    for (const Message& m : messages) out += m.role == Role::User ? "user " : m.role == Role::Tool ? "results " : "reply ";
+    return out;
+}
+
+// What the user writes during a turn goes to the model with the next request, behind the results of the tools.
+TEST(a_message_during_a_turn_joins_it) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            {think("Two files."), say("Reading."), call("c1", "read", R"({"path":"a.txt"})"), call("c2", "read", R"({"path":"b.txt"})")},
+            {think("In French, then."), call("c3", "read", R"({"path":"a.txt"})")},
+            {think("Easy."), say("Fini.")},
+            {say("Au revoir.")},
+        });
+        AgentRig rig("proteus_message_in_turn", server.url());
+        use_api(rig, kind);
+        write_file_str(rig.ws + "/a.txt", "one\n");
+        write_file_str(rig.ws + "/b.txt", "two\n");
+        auto agent = rig.agent();
+        std::atomic<bool> waiting{false};
+        proteus::AgentCallbacks cbs;
+        cbs.on_tool_start = [&](const proteus::ToolCall& tc) {
+            if (tc.id == "c1") waiting = true;
+        };
+        cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+            if (!waiting.exchange(false)) return std::nullopt;
+            return proteus::Prompt{"Answer in French", {}};
+        };
+        const auto res = agent->run_turn("Compare a.txt and b.txt", cbs);
+        CHECK_CASE(res.ok() && res.value->final_text == "Fini.", api + "the turn goes on: " + (res.ok() ? res.value->final_text : res.error->message));
+        const std::string roles = roles_of(agent->messages());
+        CHECK_CASE(roles == "user reply results user reply results reply ", api + roles);
+        CHECK_CASE(agent->messages().size() > 3 && agent->messages()[3].text == "Answer in French", api + saved_form(agent->messages()));
+
+        const std::string before = saved_form(agent->messages());
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(saved_form(agent->messages()) == before, api + "after a restart: " + saved_form(agent->messages()));
+        CHECK_CASE(agent->run_turn("Bye", {}).ok(), api + "the next prompt");
+        const auto log = server.log();
+        CHECK_CASE(log.size() == 4 && !has(log[0].body, "Answer in French") && has(log[1].body, "Answer in French"), api + "the request that has it");
+        for (const auto& problem : session_problems(kind, log)) CHECK_CASE(false, api + problem);
+    }
+}
+
+TEST(a_message_during_a_turn_can_be_refused) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        // By a hook. The turn goes on without it, and the user hears why.
+        {
+            StrictServer server(kind, {{call("c1", "glob", R"({"pattern":"*"})")}, {say("Done.")}});
+            AgentRig rig("proteus_message_blocked", server.url());
+            use_api(rig, kind);
+            (void)rig.hooks.load_js_plugin_source("guard", R"(export default function(agent) {
+                agent.on('PrePrompt', (e) => e.prompt.includes('hunter2') ? ({ decision: 'deny', reason: 'a password' }) : undefined);
+            })");
+            auto agent = rig.agent();
+            std::string told;
+            int handed = 0;
+            proteus::AgentCallbacks cbs;
+            cbs.on_notice = [&](const std::string& text) { told += text; };
+            cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+                if (agent->messages().size() != 3 || handed++ > 0) return std::nullopt;
+                return proteus::Prompt{"It is hunter2", {}};
+            };
+            const auto res = agent->run_turn("Look around", cbs);
+            CHECK_CASE(res.ok() && res.value->final_text == "Done.", api + "the turn goes on");
+            CHECK_CASE(handed == 1 && has(told, "a password"), api + "the reason: " + told);
+            CHECK_CASE(roles_of(agent->messages()) == "user reply results reply " && !has(server.log().back().body, "hunter2"),
+                       api + "blocked: " + saved_form(agent->messages()));
+        }
+        // By the provider. It goes, but the work before it stays, and the next prompt is answered.
+        {
+            StrictServer server(kind, {{call("c1", "glob", R"({"pattern":"*"})")}, {think("No."), decline()}, {say("Fine.")}});
+            AgentRig rig("proteus_message_declined", server.url());
+            use_api(rig, kind);
+            auto agent = rig.agent();
+            proteus::AgentCallbacks cbs;
+            cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+                if (agent->messages().size() != 3) return std::nullopt;
+                return proteus::Prompt{"Something bad", {}};
+            };
+            const auto res = agent->run_turn("Look around", cbs);
+            CHECK_CASE(!res.ok() && has(res.error->message, "taken out of the conversation"), api + "declined: " + (res.ok() ? "ok" : res.error->message));
+            CHECK_CASE(roles_of(agent->messages()) == "user reply results ", api + "what stays: " + saved_form(agent->messages()));
+            agent = rig.agent(agent->session_id());
+            CHECK_CASE(agent->run_turn("Something else", {}).ok(), api + "the next prompt");
+            CHECK_CASE(!has(server.log().back().body, "Something bad") && !has(server.log().back().body, "while you were working"),
+                       api + "nothing of it is left: " + server.log().back().body.substr(0, 2000));
+            for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+        }
+    }
+}
+
+// Whoever ends a turn early decides that nothing more goes into it. The message is for the next one then.
+TEST(a_turn_that_ends_takes_no_more_messages) {
+    for (const bool cancelled : {false, true}) {
+        StrictServer server(ApiKind::Anthropic, {{call("c1", "glob", R"({"pattern":"*"})")}, {say("A report.")}});
+        AgentRig rig("proteus_message_too_late", server.url());
+        use_api(rig, ApiKind::Anthropic);
+        if (!cancelled) rig.cfg.max_turns = 1;
+        auto agent = rig.agent();
+        bool stop = false, taken = false;
+        proteus::AgentCallbacks cbs;
+        cbs.should_cancel = [&] { return stop; };
+        cbs.on_tool_start = [&](const proteus::ToolCall&) { stop = cancelled; };
+        cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+            if (agent->messages().size() < 3) return std::nullopt;
+            taken = true;
+            return proteus::Prompt{"One more thing", {}};
+        };
+        const auto res = agent->run_turn("Look around", cbs);
+        CHECK_CASE(res.ok() != cancelled && !taken, cancelled ? "after Esc" : "at the turn limit");
+        CHECK_CASE(server.log().size() == (cancelled ? 1u : 2u), "requests: " + std::to_string(server.log().size()));
     }
 }
 

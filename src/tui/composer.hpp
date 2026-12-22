@@ -6,20 +6,17 @@
 #include "llm/provider.hpp"
 #include "tui/terminal.hpp"
 
+#include <atomic>
 #include <cstddef>
+#include <deque>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace proteus::tui {
-
-struct Prompt {
-    std::string text;
-    std::vector<ImageAttachment> images;
-
-    bool empty() const { return text.empty() && images.empty(); }
-};
 
 // What Enter does with a text that begins with a slash.
 struct SlashText {
@@ -94,6 +91,33 @@ private:
     mutable std::vector<Row> rows_;  // of rows_text_ in rows_columns_
     mutable std::string rows_text_;
     mutable int rows_columns_ = 0;
+};
+
+// Prompts that were sent while a turn was running. The interface adds them and takes them back, and the thread of the
+// turn hands them to the model, so both can call everything here at any time.
+class WaitingPrompts {
+public:
+    void add(Prompt prompt);
+    size_t size() const;
+    bool empty() const { return size() == 0; }
+    std::string preview() const;  // the oldest in one line
+
+    std::optional<Prompt> take_newest();
+    // All of them as one, the oldest first. Nothing if there are none.
+    std::optional<Prompt> take();
+
+    // The same for the next step of a turn, but nothing if the turn is to stop: it may end before the model has read
+    // them.
+    std::optional<Prompt> hand_over(const std::atomic<bool>& stop);
+    // Stops the turn, so that the next one can begin with them. Returns false and stops nothing if none is waiting,
+    // because the model has them already.
+    bool interrupt(std::atomic<bool>& stop);
+
+private:
+    std::optional<Prompt> join();
+
+    mutable std::mutex mu_;
+    std::deque<Prompt> prompts_;  // the oldest first
 };
 
 }  // namespace proteus::tui

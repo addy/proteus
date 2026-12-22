@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -99,6 +100,8 @@ struct AgentCallbacks {
     std::function<void(const std::string&)> on_notice;  // a problem that the user should know about
     std::function<void(const std::string&)> on_info;    // what Proteus does by itself, like compacting
     std::function<bool()> should_cancel;
+    // What the user has written since the last request, if anything. It goes to the model with the next one.
+    std::function<std::optional<Prompt>()> next_prompt;
 };
 
 enum class StepStatus {
@@ -297,6 +300,12 @@ private:
     void leave_out_thinking();
     bool mend_conversation(const Error& refusal, const AgentCallbacks& cbs);
     void add_to_next_message(const std::string& note);
+    Result<std::string> run_prompt_hooks(const std::string& typed);
+    // A prompt as the model got it, and what Proteus told the model about it.
+    struct PromptInTurn {
+        std::string text, note;
+    };
+    std::optional<PromptInTurn> add_prompt_in_turn(const AgentCallbacks& cbs);
     std::vector<ToolSpec> collect_tools() const;
     std::set<std::string> reserved_tool_names() const;
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
