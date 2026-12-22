@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/agent_loop.hpp"
+#include "core/provider_choice.hpp"
 #include "core/sessions.hpp"
 #include "hooks/hooks.hpp"
 #include "mcp/mcp_client.hpp"
@@ -33,6 +34,7 @@ struct TuiContext {
     Store* store = nullptr;
     bool remembers_choices = false;  // what is picked with /provider, /model and /effort is also for later starts
     SessionModel new_sessions;       // what they get until then. Picking something changes it
+    ProviderChoice choice;           // if nobody has named a provider: the one that Proteus took, and why
     PermissionEngine* permissions = nullptr;
     ShellTaskManager* shell_tasks = nullptr;
     BackgroundTracker* bg_tracker = nullptr;

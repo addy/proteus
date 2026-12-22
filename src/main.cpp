@@ -6,6 +6,7 @@
 #include "core/piped_input.hpp"
 #include "core/print_output.hpp"
 #include "core/process_util.hpp"
+#include "core/provider_choice.hpp"
 #include "core/saved_sessions.hpp"
 #include "core/sessions.hpp"
 #include "core/utf8.hpp"
@@ -590,6 +591,10 @@ int cmd_info(const proteus::OverlayFS& overlay,
             std::fprintf(stdout, "    Picked last, for new sessions in the TUI: %s%s%s\n", model.c_str(),
                          !model.empty() && !effort.empty() ? ", " : "", effort.c_str());
         }
+        proteus::AppConfig chosen = *cfg.value;
+        if (const auto choice = proteus::choose_provider(chosen, overlay, {}, store); !choice.provider.empty()) {
+            std::fprintf(stdout, "    Without a choice of yours: %s, because %s\n", choice.provider.c_str(), choice.why.c_str());
+        }
         for (const auto& [name, p] : cfg.value->providers) {
             std::string canon = proteus::canonical_provider_name(name);
             if (canon == "bedrock-mantle" || p.auth_mode == "aws_sigv4") {
@@ -964,9 +969,10 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
                           bool insecure) {
     auto cfg_res = overlay.load_config();
     proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
-    std::string chosen = (pos.size() >= 2) ? pos[1]
-                         : (!provider_arg.empty() ? provider_arg : cfg.default_provider);
-    const auto name = proteus::find_provider(cfg, chosen);
+    const std::string named = pos.size() >= 2 ? pos[1] : provider_arg;
+    const auto choice = proteus::choose_provider(cfg, overlay, {named, flags}, &store);
+    if (!choice.provider.empty()) std::fprintf(stderr, "proteus: %s\n", proteus::choice_notice(choice).c_str());
+    const auto name = proteus::find_provider(cfg, named.empty() ? cfg.default_provider : named);
     if (!name.ok()) {
         std::fprintf(stderr, "Error: %s\n", name.error->message.c_str());
         return 2;
@@ -2139,7 +2145,8 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     const proteus::ModelFlags model_flags{provider_arg, provider_flags};
     // Not in scripts: what somebody picks in the TUI must not change their model.
     const bool has_user = tui_mode || (chat_mode && isatty(STDIN_FILENO));
-    if (has_user) proteus::use_last_choice(store, overlay, cfg, model_flags);
+    const bool picked = has_user && proteus::use_last_choice(store, overlay, cfg, model_flags);
+    const auto choice = picked ? proteus::ProviderChoice{} : proteus::choose_provider(cfg, overlay, model_flags, &store);
     const bool remembers = has_user && provider_flags.base_url.empty();  // another server may have other models
     const auto provider = proteus::find_provider(cfg, provider_arg.empty() ? cfg.default_provider : provider_arg);
     if (!provider.ok()) return output.fail(2, provider.error->message);
@@ -2150,7 +2157,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     acfg.context_window_explicit = provider_flags.context_window > 0;
     acfg.max_tokens = provider_flags.max_tokens;
     acfg.max_tokens_explicit = provider_flags.max_tokens > 0;
-    proteus::use_provider(acfg, *provider.value, pcfg);
+    proteus::use_provider(acfg, *provider.value, pcfg, &store);
     acfg.workspace_dir = workspace;
     std::string eff_effort = proteus::to_lower(proteus::trim(pcfg.effort));
     if (eff_effort == "default" || eff_effort == "none") eff_effort.clear();
@@ -2234,6 +2241,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     if (!opened.ok()) return output.fail(1, opened.error->message);
     if (!tui_mode) output.session(agent);
     if (request.scripted && !opened.value->empty()) output.say("warning", "proteus: ", *opened.value);
+    // A saved session goes on with its own provider, so nothing was chosen for it.
+    const bool chosen = !choice.provider.empty() && agent.messages().empty();
+    if (chosen && !tui_mode) output.say("info", "proteus: ", proteus::choice_notice(choice));
 
     std::vector<std::string> mcp_errs;
     if (!no_mcp && !mcp.configs().empty()) {
@@ -2277,6 +2287,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         tctx.store = &store;
         tctx.remembers_choices = remembers;
         tctx.new_sessions = {*provider.value, pcfg};
+        if (chosen) tctx.choice = choice;
         tctx.permissions = &perms;
         tctx.shell_tasks = &shell_tasks;
         tctx.bg_tracker = &bg_tracker;

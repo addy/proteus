@@ -37,20 +37,22 @@ make -j8 release      # Build fat x86_64 + aarch64 APE -> build/proteus.com
 make install          # Install launcher to ~/.local/bin/proteus
 ```
 
-Authenticate and start a session:
+Give Proteus one way to reach a model, and start it:
 
 ```sh
-# GitHub Copilot (OAuth Device Code login, or reuses local Copilot auth)
+# GitHub Copilot: log in once
 proteus auth copilot
-proteus --provider copilot
 
-# Anthropic / OpenAI / Gemini via API key
+# Or an API key: ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY
 export ANTHROPIC_API_KEY="sk-ant-..."
-proteus --provider anthropic
 
-# Amazon Bedrock Mantle (AWS CLI/SSO profile or AWS_BEARER_TOKEN_BEDROCK)
+proteus
+
+# Amazon Bedrock Mantle: an AWS CLI/SSO profile (or AWS_BEARER_TOKEN_BEDROCK)
 proteus --provider bedrock-mantle --aws-profile my-profile --aws-region us-east-1
 ```
+
+Proteus takes the provider that has a key, and the welcome screen says which one it is. If there are several, `/provider` or `--provider <name>` chooses. See [Providers & Authentication](docs/CONFIGURATION.md#providers--authentication).
 
 ## Common commands
 

@@ -1250,6 +1250,34 @@ std::string find_api_key(const std::string& name, const ProviderConfig& settings
     return key;
 }
 
+KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store) {
+    using Kind = KeySource::Kind;
+    if (!settings.api_key.empty()) return {Kind::Settings, settings.api_key_from.empty() ? "config.json" : settings.api_key_from};
+    const auto variables = api_key_variables(name, settings);
+    for (const auto& variable : variables) {
+        if (!env_str(variable.c_str()).empty()) return {Kind::Environment, variable};
+    }
+    const std::string missing = variables.empty() ? "" : variables[0];
+
+    const std::string builtin = canonical_provider_name(name);
+    if (builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4") {
+        if (!settings.aws_profile.empty()) return {Kind::AwsProfile, settings.aws_profile};
+        return {Kind::Unknown, missing};
+    }
+    if (builtin == "copilot" || settings.auth_mode == "copilot") {
+        if (load_copilot_store_token(store)) return {Kind::Login, ""};
+        if (load_local_copilot_fallback()) return {Kind::OtherProgram, missing};
+        return {Kind::Missing, missing};
+    }
+    for (const auto& [name_of_header, value] : settings.headers) {
+        const std::string header = to_lower(name_of_header);
+        if (header == "authorization" || header == "x-api-key" || header == "x-goog-api-key") return {Kind::Settings, "config.json"};
+    }
+    // Only the providers' own servers are sure to want a key.
+    const ProviderKind api = choose_api(name, settings.api_mode, settings.base_url, settings.model);
+    return {is_official_address(api, settings.base_url) ? Kind::Missing : Kind::Unknown, missing};
+}
+
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        Store* store,
                                                        const std::string& provider_name,

@@ -188,6 +188,7 @@ LIB_SRCS    := \
 	src/core/replay.cpp \
 	src/core/agent_loop.cpp \
 	src/core/sessions.cpp \
+	src/core/provider_choice.cpp \
 	src/core/saved_sessions.cpp \
 	src/core/cli_args.cpp \
 	src/core/piped_input.cpp \

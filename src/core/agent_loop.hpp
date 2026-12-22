@@ -35,6 +35,7 @@ struct AgentConfig {
     std::string api_mode;       // the API that the user asked for, see choose_api()
     std::string base_url;
     std::string api_key;
+    KeySource key_source;       // where that comes from, for the user
     std::string model;
     std::string system_prompt;
     std::string workspace_dir;
@@ -82,8 +83,9 @@ Result<std::string> find_provider(const AppConfig& cfg, const std::string& name)
 // The settings of a provider, with `flags` from the command line in place of those in config.json.
 ProviderConfig provider_settings(const AppConfig& cfg, const std::string& name, const ProviderConfig& flags = {});
 
-// Points an agent at a provider: address, API, model, key and limits. `name` comes from find_provider().
-void use_provider(AgentConfig& agent, const std::string& name, const ProviderConfig& settings);
+// Points an agent at a provider: address, API, model, key and limits. `name` comes from find_provider(). `store` may
+// have a login for Copilot.
+void use_provider(AgentConfig& agent, const std::string& name, const ProviderConfig& settings, Store* store = nullptr);
 
 // A request with everything that the configuration decides, but without prompt, messages and tools.
 CompletionRequest request_with_settings(const AgentConfig& cfg);

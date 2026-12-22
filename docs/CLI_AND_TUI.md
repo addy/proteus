@@ -32,7 +32,7 @@
 
 | Flag | Description |
 |---|---|
-| `--provider <name>` | `anthropic`, `openai`, `openai-responses`, `gemini`, `bedrock-mantle`, `copilot`, or a name from `config.json` |
+| `--provider <name>` | `anthropic`, `openai`, `openai-responses`, `gemini`, `bedrock-mantle`, `copilot`, or a name from `config.json`. Without it, see [Which Model a Session Gets](CONFIGURATION.md#which-model-a-session-gets) |
 | `--model <id>` | Override the active model ID |
 | `--base-url <url>` | Override provider API base URL |
 | `--api-key <key>` | Provide an API key directly |

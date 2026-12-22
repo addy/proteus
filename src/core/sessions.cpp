@@ -141,7 +141,7 @@ bool remember_choice(Store& store, const OverlayFS& overlay, const ModelChoice& 
     return store.kv_set("", key, json).ok();
 }
 
-void use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, const ModelFlags& flags) {
+bool use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, const ModelFlags& flags) {
     bool ended = false;
     const ModelChoice last = last_choice(store, overlay, &ended);
     if (ended) (void)store.kv_del("", choice_key(overlay));  // or it would come back if config.json is changed back
@@ -154,12 +154,15 @@ void use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, con
     const ProviderConfig& given = flags.settings;
     const bool by_flags = !flags.provider.empty() || !given.model.empty() || !given.base_url.empty() || !given.api_key.empty() ||
                           !given.api_mode.empty();
-    if (const auto found = find_provider(cfg, last.provider); found.ok() && !last.provider.empty() && !by_flags) {
+    const auto found = find_provider(cfg, last.provider);
+    const bool counts = found.ok() && !last.provider.empty() && !by_flags;
+    if (counts) {
         cfg.default_provider = *found.value;
         change(*found.value, last.model, "");
     }
     const auto used = find_provider(cfg, flags.provider.empty() ? cfg.default_provider : flags.provider);
     if (used.ok() && !last.effort.empty()) change(*used.value, "", last.effort);
+    return counts;
 }
 
 }  // namespace proteus

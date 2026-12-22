@@ -51,7 +51,8 @@ ModelChoice last_choice(Store& store, const OverlayFS& overlay, bool* ended = nu
 bool remember_choice(Store& store, const OverlayFS& overlay, const ModelChoice& picked);
 
 // Changes the defaults in `cfg` to the last choice, and forgets it if it doesn't count any more. If the flags say
-// anything about the provider or the model, only its effort counts.
-void use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, const ModelFlags& flags);
+// anything about the provider or the model, only its effort counts. Returns whether the default provider is the one
+// that was picked.
+bool use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, const ModelFlags& flags);
 
 }  // namespace proteus

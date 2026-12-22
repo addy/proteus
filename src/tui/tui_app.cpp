@@ -485,6 +485,11 @@ void TuiApp::sync_from_session() {
 }
 
 void TuiApp::add_notice(std::string text, bool is_error) {
+    if (items_.empty() && !ctx_.choice.provider.empty()) {
+        // The welcome screen goes away, so what it says about the choice comes along.
+        const ProviderChoice choice = std::exchange(ctx_.choice, {});
+        if (ctx_.agent && ctx_.agent->config().provider_label() == choice.provider) add_notice(choice_notice(choice));
+    }
     TranscriptItem it;
     it.kind = TranscriptItem::Kind::Notice;
     it.text = std::move(text);
@@ -5538,6 +5543,9 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
             buf.put_text(tx, y++, tw,
                          truncate_display(indent + pm + "  ·  effort: " + eff + "  ·  mode: " + mode, tw),
                          make_style(theme_.fg, theme_.bg));
+            if (const std::string note = provider_note(ctx_.choice, ctx_.agent->config()); !note.empty() && y < y_end) {
+                buf.put_text(tx, y++, tw, truncate_display(indent + note, tw), make_style(theme_.muted, theme_.bg));
+            }
         }
         if (y < y_end) {
             size_t sk_cnt = ctx_.overlay ? ctx_.overlay->list_skills().size() : 0;

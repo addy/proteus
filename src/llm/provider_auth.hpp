@@ -112,6 +112,24 @@ std::vector<std::string> api_key_variables(const std::string& name, const Provid
 // The API key from the settings, or else from those variables; empty if there is none.
 std::string find_api_key(const std::string& name, const ProviderConfig& settings);
 
+// Where a provider's key comes from, as far as that shows without a request. This is for the user's eyes, so it never
+// holds the key itself.
+struct KeySource {
+    enum class Kind {
+        Unknown,       // only a request can tell: a server of the user's own may need no key, and AWS has many places for it
+        Missing,       // the provider needs one, and there is none
+        Settings,      // config.json or the command line
+        Login,         // `proteus auth copilot`
+        AwsProfile,    // one that is named in config.json or on the command line
+        Environment,   // a variable, which other programs may use too
+        OtherProgram,  // another program's login for Copilot
+    };
+    Kind kind = Kind::Unknown;
+    // The variable, the profile, "config.json" or "--api-key". Without a key: the variable that could hold it, if any.
+    std::string from = "";
+};
+KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store);
+
 // Lists the models that a provider offers. Anthropic, Google and Copilot also report the limits of each
 // model, which model_facts() uses from then on.
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
