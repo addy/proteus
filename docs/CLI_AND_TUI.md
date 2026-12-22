@@ -154,7 +154,7 @@ If a provider is overloaded or your rate limit is reached (HTTP `429`, `503` or 
 - **If it would take too long:** If the provider asks for more time than is left, Proteus stops at once and says when the provider accepts requests again.
 - **If waiting doesn't help:** If the account has no credit or quota left, Proteus shows the error right away.
 
-After other errors of the provider (`500`, `502`, `504`) and lost connections, it tries three more times within a few seconds. If no server is running at an address of this computer, such as `localhost:11434`, it tries once more after a moment and then says so.
+After other errors of the provider's server (`500`, `502`, `504`, or `520` to `524` from Cloudflare) and lost connections, it tries three more times within a few seconds. If no server is running at an address of this computer, such as `localhost:11434`, it tries once more after a moment and then says so.
 
 ### Incomplete Answers
 

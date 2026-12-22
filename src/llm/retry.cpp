@@ -136,7 +136,8 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
                           says("credit balance is too low") || says("insufficient balance") || says("request too large");
     const bool rate_limit = status == 429 || named({"rate_limit", "resource_exhausted", "slow_down", "too_many_requests"});
     const bool busy = status == 503 || status == 529 || named({"overloaded", "unavailable"});
-    const bool server_error = status == 500 || status == 502 || status == 504 ||
+    // Also what Cloudflare adds, 520 to 524. After 501 and 505, the same request would fail again.
+    const bool server_error = (status >= 500 && status != 501 && status != 505) ||
                               (status == 0 && named({"server_error", "api_error", "internal", "timeout_error"}));
     const bool client_error = status >= 400 && status < 500 && status != 429;
     failure.wait_ms = client_error ? 0 : retry_wait_ms(headers, error, now);
