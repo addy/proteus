@@ -69,4 +69,8 @@ private:
     bool turn_without_result_ = false;
 };
 
+// Lines of JSON as they go to stdout. On Windows they are in ASCII, because PowerShell reads the output of a program in the
+// code page of the console, which is hardly ever UTF-8.
+std::string json_for_stdout(const std::string& json);
+
 }  // namespace proteus

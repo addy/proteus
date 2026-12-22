@@ -387,6 +387,10 @@ TEST(jsonl_has_the_session_each_tool_result_and_the_answer) {
                    field(last, "output_tokens") == "7" && field(last, "cache_read_tokens") == "60",
                "last line: " + last);
 
+    // PowerShell takes what a program writes for text in the code page of the console.
+    const bool windows = proteus::process_is_windows_host();
+    CHECK_CASE(has(lines.ran.out, "Grüße") != windows && has(lines.ran.out, "Gr\\u00fc\\u00dfe") == windows, lines.ran.out);
+
     // Scripts read these lines as they are.
     for (const char* line : {R"({"type":"tool_call_start","tool_id":"c1","tool_name":"read"})", R"({"type":"text_delta","text":"Fine."})",
                              R"({"type":"usage","input_tokens":100,"output_tokens":7,"cache_read_tokens":60})", R"({"type":"done","stop_reason":"stop"})"}) {
@@ -505,6 +509,14 @@ size_t count_of(std::string_view text, std::string_view part) {
     size_t n = 0;
     for (size_t at = text.find(part); at != std::string_view::npos; at = text.find(part, at + part.size())) ++n;
     return n;
+}
+
+TEST(json_can_be_written_in_ascii) {
+    for (const std::string text : {"plain \"text\"\n", "Grüße — 5 €", "🎉 中文 e\u0301", ""}) {
+        const std::string ascii = proteus::ascii_json("{\"text\":" + json_quote(text) + "}");
+        CHECK_CASE(field(ascii, "text") == text && std::none_of(ascii.begin(), ascii.end(), [](unsigned char c) { return c >= 0x80; }), ascii);
+    }
+    EXPECT_EQ(proteus::ascii_json("\"ü🎉\""), std::string("\"\\u00fc\\ud83c\\udf89\""));
 }
 
 // What was asked and paid for before the error counts, too.

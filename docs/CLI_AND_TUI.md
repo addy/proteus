@@ -181,7 +181,7 @@ proteus --print "Why did this build fail?" < build.log
 
 ### Output for Scripts
 
-With `--output-format jsonl`, stdout has a line of JSON for everything that happens, as soon as it happens. That works with `--print`, `proteus watch` and `--chat`, and in packed programs that print without `--print`. Here is a whole run:
+With `--output-format jsonl`, stdout has a line of JSON for everything that happens, as soon as it happens. That works with `--print`, `proteus watch` and `--chat`, and in packed programs that print without `--print`. On Windows, letters outside of ASCII are written as in `Gr\u00fc\u00dfe`, so that PowerShell gets them right whatever its settings are. Here is a whole run:
 
 ```json
 {"type":"session","session_id":"ses_e6152f574a8f0fb3","provider":"anthropic","model":"claude-opus-5-6"}
