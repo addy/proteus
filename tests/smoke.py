@@ -412,12 +412,14 @@ def prompt_on_the_command_line(box):
 def start_without_a_key(box):
     """Without a key, Proteus sends nothing and shows the steps to one for this system."""
     step = 'setx ANTHROPIC_API_KEY "your key"' if SYSTEM == "windows" else 'export ANTHROPIC_API_KEY="your key"'
+    # Without $SHELL, Proteus doesn't know a file that would keep the key.
+    again = "Open a new terminal" if SYSTEM == "windows" else "in the same terminal"
     code, output = box.run("--print", "hi")
     assert code == 1 and "Error" not in output, (code, output)
-    for part in ("No provider has a key yet.", "proteus auth copilot", step):
+    for part in ("No provider has a key yet.", "proteus auth copilot", step, again):
         assert part in output, (part, output)
     with Terminal(box.command("--tui", "-i", "fix the bug"), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
-        for part in ("No provider has a key yet.", "proteus auth copilot", step, "Not sent"):
+        for part in ("No provider has a key yet.", "proteus auth copilot", step, again, "Not sent"):
             terminal.wait_for(part)
         assert "fix the bug" in terminal.text(), terminal.text()  # it waits in the composer
 
