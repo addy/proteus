@@ -1,7 +1,6 @@
 #include "core/file_write.hpp"
 
 #include "core/process_util.hpp"
-#include "security/path_policy.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -49,21 +48,24 @@ std::string folder_of(const std::string& path) {
 }
 
 // Replaces `path` with the file that it leads to, which doesn't have to exist. `followed` is false for
-// a link that can't be read. Windows has such links for files that are stored in a special way.
+// a link that only the system can follow:
+// - One that can't be read. Windows has such links for files that are stored in a special way.
+// - One with ".." on Windows. That counts from the target of a symbolic link to a folder, but from the
+//   place of a junction.
 int follow_links(std::string& path, bool& followed) {
     for (int links = 0; links < 40; ++links) {
         struct stat st {};
         followed = true;
         if (lstat(path.c_str(), &st) != 0 || !S_ISLNK(st.st_mode)) return 0;
         char target[4096];
-        ssize_t n = readlink(path.c_str(), target, sizeof(target));
-        if (n <= 0 || n == static_cast<ssize_t>(sizeof(target))) {
+        const ssize_t n = readlink(path.c_str(), target, sizeof(target));
+        const std::string next(target, n > 0 ? static_cast<size_t>(n) : 0);
+        const bool goes_up = ("/" + next + "/").find("/../") != std::string::npos;
+        if (next.empty() || next.size() == sizeof(target) || (goes_up && process_is_windows_host())) {
             followed = false;
             return 0;
         }
-        std::string next(target, static_cast<size_t>(n));
-        // Windows would take ".." in `next` out of the path before it looks where the folder leads.
-        path = next.front() == '/' ? next : join_path(real_path(folder_of(path)).path, next);
+        path = next.front() == '/' ? next : folder_of(path) + next;
     }
     return ELOOP;
 }
@@ -187,7 +189,7 @@ Status write_whole_file(const std::string& path, std::string_view content) {
 
     bool in_place = !followed || (exists && !detail::use_stored_name(target));
     bool damaged = false;
-    int err = in_place ? EPERM : detail::replace_file(target, exists ? &before : nullptr, content, in_place);
+    int err = in_place ? ENOENT : detail::replace_file(target, exists ? &before : nullptr, content, in_place);
     if (err && in_place && exists) err = detail::overwrite_file(target, content, damaged);
     if (!err) return Status::Ok();
     if (!exists) return failed(err, "Nothing was created.");
