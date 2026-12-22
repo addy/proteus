@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Tests of the scripts that build and check Proteus. `make test` runs them after the C++ tests."""
 
+import atexit
 import contextlib
+import functools
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -222,8 +227,8 @@ class FetchDeps(ScratchTest):
             self.assertIn("second", read(self.path(name)), name)
 
 
-class BuilderAddress(ScratchTest):
-    """The builder scripts limit SSH to this machine's address. Without it, they change nothing."""
+class Builder(ScratchTest):
+    """The builder scripts only change or delete the server when they know that they may."""
 
     def setUp(self):
         super().setUp()
@@ -234,36 +239,55 @@ class BuilderAddress(ScratchTest):
         # Programs that stand in for the real ones. This hcloud only writes down how it is called.
         if WINDOWS:
             os.makedirs(self.path("AppData", "Local"))  # without it, PowerShell leaves files in the current folder
-            server = {"server_type": {"name": "test"}, "location": {"name": "test"},
-                      "public_net": {"ipv4": {"ip": "192.0.2.1"}}}
-            write(self.path("bin", "server.json"), json.dumps(server))
+            self.write_server("192.0.2.1")
             write(self.path("bin", "hcloud.cmd"),
                   '@echo off\necho %* >> "%HCLOUD_LOG%"\n'
                   'if not "%1 %2"=="server describe" exit /b 0\n'
                   'if "%SERVER_EXISTS%"=="no" exit /b 1\n'
                   'type "%~dp0server.json"\n')
+            shutil.copy(self.curl_exe(), self.path("bin", "curl.exe"))
         else:
             write(self.path("bin", "hcloud"), executable=True, content=
                   '#!/bin/sh\necho "$@" >> "$HCLOUD_LOG"\n'
                   'if [ "$1 $2" = "server ip" ] && [ "$SERVER_EXISTS" = yes ]; then echo 192.0.2.1; fi\n')
             write(self.path("bin", "curl"), '#!/bin/sh\n[ -n "$ADDRESS" ] && echo "$ADDRESS"\n', executable=True)
-            write(self.path("bin", "ssh"), "#!/bin/sh\nexit 0\n", executable=True)
+            write(self.path("bin", "ssh"), executable=True, content=  # it keeps the last command
+                  '#!/bin/sh\nfor last; do :; done\nprintf "%s" "$last" > "$HOME/last-command"\n'
+                  'cat > /dev/null\nexit "${SSH_RESULT:-0}"\n')
             write(self.path("bin", "flock"), "#!/bin/sh\nexit 0\n", executable=True)
 
-    def run_builder(self, server_exists: str, address: str = "") -> tuple:
+    @staticmethod
+    @functools.cache
+    def curl_exe() -> str:
+        """Windows needs a real program as the stand-in for curl.exe. This one prints %ADDRESS%."""
+        folder = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, folder, ignore_errors=True)
+        code = ('class P { static void Main() {'
+                ' System.Console.Write(System.Environment.GetEnvironmentVariable("ADDRESS")); } }')
+        subprocess.run(["powershell", "-NoProfile", "-Command", "Add-Type -OutputType ConsoleApplication "
+                        f"-OutputAssembly '{folder}\\curl.exe' -TypeDefinition '{code}'"], check=True)
+        return os.path.join(folder, "curl.exe")
+
+    def write_server(self, address: str) -> None:
+        """What hcloud says about the server on Windows. It is old enough for the reaper."""
+        server = {"id": 7, "created": "2026-01-01T00:00:00Z", "server_type": {"name": "test"},
+                  "location": {"name": "test"}, "public_net": {"ipv4": {"ip": address}}}
+        write(self.path("bin", "server.json"), json.dumps(server))
+
+    def run_builder(self, server_exists: str, address: str = "", command: str = "up", **more_env) -> tuple:
         write(self.log, "")
         env = {"HOME": self.dir, "USERPROFILE": self.dir, "HETZNER_SSH_KEY": self.path("key"),
                "HCLOUD_LOG": self.log, "SERVER_EXISTS": server_exists, "ADDRESS": address,
-               "HTTPS_PROXY": "http://127.0.0.1:1"}  # on Windows, the script starts the real curl.exe
+               **more_env}
         if WINDOWS:
             system = os.path.join(os.environ["SystemRoot"], "System32")
             env["PATH"] = os.pathsep.join([self.path("bin"), system, os.path.join(system, "OpenSSH")])
-            command = [os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile",
-                       "-ExecutionPolicy", "Bypass", "-File", os.path.join(ROOT, "scripts", "hetzner_build.ps1"), "up"]
+            shell = [os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile",
+                     "-ExecutionPolicy", "Bypass", "-File", os.path.join(ROOT, "scripts", "hetzner_build.ps1")]
         else:
             env["PATH"] = self.path("bin") + os.pathsep + os.environ["PATH"]
-            command = ["bash", os.path.join(ROOT, "scripts", "hetzner_build.sh"), "up"]
-        code, output = self.run_script(command, env)
+            shell = ["bash", os.path.join(ROOT, "scripts", "hetzner_build.sh")]
+        code, output = self.run_script([*shell, command], env)
         return code, output, read(self.log)
 
     def test_unknown_address(self):
@@ -276,12 +300,175 @@ class BuilderAddress(ScratchTest):
                 self.assertNotIn("create", calls)
                 self.assertNotIn("replace-rules", calls)
 
-    @unittest.skipIf(WINDOWS, "needs a stand-in for curl.exe")
     def test_known_address(self):
         code, output, calls = self.run_builder("yes", address="192.0.2.7")
         self.assertEqual(code, 0, output)
         self.assertIn("firewall replace-rules", calls)
         self.assertIn("192.0.2.7/32", output)
+
+    def test_no_answer(self):
+        """Perhaps this machine has a new address. If that isn't it, `down` keeps the server."""
+        if WINDOWS:
+            self.write_server("builder.invalid")
+        for address in ("192.0.2.7", ""):
+            for command in ("down", "sync"):
+                with self.subTest(address=address, command=command):
+                    code, output, calls = self.run_builder("yes", address, command, SSH_RESULT="255")
+                    self.assertEqual("firewall replace-rules" in calls, address != "", output)
+                    self.assertNotIn("delete", calls)
+                    if command == "down":
+                        self.assertEqual(code, 0, output)
+                        self.assertIn("doesn't answer", output)
+
+    def server_parts(self) -> dict:
+        """What each script runs on the server for `test`, with all paths moved into self.dir."""
+        self.run_builder("yes", command="test", HETZNER_WORKSPACE="w")
+        parts = {"hetzner_build.sh": read(self.path("last-command"))}
+        source = read(os.path.join(ROOT, "scripts", "hetzner_build.ps1"))
+        part = source[source.index("$buildCmd = @'\n") + len("$buildCmd = @'\n"):]
+        for name, value in (("REMOTE_WS", "/mnt/proteus/workspaces/w"), ("WS_SLUG", "w"), ("MAKE_TARGET", "test")):
+            part = part.replace(name + "_PLACEHOLDER", value)
+        parts["hetzner_build.ps1"] = part[:part.index("\n'@")]
+
+        os.makedirs(self.path("tmp"))
+        write(self.path("mnt", "proteus", "shared", "third_party", "cosmocc", "bin", "cosmoc++"), "", executable=True)
+        write(self.path("server", "nproc"), "#!/bin/sh\necho 8\n", executable=True)
+        for script, part in parts.items():
+            for path in ("/tmp/", "/mnt/proteus", "/proc/meminfo"):
+                part = part.replace(path, self.dir + path)
+            parts[script] = part.replace("sleep 2\n", "sleep 0.1\n")
+        return parts
+
+    def start_server_part(self, script: str, part: str, make: str, free_gb: int = 15) -> subprocess.Popen:
+        write(self.path("server", "make"), "#!/bin/sh\n" + make, executable=True)
+        write(self.path("proc", "meminfo"), f"MemTotal: 16000000 kB\nMemAvailable: {free_gb * 1048576 + 9} kB\n")
+        path = self.path("server") + os.pathsep + os.environ["PATH"]
+        through_stdin = script.endswith(".ps1")  # the other script sends its part as an argument
+        run = subprocess.Popen(["bash", "-s"] if through_stdin else ["bash", "-c", part], text=True,
+                               env={**os.environ, "PATH": path},
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if through_stdin:
+            run.stdin.write(part)
+        run.stdin.close()
+        run.stdin = None
+        return run
+
+    @unittest.skipUnless(sys.platform == "linux", "this part of the scripts runs on the Linux server")
+    def test_server_jobs_and_folders(self):
+        for script, part in self.server_parts().items():
+            for free_gb, jobs in ((15, 8), (5, 5), (0, 2)):
+                with self.subTest(script=script, free_gb=free_gb):
+                    running = f"proteus-run-{os.getpid()}"
+                    for name in (running, "proteus-run-99999999"):  # no process has the second number
+                        os.makedirs(self.path("tmp", name), exist_ok=True)
+                    make = 'echo "make $*, own folder: $(ls -d "$TMPDIR")"\n'
+                    run = self.start_server_part(script, part, make, free_gb)
+                    output = run.communicate(timeout=60)[0]
+                    self.assertEqual(run.returncode, 0, output)
+                    self.assertRegex(output, rf"make -j{jobs} test, own folder: /\S+/proteus-run-{run.pid}\n")
+                    self.assertEqual([n for n in os.listdir(self.path("tmp")) if "-run-" in n], [running])
+                    self.assertEqual(os.listdir(self.path("tmp", "proteus-active-jobs")), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "this part of the scripts runs on the Linux server")
+    def test_server_runs_two_builds_at_once(self):
+        import fcntl
+        for script, part in self.server_parts().items():
+            with self.subTest(script=script), contextlib.ExitStack() as files:
+                first, second = (files.enter_context(open(self.path("tmp", f"proteus-build-{n}.lock"), "w"))
+                                 for n in "12")
+                for place in (first, second):
+                    fcntl.flock(place, fcntl.LOCK_EX)
+                # This make says whether a place was free, and leaves a program behind.
+                free = self.path("free")
+                run = self.start_server_part(script, part, f'ls {free}\nsleep 20 > /dev/null 2>&1 &\necho "left $!"\n')
+                output = run.stdout.readline()
+                while "Two other builds are running" not in output:
+                    self.assertIsNone(run.poll(), output)
+                    output += run.stdout.readline()
+                time.sleep(0.5)
+                write(free, "")
+                fcntl.flock(second, fcntl.LOCK_UN)
+                output += run.communicate(timeout=60)[0]
+                os.remove(free)
+                fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)  # fails if the program still holds the place
+                os.kill(int(re.search(r"left (\d+)", output)[1]), signal.SIGKILL)
+                self.assertEqual(run.returncode, 0, output)
+                self.assertIn(f"\n{free}\n", output)
+
+    @unittest.skipUnless(sys.platform == "linux", "this part of the scripts runs on the Linux server")
+    def test_server_reports_a_failed_build(self):
+        for script, part in self.server_parts().items():
+            with self.subTest(script=script):
+                run = self.start_server_part(script, part, "cat > /dev/null\nexit 2\n")  # a test may read stdin
+                output = run.communicate(timeout=30)[0]
+                self.assertEqual(run.returncode, 2, output)
+
+    @unittest.skipUnless(sys.platform == "linux", "this part of the scripts runs on the Linux server")
+    def test_server_stops_a_build_that_hangs(self):
+        for script, part in self.server_parts().items():
+            with self.subTest(script=script):
+                self.assertIn(" 30m make ", part)
+                run = self.start_server_part(script, part.replace(" 30m make ", " 1s make "), "sleep 60\n")
+                output = run.communicate(timeout=30)[0]
+                self.assertEqual(run.returncode, 124, output)
+                self.assertIn("wasn't done after 30 minutes", output)
+
+    @unittest.skipUnless(WINDOWS, "only the PowerShell script deletes a server that doesn't answer")
+    def test_reaper(self):
+        """Runs Invoke-Reap with stand-ins for the functions that ask Hetzner and the server."""
+        write(self.path("reap.ps1"), r"""
+            param($Script, $UnreachableFile)
+            $ErrorActionPreference = "Stop"
+            $OrphanMinutes = 45; $IdleMinutes = 25
+            $tree = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+            $tree.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+                Where-Object { @("Invoke-Reap", "Get-UnreachableMinutes") -contains $_.Name } |
+                ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+            function Get-ServerInfo { @{ id = 7; public_net = @{ ipv4 = @{ ip = "192.0.2.1" } } } }
+            function Get-RemoteActivityState { @{ Reachable = $idle -ge 0; Active = $active; IdleSecs = 60 * $idle } }
+            function Stop-Builder { param([switch]$ForceStop, $Reason) $script:result = "deleted" }
+            function Write-ReaperLog {}
+            foreach ($line in $input) {
+                $before, [int]$idle, $active = $line -split ";"
+                $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                $id, $first, $last = $before -split " "
+                Remove-Item $UnreachableFile -ErrorAction SilentlyContinue
+                if ($last) { $before = "$id $($now - 60 * $first) $($now - 60 * $last)" }
+                if ($before) { Set-Content $UnreachableFile $before }
+                $result = "kept"
+                Invoke-Reap 6> $null
+                $id, $first, $last = "$(Get-Content $UnreachableFile -ErrorAction SilentlyContinue)" -split " "
+                "$result, " + $(if ($last) { "missed for $([math]::Round(($last - $first) / 60)) min" } else { "no miss" })
+            }""")
+        cases = (
+            # server id and minutes since the first and the last miss; idle minutes (-1: no answer); active builds
+            (";-1;", "kept, missed for 0 min"),
+            ("7 44 14;-1;", "kept, missed for 44 min"),
+            ("7 46 14;-1;", "deleted, missed for 46 min"),
+            ("7 46 46;-1;", "kept, missed for 0 min"),  # nobody checked in between
+            ("6 99 14;-1;", "kept, missed for 0 min"),  # that was another server
+            ("damaged;-1;", "kept, missed for 0 min"),
+            ("7 44 14;3;", "kept, no miss"),
+            (";24;", "kept, no miss"),
+            (";26;", "deleted, no miss"),
+            (";26;w(pid=1)", "kept, no miss"),
+        )
+        powershell = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        result = subprocess.run([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                 "-File", self.path("reap.ps1"),
+                                 os.path.join(ROOT, "scripts", "hetzner_build.ps1"), self.path("unreachable.txt")],
+                                input="\n".join(case for case, _ in cases), text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(result.stdout.splitlines(), [expected for _, expected in cases])
+
+    @unittest.skipUnless(WINDOWS, "only the PowerShell script deletes a server that doesn't answer")
+    def test_reap_deletes_the_server(self):
+        self.write_server("builder.invalid")
+        now = int(time.time())
+        write(self.path(".proteus", "hetzner-unreachable.txt"), f"7 {now - 46 * 60} {now - 14 * 60}\n")
+        code, output, calls = self.run_builder("yes", command="reap")
+        self.assertEqual(code, 0, output)
+        self.assertIn("server delete", calls)
 
 
 class CheckDocs(ScratchTest):

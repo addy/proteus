@@ -51,6 +51,7 @@ try {
     $ProteusStateDir = Join-Path $env:USERPROFILE ".proteus"
     New-Item -ItemType Directory -Force -Path $ProteusStateDir | Out-Null
     $ReaperLog = Join-Path $ProteusStateDir "hetzner-reaper.log"
+    $UnreachableFile = Join-Path $ProteusStateDir "hetzner-unreachable.txt"
 
     function Write-ReaperLog {
         param([string]$Message)
@@ -223,6 +224,14 @@ try {
         }
     }
 
+    # When this computer's public address changes, the firewall blocks it until the rule is updated.
+    function Update-FirewallIfBlocked {
+        param([string]$Ip)
+        $tcp = [System.Net.Sockets.TcpClient]::new()
+        try { if ($tcp.ConnectAsync($Ip, 22).Wait(5000)) { return } } catch {} finally { $tcp.Dispose() }
+        try { Ensure-Firewall } catch { Write-Host "==> $_" }
+    }
+
     function Resolve-ImageName {
         if ($Image -ne "auto") { return $Image }
         foreach ($cand in @("debian-13", "debian-12", "ubuntu-24.04")) {
@@ -287,6 +296,7 @@ try {
 
     function Get-RemoteActivityState {
         param([string]$Ip)
+        Update-FirewallIfBlocked $Ip
         $probeScript = @'
 set -euo pipefail
 mkdir -p /tmp/proteus-active-jobs
@@ -306,9 +316,7 @@ last=0
 if [ -f /tmp/proteus-last-activity ]; then
   last=$(cat /tmp/proteus-last-activity 2>/dev/null || echo 0)
 fi
-if [ "$last" -le 0 ]; then
-  last=$now
-fi
+[ "${last:-0}" -gt 0 ] || last=$now
 idle=$((now - last))
 echo "ACTIVE=${active}"
 echo "IDLE_SECS=${idle}"
@@ -333,8 +341,8 @@ echo "IDLE_SECS=${idle}"
         try {
             $srv = Get-ServerInfo
             if ($srv) {
-                if ($RefreshFirewall) { Ensure-Firewall }
                 $ip = $srv.public_net.ipv4.ip
+                if ($RefreshFirewall) { Ensure-Firewall } else { Update-FirewallIfBlocked $ip }
                 $loc = Get-ServerLocation $srv
                 Write-Host "==> Reusing running Hetzner builder '$ServerName' ($($srv.server_type.name) in $loc, $ip, workspace=$WorkspaceSlug)"
                 return $ip
@@ -516,7 +524,11 @@ runcmd:
 
         if (-not $ForceStop) {
             $state = Get-RemoteActivityState $ip
-            if ($state.Reachable -and $state.Active) {
+            if (-not $state.Reachable) {
+                Write-Host "==> '$ServerName' doesn't answer, so builds may still be running. Skipping teardown (pass -Force to delete it anyway)."
+                return $false
+            }
+            if ($state.Active) {
                 Write-Host "==> Active build(s) still running on '$ServerName': $($state.Active). Skipping teardown (pass -Force to override)."
                 return $false
             }
@@ -542,25 +554,40 @@ runcmd:
         return $true
     }
 
+    # Minutes since the first of the missed checks in a row. The reaper runs every 15 minutes. After a
+    # longer gap, for example because this computer was off, the count starts again.
+    function Get-UnreachableMinutes {
+        param([string]$ServerId)
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $first = $now
+        if ("$(Get-Content $UnreachableFile -ErrorAction SilentlyContinue)" -match "^$ServerId (\d+) (\d+)$" -and
+            $now - $Matches[2] -le 30 * 60) {
+            $first = [long]$Matches[1]
+        }
+        Set-Content -Path $UnreachableFile -Value "$ServerId $first $now"
+        return ($now - $first) / 60.0
+    }
+
     function Invoke-Reap {
         $srv = Get-ServerInfo
         if (-not $srv) { return }
         $ip = $srv.public_net.ipv4.ip
-        $createdAt = [DateTime]::Parse($srv.created).ToUniversalTime()
-        $uptimeMins = ((Get-Date).ToUniversalTime() - $createdAt).TotalMinutes
 
         $state = Get-RemoteActivityState $ip
         if (-not $state.Reachable) {
-            if ($uptimeMins -ge $OrphanMinutes) {
-                $msg = "Server '$ServerName' ($ip) unreachable for $([math]::Round($uptimeMins,1))m (>= ${OrphanMinutes}m). Force-deleting orphan."
+            # A busy server can miss a check, so its age alone is no reason to delete it.
+            $goneMins = Get-UnreachableMinutes $srv.id
+            if ($goneMins -ge $OrphanMinutes) {
+                $msg = "Server '$ServerName' ($ip) unreachable for $([math]::Round($goneMins,1))m (>= ${OrphanMinutes}m). Force-deleting orphan."
                 Write-Host "==> $msg"
                 Write-ReaperLog $msg
                 Stop-Builder -ForceStop -Reason "unreachable orphan" | Out-Null
             } else {
-                Write-Host "==> Server '$ServerName' ($ip) unreachable (uptime $([math]::Round($uptimeMins,1))m < ${OrphanMinutes}m); waiting."
+                Write-Host "==> Server '$ServerName' ($ip) unreachable for $([math]::Round($goneMins,1))m (< ${OrphanMinutes}m); waiting."
             }
             return
         }
+        Remove-Item $UnreachableFile -ErrorAction SilentlyContinue
 
         if ($state.Active) {
             Write-Host "==> Reaper: active build(s) running ($($state.Active)); keeping '$ServerName' up."
@@ -719,7 +746,11 @@ flock 9
 
 LEASE="/tmp/proteus-active-jobs/${SLUG}-${TARGET}-$$.lease"
 printf 'pid=%s\nworkspace=%s\nop=%s\n' "$$" "$SLUG" "$TARGET" > "$LEASE"
-trap 'rm -f "$LEASE"; date +%s > /tmp/proteus-last-activity' EXIT
+# /tmp is kept in memory, so every run gets a folder of its own there and removes it.
+export TMPDIR="/tmp/proteus-run-$$"
+trap 'rm -rf "$TMPDIR" || true; rm -f "$LEASE"; date +%s > /tmp/proteus-last-activity' EXIT
+for old in /tmp/proteus-run-*; do kill -0 "${old##*-}" 2>/dev/null || rm -rf "$old" || true; done
+mkdir -p "$TMPDIR"
 
 cd "$WS_DIR"
 if [ ! -x third_party/cosmocc/bin/cosmoc++ ]; then
@@ -732,8 +763,25 @@ if [ ! -x third_party/cosmocc/bin/cosmoc++ ]; then
   ) 8>/tmp/proteus-fetch.lock
 fi
 
-echo "==> Building '${TARGET}' in workspace '${SLUG}' with $(nproc) cores..."
-make -j"$(nproc)" "$TARGET"
+# Two builds at a time. More wouldn't finish sooner, and together they could use up the memory.
+waiting=""
+until { exec 7>/tmp/proteus-build-1.lock && flock -n 7; } || { exec 7>/tmp/proteus-build-2.lock && flock -n 7; }; do
+  [ -n "$waiting" ] || echo "==> Two other builds are running. Waiting until one of them is done..."
+  waiting=yes
+  sleep 2
+done
+
+# One job per GB of free memory, but at least 2 and no more than there are cores.
+jobs=$(( $(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo) / 1048576 ))
+[ "$jobs" -le "$(nproc)" ] || jobs=$(nproc)
+[ "$jobs" -ge 2 ] || jobs=2
+echo "==> Building '${TARGET}' in workspace '${SLUG}' with ${jobs} jobs..."
+# Neither a test that hangs nor a program that it leaves behind may keep the place of this build.
+# Its input is empty, because this script is read from the same place: a test could swallow the rest.
+rc=0
+timeout -k 30 30m make -j"$jobs" "$TARGET" 7>&- < /dev/null || rc=$?
+[ "$rc" -ne 124 ] || echo "==> Stopped '${TARGET}', because it wasn't done after 30 minutes."
+[ "$rc" -eq 0 ] || exit "$rc"
 
 avail_mb=$(df -Pm /mnt/proteus | awk 'NR==2{print $4}')
 if [ "${avail_mb:-9999}" -lt 1536 ]; then
