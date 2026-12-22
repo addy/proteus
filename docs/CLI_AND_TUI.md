@@ -204,6 +204,7 @@ These lines come only if there is a reason for them:
 ```json
 {"type":"info","message":"Added 1.2 KB of piped input to the prompt."}
 {"type":"warning","message":"Proteus ends and stops what still runs in the background: npm run dev"}
+{"type":"tool_refused","tool_name":"shell","reason":"Tool requires interactive approval (pass --yolo or add an allow rule)"}
 {"type":"reasoning_item","text":"{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"gAAAAB\"}"}
 {"type":"error","text":"Internal server error"}
 {"type":"incomplete","reason":"output_limit","message":"The answer was cut off at the output limit. Ask to continue, or raise the limit with --max-tokens."}
@@ -211,6 +212,7 @@ These lines come only if there is a reason for them:
 ```
 
 - `info` and `warning`: what Proteus tells the user on stderr, too.
+- `tool_refused`: a call wasn't allowed, and `reason` says why. That is the only line about it if the call came from a `code_exec` script or a subagent.
 - `error`: the provider broke off its reply with this error.
 - `incomplete`: the answer isn't complete. See [Incomplete Answers](#incomplete-answers).
 - `dry_run_summary`: what `--dry-run` has held back.

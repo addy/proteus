@@ -249,6 +249,11 @@ public:
     // Set it while no request is running.
     void set_pause_callback(std::function<void(const RetryPause&)> cb) { on_pause_ = std::move(cb); }
 
+    // Called with the name and the reason for each tool call that is refused, by a rule, a hook, a setting or the user.
+    // That includes the calls of scripts and of subagents, which come from other threads and can outlast a turn. Set it
+    // while no turn is running.
+    void set_refusal_callback(std::function<void(const std::string&, const std::string&)> cb) { on_refusal_ = std::move(cb); }
+
     // Runs a full agentic turn (PrePrompt -> streaming LLM -> governed tools/Code Mode -> TurnEnd).
     Result<TurnSummary> run_turn(const std::string& user_prompt,
                                  const AgentCallbacks& cbs,
@@ -341,6 +346,13 @@ private:
     std::string tell_changes();
     std::string session_state_json() const;
     void save_session_state();
+    ToolExecutionResult check_and_run_tool(const std::string& tool_name,
+                                           const std::string& args_json,
+                                           const std::string& parent_call_id,
+                                           const std::function<bool()>& should_cancel,
+                                           const std::function<void(const std::string&)>& on_output,
+                                           bool typed_by_user);
+    void tell_refusal(const std::string& tool_name, std::string_view output) const;
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
@@ -367,6 +379,7 @@ private:
     HookEngine* hooks_ = nullptr;
     BackgroundTracker* bg_tracker_ = nullptr;
     std::function<void(const RetryPause&)> on_pause_;
+    std::function<void(const std::string&, const std::string&)> on_refusal_;
 
     std::string session_id_;
     std::shared_ptr<void> session_lock_;  // while this lives, no other Proteus can open the session

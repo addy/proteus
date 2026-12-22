@@ -167,6 +167,15 @@ void PrintOutput::pause(const RetryPause& pause) {
     say("warning", "\n", (pause.of_subagent ? "Subagent: " : "") + pause.reason + " Trying again in " + duration_text(pause.ms) + ".");
 }
 
+void PrintOutput::refused(const std::string& tool, const std::string& reason) {
+    std::fprintf(stderr, "[tool <- %s] refused: %s\n", sanitize_terminal_preview(tool).c_str(), sanitize_terminal_preview(reason).c_str());
+    std::fflush(stderr);
+    PrintOutLine out("tool_refused");
+    out.text("tool_name", tool);
+    out.text("reason", reason);
+    line(out.json());
+}
+
 void PrintOutput::unfinished_tasks(const BackgroundTracker& tracker) {
     for (const auto& item : tracker.list_snapshots()) {
         if (item.kind == BgItemKind::Watcher || bg_state_is_terminal(item.state)) continue;
@@ -202,6 +211,7 @@ AgentCallbacks PrintOutput::callbacks(bool show_reasoning) {
             std::fflush(stderr);
         };
         cbs.on_tool_end = [](const ToolCall& call, const ToolExecutionResult& res) {
+            if (res.decision_label == "deny") return;  // refused() has said it
             std::fprintf(stderr, "[tool <- %s] %s (%zu bytes)\n", call.name.c_str(), res.is_error ? "ERROR" : "ok", res.output.size());
             std::fflush(stderr);
         };

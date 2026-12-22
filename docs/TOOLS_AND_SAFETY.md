@@ -117,6 +117,12 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 ### Safety Controls
 
 - **Rule evaluation order:** `deny` → `allow` → `ask` (TUI inline dock; fail-closed in headless mode unless pre-approved or `--yolo`). A question can be answered *once*, *for this session*, *always in this project*, or *no* (with optional feedback text to the model).
+- **Refused calls in `--print`, `watch` and `--chat`:** For every refused call, stderr has a line with the tool and the reason, also if a `code_exec` script or a subagent made it. `watch` never asks, and `--print` and `--chat` ask only if stdin is a terminal. Otherwise, a call that needs an answer is refused:
+
+  ```
+  [tool <- shell] refused: Tool requires interactive approval (pass --yolo or add an allow rule)
+  ```
+
 - **Saved approvals:** *For this session* and *always* save exactly the rule that the question shows, and only for this project. Linked git worktrees of a repository count as one project.
 
   | Question about | What the rule covers |

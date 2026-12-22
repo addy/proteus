@@ -2287,6 +2287,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
 
     agent.set_pause_callback([&output](const proteus::RetryPause& pause) { output.pause(pause); });
+    agent.set_refusal_callback([&output](const std::string& tool, const std::string& reason) { output.refused(tool, reason); });
 
     if (watch_mode) {
         // Enforce locked disabled_tools and Deny rules on both "watch" and "watch:auto_turn".
