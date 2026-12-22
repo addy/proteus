@@ -131,6 +131,7 @@ struct Message {
 
     // Not saved with the message:
     std::string row_id;         // its row in the database, "" if it has none
+    int64_t context_tokens = 0;  // the size of the conversation up to this reply, if the provider has counted it
     bool thinking_out = false;  // something before its thinking has changed, so Claude doesn't get that any more
 };
 
@@ -208,9 +209,10 @@ struct StreamEvent {
     std::string tool_name;
     std::string thought_signature;
     std::string stop_reason;
-    int64_t input_tokens = 0;
+    int64_t input_tokens = 0;  // the whole prompt, also what came from the cache or was written to it
     int64_t output_tokens = 0;
     int64_t cache_read_tokens = 0;
+    int64_t cache_write_tokens = 0;
 };
 
 using StreamEventCallback = std::function<bool(const StreamEvent&)>;
@@ -227,6 +229,10 @@ bool is_output_limit_stop(std::string_view stop_reason);
 constexpr int kErrRefused = -5;
 constexpr int kErrRefusedLater = -6;  // the same, but the prompt stays in the conversation
 constexpr const char* kDeclinedStop = "refusal";
+
+// Whether an error means that the conversation doesn't fit into the model's context window. The status is 0 if the error
+// came in the middle of a stream.
+bool is_prompt_too_long(int http_status, const std::string& message);
 
 // One sentence that says what to change, for errors that a setting can fix: a model that is retired,
 // unknown or not allowed for the organization. Empty for all others. `today` is YYYY-MM-DD.
@@ -281,6 +287,7 @@ private:
     int64_t emitted_gemini_in_ = 0;
     int64_t emitted_gemini_out_ = 0;
     int64_t emitted_gemini_cache_ = 0;
+    int64_t claude_prompt_[3] = {};  // new tokens, read from the cache, written to it
     std::string active_tool_id_;
     std::string active_tool_name_;
 };

@@ -1452,18 +1452,34 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
     std::string type = json_str_or(root, "type");
     if (type.empty()) type = ev.event;
 
+    // Claude counts the prompt in three parts. A later event may leave out the ones that haven't changed.
+    const auto emit_usage = [&](yyjson_val* usage) {
+        static constexpr const char* kParts[] = {"input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"};
+        for (size_t k = 0; k < 3; ++k) {
+            if (yyjson_is_int(yyjson_obj_get(usage, kParts[k]))) claude_prompt_[k] = json_i64_or(usage, kParts[k]);
+        }
+        StreamEvent u;
+        u.kind = StreamEventKind::Usage;
+        const auto add = [&u](int64_t fresh, int64_t read, int64_t written, int64_t output) {
+            u.input_tokens += fresh + read + written;
+            u.cache_read_tokens += read;
+            u.cache_write_tokens += written;
+            u.output_tokens += output;
+        };
+        add(claude_prompt_[0], claude_prompt_[1], claude_prompt_[2], json_i64_or(usage, "output_tokens"));
+        yyjson_val* call = nullptr;
+        size_t i = 0, n = 0;
+        yyjson_arr_foreach(yyjson_obj_get(usage, "iterations"), i, n, call) {
+            if (json_str_or(call, "type") != "compaction") continue;  // only these aren't in the numbers above
+            add(json_i64_or(call, kParts[0]), json_i64_or(call, kParts[1]), json_i64_or(call, kParts[2]),
+                json_i64_or(call, "output_tokens"));
+        }
+        return emit(u);
+    };
+
     bool cont = true;
     if (type == "message_start") {
-        yyjson_val* msg = yyjson_obj_get(root, "message");
-        yyjson_val* usage = msg ? yyjson_obj_get(msg, "usage") : nullptr;
-        if (usage) {
-            StreamEvent u;
-            u.kind = StreamEventKind::Usage;
-            u.input_tokens = json_i64_or(usage, "input_tokens");
-            u.output_tokens = json_i64_or(usage, "output_tokens");
-            u.cache_read_tokens = json_i64_or(usage, "cache_read_input_tokens");
-            cont = emit(u);
-        }
+        if (yyjson_val* usage = yyjson_obj_get(yyjson_obj_get(root, "message"), "usage")) cont = emit_usage(usage);
     } else if (type == "content_block_start") {
         yyjson_val* cb = yyjson_obj_get(root, "content_block");
         std::string cb_type = json_str_or(cb, "type");
@@ -1543,23 +1559,7 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
         }
         in_part_ = false;
     } else if (type == "message_delta") {
-        yyjson_val* usage = yyjson_obj_get(root, "usage");
-        if (usage) {
-            StreamEvent u;
-            u.kind = StreamEventKind::Usage;
-            auto add = [&u](yyjson_val* from) {
-                u.input_tokens += json_i64_or(from, "input_tokens");
-                u.output_tokens += json_i64_or(from, "output_tokens");
-                u.cache_read_tokens += json_i64_or(from, "cache_read_input_tokens");
-            };
-            add(usage);
-            yyjson_val* call = nullptr;
-            size_t i = 0, n = 0;
-            yyjson_arr_foreach(yyjson_obj_get(usage, "iterations"), i, n, call) {
-                if (json_str_or(call, "type") == "compaction") add(call);  // not in the numbers above
-            }
-            cont = emit(u);
-        }
+        if (yyjson_val* usage = yyjson_obj_get(root, "usage")) cont = emit_usage(usage);
         yyjson_val* delta = yyjson_obj_get(root, "delta");
         std::string sr = json_str_or(delta, "stop_reason");
         if (cont && !sr.empty()) {
@@ -1741,6 +1741,7 @@ bool ProviderStreamDecoder::handle_openai_chat(const SseEvent& ev) {
             u.output_tokens = json_i64_or(usage, "completion_tokens");
             if (yyjson_val* pd = yyjson_obj_get(usage, "prompt_tokens_details"); yyjson_is_obj(pd)) {
                 u.cache_read_tokens = json_i64_or(pd, "cached_tokens");
+                u.cache_write_tokens = json_i64_or(pd, "cache_write_tokens");
             }
             cont = emit(u);
         }
@@ -1880,6 +1881,7 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
             u.output_tokens = json_i64_or(usage, "output_tokens");
             if (yyjson_val* id = yyjson_obj_get(usage, "input_tokens_details"); yyjson_is_obj(id)) {
                 u.cache_read_tokens = json_i64_or(id, "cached_tokens");
+                u.cache_write_tokens = json_i64_or(id, "cache_write_tokens");
             }
             cont = emit(u);
         }
@@ -2077,6 +2079,25 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
 
     yyjson_doc_free(doc);
     return cont;
+}
+
+bool is_prompt_too_long(int http_status, const std::string& message) {
+    if (http_status == 413) return true;
+    if (http_status != 0 && http_status != 400 && http_status != 422) return false;
+    const std::string text = to_lower(message);
+    for (const char* words : {
+             "prompt is too long", "exceed context limit",                               // Anthropic
+             "context_length_exceeded", "exceeds the context window",                    // OpenAI
+             "maximum context length",                                                   // most servers with OpenAI's API
+             "exceeds the maximum number of tokens",                                     // Gemini
+             "model_max_prompt_tokens_exceeded",                                         // Copilot
+             "input is too long",                                                        // Bedrock
+             "exceed_context_size", "available context size", "than the context length",  // llama.cpp, LM Studio
+             "maximum prompt length", "model token limit",                               // xAI, Kimi
+             "prompt exceeds max length", "context window exceeds limit"}) {             // Z.ai, MiniMax
+        if (text.find(words) != std::string::npos) return true;
+    }
+    return false;
 }
 
 std::string explain_model_error(const CompletionRequest& req, int http_status, const std::string& body,
@@ -2407,6 +2428,9 @@ std::string format_stream_event_jsonl(const StreamEvent& ev) {
         yyjson_mut_obj_add_int(doc, root, "output_tokens", ev.output_tokens);
         if (ev.cache_read_tokens > 0) {
             yyjson_mut_obj_add_int(doc, root, "cache_read_tokens", ev.cache_read_tokens);
+        }
+        if (ev.cache_write_tokens > 0) {
+            yyjson_mut_obj_add_int(doc, root, "cache_write_tokens", ev.cache_write_tokens);
         }
     }
 

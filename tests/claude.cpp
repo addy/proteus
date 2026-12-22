@@ -198,6 +198,7 @@ struct Exchange {
     Request request;
     std::string head, body;
     std::string refused;              // the error that the provider answered with
+    bool too_long = false;            // that error is about the length
     std::vector<std::string> reply;   // what the next request has to repeat after this one's items
     bool declined = false;
     bool no_summary = false;          // it was asked for one, but gave something else
@@ -217,6 +218,8 @@ public:
         return log_;
     }
     bool no_betas = false;  // Claude: refuses every beta header
+    size_t max_body = SIZE_MAX;  // longer requests don't fit into the context window
+    int64_t counted = 0;         // the tokens in each prompt, if not guessed from its length
 
     // The next request for a summary gets this reply.
     void spoil_summary(Reply instead) {
@@ -244,6 +247,10 @@ private:
         x.body = body;
         x.request = read_request(kind_, body);
         x.refused = x.request.problem;
+        if (x.refused.empty() && body.size() > max_body) {
+            x.too_long = true;
+            x.refused = too_long();
+        }
         if (x.refused.empty() && kind_ == ApiKind::Anthropic) x.refused = check_claude(x);
         std::string http;
         if (x.refused.empty() && x.request.wants_summary && !spoiled_.empty()) {
@@ -254,9 +261,24 @@ private:
         } else if (x.refused.empty() && x.request.wants_summary) http = summary(x);
         else if (x.refused.empty() && next_ == script_.size()) x.refused = "the script is over";
         else if (x.refused.empty()) http = reply(script_[next_++], x);
-        if (!x.refused.empty()) http = error_http(x.refused);
+        if (!x.refused.empty()) {
+            const bool in_stream = kind_ == ApiKind::OpenAIResponses && x.too_long;
+            http = in_stream ? sse_http(event(R"({"type":"response.failed","response":{"status":"failed","error":{"code":)"
+                                              R"("context_length_exceeded","message":)" + json_quote(x.refused) + "}}}"))
+                             : error_http(x.refused);
+        }
         log_.push_back(std::move(x));
         return http;
+    }
+
+    std::string too_long() const {
+        switch (kind_) {
+            case ApiKind::Anthropic: return "prompt is too long: 210000 tokens > 200000 maximum";
+            case ApiKind::OpenAIChat: return "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.";
+            case ApiKind::OpenAIResponses: return "Your input exceeds the context window of this model. Please adjust your input and try again.";
+            case ApiKind::Gemini: return "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).";
+        }
+        return "";
     }
 
     // Claude's rules for thinking blocks and compaction blocks.
@@ -336,12 +358,16 @@ private:
         const bool stalls = !pieces.empty() && pieces.back().kind == Piece::Stall;
         const bool calls = std::any_of(pieces.begin(), pieces.end(), [](const Piece& p) { return p.kind == Piece::Call; });
         x.declined = !pieces.empty() && pieces.back().kind == Piece::Decline;
-        const std::string tokens = std::to_string(x.body.size() / 4);
+        const bool claude = kind_ == ApiKind::Anthropic;
+        const int64_t prompt = counted > 0 ? counted : static_cast<int64_t>(claude ? x.body.size() * 2 / 5 : x.body.size() / 4);
+        const bool caches = claude || counted > 0;
+        const std::string tokens = std::to_string(prompt), cached = std::to_string(caches ? prompt - 2406 : 0);
+        const std::string details = R"(_tokens_details":{"cached_tokens":)" + cached + R"(,"cache_write_tokens":2000})";
         switch (kind_) {
-            case ApiKind::Anthropic: out = claude_reply(pieces, calls, x); break;
-            case ApiKind::OpenAIChat: out = chat_reply(pieces, calls, tokens, x); break;
-            case ApiKind::OpenAIResponses: out = responses_reply(pieces, calls, tokens, x); break;
-            case ApiKind::Gemini: out = gemini_reply(pieces, calls, tokens, x); break;
+            case ApiKind::Anthropic: out = claude_reply(pieces, calls, cached, x); break;
+            case ApiKind::OpenAIChat: out = chat_reply(pieces, calls, tokens + R"(,"prompt)" + details, x); break;
+            case ApiKind::OpenAIResponses: out = responses_reply(pieces, calls, tokens + R"(,"input)" + details, x); break;
+            case ApiKind::Gemini: out = gemini_reply(pieces, calls, tokens + R"(,"cachedContentTokenCount":)" + cached, x); break;
         }
         if (stalls || x.declined) x.reply.clear();
         return sse_http(out, stalls ? 1000 : 0);
@@ -354,14 +380,13 @@ private:
         return {json_quote(words.substr(0, half)), json_quote(words.substr(half))};
     }
 
-    std::string claude_reply(const Reply& pieces, bool calls, Exchange& x) {
+    std::string claude_reply(const Reply& pieces, bool calls, const std::string& cached, Exchange& x) {
         const std::string fixed = x.request.system + x.request.tools;
         std::string prefix = prefix_ + "|assistant", blocks;
         std::vector<std::string> present = present_;
         // Most of the prompt comes from the cache, so input_tokens alone says little about its size.
-        std::string out = event(R"({"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":)" +
-                                std::to_string(x.body.size() / 8) + R"(,"cache_creation_input_tokens":)" +
-                                std::to_string(x.body.size() / 8) + R"(,"output_tokens":1}}})");
+        std::string out = event(R"({"type":"message_start","message":{"usage":{"input_tokens":406,"cache_read_input_tokens":)" +
+                                cached + R"(,"cache_creation_input_tokens":2000,"output_tokens":1}}})");
         int index = 0;
         for (const Piece& p : pieces) {
             if (p.kind == Piece::Decline || p.kind == Piece::Stall) break;
@@ -534,6 +559,7 @@ std::vector<std::string> session_problems(ApiKind kind, const std::vector<Exchan
     bool summarized = false;
     for (size_t i = 0; i < log.size(); ++i) {
         const Exchange& x = log[i];
+        if (x.too_long) continue;  // the next one is shorter
         const std::string at = "request " + std::to_string(i) + ": ";
         if (!x.refused.empty()) problems.push_back(at + "refused: " + x.refused);
         const std::vector<std::string>& items = x.request.items;
@@ -911,7 +937,7 @@ TEST(automatic_compaction_tells_the_user) {
         }
         StrictServer server(ApiKind::OpenAIChat, script);
         rig.cfg.base_url = server.url();
-        rig.cfg.context_window = 20000;
+        rig.cfg.context_window = 26000;
         auto agent = rig.agent();
         std::string told, warned;
         proteus::AgentCallbacks cbs;
@@ -921,7 +947,7 @@ TEST(automatic_compaction_tells_the_user) {
         if (!works) server.spoil_summary({fail("out of order")});
         const auto res = agent->run_turn("Read the rest", cbs);
         CHECK_CASE(res.ok() && res.value->final_text == "Read.", what + (res.ok() ? res.value->final_text : res.error->message));
-        CHECK_CASE(has(told, "of 20k tokens. Compacting it..."), what + told);
+        CHECK_CASE(has(told, "of 26k tokens. Compacting it..."), what + told);
         CHECK_CASE(has(told, "Compacted the conversation: ") == works && has(told, " tokens (7 → 5 messages).") == works, what + told);
         CHECK_CASE(has(warned, "could not be compacted and stays as it was") == !works, what + warned);
         CHECK_CASE(!has(told + warned, "SUMMARY"), what + "the summary was shown");
@@ -930,6 +956,116 @@ TEST(automatic_compaction_tells_the_user) {
         CHECK_CASE(first.has_value() == works && (!works || (first->tokens_before > 17000 && first->tokens_after < 14000)), what + "sizes");
         for (const auto& problem : session_problems(ApiKind::OpenAIChat, server.log())) CHECK_CASE(false, what + problem);
     }
+}
+
+TEST(the_size_of_a_conversation_is_what_the_provider_counted) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        std::vector<Reply> script = {{call("c1", "read", R"({"path":"missing.txt"})")}};
+        for (int i = 0; i < 9; ++i) script.push_back({say("Yes.")});
+        StrictServer server(kind, script);
+        server.counted = 170006;  // what follows the last reply is estimated, and depends on the length of the path
+        AgentRig rig("proteus_size", server.url());
+        use_api(rig, kind);
+        rig.cfg.context_window = 200000;
+        auto agent = rig.agent();
+        std::string events, told;
+        proteus::AgentCallbacks cbs;
+        cbs.on_raw_event = [&](const proteus::StreamEvent& ev) { events += proteus::format_stream_event_jsonl(ev) + "\n"; };
+        cbs.on_info = [&](const std::string& text) { told += text + "\n"; };
+        const auto res = agent->run_turn("Ready?", cbs);
+        CHECK_CASE(res.ok() && res.value->total_input_tokens == 2 * 170006 && res.value->total_cache_read_tokens == 2 * 167600,
+                   api + (res.ok() ? std::to_string(res.value->total_input_tokens) : res.error->message));
+        const std::string next = server.log()[1].body;
+        CHECK_CASE(has(next, "ctx ~170k/200k (85%) | cache 98%"), api + next.substr(std::min(next.find("ctx ~"), next.size()), 60));
+        CHECK_CASE(has(events, R"("input_tokens":170006,)") && has(events, R"("cache_read_tokens":167600)"), api + events);
+        CHECK_CASE(has(events, R"("cache_write_tokens":2000)") == (kind != ApiKind::Gemini), api + events);
+
+        // The number is known again after a restart, so the conversation is compacted before it gets too long.
+        rig.cfg.context_window = 230000;
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(agent->run_turn("Ready?", cbs).ok() && agent->run_turn("Ready?", cbs).ok() && told.empty(), api + told);
+        rig.cfg.context_window = 200000;
+        agent = rig.agent(agent->session_id());
+        server.counted = 0;
+        CHECK_CASE(agent->run_turn("Ready?", cbs).ok() && has(told, "has reached 17") && has(told, "Compacted the conversation: 17"), api + told);
+    }
+}
+
+TEST(a_conversation_that_is_too_long_is_compacted) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        const std::string filler(4000, '.');
+        std::vector<Reply> script;
+        for (int i = 1; i <= 5; ++i) script.push_back({think("Hm."), say("Answer " + std::to_string(i))});
+        script.push_back({call("c1", "read", R"({"path":"a.txt"})"), call("c2", "read", R"({"path":"b.txt"})")});
+        for (int i = 6; i <= 9; ++i) script.push_back({say("Answer " + std::to_string(i))});
+        StrictServer server(kind, script);
+        AgentRig rig("proteus_too_long", server.url());
+        use_api(rig, kind);
+        std::string words;
+        for (int line = 0; line < 300; ++line) words += "line " + std::to_string(line) + std::string(80, '.') + "\n";
+        for (const char* name : {"/a.txt", "/b.txt"}) write_file_str(rig.ws + name, words);
+        auto agent = rig.agent();
+        agent->set_steps({{"Paint the fence", proteus::StepStatus::InProgress}});
+        std::string told;
+        proteus::AgentCallbacks cbs;
+        cbs.on_info = [&](const std::string& text) { told += text + "\n"; };
+        const auto refused = [&]() {
+            const auto log = server.log();
+            return std::count_if(log.begin(), log.end(), [](const Exchange& x) { return !x.refused.empty(); });
+        };
+        const auto ask = [&](const std::string& prompt) {
+            told.clear();
+            const auto res = agent->run_turn(prompt, cbs);
+            return res.ok() ? res.value->final_text : res.error->message;
+        };
+
+        // The conversation has grown too long: it is compacted, and the prompt is answered.
+        for (int i = 1; i <= 4; ++i) CHECK_CASE(ask("Prompt " + filler) == "Answer " + std::to_string(i), api + "before");
+        server.max_body = server.log().back().body.size() + 1000;
+        CHECK_CASE(ask("Prompt " + filler) == "Answer 5", api + "the prompt was not answered: " + told);
+        CHECK_CASE(refused() == 1 && has(told, "The conversation is too long for the model. Compacting it...") &&
+                       has(told, "Compacted the conversation: "), api + told);
+        CHECK_CASE(agent->messages().size() == 6 && agent->messages()[0].checkpoint, api + std::to_string(agent->messages().size()) + " messages");
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+
+        // The last results alone are too long. Then they are summarized too, and the work goes on.
+        server.max_body = server.log().back().body.size() + 30000;
+        CHECK_CASE(ask("Read both files") == "Answer 6", api + "long results: " + told);
+        const std::string next = server.log().back().body;
+        CHECK_CASE(has(next, "SUMMARY") && has(next, "Go on with the work") && has(next, "Paint the fence") && !has(next, "line 299"),
+                   api + "after long results: " + next.substr(0, 3000));
+
+        // The prompt alone is too long. The user can go on with a shorter one.
+        const auto before = refused();
+        const std::string answer = ask("Look: " + words + words);
+        CHECK_CASE(has(answer, "too long for the model. Compacting it didn't help. Shorten the prompt"), api + answer);
+        CHECK_CASE(refused() == before + 2, api + std::to_string(refused() - before) + " refused requests");
+        CHECK_CASE(ask("Never mind") == "Answer 7", api + "after a long prompt: " + told);
+
+        // Without automatic compaction, the user decides.
+        rig.cfg.auto_compact_percent = 0;
+        agent = rig.agent(agent->session_id());
+        server.max_body = server.log().back().body.size() - 100;
+        const size_t requests = server.log().size();
+        const std::string advice = ask("Go on");
+        CHECK_CASE(has(advice, "too long for the model. Shorten it with /compact") && told.empty(), api + advice);
+        CHECK_CASE(server.log().size() == requests + 1, api + "requests without being asked");
+    }
+
+    // How others say it.
+    for (const char* words : {R"({"error":{"message":"prompt token count of 151342 exceeds the limit of 128000","code":"model_max_prompt_tokens_exceeded"}})",
+                              "input length and `max_tokens` exceed context limit: 198000 + 21333 > 200000", "Input is too long for requested model.",
+                              R"({"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}})",
+                              "The number of tokens to keep from the initial prompt is greater than the context length.",
+                              "This model's maximum prompt length is 131072 but the request contains 537812 tokens.",
+                              "Invalid request: Your request exceeded model token limit: 262144", "Prompt exceeds max length"}) {
+        CHECK_CASE(proteus::is_prompt_too_long(400, words), words);
+    }
+    CHECK_CASE(proteus::is_prompt_too_long(413, "Request Entity Too Large"), "413");
+    CHECK_CASE(!proteus::is_prompt_too_long(429, "Rate limit reached: this model's maximum context length ..."), "429");
+    CHECK_CASE(!proteus::is_prompt_too_long(400, "max_tokens: must be greater than thinking.budget_tokens"), "another error");
 }
 
 TEST(a_compacted_session_goes_on_after_a_restart) {

@@ -20,6 +20,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -135,9 +136,8 @@ TurnProblem turn_problem(const Result<TurnSummary>& res);
 // The line that ends the jsonl output of an incomplete answer.
 std::string format_incomplete_jsonl(const TurnProblem& problem);
 
-// The numbers don't change if there was nothing to summarize yet.
 struct CompactSummary : Checkpoint {
-    std::string summary_text;  // can repeat secrets from the conversation, so never show it
+    std::string summary_text;  // "" if there was nothing to summarize yet. It can repeat secrets, so never show it
     std::string remark;        // something else that the user should know
 };
 
@@ -230,9 +230,10 @@ public:
                                  std::vector<ImageAttachment> images = {});
 
     // Replaces all but the last messages by a summary that the model writes. PreCompact hooks can add what
-    // has to stay word for word. Nothing changes if it fails or is cancelled.
+    // has to stay word for word. Nothing changes if it fails or is cancelled. With `too_long`, the model
+    // couldn't take the conversation any more.
     Result<CompactSummary> compact(const std::string& focus = "",
-                                   const std::function<bool()>& should_cancel = {});
+                                   const std::function<bool()>& should_cancel = {}, bool too_long = false);
 
     // Public single-tool governed execution (used by direct tool calls AND Code Mode scripts).
     ToolExecutionResult dispatch_tool_governed(const std::string& tool_name,
@@ -262,6 +263,8 @@ private:
     // The whole conversation with its frozen beginning.
     CompletionRequest make_session_request() const;
     int64_t context_tokens() const;
+    int64_t estimate_tokens(std::span<const Message> messages, bool with_prefix) const;
+    size_t messages_to_summarize(int64_t max_kept) const;
     struct Summary {
         std::string text, block;  // see Checkpoint::block
         int64_t input_tokens = 0, output_tokens = 0, cache_read_tokens = 0;
@@ -345,7 +348,6 @@ private:
     int64_t session_input_tokens_ = 0;
     int64_t session_output_tokens_ = 0;
     int64_t session_cache_read_tokens_ = 0;
-    int64_t last_context_tokens_ = 0;
     int64_t next_prune_at_tokens_ = 0;
     bool last_turn_cache_miss_ = false;
     std::string limits_asked_for_;  // the model whose limits the provider was last asked for
