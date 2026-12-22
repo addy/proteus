@@ -75,7 +75,7 @@ Some tests start or repack the finished program next to the test program. That i
 
 ### Smoke Test
 
-`tests/smoke.py` checks a finished program the way it is used: options, a prompt against a mock model, the terminal interface, and the tools over `serve-mcp`. It needs only Python 3.9 or later, so it also runs on systems that can't build Proteus:
+`tests/smoke.py` checks a finished program the way it is used: options, a prompt against a mock model, the terminal interface, saved sessions, and the tools over `serve-mcp`. It needs only Python 3.9 or later, so it also runs on systems that can't build Proteus:
 
 ```sh
 python3 tests/smoke.py build/proteus.com                # all checks

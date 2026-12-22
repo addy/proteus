@@ -4,10 +4,12 @@
 
 #include "core/agent_loop.hpp"
 #include "core/process_util.hpp"
+#include "core/saved_sessions.hpp"
 #include "core/sessions.hpp"
 #include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
+#include "tui/session_list.hpp"
 #include "tui/terminal.hpp"
 #include "tui/tui_app.hpp"
 
@@ -334,6 +336,218 @@ TEST(a_session_is_saved_with_its_first_message) {
     EXPECT_EQ(title(agent->session_id()), std::string("Something good\n"));
 }
 
+// The first line that has the text, or ""
+std::string line_with(const std::string& text, const std::string& needle) {
+    const size_t at = text.find(needle);
+    if (at == std::string::npos) return "";
+    const size_t start = text.rfind('\n', at) + 1;
+    return text.substr(start, text.find('\n', at) - start);
+}
+
+proteus::SessionRecord saved(const std::string& id, const std::string& folder, const std::string& title, int64_t last_used) {
+    proteus::SessionRecord s;
+    s.id = id;
+    s.workspace_path = folder;
+    s.title = title;
+    s.provider = "mock";
+    s.model = "big-model";
+    s.updated_at = last_used;
+    return s;
+}
+
+// The list of sessions on a screen of this size, some time after 100 days
+struct ListOnScreen {
+    static constexpr int64_t kNow = 100 * 86400;
+    proteus::tui::SessionList list;
+    int cols = 110, rows = 30;
+
+    using Choice = proteus::tui::SessionList::Choice;
+    Choice press(KeyCode key) {
+        InputEvent ev;
+        ev.key = key;
+        return list.handle(ev);
+    }
+    void type(const std::string& text) {
+        InputEvent ev;
+        ev.key = KeyCode::Char;
+        for (const char c : text) {
+            ev.text = c;
+            (void)list.handle(ev);
+        }
+    }
+    std::string screen() {
+        CellBuffer buf(cols, rows);
+        list.draw(buf, proteus::tui::Theme{}, kNow);
+        std::string text;
+        for (int y = 0; y < rows; ++y) text += buffer_row_text(buf, y) + "\n";
+        return text;
+    }
+    std::string selected() const { return list.selected() ? list.selected()->id : "none"; }
+};
+
+TEST(the_list_shows_when_and_where_a_session_was_used) {
+    for (const char* name : {"HOME", "USERPROFILE"}) setenv(name, "/home/me", 1);
+    const int64_t now = ListOnScreen::kNow;
+    const std::string here = "/home/me/work", deep = "/home/me/projects/with/a/long/way/down/to/the/last/folder";
+    ListOnScreen on;
+    on.list.show(proteus::folder_first({saved("ses_docs", "/home/me/other", "Write the docs", now - 30),
+                                        saved("ses_fix", here, "Fix\nthe  parser\t\x1b[2J", now - 5 * 60),
+                                        saved("ses_count", "/srv/data", "Count " + std::string(200, 'x'), now - 3 * 3600),
+                                        saved("ses_deep", deep, "Dig", now - 4 * 3600),
+                                        saved("ses_lexer", here, "", now - 12 * 86400)}, here),
+                 here, "ses_fix");
+    std::string screen = on.screen();
+    // This folder first, then the others, and each time the last used one first
+    const char* const order[] = {"New Session", "Fix the parser", "(no title)", "Write the docs", "Count xxx", "Dig"};
+    for (size_t i = 1; i < std::size(order); ++i) {
+        CHECK_CASE(has(screen, order[i]) && screen.find(order[i - 1]) < screen.find(order[i]), std::string(order[i]) + ":\n" + screen);
+    }
+    const bool windows = proteus::process_is_windows_host();
+    const struct { const char *title, *age; std::string folder; } shown[] = {
+        {"Fix the parser", " 5 min ", ""},  // on one line, and without its control characters
+        {"(no title)", " 12 d ", ""},
+        {"Write the docs", " now ", windows ? "~\\other " : "~/other "},
+        {"Count xxx", " 3 h ", windows ? "\\srv\\data " : "/srv/data "},
+        {"Dig", " 4 h ", windows ? "\\the\\last\\folder " : "/the/last/folder "},
+    };
+    for (const auto& s : shown) {
+        const std::string line = line_with(screen, s.title);
+        CHECK_CASE(has(line, s.age) && (s.folder.empty() ? !has(line, "work") : has(line, s.folder)), line + "\n" + screen);
+    }
+    EXPECT_TRUE(!has(screen, "\x1b") && has(line_with(screen, "Fix the parser"), "● Fix"));
+    EXPECT_TRUE(!has(line_with(screen, "Write the docs"), "●"));
+    EXPECT_TRUE(has(line_with(screen, "Dig"), windows ? " …\\" : " …/") && has(line_with(screen, "Count xxx"), "x… "));
+
+    // Enter opens the last one that isn't open already. Its details are below the list.
+    EXPECT_EQ(on.selected(), std::string("ses_lexer"));
+    EXPECT_TRUE(has(line_with(screen, "ses_lexer"), "mock/big-model") && has(line_with(screen, "ses_lexer"), windows ? " ~\\work " : " ~/work "));
+    EXPECT_TRUE(on.press(KeyCode::Enter) == ListOnScreen::Choice::Open);
+    EXPECT_TRUE(on.press(KeyCode::Home) == ListOnScreen::Choice::None && on.press(KeyCode::Enter) == ListOnScreen::Choice::New);
+    EXPECT_TRUE(on.press(KeyCode::Escape) == ListOnScreen::Choice::Close);
+
+    // It fits on any screen, and also without a session.
+    for (const auto& [cols, rows] : {std::pair{40, 12}, std::pair{20, 6}, std::pair{3, 2}, std::pair{1, 1}}) {
+        on.cols = cols;
+        on.rows = rows;
+        (void)on.screen();
+    }
+    ListOnScreen none;
+    none.list.show({}, here, "ses_new");
+    EXPECT_TRUE(has(none.screen(), "New Session"));
+    EXPECT_TRUE(none.press(KeyCode::Down) == ListOnScreen::Choice::None && none.press(KeyCode::Enter) == ListOnScreen::Choice::New);
+}
+
+TEST(folders_are_shown_the_way_the_system_writes_them) {
+    const bool windows = proteus::process_is_windows_host();
+    setenv(windows ? "USERPROFILE" : "HOME", windows ? "C:\\Users\\me" : "/home/me", 1);
+    const std::string home = windows ? "/C/Users/me" : "/home/me";
+    const struct { std::string folder, shown; } cases[] = {
+        {home, "~"},
+        {home + "/a b/c", windows ? "~\\a b\\c" : "~/a b/c"},
+        {home + "2/c", windows ? "C:\\Users\\me2\\c" : "/home/me2/c"},
+        {windows ? "/D/x" : "/", windows ? "D:\\x" : "/"},
+        {home + "/\x1b]0;x", windows ? "~\\\\x1b]0;x" : "~/\\x1b]0;x"},
+    };
+    for (const auto& c : cases) CHECK_CASE(proteus::folder_text(c.folder) == c.shown, c.shown + " != " + proteus::folder_text(c.folder));
+    unsetenv(windows ? "USERPROFILE" : "HOME");
+    CHECK_CASE(proteus::folder_text(home + "/a") == (windows ? "C:\\Users\\me\\a" : "/home/me/a"), proteus::folder_text(home + "/a"));
+}
+
+TEST(sessions_are_printed_in_columns) {
+    setenv(proteus::process_is_windows_host() ? "USERPROFILE" : "HOME", "/home/me", 1);
+    std::vector<proteus::SessionRecord> sessions = {
+        saved("ses_1", "/home/me/Gr\xc3\xb6\xc3\x9f" "e", "One\ntwo", 0), saved("ses_22", "/home/me/" + std::string(60, 'x'), "", 90),
+        saved("ses_3", "/home/me/w", "Three", 1)};
+    sessions[2].parent_session_id = "ses_1";
+    const std::string text = proteus::session_lines(sessions, 90), slash = proteus::process_is_windows_host() ? "\\" : "/";
+    CHECK_CASE(text == "ses_1    1 min  ~" + slash + "Gr\xc3\xb6\xc3\x9f" "e" + std::string(35, ' ') + "mock/big-model  One two\n" +
+                           "ses_22     now  ~" + slash + std::string(60, 'x') + "  mock/big-model  (no title)\n" +
+                           "ses_3    1 min  ~" + slash + "w" + std::string(39, ' ') + "mock/big-model  (subagent) Three\n", text);
+}
+
+TEST(typing_filters_the_list_of_sessions) {
+    const int64_t now = ListOnScreen::kNow;
+    ListOnScreen on;
+    std::vector<proteus::SessionRecord> sessions = {
+        saved("ses_1", "/work", "Fix the parser", now), saved("ses_2", "/work", "Write the docs", now),
+        saved("ses_3", "/projects/parser", "Rename things", now), saved("ses_4", "/projects/parser", "Fix the docs", now)};
+    sessions[1].model = "Tiny-4";
+    on.list.show(sessions, "/work", "ses_1");
+    const auto shown = [&]() {
+        const std::string screen = on.screen();
+        std::string titles;
+        for (const char* title : {"New Session", "Fix the parser", "Write the docs", "Rename things", "Fix the docs"}) {
+            if (has(screen, title)) titles += std::string(title) + "|";
+        }
+        return titles;
+    };
+    const std::string all = "New Session|Fix the parser|Write the docs|Rename things|Fix the docs|";
+    EXPECT_EQ(shown(), all);
+    EXPECT_TRUE(has(on.screen(), "type to filter"));
+    // Every word counts, in any order, wherever it is: in the title, the folder or the model.
+    on.type("PARSER");
+    EXPECT_EQ(shown(), std::string("Fix the parser|Rename things|Fix the docs|"));
+    EXPECT_TRUE(has(on.screen(), "> PARSER") && has(on.screen(), "3 of 4"));
+    EXPECT_EQ(on.selected(), std::string("ses_3"));
+    on.type(" docs");
+    EXPECT_EQ(shown(), std::string("Fix the docs|"));
+    EXPECT_EQ(on.selected(), std::string("ses_4"));
+    EXPECT_TRUE(on.press(KeyCode::Enter) == ListOnScreen::Choice::Open);
+    on.type("?");
+    EXPECT_EQ(shown(), std::string());
+    EXPECT_TRUE(has(on.screen(), "No session"));
+    for (const KeyCode key : {KeyCode::Enter, KeyCode::Down, KeyCode::Up, KeyCode::PageDown}) {
+        EXPECT_TRUE(on.press(key) == ListOnScreen::Choice::None && on.selected() == "none");
+    }
+    for (int i = 0; i < 20; ++i) (void)on.press(KeyCode::Backspace);
+    EXPECT_EQ(shown(), all);
+    on.type("4");  // the model of one, and part of the ID of another
+    EXPECT_EQ(shown(), std::string("Write the docs|"));
+    (void)on.press(KeyCode::Backspace);
+    InputEvent paste;
+    paste.kind = InputEvent::Kind::Paste;
+    paste.text = "ses_4\n";
+    (void)on.list.handle(paste);
+    EXPECT_EQ(shown(), std::string("Fix the docs|"));
+}
+
+TEST(the_list_of_sessions_scrolls) {
+    std::vector<proteus::SessionRecord> sessions;
+    for (int i = 1; i <= 100; ++i) sessions.push_back(saved("ses_" + std::to_string(i), "/work", "Session " + std::to_string(i) + ".", 0));
+    ListOnScreen on;
+    on.rows = 20;
+    on.list.show(sessions, "/work", "");
+    const auto sees = [&](int i) { return has(on.screen(), "Session " + std::to_string(i) + "."); };
+    EXPECT_EQ(on.selected(), std::string("ses_1"));
+    EXPECT_TRUE(sees(1) && !sees(50));
+    for (int i = 2; i <= 100; ++i) {
+        (void)on.press(KeyCode::Down);
+        CHECK_CASE(on.selected() == "ses_" + std::to_string(i) && sees(i), "down to " + std::to_string(i));
+    }
+    // Going back, the rows stay where they are as long as the selected one is among them.
+    (void)on.press(KeyCode::Up);
+    EXPECT_TRUE(sees(100));
+    (void)on.press(KeyCode::Down);
+    (void)on.press(KeyCode::Down);  // from the end to the start
+    EXPECT_TRUE(on.selected() == "none" && has(on.screen(), "New Session") && !sees(100));
+    (void)on.press(KeyCode::Up);
+    EXPECT_TRUE(on.selected() == "ses_100" && sees(100));
+    (void)on.press(KeyCode::PageUp);
+    EXPECT_TRUE(on.selected() != "ses_100" && !sees(100));
+    (void)on.press(KeyCode::Home);
+    (void)on.press(KeyCode::PageDown);
+    EXPECT_TRUE(on.selected() != "none" && !has(on.screen(), "New Session"));
+    (void)on.press(KeyCode::End);
+    EXPECT_TRUE(on.selected() == "ses_100" && sees(100));
+    InputEvent wheel;
+    wheel.kind = InputEvent::Kind::Mouse;
+    wheel.mouse_kind = proteus::tui::MouseKind::WheelUp;
+    (void)on.list.handle(wheel);
+    EXPECT_EQ(on.selected(), std::string("ses_97"));
+    on.type("Session 5");
+    EXPECT_TRUE(sees(5) && sees(50) && !sees(49));
+}
+
 TEST(serve_mcp_saves_a_session_with_the_first_tool_call) {
     AgentRig rig("proteus_serve", "http://127.0.0.1:1");
     const std::string db = rig.ws + "/state.db";
@@ -538,14 +752,48 @@ TEST(continue_and_resume_on_the_command_line) {
     EXPECT_EQ(server.count(), static_cast<size_t>(4));
 
     // In a terminal, the list opens. The session that is picked there gets the flags.
+    EXPECT_EQ(run(home, "-C sub --print 'Elsewhere'").code, 0);
     Terminal term(home, "--resume --effort low");
+    EXPECT_TRUE(term.wait("Say one") && term.wait("Elsewhere"));
+    term.type("elsew");
+    EXPECT_TRUE(term.wait("1 of 2") && !has(term.screen(), "Say one"));
+    term.type("\x7f\x7f\x7f\x7f\x7fsay");
     EXPECT_TRUE(term.wait("Say one"));
-    term.type("\x1b[B\r");
+    term.type("\r");
     EXPECT_TRUE(term.wait("Resumed session"));
     term.type("Say five\r");
-    for (int i = 0; i < 1000 && server.count() < 5; ++i) (void)term.wait("");
-    CHECK_CASE(has(server.body(4), "Say one") && has(server.body(4), "Say five") && has(server.body(4), "\"small-model\"") && has(server.body(4), "\"low\""),
-               "picked in the list: " + server.body(4).substr(0, 400));
+    for (int i = 0; i < 1000 && server.count() < 6; ++i) (void)term.wait("");
+    CHECK_CASE(has(server.body(5), "Say one") && has(server.body(5), "Say five") && has(server.body(5), "\"small-model\"") && has(server.body(5), "\"low\""),
+               "picked in the list: " + server.body(5).substr(0, 400));
+}
+
+TEST(sessions_are_listed_with_their_age_and_folder) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    const Home home(server.url());
+    EXPECT_EQ(run(home, "--sessions").out, std::string("No saved sessions.\n"));
+    proteus::ensure_dir_recursive(home.ws + "/sub/.git");
+    EXPECT_EQ(run(home, "--print 'Say one'").code, 0);
+    EXPECT_EQ(run(home, "-C sub --print 'Say two'").code, 0);
+    const std::string columns = "INSERT INTO sessions(id, parent_session_id, workspace_path, title, provider, model, created_at, updated_at) VALUES";
+    EXPECT_EQ(sql(home.db, "UPDATE sessions SET updated_at = updated_at - 7300 WHERE title = 'Say one';" + columns +
+                               "('ses_empty', '', '" + home.ws + "', '', 'mock', 'm', 1, 1), ('ses_tools', '', '/', 'serve-mcp', 'mcp-server', 'm', 1, 1),"
+                               "('ses_child', 'ses_x', '/', 'Say three', 'mock', 'm', 2, 2);"
+                               "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, created_at) VALUES('aud_1', 'ses_tools', 'read', '{}', 'allow', 1);"
+                               "INSERT INTO messages(id, session_id, seq, role, content_json, created_at) VALUES('msg_x', 'ses_child', 1, 'user', '{}', 2)"),
+              std::string());
+
+    Ran ran = run(home, "--sessions");
+    const std::string one = line_with(ran.out, "Say one"), two = line_with(ran.out, "Say two");
+    CHECK_CASE(ran.code == 0 && one.starts_with("ses_") && has(one, " 2 h ") && has(one, "/work ") && has(one, " mock/mock-model "), ran.out);
+    CHECK_CASE(two.starts_with("ses_") && has(two, " now ") && has(two, "/work/sub "), ran.out);
+    CHECK_CASE(ran.out.find("Say one") < ran.out.find("Say two"), "this folder first:\n" + ran.out);
+    CHECK_CASE(!has(ran.out, "ses_empty") && has(ran.out, "serve-mcp") && has(ran.out, "(subagent) Say three"), ran.out);
+    ran = run(home, "-C sub --sessions");
+    CHECK_CASE(ran.out.find("Say two") < ran.out.find("Say one"), "from the other folder:\n" + ran.out);
+    EXPECT_EQ(sql(home.db, "UPDATE sessions SET updated_at = 5"), std::string());
+    ran = run(home, "-C / --sessions");
+    CHECK_CASE(ran.out.find("Say two") < ran.out.find("Say one"), "used in the same second:\n" + ran.out);
 }
 
 TEST(a_start_without_a_message_saves_no_session) {

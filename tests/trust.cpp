@@ -1748,7 +1748,8 @@ TEST(database_never_comes_from_the_project) {
     {
         proteus::Store store;
         EXPECT_TRUE(store.open(db).ok());
-        EXPECT_TRUE(store.create_session(sb.ws, "openai", "m", "project-session").ok());
+        EXPECT_TRUE(store.create_session(sb.ws, "openai", "m", "project-session", "", "ses_project").ok());
+        EXPECT_TRUE(store.append_message("ses_project", "user", "{}").ok());
     }
     r = trust_run(sb, {"-C", sb.ws, "--sessions"});
     EXPECT_EQ(r.exit_code, 0);

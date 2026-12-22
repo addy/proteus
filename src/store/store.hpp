@@ -103,7 +103,8 @@ public:
                                          const std::string& explicit_id = "",
                                          const std::optional<std::string>& effort = std::nullopt);
     Result<SessionRecord> get_session(const std::string& session_id);
-    Result<std::vector<SessionRecord>> list_sessions(int limit = 25);
+    // The last used first, also those of subagents and of serve-mcp, but none without a message or a tool call.
+    Result<std::vector<SessionRecord>> list_sessions(int limit = -1);
     // The conversations of the user, the last used first: sessions that have messages and weren't started by another one.
     Result<std::vector<SessionRecord>> sessions_to_resume();
     // Saves the folder, title, provider, model and effort of a session. Does nothing if it has no row yet.
@@ -168,7 +169,7 @@ private:
     // Does all of the work or, if a part of it fails, nothing.
     Status in_transaction_locked(const std::function<Status()>& work);
     Status upgrade_schema_locked();
-    Result<std::vector<SessionRecord>> find_sessions(const std::string& condition_and_order, int limit);
+    Result<std::vector<SessionRecord>> find_sessions(const std::string& condition, int limit);
 
     sqlite3* db_ = nullptr;
     std::string db_path_;

@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
+#include "core/saved_sessions.hpp"
 #include "core/sessions.hpp"
 #include "core/utf8.hpp"
 #include "core/version.hpp"
@@ -114,7 +115,7 @@ void print_usage() {
         "  proteus.com --info                           Show platform, /zip/ overlay, certs, skills, hooks, MCPs\n"
         "  proteus.com --skills                         List merged skills across /zip/, user, and project\n"
         "  proteus.com --show-skill <name>              Print a skill's full content and metadata\n"
-        "  proteus.com --sessions                       List saved SQLite sessions\n"
+        "  proteus.com --sessions                       List saved sessions, those of this folder first\n"
         "  proteus.com --audit <session_id>             Show tool & Code Mode audit log for a session\n"
         "  proteus.com --probe-https <url>              Verify TLS (mbedTLS + /zip/certs/cacert.pem)\n"
         "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
@@ -2074,19 +2075,21 @@ int main(int argc, char** argv) {
     }
 
     if (list_sessions) {
-        auto res = store.list_sessions(30);
+        auto res = store.list_sessions();
         if (!res.ok()) {
             std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
             return 1;
         }
-        if (res.value->empty()) {
+        auto sessions = proteus::folder_first(std::move(*res.value), workspace);
+        if (sessions.empty()) {
             std::fprintf(stdout, "No saved sessions.\n");
             return 0;
         }
-        for (const auto& s : *res.value) {
-            std::fprintf(stdout, "%s  [%-10s %-24s]  %s\n",
-                         s.id.c_str(), s.provider.c_str(), s.model.c_str(), s.title.c_str());
-        }
+        // In a terminal, more of them would push the newest off the screen.
+        const size_t all = sessions.size(), shown = isatty(STDOUT_FILENO) ? std::min<size_t>(all, 30) : all;
+        sessions.resize(shown);
+        std::fputs(proteus::session_lines(sessions, proteus::unix_now_sec()).c_str(), stdout);
+        if (shown < all) std::fprintf(stdout, "%zu more. See them all with: proteus --sessions | more\n", all - shown);
         return 0;
     }
 

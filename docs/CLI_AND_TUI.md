@@ -11,7 +11,7 @@
 | `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, the shell and why it was picked, and providers |
 | `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
 | `proteus --show-skill <name>` | Print a skill's metadata and full markdown body |
-| `proteus --sessions` | List saved SQLite sessions |
+| `proteus --sessions` | List saved sessions with ID, age, folder, model and title, those of this folder first |
 | `proteus --audit <session_id>` | Inspect tool calls and nested Code Mode calls for a session |
 | `proteus --probe-https <url>` | Verify TLS connectivity using `mbedTLS` + CA bundle |
 | `proteus models [provider]` | Fetch and list available models from a provider's `/models` endpoint |
@@ -182,7 +182,9 @@ If the model itself declines, its answer is kept and you can reply to it. `--pri
 
 ### Saved Sessions
 
-Go on with the last session of a folder with `proteus --continue`, or choose one with `proteus --resume`. A session belongs to the folder where it was used last, so after you moved a project, resume it once by its ID, and `--continue` finds it there from then on. `--sessions` lists all sessions with their IDs, for `--resume <id>`.
+Go on with the last session of a folder with `proteus --continue`, or choose one with `proteus --resume`. A session belongs to the folder where it was used last, so after you moved a project, resume it once by its ID, and `--continue` finds it there from then on.
+
+The list, which `/sessions` opens too, shows when each session was used last. Those of this folder come first, then the others with their folder. Type to filter it: every word has to be in the title, the folder or the model. A pasted ID works, too. `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` and the mouse wheel select a session, `Enter` opens it, and `Esc` closes the list. `proteus --sessions` prints all sessions with their IDs, for `--resume <id>` and `--audit <id>`, also those of subagents. Neither list has sessions in which nothing was said or done.
 
 A resumed session uses the provider, model and effort that it used last. `--provider`, `--model` and `--effort` win over that. The address and the key always come from `config.json` and the command line. So if a session was started with `--base-url`, pass that again.
 
@@ -267,8 +269,8 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/compact [focus]` | Make room: the model summarizes all but the last messages and goes on with the summary (fires `PreCompact` hooks). You see how much it saved. `Esc` cancels it. If it fails or is cancelled, the conversation stays as it was |
 | `/verify` | Run discovered `verify.ts`/`verify.js` pipeline on demand without spending an LLM turn |
 | `/dry-run [on\|off\|diff\|apply\|discard\|save <path>]` | Toggle dry-run overlay mode, inspect staged unified diffs in an inline review dock (`review` aliases `diff`), atomically apply (with `FileStamp` drift check), save a `.patch` file inside the workspace, or discard |
-| `/sessions` | Resume or switch SQLite session |
-| `/new` | Start a new SQLite session |
+| `/sessions` | Choose a [saved session](#saved-sessions) to go on with |
+| `/new` | Start a new session |
 | `/sidebar` | Toggle right context sidebar |
 | `/expand` | 2-state toggle (`Ctrl+O`) between compact grouped exploration view and fully expanded tool/reasoning rows |
 | `/skills` | List discovered skills across `/zip/`, user, and project |
