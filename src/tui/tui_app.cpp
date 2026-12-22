@@ -488,14 +488,18 @@ void TuiApp::sync_from_session() {
 
 void TuiApp::add_notice(std::string text, bool is_error) {
     if (items_.empty()) {
-        // The welcome screen goes away, so what it says about the provider comes along.
-        if (!ctx_.choice.provider.empty()) {
-            const ProviderChoice choice = std::exchange(ctx_.choice, {});
-            if (ctx_.agent && ctx_.agent->config().provider_label() == choice.provider) push_notice(choice_notice(choice), false);
-        }
+        push_choice();
         push_key_help();
     }
     push_notice(std::move(text), is_error);
+}
+
+// What the welcome screen says about the provider that Proteus chose becomes a part of the conversation, before that
+// screen goes away, or if nobody gets to see it.
+void TuiApp::push_choice() {
+    if (!items_.empty() || ctx_.choice.provider.empty()) return;
+    const ProviderChoice choice = std::exchange(ctx_.choice, {});
+    if (ctx_.agent && ctx_.agent->config().provider_label() == choice.provider) push_notice(choice_notice(choice), false);
 }
 
 void TuiApp::push_notice(std::string text, bool is_error) {
@@ -548,6 +552,7 @@ bool TuiApp::lacks_key() {
 void TuiApp::send_initial_prompt() {
     std::string prompt = std::exchange(initial_prompt_, {});
     if (key_help_.missing.empty()) {
+        push_choice();
         start_turn_worker(std::move(prompt), composer_.take_images());
         return;
     }

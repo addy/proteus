@@ -575,6 +575,31 @@ TEST(welcome_screen_shows_the_steps_to_a_key) {
     EXPECT_EQ(screen.notices("has no key"), 1u);
 }
 
+TEST(a_prompt_from_the_command_line_comes_with_the_choice) {
+    const NoKeys none;
+    ScriptedServer server({chat_text("It works.")});
+    Setup setup(R"({"providers":{"local":{"base_url":")" + server.url() + R"(","model":"mock"}}})");
+    proteus::AppConfig cfg = *setup.overlay.load_config().value;
+    AgentRig rig("proteus_prompt_and_choice", "");
+    proteus::tui::TuiContext ctx;
+    ctx.choice = proteus::choose_provider(cfg, setup.overlay, {}, &setup.store);
+    rig.cfg.api_key.clear();
+    proteus::use_provider(rig.cfg, cfg.default_provider, proteus::provider_settings(cfg, cfg.default_provider), &setup.store);
+    auto agent = rig.agent();
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &setup.store;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+
+    screen.app.set_initial_prompt("THE PROMPT");
+    screen.app.send_initial_prompt_for_test();
+    EXPECT_TRUE(screen.wait_until([&] { return screen.notices("It works.") == 1; }));
+    const auto& items = screen.app.items();
+    CHECK_CASE(items.size() == 3 && items[0].text == "Using local, because it is in config.json, and openai has no key." && items[1].text == "THE PROMPT",
+               screen.text());
+}
+
 TEST(nothing_is_sent_without_a_key) {
     // Every request to a provider has to pass this proxy.
     ScriptedServer proxy([](const std::string&, const std::string&) -> std::string { return "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; });
