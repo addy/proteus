@@ -80,6 +80,7 @@ proteus/
 │   │   ├── tools.cpp/hpp       # read, write, edit, glob, grep, web_fetch, piped/bg shell
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker
 │   ├── security/
+│   │   ├── github_tokens.cpp/hpp # Keeps GitHub and Copilot tokens at GitHub's hosts
 │   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, read-only shell analyzer, env scrub, sandbox
 │   │   └── project_trust.cpp/hpp # What a project's .proteus folder would do, saved answers (trust.json)
 │   ├── mcp/

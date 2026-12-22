@@ -122,6 +122,7 @@ LIB_SRCS    := \
 	src/store/store.cpp \
 	src/store/query_engine.cpp \
 	src/security/permissions.cpp \
+	src/security/github_tokens.cpp \
 	src/security/project_trust.cpp \
 	src/tools/feedback.cpp \
 	src/tools/tools.cpp \

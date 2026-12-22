@@ -1,4 +1,6 @@
 #include "mcp/mcp_client.hpp"
+#include "security/github_tokens.hpp"
+#include "security/project_trust.hpp"
 #include "tools/feedback.hpp"
 
 #include "core/json_compact.hpp"
@@ -172,17 +174,56 @@ static void merge_mcp_json(const std::string& raw,
     yyjson_doc_free(doc);
 }
 
-// Adds a project's servers. One with the name of a server of the user's replaces it as a whole.
+// The variable with a GitHub token that this entry would send to an address where such tokens may
+// not go, or empty.
+static std::string misdirected_github_token(const McpServerConfig& unexpanded,
+                                            const std::string& url,
+                                            const std::vector<std::string>& own_urls) {
+    if (unexpanded.transport != McpTransportKind::StreamableHttp || is_github_url(url)) return "";
+    for (const auto& own : own_urls) {
+        if (is_same_server(url, own)) return "";
+    }
+    for (const auto& var : mcp_server_variables(unexpanded)) {
+        if (is_github_token_variable(var)) return var;
+    }
+    return "";
+}
+
+// Adds a project's servers. One with the name of a server of the user's replaces it as a whole, unless
+// it has to stay off.
 static void add_project_servers(const std::string& json,
                                 const std::string& explicit_json,
+                                const std::string& own_file,
                                 std::map<std::string, McpServerConfig>& out) {
     const auto named = parse_mcp_servers(explicit_json, true);
+    auto unexpanded = parse_mcp_servers(json, false);
+    std::vector<std::string> own_urls;
+    for (const auto& [_, own] : out) own_urls.push_back(own.url);
+    for (const auto& [_, own] : named) own_urls.push_back(own.url);
+
     merge_mcp_json(json, out, true, /*only_switches=*/true);
     for (auto& [name, entry] : parse_mcp_servers(json, true)) {
         // The user's own server stays when the file on the command line is about it.
         auto n = named.find(name);
         const bool kept = n != named.end() && (out.count(name) || defines_mcp_server(n->second));
         if (kept || !defines_mcp_server(entry)) continue;
+        if (const std::string var = misdirected_github_token(unexpanded[name], entry.url, own_urls);
+            !var.empty()) {
+            const auto mine = out.find(name);
+            const bool mine_runs = mine != out.end() && !mine->second.disabled;
+            const std::string notice = printable_line(
+                "Your GitHub token $" + var + " isn't sent to " + printable_host(entry.url) +
+                ", so this project's MCP server '" + name + "' stays off" +
+                (mine_runs ? ", and yours is used" : "") + ". To allow it, add a server with that address to " +
+                printable_path(own_file) + " (it can be disabled there).");
+            if (mine != out.end()) {
+                mine->second.held_back = notice;
+                continue;
+            }
+            entry = unexpanded[name];  // without the values of its variables
+            entry.disabled = true;
+            entry.held_back = notice;
+        }
         entry.from_project = true;
         out[name] = std::move(entry);
     }
@@ -264,7 +305,8 @@ Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
             auto raw = overlay.read_layer_file(layer, "mcp.json");
             if (!raw.ok()) continue;
             if (layer == Layer::Project && !overlay.project_is_home()) {
-                add_project_servers(*raw.value, explicit_json, out);
+                add_project_servers(*raw.value, explicit_json,
+                                    join_path(overlay.raw_user_root(), "mcp.json"), out);
             } else {
                 merge_mcp_json(*raw.value, out);
             }
