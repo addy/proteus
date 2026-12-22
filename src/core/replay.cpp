@@ -1,5 +1,6 @@
 #include "core/replay.hpp"
 
+#include "core/file_write.hpp"
 #include "core/json_compact.hpp"
 
 #include "mcp/mcp_client.hpp"
@@ -288,50 +289,11 @@ static std::string effective_hook_cwd(const std::string& workspace_dir,
     return resolve_workspace_path(workspace_dir, arg_cwd);
 }
 
-static bool write_all_file_atomic(const std::string& abs_path,
-                                  const std::string& content,
-                                  std::string& err_out) {
-    Status mk = ensure_parent_dirs(abs_path);
-    if (!mk.ok()) {
-        err_out = mk.error->message;
-        return false;
-    }
-    struct stat prev_st {};
-    bool had_prev = (stat(abs_path.c_str(), &prev_st) == 0 && S_ISREG(prev_st.st_mode));
-    std::string tmp_path = abs_path + ".proteus.tmp." + generate_id("dr");
-    FILE* f = std::fopen(tmp_path.c_str(), "wb");
-    if (!f) {
-        err_out = "cannot create temporary file for atomic write: " + tmp_path + " (" +
-                  std::strerror(errno) + ")";
-        return false;
-    }
-    size_t written = std::fwrite(content.data(), 1, content.size(), f);
-    int fl = std::fflush(f);
-    int write_err = errno;
-    std::fclose(f);
-    if (written != content.size() || fl != 0) {
-        std::remove(tmp_path.c_str());
-        err_out = "short write on temporary file " + tmp_path + " (" + std::strerror(write_err) + ")";
-        return false;
-    }
-    if (had_prev) chmod(tmp_path.c_str(), prev_st.st_mode & 07777);
-    if (std::rename(tmp_path.c_str(), abs_path.c_str()) != 0) {
-        int ren_err = errno;
-        std::remove(tmp_path.c_str());
-        err_out = "atomic rename failed for " + abs_path + " (" + std::strerror(ren_err) + ")";
-        return false;
-    }
-    return true;
-}
-
 }  // namespace replay_detail
 
 Status write_file_atomic_checked(const std::string& abs_path, const std::string& content) {
-    std::string err;
-    if (!replay_detail::write_all_file_atomic(abs_path, content, err)) {
-        return Status::Err(err);
-    }
-    return Status::Ok();
+    Status folders = ensure_parent_dirs(abs_path);
+    return folders.ok() ? write_whole_file(abs_path, content) : folders;
 }
 
 Status export_session_cassette(Store& store,
@@ -882,10 +844,10 @@ Status DryRunOverlay::apply_to_disk(ReadLedger* read_ledger) {
     // any mid-phase failure leaves only unapplied files staged and reports what was already written.
     std::vector<std::string> applied_paths;
     for (const auto& vf : snap) {
-        std::string err;
-        if (!replay_detail::write_all_file_atomic(vf.abs_path, vf.new_content, err)) {
+        Status written = write_file_atomic_checked(vf.abs_path, vf.new_content);
+        if (!written.ok()) {
             std::string msg = "Dry-run apply failed writing " +
-                              sanitize_terminal_preview(vf.abs_path) + ": " + err;
+                              sanitize_terminal_preview(vf.abs_path) + ": " + written.error->message;
             if (!applied_paths.empty()) {
                 msg += " (already applied and unstaged: ";
                 for (size_t i = 0; i < applied_paths.size(); ++i) {
