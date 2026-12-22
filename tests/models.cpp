@@ -47,6 +47,13 @@ std::string json_at(const std::string& json, const std::string& path) {
     return out;
 }
 
+std::string header_of(const proteus::HttpRequest& req, const std::string& name) {
+    for (const auto& [key, value] : req.headers) {
+        if (proteus::to_lower(key) == name) return value;
+    }
+    return "";
+}
+
 std::string json_http(const std::string& status, const std::string& body) {
     return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
            "\r\nConnection: close\r\n\r\n" + body;
@@ -204,6 +211,129 @@ TEST(model_facts_are_found_by_every_name) {
     CHECK_CASE(near(model_facts("bedrock-mantle", "openai.gpt-6.3-astra").prices.output, 44), "the price on Bedrock");
 }
 
+TEST(default_models_get_a_complete_request) {
+    struct Case {
+        const char *provider, *url, *auth_header, *auth, *body;
+    };
+    const Case cases[] = {
+        {"anthropic", "https://api.anthropic.com/v1/messages", "x-api-key", "KEY",
+         R"({"model":"claude-sonnet-4-20250514","max_tokens":16384,"stream":true,)"
+         R"("system":[{"type":"text","text":"SYSTEM","cache_control":{"type":"ephemeral"}}],)"
+         R"("tools":[{"name":"read","description":"Read a file","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],)"
+         R"("messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]})"},
+        {"openai", "https://api.openai.com/v1/responses", "authorization", "Bearer KEY",
+         R"({"model":"gpt-4.1-mini","stream":true,"store":false,"prompt_cache_key":"ses_1","parallel_tool_calls":true,)"
+         R"("tools":[{"type":"function","name":"read","description":"Read a file","parameters":{"type":"object"},"strict":false}],)"
+         R"("input":[{"role":"developer","content":"SYSTEM"},{"role":"user","content":"hi"}]})"},
+        {"gemini", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+         "x-goog-api-key", "KEY",
+         R"({"system_instruction":{"parts":[{"text":"SYSTEM"}]},)"
+         R"("tools":[{"function_declarations":[{"name":"read","description":"Read a file","parametersJsonSchema":{"type":"object"}}]}],)"
+         R"("toolConfig":{"functionCallingConfig":{"mode":"VALIDATED"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}],)"
+         R"("generationConfig":{"maxOutputTokens":65536,"thinkingConfig":{"includeThoughts":true}}})"},
+        {"bedrock-mantle", "https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses", "authorization", "Bearer KEY",
+         R"({"model":"openai.gpt-6.3-astra","stream":true,"store":false,"prompt_cache_key":"ses_1",)"
+         R"("include":["reasoning.encrypted_content"],"max_output_tokens":32768,"parallel_tool_calls":true,)"
+         R"("tools":[{"type":"function","name":"read","description":"Read a file","parameters":{"type":"object"},"strict":false}],)"
+         R"("input":[{"role":"developer","content":"SYSTEM"},{"role":"user","content":"hi"}]})"},
+    };
+    for (const Case& c : cases) {
+        proteus::ProviderConfig flags;
+        flags.api_key = "KEY";
+        const auto agent = agent_config_for(c.provider, flags);
+        const auto req = proteus::build_provider_http_request(first_request(agent));
+        CHECK_CASE(req.ok() && req.value->url == c.url, std::string(c.provider) + ": address " + (req.ok() ? req.value->url : ""));
+        CHECK_CASE(req.ok() && header_of(*req.value, c.auth_header) == c.auth, std::string(c.provider) + ": key");
+        CHECK_CASE(req.ok() && header_of(*req.value, "content-type") == "application/json", std::string(c.provider) + ": content type");
+        CHECK_CASE(req.ok() && (std::string(c.provider) != "anthropic" || header_of(*req.value, "anthropic-version") == "2023-06-01"),
+                   std::string(c.provider) + ": version");
+        CHECK_CASE(req.ok() && req.value->body == c.body, std::string(c.provider) + ": body " + (req.ok() ? req.value->body : ""));
+
+        // Without the bundled config.json, the defaults are the same.
+        const auto bare = proteus::OverlayFS("", "", "").load_config();
+        proteus::AgentConfig fallback;
+        proteus::use_provider(fallback, c.provider, proteus::provider_settings(*bare.value, c.provider, flags));
+        const auto same = proteus::build_provider_http_request(first_request(fallback));
+        CHECK_CASE(same.ok() && req.ok() && same.value->url == req.value->url && same.value->body == req.value->body,
+                   std::string(c.provider) + ": the same without config.json");
+    }
+
+    // Copilot's address and key come from its login, so this request goes to a server.
+    ScriptedServer server({wire_answer(ApiKind::OpenAIResponses, "hello")});
+    proteus::ProviderConfig flags;
+    flags.base_url = server.url();
+    flags.api_key = "tid=mock;proxy-ep=proxy.individual.githubcopilot.com";
+    const auto st = proteus::stream_completion(proteus::HttpClient(), first_request(agent_config_for("copilot", flags)), {});
+    const std::string head = proteus::to_lower(server.head(0));
+    CHECK_CASE(st.ok() && head.starts_with("post /responses ") && head.find("authorization: bearer " + flags.api_key) != std::string::npos &&
+                   head.find("copilot-integration-id: vscode-chat") != std::string::npos && head.find("x-initiator: user") != std::string::npos,
+               "copilot: address, key and headers: " + head);
+    CHECK_CASE(server.body(0) ==
+                   R"({"model":"gpt-6.1-sol","stream":true,"store":false,"prompt_cache_key":"ses_1",)"
+                   R"("include":["reasoning.encrypted_content"],"max_output_tokens":32768,"parallel_tool_calls":true,)"
+                   R"("tools":[{"type":"function","name":"read","description":"Read a file","parameters":{"type":"object"},"strict":false}],)"
+                   R"("input":[{"role":"system","content":"SYSTEM"},{"role":"user","content":"hi"}]})",
+               "copilot: body " + server.body(0));
+}
+
+TEST(the_api_follows_provider_and_address) {
+    using proteus::choose_api;
+    struct Case {
+        const char *provider, *mode, *base_url, *model;
+        ApiKind expect;
+    };
+    const Case cases[] = {
+        {"openai", "", "", "gpt-6.2-sol", ApiKind::OpenAIResponses},
+        {"openai", "auto", "https://api.openai.com/v1", "gpt-6.2-sol", ApiKind::OpenAIResponses},
+        {"openai", "", "https://EU.api.openai.com", "gpt-6.2-sol", ApiKind::OpenAIResponses},
+        {"openai", "", "http://127.0.0.1:8080/v1", "gpt-6.2-sol", ApiKind::OpenAIChat},
+        {"openai", "", "https://api.openai.com.example.org", "gpt-6.2-sol", ApiKind::OpenAIChat},
+        {"openai", "chat", "", "gpt-6.2-sol", ApiKind::OpenAIChat},  // what the user asks for wins
+        {"openai", "responses", "http://127.0.0.1:8080/v1", "local", ApiKind::OpenAIResponses},
+        {"openai-responses", "", "http://127.0.0.1:8080/v1", "local", ApiKind::OpenAIResponses},
+        {"openai-responses", "chat", "", "gpt-6.2-sol", ApiKind::OpenAIChat},
+        {"my-server", "", "http://127.0.0.1:8080/v1", "local", ApiKind::OpenAIChat},
+        {"my-server", "anthropic", "http://127.0.0.1:8080", "local", ApiKind::Anthropic},
+        {"bedrock-mantle", "", "", "openai.gpt-6.3-astra", ApiKind::OpenAIResponses},
+        {"bedrock-mantle", "", "", "anthropic.claude-opus-5-5", ApiKind::Anthropic},
+        {"bedrock-mantle", "chat", "", "openai.gpt-6.3-astra", ApiKind::OpenAIChat},
+        {"anthropic", "chat", "", "claude-opus-5-6", ApiKind::Anthropic},  // has only its own
+        {"gemini", "chat", "", "gemini-3.8-flash", ApiKind::Gemini},
+        // Entries of config.json that are called like this
+        {"claude", "", "http://127.0.0.1:8080", "local", ApiKind::Anthropic},
+        {"claude", "chat", "http://127.0.0.1:8080/v1", "local", ApiKind::OpenAIChat},
+        {"google", "", "http://127.0.0.1:8080", "local", ApiKind::Gemini},
+    };
+    for (const Case& c : cases) {
+        const ApiKind got = choose_api(c.provider, c.mode, c.base_url, c.model);
+        CHECK_CASE(got == c.expect, std::string(c.provider) + " " + c.mode + " " + c.base_url + " " + c.model + ": " +
+                                        proteus::provider_kind_name(got));
+    }
+
+    using proteus::is_official_address;
+    CHECK_CASE(is_official_address(ApiKind::Anthropic, "https://api.anthropic.com/v1/") && is_official_address(ApiKind::Gemini, "") &&
+                   !is_official_address(ApiKind::Anthropic, "http://127.0.0.1:8080") && !is_official_address(ApiKind::Gemini, "https://api.anthropic.com"),
+               "a provider's own address");
+
+    // `openai-responses` uses the settings of `openai`, but not the API that is chosen there.
+    std::string dir = make_temp_dir("proteus_api_mode");
+    write_file_str(dir + "/config.json", R"({"providers":{"openai":{"api_mode":"chat","model":"gpt-6-luna"}}})");
+    CHECK_CASE(agent_config_for("openai", {}, dir).provider == ApiKind::OpenAIChat, "api_mode in config.json");
+    const auto responses = agent_config_for("openai-responses", {}, dir);
+    CHECK_CASE(responses.provider == ApiKind::OpenAIResponses && responses.model == "gpt-6-luna", "openai-responses with api_mode chat for openai");
+
+    // Claude on Bedrock has a path of its own, whatever the configured address ends with.
+    for (const char* base : {"", "https://bedrock-mantle.eu-west-1.api.aws/openai/v1", "https://bedrock-mantle.eu-west-1.api.aws/v1/",
+                             "https://bedrock-mantle.eu-west-1.api.aws", "https://bedrock-mantle.eu-west-1.api.aws/anthropic",
+                             "https://bedrock-mantle.eu-west-1.api.aws/anthropic/v1"}) {
+        proteus::ProviderConfig flags;
+        flags.model = "anthropic.claude-opus-5-5";
+        flags.base_url = base;
+        const auto req = proteus::build_provider_http_request(first_request(agent_config_for("bedrock-mantle", flags)));
+        CHECK_CASE(req.ok() && req.value->url.ends_with(".api.aws/anthropic/v1/messages"), std::string("Claude on Bedrock: ") + base);
+    }
+}
+
 TEST(effort_is_sent_as_the_model_takes_it) {
     struct Case {
         const char *provider, *model, *effort, *path, *expect;
@@ -253,6 +383,36 @@ TEST(effort_is_sent_as_the_model_takes_it) {
         CHECK_CASE(got == c.expect, std::string(c.model) + " at \"" + c.effort + "\", " + c.path + ": " + got);
     }
 
+    // Chat Completions: fewer levels, and `max_completion_tokens` for OpenAI's models. With tools, some
+    // of them must not reason at all.
+    const auto chat = [](const char* model, const char* effort, const char* path, const char* url = "") {
+        return json_at(first_body("openai", model, effort, "chat", url), path);
+    };
+    const char* const kLocal = "http://127.0.0.1:8080/v1";
+    CHECK_CASE(chat("gpt-6-luna", "", "reasoning_effort") == R"("none")", "tools and reasoning in Chat");
+    CHECK_CASE(chat("gpt-6.2-sol", "max", "reasoning_effort") == R"("xhigh")", "max in Chat");
+    CHECK_CASE(chat("local", "max", "reasoning_effort", kLocal) == R"("high")", "max on another server");
+    CHECK_CASE(chat("local", "off", "reasoning_effort", kLocal).empty(), "off on another server");
+    CHECK_CASE(chat("local", "", "max_tokens", kLocal) == "16384", "output limit on another server");
+    CHECK_CASE(chat("local", "high", "max_tokens", kLocal) == "32768", "output limit that also covers reasoning");
+    proteus::ProviderConfig flags;
+    flags.api_mode = "chat";
+    flags.max_tokens = 5000;
+    const auto limited = proteus::build_provider_http_request(first_request(agent_config_for("openai", flags)));
+    CHECK_CASE(limited.ok() && json_at(limited.value->body, "max_completion_tokens") == "5000" &&
+                   json_at(limited.value->body, "max_tokens").empty(),
+               "the name of the output limit in Chat at OpenAI");
+
+    // OpenAI can refuse summaries of the reasoning until it has verified an organization.
+    ScriptedServer server({json_http("400 Bad Request", R"({"error":{"message":"Your organization must be verified to generate reasoning summaries."}})"),
+                           wire_answer(ApiKind::OpenAIResponses, "fine")});
+    AgentRig rig("proteus_no_summary", server.url());
+    rig.cfg.provider = ApiKind::OpenAIResponses;
+    rig.cfg.model = "gpt-6.2-sol";
+    rig.cfg.reasoning_effort = "high";
+    CHECK_CASE(rig.agent()->run_turn("hi", {}).ok() && json_at(server.body(0), "reasoning") == R"({"effort":"high","summary":"auto"})" &&
+                   json_at(server.body(1), "reasoning") == R"({"effort":"high"})",
+               "without summaries: " + json_at(server.body(1), "reasoning"));
 }
 
 TEST(tui_shows_what_the_model_takes) {
@@ -448,6 +608,43 @@ TEST(limits_that_a_provider_reports_are_used) {
         CHECK_CASE(f.max_prompt == 2097152 && f.max_output == 1048576 && f.efforts == 0, "limits from Google");
         CHECK_CASE(json_at(first_body("gemini", "gemini-9-x", "high"), "generationConfig") == R"({"maxOutputTokens":65536})",
                    "a Gemini model that doesn't think");
+    }
+    // Copilot is asked before the first prompt, unless the TUI has already done it in the background. Its list
+    // decides about the limits and about the API.
+    struct Case {
+        const char *model, *endpoints, *path, *system;
+    };
+    const Case cases[] = {
+        {"some-model", R"(["/chat/completions","/responses"])", "POST /responses ", "input.0"},
+        {"claude-odd", R"(["/chat/completions"])", "POST /chat/completions ", "messages.0"},
+        {"claude-opus-5-5", R"(["/chat/completions","/v1/messages"])", "POST /v1/messages ", "system"},
+    };
+    for (size_t i = 0; i < 2 * std::size(cases); ++i) {
+        const Case& c = cases[i / 2];
+        const bool in_background = i % 2 != 0;
+        proteus::forget_reported_models();
+        const std::string list = R"({"data":[{"id":")" + std::string(c.model) + R"(","supported_endpoints":)" + c.endpoints +
+                                 R"(,"capabilities":{"limits":{"max_context_window_tokens":400000,"max_prompt_tokens":264000,"max_output_tokens":64000},)"
+                                 R"("supports":{"reasoning_effort":["low","medium","high"],"adaptive_thinking":true}}}]})";
+        ScriptedServer server({json_http("200 OK", list), json_http("400 Bad Request", R"({"error":{"message":"mock"}})"),
+                               json_http("400 Bad Request", R"({"error":{"message":"mock"}})")});
+        AgentRig rig("proteus_copilot", "");
+        proteus::ProviderConfig flags;
+        flags.base_url = server.url();
+        flags.api_key = "tid=mock;proxy-ep=proxy.individual.githubcopilot.com";
+        flags.model = c.model;
+        choose_provider(rig.cfg, "copilot", flags);
+        rig.cfg.system_prompt = "SYSTEM";
+        auto agent = rig.agent();
+        if (in_background) (void)proteus::fetch_provider_models(rig.http, &rig.store, "copilot", flags);
+        (void)agent->run_turn("hi", {});
+        CHECK_CASE(server.head(0).starts_with("GET /models ") && server.head(1).starts_with(c.path),
+                   std::string(c.model) + " on Copilot: " + server.head(1).substr(0, 40));
+        CHECK_CASE(json_at(server.body(1), c.system).find("SYSTEM") != std::string::npos, std::string(c.model) + " on Copilot: system prompt");
+        CHECK_CASE(server.body(1).find(R"(:64000,)") != std::string::npos, std::string(c.model) + " on Copilot: output limit");
+        CHECK_CASE(agent->model().max_prompt == 264000, std::string(c.model) + " on Copilot: prompt limit");
+        (void)agent->run_turn("again", {});
+        CHECK_CASE(server.head(2).starts_with(c.path), std::string(c.model) + " on Copilot: the list is fetched once");
     }
     proteus::forget_reported_models();
 }

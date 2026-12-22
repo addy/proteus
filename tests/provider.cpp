@@ -211,10 +211,10 @@ TEST(bedrock_sigv4_and_copilot_wirings) {
     EXPECT_EQ(proteus::copilot_base_url_from_token("tid=abc;proxy-ep=evil.example.com"),
               std::string("https://api.individual.githubcopilot.com"));
 
-    EXPECT_EQ(proteus::infer_copilot_protocol("claude-sonnet-5", "auto"), proteus::ProviderKind::Anthropic);
-    EXPECT_EQ(proteus::infer_copilot_protocol("gpt-6.1-sol", "auto"), proteus::ProviderKind::OpenAIResponses);
-    EXPECT_EQ(proteus::infer_copilot_protocol("gemini-4-neon", "auto"), proteus::ProviderKind::OpenAIChat);
-    EXPECT_EQ(proteus::infer_copilot_protocol("gpt-6.1-sol", "chat"), proteus::ProviderKind::OpenAIChat);
+    EXPECT_EQ(proteus::choose_api("copilot", "auto", "", "claude-sonnet-5"), proteus::ProviderKind::Anthropic);
+    EXPECT_EQ(proteus::choose_api("copilot", "auto", "", "gpt-6.1-sol"), proteus::ProviderKind::OpenAIResponses);
+    EXPECT_EQ(proteus::choose_api("copilot", "auto", "", "gemini-4-neon"), proteus::ProviderKind::OpenAIChat);
+    EXPECT_EQ(proteus::choose_api("copilot", "chat", "", "gpt-6.1-sol"), proteus::ProviderKind::OpenAIChat);
 
     // 5. Verify Copilot request construction: no /v1 prefix on OpenAI, Bearer on Anthropic, X-Initiator
     {

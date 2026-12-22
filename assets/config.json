@@ -9,8 +9,7 @@
     "openai": {
       "base_url": "https://api.openai.com",
       "model": "gpt-4.1-mini",
-      "api_key_env": "OPENAI_API_KEY",
-      "api_mode": "chat"
+      "api_key_env": "OPENAI_API_KEY"
     },
     "gemini": {
       "base_url": "https://generativelanguage.googleapis.com",
@@ -21,7 +20,6 @@
       "base_url": "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
       "model": "openai.gpt-6.3-astra",
       "api_key_env": "AWS_BEARER_TOKEN_BEDROCK",
-      "api_mode": "responses",
       "auth_mode": "aws_sigv4",
       "aws_region": "us-east-1",
       "aws_service": "bedrock-mantle"
@@ -29,7 +27,6 @@
     "copilot": {
       "model": "gpt-6.1-sol",
       "api_key_env": "COPILOT_GITHUB_TOKEN",
-      "api_mode": "auto",
       "auth_mode": "copilot"
     }
   }

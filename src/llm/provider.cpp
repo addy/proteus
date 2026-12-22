@@ -285,21 +285,48 @@ bool is_official_address(ProviderKind api, std::string_view base_url) {
     return host == "api.openai.com" || host.ends_with(".api.openai.com");  // such as eu.api.openai.com
 }
 
-ProviderKind infer_copilot_protocol(std::string_view model, std::string_view api_mode) {
-    std::string mode = to_lower(trim(api_mode));
-    if (mode == "anthropic" || mode == "messages") return ProviderKind::Anthropic;
-    if (mode == "chat" || mode == "openai-chat" || mode == "completions") {
+namespace {
+
+ProviderKind prov_choose_copilot_api(std::string_view model) {
+    if (auto report = reported_model("copilot", model); report && !report->endpoints.empty()) {
+        auto serves = [&](std::string_view path) {
+            return std::find(report->endpoints.begin(), report->endpoints.end(), path) != report->endpoints.end();
+        };
+        if (serves("/responses")) return ProviderKind::OpenAIResponses;
+        if (serves("/v1/messages")) return ProviderKind::Anthropic;
         return ProviderKind::OpenAIChat;
     }
-    if (mode == "responses" || mode == "openai-responses") {
+    const std::string m = to_lower(trim(model));
+    if (m.starts_with("claude")) return ProviderKind::Anthropic;
+    if (m.starts_with("gpt-5") || m.starts_with("gpt-6") || m.starts_with("grok") || m.starts_with("mai-")) {
         return ProviderKind::OpenAIResponses;
     }
+    return ProviderKind::OpenAIChat;
+}
 
-    std::string m = to_lower(trim(model));
-    if (m.starts_with("claude")) return ProviderKind::Anthropic;
-    if (m.starts_with("gpt-5") || m.starts_with("gpt-6") ||
-        m.starts_with("grok") || m.starts_with("mai-") ||
-        m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")) {
+}  // namespace
+
+ProviderKind choose_api(std::string_view provider, std::string_view api_mode,
+                        std::string_view base_url, std::string_view model) {
+    const std::string name = to_lower(trim(provider));
+    if (name == "anthropic") return ProviderKind::Anthropic;
+    if (name == "gemini") return ProviderKind::Gemini;
+
+    const std::string mode = to_lower(trim(api_mode));
+    if (mode == "chat" || mode == "openai-chat" || mode == "completions") return ProviderKind::OpenAIChat;
+    if (mode == "responses" || mode == "openai-responses") return ProviderKind::OpenAIResponses;
+    if (mode == "anthropic" || mode == "messages") return ProviderKind::Anthropic;
+
+    const std::string builtin = canonical_provider_name(name);  // an entry in config.json can be called "claude"
+    if (builtin == "anthropic") return ProviderKind::Anthropic;
+    if (builtin == "gemini") return ProviderKind::Gemini;
+    if (builtin == "copilot") return prov_choose_copilot_api(model);
+    if (builtin == "bedrock-mantle") {
+        return model_family(model) == ModelFamily::Claude ? ProviderKind::Anthropic : ProviderKind::OpenAIResponses;
+    }
+    // OpenAI's current models can use tools only through the Responses API. Most other servers offer
+    // only Chat Completions.
+    if (builtin == "openai-responses" || is_official_address(ProviderKind::OpenAIResponses, base_url)) {
         return ProviderKind::OpenAIResponses;
     }
     return ProviderKind::OpenAIChat;
@@ -428,6 +455,18 @@ static ModelFacts prov_model_facts(const CompletionRequest& req) {
     return model_facts(req.provider_name.empty() ? provider_kind_name(req.provider) : req.provider_name, req.model);
 }
 
+// Bedrock has OpenAI's models under /openai/v1, but Claude under /anthropic/v1.
+static std::string prov_bedrock_claude_base(std::string base) {
+    if (base.ends_with("/anthropic/v1")) return base;
+    for (std::string_view tail : {"/openai/v1", "/v1"}) {
+        if (base.ends_with(tail)) {
+            base.resize(base.size() - tail.size());
+            break;
+        }
+    }
+    return base.ends_with("/anthropic") ? base : base + "/anthropic";
+}
+
 // How many tokens a model may think, if it takes a number and no level.
 static int prov_thinking_budget(Effort effort) {
     return effort <= Effort::Low ? 2048 : effort == Effort::Medium ? 6144 : effort == Effort::High ? 12288 : 24576;
@@ -476,6 +515,11 @@ static std::optional<Effort> prov_chat_effort(const ModelFacts& facts, const Com
     // know only the levels up to "high".
     const Effort highest = openai_model && facts.known ? Effort::XHigh : Effort::High;
     if (effort && *effort > highest) effort = highest;
+    if (!effort && !req.tools.empty() && facts.chat_tools == ChatTools::WithoutReasoning &&
+        facts.default_effort != Effort::Off && !prov_is_copilot(req) &&
+        is_official_address(req.provider, req.base_url)) {
+        effort = Effort::Off;  // with tools, the model's default level would be an error
+    }
     return effort;
 }
 
@@ -566,6 +610,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     switch (req.provider) {
         case ProviderKind::Anthropic: {
             if (base.empty()) base = "https://api.anthropic.com";
+            if (prov_is_bedrock(req)) base = prov_bedrock_claude_base(std::move(base));
             http.url = base.ends_with("/v1") ? (base + "/messages") : (base + "/v1/messages");
             if (!req.api_key.empty()) {
                 if (req.anthropic_bearer_auth) {
@@ -738,7 +783,10 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 yyjson_mut_obj_add_str(doc, root, "reasoning_effort", prov_openai_effort_name(*effort));
             }
             if (max_tokens > 0) {
-                yyjson_mut_obj_add_int(doc, root, "max_tokens", max_tokens);
+                // OpenAI's reasoning models refuse the old name, wherever they run.
+                const bool reasoning_model = facts.known && facts.family == ModelFamily::OpenAI && facts.efforts != 0;
+                const bool new_name = !prov_is_copilot(req) && (is_official_address(req.provider, base) || reasoning_model);
+                yyjson_mut_obj_add_int(doc, root, new_name ? "max_completion_tokens" : "max_tokens", max_tokens);
             }
             yyjson_mut_val* stream_opts = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_bool(doc, stream_opts, "include_usage", true);
@@ -859,7 +907,9 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             if (effort) {
                 yyjson_mut_val* ro = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_str(doc, ro, "effort", prov_openai_effort_name(*effort));
-                if (*effort != Effort::Off) yyjson_mut_obj_add_str(doc, ro, "summary", "auto");
+                if (*effort != Effort::Off && !req.omit_reasoning_summary) {
+                    yyjson_mut_obj_add_str(doc, ro, "summary", "auto");
+                }
                 yyjson_mut_obj_add_val(doc, root, "reasoning", ro);
             }
             // Nothing is stored at the provider, so the model's reasoning has to come back with each
@@ -872,7 +922,11 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             if (max_tokens > 0) {
                 yyjson_mut_obj_add_int(doc, root, "max_output_tokens", std::max(max_tokens, 16));
             }
-            if (!req.system_prompt.empty()) {
+            // Since GPT-6.2, OpenAI puts `instructions` behind the input, where they are never cached.
+            // A message at the start of the input is cached. Other servers may not know that role.
+            const bool copilot = prov_is_copilot(req);
+            const bool prompt_as_message = copilot || facts.family == ModelFamily::OpenAI;
+            if (!req.system_prompt.empty() && !prompt_as_message) {
                 yyjson_mut_obj_add_str(doc, root, "instructions", req.system_prompt.c_str());
             }
             if (!req.tools.empty()) {
@@ -885,12 +939,20 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_obj_add_str(doc, to, "description", t.description.c_str());
                     yyjson_mut_obj_add_val(doc, to, "parameters",
                                            parse_json_into_mut(doc, t.input_schema_json));
+                    // Left out, this API tries strict mode, where no parameter is optional.
+                    yyjson_mut_obj_add_bool(doc, to, "strict", false);
                     yyjson_mut_arr_append(tools, to);
                 }
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
             }
 
             yyjson_mut_val* input = yyjson_mut_arr(doc);
+            if (!req.system_prompt.empty() && prompt_as_message) {
+                yyjson_mut_val* sys = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, sys, "role", copilot ? "system" : "developer");  // as in Copilot's own client
+                yyjson_mut_obj_add_str(doc, sys, "content", req.system_prompt.c_str());
+                yyjson_mut_arr_append(input, sys);
+            }
             for (const auto& m : req.messages) {
                 if (m.role == Role::Tool) {
                     for (const auto& tr : m.tool_results) {
@@ -1761,12 +1823,13 @@ Status stream_completion(const HttpClient& http,
                          const CompletionRequest& req,
                          const StreamEventCallback& cb) {
     CompletionRequest effective = req;
-    std::string eff_model_low = to_lower(trim(effective.model));
-    bool is_gemini_thinking_model = (effective.provider == ProviderKind::Gemini) ||
-                                    eff_model_low.starts_with("gemini-");
-    if (is_gemini_thinking_model && effective.timeout_ms < 180000) {
-        effective.timeout_ms = 180000;
-    }
+    // Nothing may arrive for minutes while a model thinks. OpenAI's own client waits for five.
+    const int patience_ms = effective.provider == ProviderKind::OpenAIResponses ? 300000
+                            : effective.provider == ProviderKind::Gemini ||
+                                      model_family(effective.model) == ModelFamily::Gemini
+                                ? 180000
+                                : 0;
+    effective.timeout_ms = std::max(effective.timeout_ms, patience_ms);
 
     std::string aws_region;
     std::string aws_service;
@@ -1927,6 +1990,18 @@ Status stream_completion(const HttpClient& http,
             return Status::Err(meta_res.error->message, meta_res.error->code);
         }
         if (status_code < 200 || status_code >= 300) {
+            // OpenAI may refuse reasoning summaries to an organization that it hasn't verified.
+            if (effective.provider == ProviderKind::OpenAIResponses && status_code == 400 &&
+                !effective.omit_reasoning_summary && http_req.value->body.find("\"summary\":\"auto\"") != std::string::npos &&
+                to_lower(err_body).find("summar") != std::string::npos) {
+                effective.omit_reasoning_summary = true;
+                auto next_req = build_provider_http_request(effective);
+                if (next_req.ok()) {
+                    http_req = std::move(next_req);
+                    --attempt;
+                    continue;
+                }
+            }
             // Automatic compatibility fallback for Gemini 400 errors (unsupported thinkingLevel or legacy proxy).
             if (effective.provider == ProviderKind::Gemini && status_code == 400 &&
                 gemini_compat_retries < 2) {

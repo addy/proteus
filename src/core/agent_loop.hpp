@@ -28,6 +28,7 @@ struct AgentConfig {
     ProviderKind provider = ProviderKind::OpenAIChat;
     ProviderAuthKind auth_kind = ProviderAuthKind::ApiKey;
     std::string provider_name;  // Display/config name (e.g. "bedrock-mantle", "copilot")
+    std::string api_mode;       // the API that the user asked for, see choose_api()
     std::string base_url;
     std::string api_key;
     std::string model;
@@ -68,7 +69,7 @@ struct AgentConfig {
 };
 
 // The settings of a provider from config.json, with `flags` from the command line in place of those that
-// are given there.
+// are given there. `openai-responses` uses the settings of `openai`, except for the API chosen there.
 ProviderConfig provider_settings(const AppConfig& cfg, const std::string& provider_name,
                                  const ProviderConfig& flags = {});
 

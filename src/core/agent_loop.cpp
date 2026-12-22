@@ -1217,6 +1217,7 @@ ProviderConfig provider_settings(const AppConfig& cfg, const std::string& provid
     } else if (auto openai = cfg.providers.find("openai");
                canon == "openai-responses" && openai != cfg.providers.end()) {
         settings = openai->second;
+        settings.api_mode.clear();
     }
     if (settings.effort.empty()) settings.effort = cfg.default_effort;
     if (settings.context_window <= 0) settings.context_window = cfg.context_window;
@@ -1243,7 +1244,7 @@ ProviderConfig provider_settings(const AppConfig& cfg, const std::string& provid
     return settings;
 }
 
-// The name that decides about the limits, whatever the provider is called in config.json.
+// The name that decides about the API and the limits, whatever the provider is called in config.json.
 static std::string provider_for_model(const AgentConfig& cfg) {
     if (cfg.auth_kind == ProviderAuthKind::GitHubCopilot) return "copilot";
     if (cfg.auth_kind == ProviderAuthKind::AwsSigV4) return "bedrock-mantle";
@@ -1252,25 +1253,15 @@ static std::string provider_for_model(const AgentConfig& cfg) {
 
 void use_provider(AgentConfig& agent, const std::string& provider_name, const ProviderConfig& settings) {
     agent.provider_name = canonical_provider_name(provider_name);
+    agent.auth_kind = agent.provider_name == "bedrock-mantle" || settings.auth_mode == "aws_sigv4"
+                          ? ProviderAuthKind::AwsSigV4
+                      : agent.provider_name == "copilot" || settings.auth_mode == "copilot"
+                          ? ProviderAuthKind::GitHubCopilot
+                          : ProviderAuthKind::ApiKey;
+    agent.api_mode = settings.api_mode;
     agent.base_url = settings.base_url;
     agent.model = settings.model;
-    const auto kind = parse_provider_kind(agent.provider_name);
-    const std::string api_mode = to_lower(settings.api_mode);
-    agent.provider = kind.ok() ? *kind.value : ProviderKind::OpenAIChat;
-    agent.auth_kind = ProviderAuthKind::ApiKey;
-    if (agent.provider_name == "bedrock-mantle" || settings.auth_mode == "aws_sigv4") {
-        agent.auth_kind = ProviderAuthKind::AwsSigV4;
-        agent.provider = api_mode == "chat" || api_mode == "openai-chat" ? ProviderKind::OpenAIChat
-                         : api_mode == "anthropic"                       ? ProviderKind::Anthropic
-                                                                         : ProviderKind::OpenAIResponses;
-    } else if (agent.provider_name == "copilot" || settings.auth_mode == "copilot") {
-        agent.auth_kind = ProviderAuthKind::GitHubCopilot;
-        agent.provider = infer_copilot_protocol(agent.model, api_mode);
-    } else if (agent.provider == ProviderKind::OpenAIChat && api_mode == "responses") {
-        agent.provider = ProviderKind::OpenAIResponses;
-    } else if (agent.provider == ProviderKind::OpenAIResponses && api_mode == "chat") {
-        agent.provider = ProviderKind::OpenAIChat;
-    }
+    agent.provider = choose_api(provider_for_model(agent), agent.api_mode, agent.base_url, agent.model);
     agent.aws_profile = settings.aws_profile;
     agent.aws_region = settings.aws_region;
     agent.aws_service = settings.aws_service.empty() ? "bedrock-mantle" : settings.aws_service;
@@ -1317,6 +1308,8 @@ void AgentLoop::ask_for_model_limits(const std::function<bool()>& should_cancel)
         settings.headers = cfg_.extra_headers;
         (void)fetch_provider_models(*http_, store_, provider, settings, cfg_.insecure_skip_verify, should_cancel);
     }
+    // Copilot's list, whoever has fetched it, also says which APIs serve the model.
+    if (copilot) cfg_.provider = choose_api(provider, cfg_.api_mode, cfg_.base_url, cfg_.model);
 }
 
 // The output limit for a request on the side, like a summary: the answer plus room for thinking, which the
@@ -1333,8 +1326,8 @@ int AgentLoop::output_limit_for(int64_t answer_tokens, const std::string& effort
 
 void AgentLoop::set_model(std::string model) {
     cfg_.model = std::move(model);
-    if (cfg_.auth_kind == ProviderAuthKind::GitHubCopilot) {
-        cfg_.provider = infer_copilot_protocol(cfg_.model, "auto");
+    if (cfg_.auth_kind != ProviderAuthKind::ApiKey) {  // Copilot and Bedrock serve several families
+        cfg_.provider = choose_api(provider_for_model(cfg_), cfg_.api_mode, cfg_.base_url, cfg_.model);
     }
 }
 
@@ -2062,8 +2055,9 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     if (child_cfg.max_turns <= 0 || child_cfg.max_turns > 100) child_cfg.max_turns = 100;
     if (!model_override.empty()) {
         child_cfg.model = model_override;
-        if (child_cfg.auth_kind == ProviderAuthKind::GitHubCopilot) {
-            child_cfg.provider = infer_copilot_protocol(child_cfg.model, "auto");
+        if (child_cfg.auth_kind != ProviderAuthKind::ApiKey) {
+            child_cfg.provider = choose_api(provider_for_model(child_cfg), child_cfg.api_mode,
+                                            child_cfg.base_url, child_cfg.model);
         }
     }
     if (!allowed.empty()) child_cfg.allowed_tools = std::move(allowed);

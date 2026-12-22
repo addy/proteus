@@ -25,16 +25,18 @@ Assets resolved through the overlay:
 | `--provider` | Authentication | Wire Protocol |
 |---|---|---|
 | `copilot` | `proteus auth copilot`, `COPILOT_GITHUB_TOKEN`, or local Copilot auth | Auto (`responses` / `chat` / `anthropic`) via `proxy-ep` |
-| `bedrock-mantle` | AWS SigV4 (`--aws-profile` / AWS CLI creds) or `AWS_BEARER_TOKEN_BEDROCK` | OpenAI Responses (`--api-mode chat` or `anthropic` optional) |
+| `bedrock-mantle` | AWS SigV4 (`--aws-profile` / AWS CLI creds) or `AWS_BEARER_TOKEN_BEDROCK` | OpenAI Responses, or Anthropic Messages (`/anthropic/v1/messages`) for Claude |
 | `anthropic` | `ANTHROPIC_API_KEY` | Anthropic Messages (`/v1/messages`) |
-| `openai` | `OPENAI_API_KEY` | OpenAI Chat Completions (`/v1/chat/completions`) |
-| `openai-responses` | `OPENAI_API_KEY` | OpenAI Responses (`/v1/responses`) |
+| `openai` | `OPENAI_API_KEY` | OpenAI Responses (`/v1/responses`); with another `base_url`, Chat Completions (`/v1/chat/completions`) |
+| `openai-responses` | `OPENAI_API_KEY` | OpenAI Responses at every address, with the other settings of `openai` |
 | `gemini` | `GEMINI_API_KEY` | Google Gemini (`streamGenerateContent`) |
+
+`--api-mode`, or `api_mode` in `config.json`, chooses the protocol instead: `chat`, `responses` or `anthropic`. The built-in `anthropic` and `gemini` have only their own. OpenAI's current models can use tools only with `responses`.
 
 Built-in provider behaviors:
 
 - **Prompt caching & retries:** Sends Anthropic `cache_control` breakpoints and OpenAI Responses `prompt_cache_key`. Retries `429`, `5xx`, and transient connection drops with exponential backoff + jitter (honoring `Retry-After`) until the first part of a reply was shown.
-- **Copilot optimization:** On TUI startup, asynchronously pre-warms the short-lived Copilot session token (persisted in SQLite `provider:copilot:session_cache` even when using fallback local auth), fetches the limits and effort levels of the models from `/models`, and warms the keep-alive TLS connection. Without the TUI, that happens before the first prompt. Sends `X-Initiator: agent` for all follow-up tool turns, subagents, `/compact`, MCP sampling, and internal verification/recovery nudges.
+- **Copilot optimization:** On TUI startup, asynchronously pre-warms the short-lived Copilot session token (persisted in SQLite `provider:copilot:session_cache` even when using fallback local auth), fetches the limits, effort levels and protocols of the models from `/models`, and warms the keep-alive TLS connection. Without the TUI, that happens before the first prompt. Sends `X-Initiator: agent` for all follow-up tool turns, subagents, `/compact`, MCP sampling, and internal verification/recovery nudges.
 - **Reasoning effort & replay:** `--effort <off|low|medium|high|xhigh|max>` (or `/effort` in the TUI) controls how much a model thinks; see [Models](#models). Captures and replays Anthropic thinking blocks (with signatures) and OpenAI Responses encrypted reasoning items across multi-turn tool calls, dropping them cleanly if you switch models mid-session.
 - **GitHub tokens:** As a provider's credentials, your Copilot login and other GitHub tokens go only to GitHub (`github.com`, `githubcopilot.com`, `ghe.com`, `github.ai`) or to a server that your own `config.json` sets for that provider. MCP servers have [rules of their own](MCP_AND_HOOKS.md#github-tokens). If a project's `config.json` names another host, Proteus keeps your setting or leaves the token out, and shows the host and what to add to your own config to allow it.
 - **Parallel tool calls:** Requests `parallel_tool_calls: true` on OpenAI Chat and Responses providers.

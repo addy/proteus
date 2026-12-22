@@ -1195,7 +1195,9 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             }
         }
         if (!conn) {
-            auto sock_res = connect_tcp(u.host, u.port, req.timeout_ms, cancel_ptr, cancelled);
+            // The timeout is for a server that takes long to answer, not for one that can't be reached.
+            const int connect_ms = std::min(req.timeout_ms, 120000);
+            auto sock_res = connect_tcp(u.host, u.port, connect_ms, cancel_ptr, cancelled);
             if (!sock_res.ok()) {
                 return Result<HttpResponseMeta>::Err(sock_res.error->message, sock_res.error->code);
             }
