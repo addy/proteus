@@ -34,10 +34,20 @@ Assets resolved through the overlay:
 Built-in provider behaviors:
 
 - **Prompt caching & retries:** Sends Anthropic `cache_control` breakpoints and OpenAI Responses `prompt_cache_key`. Retries `429`, `5xx`, and transient connection drops with exponential backoff + jitter (honoring `Retry-After`) until the first part of a reply was shown.
-- **Copilot optimization:** On TUI startup, asynchronously pre-warms the short-lived Copilot session token (persisted in SQLite `provider:copilot:session_cache` even when using fallback local auth), caches live `/models` context limits (`max_prompt_tokens` / `max_context_window_tokens`), and warms the keep-alive TLS connection. Sends `X-Initiator: agent` for all follow-up tool turns, subagents, `/compact`, MCP sampling, and internal verification/recovery nudges.
-- **Reasoning effort & replay:** `--effort <off|low|medium|high|max>` (or `/effort` in the TUI) controls thinking depth. Captures and replays Anthropic thinking blocks (with signatures) and OpenAI Responses encrypted reasoning items across multi-turn tool calls, dropping them cleanly if you switch models mid-session.
+- **Copilot optimization:** On TUI startup, asynchronously pre-warms the short-lived Copilot session token (persisted in SQLite `provider:copilot:session_cache` even when using fallback local auth), fetches the limits and effort levels of the models from `/models`, and warms the keep-alive TLS connection. Without the TUI, that happens before the first prompt. Sends `X-Initiator: agent` for all follow-up tool turns, subagents, `/compact`, MCP sampling, and internal verification/recovery nudges.
+- **Reasoning effort & replay:** `--effort <off|low|medium|high|xhigh|max>` (or `/effort` in the TUI) controls how much a model thinks; see [Models](#models). Captures and replays Anthropic thinking blocks (with signatures) and OpenAI Responses encrypted reasoning items across multi-turn tool calls, dropping them cleanly if you switch models mid-session.
 - **GitHub tokens:** As a provider's credentials, your Copilot login and other GitHub tokens go only to GitHub (`github.com`, `githubcopilot.com`, `ghe.com`, `github.ai`) or to a server that your own `config.json` sets for that provider. MCP servers have [rules of their own](MCP_AND_HOOKS.md#github-tokens). If a project's `config.json` names another host, Proteus keeps your setting or leaves the token out, and shows the host and what to add to your own config to allow it.
 - **Parallel tool calls:** Requests `parallel_tool_calls: true` on OpenAI Chat and Responses providers.
+
+## Models
+
+Proteus has a table of the current Claude, GPT and Gemini models, with their limits, effort levels and prices (`src/llm/model_facts.cpp`, which names the sources). It asks Copilot for the limits of its models, and Anthropic and Google for models that are newer than the table. A model that nobody describes gets cautious values. What you set in `config.json` or on the command line always wins.
+
+- **Length of a conversation (`context_window`):** Many current models take a million tokens. But every request sends the whole conversation again, and some models cost more for long prompts, such as twice as much for GPT above 272,000 tokens. So a conversation counts as full at 235,000 tokens, or earlier if the price rises earlier (`claude-haiku-5-5`, `gemini-3.1-pro-preview`), and is compacted when 85% of that are used. Other Gemini models use their whole window. Set `context_window` for longer or shorter conversations.
+- **Output limit (`max_tokens`):** By default the most that the model can write, including its thinking. It is 32,768 on Bedrock, which counts the limit against your quota. Unknown models get a lower one, mostly 16,384.
+- **Effort:** A level that a model doesn't have becomes the next lower one. `off` becomes the lowest level for models that always think, such as `claude-opus-5-6` and `gpt-6.2-sol`. Without a setting, the model's own default applies.
+
+`proteus models <provider>` lists the models that your key can use.
 
 ## `config.json` Reference
 
@@ -48,7 +58,6 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
   "default_provider": "anthropic",
   "default_effort": "medium",
   "max_turns": 0,
-  "context_window": 200000,
   "auto_compact_percent": 85,
   "shell": "auto",
   "shell_timeout_ms": 120000,
@@ -69,6 +78,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
       "api_mode": "chat",
       "api_key": "not-needed",
       "context_window": 131072,
+      "max_tokens": 8192,
       "headers": {
         "X-Custom-Header": "value"
       }
@@ -82,10 +92,11 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | Key | Default | Description |
 |---|---|---|
 | `default_provider` | `"openai"` | Provider used when `--provider` is omitted |
-| `default_effort` | `""` | Default reasoning effort (`off` / `low` / `medium` / `high` / `max`) |
+| `default_effort` | `""` (the model's own) | Default reasoning effort (`off` / `low` / `medium` / `high` / `xhigh` / `max`) |
 | `max_turns` | `0` (unlimited) | Cap on agent loop turns per prompt (`0` = unlimited) |
-| `context_window` | `200000` | Default context window size in tokens |
-| `auto_compact_percent` | `85` | Auto-compact when context usage hits this percentage (`0` disables) |
+| `context_window` | what suits the [model](#models) | How many tokens a conversation can have |
+| `max_tokens` | what suits the [model](#models) | Output limit per reply in tokens, including the model's thinking |
+| `auto_compact_percent` | `85` | Auto-compact when this percentage of `context_window` is used (`0` disables) |
 | `shell` | `"auto"` | Shell used by the `shell` tool and shell hooks (`auto`, `gash`, `bash`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path) |
 | `shell_timeout_ms` | `120000` | Default shell tool timeout in milliseconds |
 | `enable_meter` | `true` | Show context meter notes |
@@ -94,7 +105,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `max_verify_retries` | `2` | Maximum verification pipeline retries (clamped `0`–`5`) |
 | `verify_fail_closed` | `false` | Treat `verify.ts` runtime exceptions/timeouts as failure |
 
-Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, and `context_window`.
+Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, `context_window`, and `max_tokens`. They win over the top-level fields.
 
 ## Shell Configuration (Windows & POSIX)
 

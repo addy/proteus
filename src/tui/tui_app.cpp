@@ -1821,17 +1821,24 @@ void TuiApp::open_effort_picker() {
     ac_open_ = false;
 
     std::string cur = ctx_.agent ? ctx_.agent->config().reasoning_effort : "";
-    struct Choice { const char* id; const char* desc; };
+    const ModelFacts model = ctx_.agent ? ctx_.agent->model() : ModelFacts{};
+    std::string default_desc = "The model's default";
+    if (model.default_effort) default_desc += std::string(" (") + effort_name(*model.default_effort) + ")";
+    struct Choice { const char* id; std::string desc; };
     const Choice choices[] = {
-        {"default", "Provider default"},
-        {"off",     "Disable extended thinking / reasoning"},
+        {"default", default_desc},
+        {"off",     model.known && !model.accepts(Effort::Off) ? "As little as possible; this model can't turn it off"
+                                                               : "Disable extended thinking / reasoning"},
         {"low",     "Light reasoning (fast, minimal tokens)"},
         {"medium",  "Balanced reasoning depth"},
         {"high",    "Deep reasoning for complex edits & debugging"},
+        {"xhigh",   "Deeper reasoning for long, hard tasks"},
         {"max",     "Maximum reasoning budget"},
     };
     for (const auto& c : choices) {
         bool active = (cur.empty() && std::string(c.id) == "default") || (cur == c.id);
+        const auto level = parse_effort(c.id);
+        if (!active && level && *level != Effort::Off && model.known && !model.accepts(*level)) continue;
         if (active) picker_selected_ = static_cast<int>(picker_options_.size());
         picker_options_.push_back(PickerOption{c.id, c.id, c.desc, active, ""});
     }
@@ -2072,7 +2079,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
     std::vector<PaletteEntry> out = {
         {"/model",    "built-in", "Switch active LLM model (fetches provider /models)"},
         {"/provider", "built-in", "Switch LLM provider (copilot, bedrock-mantle, anthropic, openai, gemini)"},
-        {"/effort",   "built-in", "Set reasoning effort (default, off, low, medium, high, max)"},
+        {"/effort",   "built-in", "Set reasoning effort (default, off, low, medium, high, xhigh, max)"},
         {"/mode",     "built-in", "Switch approval mode (auto, ask, yolo)"},
         {"/paste",    "built-in", "Paste image from OS clipboard (Ctrl+V / Alt+V)"},
         {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
@@ -2145,17 +2152,9 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (ctx_.agent && ctx_.overlay) {
-            auto cfg = ctx_.overlay->load_config();
-            std::string canon = canonical_provider_name(arg);
-            ProviderConfig pcfg;
-            if (cfg.ok()) {
-                if (auto it = cfg.value->providers.find(canon); it != cfg.value->providers.end()) {
-                    pcfg = it->second;
-                } else if (auto it2 = cfg.value->providers.find(arg); it2 != cfg.value->providers.end()) {
-                    pcfg = it2->second;
-                }
-            }
-            ctx_.agent->set_provider(canon, pcfg);
+            auto loaded = ctx_.overlay->load_config();
+            const AppConfig cfg = loaded.ok() ? *loaded.value : AppConfig{};
+            ctx_.agent->set_provider(arg, provider_settings(cfg, arg));
             add_notice("Switched provider to " + ctx_.agent->config().provider_label() + "/" +
                        ctx_.agent->config().model);
         }
@@ -2167,15 +2166,18 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         std::string lo = to_lower_copy(arg);
-        if (lo != "default" && lo != "none" && lo != "off" && lo != "low" &&
-            lo != "medium" && lo != "high" && lo != "max") {
-            add_notice("Invalid effort '" + arg + "' (use: default, off, low, medium, high, max)", true);
+        if (lo != "default" && lo != "none" && !parse_effort(lo)) {
+            add_notice("Invalid effort '" + arg + "' (use: default, off, low, medium, high, xhigh, max)", true);
             return;
         }
         if (ctx_.agent) {
             ctx_.agent->set_reasoning_effort(lo);
             std::string eff = ctx_.agent->config().reasoning_effort;
-            add_notice("Reasoning effort set to " + (eff.empty() ? std::string("default") : eff));
+            std::string note = "Reasoning effort set to " + (eff.empty() ? std::string("default") : eff);
+            const auto sent = effort_to_send(ctx_.agent->model(), eff);
+            if (!eff.empty() && !sent) note += " (no such level is known for this model, so none is sent)";
+            else if (sent && eff != effort_name(*sent)) note += " (this model gets " + std::string(effort_name(*sent)) + ")";
+            add_notice(note);
         }
         return;
     }

@@ -2,6 +2,7 @@
 
 #include "core/process_util.hpp"
 
+#include "llm/model_facts.hpp"
 #include "mcp/oauth.hpp"
 #include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
@@ -40,7 +41,6 @@ constexpr const char* kCopilotApiVersion = "2026-06-01";
 std::mutex g_auth_cache_mu;
 std::map<std::string, AwsCredentials> g_aws_cache;
 std::map<std::string, CopilotTokenSet> g_copilot_cache;
-std::map<std::string, CopilotModelLimits> g_copilot_model_limits;
 
 std::string get_home_dir() {
     if (const char* h = std::getenv("HOME"); h && *h) return normalize_slashes(h);
@@ -1134,15 +1134,6 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
         "GitHub Copilot not authenticated. Run 'proteus auth copilot' or set COPILOT_GITHUB_TOKEN.");
 }
 
-std::optional<CopilotModelLimits> lookup_copilot_model_limits(std::string_view model) {
-    std::string key = to_lower(trim(model));
-    if (key.empty()) return std::nullopt;
-    std::lock_guard<std::mutex> lk(g_auth_cache_mu);
-    auto it = g_copilot_model_limits.find(key);
-    if (it == g_copilot_model_limits.end()) return std::nullopt;
-    return it->second;
-}
-
 std::string copilot_auth_status_summary(Store* store, const ProviderConfig& pcfg) {
     if (!pcfg.api_key.empty()) return "token (config)";
     std::string env_key = pcfg.api_key_env.empty() ? "COPILOT_GITHUB_TOKEN" : pcfg.api_key_env;
@@ -1160,8 +1151,87 @@ void clear_provider_auth_caches() {
     std::lock_guard<std::mutex> lk(g_auth_cache_mu);
     g_aws_cache.clear();
     g_copilot_cache.clear();
-    g_copilot_model_limits.clear();
+    forget_reported_models();
 }
+
+namespace {
+
+// An entry of Anthropic's model list: platform.claude.com/docs/en/api/models/list
+ReportedModel auth_read_anthropic_model(yyjson_val* item) {
+    ReportedModel r;
+    r.max_prompt = json_i64(item, "max_input_tokens", 0);
+    r.max_output = static_cast<int>(json_i64(item, "max_tokens", 0));
+    yyjson_val* caps = yyjson_obj_get(item, "capabilities");
+    yyjson_val* levels = yyjson_obj_get(caps, "effort");
+    yyjson_val* types = yyjson_obj_get(yyjson_obj_get(caps, "thinking"), "types");
+    if (!yyjson_is_obj(types)) return r;
+
+    auto supported = [](yyjson_val* obj, const char* key) {
+        return json_bool(yyjson_obj_get(obj, key), "supported", false);
+    };
+    uint8_t efforts = supported(types, "disabled") ? effort_bit(Effort::Off) : uint8_t{0};
+    if (supported(types, "adaptive")) {
+        r.thinking = ThinkingControl::Adaptive;
+        for (Effort e : {Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max}) {
+            if (supported(levels, effort_name(e))) efforts |= effort_bit(e);
+        }
+    } else if (supported(types, "enabled")) {
+        r.thinking = ThinkingControl::Budget;
+        for (Effort e : {Effort::Low, Effort::Medium, Effort::High, Effort::Max}) efforts |= effort_bit(e);
+    } else {
+        r.thinking = ThinkingControl::None;
+    }
+    r.efforts = efforts;
+    return r;
+}
+
+// An entry of Google's model list: ai.google.dev/api/models
+ReportedModel auth_read_gemini_model(yyjson_val* item) {
+    ReportedModel r;
+    r.max_prompt = json_i64(item, "inputTokenLimit", 0);
+    r.max_output = static_cast<int>(json_i64(item, "outputTokenLimit", 0));
+    if (yyjson_is_false(yyjson_obj_get(item, "thinking"))) {
+        r.thinking = ThinkingControl::None;
+        r.efforts = uint8_t{0};
+    }
+    return r;
+}
+
+// An entry of Copilot's model list, as Copilot's own client reads it (microsoft/vscode-copilot-chat,
+// src/platform/endpoint/common/endpointProvider.ts).
+ReportedModel auth_read_copilot_model(yyjson_val* item) {
+    ReportedModel r;
+    yyjson_val* caps = yyjson_obj_get(item, "capabilities");
+    yyjson_val* limits = yyjson_obj_get(caps, "limits");
+    r.context_window = json_i64(limits, "max_context_window_tokens", 0);
+    r.max_prompt = json_i64(limits, "max_prompt_tokens", 0);
+    r.max_output = static_cast<int>(json_i64(limits, "max_output_tokens", 0));
+
+    size_t i = 0, n = 0;
+    yyjson_val* v = nullptr;
+    if (yyjson_val* supports = yyjson_obj_get(caps, "supports"); yyjson_is_obj(supports)) {
+        uint8_t efforts = 0;
+        yyjson_arr_foreach(yyjson_obj_get(supports, "reasoning_effort"), i, n, v) {
+            const char* name = yyjson_get_str(v);
+            const std::string level = name ? name : "";
+            if (const auto e = parse_effort(level == "none" ? "off" : level)) efforts |= effort_bit(*e);
+        }
+        if (json_bool(supports, "adaptive_thinking", false)) {
+            r.thinking = ThinkingControl::Adaptive;
+        } else if (json_i64(supports, "max_thinking_budget", 0) > 0) {
+            r.thinking = ThinkingControl::Budget;
+            efforts = effort_bit(Effort::Off) | effort_bit(Effort::Low) | effort_bit(Effort::Medium) |
+                      effort_bit(Effort::High);
+        }
+        r.efforts = efforts;
+    }
+    yyjson_arr_foreach(yyjson_obj_get(item, "supported_endpoints"), i, n, v) {
+        if (yyjson_is_str(v)) r.endpoints.emplace_back(yyjson_get_str(v));
+    }
+    return r;
+}
+
+}  // namespace
 
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        Store* store,
@@ -1193,6 +1263,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
     bool use_bedrock_sigv4 = false;
 
     bool is_gemini = (pname == "gemini" || pname == "google");
+    bool is_anthropic = (pname == "anthropic" || pname == "claude");
     bool is_copilot = (pname == "copilot" || pname == "github-copilot" ||
                        pname == "github_copilot" || pcfg.auth_mode == "copilot");
     if (pname == "bedrock-mantle" || pname == "bedrock" || pname == "mantle" ||
@@ -1245,6 +1316,12 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
         if (!api_key.empty()) {
             req.headers.emplace_back("x-goog-api-key", api_key);
         }
+    } else if (is_anthropic) {
+        std::string base = strip_trailing_slash(pcfg.base_url);
+        if (base.empty()) base = "https://api.anthropic.com";
+        req.url = base + (base.ends_with("/v1") ? "" : "/v1") + "/models?limit=1000";
+        if (!api_key.empty()) req.headers.emplace_back("x-api-key", api_key);
+        req.headers.emplace_back("anthropic-version", "2023-06-01");
     } else {
         std::string base = strip_trailing_slash(pcfg.base_url);
         if (base.empty()) base = "https://api.openai.com";
@@ -1315,32 +1392,9 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                 }
             }
             if (!id.empty()) {
-                if (is_copilot) {
-                    CopilotModelLimits lim;
-                    if (yyjson_val* caps = yyjson_obj_get(item, "capabilities"); yyjson_is_obj(caps)) {
-                        if (yyjson_val* lims = yyjson_obj_get(caps, "limits"); yyjson_is_obj(lims)) {
-                            lim.max_context_window_tokens =
-                                json_i64(lims, "max_context_window_tokens", 0);
-                            lim.max_prompt_tokens = json_i64(lims, "max_prompt_tokens", 0);
-                            lim.max_output_tokens = json_i64(lims, "max_output_tokens", 0);
-                        }
-                    }
-                    if (yyjson_val* eps = yyjson_obj_get(item, "supported_endpoints");
-                        yyjson_is_arr(eps)) {
-                        size_t ei = 0, emax = 0;
-                        yyjson_val* ep = nullptr;
-                        yyjson_arr_foreach(eps, ei, emax, ep) {
-                            if (yyjson_is_str(ep)) {
-                                lim.supported_endpoints.emplace_back(yyjson_get_str(ep));
-                            }
-                        }
-                    }
-                    if (lim.max_context_window_tokens > 0 || lim.max_prompt_tokens > 0 ||
-                        lim.max_output_tokens > 0 || !lim.supported_endpoints.empty()) {
-                        std::lock_guard<std::mutex> lk(g_auth_cache_mu);
-                        g_copilot_model_limits[to_lower(id)] = std::move(lim);
-                    }
-                }
+                if (is_copilot) remember_reported_model("copilot", id, auth_read_copilot_model(item));
+                if (is_anthropic) remember_reported_model("anthropic", id, auth_read_anthropic_model(item));
+                if (is_gemini) remember_reported_model("gemini", id, auth_read_gemini_model(item));
                 models.push_back(std::move(id));
             }
         }

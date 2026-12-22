@@ -155,6 +155,7 @@ LIB_SRCS    := \
 	src/hooks/zero_ape.cpp \
 	src/js/code_mode.cpp \
 	src/pack/pack.cpp \
+	src/llm/model_facts.cpp \
 	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
 	src/core/win_process.cpp \

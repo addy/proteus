@@ -42,18 +42,6 @@ struct CopilotDevicePrompt {
     int expires_in = 900;
 };
 
-struct CopilotModelLimits {
-    int64_t max_context_window_tokens = 0;
-    int64_t max_prompt_tokens = 0;
-    int64_t max_output_tokens = 0;
-    std::vector<std::string> supported_endpoints;
-
-    int64_t effective_context_window() const {
-        if (max_prompt_tokens > 0) return max_prompt_tokens;
-        return max_context_window_tokens;
-    }
-};
-
 constexpr const char* kCopilotOAuthStoreKey = "provider:copilot";
 constexpr const char* kCopilotSessionCacheStoreKey = "provider:copilot:session_cache";
 
@@ -113,16 +101,14 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
                                               bool insecure_skip_verify = false,
                                               std::function<bool()> should_cancel = nullptr);
 
-// Looks up cached Copilot /models limits for `model` (populated by fetch_provider_models).
-std::optional<CopilotModelLimits> lookup_copilot_model_limits(std::string_view model);
-
 // Fast non-network summary for `proteus --info`.
 std::string copilot_auth_status_summary(Store* store, const ProviderConfig& pcfg);
 
 // Clears in-memory AWS & Copilot credential/model caches (useful for tests or logout).
 void clear_provider_auth_caches();
 
-// Lists available models from GET /models for bedrock-mantle, copilot, or openai-compatible providers.
+// Lists the models that a provider offers. Anthropic, Google and Copilot also report the limits of each
+// model, which model_facts() uses from then on.
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        Store* store,
                                                        const std::string& provider_name,

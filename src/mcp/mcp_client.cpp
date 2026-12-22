@@ -6,8 +6,10 @@
 #include "core/json_compact.hpp"
 #include "core/utf8.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -572,7 +574,7 @@ void McpClient::handle_server_request(const std::string& id_json,
         if (pdoc) {
             yyjson_val* root = yyjson_doc_get_root(pdoc);
             sreq.system_prompt = j_str(root, "systemPrompt");
-            sreq.max_tokens = static_cast<int>(j_i64(root, "maxTokens", 1024));
+            sreq.max_tokens = static_cast<int>(std::clamp<int64_t>(j_i64(root, "maxTokens", 1024), 0, INT32_MAX));
             yyjson_val* msgs = yyjson_obj_get(root, "messages");
             if (msgs) {
                 sreq.messages_json = val_to_json(msgs);

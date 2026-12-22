@@ -275,6 +275,16 @@ std::string canonical_provider_name(std::string_view name) {
     return n;
 }
 
+bool is_official_address(ProviderKind api, std::string_view base_url) {
+    if (base_url.empty()) return true;
+    const auto url = parse_url(base_url);
+    if (!url.ok()) return false;
+    const std::string host = to_lower(url.value->host);
+    if (api == ProviderKind::Anthropic) return host == "api.anthropic.com";
+    if (api == ProviderKind::Gemini) return host == "generativelanguage.googleapis.com";
+    return host == "api.openai.com" || host.ends_with(".api.openai.com");  // such as eu.api.openai.com
+}
+
 ProviderKind infer_copilot_protocol(std::string_view model, std::string_view api_mode) {
     std::string mode = to_lower(trim(api_mode));
     if (mode == "anthropic" || mode == "messages") return ProviderKind::Anthropic;
@@ -314,29 +324,6 @@ const char* provider_kind_name(ProviderKind kind) {
         case ProviderKind::Gemini:          return "gemini";
     }
     return "unknown";
-}
-
-int64_t default_context_window_for_model(ProviderKind provider, std::string_view model) {
-    std::string m = to_lower(trim(model));
-    bool is_gemini_model = (provider == ProviderKind::Gemini) ||
-                           m.starts_with("gemini-") ||
-                           m.find("/gemini-") != std::string::npos ||
-                           m.starts_with("gemma-4");
-    if (!is_gemini_model) return 200000;
-    if (m.starts_with("gemma-4")) return 262144;
-    if (m.find("-tts") != std::string::npos) return 8192;
-    if (m.find("3.1-flash-image") != std::string::npos ||
-        m.find("nano-banana-2") != std::string::npos) {
-        return 65536;
-    }
-    if (m.find("-image") != std::string::npos ||
-        m.find("omni") != std::string::npos ||
-        m.find("robotics") != std::string::npos ||
-        m.find("computer-use") != std::string::npos ||
-        m.find("nano-banana") != std::string::npos) {
-        return 131072;
-    }
-    return 1048576;
 }
 
 namespace {
@@ -426,43 +413,70 @@ static yyjson_mut_val* build_gemini_tool_schema(yyjson_mut_doc* dst,
     return s;
 }
 
-static bool gemini_is_no_thinking_model(const std::string& m) {
-    if (m.find("-tts") != std::string::npos || m.find("lyria") != std::string::npos ||
-        m.find("transcribe") != std::string::npos) {
-        return true;
+static bool prov_is_copilot(const CompletionRequest& req) {
+    return req.add_copilot_headers || req.auth_kind == ProviderAuthKind::GitHubCopilot;
+}
+
+static bool prov_is_bedrock(const CompletionRequest& req) {
+    return req.auth_kind == ProviderAuthKind::AwsSigV4 ||
+           canonical_provider_name(req.provider_name) == "bedrock-mantle";
+}
+
+static ModelFacts prov_model_facts(const CompletionRequest& req) {
+    if (prov_is_copilot(req)) return model_facts("copilot", req.model);
+    if (prov_is_bedrock(req)) return model_facts("bedrock-mantle", req.model);
+    return model_facts(req.provider_name.empty() ? provider_kind_name(req.provider) : req.provider_name, req.model);
+}
+
+// How many tokens a model may think, if it takes a number and no level.
+static int prov_thinking_budget(Effort effort) {
+    return effort <= Effort::Low ? 2048 : effort == Effort::Medium ? 6144 : effort == Effort::High ? 12288 : 24576;
+}
+
+static void prov_add_claude_thinking(yyjson_mut_doc* doc, yyjson_mut_val* root, const ModelFacts& facts,
+                                     const CompletionRequest& req, int max_tokens) {
+    const auto effort = effort_to_send(facts, req.reasoning_effort);
+    yyjson_mut_val* thinking = yyjson_mut_obj(doc);
+    if (facts.thinking == ThinkingControl::Adaptive) {
+        if (effort == Effort::Off) {
+            yyjson_mut_obj_add_str(doc, thinking, "type", "disabled");
+        } else {
+            yyjson_mut_obj_add_str(doc, thinking, "type", "adaptive");
+            // Newer models leave their thinking out unless asked. Copilot's own client doesn't ask.
+            if (!prov_is_copilot(req)) yyjson_mut_obj_add_str(doc, thinking, "display", "summarized");
+            if (effort) {
+                yyjson_mut_val* output = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, output, "effort", effort_name(*effort));
+                yyjson_mut_obj_add_val(doc, root, "output_config", output);
+            }
+        }
+        yyjson_mut_obj_add_val(doc, root, "thinking", thinking);
+        return;
     }
-    if (m.starts_with("gemini-1.")) return true;
-    if (m.starts_with("gemini-2.0") && m.find("thinking") == std::string::npos) return true;
-    if (m == "gemini-2.5-flash-image") return true;
-    return false;
+    // Earlier Claude models, and other models with this API, get a number of tokens. It has to be at
+    // least 1,024 and leave room for the answer.
+    if (!effort || *effort == Effort::Off || parse_effort(req.reasoning_effort) == Effort::Off) return;
+    const int budget = std::min(prov_thinking_budget(*effort), max_tokens - 1024);
+    if (budget < 1024) return;
+    yyjson_mut_obj_add_str(doc, thinking, "type", "enabled");
+    yyjson_mut_obj_add_int(doc, thinking, "budget_tokens", budget);
+    yyjson_mut_obj_add_val(doc, root, "thinking", thinking);
 }
 
-static bool gemini_is_25_budget_model(const std::string& m) {
-    return m.starts_with("gemini-2.5") && !gemini_is_no_thinking_model(m);
+static const char* prov_openai_effort_name(Effort effort) {
+    return effort == Effort::Off ? "none" : effort_name(effort);
 }
 
-static bool gemini_supports_xhigh(const std::string& m) {
-    return m.starts_with("gemini-4-") || m == "gemini-helium";
-}
-
-static bool gemini_supports_minimal(const std::string& m) {
-    return m.find("flash-lite") != std::string::npos ||
-           m.find("helium") != std::string::npos ||
-           m.starts_with("gemini-3-flash") ||
-           m.starts_with("gemini-3.5-flash");
-}
-
-static int gemini_max_output_cap(const std::string& m) {
-    if (m.find("-tts") != std::string::npos) return 16384;
-    if (m.find("argon") != std::string::npos ||
-        m.find("carbon") != std::string::npos ||
-        m.starts_with("gemma-4") ||
-        m.find("2.5-flash-image") != std::string::npos ||
-        m.find("3-pro-image") != std::string::npos ||
-        m.find("nano-banana-pro") != std::string::npos) {
-        return 32768;
-    }
-    return 65536;
+// The level for Chat Completions, which takes less than the Responses API.
+static std::optional<Effort> prov_chat_effort(const ModelFacts& facts, const CompletionRequest& req) {
+    auto effort = effort_to_send(facts, req.reasoning_effort);
+    const bool openai_model = facts.family == ModelFamily::OpenAI;
+    if (effort == Effort::Off && !openai_model) return std::nullopt;
+    // OpenAI may refuse "max" here for a model that takes it in Responses, and other providers often
+    // know only the levels up to "high".
+    const Effort highest = openai_model && facts.known ? Effort::XHigh : Effort::High;
+    if (effort && *effort > highest) effort = highest;
+    return effort;
 }
 
 static yyjson_mut_val* make_ephemeral_cache_control(yyjson_mut_doc* doc) {
@@ -543,6 +557,8 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     http.headers.emplace_back("Accept", "text/event-stream");
 
     std::string base = prov_strip_trailing_slash(req.base_url);
+    const ModelFacts facts = prov_model_facts(req);
+    const int max_tokens = req.max_tokens > 0 ? req.max_tokens : default_output_limit(facts, req.reasoning_effort);
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -561,21 +577,10 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             http.headers.emplace_back("anthropic-version", "2023-06-01");
 
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
-            int eff_max_tokens = req.max_tokens > 0 ? req.max_tokens : 16384;
-            std::string eff = to_lower(trim(req.reasoning_effort));
-            if (!eff.empty() && eff != "off") {
-                int budget = 6144;
-                if (eff == "low") budget = 2048;
-                else if (eff == "medium") budget = 6144;
-                else if (eff == "high") budget = 12288;
-                else if (eff == "max" || eff == "xhigh") budget = 24576;
-                if (eff_max_tokens <= budget) eff_max_tokens = budget + 8192;
-                yyjson_mut_val* th = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_str(doc, th, "type", "enabled");
-                yyjson_mut_obj_add_int(doc, th, "budget_tokens", budget);
-                yyjson_mut_obj_add_val(doc, root, "thinking", th);
-            }
-            yyjson_mut_obj_add_int(doc, root, "max_tokens", eff_max_tokens);
+            // This API needs a limit, also for models that get none in OpenAI's.
+            const int limit = max_tokens > 0 ? max_tokens : facts.max_output > 0 ? facts.max_output : 16384;
+            prov_add_claude_thinking(doc, root, facts, req, limit);
+            yyjson_mut_obj_add_int(doc, root, "max_tokens", limit);
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
             if (!req.system_prompt.empty()) {
                 if (req.enable_prompt_cache) {
@@ -728,25 +733,12 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
 
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
-            std::string chat_eff = to_lower(trim(req.reasoning_effort));
-            std::string chat_model_low = to_lower(trim(req.model));
-            int eff_max = req.max_tokens;
-            if (!chat_eff.empty() && chat_eff != "off") {
-                if (chat_eff == "max" || chat_eff == "xhigh") chat_eff = "high";
-                yyjson_mut_obj_add_strcpy(doc, root, "reasoning_effort", chat_eff.c_str());
-                if (chat_eff == "high" && eff_max > 0 && eff_max < 32768) {
-                    eff_max = 32768;
-                }
-            } else if (chat_eff != "off" && req.add_copilot_headers &&
-                       (chat_model_low.starts_with("gemini-3") ||
-                        chat_model_low.starts_with("gemini-4") ||
-                        chat_model_low == "gemini-helium") &&
-                       eff_max > 0 && eff_max < 32768) {
-                // Thinking Gemini models on Copilot share max_tokens between thoughts and text.
-                eff_max = 32768;
+            const std::string chat_eff = to_lower(trim(req.reasoning_effort));
+            if (auto effort = prov_chat_effort(facts, req)) {
+                yyjson_mut_obj_add_str(doc, root, "reasoning_effort", prov_openai_effort_name(*effort));
             }
-            if (eff_max > 0) {
-                yyjson_mut_obj_add_int(doc, root, "max_tokens", eff_max);
+            if (max_tokens > 0) {
+                yyjson_mut_obj_add_int(doc, root, "max_tokens", max_tokens);
             }
             yyjson_mut_val* stream_opts = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_bool(doc, stream_opts, "include_usage", true);
@@ -863,23 +855,22 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 std::string pck(utf8_prefix(req.prompt_cache_key, 64));
                 yyjson_mut_obj_add_strcpy(doc, root, "prompt_cache_key", pck.c_str());
             }
-            std::string resp_eff = to_lower(trim(req.reasoning_effort));
-            if (!resp_eff.empty() && resp_eff != "off") {
-                if (resp_eff == "max") resp_eff = "xhigh";
+            const auto effort = effort_to_send(facts, req.reasoning_effort);
+            if (effort) {
                 yyjson_mut_val* ro = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_strcpy(doc, ro, "effort", resp_eff.c_str());
-                yyjson_mut_obj_add_str(doc, ro, "summary", "auto");
+                yyjson_mut_obj_add_str(doc, ro, "effort", prov_openai_effort_name(*effort));
+                if (*effort != Effort::Off) yyjson_mut_obj_add_str(doc, ro, "summary", "auto");
                 yyjson_mut_obj_add_val(doc, root, "reasoning", ro);
+            }
+            // Nothing is stored at the provider, so the model's reasoning has to come back with each
+            // request. That takes its encrypted form.
+            if (will_think(facts, req.reasoning_effort)) {
                 yyjson_mut_val* inc = yyjson_mut_arr(doc);
                 yyjson_mut_arr_add_str(doc, inc, "reasoning.encrypted_content");
                 yyjson_mut_obj_add_val(doc, root, "include", inc);
             }
-            if (req.max_tokens > 0) {
-                int eff_max = req.max_tokens < 16 ? 16 : req.max_tokens;
-                if ((resp_eff == "high" || resp_eff == "xhigh") && eff_max < 32768) {
-                    eff_max = 32768;
-                }
-                yyjson_mut_obj_add_int(doc, root, "max_output_tokens", eff_max);
+            if (max_tokens > 0) {
+                yyjson_mut_obj_add_int(doc, root, "max_output_tokens", std::max(max_tokens, 16));
             }
             if (!req.system_prompt.empty()) {
                 yyjson_mut_obj_add_str(doc, root, "instructions", req.system_prompt.c_str());
@@ -970,12 +961,9 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 http.headers.emplace_back("x-goog-api-key", req.api_key);
             }
 
-            std::string gem_eff = to_lower(trim(req.reasoning_effort));
-            std::string gem_model = to_lower(trim(req.model));
-            bool no_thinking = gemini_is_no_thinking_model(gem_model);
-            bool is_25_budget = gemini_is_25_budget_model(gem_model);
-            bool modern_gemini = !no_thinking && !is_25_budget;
-            bool emit_call_ids = !no_thinking && !req.gemini_compat_mode;
+            // The last model from before Gemini 3 has neither validated calls nor required signatures.
+            const bool modern_gemini = !to_lower(trim(req.model)).starts_with("gemini-2.5-flash-lite");
+            const bool emit_call_ids = !req.gemini_compat_mode;
 
             if (!req.system_prompt.empty()) {
                 yyjson_mut_val* sys = yyjson_mut_obj(doc);
@@ -991,16 +979,14 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 yyjson_mut_val* tools = yyjson_mut_arr(doc);
                 yyjson_mut_val* wrap = yyjson_mut_obj(doc);
                 yyjson_mut_val* fdecls = yyjson_mut_arr(doc);
-                const char* schema_key =
-                    (req.gemini_compat_mode || no_thinking) ? "parameters" : "parametersJsonSchema";
+                const char* schema_key = req.gemini_compat_mode ? "parameters" : "parametersJsonSchema";
                 for (const auto& t : req.tools) {
                     yyjson_mut_val* fd = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_str(doc, fd, "name", t.name.c_str());
                     yyjson_mut_obj_add_str(doc, fd, "description", t.description.c_str());
                     yyjson_mut_obj_add_val(
                         doc, fd, schema_key,
-                        build_gemini_tool_schema(doc, t.input_schema_json,
-                                                 req.gemini_compat_mode || no_thinking));
+                        build_gemini_tool_schema(doc, t.input_schema_json, req.gemini_compat_mode));
                     yyjson_mut_arr_append(fdecls, fd);
                 }
                 yyjson_mut_obj_add_val(doc, wrap, "function_declarations", fdecls);
@@ -1131,65 +1117,22 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             }
             yyjson_mut_obj_add_val(doc, root, "contents", contents);
 
-            {
-                yyjson_mut_val* gen = nullptr;
-                auto ensure_gen = [&]() {
-                    if (!gen) gen = yyjson_mut_obj(doc);
-                    return gen;
-                };
-                if (req.max_tokens > 0) {
-                    int cap = gemini_max_output_cap(gem_model);
-                    int eff_max = req.max_tokens;
-                    // On thinking Gemini models, maxOutputTokens includes thoughtsTokenCount.
-                    if (!no_thinking && gem_eff != "off" && eff_max >= 8192) {
-                        if (gem_eff == "high" || gem_eff == "max" || gem_eff == "xhigh") {
-                            eff_max = std::max(eff_max, std::min(65536, cap));
-                        } else {
-                            eff_max = std::max(eff_max, std::min(32768, cap));
-                        }
-                    }
-                    eff_max = std::min(eff_max, cap);
-                    yyjson_mut_obj_add_int(doc, ensure_gen(), "maxOutputTokens", eff_max);
+            yyjson_mut_val* gen = yyjson_mut_obj(doc);
+            if (max_tokens > 0) yyjson_mut_obj_add_int(doc, gen, "maxOutputTokens", max_tokens);
+            const auto effort = effort_to_send(facts, req.reasoning_effort);
+            if (facts.thinking != ThinkingControl::None && effort != Effort::Off) {
+                yyjson_mut_val* tc = yyjson_mut_obj(doc);
+                if (effort && facts.thinking == ThinkingControl::Budget) {
+                    yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", prov_thinking_budget(*effort));
+                } else if (effort) {
+                    yyjson_mut_obj_add_str(doc, tc, "thinkingLevel", effort_name(*effort));
                 }
-                if (is_25_budget) {
-                    yyjson_mut_val* tc = yyjson_mut_obj(doc);
-                    bool is_pro = (gem_model.find("pro") != std::string::npos);
-                    if (gem_eff == "off" || gem_eff == "minimal") {
-                        yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", is_pro ? 128 : 0);
-                    } else {
-                        if (gem_eff == "low") yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", 2048);
-                        else if (gem_eff == "medium") yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", 8192);
-                        else if (gem_eff == "high") yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", 16384);
-                        else if (gem_eff == "max" || gem_eff == "xhigh") {
-                            yyjson_mut_obj_add_int(doc, tc, "thinkingBudget", is_pro ? 32768 : 24576);
-                        }
-                        yyjson_mut_obj_add_bool(doc, tc, "includeThoughts", true);
-                    }
-                    yyjson_mut_obj_add_val(doc, ensure_gen(), "thinkingConfig", tc);
-                } else if (modern_gemini) {
-                    std::string level;
-                    if (gem_eff == "off" || gem_eff == "minimal") {
-                        level = gemini_supports_minimal(gem_model) ? "minimal" : "low";
-                    } else if (gem_eff == "low") {
-                        level = "low";
-                    } else if (gem_eff == "medium") {
-                        level = "medium";
-                    } else if (gem_eff == "high") {
-                        level = "high";
-                    } else if (gem_eff == "max" || gem_eff == "xhigh") {
-                        level = gemini_supports_xhigh(gem_model) ? "xhigh" : "high";
-                    }
-                    yyjson_mut_val* tc = yyjson_mut_obj(doc);
-                    if (!level.empty()) {
-                        yyjson_mut_obj_add_strcpy(doc, tc, "thinkingLevel", level.c_str());
-                    }
-                    if (gem_eff != "off") {
-                        yyjson_mut_obj_add_bool(doc, tc, "includeThoughts", true);
-                    }
-                    yyjson_mut_obj_add_val(doc, ensure_gen(), "thinkingConfig", tc);
+                if (parse_effort(req.reasoning_effort) != Effort::Off) {
+                    yyjson_mut_obj_add_bool(doc, tc, "includeThoughts", true);
                 }
-                if (gen) yyjson_mut_obj_add_val(doc, root, "generationConfig", gen);
+                yyjson_mut_obj_add_val(doc, gen, "thinkingConfig", tc);
             }
+            yyjson_mut_obj_add_val(doc, root, "generationConfig", gen);
             break;
         }
     }

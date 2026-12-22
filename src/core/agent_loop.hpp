@@ -38,13 +38,14 @@ struct AgentConfig {
     std::string aws_service;
     std::string enterprise_domain;
     std::map<std::string, std::string> extra_headers;
-    std::string reasoning_effort;  // "", "off", "low", "medium", "high", "max"
-    int max_tokens = 16384;
+    std::string reasoning_effort;  // "" (the model's default), "off", "low", "medium", "high", "xhigh", "max"
+    int max_tokens = 0;            // output limit; 0: what suits the model
+    bool max_tokens_explicit = false;  // from the command line, so it stays when the provider changes
     int max_turns = 0;  // <= 0 means unlimited (interactive default)
     int subagent_depth = 0;
     int max_subagent_depth = 2;
-    int64_t context_window = 200000;
-    bool context_window_explicit = false;
+    int64_t context_window = 0;  // 0: what suits the model
+    bool context_window_explicit = false;  // from the command line, as above
     int auto_compact_percent = 85;
     int64_t default_shell_timeout_ms = 120000;
     std::string shell;  // "", "auto", "gash", "bash", "powershell", "pwsh", "nu", "cmd", or path
@@ -65,6 +66,17 @@ struct AgentConfig {
         return provider_name.empty() ? std::string(provider_kind_name(provider)) : provider_name;
     }
 };
+
+// The settings of a provider from config.json, with `flags` from the command line in place of those that
+// are given there.
+ProviderConfig provider_settings(const AppConfig& cfg, const std::string& provider_name,
+                                 const ProviderConfig& flags = {});
+
+// Points an agent at a provider: address, API, model, key and limits.
+void use_provider(AgentConfig& agent, const std::string& provider_name, const ProviderConfig& settings);
+
+// A request with everything that the configuration decides, but without prompt, messages and tools.
+CompletionRequest request_with_settings(const AgentConfig& cfg);
 
 struct AgentCallbacks {
     std::function<void(std::string_view)> on_text_delta;
@@ -152,6 +164,8 @@ public:
     void close_session();
 
     const AgentConfig& config() const { return cfg_; }
+    // What the current model can do, with the limits that the user has set.
+    ModelFacts model() const;
     PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
@@ -176,9 +190,7 @@ public:
     // Live configuration switching (call while no turn is actively running).
     void set_model(std::string model);
     void set_reasoning_effort(std::string effort);
-    void set_provider(const std::string& provider_name,
-                      const ProviderConfig& pcfg,
-                      const std::string& model_override = "");
+    void set_provider(const std::string& name, const ProviderConfig& settings);
 
     // Builds MCP handlers wired to this AgentLoop's LLM provider, PermissionEngine, and HookEngine.
     McpClient::SamplingHandler make_mcp_sampling_handler();
@@ -234,7 +246,8 @@ private:
     // Returns the ID of the saved row, or "" if nothing was saved.
     std::string persist_message(const Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     void persist_steps_locked();
-    void refresh_model_context_window();
+    void ask_for_model_limits(const std::function<bool()>& should_cancel);
+    int output_limit_for(int64_t answer_tokens, const std::string& effort) const;
 
     AgentConfig cfg_;
     const HttpClient* http_ = nullptr;
@@ -280,6 +293,7 @@ private:
     int64_t last_context_tokens_ = 0;
     int64_t next_prune_at_tokens_ = 0;
     bool last_turn_cache_miss_ = false;
+    std::string limits_asked_for_;  // the model whose limits the provider was last asked for
 };
 
 struct WatchLoopOptions {

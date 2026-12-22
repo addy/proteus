@@ -4,7 +4,7 @@
 //     AgentRig rig("name-of-the-folder", server.url());
 //     auto agent = rig.agent();
 //
-// server.body(i) is the body of request number i.
+// server.body(i) is the body of request number i, and server.head(i) its request line and headers.
 #pragma once
 
 #include "support.hpp"
@@ -57,6 +57,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return i < bodies_.size() ? bodies_[i] : "";
     }
+    std::string head(size_t i) {  // request line and headers
+        std::lock_guard<std::mutex> lk(mu_);
+        return i < heads_.size() ? heads_[i] : "";
+    }
 
 private:
     void run() {
@@ -71,6 +75,7 @@ private:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 size_t head = raw.find("\r\n\r\n");
+                heads_.push_back(raw.substr(0, head));
                 bodies_.push_back(head == std::string::npos ? "" : raw.substr(head + 4));
                 if (bodies_.size() <= replies_.size()) reply = replies_[bodies_.size() - 1];
             }
@@ -85,6 +90,7 @@ private:
     }
 
     std::vector<std::string> replies_;
+    std::vector<std::string> heads_;
     std::vector<std::string> bodies_;
     std::mutex mu_;
     std::atomic<bool> stop_{false};

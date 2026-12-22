@@ -157,7 +157,7 @@ void print_usage() {
         "  --export-cassette <session_id> -o <file.jsonl>  Export a session's tool audit log as a JSONL cassette\n"
         "  --fail-on-drift            Exit 1 if replay detects any permission/hook decision drift\n"
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
-        "  --effort <off|low|medium|high|max>  Set reasoning/thinking effort\n"
+        "  --effort <off|low|medium|high|xhigh|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
         "  --shell <name|path>        Override shell (auto|gash|bash|powershell|pwsh|nu|cmd|path)\n"
         "  -i, --initial-prompt <p>   Launch interactive TUI and auto-submit an initial prompt\n"
@@ -922,12 +922,7 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
                           const proteus::HttpClient& http,
                           proteus::Store& store,
                           const std::string& provider_arg,
-                          const std::string& base_url_arg,
-                          const std::string& api_key_arg,
-                          const std::string& aws_profile_arg,
-                          const std::string& aws_region_arg,
-                          const std::string& enterprise_arg,
-                          const std::map<std::string, std::string>& cli_headers,
+                          const proteus::ProviderConfig& flags,
                           bool insecure) {
     auto cfg_res = overlay.load_config();
     proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
@@ -935,19 +930,7 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
                          : (!provider_arg.empty() ? provider_arg : cfg.default_provider);
     std::string canon = proteus::canonical_provider_name(chosen);
 
-    proteus::ProviderConfig pcfg;
-    if (auto it = cfg.providers.find(canon); it != cfg.providers.end()) {
-        pcfg = it->second;
-    } else if (auto it2 = cfg.providers.find(chosen); it2 != cfg.providers.end()) {
-        pcfg = it2->second;
-    }
-    if (!base_url_arg.empty()) pcfg.base_url = base_url_arg;
-    if (!api_key_arg.empty()) pcfg.api_key = api_key_arg;
-    if (!aws_profile_arg.empty()) pcfg.aws_profile = aws_profile_arg;
-    if (!aws_region_arg.empty()) pcfg.aws_region = aws_region_arg;
-    if (!enterprise_arg.empty()) pcfg.enterprise_domain = enterprise_arg;
-    for (const auto& [k, v] : cli_headers) pcfg.headers[k] = v;
-
+    const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, chosen, flags);
     auto res = proteus::fetch_provider_models(http, &store, canon, pcfg, insecure);
     if (!res.ok()) {
         std::fprintf(stderr, "Failed to list models for '%s': %s\n",
@@ -1550,10 +1533,8 @@ int main(int argc, char** argv) {
     std::string replay_session_id;
     std::string replay_cassette_path;
     std::string export_cassette_path;
-    int64_t context_window_cli = 0;
     int auto_compact_percent_cli = -1;
     std::string mode_arg;
-    std::string effort_arg;
     std::string shell_arg;
 
     std::string show_skill_name;
@@ -1563,14 +1544,7 @@ int main(int argc, char** argv) {
     std::string initial_prompt;
     std::string cwd_arg;
     std::string provider_arg;
-    std::string model_arg;
-    std::string base_url_arg;
-    std::string api_key_arg;
-    std::string api_mode_arg;
-    std::string aws_profile_arg;
-    std::string aws_region_arg;
-    std::string enterprise_arg;
-    std::map<std::string, std::string> cli_headers;
+    proteus::ProviderConfig provider_flags;  // --model, --base-url, --max-tokens and so on
     std::string system_arg;
     std::vector<std::string> append_system_files;
     std::vector<std::string> cli_image_paths;
@@ -1583,7 +1557,6 @@ int main(int argc, char** argv) {
     std::string explicit_session_id;
     std::string output_format = "text";
     std::string output_path_arg;
-    int max_tokens = 16384;
     int max_turns = -1;
 
     std::vector<std::string> positional;
@@ -1663,19 +1636,19 @@ int main(int argc, char** argv) {
         } else if (arg == "--provider") {
             provider_arg = need_val(i, "--provider");
         } else if (arg == "--model") {
-            model_arg = need_val(i, "--model");
+            provider_flags.model = need_val(i, "--model");
         } else if (arg == "--base-url") {
-            base_url_arg = need_val(i, "--base-url");
+            provider_flags.base_url = need_val(i, "--base-url");
         } else if (arg == "--api-key") {
-            api_key_arg = need_val(i, "--api-key");
+            provider_flags.api_key = need_val(i, "--api-key");
         } else if (arg == "--api-mode") {
-            api_mode_arg = need_val(i, "--api-mode");
+            provider_flags.api_mode = need_val(i, "--api-mode");
         } else if (arg == "--aws-profile") {
-            aws_profile_arg = need_val(i, "--aws-profile");
+            provider_flags.aws_profile = need_val(i, "--aws-profile");
         } else if (arg == "--aws-region") {
-            aws_region_arg = need_val(i, "--aws-region");
+            provider_flags.aws_region = need_val(i, "--aws-region");
         } else if (arg == "--enterprise") {
-            enterprise_arg = need_val(i, "--enterprise");
+            provider_flags.enterprise_domain = need_val(i, "--enterprise");
         } else if (arg == "--header") {
             std::string spec = need_val(i, "--header");
             size_t colon = spec.find(':');
@@ -1683,14 +1656,21 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Error: --header expects <Key:Value>\n");
                 return 2;
             }
-            cli_headers[proteus::trim(spec.substr(0, colon))] =
+            provider_flags.headers[proteus::trim(spec.substr(0, colon))] =
                 proteus::trim(spec.substr(colon + 1));
         } else if (arg == "--system") {
             system_arg = need_val(i, "--system");
         } else if (arg == "--append-system-prompt-file") {
             append_system_files.emplace_back(need_val(i, "--append-system-prompt-file"));
         } else if (arg == "--max-tokens") {
-            max_tokens = std::atoi(need_val(i, "--max-tokens"));
+            const char* s = need_val(i, "--max-tokens");
+            char* end = nullptr;
+            long long v = std::strtoll(s, &end, 10);
+            if (!*s || !end || *end != '\0' || v <= 0 || v > INT32_MAX) {
+                std::fprintf(stderr, "Error: --max-tokens requires a positive integer\n");
+                return 2;
+            }
+            provider_flags.max_tokens = static_cast<int>(v);
         } else if (arg == "--max-turns") {
             max_turns = std::atoi(need_val(i, "--max-turns"));
         } else if (arg == "--context-window") {
@@ -1701,7 +1681,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Error: --context-window requires a positive integer\n");
                 return 2;
             }
-            context_window_cli = static_cast<int64_t>(v);
+            provider_flags.context_window = static_cast<int64_t>(v);
         } else if (arg == "--auto-compact-percent") {
             const char* s = need_val(i, "--auto-compact-percent");
             char* end = nullptr;
@@ -1740,7 +1720,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--export-cassette") {
             export_cassette_path = need_val(i, "--export-cassette");
         } else if (arg == "--effort") {
-            effort_arg = need_val(i, "--effort");
+            provider_flags.effort = need_val(i, "--effort");
         } else if (arg == "--mode") {
             mode_arg = need_val(i, "--mode");
         } else if (arg == "--shell") {
@@ -2119,12 +2099,10 @@ int main(int argc, char** argv) {
         return cmd_mcp_subcommand(positional, mcp, output_path_arg);
     }
     if (!positional.empty() && positional[0] == "auth") {
-        return cmd_auth_subcommand(positional, http, mcp, store, enterprise_arg, insecure);
+        return cmd_auth_subcommand(positional, http, mcp, store, provider_flags.enterprise_domain, insecure);
     }
     if (!positional.empty() && positional[0] == "models") {
-        return cmd_models_subcommand(positional, overlay, http, store, provider_arg,
-                                     base_url_arg, api_key_arg, aws_profile_arg, aws_region_arg,
-                                     enterprise_arg, cli_headers, insecure);
+        return cmd_models_subcommand(positional, overlay, http, store, provider_arg, provider_flags, insecure);
     }
 
     if (!has_print && !chat_mode && !tui_mode && !watch_mode) {
@@ -2149,92 +2127,28 @@ int main(int argc, char** argv) {
     auto cfg_res = overlay.load_config();
     proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
     std::string chosen_provider = provider_arg.empty() ? cfg.default_provider : provider_arg;
-    std::string canon_provider = proteus::canonical_provider_name(chosen_provider);
-    auto kind_res = proteus::parse_provider_kind(canon_provider);
-    if (!kind_res.ok()) {
-        std::fprintf(stderr, "Error: %s\n", kind_res.error->message.c_str());
+    if (auto kind = proteus::parse_provider_kind(chosen_provider); !kind.ok()) {
+        std::fprintf(stderr, "Error: %s\n", kind.error->message.c_str());
         return 2;
     }
-    proteus::ProviderKind kind = *kind_res.value;
-
-    proteus::ProviderConfig pcfg;
-    if (auto it = cfg.providers.find(canon_provider); it != cfg.providers.end()) {
-        pcfg = it->second;
-    } else if (auto it2 = cfg.providers.find(chosen_provider); it2 != cfg.providers.end()) {
-        pcfg = it2->second;
-    } else if (canon_provider == "openai-responses") {
-        if (auto it3 = cfg.providers.find("openai"); it3 != cfg.providers.end()) {
-            pcfg = it3->second;
-        }
-    }
-
-    std::string eff_model = model_arg.empty() ? pcfg.model : model_arg;
-    std::string eff_api_mode = api_mode_arg.empty() ? pcfg.api_mode : api_mode_arg;
-
-    proteus::ProviderAuthKind auth_kind = proteus::ProviderAuthKind::ApiKey;
-    if (canon_provider == "bedrock-mantle" || pcfg.auth_mode == "aws_sigv4") {
-        auth_kind = proteus::ProviderAuthKind::AwsSigV4;
-        if (proteus::to_lower(eff_api_mode) == "chat" ||
-            proteus::to_lower(eff_api_mode) == "openai-chat") {
-            kind = proteus::ProviderKind::OpenAIChat;
-        } else if (proteus::to_lower(eff_api_mode) == "anthropic") {
-            kind = proteus::ProviderKind::Anthropic;
-        } else {
-            kind = proteus::ProviderKind::OpenAIResponses;
-        }
-    } else if (canon_provider == "copilot" || pcfg.auth_mode == "copilot") {
-        auth_kind = proteus::ProviderAuthKind::GitHubCopilot;
-        kind = proteus::infer_copilot_protocol(eff_model, eff_api_mode);
-    } else if (kind == proteus::ProviderKind::OpenAIChat &&
-               proteus::to_lower(eff_api_mode) == "responses") {
-        kind = proteus::ProviderKind::OpenAIResponses;
-    } else if (kind == proteus::ProviderKind::OpenAIResponses &&
-               proteus::to_lower(eff_api_mode) == "chat") {
-        kind = proteus::ProviderKind::OpenAIChat;
-    }
+    const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, chosen_provider, provider_flags);
 
     proteus::AgentConfig acfg;
-    acfg.provider = kind;
-    acfg.auth_kind = auth_kind;
-    acfg.provider_name = canon_provider;
-    acfg.base_url = base_url_arg.empty() ? pcfg.base_url : base_url_arg;
-    acfg.model = eff_model;
-    acfg.aws_profile = aws_profile_arg.empty() ? pcfg.aws_profile : aws_profile_arg;
-    acfg.aws_region = aws_region_arg.empty() ? pcfg.aws_region : aws_region_arg;
-    acfg.aws_service = pcfg.aws_service.empty() ? "bedrock-mantle" : pcfg.aws_service;
-    acfg.enterprise_domain = enterprise_arg.empty() ? pcfg.enterprise_domain : enterprise_arg;
-    acfg.extra_headers = pcfg.headers;
-    for (const auto& [k, v] : cli_headers) {
-        acfg.extra_headers[k] = v;
-    }
-    if (auth_kind == proteus::ProviderAuthKind::AwsSigV4 &&
-        base_url_arg.empty() && !aws_region_arg.empty()) {
-        acfg.base_url = "https://bedrock-mantle." + aws_region_arg + ".api.aws/openai/v1";
-    }
+    acfg.context_window = provider_flags.context_window;
+    acfg.context_window_explicit = provider_flags.context_window > 0;
+    acfg.max_tokens = provider_flags.max_tokens;
+    acfg.max_tokens_explicit = provider_flags.max_tokens > 0;
+    proteus::use_provider(acfg, chosen_provider, pcfg);
     acfg.workspace_dir = workspace;
-    std::string eff_effort = !effort_arg.empty() ? effort_arg
-                             : (!pcfg.effort.empty() ? pcfg.effort : cfg.default_effort);
-    eff_effort = proteus::to_lower(proteus::trim(eff_effort));
+    std::string eff_effort = proteus::to_lower(proteus::trim(pcfg.effort));
     if (eff_effort == "default" || eff_effort == "none") eff_effort.clear();
-    acfg.reasoning_effort = eff_effort;
-    acfg.max_tokens = max_tokens;
-    acfg.max_turns = (max_turns >= 0) ? max_turns : (cfg.max_turns >= 0 ? cfg.max_turns : 0);
-    acfg.context_window_explicit = (context_window_cli > 0);
-    if (context_window_cli > 0) {
-        acfg.context_window = context_window_cli;
-    } else if (!model_arg.empty() && model_arg != pcfg.model) {
-        int64_t model_default = proteus::default_context_window_for_model(kind, eff_model);
-        acfg.context_window = (model_default != 200000)
-                                  ? model_default
-                                  : ((cfg.context_window > 0) ? cfg.context_window : 200000);
-    } else if (pcfg.context_window > 0) {
-        acfg.context_window = pcfg.context_window;
-    } else {
-        int64_t model_default = proteus::default_context_window_for_model(kind, eff_model);
-        acfg.context_window = (model_default != 200000)
-                                  ? model_default
-                                  : ((cfg.context_window > 0) ? cfg.context_window : 200000);
+    if (!eff_effort.empty() && !proteus::parse_effort(eff_effort)) {
+        std::fprintf(stderr, "Error: unknown effort '%s' (use default, off, low, medium, high, xhigh or max)\n",
+                     eff_effort.c_str());
+        return 2;
     }
+    acfg.reasoning_effort = eff_effort;
+    acfg.max_turns = (max_turns >= 0) ? max_turns : (cfg.max_turns >= 0 ? cfg.max_turns : 0);
     acfg.auto_compact_percent = (auto_compact_percent_cli >= 0) ? auto_compact_percent_cli
                                                                 : cfg.auto_compact_percent;
     int64_t eff_shell_timeout = (cfg.shell_timeout_ms > 0) ? cfg.shell_timeout_ms : 120000;
@@ -2268,16 +2182,6 @@ int main(int argc, char** argv) {
     acfg.enable_instructions = !no_instructions;
     acfg.insecure_skip_verify = insecure;
     acfg.dry_run = dry_run_cli;
-
-    if (!api_key_arg.empty()) acfg.api_key = api_key_arg;
-    else if (!pcfg.api_key.empty()) acfg.api_key = pcfg.api_key;
-    else if (!pcfg.api_key_env.empty()) {
-        if (const char* ev = std::getenv(pcfg.api_key_env.c_str()); ev && *ev) acfg.api_key = ev;
-    }
-    if (acfg.api_key.empty() && kind == proteus::ProviderKind::Gemini) {
-        if (const char* ev = std::getenv("GEMINI_API_KEY"); ev && *ev) acfg.api_key = ev;
-        else if (const char* gv = std::getenv("GOOGLE_API_KEY"); gv && *gv) acfg.api_key = gv;
-    }
 
     if (!system_arg.empty()) {
         acfg.system_prompt = system_arg;
@@ -2667,7 +2571,12 @@ int main(int argc, char** argv) {
             continue;
         }
         if (input.starts_with("/effort ")) {
-            agent.set_reasoning_effort(proteus::trim(input.substr(8)));
+            const std::string level = proteus::to_lower(proteus::trim(input.substr(8)));
+            if (level != "default" && level != "none" && !proteus::parse_effort(level)) {
+                std::fprintf(stderr, "Unknown effort '%s' (use default, off, low, medium, high, xhigh or max)\n", level.c_str());
+                continue;
+            }
+            agent.set_reasoning_effort(level);
             std::fprintf(stderr, "Effort: %s\n",
                          agent.config().reasoning_effort.empty() ? "default"
                                                                  : agent.config().reasoning_effort.c_str());

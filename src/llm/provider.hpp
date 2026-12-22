@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "llm/model_facts.hpp"
 #include "llm/provider_auth.hpp"
 #include "net/http_client.hpp"
 #include "tools/tools.hpp"
@@ -27,11 +28,11 @@ const char* provider_kind_name(ProviderKind kind);
 // Infers wire protocol for GitHub Copilot based on model ID and optional api_mode override.
 ProviderKind infer_copilot_protocol(std::string_view model, std::string_view api_mode = "auto");
 
+// Whether `base_url` is the provider's own address. An empty one is, because it stands for the default.
+bool is_official_address(ProviderKind api, std::string_view base_url);
+
 // Canonicalizes named provider aliases (e.g. "bedrock" -> "bedrock-mantle", "github-copilot" -> "copilot").
 std::string canonical_provider_name(std::string_view name);
-
-// Returns the recommended default context window (in tokens) for a provider/model pair.
-int64_t default_context_window_for_model(ProviderKind provider, std::string_view model);
 
 enum class Role {
     User,
@@ -104,7 +105,7 @@ struct CompletionRequest {
     std::string aws_service;
     std::string enterprise_domain;
     std::map<std::string, std::string> extra_headers;
-    std::string reasoning_effort;  // "", "off", "low", "medium", "high", "max"
+    std::string reasoning_effort;  // "" (the model's default), "off", "low", "medium", "high", "xhigh", "max"
     std::string prompt_cache_key;  // Stable session key for OpenAI Responses prompt caching
     Store* store = nullptr;
     bool enable_prompt_cache = true;
@@ -113,7 +114,7 @@ struct CompletionRequest {
     bool add_copilot_headers = false;    // Adds VS Code Copilot headers + dynamic X-Initiator
     bool force_agent_initiator = false;  // Force X-Initiator: agent for internal/automated turns
     bool gemini_compat_mode = false;     // Fallback to legacy OpenAPI `parameters` / AUTO mode if a proxy rejects modern fields
-    int max_tokens = 16384;
+    int max_tokens = 0;                  // 0: the model's default, see model_facts.hpp
     int max_retries = 3;
     int timeout_ms = 120000;
     bool insecure_skip_verify = false;
