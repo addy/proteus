@@ -2575,7 +2575,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
 
 int main(int argc, char** argv) {
     proteus::require_native_exit_codes();
-    proteus::continue_inherited_files();
+    proteus::take_over_std_files();
     proteus::PrintOutput output(std::vector<std::string>(argv + std::min(argc, 1), argv + argc));
     return output.end(run(argc, argv, output));
 }

@@ -105,9 +105,20 @@ void print_out_expect_signals(const std::string& session_id) {
 std::atomic<int> g_print_out_lost{0};
 
 void print_out_text(std::string_view text, FILE* to) {
-    errno = 0;
-    if (std::fwrite(text.data(), 1, text.size(), to) == text.size() && std::fflush(to) == 0) return;
-    if (to == stdout && errno != EPIPE) g_print_out_lost = errno != 0 ? errno : EIO;
+    (void)std::fflush(to);
+    const int fd = fileno(to);
+    while (!text.empty()) {
+        const ssize_t n = write(fd, text.data(), text.size());
+        if (n >= 0) {
+            text.remove_prefix(static_cast<size_t>(n));
+        } else if (errno == EAGAIN) {  // a slow reader, and a pipe that another program, such as Node, doesn't let us wait for
+            struct pollfd out {fd, POLLOUT, 0};
+            (void)poll(&out, 1, -1);
+        } else if (errno != EINTR) {
+            if (to == stdout && errno != EPIPE) g_print_out_lost = errno;
+            return;
+        }
+    }
 }
 
 std::string print_out_lost() { return std::string("Can't write all of the output: ") + std::strerror(g_print_out_lost); }

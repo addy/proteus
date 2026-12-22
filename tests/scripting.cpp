@@ -565,6 +565,28 @@ TEST(the_result_says_whether_the_work_was_verified) {
     }
 }
 
+// Node makes the pipes non-blocking that it shares with others. Then a write fails when the pipe is full.
+TEST(a_slow_reader_gets_all_of_the_output) {
+    if (skip_on_windows("there are no such pipes")) return;
+    const std::string text(300000, 'x');
+    ScriptedServer server([&](const std::string&, const std::string&) { return chat_text(text); });
+    const Home home(server.url());
+    for (const Args& args : {Args{"--print", "Hi."}, as_jsonl({"--print", "Hi."})}) {
+        int fds[2]{-1, -1};
+        EXPECT_TRUE(proteus::open_pipe(fds) && fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+        std::string got;
+        const auto read_later = [&](proteus::StartedProgram&) {
+            usleep(300000);
+            std::vector<char> part(65536);
+            for (ssize_t n; (n = read(fds[0], part.data(), part.size())) > 0;) got.append(part.data(), static_cast<size_t>(n));
+        };
+        const Ran ran = run(home, args, -1, read_later, fds[1]);
+        close(fds[0]);
+        CHECK_CASE(ran.code == 0 && (args.size() == 2 ? got == text + "\n" : count_of(got, text) == 2 && got.ends_with("}\n")),
+                   std::to_string(got.size()) + " bytes, " + std::to_string(ran.code) + " " + ran.err);
+    }
+}
+
 TEST(output_that_gets_lost_is_an_error) {
     ScriptedServer server(says_fine);
     const Home home(server.url());
@@ -582,6 +604,25 @@ TEST(output_that_gets_lost_is_an_error) {
     close(fds[0]);
     const Ran ran = run(home, {"--print", "Hi."}, -1, {}, fds[1]);
     CHECK_CASE(ran.code == 0 && ran.err.empty(), std::to_string(ran.code) + " " + ran.err);
+}
+
+// Whoever starts Proteus without a stdout doesn't want the output. A connection or a file must not get it either.
+TEST(proteus_works_without_stdin_stdout_or_stderr) {
+    if (skip_on_windows("the shell script is for sh")) return;
+    ScriptedServer server(says_fine);
+    Home home(server.url());
+    const std::string program = home.program;
+    home.program = home.base + "/without.sh";
+    for (const std::string closed : {"<&-", ">&-", "2>&-", "<&- >&- 2>&-"}) {
+        write_file_str(home.program, "exec /bin/sh '" + program + "' \"$@\" " + closed + "\n");
+        for (const Args& args : {Args{"--print", "Hi."}, as_jsonl({"--print", "Hi."})}) {
+            const Ran ran = run(home, args);
+            const bool wanted = closed == "<&-" || closed == "2>&-";
+            CHECK_CASE(ran.code == 0 && ran.err.empty() && has(ran.out, "Fine.") == wanted && ran.out.empty() != wanted,
+                       closed + ": " + std::to_string(ran.code) + " " + ran.out + ran.err);
+        }
+    }
+    EXPECT_EQ(server.count(), 8u);
 }
 
 TEST(print_names_each_refused_tool_and_the_reason) {

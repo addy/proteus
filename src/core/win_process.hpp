@@ -89,10 +89,11 @@ uint32_t native_exit_code(uint32_t wait_status);
 // codes again.
 void require_native_exit_codes();
 
-// Call at the start of main(). On Windows, Cosmopolitan starts at the beginning of the files that are stdin,
-// stdout and stderr, and gives each a position of its own. With "> file 2>&1", output and messages would
-// overwrite each other, and with ">> file" what was there before. And of a list that a shell reads, Proteus
-// would get the lines again that the shell has already read.
-void continue_inherited_files();
+// Call at the start of main(). Without a stdin, stdout or stderr, the next file or connection that Proteus opens
+// would take its place, so the null device does. And on Windows, Cosmopolitan starts at the beginning of the
+// files that are stdin, stdout and stderr, and gives each a position of its own. With "> file 2>&1", output and
+// messages would overwrite each other, and with ">> file" what was there before. And of a list that a shell
+// reads, Proteus would get the lines again that the shell has already read.
+void take_over_std_files();
 
 }  // namespace proteus
