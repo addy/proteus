@@ -4,6 +4,7 @@
 import contextlib
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -367,6 +368,16 @@ class CheckDocs(ScratchTest):
     def test_every_number_is_found_in_the_real_docs(self):
         # Only whether they are there. If they are right is for the release workflow to say.
         self.assertEqual([line for line in check_docs.problems(ROOT, 0, 0) if "check_docs.py" in line], [])
+
+
+class DefaultModels(unittest.TestCase):
+    @unittest.skipUnless(os.path.isdir(os.path.join(ROOT, "docs")), "needs the docs")
+    def test_docs_name_the_models_of_the_bundled_config(self):
+        docs = read(os.path.join(ROOT, "docs", "CONFIGURATION.md"))
+        config = json.loads(read(os.path.join(ROOT, "assets", "config.json")))
+        for name, provider in config["providers"].items():
+            with self.subTest(provider=name):
+                self.assertIn(f"| `{name}` | `{provider['model']}` |", docs)
 
 
 if __name__ == "__main__":

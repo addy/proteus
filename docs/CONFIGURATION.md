@@ -43,6 +43,16 @@ Built-in provider behaviors:
 
 ## Models
 
+| Provider | Default model |
+|---|---|
+| `openai` | `gpt-6.2-sol` |
+| `anthropic` | `claude-opus-5-6` |
+| `gemini` | `gemini-3.8-flash` |
+| `bedrock-mantle` | `openai.gpt-6.3-astra` |
+| `copilot` | `gpt-6.1-sol` |
+
+`claude-opus-5-6` needs an organization that allows 30-day data retention. If yours doesn't, use `claude-sonnet-5-6`.
+
 Proteus has a table of the current Claude, GPT and Gemini models, with their limits, effort levels and prices (`src/llm/model_facts.cpp`, which names the sources). It asks Copilot for the limits of its models, and Anthropic and Google for models that are newer than the table. A model that nobody describes gets cautious values. What you set in `config.json` or on the command line always wins.
 
 - **Length of a conversation (`context_window`):** Many current models take a million tokens. But every request sends the whole conversation again, and some models cost more for long prompts, such as twice as much for GPT above 272,000 tokens. So a conversation counts as full at 235,000 tokens, or earlier if the price rises earlier (`claude-haiku-5-5`, `gemini-3.1-pro-preview`), and is compacted when 85% of that are used. Other Gemini models use their whole window. Set `context_window` for longer or shorter conversations.
@@ -71,7 +81,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
   "providers": {
     "anthropic": {
       "base_url": "https://api.anthropic.com",
-      "model": "claude-sonnet-4-20250514",
+      "model": "claude-opus-5-6",
       "api_key_env": "ANTHROPIC_API_KEY"
     },
     "custom-openai": {

@@ -697,14 +697,14 @@ Result<AppConfig> OverlayFS::load_config() const {
     {
         ProviderConfig p;
         p.base_url = "https://api.anthropic.com";
-        p.model = "claude-sonnet-4-20250514";
+        p.model = "claude-opus-5-6";
         p.api_key_env = "ANTHROPIC_API_KEY";
         cfg.providers["anthropic"] = std::move(p);
     }
     {
         ProviderConfig p;
         p.base_url = "https://api.openai.com";
-        p.model = "gpt-4.1-mini";
+        p.model = "gpt-6.2-sol";
         p.api_key_env = "OPENAI_API_KEY";
         cfg.providers["openai"] = std::move(p);
     }
