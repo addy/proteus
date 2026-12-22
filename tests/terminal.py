@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import contextlib
 import os
 import select
 import re
@@ -58,6 +59,11 @@ class Screen:
         self.changed: set[str] = set()
         self.keyboards = 0
         self.clipboard: str | None = None  # what the program has asked the terminal to copy (OSC 52)
+        # How the program has told the user something, and its statuses (OSC 7501)
+        self.bells = 0
+        self.notifications: list[str] = []  # OSC 9
+        self.statuses: list[str] = []
+        self.answers = ""  # to questions of the program, such as which modes the terminal knows
 
     def text(self) -> str:
         return "\n".join("".join(line).rstrip() for line in self.lines)
@@ -83,14 +89,24 @@ class Screen:
                 self._control(sequence["private"] + sequence["extra"], sequence["numbers"], sequence["letter"])
             elif sequence["command"]:
                 self._command(sequence["command"])
-            elif sequence.group().startswith("\x1b]52;c;"):
-                self.clipboard = base64.b64decode(sequence.group()[7:].rstrip("\x07\x1b\\")).decode()
+            elif sequence.group().startswith("\x1b]"):
+                self._message(*sequence.group()[2:].rstrip("\x07\x1b\\").partition(";")[::2])
 
     def _empty_lines(self) -> list[list[str]]:
         return [[" "] * self.columns for _ in range(self.rows)]
 
+    def _message(self, number: str, text: str) -> None:
+        if number == "52":
+            self.clipboard = base64.b64decode(text.removeprefix("c;")).decode()
+        elif number == "9":
+            self.notifications.append(text)
+        elif number == "7501" and text.startswith("state="):
+            self.statuses.append(text.split(":")[0].removeprefix("state="))
+
     def _put(self, character: str) -> None:
-        if character == "\r":
+        if character == "\a":
+            self.bells += 1
+        elif character == "\r":
             self.column = 0
         elif character == "\n":
             self._line_feed()
@@ -158,6 +174,8 @@ class Screen:
             if kind == "?" and letter in "hl":
                 for mode in numbers.split(";"):
                     self._set_mode(mode, letter == "h")
+            elif kind == "?$" and letter == "p":  # is this mode on?
+                self.answers += f"\x1b[?{numbers};{1 if numbers in self.changed else 2}$y"
             elif kind in "<>" and letter == "u":  # each ">" adds settings to a stack, and "<" takes them off again
                 self.keyboards = self.keyboards + 1 if kind == ">" else max(0, self.keyboards - int(numbers or 1))
                 self._mark_changed("keyboard", self.keyboards > 0)
@@ -165,7 +183,9 @@ class Screen:
         values = [int(number or 0) for number in re.split("[;:]", numbers)]
         count = max(1, values[0])  # most sequences take 0 for 1
         line, column = self.lines[self.row], min(self.column, self.columns - 1)
-        if letter in "Hf":
+        if letter == "c":  # what are you?
+            self.answers += "\x1b[?62c"
+        elif letter in "Hf":
             self._move(count - 1, values[1] - 1 if len(values) > 1 else 0)
         elif letter in "AB":
             self._move(self.row + (count if letter == "B" else -count), column)
@@ -470,8 +490,9 @@ class Terminal:
     """The program and its terminal. The program ends with the `with` block, if it still runs then."""
 
     def __init__(self, command: list[str], folder: str, env: dict[str, str], columns: int = 100, rows: int = 30,
-                 timeout: float = 60, **options):
+                 timeout: float = 60, answers: bool = os.name != "nt", **options):
         self.timeout = timeout  # seconds, for everything it waits for
+        self.answers = answers  # questions of the program; on Windows, the console does that
         self.screen = Screen(columns, rows)
         self.program = (WindowsProgram if os.name == "nt" else UnixProgram)(command, folder, env, columns, rows, **options)
         self.lock = threading.Lock()
@@ -492,10 +513,19 @@ class Terminal:
         while data := self.program.read():
             with self.lock:
                 self.screen.write(decoder.decode(data))
+                answers, self.screen.answers = self.screen.answers, ""
+            if answers and self.answers:
+                with contextlib.suppress(OSError):  # it may have ended by now
+                    self.program.write(answers.encode())
 
     def press(self, keys: str) -> None:
         """Presses keys: "\\r" is Enter, "\\x1b" is Esc and "\\x03" is Ctrl+C."""
         self.program.write(keys.encode())
+
+    def focus(self, here: bool) -> None:
+        """Reports that the terminal has got the focus or lost it, as terminals do while a program wants to know."""
+        if "1004" in self.changed_modes():
+            self.press("\x1b[I" if here else "\x1b[O")
 
     def text(self) -> str:
         """What is on the screen now, one line per row."""

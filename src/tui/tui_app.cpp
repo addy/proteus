@@ -355,6 +355,9 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
             push_ui_event(std::move(ev));
         });
     }
+    if (ctx_.overlay) {
+        if (const auto cfg = ctx_.overlay->load_config(); cfg.ok()) notifications_ = cfg.value->notifications;
+    }
     sync_from_session();
     check_key();
 }
@@ -699,6 +702,9 @@ int TuiApp::run() {
     term_.probe_capabilities(80);
     {
         const auto& caps = term_.capabilities();
+        notify_by_ = notify_by(terminal_names(), caps.follows_status);
+        attention_.user_was_there(now_ms());
+        if (caps.reports_focus) attention_.expect_focus_reports();
         kitty_cell_px_w_ = caps.cell_px_w;
         kitty_cell_px_h_ = caps.cell_px_h;
         kitty_logo_enabled_ = false;
@@ -834,6 +840,7 @@ int TuiApp::run() {
             drain_ui_events();
             dirty_frame_ = true;
         }
+        tell_about_question();
 
         if (!initial_prompt_.empty() && initial_prompt_waiting_mcp_ && !busy_.load() && modal_kind_ != ModalKind::SessionSwitcher) {
             bool any_connecting = false;
@@ -1017,7 +1024,7 @@ void TuiApp::show_open_permission_question() {
     shown_permission_ = open;
     if (!open) return close_permission_dock();
     open_permission_question(open->request);
-    if (term_.active()) term_.set_program_status("blocked", "permission");
+    question_opens("permission");
 }
 
 void TuiApp::show_open_form() {
@@ -1030,7 +1037,7 @@ void TuiApp::show_open_form() {
     if (!open) return resolve_elicitation("cancel");
     open_elicitation_preview(open->request);
     form_opened_ = opens_now();
-    if (term_.active()) term_.set_program_status("blocked", "question");
+    question_opens("question");
 }
 
 // Unless we are leaving or the user has stopped something, only the question of an MCP server ends without an answer.
@@ -1052,9 +1059,7 @@ void TuiApp::close_permission_dock() {
     perm_deny_feedback_.clear();
     perm_opened_ = {};
     perm_full_view_ = false;
-    if (term_.active()) {
-        term_.set_program_status(busy_.load() ? "working" : "idle");
-    }
+    question_closes();
     show_open_form();  // one may have waited for this
 }
 
@@ -1067,9 +1072,47 @@ void TuiApp::resolve_elicitation(const std::string& action) {
         last_typed_ms_ = 0;
     }
     if (modal_kind_ == ModalKind::Elicitation) modal_kind_ = ModalKind::None;
-    if (term_.active()) {
-        term_.set_program_status(busy_.load() ? "working" : "idle");
-    }
+    question_closes();
+}
+
+void TuiApp::report_status(std::string_view state, std::string_view kind) {
+    last_status_ = state;
+    if (term_.active()) term_.set_program_status(state, kind);
+}
+
+void TuiApp::begin_work() {
+    attention_.work_begins(now_ms());
+    report_status("working");
+}
+
+void TuiApp::end_work(bool stopped, bool failed) {
+    if (busy_.load()) return;
+    const bool tell = attention_.work_ends(now_ms()) && !stopped;
+    // Terminals that follow the status tell the user about "done". So it obeys the same rule as a notification.
+    report_status(failed && !stopped ? "error" : tell ? "done" : "idle");
+    if (tell) tell_user(failed ? "Proteus has stopped with an error" : "Proteus has finished");
+}
+
+void TuiApp::question_opens(std::string_view kind) {
+    attention_.question_opens();
+    report_status("blocked", kind);
+}
+
+void TuiApp::question_closes() {
+    attention_.question_closes();
+    report_status(busy_.load() ? "working" : "idle");
+}
+
+void TuiApp::tell_about_question() {
+    if (attention_.question_is_due(now_ms())) tell_user("Proteus needs your answer");
+}
+
+void TuiApp::tell_user(std::string what) {
+    if (!notifications_) return;
+    const std::string folder = ctx_.agent ? basename_of(ctx_.agent->config().workspace_dir) : "";
+    if (!folder.empty()) what += " · " + folder;
+    if (term_.active()) term_.write_all(notification(notify_by_, what));
+    last_notification_ = std::move(what);
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,20 +1165,21 @@ bool TuiApp::restore_queued_prompts() {
 }
 
 // Messages that came during a compaction or a verification start a turn, unless the user has stopped that.
-void TuiApp::go_on_after_job() {
-    const bool stopped = cancel_requested_.load() && !steer_requested_;
-    forget_stop();
-    if (stopped) (void)restore_queued_prompts();
+bool TuiApp::go_on_after_job() {
+    const bool stopped = forget_stop();
+    if (stopped && !steer_requested_) (void)restore_queued_prompts();
     else launch_next_queued_turn();
     steer_requested_ = false;
+    return stopped;
 }
 
 // Esc was for the turn, compaction, command or check that has now ended, and for nothing that comes later.
-void TuiApp::forget_stop() {
-    if (!cancel_requested_.exchange(false)) return;
+bool TuiApp::forget_stop() {
+    if (!cancel_requested_.exchange(false)) return false;
     // A server may notice only now that nobody waits for these any more.
     if (shown_permission_) shown_permission_->stopped = true;
     if (shown_form_) shown_form_->stopped = true;
+    return true;
 }
 
 bool TuiApp::esc_was_for_waiting() {
@@ -1184,7 +1228,7 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             steps_finished_ms_ = 0;
         }
     }
-    if (term_.active()) term_.set_program_status("working");
+    begin_work();
 
     add_user_item(prompt, tui_image_labels(images), std::move(user_badge));
     TranscriptItem asst;
@@ -1300,7 +1344,7 @@ void TuiApp::start_compact_worker(std::string focus) {
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Compacting session…";
-    if (term_.active()) term_.set_program_status("working");
+    begin_work();
 
     worker_ = std::thread([this, f = std::move(focus)]() {
         const auto res = ctx_.agent->compact(f, [this]() { return cancel_requested_.load(); });
@@ -1325,7 +1369,7 @@ void TuiApp::start_command_worker(std::string command) {
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Running your command…";
-    if (term_.active()) term_.set_program_status("working");
+    begin_work();
     add_user_item("!" + command);
     items_.push_back(tui_command_row());
     items_.back().running = true;
@@ -1352,7 +1396,7 @@ void TuiApp::start_verify_worker(std::string script_override) {
     cancel_requested_.store(false);
     busy_.store(true);
     transient_status_ = "Running verification pipeline…";
-    if (term_.active()) term_.set_program_status("working");
+    begin_work();
 
     worker_ = std::thread([this, script_override = std::move(script_override)]() {
         AgentCallbacks cbs;
@@ -1717,15 +1761,15 @@ void TuiApp::drain_ui_events() {
                 total_tokens_out_ += ev.tokens_out;
                 total_tokens_cache_read_ += ev.tokens_cache_read;
                 break;
-            case UiEvent::Kind::TurnDone:
+            case UiEvent::Kind::TurnDone: {
                 for (auto& it : items_) it.running = false;
                 total_tokens_in_ += ev.tokens_in;
                 total_tokens_out_ += ev.tokens_out;
                 total_tokens_cache_read_ += ev.tokens_cache_read;
                 busy_.store(false);
                 transient_status_.clear();
-                if (cancel_requested_.load() && !steer_requested_) (void)restore_queued_prompts();
-                forget_stop();
+                const bool stopped = forget_stop();
+                if (stopped && !steer_requested_) (void)restore_queued_prompts();
                 steer_requested_ = false;
                 if (!steps_.empty()) {
                     bool all_done = true;
@@ -1755,18 +1799,17 @@ void TuiApp::drain_ui_events() {
                         ctx_.agent->dry_run_overlay().has_changes()) {
                         open_dry_run_dock();
                     }
-                    if (term_.active()) {
-                        term_.set_program_status("idle");
-                    }
                     maybe_launch_bg_wakeup();
                 }
+                end_work(stopped);
                 break;
-            case UiEvent::Kind::TurnError:
+            }
+            case UiEvent::Kind::TurnError: {
                 for (auto& it : items_) it.running = false;
                 busy_.store(false);
                 transient_status_.clear();
                 active_auto_turn_watcher_id_.clear();
-                forget_stop();
+                const bool stopped = forget_stop();
                 if (steer_requested_ && !waiting_.empty()) {
                     steer_requested_ = false;
                     add_notice("Interrupted for your message.");
@@ -1775,14 +1818,14 @@ void TuiApp::drain_ui_events() {
                     steer_requested_ = false;
                     if (ev.text == "Cancelled by user") {
                         add_notice("Turn cancelled.");
-                        if (term_.active()) term_.set_program_status("idle");
                     } else {
                         add_error("Error: " + ev.text, std::move(ev.details));
-                        if (term_.active()) term_.set_program_status("error");
                     }
                     (void)restore_queued_prompts();
                 }
+                end_work(stopped, /*failed=*/true);
                 break;
+            }
             case UiEvent::Kind::CompactDone: {
                 // The older messages stay on the screen: only the model gets the summary instead.
                 total_tokens_in_ += ev.tokens_in;
@@ -1794,16 +1837,14 @@ void TuiApp::drain_ui_events() {
                 const bool failed = ev.is_error && !cancelled;
                 if (failed) add_error(ev.text, std::move(ev.details));
                 else add_notice(cancelled ? "Compaction cancelled. The conversation stays as it was." : ev.text);
-                if (term_.active()) term_.set_program_status(failed ? "error" : "idle");
-                go_on_after_job();
+                end_work(go_on_after_job(), failed);
                 break;
             }
             case UiEvent::Kind::VerifyDone:
                 busy_.store(false);
                 transient_status_.clear();
                 add_notice(ev.text, ev.is_error);
-                if (term_.active()) term_.set_program_status(ev.is_error ? "error" : "idle");
-                go_on_after_job();
+                end_work(go_on_after_job(), ev.is_error);
                 break;
             case UiEvent::Kind::CommandDone:
                 busy_.store(false);
@@ -1817,8 +1858,7 @@ void TuiApp::drain_ui_events() {
                     it.in_background = ev.tool_result.in_background;
                 }
                 if (std::string notice = ctx_.agent->take_unsaved_notice(); !notice.empty()) add_notice(std::move(notice), true);
-                if (term_.active()) term_.set_program_status("idle");
-                go_on_after_job();
+                end_work(go_on_after_job());
                 break;
             case UiEvent::Kind::RequestPermission:
                 show_open_permission_question();
@@ -3483,6 +3523,11 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         renderer_.invalidate();
         return true;
     }
+    if (ev.kind == InputEvent::Kind::Focus) {
+        attention_.focus_changed(ev.focused);
+        return true;
+    }
+    attention_.user_was_there(now_ms());
 
     if (ev.kind != InputEvent::Kind::Mouse) brief_hint_.clear();
 
@@ -3795,6 +3840,7 @@ void TuiApp::edit_in_editor() {
         (void)handle_event(resize);
     }
     last_typed_ms_ = now_ms();  // the last keys can still be on their way
+    attention_.user_was_there(last_typed_ms_);  // they have just closed the editor
 
     if (!edited.ok()) {
         add_notice(edited.error->message, true);

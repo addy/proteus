@@ -889,6 +889,15 @@ void InputParser::feed(std::string_view bytes, std::vector<InputEvent>& out) {
                     continue;
                 }
 
+                // Focus: CSI I when the terminal gets it, CSI O when it loses it
+                if (params.empty() && (final_ch == 'I' || final_ch == 'O')) {
+                    InputEvent ev;
+                    ev.kind = InputEvent::Kind::Focus;
+                    ev.focused = final_ch == 'I';
+                    out.push_back(std::move(ev));
+                    continue;
+                }
+
                 // Kitty keyboard protocol: CSI key[:shifted[:base]] [; mod[:event_type]] u
                 if (final_ch == 'u') {
                     int cp = 0;
@@ -1217,6 +1226,14 @@ void parse_terminal_probe_response(std::string_view resp, TerminalCapabilities& 
         }
         csi += 4;
     }
+
+    // 4. The mode for focus reports, which is on by now (1) or always is (3): ESC [ ? 1004 ; <state> $ y
+    for (const char* on : {"\x1b[?1004;1$y", "\x1b[?1004;3$y"}) {
+        if (resp.find(on) != std::string_view::npos) caps.reports_focus = true;
+    }
+
+    // 5. OSC 7501 query response: ESC ] 7501 ; ? ...
+    if (resp.find("\x1b]7501;?") != std::string_view::npos) caps.follows_status = true;
 }
 
 std::string kitty_encode_transmit_png(uint32_t image_id, std::string_view png_bytes) {
@@ -1300,10 +1317,10 @@ std::string kitty_encode_delete(uint32_t image_id, uint32_t placement_id, bool f
 
 namespace {
 
-// Enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode. The second one undoes
-// all of it except the alt screen.
-constexpr std::string_view kTermOwnScreen = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u";
-constexpr std::string_view kTermPlainScreen = "\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h";
+// Enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, focus reports, Kitty keyboard mode. The second
+// one undoes all of it except the alt screen.
+constexpr std::string_view kTermOwnScreen = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[>1u";
+constexpr std::string_view kTermPlainScreen = "\x1b[<u\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h";
 
 }  // namespace
 
@@ -1311,15 +1328,24 @@ TerminalSession::~TerminalSession() {
     leave();
 }
 
-std::string terminal_title(std::string_view title) {
-    std::string seq = "\x1b]0;";
-    for (size_t pos = 0; pos < title.size();) {
-        const size_t start = pos;
-        const char32_t c = utf8_next(title, pos);
-        if (c >= 0x20 && (c < 0x7F || c > 0x9F)) seq += to_valid_utf8(std::string(title.substr(start, pos - start)));
+bool in_multiplexer() {
+    for (const char* name : {"TMUX", "STY", "ZELLIJ"}) {
+        if (const char* value = std::getenv(name); value && *value) return true;
     }
-    return seq + '\x07';
+    return false;
 }
+
+std::string message_text(std::string_view text) {
+    std::string clean;
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t start = pos;
+        const char32_t c = utf8_next(text, pos);
+        if (c >= 0x20 && (c < 0x7F || c > 0x9F)) clean += to_valid_utf8(std::string(text.substr(start, pos - start)));
+    }
+    return clean;
+}
+
+std::string terminal_title(std::string_view title) { return "\x1b]0;" + message_text(title) + '\x07'; }
 
 void TerminalSession::set_title(std::string_view title) const { write_all(terminal_title(title)); }
 
@@ -1434,8 +1460,8 @@ void TerminalSession::take_back() {
     write_all("\x1b\\");
     // An editor that was killed has left its own modes on: for the input, for keys, for the mouse, and for the focus.
     write_all("\x1b[>4m\x1b[?1l\x1b>\x1b[?1002l\x1b[?1003l\x1b[?1004l");
-    write_all(kTermOwnScreen);
     discard_input();
+    write_all(kTermOwnScreen);  // after that, some terminals say at once whether they have the focus
 }
 
 void TerminalSession::leave() {
@@ -1486,11 +1512,8 @@ void TerminalSession::probe_capabilities(int timeout_ms) {
     if (!active_) return;
     query_cell_pixels(caps_.cell_px_w, caps_.cell_px_h);
 
-    const char* tmux = std::getenv("TMUX");
-    bool in_tmux = (tmux != nullptr && tmux[0] != '\0');
-
     std::string query;
-    if (!in_tmux) {
+    if (!in_multiplexer()) {
         // Non-destructive 1x1 Kitty graphics query (id=31)
         query += "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
     }
@@ -1499,6 +1522,8 @@ void TerminalSession::probe_capabilities(int timeout_ms) {
     if (caps_.cell_px_w <= 0 || caps_.cell_px_h <= 0) {
         query += "\x1b[16t";
     }
+    // Whether the terminal reports its focus and follows the program status. The console of Windows answers itself, too.
+    if (!nt_console_active_ && !in_multiplexer()) query += "\x1b[?1004$p\x1b]7501;?\x1b\\";
     query += "\x1b[c";
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(10, timeout_ms));

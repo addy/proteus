@@ -144,7 +144,7 @@ void TrustPrompt::render(CellBuffer& buf) {
 }
 
 std::optional<ProjectAnswer> TrustPrompt::handle(const InputEvent& ev, int64_t now_ms) {
-    if (ev.kind == InputEvent::Kind::Resize) return std::nullopt;
+    if (ev.kind == InputEvent::Kind::Resize || ev.kind == InputEvent::Kind::Focus) return std::nullopt;
     if (ev.kind == InputEvent::Kind::Mouse) {
         if (ev.mouse_kind == MouseKind::WheelUp) scroll_ = std::max(0, scroll_ - 3);
         if (ev.mouse_kind == MouseKind::WheelDown) scroll_ += 3;
@@ -192,7 +192,7 @@ ProjectAnswer ask_project_trust(const ProjectQuestion& question, const OverlayFS
     const char* agent = std::getenv("PLEROMA_AGENT");  // such a host keeps its own title
     if (!term.enter(agent && *agent ? "" : "proteus").ok()) return ProjectAnswer::NotAsked;
     term.discard_input();
-    term.set_program_status("blocked", "approval");
+    term.set_program_status("blocked", "permission");
 
     TrustPrompt prompt(question, Theme::load(&overlay), now_ms());
     DiffRenderer renderer;

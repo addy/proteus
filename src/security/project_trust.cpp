@@ -624,6 +624,7 @@ private:
         changed("finish_gate", flag(a.finish_gate), flag(b.finish_gate));
         changed("max_verify_retries", number(a.max_verify_retries), number(b.max_verify_retries));
         changed("verify_fail_closed", flag(a.verify_fail_closed), flag(b.verify_fail_closed));
+        changed("notifications", flag(a.notifications), flag(b.notifications));
         if (a.verify_script_path.empty()) {
             changed("verify_script", a.verify_script_path, b.verify_script_path);
         } else if (a.verify_script_path != b.verify_script_path) {

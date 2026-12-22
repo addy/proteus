@@ -146,6 +146,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
   "verify_script": "",
   "max_verify_retries": 2,
   "verify_fail_closed": false,
+  "notifications": true,
   "providers": {
     "anthropic": {
       "base_url": "https://api.anthropic.com",
@@ -184,6 +185,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `verify_script` | `""` | Explicit `verify.ts`/`verify.js` path (empty = overlay discovery) |
 | `max_verify_retries` | `2` | Maximum verification pipeline retries (clamped `0`–`5`) |
 | `verify_fail_closed` | `false` | Treat `verify.ts` runtime exceptions/timeouts as failure |
+| `notifications` | `true` | Let the terminal [tell you](CLI_AND_TUI.md#interactive-tui) when Proteus needs an answer or has finished long work while you look elsewhere |
 
 Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, `context_window`, and `max_tokens`. They win over the top-level fields. A provider can have any name; `--provider`, `default_provider`, `/provider` and `proteus models` take it as it is written here, in upper or lower case. If the name is another one for a built-in provider, such as `claude` for `anthropic` or `google` for `gemini`, the entry uses that provider's API. Without a `base_url` of its own, it also starts from that provider's settings.
 

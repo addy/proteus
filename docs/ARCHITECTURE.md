@@ -145,6 +145,7 @@ proteus/
 │       ├── clipboard.cpp/hpp   # Puts text into the clipboard
 │       ├── terminal_guard.cpp/hpp # Gives the terminal back when a signal or a crash ends Proteus
 │       ├── transcript.cpp/hpp  # Which lines are in view, what a tool row shows, the full view of a row
+│       ├── attention.cpp/hpp   # When and how the user is told that Proteus needs an answer or has finished
 │       ├── trust_prompt.cpp/hpp # The question whether to trust a project
 │       ├── session_list.cpp/hpp # The list of saved sessions, with its filter
 │       ├── key_help_view.cpp/hpp # The steps to a key on the welcome screen

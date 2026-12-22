@@ -556,6 +556,58 @@ def copying(box):
 
 
 @check
+def notifications(box):
+    """Proteus tells the user that it needs an answer, in a way that the terminal knows. Not while they look at it."""
+
+    class Model(MockModel):
+        def answer(self, messages):
+            if messages[-1]["role"] == "tool":
+                return {"content": f"Answer {sum(m['role'] == 'user' for m in messages)}."}
+            return call_tool("write", path="made.txt", content="plum")
+
+    def start(terminal_name: str, **options) -> Terminal:
+        box.write("settings/proteus/config.json", json.dumps({"notifications": options.pop("setting", True)}).encode())
+        env = box.environment() | {"TERM_PROGRAM": terminal_name}
+        env["APPDATA"] = env["XDG_CONFIG_HOME"] = box.path("settings")
+        return Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, env, timeout=TIMEOUT, **options)
+
+    def question(terminal: Terminal, looks: bool | None = None) -> tuple[int, list[str]]:
+        """Lets the model ask for a file. Returns what the terminal was told by then: the bells and the messages."""
+        terminal.wait_for("Ask Proteus")
+        if looks is not None:
+            terminal.focus(looks)
+        terminal.press("Go.\r")
+        terminal.wait_for("Enter confirms")
+        return terminal.screen.bells, terminal.screen.notifications
+
+    def confirm(terminal: Terminal, number: int) -> None:
+        terminal.press("\r")
+        terminal.wait_for(f"Answer {number}.")
+        terminal.wait_for("Ask Proteus")
+
+    message = f"Proteus needs your answer · {os.path.basename(box.workspace)}"
+    with start("WezTerm") as terminal:
+        told = question(terminal, looks=True)
+        assert told == (0, []), told
+        confirm(terminal, 1)
+        told = question(terminal, looks=False)
+        assert told == (0, [message]), told
+        confirm(terminal, 2)
+        assert terminal.screen.statuses == ["idle"] + ["working", "blocked", "working", "idle"] * 2, terminal.screen.statuses
+        assert terminal.screen.notifications == [message], terminal.screen.notifications  # none for a short turn
+    # This one doesn't report its focus, so the bell rings when nobody has pressed a key for a while.
+    with start("", answers=False) as terminal:
+        told = question(terminal)
+        assert told == (0, []), told
+        terminal.wait_until(lambda: terminal.screen.bells == 1, "the bell")
+    # Rex tells the user itself. The setting stops the others.
+    for name, setting in (("rex", True), ("", False), ("WezTerm", False)):
+        with start(name, setting=setting) as terminal:
+            told = question(terminal, looks=False)
+            assert told == (0, []) and terminal.screen.statuses[-1] == "blocked", (name, told, terminal.screen.statuses)
+
+
+@check
 def running_command(box):
     """The terminal interface shows the last lines of a command while it runs."""
     box.write("slow.py", b"import os, time\nfor i in range(1, 6): print(f'Step {i} of 5', flush=True)\n"
@@ -732,6 +784,7 @@ with open(sys.argv[1], "a", encoding="utf-8") as file:
         terminal.press("a draft")
         terminal.wait_for("a draft")
         before = terminal.modes()
+        assert "1004" in before, before  # the terminal reports its focus
         terminal.press("\x18")  # Ctrl+X
         terminal.wait_for("The prompt is: a draft")
         terminal.press("\x03")

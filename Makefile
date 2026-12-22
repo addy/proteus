@@ -203,6 +203,7 @@ LIB_SRCS    := \
 	src/tui/terminal_guard.cpp \
 	src/tui/clipboard.cpp \
 	src/tui/transcript.cpp \
+	src/tui/attention.cpp \
 	src/tui/markdown.cpp \
 	src/tui/composer.cpp \
 	src/tui/editor.cpp \
