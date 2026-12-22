@@ -2,6 +2,7 @@
 #include "support.hpp"
 
 #include "core/bg_tracker.hpp"
+#include "core/file_watch.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/win_files.hpp"
@@ -27,6 +28,16 @@ namespace {
 
 bool has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
 
+// Waits until something is true, but no longer than a busy machine could need for it.
+bool soon(const std::function<bool()>& is_true, int64_t max_ms = 20000) {
+    const int64_t end = proteus::unix_now_ms() + max_ms;
+    while (!is_true()) {
+        if (proteus::unix_now_ms() > end) return false;
+        usleep(10000);
+    }
+    return true;
+}
+
 struct Workspace {
     std::string dir;
     proteus::PermissionEngine perms;
@@ -44,13 +55,17 @@ struct Workspace {
     }
 
     std::string path(const std::string& rel) const { return dir + "/" + rel; }
+    // Saves a file in one step, so that no watcher sees a half-written one.
     void put(const std::string& rel, const std::string& content) const {
+        const std::string whole = dir + ".new";
+        write_file_str(whole, content);
+        (void)proteus::ensure_parent_dirs(path(rel));
+        CHECK_CASE(soon([&] { return rename(whole.c_str(), path(rel).c_str()) == 0; }), rel);
+    }
+    // Saves a file at a point in time that nobody chooses by accident. It stays the same file.
+    void put_at(const std::string& rel, const std::string& content, int64_t seconds, long ns) const {
         (void)proteus::ensure_parent_dirs(path(rel));
         write_file_str(path(rel), content);
-    }
-    // Saves a file at a point in time that nobody chooses by accident.
-    void put_at(const std::string& rel, const std::string& content, int64_t seconds, long ns) const {
-        put(rel, content);
         const struct timespec times[2] = {{seconds, ns}, {seconds, ns}};
         if (utimensat(AT_FDCWD, path(rel).c_str(), times, 0) != 0) std::perror("utimensat");
     }
@@ -95,13 +110,108 @@ struct Workspace {
     }
 };
 
+// --- File watchers ---
+
+TEST(a_file_watcher_leaves_out_what_git_ignores) {
+    Workspace ws("proteus_watch_ignored");
+    ws.put(".git/HEAD", "ref: refs/heads/main\n");
+    ws.put(".gitignore", "out/\n.aws/\n*.log\n");
+    ws.put("src/main.py", "v = 1\n");
+    for (int i = 0; i < 40; ++i) {
+        ws.put(".venv/lib/p" + std::to_string(i) + ".py", "x");
+        ws.put("out/o" + std::to_string(i) + ".txt", "x");
+    }
+    ws.put("debug.log", "x");
+    ws.put(".aws/config", "x");  // may hold secrets, so the notes don't mention it
+
+    const auto started = ws.run("watch", R"({"kind":"file","target":".","repeat":true,"max_triggers":100,"interval_ms":100})");
+    CHECK_CASE(!started.is_error && has(started.output, "watching 2 files") &&
+                   has(started.output, "2 ignored folders (.venv, out), 1 ignored file"),
+               "says what it watches and what it doesn't: " + started.output);
+    const auto items = ws.tracker.list_snapshots();
+    EXPECT_EQ(items.size(), static_cast<size_t>(1));
+    const std::string id = items[0].id;
+    CHECK_CASE(has(ws.run("bg_inspect", "{\"id\":\"" + id + "\"}").output, "2 ignored folders"), "also when it is inspected");
+
+    ws.put(".venv/lib/p0.py", "changed");
+    ws.put("out/new.txt", "x");
+    ws.put("debug.log", "longer");
+    ws.put("src/main.py", "v = 12345\n");
+    const std::string report = ws.next_report(id);
+    CHECK_CASE(has(report, "(1 path(s))") && has(report, "~ src/main.py"), "reports only the file that git doesn't ignore: " + report);
+
+    // Whoever names an ignored folder or file wants to know about it.
+    for (const char* target : {"out", "debug.log"}) {
+        const auto named = ws.tracker.add_watcher(ws.file_request(target));
+        EXPECT_TRUE(named.ok());
+        const std::string file = std::string(target) == "out" ? "out/o1.txt" : target;
+        ws.put(file, "changed again\n");
+        const std::string change = ws.next_report(*named.value);
+        CHECK_CASE(has(change, "~ "), std::string(target) + ", watched by its name: " + change);
+    }
+}
+
+TEST(a_file_watcher_can_have_a_filter) {
+    Workspace ws("proteus_watch_filter");
+    for (const char* name : {"a.ts", "b.tsx", "c.js", "src/d.ts", "src/deep/e.ts"}) ws.put(name, "x");
+    struct Case { const char* pattern; const char* status; };
+    for (const Case& c : {Case{"", "watching 5 files"}, Case{"*.{ts,tsx}", "watching 4 files"}, Case{"src/*.ts", "watching 1 file"},
+                          Case{"src/**/*.ts", "watching 2 files"}, Case{"!*.ts", "watching 2 files"}, Case{"*.py", "watching 0 files"}}) {
+        const auto id = ws.tracker.add_watcher(ws.file_request(".", c.pattern));
+        EXPECT_TRUE(id.ok());
+        CHECK_CASE(ws.look_up(*id.value).detail == c.status, std::string(c.pattern) + ": " + ws.look_up(*id.value).detail);
+    }
+    const auto id = ws.tracker.add_watcher(ws.file_request("src", "src/*.ts"));
+    EXPECT_TRUE(id.ok());
+    CHECK_CASE(ws.look_up(*id.value).detail == "watching 1 file", "a pattern as seen from the workspace");
+    ws.put("src/new.js", "x");
+    ws.put("src/new.ts", "x");
+    const std::string report = ws.next_report(*id.value);
+    CHECK_CASE(has(report, "+ new.ts") && !has(report, "new.js"), "reports only what fits the pattern: " + report);
+    CHECK_CASE(!ws.tracker.add_watcher(ws.file_request(".", std::string(200, '{') + std::string(200, '}'))).ok(), "a pattern without an end");
+}
+
+TEST(a_file_watcher_sees_each_change) {
+    Workspace ws("proteus_watch_changes");
+    ws.put("a/one.txt", "1");
+    ws.put("a.txt", "1");  // a walk visits it after everything in a/
+    ws.put("b.txt", "1");
+    const auto id = ws.tracker.add_watcher(ws.file_request("."));
+    EXPECT_TRUE(id.ok());
+    auto expect = [&](const std::string& parts, const std::string& what) {
+        const std::string report = ws.next_report(*id.value);
+        CHECK_CASE(report.ends_with(":\n" + parts + "\n"), what + ": " + report);
+    };
+    ws.put("a/two.txt", "2");
+    expect("+ a/two.txt", "a new file");
+    ws.put("a.txt", "22");
+    expect("~ a.txt", "another size");
+    EXPECT_EQ(unlink(ws.path("b.txt").c_str()), 0);
+    expect("- b.txt", "a deleted file");
+    EXPECT_EQ(rename(ws.path("a").c_str(), ws.path("c").c_str()), 0);
+    const std::string moved = ws.next_report(*id.value);
+    CHECK_CASE(moved.ends_with(":\n+ c/one.txt\n+ c/two.txt\n- a/one.txt\n- a/two.txt\n"), "a renamed folder: " + moved);
+
+    // Something that doesn't exist yet
+    const auto later = ws.tracker.add_watcher(ws.file_request("later/x.txt"));
+    EXPECT_TRUE(later.ok());
+    CHECK_CASE(ws.look_up(*later.value).detail == "waiting for it to be created", ws.look_up(*later.value).detail);
+    ws.put("later/x.txt", "x");
+    CHECK_CASE(has(ws.next_report(*later.value), "+ "), "a file that is created later");
+}
+
 TEST(two_saves_within_a_second_are_two_changes) {
     Workspace ws("proteus_saves");
     ws.put_at("a.txt", "one\n", 1700000000, 100000000);
+    const auto id = ws.tracker.add_watcher(ws.file_request("a.txt"));
+    const auto folder = ws.tracker.add_watcher(ws.file_request("."));
+    EXPECT_TRUE(id.ok() && folder.ok());
     auto read = [&] { return ws.run("read", R"({"path":"a.txt"})").output; };
     CHECK_CASE(has(read(), "1: one"), "the first look");
 
     ws.put_at("a.txt", "two\n", 1700000000, 200000000);
+    CHECK_CASE(has(ws.next_report(*id.value), "~ "), "the watcher of the file sees the second save");
+    CHECK_CASE(has(ws.next_report(*folder.value), "~ a.txt"), "the watcher of the folder sees it, too");
     const std::string second = read();
     CHECK_CASE(has(second, "1: two"), "read shows the new content: " + second);
     CHECK_CASE(has(read(), "unchanged"), "read says so if nothing has changed");
@@ -111,6 +221,123 @@ TEST(two_saves_within_a_second_are_two_changes) {
     ws.put_at("a.txt", "six\n", 1700000000, 200000000);
     const std::string third = read();
     CHECK_CASE(has(third, "1: six"), "read compares the content as well: " + third);
+}
+
+TEST(a_file_watcher_says_when_there_are_more_files) {
+    Workspace ws("proteus_watch_more");
+    for (const char* name : {"b", "c", "d", "e"}) ws.put(std::string(name) + ".txt", "x");
+    auto request = ws.file_request(".");
+    request.file_limits.max_files = 4;
+    const auto all = ws.tracker.add_watcher(request);
+    request.file_limits.max_files = 3;
+    const auto some = ws.tracker.add_watcher(request);
+    EXPECT_TRUE(all.ok() && some.ok());
+    CHECK_CASE(ws.look_up(*all.value).detail == "watching 4 files" && ws.look_up(*all.value).notes.empty(), "exactly as many as it can watch");
+    const auto snap = ws.look_up(*some.value);
+    CHECK_CASE(snap.detail == "watching 3 files, and there are more", snap.detail);
+    CHECK_CASE(has(snap.notes, "up to d.txt") && has(snap.notes, "Name a smaller folder"), "tells which ones: " + snap.notes);
+
+    // One more at the start moves the last one out of sight. That one hasn't been deleted.
+    ws.put("a.txt", "x");
+    const std::string report = ws.next_report(*some.value);
+    CHECK_CASE(has(report, ":\n+ a.txt\n"), "reports only the new file: " + report);
+    EXPECT_EQ(unlink(ws.path("a.txt").c_str()), 0);
+    const std::string back = ws.next_report(*some.value);
+    CHECK_CASE(has(back, ":\n- a.txt\n"), "the one that is in sight again isn't new: " + back);
+    const std::string full = ws.next_report(*all.value);
+    CHECK_CASE(has(full, "+ a.txt") || has(full, "- a.txt"), "the other watcher: " + full);
+}
+
+TEST(a_look_that_runs_out_of_time_loses_nothing) {
+    Workspace ws("proteus_watch_time");
+    for (const char* name : {"a.txt", "b.txt"}) ws.put(name, "x");
+    const proteus::FileWatch watch(ws.dir, "", ws.dir);
+    const proteus::FileWatch slow(ws.dir, "", ws.dir, {.max_files = 50000, .max_ms = 0});
+    const auto never = [] { return false; };
+    proteus::WatchedFiles files = watch.look(never);
+    ws.put("b.txt", "changed");
+    ws.put("c.txt", "new");
+    EXPECT_EQ(unlink(ws.path("a.txt").c_str()), 0);
+    CHECK_CASE(files.update(slow.look(never)).count() == 0, "a look without a result reports nothing");
+    CHECK_CASE(files.status() == "watching 2 files", "it still knows the files: " + files.status());
+    const proteus::FileChanges changes = files.update(watch.look(never));
+    CHECK_CASE(changes.modified == std::vector<std::string>{"b.txt"} && changes.created == std::vector<std::string>{"c.txt"} &&
+                   changes.deleted == std::vector<std::string>{"a.txt"},
+               "the next one reports everything");
+
+    proteus::WatchedFiles first = slow.look(never);
+    CHECK_CASE(has(first.status(), "there are more") && has(first.notes(), "can look at"), first.status() + ": " + first.notes());
+    CHECK_CASE(first.update(watch.look(never)).count() == 0, "what the first look didn't reach isn't new");
+    CHECK_CASE(watch.look([] { return true; }).cancelled(), "can be interrupted");
+    auto request = ws.file_request(".");
+    request.should_cancel = [] { return true; };
+    CHECK_CASE(!ws.tracker.add_watcher(request).ok(), "a watcher that is interrupted before it knows its files");
+}
+
+TEST(a_file_watcher_doesnt_follow_links_to_folders) {
+    Workspace ws("proteus_watch_links");
+    ws.put("loop/a/b/z.txt", "1");
+    ws.put("other/file.txt", "1");
+    EXPECT_TRUE(ws.link_folder("loop/a/up", "loop"));
+    EXPECT_TRUE(ws.link_folder("loop/a/b/top", "loop"));
+    EXPECT_TRUE(ws.link_folder("loop/other", "other"));
+    const auto id = ws.tracker.add_watcher(ws.file_request("loop"));
+    EXPECT_TRUE(id.ok());
+    const auto snap = ws.look_up(*id.value);
+    CHECK_CASE(snap.detail == "watching 1 file" && has(snap.notes, "3 symbolic links"), snap.detail + ": " + snap.notes);
+
+    if (!make_symlink("../other/file.txt", ws.path("loop/file.txt"))) return;
+    CHECK_CASE(has(ws.next_report(*id.value), "+ file.txt"), "a link to a file is watched");
+    ws.put("other/file.txt", "changed");
+    CHECK_CASE(has(ws.next_report(*id.value), "~ file.txt"), "and noticed when the file changes");
+}
+
+TEST(a_file_watcher_rests_longer_than_it_looks) {
+    Workspace ws("proteus_watch_rest");
+    ws.put("a.txt", "1");
+    std::atomic<int> looks{0};
+    std::atomic<int64_t> last_ms{0};
+    std::atomic<int64_t> shortest_rest_ms{1000000};
+    ws.tracker.set_after_look([&] {
+        const int64_t start = proteus::unix_now_ms();
+        if (looks > 0) shortest_rest_ms = std::min<int64_t>(shortest_rest_ms, start - last_ms);
+        usleep(30000);  // as if there were many files
+        last_ms = proteus::unix_now_ms();
+        ++looks;
+    });
+    EXPECT_TRUE(ws.tracker.add_watcher(ws.file_request(".")).ok());
+    EXPECT_TRUE(soon([&] { return looks >= 3; }));
+    ws.tracker.shutdown();
+    CHECK_CASE(shortest_rest_ms >= 600, "20 times 30 ms: " + std::to_string(shortest_rest_ms));
+}
+
+TEST(a_file_watcher_forgets_a_look_that_proteus_overtook) {
+    Workspace ws("proteus_watch_order");
+    ws.put("a.txt", "1");
+    const auto id = ws.tracker.add_watcher(ws.file_request("."));
+    EXPECT_TRUE(id.ok());
+    // Between a look and its evaluation, Proteus changes the file and notes that as known.
+    std::atomic<int> looks{0};
+    ws.tracker.set_after_look([&] {
+        if (looks++ > 0) return;
+        ws.put("a.txt", "written by Proteus");
+        (void)ws.tracker.rebaseline_file_watcher(*id.value);
+    });
+    EXPECT_TRUE(soon([&] { return looks >= 4; }));
+    CHECK_CASE(ws.look_up(*id.value).trigger_count == 0, "its own change isn't reported: " + ws.next_report(*id.value, 100));
+
+    // The same with a turn, during which the watcher pauses.
+    looks = 0;
+    ws.tracker.set_after_look([&] {
+        if (looks++ > 0) return;
+        (void)ws.tracker.set_watcher_paused(*id.value, true);
+        ws.put("a.txt", "written by Proteus in a turn");
+        (void)ws.tracker.rebaseline_file_watcher(*id.value);
+    });
+    EXPECT_TRUE(soon([&] { return looks >= 4; }));
+    CHECK_CASE(ws.look_up(*id.value).trigger_count == 0, "nor the one of a turn: " + ws.next_report(*id.value, 100));
+    ws.put("a.txt", "written by somebody else");
+    CHECK_CASE(has(ws.next_report(*id.value), "~ a.txt"), "but the next one of somebody else");
 }
 
 // --- Windows ---

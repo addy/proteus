@@ -54,4 +54,23 @@ private:
 // both the same form. It is for the pattern as well as for the paths.
 std::string fold_case(std::string_view text);
 
+// Turns an absolute pattern into one for paths below `folder`, if it leads there.
+std::string pattern_below(const std::string& folder, std::string pattern);
+
+// Which files a search or a watcher is about: a pattern for file names or, with a slash, for paths. With
+// a ! in front it stands for all other files. An empty one stands for all files.
+class FileFilter {
+public:
+    FileFilter(std::string pattern, const std::string& workspace);
+
+    bool valid() const { return pattern_.valid(); }
+    // `rel` is a path below the folder that is looked at, and `shown` the same file as seen from the workspace.
+    bool fits(const std::string& rel, const std::string& shown) const;
+
+private:
+    bool active_;
+    bool others_;
+    GlobPattern pattern_{"", GlobStyle::Search};
+};
+
 }  // namespace proteus

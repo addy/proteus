@@ -121,8 +121,8 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 
 | Flag | Default | Description |
 |---|---|---|
-| `--file <path>` | none | Watch a file or directory for changes |
-| `--glob <pattern>` | none | Optional glob filter for `--file` (e.g. `**/*.cpp`) |
+| `--file <path>` | none | Watch a file or directory for changes. What [isn't watched](TOOLS_AND_SAFETY.md#background-work--reactive-watchers), such as what git ignores, is listed on stderr |
+| `--glob <pattern>` | none | Optional filter for `--file` (e.g. `*.{ts,tsx}` or `src/**/*.cpp`; a `!` in front leaves those files out) |
 | `--cmd <command>` | none | Spawn a command and watch its output or exit |
 | `--output <pattern>` | none | Regex/substring pattern for `--cmd` output (alias `--pattern`) |
 | `--literal` / `--ignore-case` | `false` | Match `--output` literally or case-insensitively |

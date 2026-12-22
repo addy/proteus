@@ -1408,13 +1408,14 @@ TEST(a_server_searches_as_if_there_were_no_files_with_secrets) {
     FileWorkspace without("proteus_without_secrets");
     for (FileWorkspace* ws : {&with, &without}) {
         ws->rt.exclude_sensitive_files = true;
-        ws->put(".gitignore", ".env.local\n.aws/\n");
+        ws->put(".gitignore", ".env.local\n.aws/\n*.log\n");
         ws->put("app/main.txt", "needle\n");
+        ws->put("debug.log", "needle\n");  // an answer may mention this one, with a hint how to search it
     }
     for (const char* file : {".env", ".env.local", "app/.env", "app/.aws/config", "app/.docker/config.json", "app/tls/server.key"}) {
         with.put(file, "needle\n");
     }
-    for (const char* pattern : {"*", "**", ".env", "**/.env", ".env.local", "config*", "app/.docker", "app/tls", "*.key"}) {
+    for (const char* pattern : {"*", "**", ".env", "**/.env", ".env.local", "config*", "app/.docker", "app/tls", "*.key", "*.log"}) {
         const std::string listed = with.run("glob", {{"pattern", pattern}}).output;
         CHECK_CASE(listed == without.run("glob", {{"pattern", pattern}}).output, std::string("glob ") + pattern + ": " + listed);
         const std::string found = with.run("grep", {{"pattern", "needle"}, {"glob", pattern}}).output;

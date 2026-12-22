@@ -148,6 +148,7 @@ LIB_SRCS    := \
 	src/core/git_files.cpp \
 	src/core/win_files.cpp \
 	src/core/file_walk.cpp \
+	src/core/file_watch.cpp \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \
 	src/net/proxy.cpp \

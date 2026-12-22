@@ -2627,8 +2627,12 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         if (!wid.ok()) {
             add_notice("Failed to add /on-change trigger: " + wid.error->message, true);
         } else {
+            const auto snap = tr->get_snapshot(*wid.value);
+            const std::string status = snap.ok() ? ": " + snap.value->detail : "";
+            const std::string notes = snap.ok() && !snap.value->notes.empty() ? "\n" + snap.value->notes : "";
             add_notice("Bound /on-change trigger " + *wid.value + " on " + path +
-                       (glob_pat.empty() ? "" : (" (" + glob_pat + ")")) + " [AUTO 0/5].");
+                       (glob_pat.empty() ? "" : (" (" + glob_pat + ")")) + " [AUTO 0/5]" +
+                       sanitize_terminal_preview(status + "." + notes));
         }
         return;
     }

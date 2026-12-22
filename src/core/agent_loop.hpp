@@ -381,6 +381,7 @@ struct WatchLoopOptions {
     bool use_sandbox = false;
     int max_auto_turns = 5;
     std::function<bool()> should_cancel;
+    std::function<void(const BgItemSnapshot&)> on_started;  // the watcher is there
     std::function<void(const BgEvent&)> on_trigger_start;
     std::function<void(const BgEvent&, const Result<TurnSummary>&)> on_trigger_done;
 };

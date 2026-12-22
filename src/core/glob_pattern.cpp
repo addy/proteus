@@ -1,5 +1,6 @@
 #include "core/glob_pattern.hpp"
 
+#include "core/process_util.hpp"
 #include "core/result.hpp"
 #include "core/utf8.hpp"
 #include "security/path_policy.hpp"
@@ -175,5 +176,27 @@ bool GlobPattern::matches(const Parts& parts, std::string_view path) {
 }
 
 std::string fold_case(std::string_view text) { return paths_ignore_case() ? to_lower(text) : std::string(text); }
+
+std::string pattern_below(const std::string& folder, std::string pattern) {
+    if (process_is_windows_host()) {
+        std::replace(pattern.begin(), pattern.end(), '\\', '/');
+        const bool absolute = pattern.starts_with('/') || pattern.find(":/") == 1;
+        return absolute ? path_below(folder, pattern) : pattern;
+    }
+    return pattern.starts_with(folder + "/") ? pattern.substr(folder.size() + 1) : pattern;
+}
+
+FileFilter::FileFilter(std::string pattern, const std::string& workspace)
+    : active_(!pattern.empty()), others_(pattern.starts_with('!')) {
+    if (others_) pattern.erase(0, 1);
+    pattern_ = GlobPattern(fold_case(pattern_below(workspace, std::move(pattern))), GlobStyle::Search);
+}
+
+bool FileFilter::fits(const std::string& rel, const std::string& shown) const {
+    if (!active_) return true;
+    const std::string path = fold_case(rel);
+    return (pattern_.matches(path.substr(path.rfind('/') + 1)) || pattern_.matches(path) ||
+            pattern_.matches(fold_case(shown))) != others_;
+}
 
 }  // namespace proteus

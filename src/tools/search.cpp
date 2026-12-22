@@ -29,33 +29,12 @@ constexpr size_t kMaxListedFiles = 500;
 constexpr size_t kMaxSearchedBytes = 4 * 1024 * 1024;  // a larger file is searched only if it is named, part by part
 constexpr size_t kMaxShownBytes = 48 * 1024;
 
-std::string number_of(size_t n, std::string_view one, std::string_view many) {
-    return std::to_string(n) + " " + std::string(n == 1 ? one : many);
-}
-
-// Such as "a, b, c, …", with at most `max` names.
-std::string some_names(const std::vector<std::string>& names, size_t max) {
-    std::string out;
-    for (size_t i = 0; i < names.size() && i < max; ++i) out += (i > 0 ? ", " : "") + names[i];
-    return names.size() > max ? out + ", …" : out;
-}
-
 bool is_home_folder(const std::string& folder) {
     for (const char* name : {"HOME", "USERPROFILE"}) {
         const char* home = std::getenv(name);
         if (home && *home && same_path(home, folder)) return true;
     }
     return false;
-}
-
-// Turns an absolute pattern into one for paths below `folder`, if it leads there.
-std::string pattern_below(const std::string& folder, std::string pattern) {
-    if (process_is_windows_host()) {
-        std::replace(pattern.begin(), pattern.end(), '\\', '/');
-        const bool absolute = pattern.starts_with('/') || pattern.find(":/") == 1;
-        return absolute ? path_below(folder, pattern) : pattern;
-    }
-    return pattern.starts_with(folder + "/") ? pattern.substr(folder.size() + 1) : pattern;
 }
 
 // One search: where it looks, and what it leaves out.
@@ -157,6 +136,9 @@ public:
             staged_.erase(path(rel));
             return visit(rel);
         });
+        if (rt_.exclude_sensitive_files) {
+            std::erase_if(walk_.ignored_folders, [](const auto& folder) { return is_sensitive_secret_path(folder.first); });
+        }
         if (walk_.end != FileWalkReport::End::Complete) return;
         for (const std::string& staged : std::exchange(staged_, {})) {
             const std::string rel = staged.substr(base_.size() + 1);
@@ -194,23 +176,10 @@ public:
         if (end == End::OutOfTime) out += "(out of time after " + done + rest;
         if (end == End::Cancelled) out += "(interrupted after " + done + ")\n";
 
-        std::vector<std::string> parts;
+        std::vector<std::string> parts = ignored_in_words(walk_);
         auto add = [&](size_t n, std::string_view one, std::string_view many, const std::vector<std::string>& names = {}) {
             if (n > 0) parts.push_back(number_of(n, one, many) + (names.empty() ? "" : " (" + some_names(names, 3) + ")"));
         };
-        std::vector<std::pair<size_t, std::string>> by_count;
-        size_t folders = 0;
-        for (const auto& [name, count] : walk_.ignored_folders) {
-            if (rt_.exclude_sensitive_files && is_sensitive_secret_path(name)) continue;
-            by_count.emplace_back(count, name);
-            folders += count;
-        }
-        std::stable_sort(by_count.begin(), by_count.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::vector<std::string> names;
-        for (auto& [count, name] : by_count) names.push_back(std::move(name));
-        add(folders, "ignored folder", "ignored folders", names);
-        add(walk_.ignored_files, "ignored file", "ignored files");
         add(too_large.size(), "file over 4 MiB", "files over 4 MiB", too_large);
         add(binary, "binary file", "binary files");
         add(too_hard.size(), "line where the regex ran out of time or memory", "lines where the regex ran out of time or memory", too_hard);
@@ -222,7 +191,7 @@ public:
         if (!parts.empty()) {
             out += "(" + std::string(verb) + ": ";
             for (size_t i = 0; i < parts.size(); ++i) out += (i > 0 ? ", " : "") + parts[i];
-            std::string which = folders > 0 ? "an ignored folder" : "";
+            std::string which = !walk_.ignored_folders.empty() ? "an ignored folder" : "";
             if (!too_large.empty()) which += which.empty() ? "a large file" : " or a large file";
             if (!found && !which.empty()) out += ". Name " + which + " as 'path' to search it";
             out += ")\n";
@@ -257,27 +226,6 @@ private:
     int64_t deadline_ms_ = 0;
     FileWalkReport walk_;
     std::optional<FileWalkReport::End> stopped_;  // why the search ended inside a file
-};
-
-// The 'glob' argument of grep: a pattern for file names or, with a slash, for paths. With a ! in front
-// it stands for all other files.
-class FileFilter {
-public:
-    FileFilter(std::string pattern, const std::string& workspace) : others_(pattern.starts_with('!')) {
-        if (others_) pattern.erase(0, 1);
-        pattern_ = GlobPattern(fold_case(pattern_below(workspace, std::move(pattern))), GlobStyle::Search);
-    }
-
-    bool valid() const { return pattern_.valid(); }
-    bool fits(const std::string& rel, const std::string& shown) const {
-        const std::string path = fold_case(rel);
-        return (pattern_.matches(path.substr(path.rfind('/') + 1)) || pattern_.matches(path) ||
-                pattern_.matches(fold_case(shown))) != others_;
-    }
-
-private:
-    bool others_;
-    GlobPattern pattern_{"", GlobStyle::Search};
 };
 
 size_t count_lines(std::string_view text) {
