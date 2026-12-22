@@ -457,6 +457,7 @@ def sessions_prune(box):
         assert re.search(r"^old +40 d ", terminal.text(), re.M) and not re.search(r"^new ", terminal.text(), re.M), terminal.text()
         terminal.press("y\r")
         terminal.wait_for("The database takes 5.")
+        assert terminal.wait_for_exit() == 0
     files = sorted(name for name in os.listdir(box.workspace) if name != ".git")
     assert files == ["sessions.db", "sessions.db-locks"] and os.path.getsize(db) < before * 0.6, (files, before, os.path.getsize(db))
     with contextlib.closing(sqlite3.connect(db)) as data:

@@ -7,6 +7,7 @@
 #include "core/replay.hpp"
 #include "core/saved_sessions.hpp"
 #include "core/sessions.hpp"
+#include "llm/provider_auth.hpp"
 #include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
 #include "security/path_policy.hpp"
@@ -924,8 +925,10 @@ TEST(a_second_program_leaves_an_open_session_alone) {
     // The list marks it, and stays if it is picked. It opens it once the other program is gone, even if that was killed and
     // something that it started is still running.
     Terminal second(home, "--resume");
-    EXPECT_TRUE(second.wait("Say two"));
-    EXPECT_TRUE(has(line_with(second.screen(), "Say two"), " open ") && !has(line_with(second.screen(), "Say one"), " open "));
+    const auto marked = [](const std::string& now) {
+        return has(line_with(now, "Say two"), " open ") && has(now, "Say one") && !has(line_with(now, "Say one"), " open ");
+    };
+    EXPECT_TRUE(second.wait_for(marked, "the list with its mark"));
     second.type("two");
     EXPECT_TRUE(second.wait("Open in another Proteus"));
     second.type("\r");
@@ -1223,6 +1226,45 @@ TEST(a_new_session_does_not_get_the_model_of_the_one_before) {
 // What a model sends to write a file that has this letter so many times
 std::string write_args(const std::string& path, char letter, size_t size) {
     return R"({"path":")" + path + R"(","content":")" + std::string(size, letter) + R"("})";
+}
+
+TEST(a_check_before_the_first_message_has_a_session) {
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    AgentRig rig("proteus_early_check", server.url());
+    auto agent = rig.agent();
+    for (int i = 0; i < 2; ++i) EXPECT_TRUE(agent->run_verify_pipeline({}, "", 1, 1, {}, "missing.ts").script_error);
+    const std::string db = rig.ws + "/state.db";
+    EXPECT_EQ(sql(db, "SELECT count(*) FROM tool_audit"), std::string("2\n"));
+    EXPECT_EQ(sql(db, "SELECT count(*) FROM tool_audit WHERE session_id NOT IN (SELECT id FROM sessions)"), std::string("0\n"));
+    EXPECT_TRUE(agent->run_turn("Say hello", {}).ok());
+    EXPECT_EQ(sql(db, "SELECT id, title FROM sessions"), agent->session_id() + "|Say hello\n");
+}
+
+// 0.8.0 closed instructions without the session's tag.
+TEST(instructions_that_0_8_0_told_are_not_told_again) {
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    AgentRig rig("proteus_told_before", server.url());
+    rig.cfg.enable_instructions = true;
+    write_file_str(rig.ws + "/AGENTS.md", "Write in rhymes.\n");
+    std::string id;
+    {
+        auto agent = rig.agent();
+        id = agent->session_id();
+        EXPECT_TRUE(agent->run_turn("One?", {}).ok());
+    }
+    // What 0.8.0 wrote down for them: a hash of the same text, with a closing tag that only has the name.
+    const auto saved = *rig.store.load_session_prefix(id).value.value();
+    const std::string tag = saved.state_json.substr(saved.state_json.find("\"tag\":\"") + 7, 8);
+    const size_t begin = saved.system_prompt.find("<proteus-instructions "), end = saved.system_prompt.find("</proteus-instructions ");
+    EXPECT_TRUE(begin != std::string::npos && end != std::string::npos);
+    const std::string told = with(saved.system_prompt.substr(begin, end - begin) + "</proteus-instructions>", "\x01", tag);
+    CHECK_CASE(has(told, "Write in rhymes.") && has(saved.state_json, proteus::sha256_hex(told).substr(0, 16)), saved.state_json + "\n" + told);
+
+    EXPECT_TRUE(rig.agent(id)->run_turn("Two?", {}).ok());
+    CHECK_CASE(!has(server.body(1), "This has changed") && !has(server.body(1), "This is new"), server.body(1));
+    write_file_str(rig.ws + "/AGENTS.md", "Write in prose.\n");
+    EXPECT_TRUE(rig.agent(id)->run_turn("Three?", {}).ok());
+    CHECK_CASE(has(server.body(2), "This has changed. It is now:") && has(server.body(2), "Write in prose."), server.body(2));
 }
 
 TEST(a_write_is_stored_once) {

@@ -1130,6 +1130,14 @@ static constexpr char kStoredTag = '\x01';  // stands for the session tag in a s
 
 static std::string prefix_digest(const std::string& text) { return sha256_hex(text).substr(0, 16); }
 
+// The same for a part of the system prompt. 0.8.0 closed instructions without the session's tag, so the tag at the end
+// doesn't count. Otherwise, a session from there would get all of its instructions once more.
+static std::string section_digest(std::string text, const std::string& session_tag) {
+    const std::string closing = " " + session_tag + ">";
+    if (text.ends_with(closing)) text.replace(text.size() - closing.size(), closing.size(), ">");
+    return prefix_digest(text);
+}
+
 static std::string prefix_tool_text(const ToolSpec& tool) { return tool.description + "\n" + tool.input_schema_json; }
 
 static const ToolSpec* prefix_find_tool(const std::vector<ToolSpec>& tools, std::string_view name) {
@@ -1886,7 +1894,7 @@ void AgentLoop::freeze_prefix() {
     prefix_ = std::move(fresh);
     for (const auto& [name, text] : prompt_sections()) {
         prefix_.system_prompt += (prefix_.system_prompt.empty() ? "" : "\n\n") + text;
-        prefix_.told[name] = prefix_digest(text);
+        prefix_.told[name] = section_digest(text, session_tag_);
     }
     std::erase(prefix_.system_prompt, kStoredTag);
     prefix_.tools = collect_tools();
@@ -2037,7 +2045,7 @@ std::string AgentLoop::tell_changes() {
     for (const auto& [name, text] : prompt_sections()) {
         current.insert(name);
         if (name == kMcpSection && connecting) continue;
-        const std::string digest = prefix_digest(text);
+        const std::string digest = section_digest(text, session_tag_);
         const auto [entry, is_new] = told.try_emplace(name, digest);
         if (!is_new && entry->second == digest) continue;
         entry->second = digest;
@@ -3669,6 +3677,10 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
                                              int max_attempts,
                                              const AgentCallbacks& cbs,
                                              const std::string& script_override) {
+    if (store_ && store_->is_open() && last_msg_id_.empty()) {  // before the first message, there is no session to log it for
+        const SessionRecord own = session_record();
+        (void)store_->create_session(own.workspace_path, own.provider, own.model, own.title, own.parent_session_id, own.id, own.effort);
+    }
     const std::string& effective_script =
         !script_override.empty() ? script_override : cfg_.verify_script_path;
     VpDiscoveredScript disc =
