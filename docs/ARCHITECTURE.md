@@ -142,6 +142,7 @@ proteus/
 │       ├── composer.cpp/hpp    # The prompt being written: what keys do to it, earlier prompts
 │       ├── editor.cpp/hpp      # Opens a prompt in $VISUAL or $EDITOR, which has the terminal meanwhile
 │       ├── question_line.hpp   # Questions of other threads for the user, one at a time
+│       ├── terminal_guard.cpp/hpp # Gives the terminal back when a signal or a crash ends Proteus
 │       ├── trust_prompt.cpp/hpp # The question whether to trust a project
 │       ├── session_list.cpp/hpp # The list of saved sessions, with its filter
 │       ├── key_help_view.cpp/hpp # The steps to a key on the welcome screen

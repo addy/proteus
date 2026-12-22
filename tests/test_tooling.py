@@ -150,6 +150,13 @@ class ScreenOfATerminal(unittest.TestCase):
         self.assertEqual(self.show("shell\x1b[?1049h\x1b[Hprogram"), ["program", "", "", ""])
         self.assertEqual(self.show("shell\x1b[?1049h\x1b[Hprogram\r\n\x1b[?1049l>"), ["shell>", "", "", ""])
 
+    def test_changed_modes(self):
+        screen = Screen(10, 2)
+        screen.write("\x1b[?25l\x1b[?1000;1006h\x1b[?7h\x1b[>1u")
+        self.assertEqual(screen.changed, {"25", "1000", "1006", "keyboard"})
+        screen.write("\x1b[<u\x1b[?1000l\x1b[?25h")
+        self.assertEqual(screen.changed, {"1006"})
+
     def test_messages_and_questions_show_nothing(self):
         self.assertEqual(self.show("a\x1b]0;title\x07b\x1b_Gi=31;AAAA\x1b\\c\x1b[c\x1b[?25ld\x1b(Be"), ["abcde", "", "", ""])
 

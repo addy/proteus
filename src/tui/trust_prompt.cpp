@@ -1,5 +1,8 @@
 #include "tui/trust_prompt.hpp"
 
+#include "core/program.hpp"
+#include "tui/terminal_guard.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -207,6 +210,10 @@ ProjectAnswer ask_project_trust(const ProjectQuestion& question, const OverlayFS
         term.write_all(renderer.render(buf));
         events.clear();
         (void)term.poll_events(250, events);
+        if (const int sig = ending_signal(); sig != 0) {
+            term.leave();
+            end_programs_and_die(sig);
+        }
         for (const auto& ev : events) {
             if (auto answer = prompt.handle(ev, now_ms())) {
                 term.leave();

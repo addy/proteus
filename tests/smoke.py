@@ -425,6 +425,64 @@ def start_without_a_key(box):
 
 
 @check
+def terminal_is_given_back(box):
+    """A signal or a crash ends the terminal interface, and then the terminal is as it was before."""
+    box.write("work.py", b"import time\nfor _ in range(1200):\n    open('log', 'a').write('x')\n    time.sleep(0.05)\n")
+
+    class Model(MockModel):
+        def answer(self, messages):
+            return call_tool("shell", command=run_python("work.py"))
+
+    def crash(terminal: Terminal) -> None:
+        text = "This long text is in the memory of the program."
+        terminal.press(text)
+        terminal.wait_for(text)
+        terminal.program.crash(text)
+        with contextlib.suppress(OSError):  # it may have ended by now
+            terminal.press("!")
+
+    def press_ctrl_break(terminal: Terminal) -> None:
+        terminal.press("\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_")  # how a terminal sends keys that have no text to Windows
+
+    def run_command(terminal: Terminal) -> None:
+        terminal.press("Run work.py.")
+        terminal.wait_for("Run work.py.")
+        terminal.press("\r")
+        terminal.wait_until(lambda: os.path.exists(box.path("log")), "the command")
+
+    def ends(way, exit_code: int, says: str = "Ask Proteus", first=lambda terminal: None) -> None:
+        with Terminal(box.command("--tui", "--yolo", *start_mock_model(Model)), box.workspace, box.environment(),
+                      timeout=TIMEOUT) as terminal:
+            before = terminal.program.settings() if SYSTEM == "linux" else []
+            terminal.wait_for(says)
+            assert terminal.shows_alternate_screen() or SYSTEM == "windows", terminal.text()
+            first(terminal)
+            way(terminal)
+            code = terminal.wait_for_exit()
+            after = terminal.program.settings() if SYSTEM == "linux" else []
+            left = "the other screen" if terminal.shows_alternate_screen() else terminal.changed_modes()
+            assert code == exit_code and not left and after == before, (code, left, before, after, terminal.text())
+
+    ends(crash, 139 if SYSTEM == "windows" else -signal.SIGSEGV)
+    if SYSTEM == "windows":
+        ends(press_ctrl_break, 128 + signal.SIGINT.value + 1)
+        return
+
+    def send(number: signal.Signals):
+        return lambda terminal: terminal.program.process.send_signal(number)
+
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        ends(send(number), 128 + number)
+    ends(send(signal.SIGTERM), 128 + signal.SIGTERM, first=run_command)
+    written = len(box.read("log"))
+    time.sleep(0.5)
+    assert len(box.read("log")) == written, "the command still runs"
+    # So does the question whether to trust a project. Nothing else has started by then, so the signal ends Proteus itself.
+    box.write(".proteus/hooks.json", b'{"hooks": {"SessionStart": [{"command": "echo hi"}]}}')
+    ends(send(signal.SIGTERM), -signal.SIGTERM, says="Continue without it")
+
+
+@check
 def running_command(box):
     """The terminal interface shows the last lines of a command while it runs."""
     box.write("slow.py", b"import os, time\nfor i in range(1, 6): print(f'Step {i} of 5', flush=True)\n"
@@ -717,6 +775,32 @@ except KeyboardInterrupt:
         box.write("finish-work", b"")
         terminal.wait_for("Done: ")
         assert "Done: True." in terminal.text(), terminal.text()
+
+
+@check
+def signal_beside_an_editor(box):
+    """A signal ends Proteus as well while an editor has the prompt. The next start still knows what was typed before."""
+    if SYSTEM == "windows":
+        raise Skip("Windows has no such signals")
+    box.write("editor.py", b"""import time
+print("The prompt is open", flush=True)
+time.sleep(60)
+""")
+    env = box.environment() | {"VISUAL": f'"{sys.executable}" "{box.path("editor.py")}"'}
+    command = box.command("--tui", *start_mock_model())
+    with Terminal(command, box.workspace, env, timeout=TIMEOUT / 2) as terminal:
+        before = terminal.program.settings() if SYSTEM == "linux" else []
+        terminal.wait_for("Ask Proteus")
+        terminal.press("a draft\x18")  # Ctrl+X
+        terminal.wait_for("The prompt is open")
+        terminal.program.process.send_signal(signal.SIGTERM)
+        code = terminal.wait_for_exit()
+        after = terminal.program.settings() if SYSTEM == "linux" else []
+        assert code == 128 + signal.SIGTERM and not terminal.changed_modes() and after == before, (code, terminal.changed_modes())
+    with Terminal(command, box.workspace, env, timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("\x1b[A")  # Up
+        terminal.wait_for("a draft")
 
 
 @check

@@ -200,6 +200,7 @@ LIB_SRCS    := \
 	src/core/piped_input.cpp \
 	src/core/print_output.cpp \
 	src/tui/terminal.cpp \
+	src/tui/terminal_guard.cpp \
 	src/tui/markdown.cpp \
 	src/tui/composer.cpp \
 	src/tui/editor.cpp \

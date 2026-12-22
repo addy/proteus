@@ -124,6 +124,10 @@ Result<StartedProgram> start_program(const ProgramStart& start);
 // async-signal-safe functions.
 void before_signal_ends_us(void (*call)(int sig));
 
+// For signal handlers: stops the programs with a group of their own, which don't get the signals of the terminal, and
+// then ends Proteus with this one.
+void end_programs_and_die(int sig);
+
 // A pipe whose ends other programs don't inherit, unless start_program() is given them.
 bool open_pipe(int fds[2]);
 

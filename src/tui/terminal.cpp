@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "mcp/oauth.hpp"
+#include "tui/terminal_guard.hpp"
 
 extern "C" {
 #include "grapheme.h"
@@ -42,14 +43,18 @@ namespace {
 std::atomic<bool> g_sigwinch_flag{false};
 std::atomic<int> g_wake_write_fd{-1};
 
-void sigwinch_handler(int) {
-    g_sigwinch_flag.store(true, std::memory_order_relaxed);
+void wake_from_signal() {
     int fd = g_wake_write_fd.load(std::memory_order_relaxed);
     if (fd >= 0) {
         char b = 'W';
         ssize_t r = write(fd, &b, 1);
         (void)r;
     }
+}
+
+void sigwinch_handler(int) {
+    g_sigwinch_flag.store(true, std::memory_order_relaxed);
+    wake_from_signal();
 }
 
 uint8_t hex_nibble(char c, bool& ok) {
@@ -1282,16 +1287,30 @@ void TerminalSession::set_title(std::string_view title) const {
     write_all(seq);
 }
 
-void TerminalSession::set_program_status(std::string_view state, std::string_view kind) const {
-    if (state.empty()) return;
+static std::string term_status(std::string_view state, std::string_view kind) {
     std::string seq = "\x1b]7501;state=";
     seq.append(state.data(), state.size());
     if (!kind.empty()) {
         seq += ":kind=";
         seq.append(kind.data(), kind.size());
     }
-    seq += ":app=proteus\x1b\\";
-    write_all(seq);
+    return seq + ":app=proteus\x1b\\";
+}
+
+void TerminalSession::set_program_status(std::string_view state, std::string_view kind) const {
+    if (!state.empty()) write_all(term_status(state, kind));
+}
+
+// Takes back what enter() has written. A signal can come in the middle of a frame or a message, so this ends both first.
+std::string TerminalSession::undo_text() const {
+    std::string seq = "\x1b\\\x1b[?2026l";
+    // Clear Rex OSC 7501 program status and free Kitty graphics before leaving alt screen.
+    seq += term_status("clear", "");
+    if (caps_.kitty_graphics) seq += "\x1b_Ga=d,d=A,q=2\x1b\\";
+    // Then exit alt screen, and restore previous terminal title if we pushed one.
+    seq += kTermPlainScreen;
+    seq += title_pushed_ ? "\x1b[?1049l\x1b]0;\x07\x1b[23;0t" : "\x1b[?1049l";
+    return seq;
 }
 
 Status TerminalSession::enter(std::string_view title) {
@@ -1300,15 +1319,11 @@ Status TerminalSession::enter(std::string_view title) {
         return Status::Err("TUI requires an interactive TTY on stdin and stdout");
     }
 
-    auto* orig = new termios{};
-    if (tcgetattr(STDIN_FILENO, orig) != 0) {
-        delete orig;
-        return Status::Err("tcgetattr failed");
-    }
-    saved_termios_ = orig;
+    // Only push/set terminal title when caller requested one (lets multiplexers like Pleroma/Rex keep theirs).
+    title_pushed_ = !title.empty();
+    if (!guard_terminal(undo_text(), wake_from_signal)) return Status::Err("tcgetattr failed");
     if (!set_own_modes()) {
-        delete orig;
-        saved_termios_ = nullptr;
+        release_terminal();
         return Status::Err("tcsetattr(raw) failed");
     }
 
@@ -1327,8 +1342,6 @@ Status TerminalSession::enter(std::string_view title) {
     sa.sa_flags = 0;
     sigaction(SIGWINCH, &sa, nullptr);
 
-    // Only push/set terminal title when caller requested one (lets multiplexers like Pleroma/Rex keep theirs).
-    title_pushed_ = !title.empty();
     if (title_pushed_) write_all("\x1b[22;0t");
     write_all(kTermOwnScreen);
     if (title_pushed_) set_title(title);
@@ -1336,9 +1349,10 @@ Status TerminalSession::enter(std::string_view title) {
     return Status::Ok();
 }
 
-// Raw input. The modes from before stay in saved_termios_ and saved_nt_*_mode_.
+// Raw input. The terminal has the modes from before now, and the guard knows them.
 bool TerminalSession::set_own_modes() {
-    termios raw = *static_cast<termios*>(saved_termios_);
+    termios raw{};
+    if (tcgetattr(STDIN_FILENO, &raw) != 0) return false;
     raw.c_iflag &= ~static_cast<tcflag_t>(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
     raw.c_oflag &= ~static_cast<tcflag_t>(OPOST);
     raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
@@ -1354,45 +1368,35 @@ bool TerminalSession::set_own_modes() {
     if (IsWindows()) {
         const int64_t hin = GetStdHandle(kNtStdInputHandle);
         const int64_t hout = GetStdHandle(kNtStdOutputHandle);
-        if (!nt_console_active_) {
-            nt_console_active_ = GetConsoleMode(hin, &saved_nt_in_mode_) && GetConsoleMode(hout, &saved_nt_out_mode_);
-        }
+        uint32_t in_mode = 0, out_mode = 0;
+        nt_console_active_ = GetConsoleMode(hin, &in_mode) && GetConsoleMode(hout, &out_mode);
         if (nt_console_active_) {
             SetConsoleMode(hin, kNtEnableVirtualTerminalInput | kNtEnableMouseInput | kNtEnableWindowInput |
                                     kNtEnableExtendedFlags);
-            SetConsoleMode(hout, saved_nt_out_mode_ | kNtEnableVirtualTerminalProcessing);
+            SetConsoleMode(hout, out_mode | kNtEnableVirtualTerminalProcessing);
         }
     }
 #endif
     last_nt_mouse_buttons_ = 0;
     key_text_.reset();
+    if (terminal_is_given_back()) (void)restore_terminal_modes();  // a signal has come in between
     return true;
-}
-
-void TerminalSession::restore_modes() {
-#ifdef __COSMOPOLITAN__
-    if (nt_console_active_) {
-        SetConsoleMode(GetStdHandle(kNtStdInputHandle), saved_nt_in_mode_);
-        SetConsoleMode(GetStdHandle(kNtStdOutputHandle), saved_nt_out_mode_);
-    }
-#endif
-    (void)tcsetattr(STDIN_FILENO, TCSANOW, static_cast<termios*>(saved_termios_));
 }
 
 void TerminalSession::lend(std::string_view text, bool only_screen) {
     if (!active_) return;
     if (caps_.kitty_graphics) write_all("\x1b_Ga=d,d=A,q=2\x1b\\");
     write_all(std::string(kTermPlainScreen) + "\x1b[2J\x1b[H" + std::string(text) + "\r\n");
-    if (!only_screen) restore_modes();
+    if (!only_screen) (void)restore_terminal_modes();
 }
 
 void TerminalSession::take_back() {
-    if (!active_) return;
-    (void)set_own_modes();
+    if (!active_ || terminal_is_given_back()) return;
+    if (!restore_terminal_modes() || !set_own_modes()) return;
     // The output can break off in the middle of a sequence: if an editor is killed, but also because the system throws
     // away what the terminal hasn't read yet when Ctrl+C is a signal. Some sequences hide all that follows, up to this end.
     write_all("\x1b\\");
-    // An editor that was killed has left its own modes on: for keys, for the mouse, and for the focus.
+    // An editor that was killed has left its own modes on: for the input, for keys, for the mouse, and for the focus.
     write_all("\x1b[>4m\x1b[?1l\x1b>\x1b[?1002l\x1b[?1003l\x1b[?1004l");
     write_all(kTermOwnScreen);
     discard_input();
@@ -1402,22 +1406,13 @@ void TerminalSession::leave() {
     if (!active_) return;
     active_ = false;
 
+    release_terminal();
     g_wake_write_fd.store(-1, std::memory_order_relaxed);
     signal(SIGWINCH, SIG_DFL);
-
-    // Clear Rex OSC 7501 program status and free Kitty graphics before leaving alt screen.
-    set_program_status("clear");
-    if (caps_.kitty_graphics) {
-        write_all("\x1b_Ga=d,d=A,q=2\x1b\\");
-    }
-
-    // Then exit alt screen, and restore previous terminal title if we pushed one.
-    write_all(std::string(kTermPlainScreen) + (title_pushed_ ? "\x1b[?1049l\x1b]0;\x07\x1b[23;0t" : "\x1b[?1049l"));
     title_pushed_ = false;
-    restore_modes();
     nt_console_active_ = false;
-    delete static_cast<termios*>(saved_termios_);
-    saved_termios_ = nullptr;
+    key_text_.reset();
+    last_nt_mouse_buttons_ = 0;
 
     for (int i = 0; i < 2; ++i) {
         if (wake_fds_[i] >= 0) {
@@ -1538,6 +1533,7 @@ void TerminalSession::probe_capabilities(int timeout_ms) {
         // preserving any real user keystrokes typed during the probe window.
         parser_.feed(resp, buffered_events_);
     }
+    if (caps_.kitty_graphics) set_terminal_undo(undo_text());
 }
 
 void WindowsKeyText::add(bool down, uint16_t virtual_key, uint16_t utf16, std::string& utf8) {
@@ -1558,7 +1554,7 @@ void WindowsKeyText::add(bool down, uint16_t virtual_key, uint16_t utf16, std::s
 void TerminalSession::write_all(std::string_view data) const {
     const char* p = data.data();
     size_t left = data.size();
-    while (left > 0) {
+    while (left > 0 && !terminal_is_given_back()) {
         ssize_t n = write(STDOUT_FILENO, p, left);
         if (n > 0) {
             p += n;
