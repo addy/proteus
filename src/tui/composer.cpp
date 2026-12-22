@@ -136,16 +136,16 @@ SlashText read_slash_text(std::string_view text, const std::vector<std::string>&
     const size_t start = std::min(text.find_first_not_of(kSpace), text.size());
     const size_t end = std::min(text.find_first_of(kSpace, start), text.size());
     out.word = std::string(text.substr(start, end - start));
-    if (!out.word.starts_with('/')) return out;
+    if (start > 0 || !out.word.starts_with('/')) return out;  // a space in front says that it is meant as text
     if (std::find(commands.begin(), commands.end(), out.word) != commands.end()) {
         out.kind = SlashText::Kind::Command;
         return out;
     }
-    // A space in front says that it is meant as text. A path or a comment can't be a command.
+    // A path or a comment can't be a command.
     const bool name = std::all_of(out.word.begin() + 1, out.word.end(), [](unsigned char c) {
         return std::isalnum(c) || c == '-' || c == '_';
     });
-    if (start > 0 || !name || (out.word.size() > 1 && access(out.word.c_str(), F_OK) == 0)) return out;
+    if (!name || (out.word.size() > 1 && access(out.word.c_str(), F_OK) == 0)) return out;
 
     out.closest = composer_closest_command(out.word, commands);
     const bool alone = text.find_first_not_of(kSpace, end) == std::string_view::npos;
@@ -186,8 +186,9 @@ Composer::Place Composer::cursor_place() const {
 void Composer::insert(std::string_view text) { replace(cursor_, text); }
 
 void Composer::paste(std::string_view text) {
-    std::string clean;
-    clean.reserve(text.size());
+    // Only an exclamation mark that the user types makes a command. A pasted one can begin a picture in Markdown.
+    std::string clean = cursor_ == 0 && text.starts_with('!') ? " " : "";
+    clean.reserve(text.size() + 1);
     for (size_t i = 0; i < text.size(); ++i) {
         if (text[i] == '\r') {
             clean.push_back('\n');
@@ -209,8 +210,9 @@ void Composer::replace(size_t start, std::string_view text) {
 
 void Composer::rewrite(std::string_view text) {
     if (text.empty()) (void)take_command();
+    const bool new_mark = text.starts_with('!') && !shell_command_in(shown_.text);
     cursor_ = shown_.text.size();
-    replace(0, text);
+    replace(0, (new_mark ? " " : "") + std::string(text));
 }
 
 std::vector<ImageAttachment> Composer::take_images() { return std::exchange(shown_.images, {}); }
@@ -350,17 +352,13 @@ void Composer::show(size_t place) {
     goal_column_ = -1;
 }
 
-// A prompt that begins with an exclamation mark was sent with a space in front. It mustn't come back as a command.
-static void composer_keep_as_text(std::string& prompt) {
-    if (prompt.starts_with('!')) prompt.insert(0, " ");
-}
-
 Prompt Composer::take() {
+    std::string text = trim(shown_.text);
+    const bool like_command = text.starts_with('/') || text.starts_with('!');
+    if (like_command && !shown_.text.starts_with(text)) text.insert(0, " ");
+    shown_.text = std::move(text);
     Prompt prompt = shown_;
-    prompt.text = trim(prompt.text);
-    Prompt kept = prompt;
-    if (!shell_command_in(shown_.text)) composer_keep_as_text(kept.text);
-    start_over(std::move(kept));
+    start_over(prompt);
     return prompt;
 }
 
@@ -407,7 +405,6 @@ void Composer::remember(Prompt prompt) {
 }
 
 void Composer::put_back(Prompt prompt) {
-    composer_keep_as_text(prompt.text);
     if (place_ != history_.size()) show(history_.size());
     browsing_ = false;
     goal_column_ = -1;
@@ -499,7 +496,9 @@ std::string WaitingPrompts::preview() const {
     if (prompts_.empty()) return "";
     const Prompt& oldest = prompts_.front();
     std::string line = oldest.images.empty() ? "" : "[" + std::to_string(oldest.images.size()) + " image(s)] ";
-    line += utf8_prefix(oldest.text, 1000);  // wider than any screen
+    std::string_view text = oldest.text;
+    if (text.starts_with(' ')) text.remove_prefix(1);  // it is only for the composer
+    line += utf8_prefix(text, 1000);                   // wider than any screen
     std::replace_if(line.begin(), line.end(), [](char c) { return c == '\n' || c == '\t'; }, ' ');
     return line;
 }
@@ -534,7 +533,8 @@ std::optional<Prompt> WaitingPrompts::join() {
     if (prompts_.empty()) return std::nullopt;
     Prompt all;
     for (Prompt& p : prompts_) {
-        if (!p.text.empty()) all.text += (all.text.empty() ? "" : "\n\n") + p.text;
+        const std::string text = trim(p.text);  // without a space that is only for the composer
+        if (!text.empty()) all.text += (all.text.empty() ? "" : "\n\n") + text;
         all.images.insert(all.images.end(), std::make_move_iterator(p.images.begin()), std::make_move_iterator(p.images.end()));
     }
     prompts_.clear();

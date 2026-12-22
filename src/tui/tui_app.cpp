@@ -3430,8 +3430,11 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 return true;
             }
             if (ev.text == "s" && busy_.load()) {
-                if (shell_command_in(composer_.text())) {
-                    // It is no message, so it stays until this is done.
+                const SlashText slash = read_slash_text(composer_.text(), command_names());
+                if (slash.kind != SlashText::Kind::Prompt) {
+                    explain_unsent(slash);
+                } else if (shell_command_in(composer_.text())) {
+                    // It is no message either, so it stays until this is done.
                 } else if (Prompt draft = composer_.take(); !draft.empty()) {
                     waiting_.add(std::move(draft));
                     ac_open_ = false;
@@ -3554,11 +3557,11 @@ std::string TuiApp::composer_hint() const {
         if (const auto command = shell_command_in(composer_.text()); command && ctx_.agent) {
             if (busy_.load()) return "A command can run when this is done  ·  Esc stops it";
             if (shell_name_.empty()) shell_name_ = resolve_shell_spec(ctx_.agent->config().shell).kind;
-            return (command->empty() ? "Type a command. It runs in " : "Runs in ") +
+            return (command->empty() ? "Type a command. It runs in " : "Enter runs it in ") +
                    (shell_name_ == "custom" ? "your shell" : shell_name_) + ", and the model sees the output";
         }
-        const bool mistyped = !composer_.text().empty() && composer_.text() == mistyped_command_;
-        return mistyped ? mistyped_command_hint_ : "";
+        if (composer_.text().starts_with(" !")) return "Sent as a prompt  ·  Without the space in front, it runs in the shell";
+        return !composer_.text().empty() && composer_.text() == unsent_text_ ? unsent_hint_ : "";
     }
     std::string hint = "Ctrl+C again to leave";
     const size_t staged = ctx_.agent ? ctx_.agent->dry_run_overlay().staged_file_count() : 0;
@@ -4257,15 +4260,20 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
     return true;
 }
 
+// Says below the composer why a text with a slash is still there. The hint goes away when the text changes.
+void TuiApp::explain_unsent(const SlashText& slash) {
+    unsent_text_ = composer_.text();
+    unsent_hint_ = slash.kind == SlashText::Kind::Command ? "Enter runs " + slash.word
+                   : slash.closest.empty()                ? "No command " + slash.word + ". Ctrl+P lists them all"
+                                           : "No command " + slash.word + ". Did you mean " + slash.closest + "?";
+    unsent_hint_ += "  ·  Start with a space to send it";
+}
+
 void TuiApp::submit_composer() {
     ac_open_ = false;
     const SlashText slash = read_slash_text(composer_.text(), command_names());
     if (slash.kind == SlashText::Kind::Typo) {
-        mistyped_command_ = composer_.text();
-        mistyped_command_hint_ = "No command " + slash.word + ". " +
-                                 (slash.closest.empty() ? "Ctrl+P lists them all"
-                                                        : "Did you mean " + slash.closest + "?") +
-                                 "  ·  Start with a space to send it";
+        explain_unsent(slash);
         return;
     }
     if (const auto command = shell_command_in(composer_.text()); command && ctx_.agent) {
@@ -4288,10 +4296,10 @@ void TuiApp::submit_composer() {
         return;
     }
     if (!ctx_.agent) {
-        add_user_item(std::move(prompt.text), tui_image_labels(prompt.images));
+        add_user_item(trim(prompt.text), tui_image_labels(prompt.images));
         return;
     }
-    start_turn_worker(std::move(prompt.text), std::move(prompt.images));
+    start_turn_worker(trim(prompt.text), std::move(prompt.images));
 }
 
 // ---------------------------------------------------------------------------

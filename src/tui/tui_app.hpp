@@ -340,6 +340,7 @@ private:
     void edit_in_editor();
     bool paste_from_clipboard();
     void submit_composer();
+    void explain_unsent(const SlashText& slash);
     void resolve_permission(UserApproval choice, std::string feedback = "");
     void resolve_elicitation(const std::string& action);
 
@@ -451,8 +452,8 @@ private:
     bool leave_has_cleared_ = false;  // that Ctrl+C has emptied the composer
     bool asked_to_leave() const;
     std::string composer_hint() const;  // shown on the rule below the composer
-    std::string mistyped_command_;      // what Enter didn't send, and the hint that says why
-    std::string mistyped_command_hint_;
+    std::string unsent_text_;           // what Enter or Ctrl+S didn't send, and the hint that says why
+    std::string unsent_hint_;
     std::string editor_hint_;  // until the next key
     mutable std::string shell_name_;  // for the hint about a command of the user
 

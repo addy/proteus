@@ -402,8 +402,24 @@ TEST(what_is_no_command_is_sent) {
              "// another one",
              "/login fails since yesterday",
              " /modle",
+             " /exit doesn't work",
+             " /new idea for the parser",
+             " /exit",
          }) {
         CHECK_CASE(fate_of(text) == "sent", text);
+    }
+}
+
+// The space in front makes a prompt of it, so it comes back with the space.
+TEST(what_was_sent_as_text_comes_back_as_text) {
+    for (const std::string text : {" /exit doesn't work", " /modle", " !important"}) {
+        Keyboard kb;
+        kb.send(text);
+        (void)kb.press(KeyCode::Up);
+        CHECK_CASE(kb.text() == text, text + " came back as " + kb.text());
+        CHECK_CASE(kb.press(KeyCode::Enter), text + ": Enter has ended the program");
+        const auto& items = kb.app->items();
+        CHECK_CASE(items.size() == 2 && items[0].text == text.substr(1) && items[1].text == text.substr(1), text);
     }
 }
 
@@ -775,6 +791,29 @@ TEST(ctrl_s_interrupts_at_once) {
     (void)kb.ctrl('s');
     model.answer();
     EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+}
+
+// Commands and typos are no messages, so they stay in the composer. What waits still goes out.
+TEST(ctrl_s_sends_no_command) {
+    const std::pair<std::string, std::string> cases[] = {{"/modle gpt-5", "Did you mean /model?"}, {"/tasks", "Enter runs /tasks"}};
+    for (const auto& [text, hint] : cases) {
+        for (const bool waiting : {false, true}) {
+            SlowModel model({look_around(), chat_text("Done.")});
+            AgentRig rig("proteus_interrupt_command", model.server.url());
+            auto agent = rig.agent();
+            Keyboard kb(context_of(rig, *agent));
+            begin(kb, model);
+            if (waiting) kb.send("stop that");
+            kb.type(text);
+            (void)kb.ctrl('s');
+            CHECK_CASE(kb.text() == text && kb.shows(hint), text + " has become " + kb.text());
+            model.answer(2);
+            EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+            const std::string all = transcript_of(*kb.app);
+            CHECK_CASE(all == (waiting ? all.substr(0, all.find(")") + 1) + " | you: stop that | Done." : "you: look around | glob | Done."), all);
+            CHECK_CASE(kb.text() == text && !contains(model.server.body(1), text), text);
+        }
+    }
 }
 
 TEST(messages_during_a_pause_of_the_provider) {
@@ -1512,7 +1551,8 @@ TEST(a_command_runs_as_it_was_typed) {
     EXPECT_TRUE(contains(command_row(kb).tool_output, "@types/no") && !contains(command_row(kb).tool_output, "node.txt"));
     EXPECT_EQ(kb.app->pending_image_count(), size_t{1});  // it is for the next prompt
     if (!proteus::process_is_windows_host()) {  // cmd runs only one line
-        kb.paste("!for i in 1 2\ndo echo \"number $i\"\ndone");
+        kb.type("!");
+        kb.paste("for i in 1 2\ndo echo \"number $i\"\ndone");
         (void)kb.press(KeyCode::Enter);
         EXPECT_TRUE(command_is_over(kb));
         EXPECT_TRUE(contains(command_row(kb).tool_output, "number 1\nnumber 2"));
@@ -1543,21 +1583,65 @@ TEST(only_the_first_character_makes_a_command) {
     EXPECT_EQ(kb.text(), std::string(" !important"));  // it doesn't come back as a command
 }
 
-TEST(a_waiting_message_never_becomes_a_command) {
-    SlowModel model({look_around(), chat_text("Done.")});
-    ShellRig rig("proteus_command_waiting", model.server.url());
+// Only an exclamation mark that the user types starts a command. A pasted text can be a picture in Markdown.
+TEST(a_pasted_text_is_no_command) {
+    const std::string image = "![logo](x.png)";
+    SlowModel model({chat_text("A logo.")});
+    model.answer();
+    ShellRig rig("proteus_pasted_command", model.server.url());
     auto agent = rig.agent();
     Keyboard kb(context_of(rig, *agent));
-    begin(kb, model);
-    kb.send(" !important");
-    EXPECT_TRUE(kb.app->queued_count() == 1 && kb.text().empty());
-    (void)kb.press(KeyCode::Escape);
-    EXPECT_EQ(kb.text(), std::string(" !important"));
+    kb.paste(image);
+    EXPECT_EQ(kb.text(), " " + image);
+    EXPECT_TRUE(kb.shows("Sent as a prompt") && !kb.shows("Enter runs it"));
     (void)kb.press(KeyCode::Enter);
-    EXPECT_EQ(kb.app->queued_count(), size_t{1});
-    model.answer(2);
-    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
-    EXPECT_TRUE(contains(model.server.body(1), "!important"));
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "A logo."; }));
+    EXPECT_EQ(transcript_of(*kb.app), "you: " + image + " | A logo.");
+    EXPECT_TRUE(turn_is_over(kb));
+
+    // In front of a text as well, but not behind the user's own mark.
+    kb.type("b");
+    (void)kb.press(KeyCode::Home);
+    kb.paste("!a");
+    EXPECT_EQ(kb.text(), std::string(" !ab"));
+    (void)kb.ctrl('u');
+    kb.type("!");
+    kb.paste("echo !a");
+    EXPECT_EQ(kb.text(), std::string("!echo !a"));
+    EXPECT_TRUE(kb.shows("Enter runs it in ") && !kb.shows("Sent as a prompt"));
+}
+
+TEST(a_text_from_the_editor_is_no_command_unless_it_was_one) {
+    const FakeEditor image("![logo](x.png)\n"), command("!git log\n");
+    for (const std::string before : {"", "Look:", " !important"}) {
+        Keyboard kb(image.context);
+        kb.type(before);
+        (void)kb.ctrl('x');
+        CHECK_CASE(kb.text() == " ![logo](x.png)", before + " has become " + kb.text());
+    }
+    Keyboard kb(command.context);
+    kb.type("!git status");
+    (void)kb.ctrl('x');
+    EXPECT_EQ(kb.text(), std::string("!git log"));
+}
+
+TEST(a_waiting_message_never_becomes_a_command) {
+    for (const std::string message : {" !important", " /exit doesn't work"}) {
+        SlowModel model({look_around(), chat_text("Done.")});
+        ShellRig rig("proteus_command_waiting", model.server.url());
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        begin(kb, model);
+        kb.send(message);
+        CHECK_CASE(kb.app->queued_count() == 1 && kb.text().empty() && kb.shows("Waiting:" + message), message);
+        (void)kb.press(KeyCode::Escape);
+        CHECK_CASE(kb.text() == message, message + " came back as " + kb.text());
+        CHECK_CASE(kb.press(KeyCode::Enter) && kb.app->queued_count() == 1, message);
+        model.answer(2);
+        EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+        // The space is only for Proteus.
+        CHECK_CASE(contains(model.server.body(1), message.substr(1)) && !contains(model.server.body(1), message), message);
+    }
 }
 
 TEST(a_command_that_is_denied_stays_out) {
