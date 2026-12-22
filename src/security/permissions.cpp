@@ -949,15 +949,19 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
 }
 
 ApprovalResult PermissionEngine::read_cli_answer(FILE* in) {
-    char line[256]{};
-    if (!std::fgets(line, sizeof(line), in)) return ApprovalResult{UserApproval::Deny, "EOF on approval prompt"};
-    const std::string typed = trim(line);
+    std::string typed;
+    char part[256];
+    while (!typed.ends_with('\n') && !std::feof(in) && std::fgets(part, sizeof(part), in)) typed += part;
+    if (typed.empty()) return ApprovalResult{UserApproval::Deny, "EOF on approval prompt"};
+    typed = trim(typed);
     const std::string ans = to_lower(typed);
     if (ans == "y" || ans == "yes") return ApprovalResult{UserApproval::AllowOnce, ""};
     if (ans == "s" || ans == "session") return ApprovalResult{UserApproval::AllowSession, ""};
     if (ans == "a" || ans == "always") return ApprovalResult{UserApproval::AllowAlways, ""};
-    if (ans.size() > 2 && ans[0] == 'n' && ans[1] == ' ') {
-        return ApprovalResult{UserApproval::Deny, trim(std::string_view(typed).substr(2))};
+    // A no can have a comment for the model: "n use make", "No, use make"
+    const size_t no = ans.starts_with("no") ? 2 : 1;
+    if (ans.starts_with('n') && ans.size() > no && std::strchr(" \t,.:;!", ans[no])) {
+        return ApprovalResult{UserApproval::Deny, trim(std::string_view(typed).substr(no + 1))};
     }
     return ApprovalResult{UserApproval::Deny, ""};
 }

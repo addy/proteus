@@ -794,6 +794,8 @@ TEST(the_model_learns_that_the_user_said_no) {
 
 TEST(the_comment_of_a_no_stays_as_it_was_typed) {
     using proteus::UserApproval;
+    std::string long_comment;
+    for (int i = 0; i < 300; ++i) long_comment += "ü";
     struct Case {
         std::string line;
         UserApproval choice;
@@ -805,9 +807,16 @@ TEST(the_comment_of_a_no_stays_as_it_was_typed) {
         {"s\n", UserApproval::AllowSession, ""},
         {"Always\n", UserApproval::AllowAlways, ""},
         {"n\n", UserApproval::Deny, ""},
+        {"no\n", UserApproval::Deny, ""},
         {"\n", UserApproval::Deny, ""},
+        {"nope\n", UserApproval::Deny, ""},
         {"n  Use the Makefile in src/UI.\n", UserApproval::Deny, "Use the Makefile in src/UI."},
         {"N GRÜN statt grün\r\n", UserApproval::Deny, "GRÜN statt grün"},
+        {"no use make -j8\n", UserApproval::Deny, "use make -j8"},
+        {"No, use make.\n", UserApproval::Deny, "use make."},
+        {"n: -j8 is too much\n", UserApproval::Deny, "-j8 is too much"},
+        {"n " + long_comment + "\n", UserApproval::Deny, long_comment},
+        {"n without the end of the line", UserApproval::Deny, "without the end of the line"},
         {"", UserApproval::Deny, "EOF on approval prompt"},
     };
     const std::string path = make_temp_dir("proteus_answer") + "/typed";
