@@ -64,16 +64,18 @@ public:
     // Few terminals tell the last three from Enter alone.
     bool is_new_line(const InputEvent& ev) const;
 
-    void paste(std::string_view text);  // line ends can be of any kind
+    // Line ends can be of any kind. A text that begins with an exclamation mark gets a space in front.
+    void paste(std::string_view text);
     // Replaces what is between start and the cursor.
     void replace(size_t start, std::string_view text);
-    // Replaces the whole text. If nothing is left, Up brings the old one back.
+    // Replaces the whole text. If nothing is left, Up brings the old one back. Like paste(), it makes no new command.
     void rewrite(std::string_view text);
 
     void attach(ImageAttachment image) { shown_.images.push_back(std::move(image)); }
     std::vector<ImageAttachment> take_images();
 
-    // Both empty the composer, and Up brings the prompt back. clear() returns whether there was one.
+    // Both empty the composer, and Up brings the prompt back. clear() returns whether there was one. take() leaves out
+    // the blanks around the text. Only one that keeps it from being a command stays, also when the prompt comes back.
     Prompt take();
     bool clear();
     // Like take(), but the images stay for the next prompt.
