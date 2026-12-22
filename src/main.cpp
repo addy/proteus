@@ -698,12 +698,18 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         return 0;
     }
 
+    // All that a server has printed. An error names only one line of it.
+    auto show_output = [&](const std::string& name) {
+        const std::string report = mcp.server_output_report(name);
+        if (!report.empty()) std::fprintf(stderr, "%s\n", report.c_str());
+    };
     auto connect_targets = [&](const std::string& single) -> std::vector<std::string> {
         std::vector<std::string> ok;
         if (!single.empty()) {
             auto st = mcp.connect_server(single);
             if (!st.ok()) {
                 std::fprintf(stderr, "Error connecting '%s': %s\n", single.c_str(), st.error->message.c_str());
+                show_output(single);
                 return {};
             }
             ok.push_back(single);
@@ -712,6 +718,9 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         std::vector<std::string> errs;
         ok = mcp.connect_all(&errs);
         for (const auto& e : errs) std::fprintf(stderr, "Warning: %s\n", e.c_str());
+        for (const auto& [name, status] : mcp.status_snapshot()) {
+            if (status.state == proteus::McpServerState::Error) show_output(name);
+        }
         return ok;
     };
 
@@ -2236,8 +2245,11 @@ int main(int argc, char** argv) {
             auto connected = mcp.connect_all(&mcp_errs, /*allow_interactive_oauth=*/false, 10000,
                                              /*skip_cached_codemode=*/true);
             size_t auth_needed = 0;
-            for (const auto& [_, st] : mcp.status_snapshot()) {
+            for (const auto& [name, st] : mcp.status_snapshot()) {
                 if (st.state == proteus::McpServerState::AuthRequired) ++auth_needed;
+                if (st.state == proteus::McpServerState::Error) {
+                    std::fprintf(stderr, "Warning: MCP server %s isn't available: %s\n", name.c_str(), st.error.c_str());
+                }
             }
             if (chat_mode) {
                 if (!connected.empty()) {

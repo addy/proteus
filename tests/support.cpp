@@ -98,7 +98,8 @@ void run_test(const TestCase& t) {
 // --- Mock stdio MCP server mode (proteus-tests.com --mock-mcp-stdio) ---
 // Exercises initialize, tools/list, tools/call, resources, prompts, AND server-initiated
 // sampling/createMessage + elicitation/create over real stdio pipes!
-int run_mock_mcp_stdio_server() {
+// With `ends_early`, it ends after its first answer.
+int run_mock_mcp_stdio_server(bool ends_early) {
     char line[16384];
     auto send_line = [](const std::string& s) {
         std::fwrite(s.data(), 1, s.size(), stdout);
@@ -128,6 +129,10 @@ int run_mock_mcp_stdio_server() {
                       ",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":"
                       "{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":"
                       "{\"name\":\"mock-pleroma\",\"version\":\"1.0\"}}}");
+            if (ends_early) {
+                std::fputs("LicenseError: the license has expired\n", stderr);
+                std::exit(7);
+            }
         } else if (method == "tools/list") {
             send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
                       ",\"result\":{\"tools\":["
@@ -151,6 +156,15 @@ int run_mock_mcp_stdio_server() {
             } else if (tname == "half_emoji") {
                 send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
                           ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"caf\\ud83d\"}]}}");
+            } else if (tname == "noisy") {
+                const std::string noise = std::string(127, 'x') + "\n";
+                for (int i = 0; i < 16384; ++i) std::fwrite(noise.data(), 1, noise.size(), stderr);  // 2 MB
+                std::fputs("That was all.\n", stderr);
+                send_line("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+                          ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"printed 2 MB\"}]}}");
+            } else if (tname == "crash") {
+                std::fputs("MemoryError: too many notes\n", stderr);
+                std::exit(9);
             } else if (tname == "ask_both") {
                 // Server-initiated sampling/createMessage
                 send_line("{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"sampling/createMessage\","
@@ -445,7 +459,7 @@ proteus::McpServerConfig mock_mcp_server_config() {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mock-mcp-stdio") == 0) {
-        return run_mock_mcp_stdio_server();
+        return run_mock_mcp_stdio_server(argc >= 3 && std::strcmp(argv[2], "ends_early") == 0);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--mock-direct-hook") == 0) {
         return run_mock_direct_hook(argc, argv);
@@ -457,6 +471,11 @@ int main(int argc, char** argv) {
     if (argc >= 5 && std::strcmp(argv[1], "--shell") == 0) return run_shell_command(argv[2], argv[3], argv[4]);
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);
+        return 0;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--wait") == 0) {  // prints a text to stderr, waits until stdin ends
+        std::fputs(argv[2], stderr);
+        while (std::getc(stdin) != EOF) {}
         return 0;
     }
     if (argc >= 3 && std::strcmp(argv[1], "--end-with") == 0) {  // an exit code, and a text for stderr

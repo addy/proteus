@@ -476,6 +476,20 @@ def leaving_a_subagent(box):
 
 
 @check
+def mcp_server_that_fails(box):
+    """An MCP server that doesn't start says why: in one line with --print, and in full with `mcp tools`."""
+    box.write("server.py", b"import sys\nprint('Loading.', file=sys.stderr)\nsys.exit('Error: TOKEN is not set')\n")
+    config = {"mcpServers": {"notes": {"command": sys.executable, "args": [box.path("server.py")]}}}
+    box.write("servers.json", json.dumps(config).encode())
+    error = "The server ended with exit code 1: Error: TOKEN is not set\n"
+    code, output = box.run("--mcp-config", "servers.json", "--print", "Read note.txt.", *start_mock_model())
+    assert code == 0 and f"Warning: MCP server notes isn't available: {error}" in output, (code, output)
+    assert "Loading." not in output, output
+    code, output = box.run("--mcp-config", "servers.json", "mcp", "tools")
+    assert f"notes: {error}notes has printed:\n  Loading.\n  Error: TOKEN" in output, (code, output)
+
+
+@check
 def watch_pid(box):
     """A process that is watched by its PID runs to its end."""
     box.write("job.py", b"import time\ntime.sleep(3)\nopen('done.txt', 'w').close()\n")

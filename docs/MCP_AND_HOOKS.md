@@ -40,6 +40,19 @@ If several of these files have an entry for the same server, the entries are mer
 
 A `tools/call` that gets no answer within 60 seconds fails with an error. It isn't sent again, because the server may still be running it.
 
+### When a Server Doesn't Start
+
+The error says why: the server's exit code, or that it didn't answer in time, and the line of its output that tells the most. Proteus keeps the last 4 KB that a `stdio` server has printed to stderr, and to stdout if it isn't a message. It is shown in these places:
+
+| Where | What you see |
+|---|---|
+| `proteus mcp tools` and the other `proteus mcp` commands | The error, then the kept output |
+| `--print` | One line on stderr: `Warning: MCP server <name> isn't available: …` |
+| `/mcp` | The error next to the server. Choose the server and then **Show error** to add the kept output to the transcript. For a server that runs, **Show messages** does the same |
+| `/mcp status` | All servers, with the errors and the kept output of those that failed |
+
+The model sees the error only if it calls a tool of that server, and never the rest of the output.
+
 ### GitHub Tokens
 
 A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKEN}` in its `headers`, only at GitHub's own addresses or at a server that your own `mcp.json` also names. Otherwise the server stays off, and Proteus shows the host, the variable, and what to add to your `mcp.json` to allow it. If you have a server of the same name, yours is used then. A `stdio` server of a project you trust can get such a token, and the [question](CLI_AND_TUI.md#trusting-a-project) lists it.

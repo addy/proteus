@@ -12,6 +12,7 @@
 #include "net/http_client.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/tui_app.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -898,8 +899,148 @@ TEST(stopping_mcp_servers_ends_calls_that_wait_for_them) {
     connect.join();
     const int64_t took = proteus::unix_now_ms() - start;
     CHECK_CASE(took < 5000, std::to_string(took) + " ms");
-    CHECK_CASE(has(answer, "closed") && connected != "yes", answer + " / " + connected);
+    CHECK_CASE(answer == "Error: The server was stopped" && connected != "yes", answer + " / " + connected);
     close(silent);
+}
+
+// --- MCP servers that fail ---
+
+TEST(the_line_that_says_what_went_wrong_is_found) {
+    struct Case { const char* output; const char* line; };
+    for (const Case& c : {
+             Case{"", ""},
+             Case{"\n  \n", ""},
+             Case{"Missing required argument: --root\n", "Missing required argument: --root"},
+             // Node
+             Case{"node:internal/modules/cjs/loader:1404\n  throw err;\n  ^\n\nError: Cannot find module 'C:\\a.js'\n"
+                  "    at Function._load (node:internal/modules/cjs/loader:1211:37) {\n  code: 'MODULE_NOT_FOUND',\n"
+                  "  requireStack: []\n}\n\nNode.js v22.17.1\n",
+                  "Error: Cannot find module 'C:\\a.js'"},
+             Case{"/srv/a.js:1\nthrow new Error('TOKEN is not set');\n^\n\nError: TOKEN is not set\n    at /srv/a.js:1:7\n\n"
+                  "Node.js v22.17.1\n", "Error: TOKEN is not set"},
+             Case{"node:internal/modules/package_json_reader:256\n  throw new ERR_MODULE_NOT_FOUND(a, b, null);\n        ^\n\n"
+                  "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x' imported from /srv/e.mjs\n    at a (b:1:2) {\n"
+                  "  code: 'ERR_MODULE_NOT_FOUND'\n}\n\nNode.js v22.17.1\n",
+                  "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x' imported from /srv/e.mjs"},
+             // Python
+             Case{"C:\\Python313\\python.exe: No module named notes\n", "C:\\Python313\\python.exe: No module named notes"},
+             Case{"Traceback (most recent call last):\n  File \"p.py\", line 3, in <module>\n    json.loads('{')\n"
+                  "json.decoder.JSONDecodeError: Expecting property name: line 1 column 2 (char 1)\n\n"
+                  "The above exception was the direct cause of the following exception:\n\n"
+                  "Traceback (most recent call last):\n  File \"p.py\", line 5, in <module>\n    raise RuntimeError('x') from e\n"
+                  "RuntimeError: config.json is broken\n", "RuntimeError: config.json is broken"},
+             // npx
+             Case{"npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/no-such - Not found\n"
+                  "npm error 404\nnpm error 404  'no-such@*' is not in this registry.\n"
+                  "npm error A complete log of this run can be found in: C:\\cache\\_logs\\0.log\n",
+                  "npm error 404 Not Found - GET https://registry.npmjs.org/no-such - Not found"},
+             Case{"npm ERR! code ENOENT\nnpm ERR! syscall open\nnpm ERR! path /srv/package.json\nnpm ERR! errno -2\n"
+                  "npm ERR! enoent Could not read package.json\n", "npm ERR! enoent Could not read package.json"},
+             // Shells and others
+             Case{"'notes' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n",
+                  "'notes' is not recognized as an internal or external command,"},
+             Case{"[12:00] INFO Starting\n[12:00] ERROR Port 80 is taken\n[12:01] INFO Bye\n", "[12:00] ERROR Port 80 is taken"},
+             Case{"Starting\nBye\n", "Bye"},
+             Case{"    only indented\n", "only indented"}}) {
+        CHECK_CASE(proteus::main_error_line(c.output) == c.line, proteus::main_error_line(c.output));
+    }
+}
+
+// This test program as an MCP server that is started with `args`.
+proteus::McpServerConfig server_with(const char* name, const std::vector<std::string>& args) {
+    proteus::McpServerConfig cfg = mock_mcp_server_config();
+    cfg.name = name;
+    cfg.args.pop_back();
+    cfg.args.insert(cfg.args.end(), args.begin(), args.end());
+    return cfg;
+}
+
+TEST(servers_that_dont_start_say_why) {
+    proteus::McpManager mcp(nullptr, nullptr, nullptr);
+    const std::string output = "Loading.\nError: TOKEN is not set\n    at main";
+    std::string long_output;
+    for (int i = 0; long_output.size() < 10000; ++i) long_output += "note " + std::to_string(i) + "\n";
+    mcp.add_server_config(server_with("ends", {"--end-with", "3", output}));
+    mcp.add_server_config(server_with("ends_early", {"--mock-mcp-stdio", "ends_early"}));
+    mcp.add_server_config(server_with("ends_silently", {"--end-with", "4"}));
+    mcp.add_server_config(server_with("prints_much", {"--end-with", "5", long_output + "Error: \x1b[31mred\x1b[0m end\n"}));
+    mcp.add_server_config(server_with("waits", {"--wait", "Loading.\nDownloading 1 GB."}));
+    std::vector<std::string> errors;
+    EXPECT_TRUE(mcp.connect_all(&errors, false, 2000).empty());
+    std::sort(errors.begin(), errors.end());
+    const std::vector<std::string> expected = {
+        "ends: The server ended with exit code 3: Error: TOKEN is not set",
+        "ends_early: The server ended with exit code 7: LicenseError: the license has expired",
+        "ends_silently: The server ended with exit code 4",
+        "prints_much: The server ended with exit code 5: Error: red end",
+        "waits: The server didn't answer within 2 seconds. It last printed: Downloading 1 GB."};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        CHECK_CASE(i < errors.size() && errors[i] == expected[i], i < errors.size() ? errors[i] : "no error");
+    }
+    EXPECT_EQ(mcp.server_output("ends"), output);
+    EXPECT_EQ(mcp.server_output("ends_silently"), "");
+    const std::string kept = mcp.server_output("prints_much");
+    CHECK_CASE(kept.size() > 3000 && kept.size() <= 4096, std::to_string(kept.size()) + " bytes");
+    CHECK_CASE(kept.starts_with("note ") && kept.ends_with("Error: red end"), kept.substr(0, 40));
+}
+
+TEST(the_mcp_views_explain_a_failed_server) {
+    using namespace proteus::tui;
+    auto overlay = proteus::OverlayFS::create_default();
+    proteus::PermissionEngine perms;
+    proteus::McpManager mcp(nullptr, nullptr, nullptr);
+    mcp.add_server_config(server_with("notes", {"--end-with", "3", "Loading.\nError: TOKEN is not set\n    at main"}));
+    (void)mcp.connect_all();
+    TuiContext ctx;
+    ctx.overlay = &overlay;
+    ctx.permissions = &perms;
+    ctx.mcp = &mcp;
+    TuiApp app(ctx);
+    auto press = [&](KeyCode key, const std::string& text = "") {
+        InputEvent ev;
+        ev.kind = InputEvent::Kind::Key;
+        ev.key = key;
+        ev.text = text;
+        (void)app.handle_event(ev);
+    };
+    auto enter = [&](const std::string& command) {
+        for (const char c : command) press(KeyCode::Char, std::string(1, c));
+        press(KeyCode::Enter);
+    };
+    const std::string error = "The server ended with exit code 3: Error: TOKEN is not set";
+    const std::string printed = "\nnotes has printed:\n  Loading.\n  Error: TOKEN is not set\n      at main";
+
+    enter("/mcp status");
+    EXPECT_TRUE(!app.items().empty());
+    EXPECT_EQ(app.items().back().text, "Configured MCP servers (1):\n  ✕ notes — " + error + printed);
+
+    enter("/mcp notes");
+    CellBuffer buf(120, 36);
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "Show error"));
+    EXPECT_TRUE(buffer_contains(buf, error));
+    press(KeyCode::Down);
+    press(KeyCode::Enter);
+    EXPECT_EQ(app.items().back().text, "notes: " + error + printed);
+    EXPECT_TRUE(app.items().back().is_error);
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "at main"));
+}
+
+TEST(servers_can_print_while_they_work) {
+    proteus::McpManager mcp(nullptr, nullptr, nullptr);
+    const auto cfg = mock_mcp_server_config();
+    mcp.add_server_config(cfg);
+    EXPECT_TRUE(mcp.connect_server(cfg.name).ok());
+    const auto noisy = mcp.execute_tool(cfg.name, "noisy", "{}");
+    CHECK_CASE(!noisy.is_error && has(noisy.output, "printed 2 MB"), noisy.output);
+    for (int i = 0; i < 300 && !has(mcp.server_output(cfg.name), "That was all."); ++i) usleep(10000);
+    CHECK_CASE(mcp.server_output(cfg.name).ends_with("That was all."), mcp.server_output(cfg.name));
+    // The second call finds nobody there any more.
+    for (int i = 0; i < 2; ++i) {
+        const auto crash = mcp.execute_tool(cfg.name, "crash", "{}");
+        CHECK_CASE(crash.output == "Error: The server ended with exit code 9: MemoryError: too many notes", crash.output);
+    }
 }
 
 // --- Syntax checks ---
@@ -1016,7 +1157,7 @@ TEST(missing_mcp_server_says_where_proteus_looked) {
     auto st = client.connect();
     EXPECT_TRUE(!st.ok());
     EXPECT_TRUE(st.error->message.starts_with(
-        "MCP server 'notes' didn't start: no-such-program-anywhere wasn't found. Proteus looked in: "));
+        "The server didn't start: no-such-program-anywhere wasn't found. Proteus looked in: "));
 }
 
 TEST(worktree_subagent_works_in_the_same_subfolder) {
