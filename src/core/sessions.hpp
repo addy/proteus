@@ -1,4 +1,4 @@
-// Going on with a saved session, and the provider, model and effort that it gets.
+// Which session a start opens, and which provider, model and effort it gets.
 #pragma once
 
 #include "core/agent_loop.hpp"
@@ -28,5 +28,22 @@ struct SessionRequest {
 // the session that it has.
 Result<std::string> open_session(AgentLoop& agent, Store& store, const AppConfig& cfg, const SessionRequest& request,
                                  const ModelFlags& flags = {});
+
+// What was picked last with /provider, /model and /effort. New sessions in the TUI and in --chat start with it. It
+// ends when config.json gets other defaults. A project with model settings of its own has its own choice, and so
+// has a packed program.
+struct ModelChoice {
+    std::string provider = "";  // empty: none was picked
+    std::string model = "";     // empty: the one that config.json has for the provider
+    std::string effort = "";    // empty: none was picked; "default": the model's own
+};
+ModelChoice last_choice(Store& store, const OverlayFS& overlay);
+
+// Saves the parts of a choice that aren't empty. Returns false if it can't be saved.
+bool remember_choice(Store& store, const OverlayFS& overlay, const ModelChoice& picked);
+
+// Changes the defaults in `cfg` to the last choice. If the flags say anything about the provider or the model,
+// only its effort counts.
+void use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, const ModelFlags& flags);
 
 }  // namespace proteus

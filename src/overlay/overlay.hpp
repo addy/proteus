@@ -204,6 +204,10 @@ public:
     // Loads & deep-merges config.json across Zip -> User -> Project.
     // Every provider entry in it is complete: the settings that a request will use.
     Result<AppConfig> load_config() const;
+    // Only what config.json says in these layers. Everything else is empty.
+    AppConfig written_config(const std::vector<Layer>& layers) const;
+    // The name and the default model of a program that was packed with its own, or "" for the usual Proteus.
+    std::string packed_defaults() const;
 
     // Discovers hierarchical AGENTS.md / CLAUDE.md files:
     //   user global (~/.proteus/AGENTS.md) + git root down to workspace_dir (32KB/file, 64KB total).

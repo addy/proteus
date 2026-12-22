@@ -1826,6 +1826,12 @@ void TuiApp::choose_session(ModelFlags flags) {
     session_flags_ = std::move(flags);
 }
 
+std::string TuiApp::save_choice(const ModelChoice& picked) {
+    ctx_.agent->save_settings();
+    const bool kept = ctx_.remembers_choices && ctx_.store && ctx_.overlay && remember_choice(*ctx_.store, *ctx_.overlay, picked);
+    return kept ? ", also for new sessions" : "";
+}
+
 void TuiApp::resume_session(const std::string& id) {
     if (!ctx_.agent || !ctx_.store || id == ctx_.agent->session_id()) return;
     const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
@@ -2359,9 +2365,9 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         }
         if (ctx_.agent) {
             ctx_.agent->set_model(arg);
-            ctx_.agent->save_settings();
+            const std::string kept = save_choice({.provider = ctx_.agent->config().provider_label(), .model = arg});
             add_notice("Switched model to " + ctx_.agent->config().provider_label() + "/" +
-                       ctx_.agent->config().model);
+                       ctx_.agent->config().model + kept);
         }
         return;
     }
@@ -2383,9 +2389,9 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                 return;
             }
             ctx_.agent->set_provider(*found.value, provider_settings(cfg, *found.value));
-            ctx_.agent->save_settings();
+            const std::string kept = save_choice({.provider = *found.value});
             add_notice("Switched provider to " + ctx_.agent->config().provider_label() + "/" +
-                       ctx_.agent->config().model);
+                       ctx_.agent->config().model + kept);
         }
         return;
     }
@@ -2401,9 +2407,9 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         }
         if (ctx_.agent) {
             ctx_.agent->set_reasoning_effort(lo);
-            ctx_.agent->save_settings();
             std::string eff = ctx_.agent->config().reasoning_effort;
             std::string note = "Reasoning effort set to " + (eff.empty() ? std::string("default") : eff);
+            note += save_choice({.effort = eff.empty() ? "default" : eff});
             const auto sent = effort_to_send(ctx_.agent->model(), eff);
             if (!eff.empty() && !sent) note += " (no such level is known for this model, so none is sent)";
             else if (sent && eff != effort_name(*sent)) note += " (this model gets " + std::string(effort_name(*sent)) + ")";

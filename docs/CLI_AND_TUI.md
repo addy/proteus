@@ -182,7 +182,7 @@ If the model itself declines, its answer is kept and you can reply to it. `--pri
 
 ### Saved Sessions
 
-Go on with the last session of a folder with `proteus --continue`, or choose one with `proteus --resume`. A session belongs to the folder where it was used last. `--sessions` lists all sessions with their IDs, for `--resume <id>`.
+Go on with the last session of a folder with `proteus --continue`, or choose one with `proteus --resume`. A session belongs to the folder where it was used last, so after you moved a project, resume it once by its ID, and `--continue` finds it there from then on. `--sessions` lists all sessions with their IDs, for `--resume <id>`.
 
 A resumed session uses the provider, model and effort that it used last. `--provider`, `--model` and `--effort` win over that. The address and the key always come from `config.json` and the command line. So if a session was started with `--base-url`, pass that again.
 
@@ -251,9 +251,9 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 
 | Command | Action |
 |---|---|
-| `/model [id]` | Switch active LLM model (fetches provider `/models`) |
-| `/provider [name]` | Switch LLM provider, also to one from `config.json` |
-| `/effort [level]` | Set reasoning effort (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has |
+| `/model [id]` | Switch active LLM model (fetches provider `/models`), also for [new sessions](CONFIGURATION.md#which-model-a-session-gets) |
+| `/provider [name]` | Switch LLM provider, also to one from `config.json`, and also for new sessions |
+| `/effort [level]` | Set reasoning effort (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has. Also for new sessions |
 | `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
 | `/permissions [remove <number>\|old\|all]` | List saved approvals and remove them |
 | `/paste` | Paste an image (or text) from the OS clipboard |
