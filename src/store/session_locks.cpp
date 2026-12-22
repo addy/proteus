@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace proteus {
@@ -39,7 +40,13 @@ SessionLocks::~SessionLocks() {
 }
 
 void SessionLocks::open_file_locked() {
-    if (fd_ < 0 && !path_.empty()) fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd_ >= 0 || path_.empty()) return;
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    // Under sudo, the file would belong to root. Then the user's own Proteus couldn't open it, and would lock nothing.
+    struct stat database {};
+    if (fd_ >= 0 && geteuid() == 0 && ::stat(database_.c_str(), &database) == 0) {
+        (void)::fchown(fd_, database.st_uid, database.st_gid);
+    }
 }
 
 bool SessionLocks::take(const std::string& session_id) {

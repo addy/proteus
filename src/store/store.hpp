@@ -100,8 +100,9 @@ public:
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
 
-    // Opens the database, creates it if there is none, and brings it up to date.
-    Status open(const std::string& path);  // or ":memory:"
+    // Opens the database (or ":memory:"), creates it if there is none, and brings it up to date. If another program has locked
+    // all of it, this waits for up to a minute, and calls `on_wait` once after the first second.
+    Status open(const std::string& path, const std::function<void()>& on_wait = {});
     void close();
     bool is_open() const { return db_ != nullptr; }
     const std::string& path() const { return db_path_; }

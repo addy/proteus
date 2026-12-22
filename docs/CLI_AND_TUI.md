@@ -208,7 +208,7 @@ Proteus never deletes a session on its own. `proteus sessions prune` shows the s
 | `--yes` | Don't ask. Without a terminal, for example in a script, nothing is deleted unless you pass this |
 | `--db <path>` | Use another database |
 
-A session goes together with those of its subagents, once none of them has been used for that long. One that another Proteus has open stays (older versions don't show that they have it open). If something goes wrong on the way, for example because the disk is full, all of the sessions are still there. The last step, making the file smaller, needs about as much free space on the disk as the smaller file takes. Another Proteus that wants to save meanwhile waits for up to 5 seconds, then says so and saves with its next message. If the step fails, the sessions are deleted, new ones use their space, and the next `proteus sessions prune` tries it again.
+A session goes together with those of its subagents, once none of them has been used for that long. One that another Proteus has open stays (older versions don't show that they have it open). If something goes wrong on the way, for example because the disk is full, all of the sessions are still there. The last step, making the file smaller, needs about as much memory, and as much free space on the disk, as the smaller file takes. Another Proteus that wants to save meanwhile waits for up to 5 seconds, then says so and saves with its next message. One that starts meanwhile waits for up to a minute. If the step fails, the sessions are deleted, new ones use their space, and the next `proteus sessions prune` tries it again.
 
 ## Interactive TUI
 

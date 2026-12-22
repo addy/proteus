@@ -1694,6 +1694,25 @@ TEST(upgrading_a_database_loses_nothing_when_the_disk_is_full) {
     }
 }
 
+TEST(opening_waits_while_another_program_has_the_database) {
+    const std::string db = make_temp_dir("proteus_busy") + "/state.db";
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(db).ok() && store.create_session("/work", "p", "m", "Before", "", "ses_old").ok());
+    }
+    EXPECT_EQ(sql(db, "PRAGMA journal_mode = DELETE"), std::string("delete\n"));
+    sqlite3* other = nullptr;
+    EXPECT_TRUE(sqlite3_open(db.c_str(), &other) == SQLITE_OK && sqlite3_exec(other, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    int told = 0;
+    proteus::Store store;
+    const auto opened = store.open(db, [&]() {
+        ++told;
+        EXPECT_TRUE(sqlite3_exec(other, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+    });
+    EXPECT_TRUE(opened.ok() && told == 1 && store.get_session("ses_old").ok());
+    sqlite3_close(other);
+}
+
 TEST(databases_of_older_versions_go_on) {
     const std::string dir = make_temp_dir("proteus_schema");
     const auto check = [&](proteus::Store& store, const std::string& what) {

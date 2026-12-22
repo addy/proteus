@@ -384,11 +384,31 @@ SessionRecord read_session_row(sqlite3_stmt* stmt) {
     return rec;
 }
 
+// SQLite calls again() while another program has locked the database that is being opened.
+struct WaitToOpen {
+    const std::function<void()>& on_wait;
+    std::optional<std::chrono::steady_clock::time_point> since = {};
+    bool told = false;
+
+    static int again(void* data, int) {
+        auto& wait = *static_cast<WaitToOpen*>(data);
+        const auto now = std::chrono::steady_clock::now();
+        if (!wait.since) wait.since = now;
+        if (now - *wait.since > std::chrono::minutes(1)) return 0;
+        if (!wait.told && wait.on_wait && now - *wait.since > std::chrono::seconds(1)) {
+            wait.told = true;
+            wait.on_wait();
+        }
+        usleep(20000);
+        return 1;
+    }
+};
+
 }  // namespace
 
 Store::~Store() { close(); }
 
-Status Store::open(const std::string& path) {
+Status Store::open(const std::string& path, const std::function<void()>& on_wait) {
     const std::string db_path = own_path(path);
     std::lock_guard<std::mutex> lock(mu_);
     if (db_) {
@@ -422,8 +442,10 @@ Status Store::open(const std::string& path) {
         chmod(db_path.c_str(), 0600);
     }
 
-    // Set busy timeout BEFORE any pragma or DDL so concurrent sessions wait cleanly.
-    sqlite3_busy_timeout(db_, 5000);
+    // Set busy timeout BEFORE any pragma or DDL so concurrent sessions wait cleanly. Without the database, nothing of the whole
+    // run is saved, so this waits longer than saving does later. On Windows, `proteus sessions prune` locks a large one for a while.
+    WaitToOpen wait{on_wait};
+    sqlite3_busy_handler(db_, WaitToOpen::again, &wait);
     // What SQLite needs for a moment, to sort many rows or for VACUUM, stays in memory. On Windows it finds no folder for
     // temporary files, and on a full disk they would take even more space.
     (void)exec_sql_locked("PRAGMA temp_store = MEMORY");
@@ -450,10 +472,11 @@ Status Store::open(const std::string& path) {
         return st;
     }
 
+    sqlite3_busy_timeout(db_, 5000);
     db_path_ = db_path;
     // SQLite knows the real path, also if this one goes through a link. It has none for a database in memory.
     const std::string file = sqlite3_db_filename(db_, "main");
-    locks_ = std::make_shared<SessionLocks>(file.empty() ? "" : file + "-locks");
+    locks_ = std::make_shared<SessionLocks>(file);
     return Status::Ok();
 }
 
