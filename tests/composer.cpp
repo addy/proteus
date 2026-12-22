@@ -7,6 +7,8 @@
 #include "tui/terminal.hpp"
 #include "tui/tui_app.hpp"
 
+#include "sqlite3.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -934,6 +936,227 @@ TEST(effort_waits_for_the_end_of_a_turn) {
     EXPECT_TRUE(kb.wait_until([&] { return kb.shows("Ask Proteus"); }));
     kb.send("/effort high");
     EXPECT_EQ(agent->config().reasoning_effort, std::string("high"));
+}
+
+// The same with a database, where the interface keeps the prompts.
+TuiContext saving_context_of(AgentRig& rig, proteus::AgentLoop& agent) {
+    TuiContext ctx = context_of(rig, agent);
+    ctx.store = &rig.store;
+    return ctx;
+}
+
+// What Up goes through, the newest first.
+std::vector<std::string> earlier_prompts(Keyboard& kb) {
+    std::vector<std::string> prompts;
+    for (std::string last = kb.text();;) {
+        (void)kb.press(KeyCode::Up);
+        if (kb.text() == last) return prompts;
+        prompts.push_back(last = kb.text());
+    }
+}
+
+bool turn_is_over(Keyboard& kb) {
+    return kb.wait_until([&] { return kb.shows("Ask Proteus"); });
+}
+
+TEST(prompts_survive_a_restart) {
+    using Prompts = std::vector<std::string>;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Done."); });
+    AgentRig rig("proteus_prompts_survive", server.url());
+    auto agent = rig.agent();
+    {
+        Keyboard kb(saving_context_of(rig, *agent));
+        kb.send("first prompt");
+        EXPECT_TRUE(turn_is_over(kb));
+        kb.paste("two\nlines");
+        (void)kb.press(KeyCode::Enter);
+        EXPECT_TRUE(turn_is_over(kb));
+        kb.type("not sent");
+        (void)kb.ctrl('c');
+        kb.send("/expand");
+        kb.send("first prompt");  // moves to the end
+        EXPECT_TRUE(turn_is_over(kb));
+        kb.type("/exit");
+        EXPECT_TRUE(!kb.press(KeyCode::Enter));
+    }
+    const Prompts before = {"first prompt", "/expand", "not sent", "two\nlines"};
+    {
+        Keyboard kb(saving_context_of(rig, *agent));
+        kb.send("after the restart");
+        EXPECT_TRUE(turn_is_over(kb));
+        kb.type("a draft");
+        Prompts all = before;
+        all.insert(all.begin(), "after the restart");
+        EXPECT_TRUE(earlier_prompts(kb) == all);
+        for (size_t i = 0; i < all.size(); ++i) (void)kb.press(KeyCode::Down);
+        EXPECT_EQ(kb.text(), std::string("a draft"));
+    }
+    // Two at the same time, and one in another folder.
+    AgentRig other("proteus_other_folder", server.url());
+    auto elsewhere = other.agent();
+    {
+        TuiContext ctx = context_of(other, *elsewhere);
+        ctx.store = &rig.store;
+        Keyboard one(saving_context_of(rig, *agent)), two(saving_context_of(rig, *agent)), three(ctx);
+        one.type("from one");
+        two.type("from two");
+        three.type("from elsewhere");
+        for (Keyboard* kb : {&one, &two, &three}) (void)kb->ctrl('c');
+        EXPECT_TRUE(earlier_prompts(three) == Prompts{"from elsewhere"});
+    }
+    Keyboard kb(saving_context_of(rig, *agent));
+    Prompts all = earlier_prompts(kb);
+    EXPECT_TRUE(all.size() == 7 && all[0] == "from two" && all[1] == "from one" && all[2] == "after the restart");
+}
+
+TEST(long_prompts_are_stored_once) {
+    const auto log = [](const std::string& name) {
+        std::string text = name + ":";
+        for (int i = 0; i < 1000; ++i) text += "\n" + name + " \"line\" " + std::to_string(i);
+        return text;
+    };
+    const std::string sent = log("sent"), waited = log("wäited"), refused = log("refused"), cleared = log("cleared");
+    SlowModel model({look_around(), chat_text("Done."), "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
+    AgentRig rig("proteus_long_prompts", model.server.url());
+    auto agent = rig.agent();
+    {
+        Keyboard kb(saving_context_of(rig, *agent));
+        const auto send = [&](const std::string& text) {
+            kb.paste(text);
+            (void)kb.press(KeyCode::Enter);
+        };
+        send(sent);
+        EXPECT_TRUE(kb.wait_until([&] { return model.asked == 1; }));
+        kb.send("a short one");
+        send(waited);  // both go out in one message
+        model.answer(2);
+        EXPECT_TRUE(turn_is_over(kb));
+        send(refused);
+        model.answer();
+        EXPECT_TRUE(turn_is_over(kb));
+        (void)kb.ctrl('c');  // in case it is in the composer again
+        kb.paste(cleared);
+        (void)kb.ctrl('c');
+    }
+    // Only the one that no message has is in the table.
+    int64_t kept = 0;
+    sqlite3* db = nullptr;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_open((rig.ws + "/state.db").c_str(), &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT SUM(LENGTH(text)) FROM prompt_history", -1, &stmt, nullptr) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        kept = sqlite3_column_int64(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    EXPECT_EQ(kept, static_cast<int64_t>(cleared.size() + std::string("a short one").size()));
+
+    Keyboard kb(saving_context_of(rig, *agent));
+    EXPECT_TRUE((earlier_prompts(kb) == std::vector<std::string>{cleared, refused, waited, "a short one", sent}));
+}
+
+TEST(the_newest_prompts_are_kept) {
+    proteus::Store store;
+    EXPECT_TRUE(store.open(":memory:").ok());
+    EXPECT_TRUE(store.add_prompt("/elsewhere", "another folder").ok());
+    for (int i = 0; i < 1005; ++i) EXPECT_TRUE(store.add_prompt("/here", "prompt " + std::to_string(i)).ok());
+    EXPECT_TRUE(store.add_prompt("/here", "prompt 700").ok());
+    auto prompts = store.load_prompts("/here");
+    EXPECT_TRUE(prompts.ok() && prompts.value->size() == 1000);
+    EXPECT_EQ(prompts.value->front(), std::string("prompt 5"));
+    EXPECT_EQ(prompts.value->back(), std::string("prompt 700"));
+    EXPECT_EQ(prompts.value->at(998), std::string("prompt 1004"));
+
+    // Large ones that weren't sent don't push out the others, and don't fill the memory.
+    EXPECT_TRUE(store.add_prompt("/large", "a small one").ok());
+    for (int i = 0; i < 20; ++i) EXPECT_TRUE(store.add_prompt("/large", std::string(1000000, static_cast<char>('a' + i))).ok());
+    EXPECT_TRUE(store.add_prompt("/large", std::string(2000000, 'z')).ok());
+    prompts = store.load_prompts("/large");
+    EXPECT_TRUE(prompts.ok() && prompts.value->size() > 5 && prompts.value->size() < 12);
+    EXPECT_EQ(prompts.value->front(), std::string("a small one"));
+    EXPECT_EQ(prompts.value->back(), std::string(1000000, 't'));
+}
+
+TEST(ctrl_r_searches_earlier_prompts) {
+    AgentRig rig("proteus_search_prompts", "http://127.0.0.1:9");
+    auto agent = rig.agent();
+    {
+        Keyboard kb(saving_context_of(rig, *agent));
+        for (const char* text : {"fix the flaky test in bg.cpp", "explain the parser", "Why is the Parser slow?\nLook at tests, too."}) {
+            kb.paste(text);
+            (void)kb.ctrl('c');
+        }
+    }
+    Keyboard kb(saving_context_of(rig, *agent));
+    kb.type("a draft");
+    (void)kb.ctrl('r');
+    EXPECT_TRUE(kb.app->has_picker_dock());
+    std::string screen = kb.screen();
+    EXPECT_TRUE(contains(screen, "Earlier Prompts"));
+    const size_t slow = screen.find("Why is the Parser slow? Look at tests, too."), explain = screen.find("explain the parser"),
+                 flaky = screen.find("fix the flaky test in bg.cpp");
+    EXPECT_TRUE(slow < explain && explain < flaky && flaky != std::string::npos);
+
+    // Every word has to occur, in any order and case.
+    kb.type("PARSER the");
+    screen = kb.screen();
+    EXPECT_TRUE(contains(screen, "Why is") && contains(screen, "explain") && !contains(screen, "flaky"));
+    kb.type(" slow");
+    EXPECT_TRUE(!kb.shows("explain"));
+    kb.type("xyz");
+    EXPECT_TRUE(kb.shows("(no matching items)"));
+    (void)kb.press(KeyCode::Enter);  // nothing to take, so the search goes on
+    EXPECT_TRUE(kb.app->has_picker_dock());
+    (void)kb.press(KeyCode::Escape);
+    EXPECT_TRUE(!kb.app->has_picker_dock());
+    EXPECT_EQ(kb.text(), std::string("a draft"));
+
+    // Ctrl+R again goes to the next older one. Enter puts it into the composer, and Up brings the draft back.
+    (void)kb.ctrl('r');
+    kb.type("parser");
+    (void)kb.ctrl('r');
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_TRUE(!kb.app->has_picker_dock());
+    EXPECT_EQ(kb.text(), std::string("explain the parser"));
+    kb.type("!");
+    EXPECT_EQ(kb.text(), std::string("explain the parser!"));
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), std::string("a draft"));
+}
+
+TEST(the_search_shows_what_it_has_found) {
+    AgentRig rig("proteus_search_shows", "http://127.0.0.1:9");
+    auto agent = rig.agent();
+    Keyboard kb(saving_context_of(rig, *agent));
+    (void)kb.ctrl('r');
+    EXPECT_TRUE(kb.shows("(none in this folder yet)"));
+    (void)kb.press(KeyCode::Escape);
+    std::string text;
+    for (int i = 0; i < 200; ++i) text += "漢字 word" + std::to_string(i) + (i % 7 == 6 ? "\n" : " ");
+    kb.paste(text + "the needle is here, behind everything else, and after it comes more text than fits on the screen");
+    (void)kb.ctrl('c');
+    (void)kb.ctrl('r');
+    EXPECT_TRUE(kb.shows("漢字 word0 漢字 word1") && !kb.shows("needle"));
+    kb.type("needle");
+    for (int columns : {30, 60, 100, 200}) CHECK_CASE(contains(kb.screen(columns), "the needle is"), std::to_string(columns));
+    EXPECT_TRUE(contains(kb.screen(200), "word199 the needle is here"));
+}
+
+TEST(searching_answers_no_question) {
+    proteus::PermissionRequest question;
+    question.tool_name = "shell";
+    question.target = "make";
+    Keyboard kb;
+    kb.send("yes");
+    (void)kb.ctrl('r');
+    kb.now += 5000;
+    kb.type("y");
+    kb.now += 100;
+    kb.app->open_permission_question(question);
+    kb.now += 300;
+    kb.type("y");
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_TRUE(kb.app->has_permission_dock());
 }
 
 }  // namespace

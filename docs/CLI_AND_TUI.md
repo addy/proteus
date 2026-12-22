@@ -221,6 +221,7 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 - **Below-the-prompt background tray (`Ctrl+T`):** Surfaces active background shells, subagents, and reactive watchers; items that complete successfully auto-clear from the tray, status bar, and sidebar (remaining queryable via `bg_list` / `bg_inspect`), while failed, timed-out, or cancelled items stay visible until dismissed.
 - **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
 - **Long prompts:** Long lines wrap between words, and the composer grows to a third of the screen. After that it scrolls, and its borders say how many rows are above and below.
+- **Prompt history:** `↑` and `Ctrl+R` find what you wrote in this folder before, also after a restart, and also if you cleared it instead of sending it. `~/.proteus/state.db` keeps the newest 1000 prompts of each folder, each of them once. Images and texts of more than 1 MiB are only there until Proteus ends. A prompt of more than 4 KiB that you sent is stored with its session, and goes away with it.
 - **Messages during a turn:** `Enter` hands your message to the model with its next step, after the running tools have finished. Until then it waits above the composer, and `Esc` takes it back. `Ctrl+S` doesn't wait: it stops the turn and starts a new one with your message. What is still waiting when a turn, a compaction or a verification is done starts the next turn.
 - **Image pasting & drag-and-drop:** Press `Ctrl+V` or `Alt+V` to paste a screenshot/image directly from the OS clipboard (Windows, macOS, Wayland/X11), drag-and-drop or paste a local image path, or use `/image <path>`. Attached images show as `[Image #1]` chips in the composer (`Backspace` at the start of the text removes the last one) and encode natively for Anthropic, OpenAI Chat/Responses, Gemini, Bedrock, and Copilot.
 
@@ -247,6 +248,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` | New line, where the terminal tells them from `Enter` |
 | `Ctrl+V` / `Alt+V` | Paste image (or text) from OS clipboard (`Alt+V` recommended in Windows Terminal) |
 | `↑` / `↓` *(first / last row)* | Go through earlier prompts. What you were writing is kept, and `↓` brings it back |
+| `Ctrl+R` | Search earlier prompts. Every word that you type has to occur. `↑`/`↓` or `Ctrl+R` choose, `Enter` puts the prompt in the composer, and `Esc` goes back to your draft. After `Enter`, `↑` brings the draft back |
 | `Ctrl+←` / `Ctrl+→` | Move by word. So do `Alt+←` / `Alt+→` and `Alt+B` / `Alt+F` |
 | `Home` / `End`, or `Ctrl+A` / `Ctrl+E` | Start / end of the line |
 | `Ctrl+W`, or `Alt+Backspace` | Delete the word before the cursor |

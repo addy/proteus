@@ -196,6 +196,7 @@ private:
         McpAuthWait,
         Permissions,
         PermissionAction,
+        History,
     };
 
     struct PickerOption {
@@ -326,6 +327,9 @@ private:
     bool handle_permission_dock_event(const InputEvent& ev);
     bool handle_dry_run_dock_event(const InputEvent& ev);
     bool handle_picker_dock_event(const InputEvent& ev);
+    bool picker_shows(const PickerOption& option) const;  // whether it fits what was typed
+    void open_history_picker();
+    void search_history();
     bool handle_bg_tray_event(const InputEvent& ev);
     bool handle_composer_event(const InputEvent& ev);
     bool handle_ctrl_c();
@@ -539,6 +543,8 @@ private:
     std::string picker_loading_note_;
     int picker_selected_ = 0;
     std::vector<PickerOption> picker_options_;
+    std::vector<Composer::Found> found_prompts_;  // one for each option of the history
+    int history_rows_ = 0;  // without a query, so that the list keeps its height while someone types
     std::atomic<uint64_t> models_fetch_gen_{0};
     std::thread models_worker_;
     std::string mcp_picker_server_;

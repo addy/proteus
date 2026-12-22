@@ -19,7 +19,7 @@
 | **Hooks & Plugins** | Dual engine: in-process QuickJS-NG JS/TS plugins (`hooks/*.js`, `hooks/*.ts`) plus external shell-command JSON hooks (`hooks.json`, `failClosed` support). |
 | **Overlay & Packing** | 3-layer VFS (`/zip/` → `~/.proteus/` → `./.proteus/` in projects the user trusts), `SKILL.md` discovery, hierarchical `AGENTS.md`/`CLAUDE.md` loading, and `proteus pack` self-packing APE rewriter. |
 | **TUI & Headless** | Alternate-screen cell-diff TUI (DEC 2026, Kitty keys, `libgrapheme`, inline docks, step checklist, background tray, toggleable sidebar) + `--print` / JSONL / `--chat` modes consuming the same core loop. |
-| **Persistence** | Embedded SQLite3 (`~/.proteus/state.db`) for sessions, messages, `tool_audit` (linked via `parent_call_id`), `session_kv`, OAuth tokens (`0600`), and persistent permission rules. |
+| **Persistence** | Embedded SQLite3 (`~/.proteus/state.db`) for sessions, messages, `tool_audit` (linked via `parent_call_id`), `session_kv`, the prompt history, OAuth tokens (`0600`), and persistent permission rules. |
 
 ---
 
@@ -199,6 +199,7 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer.
 - `permission_rules` — `scope` (`project:<path>`; `global` for rules from 0.7.1 or earlier, which no longer apply), `effect`, `tool_pattern`, `target_pattern`
 - `told_once` — `key`: messages that are shown only once
+- `prompt_history` — `folder`, `bytes`, `message_id`, `start`, `text`: what the user has written in the TUI, also what wasn't sent. When `append_message()` stores a message that has the text of a long prompt, the prompt's own copy goes, and `message_id` and `start` say where it is. If the session is deleted, `load_prompts()` skips it. `Composer` loads the prompts with the first `↑` or `Ctrl+R` that needs them.
 
 ### 4.5 The Conversation
 

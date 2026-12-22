@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -25,6 +26,12 @@ struct SlashText {
     std::string closest;  // for a typo: the command that was probably meant, or ""
 };
 SlashText read_slash_text(std::string_view text, const std::vector<std::string>& commands);
+
+// Where the text of prompts stays when Proteus ends.
+struct PromptArchive {
+    std::function<std::vector<std::string>()> load;  // the oldest first
+    std::function<void(const std::string& text)> add;
+};
 
 class Composer {
 public:
@@ -69,17 +76,32 @@ public:
     // For a prompt that couldn't be sent. It comes before the draft.
     void put_back(Prompt prompt);
 
+    // From now on, the history begins with the prompts from there, and new ones go there.
+    void keep_history_in(PromptArchive archive) { archive_ = std::move(archive); }
+    // An earlier prompt that has every word of a query, in any order and case. It is valid until the next one is sent.
+    struct Found {
+        size_t place = 0;  // in the history
+        size_t match = 0;  // where in its text the first of the words is
+    };
+    std::vector<Found> find_earlier(std::string_view query);  // the newest first
+    // The prompt in a line of the screen, which begins near the match if that would be out of sight.
+    std::string line_of(const Found& found, int columns) const;
+    // Puts it in the place of the draft. Up brings the draft back.
+    void use(const Found& found);
+
 private:
     void insert(std::string_view text);
     Did up_or_down(bool up);
     void show(size_t place);
     void start_over(Prompt newest);
     void remember(Prompt prompt);
+    void load_older();
 
     Prompt shown_;
     size_t cursor_ = 0;  // a byte offset in the text
 
-    std::vector<Prompt> history_;  // oldest first
+    PromptArchive archive_;        // load is empty once it has been called
+    std::vector<Prompt> history_;  // oldest first, and each text once
     size_t place_ = 0;             // the one that is shown. history_.size() is the draft
     std::map<size_t, Prompt> changed_;  // the draft, and prompts of the history that the user has changed
 
