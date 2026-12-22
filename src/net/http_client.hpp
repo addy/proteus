@@ -75,6 +75,7 @@ struct HttpRequest {
     // old, and isn't sent again once the server may have read all of it.
     bool send_once = false;
     std::function<void()> on_sent = nullptr;  // from now on, the server may have read all of the request
+    int answer_timeout_ms = 0;  // for each wait until the next part of the answer, if that isn't timeout_ms
 };
 
 struct HttpResponseMeta {

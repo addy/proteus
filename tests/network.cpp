@@ -585,7 +585,7 @@ TEST(waits_are_shown) {
         CHECK_CASE(activity.find("The provider is busy (HTTP 529: Overloaded). Trying again in 1 s.") != std::string::npos,
                    "its activity: " + activity);
     }
-    // Esc doesn't end the request of an MCP server, so nobody is told to press it.
+    // An MCP server may ask the model outside of a call. Esc doesn't end that, so nobody is told to press it.
     {
         ScriptedServer server({busy, chat_text("sampled")});
         AgentRig rig("proteus_wait_sampling", server.url());

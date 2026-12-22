@@ -1330,6 +1330,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     }
     const ParsedUrl& u = *url_res.value;
     const int timeout_ms = req.timeout_ms > 0 ? req.timeout_ms : HttpRequest().timeout_ms;
+    const int answer_ms = req.answer_timeout_ms > 0 ? req.answer_timeout_ms : timeout_ms;
     // A long timeout is meant for slow answers. A server that can't be reached should fail sooner.
     const int connect_ms =
         std::min(timeout_ms, req.connect_timeout_ms > 0 ? req.connect_timeout_ms : HttpRequest().connect_timeout_ms);
@@ -1478,13 +1479,14 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         }
 
         if (req.on_sent) req.on_sent();
+        if (conn->tls) conn->tls->bio_ctx.timeout_ms = answer_ms;
 
         header_buf.clear();
         header_end = std::string::npos;
         bool stale = false;
         while (header_end == std::string::npos) {
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
-                                  timeout_ms, cancel_ptr, cancelled, io_err);
+                                  answer_ms, cancel_ptr, cancelled, io_err);
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n <= 0) {
                 if (reused && !req.send_once && header_buf.empty() && n != kHttpReadError) {
@@ -1587,7 +1589,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                     }
                 }
             }
-            int read_timeout = dec.aborted() ? kPostAbortDrainTimeoutMs : timeout_ms;
+            int read_timeout = dec.aborted() ? kPostAbortDrainTimeoutMs : answer_ms;
             if (dec.aborted() && conn->tls) conn->tls->bio_ctx.timeout_ms = read_timeout;
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
                                   read_timeout, cancel_ptr, cancelled, io_err);
@@ -1639,7 +1641,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         }
         while (!has_content_length || total_read < content_length) {
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
-                                  timeout_ms, cancel_ptr, cancelled, io_err);
+                                  answer_ms, cancel_ptr, cancelled, io_err);
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
             if (n == 0) break;

@@ -2034,12 +2034,14 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     (void)hooks.load_from_overlay(overlay, &hook_warns);
     for (const auto& w : hook_warns) output.say("warning", "[hook warn] ", w);
 
-    // Tokens that stay here although the project's files ask for them. Without a word about it, a
-    // server would just look broken.
+    // Tokens that stay here although the project's files ask for them, and settings that aren't used. Without a
+    // word about it, a server would just look broken.
     std::vector<std::string> held_back;
     if (auto c = overlay.load_config(); c.ok()) held_back = c.value->notices;
     for (const auto& [_, server] : mcp.configs()) {
-        if (!server.held_back.empty() && !no_mcp) held_back.push_back(server.held_back);
+        for (const std::string* notice : {&server.held_back, &server.notice}) {
+            if (!notice->empty() && !no_mcp) held_back.push_back(*notice);
+        }
     }
     if (!notice_in_tui) {
         for (const auto& line : held_back) output.say("warning", "proteus: ", line);

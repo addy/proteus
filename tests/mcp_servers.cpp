@@ -23,6 +23,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -40,23 +41,33 @@ bool wait_until(const std::function<bool()>& what) {
 
 struct RpcMessage {
     std::string method, id;  // the id as JSON, empty in a notification
-    std::string tool, text;  // of tools/call: its name, and the "text" of its arguments
+    std::string tool, text;  // of tools/call: its name, and the "text" of its arguments. Of resources/read: the URI
+    std::string token;       // of a request: what its progress goes by, as JSON
+    std::string cancels;     // of notifications/cancelled: the id of the request, as JSON
+    std::string answer;      // to a question of ours: the model's text, the user's action, or "error: ..."
 };
 
 RpcMessage read_rpc(const std::string& json) {
     RpcMessage m;
     yyjson_doc* doc = yyjson_read(json.data(), json.size(), 0);
     if (!doc) return m;
+    const auto as_json = [](yyjson_val* v) {
+        char* raw = v ? yyjson_val_write(v, 0, nullptr) : nullptr;
+        const std::string text = raw ? raw : "";
+        std::free(raw);
+        return text;
+    };
     yyjson_val* root = yyjson_doc_get_root(doc);
     m.method = proteus::json_str(root, "method");
-    if (yyjson_val* id = yyjson_obj_get(root, "id")) {
-        char* raw = yyjson_val_write(id, 0, nullptr);
-        m.id = raw ? raw : "";
-        std::free(raw);
-    }
+    m.id = as_json(yyjson_obj_get(root, "id"));
     yyjson_val* params = yyjson_obj_get(root, "params");
     m.tool = proteus::json_str(params, "name");
-    m.text = proteus::json_str(yyjson_obj_get(params, "arguments"), "text");
+    m.text = proteus::json_str(yyjson_obj_get(params, "arguments"), "text") + proteus::json_str(params, "uri");
+    m.token = as_json(yyjson_obj_get(yyjson_obj_get(params, "_meta"), "progressToken"));
+    m.cancels = as_json(yyjson_obj_get(params, "requestId"));
+    yyjson_val* result = yyjson_obj_get(root, "result");
+    m.answer = proteus::json_str(result, "action") + proteus::json_str(yyjson_obj_get(result, "content"), "text");
+    if (yyjson_val* error = yyjson_obj_get(root, "error")) m.answer = "error: " + proteus::json_str(error, "message");
     yyjson_doc_free(doc);
     return m;
 }
@@ -69,15 +80,43 @@ std::string text_result(const std::string& text) {
     return R"({"content":[{"type":"text","text":)" + json_quote(text) + "}]}";
 }
 
+std::string rpc_progress(const std::string& token, int step) {
+    return R"({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":)" + token + R"(,"progress":)" +
+           std::to_string(step) + "}}";
+}
+
+std::string rpc_cancel(const std::string& id) {
+    return R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":)" + id + "}}";
+}
+
+// A question of a server's: "ask" is for the model, and "form" for the user.
+std::string rpc_question(const std::string& id, const std::string& kind) {
+    return R"({"jsonrpc":"2.0","id":)" + id +
+           (kind == "form" ? R"(,"method":"elicitation/create","params":{"message":"Which note?","requestedSchema":{"type":"object"}}})"
+                           : R"(,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"Which note?"}}],"maxTokens":100}})");
+}
+
 const char* const kHello =
     R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"notes","version":"1"}})";
 const char* const kTools = R"({"tools":[{"name":"echo","description":"Says it again","inputSchema":{"type":"object"}}]})";
 
 // --- A server over stdio ---
 
-// It writes down what happens to it, one line each: "start", and the name of every tool that it is asked to
-// run. Its tools: "echo" says its text again. "leave" answers and ends. "crash" ends without an answer.
-// With "one start", it doesn't start again.
+// It writes down what happens to it, one line each: "start", the name of every tool that it is asked to run,
+// "cancelled ID" for a request that nobody waits for any more, and "answer ..." to a question of its own.
+//
+//     echo         says its text again
+//     leave        answers and ends
+//     crash        ends without an answer
+//     wait         doesn't answer, and writes down "waiting ID"
+//     work N MS    reports progress N times, MS milliseconds apart, and answers. With "stall" behind it, it doesn't
+//                  answer, and with "stray", its progress is that of another request
+//     sleep        reads nothing until the test calls wake_up(), and answers then
+//     ask, form    asks the model or the user, and returns the answer. With "withdraw N M", it takes the question back
+//                  after N milliseconds, and answers M milliseconds later
+//
+// It has a resource "a:b", and never answers a request for "a:wait". With "one start", it doesn't start again. With
+// "slow start", it says hello only after wake_up().
 TEST_PROGRAM(mcp_server) {
     const auto note = [&](const std::string& line) {
         if (FILE* f = std::fopen(args[0].c_str(), "ab")) {
@@ -89,9 +128,16 @@ TEST_PROGRAM(mcp_server) {
         std::fputs((json + "\n").c_str(), stdout);
         std::fflush(stdout);
     };
+    const auto sleep_until_woken = [&] {
+        const std::string alarm = args[0] + ".wake";
+        for (int i = 0; i < 2000 && !file_exists(alarm); ++i) usleep(10000);
+        unlink(alarm.c_str());
+    };
+    const std::string option = args.size() > 1 ? args[1] : "";
+    std::map<std::string, std::string> asked;  // ids of its questions, and of the calls that they are for
     const bool started_before = file_exists(args[0]);
     note("start");
-    if (started_before && args.size() > 1 && args[1] == "one start") {
+    if (started_before && option == "one start") {
         std::fputs("LicenseError: the license has expired\n", stderr);
         return 3;
     }
@@ -99,15 +145,48 @@ TEST_PROGRAM(mcp_server) {
     size_t size = 0;
     while (getline(&line, &size, stdin) > 0) {
         const RpcMessage m = read_rpc(line);
+        if (m.method == "notifications/cancelled") note("cancelled " + m.cancels);
         if (m.id.empty()) continue;
+        if (m.method.empty()) {
+            note("answer " + m.answer);
+            if (const auto call = asked.find(m.id); call != asked.end()) say(rpc_result(call->second, text_result(m.answer)));
+            continue;
+        }
+        if (m.method == "initialize" && option == "slow start") sleep_until_woken();
         if (m.method == "initialize") say(rpc_result(m.id, kHello));
         else if (m.method == "tools/list") say(rpc_result(m.id, kTools));
+        else if (m.method == "resources/read" && m.text == "a:wait") note("waiting " + m.id);
         else if (m.method == "resources/read") say(rpc_result(m.id, R"({"contents":[{"uri":"a:b","text":"healthy"}]})"));
         if (m.method != "tools/call") continue;
         note(m.tool);
         if (m.tool == "crash") {
             std::fputs("MemoryError: too many notes\n", stderr);
             return 9;
+        }
+        if (m.tool == "wait") {
+            note("waiting " + m.id);
+            continue;
+        }
+        if (m.tool == "sleep") sleep_until_woken();
+        if (m.tool == "work") {
+            int steps = 0, pause_ms = 0;
+            (void)std::sscanf(m.text.c_str(), "%d %d", &steps, &pause_ms);
+            for (int i = 1; i <= steps; ++i) {
+                usleep(static_cast<useconds_t>(pause_ms) * 1000);
+                say(rpc_progress(has(m.text, "stray") ? "999999" : m.token.empty() ? "null" : m.token, i));
+            }
+            if (has(m.text, "stall")) continue;
+        }
+        if (m.tool == "ask" || m.tool == "form") {
+            const std::string id = "\"q" + std::to_string(asked.size() + 1) + "\"";
+            asked[id] = m.id;
+            say(rpc_question(id, m.tool));
+            int until_cancel_ms = 0, until_answer_ms = 0;
+            if (std::sscanf(m.text.c_str(), "withdraw %d %d", &until_cancel_ms, &until_answer_ms) != 2) continue;
+            usleep(static_cast<useconds_t>(until_cancel_ms) * 1000);
+            say(rpc_cancel(id));
+            asked[id] = "null";
+            usleep(static_cast<useconds_t>(until_answer_ms) * 1000);
         }
         say(rpc_result(m.id, text_result(m.tool == "leave" ? "bye" : m.text)));
         if (m.tool == "leave") return 0;
@@ -120,17 +199,23 @@ struct StdioServer {
     std::string diary = make_temp_dir("mcp_server") + "/diary";
     proteus::McpManager mcp{nullptr, nullptr, nullptr};
 
-    explicit StdioServer(const std::vector<std::string>& more_args = {}) {
+    explicit StdioServer(const std::vector<std::string>& more_args = {}, int timeout_ms = 60000) {
         proteus::McpServerConfig cfg = mock_mcp_server_config();
+        cfg.timeout_ms = timeout_ms;
         cfg.name = "notes";
         cfg.args.back() = "--mcp_server";
         cfg.args.push_back(diary);
         cfg.args.insert(cfg.args.end(), more_args.begin(), more_args.end());
         mcp.add_server_config(cfg);
     }
-    proteus::ToolExecutionResult call(const std::string& tool, const std::string& text = "") {
-        return mcp.execute_tool("notes", tool, "{\"text\":" + json_quote(text) + "}");
+    ~StdioServer() { wake_up(); }
+
+    proteus::ToolExecutionResult call(const std::string& tool,
+                                      const std::string& text = "",
+                                      const std::function<bool()>& should_cancel = nullptr) {
+        return mcp.execute_tool("notes", tool, "{\"text\":" + json_quote(text) + "}", "", "", nullptr, should_cancel);
     }
+    void wake_up() const { write_file_str(diary + ".wake", ""); }
     // Ends the server, and waits until Proteus has noticed.
     bool leave() {
         const auto client = mcp.get_client_shared("notes");
@@ -142,7 +227,39 @@ struct StdioServer {
         for (size_t at = 0; (at = text.find("\n" + what + "\n", at)) != std::string::npos; ++at) ++n;
         return n;
     }
+    // The rest of the last line that starts with `word` and a space.
+    std::string noted(const std::string& word) const {
+        const std::string text = "\n" + read_file_str(diary);
+        const size_t at = text.rfind("\n" + word + " ");
+        if (at == std::string::npos) return "";
+        const size_t from = at + word.size() + 2;
+        return text.substr(from, text.find('\n', from) - from);
+    }
+    // Whether the server has heard that nobody waits for its last "wait" any more.
+    bool knows_that_nobody_waits() const {
+        return wait_until([this] { return count("cancelled " + noted("waiting")) == 1; });
+    }
 };
+
+// What a call returns, and how long it takes. Something else may happen meanwhile: `during` runs next to it.
+proteus::ToolExecutionResult said(const std::string& text) { return {text, false, "", "allow"}; }
+
+struct TimedCall {
+    std::string output;
+    int64_t ms = 0;
+
+    explicit TimedCall(const std::function<proteus::ToolExecutionResult()>& call, const std::function<void()>& during = nullptr) {
+        std::thread other(during ? during : [] {});
+        const int64_t start = proteus::unix_now_ms();
+        output = call().output;
+        ms = proteus::unix_now_ms() - start;
+        other.join();
+    }
+    std::string what() const { return output + " (after " + std::to_string(ms) + " ms)"; }
+};
+
+const std::string kMoreTime = " A longer \"timeout\" in mcp.json gives it more time.";
+const std::string kMayHaveRun = "\nThe server was told to stop, but may have carried out the call.";
 
 TEST(mcp_servers_that_have_ended_start_again) {
     StdioServer server;
@@ -274,14 +391,27 @@ TEST(forgotten_mcp_sessions_are_started_again) {
 // Keeps its connections open. Where `answer` returns nothing, it closes the connection instead.
 class KeepAliveServer {
 public:
-    using Answer = std::function<std::optional<std::string>(const RpcMessage&, int64_t idle_ms)>;
+    struct Connection {
+        int fd = -1;
+        int64_t idle_ms = 0;  // since the last answer
+        void say(const std::string& part) const { (void)send(fd, part.data(), part.size(), 0); }
+        bool is_closed() const {
+            struct pollfd pfd {fd, POLLIN, 0};
+            char c = 0;
+            return poll(&pfd, 1, 0) > 0 && recv(fd, &c, 1, MSG_PEEK) <= 0;
+        }
+    };
+    using Answer = std::function<std::optional<std::string>(const RpcMessage&, const Connection&)>;
 
     explicit KeepAliveServer(Answer answer) : answer_(std::move(answer)) {
         srv_ = create_loopback_listener(port_);
         accepting_ = std::thread([this] {
             while (!stop_.load()) {
                 struct pollfd pfd {srv_, POLLIN, 0};
-                if (poll(&pfd, 1, 20) <= 0) continue;
+                if (busy_.load() || poll(&pfd, 1, 20) <= 0) {
+                    usleep(1000);
+                    continue;
+                }
                 const int c = accept_client(srv_);
                 if (c >= 0) clients_.emplace_back([this, c] { serve(c); });
             }
@@ -294,6 +424,7 @@ public:
         close(srv_);
     }
     std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+    void set_busy(bool busy) { busy_.store(busy); }  // then it reads nothing from new connections
 
 private:
     void serve(int c) {
@@ -304,7 +435,7 @@ private:
             const std::string raw = recv_http_request(c);
             const size_t head = raw.find("\r\n\r\n");
             if (head == std::string::npos) break;
-            const auto answer = answer_(read_rpc(raw.substr(head + 4)), proteus::unix_now_ms() - last);
+            const auto answer = answer_(read_rpc(raw.substr(head + 4)), Connection{c, proteus::unix_now_ms() - last});
             if (!answer) break;
             (void)send(c, answer->data(), answer->size(), 0);
             last = proteus::unix_now_ms();
@@ -314,6 +445,7 @@ private:
 
     Answer answer_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> busy_{false};
     std::thread accepting_;
     std::vector<std::thread> clients_;
     int port_ = 0;
@@ -322,8 +454,8 @@ private:
 
 TEST(calls_over_http_are_sent_only_once) {
     std::atomic<int> calls{0};
-    KeepAliveServer server([&](const RpcMessage& m, int64_t idle_ms) -> std::optional<std::string> {
-        if (idle_ms > 1500) return std::nullopt;  // it has just closed connections that were idle for so long
+    KeepAliveServer server([&](const RpcMessage& m, const KeepAliveServer::Connection& c) -> std::optional<std::string> {
+        if (c.idle_ms > 1500) return std::nullopt;  // it has just closed connections that were idle for so long
         if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
         if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
         if (m.method != "tools/call") return http_answer("202 Accepted", "");
@@ -344,6 +476,353 @@ TEST(calls_over_http_are_sent_only_once) {
         const auto next = mcp.execute_tool("notes", "echo", R"({"text":"hello"})");
         CHECK_CASE(next.output == "hello" && calls == i, next.output);
         if (i == 2) usleep(1600000);
+    }
+}
+
+// --- Servers that take their time ---
+
+TEST(mcp_servers_can_have_a_timeout_of_their_own) {
+    const auto servers = proteus::parse_mcp_servers(R"({"mcpServers":{
+        "build": {"command":"x","timeout":600000}, "plain": {"command":"x"}, "endless": {"url":"http://x","timeout":1e15},
+        "seconds": {"command":"x","timeout":30}, "text": {"command":"x","timeout":"600000"}}})", false);
+    for (const auto& [name, ms] : std::map<std::string, int>{
+             {"build", 600000}, {"plain", 60000}, {"endless", INT32_MAX}, {"seconds", 60000}, {"text", 60000}}) {
+        const auto& server = servers.at(name);
+        const bool ignored = name == "seconds" || name == "text";
+        const std::string notice = "The \"timeout\" of the MCP server '" + name +
+                                   "' isn't used. It has to be a number of milliseconds, at least 1000.";
+        CHECK_CASE(server.timeout_ms == ms && server.notice == (ignored ? notice : ""),
+                   name + ": " + std::to_string(server.timeout_ms) + " " + server.notice);
+    }
+}
+
+TEST(mcp_calls_have_a_clock) {
+    using proteus::McpCallLimit;
+    constexpr int64_t kHour = 3600 * 1000;
+    {
+        McpCallLimit limit(60000, 5000);
+        EXPECT_TRUE(limit.left_ms(5000) == 60000 && limit.left_ms(35000) == 30000 && limit.left_ms(65000) == 0);
+        EXPECT_EQ(limit.why_over(65000), "The server didn't answer within 60 seconds");
+        limit.progress(50000);
+        EXPECT_TRUE(limit.left_ms(65000) == 45000 && limit.left_ms(110000) == 0);
+        EXPECT_EQ(limit.why_over(110000), "The server reported progress, but then nothing for 60 seconds");
+    }
+    for (const auto& [timeout_ms, end, text] : {std::tuple{60000, kHour, "1 hour"}, {7200000, 2 * kHour, "2 hours"}}) {
+        McpCallLimit limit(timeout_ms, 0);
+        int64_t now = 0;
+        while (limit.left_ms(now) > 0 && now < 3 * kHour) limit.progress(now += 30000);
+        CHECK_CASE(now == end && limit.why_over(now) == std::string("The server kept reporting progress, but didn't answer within ") + text,
+                   limit.why_over(now) + ", " + std::to_string(now));
+    }
+    // While the server waits for us, only the hour counts.
+    McpCallLimit limit(60000, 0);
+    EXPECT_TRUE(limit.left_ms(300000, true) == kHour - 300000 && limit.left_ms(300000) < 0);
+    limit.restart(300000);
+    EXPECT_EQ(limit.left_ms(300000), 60000);
+    limit.restart(kHour - 1000);
+    EXPECT_TRUE(limit.left_ms(kHour - 1000) == 1000 && limit.left_ms(kHour, true) == 0);
+    EXPECT_EQ(limit.why_over(kHour), "The server didn't answer within 1 hour");
+}
+
+TEST(mcp_calls_have_a_time_limit) {
+    StdioServer server({}, 1000);
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    const TimedCall late([&] { return server.call("wait"); });
+    CHECK_CASE(late.output == "Error: The server didn't answer within 1 second." + kMoreTime + kMayHaveRun && late.ms < 8000, late.what());
+    // The server hears of it, and can be used as before.
+    CHECK_CASE(server.knows_that_nobody_waits(), "waiting " + server.noted("waiting") + ", cancelled " + server.noted("cancelled"));
+    EXPECT_EQ(server.call("echo", "hello").output, "hello");
+    const auto resource = server.mcp.read_resource("notes", "a:wait");
+    CHECK_CASE(!resource.ok() && resource.error->message == "The server didn't answer within 1 second." + kMoreTime,
+               resource.ok() ? *resource.value : resource.error->message);
+    EXPECT_TRUE(server.knows_that_nobody_waits());
+
+    // The limit covers sending. A request that the server hasn't begun to read by then doesn't reach it any more.
+    (void)server.call("sleep");
+    for (const std::string& text : {std::string(2 << 20, 'x'), std::string("small")}) {
+        const TimedCall unread([&] { return server.call("echo", text); });
+        CHECK_CASE(unread.output == "Error: The server didn't read the request within 1 second." + kMoreTime && unread.ms < 8000,
+                   std::to_string(text.size()) + " bytes: " + unread.what());
+    }
+    server.wake_up();
+    EXPECT_TRUE(wait_until([&] { return server.count("echo") == 2; }));
+    EXPECT_EQ(server.call("echo", "again").output, "again");
+    EXPECT_TRUE(server.count("echo") == 3 && server.count("start") == 1);
+}
+
+TEST(progress_gives_mcp_servers_more_time) {
+    struct Case {
+        const char* work;
+        std::string output;
+    };
+    std::vector<std::thread> cases;
+    for (const Case& c : {Case{"5 500", "5 500"}, Case{"5 500 stray", "Error: The server didn't answer within 2 seconds." + kMoreTime + kMayHaveRun},
+                          Case{"1 500 stall", "Error: The server reported progress, but then nothing for 2 seconds." + kMoreTime + kMayHaveRun}}) {
+        cases.emplace_back([c] {
+            StdioServer server({}, 2000);
+            EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+            const TimedCall work([&] { return server.call("work", c.work); });
+            CHECK_CASE(work.output == c.output && work.ms < 15000, std::string(c.work) + ": " + work.what());
+        });
+    }
+    for (auto& t : cases) t.join();
+}
+
+TEST(esc_ends_mcp_calls) {
+    std::atomic<bool> esc{false};
+    const auto cancelled = [&] { return esc.load(); };
+    const std::string text = "Error: Cancelled by user";
+    StdioServer server;
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    for (const std::string kind : {"tool", "resource"}) {
+        esc.store(false);
+        int64_t pressed = 0;
+        const TimedCall call([&] {
+            if (kind == "tool") return server.call("wait", "", cancelled);
+            const auto resource = server.mcp.read_resource("notes", "a:wait", cancelled);
+            return said("Error: " + (resource.ok() ? *resource.value : resource.error->message));
+        }, [&] {
+            const std::string before = server.noted("cancelled");
+            (void)wait_until([&] { return !server.noted("waiting").empty() && server.noted("waiting") != before; });
+            pressed = proteus::unix_now_ms();
+            esc.store(true);
+        });
+        CHECK_CASE(call.output == text + (kind == "tool" ? kMayHaveRun : "") && proteus::unix_now_ms() - pressed < 5000,
+                   kind + ": " + call.what());
+        CHECK_CASE(server.knows_that_nobody_waits(), kind + ": cancelled " + server.noted("cancelled"));
+    }
+    EXPECT_EQ(server.call("echo", "hello").output, "hello");
+    EXPECT_EQ(server.count("start"), 1);
+
+    // While a server starts, too. The start goes on, for the next call.
+    StdioServer slow({"slow start"});
+    esc.store(false);
+    const TimedCall call([&] { return slow.call("echo", "one", cancelled); }, [&] {
+        (void)wait_until([&] { return slow.count("start") == 1; });
+        esc.store(true);
+    });
+    CHECK_CASE(call.output == text && call.ms < 8000, call.what());
+    slow.wake_up();
+    const auto next = slow.call("echo", "two");
+    CHECK_CASE(next.output == "two" && slow.count("echo") == 1 && slow.count("start") == 1, next.output);
+}
+
+// --- Questions of a server ---
+
+using SamplingAnswer = proteus::Result<proteus::McpSamplingResponse>;
+
+TEST(mcp_servers_can_ask_during_a_call) {
+    // Our own time for the answer isn't the server's, and other calls go on meanwhile.
+    StdioServer server({}, 1500);
+    std::atomic<bool> echoed{false}, during_call{false};
+    server.mcp.set_sampling_handler([&](const proteus::McpSamplingRequest& q) {
+        during_call = q.during_call;
+        (void)wait_until([&] { return echoed.load(); });
+        usleep(2500000);
+        return SamplingAnswer::Ok({"note 7", "mock"});
+    });
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    std::string echo;
+    const TimedCall ask([&] { return server.call("ask"); }, [&] {
+        (void)wait_until([&] { return server.count("ask") == 1; });
+        echo = server.call("echo", "hello").output;
+        echoed.store(true);
+    });
+    CHECK_CASE(ask.output == "note 7" && echo == "hello" && ask.ms < 8000, ask.what() + ", " + echo);
+    EXPECT_TRUE(during_call.load());
+}
+
+TEST(questions_of_mcp_servers_end_with_their_calls) {
+    // The server's own time stands still until it takes its question back.
+    for (const std::string how : {"Esc", "withdraw 1500 700", "leaving"}) {
+        const bool withdraws = how.starts_with("withdraw");
+        StdioServer server({}, withdraws ? 1000 : 60000);
+        std::atomic<bool> asked{false}, answered{false}, esc{false};
+        server.mcp.set_sampling_handler([&](const proteus::McpSamplingRequest& q) {
+            asked.store(true);
+            const bool cancelled = wait_until([&] { return q.cancelled && q.cancelled(); });
+            answered.store(true);
+            return cancelled ? SamplingAnswer::Err("Nobody waits") : SamplingAnswer::Ok({"note 7", "mock"});
+        });
+        CHECK_CASE(server.mcp.connect_server("notes").ok(), how);
+        const TimedCall call([&] { return server.call("ask", how, [&] { return esc.load(); }); }, [&] {
+            (void)wait_until([&] { return asked.load(); });
+            if (how == "leaving") server.mcp.shutdown();
+            else if (how == "Esc") esc.store(true);
+        });
+        const std::string expected = withdraws ? how : how == "Esc" ? "Error: Cancelled by user" + kMayHaveRun : "Error: The server was stopped";
+        CHECK_CASE(call.output == expected && call.ms < 8000, how + ": " + call.what());
+        CHECK_CASE(wait_until([&] { return answered.load(); }), how + ": the question is still open");
+        if (how == "leaving") continue;
+        // The server only gets an answer to a question that it still has.
+        if (how == "Esc") CHECK_CASE(wait_until([&] { return server.count("answer error: Nobody waits") == 1; }), server.noted("answer"));
+        usleep(200000);
+        CHECK_CASE(server.call("echo", "hello").output == "hello" && (how == "Esc" || server.noted("answer").empty()),
+                   how + ": answer " + server.noted("answer"));
+    }
+}
+
+// --- The same over HTTP ---
+
+const std::string kStream = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+std::string sse(const std::string& json) { return "data: " + json + "\n\n"; }
+
+TEST(slow_mcp_servers_over_http) {
+    std::mutex mu;
+    std::string waiting, cancelled, answer;
+    const auto get = [&](const std::string& what) {
+        std::lock_guard<std::mutex> lk(mu);
+        return what;
+    };
+    KeepAliveServer server([&](const RpcMessage& m, const KeepAliveServer::Connection& c) -> std::optional<std::string> {
+        const auto set = [&](std::string& what, const std::string& value) {
+            std::lock_guard<std::mutex> lk(mu);
+            what = value;
+        };
+        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
+        if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
+        if (m.method == "notifications/cancelled") set(cancelled, m.cancels);
+        if (m.method.empty()) set(answer, m.answer);
+        if (m.method != "tools/call") return http_answer("202 Accepted", "");
+        if (m.tool == "echo") return http_answer("200 OK", rpc_result(m.id, text_result(m.text)));
+        if (m.tool == "wait") {
+            set(waiting, m.id);
+            (void)wait_until([&] { return c.is_closed(); });
+            return std::nullopt;
+        }
+        c.say(kStream);
+        if (m.tool == "work") {
+            for (int i = 1; i <= 5; ++i) {
+                usleep(500000);
+                c.say(sse(rpc_progress(m.token.empty() ? "null" : m.token, i)));
+            }
+            c.say(sse(rpc_result(m.id, text_result("done"))));
+        } else {
+            c.say(sse(rpc_question("\"q1\"", "ask")));
+            (void)wait_until([&] { return c.is_closed() || !get(answer).empty(); });
+            c.say(sse(rpc_result(m.id, text_result(get(answer)))));
+        }
+        return std::nullopt;
+    });
+    proteus::HttpClient http;
+    proteus::McpManager mcp(&http, nullptr, nullptr);
+    std::atomic<bool> esc{false};
+    std::atomic<int> questions{0};
+    mcp.set_sampling_handler([&](const proteus::McpSamplingRequest& q) {
+        if (++questions == 1) {
+            usleep(2500000);
+            return SamplingAnswer::Ok({"note 7", "mock"});
+        }
+        esc.store(true);
+        return wait_until([&] { return q.cancelled && q.cancelled(); }) ? SamplingAnswer::Err("Nobody waits") : SamplingAnswer::Ok({"late", "mock"});
+    });
+    proteus::McpServerConfig cfg = http_server_config(server.url());
+    cfg.timeout_ms = 2000;
+    mcp.add_server_config(cfg);
+    EXPECT_TRUE(mcp.connect_server("notes", false).ok());
+    const auto call = [&](const std::string& tool, const std::string& text = "") {
+        return TimedCall([&] {
+            return mcp.execute_tool("notes", tool, "{\"text\":" + json_quote(text) + "}", "", "", nullptr, [&] { return esc.load(); });
+        });
+    };
+
+    const TimedCall late = call("wait");
+    CHECK_CASE(late.output == "Error: The server didn't answer within 2 seconds." + kMoreTime + kMayHaveRun && late.ms < 8000, late.what());
+    CHECK_CASE(wait_until([&] { return !get(waiting).empty() && get(cancelled) == get(waiting); }), get(waiting) + ", cancelled " + get(cancelled));
+    const TimedCall work = call("work");
+    CHECK_CASE(work.output == "done", work.what());
+    const TimedCall ask = call("ask");
+    CHECK_CASE(ask.output == "note 7", ask.what());
+
+    // The second question gets no answer: the user presses Esc.
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        answer.clear();
+    }
+    const TimedCall given_up = call("ask");
+    CHECK_CASE(given_up.output == "Error: Cancelled by user" + kMayHaveRun && given_up.ms < 8000, given_up.what());
+    CHECK_CASE(wait_until([&] { return get(answer) == "error: Nobody waits"; }), get(answer));
+    esc.store(false);
+
+    // A server that doesn't read the request.
+    server.set_busy(true);
+    http.clear_connection_pool();
+    const TimedCall unread = call("echo", std::string(16 << 20, 'x'));
+    CHECK_CASE(unread.output == "Error: The server didn't read the request within 2 seconds." + kMoreTime && unread.ms < 8000, unread.what());
+    server.set_busy(false);
+    const TimedCall next = call("echo", "hello");
+    CHECK_CASE(next.output == "hello", next.what());
+}
+
+TEST(old_http_servers_get_a_connection_for_each_request) {
+    // One that answers with HTTP/1.0 closes the connection soon, unless it says that it doesn't.
+    for (const std::string header : {"", "Connection: keep-alive\r\n"}) {
+        KeepAliveServer server([&](const RpcMessage&, const KeepAliveServer::Connection&) -> std::optional<std::string> {
+            return "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n" + header + "\r\nok";
+        });
+        proteus::HttpClient http;
+        proteus::HttpRequest req;
+        req.url = server.url();
+        const auto res = http.request(req);
+        CHECK_CASE(res.ok() && res.value->body == "ok" && http.pooled_connection_count() == (header.empty() ? 0u : 1u),
+                   header + std::to_string(http.pooled_connection_count()) + " connections stay open");
+    }
+}
+
+// --- In a turn ---
+
+TEST(esc_in_a_turn_ends_mcp_calls) {
+    for (const auto& [tool, args] : std::map<std::string, std::string>{
+             {"mcp__notes__wait", "{}"}, {"mcp_read_resource", R"({"server":"notes","uri":"a:wait"})"}}) {
+        StdioServer server;
+        CHECK_CASE(server.mcp.connect_server("notes").ok(), tool);
+        ScriptedServer model({chat_tools({{"c1", tool, args}}), chat_text("It goes on.")});
+        AgentRig rig("esc_in_a_turn", model.url());
+        rig.mcp = &server.mcp;
+        auto agent = rig.agent();
+        std::atomic<bool> esc{false};
+        proteus::AgentCallbacks cbs;
+        cbs.should_cancel = [&] { return esc.load(); };
+        const TimedCall turn([&] {
+            const auto done = agent->run_turn("go", cbs);
+            return said(done.ok() ? "done" : done.error->message);
+        }, [&] {
+            (void)wait_until([&] { return !server.noted("waiting").empty(); });
+            esc.store(true);
+        });
+        CHECK_CASE(turn.output == "Cancelled by user" && turn.ms < 8000, tool + ": " + turn.what());
+        CHECK_CASE(server.knows_that_nobody_waits(), tool + ": cancelled " + server.noted("cancelled"));
+    }
+}
+
+TEST(esc_ends_requests_that_mcp_servers_make_to_the_model) {
+    // The provider is busy. The user sees that during a call, and doesn't have to wait for the next try.
+    ScriptedServer model([](const std::string&, const std::string&) {
+        return std::string("HTTP/1.1 529 Overloaded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    AgentRig rig("sampling_esc", model.url());
+    rig.cfg.retry.first_pause_ms = rig.cfg.retry.longest_pause_ms = 20000;
+    auto agent = rig.agent();
+    std::atomic<int> pauses{0};
+    agent->set_pause_callback([&](const proteus::RetryPause& pause) { pauses += pause.ms > 0; });
+    for (const bool during_call : {false, true}) {
+        const size_t before = model.count();
+        std::atomic<bool> esc{false};
+        proteus::McpSamplingRequest q;
+        q.server_name = "notes";
+        q.user_prompt_preview = "hi";
+        q.during_call = during_call;
+        q.cancelled = [&] { return esc.load(); };
+        const TimedCall sampling([&] {
+            const auto res = agent->make_mcp_sampling_handler()(q);
+            return said(res.ok() ? res.value->text : res.error->message);
+        }, [&] {
+            (void)wait_until([&] { return model.count() > before; });
+            usleep(200000);
+            esc.store(true);
+        });
+        CHECK_CASE(sampling.output == "The request was cancelled" && sampling.ms < 8000, sampling.what());
+        CHECK_CASE(pauses.load() == (during_call ? 1 : 0), std::to_string(pauses.load()) + " pauses shown");
     }
 }
 

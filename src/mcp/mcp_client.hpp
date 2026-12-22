@@ -11,7 +11,10 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -63,10 +66,36 @@ struct McpServerConfig {
     bool disabled = false;
     std::string expose = "codemode";  // "direct", "codemode", "both"
     OAuthConfig oauth;
+    int timeout_ms = 60000;     // for the answer to a call, see McpCallLimit
     bool from_project = false;  // defined by the project's mcp.json, not by the user
     std::string held_back;      // for the user: why the project's server of this name stays off
+    std::string notice;         // for the user: what Proteus leaves out of this entry, and why
 
     OAuthServer oauth_server() const { return {name, url, from_project, oauth.insecure_skip_verify}; }
+};
+
+// The time that a server has for the answer to a request. It starts anew when the server reports progress, and when we
+// have answered a question of the server's. But after an hour, or after `timeout_ms` if that is longer, it is up.
+class McpCallLimit {
+public:
+    static constexpr int64_t kLongestMs = 60 * 60 * 1000;
+
+    McpCallLimit(int timeout_ms, int64_t now_ms) : timeout_ms_(timeout_ms), start_ms_(now_ms), since_ms_(now_ms) {}
+
+    void progress(int64_t now_ms);
+    void restart(int64_t now_ms);
+    // 0 or less when the time is up. While the server waits for us, only the hour counts.
+    int64_t left_ms(int64_t now_ms, bool waits_for_us = false) const;
+    // One sentence without a period, once the time is up.
+    std::string why_over(int64_t now_ms) const;
+
+private:
+    int64_t longest_ms() const { return timeout_ms_ > kLongestMs ? timeout_ms_ : kLongestMs; }
+
+    int64_t timeout_ms_;
+    int64_t start_ms_;
+    int64_t since_ms_;
+    bool progress_ = false;
 };
 
 struct McpToolInfo {
@@ -97,6 +126,8 @@ struct McpSamplingRequest {
     std::string user_prompt_preview;
     std::string messages_json;
     int max_tokens = 1024;
+    bool during_call = false;         // the user waits for a call, and can end it with Esc
+    std::function<bool()> cancelled;  // true once nobody waits for the answer any more. May be empty
 };
 
 struct McpSamplingResponse {
@@ -109,6 +140,7 @@ struct McpElicitationRequest {
     std::string server_name;
     std::string message;
     std::string requested_schema_json;
+    std::function<bool()> cancelled = nullptr;  // as in McpSamplingRequest
 };
 
 struct McpElicitationResponse {
@@ -141,6 +173,29 @@ std::string serialize_mcp_schemas_json(
 Result<std::map<std::string, std::vector<McpToolInfo>>> parse_mcp_schemas_json(
     std::string_view json_str);
 
+// Threads for work that nobody waits for right away. Those that are done are cleaned up when the next one starts.
+class BackgroundWork {
+public:
+    BackgroundWork() = default;
+    ~BackgroundWork() { finish(); }
+    BackgroundWork(const BackgroundWork&) = delete;
+    BackgroundWork& operator=(const BackgroundWork&) = delete;
+
+    // Returns false, and does nothing, if `at_most` others still run, or after finish().
+    bool start(std::function<void()> work, size_t at_most = SIZE_MAX);
+    // Waits until all are done. Nothing starts any more afterwards.
+    void finish();
+
+private:
+    struct Piece {
+        std::thread thread;
+        std::atomic<bool> done{false};
+    };
+    std::mutex mu_;
+    std::list<Piece> pieces_;
+    bool finished_ = false;
+};
+
 class McpClient {
 public:
     using SamplingHandler =
@@ -167,12 +222,14 @@ public:
     // The last 4 KB that a stdio server has printed, apart from its messages to us.
     std::string printed() const;
 
-    // Core MCP operations
+    // Core MCP operations. Those with `should_cancel` return soon after it does, and tell the server.
     Result<std::vector<McpToolInfo>> list_tools();
-    Result<std::string> call_tool(const std::string& tool_name, const std::string& args_json);
+    Result<std::string> call_tool(const std::string& tool_name,
+                                  const std::string& args_json,
+                                  const std::function<bool()>& should_cancel = nullptr);
 
     Result<std::vector<McpResourceInfo>> list_resources();
-    Result<std::string> read_resource(const std::string& uri);
+    Result<std::string> read_resource(const std::string& uri, const std::function<bool()>& should_cancel = nullptr);
 
     Result<std::vector<McpPromptInfo>> list_prompts();
     Result<std::string> get_prompt(const std::string& prompt_name,
@@ -181,24 +238,52 @@ public:
     // Low-level JSON-RPC call (returns serialized `result` JSON string).
     Result<std::string> rpc_request(const std::string& method,
                                     const std::string& params_json,
-                                    int timeout_ms = 30000);
+                                    int timeout_ms = 30000,
+                                    const std::function<bool()>& should_cancel = nullptr);
     Status rpc_notify(const std::string& method, const std::string& params_json);
 
 private:
-    struct PendingRpc {
-        std::mutex mu;
-        std::condition_variable cv;
+    // A request of ours that waits for its answer.
+    struct Call {
+        Call(int64_t id_, const std::string& method_, int timeout_ms_);
+
+        const int64_t id;
+        const std::string method;
+        const int timeout_ms;
+        McpCallLimit limit;
+        bool started = false;  // stdio: no longer in the queue
+        bool sent = false;     // the server may have read all of it
         bool done = false;
         bool is_error = false;
         int error_code = -1;
         std::string payload;
     };
+    using CallPtr = std::shared_ptr<Call>;
+
+    // A request of the server's that we work on.
+    struct Question {
+        std::string id;        // as JSON
+        int64_t for_call = 0;  // over HTTP: it came with the answer to this call
+        std::atomic<bool> over{false};       // nobody waits for the answer any more
+        std::atomic<bool> withdrawn{false};  // because the server said so. Then it gets none
+    };
+    using QuestionPtr = std::shared_ptr<Question>;
+
+    struct Outgoing {
+        std::string line;
+        CallPtr call;  // whose request it is, if it is one
+    };
 
     // stdio transport helpers
     Status connect_stdio();
     void stdio_reader_loop();
+    void stdio_writer_loop();
     void read_errors(PipeReader pipe);
-    Status stdio_send_line(const std::string& json_line);
+    Result<std::string> stdio_request(const CallPtr& call,
+                                      const std::string& json,
+                                      const std::function<bool()>& should_cancel);
+    // Puts a message into the queue of the writer. Needs calls_mu_. Returns false if the server reads no more.
+    bool stdio_queue(const std::string& json, const CallPtr& call = nullptr);
     void remember_printed(std::string_view text);
     // Whether the server has ended, and how. If so, what it has left running ends too.
     bool has_ended(int* exit_code);
@@ -206,22 +291,31 @@ private:
     // The code says whether it was us.
     Error why_it_ended();
 
-    // Streamable HTTP transport helpers
+    // Posts a message over HTTP and, if it is a request, waits for its answer. `last_words` still go out for a moment
+    // when we disconnect.
     Result<std::string> http_post_jsonrpc(const std::string& json_body,
-                                          bool expect_response,
-                                          int timeout_ms,
-                                          bool send_once = false);
-    Status send_server_reply(const std::string& reply_json);
+                                          const CallPtr& call = nullptr,
+                                          const std::function<bool()>& should_cancel = nullptr,
+                                          bool last_words = false);
+    static Result<std::string> answer_of(Call& call);
+    // Ends a call without an answer, tells the server, and says why. Needs calls_mu_.
+    Result<std::string> give_up(const CallPtr& call, bool by_user);
+    void tell_server_to_stop(const Call& call, const char* reason);  // needs calls_mu_, too
 
-    // Incoming JSON-RPC dispatch (responses + server-initiated sampling/elicitation/ping)
-    // Returns false if this isn't a message.
-    bool handle_incoming_message(const std::string& json_msg,
-                                 std::string* inline_response_out = nullptr,
-                                 bool* inline_is_error_out = nullptr,
-                                 int64_t expected_id = -1);
+    // Reads a message from the server: an answer, a request or a notification. Returns false if it isn't one.
+    // `for_call` is the call that it came for, over HTTP.
+    bool handle_incoming_message(const std::string& json_msg, int64_t for_call = 0);
     void handle_server_request(const std::string& id_json,
                                const std::string& method,
-                               const std::string& params_json);
+                               const std::string& params_json,
+                               int64_t for_call);
+    std::string answer_sampling(const QuestionPtr& question, const std::string& params_json);
+    std::string answer_elicitation(const QuestionPtr& question, const std::string& params_json);
+    // From now on, the server doesn't wait for us any more, and its time runs again. Needs calls_mu_.
+    void end_question(Question& question);
+    void close_question(const QuestionPtr& question);
+    bool waits_for_us(int64_t call) const;  // whether we work on a question that belongs to this call. Needs calls_mu_
+    void reply_to_server(const std::string& reply_json);
 
     McpServerConfig cfg_;
     const HttpClient* http_ = nullptr;
@@ -235,6 +329,13 @@ private:
     std::atomic<int64_t> next_id_{1};
     std::string server_info_;
 
+    mutable std::mutex calls_mu_;       // for everything about calls, questions and what the writer has to send
+    std::condition_variable calls_cv_;  // something about them has changed
+    std::map<int64_t, CallPtr> calls_;
+    std::vector<QuestionPtr> questions_;
+    BackgroundWork answering_;  // questions
+    BackgroundWork posting_;    // short messages over HTTP
+
     // stdio state
     std::mutex disconnect_mu_;
     std::mutex child_mu_;  // for how the program has ended, which it tells only once
@@ -244,19 +345,22 @@ private:
     StartedProgram child_;
     int child_stdin_ = -1;
     int child_stdout_ = -1;
-    std::mutex write_mu_;
+    std::deque<Outgoing> outgoing_;  // one thread writes, so that a server that doesn't read holds up nobody else
+    std::condition_variable outgoing_cv_;
+    bool writing_ = false;
+    bool write_failed_ = false;
     std::thread reader_thread_;
+    std::thread writer_thread_;
     std::thread errors_thread_;
     std::atomic<bool> read_errors_{false};
     mutable std::mutex printed_mu_;
     std::string printed_;
-    std::mutex pending_mu_;
-    std::map<int64_t, std::shared_ptr<PendingRpc>> pending_;
 
     // Streamable HTTP state
     std::mutex http_mu_;
     std::string session_id_;
     std::string bearer_token_;
+    std::atomic<int64_t> last_words_until_ms_{0};
 };
 
 // Default interactive CLI elicitation handler.
@@ -328,18 +432,22 @@ public:
     std::vector<McpToolInfo> all_tools();
 
     // Executes an MCP tool with PermissionEngine ("mcp:<srv>:<tool>") + SQLite tool_audit. Like the two below, it
-    // connects a server that isn't connected or has ended.
+    // connects a server that isn't connected or has ended, and returns soon after `should_cancel` does.
     ToolExecutionResult execute_tool(const std::string& server_name,
                                      const std::string& tool_name,
                                      const std::string& args_json,
                                      const std::string& session_id = "",
                                      const std::string& parent_call_id = "",
-                                     const std::string* hook_question = nullptr);
+                                     const std::string* hook_question = nullptr,
+                                     const std::function<bool()>& should_cancel = nullptr);
     // These don't ask PermissionEngine and write no audit.
     Result<std::string> call_tool(const std::string& server_name,
                                   const std::string& tool_name,
-                                  const std::string& args_json);
-    Result<std::string> read_resource(const std::string& server_name, const std::string& uri);
+                                  const std::string& args_json,
+                                  const std::function<bool()>& should_cancel = nullptr);
+    Result<std::string> read_resource(const std::string& server_name,
+                                      const std::string& uri,
+                                      const std::function<bool()>& should_cancel = nullptr);
 
     // Parses "mcp__<server>__<tool>" naming convention used for direct LLM tool dispatch.
     static bool parse_qualified_tool_name(std::string_view full_name,
@@ -363,7 +471,9 @@ private:
                         bool allow_interactive_oauth,
                         int init_timeout_ms,
                         bool recovering);
-    Status wait_for_attempt(const AttemptPtr& attempt, int timeout_ms);
+    Status wait_for_attempt(const AttemptPtr& attempt,
+                            int timeout_ms,
+                            const std::function<bool()>& should_cancel = nullptr);
     Status start_server(const std::string& name,
                         bool allow_interactive_oauth,
                         int init_timeout_ms,
@@ -371,12 +481,14 @@ private:
     // A client that works, as far as we know: not the `broken` one. Connects the server if there is none.
     Result<std::shared_ptr<McpClient>> working_client(const std::string& name,
                                                       const std::shared_ptr<McpClient>& broken,
+                                                      const std::function<bool()>& should_cancel,
                                                       bool& is_new);
     // Asks a server. If it has ended or forgotten the session before it got the request, connects again, once,
     // and repeats the request.
     template <typename T>
-    Result<T> ask_server(const std::string& name, const std::function<Result<T>(McpClient&)>& ask);
-    void join_bg_threads();
+    Result<T> ask_server(const std::string& name,
+                         const std::function<bool()>& should_cancel,
+                         const std::function<Result<T>(McpClient&)>& ask);
 
     const HttpClient* http_ = nullptr;
     Store* store_ = nullptr;
@@ -398,8 +510,7 @@ private:
     std::map<std::string, McpServerStatus> statuses_;
 
     std::atomic<bool> shutting_down_{false};
-    std::mutex bg_mu_;
-    std::vector<std::thread> bg_threads_;
+    BackgroundWork connecting_;
 };
 
 }  // namespace proteus
