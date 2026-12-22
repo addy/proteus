@@ -138,10 +138,12 @@ std::string format_incomplete_jsonl(const TurnProblem& problem);
 // The numbers don't change if there was nothing to summarize yet.
 struct CompactSummary : Checkpoint {
     std::string summary_text;  // can repeat secrets from the conversation, so never show it
+    std::string remark;        // something else that the user should know
 };
 
 // Tells the user what a compaction has done.
 std::string describe_compaction(const Checkpoint& done);
+std::string describe_compaction(const CompactSummary& done);
 
 // What every request of a session begins with. It stays the same, also after a restart: Claude's current
 // models refuse a conversation whose beginning has changed, and providers cache only an unchanged one.
@@ -259,7 +261,13 @@ private:
     // The whole conversation with its frozen beginning.
     CompletionRequest make_session_request() const;
     int64_t context_tokens() const;
-    Result<std::string> write_summary(size_t count, const std::string& focus, const std::function<bool()>& should_cancel);
+    struct Summary {
+        std::string text, block;  // see Checkpoint::block
+        int64_t input_tokens = 0, output_tokens = 0, cache_read_tokens = 0;
+    };
+    Result<Summary> write_summary(size_t count, const std::string& focus, const std::function<bool()>& should_cancel);
+    Result<Summary> get_claudes_summary(size_t count, const std::string& focus, const std::function<bool()>& should_cancel);
+    void keep_summary_as_text();
     void add_to_next_message(const std::string& note);
     std::vector<ToolSpec> collect_tools() const;
     std::set<std::string> reserved_tool_names() const;
@@ -304,6 +312,7 @@ private:
     std::string session_extra_context_;
     std::string session_tag_;
     std::string next_note_;  // for the model, with the next prompt
+    std::string no_compaction_;  // the provider and model that turned out not to have Claude's compaction on demand
     FrozenPrefix prefix_;
     std::string spill_dir_;
     bool session_started_ = false;
