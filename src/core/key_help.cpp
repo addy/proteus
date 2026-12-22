@@ -14,19 +14,20 @@ namespace {
 struct KeyCommand {
     std::string line;
     bool lasts = true;
+    std::string only_in = "";  // the shell that understands it, if others don't. SHELL doesn't say which one runs now.
 };
 
 KeyCommand key_command(const std::string& variable, const KeyPlace& place) {
     const std::string value = "\"your key\"";
     const std::string line = "export " + variable + "=" + value;
     if (place.system == "windows") return {"setx " + variable + " " + value};
-    if (place.shell == "fish") return {"set -Ux " + variable + " " + value};
+    if (place.shell == "fish") return {"set -Ux " + variable + " " + value, true, place.shell};
     if (place.shell == "zsh") return {"echo '" + line + "' >> ~/.zshrc"};
     // A terminal on macOS starts Bash as a login shell, and that doesn't read .bashrc.
     if (place.shell == "bash") return {"echo '" + line + "' >> " + (place.system == "macos" ? "~/.bash_profile" : "~/.bashrc")};
-    if (place.shell == "csh" || place.shell == "tcsh") return {"setenv " + variable + " " + value, false};
-    if (place.shell == "nu") return {"$env." + variable + " = " + value, false};
-    if (place.shell == "pwsh") return {"$env:" + variable + " = " + value, false};
+    if (place.shell == "csh" || place.shell == "tcsh") return {"setenv " + variable + " " + value, false, place.shell};
+    if (place.shell == "nu") return {"$env." + variable + " = " + value, false, place.shell};
+    if (place.shell == "pwsh") return {"$env:" + variable + " = " + value, false, place.shell};
     return {line, false};
 }
 
@@ -118,7 +119,8 @@ KeyHelp key_help(const AgentConfig& agent, const ProviderChoice& choice, const A
     }
     const KeyCommand command = key_command(variable, place);
     if (!command.lasts && place.in_tui) next("Leave with Ctrl+C twice.");
-    next(std::string(command.lasts ? "Save it" : "Set it") + (any ? " under the name in front of the page:" : ":"));
+    next(std::string(command.lasts ? "Save it" : "Set it") + (any ? " under the name in front of the page" : "") +
+         (command.only_in.empty() ? ":" : ", in " + command.only_in + ":"));
     copy(command.line);
     next(command.lasts ? "Open a new terminal and start Proteus again." : "Start Proteus again in the same terminal.");
     if (!command.lasts) next("To keep the key, put that line into your shell's start file.");

@@ -199,7 +199,14 @@ std::string hide_keys(std::string_view text, const HttpRequest& request) {
     for (const auto& [name, value] : request.headers) {
         const std::string header = to_lower(name);  // "authorization", "x-api-key", "x-amz-security-token", or one from --header
         const auto has = [&header](const char* part) { return header.find(part) != std::string::npos; };
-        if (has("auth") || has("key") || has("token") || has("secret") || has("cookie")) {
+        if (has("cookie")) {  // "theme=dark; session=opaque123"
+            for (size_t from = 0; from < value.size();) {
+                const size_t to = std::min(value.find(';', from), value.size());
+                const std::string cookie = trim(value.substr(from, to - from));
+                keys.push_back(cookie.substr(cookie.find('=') + 1));
+                from = to + 1;
+            }
+        } else if (has("auth") || has("key") || has("token") || has("secret")) {
             keys.push_back(value.starts_with("Bearer ") ? value.substr(7) : value);
         }
     }
