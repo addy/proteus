@@ -4,6 +4,7 @@
 #include "core/saved_sessions.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
+#include "tui/clipboard.hpp"
 #include "tui/editor.hpp"
 #include "tui/key_help_view.hpp"
 #include "tui/terminal_guard.hpp"
@@ -2550,6 +2551,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/paste",    "built-in", "Paste image from OS clipboard (Ctrl+V / Alt+V)"},
         {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
         {"/compact",  "built-in", "Summarize older messages to make room (Esc cancels)"},
+        {"/copy",     "built-in", "Copy the last answer (/copy 2 copies its second code block)"},
         {"/verify",   "built-in", "Run verify.ts verification pipeline on demand"},
         {"/dry-run",  "built-in", "Preview edits without modifying disk (/dry-run [on|off|diff|apply|discard|save <path>])"},
         {"/sessions", "built-in", "Go on with a saved session"},
@@ -2660,6 +2662,18 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             add_notice("Switched provider to " + ctx_.agent->config().provider_label() + "/" +
                        ctx_.agent->config().model + kept);
             check_key();
+        }
+        return;
+    }
+    if (name == "/copy") {
+        const auto copied = text_to_copy(items_, arg);
+        if (!copied.ok()) {
+            add_notice(copied.error->message, true);
+        } else if (copy_to_clipboard(copied.value->text)) {
+            add_notice("Copied " + copied.value->name + ".");
+        } else {
+            if (term_.active()) term_.write_all(terminal_copy_request(copied.value->text));
+            add_notice("Asked the terminal to copy " + copied.value->name + ". Some terminals don't do that.");
         }
         return;
     }
@@ -5360,7 +5374,8 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
 
         if (!it.text.empty()) {
             if (emitted_reasoning) blank_line();
-            auto md = render_markdown(it.text, std::max(6, content_w - 2), theme_, theme_.bg);
+            // Code starts at the edge of the window, so that selecting it with the mouse copies nothing else.
+            auto md = render_markdown(it.text, std::max(6, content_w - 2), theme_, theme_.bg, content_w + 1);
             std::string lead = it.running
                                    ? std::string(kSpinnerFrames[spin]) + " "
                                    : "● ";
@@ -5369,9 +5384,10 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
                 StyledLine row;
                 row.has_line_bg = md[k].has_line_bg;
                 row.line_bg = md[k].line_bg;
+                row.is_code = md[k].is_code && k > 0;
                 if (k == 0) {
                     row.spans.push_back(StyledSpan{lead, make_style(lead_col, row.line_bg, kAttrBold)});
-                } else {
+                } else if (!row.is_code) {
                     row.spans.push_back(StyledSpan{"  ", make_style(theme_.fg, row.line_bg)});
                 }
                 for (auto& sp : md[k].spans) row.spans.push_back(std::move(sp));
@@ -5811,7 +5827,9 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     for (int row = 0; row < text_h; ++row) {
         int li = first_line + row;
         if (li >= total_lines) break;
-        draw_styled_line(buf, r.x + 1, r.y + pad_top + row, content_w, *lines[static_cast<size_t>(li)], theme_.bg);
+        const StyledLine& line = *lines[static_cast<size_t>(li)];
+        const int margin = line.is_code ? 0 : 1;
+        draw_styled_line(buf, r.x + margin, r.y + pad_top + row, content_w + 1 - margin, line, theme_.bg);
         for (const auto& ch : card_hits) {
             if (ch.screen_y == li) {
                 card_hitboxes_.push_back(ch);
@@ -5829,15 +5847,14 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     }
     if (!selection_in_view) selected_row_ = {};
 
-    // Minimalist scrollbar on right edge when overflowing
+    // Where we are, if not everything fits. It's a color without a character, and not next to code, because selecting
+    // text with the mouse copies everything up to the last column with something in it.
     if (total_lines > avail_h && avail_h >= 3) {
-        int thumb_h = std::max(1, (avail_h * avail_h) / total_lines);
-        int track = std::max(1, avail_h - thumb_h);
-        int thumb_y = first_line * track / scroll_.last_top();
-        for (int row = 0; row < avail_h; ++row) {
-            bool on_thumb = (row >= thumb_y && row < thumb_y + thumb_h);
-            buf.set_cell(r.x + r.w - 1, r.y + pad_top + row, on_thumb ? "┃" : "│", 1,
-                         make_style(on_thumb ? theme_.accent : theme_.border, theme_.bg));
+        const int thumb_h = std::max(1, (avail_h * avail_h) / total_lines);
+        const int thumb_y = first_line * std::max(1, avail_h - thumb_h) / scroll_.last_top();
+        for (int row = thumb_y; row < std::min(thumb_y + thumb_h, avail_h); ++row) {
+            if (row < text_h && lines[static_cast<size_t>(first_line + row)]->is_code) continue;
+            buf.set_cell(r.x + r.w - 1, r.y + pad_top + row, " ", 1, make_style(theme_.border, theme_.bg, kAttrReverse));
         }
     }
 }

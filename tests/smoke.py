@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 
-from terminal import Terminal
+from terminal import Terminal, WindowsClipboard
 
 SYSTEM = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
 WINDOWS = ("windows",)
@@ -513,6 +513,46 @@ def terminal_that_is_gone(box):
     assert not os.path.exists(box.path("allowed.txt")), "no answer has counted as a yes"
     code, output = box.run("--sessions")
     assert code == 0 and "Work." in output, (code, output)
+
+
+@check
+def copying(box):
+    """/copy copies the last answer, /copy 2 its second code block. A selected code block is only the code."""
+    code = "if True:\n    print('5 €')"
+    answer = f"First:\n\n```sh\nmake \\\n  all\n```\n\nThen:\n\n```py\n{code}\n```\n\nDone."
+
+    class Model(MockModel):
+        def answer(self, messages):
+            return {"content": answer}
+
+    def copies(copied, environment: dict[str, str], **options) -> None:
+        with Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, box.environment() | environment,
+                      timeout=TIMEOUT, **options) as terminal:
+            terminal.wait_for("Ask Proteus")
+            terminal.press("How?\r")
+            terminal.wait_for("Done.")
+            terminal.wait_for("Ask Proteus")  # until then, it would be "the answer so far"
+            assert f"\n{code}\n" in terminal.text(), terminal.text()
+            for command, text, says in (("/copy", answer, "the last answer (15 lines)"), ("/copy 2", code, "code block 2")):
+                terminal.press(command + "\r")
+                terminal.wait_for(says)
+                assert copied(terminal) == text, copied(terminal)
+            terminal.press("/copy 3\r")
+            terminal.wait_for("only 2 code blocks")
+
+    # Over SSH, only the terminal can reach the clipboard of the computer that the user sits at.
+    copies(lambda terminal: terminal.screen.clipboard, {"SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 22"})
+    if SYSTEM == "windows":
+        clipboard = WindowsClipboard()
+        copies(lambda terminal: clipboard.text().replace("\r\n", "\n"), {}, desktop=clipboard.desktop)
+        assert "\r\n" in clipboard.text(), clipboard.text()
+        return
+    # The programs of macOS and Linux for this, replaced by one that writes to a file
+    for program in ("pbcopy", "wl-copy"):
+        box.write(f"bin/{program}", b"#!/bin/sh\ncat > copied.txt\n")
+        os.chmod(box.path(f"bin/{program}"), 0o755)
+    path = box.path("bin") + os.pathsep + box.environment()["PATH"]
+    copies(lambda _: box.read("copied.txt").decode(), {"PATH": path, "WAYLAND_DISPLAY": "wayland-0"})
 
 
 @check

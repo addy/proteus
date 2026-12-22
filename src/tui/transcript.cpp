@@ -4,6 +4,7 @@
 #include "yyjson.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <utility>
 
@@ -161,6 +162,34 @@ int cut_row_part(RowPart& part, const Theme& theme) {
     return static_cast<int>(at);
 }
 
+Result<CopiedText> text_to_copy(const std::vector<TranscriptItem>& items, std::string_view code_block) {
+    using R = Result<CopiedText>;
+    const auto answer = std::find_if(items.rbegin(), items.rend(), [](const TranscriptItem& item) {
+        return item.kind == TranscriptItem::Kind::Assistant && !trim(item.text).empty();
+    });
+    if (answer == items.rend()) return R::Err("There is no answer to copy yet.");
+    CopiedText out{trim(answer->text), answer->running ? "the answer so far" : "the last answer"};
+    if (!code_block.empty()) {
+        size_t number = 0;
+        const auto [end, error] = std::from_chars(code_block.data(), code_block.data() + code_block.size(), number);
+        if (error != std::errc() || end != code_block.data() + code_block.size() || number == 0) {
+            return R::Err("Type /copy for the last answer, or /copy 2 for its second code block.");
+        }
+        const std::vector<std::string> blocks = code_blocks(answer->text);
+        if (number > blocks.size()) {
+            return R::Err(blocks.empty()       ? "There is no code block in " + out.name + "."
+                          : blocks.size() == 1 ? "There is only one code block in " + out.name + "."
+                                               : "There are only " + std::to_string(blocks.size()) + " code blocks in " + out.name + ".");
+        }
+        out.text = blocks[number - 1];
+        out.name = "code block " + std::to_string(number) + " of " + out.name;
+        if (trim(out.text).empty()) return R::Err("There is nothing in " + out.name + ".");
+    }
+    const auto lines = std::count(out.text.begin(), out.text.end(), '\n') + 1;
+    out.name += lines == 1 ? " (1 line)" : " (" + std::to_string(lines) + " lines)";
+    return R::Ok(std::move(out));
+}
+
 namespace {
 
 StyledSpan row_state(const TranscriptItem& item, const Theme& theme, Rgb bg) {
@@ -249,7 +278,7 @@ RowView::Choice RowView::handle(const InputEvent& ev) {
 
 void RowView::draw(CellBuffer& buf, Rect r, const Theme& theme, const std::vector<TranscriptItem>& items,
                    std::string_view title, std::string_view place) {
-    const int width = std::max(4, r.w - 2);
+    const int width = std::max(4, r.w);
     size_t content = 1;
     for (size_t i = first_; i < end_ && i < items.size(); ++i) {
         const TranscriptItem& it = items[i];
@@ -274,21 +303,22 @@ void RowView::draw(CellBuffer& buf, Rect r, const Theme& theme, const std::vecto
     if (end_ - first_ == 1 && first_ < items.size() && items[first_].kind == TranscriptItem::Kind::ToolCard) {
         state = row_state(items[first_], theme, theme.panel_bg);
     }
-    const int title_room = std::max(4, width - place_width - display_width(state.text) - 2);
+    const int title_room = std::max(4, r.w - 4 - place_width - display_width(state.text));
     int x = r.x + 1;
     x += buf.put_text(x, r.y, title_room, truncate_display(title, title_room), make_style(theme.accent, theme.panel_bg, kAttrBold));
     buf.put_text(x, r.y, std::max(0, r.x + r.w - 1 - x), state.text, state.style);
     buf.put_text(r.x + r.w - 1 - place_width, r.y, place_width, place, muted);
 
     for (int row = 0; row < height_ && top_ + row < total; ++row) {
-        draw_styled_line(buf, r.x + 1, r.y + 1 + row, width, lines_[static_cast<size_t>(top_ + row)], theme.bg);
+        // From the edge, so that selecting text with the mouse copies nothing else.
+        draw_styled_line(buf, r.x, r.y + 1 + row, width, lines_[static_cast<size_t>(top_ + row)], theme.bg);
     }
     std::string keys = "←/→ other rows  ·  Esc back";
     if (total > height_) {
         keys = "lines " + std::to_string(top_ + 1) + "–" + std::to_string(std::min(total, top_ + height_)) + " of " +
                std::to_string(total) + "  ·  ↑/↓ PgUp/PgDn Home/End scroll  ·  " + keys;
     }
-    buf.put_text(r.x + 1, r.y + r.h - 1, width, truncate_display(keys, width), muted);
+    buf.put_text(r.x + 1, r.y + r.h - 1, width - 2, truncate_display(keys, width - 2), muted);
 }
 
 }  // namespace proteus::tui

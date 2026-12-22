@@ -11,6 +11,7 @@ pty on the other systems.
 
 from __future__ import annotations
 
+import base64
 import codecs
 import os
 import select
@@ -56,6 +57,7 @@ class Screen:
         # number, and "keyboard" for the settings of the Kitty keyboard protocol
         self.changed: set[str] = set()
         self.keyboards = 0
+        self.clipboard: str | None = None  # what the program has asked the terminal to copy (OSC 52)
 
     def text(self) -> str:
         return "\n".join("".join(line).rstrip() for line in self.lines)
@@ -81,6 +83,8 @@ class Screen:
                 self._control(sequence["private"] + sequence["extra"], sequence["numbers"], sequence["letter"])
             elif sequence["command"]:
                 self._command(sequence["command"])
+            elif sequence.group().startswith("\x1b]52;c;"):
+                self.clipboard = base64.b64decode(sequence.group()[7:].rstrip("\x07\x1b\\")).decode()
 
     def _empty_lines(self) -> list[list[str]]:
         return [[" "] * self.columns for _ in range(self.rows)]
@@ -280,7 +284,7 @@ class UnixProgram:
 class WindowsProgram:
     """A program in a pseudoconsole. Python has no functions for those, so this calls Windows itself."""
 
-    def __init__(self, command: list[str], folder: str, env: dict[str, str], columns: int, rows: int):
+    def __init__(self, command: list[str], folder: str, env: dict[str, str], columns: int, rows: int, desktop: str = ""):
         import ctypes
         import msvcrt
         from ctypes import wintypes
@@ -343,6 +347,7 @@ class WindowsProgram:
         startup.size = ctypes.sizeof(startup)
         startup.flags = 0x100  # STARTF_USESTDHANDLES without handles: the program must not get the caller's
         startup.attributes = ctypes.addressof(attributes)
+        startup.desktop = desktop or None
         variables = "".join(f"{name}={env[name]}\0" for name in sorted(env, key=str.upper)) + "\0"
         process = ProcessInfo()
         # Programs inherit it if whatever has started us had turned Ctrl+C off. In a real terminal it is on.
@@ -411,14 +416,64 @@ class WindowsProgram:
         os.close(self.output)
 
 
+class WindowsClipboard:
+    """A clipboard of its own for the programs of a check, so that the one of the user stays as it is."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.user32 = user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.kernel32 = kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.CreateWindowStationW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        user32.CreateDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD,
+                                          wintypes.DWORD, ctypes.c_void_p]
+        for function in (user32.CreateWindowStationW, user32.CreateDesktopW, user32.GetProcessWindowStation,
+                         user32.GetClipboardData, kernel32.GlobalLock):
+            function.restype = wintypes.HANDLE
+        for function in (user32.SetProcessWindowStation, user32.OpenClipboard, kernel32.GlobalLock, kernel32.GlobalUnlock):
+            function.argtypes = [wintypes.HANDLE]
+        user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                     ctypes.c_void_p]
+        self.home = user32.GetProcessWindowStation()
+        self.station = user32.CreateWindowStationW(None, 0, 0x37F, None)  # with all rights
+        name = ctypes.create_unicode_buffer(256)
+        NAME = 2
+        if not self.station or not user32.GetUserObjectInformationW(self.station, NAME, name, 512, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.desktop = f"{name.value}\\checks"  # for the programs
+        user32.SetProcessWindowStation(self.station)
+        try:
+            if not user32.CreateDesktopW("checks", None, None, 0, 0x1FF, None):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            user32.SetProcessWindowStation(self.home)
+
+    def text(self) -> str | None:
+        UNICODE_TEXT = 13
+        self.user32.SetProcessWindowStation(self.station)
+        try:
+            if not self.user32.OpenClipboard(None):
+                return None
+            data = self.user32.GetClipboardData(UNICODE_TEXT)
+            text = self.ctypes.wstring_at(self.kernel32.GlobalLock(data)) if data else None
+            if data:
+                self.kernel32.GlobalUnlock(data)
+            self.user32.CloseClipboard()
+            return text
+        finally:
+            self.user32.SetProcessWindowStation(self.home)
+
+
 class Terminal:
     """The program and its terminal. The program ends with the `with` block, if it still runs then."""
 
     def __init__(self, command: list[str], folder: str, env: dict[str, str], columns: int = 100, rows: int = 30,
-                 timeout: float = 60):
+                 timeout: float = 60, **options):
         self.timeout = timeout  # seconds, for everything it waits for
         self.screen = Screen(columns, rows)
-        self.program = (WindowsProgram if os.name == "nt" else UnixProgram)(command, folder, env, columns, rows)
+        self.program = (WindowsProgram if os.name == "nt" else UnixProgram)(command, folder, env, columns, rows, **options)
         self.lock = threading.Lock()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
