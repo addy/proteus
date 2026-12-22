@@ -484,20 +484,29 @@ proteus::McpServerConfig http_server_config(const std::string& address) {
 TEST(forgotten_mcp_sessions_are_started_again) {
     struct Case {
         const char* what;
-        std::string refusal;     // to requests of a session that it doesn't know
+        const char* status;      // and body: the answer to requests of a session that it doesn't know
+        std::string body;        // ID stands for the id of the request
         const char* first_name;  // of its sessions. Without one, it has none
         bool always;             // it never knows the session
         int starts, calls;
         const char* answer;
     };
     const std::string kClose = "Connection: close\r\n";
-    const std::string not_found = http_answer("404 Not Found", R"({"error":{"message":"Session not found"}})", kClose);
+    const char *const k400 = "400 Bad Request", *const k404 = "404 Not Found";
+    const std::string not_found = R"({"error":{"message":"Session not found"}})";
+    const std::string no_valid = R"({"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":)";
     for (const Case& c : {
-             Case{"404", not_found, "s", false, 2, 1, "hello"},
-             Case{"400", http_answer("400 Bad Request", "Bad Request: No valid session ID provided", kClose), "s", false, 2, 1, "hello"},
-             Case{"another 400", http_answer("400 Bad Request", "Unknown note", kClose), "s", false, 1, 0, "MCP HTTP 400: Unknown note"},
-             Case{"no session", not_found, "", false, 1, 0, "MCP HTTP 404"},
-             Case{"404 again and again", not_found, "s", true, 2, 0, "MCP HTTP 404"}}) {
+             Case{"404", k404, not_found, "s", false, 2, 1, "hello"},
+             Case{"400", k400, "Bad Request: No valid session ID provided", "s", false, 2, 1, "hello"},
+             Case{"400 as JSON", k400, no_valid + "null}", "s", false, 2, 1, "hello"},
+             Case{"400 with the name of the header", k400, R"({"error":"Unknown Mcp-Session-Id"})", "s", false, 2, 1, "hello"},
+             Case{"400 in two words", k400, "Invalid session.\n", "s", false, 2, 1, "hello"},
+             Case{"another 400", k400, "Unknown note", "s", false, 1, 0, "MCP HTTP 400: Unknown note"},
+             Case{"400 about another session", k400, R"({"error":"The note is saved, but the session of the printer has ended"})", "s", false, 1, 0,
+                  "the session of the printer has ended"},
+             Case{"400 as the answer to the call", k400, no_valid + "ID}", "s", false, 1, 0, "No valid session ID provided"},
+             Case{"no session", k404, not_found, "", false, 1, 0, "MCP HTTP 404"},
+             Case{"404 again and again", k404, not_found, "s", true, 2, 0, "MCP HTTP 404"}}) {
         std::atomic<int> starts{0}, calls{0};
         std::atomic<bool> forget{false};
         ScriptedServer server([&, session = std::string()](const std::string& head, const std::string& body) mutable {
@@ -509,7 +518,8 @@ TEST(forgotten_mcp_sessions_are_started_again) {
             }
             if (forget.exchange(c.always && forget.load())) session = "forgotten";
             if (session == "forgotten" || !has(head + "\r\n", session.empty() ? "" : "Mcp-Session-Id: " + session + "\r\n")) {
-                return c.refusal;
+                const bool answers = c.body.ends_with("ID}");
+                return http_answer(c.status, answers ? c.body.substr(0, c.body.size() - 3) + m.id + "}" : c.body, kClose);
             }
             if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools), kClose);
             if (m.method != "tools/call") return http_answer("202 Accepted", "", kClose);
