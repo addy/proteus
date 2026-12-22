@@ -6,6 +6,7 @@
 #include "core/replay.hpp"
 #include "core/text_regex.hpp"
 #include "security/path_policy.hpp"
+#include "tools/line_search.hpp"
 #include "tools/text_format.hpp"
 
 #include <algorithm>
@@ -250,20 +251,6 @@ private:
     GlobPattern pattern_{"", GlobStyle::Search};
 };
 
-// `lower` has no capital letters.
-bool contains_ignoring_case(std::string_view text, std::string_view lower) {
-    return std::search(text.begin(), text.end(), lower.begin(), lower.end(), [](char a, char b) {
-               return static_cast<char>(std::tolower(static_cast<unsigned char>(a))) == b;
-           }) != text.end();
-}
-
-bool is_ascii(std::string_view text) {
-    return std::none_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
-}
-
-// Only the regex engine knows that É and é are the same letter.
-bool needs_regex(const GrepRequest& req) { return req.regex || (req.ignore_case && !is_ascii(req.pattern)); }
-
 // Why a search may have found nothing although the text is there.
 std::string hint(const GrepRequest& req) {
     const bool line_break = req.pattern.find('\n') != std::string::npos;
@@ -282,37 +269,6 @@ std::string hint(const GrepRequest& req) {
 
 size_t count_lines(std::string_view text) {
     return static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
-}
-
-// Calls `found` with the number and the text of each line that matches, until it returns false.
-bool each_match(std::string_view data, const GrepRequest& req, TextRegex& regex, const std::string& lower,
-                const std::function<bool(size_t number, std::string_view line)>& found) {
-    const bool use_regex = needs_regex(req);
-    size_t number = 1;
-    size_t pos = 0;
-    while (pos < data.size()) {
-        if (!use_regex && !req.ignore_case) {
-            // Jumps to the next hit, because most files have none.
-            const void* hit = memmem(data.data() + pos, data.size() - pos, req.pattern.data(), req.pattern.size());
-            if (!hit) return true;
-            const size_t at = static_cast<size_t>(static_cast<const char*>(hit) - data.data());
-            const size_t before = data.rfind('\n', at);
-            const size_t start = at == 0 || before == std::string_view::npos ? 0 : before + 1;
-            number += count_lines(data.substr(pos, std::max(start, pos) - pos));
-            pos = std::max(start, pos);
-        }
-        const size_t nl = data.find('\n', pos);
-        std::string_view line = data.substr(pos, nl == std::string_view::npos ? nl : nl - pos);
-        if (line.ends_with('\r')) line.remove_suffix(1);
-        const bool hit = use_regex         ? regex.find(line).has_value()
-                         : req.ignore_case ? contains_ignoring_case(line, lower)
-                                           : true;
-        if (hit && !found(number, line)) return false;
-        if (nl == std::string_view::npos) return true;
-        pos = nl + 1;
-        ++number;
-    }
-    return true;
 }
 
 }  // namespace search_detail
@@ -366,10 +322,9 @@ ToolExecutionResult glob_files(const ToolRuntime& rt, const GlobRequest& req) {
 
 ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     using namespace search_detail;
-    TextRegex regex;
-    if (needs_regex(req)) {
-        const Status st = regex.compile(req.regex ? req.pattern : TextRegex::quote(req.pattern), req.ignore_case);
-        if (!st.ok()) return {"Error: invalid regex: " + st.error->message, true, "", "allow"};
+    LineMatcher matcher;
+    if (const Status st = matcher.compile(req.pattern, req.regex, req.ignore_case); !st.ok()) {
+        return {"Error: invalid regex: " + st.error->message, true, "", "allow"};
     }
     Search search(rt, req.path, true);
     if (!search.error().empty()) return {"Error: " + search.error(), true, "", "allow"};
@@ -377,9 +332,8 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     const FileFilter filter(req.glob, normalize_slashes(rt.workspace_dir));
     if (!filter.valid()) return {"Error: the 'glob' filter has too many alternatives in {}", true, "", "allow"};
 
-    const std::string lower = to_lower(req.pattern);
-    std::string out;
-    size_t matches = 0;
+    LinePrinter printer(req.context);
+    size_t matches = 0;  // or files with matches, if only those are wanted
     size_t searched = 0;
     bool any_file = false;
     bool more = false;
@@ -392,10 +346,10 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     search.each_file(options, [&](const std::string& rel) {
         const std::string path = search.path(rel);
         const std::string shown = search.shown(rel);
-        std::string data;
+        std::string text;
         auto staged = rt.dry_run_overlay ? rt.dry_run_overlay->get_virtual_file(path) : std::nullopt;
         if (staged) {
-            data = std::move(*staged);
+            text = std::move(*staged);
         } else {
             struct stat st {};
             if (!search.is_file() && has_binary_extension(path)) {
@@ -411,25 +365,42 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
                 search.unreadable.push_back(shown);
                 return true;
             }
-            data = std::move(*raw.value);
+            text = std::move(*raw.value);
         }
-        if (looks_binary(data)) {
+        if (looks_binary(text)) {
             ++search.binary;
             return true;
         }
         ++searched;
-        return each_match(data, req, regex, lower, [&](size_t number, std::string_view line) {
+
+        printer.start_file(shown);
+        size_t at = 0;
+        size_t number = 1;  // of the line that starts there
+        while (const auto match = matcher.find(text, at)) {
             more = matches == req.max_results;
-            if (more) return false;
-            out += shown + ":" + std::to_string(number) + ": ";
-            out.append(line);
-            out += '\n';
+            if (more) {
+                printer.finish(text, match->line.start);
+                return false;
+            }
             ++matches;
-            return true;
-        });
+            if (req.files_only) {
+                printer.out += shown + "\n";
+                return true;
+            }
+            number += count_lines(std::string_view(text).substr(at, match->line.start - at));
+            printer.add(text, *match, number);
+            at = match->line.next;
+            ++number;
+        }
+        printer.finish(text, text.size());
+        return true;
     });
 
-    if (more) out += "(stopped after " + number_of(matches, "match", "matches") + "; there are more)\n";
+    std::string out = std::move(printer.out);
+    if (more) {
+        out += "(stopped after " + (req.files_only ? number_of(matches, "matching file", "matching files") : number_of(matches, "match", "matches")) +
+               "; there are more)\n";
+    }
     if (matches == 0) {
         const bool misfit = !req.glob.empty() && !search.is_file() && !any_file;
         out = misfit ? "(no file matches the 'glob' filter " + req.glob + ")\n"

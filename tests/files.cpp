@@ -835,6 +835,44 @@ TEST(grep_understands_regexes) {
     }
 }
 
+TEST(grep_shows_lines_around_a_match) {
+    FileWorkspace ws("proteus_context");
+    std::string text;
+    for (int i = 1; i <= 20; ++i) {
+        const bool match = i == 5 || i == 8 || i == 15 || i == 20;
+        text += "line " + std::to_string(i) + (match ? " needle" : "") + "\n";
+    }
+    ws.put("a.txt", text);
+    ws.put("b.txt", "needle\r\nend");
+    ws.put("c.txt", "nothing\n");
+    auto grep = [&](const std::string& more, const std::string& pattern = "needle") {
+        return ws.run("grep", {{"pattern", pattern}}, more).output;
+    };
+    const std::string around =
+        "a.txt-4- line 4\na.txt:5: line 5 needle\na.txt-6- line 6\na.txt-7- line 7\na.txt:8: line 8 needle\na.txt-9- line 9\n"
+        "--\na.txt-14- line 14\na.txt:15: line 15 needle\na.txt-16- line 16\n"
+        "--\na.txt-19- line 19\na.txt:20: line 20 needle\n"
+        "--\nb.txt:1: needle\nb.txt-2- end\n";
+    CHECK_CASE(grep("\"context\":1") == around, "one line around: " + grep("\"context\":1"));
+    CHECK_CASE(grep("\"context\":1,\"regex\":true", "ne+dle") == around, "the same with a regex");
+    CHECK_CASE(grep("\"context\":1,\"ignore_case\":true", "NEEDLE") == around, "the same in any case");
+    CHECK_CASE(grep("\"-C\":1") == around && grep("\"-A\":1,\"-B\":1") == around, "the options of other tools");
+    CHECK_CASE(grep("\"context\":2").starts_with("a.txt-3- line 3\na.txt-4- line 4\na.txt:5: line 5 needle\na.txt-6- line 6\n"
+                                                  "a.txt-7- line 7\na.txt:8: line 8 needle\na.txt-9- line 9\na.txt-10- line 10\n--\n"),
+               "no line twice: " + grep("\"context\":2"));
+    CHECK_CASE(grep("\"context\":1,\"max_results\":2") ==
+                   around.substr(0, around.find("--")) + "(stopped after 2 matches; there are more)\n",
+               "stops after the lines around the last match: " + grep("\"context\":1,\"max_results\":2"));
+    CHECK_CASE(grep("") == "a.txt:5: line 5 needle\na.txt:8: line 8 needle\na.txt:15: line 15 needle\na.txt:20: line 20 needle\n"
+                           "b.txt:1: needle\n", "no lines around: " + grep(""));
+
+    for (const char* files_only : {"\"files_only\":true", "\"output_mode\":\"files_with_matches\""}) {
+        CHECK_CASE(grep(files_only) == "a.txt\nb.txt\n", std::string("only file names, by ") + files_only);
+    }
+    CHECK_CASE(grep("\"files_only\":true,\"max_results\":1") == "a.txt\n(stopped after 1 matching file; there are more)\n",
+               "a limit for file names: " + grep("\"files_only\":true,\"max_results\":1"));
+}
+
 TEST(output_watchers_understand_the_same_regexes) {
     std::string repeats = "a";
     for (int i = 0; i < 40; ++i) repeats = "(?:" + repeats + "){1,2}";

@@ -88,6 +88,7 @@ proteus/
 │   │   └── provider_auth.cpp/hpp # AWS SigV4 (Bedrock Mantle), Copilot OAuth Device Flow, /models
 │   ├── tools/
 │   │   ├── tools.cpp/hpp       # read, write, edit, web_fetch, piped/bg shell
+│   │   ├── line_search.cpp/hpp # Which lines match, and how grep shows them and the lines around them
 │   │   ├── search.cpp/hpp      # glob and grep
 │   │   ├── text_format.cpp/hpp # Keeps line endings and the byte order mark when a file is changed
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker

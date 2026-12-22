@@ -159,6 +159,7 @@ LIB_SRCS    := \
 	src/security/project_trust.cpp \
 	src/tools/feedback.cpp \
 	src/tools/text_format.cpp \
+	src/tools/line_search.cpp \
 	src/tools/search.cpp \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
