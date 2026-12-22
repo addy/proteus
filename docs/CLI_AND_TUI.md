@@ -314,7 +314,7 @@ The codes are the same on every platform. On Windows, version 0.7.1 and earlier 
 
 If a provider refuses a request, Proteus says in one sentence what is wrong and what you can do about it: check the key, with the place that it came from, look at your account, try again later, or choose another model. If the provider doesn't know the model, the message names up to three with a similar name, as far as Proteus knows them without asking.
 
-The provider's own answer is one key press away: `Ctrl+O`, or a click on the row below the message. Without the TUI, it is on stderr, below the sentence. If the answer repeats your key, or a part of it, `[hidden]` stands there instead.
+The provider's own answer is one key press away: `Ctrl+O`, or a click on the row below the message. Without the TUI, it is on stderr, below the sentence. If the answer repeats your key, or its beginning or end, `[hidden]` stands there instead.
 
 ### Busy Providers
 
