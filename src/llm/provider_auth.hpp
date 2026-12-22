@@ -129,6 +129,9 @@ struct KeySource {
     Kind kind = Kind::Unknown;
     // The variable, the profile, "config.json", "--api-key" or "--header". Without a key: the variable that could hold it.
     std::string from = "";
+    // ANTHROPIC_BASE_URL or the like, if it names another server and so the variable with the key is probably for that
+    // one. Proteus doesn't use these addresses.
+    std::string address_from = "";
 };
 KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store);
 

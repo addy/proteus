@@ -1260,13 +1260,25 @@ bool has_key_header(const std::map<std::string, std::string>& headers) {
     return false;
 }
 
+// The variable with the address of another server that other programs use together with the key in `variable`, or "".
+static std::string address_of_key(ProviderKind api, const std::string& variable) {
+    constexpr const char* kAddresses[][2] = {{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"}, {"OPENAI_API_KEY", "OPENAI_BASE_URL"},
+                                             {"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"}, {"GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"}};
+    for (const auto& [key, address] : kAddresses) {
+        if (variable == key && !is_official_address(api, env_str(address))) return address;
+    }
+    return "";
+}
+
 KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store) {
     using Kind = KeySource::Kind;
     const std::string given = settings.api_key_from.empty() ? "config.json" : settings.api_key_from;
     if (!settings.api_key.empty()) return {Kind::Settings, given};
+    const ProviderKind api = choose_api(name, settings.api_mode, settings.base_url, settings.model);
+    const bool official = is_official_address(api, settings.base_url);
     const auto variables = api_key_variables(name, settings);
     for (const auto& variable : variables) {
-        if (!env_str(variable.c_str()).empty()) return {Kind::Environment, variable};
+        if (!env_str(variable.c_str()).empty()) return {Kind::Environment, variable, official ? address_of_key(api, variable) : ""};
     }
     const std::string missing = variables.empty() ? "" : variables[0];
 
@@ -1282,8 +1294,7 @@ KeySource find_key_source(const std::string& name, const ProviderConfig& setting
     }
     if (has_key_header(settings.headers)) return {Kind::Settings, given};
     // Only the providers' own servers are sure to want a key.
-    const ProviderKind api = choose_api(name, settings.api_mode, settings.base_url, settings.model);
-    return {is_official_address(api, settings.base_url) ? Kind::Missing : Kind::Unknown, missing};
+    return {official ? Kind::Missing : Kind::Unknown, missing};
 }
 
 std::string describe_missing_key(const std::string& name, const KeySource& source) {

@@ -13,9 +13,10 @@ namespace proteus {
 
 // What the steps depend on.
 struct KeyPlace {
-    std::string system;   // as in PlatformInfo: "windows", "macos", "linux" and others
-    std::string shell;    // the name of the user's: "zsh", "bash", "fish" and others. "" if nobody knows it
-    bool in_tui = false;  // where /provider works, but nothing else before the user has left
+    std::string system;               // as in PlatformInfo: "windows", "macos", "linux" and others
+    std::string shell;                // the name of the user's: "zsh", "bash", "fish" and others. "" if nobody knows it
+    bool in_tui = false;              // where /provider works, but nothing else before the user has left
+    std::string use = "--provider ";  // how the command line names a provider
 };
 KeyPlace this_key_place(bool in_tui);
 
@@ -37,6 +38,7 @@ KeyHelp key_help(const AgentConfig& agent, const ProviderChoice& choice, const A
 std::string steps_text(const KeyHelp& help);
 
 // All of it for stderr, or "" if nothing is missing.
-std::string key_report(const AgentConfig& agent, const ProviderChoice& choice, const AppConfig& cfg, Store* store);
+std::string key_report(const AgentConfig& agent, const ProviderChoice& choice, const AppConfig& cfg, Store* store,
+                       const std::string& use = "--provider ");
 
 }  // namespace proteus
