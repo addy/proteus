@@ -1220,6 +1220,14 @@ bool is_output_limit_stop(std::string_view stop_reason) {
 
 namespace {
 
+// yyjson refuses text with half a character, such as the escape \ud83d without its second half. In
+// that case only the half character is replaced, and the rest of the event counts.
+yyjson_doc* prov_read_event(const std::string& data) {
+    if (yyjson_doc* doc = yyjson_read(data.c_str(), data.size(), 0)) return doc;
+    const std::string clean = clean_json_text(data);
+    return yyjson_read(clean.c_str(), clean.size(), 0);
+}
+
 // The end of a reply that the provider stopped because of its content. `reason` is the provider's word
 // for it, and `explanation` its text about it, if there is one.
 StreamEvent prov_refused_event(std::string reason, std::string what, const std::string& explanation) {
@@ -1290,7 +1298,7 @@ bool ProviderStreamDecoder::handle_sse(const SseEvent& ev) {
 
 bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
     if (ev.data.empty()) return true;
-    yyjson_doc* doc = yyjson_read(ev.data.c_str(), ev.data.size(), 0);
+    yyjson_doc* doc = prov_read_event(ev.data);
     if (!doc) return true;
     yyjson_val* root = yyjson_doc_get_root(doc);
     std::string type = json_str_or(root, "type");
@@ -1423,7 +1431,7 @@ bool ProviderStreamDecoder::handle_openai_chat(const SseEvent& ev) {
         return true;
     }
 
-    yyjson_doc* doc = yyjson_read(ev.data.c_str(), ev.data.size(), 0);
+    yyjson_doc* doc = prov_read_event(ev.data);
     if (!doc) return true;
     yyjson_val* root = yyjson_doc_get_root(doc);
     bool cont = true;
@@ -1558,7 +1566,7 @@ bool ProviderStreamDecoder::handle_openai_chat(const SseEvent& ev) {
 
 bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
     if (ev.data.empty()) return true;
-    yyjson_doc* doc = yyjson_read(ev.data.c_str(), ev.data.size(), 0);
+    yyjson_doc* doc = prov_read_event(ev.data);
     if (!doc) return true;
     yyjson_val* root = yyjson_doc_get_root(doc);
     std::string type = json_str_or(root, "type");
@@ -1725,7 +1733,7 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
 
 bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
     if (ev.data.empty()) return true;
-    yyjson_doc* doc = yyjson_read(ev.data.c_str(), ev.data.size(), 0);
+    yyjson_doc* doc = prov_read_event(ev.data);
     if (!doc) return true;
     yyjson_val* root = yyjson_doc_get_root(doc);
     bool cont = true;
@@ -1875,7 +1883,7 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
 
 std::string explain_model_error(const CompletionRequest& req, int http_status, const std::string& body,
                                 std::string_view today) {
-    yyjson_doc* doc = yyjson_read(body.c_str(), body.size(), 0);
+    yyjson_doc* doc = prov_read_event(body);
     yyjson_val* root = doc ? yyjson_doc_get_root(doc) : nullptr;
     if (yyjson_is_arr(root)) root = yyjson_arr_get_first(root);
     yyjson_val* err = yyjson_obj_get(root, "error");
@@ -2150,7 +2158,7 @@ Status stream_completion(const HttpClient& http,
                 if (!sleep_cancelable(delay_ms)) return Status::Ok();
                 continue;
             }
-            if (yyjson_doc* doc = yyjson_read(err_body.c_str(), err_body.size(), 0)) {
+            if (yyjson_doc* doc = prov_read_event(err_body)) {
                 yyjson_val* err = yyjson_obj_get(yyjson_doc_get_root(doc), "error");
                 const std::string code = json_str_or(err, "code");
                 const std::string message = json_str_or(err, "message");

@@ -27,6 +27,8 @@ namespace {
 using proteus::Effort;
 using ApiKind = proteus::ProviderKind;
 
+constexpr ApiKind kAllApis[] = {ApiKind::Anthropic, ApiKind::OpenAIChat, ApiKind::OpenAIResponses, ApiKind::Gemini};
+
 // The value at a path such as "tools.0.name", written as JSON. Empty if there is none.
 std::string json_at(const std::string& json, const std::string& path) {
     yyjson_doc* doc = yyjson_read(json.data(), json.size(), 0);
@@ -909,6 +911,18 @@ TEST(a_refusal_is_not_an_answer) {
         }
         press(proteus::tui::KeyCode::Up);
         CHECK_CASE(shown && app.composer_text() == "REFUSED PROMPT", "TUI: " + app.composer_text());
+    }
+}
+
+TEST(half_a_character_doesnt_cost_the_event) {
+    // yyjson refuses an escape that stands for half a character. Only that half is replaced.
+    for (ApiKind kind : kAllApis) {
+        ScriptedServer server({sse_http(wire_text(kind, R"("half \ud83d emoji, whole \ud83d\ude00 one")") + wire_end(kind))});
+        AgentRig rig("proteus_half", server.url());
+        rig.cfg.provider = kind;
+        const auto res = rig.agent()->run_turn("go", {});
+        CHECK_CASE(res.ok() && res.value->final_text == "half \xEF\xBF\xBD emoji, whole \xF0\x9F\x98\x80 one",
+                   std::string(proteus::provider_kind_name(kind)) + ": " + (res.ok() ? res.value->final_text : res.error->message));
     }
 }
 
