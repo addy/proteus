@@ -237,17 +237,20 @@ TEST(approvals_readonly_commands) {
         {"cmd", true, false, "git status"},
         {"custom", false, false, "ls"},
 
-        // Texts that Windows would hand to the shell in a different form
-        {"bash", true, false, "echo \"x\\\" && rm -rf build && echo \\\"y\""},
-        {"powershell", true, false, "echo \"C:\\tmp\\\"; ls"},
+        // Every shell gets exactly this text, on Windows too
+        {"bash", true, true, "echo \"x\\\" && rm -rf build && echo \\\"y\""},
         {"gash", true, true, "echo \"x\\\" && rm -rf build && echo \\\"y\""},
         {"bash", false, true, "echo \"x\\\" && rm -rf build && echo \\\"y\""},
+        {"bash", true, false, "echo \"x\\\\\" && rm -rf build && echo \"y\""},
+        {"powershell", true, true, "echo \"C:\\tmp\\\"; ls"},
         {"powershell", true, true, "ls \"C:\\tmp\""},
-        {"bash", true, false, "echo \"a b\""},
-        {"bash", true, false, "echo 'a\\\\b'"},
-        {"bash", true, false, "echo \\\\\\; rm notes.txt"},
+        {"bash", true, true, "echo \"a b\""},
+        {"bash", true, true, "echo 'a\\\\b'"},
+        {"bash", true, true, "echo \\\\\\; rm notes.txt"},
         {"bash", false, true, "echo \\\\\\; rm notes.txt"},
-        {"sh", true, false, "echo \"a b\""},
+        {"bash", true, false, "echo \\\\; rm notes.txt"},
+        {"bash", true, false, "cat notes.txt\\"},
+        {"sh", true, true, "echo \"a b\""},
         {"bash", true, true, "ls -la"},
         {"bash", true, true, "grep -rn 'a b' src | head -3"},
 
@@ -1005,12 +1008,13 @@ TEST(approvals_policy_patterns) {
                                         ", should be " + proteus::permission_effect_name(c.effect) + ": " + c.cmd);
     }
 
-    // Windows would hand this to Git Bash with the quotes in other places, so both readings count.
-    const char* moved = "echo \"x\\\" && git push && echo \\\"y\"";
-    EXPECT_EQ(perms.evaluate({"shell", moved, "", "", shell_in("bash", false)}), ask);
-    EXPECT_EQ(perms.evaluate({"shell", moved, "", "", shell_in("bash", true)}), deny);
-    EXPECT_EQ(perms.evaluate({"shell", "git commit -m \"a \\\"b\\\"\"", "", "", shell_in("bash", false)}), allow);
-    EXPECT_EQ(perms.evaluate({"shell", "git commit -m \"a \\\"b\\\"\"", "", "", shell_in("bash", true)}), ask);
+    // The shell gets exactly this text on every system, so quotes mean the same everywhere.
+    for (const bool windows : {false, true}) {
+        const proteus::ShellContext bash = shell_in("bash", windows);
+        EXPECT_EQ(perms.evaluate({"shell", "echo \"x\\\" && git push && echo \\\"y\"", "", "", bash}), ask);
+        EXPECT_EQ(perms.evaluate({"shell", "echo \"x\\\\\" && git push && echo \"y\"", "", "", bash}), deny);
+        EXPECT_EQ(perms.evaluate({"shell", "git commit -m \"a \\\"b\\\"\"", "", "", bash}), allow);
+    }
     for (const char* cmd : {"git push 2>&1", "git push >/dev/null 2>&1", "git push >&log"}) {
         CHECK_CASE(proteus::shell_pattern_hits("git push", cmd, shell_in("bash")), cmd);
     }

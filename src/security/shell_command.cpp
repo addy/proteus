@@ -1980,19 +1980,10 @@ bool same_git_repository(const std::string& workspace_dir, const std::string& di
     return theirs == ours || theirs.starts_with(ours + "/");
 }
 
-bool arrives_unchanged(std::string_view cmd, const ShellContext& ctx) {
-    // gash gets its commands in a file. Git Bash splits its command line by rules of its own.
-    if (!ctx.windows || ctx.kind == "gash") return true;
-    if (shcmd::dialect_of(ctx).syntax == shcmd::Syntax::Posix) {
-        return cmd.find('"') == std::string_view::npos && cmd.find("\\\\") == std::string_view::npos;
-    }
-    return cmd.find("\\\"") == std::string_view::npos;
-}
-
 ShellScript parse_shell_command(std::string_view cmd, const ShellContext& ctx) {
     ShellScript out;
     std::string text = trim(cmd);
-    if (text.empty() || !arrives_unchanged(text, ctx) || text.find('\0') != std::string::npos || text.find('\r') != std::string::npos) {
+    if (text.empty() || text.find('\0') != std::string::npos || text.find('\r') != std::string::npos) {
         return out;
     }
     shcmd::Dialect d = shcmd::dialect_of(ctx);
