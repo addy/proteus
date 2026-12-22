@@ -1786,8 +1786,8 @@ void TuiApp::drain_ui_events() {
                         }
                         if (!opts.empty()) {
                             picker_options_ = std::move(opts);
-                            picker_selected_ = 0;
-                            for (size_t i = 0; i < picker_options_.size(); ++i) {
+                            picker_selected_ = 0;  // with something typed, that is the best match
+                            for (size_t i = 0; picker_query_.empty() && i < picker_options_.size(); ++i) {
                                 if (picker_options_[i].active) {
                                     picker_selected_ = static_cast<int>(i);
                                     break;
