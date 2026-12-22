@@ -468,37 +468,6 @@ std::string McpCallLimit::why_over(int64_t now_ms) const {
            mcpc_time_text(timeout_ms_);
 }
 
-// --- BackgroundWork ---
-
-bool BackgroundWork::start(std::function<void()> work, size_t at_most) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = pieces_.begin(); it != pieces_.end();) {
-        if (!it->done.load()) {
-            ++it;
-            continue;
-        }
-        it->thread.join();
-        it = pieces_.erase(it);
-    }
-    if (finished_ || pieces_.size() >= at_most) return false;
-    Piece& piece = pieces_.emplace_back();
-    piece.thread = std::thread([&piece, work = std::move(work)] {
-        work();
-        piece.done.store(true);
-    });
-    return true;
-}
-
-void BackgroundWork::finish() {
-    std::list<Piece> rest;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        finished_ = true;
-        rest.swap(pieces_);
-    }
-    for (Piece& piece : rest) piece.thread.join();
-}
-
 // --- McpClient ---
 
 McpClient::McpClient(McpServerConfig cfg, const HttpClient* http, OAuthManager* oauth)
@@ -1039,6 +1008,12 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         return end != End::None;
     };
 
+    const auto ended = [&]() -> Answer {
+        if (end == End::Stopped || !call) return Answer::Err(kMcpcStoppedText, kMcpcStopped);
+        std::lock_guard<std::mutex> lk(calls_mu_);
+        return give_up(call, end == End::Cancelled);
+    };
+
     auto do_post = [&](const std::string& bearer,
                        std::string& www_auth_out,
                        int& status_out) -> Answer {
@@ -1061,14 +1036,8 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         req.headers.emplace_back("Accept", "application/json, text/event-stream");
         req.headers.emplace_back("MCP-Protocol-Version", "2025-06-18");
 
-        bool has_auth_hdr = false;
-        for (const auto& [k, v] : cfg_.headers) {
-            if (to_lower(k) == "authorization") has_auth_hdr = true;
-            req.headers.emplace_back(k, v);
-        }
-        if (!bearer.empty() && !has_auth_hdr) {
-            req.headers.emplace_back("Authorization", "Bearer " + bearer);
-        }
+        for (const auto& [k, v] : cfg_.headers) req.headers.emplace_back(k, v);
+        if (!bearer.empty()) req.headers.emplace_back("Authorization", "Bearer " + bearer);
         bool in_session = false;
         {
             std::lock_guard<std::mutex> lk(http_mu_);
@@ -1114,11 +1083,13 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         if (is_done()) return answer_of(*call);
         if (end != End::None) {
             status_out = 0;
-            if (end == End::Stopped || !call) return Answer::Err(kMcpcStoppedText, kMcpcStopped);
-            std::lock_guard<std::mutex> lk(calls_mu_);
-            return give_up(call, end == End::Cancelled);
+            return ended();
         }
-        if (status_out == 401) return Answer::Err("HTTP 401 Unauthorized", 401);
+        if (status_out == 401) {
+            std::lock_guard<std::mutex> lk(calls_mu_);
+            if (call) call->sent = false;  // the server hasn't looked at the request
+            return Answer::Err("HTTP 401 Unauthorized", 401);
+        }
         if (!meta_res.ok()) return Answer::Err(meta_res.error->message, sent ? kMcpcServerEnded : -1);
         if (status_out < 200 || status_out >= 300) {
             // For a session that the server doesn't know, the specification asks for 404. Some servers
@@ -1146,43 +1117,29 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         return Answer::Ok(std::move(raw_body));
     };
 
-    // Load cached/valid OAuth token if we don't have one yet.
-    std::string bearer;
-    {
-        std::lock_guard<std::mutex> lk(http_mu_);
-        bearer = bearer_token_;
-    }
-    if (bearer.empty() && oauth_) {
-        auto tok = oauth_->get_valid_token(cfg_.oauth_server());
-        if (tok.ok() && tok.value->has_value()) {
-            bearer = (*tok.value)->access_token;
-            std::lock_guard<std::mutex> lk(http_mu_);
-            bearer_token_ = bearer;
-        }
-    }
-
-    std::string www_auth;
+    // The login comes from the store for each request, so that everyone uses a new one at once.
+    const bool own_header = std::any_of(cfg_.headers.begin(), cfg_.headers.end(),
+                                        [](const auto& header) { return to_lower(header.first) == "authorization"; });
+    std::string www_auth, refused, problem;
     int status = 0;
-    auto first = do_post(bearer, www_auth, status);
-    if (first.ok() || status != 401 || !oauth_) {
-        return first;
-    }
-
-    // 401 Unauthorized -> first try a silent refresh if we have a stored refresh_token.
-    if (auto ref = oauth_->try_refresh_stored_token(cfg_.oauth_server());
-        ref.ok() && ref.value->has_value()) {
-        std::string refreshed_tok = (*ref.value)->access_token;
-        {
-            std::lock_guard<std::mutex> lk(http_mu_);
-            bearer_token_ = refreshed_tok;
+    for (;;) {
+        OAuthAccess login;
+        if (oauth_ && !own_header) login = oauth_->access(cfg_.oauth_server(), refused, has_ended);
+        if (has_ended()) {
+            if (end != End::TimeUp) return ended();
+            return Answer::Err("The login for " + cfg_.name + " couldn't be renewed within " + mcpc_time_text(call->timeout_ms));
         }
-        status = 0;
+        problem = login.problem;
+        if (!refused.empty() && login.token.empty()) break;
         www_auth.clear();
-        auto retry = do_post(refreshed_tok, www_auth, status);
-        if (retry.ok() || status != 401) return retry;
+        auto answer = do_post(login.token, www_auth, status);
+        if (status != 401 || !oauth_) return answer;
+        if (login.token.empty() || login.is_new || !problem.empty()) break;
+        refused = login.token;
     }
 
-    if (!allow_interactive_oauth_.load()) {
+    if (!problem.empty()) return Answer::Err("The login for " + cfg_.name + " couldn't be renewed: " + problem);
+    if (!call || !allow_interactive_oauth_.load()) {
         return Answer::Err(
             "Authentication required (run: /mcp auth " + cfg_.name + " or proteus auth " +
                 cfg_.name + ")",
@@ -1199,11 +1156,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         return Answer::Err("MCP OAuth failed for '" + cfg_.name + "': " +
                            auth_res.error->message);
     }
-    {
-        std::lock_guard<std::mutex> lk(http_mu_);
-        bearer_token_ = auth_res.value->access_token;
-    }
-    if (call) {  // the user has taken their time
+    {  // the user has taken their time
         std::lock_guard<std::mutex> lk(calls_mu_);
         call->limit.restart(mcpc_now_ms());
     }
@@ -1983,6 +1936,7 @@ void McpManager::shutdown() {
     for (auto& c : to_stop) stopping.emplace_back([&c] { c->disconnect(); });
     for (auto& t : stopping) t.join();
     connecting_.finish();
+    oauth_.finish();
     {
         std::lock_guard<std::mutex> lk(mu_);
         clients_.clear();

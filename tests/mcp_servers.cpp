@@ -8,9 +8,11 @@
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
 #include "security/permissions.hpp"
+#include "store/store.hpp"
 #include "tui/terminal.hpp"
 #include "tui/tui_app.hpp"
 
@@ -20,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <dirent.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -400,7 +403,8 @@ class KeepAliveServer {
 public:
     struct Connection {
         int fd = -1;
-        int64_t idle_ms = 0;  // since the last answer
+        int64_t idle_ms = 0;     // since the last answer
+        std::string head, body;  // of the request
         void say(const std::string& part) const { (void)send(fd, part.data(), part.size(), 0); }
         bool is_closed() const {
             struct pollfd pfd {fd, POLLIN, 0};
@@ -442,7 +446,8 @@ private:
             const std::string raw = recv_http_request(c);
             const size_t head = raw.find("\r\n\r\n");
             if (head == std::string::npos) break;
-            const auto answer = answer_(read_rpc(raw.substr(head + 4)), Connection{c, proteus::unix_now_ms() - last});
+            const Connection connection{c, proteus::unix_now_ms() - last, raw.substr(0, head + 2), raw.substr(head + 4)};
+            const auto answer = answer_(read_rpc(connection.body), connection);
             if (!answer) break;
             (void)send(c, answer->data(), answer->size(), 0);
             last = proteus::unix_now_ms();
@@ -813,6 +818,264 @@ TEST(old_http_servers_get_a_connection_for_each_request) {
         const auto res = http.request(req);
         CHECK_CASE(res.ok() && res.value->body == "ok" && http.pooled_connection_count() == (header.empty() ? 0u : 1u),
                    header + std::to_string(http.pooled_connection_count()) + " connections stay open");
+    }
+}
+
+// --- Logins ---
+
+// An MCP server with its login server. Each refresh token is good for one renewal. Whoever comes with one a second time
+// must have stolen it, so then the login is over, until the user signs in again.
+struct LoginServer {
+    std::mutex mu;
+    int number = 1;       // of the login: its tokens are access-1 and refresh-1
+    bool expired = false;  // its access token
+    bool over = false;
+    std::atomic<int> renewals{0}, refusals{0};  // what the login server was asked for, and the MCP server refused
+    // Runs at each renewal. What it returns is the answer instead of a new login.
+    std::function<std::string()> at_renewal = [] { return ""; };
+    KeepAliveServer server{[this](const RpcMessage& m, const KeepAliveServer::Connection& c) { return answer(m, c); }};
+
+    void expire() {
+        std::lock_guard<std::mutex> lk(mu);
+        expired = true;
+    }
+    std::string row(int64_t expires_at = 0) {  // the login as Proteus stores it
+        std::lock_guard<std::mutex> lk(mu);
+        const std::string n = std::to_string(number);
+        return R"({"access_token":"access-)" + n + R"(","refresh_token":"refresh-)" + n + R"(","client_id":"client","token_endpoint":")" +
+               server.url() + R"(/token","server_url":")" + server.url() + R"(/mcp","expires_at":)" + std::to_string(expires_at) + "}";
+    }
+    std::string what() const {
+        return std::to_string(renewals) + " renewals, " + std::to_string(refusals) + " refusals" + (over ? ", and it's over" : "");
+    }
+
+private:
+    std::optional<std::string> answer(const RpcMessage& m, const KeepAliveServer::Connection& c) {
+        const std::string close = "Connection: close\r\n", url = server.url();
+        if (has(c.head, "/.well-known/oauth-protected-resource")) {
+            return http_answer("200 OK", R"({"resource":")" + url + R"(/mcp","authorization_servers":[")" + url + R"("]})", close);
+        }
+        if (has(c.head, "/.well-known/oauth-authorization-server")) {
+            return http_answer("200 OK", R"({"issuer":")" + url + R"(","authorization_endpoint":")" + url + R"(/authorize","token_endpoint":")" +
+                                             url + R"(/token","registration_endpoint":")" + url + R"(/register"})", close);
+        }
+        if (has(c.head, "POST /register")) return http_answer("201 Created", R"({"client_id":"client"})", close);
+        if (has(c.head, "POST /token")) {
+            const bool new_login = has(c.body, "grant_type=authorization_code");
+            if (!new_login) ++renewals;
+            if (const std::string instead = new_login ? "" : at_renewal(); !instead.empty()) return instead;
+            std::lock_guard<std::mutex> lk(mu);
+            over = !new_login && (over || !has(c.body + "&", "refresh_token=refresh-" + std::to_string(number) + "&"));
+            if (over) return http_answer("400 Bad Request", R"({"error":"invalid_grant"})", close);
+            const std::string n = std::to_string(++number);
+            expired = false;
+            return http_answer("200 OK", R"({"access_token":"access-)" + n + R"(","refresh_token":"refresh-)" + n + R"(","expires_in":3600})", close);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (expired || over || !has(c.head, "Authorization: Bearer access-" + std::to_string(number) + "\r\n")) {
+                ++refusals;
+                return http_answer("401 Unauthorized", "", close);
+            }
+        }
+        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
+        if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
+        if (m.method != "tools/call") return http_answer("202 Accepted", "");
+        return http_answer("200 OK", rpc_result(m.id, text_result(m.text)));
+    }
+};
+
+// A running Proteus that is signed in to the server above. Several can use the same database.
+struct SignedIn {
+    proteus::HttpClient http;
+    proteus::Store store;
+    proteus::McpManager mcp{&http, &store, nullptr};
+
+    SignedIn(LoginServer& server, const std::string& database) {
+        EXPECT_TRUE(store.open(database).ok());
+        EXPECT_TRUE(store.save_oauth_token("notes", server.row(), 0).ok());
+        mcp.add_server_config(http_server_config(server.server.url()));
+        const auto connected = mcp.connect_server("notes", false);
+        CHECK_CASE(connected.ok(), connected.ok() ? "" : connected.error->message);
+    }
+    std::string call(const std::function<bool()>& should_cancel = nullptr) {
+        return mcp.execute_tool("notes", "echo", R"({"text":"hello"})", "", "", nullptr, should_cancel).output;
+    }
+};
+
+std::string files_in(const std::string& folder) {
+    std::string names;
+    DIR* d = opendir(folder.c_str());
+    while (const struct dirent* entry = d ? readdir(d) : nullptr) names += std::string(entry->d_name) + " ";
+    if (d) closedir(d);
+    return names;
+}
+
+// Signs in like somebody who says yes in the browser.
+proteus::Result<proteus::OAuthTokenSet> sign_in(proteus::McpManager& mcp, const proteus::HttpClient& http) {
+    std::thread browser;
+    mcp.oauth().set_authorize_handler([&](const std::string& page) {
+        const auto parameter = [&](const std::string& name) {
+            const size_t at = page.find(name + "=") + name.size() + 1;
+            return proteus::url_decode(page.substr(at, page.find('&', at) - at));
+        };
+        proteus::HttpRequest req;
+        req.url = parameter("redirect_uri") + "?code=c&state=" + parameter("state");
+        browser = std::thread([&http, req] { (void)http.request(req); });
+    });
+    const proteus::McpServerConfig cfg = mcp.configs().find("notes")->second;
+    auto login = mcp.oauth().authenticate(cfg.oauth_server(), "", cfg.oauth);
+    if (browser.joinable()) browser.join();
+    return login;
+}
+
+const std::string kLoginNeeded = "Authentication required (run: /mcp auth notes or proteus auth notes)";
+
+TEST(one_renewal_of_a_login_serves_all_calls) {
+    struct Case {
+        const char* what;
+        int64_t expires_at;
+        int programs;
+        bool in_file;  // Without one, there is nothing that several Proteus could share
+    };
+    for (const Case& c : {Case{"the server refuses the token", 0, 1, true}, Case{"the time is over", 1000, 1, true},
+                          Case{"without a file", 0, 1, false}, Case{"two running Proteus", 0, 2, true}}) {
+        LoginServer server;
+        server.at_renewal = [] {
+            usleep(300000);
+            return "";
+        };
+        const std::string folder = make_temp_dir("mcp_login"), database = c.in_file ? folder + "/state.db" : ":memory:";
+        std::vector<std::unique_ptr<SignedIn>> programs;
+        for (int i = 0; i < c.programs; ++i) programs.push_back(std::make_unique<SignedIn>(server, database));
+        server.expire();
+        EXPECT_TRUE(programs[0]->store.save_oauth_token("notes", server.row(c.expires_at), c.expires_at).ok());
+
+        std::vector<std::string> answers(8);
+        std::vector<std::thread> calls;
+        for (size_t i = 0; i < answers.size(); ++i) {
+            calls.emplace_back([&, i] { answers[i] = programs[i % programs.size()]->call(); });
+        }
+        for (auto& call : calls) call.join();
+        for (const auto& answer : answers) CHECK_CASE(answer == "hello", std::string(c.what) + ": " + answer);
+        CHECK_CASE(server.renewals == 1 && !server.over, std::string(c.what) + ": " + server.what());
+
+        // From now on, everyone uses the new login.
+        server.refusals = 0;
+        for (const auto& program : programs) CHECK_CASE(program->call() == "hello", c.what);
+        CHECK_CASE(server.renewals == 1 && server.refusals == 0, std::string(c.what) + ": " + server.what());
+
+        // Nothing of the login stays when the user signs out.
+        CHECK_CASE(has(files_in(folder), ".lock") == c.in_file, std::string(c.what) + ": " + files_in(folder));
+        const auto removed = programs[0]->mcp.oauth().forget_login(http_server_config(server.server.url()).oauth_server());
+        CHECK_CASE(removed.ok() && *removed.value == 1 && !has(files_in(folder), ".lock"), std::string(c.what) + ": " + files_in(folder));
+        for (const auto& program : programs) {
+            const std::string answer = program->call();
+            CHECK_CASE(answer == "Error: " + kLoginNeeded, std::string(c.what) + ": " + answer);
+        }
+    }
+}
+
+TEST(logins_without_a_database_last_until_the_end) {
+    LoginServer server;
+    proteus::HttpClient http;
+    proteus::Store closed;
+    proteus::McpManager mcp(&http, &closed, nullptr);
+    mcp.add_server_config(http_server_config(server.server.url()));
+    const auto call = [&] { return mcp.execute_tool("notes", "echo", R"({"text":"hello"})").output; };
+    CHECK_CASE(has(call(), kLoginNeeded), call());
+    EXPECT_TRUE(sign_in(mcp, http).ok());
+    CHECK_CASE(call() == "hello", call());
+    server.expire();
+    CHECK_CASE(call() == "hello" && server.renewals == 1 && !server.over, server.what());
+    const auto removed = mcp.oauth().forget_login(http_server_config(server.server.url()).oauth_server());
+    EXPECT_TRUE(removed.ok() && *removed.value == 1);
+    CHECK_CASE(has(call(), kLoginNeeded), call());
+}
+
+// Opens at the end of the test at the latest.
+struct Gate {
+    std::atomic<bool> open{false};
+    void wait() const {
+        (void)wait_until([this] { return open.load(); });
+    }
+};
+
+TEST(renewals_of_logins_go_on_without_the_call) {
+    // The old refresh token is used up, so nobody may throw away the answer.
+    LoginServer server;
+    Gate gate;
+    server.at_renewal = [&] {
+        gate.wait();
+        return "";
+    };
+    const std::string database = make_temp_dir("mcp_login") + "/state.db";
+    auto first = std::make_unique<SignedIn>(server, database);
+    server.expire();
+    const TimedCall cancelled([&] { return said(first->call([&] { return server.renewals == 1; })); });
+    CHECK_CASE(cancelled.output == "Error: Cancelled by user" && cancelled.ms < 5000, cancelled.what());
+
+    // Somebody leaves Proteus in the meantime.
+    std::thread soon([&] {
+        usleep(300000);
+        gate.open.store(true);
+    });
+    first.reset();
+    soon.join();
+    const std::string stored = server.row();
+    CHECK_CASE(has(stored, "access-2"), stored);
+    proteus::Store store;
+    EXPECT_TRUE(store.open(database).ok());
+    const auto saved = store.load_oauth_token("notes");
+    CHECK_CASE(saved.ok() && saved.value->has_value() && has((*saved.value)->token_json, "refresh-2"),
+               saved.ok() && saved.value->has_value() ? (*saved.value)->token_json : "nothing is stored");
+}
+
+TEST(logins_that_change_during_a_renewal) {
+    struct Case {
+        const char* what;
+        std::function<std::string(LoginServer&, proteus::Store&)> meanwhile;
+        std::string answer;       // to the call
+        std::string stored;       // the access token afterwards
+        std::string next_answer;  // to another call
+    };
+    const std::string close = "Connection: close\r\n";
+    const std::string refused = http_answer("400 Bad Request", R"({"error":"invalid_grant"})", close);
+    const std::string busy = http_answer("503 Service Unavailable", "Down for maintenance", close);
+    for (const Case& c : {
+             Case{"the user signs out",
+                  [](LoginServer&, proteus::Store& store) {
+                      CHECK_CASE(store.delete_oauth_token("notes").ok(), "signing out");
+                      return std::string();
+                  },
+                  "Error: " + kLoginNeeded, "", "Error: " + kLoginNeeded},
+             Case{"somebody else renews it",  // such as an older version, which doesn't wait for others
+                  [&](LoginServer& server, proteus::Store& store) {
+                      {
+                          std::lock_guard<std::mutex> lk(server.mu);
+                          ++server.number;
+                          server.expired = false;
+                      }
+                      CHECK_CASE(store.save_oauth_token("notes", server.row(), 0).ok(), "the other renewal");
+                      return refused;
+                  },
+                  "hello", "access-2", "hello"},
+             Case{"the login server ends it", [&](LoginServer&, proteus::Store&) { return refused; }, "Error: " + kLoginNeeded, "access-1", "hello"},
+             Case{"the login server is down", [&](LoginServer&, proteus::Store&) { return busy; },
+                  "Error: The login for notes couldn't be renewed: the login server says HTTP 503", "access-1", "hello"}}) {
+        LoginServer server;
+        const std::string database = make_temp_dir("mcp_login") + "/state.db";
+        SignedIn proteus(server, database);
+        server.at_renewal = [&] { return server.renewals == 1 ? c.meanwhile(server, proteus.store) : ""; };
+        server.expire();
+        const std::string answer = proteus.call();
+        CHECK_CASE(answer == c.answer, std::string(c.what) + ": " + answer);
+        const auto row = proteus.store.load_oauth_token("notes");
+        const std::string stored = row.ok() && row.value->has_value() ? (*row.value)->token_json : "";
+        CHECK_CASE(c.stored.empty() ? stored.empty() : has(stored, c.stored), std::string(c.what) + ": " + stored);
+        CHECK_CASE(server.renewals == 1, std::string(c.what) + ": " + server.what());
+        const std::string next = proteus.call();
+        CHECK_CASE(next == c.next_answer && !server.over, std::string(c.what) + ", next: " + next);
     }
 }
 

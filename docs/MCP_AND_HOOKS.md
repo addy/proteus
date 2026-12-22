@@ -91,6 +91,8 @@ Remote Streamable HTTP servers returning `401 Unauthorized` trigger discovery (`
 
 A login belongs to the server it was made for. Proteus stores it with the server's address and the issuer, sends it only to that address, and renews it only with that issuer. A server from a project's `mcp.json` needs a login of its own, unless you are signed in to a server of yours with the same name and address.
 
+Proteus renews a login by itself when it has expired. Many login servers end a login if an old refresh token comes back, so only one renewal of it runs at a time, even with several running Proteus, and everyone uses the new login from then on. Esc ends a call that waits for a renewal, but the renewal goes on, and leaving Proteus waits for it up to 5 seconds. If the login server can't renew a login right now, the call says why, and you stay signed in. A running Proteus shows the others that it is renewing a login with a small file next to the database, `state.db-login-….lock`. Signing out removes the file.
+
 ### Resources, Prompts & Server-Initiated Requests
 
 - **Resources:** `resources/list` and `resources/read` via `mcp.readResource(...)` in Code Mode and CLI `proteus mcp resources` / `read-resource`.

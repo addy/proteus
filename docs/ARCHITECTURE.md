@@ -72,6 +72,7 @@ proteus/
 │   │   ├── piped_input.cpp/hpp # What is piped into --print: waits for it, reads it, adds it to the prompt
 │   │   ├── print_output.cpp/hpp # What --print, watch and --chat write: text, or the lines of --output-format jsonl
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
+│   │   ├── background_work.hpp # Threads for work that nobody waits for right away
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
@@ -118,7 +119,7 @@ proteus/
 │   │   └── shell_scan.cpp/hpp # Finds every command in a command line, for deny and ask rules
 │   ├── mcp/
 │   │   ├── mcp_client.cpp/hpp  # stdio + Streamable HTTP transports, sampling & elicitation
-│   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback
+│   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback, renewal of logins
 │   ├── js/
 │   │   ├── ts_stripper.cpp/hpp # Newline-preserving TypeScript type stripper
 │   │   ├── promoted_tools.cpp/hpp # Persistent TS/JS micro-tool registry, validation & overlay loader
@@ -211,7 +212,7 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - `session_kv` — `session_id`, `key`, `value_json` (backs Code Mode `session.state`). Rows with an empty `session_id` belong to no session: `last_choice|...` is what was picked last with `/provider`, `/model` and `/effort`, together with the defaults that `config.json` had then.
 - `session_prefix` — `session_id`, `system_prompt_id`, `tools_id`, `state_json`, `updated_at`: what every request of the session [begins with](#45-the-conversation). Scripts can't reach it, unlike `session_kv`.
 - `prefix_texts` — `id` (SHA-256), `text`: the system prompts and lists of tools, each stored once. The stored prompts leave out the session tag, so that sessions can share them.
-- `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer.
+- `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer. A renewed login is saved only if the one it was made from is still there. While a Proteus renews one, it locks a file next to the database, `state.db-login-<hash of server_id>.lock`.
 - `permission_rules` — `scope` (`project:<path>`; `global` for rules from 0.7.1 or earlier, which no longer apply), `effect`, `tool_pattern`, `target_pattern`
 - `told_once` — `key`: messages that are shown only once
 - `prompt_history` — `session_id`, `folder`, `bytes`, `message_id`, `start`, `text`, `created_at`: what the user has written in the TUI, also what wasn't sent. When `append_message()` stores a message that has the text of a long prompt of the same session, the prompt's own copy goes, and `message_id` and `start` say where it is. A key waits only about 0.1 s for a database that another program has locked. What it wrote is then saved with the next prompt, or when Proteus ends. `Composer` loads the prompts with the first `↑` or `Ctrl+R` that needs them.

@@ -1143,6 +1143,29 @@ Status Store::save_oauth_token(const std::string& server_id,
     return Status::Ok();
 }
 
+Result<bool> Store::replace_oauth_token(const std::string& server_id,
+                                        const std::string& old_json,
+                                        const std::string& token_json,
+                                        int64_t expires_at) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<bool>::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "UPDATE oauth_tokens SET token_json = ?, expires_at = ?, updated_at = ? "
+        "WHERE server_id = ? AND token_json = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Result<bool>::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, token_json.c_str(), static_cast<int>(token_json.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 2, expires_at);
+    sqlite3_bind_int64(sg.stmt, 3, unix_now_sec());
+    sqlite3_bind_text(sg.stmt, 4, server_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 5, old_json.c_str(), static_cast<int>(old_json.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Result<bool>::Err(sqlite3_errmsg(db_));
+    return Result<bool>::Ok(sqlite3_changes(db_) > 0);
+}
+
 Result<std::optional<OAuthTokenRecord>> Store::load_oauth_token(const std::string& server_id) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Result<std::optional<OAuthTokenRecord>>::Err("Store not open");

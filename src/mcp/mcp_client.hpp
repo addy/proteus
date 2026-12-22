@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/background_work.hpp"
 #include "core/program.hpp"
 #include "core/result.hpp"
 #include "mcp/oauth.hpp"
@@ -14,7 +15,6 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -172,29 +172,6 @@ std::string serialize_mcp_schemas_json(
 // Parses an embedded mcp-schemas.json cache into server -> McpToolInfo entries.
 Result<std::map<std::string, std::vector<McpToolInfo>>> parse_mcp_schemas_json(
     std::string_view json_str);
-
-// Threads for work that nobody waits for right away. Those that are done are cleaned up when the next one starts.
-class BackgroundWork {
-public:
-    BackgroundWork() = default;
-    ~BackgroundWork() { finish(); }
-    BackgroundWork(const BackgroundWork&) = delete;
-    BackgroundWork& operator=(const BackgroundWork&) = delete;
-
-    // Returns false, and does nothing, if `at_most` others still run, or after finish().
-    bool start(std::function<void()> work, size_t at_most = SIZE_MAX);
-    // Waits until all are done. Nothing starts any more afterwards.
-    void finish();
-
-private:
-    struct Piece {
-        std::thread thread;
-        std::atomic<bool> done{false};
-    };
-    std::mutex mu_;
-    std::list<Piece> pieces_;
-    bool finished_ = false;
-};
 
 class McpClient {
 public:
@@ -359,7 +336,6 @@ private:
     // Streamable HTTP state
     std::mutex http_mu_;
     std::string session_id_;
-    std::string bearer_token_;
     std::atomic<int64_t> last_words_until_ms_{0};
 };
 

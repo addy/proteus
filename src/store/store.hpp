@@ -179,6 +179,11 @@ public:
     Status save_oauth_token(const std::string& server_id,
                             const std::string& token_json,
                             int64_t expires_at);
+    // Saves it only if `old_json` is what is stored. Returns whether it was.
+    Result<bool> replace_oauth_token(const std::string& server_id,
+                                     const std::string& old_json,
+                                     const std::string& token_json,
+                                     int64_t expires_at);
     Result<std::optional<OAuthTokenRecord>> load_oauth_token(const std::string& server_id);
     Result<std::vector<std::string>> list_oauth_server_ids();
     Result<int> delete_oauth_token(const std::string& server_id);  // how many there were
