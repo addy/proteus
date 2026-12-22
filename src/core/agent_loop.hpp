@@ -18,6 +18,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <span>
@@ -342,6 +343,7 @@ private:
     std::function<void(const RetryPause&)> on_pause_;
 
     std::string session_id_;
+    std::shared_ptr<void> session_lock_;  // while this lives, no other Proteus can open the session
     std::string parent_session_id_;  // if this is a subagent
     std::string session_title_;
     std::string last_msg_id_;

@@ -7,41 +7,23 @@
 
 namespace proteus {
 
-Result<std::string> open_session(AgentLoop& agent, Store& store, const AppConfig& cfg, const SessionRequest& request,
-                                 const ModelFlags& flags) {
-    using Opened = Result<std::string>;
-    std::string id = request.id;
-    if (!store.is_open() && (request.newest || (!id.empty() && !request.create))) {
-        return Opened::Err("Without the database, there is no saved session to go on with.");
-    }
-    if (request.newest) {
-        const auto sessions = store.sessions_to_resume();
-        if (!sessions.ok()) return Opened::Err(sessions.error->message);
-        const auto newest = std::find_if(sessions.value->begin(), sessions.value->end(), [&](const SessionRecord& s) {
-            return same_path(s.workspace_path, agent.config().workspace_dir);
-        });
-        if (newest != sessions.value->end()) {
-            id = newest->id;
-        } else if (request.scripted) {
-            return Opened::Err("There is no session to go on with in this folder. Leave out --continue to start one.");
-        }
-    }
+namespace {
 
-    auto saved = Result<SessionRecord>::Err("");
-    if (!id.empty() && store.is_open()) saved = store.get_session(id);
-    if (!saved.ok()) {
-        if (!id.empty() && !request.create) return Opened::Err(saved.error->message);
-        const auto st = agent.init_session(id, "", request.create);
-        if (!st.ok()) return Opened::Err(st.error->message);
-        return Opened::Ok(request.newest ? "There is no session to go on with in this folder, so this is a new one." : "");
-    }
+// Opens a session that has been saved.
+Result<std::string> open_saved_session(AgentLoop& agent, Store& store, const AppConfig& cfg, const std::string& id, bool scripted,
+                                       const ModelFlags& flags) {
+    using Opened = Result<std::string>;
+    const auto lock = store.lock_session(id);  // so that nobody changes it between here and init_session()
+    if (!lock.ok()) return Opened::Err(lock.error->message, lock.error->code);
+    const auto saved = store.get_session(id);
+    if (!saved.ok()) return Opened::Err(saved.error->message, saved.error->code);
 
     const SessionRecord& own = *saved.value;
     const auto own_provider = find_provider(cfg, own.provider);
     const auto provider = flags.provider.empty() ? own_provider : find_provider(cfg, flags.provider);
     const std::string gone = "was used with the provider \"" + own.provider + "\", which isn't in config.json any more. ";
     if (!provider.ok() && !flags.provider.empty()) return Opened::Err(provider.error->message);
-    if (!provider.ok() && request.scripted) {
+    if (!provider.ok() && scripted) {
         return Opened::Err("Session " + id + " " + gone + "Add it there, or go on with another one: --provider <name>");
     }
 
@@ -61,6 +43,41 @@ Result<std::string> open_session(AgentLoop& agent, Store& store, const AppConfig
     agent.set_reasoning_effort(own.effort && flags.settings.effort.empty() ? *own.effort : effort);
     if (provider.ok()) return Opened::Ok("");
     return Opened::Ok("This session " + gone + "It goes on with " + agent.config().provider_label() + "/" + agent.config().model + ".");
+}
+
+}  // namespace
+
+Result<std::string> open_session(AgentLoop& agent, Store& store, const AppConfig& cfg, const SessionRequest& request,
+                                 const ModelFlags& flags) {
+    using Opened = Result<std::string>;
+    if (!store.is_open() && (request.newest || (!request.id.empty() && !request.create))) {
+        return Opened::Err("Without the database, there is no saved session to go on with.");
+    }
+    std::string remark;
+    if (request.newest) {
+        const auto sessions = store.sessions_to_resume();
+        if (!sessions.ok()) return Opened::Err(sessions.error->message);
+        bool newer_one = false;  // open in another Proteus
+        for (const auto& session : *sessions.value) {
+            if (!same_path(session.workspace_path, agent.config().workspace_dir)) continue;
+            auto opened = open_saved_session(agent, store, cfg, session.id, request.scripted, flags);
+            if (opened.ok() && newer_one) {
+                const std::string more = opened.value->empty() ? "" : " " + *opened.value;
+                return Opened::Ok("The last session of this folder is open in another Proteus. This is the last one that isn't." + more);
+            }
+            if (opened.ok() || opened.error->code != kErrOpenElsewhere) return opened;
+            newer_one = true;
+        }
+        const std::string why = newer_one ? "Every session of this folder is open in another Proteus"
+                                          : "There is no session to go on with in this folder";
+        if (request.scripted) return Opened::Err(why + ". Leave out --continue to start a new one.");
+        remark = why + ", so this is a new one.";
+    } else if (!request.id.empty() && store.is_open()) {
+        auto opened = open_saved_session(agent, store, cfg, request.id, request.scripted, flags);
+        if (opened.ok() || !request.create || opened.error->code != kErrNoSession) return opened;
+    }
+    const auto st = agent.init_session(request.id, "", request.create);
+    return st.ok() ? Opened::Ok(remark) : Opened::Err(st.error->message, st.error->code);
 }
 
 namespace {

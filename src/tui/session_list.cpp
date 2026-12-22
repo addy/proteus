@@ -44,7 +44,7 @@ void SessionList::show(std::vector<SessionRecord> sessions, const std::string& f
 }
 
 // Every word has to be there somewhere. IDs are random, so a short word would be in many of them. They count only from their
-// beginning. Selects the first session that isn't open already.
+// beginning. Selects the first session that isn't open already, here or in another Proteus.
 void SessionList::filter() {
     std::vector<std::string> words(1);
     for (const char c : to_lower(query_)) {
@@ -61,7 +61,9 @@ void SessionList::filter() {
         if (std::all_of(words.begin(), words.end(), matches)) rows_.push_back(static_cast<int>(i));
     }
     const auto first = std::find_if(rows_.begin(), rows_.end(), [&](int row) {
-        return row != kNewSession && !entries_[static_cast<size_t>(row)].current;
+        if (row == kNewSession) return false;
+        const Entry& e = entries_[static_cast<size_t>(row)];
+        return !e.current && !e.session.open_elsewhere;
     });
     selected_ = first == rows_.end() ? 0 : static_cast<int>(first - rows_.begin());
     top_ = 0;
@@ -71,6 +73,10 @@ const SessionRecord* SessionList::selected() const {
     if (selected_ >= static_cast<int>(rows_.size())) return nullptr;
     const int row = rows_[static_cast<size_t>(selected_)];
     return row == kNewSession ? nullptr : &entries_[static_cast<size_t>(row)].session;
+}
+
+void SessionList::mark_open_elsewhere() {
+    if (selected()) entries_[static_cast<size_t>(rows_[static_cast<size_t>(selected_)])].session.open_elsewhere = true;
 }
 
 SessionList::Choice SessionList::handle(const InputEvent& ev) {
@@ -137,7 +143,11 @@ void SessionList::draw(CellBuffer& buf, const Theme& theme, int64_t now_sec) {
     if (rows_.empty()) buf.put_text(x, box.y + 3, room, "No session has all of these words.", muted);
     if (!details) return;
     buf.draw_hline(box.x + 1, box.y + height - 3, width - 2, border);
-    if (const SessionRecord* s = selected()) {
+    const SessionRecord* s = selected();
+    if (s && s->open_elsewhere) {
+        const std::string text = "Open in another Proteus. To go on with it here, close it there first.";
+        buf.put_text(x, box.y + height - 2, room, truncate_display(text, room), make_style(theme.warning, theme.panel_bg));
+    } else if (s) {
         const std::string effort = s->effort && !s->effort->empty() ? " (" + *s->effort + ")" : "";
         const std::string text = s->id + "  " + s->provider + "/" + s->model + effort + "  ";
         const int used = buf.put_text(x, box.y + height - 2, room, text, muted);
@@ -158,8 +168,8 @@ void SessionList::draw_row(CellBuffer& buf, const Theme& theme, Rect line, size_
         return;
     }
     const Entry& e = entries_[static_cast<size_t>(rows_[row])];
-    const std::string age = age_text(now_sec - e.session.updated_at);
-    buf.put_text(x + room - display_width(age), line.y, display_width(age), age, style(theme.muted));
+    const std::string age = last_used_text(e.session, now_sec);
+    buf.put_text(x + room - display_width(age), line.y, display_width(age), age, style(e.session.open_elsewhere ? theme.warning : theme.muted));
     room -= 8;
     if (!e.folder.empty()) {
         const int cols = std::min(32, room / 3);

@@ -23,6 +23,7 @@
 #include <spawn.h>
 #include <string>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -286,6 +287,106 @@ TEST(continue_opens_the_newest_session_of_the_folder) {
     EXPECT_EQ(continued(here), std::string("Middle one|"));
 }
 
+TEST(a_session_is_open_in_one_proteus_at_a_time) {
+    if (skip_on_macos("a lock belongs to the whole process there, so it takes a second one")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    const proteus::AppConfig cfg = two_providers(server.url(), server.url());
+    AgentRig rig("proteus_open_once", server.url());
+    use_default(rig, cfg);
+    const std::string db = rig.ws + "/state.db";
+    std::string ids[2];
+    for (std::string& id : ids) {
+        auto agent = rig.agent();
+        EXPECT_TRUE(agent->run_turn("Hello?", {}).ok());
+        id = agent->session_id();
+    }
+    const std::string &older = ids[0], &newer = ids[1];
+    // Two more running copies of Proteus, each with a new session
+    struct Other {
+        proteus::Store store;
+        std::unique_ptr<proteus::AgentLoop> agent;
+        Other(AgentRig& r, const std::string& path) {
+            if (!store.open(path).ok()) return;
+            agent = std::make_unique<proteus::AgentLoop>(r.cfg, &r.http, &r.overlay, &store, &r.perms, &r.tasks, nullptr, &r.hooks, &r.tracker);
+            (void)agent->init_session();
+        }
+    } second(rig, db), third(rig, db);
+    EXPECT_TRUE(second.agent && third.agent);
+
+    auto mine = rig.agent(newer);
+    const std::string before = second.agent->session_id();
+    for (const bool create : {false, true}) {
+        const auto opened = proteus::open_session(*second.agent, second.store, cfg, {.id = newer, .create = create});
+        EXPECT_TRUE(!opened.ok() && opened.error->code == proteus::kErrOpenElsewhere);
+        for (const std::string part : {newer.c_str(), "open in another Proteus", "Close it there", "new session"}) {
+            CHECK_CASE(has(opened.error->message, part), opened.error->message);
+        }
+    }
+    EXPECT_TRUE(!second.agent->init_session(newer).ok());
+    EXPECT_EQ(second.agent->session_id(), before);
+    EXPECT_TRUE(second.agent->run_turn("My own one", {}).ok());
+
+    // Lists mark it, but not where it is open.
+    const auto marked = [](proteus::Store& store) {
+        std::string found;
+        for (const auto& list : {store.sessions_to_resume(), store.list_sessions()}) {
+            for (const auto& s : *list.value) found += s.open_elsewhere ? s.id + "|" : "";
+        }
+        return found;
+    };
+    EXPECT_EQ(marked(third.store), before + "|" + newer + "|" + before + "|" + newer + "|");
+    EXPECT_EQ(marked(rig.store), before + "|" + before + "|");
+
+    // --continue takes the last one that is free, and a new one if none is.
+    auto opened = proteus::open_session(*third.agent, third.store, cfg, {.newest = true, .scripted = true});
+    EXPECT_TRUE(opened.ok() && has(*opened.value, "open in another Proteus"));
+    EXPECT_EQ(third.agent->session_id(), older);
+    Other fourth(rig, db);
+    opened = proteus::open_session(*fourth.agent, fourth.store, cfg, {.newest = true, .scripted = true});
+    EXPECT_TRUE(!opened.ok());
+    CHECK_CASE(has(opened.error->message, "open in another Proteus") && has(opened.error->message, "--continue"), opened.error->message);
+    opened = proteus::open_session(*fourth.agent, fourth.store, cfg, {.newest = true});
+    EXPECT_TRUE(opened.ok() && fourth.agent->messages().empty());
+    CHECK_CASE(has(*opened.value, "open in another Proteus") && has(*opened.value, "new one"), *opened.value);
+
+    // It is free once nobody here has it open any more, also if the one who had it goes on with another session.
+    auto again = rig.agent(newer);
+    EXPECT_TRUE(mine->init_session().ok());
+    EXPECT_TRUE(!fourth.agent->init_session(newer).ok());
+    again.reset();
+    EXPECT_TRUE(fourth.agent->init_session(newer).ok());
+    EXPECT_EQ(fourth.agent->messages().size(), static_cast<size_t>(2));
+
+    // That goes for a session without a row, too.
+    EXPECT_TRUE(mine->init_session("nightly", "", true).ok());
+    EXPECT_TRUE(!proteus::open_session(*second.agent, second.store, cfg, {.id = "nightly", .create = true}).ok());
+    EXPECT_EQ(sql(db, "SELECT count(*) FROM sessions WHERE id = 'nightly'"), std::string("0\n"));
+
+    // The database has one lock file for all sessions, and nothing is in it.
+    struct stat st {};
+    EXPECT_TRUE(stat((db + "-locks").c_str(), &st) == 0 && st.st_size == 0);
+    if (make_symlink(db, rig.ws + "/link.db")) {
+        Other linked(rig, rig.ws + "/link.db");
+        EXPECT_TRUE(linked.agent && !linked.agent->init_session(newer).ok());
+    }
+}
+
+TEST(sessions_open_where_nothing_can_be_locked) {
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    AgentRig rig("proteus_no_locks", server.url());
+    proteus::Store store;
+    const std::string db = rig.ws + "/other.db";
+    proteus::ensure_dir_recursive(db + "-locks");  // a folder where the lock file would be
+    EXPECT_TRUE(store.open(db).ok());
+    for (int i = 0; i < 2; ++i) {
+        proteus::AgentLoop agent(rig.cfg, &rig.http, &rig.overlay, &store, &rig.perms, &rig.tasks, nullptr, &rig.hooks, &rig.tracker);
+        EXPECT_TRUE(agent.init_session("mine", "", true).ok());
+        EXPECT_TRUE(agent.run_turn("Hello?", {}).ok());
+        EXPECT_EQ(agent.messages().size(), static_cast<size_t>(2 + 2 * i));
+    }
+    EXPECT_TRUE(!store.sessions_to_resume().value->at(0).open_elsewhere);
+}
+
 TEST(a_session_is_saved_with_its_first_message) {
     const std::string declined = sse_http("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n");
     ScriptedServer server([&](const std::string&, const std::string& body) {
@@ -437,6 +538,28 @@ TEST(the_list_shows_when_and_where_a_session_was_used) {
     EXPECT_TRUE(none.press(KeyCode::Down) == ListOnScreen::Choice::None && none.press(KeyCode::Enter) == ListOnScreen::Choice::New);
 }
 
+TEST(the_list_marks_sessions_that_are_open_elsewhere) {
+    const int64_t now = ListOnScreen::kNow;
+    std::vector<proteus::SessionRecord> sessions = {saved("ses_1", "/work", "Fix the parser", now), saved("ses_2", "/work", "Write the docs", now)};
+    sessions[0].open_elsewhere = true;
+    ListOnScreen on;
+    on.list.show(sessions, "/work", "");
+    EXPECT_EQ(on.selected(), std::string("ses_2"));
+    EXPECT_TRUE(has(line_with(on.screen(), "Fix the parser"), " open ") && has(line_with(on.screen(), "Write the docs"), " now "));
+    EXPECT_TRUE(!has(on.screen(), "another Proteus"));
+    (void)on.press(KeyCode::Up);
+    EXPECT_TRUE(on.selected() == "ses_1" && has(on.screen(), "Open in another Proteus"));
+    // One that has been opened since then
+    (void)on.press(KeyCode::Down);
+    on.list.mark_open_elsewhere();
+    EXPECT_TRUE(has(line_with(on.screen(), "Write the docs"), " open ") && has(on.screen(), "Open in another Proteus"));
+    // If all of them are open, a new one is the first choice.
+    sessions[1].open_elsewhere = true;
+    on.list.show(sessions, "/work", "");
+    EXPECT_TRUE(on.selected() == "none" && on.press(KeyCode::Enter) == ListOnScreen::Choice::New);
+    EXPECT_TRUE(has(proteus::session_lines(sessions, now), "ses_1    open  "));
+}
+
 TEST(folders_are_shown_the_way_the_system_writes_them) {
     const bool windows = proteus::process_is_windows_host();
     setenv(windows ? "USERPROFILE" : "HOME", windows ? "C:\\Users\\me" : "/home/me", 1);
@@ -565,6 +688,9 @@ TEST(serve_mcp_saves_a_session_with_the_first_tool_call) {
     }
     EXPECT_EQ(sql(db, "SELECT id, title, workspace_path FROM sessions"), server.session_id() + "|serve-mcp|" + rig.ws + "\n");
     EXPECT_EQ(sql(db, "SELECT count(*) FROM tool_audit WHERE session_id = '" + server.session_id() + "'"), std::string("2\n"));
+    if (skip_on_macos("a lock belongs to the whole process there, so it takes a second one")) return;
+    proteus::Store other;
+    EXPECT_TRUE(other.open(db).ok() && !other.lock_session(server.session_id()).ok());
 }
 
 // The finished program, with a home folder of its own and a project to work in.
@@ -765,6 +891,46 @@ TEST(continue_and_resume_on_the_command_line) {
     for (int i = 0; i < 1000 && server.count() < 6; ++i) (void)term.wait("");
     CHECK_CASE(has(server.body(5), "Say one") && has(server.body(5), "Say five") && has(server.body(5), "\"small-model\"") && has(server.body(5), "\"low\""),
                "picked in the list: " + server.body(5).substr(0, 400));
+}
+
+TEST(a_second_program_leaves_an_open_session_alone) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        const bool starts = has(body, "Start something") && !has(body, "tool_call_id");
+        return starts ? chat_tools({{"call_1", "shell", R"({"command":"sleep 60 >/dev/null 2>&1 & echo $! > sleeping"})"}}) : chat_text("Fine.");
+    });
+    const Home home(server.url());
+    for (const std::string name : {"one", "two"}) EXPECT_EQ(run(home, "--session-id ses_" + name + " --print 'Say " + name + "'").code, 0);
+    auto first = std::make_unique<Terminal>(home, "--yolo --resume ses_two");
+    EXPECT_TRUE(first->wait("Say two"));
+    first->type("Start something\r");
+    EXPECT_TRUE(first->wait_for([&](const std::string&) { return server.count() == 4; }, "the second answer"));
+
+    Ran ran = run(home, "--resume ses_two --print 'Say three'");
+    CHECK_CASE(ran.code == 1 && ran.out.empty() && has(ran.err, "Error: Session ses_two is open in another Proteus. Close it there"), ran.err);
+    EXPECT_EQ(server.count(), static_cast<size_t>(4));
+    ran = run(home, "--continue --print 'Say four'");
+    CHECK_CASE(ran.code == 0 && has(ran.err, "open in another Proteus") && has(server.body(4), "Say one") && has(server.body(4), "Say four"), ran.err);
+
+    // The list marks it, and stays if it is picked. It opens it once the other program is gone, even if that was killed and
+    // something that it started is still running.
+    Terminal second(home, "--resume");
+    EXPECT_TRUE(second.wait("Say two"));
+    EXPECT_TRUE(has(line_with(second.screen(), "Say two"), " open ") && !has(line_with(second.screen(), "Say one"), " open "));
+    second.type("two");
+    EXPECT_TRUE(second.wait("Open in another Proteus"));
+    second.type("\r");
+    for (int i = 0; i < 20; ++i) (void)second.wait("");
+    EXPECT_TRUE(second.wait("Open in another Proteus") && !has(second.screen(), "Resumed session"));
+    first.reset();
+    for (int i = 0; i < 100 && !has(second.screen(), "Resumed session"); ++i) {
+        second.type("\r");  // the system may need a moment to end the first one
+        for (int wait = 0; wait < 10; ++wait) (void)second.wait("");
+    }
+    EXPECT_TRUE(second.wait("Resumed session ses_two"));
+    CHECK_CASE(run(home, "--resume ses_two --print 'Say five'").code == 1, "open in the second program");
+    const int sleeping = std::atoi(read_file_str(home.ws + "/sleeping").c_str());
+    EXPECT_TRUE(sleeping > 0 && kill(sleeping, SIGKILL) == 0);
 }
 
 TEST(sessions_are_listed_with_their_age_and_folder) {

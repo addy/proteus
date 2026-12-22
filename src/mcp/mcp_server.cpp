@@ -711,6 +711,7 @@ McpServer::McpServer(McpServerOptions opts,
     shell_tasks_.set_tracker(&bg_tracker_);
     session_tag_ = generate_session_tag();
     session_id_ = generate_id("ses");
+    if (store_) session_lock_ = store_->lock_session(session_id_).value.value_or(nullptr);
     if (opts_.enable_feedback) {
         spill_dir_ = new_output_folder(session_id_);
         if (permissions_) permissions_->add_readable_dir(spill_dir_);

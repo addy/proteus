@@ -2311,6 +2311,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Error: %s\n", opened.error->message.c_str());
         return 1;
     }
+    if (request.scripted && !opened.value->empty()) std::fprintf(stderr, "proteus: %s\n", opened.value->c_str());
 
     std::vector<std::string> mcp_errs;
     if (!no_mcp && !mcp.configs().empty()) {

@@ -2,6 +2,7 @@
 
 #include "core/process_util.hpp"
 #include "llm/provider_auth.hpp"
+#include "store/session_locks.hpp"
 
 #include "sqlite3.h"
 
@@ -408,6 +409,9 @@ Status Store::open(const std::string& path) {
     }
 
     db_path_ = db_path;
+    // SQLite knows the real path, also if this one goes through a link. It has none for a database in memory.
+    const std::string file = sqlite3_db_filename(db_, "main");
+    locks_ = std::make_shared<SessionLocks>(file.empty() ? "" : file + "-locks");
     return Status::Ok();
 }
 
@@ -514,7 +518,22 @@ Result<std::vector<SessionRecord>> Store::find_sessions(const std::string& condi
     int rc = SQLITE_DONE;
     while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) out.push_back(read_session_row(sg.stmt));
     if (rc != SQLITE_DONE) return Found::Err(sqlite3_errmsg(db_));
+    for (auto& session : out) session.open_elsewhere = locks_->taken_elsewhere(session.id);
     return Found::Ok(std::move(out));
+}
+
+Result<std::shared_ptr<void>> Store::lock_session(const std::string& session_id) {
+    using Lock = Result<std::shared_ptr<void>>;
+    std::shared_ptr<SessionLocks> locks;
+    {
+        std::lock_guard<std::mutex> lock(mu_);  // not while it waits for the session
+        locks = locks_;
+    }
+    if (!locks) return Lock::Ok(nullptr);
+    if (!locks->take(session_id)) {
+        return Lock::Err("Session " + session_id + " is open in another Proteus. Close it there, or start a new session.", kErrOpenElsewhere);
+    }
+    return Lock::Ok(std::shared_ptr<void>(locks.get(), [locks, session_id](void*) { locks->release(session_id); }));
 }
 
 Result<std::vector<SessionRecord>> Store::list_sessions(int limit) {

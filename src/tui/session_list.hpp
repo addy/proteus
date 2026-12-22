@@ -17,9 +17,11 @@ public:
 
     // `sessions` in the order in which they are shown. The folder is shown for those that aren't from `folder`.
     void show(std::vector<SessionRecord> sessions, const std::string& folder, const std::string& current_id);
-    // What the key or the mouse did. With Open, selected() is the session.
+    // What the key or the mouse did. With Open, selected() is the session. The caller has to make sure that it isn't open in
+    // another Proteus, because that may have changed since the list was made.
     Choice handle(const InputEvent& ev);
     const SessionRecord* selected() const;
+    void mark_open_elsewhere();  // the selected one
     void draw(CellBuffer& buf, const Theme& theme, int64_t now_sec);
 
 private:

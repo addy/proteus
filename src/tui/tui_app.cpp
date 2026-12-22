@@ -3391,6 +3391,10 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
     if (modal_kind_ == ModalKind::SessionSwitcher) {
         const auto choice = session_list_.handle(ev);
         if (choice == SessionList::Choice::None) return true;
+        if (choice == SessionList::Choice::Open && ctx_.store && !ctx_.store->lock_session(session_list_.selected()->id).ok()) {
+            session_list_.mark_open_elsewhere();
+            return true;
+        }
         modal_kind_ = ModalKind::None;
         if (choice == SessionList::Choice::New) {
             execute_slash_command("/new");

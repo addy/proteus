@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -13,6 +14,8 @@
 struct sqlite3;
 
 namespace proteus {
+
+class SessionLocks;
 
 struct SessionRecord {
     std::string id;
@@ -24,6 +27,7 @@ struct SessionRecord {
     std::optional<std::string> effort;  // "": the model's own default. Unknown for sessions from Proteus 0.7.1
     int64_t created_at = 0;
     int64_t updated_at = 0;  // the last message
+    bool open_elsewhere = false;  // in another running Proteus. Lists of sessions have this
 };
 
 struct MessageRecord {
@@ -107,6 +111,9 @@ public:
     Result<std::vector<SessionRecord>> list_sessions(int limit = -1);
     // The conversations of the user, the last used first: sessions that have messages and weren't started by another one.
     Result<std::vector<SessionRecord>> sessions_to_resume();
+    // Keeps a session for this Proteus as long as the result lives. It doesn't need a row. If another running Proteus has it
+    // open, that is an error with the code kErrOpenElsewhere.
+    Result<std::shared_ptr<void>> lock_session(const std::string& session_id);
     // Saves the folder, title, provider, model and effort of a session. Does nothing if it has no row yet.
     Status save_session_settings(const SessionRecord& session);
 
@@ -172,6 +179,7 @@ private:
     Result<std::vector<SessionRecord>> find_sessions(const std::string& condition, int limit);
 
     sqlite3* db_ = nullptr;
+    std::shared_ptr<SessionLocks> locks_;
     std::string db_path_;
     mutable std::mutex mu_;
 };
