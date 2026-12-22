@@ -42,12 +42,14 @@ public:
         Question() {
             if (!call_) return;
             still_from_ = call_->clock_.still_from();
-            if (asked_at_ < still_from_) call_->clock_.stand_still(asked_at_);
+            call_->clock_.go_on();
+            call_->clock_.stand_still(asked_at_, true);
         }
         ~Question() {
-            if (!call_ || asked_at_ >= still_from_) return;
+            if (!call_) return;
             call_->clock_.go_on();
-            if (still_from_ != kNever) call_->clock_.wait_for_server();  // what the call does with the answer
+            // A call to a server goes on from where it was.
+            if (still_from_ != kNever) call_->clock_.stand_still(unix_now_ms() + std::max<int64_t>(0, still_from_ - asked_at_));
         }
         Question(const Question&) = delete;
         Question& operator=(const Question&) = delete;
@@ -78,9 +80,10 @@ public:
     void wait_for_server() { stand_still(unix_now_ms() + 1000); }
 
     // From then on the time stands still, until go_on(). With kNever it doesn't.
-    void stand_still(int64_t from_ms) {
+    void stand_still(int64_t from_ms, bool for_user = false) {
         still_from_.store(std::max(from_ms, unix_now_ms()));
-        if (outer_) outer_->stand_still(from_ms);
+        for_user_.store(for_user);
+        if (outer_) outer_->stand_still(from_ms, for_user);
     }
     void go_on() {
         const int64_t still_for = unix_now_ms() - still_from_.load();
@@ -89,12 +92,14 @@ public:
         if (outer_) outer_->go_on();
     }
     int64_t still_from() const { return still_from_.load(); }
+    bool waits_for_user() const { return still_from() != kNever && for_user_.load(); }
 
 private:
     static inline thread_local const Nested* innermost_ = nullptr;
 
     std::atomic<int64_t> ends_at_{kNever};
     std::atomic<int64_t> still_from_{kNever};
+    std::atomic<bool> for_user_{false};
     ScriptClock* outer_ = nullptr;
 };
 

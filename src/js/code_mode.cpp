@@ -315,6 +315,25 @@ int64_t only_waits_since(const SandboxState& st) {
     return since;
 }
 
+// For the model: which calls haven't ended yet
+std::string list_open_calls(const SandboxState& st) {
+    const auto list = [](const auto& calls) {
+        std::string out;
+        size_t n = 0;
+        for (const auto& call : calls) {
+            if (++n > 5) continue;
+            std::string args = call->args_json;
+            if (args.size() > 100) {
+                utf8_truncate(args, 100);
+                args += "...";
+            }
+            out += (n > 1 ? ", " : "") + call->tool_name + " " + args;
+        }
+        return n > 5 ? out + " and " + std::to_string(n - 5) + " more" : out;
+    };
+    return list(st.active_calls) + (st.queued_calls.empty() ? "" : ". Not started: " + list(st.queued_calls));
+}
+
 // JS_EXCEPTION if the result doesn't fit into the memory of the script. The error isn't set then.
 JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) {
     const std::string trimmed = trim(res.output);
@@ -999,36 +1018,41 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         out.timed_out = state.timed_out.load();
         add_error("", stopped.empty() ? explain_memory_error(rt, error) : stopped);
     };
-    std::string shown;  // what the script has returned
+    std::string shown;          // what the script has returned
+    std::string stopped_calls;  // those that hadn't ended when its time was over, although the script itself had
     if (JS_IsException(promise)) {
         fail(js_exception_to_string(ctx, max_error_bytes));
     } else {
+        const auto has_ended = [&] { return JS_PromiseState(ctx, promise) != JS_PROMISE_PENDING; };
+        bool stopped = false;
+        // It's no error if the script itself has ended and only calls that it doesn't wait for are still open.
+        const auto has_to_stop = [&] {
+            if (stopped || !check_abort()) return stopped;
+            stopped = true;
+            if (!state.timed_out.load() || !has_ended() || JS_IsJobPending(rt)) {
+                fail("");
+                return true;
+            }
+            stopped_calls = list_open_calls(state);
+            cleanup_async_calls();  // they stop because the time is over
+            state.timed_out.store(false);
+            state.clock.start(1000);  // to make a text of the result
+            return true;
+        };
         // Pump QuickJS microtasks + concurrent async host-call completions until settled,
         // cancelled, or timed out.
-        while (true) {
-            if (check_abort()) {
-                fail("");
-                break;
-            }
-
+        while (!has_to_stop()) {
             // 1. Drain all currently queued QuickJS microtasks.
-            bool job_failed = false;
-            while (true) {
-                if (check_abort()) {
-                    fail("");
-                    job_failed = true;
-                    break;
-                }
+            while (!has_to_stop()) {
                 JSContext* job_ctx = nullptr;
                 int rc = JS_ExecutePendingJob(rt, &job_ctx);
                 if (rc == 0) break;
                 if (rc < 0) {
                     fail(js_exception_to_string(job_ctx ? job_ctx : ctx, max_error_bytes));
-                    job_failed = true;
-                    break;
+                    stopped = true;
                 }
             }
-            if (job_failed) break;
+            if (stopped) break;
 
             // 2. Settle any completed concurrent host calls back into QuickJS on this thread.
             bool settled_any = false;
@@ -1038,12 +1062,14 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                     ++it;
                     continue;
                 }
+                if (has_to_stop()) break;  // that may be why the call has ended
                 if (call->worker.joinable()) call->worker.join();
                 state.completed_count.fetch_sub(1);
                 settle_host_call(ctx, call->result, call->promise);
                 it = state.active_calls.erase(it);
                 settled_any = true;
             }
+            if (stopped) break;
             while (state.active_calls.size() < SandboxState::kMaxConcurrentHostCalls &&
                    !state.queued_calls.empty()) {
                 auto next = std::move(state.queued_calls.front());
@@ -1056,7 +1082,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             // 3. Run the next timer that is due. Once the script has returned, no timer runs anymore.
             const auto timer = std::min_element(state.timers.begin(), state.timers.end(),
                                                 [](const ScriptTimer& a, const ScriptTimer& b) { return a.due_ms < b.due_ms; });
-            const bool has_timer = timer != state.timers.end() && JS_PromiseState(ctx, promise) == JS_PROMISE_PENDING;
+            const bool has_timer = timer != state.timers.end() && !has_ended();
             if (has_timer && timer->due_ms <= unix_now_ms()) {
                 JSValue fn = timer->fn;
                 if (timer->every_ms > 0) {
@@ -1070,6 +1096,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 JS_FreeValue(ctx, r);
                 if (!JS_IsException(r)) continue;
                 fail(js_exception_to_string(ctx, max_error_bytes));
+                stopped = true;
                 break;
             }
 
@@ -1082,7 +1109,9 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             // cancel/deadline).
             const int64_t wait_ms = has_timer ? std::clamp<int64_t>(timer->due_ms - unix_now_ms(), 0, 25) : 25;
             std::unique_lock<std::mutex> lk(state.async_mu);
-            state.clock.stand_still(only_waits_since(state));
+            // Once the script has ended, it doesn't wait for servers anymore.
+            const bool for_user = std::all_of(state.active_calls.begin(), state.active_calls.end(), [](const auto& call) { return call->clock.waits_for_user(); });
+            state.clock.stand_still(has_ended() && !for_user ? ScriptClock::kNever : only_waits_since(state), for_user);
             state.async_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
                 return state.completed_count.load() > 0 || state.cancelled.load() ||
                        state.timed_out.load();
@@ -1090,15 +1119,14 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             state.clock.go_on();
         }
 
-        const JSPromiseStateEnum pst = JS_PromiseState(ctx, promise);
-        if (out.is_error) {
-            // It was stopped.
-        } else if (pst == JS_PROMISE_REJECTED) {
+        if (!has_ended()) {
+            if (!stopped) fail("The script waits for a promise that nothing settles, so it stopped before its end");
+        } else if (JS_PromiseState(ctx, promise) == JS_PROMISE_REJECTED) {
             JSValue reason = JS_PromiseResult(ctx, promise);
-            fail(js_error_to_string(ctx, reason, max_error_bytes));
+            const std::string error = js_error_to_string(ctx, reason, max_error_bytes);
+            if (JS_IsUncatchableError(reason)) fail(error);
+            else add_error("", explain_memory_error(rt, error));
             JS_FreeValue(ctx, reason);
-        } else if (pst == JS_PROMISE_PENDING) {
-            fail("The script waits for a promise that nothing settles, so it stopped before its end");
         } else {
             JSValue val = JS_PromiseResult(ctx, promise);
             JS_FreeValue(ctx, JS_GetException(ctx));
@@ -1131,10 +1159,15 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         JS_FreeValue(ctx, failed.reason);
     }
     if (more_errors > 0) problems += "\n... and " + std::to_string(more_errors) + " more";
+    if (!stopped_calls.empty()) {
+        const std::string note = "Stopped at the time limit of " + std::to_string(opts.timeout_ms) + " ms: " + stopped_calls;
+        if (opts.capture_return_json) add_error("", note);  // a check that didn't come to its end
+        else problems += (problems.empty() ? "[" : "\n[") + note + "]";
+    }
     out.is_error = !errors.empty();
 
     if (!state.logs.empty()) shown = shown.empty() ? state.logs : state.logs + "\nResult:\n" + shown;
-    if (shown.empty() && problems.empty()) shown = "(completed with undefined result)";
+    if (shown.empty() && errors.empty()) shown = "(completed with undefined result)";
     const size_t room = opts.max_output_bytes - std::min(opts.max_output_bytes, problems.size());
     if (shown.size() > room) {
         utf8_truncate(shown, room);
