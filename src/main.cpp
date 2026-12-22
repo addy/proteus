@@ -1598,7 +1598,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     };
 
     const auto unknown_option = [&](const char* option) {
-        (void)output.fail(2, std::string("Unknown argument: ") + option);
+        (void)output.fail(2, proteus::unknown_argument(option));
         if (!output.jsonl()) print_usage();
         return 2;
     };

@@ -407,6 +407,10 @@ TEST(the_last_line_of_jsonl_has_the_error) {
         const bool has_session = field(lines.first(), "type") == "session";
         CHECK_CASE(field(last, "session_id").empty() != has_session, what + "| " + lines.first());
     }
+    // A value can be a key, so it isn't repeated.
+    const Ran with_key = run(home, as_jsonl({"--print", "hi", "--api-key=secret"}));
+    CHECK_CASE(with_key.code == 2 && has(with_key.out, "Unknown argument: --api-key=...") && !has(with_key.out + with_key.err, "secret"),
+               with_key.out + with_key.err);
     // A packed program can print without --print.
     Home packing = home, packed = home;
     packing.model = {"pack"};
