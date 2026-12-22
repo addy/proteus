@@ -135,10 +135,12 @@ public:
         options.deadline_ms = deadline_ms_;
         options.should_cancel = rt_.should_cancel;
         if (skip_secrets_) {
-            options.skip = [this, relevant = options.relevant](const std::string& rel, bool) {
-                if (!is_secret(rel)) return false;
+            // With a filter, the answer names the files that fit, also those in a folder such as .aws.
+            const bool enter_folders = options.relevant && !rt_.exclude_sensitive_files;
+            options.skip = [this, enter_folders](const std::string& rel, bool is_folder) {
+                if (!is_secret(rel) || (is_folder && enter_folders)) return false;
                 staged_.erase(path(rel));
-                if (!relevant || relevant(rel)) secrets_.push_back(shown(rel));
+                secrets_.push_back(shown(rel));
                 return true;
             };
         }
@@ -249,21 +251,19 @@ private:
 // it stands for all other files.
 class FileFilter {
 public:
-    FileFilter(std::string pattern, const std::string& workspace) : active_(!pattern.empty()), others_(pattern.starts_with('!')) {
+    FileFilter(std::string pattern, const std::string& workspace) : others_(pattern.starts_with('!')) {
         if (others_) pattern.erase(0, 1);
         pattern_ = GlobPattern(fold_case(pattern_below(workspace, std::move(pattern))), GlobStyle::Search);
     }
 
     bool valid() const { return pattern_.valid(); }
     bool fits(const std::string& rel, const std::string& shown) const {
-        if (!active_) return true;
         const std::string path = fold_case(rel);
         return (pattern_.matches(path.substr(path.rfind('/') + 1)) || pattern_.matches(path) ||
                 pattern_.matches(fold_case(shown))) != others_;
     }
 
 private:
-    bool active_;
     bool others_;
     GlobPattern pattern_{"", GlobStyle::Search};
 };
@@ -352,14 +352,16 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     LinePrinter printer(req.context);
     size_t matches = 0;  // or files with matches, if only those are wanted
     size_t searched = 0;
-    bool any_file = false;
+    bool any_file = req.glob.empty();  // that fits the filter
     bool more = false;
     FileWalkOptions options;
-    options.relevant = [&](const std::string& rel) {
-        const bool fits = filter.fits(rel, search.shown(rel));
-        any_file = any_file || fits;
-        return fits;
-    };
+    if (!req.glob.empty()) {
+        options.relevant = [&](const std::string& rel) {
+            const bool fits = filter.fits(rel, search.shown(rel));
+            any_file = any_file || fits;
+            return fits;
+        };
+    }
     search.each_file(options, [&](const std::string& rel) {
         const std::string path = search.path(rel);
         const std::string shown = search.shown(rel);
@@ -449,7 +451,7 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
                "; there are more)\n";
     }
     if (matches == 0) {
-        const bool misfit = !req.glob.empty() && !search.is_file() && !any_file;
+        const bool misfit = !search.is_file() && !any_file;
         out = misfit ? "(no file matches the 'glob' filter " + req.glob + ")\n"
                      : "(no matches in " + number_of(searched, "file", "files") + ")\n" + hint(req);
     }

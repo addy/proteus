@@ -1299,8 +1299,16 @@ TEST(a_search_names_the_files_that_may_hold_secrets) {
         CHECK_CASE(named.output.starts_with(path) && has(named.output, ":1: needle\n") && !has(named.output, "secrets"),
                    std::string("such a path can be searched: ") + named.output);
     }
-    const auto keys = ws.run("grep", {{"pattern", "needle"}, {"glob", "*.key"}});
-    CHECK_CASE(has(keys.output, "secrets: app/tls/server.key. Name"), "only files that fit the filter: " + keys.output);
+    for (const auto& [glob, named] : std::vector<std::pair<std::string, std::string>>{
+             {"*.key", "app/tls/server.key"}, {"conf*", "app/.aws/config"}, {"app/.aws/*", "app/.aws/config"}}) {
+        const std::string fit = ws.run("grep", {{"pattern", "needle"}, {"glob", glob}}).output;
+        CHECK_CASE(fit == "(no matches in 0 files)\n(not searched, may hold secrets: " + named + ". Name one as 'path' to ask for it.)\n",
+                   "only the files that fit " + glob + ": " + fit);
+    }
+    for (const char* glob : {"*.cpp", ".aws"}) {
+        const std::string none = ws.run("grep", {{"pattern", "needle"}, {"glob", glob}}).output;
+        CHECK_CASE(none == std::string("(no file matches the 'glob' filter ") + glob + ")\n", "no file fits: " + none);
+    }
     const auto listed = ws.run("glob", {{"pattern", "**/.env"}});
     CHECK_CASE(listed.output == ".env\napp/.env\n", "glob lists their names: " + listed.output);
 
