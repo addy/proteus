@@ -763,7 +763,8 @@ Result<StartedProgram> start_program(const ProgramStart& start) {
 
 namespace {
 
-// Stops a program and all it started: as Ctrl+C does it, and after `patience_ms` for good.
+// Stops a program and all it started: as Ctrl+C does it, and after `patience_ms` for good. What was started with & or
+// nohup goes on, except when a signal ends Proteus.
 void prog_stop(StartedProgram& program, int patience_ms, int* exit_code) {
     const pid_t pid = program.pid();
     if (process_is_windows_host()) {
@@ -771,12 +772,18 @@ void prog_stop(StartedProgram& program, int patience_ms, int* exit_code) {
     } else {
         (void)kill(-pid, SIGINT);
         const int64_t until = unix_now_ms() + patience_ms;
-        bool ended = false;
+        bool ended = false, asked = false;
         std::vector<pid_t> left;
         while (true) {
             ended = ended || program.has_ended(exit_code);
-            left = prog_left_in_group(pid, /*all=*/false);
-            if (left.empty() || unix_now_ms() >= until) break;
+            const bool all = ends_soon();
+            left = prog_left_in_group(pid, all);
+            const int64_t time_left = until - unix_now_ms();
+            if (left.empty() || time_left <= 0) break;
+            if (all && !asked && time_left <= patience_ms / 2) {  // whatever is still there may ignore Ctrl+C
+                program.ask_to_stop();
+                asked = true;
+            }
             usleep(10000);
         }
         for (const pid_t p : left) (void)kill(p, SIGKILL);

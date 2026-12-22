@@ -128,7 +128,8 @@ void before_signal_ends_us(void (*call)(int sig));
 // then ends Proteus with this one.
 void end_programs_and_die(int sig);
 
-// For signal handlers that let Proteus end in order instead. From then on, hooks have only a short time left.
+// For signal handlers that let Proteus end in order instead. From then on, run_program() stops a program with everything
+// that it has started, and hooks have only a short time left.
 void end_soon();
 bool ends_soon();
 
