@@ -2069,9 +2069,10 @@ struct AskedForm {
     std::string answer;
     std::thread server;
 
-    AskedForm(Screen& screen, const std::string& name, const std::string& message = "Which note?", const std::string& fields = R"("note":{"type":"string"})")
-        : server([this, &screen, name, message, fields] {
-              const std::string schema = R"({"type":"object","properties":{)" + fields + "}}";
+    AskedForm(Screen& screen, const std::string& name, const std::string& message = "Which note?", const std::string& fields = R"("note":{"type":"string"})",
+              const std::string& required = "")
+        : server([this, &screen, name, message, fields, required] {
+              const std::string schema = R"({"type":"object","properties":{)" + fields + R"(},"required":[)" + required + "]}";
               const auto res = screen.app->request_elicitation_blocking({name, message, schema, [this] { return withdrawn.load(); }});
               answer = res.action + " " + res.content_json;
           }) {}
@@ -2186,7 +2187,7 @@ TEST(keys_do_what_they_should_in_long_forms) {
         CHECK_CASE(!screen.shows("Line 1.") && screen.shows("Line 30."), "a letter before the field is there");
         (void)form.accept(screen, "Enter");
         const std::string answer = form.final_answer();
-        CHECK_CASE(answer == R"(accept {"note":""})", answer);
+        CHECK_CASE(answer == "accept {}", answer);
     }
 
     // The field that takes the keys is always in sight, and no key gets lost if they come faster than the screen is drawn.
@@ -2449,6 +2450,16 @@ TEST(forms_of_mcp_servers_wait_in_line) {
     screen.press("Enter");
     EXPECT_EQ(gamma.final_answer(), R"(accept {"note":"9"})");
     CHECK_CASE(!screen.shows("(gamma)") && !screen.app->has_modal(), "the form is still open");
+}
+
+// The server can't tell an empty text or a zero from an answer.
+TEST(empty_optional_fields_of_forms_arent_sent) {
+    Screen screen;
+    AskedForm form(screen, "alpha", "Which note?",
+                   R"("title":{"type":"string"},"note":{"type":"string"},"count":{"type":"integer"},"price":{"type":"number"},"pinned":{"type":"boolean"},"state":{"enum":["OPEN","CLOSED"]})", R"("title")");
+    CHECK_CASE(AskedForm::opens(screen, "alpha"), "the form");
+    (void)form.accept(screen, "Ctrl+S");
+    EXPECT_EQ(form.final_answer(), R"(accept {"title":"","pinned":false,"state":"OPEN"})");
 }
 
 TEST(forms_wait_until_the_user_stops_typing) {

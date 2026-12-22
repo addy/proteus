@@ -1801,6 +1801,14 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
     yyjson_doc* sdoc = yyjson_read(req.requested_schema_json.c_str(), req.requested_schema_json.size(), 0);
     if (sdoc) {
         yyjson_val* props = yyjson_obj_get(yyjson_doc_get_root(sdoc), "properties");
+        const auto is_required = [&](const char* name) {
+            size_t i = 0, n = 0;
+            yyjson_val* one = nullptr;
+            yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(sdoc), "required"), i, n, one) {
+                if (yyjson_equals_str(one, name)) return true;
+            }
+            return false;
+        };
         if (yyjson_is_obj(props)) {
             size_t idx = 0, max = 0;
             yyjson_val* k = nullptr;
@@ -1815,6 +1823,7 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
                 line = terminal.read_line();
                 if (!line) break;
                 std::string val = trim(*line);
+                if (val.empty() && !is_required(fname)) continue;
                 if (ftype == "boolean") {
                     yyjson_mut_obj_add_bool(out_doc, out_obj, fname,
                                             to_lower(val) == "true" || to_lower(val) == "y" ||
