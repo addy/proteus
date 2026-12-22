@@ -11,7 +11,8 @@ namespace proteus {
 // back when a process ends, however it ends. The file stays empty: bytes that it doesn't have can be locked, too.
 class SessionLocks {
 public:
-    explicit SessionLocks(std::string path) : path_(std::move(path)) {}  // "": there is nobody to share the sessions with
+    explicit SessionLocks(std::string database)  // "": there is nobody to share the sessions with
+        : database_(std::move(database)), path_(database_.empty() ? "" : database_ + "-locks") {}
     ~SessionLocks();
     SessionLocks(const SessionLocks&) = delete;
     SessionLocks& operator=(const SessionLocks&) = delete;
@@ -25,7 +26,7 @@ public:
 private:
     void open_file_locked();
 
-    const std::string path_;
+    const std::string database_, path_;
     std::mutex mu_;
     int fd_ = -1;
     std::map<std::string, int> taken_;  // how often this Proteus has each session open

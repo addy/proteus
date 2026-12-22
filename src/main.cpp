@@ -97,7 +97,7 @@ std::string default_db_path(const proteus::OverlayFS& overlay) {
 // Opens the database, and returns whether Proteus can go on. One that the user has named has to work. If
 // the usual one doesn't, nothing is saved.
 bool open_database(proteus::Store& store, const std::string& path, bool named) {
-    const auto opened = store.open(path);
+    const auto opened = store.open(path, [] { std::fputs("Another program is using the database. Waiting for it...\n", stderr); });
     if (opened.ok()) return true;
     std::fprintf(stderr, "%s: Can't open the database %s: %s\n%s", named ? "Error" : "Warning",
                  proteus::native_path(path).c_str(), opened.error->message.c_str(),
