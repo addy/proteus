@@ -83,6 +83,7 @@ proteus/
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker
 │   ├── security/
 │   │   ├── approval_rules.cpp/hpp # What "always" and "for this session" save
+│   │   ├── delete_guard.cpp/hpp # Refuses recursive deletes of what can't be replaced
 │   │   ├── github_tokens.cpp/hpp # Keeps GitHub and Copilot tokens at GitHub's hosts
 │   │   ├── path_policy.cpp/hpp # Secret files, real paths
 │   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, env scrub, sandbox

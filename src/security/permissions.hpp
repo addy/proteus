@@ -205,6 +205,7 @@ private:
     bool shell_allowed(const std::vector<PermissionRule>& rules, const PermissionRequest& req,
                        bool skip_defaults) const;
     PermissionRequest complete(const PermissionRequest& asked) const;
+    std::string deletes_too_much(const PermissionRequest& req) const;
     void save_rules(const std::vector<ApprovalRule>& rules, bool for_good);
 
     Store* store_ = nullptr;

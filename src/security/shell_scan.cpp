@@ -409,7 +409,7 @@ struct Scanner {
             return after;
         }
         const bool fill_in = scan.fill_in;
-        scan.fill_in = fill_in && doc.reader != Reader::Other;
+        scan.fill_in = fill_in && (!doc.plain || doc.reader != Reader::Other);
         nested(text, ctx, true);
         scan.fill_in = fill_in;
         return after;
@@ -477,6 +477,7 @@ struct Scanner {
         bool quoted = false;
         bool redirected = false;
         bool drop_word = false;  // the file after a redirection
+        size_t unset_before = 0;  // how many variables without a value came before it
         size_t from = kNone;
 
         auto end_word = [&] {
@@ -486,6 +487,7 @@ struct Scanner {
                 cur.words.push_back(std::move(word));
                 if (!quoted) keyword(cur.words, lang);
             }
+            if (drop_word) unset.resize(std::min(unset.size(), unset_before));
             drop_word = false;
             in_word = false;
             quoted = false;
@@ -667,6 +669,7 @@ struct Scanner {
                 // 2>&1, >&file and bash's >|file
                 if (i < s.size() && (s[i] == '&' || (s[i] == '|' && lang == Lang::Posix))) ++i;
                 drop_word = true;
+                unset_before = unset.size();
             } else {
                 in_word = true;
                 word.push_back(c);
