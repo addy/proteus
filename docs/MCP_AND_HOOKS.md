@@ -126,7 +126,7 @@ Plugins can:
 
 ### 2. External JSON Hooks (`hooks.json`)
 
-External hooks receive event JSON on `stdin` and return JSON decisions on `stdout`. Exit code `2` blocks the action using `stderr` as the reason.
+External hooks receive event JSON on `stdin` and return JSON decisions on `stdout`. Exit code `2` blocks the action using `stderr` as the reason. That works in every shell, also for a program that the hook's command starts, such as `python check.py`.
 
 - Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
 - Supports `"timeoutMs"` and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing).
