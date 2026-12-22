@@ -78,6 +78,7 @@ constexpr size_t kMaxToolResultBytes = 64 * 1024;
 struct SearchLimits {
     size_t max_files = 200000;
     int64_t max_ms = 10000;
+    int64_t max_regex_ms = 2000;  // for the first line that is too much for a regex, less for others
 };
 
 struct ToolRuntime {

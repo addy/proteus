@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <utility>
 
 namespace proteus {
@@ -112,6 +113,71 @@ Status rewrite(std::string_view pattern, std::string& out) {
     return Status::Ok();
 }
 
+// Where the group or set that starts at `pos` ends, in a rewritten pattern.
+size_t skip_group(std::string_view pattern, size_t pos) {
+    size_t depth = 0;
+    bool in_set = false;
+    for (; pos < pattern.size(); ++pos) {
+        const char c = pattern[pos];
+        if (c == '\\') ++pos;
+        else if (c == '[') in_set = true;
+        else if (c == ']') in_set = false;
+        else if (c == '(' && !in_set) ++depth;
+        else if (c == ')' && !in_set) --depth;
+        if (depth == 0 && !in_set) return pos + 1;
+    }
+    return pos;
+}
+
+// How long the escape at the start of `rest` is.
+size_t escape_length(std::string_view rest) {
+    const char kind = rest[1];
+    if (kind == 'k') return rest.find('>') + 1;
+    if (has("pPu", kind) && rest.substr(2).starts_with('{')) return rest.find('}') + 1;
+    if (kind == 'u') return 6;
+    if (kind == 'x') return 4;
+    if (kind == 'c') return 3;
+    return std::isdigit(static_cast<unsigned char>(kind)) ? std::min(rest.find_first_not_of("0123456789", 2), rest.size()) : 2;
+}
+
+// The longest text that is part of every match of a rewritten pattern. It stands outside of all groups.
+std::string required_text(std::string_view pattern) {
+    std::string longest;
+    std::string text;
+    auto finish = [&] {
+        if (text.size() > longest.size()) longest = text;
+        text.clear();
+    };
+    for (size_t i = 0; i < pattern.size();) {
+        const char c = pattern[i];
+        const bool escape = c == '\\' && std::isalnum(static_cast<unsigned char>(pattern[i + 1]));
+        if (c == '|') return "";
+        if (has("*?{", c)) {  // may stand for zero times
+            const bool at_least_once = c == '{' && pattern[i + 1] != '0';
+            while (!at_least_once && !text.empty()) {
+                const bool first_byte = (static_cast<unsigned char>(text.back()) & 0xC0) != 0x80;
+                text.pop_back();
+                if (first_byte) break;
+            }
+            finish();
+            i = c == '{' ? pattern.find('}', i) + 1 : i + 1;
+        } else if (escape || has("^$.+([", c)) {
+            finish();
+            i = escape ? i + escape_length(pattern.substr(i)) : has("([", c) ? skip_group(pattern, i) : i + 1;
+        } else {
+            if (c == '\\') ++i;
+            text += pattern[i++];
+        }
+    }
+    finish();
+    // Broken bytes in a text are searched as U+FFFD.
+    return longest.find("\xEF\xBF\xBD") == std::string::npos ? longest : "";
+}
+
+int64_t clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 }  // namespace text_regex_detail
 
 TextRegex::~TextRegex() {
@@ -139,17 +205,33 @@ Status TextRegex::compile(std::string_view pattern, bool ignore_case) {
                         LRE_FLAG_UNICODE | (ignore_case ? LRE_FLAG_IGNORECASE : 0), ctx_);
     if (!code_) return Status::Err(problem);
     state_.resize(static_cast<size_t>(lre_get_alloc_count(code_)));
+    if (!ignore_case) required_ = text_regex_detail::required_text(rewritten);
+    JS_SetMemoryLimit(rt_, 256 * 1024 * 1024);
+    JS_SetInterruptHandler(rt_, poll, this);
     return Status::Ok();
 }
 
+// The engine calls this after every few thousand steps.
+int TextRegex::poll(JSContext*, void* self) {
+    TextRegex& regex = *static_cast<TextRegex*>(self);
+    const int64_t now = text_regex_detail::clock_ms();
+    if (regex.deadline_ms_ == 0) regex.deadline_ms_ = now + regex.max_ms;
+    if (now >= regex.deadline_ms_) regex.end_ = End::GaveUp;
+    if (regex.should_stop && regex.should_stop()) regex.end_ = End::Stopped;
+    return regex.end_ != End::Complete;
+}
+
 std::optional<TextRegex::Match> TextRegex::find(std::string_view text) {
+    end_ = End::Complete;
+    deadline_ms_ = 0;
+    if (!required_.empty() && text.find(required_) == std::string_view::npos) return std::nullopt;
     // The engine takes characters of one byte or UTF-16.
     const bool ascii = std::none_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
     const std::u16string wide = ascii ? u"" : utf8_to_utf16(text);
     const uint8_t* start = ascii ? reinterpret_cast<const uint8_t*>(text.data()) : reinterpret_cast<const uint8_t*>(wide.data());
-    if (lre_exec(state_.data(), code_, start, 0, static_cast<int>(ascii ? text.size() : wide.size()), ascii ? 0 : 1, ctx_) != 1) {
-        return std::nullopt;
-    }
+    const int result = lre_exec(state_.data(), code_, start, 0, static_cast<int>(ascii ? text.size() : wide.size()), ascii ? 0 : 1, ctx_);
+    if (result < 0 && end_ == End::Complete) end_ = End::GaveUp;  // too little memory
+    if (result != 1) return std::nullopt;
     Match match{static_cast<size_t>(state_[0] - start), static_cast<size_t>(state_[1] - start)};
     if (ascii) return match;
 

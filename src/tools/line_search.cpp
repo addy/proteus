@@ -30,6 +30,18 @@ void append_around(std::string& out, std::string_view line, size_t start, size_t
     out += " [line of " + std::to_string(characters) + " characters]";
 }
 
+// The first place where `text` has `wanted`, at `from` or later.
+size_t find_text(std::string_view text, std::string_view wanted, size_t from) {
+    const void* found = memmem(text.data() + from, text.size() - from, wanted.data(), wanted.size());
+    return found ? static_cast<size_t>(static_cast<const char*>(found) - text.data()) : std::string_view::npos;
+}
+
+// The start of the line that `pos` is in. `from` is the start of a line before it.
+size_t line_with(std::string_view text, size_t from, size_t pos) {
+    const size_t line_break = pos == from ? std::string_view::npos : text.substr(from, pos - from).rfind('\n');
+    return line_break == std::string_view::npos ? from : from + line_break + 1;
+}
+
 }  // namespace line_search_detail
 
 TextLine line_at(std::string_view text, size_t start) {
@@ -49,10 +61,14 @@ std::string line_start(std::string_view line, bool& shortened) {
     return out;
 }
 
-Status LineMatcher::compile(const std::string& pattern, bool regex, bool ignore_case) {
+Status LineMatcher::compile(const std::string& pattern, bool regex, bool ignore_case, int64_t max_regex_ms, std::function<bool()> should_stop) {
+    should_stop_ = std::move(should_stop);
     const bool ascii = std::none_of(pattern.begin(), pattern.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
     if (regex || (ignore_case && !ascii)) {  // only the regex engine knows that É and é are the same letter
-        return regex_.emplace().compile(regex ? pattern : TextRegex::quote(pattern), ignore_case);
+        regex_.emplace();
+        regex_->max_ms = max_regex_ms;
+        regex_->should_stop = should_stop_;
+        return regex_->compile(regex ? pattern : TextRegex::quote(pattern), ignore_case);
     }
     ignore_case_ = ignore_case;
     pattern_ = ignore_case ? to_lower(pattern) : pattern;
@@ -60,19 +76,25 @@ Status LineMatcher::compile(const std::string& pattern, bool regex, bool ignore_
 }
 
 std::optional<LineMatch> LineMatcher::find(std::string_view text, size_t from) {
-    if (!regex_ && !ignore_case_) {  // goes straight to the match, because most files have none
-        const void* found = memmem(text.data() + from, text.size() - from, pattern_.data(), pattern_.size());
-        if (!found) return std::nullopt;
-        const size_t start = static_cast<size_t>(static_cast<const char*>(found) - text.data());
-        const size_t line_break = start == from ? std::string_view::npos : text.substr(from, start - from).rfind('\n');
-        const size_t line = line_break == std::string_view::npos ? from : from + line_break + 1;
-        return LineMatch{line_at(text, line), start, start + pattern_.size()};
+    namespace detail = line_search_detail;
+    if (!regex_ && !ignore_case_) {
+        const size_t start = detail::find_text(text, pattern_, from);
+        if (start == std::string_view::npos) return std::nullopt;
+        return LineMatch{line_at(text, detail::line_with(text, from, start)), start, start + pattern_.size()};
     }
     while (from < text.size()) {
+        if (regex_ && !regex_->required().empty()) {  // goes straight to the next line that can match
+            const size_t at = detail::find_text(text, regex_->required(), from);
+            if (at == std::string_view::npos) return std::nullopt;
+            from = detail::line_with(text, from, at);
+        }
         const TextLine line = line_at(text, from);
+        if (++lines_ % 64 == 0 && should_stop_()) return LineMatch{line, from, from, TextRegex::End::Stopped};
         const std::string_view content = text.substr(line.start, line.end - line.start);
         if (regex_) {
             if (const auto match = regex_->find(content)) return LineMatch{line, from + match->start, from + match->end};
+            if (regex_->end() == TextRegex::End::GaveUp) regex_->max_ms = std::min<int64_t>(regex_->max_ms, 100);  // for the next ones
+            if (regex_->end() != TextRegex::End::Complete) return LineMatch{line, from, from, regex_->end()};
         } else {
             const auto start = std::search(content.begin(), content.end(), pattern_.begin(), pattern_.end(), [](char a, char b) {
                 return static_cast<char>(std::tolower(static_cast<unsigned char>(a))) == b;

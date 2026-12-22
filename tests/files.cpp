@@ -6,6 +6,7 @@
 #include "core/glob_pattern.hpp"
 #include "core/process_util.hpp"
 #include "core/replay.hpp"
+#include "core/text_regex.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
@@ -1066,6 +1067,85 @@ TEST(every_result_has_a_limit) {
     CHECK_CASE(server.count() == 3 && last_result(1).size() < 70'000 && has(last_result(1), "omitted"),
                "a large result for the model: " + brief(last_result(1)));
     CHECK_CASE(has(last_result(2), "200000"), "a script gets everything: " + brief(last_result(2)));
+}
+
+TEST(a_slow_regex_stops) {
+    FileWorkspace ws("proteus_slow");
+    const std::string trap = std::string(44, 'a') + "!";  // (a+)+$ tries every way to split these letters
+    ws.put("a.txt", "aaab\n" + trap + "\nend aaa\n");
+    ws.put("b.txt", "aaa\n");
+    auto grep = [&](const std::string& pattern, const std::string& path = "") {
+        return ws.run("grep", {{"pattern", pattern}, {"path", path}}, "\"regex\":true").output;
+    };
+    int64_t started = proteus::unix_now_ms();
+    const std::string out = grep("(a+)+$");
+    const int64_t ms = proteus::unix_now_ms() - started;
+    CHECK_CASE(out == "a.txt:3: end aaa\nb.txt:1: aaa\n(not searched: 1 line where the regex ran out of time or memory (a.txt:2))\n",
+               "all other lines are searched: " + out);
+    CHECK_CASE(ms >= 1500 && ms < 3000, "about 2 seconds: " + std::to_string(ms) + " ms");
+
+    // Many such lines: the limit of the whole search counts.
+    ws.put("a.txt", repeated(200, trap + "\n"));
+    ws.rt.search_limits.max_regex_ms = 200;
+    ws.rt.search_limits.max_ms = 600;
+    started = proteus::unix_now_ms();
+    const std::string many = grep("(a+)+$");
+    CHECK_CASE(has(many, "(out of time after ") && has(many, " lines where the regex ran out of time or memory (a.txt:1, a.txt:2, a.txt:3, …)"),
+               "a search with many such lines: " + many);
+    CHECK_CASE(proteus::unix_now_ms() - started < 2000, "ends in time");
+    CHECK_CASE(has(grep("(a+)+$", "a.txt"), "(out of time after line "), "the same in one file: " + grep("(a+)+$", "a.txt"));
+
+    // Esc, in the middle of a line.
+    ws.rt.search_limits = {};
+    started = proteus::unix_now_ms();
+    ws.rt.should_cancel = [&] { return proteus::unix_now_ms() - started > 200; };
+    const std::string cancelled = grep("(a+)+$", "a.txt");
+    CHECK_CASE(has(cancelled, "(interrupted after line 0)") && proteus::unix_now_ms() - started < 1500, "Esc stops it: " + cancelled);
+    ws.rt.should_cancel = nullptr;
+
+    // One very long line, as in a bundle.
+    std::string bundle;
+    while (bundle.size() < 15'000'000) bundle += "function f(a){return a+1};";
+    ws.put("bundle.js", bundle);
+    CHECK_CASE(has(grep("^.*$", "bundle.js"), "1 line where the regex ran out of time or memory (bundle.js:1)"),
+               "a limit for memory: " + brief(grep("^.*$", "bundle.js")));
+    started = proteus::unix_now_ms();
+    const std::string absent = grep("return.*nothing", "bundle.js");
+    CHECK_CASE(absent == "(no matches in 1 file)\n" && proteus::unix_now_ms() - started < 1000,
+               "text that isn't there is noticed at once: " + brief(absent));
+}
+
+TEST(an_output_watcher_with_a_slow_regex_ends) {
+    proteus::BackgroundTracker tracker;
+    tracker.register_shell("bg_1", "make", "make", true, nullptr);
+    proteus::WatchRequest req;
+    req.kind = proteus::WatcherKind::OutputRegex;
+    req.target = "bg_1";
+    req.pattern = "(a+)+$";
+    const auto id = tracker.add_watcher(req);
+    EXPECT_TRUE(id.ok());
+    const int64_t started = proteus::unix_now_ms();
+    for (int i = 0; i < 3; ++i) tracker.append_output("bg_1", std::string(44, 'a') + "!\n");
+    CHECK_CASE(proteus::unix_now_ms() - started < 3000, "tries it only once");
+    const auto watcher = tracker.get_snapshot(*id.value);
+    CHECK_CASE(watcher.ok() && watcher.value->state == proteus::BgItemState::Failed, "the watcher has failed");
+    const std::string note = proteus::BackgroundTracker::format_events_note(tracker.drain_pending_events(false));
+    CHECK_CASE(has(note, "failed") && has(note, "ran out of time or memory"), "the model is told: " + note);
+}
+
+TEST(a_regex_knows_which_text_it_needs) {
+    const std::pair<const char*, const char*> cases[] = {
+        {"needle", "needle"}, {"foo\\d+barbar", "barbar"}, {"foo|bar", ""}, {"(foo|bar)baz", "baz"}, {"ab*cd", "cd"},
+        {"abc*d", "ab"}, {"abc+d", "abc"}, {"abc?", "ab"}, {"abc{0,2}", "ab"}, {"abc{2}", "abc"}, {"a.cd", "cd"},
+        {"café?s", "caf"}, {"\\x41bc", "bc"}, {"\\u0041bc", "bc"}, {"\\p{Lu}bc", "bc"}, {"\\.cpp$", ".cpp"},
+        {"[xyz]ab", "ab"}, {"[^]abc]d", "d"}, {"(a(b)[)]c)d", "d"}, {"a(?=long)b", "a"}, {"[[:digit:]]px", "px"},
+        {"\\<word\\>", "word"}, {"(?i)word", ""}, {"\\w+", ""}, {"a{b}c", "a{b}c"}, {"\\b2026", "2026"}, {"(a)\\1b", "b"}, {"x\\\\n", "x\\n"},
+    };
+    for (const auto& [pattern, text] : cases) {
+        proteus::TextRegex regex;
+        EXPECT_TRUE(regex.compile(pattern, false).ok());
+        CHECK_CASE(regex.required() == text, std::string(pattern) + " needs: " + regex.required());
+    }
 }
 
 TEST(grep_tells_why_it_may_have_found_nothing) {

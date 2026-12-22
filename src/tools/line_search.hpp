@@ -4,6 +4,8 @@
 #include "core/text_regex.hpp"
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,19 +29,24 @@ struct LineMatch {
     TextLine line;
     size_t start = 0;
     size_t end = 0;
+    TextRegex::End search = TextRegex::End::Complete;  // otherwise this is no match, but where it got stuck
 };
 
 class LineMatcher {
 public:
-    Status compile(const std::string& pattern, bool regex, bool ignore_case);
+    // A regex gives up on a line after `max_regex_ms`. `should_stop` is asked from time to time.
+    Status compile(const std::string& pattern, bool regex, bool ignore_case, int64_t max_regex_ms, std::function<bool()> should_stop);
 
-    // The first line with a match. `from` is the start of a line.
+    // The next line with a match, a line that is too much for the regex, or where `should_stop` ended the
+    // search. `from` is the start of a line.
     std::optional<LineMatch> find(std::string_view text, size_t from);
 
 private:
-    std::string pattern_;          // in lower case if case doesn't matter
+    std::string pattern_;             // in lower case if case doesn't matter
     bool ignore_case_ = false;
     std::optional<TextRegex> regex_;  // if plain text isn't enough
+    std::function<bool()> should_stop_;
+    size_t lines_ = 0;
 };
 
 // Shows matches as "a.cpp:12: text", and the lines around them as "a.cpp-13- text". Of a line with more
