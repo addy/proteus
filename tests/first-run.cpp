@@ -1021,6 +1021,22 @@ TEST(the_providers_words_are_one_key_press_away) {
     CHECK_CASE(!screen.app.items().back().expanded, "an ordinary notice is open");
 }
 
+TEST(errors_inside_a_reply_show_no_key) {
+    const NoKeys none;
+    for (const std::string code : {"insufficient_quota", "something_else"}) {
+        ScriptedServer server({sse_http("data: {\"error\":{\"message\":\"Sorry, sk-proj-*****Xy7Q\",\"code\":\"" + code + "\"}}\n\n")});
+        AgentRig rig("proteus_error_in_reply", server.url());
+        rig.cfg.api_key = "sk-proj-SECRETab12cd34Xy7Q";
+        std::string events;
+        proteus::AgentCallbacks callbacks;
+        callbacks.on_raw_event = [&](const proteus::StreamEvent& ev) { events += ev.text; };  // these are what jsonl prints
+        const auto turn = rig.agent()->run_turn("hi", callbacks);
+        const std::string report = turn.ok() ? "no error" : proteus::error_report(*turn.error);
+        CHECK_CASE(contains(report, "Sorry, [hidden]") && !contains(report, "Xy7Q"), code + ": " + report);
+        CHECK_CASE(events == "Sorry, [hidden]", code + ", event: " + events);
+    }
+}
+
 TEST(program_prints_the_providers_words_below) {
     if (skip_on_windows("needs a POSIX shell to start the program")) return;
     ScriptedServer server([](const std::string&, const std::string&) {
