@@ -2392,6 +2392,10 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         return;
     }
     if (name == "/effort") {
+        if (busy_.load()) {
+            add_notice("Wait for active turn to finish before changing the effort.", true);
+            return;
+        }
         if (arg.empty()) {
             open_effort_picker();
             return;
