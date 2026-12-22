@@ -7,7 +7,7 @@
 | **Wave** | `2` (after Wave 1; merges before `D07` on `tui_app.cpp`) |
 | **Target Files** | `src/core/bg_tracker.hpp`, `src/core/bg_tracker.cpp`, `src/core/agent_loop.cpp`, `src/tui/tui_app.hpp`, `src/tui/tui_app.cpp`, `src/main.cpp`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Medium (`agent_loop.cpp` + `tui_app.cpp` idle wakeup path) |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -189,4 +189,4 @@ Add `test_reactive_watcher_auto_turns`:
 - [ ] File-watch auto-turns re-baseline after executing so edits made by the turn do not trigger infinite loops.
 - [ ] TUI surfaces `[AUTO n/m]` badges, queues auto-turns when user is active, and supports `/on-fail`, `/on-change`, `/every`, `/triggers`.
 - [ ] `proteus watch` runs a clean foreground daemonless loop with `SIGINT` shutdown and `--output-format jsonl`.
-- [ ] `make remote-test` and `make remote-release` pass cleanly.
+- [ ] `make test` and `make release` pass cleanly.

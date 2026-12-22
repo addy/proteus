@@ -43,7 +43,7 @@ Every Familiar implementing a design doc should be spawned with:
   proteus --provider gemini --model <gemini-helium-model-id> --effort high \
     --print "Implement Linear issue <KEY> per docs/designs/0X-*.md. \
   Follow all Proteus compiler constraints and Acceptance Criteria. \
-  Update living docs as specified, run make remote-test, post a concise summary \
+  Update living docs as specified, run make test, post a concise summary \
   and PR/branch ref back to Linear <KEY>."
   ```
 
@@ -62,11 +62,11 @@ Assuming the **Linear MCP** server is configured in both `agy` (Archon) and `pro
    - Read the Linear issue + linked design doc via Linear MCP and `read`.
    - Transition issue state: `Todo` → `In Progress` when worktree starts.
    - If a design assumption diverges from current `HEAD`, post a brief comment on the Linear issue before deviating (or escalate to Archon if scope expands).
-   - Record commit SHA / branch / test results (exact `make remote-test` / `hetzner_build.ps1 test` summary and binary size delta) as a Linear comment.
+   - Record commit SHA / branch / test results (exact `make test` summary and binary size delta) as a Linear comment.
    - Transition issue state: `In Progress` → `In Review` once tests pass and living docs are updated.
 3. **Archon Review & Merge Gate (per issue):**
    - Verify diff against the design doc's **Acceptance Criteria**.
-   - Confirm no regressions on `make remote-test` (and `make remote-release` after each wave to verify `-Oz` Unity build and binary-size budget).
+   - Confirm no regressions on `make test` (and `make release` after each wave to verify `-Oz` Unity build and binary-size budget).
    - Transition issue state: `In Review` → `Done` after merge to main.
 
 ---
@@ -112,7 +112,7 @@ Every Familiar MUST respect these Proteus invariants:
 2. **Release Unity Build & Binary Size:**
    - All new `.cpp` files go in `LIB_SRCS` in `Makefile` (automatically picked up by `DEV_LIB_OBJS` and `REL_UNITY_CPP`).
    - Beware anonymous-namespace symbol collisions across `.cpp` files in the release Unity TU (`REL_UNITY_CPP` concatenates `UNITY_SRCS`). Give file-local helpers unique names or keep them in module-specific sub-namespaces.
-   - Check `make remote-release` size delta — current fat APE baseline is ~4.5 MB. Avoid pulling in heavy dependencies or flipping broad `SQLITE_OMIT_*` flags unless explicitly approved in the design doc.
+   - Check `make release` size delta — current fat APE baseline is ~4.5 MB. Avoid pulling in heavy dependencies or flipping broad `SQLITE_OMIT_*` flags unless explicitly approved in the design doc.
 3. **Existing Third-Party Compile Flags (critical!):**
    - **SQLite (`SQLITE_DEF` in `Makefile`):** Built with `SQLITE_OMIT_VIRTUALTABLE=1`, `SQLITE_OMIT_VIEW=1`, `SQLITE_OMIT_AUTHORIZATION=1`, `SQLITE_OMIT_JSON=1`, `SQLITE_OMIT_ATTACH=1`, `SQLITE_OMIT_VACUUM=1`, `SQLITE_OMIT_ALTERTABLE=1` (and matching stubs in `src/store/sqlite_stubs.c`). **Do not assume SQLite views, virtual tables, or `sqlite3_set_authorizer` exist.** See D08 for the exact design choice.
    - **miniz (`MINIZ_DEF` in `Makefile`):** Built with `MINIZ_NO_ARCHIVE_WRITING_APIS`, `MINIZ_NO_ZLIB_APIS`, `MINIZ_NO_ZLIB_COMPATIBLE_NAMES`, `MINIZ_NO_TIME`. Use `tdefl_compress_mem_to_heap` (as in `src/pack/pack.cpp:120`) and `tinfl_decompress_mem_to_heap` (as in `src/net/http_client.cpp:877`).
@@ -123,21 +123,14 @@ Every Familiar MUST respect these Proteus invariants:
    - Child environments stay scrubbed via `build_sanitized_env_storage()`.
 5. **Cross-OS Compatibility:**
    - Support Linux, macOS, BSD, and Windows. Remember Windows SQLite uses `PRAGMA journal_mode=DELETE` (no WAL `-shm` assumptions).
-   - Cosmopolitan APE binaries cannot run inside the standard Windows sandbox (`{Illegal System DLL Relocation}`); prefer `make remote-test` / `.\scripts\hetzner_build.ps1 test` (ephemeral Hetzner `hel1` builder — worktree-safe; reuse the warm builder during a session and run `down` when finished).
+   - Cosmopolitan APE binaries cannot run inside the standard Windows sandbox (`{Illegal System DLL Relocation}`); run `make test` on Linux or inside WSL.
 6. **Living Documentation:**
    - Update only the living docs (`docs/*.md`, `README.md`) matching behavior *actually merged* in that PR, verified against source. Do not document unimplemented sibling designs as shipped.
 7. **Baseline Build & Test Commands:**
-   ```powershell
-   # Windows PowerShell (Hetzner hel1 builder, worktree-safe)
-   .\scripts\hetzner_build.ps1 test
-   .\scripts\hetzner_build.ps1 release
-   .\scripts\hetzner_build.ps1 down    # Safe teardown when done (skips if sibling builds active)
-   ```
    ```sh
    # WSL / Linux / macOS
-   make remote-test
-   make remote-release
-   make remote-down
+   make test
+   make release
    ```
 
 ---
@@ -145,7 +138,7 @@ Every Familiar MUST respect these Proteus invariants:
 ## 5. Archon Wave Completion Checklist
 
 - [ ] **Intake:** Linear Epic + 8 child issues created with links to `docs/designs/0X-*.md` and dependency edges
-- [ ] **Wave 1 merged:** D01, D03, D04 (incl. `docs/recipes/`), D08 — `remote-test` & `remote-release` green
-- [ ] **Wave 2 merged:** D02, D05, D06 — `remote-test` & `remote-release` green
-- [ ] **Wave 3 merged:** D07 — `remote-test` & `remote-release` green
+- [ ] **Wave 1 merged:** D01, D03, D04 (incl. `docs/recipes/`), D08 — `make test` & `make release` green
+- [ ] **Wave 2 merged:** D02, D05, D06 — `make test` & `make release` green
+- [ ] **Wave 3 merged:** D07 — `make test` & `make release` green
 - [ ] **Final audit:** Fat APE size delta recorded, `docs/README.md` & `README.md` test counts verified against `tests/test_main.cpp`, all Linear issues transitioned to `Done`

@@ -7,7 +7,7 @@
 | **Wave** | `1` (fully parallel; new module, tiny `main.cpp` entry) |
 | **Target Files** | New `src/mcp/mcp_server.hpp`, new `src/mcp/mcp_server.cpp`, `Makefile`, `src/main.cpp`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Very low (standalone subcommand reusing existing pure-C++ tools) |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -237,4 +237,4 @@ Add `test_mcp_server_stdio`:
 - [ ] `shell` is disabled by default and requires `--allow-shell`.
 - [ ] `--read-only` blocks mutations both directly and via nested `code_exec`.
 - [ ] Zero non-JSON output ever leaks to `stdout`.
-- [ ] `make remote-test` and `make remote-release` pass cleanly.
+- [ ] `make test` and `make release` pass cleanly.

@@ -7,7 +7,7 @@
 | **Wave** | `3` (after `D01` diff helper + Wave 2 `agent_loop.cpp` merges) |
 | **Target Files** | New `src/core/replay.hpp`, new `src/core/replay.cpp`, `src/store/store.hpp`, `src/store/store.cpp`, `src/core/agent_loop.hpp`, `src/core/agent_loop.cpp`, `src/tools/tools.hpp`, `src/tools/tools.cpp`, `src/tui/tui_app.hpp`, `src/tui/tui_app.cpp`, `src/main.cpp`, `Makefile`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Medium-High (touches tool dispatch, `agent_loop.cpp`, and TUI patch dock — land last in Wave 3) |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -243,4 +243,4 @@ Add `test_replay_and_dry_run`:
 - [ ] `--dry-run` keeps `write`/`edit` fully in memory while letting subsequent `read`/`edit` see virtual state, intercepts mutating `shell`/`mcp.*`, and produces a clean combined unified diff.
 - [ ] `apply_to_disk()` detects external file drift via `FileStamp` before writing anything.
 - [ ] TUI inline dock supports reviewing, applying, saving, and discarding staged dry-run patches.
-- [ ] `make remote-test` and `make remote-release` pass cleanly.
+- [ ] `make test` and `make release` pass cleanly.

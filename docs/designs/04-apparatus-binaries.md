@@ -7,7 +7,7 @@
 | **Wave** | `1` (fully parallel; self-contained in `pack/`, `permissions/`, `mcp_client.cpp`, and `docs/recipes/`) |
 | **Target Files** | `src/pack/pack.hpp`, `src/pack/pack.cpp`, `src/security/permissions.hpp`, `src/security/permissions.cpp`, `src/mcp/mcp_client.cpp`, `src/overlay/overlay.hpp`, `src/main.cpp`, `docs/recipes/*.md`, `docs/README.md`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Low |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -208,4 +208,4 @@ Add `test_apparatus_pack_and_policy_lock`:
 - [ ] Runtime enforces `lock_yolo`, `lock_mode`, `read_only`, and `lock_overlay` deterministically.
 - [ ] `proteus mcp dump-schemas` + embedded `/zip/mcp-schemas.json` enable offline `tool_search`.
 - [ ] `docs/recipes/` contains index + 5 tested, copy-paste-ready recipe guides linked from `docs/README.md`.
-- [ ] `make remote-test` and `make remote-release` pass cleanly.
+- [ ] `make test` and `make release` pass cleanly.

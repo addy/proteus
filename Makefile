@@ -164,9 +164,7 @@ REL_JSON_OBJ  := $(REL_DIR)/obj/src/core/json_compact.o
 # Zip packer (prefer cosmocc's bundled zip if present, else system zip)
 ZIP_TOOL := $(shell if [ -x "$(COSMO_BIN)/zip" ]; then echo "$(CURDIR)/$(COSMO_BIN)/zip"; elif command -v zip >/dev/null 2>&1; then command -v zip; else echo ""; fi)
 
-.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets FORCE \
-	remote-up remote-down remote-reap remote-status remote-ssh remote-setup remote-sync remote-dev remote-test remote-release remote-release-host remote-install remote-clean remote-prune \
-	hetzner-up hetzner-down hetzner-reap hetzner-status hetzner-ssh hetzner-setup hetzner-sync hetzner-dev hetzner-test hetzner-release hetzner-release-host hetzner-install hetzner-clean hetzner-prune
+.PHONY: all fetch dev release release-host install bench test compile-commands clean pack-assets FORCE
 
 all: dev
 
@@ -304,20 +302,5 @@ compile-commands:
 clean:
 	rm -rf $(BUILD_DIR)
 
-# --- Remote build (defaults to fast ephemeral Hetzner Cloud hel1 builder) ---
-REMOTE_BACKEND      ?= hetzner
-HETZNER_LOCATION    ?= hel1
-HETZNER_SERVER_TYPE ?= auto
-REX_HOST            ?= remote
-REX_SESSION         ?= build
-REMOTE_DIR          ?= proteus
-
-remote-up remote-down remote-reap remote-status remote-ssh remote-setup remote-sync remote-dev remote-test remote-release remote-release-host remote-install remote-clean remote-prune:
-ifeq ($(REMOTE_BACKEND),rex)
-	USE_REX_LEGACY=1 REX_HOST=$(REX_HOST) REX_SESSION=$(REX_SESSION) REMOTE_DIR=$(REMOTE_DIR) bash scripts/rex_build.sh $(patsubst remote-%,%,$@)
-else
-	HETZNER_LOCATION=$(HETZNER_LOCATION) HETZNER_SERVER_TYPE=$(HETZNER_SERVER_TYPE) bash scripts/hetzner_build.sh $(patsubst remote-%,%,$@)
-endif
-
-hetzner-up hetzner-down hetzner-reap hetzner-status hetzner-ssh hetzner-setup hetzner-sync hetzner-dev hetzner-test hetzner-release hetzner-release-host hetzner-install hetzner-clean hetzner-prune:
-	HETZNER_LOCATION=$(HETZNER_LOCATION) HETZNER_SERVER_TYPE=$(HETZNER_SERVER_TYPE) bash scripts/hetzner_build.sh $(patsubst hetzner-%,%,$@)
+# Your own targets, if there are any. Git ignores this file.
+-include local.mk

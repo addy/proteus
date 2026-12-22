@@ -7,7 +7,7 @@
 | **Wave** | `1` (parallel foundation; blocks `D07` on shared diff helper) |
 | **Target Files** | `src/tools/feedback.hpp`, `src/tools/feedback.cpp`, `src/tools/tools.hpp`, `src/tools/tools.cpp`, `src/core/agent_loop.cpp`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Low (`agent_loop.cpp` touch is ~15 lines around line 2196) |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -180,4 +180,4 @@ Add `test_read_ledger_diff_updates`:
 - [ ] Truncated, binary, oversized, or missing-snapshot changes still force explicit re-read before `write`.
 - [ ] Total snapshot RAM stays strictly bounded (`<= 4 MiB` compressed) and is cleared on `on_compact()` / `clear()`.
 - [ ] `strip_spoofed_tags()` runs on diff content before wrapping.
-- [ ] `make remote-test` and `make remote-release` pass cleanly with no new warnings or `-lm` dependencies.
+- [ ] `make test` and `make release` pass cleanly with no new warnings or `-lm` dependencies.
