@@ -478,6 +478,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/expand` | 2-state toggle (`Ctrl+O`) between compact grouped exploration view and fully expanded tool/reasoning/error rows |
 | `/skills` | List discovered skills across `/zip/`, user, and project |
 | `/hooks` | List active JS/TS plugins and shell hooks |
+| `/promoted` | List the micro-tools that `session.promoteTool()` has saved in [Code Mode](TOOLS_AND_SAFETY.md#code-mode-tool_search--code_exec), and where each one is kept |
 | `/mcp` | Manage MCP servers and see why one doesn't start (`/mcp`, `/mcp status`, `/mcp auth <name>`, `/mcp reconnect`) |
 | `/clear` | Clear the view. The conversation goes on, and the model still knows all of it; `/new` starts a fresh one |
 | `/help` | Show all commands and keys in groups. `↑`/`↓`, `PgUp`/`PgDn` and the mouse wheel scroll, `Esc` closes it. It also works during a turn, and makes room if Proteus has a question |
