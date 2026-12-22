@@ -1379,6 +1379,9 @@ void TerminalSession::lend(std::string_view text, bool only_screen) {
 void TerminalSession::take_back() {
     if (!active_) return;
     (void)set_own_modes();
+    // The output can break off in the middle of a sequence: if an editor is killed, but also because the system throws
+    // away what the terminal hasn't read yet when Ctrl+C is a signal. Some sequences hide all that follows, up to this end.
+    write_all("\x1b\\");
     // An editor that was killed has left its own modes on: for keys, for the mouse, and for the focus.
     write_all("\x1b[>4m\x1b[?1l\x1b>\x1b[?1002l\x1b[?1003l\x1b[?1004l");
     write_all(kTermOwnScreen);

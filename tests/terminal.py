@@ -404,8 +404,10 @@ class Terminal:
             if time.monotonic() > end:
                 with self.lock:
                     screen, unknown = self.screen.text(), ", ".join(sorted(self.screen.unknown))
-                raise AssertionError(f"waited {self.timeout:g} s for {what}. The screen{unknown and ' without ' + unknown}:\n"
-                                     f"{screen}")
+                code = self.program.exit_code()
+                ended = "" if code is None else f"The program has ended with exit code {code}. "
+                raise AssertionError(f"waited {self.timeout:g} s for {what}. {ended}The screen"
+                                     f"{unknown and ' without ' + unknown}:\n{screen}")
             time.sleep(0.02)
 
     def wait_for(self, text: str) -> None:
