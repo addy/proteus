@@ -6,6 +6,10 @@
 #include "core/result.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
+#include "overlay/overlay.hpp"
+#include "security/permissions.hpp"
+#include "tui/terminal.hpp"
+#include "tui/tui_app.hpp"
 
 #include "yyjson.h"
 
@@ -824,6 +828,165 @@ TEST(esc_ends_requests_that_mcp_servers_make_to_the_model) {
         CHECK_CASE(sampling.output == "The request was cancelled" && sampling.ms < 8000, sampling.what());
         CHECK_CASE(pauses.load() == (during_call ? 1 : 0), std::to_string(pauses.load()) + " pauses shown");
     }
+}
+
+// --- Questions for the user ---
+
+TEST(questions_on_the_terminal_can_end_early) {
+    int typing[2];
+    EXPECT_TRUE(pipe(typing) == 0);
+    const auto type = [&](const std::string& text) { return write(typing[1], text.data(), text.size()) == static_cast<ssize_t>(text.size()); };
+    const auto line = [](proteus::TerminalQuestion& question) { return said(question.read_line().value_or("no answer")); };
+    std::atomic<bool> nobody_waits{false};
+    const auto withdrawn = [&] { return nobody_waits.load(); };
+    {
+        proteus::TerminalQuestion question(withdrawn, typing[0]);
+        EXPECT_TRUE(question.is_open() && type("yes\nseven\nei"));
+        EXPECT_EQ(line(question).output, std::string("yes"));
+        EXPECT_EQ(line(question).output, std::string("seven"));
+        const TimedCall late([&] { return line(question); }, [&] { (void)(usleep(300000), type("ght\n")); });
+        CHECK_CASE(late.output == "eight", late.what());
+
+        // The next question waits for its turn, unless nobody waits for it.
+        const TimedCall next([&] {
+            proteus::TerminalQuestion other(withdrawn, typing[0]);
+            return said(other.is_open() ? "open" : "no answer");
+        }, [&] { usleep(300000); nobody_waits.store(true); });
+        CHECK_CASE(next.output == "no answer" && next.ms < 5000, next.what());
+        const TimedCall over([&] { return line(question); });
+        CHECK_CASE(over.output == "no answer" && over.ms < 5000, over.what());
+    }
+    close(typing[1]);
+    proteus::TerminalQuestion question(nullptr, typing[0]);
+    EXPECT_EQ(line(question).output, std::string("no answer"));
+    close(typing[0]);
+}
+
+// The TUI without a terminal. Questions come from other threads, like those of a running turn.
+struct Screen {
+    proteus::OverlayFS overlay{"/zip", "", ""};
+    int64_t now = 1000000;
+    proteus::tui::CellBuffer buf{110, 30};
+    std::unique_ptr<proteus::tui::TuiApp> app;
+
+    Screen() {
+        proteus::tui::TuiContext ctx;
+        ctx.overlay = &overlay;
+        app = std::make_unique<proteus::tui::TuiApp>(ctx);
+        app->set_clock_for_test([this] { return now; });
+    }
+    bool shows(const std::string& text) {
+        app->handle_waiting_events_for_test();
+        app->render_frame(buf, 110, 30);
+        return buffer_contains(buf, text);
+    }
+    void press(const std::string& text, uint8_t mods = 0) {
+        proteus::tui::InputEvent ev;
+        ev.key = text == "Esc" ? proteus::tui::KeyCode::Escape : proteus::tui::KeyCode::Char;
+        ev.mods = mods;
+        ev.text = text;
+        (void)app->handle_event(ev);
+    }
+};
+
+TEST(forms_of_mcp_servers_wait_in_line) {
+    Screen screen;
+    std::atomic<bool> nobody_waits{false};
+    std::string alpha, beta;
+    const auto ask = [&](const std::string& server, const std::function<bool()>& cancelled, std::string& answer) {
+        const std::string schema = R"({"type":"object","properties":{"note":{"type":"string"}}})";
+        const auto res = screen.app->request_elicitation_blocking({server, "Which note?", schema, cancelled});
+        answer = res.action + " " + res.content_json;
+    };
+    std::thread first([&] { ask("alpha", [&] { return nobody_waits.load(); }, alpha); });
+    CHECK_CASE(wait_until([&] { return screen.shows("(alpha)"); }), "the first form");
+    std::thread second([&] { ask("beta", nullptr, beta); });
+    usleep(200000);
+    CHECK_CASE(screen.shows("(alpha)") && !screen.shows("(beta)"), "the second form has to wait");
+
+    // The first one closes because its server doesn't need the answer any more, and says so.
+    screen.press("7");
+    nobody_waits.store(true);
+    CHECK_CASE(wait_until([&] { return screen.shows("(beta)"); }), "the second form");
+    CHECK_CASE(screen.shows("The MCP server alpha doesn't wait for your answer any more."), "why the first form has closed");
+    // A key that comes right now was meant for the first one.
+    screen.press("s", proteus::tui::kModCtrl);
+    CHECK_CASE(screen.shows("(beta)"), "the second form got a key of the first one");
+    screen.now += 300;
+    screen.press("8");
+    screen.press("s", proteus::tui::kModCtrl);
+    first.join();
+    second.join();
+    CHECK_CASE(alpha == "cancel {}" && beta == R"(accept {"note":"8"})", alpha + ", " + beta);
+    CHECK_CASE(!screen.shows("(beta)") && !screen.app->has_modal(), "the form is still open");
+}
+
+TEST(answers_only_count_for_the_question_on_the_screen) {
+    Screen screen;
+    std::atomic<bool> nobody_waits{false};
+    proteus::PermissionRequest sampling{"mcp_sampling:alpha", "alpha", "Let alpha ask the model", "Which note?"};
+    sampling.withdrawn = [&] { return nobody_waits.load(); };
+    const proteus::PermissionRequest shell{"shell", "make install", "Run shell command", "make install"};
+    using proteus::UserApproval;
+    UserApproval first_answer = UserApproval::AllowOnce, second_answer = UserApproval::AllowOnce;
+    std::thread first([&] { first_answer = screen.app->request_permission_blocking(sampling).choice; });
+    CHECK_CASE(wait_until([&] { return screen.shows("Let alpha ask the model"); }), "the first question");
+    std::thread second([&] { second_answer = screen.app->request_permission_blocking(shell).choice; });
+
+    // The user says yes to what they see, at the moment when the second question takes its place.
+    screen.now += 5000;
+    nobody_waits.store(true);
+    first.join();
+    usleep(200000);
+    screen.press("y");
+    CHECK_CASE(wait_until([&] { return screen.shows("make install"); }), "the second question");
+    CHECK_CASE(screen.app->has_permission_dock(), "the second question was answered unseen");
+    screen.now += 5000;
+    screen.press("Esc");
+    second.join();
+    CHECK_CASE(first_answer == UserApproval::Deny && second_answer == UserApproval::Deny, "a question that nobody answered");
+    CHECK_CASE(!screen.shows("make install") && !screen.app->has_permission_dock(), "the dialog is still open");
+}
+
+TEST(withdrawn_questions_dont_wait_for_others) {
+    proteus::PermissionEngine perms;
+    std::atomic<int> asked{0};
+    std::atomic<bool> answer{false};
+    perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+        ++asked;
+        (void)wait_until([&] { return answer.load(); });
+        return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
+    });
+    bool first_allowed = false;
+    std::thread first([&] { first_allowed = perms.check({"mcp_sampling:alpha", "alpha", "", ""}).allowed; });
+    EXPECT_TRUE(wait_until([&] { return asked.load() == 1; }));
+    proteus::PermissionRequest question{"mcp_sampling:beta", "beta", "", ""};
+    const int64_t start = proteus::unix_now_ms();
+    question.withdrawn = [start] { return proteus::unix_now_ms() - start > 200; };
+    const TimedCall second([&] { return said(perms.check(question).allowed ? "allowed" : "refused"); });
+    CHECK_CASE(second.output == "refused" && second.ms < 5000 && asked.load() == 1, second.what());
+    answer.store(true);
+    first.join();
+    EXPECT_TRUE(first_allowed);
+
+    // The agent tells the dialog when the server doesn't need the model any more.
+    AgentRig rig("withdrawn_sampling", "http://127.0.0.1:9");
+    rig.perms.set_mode(proteus::ApprovalMode::Ask);
+    std::atomic<bool> cancelled{false};
+    rig.perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
+        cancelled.store(true);
+        const bool noticed = wait_until([&] { return req.withdrawn && req.withdrawn(); });
+        return proteus::ApprovalResult{proteus::UserApproval::Deny, noticed ? "noticed" : "not noticed"};
+    });
+    proteus::McpSamplingRequest q;
+    q.server_name = "notes";
+    q.user_prompt_preview = "hi";
+    q.cancelled = [&] { return cancelled.load(); };
+    const TimedCall sampling([&] {
+        const auto res = rig.agent()->make_mcp_sampling_handler()(q);
+        return said(res.ok() ? res.value->text : res.error->message);
+    });
+    CHECK_CASE(sampling.output == "The request was cancelled" && sampling.ms < 5000, sampling.what());
 }
 
 }  // namespace

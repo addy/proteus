@@ -1516,16 +1516,15 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
     if (!isatty(STDIN_FILENO)) {
         return McpElicitationResponse{"decline", "{}"};
     }
-    std::fprintf(stderr, "\n[MCP Elicitation from '%s']\n  %s\n",
-                 req.server_name.c_str(), req.message.c_str());
+    TerminalQuestion terminal(req.cancelled);
+    if (!terminal.is_open()) return McpElicitationResponse{"cancel", "{}"};
+    const auto safe = [](const std::string& text) { return sanitize_terminal_preview(text); };
+    std::fprintf(stderr, "\n[MCP Elicitation from '%s']\n  %s\n", safe(req.server_name).c_str(), safe(req.message).c_str());
     std::fprintf(stderr, "  Respond? [a]ccept / [d]ecline / [c]ancel: ");
-    std::fflush(stderr);
 
-    char line[512]{};
-    if (!std::fgets(line, sizeof(line), stdin)) {
-        return McpElicitationResponse{"cancel", "{}"};
-    }
-    std::string ans = to_lower(trim(line));
+    auto line = terminal.read_line();
+    if (!line) return McpElicitationResponse{"cancel", "{}"};
+    std::string ans = to_lower(trim(*line));
     if (ans == "c" || ans == "cancel") return McpElicitationResponse{"cancel", "{}"};
     if (ans != "a" && ans != "accept") return McpElicitationResponse{"decline", "{}"};
 
@@ -1545,11 +1544,11 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
                 const char* fname = yyjson_get_str(k);
                 std::string ftype = j_str(v, "type");
                 std::string fdesc = j_str(v, "description");
-                std::fprintf(stderr, "  %s (%s)%s: ", fname, ftype.c_str(),
-                             fdesc.empty() ? "" : (" - " + fdesc).c_str());
-                std::fflush(stderr);
-                if (!std::fgets(line, sizeof(line), stdin)) break;
-                std::string val = trim(line);
+                std::fprintf(stderr, "  %s (%s)%s: ", safe(fname).c_str(), safe(ftype).c_str(),
+                             fdesc.empty() ? "" : (" - " + safe(fdesc)).c_str());
+                line = terminal.read_line();
+                if (!line) break;
+                std::string val = trim(*line);
                 if (ftype == "boolean") {
                     yyjson_mut_obj_add_bool(out_doc, out_obj, fname,
                                             to_lower(val) == "true" || to_lower(val) == "y" ||
@@ -1568,6 +1567,7 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
 
     std::string cjson = mut_to_json(out_doc);
     yyjson_mut_doc_free(out_doc);
+    if (!line) return McpElicitationResponse{"cancel", "{}"};
     return McpElicitationResponse{"accept", std::move(cjson)};
 }
 

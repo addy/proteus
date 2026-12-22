@@ -7,10 +7,14 @@
 #include "security/shell_scan.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
+#include <utility>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -903,7 +907,58 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     return PermissionEffect::Ask;
 }
 
+// Waits for a lock, but not longer than somebody waits for us.
+static std::unique_lock<std::mutex> perm_lock_unless(std::mutex& mu, const std::function<bool()>& withdrawn) {
+    std::unique_lock<std::mutex> lk(mu, std::defer_lock);
+    if (!withdrawn) lk.lock();
+    while (!lk.owns_lock() && !lk.try_lock() && !withdrawn()) usleep(25000);
+    return lk;
+}
+
+TerminalQuestion::TerminalQuestion(std::function<bool()> withdrawn, int input) : withdrawn_(std::move(withdrawn)) {
+    static std::mutex one_at_a_time;
+    turn_ = perm_lock_unless(one_at_a_time, withdrawn_);
+    if (input < 0) input = own_input_ = open("/dev/tty", O_RDONLY | O_CLOEXEC);
+    input_ = input < 0 ? STDIN_FILENO : input;
+}
+
+TerminalQuestion::~TerminalQuestion() {
+    if (own_input_ >= 0) close(own_input_);
+}
+
+std::optional<std::string> TerminalQuestion::read_line() {
+    std::fflush(stderr);
+    if (!turn_.owns_lock()) return std::nullopt;
+    // What was typed before the question must not answer it.
+    if (!std::exchange(cleared_, true) && isatty(input_)) (void)tcflush(input_, TCIFLUSH);
+    for (;;) {
+        if (const size_t end = typed_.find('\n'); end != std::string::npos) {
+            const std::string line = typed_.substr(0, end);
+            typed_.erase(0, end + 1);
+            return line;
+        }
+        if (withdrawn_) {
+            struct pollfd pfd {input_, POLLIN, 0};
+            if (poll(&pfd, 1, 100) <= 0) {
+                if (!withdrawn_()) continue;
+                std::fputs("\n  Nobody waits for your answer any more.\n", stderr);
+                return std::nullopt;
+            }
+        }
+        char buf[1024];
+        const ssize_t n = read(input_, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (typed_.empty()) return std::nullopt;
+            return std::exchange(typed_, "");  // the last line may have no end
+        }
+        typed_.append(buf, static_cast<size_t>(n));
+    }
+}
+
 ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req) {
+    TerminalQuestion terminal(req.withdrawn);
+    if (!terminal.is_open()) return ApprovalResult{UserApproval::Deny, "cancelled"};
     std::fprintf(stderr, "\n[Permission Required] %s\n",
                  sanitize_terminal_preview(req.tool_name).c_str());
     if (!req.summary.empty()) {
@@ -932,28 +987,14 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
                      sanitize_terminal_preview(describe_rules(req.remember)).c_str());
         std::fprintf(stderr, "  Allow? [y]es once / for this [s]ession / [a]lways in this project / [n]o: ");
     }
-    std::fflush(stderr);
 
-    FILE* in = std::fopen("/dev/tty", "r");
-    bool close_in = (in != nullptr);
-    if (!in) in = stdin;
-
-    // Flush buffered type-ahead on interactive TTYs to prevent accidental approvals.
-    if (isatty(fileno(in))) {
-        (void)tcflush(fileno(in), TCIFLUSH);
-    }
-
-    const ApprovalResult answer = read_cli_answer(in);
-    if (close_in) std::fclose(in);
-    return answer;
+    return read_cli_answer(terminal);
 }
 
-ApprovalResult PermissionEngine::read_cli_answer(FILE* in) {
-    std::string typed;
-    char part[256];
-    while (!typed.ends_with('\n') && !std::feof(in) && std::fgets(part, sizeof(part), in)) typed += part;
-    if (typed.empty()) return ApprovalResult{UserApproval::Deny, "EOF on approval prompt"};
-    typed = trim(typed);
+ApprovalResult PermissionEngine::read_cli_answer(TerminalQuestion& terminal) {
+    const auto line = terminal.read_line();
+    if (!line) return ApprovalResult{UserApproval::Deny, "EOF on approval prompt"};
+    const std::string typed = trim(*line);
     const std::string ans = to_lower(typed);
     if (ans == "y" || ans == "yes") return ApprovalResult{UserApproval::AllowOnce, ""};
     if (ans == "s" || ans == "session") return ApprovalResult{UserApproval::AllowSession, ""};
@@ -1012,7 +1053,8 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
 
     // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
     // and re-evaluate rules after acquiring the lock so AllowSession/AllowAlways/Yolo answers apply immediately.
-    std::lock_guard<std::mutex> ask_lk(ask_mu_);
+    const auto ask_lk = perm_lock_unless(ask_mu_, req.withdrawn);
+    if (!ask_lk.owns_lock()) return PermissionDecision{false, "deny", "Nobody waits for the answer any more"};
     {
         bool re_locked_ask = false;
         PermissionEffect re_eff = evaluate_with_meta(req, &re_locked_ask);

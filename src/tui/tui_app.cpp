@@ -14,6 +14,7 @@
 #include <ctime>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <utility>
 
 namespace proteus::tui {
 
@@ -970,62 +971,64 @@ int TuiApp::run() {
 // ---------------------------------------------------------------------------
 
 ApprovalResult TuiApp::request_permission_blocking(const PermissionRequest& req) {
-    if (!running_ || cancel_requested_.load()) {
-        return ApprovalResult{UserApproval::Deny, "cancelled"};
-    }
-    std::lock_guard<std::mutex> one_at_a_time(perm_question_mu_);
-    if (!running_ || cancel_requested_.load()) {
-        return ApprovalResult{UserApproval::Deny, "cancelled"};
-    }
-    auto pending = std::make_shared<PendingPermission>();
-    pending->req = req;
-    {
-        std::lock_guard<std::mutex> lk(modal_bridge_mu_);
-        pending_perm_ = pending;
-    }
-    UiEvent ev;
-    ev.kind = UiEvent::Kind::RequestPermission;
-    push_ui_event(std::move(ev));
-
-    std::unique_lock<std::mutex> lk(pending->mu);
-    pending->cv.wait(lk, [&]() { return pending->answered; });
-    return pending->result;
+    const auto is_over = [&] {
+        return !running_ || cancel_requested_.load() || (req.withdrawn && req.withdrawn());
+    };
+    const auto answer = permission_questions_.ask(req, is_over, [this] {
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::RequestPermission;
+        push_ui_event(std::move(ev));
+    });
+    return answer.value_or(ApprovalResult{UserApproval::Deny, "cancelled"});
 }
 
 McpElicitationResponse TuiApp::request_elicitation_blocking(const McpElicitationRequest& req) {
-    if (!running_ || cancel_requested_.load()) {
-        return McpElicitationResponse{"cancel", "{}"};
-    }
-    auto pending = std::make_shared<PendingElicitation>();
-    pending->req = req;
-    {
-        std::lock_guard<std::mutex> lk(modal_bridge_mu_);
-        pending_elicit_ = pending;
-    }
-    UiEvent ev;
-    ev.kind = UiEvent::Kind::RequestElicitation;
-    push_ui_event(std::move(ev));
+    const auto is_over = [&] {
+        return !running_ || cancel_requested_.load() || (req.cancelled && req.cancelled());
+    };
+    const auto answer = forms_.ask(req, is_over, [this] {
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::RequestElicitation;
+        push_ui_event(std::move(ev));
+    });
+    return answer.value_or(McpElicitationResponse{"cancel", "{}"});
+}
 
-    std::unique_lock<std::mutex> lk(pending->mu);
-    pending->cv.wait(lk, [&]() { return pending->answered; });
-    return pending->result;
+void TuiApp::show_open_permission_question() {
+    const auto open = permission_questions_.open();
+    if (open == shown_permission_) return;
+    if (shown_permission_) note_unneeded_answer(shown_permission_->request.target);
+    shown_permission_ = open;
+    if (!open) return close_permission_dock();
+    open_permission_question(open->request);
+    if (term_.active()) term_.set_program_status("blocked", "permission");
+}
+
+void TuiApp::show_open_form() {
+    const auto open = forms_.open();
+    if (open == shown_form_) return;
+    if (shown_form_) note_unneeded_answer(shown_form_->request.server_name);
+    shown_form_ = open;
+    if (!open) return resolve_elicitation("cancel");
+    open_elicitation_preview(open->request);
+    form_opened_ms_ = now_ms();
+    if (term_.active()) term_.set_program_status("blocked", "question");
+}
+
+// Unless we are leaving, only the question of an MCP server ends without an answer.
+void TuiApp::note_unneeded_answer(const std::string& server_name) {
+    if (running_ && !cancel_requested_.load()) add_notice("The MCP server " + server_name + " doesn't wait for your answer any more.");
 }
 
 void TuiApp::resolve_permission(UserApproval choice, std::string feedback) {
-    std::shared_ptr<PendingPermission> p;
-    {
-        std::lock_guard<std::mutex> lk(modal_bridge_mu_);
-        p = std::move(pending_perm_);
+    if (const auto shown = std::exchange(shown_permission_, nullptr)) {
+        const std::string server = shown->request.target;
+        if (!permission_questions_.answer(shown, {choice, std::move(feedback)})) note_unneeded_answer(server);
     }
-    if (p) {
-        std::lock_guard<std::mutex> lk(p->mu);
-        if (!p->answered) {
-            p->result.choice = choice;
-            p->result.feedback = std::move(feedback);
-            p->answered = true;
-        }
-        p->cv.notify_all();
-    }
+    close_permission_dock();
+}
+
+void TuiApp::close_permission_dock() {
     perm_dock_active_ = false;
     perm_dock_opened_ms_ = 0;
     perm_deny_typing_ = false;
@@ -1041,19 +1044,8 @@ void TuiApp::resolve_elicitation(const std::string& action) {
     McpElicitationResponse resp;
     resp.action = action;
     resp.content_json = (action == "accept") ? serialize_elicitation_fields(elicit_fields_) : "{}";
-
-    std::shared_ptr<PendingElicitation> p;
-    {
-        std::lock_guard<std::mutex> lk(modal_bridge_mu_);
-        p = std::move(pending_elicit_);
-    }
-    if (p) {
-        std::lock_guard<std::mutex> lk(p->mu);
-        if (!p->answered) {
-            p->result = std::move(resp);
-            p->answered = true;
-        }
-        p->cv.notify_all();
+    if (const auto shown = std::exchange(shown_form_, nullptr)) {
+        if (!forms_.answer(shown, std::move(resp))) note_unneeded_answer(shown->request.server_name);
     }
     if (modal_kind_ == ModalKind::Elicitation) modal_kind_ = ModalKind::None;
     if (term_.active()) {
@@ -1754,22 +1746,12 @@ void TuiApp::drain_ui_events() {
                 if (term_.active()) term_.set_program_status("idle");
                 go_on_after_job();
                 break;
-            case UiEvent::Kind::RequestPermission: {
-                std::lock_guard<std::mutex> lk(modal_bridge_mu_);
-                if (pending_perm_) {
-                    open_permission_question(pending_perm_->req);
-                    if (term_.active()) term_.set_program_status("blocked", "permission");
-                }
+            case UiEvent::Kind::RequestPermission:
+                show_open_permission_question();
                 break;
-            }
-            case UiEvent::Kind::RequestElicitation: {
-                std::lock_guard<std::mutex> lk(modal_bridge_mu_);
-                if (pending_elicit_) {
-                    open_elicitation_preview(pending_elicit_->req);
-                    if (term_.active()) term_.set_program_status("blocked", "question");
-                }
+            case UiEvent::Kind::RequestElicitation:
+                show_open_form();
                 break;
-            }
             case UiEvent::Kind::ModelsLoaded: {
                 if (picker_kind_ == PickerKind::Model &&
                     ev.fetch_gen == models_fetch_gen_.load()) {
@@ -3766,6 +3748,8 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
     }
 
     if (modal_kind_ == ModalKind::Elicitation) {
+        // A key this soon after the form appeared was meant for something else, such as the form before it.
+        if (shown_form_ && now_ms() - form_opened_ms_ < kOpenGraceMs) return true;
         if (ev.key == KeyCode::Escape) {
             resolve_elicitation("cancel");
             return true;

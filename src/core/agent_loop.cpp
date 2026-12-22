@@ -1851,7 +1851,9 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
             preq.target = sreq.server_name;
             preq.summary = "Allow MCP server '" + sreq.server_name + "' to invoke LLM sampling";
             preq.details = sreq.user_prompt_preview;
+            preq.withdrawn = sreq.cancelled;
             auto dec = permissions_->check(preq);
+            if (cancelled()) return Result<McpSamplingResponse>::Err(kCancelled);
             if (!dec.allowed) {
                 return Result<McpSamplingResponse>::Err("MCP sampling denied: " + dec.reason);
             }
@@ -1904,8 +1906,8 @@ McpClient::ElicitationHandler AgentLoop::make_mcp_elicitation_handler(
                 return McpElicitationResponse{"decline", "{}"};
             }
         }
-        if (prompt_fn) return prompt_fn(ereq);
-        return default_cli_elicitation_prompt(ereq);
+        if (ereq.cancelled && ereq.cancelled()) return McpElicitationResponse{"cancel", "{}"};
+        return prompt_fn ? prompt_fn(ereq) : default_cli_elicitation_prompt(ereq);
     };
 }
 
