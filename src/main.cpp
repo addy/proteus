@@ -2454,11 +2454,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
     std::fprintf(stderr, "\n");
 
-    char line[8192];
     while (true) {
         std::fprintf(stderr, "\nproteus> ");
         std::fflush(stderr);
-        if (!std::fgets(line, sizeof(line), stdin)) break;
+        std::string line;
+        char part[8192];
+        while (!line.ends_with('\n') && std::fgets(part, sizeof(part), stdin)) line += part;
+        if (line.empty()) break;
         std::string input = proteus::trim(line);
         if (input.empty()) continue;
         if (input == "/exit" || input == "/quit") break;

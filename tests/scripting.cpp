@@ -587,6 +587,16 @@ TEST(a_slow_reader_gets_all_of_the_output) {
     }
 }
 
+TEST(chat_takes_a_long_line_as_one_prompt) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::string line(20000, 'a');
+    const Ran ran = run_with_text(home, {"--chat"}, line + "\nshort\nthe last one");
+    CHECK_CASE(ran.code == 0 && server.count() == 3, std::to_string(server.count()) + " requests: " + ran.err);
+    CHECK_CASE(prompt_in(server.body(0)) == line && prompt_in(server.body(1)) == "short" && prompt_in(server.body(2)) == "the last one",
+               std::to_string(prompt_in(server.body(0)).size()));
+}
+
 TEST(output_that_gets_lost_is_an_error) {
     ScriptedServer server(says_fine);
     const Home home(server.url());
