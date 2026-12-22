@@ -2,6 +2,7 @@
 
 #include "core/result.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -352,9 +353,14 @@ bool path_within(std::string_view folder, std::string_view path) {
 std::string path_below(std::string_view folder, std::string_view path) {
     std::string p = pathpol::collapse(path);
     if (!path_within(folder, path)) return p;
-    std::string f = pathpol::collapse(folder);
-    if (p.size() <= f.size()) return "";
-    return p.substr(f.size() + (f.back() == '/' ? 0 : 1));
+    // Skips as many names as the folder has. Two spellings of one name can differ in length.
+    const std::string f = pathpol::collapse(folder);
+    size_t at = pathpol::root_length(p);
+    for (size_t i = pathpol::root_length(f); i < f.size() && at < p.size();) {
+        i = std::min(f.find('/', i), f.size() - 1) + 1;
+        at = std::min(p.find('/', at), p.size() - 1) + 1;
+    }
+    return p.substr(at);
 }
 
 }  // namespace proteus

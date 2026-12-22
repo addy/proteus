@@ -843,7 +843,7 @@ std::string why_delete_is_refused(std::string_view cmd, const ShellContext& ctx,
     // Most commands don't delete anything.
     std::string low = to_lower(cmd);
     bool maybe = false;
-    for (const char* w : {"rm", "rd", "ri", "del", "erase", "remove-item", "-delete"}) {
+    for (const char* w : {"rm", "rd", "ri", "del", "erase", "remove-item", "-delete", "$'"}) {
         maybe = maybe || low.find(w) != std::string::npos;
     }
     if (!maybe) return "";

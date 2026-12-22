@@ -798,7 +798,7 @@ TEST(apparatus_pack_and_policy_lock) {
         EXPECT_TRUE(!ask_perms.try_set_mode(proteus::ApprovalMode::Auto).ok());
         EXPECT_TRUE(!ask_perms.try_set_mode(proteus::ApprovalMode::Yolo).ok());
 
-        // Locked Deny beats user/session Allow rules
+        // Locked Deny beats the user's Allow rules
         perms.add_rule({proteus::PermissionEffect::Allow, "shell", "*curl*", "persistent"});
         EXPECT_TRUE(!perms.check({"shell", "curl https://evil.example", "fetch", "{}"}).allowed);
 
