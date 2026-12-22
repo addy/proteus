@@ -2112,7 +2112,8 @@ bool is_prompt_too_long(int http_status, const std::string& message) {
 }
 
 bool is_order_refused(const std::string& message) {
-    const std::string text = to_lower(message);
+    std::string text = to_lower(message);
+    for (size_t at; (at = text.find("\\u0027")) != std::string::npos;) text.replace(at, 6, "'");  // JSON that .NET has written
     // The chat templates of many models. Mistral's leave out tool calls and their results before they look at the order, so
     // a prompt behind a result is the second one in a row for them.
     return text.find("conversation roles must alternate") != std::string::npos ||

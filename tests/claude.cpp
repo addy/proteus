@@ -2001,6 +2001,9 @@ proteus::Result<proteus::TurnSummary> speak_after_a_tool(proteus::AgentLoop& age
 }
 
 TEST(a_server_that_wants_turns_gets_a_reply_in_between) {
+    // The same as JSON from a server that escapes more than it has to
+    EXPECT_TRUE(proteus::is_order_refused(R"({"message":"Unexpected role \u0027user\u0027 after role \u0027tool\u0027"})"));
+
     // Some servers say it with the status 500. That doesn't pass by itself either.
     const std::pair<std::string, std::string> refusals[] = {
         {kWantsTurns[0], "400 Bad Request"}, {kWantsTurns[0], "500 Internal Server Error"}, {kWantsTurns[1], "400 Bad Request"}};
