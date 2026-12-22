@@ -1220,8 +1220,16 @@ TEST(a_locked_database_stops_no_key) {
         std::thread turn([&] { (void)rig.store.kv_set(agent->session_id(), "key", "value"); });
         usleep(200000);
         clear(kb, "three");
+        // Up doesn't wait long either, and finds the earlier prompts as soon as it can.
+        Keyboard later(saving_context_of(rig, *agent));
+        const int64_t start = proteus::unix_now_ms();
+        (void)later.press(KeyCode::Up);
+        longest = std::max(longest, proteus::unix_now_ms() - start);
+        CHECK_CASE(later.text().empty() && later.shows("earlier prompts are missing"), later.text());
         EXPECT_EQ(sqlite3_exec(other, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
         turn.join();
+        (void)later.press(KeyCode::Up);
+        CHECK_CASE(later.text() == "one" && !later.shows("earlier prompts are missing"), later.text());
         CHECK_CASE(longest < 2000, std::to_string(longest) + " ms");
         clear(kb, "four");
         EXPECT_EQ(sqlite3_exec(other, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);

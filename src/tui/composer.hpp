@@ -32,7 +32,7 @@ std::optional<std::string> shell_command_in(std::string_view text);
 
 // Where the text of prompts stays when Proteus ends.
 struct PromptArchive {
-    std::function<std::vector<std::string>()> load;  // the oldest first
+    std::function<std::optional<std::vector<std::string>>()> load;  // the oldest first, or nothing if it has to be tried again
     std::function<void(const std::string& text)> add;
 };
 
