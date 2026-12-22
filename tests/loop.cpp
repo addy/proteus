@@ -1185,6 +1185,7 @@ TEST(outside_text_is_valid_utf8) {
     {
         ScriptedServer server({chat_text("SUMMARY")});
         AgentRig rig("proteus_utf8_compact", server.url());
+        rig.cfg.context_window = 9000;
         auto agent = rig.agent();
         std::string sid = agent->session_id();
         for (int i = 0; i < 4; ++i) {
@@ -1198,7 +1199,8 @@ TEST(outside_text_is_valid_utf8) {
             (void)rig.store.append_message(sid, "tool", proteus::serialize_message_json(result));
         }
         auto res = rig.agent(sid)->compact();
-        CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && is_valid_json(server.body(0)),
+        CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && is_valid_json(server.body(0)) &&
+                       server.body(0).find("bytes left out") != std::string::npos,
                    "compaction request");
     }
 
