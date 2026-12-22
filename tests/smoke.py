@@ -359,7 +359,8 @@ def terminal_interface(box):
 def running_command(box):
     """The terminal interface shows the last lines of a command while it runs."""
     box.write("slow.py", b"import os, time\nfor i in range(1, 6): print(f'Step {i} of 5', flush=True)\n"
-                         b"while not os.path.exists('go.txt'): time.sleep(0.05)\n")
+                         b"for _ in range(1200):  # a minute, if nobody lets it go on\n"
+                         b"    if os.path.exists('go.txt'): break\n    time.sleep(0.05)\n")
 
     class Model(MockModel):
         def answer(self, messages):
