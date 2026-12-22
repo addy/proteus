@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
+#include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
@@ -132,7 +133,13 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec = "");
 // Builds a PermissionRequest for a built-in tool call before executing it.
 PermissionRequest build_builtin_permission_request(const std::string& workspace_dir,
                                                    const std::string& tool_name,
-                                                   const std::string& args_json);
+                                                   const std::string& args_json,
+                                                   const std::string& shell_spec = "");
+
+// How a shell command given to the `shell` tool will be run, for the checks in shell_command.hpp.
+ShellContext shell_context_for(const std::string& workspace_dir,
+                               const std::string& shell_spec,
+                               std::string_view cwd_arg = "");
 
 // Executes a built-in tool (performing permission check + optional audit logging).
 ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
@@ -142,10 +149,5 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
 
 // Resolves a user/tool path against workspace_dir (preserving /zip/... and absolute paths).
 std::string resolve_workspace_path(const std::string& workspace_dir, std::string_view input_path);
-
-// Returns true if any path segment matches sensitive secret files/directories
-// (.env*, .ssh, .aws, id_rsa*, id_ed25519*, id_ecdsa*, id_dsa*, *.key, *.pem,
-// *.p12, *.pfx, .netrc, .git-credentials), case-insensitively.
-bool is_sensitive_secret_path(std::string_view path);
 
 }  // namespace proteus

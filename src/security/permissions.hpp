@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "security/shell_command.hpp"
 #include "store/store.hpp"
 
 #include <functional>
@@ -40,6 +41,7 @@ struct PermissionRequest {
     std::string target;   // path, shell command, url, or mcp target
     std::string summary;  // short human description for approval prompt
     std::string details;  // optional preview (diff, command, sampling prompt)
+    ShellContext shell{};  // for shell commands: which shell runs it, and where
 };
 
 enum class UserApproval {
@@ -62,9 +64,6 @@ struct PermissionDecision {
 
 // Glob matching supporting *, **, and ? (path-separator aware for single *).
 bool glob_match(std::string_view pattern, std::string_view text);
-
-// Quote-aware static analyzer: returns true ONLY for demonstrably read-only shell pipelines.
-bool is_readonly_shell_command(std::string_view cmd);
 
 // Escapes terminal control chars (C0/C1/DEL, keeping \n/\t) and dangerous Unicode bidi/zero-width
 // overrides so untrusted approval previews cannot spoof UI text or inject ANSI sequences.
@@ -124,6 +123,9 @@ public:
         return locked_disabled_tools_;
     }
 
+    // The shell for requests that don't name one (ResolvedShell::kind; "" is the system's default).
+    void set_default_shell(std::string kind) { default_shell_ = std::move(kind); }
+
     void set_sandbox_enabled(bool enabled) { sandbox_enabled_ = enabled; }
     bool sandbox_enabled() const { return sandbox_enabled_; }
 
@@ -138,6 +140,9 @@ public:
 
     void add_rule(PermissionRule rule);
     void add_session_allow(const std::string& tool_pattern, const std::string& target_pattern);
+
+    // Whether a shell request is a command that only reads (see shell_command.hpp).
+    bool only_reads(const PermissionRequest& req) const;
 
     // Pure rule evaluation (without prompting user): Deny > Allow > Ask.
     PermissionEffect evaluate(const PermissionRequest& req) const;
@@ -159,6 +164,7 @@ private:
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;
 
     Store* store_ = nullptr;
+    std::string default_shell_;
     ApprovalMode mode_ = ApprovalMode::Auto;
     ApprovalMode locked_mode_ = ApprovalMode::Auto;
     bool policy_locked_ = false;

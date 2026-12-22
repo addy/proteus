@@ -12,7 +12,7 @@
 | **LLM Providers & Auth** | Unified streaming IR supporting Anthropic Messages, OpenAI Chat & Responses, Gemini, AWS Bedrock Mantle (SigV4 / bearer), and GitHub Copilot (OAuth Device Flow / local auth). |
 | **Built-In Tools** | Pure-C++ `read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, piped non-interactive `shell`, `update_steps`, `subagent`, `watch`, and `bg_*` tools. |
 | **Feedback & Integrity** | Parallel `read` batching, write-before-read guard, `ReadLedger` dedup/stale tracking, parse-only post-edit syntax checks, ANSI/spill-log output cleaning, aged folding, and per-session anti-spoofing tags. |
-| **Permissions & Safety** | Rule engine (`deny` → `allow` → `ask`) with `auto`/`ask`/`yolo` modes, quote-aware read-only shell analyzer, child env scrubbing, sanitized inline approval docks, and opt-in `pledge`/`unveil` sandboxing (`--sandbox`). |
+| **Permissions & Safety** | Rule engine (`deny` → `allow` → `ask`) with `auto`/`ask`/`yolo` modes, read-only shell check for each supported shell, child env scrubbing, sanitized inline approval docks, and opt-in `pledge`/`unveil` sandboxing (`--sandbox`). |
 | **Background & Watchers** | Unified `BgTracker` for background shells, async subagents (with optional git worktrees), and reactive watchers (`output`, `exit`, `file`, `timer`) pushing events without polling. |
 | **MCP** | Stdio + Streamable HTTP (SSE), OAuth 2.1 DCR (RFC 7591) + PKCE S256, resources/prompts, and server-initiated `sampling/createMessage` & `elicitation/create`. |
 | **Code Mode** | Hybrid surfacing: core tools + `tool_search` + `code_exec` direct; MCP catalogs default to on-demand discovery inside an ephemeral QuickJS-NG sandbox with TS type stripping, `session.state`, and full permission/hook governance. |
@@ -83,8 +83,10 @@ proteus/
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker
 │   ├── security/
 │   │   ├── github_tokens.cpp/hpp # Keeps GitHub and Copilot tokens at GitHub's hosts
-│   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, read-only shell analyzer, env scrub, sandbox
-│   │   └── project_trust.cpp/hpp # What a project's .proteus folder would do, saved answers (trust.json)
+│   │   ├── path_policy.cpp/hpp # Secret files and path rules
+│   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, env scrub, sandbox
+│   │   ├── project_trust.cpp/hpp # What a project's .proteus folder would do, saved answers (trust.json)
+│   │   └── shell_command.cpp/hpp # Shell command parser, list of read-only programs and flags
 │   ├── mcp/
 │   │   ├── mcp_client.cpp/hpp  # stdio + Streamable HTTP transports, sampling & elicitation
 │   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback
@@ -109,6 +111,7 @@ proteus/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
     ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
     ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
+    ├── approvals.cpp           # Commands that only read, saved rules, the approval dialog, refused deletes
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools
     ├── tools.cpp               # Built-in tools, shells, read ledger, output shortening
     ├── provider.cpp            # Provider protocols, sign-in, caching, retries, timeouts

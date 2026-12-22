@@ -78,7 +78,13 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 ### Safety Controls
 
 - **Rule evaluation order:** `deny` → `allow` → `ask` (TUI inline dock; fail-closed in headless mode unless pre-approved or `--yolo`). Approval scopes: *Allow Once*, *Allow for Session*, *Always Allow* (persisted in SQLite), or *Deny* (with optional feedback text to the model).
-- **Quote-aware read-only shell analyzer:** Splits unquoted `|`, `||`, `&&`, `;`, and newlines; rejects variable/command substitution (`$`, `` ` ``), subshells, redirections (except `2>&1` and `>/dev/null`), sensitive paths (`.env`, `.ssh`, `.aws`, private keys), and dangerous flags (`find -exec/-delete`, `sort -o`, `rg --pre`, `sed -i`, `git -c`, non-readonly `git` subcommands).
+- **Read-only shell commands:** In `auto` mode a shell command runs without a question only if Proteus understands every part of it.
+  - It splits the command the way the active shell does (`bash`, `gash`, `zsh`, `sh`, `powershell` or `pwsh`). Every program must be on a list, with only flags that are known to be harmless. In PowerShell the list includes read cmdlets such as `Get-ChildItem`, `Get-Content`, `Select-String` and `Select-Object`, and their aliases.
+  - `;`, `|`, `||`, `&&`, `2>&1` and redirections to the null device are understood, and so is `cd` in front of another command. If it isn't certain where a `cd` ends up, `git` asks after it.
+  - These always ask: comments, more than one line, variables, substitutions, blocks, redirections to files, unknown programs or flags, programs that start other programs or use the network, and the shells `cmd`, `nu` and `fish`.
+  - On Windows, `--shell bash` and `--shell sh` ask for every command with double quotes or `\\`, because those don't reach the shell as written.
+  - A command that names a secret file asks (`.env*`, `.ssh`, `.aws`, private keys and similar), and so does a wildcard that could stand for one. So does `git` in a folder that has a repository of its own.
+  - The read-only Apparatus lock and `--dry-run` use the same check.
 - **Sanitized inline approval docks:** Escapes C0/C1 control codes and Unicode bidi/zero-width overrides, shows colored unified diffs, and enforces a 250 ms accidental-Enter guard.
 - **Child environment scrubbing:** Shell commands and stdio MCP servers automatically strip LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, etc.). Set `PROTEUS_PASS_KEYS=VAR1,VAR2` to explicitly forward specific variables, or declare per-server `env` in `mcp.json`.
 - **Opt-in OS sandbox (`--sandbox`):** Invokes Cosmopolitan `pledge`/`unveil` on Linux (Landlock/seccomp) and OpenBSD. On Windows and macOS, Proteus enforces the permission engine + QuickJS sandbox and indicates rules-only mode.

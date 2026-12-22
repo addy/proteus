@@ -1421,38 +1421,6 @@ std::string resolve_workspace_path(const std::string& workspace_dir, std::string
     return normalize_slashes(join_path(workspace_dir, p));
 }
 
-bool is_sensitive_secret_path(std::string_view path) {
-    if (path.empty()) return false;
-    std::string low = to_lower(normalize_slashes(std::string(path)));
-    std::string_view prev_seg;
-    size_t i = 0;
-    while (i < low.size()) {
-        while (i < low.size() && low[i] == '/') ++i;
-        if (i >= low.size()) break;
-        size_t j = low.find('/', i);
-        if (j == std::string::npos) j = low.size();
-        std::string_view seg(low.data() + i, j - i);
-        if (seg == ".ssh" || seg == ".aws" || seg == ".gnupg" || seg == ".kube" ||
-            seg == ".docker" || seg == ".netrc" || seg == ".npmrc" || seg == ".pypirc" ||
-            seg == ".git-credentials" || seg.starts_with(".env") ||
-            seg.starts_with("id_rsa") || seg.starts_with("id_ed25519") ||
-            seg.starts_with("id_ecdsa") || seg.starts_with("id_dsa") ||
-            seg.ends_with(".key") || seg.ends_with(".pem") || seg.ends_with(".p12") ||
-            seg.ends_with(".pfx") || seg.ends_with(".gpg") || seg.ends_with(".kdbx") ||
-            seg.ends_with(".jks") || seg.ends_with(".keystore")) {
-            return true;
-        }
-        if (prev_seg == ".proteus" &&
-            (seg == "config.json" || seg == "mcp.json" || seg == "trust.json" ||
-             seg == "state.db" || seg == "state.db-wal" || seg == "state.db-shm")) {
-            return true;
-        }
-        prev_seg = seg;
-        i = j;
-    }
-    return false;
-}
-
 std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
     return {
         {
@@ -1533,9 +1501,20 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
     };
 }
 
+ShellContext shell_context_for(const std::string& workspace_dir,
+                               const std::string& shell_spec,
+                               std::string_view cwd_arg) {
+    ShellContext ctx;
+    if (!trim(shell_spec).empty()) ctx.kind = resolve_shell_spec(shell_spec).kind;
+    ctx.workspace_dir = normalize_slashes(workspace_dir);
+    if (!cwd_arg.empty()) ctx.cwd = resolve_workspace_path(workspace_dir, cwd_arg);
+    return ctx;
+}
+
 PermissionRequest build_builtin_permission_request(const std::string& workspace_dir,
                                                    const std::string& tool_name,
-                                                   const std::string& args_json) {
+                                                   const std::string& args_json,
+                                                   const std::string& shell_spec) {
     PermissionRequest req;
     req.tool_name = tool_name;
     yyjson_doc* doc = yyjson_read(args_json.c_str(), args_json.size(), 0);
@@ -1551,6 +1530,7 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
         req.target = json_get_str_alias(root, {"command", "cmd", "script"});
         req.summary = "Run shell command";
         req.details = req.target;
+        req.shell = shell_context_for(workspace_dir, shell_spec, json_get_str(root, "cwd"));
     } else if (tool_name == "web_fetch") {
         req.target = json_get_str(root, "url");
         req.summary = "Fetch URL";
@@ -2528,7 +2508,9 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                     {"command"}),
                 true, "", "allow"};
     }
-    if (rt.dry_run_overlay && !is_readonly_shell_command(command)) {
+    if (rt.dry_run_overlay &&
+        !is_readonly_shell_command(command, shell_context_for(rt.workspace_dir, rt.shell,
+                                                              json_get_str(args, "cwd")))) {
         rt.dry_run_overlay->record_skipped_command(command, "mutating shell command");
         return {"[dry-run] Skipped mutating shell command: " + sanitize_terminal_preview(command),
                 false, "", "allow"};
@@ -2759,7 +2741,7 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                                          const std::string& parent_call_id) {
     std::string decision_label = "allow";
     if (rt.permissions) {
-        auto preq = build_builtin_permission_request(rt.workspace_dir, tool_name, args_json);
+        auto preq = build_builtin_permission_request(rt.workspace_dir, tool_name, args_json, rt.shell);
         // When watch(on_trigger="turn") remaps preq.tool_name to "watch:auto_turn", also enforce
         // any locked Deny / disabled_tools policy targeting the base "watch" tool using the plain
         // target (without the "@<prompt_hash>" suffix appended for watch:auto_turn scoping).

@@ -3803,16 +3803,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 return true;
             }
             if (tc.name == "shell") {
-                std::string cmd;
-                if (yyjson_doc* sd = yyjson_read(tc.args_json.c_str(), tc.args_json.size(), 0)) {
-                    cmd = j_str(yyjson_doc_get_root(sd), "command");
-                    yyjson_doc_free(sd);
-                }
-                if (cmd.empty() || !is_readonly_shell_command(cmd)) return false;
+                PermissionRequest preq = build_builtin_permission_request(
+                    cfg_.workspace_dir, tc.name, tc.args_json, cfg_.shell);
+                if (!is_readonly_shell_command(preq.target, preq.shell)) return false;
                 if (permissions_) {
                     bool locked_ask = false;
-                    PermissionRequest preq =
-                        build_builtin_permission_request(cfg_.workspace_dir, tc.name, tc.args_json);
                     PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
                     if (eff == PermissionEffect::Deny) return false;
                     if (eff == PermissionEffect::Allow) return true;
@@ -4063,6 +4058,7 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
             sreq.target = opts.shell_cmd;
             sreq.summary = "Run watched background command";
             sreq.details = opts.shell_cmd;
+            sreq.shell = shell_context_for(agent.config().workspace_dir, opts.shell_preset);
             auto dec = perms->check(sreq);
             if (!dec.allowed) {
                 return Result<WatchLoopSummary>::Err("Watched command denied by shell permission policy: " +

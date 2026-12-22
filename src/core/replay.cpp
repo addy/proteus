@@ -166,8 +166,7 @@ static std::string effect_to_replay_decision(PermissionEffect eff,
     if (!is_locked_ask && permissions) {
         ApprovalMode m = permissions->mode();
         if (m == ApprovalMode::Yolo) return "yolo";
-        if (m == ApprovalMode::Auto && preq.tool_name == "shell" &&
-            is_readonly_shell_command(preq.target)) {
+        if (m == ApprovalMode::Auto && preq.tool_name == "shell" && permissions->only_reads(preq)) {
             return "allow_auto_ro";
         }
     }
