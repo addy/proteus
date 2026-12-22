@@ -42,6 +42,7 @@ struct NoKeys {
     WithEnv openai{"OPENAI_API_KEY", nullptr}, anthropic{"ANTHROPIC_API_KEY", nullptr}, gemini{"GEMINI_API_KEY", nullptr},
         google{"GOOGLE_API_KEY", nullptr}, bedrock{"AWS_BEARER_TOKEN_BEDROCK", nullptr}, copilot{"COPILOT_GITHUB_TOKEN", nullptr},
         aws_key{"AWS_ACCESS_KEY_ID", nullptr}, aws_secret{"AWS_SECRET_ACCESS_KEY", nullptr}, aws_profile{"AWS_PROFILE", nullptr},
+        openai_url{"OPENAI_BASE_URL", nullptr}, anthropic_url{"ANTHROPIC_BASE_URL", nullptr}, gemini_url{"GOOGLE_GEMINI_BASE_URL", nullptr},
         xdg{"XDG_CONFIG_HOME", nullptr}, user_home{"HOME", home.c_str()}, profile{"USERPROFILE", home.c_str()};
 };
 
@@ -205,9 +206,18 @@ TEST(first_provider_with_a_key) {
         {"the default one has an address of its own", {{"ANTHROPIC_API_KEY", "k"}}, R"({"providers":{"openai":{"base_url":"http://127.0.0.1:1"}}})", false, "openai"},
         {"a server that may need no key", {}, R"({"providers":{"local":{"base_url":"http://127.0.0.1:1","model":"m"}}})", false,
          "local: it is in config.json" + openai_missing},
-        {"a key comes before that", {{"GEMINI_API_KEY", "k"}}, R"({"providers":{"local":{"base_url":"http://127.0.0.1:1","model":"m"}}})", false,
-         "gemini: GEMINI_API_KEY is set" + openai_missing},
+        {"a key that may be for other programs", {{"GEMINI_API_KEY", "k"}}, R"({"providers":{"local":{"base_url":"http://127.0.0.1:1","model":"m"}}})", false,
+         "local: it is in config.json" + openai_missing},
         {"a server whose key is missing", {}, R"({"providers":{"far":{"base_url":"https://far.test/v1","api_key_env":"FAR_KEY"}}})", false, "openai"},
+        {"a server whose key is there", {{"ANTHROPIC_API_KEY", "k"}, {"FAR_KEY", "k"}}, R"({"providers":{"far":{"base_url":"https://far.test/v1","api_key_env":"FAR_KEY"}}})", false,
+         "far: FAR_KEY is set" + openai_missing},
+        {"a key for another server", {{"ANTHROPIC_API_KEY", "k"}, {"ANTHROPIC_BASE_URL", "https://gateway.test"}}, "", false, "openai"},
+        {"that and another key", {{"ANTHROPIC_API_KEY", "k"}, {"ANTHROPIC_BASE_URL", "https://gateway.test"}, {"GOOGLE_API_KEY", "k"}}, "", false,
+         "gemini: GOOGLE_API_KEY is set" + openai_missing},
+        {"the usual address in a variable", {{"ANTHROPIC_API_KEY", "k"}, {"ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1"}}, "", false,
+         "anthropic: ANTHROPIC_API_KEY is set" + openai_missing},
+        {"another server that config.json names, too", {{"ANTHROPIC_API_KEY", "k"}, {"ANTHROPIC_BASE_URL", "https://gateway.test"}},
+         R"({"providers":{"anthropic":{"base_url":"https://gateway.test"}}})", false, "anthropic: ANTHROPIC_API_KEY is set" + openai_missing},
     };
     for (const Case& c : cases) {
         std::vector<std::unique_ptr<WithEnv>> env;
@@ -256,6 +266,11 @@ TEST(flags_and_projects_decide_about_the_provider) {
     EXPECT_EQ(Setup(broken).choice(), "openai");
     EXPECT_EQ(broken_project.choice(), "openai");
     EXPECT_EQ(broken_untrusted.choice(), chosen);
+    // The same goes for one that can't be read.
+    Setup unreadable;
+    EXPECT_EQ(unreadable.choice(), chosen);
+    proteus::ensure_dir_recursive(unreadable.root + "/user/config.json");
+    EXPECT_EQ(unreadable.choice(), "openai");
 
     // Neither the login of another program nor its name is reason enough to use it.
     const WithEnv no_key("ANTHROPIC_API_KEY", nullptr);
@@ -327,6 +342,35 @@ TEST(the_last_effort_is_for_the_provider_that_is_used) {
     // A provider that somebody has picked stays the one.
     EXPECT_TRUE(proteus::remember_choice(rig.store, setup.overlay, {.provider = "gemini"}));
     EXPECT_EQ(start({}), "gemini/" + proteus::provider_entry(usual, "gemini").model + " high");
+    // A script doesn't take it, and no other one either.
+    EXPECT_EQ(start({}, false), "openai/" + proteus::provider_entry(usual, "openai").model + " ");
+    EXPECT_EQ(start(other_model, false), "chosen: anthropic/mock ");
+    EXPECT_TRUE(proteus::remember_choice(rig.store, setup.overlay, {.provider = "anthropic", .model = "mock"}));
+    EXPECT_EQ(start({}, false), "chosen: anthropic/" + model + " ");
+}
+
+TEST(a_script_goes_to_no_provider_that_the_user_has_turned_away_from) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("no"); });
+    const std::string url = R"({"base_url":")" + server.url() + "\"}", home = make_temp_dir("proteus_home");
+    const std::string config = R"({"providers":{"anthropic":)" + url + R"(,"gemini":)" + url + R"(,"mine":)" + url + "}}";
+    proteus::ensure_dir_recursive(home + "/.proteus");
+    write_file_str(home + "/.proteus/config.json", config);
+    const proteus::OverlayFS overlay("", home + "/.proteus", "");
+    for (const std::string picked : {"gemini", "mine"}) {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(home + "/.proteus/state.db").ok() && proteus::remember_choice(store, overlay, {.provider = picked}));
+        store.close();
+        for (const char* args : {"--print hi", "--chat", "watch --every 50ms --max-triggers 1 --prompt hi"}) {
+            const bool watch = std::string(args).starts_with("watch");
+            const auto run = run_program("", "ANTHROPIC_API_KEY=SECRET GEMINI_API_KEY=SECRET", std::string(args) + " --no-mcp", home, watch ? "" : "hi\n");
+            CHECK_CASE(run.code == 1 && contains(run.err, "openai has no key: OPENAI_API_KEY isn't set.\n\nYou have picked " + picked +
+                                                              " in the TUI, but that doesn't count here. Name it:\n     --provider " + picked + "\n\n"),
+                       picked + ", " + args + ": " + std::to_string(run.code) + " " + run.out + run.err);
+            CHECK_CASE(contains(run.err, "Name another provider, which has a key:\n     --provider anthropic\n"), run.err);
+        }
+    }
+    EXPECT_EQ(server.count(), 0u);
 }
 
 TEST(banner_says_where_the_key_comes_from) {
@@ -518,6 +562,21 @@ TEST(without_a_key_every_way_to_one_is_named) {
         for (const char* provider : {"anthropic", "copilot", "bedrock-mantle", "mine", "far"}) {
             CHECK_CASE(setup.key_help(provider).missing.empty() && setup.key_help(provider).steps.empty(), provider);
         }
+        const std::string for_models = steps_text(setup.key_help("openai", {"linux", "bash", false, "proteus models "}));
+        CHECK_CASE(contains(for_models, "     proteus models anthropic\n     proteus models copilot\n") && !contains(for_models, "--provider"), for_models);
+    }
+    {
+        // The key may be for a server that Proteus knows nothing about.
+        const WithEnv key("ANTHROPIC_API_KEY", "SECRET"), address("ANTHROPIC_BASE_URL", "https://user:SECRET@gateway.test");
+        for (const bool in_tui : {false, true}) {
+            for (const char* named : {"", "openai"}) {
+                const std::string steps = steps_text(Setup().key_help(named, {"linux", "bash", in_tui}));
+                CHECK_CASE(contains(steps, "ANTHROPIC_API_KEY is probably for the server in ANTHROPIC_BASE_URL.") &&
+                               contains(steps, ":\n     --provider anthropic --base-url <address>\n") && !contains(steps, "which has a key") && !contains(steps, "SECRET"),
+                           steps);
+                EXPECT_EQ(contains(steps, "leave with Ctrl+C twice and add:"), in_tui);
+            }
+        }
     }
     {
         Setup setup;
@@ -694,10 +753,11 @@ TEST(nothing_is_sent_without_a_key) {
             CHECK_CASE(contains(run.err, part), std::string(args) + ", no \"" + part + "\": " + run.err);
         }
     }
-    for (const char* args : {"--provider gemini --print hi", "models gemini"}) {
+    const std::pair<const char*, const char*> named[] = {{"--provider gemini --print hi", "\n     --provider anthropic\n"}, {"models gemini", "\n     proteus models anthropic\n"}};
+    for (const auto& [args, other] : named) {
         const auto run = run_program("", env + " ANTHROPIC_API_KEY=SECRET", args);
         CHECK_CASE(run.code == 1 && run.out.empty() && run.err.starts_with("Error: gemini has no key: GEMINI_API_KEY isn't set.\n") &&
-                       contains(run.err, "\n     --provider anthropic\n") && !contains(run.err, "SECRET"),
+                       contains(run.err, other) && !contains(run.err, "SECRET"),
                    std::string(args) + ": " + run.err);
     }
     EXPECT_EQ(proxy.count(), 0u);

@@ -75,9 +75,13 @@ A session takes its provider, model and effort from the first of these that name
 4. `config.json`.
 5. If none of these names a provider: `openai` if it has a key, and otherwise the first provider that has one.
 
-For the last step, what you have given Proteus itself comes first: a key or an `aws_profile` in `config.json`, or the login of `proteus auth copilot`. Then come keys in the environment. Among several, the name decides. If there is no key at all, Proteus takes a server from your `config.json` that has a `base_url` but no `api_key_env`, because it probably needs none. The welcome screen says which provider was chosen and why. If you start with a prompt, the first line of the conversation says it, and without the TUI, a line on stderr. `/provider` shows for every provider where its key comes from, but never the key.
+For the last step, what you have given Proteus itself comes first: a key or an `aws_profile` in `config.json`, or the login of `proteus auth copilot`. Then comes a server from your `config.json` that has a `base_url` but no `api_key_env`, because it probably needs no key. Keys in the environment come last, because they may be there for other programs. Only if `config.json` has the `base_url` of the server that a key is for, it counts like a key in `config.json`. Among several, the name decides. The welcome screen says which provider was chosen and why. If you start with a prompt, the first line of the conversation says it, and without the TUI, a line on stderr. `/provider` shows for every provider where its key comes from, but never the key.
 
-Proteus chooses only once, at the start, and never changes the provider of a session by itself. It doesn't choose what is there for other programs: their login for GitHub Copilot, or your AWS credentials. Name the provider to use them, for example with `--provider copilot`.
+Proteus chooses only once, at the start, and never changes the provider of a session by itself. In these cases, it doesn't choose at all, so your prompts and keys go only where you want them:
+
+- **What is there for other programs:** their login for GitHub Copilot, your AWS credentials, or a key for another server. That is `ANTHROPIC_API_KEY` if `ANTHROPIC_BASE_URL` is set, too, and Google's key if `GOOGLE_GEMINI_BASE_URL` is. Proteus doesn't read these addresses. Name the provider to use them, for example with `--provider copilot`, or with `--provider anthropic --base-url <address>`.
+- **Scripts, if you have picked another provider in the TUI:** They end with an error that says which `--provider` to add.
+- **A `config.json` that can't be read** or isn't valid JSON, because it may name a provider.
 
 Your last choice ends when you change the default provider, model or effort in `config.json`, or the model, effort or `base_url` of the provider that you picked. `proteus --info` shows the choice. `/new` starts with it too, also after you have resumed a session with another model.
 
@@ -93,7 +97,7 @@ If a provider needs a key and there is none, Proteus sends it nothing. The welco
 
 If you add the key of the session's provider to `config.json` while Proteus runs, the next prompt uses it. So does a login to Copilot from another terminal, if Copilot is the session's provider. If another provider has a key now, the steps name it, for example with `/provider copilot`. A new environment variable needs a new start.
 
-Only the provider itself can tell if a key is missing at an address of your own (`base_url` or `--base-url`), and for Amazon Bedrock your AWS credentials can be in many places. So Proteus asks for nothing there.
+Only the provider itself can tell if a key is missing at an address of your own (`base_url` or `--base-url`), and for Amazon Bedrock your AWS credentials can be in many places. So Proteus asks for nothing there. If a proxy adds the key to your requests, give Proteus any word in its place: `--api-key none`.
 
 ## Proxies & Certificates
 

@@ -985,7 +985,7 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
     const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, *name.value, flags);
     proteus::AgentConfig agent;
     proteus::use_provider(agent, *name.value, pcfg, &store);
-    if (const std::string report = proteus::key_report(agent, choice, cfg, &store); !report.empty()) {
+    if (const std::string report = proteus::key_report(agent, choice, cfg, &store, "proteus models "); !report.empty()) {
         std::fprintf(stderr, "Error: %s\n", report.c_str());
         return 1;
     }

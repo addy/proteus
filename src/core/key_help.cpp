@@ -49,19 +49,28 @@ KeyHelp key_help(const AgentConfig& agent, const ProviderChoice& choice, const A
 
     std::vector<std::string> ready;  // the other providers that have a key
     std::string elsewhere;           // the one that another program is logged in to
+    std::vector<std::pair<std::string, KeySource>> with_address;  // the ones whose key is probably for another server
     for (const auto& [other, entry] : cfg.providers) {
-        const Kind kind = other == name ? Kind::Missing : find_key_source(other, provider_settings(cfg, other), store).kind;
-        if (kind == Kind::OtherProgram) elsewhere = other;
-        else if (kind != Kind::Missing && kind != Kind::Unknown) ready.push_back(other);
+        const KeySource found = other == name ? KeySource{Kind::Missing} : find_key_source(other, provider_settings(cfg, other), store);
+        if (found.kind == Kind::OtherProgram) elsewhere = other;
+        else if (!found.address_from.empty()) with_address.emplace_back(other, found);
+        else if (found.kind != Kind::Missing && found.kind != Kind::Unknown) ready.push_back(other);
     }
     const bool any = choice.no_key && ready.empty();  // nobody has named a provider, so each of them would do
 
     KeyHelp help;
     const auto say = [&](std::string text) { help.steps.push_back({std::move(text)}); };
     const auto copy = [&](const std::string& text) { help.steps.push_back({"     " + text, true}); };
-    const auto use = [&](const std::string& other) { copy((place.in_tui ? "/provider " : "--provider ") + other); };
+    const auto use = [&](const std::string& other) { copy((place.in_tui ? "/provider " : place.use) + other); };
     help.missing = any ? "No provider has a key yet." : copilot ? name + " has no login." : describe_missing_key(name, source);
 
+    if (!choice.picked.empty() && choice.picked != name) {
+        say("You have picked " + choice.picked + " in the TUI, but that doesn't count here. Name it:");
+        use(choice.picked);
+        say("");
+        std::erase(ready, choice.picked);
+        if (elsewhere == choice.picked) elsewhere.clear();
+    }
     if (!ready.empty()) {
         say(place.in_tui ? "Take another provider, which has a key:" : "Name another provider, which has a key:");
         for (const auto& other : ready) use(other);
@@ -70,6 +79,12 @@ KeyHelp key_help(const AgentConfig& agent, const ProviderChoice& choice, const A
     if (!elsewhere.empty()) {
         say(std::string("Another program is logged in to GitHub Copilot. To use its login") + (place.in_tui ? ":" : ", add:"));
         use(elsewhere);
+        say("");
+    }
+    for (const auto& [other, found] : with_address) {
+        say(found.from + " is probably for the server in " + found.address_from + ". Proteus doesn't read that address. To use it" +
+            (place.in_tui ? ", leave with Ctrl+C twice and add:" : ", add:"));
+        copy("--provider " + other + " --base-url <address>");
         say("");
     }
     if (any || copilot) {
@@ -120,8 +135,10 @@ std::string steps_text(const KeyHelp& help) {
     return text;
 }
 
-std::string key_report(const AgentConfig& agent, const ProviderChoice& choice, const AppConfig& cfg, Store* store) {
-    const KeyHelp help = key_help(agent, choice, cfg, store, this_key_place(false));
+std::string key_report(const AgentConfig& agent, const ProviderChoice& choice, const AppConfig& cfg, Store* store, const std::string& use) {
+    KeyPlace place = this_key_place(false);
+    place.use = use;
+    const KeyHelp help = key_help(agent, choice, cfg, store, place);
     return help.missing.empty() ? "" : help.missing + "\n\n" + steps_text(help);
 }
 

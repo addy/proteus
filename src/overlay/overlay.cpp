@@ -803,6 +803,10 @@ Result<AppConfig> OverlayFS::written_config(const std::vector<Layer>& layers) co
     cfg.default_provider.clear();
     for (const Layer layer : layers) {
         const auto raw = read_layer_file(layer, "config.json");
+        struct stat st {};
+        if (!raw.ok() && !layer_root(layer).empty() && stat(join_path(layer_root(layer), "config.json").c_str(), &st) == 0) {
+            return Result<AppConfig>::Err("config.json can't be read");
+        }
         if (raw.ok() && !merge_config_json(*raw.value, cfg, false)) return Result<AppConfig>::Err("config.json isn't valid JSON");
     }
     return Result<AppConfig>::Ok(std::move(cfg));
