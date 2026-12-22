@@ -1113,12 +1113,18 @@ bool McpClient::handle_incoming_message(const std::string& json_msg, int64_t for
     } else if (method == "notifications/tools/list_changed") {
         tools_have_changed();
     } else if (method.empty() && yyjson_is_int(id_v)) {
+        const int64_t id = yyjson_get_sint(id_v);
+        // Over HTTP, the answer comes on the connection of its request.
+        if (cfg_.transport == McpTransportKind::StreamableHttp && id != for_call) {
+            yyjson_doc_free(doc);
+            return true;
+        }
         bool is_error = false;
         int error_code = -1;
         std::string payload;
         mcpc_read_answer(root, is_error, error_code, payload);
         std::lock_guard<std::mutex> lk(calls_mu_);
-        if (const auto it = calls_.find(yyjson_get_sint(id_v)); it != calls_.end() && !it->second->done) {
+        if (const auto it = calls_.find(id); it != calls_.end() && !it->second->done) {
             it->second->done = true;
             it->second->is_error = is_error;
             it->second->error_code = error_code;
