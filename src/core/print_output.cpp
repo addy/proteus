@@ -8,7 +8,9 @@
 #include "security/permissions.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <poll.h>
 #include <signal.h>
@@ -96,19 +98,23 @@ void print_out_expect_signals(const std::string& session_id) {
     g_print_out_open = new PrintOutSignalLines{line(SIGHUP, "SIGHUP"), line(SIGINT, "SIGINT"), line(SIGTERM, "SIGTERM")};
 }
 
+// Why some of the output got lost, as errno. A reader that has seen enough, such as `head`, closes the pipe. That isn't a
+// problem.
+std::atomic<int> g_print_out_lost{0};
+
+void print_out_text(std::string_view text, FILE* to) {
+    errno = 0;
+    if (std::fwrite(text.data(), 1, text.size(), to) == text.size() && std::fflush(to) == 0) return;
+    if (to == stdout && errno != EPIPE) g_print_out_lost = errno != 0 ? errno : EIO;
+}
+
+std::string print_out_lost() { return std::string("Can't write all of the output: ") + std::strerror(g_print_out_lost); }
+
 // After the last line, nothing is written any more.
 void print_out_write(const std::string& lines, bool last = false) {
     g_print_out_writing = true;
-    if (last ? g_print_out_open.exchange(nullptr) : g_print_out_open.load()) {
-        std::fwrite(lines.data(), 1, lines.size(), stdout);
-        std::fflush(stdout);
-    }
+    if (last ? g_print_out_open.exchange(nullptr) : g_print_out_open.load()) print_out_text(lines, stdout);
     g_print_out_writing = false;
-}
-
-void print_out_text(std::string_view text, FILE* to) {
-    std::fwrite(text.data(), 1, text.size(), to);
-    std::fflush(to);
 }
 
 void print_out_event(PrintOutLine& line, const BgEvent& ev) {
@@ -303,11 +309,15 @@ void PrintOutput::watch_done(const WatchLoopSummary& summary) {
 
 int PrintOutput::end(int exit_code) {
     const std::lock_guard<std::mutex> lock(mu_);
+    if (g_print_out_lost != 0 && problem_.message.empty()) problem_ = {"", print_out_lost()};
+    // The last line can get lost, too.
+    const auto code = [&] { return exit_code == 0 && g_print_out_lost != 0 ? 1 : exit_code; };
     // Without a turn and an error, it was something like --help, or a mode with an output of its own.
     if (turn_without_result_ || !problem_.message.empty() || (exit_code != 0 && !session_id_.empty())) {
-        print_out_write(waiting_ + print_out_result(session_id_, exit_code, problem_, summary_) + "\n", /*last=*/true);
+        print_out_write(waiting_ + print_out_result(session_id_, code(), problem_, summary_) + "\n", /*last=*/true);
     }
-    return exit_code;
+    if (g_print_out_lost != 0) std::fprintf(stderr, "Error: %s\n", print_out_lost().c_str());
+    return code();
 }
 
 }  // namespace proteus

@@ -235,7 +235,7 @@ New types and fields can be added, so skip what you don't know.
 
 #### The Last Line
 
-`result` comes at the end, whatever happened: after a wrong option, if the session is open in another window, and after `Ctrl+C`, too. If it is missing, Proteus was killed, or nobody read its output any more.
+`result` comes at the end, whatever happened: after a wrong option, if the session is open in another window, and after `Ctrl+C`, too. If it is missing, Proteus was killed, the disk is full, or nobody read the output any more.
 
 ```json
 {"type":"result","is_error":true,"exit_code":1,"session_id":"ses_96aca48f21a5ec84","error":"Provider error: Internal server error"}
@@ -287,7 +287,7 @@ With `--chat` and `proteus watch`, each turn has a `result` without an `exit_cod
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | The command or turn failed, or the answer is incomplete; the reason is on stderr |
+| `1` | The command or turn failed, the answer is incomplete, or not all of it could be written, for example because the disk is full; the reason is on stderr |
 | `2` | Wrong usage, such as an unknown option, a missing value, or an empty prompt |
 | `128 + N` | Ended by signal `N`, for example `130` after `Ctrl+C` |
 
