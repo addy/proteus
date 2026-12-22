@@ -2363,6 +2363,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
     }
 
     auto log_audit = [&](const std::string& decision, const std::string& summary, bool is_err) {
+        if (decision == "deny") tell_refusal("tool:promote", summary);
         if (store_ && store_->is_open() && !session_id.empty()) {
             ToolAuditRecord aud;
             aud.session_id = session_id;
@@ -2479,6 +2480,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
     yyjson_mut_doc_free(adoc);
 
     auto log_audit = [&](const std::string& decision, const std::string& summary, bool is_err) {
+        if (decision == "deny") tell_refusal("tool:promote", summary);
         if (store_ && store_->is_open() && !session_id.empty()) {
             ToolAuditRecord aud;
             aud.session_id = session_id;
@@ -2792,7 +2794,8 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                 shared_dry_run,
                 use_worktree, keep_worktree, wt_repo_root, wt_path, cancel_flag,
                 http_ptr, overlay_ptr, store_ptr, perms_ptr, shells_ptr, mcp_ptr,
-                hooks_ptr, tracker, parent_pause, parent_cancel = std::move(parent_cancel)]() -> ToolExecutionResult {
+                hooks_ptr, tracker, parent_pause, on_refusal = on_refusal_,
+                parent_cancel = std::move(parent_cancel)]() -> ToolExecutionResult {
             WorktreeGuard wt_guard;
             if (use_worktree) {
                 wt_guard.repo_root = wt_repo_root;
@@ -2860,6 +2863,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                 };
             }
 
+            child.set_refusal_callback(on_refusal);
             child.set_pause_callback([tracker, sub_id, parent_pause, &turns, &tools_count](const RetryPause& pause) {
                 if (tracker && !pause.of_subagent) {
                     tracker->update_subagent_progress(sub_id, turns, tools_count,
@@ -2962,12 +2966,32 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     return result;
 }
 
+// `output` is what the model gets to read.
+void AgentLoop::tell_refusal(const std::string& tool_name, std::string_view output) const {
+    if (!on_refusal_) return;
+    for (std::string_view start : {"Permission denied: ", "Error: "}) {
+        if (output.starts_with(start)) output.remove_prefix(start.size());
+    }
+    on_refusal_(tool_name, std::string(output));
+}
+
 ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_name,
                                                       const std::string& args_json,
                                                       const std::string& parent_call_id,
                                                       const std::function<bool()>& should_cancel,
                                                       const std::function<void(const std::string&)>& on_output,
                                                       bool typed_by_user) {
+    ToolExecutionResult res = check_and_run_tool(tool_name, args_json, parent_call_id, should_cancel, on_output, typed_by_user);
+    if (res.decision_label == "deny") tell_refusal(tool_name, res.output);
+    return res;
+}
+
+ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
+                                                  const std::string& args_json,
+                                                  const std::string& parent_call_id,
+                                                  const std::function<bool()>& should_cancel,
+                                                  const std::function<void(const std::string&)>& on_output,
+                                                  bool typed_by_user) {
     int64_t t0 = unix_now_ms();
     std::string effective_args = args_json.empty() ? "{}" : args_json;
     std::string hook_name = canonical_hook_tool_name(tool_name);
@@ -3858,6 +3882,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
             vtc.name = "verify_pipeline";
             vtc.args_json = vp_build_args_json(disc.path, attempt, max_attempts);
             if (cbs.on_tool_start) cbs.on_tool_start(vtc);
+            tell_refusal(vtc.name, dec.reason);
             if (store_ && store_->is_open() && !session_id_.empty()) {
                 ToolAuditRecord aud;
                 aud.id = vtc.id;
@@ -4935,6 +4960,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (cbs.on_tool_start) cbs.on_tool_start(tc);
             ToolExecutionResult tr{"Error: `" + tc.name + "` is switched off in this run.", true, "", "deny"};
             if (may_use(tc.name)) tr = run_tool(tc);
+            else tell_refusal(tc.name, tr.output);
             add_result(tc, tr);
             ++idx;
         }

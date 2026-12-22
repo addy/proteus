@@ -34,6 +34,7 @@ public:
     // Any thread can call this.
     void say(const char* type, const char* prefix, const std::string& text);
     void pause(const RetryPause& pause);
+    void refused(const std::string& tool, const std::string& reason);
     // Names what still runs in the background, for modes that end by themselves and stop it then.
     void unfinished_tasks(const BackgroundTracker& tracker);
 

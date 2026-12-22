@@ -7,6 +7,7 @@
 #include "core/program.hpp"
 #include "llm/provider.hpp"
 #include "overlay/overlay.hpp"
+#include "store/store.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -438,6 +439,58 @@ TEST(the_result_is_the_last_line_of_jsonl) {
         CHECK_CASE(has(lines.ran.err, "Warning: Proteus ends and stops what still runs in the background: sleep 60"), lines.ran.err);
         CHECK_CASE(lines.ran.code == 0 && field(lines.last(), "type") == "result" && field(lines.last(), "is_error") == "false", lines.last());
     }
+}
+
+// --- Refused tools ---
+
+size_t count_of(std::string_view text, std::string_view part) {
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string_view::npos; at = text.find(part, at + part.size())) ++n;
+    return n;
+}
+
+TEST(print_names_each_refused_tool_and_the_reason) {
+    const std::string shell = R"({"command":"touch made.txt"})";
+    ScriptedServer server([&](const std::string&, const std::string& body) {
+        if (has(body, R"("role":"tool")")) return chat_text("Fine.");
+        const std::string prompt = prompt_in(body);
+        if (prompt == "Make a file.") return chat_tools({{"c1", "shell", shell}, {"c2", "glob", R"({"pattern":"*.txt"})"}});
+        if (prompt == "Write.") return chat_tools({{"c1", "write", R"({"path":"notes.txt","content":"x\n"})"}});
+        const std::string script = "for (const f of [() => session.promoteTool({name: 'two', description: 'Two', code: 'export default () => 2;'}),"
+                                   " () => tools.shell({command: 'touch made.txt'})]) { try { await f(); } catch (e) {} } return 1;";
+        return chat_tools({{"c1", "code_exec", R"({"code":")" + script + R"("})"}, {"c2", "subagent", R"({"prompt":"Make a file."})"}});
+    });
+    const Home home(server.url());
+    const auto refusal = [](const std::string& tool, const std::string& reason) { return "[tool <- " + tool + "] refused: " + reason + "\n"; };
+
+    // Nobody is there to ask.
+    const std::string ask = "Tool requires interactive approval (pass --yolo or add an allow rule)";
+    Ran ran = run(home, {"--print", "Make a file."});
+    CHECK_CASE(ran.code == 0 && ran.out == "Fine.\n" && count_of(ran.err, refusal("shell", ask)) == 1, ran.err);
+    CHECK_CASE(!has(ran.err, "[tool <- shell] ERROR") && has(ran.err, "[tool <- glob] ok ("), "one line for each call: " + ran.err);
+    CHECK_CASE(access((home.ws + "/made.txt").c_str(), F_OK) != 0, "a refused command ran");
+    ran = run(home, {"--no-tools", "--print", "Make a file."});
+    CHECK_CASE(count_of(ran.err, refusal("shell", "`shell` is switched off in this run.")) == 1, ran.err);
+
+    // Scripts and subagents make calls that nothing else shows.
+    const std::string db = home.base + "/rules.db";
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(db).ok());
+        for (const char* tool : {"shell", "tool:promote", "verify_script"}) EXPECT_TRUE(store.add_permission_rule("global", "deny", tool, "").ok());
+    }
+    const std::string rule = "Blocked by deny permission rule";
+    ran = run(home, {"--db", db, "--yolo", "--print", "Go."});
+    CHECK_CASE(ran.code == 0 && count_of(ran.err, refusal("shell", rule)) == 2 && count_of(ran.err, refusal("tool:promote", rule)) == 1, ran.err);
+    const Lines lines(run(home, as_jsonl({"--db", db, "--yolo", "--print", "Go."})));
+    CHECK_CASE(lines.ran.code == 0 && count_of(lines.ran.err, refusal("shell", rule)) == 2, "with jsonl: " + lines.ran.err);
+    const auto refused = lines.of_type("tool_refused");
+    CHECK_CASE(refused.size() == 3 && field(refused[0], "tool_name") == "tool:promote" && field(refused[1], "tool_name") == "shell" &&
+                   field(refused[2], "tool_name") == "shell" && field(refused[2], "reason") == rule,
+               lines.ran.out);
+    write_file_str(home.ws + "/check.ts", "export default () => ({ok: true});\n");
+    ran = run(home, {"--db", db, "--yolo", "--verify-script", "check.ts", "--print", "Write."});
+    CHECK_CASE(count_of(ran.err, refusal("verify_pipeline", rule)) == 1, ran.err);
 }
 
 TEST(jsonl_has_a_last_line_after_a_signal) {
