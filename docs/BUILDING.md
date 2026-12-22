@@ -24,6 +24,8 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 | `make compile-commands` | `compile_commands.json` | Generate `clangd` compilation database |
 | `make clean` | — | Remove `build/` (keeps `third_party/`) |
 
+The Makefile also includes `local.mk` if you have one. It is the place for targets of your own, and git ignores it.
+
 ## Release Optimization Pipeline
 
 `make release` builds a single dual-architecture (`x86_64` + `aarch64`) APE without bloating binary size:

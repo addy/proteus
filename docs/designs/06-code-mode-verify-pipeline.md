@@ -7,7 +7,7 @@
 | **Wave** | `2` (after Wave 1; coordinates with `D05` on `code_mode.cpp` and `D02` on `agent_loop.cpp`) |
 | **Target Files** | `src/core/agent_loop.hpp`, `src/core/agent_loop.cpp`, `src/js/code_mode.hpp`, `src/js/code_mode.cpp`, `src/overlay/overlay.hpp`, `src/main.cpp`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Medium (replaces/augments existing `finish_gate` block at `agent_loop.cpp:1995–2007`) |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -219,4 +219,4 @@ Add `test_verify_pipeline_quickjs`:
 - [ ] Execution is permission-gated and cancellable via `Esc`/`Ctrl+C`.
 - [ ] Existing `--verify` prose finish-gate continues working when no script is present.
 - [ ] `/verify` runs the pipeline on demand in the TUI without spending an LLM turn.
-- [ ] `make remote-test` and `make remote-release` pass cleanly.
+- [ ] `make test` and `make release` pass cleanly.

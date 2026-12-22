@@ -7,7 +7,7 @@
 | **Wave** | `2` (after Wave 1; shares `code_mode.cpp` / `agent_loop.cpp` carefully with `D06`) |
 | **Target Files** | New `src/js/promoted_tools.hpp`, new `src/js/promoted_tools.cpp`, `src/js/code_mode.hpp`, `src/js/code_mode.cpp`, `src/core/agent_loop.cpp`, `src/security/permissions.cpp`, `src/tui/tui_app.cpp` (optional `/tools` list), `Makefile`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Medium (`code_mode.cpp` binding + `agent_loop.cpp` tool discovery) |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -218,4 +218,4 @@ Add `test_code_mode_promoted_tools`:
 - [ ] Promoted tools appear in `tool_search` immediately with accurate TS signatures.
 - [ ] Every promotion and every nested tool call inside a promoted tool is governed by `PermissionEngine`, `HookEngine`, and `tool_audit`.
 - [ ] Built-in/plugin tool names and prototype keys cannot be shadowed.
-- [ ] `make remote-test` and `make remote-release` pass cleanly.
+- [ ] `make test` and `make release` pass cleanly.

@@ -7,7 +7,7 @@
 | **Wave** | `1` (fully parallel; new module, tiny `code_mode.cpp` binding) |
 | **Target Files** | New `src/store/query_engine.hpp`, new `src/store/query_engine.cpp`, `src/js/code_mode.hpp`, `src/js/code_mode.cpp`, `Makefile`, `tests/test_main.cpp` |
 | **Shared-Seam Risk** | Low (standalone read-only query engine) |
-| **Build / Test** | `make remote-test` + `make remote-release` |
+| **Build / Test** | `make test` + `make release` |
 
 ---
 
@@ -220,4 +220,4 @@ Add `test_code_mode_virtual_sql`:
 - [ ] Tables (`tool_audit`, `messages`, `session_kv`, `repo_files`, `repo_symbols`) populate lazily on reference.
 - [ ] `oauth_tokens`, `permission_rules`, and other sessions' rows are completely unreachable.
 - [ ] `session.query()` and `session.querySchema()` work seamlessly inside `code_exec` with bounded row/byte limits.
-- [ ] `make remote-test` and `make remote-release` pass cleanly.
+- [ ] `make test` and `make release` pass cleanly.
