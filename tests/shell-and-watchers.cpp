@@ -1,5 +1,6 @@
 // Watchers, and what a shell command does while and after it runs.
 #include "support.hpp"
+#include "mock_model.hpp"
 
 #include "core/bg_tracker.hpp"
 #include "core/file_watch.hpp"
@@ -17,6 +18,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <set>
 #include <string>
 #include <sys/stat.h>
@@ -43,6 +45,7 @@ struct Workspace {
     proteus::PermissionEngine perms;
     proteus::ReadLedger ledger;
     proteus::BackgroundTracker tracker;
+    proteus::ShellTaskManager tasks;
     proteus::ToolRuntime rt;
 
     explicit Workspace(const char* name) : dir(make_temp_dir(name)) {
@@ -52,6 +55,10 @@ struct Workspace {
         rt.permissions = &perms;
         rt.read_ledger = &ledger;
         rt.bg_tracker = &tracker;
+        tasks.set_tracker(&tracker);
+        rt.shell_tasks = &tasks;
+        rt.spill_dir = path("saved");
+        rt.shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
     }
 
     std::string path(const std::string& rel) const { return dir + "/" + rel; }
@@ -83,8 +90,25 @@ struct Workspace {
         const auto end = proteus::run_program(std::move(start), 30000, [](std::string_view) {});
         return end.ok() && end.value->exit_code == 0;
     }
-    proteus::ToolExecutionResult run(const char* tool, const std::string& json) {
-        return proteus::execute_builtin_tool(rt, tool, json);
+    proteus::ToolExecutionResult run(const char* tool, const std::string& json, const std::string& caller = "") {
+        return proteus::execute_builtin_tool(rt, tool, json, caller);
+    }
+
+    // Runs a command that prints "line 1" and goes on for longer than its limit.
+    proteus::ToolExecutionResult run_past_limit(const std::string& command, const std::string& caller = "") {
+        const std::string start = "{\"command\":" + json_quote(command) + ",\"timeout_ms\":";
+        for (int limit_ms = 700;; limit_ms *= 3) {  // on a busy machine, the first line takes a while
+            const auto res = run("shell", start + std::to_string(limit_ms) + "}", caller);
+            if (has(res.output, "line 1") || limit_ms > 15000) return res;
+        }
+    }
+    std::string output_of_task(const std::string& id, int max_bytes = 16384) {
+        return run("shell_output", "{\"task_id\":\"" + id + "\",\"max_bytes\":" + std::to_string(max_bytes) + "}").output;
+    }
+    // Whether the test program writes to this file within this time.
+    bool beats(const std::string& rel, int64_t max_ms = 400) const {
+        const size_t before = read_file_str(path(rel)).size();
+        return soon([&] { return read_file_str(path(rel)).size() > before; }, max_ms);
     }
 
     proteus::WatchRequest file_request(const std::string& target, const std::string& pattern = "") const {
@@ -388,6 +412,138 @@ TEST(waiting_for_an_unknown_id_is_an_error) {
     ws.tracker.finish_item("bg_known", proteus::BgItemState::Completed, 0, "done", "all good");
     const auto res = ws.run("bg_wait", R"({"ids":"bg_known"})");
     CHECK_CASE(!res.is_error && has(res.output, "Wait satisfied") && has(res.output, "all good"), "a known one: " + res.output);
+}
+
+// --- Commands that reach their limit ---
+
+std::string task_in(const std::string& answer) {
+    const size_t at = answer.find("bg_");
+    return at == std::string::npos ? "" : answer.substr(at, answer.find_first_not_of("0123456789abcdef", at + 3) - at);
+}
+
+std::string saved_in(const std::string& answer) {
+    const size_t at = answer.find("output saved to ");
+    return at == std::string::npos ? "" : answer.substr(at + 16, answer.find(']', at) - at - 16);
+}
+
+// The lines that the test program has printed with --print-until, each once and in order.
+std::string printed_lines(const std::string& output) {
+    std::string lines;
+    for (int i = 1; has(output, "line " + std::to_string(i) + "\n"); ++i) lines += "line " + std::to_string(i) + "\n";
+    return lines;
+}
+
+TEST(a_command_that_reaches_its_limit_goes_on_as_a_task) {
+    for (const std::string shell : {"bash", "sh", "gash", "cmd", "powershell"}) {
+        if (!has_shell(shell)) continue;
+        Workspace ws("proteus_limit");
+        ws.rt.shell = shell;
+        int questions = 0;
+        ws.perms.set_yolo(false);
+        ws.perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+            ++questions;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowSession, ""};
+        });
+        const auto started = ws.run_past_limit(shell_command(shell, {"--print-until", ws.path("stop")}));
+        const std::string id = task_in(started.output);
+        CHECK_CASE(!started.is_error && has(started.output, "Still running after ") && has(started.output, "bg_wait"), shell + ": " + started.output);
+        CHECK_CASE(questions == 1, shell + ": the user is asked once and not again for the task");
+        CHECK_CASE(has(ws.run("shell_status", "{\"task_id\":\"" + id + "\"}").output, "status: running"), shell);
+        CHECK_CASE(has(ws.run("bg_inspect", "{\"id\":\"" + id + "\",\"tail_lines\":200}").output, "\nline 1\n"), shell + ": its first lines, too");
+        const std::string end = ws.output_of_task(id, 12);
+        CHECK_CASE(end.starts_with("... [the end of ") && end.size() < 400, shell + ": " + end);
+
+        ws.put("stop", "x");
+        const auto waited = ws.run("bg_wait", "{\"id\":\"" + id + "\",\"timeout\":60}").output;
+        CHECK_CASE(has(waited, "Wait satisfied") && has(waited, "exit 7"), shell + ": " + waited);
+        const std::string output = ws.output_of_task(id, 60000);
+        const std::string so_far = started.output.substr(started.output.find("line 1\n"));
+        CHECK_CASE(output == printed_lines(output) + "the end\n" && output.starts_with(so_far),
+                   shell + ": every line once, from the first to the last: " + output);
+        const std::string whole = ws.output_of_task(id, 12);
+        CHECK_CASE(has(whole, "] ...\nthe end\n") && saved_in(whole) == saved_in(end), shell + ": the same file for all of it: " + whole);
+        CHECK_CASE(read_file_str(saved_in(whole)) == output, shell + ": the file has everything");
+        CHECK_CASE(has(waited, "\nTail (shell_output has all of it):\n") == (output.size() > 600), shell + ": says if there is more: " + waited);
+        const std::string status = ws.run("shell_status", "{\"task_id\":\"" + id + "\"}").output;
+        CHECK_CASE(has(status, "status: finished") && has(status, "exit_code: 7"), shell + ": " + status);
+        CHECK_CASE(ws.look_up(id).finished_at_ms - ws.look_up(id).started_at_ms >= 700, shell + ": its time counts from the start of the command");
+
+        const auto scripts = [&] {
+            size_t count = 0;
+            if (DIR* dir = opendir(ws.path("saved").c_str())) {
+                while (const dirent* ent = readdir(dir)) count += std::string_view(ent->d_name).ends_with(".sh");
+                closedir(dir);
+            }
+            return count;
+        };
+        CHECK_CASE(soon([&] { return scripts() == 0; }), shell + ": the temporary file with the command is gone");
+    }
+}
+
+TEST(all_output_of_a_task_can_be_read) {
+    Workspace ws("proteus_task_output");
+    std::string id;
+    for (const int lines : {20, 300000, 12000}) {  // fits, is too long to stay in memory, and is saved when asked for
+        const std::string what = std::to_string(lines) + " lines: ";
+        const std::string command = shell_command(ws.rt.shell, {"--print-log", std::to_string(lines)});
+        id = task_in(ws.run("shell", "{\"command\":" + json_quote(command) + ",\"background\":true}").output);
+        const std::string waited = ws.run("bg_wait", "{\"id\":\"" + id + "\",\"timeout\":60}").output;
+        CHECK_CASE(has(waited, "exit 0") && has(waited, "\nTail (shell_output has all of it):\n") && has(waited, "error: the end"), what + waited);
+        const std::string output = ws.output_of_task(id);
+        if (lines == 20) {
+            CHECK_CASE(has(output, "line 1 ") && output.ends_with("error: the end\n") && !has(output, "saved to"), what + output);
+            continue;
+        }
+        CHECK_CASE(output.size() < 17000 && output.ends_with("error: the end\n") && !has(output, "line 1 "), what + output.substr(0, 500));
+        CHECK_CASE(proteus::terminal_text(read_file_str(saved_in(output))) == long_log(lines), what + "not all is in " + saved_in(output));
+        CHECK_CASE(saved_in(ws.output_of_task(id)) == saved_in(output), what + "asking again makes no other file");
+        const std::string most = ws.output_of_task(id, 1 << 30);
+        CHECK_CASE(most.starts_with("... [the end of ") && !has(most, "[omitted") && most.size() > 60000 && most.size() < 66000,
+                   what + "as much as a tool may give: " + std::to_string(most.size()));
+    }
+
+    // A subagent's files go when it does. The task stays, and with it the output.
+    const std::string elsewhere = saved_in(*ws.tasks.get_output(id, 100, ws.path("other")).value);
+    CHECK_CASE(has(elsewhere, "other") && !read_file_str(elsewhere).empty(), "in the folder of whoever asks: " + elsewhere);
+}
+
+TEST(a_command_ends_at_its_limit_if_nobody_can_look_after_it) {
+    for (const std::string missing : {"", "shell_output", "shell_kill"}) {  // the first one is run by a script
+        Workspace ws("proteus_hard_limit");
+        ws.rt.has_tool = [&](std::string_view tool) { return tool != missing; };
+        const std::string then = ws.rt.shell == "cmd" ? " & " : "; ";
+        const auto res = ws.run_past_limit("echo line 1" + then + shell_command(ws.rt.shell, {"--beat", ws.path("beat")}),
+                                           missing.empty() ? "tc_script" : "");
+        CHECK_CASE(res.is_error && has(res.output, "timed out after ") && has(res.output, "line 1"), missing + ": " + res.output);
+        CHECK_CASE(ws.tasks.list_ids().empty() && !ws.beats("beat"), missing + ": nothing goes on");
+    }
+}
+
+TEST(a_command_that_became_a_task_can_be_stopped) {
+    for (const bool leaving : {false, true}) {
+        Workspace ws("proteus_limit_stop");
+        auto tasks = std::make_unique<proteus::ShellTaskManager>();
+        tasks->set_tracker(&ws.tracker);
+        tasks->set_note("Here is a note.");
+        ws.rt.shell_tasks = tasks.get();
+        ws.rt.has_tool = [&](std::string_view tool) { return !leaving || tool != "bg_wait"; };
+        const std::string then = ws.rt.shell == "cmd" ? " & " : "; ";
+        const auto res = ws.run_past_limit("echo line 1" + then + shell_command(ws.rt.shell, {"--beat", ws.path("beat")}));
+        const std::string id = task_in(res.output);
+        CHECK_CASE(has(res.output, leaving ? ".\nshell_status tells whether it has ended, shell_output" : ".\nbg_wait waits until it has ended, shell_output") &&
+                       has(res.output, "\nHere is a note.\nIts output so far:\n"), res.output);
+        EXPECT_TRUE(ws.beats("beat", 20000));
+        const int64_t start = proteus::unix_now_ms();
+        if (leaving) {
+            tasks.reset();
+        } else {
+            const auto killed = ws.run("shell_kill", "{\"task_id\":\"" + id + "\"}");
+            CHECK_CASE(killed.output == "Killed background task: " + id, killed.output);
+        }
+        const int64_t took = proteus::unix_now_ms() - start;
+        CHECK_CASE(took < 5000 && !ws.beats("beat"), (leaving ? "leaving took " : "stopping took ") + std::to_string(took) + " ms");
+        ws.rt.shell_tasks = nullptr;
+    }
 }
 
 // --- Windows ---

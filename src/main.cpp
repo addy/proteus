@@ -2238,6 +2238,10 @@ int main(int argc, char** argv) {
     proteus::BackgroundTracker bg_tracker;
     proteus::ShellTaskManager shell_tasks;
     shell_tasks.set_tracker(&bg_tracker);
+    if (has_print) {
+        shell_tasks.set_note("Proteus ends with your final answer and stops everything in the background then, "
+                             "so wait for what you need.");
+    }
     proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shell_tasks,
                              no_mcp ? nullptr : &mcp, &hooks, &bg_tracker);
     // Subagents in the background use everything above, so they end before it does.
@@ -2559,6 +2563,11 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         const bool turn_ok = report_turn(res);
+        for (const auto& item : bg_tracker.list_snapshots()) {
+            if (item.kind == proteus::BgItemKind::Watcher || proteus::bg_state_is_terminal(item.state)) continue;
+            std::fprintf(stderr, "Warning: Proteus ends and stops what still runs in the background: %s\n",
+                         proteus::sanitize_terminal_preview(item.title).c_str());
+        }
         if (!res.ok()) return 1;
         if (agent.dry_run()) {
             std::string summary = agent.dry_run_overlay().summary();

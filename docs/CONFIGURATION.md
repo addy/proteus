@@ -144,7 +144,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `max_tokens` | what suits the [model](#models) | Output limit per reply in tokens, including the model's thinking |
 | `auto_compact_percent` | `85` | Compact the conversation when this percentage of `context_window` is used (`0`: never by itself, not even if the provider says that the conversation is too long. Use `/compact` then) |
 | `shell` | `"auto"` | Shell used by the `shell` tool and shell hooks (`auto`, `gash`, `bash`, `sh`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path) |
-| `shell_timeout_ms` | `120000` | Default shell tool timeout in milliseconds |
+| `shell_timeout_ms` | `120000` | After how many milliseconds a `shell` command [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers) |
 | `enable_meter` | `true` | Tell the model after each round of tools how full the conversation is. The number is what the provider counted, including tokens from the prompt cache, and an estimate for what came after that |
 | `finish_gate` | `false` | Require finish-gate verification (`verify.ts` pipeline or prose nudge) before completing a turn |
 | `verify_script` | `""` | Explicit `verify.ts`/`verify.js` path (empty = overlay discovery) |

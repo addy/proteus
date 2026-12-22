@@ -153,8 +153,10 @@ struct ProgramEnd {
 // Starts a program, passes on what it prints, and waits until it has ended. When its time is up, or
 // `cancelled` returns true, it's stopped with everything it started, at first as Ctrl+C does it.
 // Whatever it leaves running can go on, but its output isn't passed on any more.
+// With `goes_on`, a program isn't stopped when its time is up. It's handed over with its output pipe.
 Result<ProgramEnd> run_program(ProgramStart start, int64_t timeout_ms,
                                const std::function<void(std::string_view)>& printed,
-                               const std::function<bool()>& cancelled = {});
+                               const std::function<bool()>& cancelled = {},
+                               const std::function<void(StartedProgram, PipeReader)>& goes_on = {});
 
 }  // namespace proteus

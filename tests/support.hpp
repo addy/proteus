@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <vector>
 
 namespace proteus {
 struct McpServerConfig;
@@ -131,6 +132,13 @@ void kill_in_terminal(pid_t pid, int master);
 
 // Starts this test program as an MCP server that has a few tools for tests.
 proteus::McpServerConfig mock_mcp_server_config();
+
+// This test program, started again with `args`. main() in support.cpp has the list of what it can do then.
+std::vector<std::string> self(const std::vector<std::string>& args);
+// The command that does the same from a shell.
+std::string shell_command(const std::string& shell, const std::vector<std::string>& args);
+// Whether the shell can be tested here. Those that Windows machines often lack are reported there.
+bool has_shell(const std::string& name);
 
 std::string buffer_row_text(const proteus::tui::CellBuffer& buf, int y);
 bool buffer_contains(const proteus::tui::CellBuffer& buf, std::string_view needle);

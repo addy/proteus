@@ -22,7 +22,6 @@ namespace proteus {
 
 namespace {
 
-constexpr size_t kMaxOutputBytes = 262144;
 constexpr size_t kMaxTailLines = 80;
 constexpr size_t kMaxEventHistory = 128;
 constexpr size_t kMaxPendingEvents = 64;
@@ -476,7 +475,8 @@ void BackgroundTracker::register_shell(const std::string& id,
                                        const std::string& command,
                                        const std::string& label,
                                        bool notify_on_complete,
-                                       std::function<void()> cancel_fn) {
+                                       std::function<void()> cancel_fn,
+                                       int64_t started_at_ms) {
     int64_t now = unix_now_ms();
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -487,7 +487,7 @@ void BackgroundTracker::register_shell(const std::string& id,
         item->title = label.empty() ? one_line_trim(command, 56) : label;
         item->detail = "running";
         item->command_or_prompt = command;
-        item->started_at_ms = now;
+        item->started_at_ms = started_at_ms != 0 ? started_at_ms : now;
         item->updated_at_ms = now;
         item->notify_on_complete = notify_on_complete;
         item->cancel_fn = std::move(cancel_fn);
@@ -712,7 +712,9 @@ void BackgroundTracker::finish_item(const std::string& id,
                              bg_item_state_name(final_state) + " (exit " +
                              std::to_string(exit_code) + ", " + dur + ").";
                 if (!item.result_summary.empty()) {
-                    ev.summary.append("\nTail:\n").append(utf8_suffix(item.result_summary, 600));
+                    const std::string_view tail = utf8_suffix(item.result_summary, 600);
+                    const bool all = tail.size() == item.result_summary.size() && item.total_output_bytes <= 4096;
+                    ev.summary.append(all ? "\nOutput:\n" : "\nTail (shell_output has all of it):\n").append(tail);
                 }
             } else if (item.kind == BgItemKind::Subagent) {
                 ev.summary = "Background subagent " + item.id + " [" + item.title + "] " +

@@ -566,13 +566,13 @@ TEST(trajectory_proof_tools) {
         EXPECT_TRUE(elapsed < 10000);  // waiting for the child: 20 s
 
         auto to_ms = proteus::execute_builtin_tool(
-            rt, "shell", R"JSON({"command":"sleep 10","timeout_ms":600})JSON");
+            rt, "shell", R"JSON({"command":"sleep 10","timeout_ms":600})JSON", "tc_script");
         EXPECT_TRUE(to_ms.is_error);
         EXPECT_TRUE(to_ms.output.find("timed out") != std::string::npos);
         EXPECT_TRUE(to_ms.output.find("background=true") != std::string::npos);
 
         auto to_s = proteus::execute_builtin_tool(
-            rt, "shell", R"JSON({"command":"sleep 10","timeout":1})JSON");
+            rt, "shell", R"JSON({"command":"sleep 10","timeout":1})JSON", "tc_script");
         EXPECT_TRUE(to_s.is_error);
         EXPECT_TRUE(to_s.output.find("timed out after 1000 ms") != std::string::npos);
         EXPECT_TRUE(to_s.output.find("larger timeout") != std::string::npos);
