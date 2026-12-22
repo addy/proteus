@@ -58,7 +58,7 @@ struct OAuthTokenRecord {
 
 struct StoredPermissionRule {
     int64_t id = 0;
-    std::string scope;          // "global" or workspace path
+    std::string scope;          // "project:<path>"; "global" up to version 0.7.1
     std::string effect;         // "allow", "ask", "deny"
     std::string tool_pattern;
     std::string target_pattern;
@@ -135,8 +135,14 @@ public:
     Status add_permission_rule(const std::string& scope,
                                const std::string& effect,
                                const std::string& tool_pattern,
-                               const std::string& target_pattern);
+                               const std::string& target_pattern,
+                               int64_t* id_out = nullptr);
     Result<std::vector<StoredPermissionRule>> load_permission_rules();
+    Status delete_permission_rule(int64_t id);
+
+    // True the first time it is asked about `key`, false ever after. For telling the user something
+    // once.
+    bool first_time(const std::string& key);
 
 private:
     Status exec_sql_locked(const char* sql);

@@ -82,11 +82,13 @@ proteus/
 │   │   ├── tools.cpp/hpp       # read, write, edit, glob, grep, web_fetch, piped/bg shell
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker
 │   ├── security/
+│   │   ├── approval_rules.cpp/hpp # What "always" and "for this session" save
 │   │   ├── github_tokens.cpp/hpp # Keeps GitHub and Copilot tokens at GitHub's hosts
-│   │   ├── path_policy.cpp/hpp # Secret files and path rules
+│   │   ├── path_policy.cpp/hpp # Secret files, real paths
 │   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, env scrub, sandbox
 │   │   ├── project_trust.cpp/hpp # What a project's .proteus folder would do, saved answers (trust.json)
-│   │   └── shell_command.cpp/hpp # Shell command parser, list of read-only programs and flags
+│   │   ├── shell_command.cpp/hpp # Shell command parser, list of read-only programs and flags
+│   │   └── shell_scan.cpp/hpp # Finds every command in a command line, for deny and ask rules
 │   ├── mcp/
 │   │   ├── mcp_client.cpp/hpp  # stdio + Streamable HTTP transports, sampling & elicitation
 │   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback
@@ -161,7 +163,8 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - `tool_audit` — `id`, `session_id`, `parent_call_id`, `tool_name`, `args_json`, `decision`, `duration_ms`, `result_summary`, `created_at`
 - `session_kv` — `session_id`, `key`, `value_json` (backs Code Mode `session.state`)
 - `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer.
-- `permission_rules` — `scope`, `rule_json`
+- `permission_rules` — `scope` (`project:<path>`; `global` for rules from 0.7.1 or earlier, which no longer apply), `effect`, `tool_pattern`, `target_pattern`
+- `told_once` — `key`: messages that are shown only once
 
 ---
 

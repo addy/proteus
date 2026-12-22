@@ -1,12 +1,17 @@
-// Approvals: which shell commands and file tools run without a question.
+// Approvals: what runs without a question, and what an answer saves.
 #include "support.hpp"
 
 #include "core/replay.hpp"
 #include "overlay/overlay.hpp"
+#include "security/approval_rules.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "security/shell_command.hpp"
+#include "security/shell_scan.hpp"
+#include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/terminal.hpp"
+#include "tui/tui_app.hpp"
 
 #include <cstdlib>
 #include <string>
@@ -530,6 +535,440 @@ TEST(approvals_file_tools) {
     EXPECT_EQ(effect("grep", top + "/outside"), proteus::PermissionEffect::Allow);
     EXPECT_EQ(effect("read", top + "/outside/plain.txt"), proteus::PermissionEffect::Allow);
     EXPECT_EQ(effect("write", top + "/outside/plain.txt"), proteus::PermissionEffect::Ask);
+}
+
+// Answers every question the same way and remembers what was asked.
+struct Answers {
+    proteus::UserApproval next = proteus::UserApproval::Deny;
+    int asked = 0;
+    proteus::PermissionRequest last;
+
+    void attach(proteus::PermissionEngine& perms) {
+        perms.set_ask_callback([this](const proteus::PermissionRequest& r) {
+            ++asked;
+            last = r;
+            return proteus::ApprovalResult{next, ""};
+        });
+    }
+};
+
+// "Always" and "for this session" save what the question showed, and only for this project.
+TEST(approvals_saved_rules) {
+    using proteus::UserApproval;
+    std::string top = proteus::real_path(make_temp_dir("proteus_rules")).path;
+    std::string ws = top + "/ws";
+    for (const char* d : {"/ws", "/ws/src", "/ws/build", "/ws/vendor", "/ws/vendor/objects",
+                          "/ws/vendor/refs", "/other", "/ws/.git", "/ws/.git/objects",
+                          "/ws/.git/refs", "/ws/.git/worktrees", "/ws/.git/worktrees/wt", "/wt", "/fake"}) {
+        EXPECT_TRUE(mkdir((top + d).c_str(), 0755) == 0);
+    }
+    write_file_str(ws + "/.git/HEAD", "ref: refs/heads/main\n");
+    write_file_str(ws + "/vendor/HEAD", "ref: refs/heads/main\n");
+    proteus::Store store;
+    EXPECT_TRUE(store.open(":memory:").ok());
+    auto shell = [&](const std::string& cmd, const std::string& cwd = "", const char* kind = "bash") {
+        proteus::PermissionRequest r{"shell", cmd, "", cmd, shell_in(kind)};
+        r.shell.workspace_dir = ws;
+        r.shell.cwd = cwd;
+        return r;
+    };
+
+    // 1. The words that identify the command, compared one by one, for every part of a chain.
+    {
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        EXPECT_TRUE(perms.load_from_store().ok());
+        Answers user;
+        user.attach(perms);
+        user.next = UserApproval::AllowAlways;
+        EXPECT_TRUE(perms.check(shell("git add src/x.txt")).allowed);
+        EXPECT_EQ(proteus::describe_rules(user.last.remember), std::string("git add …"));
+        auto rows = store.load_permission_rules();
+        EXPECT_TRUE(rows.ok() && rows.value->size() == 1);
+        EXPECT_EQ((*rows.value)[0].tool_pattern, std::string("shell"));
+        EXPECT_EQ((*rows.value)[0].target_pattern, std::string("v2:[\"words\",\"git\",\"add\"]"));
+        EXPECT_EQ((*rows.value)[0].scope, "project:" + proteus::project_key(ws));
+        EXPECT_EQ(perms.saved_rules()[0].text, std::string("git add …"));
+
+        user.next = UserApproval::Deny;
+        struct Case {
+            std::string cmd;
+            bool runs;
+        };
+        const std::vector<Case> cases = {
+            {"git add src/x.txt", true},
+            {"git add other/y.txt -v", true},
+            {"git add 'a b.txt' && git status", true},
+            {"git add a\ngit status", true},
+            {"cd src && git add x", true},
+            {"cd '" + ws + "' && git add x | head -5", true},
+            {"git status; rm -rf build", false},
+            {"git add x; rm -rf build", false},
+            {"git add x\nrm -rf build", false},
+            {"git add x | tee y", false},
+            {"git add x > out", false},
+            {"git add $(rm x)", false},
+            {"git add x # y", false},
+            {"git add x & rm y", false},
+            {"git commit -m x", false},
+            {"git -c core.pager=x add y", false},
+            {"gitk add x", false},
+            {"FOO=1 git add x", false},
+            {"cd .. && git add x", false},
+            {"cd /tmp && git add x", false},
+            {"cd - && git add x", false},
+            {"cd nowhere; git add x", false},
+            {"cd .. || cd src; git add x", false},
+            {"cd .. | git add x", false},
+        };
+        for (const auto& c : cases) {
+            CHECK_CASE(perms.check(shell(c.cmd)).allowed == c.runs,
+                       (c.runs ? "should run: " : "should ask: ") + c.cmd);
+        }
+        EXPECT_TRUE(perms.check(shell("git add x", ws + "/src")).allowed);
+        EXPECT_TRUE(!perms.check(shell("git add x", top + "/other")).allowed);
+        EXPECT_TRUE(user.last.remember.empty());
+        EXPECT_TRUE(!user.last.cannot_remember.empty());
+    }
+
+    // 2. What each command would save.
+    {
+        struct Case {
+            const char* shell;
+            const char* cmd;
+            const char* rule;
+        };
+        static const Case kCases[] = {
+            {"bash", "npm test -- --watch", "npm test …"},
+            {"bash", "npm run build", "npm run build …"},
+            {"bash", "npx tsc --noEmit", "npx tsc …"},
+            {"bash", "uv run pytest -q", "uv run pytest …"},
+            {"bash", "poetry run python tools/gen.py", "poetry run python tools/gen.py …"},
+            {"bash", "npm install && npm test", "npm install … and npm test …"},
+            {"bash", "git status && git commit -m 'a b'", "git commit …"},
+            {"bash", "cd src && cargo test 2>&1 | tail -5", "cargo test …"},
+            {"bash", "python -m pytest -q", "python -m pytest …"},
+            {"bash", "python -m pip install x", "python -m pip install …"},
+            {"bash", "python scripts/gen.py --all", "python scripts/gen.py …"},
+            {"bash", "docker compose up -d", "docker compose up …"},
+            {"bash", "gh pr create --fill", "gh pr create …"},
+            {"bash", "./build.sh --fast", "./build.sh …"},
+            {"bash", "make test", "make test …"},
+            {"bash", "mkdir -p a/b", "mkdir …"},
+            // Whatever could do anything is saved word for word.
+            {"bash", "python -c 'print(1)'", "python -c 'print(1)'"},
+            {"bash", "bash -c 'ls | sh'", "bash -c 'ls | sh'"},
+            {"bash", "poetry run python -c 'print(1)'", "poetry run python -c 'print(1)'"},
+            {"bash", "yarn node -e 1", "yarn node -e 1"},
+            {"bash", "npx tsx -e 1", "npx tsx -e 1"},
+            {"bash", "npx some-package", "npx some-package"},
+            {"bash", "rm -rf build", "rm -rf build"},
+            {"bash", "curl http://127.0.0.1/x", "curl http://127.0.0.1/x"},
+            {"bash", "docker run alpine", "docker run alpine"},
+            {"bash", "docker compose exec web sh", "docker compose exec web sh"},
+            {"bash", "git config user.name x", "git config user.name x"},
+            {"bash", "npm exec x", "npm exec x"},
+            {"bash", "make CC=x all", "make CC=x all"},
+            {"bash", "make -j8 test", "make -j8 test"},
+            {"bash", "FOO=1 npm test", "FOO=1 npm test"},
+            {"bash", "../x/run.sh", "../x/run.sh"},
+            {"bash", "npm test > out.txt", "npm test > out.txt"},
+            {"bash", "npm test && echo \"$HOME\"", "npm test && echo \"$HOME\""},
+            {"bash", "pushd vendor && npm install && popd", "pushd vendor && npm install && popd"},
+            {"bash", "builtin cd vendor && npm install", "builtin cd vendor && npm install"},
+            {"powershell", "Push-Location vendor; npm install; Pop-Location",
+             "Push-Location vendor; npm install; Pop-Location"},
+            {"powershell", "cd..; npm test", "cd..; npm test"},
+            {"pwsh", "cd~; npm test", "cd~; npm test"},
+            {"powershell", "npm test; git push", "npm test … and git push …"},
+            {"powershell", "New-Item a.txt", "New-Item a.txt"},
+            {"powershell", "Remove-Item a.txt, 'b c.txt'", "Remove-Item a.txt, 'b c.txt'"},
+        };
+        for (const auto& c : kCases) {
+            proteus::PermissionRequest r = shell(c.cmd, "", c.shell);
+            auto rules = proteus::rules_for_request(r);
+            CHECK_CASE(proteus::describe_rules(rules) == c.rule,
+                       std::string(c.cmd) + " saves " + proteus::describe_rules(rules) + ", not " + c.rule);
+            CHECK_CASE(proteus::rules_cover(rules, r), std::string("its own rules should cover ") + c.cmd);
+            for (const auto& rule : rules) {
+                auto back = proteus::decode_rule("shell", proteus::encode_rule_target(rule));
+                CHECK_CASE(back && proteus::same_rule(*back, rule), std::string("the stored rule changed: ") + c.cmd);
+            }
+        }
+
+        auto covers = [&](const char* saved, const std::string& cmd, const std::string& cwd = "") {
+            return proteus::rules_cover(proteus::rules_for_request(shell(saved)), shell(cmd, cwd));
+        };
+        EXPECT_TRUE(covers("rm -rf build", "rm  -rf \"build\""));
+        EXPECT_TRUE(!covers("rm -rf build", "rm -rf build src"));
+        EXPECT_TRUE(!covers("rm -rf build", "cd src && rm -rf build"));
+        EXPECT_TRUE(!covers("rm -rf build", "rm -rf build", ws + "/src"));
+        EXPECT_TRUE(!covers("rm 'a*'", "rm a*"));
+        EXPECT_TRUE(!covers("./build.sh", "cd src && ./build.sh"));
+        EXPECT_TRUE(!covers("./build.sh", "cd .. || cd ws; ./build.sh"));
+        EXPECT_TRUE(covers("./build.sh", "cd src && cd .. && ./build.sh"));
+        EXPECT_TRUE(!covers("./build.sh", "cd src; false && cd ..; ./build.sh"));
+        EXPECT_TRUE(!covers("npm test > out.txt", "npm test > other.txt"));
+        EXPECT_TRUE(!covers("git add x", "cd vendor && git add x"));
+        EXPECT_TRUE(!covers("git add x", "git add x", ws + "/vendor"));
+        EXPECT_TRUE(!covers("pushd vendor && npm install && popd", "pushd vendor && git status && popd"));
+        EXPECT_TRUE(covers("npm test", "cd vendor && npm test"));
+        EXPECT_TRUE(covers("npm install && npm test", "npm test"));
+        EXPECT_TRUE(!covers("git status", "git diff --output=x"));
+    }
+
+    // 3. File tools: the workspace, or one file. MCP: one tool of one server. Fetching: one site.
+    {
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        Answers user;
+        user.attach(perms);
+        auto ask_once = [&](const proteus::PermissionRequest& r, const char* rule) {
+            user.next = UserApproval::AllowSession;
+            int before = user.asked;
+            bool ok = perms.check(r).allowed && user.asked == before + 1 &&
+                      proteus::describe_rules(user.last.remember) == rule;
+            user.next = UserApproval::Deny;
+            return ok && perms.check(r).allowed && user.asked == before + 1;
+        };
+        auto file = [&](const char* tool, const std::string& path) {
+            return proteus::build_builtin_permission_request(ws, tool, "{\"path\":\"" + path + "\"}");
+        };
+        user.next = UserApproval::Deny;
+        EXPECT_TRUE(ask_once(file("write", "a.txt"), "write files in the workspace"));
+        EXPECT_TRUE(perms.check(file("write", "src/b.txt")).allowed);
+        EXPECT_TRUE(!perms.check(file("write", "../other/b.txt")).allowed);
+        EXPECT_TRUE(!perms.check(file("write", ".env")).allowed);
+        EXPECT_TRUE(!perms.check(file("edit", "a.txt")).allowed);
+        EXPECT_TRUE(ask_once(file("read", ".env"), ("read " + ws + "/.env").c_str()));
+        EXPECT_TRUE(!perms.check(file("read", ".env.local")).allowed);
+        EXPECT_TRUE(ask_once(file("grep", "../other"), ("search in " + top + "/other").c_str()));
+        EXPECT_TRUE(!perms.check(file("grep", "..")).allowed);
+        EXPECT_TRUE(perms.check(file("grep", "../other/sub")).allowed);
+        EXPECT_TRUE(!perms.check(file("grep", "../other/.env")).allowed);
+
+        EXPECT_TRUE(ask_once({"mcp:docs:search", "docs/search", "", ""}, "use search of docs"));
+        EXPECT_TRUE(!perms.check({"mcp:docs:delete", "docs/delete", "", ""}).allowed);
+        EXPECT_TRUE(!perms.check({"mcp:other:search", "other/search", "", ""}).allowed);
+        EXPECT_TRUE(ask_once({"mcp:odd:*", "odd/*", "", ""}, "use * of odd"));
+        EXPECT_TRUE(!perms.check({"mcp:odd:delete", "odd/delete", "", ""}).allowed);
+
+        EXPECT_TRUE(ask_once({"web_fetch", "https://Docs.example.com/a?b", "", ""},
+                             "fetch from https://docs.example.com"));
+        EXPECT_TRUE(perms.check({"web_fetch", "https://docs.example.com/c", "", ""}).allowed);
+        EXPECT_TRUE(!perms.check({"web_fetch", "http://docs.example.com/c", "", ""}).allowed);
+        EXPECT_TRUE(!perms.check({"web_fetch", "https://docs.example.com.evil.test/", "", ""}).allowed);
+        EXPECT_TRUE(!perms.check({"web_fetch", "https://docs.example.com\\@evil.test/", "", ""}).allowed);
+        EXPECT_TRUE(!perms.check({"web_fetch", "https://docs.example.com@evil.test/", "", ""}).allowed);
+        EXPECT_TRUE(user.last.remember.empty());
+
+        // Nothing of this was for good.
+        proteus::PermissionEngine later(&store);
+        later.load_defaults(ws);
+        EXPECT_TRUE(later.load_from_store().ok());
+        EXPECT_EQ(later.evaluate(file("write", "a.txt")), proteus::PermissionEffect::Ask);
+        EXPECT_EQ(later.evaluate(shell("git add x")), proteus::PermissionEffect::Allow);
+    }
+
+    // 4. Another project doesn't inherit anything. Linked worktrees of the same repository do.
+    {
+        write_file_str(top + "/wt/.git", "gitdir: " + ws + "/.git/worktrees/wt\n");
+        write_file_str(top + "/fake/.git", "gitdir: " + ws + "/.git/worktrees/wt\n");
+        write_file_str(ws + "/.git/worktrees/wt/gitdir", top + "/wt/.git\n");
+        write_file_str(ws + "/.git/worktrees/wt/commondir", "../..\n");
+        write_file_str(ws + "/.git/worktrees/wt/HEAD", "ref: refs/heads/x\n");
+        EXPECT_EQ(proteus::project_key(top + "/wt"), proteus::project_key(ws));
+        EXPECT_TRUE(proteus::project_key(top + "/fake") != proteus::project_key(ws));
+        auto from = [&](const std::string& folder) {
+            proteus::PermissionEngine perms(&store);
+            perms.load_defaults(folder);
+            (void)perms.load_from_store();
+            proteus::PermissionRequest r = shell("git add x");
+            r.shell.workspace_dir = folder;
+            return perms.evaluate(r);
+        };
+        EXPECT_EQ(from(ws), proteus::PermissionEffect::Allow);
+        EXPECT_EQ(from(top + "/wt"), proteus::PermissionEffect::Allow);
+        EXPECT_EQ(from(top + "/fake"), proteus::PermissionEffect::Ask);
+        EXPECT_EQ(from(top + "/other"), proteus::PermissionEffect::Ask);
+    }
+
+    // 5. Rules saved by 0.7.1 stay in the database but no longer apply. The user is told once.
+    {
+        EXPECT_TRUE(store.add_permission_rule("global", "allow", "shell", "npm*").ok());
+        EXPECT_TRUE(store.add_permission_rule("global", "allow", "write", "").ok());
+        EXPECT_TRUE(store.add_permission_rule("global", "deny", "shell", "terraform *").ok());
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        EXPECT_TRUE(perms.load_from_store().ok());
+        EXPECT_EQ(perms.evaluate(shell("npm publish")), proteus::PermissionEffect::Ask);
+        EXPECT_EQ(perms.evaluate({"write", ws + "/a.txt", "", ""}), proteus::PermissionEffect::Ask);
+        EXPECT_EQ(perms.evaluate(shell("terraform apply")), proteus::PermissionEffect::Deny);
+        std::string notice = perms.old_rules_notice();
+        EXPECT_TRUE(notice.find("2 saved approvals") != std::string::npos);
+        EXPECT_TRUE(notice.find("/permissions") != std::string::npos);
+        EXPECT_EQ(perms.old_rules_notice(), std::string());
+
+        // 6. /permissions
+        Answers user;
+        user.attach(perms);
+        user.next = UserApproval::AllowSession;
+        EXPECT_TRUE(perms.check(shell("npm test")).allowed);
+        auto list = perms.permissions_command("");
+        EXPECT_TRUE(list.ok());
+        EXPECT_TRUE(list.value->find("Always allowed in this project:\n  1  shell: git add …") != std::string::npos);
+        EXPECT_TRUE(list.value->find("Allowed for this session:\n  s1  shell: npm test …") != std::string::npos);
+        EXPECT_TRUE(list.value->find("Old and inactive") != std::string::npos);
+        EXPECT_TRUE(list.value->find("shell: npm*") != std::string::npos);
+        EXPECT_TRUE(list.value->find("write: anything") != std::string::npos);
+        EXPECT_TRUE(!perms.permissions_command("remove 99").ok());
+        EXPECT_TRUE(!perms.permissions_command("nonsense").ok());
+        EXPECT_TRUE(perms.permissions_command("remove s1").ok());
+        EXPECT_EQ(perms.evaluate(shell("npm test")), proteus::PermissionEffect::Ask);
+        EXPECT_TRUE(perms.permissions_command("remove 1").ok());
+        EXPECT_EQ(perms.evaluate(shell("git add x")), proteus::PermissionEffect::Ask);
+        EXPECT_EQ(*perms.permissions_command("remove old").value, std::string("Removed 2 approvals."));
+        EXPECT_TRUE(perms.saved_rules().empty());
+        auto rows = store.load_permission_rules();
+        EXPECT_TRUE(rows.ok() && rows.value->size() == 1);  // the deny rule
+    }
+
+    // 7. In the TUI: /permissions lists the rules, Enter opens one, Enter again removes it.
+    {
+        using namespace proteus::tui;
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(ws);
+        Answers user;
+        user.attach(perms);
+        user.next = UserApproval::AllowAlways;
+        EXPECT_TRUE(perms.check(shell("git add x")).allowed);
+        EXPECT_TRUE(perms.check(shell("npm test")).allowed);
+        proteus::OverlayFS overlay("/zip", "", "");
+        TuiContext ctx;
+        ctx.overlay = &overlay;
+        ctx.permissions = &perms;
+        TuiApp app(ctx);
+        CellBuffer buf(110, 30);
+        app.open_permissions_picker();
+        app.render_frame(buf, 110, 30);
+        EXPECT_TRUE(buffer_contains(buf, "Saved Approvals"));
+        EXPECT_TRUE(buffer_contains(buf, "git add …"));
+        EXPECT_TRUE(buffer_contains(buf, "shell · this project"));
+        InputEvent enter;
+        enter.kind = InputEvent::Kind::Key;
+        enter.key = KeyCode::Enter;
+        EXPECT_TRUE(app.handle_event(enter));
+        app.render_frame(buf, 110, 30);
+        EXPECT_TRUE(buffer_contains(buf, "Proteus will ask again"));
+        EXPECT_EQ(perms.saved_rules().size(), static_cast<size_t>(2));
+        EXPECT_TRUE(app.handle_event(enter));
+        EXPECT_EQ(perms.saved_rules().size(), static_cast<size_t>(1));
+        EXPECT_EQ(perms.evaluate(shell("git add x")), proteus::PermissionEffect::Ask);
+        EXPECT_EQ(perms.evaluate(shell("npm test")), proteus::PermissionEffect::Allow);
+    }
+}
+
+// Patterns in a policy: allowing takes every part of a chain, denying and asking takes one.
+TEST(approvals_policy_patterns) {
+    proteus::PermissionEngine perms;
+    perms.load_defaults("/ws");
+    perms.set_mode(proteus::ApprovalMode::Ask);
+    EXPECT_TRUE(perms.load_policy_from_json(R"({
+        "allow": [{"tool":"shell","target":"git *"}, {"tool":"shell","target":"npm test && npm run lint"}],
+        "ask":   [{"tool":"shell","target":"npm publish*"}],
+        "deny":  [{"tool":"shell","target":"git push*"}, {"tool":"shell","target":"format ?:"}]})").ok());
+    struct Case {
+        const char* shell;
+        const char* cmd;
+        proteus::PermissionEffect effect;
+    };
+    const auto allow = proteus::PermissionEffect::Allow;
+    const auto ask = proteus::PermissionEffect::Ask;
+    const auto deny = proteus::PermissionEffect::Deny;
+    const Case cases[] = {
+        {"bash", "git add x", allow},
+        {"bash", "git add x && git commit -m y", allow},
+        {"bash", "git add x | head -3", allow},
+        {"bash", "npm test && npm run lint", allow},
+        {"bash", "git status; rm -rf build", ask},
+        {"bash", "git status\nrm -rf build", ask},
+        {"bash", "git commit -m \"$(rm x)\"", ask},
+        {"bash", "npm test && npm run lint; rm x", ask},
+        {"bash", "git log $REV", allow},
+        {"bash", "git diff > changes.txt; git add changes.txt", allow},
+        {"bash", "git diff > changes.txt; rm x", ask},
+        {"bash", "git log ${REV:-$(rm x)}", ask},
+        {"bash", "git log $'\\''; rm x; echo $'\\''", ask},
+        {"bash", "git log <(rm x)", ask},
+        {"bash", "git add x; cd vendor; git status", allow},
+        {"bash", "git add x; cd vendor; ls", allow},
+        {"bash", "git push origin main", deny},
+        {"bash", "git push origin feat/x", deny},
+        {"bash", "git  push", deny},
+        {"bash", "cd x && git push", deny},
+        {"bash", "ls; git push --force", deny},
+        {"bash", "ls\ngit push", deny},
+        {"bash", "echo $(git push)", deny},
+        {"bash", "echo \"`git push`\"", deny},
+        {"bash", "if true; then git push; fi", deny},
+        {"bash", "FOO=1 sudo -u me git push", deny},
+        {"bash", "bash -lc 'cd x; git push'", deny},
+        {"bash", "\"git\" push", deny},
+        {"bash", "2>/dev/null git push", deny},
+        {"bash", "/usr/bin/git push", deny},
+        {"bash", "echo ${X:-$(git push)}", deny},
+        {"bash", "echo $'\\''; git push; echo $'\\''", deny},
+        {"bash", "echo git push", ask},
+        {"powershell", "$out = git push origin main", deny},
+        {"powershell", "$out=git push", deny},
+        {"powershell", "$out += git push", deny},
+        {"fish", "cd x; and git push", deny},
+        {"fish", "cd x; git push", deny},
+        {"powershell", "cd x; git push", deny},
+        {"powershell", "if ($x) { git push }", deny},
+        {"powershell", "& git push", deny},
+        {"powershell", "git.exe push", deny},
+        {"powershell", "echo 'a\xE2\x80\x99; git push; echo \xE2\x80\x98" "b'", deny},
+        {"powershell", "echo @'\nit's\n'@; git push", deny},
+        {"powershell", "echo @'\ngit push\n'@", ask},
+        {"powershell", "echo a<#b; git push #>", deny},  // no comment, because it starts inside a word
+        {"powershell", "git log a<#b; rm x #>", ask},
+        {"powershell", "git log --% '\nrm x #'", ask},
+        {"nu", "git log $\"(rm x)\"", ask},
+        {"bash", "git commit -m \"as in pr#12\"", allow},
+        {"cmd", "cd x & git push", deny},
+        {"cmd", "cd x && format c:", deny},
+        {"nu", "cd x; git push", deny},
+    };
+    for (const auto& c : cases) {
+        proteus::PermissionEffect got = perms.evaluate({"shell", c.cmd, "", "", shell_in(c.shell)});
+        CHECK_CASE(got == c.effect, std::string(c.shell) + ": " + proteus::permission_effect_name(got) +
+                                        ", should be " + proteus::permission_effect_name(c.effect) + ": " + c.cmd);
+    }
+
+    // Windows would hand this to Git Bash with the quotes in other places, so both readings count.
+    const char* moved = "echo \"x\\\" && git push && echo \\\"y\"";
+    EXPECT_EQ(perms.evaluate({"shell", moved, "", "", shell_in("bash", false)}), ask);
+    EXPECT_EQ(perms.evaluate({"shell", moved, "", "", shell_in("bash", true)}), deny);
+    EXPECT_EQ(perms.evaluate({"shell", "git commit -m \"a \\\"b\\\"\"", "", "", shell_in("bash", false)}), allow);
+    EXPECT_EQ(perms.evaluate({"shell", "git commit -m \"a \\\"b\\\"\"", "", "", shell_in("bash", true)}), ask);
+    for (const char* cmd : {"git push 2>&1", "git push >/dev/null 2>&1", "git push >&log"}) {
+        CHECK_CASE(proteus::shell_pattern_hits("git push", cmd, shell_in("bash")), cmd);
+    }
+
+    // An "ask" from the policy comes back every time, so the answer can't be saved.
+    bool locked = false;
+    EXPECT_EQ(perms.evaluate_with_meta({"shell", "cd x && npm publish", "", "", shell_in("bash")}, &locked), ask);
+    EXPECT_TRUE(locked);
+    Answers user;
+    user.attach(perms);
+    user.next = proteus::UserApproval::AllowAlways;
+    auto d = perms.check({"shell", "npm publish", "", "", shell_in("bash")});
+    EXPECT_TRUE(d.allowed);
+    EXPECT_EQ(d.decision_label, std::string("allow_once"));
+    EXPECT_TRUE(user.last.remember.empty());
+    EXPECT_TRUE(!user.last.cannot_remember.empty());
+    EXPECT_TRUE(perms.saved_rules().empty());
 }
 
 }  // namespace

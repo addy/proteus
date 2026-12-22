@@ -77,7 +77,19 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 
 ### Safety Controls
 
-- **Rule evaluation order:** `deny` → `allow` → `ask` (TUI inline dock; fail-closed in headless mode unless pre-approved or `--yolo`). Approval scopes: *Allow Once*, *Allow for Session*, *Always Allow* (persisted in SQLite), or *Deny* (with optional feedback text to the model).
+- **Rule evaluation order:** `deny` → `allow` → `ask` (TUI inline dock; fail-closed in headless mode unless pre-approved or `--yolo`). A question can be answered *once*, *for this session*, *always in this project*, or *no* (with optional feedback text to the model).
+- **Saved approvals:** *For this session* and *always* save exactly the rule that the question shows, and only for this project. Linked git worktrees of a repository count as one project.
+
+  | Question about | What the rule covers |
+  |---|---|
+  | Shell command | The words that identify it, such as `git add …` or `npm test …`, compared word by word. Every part of a chain needs a rule or must only read, and must run inside the workspace. Commands that could do anything (`rm`, `curl`, `python -c`, `docker run`, redirections to files) and chains with `pushd` are saved word for word |
+  | `write`, `edit` | Files in the workspace, except secret files |
+  | A secret file, or one outside the workspace | That file; for `glob` and `grep`, that folder |
+  | MCP | One tool of one server, or the resources of one server |
+  | `web_fetch` | One scheme, host and port |
+  | `code_exec`, `subagent`, plugin tools | That tool |
+
+  `/permissions` lists and removes saved approvals, in the TUI and in `--chat`. Approvals saved by version 0.7.1 or earlier covered more than the question said, so they no longer apply. They stay in the list as old and inactive until you remove them.
 - **Read-only shell commands:** In `auto` mode a shell command runs without a question only if Proteus understands every part of it.
   - It splits the command the way the active shell does (`bash`, `gash`, `zsh`, `sh`, `powershell` or `pwsh`). Every program must be on a list, with only flags that are known to be harmless. In PowerShell the list includes read cmdlets such as `Get-ChildItem`, `Get-Content`, `Select-String` and `Select-Object`, and their aliases.
   - `;`, `|`, `||`, `&&`, `2>&1` and redirections to the null device are understood, and so is `cd` in front of another command. If it isn't certain where a `cd` ends up, `git` asks after it.
@@ -111,7 +123,8 @@ The TUI and `--chat` [ask you](CLI_AND_TUI.md#trusting-a-project). Everything el
 
 When an APE binary contains `/zip/apparatus.json` and/or `/zip/policy.json` (minted with `proteus pack`), those settings are loaded strictly from `/zip/` before CLI flags or SQLite rules are applied:
 
-- **Locked `Deny` / `Ask` rules:** Take precedence over persistent SQLite `Allow` rules, session approvals, and `yolo` mode.
+- **Locked `Deny` / `Ask` rules:** Take precedence over persistent SQLite `Allow` rules, session approvals, and `yolo` mode. A locked `Ask` comes back every time; its answer can't be saved.
+- **Shell patterns and chained commands:** Policies are stricter here than in version 0.7.1. A `deny` or `ask` pattern applies when the whole command or any part of it matches, also inside substitutions, blocks and nested shells, and `*` in it matches across slashes. An `allow` pattern with `*` or `?` has to match every part of a chain, except parts that only read. An `allow` target without wildcards still stands for exactly that command.
 - **`lock_yolo` / `lock_mode`:** Reject `--yolo`, `--mode yolo`, and `/mode` downgrades in CLI, `--chat`, and TUI with a warning/error while preserving the locked mode. Stricter mode changes (e.g. `auto` → `ask`) remain allowed.
 - **`read_only`:** Unconditionally blocks `write`, `edit`, and any `shell` command failing `is_readonly_shell_command()` (even if `--yolo` is passed), and locks `yolo` off.
 - **`disabled_tools`:** Removes listed tools from the advertised schema and denies calls deterministically.

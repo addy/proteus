@@ -54,6 +54,32 @@ ShellScript parse_shell_command(std::string_view cmd, const ShellContext& ctx);
 // True only if every program in the command is on a list, with flags that are known to be harmless.
 bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx);
 
+// What one part of a chain does, for comparing it with saved rules.
+struct ShellStep {
+    std::vector<std::string> words;  // each in one spelling, however it was quoted
+    std::string source;              // as it was written
+    bool readonly = false;
+    bool changes_folder = false;  // cd
+    bool at_home = false;         // runs in the workspace folder itself
+    bool in_project = false;      // runs in the workspace or below it
+};
+struct ShellSteps {
+    bool understood = false;
+    std::vector<ShellStep> steps;
+};
+ShellSteps shell_command_steps(std::string_view cmd, const ShellContext& ctx);
+
+// "posix" or "powershell", or the shell's own name if its commands aren't split.
+std::string shell_syntax_name(const ShellContext& ctx);
+
+// The repository git would use from a folder: the folder that holds .git, and where .git leads.
+struct GitPlace {
+    std::string top;
+    std::string git_dir;  // "" when there is none
+};
+GitPlace find_git(const std::string& dir);
+std::string read_first_line(const std::string& path);
+
 // True if git run in `dir` uses the repository of `workspace_dir`, and not one that is stored
 // among the project's files.
 bool same_git_repository(const std::string& workspace_dir, const std::string& dir);
