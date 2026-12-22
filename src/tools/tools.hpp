@@ -98,6 +98,7 @@ struct SearchLimits {
 
 struct ToolRuntime {
     std::string workspace_dir;
+    bool workspace_is_temporary = false;  // no command may go on there, because it is deleted afterwards
     const OverlayFS* overlay = nullptr;
     const HttpClient* http = nullptr;
     PermissionEngine* permissions = nullptr;
