@@ -2113,7 +2113,7 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                     if (yyjson_is_str(v)) ids.emplace_back(yyjson_get_str(v));
                 }
             }
-            std::string single_id = json_get_str_alias(args, {"id", "task_id"});
+            std::string single_id = json_get_str_alias(args, {"id", "task_id", "ids"});
             if (!single_id.empty()) ids.push_back(std::move(single_id));
 
             std::string mode = to_lower(trim(json_get_str(args, "mode")));
@@ -2126,6 +2126,11 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
             }
             auto wr = rt.bg_tracker->wait_for(ids, wait_all, timeout_ms, rt.should_cancel,
                                               /*include_auto_turns=*/false);
+            if (!wr.unknown.empty()) {
+                res = {"Error: Unknown background item: " + some_names(wr.unknown, 5) + ". bg_list shows what there is.",
+                       true, "", decision_label};
+                goto done_builtin_tool;
+            }
             std::string out;
             if (wr.cancelled) {
                 out = "Wait cancelled.\n";

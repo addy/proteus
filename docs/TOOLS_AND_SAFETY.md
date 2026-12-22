@@ -87,7 +87,7 @@ Proteus unifies background shells, async subagents, and watchers under a single 
   - **Self-trigger prevention:** `FileChange` watchers are paused for the duration of their triggered auto-turn (`set_watcher_paused`) and atomically re-baselined and unpaused (`rebaseline_file_watcher`) when the turn finishes, errors, or cancels so edits made during turns longer than `cooldown_ms` cannot self-trigger.
   - **CLI & TUI surfaces:** See [`proteus watch`](CLI_AND_TUI.md#watch-flags) for foreground daemonless loops and `/on-fail`, `/on-change`, `/every`, `/triggers` (`Esc` kill-switch pauses auto-turns) for interactive control.
 
-All completion and watcher events push notifications reactively — no `sleep` polling loops needed.
+All completion and watcher events push notifications reactively — no `sleep` polling loops needed. Waiting for an ID that doesn't exist (`bg_wait`) is an error.
 
 ## Code Mode (`tool_search` + `code_exec`)
 
