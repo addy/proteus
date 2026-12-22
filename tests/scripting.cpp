@@ -721,6 +721,11 @@ TEST(replay_finds_the_rules_for_a_verification_script) {
     config.workspace_dir = home.ws;
     config.verify_script_path = "check.js";
 
+    // A script isn't a tool. So a hook that refuses all calls doesn't refuse it, and it runs even if all tools are off.
+    config.disabled_tools = {"*"};
+    proteus::HookEngine hooks;
+    EXPECT_TRUE(hooks.load_js_plugin_source("no", "export default (agent) => agent.on('PreToolUse', () => ({decision: 'deny', reason: 'no'}));", "<test>").ok());
+
     // Runs the script, and gives the session that has recorded this. Without an answer, nobody is there to ask.
     const auto record = [&](const Rules& rules, std::optional<proteus::UserApproval> answer = {}) {
         proteus::PermissionEngine perms(&store);
@@ -729,7 +734,7 @@ TEST(replay_finds_the_rules_for_a_verification_script) {
         perms.set_non_interactive(true);
         if (answer) perms.set_ask_callback([&](const proteus::PermissionRequest&) { return proteus::ApprovalResult{*answer, ""}; });
         for (const auto& rule : rules) perms.add_rule(rule);
-        proteus::AgentLoop agent(config, &http, nullptr, &store, &perms, &tasks, nullptr);
+        proteus::AgentLoop agent(config, &http, nullptr, &store, &perms, &tasks, nullptr, &hooks);
         CHECK_CASE(agent.init_session().ok() && agent.run_verify_pipeline({}, "", 1, 1).ran, "the script isn't there");
         return agent.session_id();
     };
@@ -743,7 +748,7 @@ TEST(replay_finds_the_rules_for_a_verification_script) {
         perms.load_defaults(home.ws);
         (void)perms.load_from_store();
         for (const auto& rule : rules) perms.add_rule(rule);
-        return describe(proteus::replay_session_policies(store, session, home.ws, &perms, nullptr));
+        return describe(proteus::replay_session_policies(store, session, home.ws, &perms, &hooks, config.disabled_tools));
     };
 
     const proteus::PermissionRule allow{PermissionEffect::Allow, "verify_script", "**", "test"};
