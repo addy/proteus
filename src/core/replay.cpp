@@ -182,8 +182,9 @@ static std::string effect_to_replay_decision(PermissionEffect eff,
             return "allow_auto_ro";
         }
     }
-    // Such an answer covers later calls, too. They are recorded as allowed.
-    if (permissions && (recorded == "allow_session" || recorded == "allow_always")) permissions->approve_for_session(preq);
+    // Such an answer covers later calls, too. They are recorded as allowed. A locked rule asks every time.
+    const bool covers_more = recorded == "allow_session" || recorded == "allow_always";
+    if (permissions && covers_more && !is_locked_ask) permissions->approve_for_session(preq);
     return "ask";
 }
 
