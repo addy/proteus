@@ -8,7 +8,7 @@
 | `proteus --tui [opts]` | Explicitly launch the interactive TUI |
 | `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn (reads stdin when prompt is `-`) |
 | `proteus --chat [opts]` | Lightweight line-mode REPL |
-| `proteus --info` | Print platform, `/zip/` overlay, certs, `AGENTS.md`, skills, hooks, MCPs, and providers |
+| `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, `AGENTS.md`, skills, hooks, MCPs, and providers |
 | `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
 | `proteus --show-skill <name>` | Print a skill's metadata and full markdown body |
 | `proteus --sessions` | List saved SQLite sessions |
@@ -19,6 +19,7 @@
 | `proteus mcp <subcmd>` | Manage MCP servers: `list`, `tools`, `resources`, `read-resource`, `prompts`, `call` |
 | `proteus serve-mcp [opts]` | Run Proteus in-process as a stdio JSON-RPC 2.0 MCP server (no LLM API key required) |
 | `proteus watch [watch-opts] [opts]` | Run a daemonless foreground reactive loop triggering agent turns on events |
+| `proteus trust [path]` | Allow a project's `.proteus/` folder from now on (default: the current project). `--list` shows your answers, `--remove [path]` forgets them |
 | `proteus hook <inspect\|verify\|patch> ...` | Inspect, verify (`zero verify-leaf`), or compiler-free mint `zero-ape` hook binaries |
 | `proteus pack [pack-opts] -o <out.com>` | Mint a customized standalone APE binary (see [Configuration](CONFIGURATION.md#custom-binaries-with-proteus-pack)) |
 
@@ -79,6 +80,7 @@
 | `--mcp-config <path>` | Load an additional `mcp.json` file |
 | `--strict-mcp-config` | Load only `--mcp-config` (ignore `/zip/`, user, and project `mcp.json`) |
 | `--hooks-config <path>` | Load an explicit `hooks.json` file (repeatable) |
+| `--trust-project` | Use the project's `.proteus/` folder for this run, whatever you answered before. Saves nothing |
 | `--disable-tool <name>` | Disable a built-in tool such as `subagent` (repeatable) |
 | `--no-tools` / `--no-mcp` | Disable all tools or skip MCP connections |
 | `--no-feedback` | Disable post-edit syntax checks, read ledger & folding (overwrite guard stays on) |
@@ -109,6 +111,7 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--db <path>` | `:memory:` | Optional SQLite path for `tool_audit` and `session_kv` |
 | `--shell <name\|path>` | `auto` | Override shell backend |
 | `--hooks-config <path>` | none | Load an explicit `hooks.json` file (repeatable) |
+| `--trust-project` | `false` | Use the project's `.proteus/` folder for this run |
 | `--ca-bundle <path>` | `/zip/certs/cacert.pem` | Override CA bundle for `web_fetch` |
 | `--insecure` | `false` | Skip TLS certificate verification (local dev only) |
 
@@ -166,6 +169,20 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 - **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
 - **Queue & steer while streaming:** Press `Enter` while a response streams to queue a follow-up, or `Ctrl+S` to interrupt and steer immediately.
 - **Image pasting & drag-and-drop:** Press `Ctrl+V` or `Alt+V` to paste a screenshot/image directly from the OS clipboard (Windows, macOS, Wayland/X11), drag-and-drop or paste a local image path, or use `/image <path>`. Attached images show as `[Image #1]` chips in the composer (`Backspace` on empty removes the last one) and encode natively for Anthropic, OpenAI Chat/Responses, Gemini, Bedrock, and Copilot.
+
+### Trusting a Project
+
+A project's `.proteus/` folder can run commands, start servers, and change where requests go. When you start the TUI or `--chat` in a project with such a folder, Proteus asks before it does anything else. The question lists what the folder would do: the commands it runs, the MCP servers it starts or connects to, the keys it sends and to which host, and the settings it changes.
+
+| Answer | Effect |
+|---|---|
+| **Trust it** | Uses the folder until one of its files changes. If the list doesn't fit the window, `Enter` first scrolls to its end |
+| **Continue without it** *(preselected)* | Loads only the project's skills. Later starts don't ask again and show one line about it |
+| **Quit** | Ends Proteus and saves nothing |
+
+Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse wheel. `Esc` and `Ctrl+C` quit. Keys count only after half a second without typing, so nothing you typed earlier can answer the question.
+
+`--print`, `watch`, `serve-mcp`, and the other subcommands never ask. They continue without the folder and say so in one line on stderr. To use it there, pass `--trust-project`, or run `proteus trust` once. See [Project Trust](TOOLS_AND_SAFETY.md#project-trust) for what an answer covers.
 
 ### Keybindings
 

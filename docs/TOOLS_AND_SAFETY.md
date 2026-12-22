@@ -61,7 +61,7 @@ Instead of injecting every MCP tool schema into the LLM prompt, Proteus exposes 
 - **Compact & deduplicated `tool_search`:** Collapses verbose multi-line tool descriptions to a single concise line (~160 chars, default `max_results: 15`) and omits tools already declared earlier in the session (pass `verbose: true` for full untruncated descriptions and repeats).
 - **Concurrent `Promise.all`:** Independent `tools.*` and `mcp.*` calls inside `Promise.all(...)` execute concurrently on an 8-worker pool backed by QuickJS Promises, while interactive permission prompts serialize cleanly with rule re-evaluation.
 - **Bindings:** `await tools.<name>(args)`, `await mcp.<server>.<tool>(args)`, `await mcp.readResource(...)`, SQLite-backed `session.state.{get,set,del,keys}`, read-only `await session.query(sql, params?, limits?)`, `session.querySchema()`, and promoted micro-tool APIs `await session.promoteTool(spec)`, `await session.listPromotedTools()`, and `await session.deletePromotedTool(name, scope?)`.
-- **Promoted Micro-Tools (`session.promoteTool`):** Validates name regex (`^[a-z][a-z0-9_]{1,48}$`, blocking built-in/plugin/prototype collisions), JSON Schema (`"type": "object"`), and TS/JS syntax (compile-only QuickJS check) before persisting to SQLite `session_kv` (`session`), `./.proteus/tools/<name>.ts` (`project`), or `~/.proteus/tools/<name>.ts` (`user`) with JSON frontmatter and SHA-256 integrity digests. Promotions require `tool:promote` permission approval, respect Apparatus `lock_overlay`/`read_only` and symlink rejection, enforce a nested recursion cap (`max = 3`), log `tool_audit` rows with `source_sha256` and `parent_call_id`, and are surfaced in `tool_search`, `/promoted`, and `proteus --info`.
+- **Promoted Micro-Tools (`session.promoteTool`):** Validates name regex (`^[a-z][a-z0-9_]{1,48}$`, blocking built-in/plugin/prototype collisions), JSON Schema (`"type": "object"`), and TS/JS syntax (compile-only QuickJS check) before persisting to SQLite `session_kv` (`session`), `./.proteus/tools/<name>.ts` (`project`, in a [project you trust](#project-trust)), or `~/.proteus/tools/<name>.ts` (`user`) with JSON frontmatter and SHA-256 integrity digests. Promotions require `tool:promote` permission approval, respect Apparatus `lock_overlay`/`read_only` and symlink rejection, enforce a nested recursion cap (`max = 3`), log `tool_audit` rows with `source_sha256` and `parent_call_id`, and are surfaced in `tool_search`, `/promoted`, and `proteus --info`.
 - **Virtual SQL (`session.query`):** Runs a single read-only `SELECT`/`WITH` query against a fresh ephemeral `:memory:` SQLite database populated lazily with `tool_audit`, `messages`, `session_kv`, `repo_files`, and `repo_symbols` (bounded row/byte/deadline limits; `oauth_tokens`, `permission_rules`, other sessions, `.git`, `.ssh`, `.aws`, `.env*`, and `.gitignore`d files are excluded).
 - **Full governance:** Every nested `tools.*` / `mcp.*` call passes through `PreToolUse` hooks, `PermissionEngine`, and SQLite `tool_audit` (linked via `parent_call_id`).
 
@@ -83,6 +83,20 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 - **Child environment scrubbing:** Shell commands and stdio MCP servers automatically strip LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, etc.). Set `PROTEUS_PASS_KEYS=VAR1,VAR2` to explicitly forward specific variables, or declare per-server `env` in `mcp.json`.
 - **Opt-in OS sandbox (`--sandbox`):** Invokes Cosmopolitan `pledge`/`unveil` on Linux (Landlock/seccomp) and OpenBSD. On Windows and macOS, Proteus enforces the permission engine + QuickJS sandbox and indicates rules-only mode.
 
+### Project Trust
+
+A project's `.proteus/` folder can run commands, start servers, and change where requests go, so Proteus uses it only after you trust the project. Until then it leaves out the folder's hooks, plugins, MCP servers, `config.json`, verify script, saved tools, system prompt, certificates, and theme. Skills and `AGENTS.md` are only text and still load.
+
+The TUI and `--chat` [ask you](CLI_AND_TUI.md#trusting-a-project). Everything else continues without the folder, unless you pass `--trust-project` or have run `proteus trust`. `--yolo` doesn't count as trust.
+
+- **What is saved:** `trust.json` in the user folder holds your answer with the project's path and a SHA-256 hash of each file that counts. If one of these files changes, Proteus asks again and shows what changed.
+- **Which files count:** every file in `.proteus/`, except a `.git` folder, Proteus's own database, and text that it never runs: skills, and Markdown files outside `prompts/`. Once a script or settings file in the folder names such a Markdown file, that file counts too. Once one names a skill, the whole skill counts. If one uses `skills/` without naming a skill, as in `skills/*/run.sh`, all skills count.
+- **What isn't covered:** files outside `.proteus/`. If a hook starts `scripts/check.sh`, Proteus doesn't notice when that script changes. It notices a changed file inside `.proteus/` at the next start: until then it uses its own copy of hooks, plugins, tools, and settings, but a script that a hook starts runs as it is on disk.
+- **Worktrees:** linked git worktrees of one repository share an answer while their files are the same. A separate clone is a project of its own.
+- **Your own files:** Proteus never asks about `~/.proteus/`, files that you pass with `--hooks-config`, `--mcp-config` or `--verify-script`, or anything packed into the program.
+- **Saved tools:** a tool that `session.promoteTool` saves in the project changes the folder, so the next start asks again.
+- **Very large folders:** beyond 10,000 entries, 16 levels, or 128 MiB, an answer counts for one run and isn't saved.
+
 ### Apparatus Policy Locks
 
 When an APE binary contains `/zip/apparatus.json` and/or `/zip/policy.json` (minted with `proteus pack`), those settings are loaded strictly from `/zip/` before CLI flags or SQLite rules are applied:
@@ -91,15 +105,15 @@ When an APE binary contains `/zip/apparatus.json` and/or `/zip/policy.json` (min
 - **`lock_yolo` / `lock_mode`:** Reject `--yolo`, `--mode yolo`, and `/mode` downgrades in CLI, `--chat`, and TUI with a warning/error while preserving the locked mode. Stricter mode changes (e.g. `auto` → `ask`) remain allowed.
 - **`read_only`:** Unconditionally blocks `write`, `edit`, and any `shell` command failing `is_readonly_shell_command()` (even if `--yolo` is passed), and locks `yolo` off.
 - **`disabled_tools`:** Removes listed tools from the advertised schema and denies calls deterministically.
-- **`lock_overlay`:** `"project"` ignores `./.proteus/` overrides (`config.json`, `mcp.json`, `hooks.json`, `hooks/*`, `prompts/system.md`, `skills/`) while keeping `~/.proteus/` and project `AGENTS.md` active; `"all"` ignores both `./.proteus/` and `~/.proteus/` overrides so only `/zip/` applies (SQLite `state.db` and CLI/env auth still work).
+- **`lock_overlay`:** `"project"` ignores `./.proteus/` overrides (`config.json`, `mcp.json`, `hooks.json`, `hooks/*`, `prompts/system.md`, `skills/`) while keeping `~/.proteus/` and project `AGENTS.md` active, so Proteus doesn't ask about the folder; `"all"` ignores both `./.proteus/` and `~/.proteus/` overrides so only `/zip/` applies (SQLite `state.db` and CLI/env auth still work).
 
 ### Declarative Verification Pipelines (`verify.ts`)
 
 When `--verify` / `--finish-gate` (or `--verify-script <path>`) is enabled and a turn modifies files, Proteus executes a programmable QuickJS-NG judge before completing the turn (or on demand via `/verify` in the TUI):
 
-- **Resolution order:** explicit `--verify-script <path>` → `./.proteus/verify.{ts,js}` → `~/.proteus/verify.{ts,js}` → `/zip/verify.{ts,js}` → prose finish-gate fallback when no script is found.
+- **Resolution order:** explicit `--verify-script <path>` → `./.proteus/verify.{ts,js}` (in a [project you trust](#project-trust)) → `~/.proteus/verify.{ts,js}` → `/zip/verify.{ts,js}` → prose finish-gate fallback when no script is found.
 - **Contract:** Export a default (sync or async) function receiving `ctx` (`sessionId`, `workspaceDir`, `modifiedFiles`, `finalText`, `attempt`, `maxAttempts`, `tools`, `mcp`, `session`) and returning `{ pass, summary?, issues?: [{ file?, line?, severity?, message }] }` (or shorthand `true`, `false`, `undefined`, or a non-empty reason string).
-- **Security & governance:** Project/User scripts skip when locked via Apparatus `lock_overlay`, reject symlinks escaping their overlay root, and gate execution via `PermissionEngine` (`verify_script` request with sanitized source preview). Every nested `ctx.tools.*` / `ctx.mcp.*` call runs through `dispatch_tool_governed()`.
+- **Security & governance:** Project/User scripts skip when locked via Apparatus `lock_overlay`, reject symlinks escaping their overlay root, don't run a project's script that is new or changed since Proteus started, and gate execution via `PermissionEngine` (`verify_script` request with sanitized source preview). Every nested `ctx.tools.*` / `ctx.mcp.*` call runs through `dispatch_tool_governed()`.
 - **Bounded retries & anti-spoofing:** Retries up to `max_verify_retries` (default `2`, clamped `0..5`), strips spoofed `<proteus-note TAG>` tokens from summaries and issue messages, caps summaries at 4 KiB, wraps feedback in `<proteus-verify TAG>`, and cancels immediately via `Esc` / `Ctrl+C`. Script exceptions/timeouts warn and allow when `verify_fail_closed` is `false`, or block/retry when `true`.
 
 ### Deterministic Policy Replay & Dry-Run Mode (`--replay` & `--dry-run`)

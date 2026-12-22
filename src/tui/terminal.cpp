@@ -1532,6 +1532,20 @@ void TerminalSession::wake() const {
     }
 }
 
+void TerminalSession::discard_input() {
+    buffered_events_.clear();
+    parser_ = InputParser{};
+    pending_escape_since_ms_ = 0;
+    pending_utf16_high_ = 0;
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) {
+        (void)FlushConsoleInputBuffer(GetStdHandle(kNtStdInputHandle));
+        return;
+    }
+#endif
+    (void)tcflush(STDIN_FILENO, TCIFLUSH);
+}
+
 bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) {
     if (!active_) return false;
     if (!buffered_events_.empty()) {

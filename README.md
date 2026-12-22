@@ -23,7 +23,7 @@ Proteus is a terminal coding agent compiled into a single **Actually Portable Ex
 - **Interactive terminal UX** — Alternate-screen TUI with native terminal colors, live `/model` · `/provider` · `/effort` · `/mode` pickers, message queueing/steering, an above-the-prompt live step checklist (`Ctrl+G`), and a background task tray (`Ctrl+T`).
 - **Background work & reactive loops** — Async in-process subagents (with optional git worktrees), background shells, and reactive watchers (`output`, `exit`, `file`, `timer`) with autonomous turns (`/on-fail`, `/on-change`, `/every`, `proteus watch`).
 - **MCP, Code Mode & verification** — Stdio & Streamable HTTP MCP (client + `proteus serve-mcp` server), OAuth 2.1 DCR/PKCE, JS/TS + direct-exec `/zip/` & `zero-ape` hooks, sandboxed QuickJS-NG `code_exec` with `session.query()` virtual SQL, persistent `session.promoteTool()` micro-tools, `.proteus/verify.ts` verification pipelines, and deterministic `--replay` / `--dry-run`.
-- **Single-file customization** — 3-layer overlay (`/zip/` → `~/.proteus/` → `./.proteus/`) plus `proteus pack` to mint customized, policy-locked Apparatus standalone binaries without recompiling.
+- **Single-file customization** — 3-layer overlay (`/zip/` → `~/.proteus/` → `./.proteus/`, which is used only in projects you trust) plus `proteus pack` to mint customized, policy-locked Apparatus standalone binaries without recompiling.
 
 ## Quick start
 
@@ -61,6 +61,7 @@ proteus --chat                                   # Line-mode REPL
 proteus --info                                   # Environment, overlay, skills, hooks, MCPs
 proteus --sessions                               # List saved SQLite sessions
 proteus --session <id>                           # Resume a session
+proteus trust                                    # Allow this project's .proteus folder
 proteus pack --add-skill ./my-skill -o out.com   # Mint a customized standalone binary
 ```
 

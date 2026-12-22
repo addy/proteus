@@ -1176,7 +1176,11 @@ void TuiApp::start_verify_worker(std::string script_override) {
         ev.kind = UiEvent::Kind::VerifyDone;
         if (!v.ran) {
             ev.is_error = false;
-            ev.text = "No verify.ts / verify.js found (checked ./.proteus/, ~/.proteus/, /zip/).";
+            const bool withheld =
+                ctx_.overlay && ctx_.overlay->project_source() == ProjectSource::Withheld;
+            ev.text = withheld ? "No verify.ts / verify.js found (checked ~/.proteus/, /zip/). "
+                                 "This project's .proteus folder isn't trusted."
+                               : "No verify.ts / verify.js found (checked ./.proteus/, ~/.proteus/, /zip/).";
         } else if (v.cancelled) {
             ev.is_error = false;
             ev.text = "Verification cancelled.";

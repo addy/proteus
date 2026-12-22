@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -120,9 +122,17 @@ Result<Skill> parse_skill_markdown(std::string_view content,
                                    std::string_view dir_path,
                                    Layer layer);
 
+// Where the project layer's files come from.
+enum class ProjectSource {
+    Disk,      // Read when needed: the user's own ~/.proteus, or roots given by code.
+    Withheld,  // Left out until the user trusts the project. Its skills still load: they are text.
+    Snapshot,  // The copy that was read when the user's answer was checked.
+};
+
 class OverlayFS {
 public:
     // Auto-discovers /zip, user config dir, and project .proteus dir (walking up from cwd).
+    // A project folder other than ~/.proteus starts out withheld; see security/project_trust.hpp.
     static OverlayFS create_default(std::string_view cwd_override = "");
 
     // Custom roots (useful for unit tests).
@@ -133,8 +143,21 @@ public:
     const std::string& project_root() const;
     const std::string& raw_user_root() const { return user_root_; }
     const std::string& raw_project_root() const { return project_root_; }
+    // Where the project's skills load from, also while the rest is withheld.
+    const std::string& project_skills_root() const;
+    // Root folder of one layer, empty when the layer is absent, locked or withheld.
+    const std::string& layer_root(Layer layer) const;
+
+    ProjectSource project_source() const { return project_source_; }
     // True when the project search found the user's own ~/.proteus.
     bool project_is_home() const { return project_is_home_; }
+    // Leaves the project folder out, except for its skills.
+    void withhold_project() { project_source_ = ProjectSource::Withheld; }
+    // Uses this copy of the project's files (path below .proteus -> content) instead of the disk.
+    void use_project_snapshot(const std::map<std::string, std::string>& files);
+    // Keeps the copy in step with a file that Proteus itself saved, or removed (no content).
+    void update_project_snapshot(const std::string& rel_path,
+                                 std::optional<std::string> content) const;
 
     OverlayLock lock_mode() const { return lock_mode_; }
     bool overlay_locked() const { return lock_mode_ != OverlayLock::None; }
@@ -148,6 +171,10 @@ public:
 
     // Reads a file strictly from the /zip/ layer (ignores user and project overrides).
     Result<std::string> read_zip_file(std::string_view rel_path) const;
+
+    // Reads one file, or lists the names in one folder (sorted), of a single layer.
+    Result<std::string> read_layer_file(Layer layer, std::string_view rel_path) const;
+    std::vector<std::string> list_layer_files(Layer layer, std::string_view rel_dir) const;
 
     // Resolves rel_path with precedence: Project -> User -> Zip.
     Result<OverlayFile> read_overlay_file(std::string_view rel_path) const;
@@ -176,9 +203,20 @@ private:
     std::string user_root_;
     std::string project_root_;
     std::string empty_root_;
-    bool project_is_home_ = false;
     OverlayLock lock_mode_ = OverlayLock::None;
     std::optional<ApparatusManifest> apparatus_;
+
+    struct Snapshot {
+        struct File {
+            std::string path;
+            std::string content;
+        };
+        std::mutex mu;
+        std::map<std::string, File> files;  // keyed by overlay_file_key(path)
+    };
+    ProjectSource project_source_ = ProjectSource::Disk;
+    bool project_is_home_ = false;
+    std::shared_ptr<Snapshot> snapshot_;
 
     void load_apparatus_from_zip();
 

@@ -327,6 +327,7 @@ OverlayFS OverlayFS::create_default(std::string_view cwd_override) {
     if (overlay_same_dir(project, user)) project.clear();
     OverlayFS overlay("/zip", std::move(user), std::move(project));
     overlay.project_is_home_ = overlay_same_dir(overlay.project_root_, find_home_config_dir());
+    if (!overlay.project_root_.empty() && !overlay.project_is_home_) overlay.withhold_project();
     return overlay;
 }
 
@@ -334,6 +335,7 @@ OverlayFS::OverlayFS(std::string zip_root, std::string user_root, std::string pr
     : zip_root_(std::move(zip_root)),
       user_root_(std::move(user_root)),
       project_root_(std::move(project_root)) {
+    if (project_root_.empty()) use_project_snapshot({});
     load_apparatus_from_zip();
 }
 
@@ -353,8 +355,91 @@ const std::string& OverlayFS::user_root() const {
 }
 
 const std::string& OverlayFS::project_root() const {
+    if (project_source_ == ProjectSource::Withheld) return empty_root_;
+    return project_skills_root();
+}
+
+const std::string& OverlayFS::project_skills_root() const {
     if (lock_mode_ != OverlayLock::None) return empty_root_;
     return project_root_;
+}
+
+const std::string& OverlayFS::layer_root(Layer layer) const {
+    switch (layer) {
+        case Layer::Zip:      return zip_root_;
+        case Layer::User:     return user_root();
+        case Layer::Project:  return project_root();
+        case Layer::Explicit: break;
+    }
+    return empty_root_;
+}
+
+// File names match the way the host's file system matches them.
+static std::string overlay_file_key(std::string_view path) {
+#ifdef __COSMOPOLITAN__
+    if (IsWindows() || IsXnu()) return to_lower(path);
+#endif
+    return std::string(path);
+}
+
+void OverlayFS::use_project_snapshot(const std::map<std::string, std::string>& files) {
+    project_source_ = ProjectSource::Snapshot;
+    snapshot_ = std::make_shared<Snapshot>();
+    for (const auto& [path, content] : files) {
+        snapshot_->files[overlay_file_key(path)] = {path, content};
+    }
+}
+
+void OverlayFS::update_project_snapshot(const std::string& rel_path,
+                                        std::optional<std::string> content) const {
+    if (project_source_ != ProjectSource::Snapshot) return;
+    std::lock_guard<std::mutex> lk(snapshot_->mu);
+    if (content) {
+        snapshot_->files[overlay_file_key(rel_path)] = {rel_path, std::move(*content)};
+    } else {
+        snapshot_->files.erase(overlay_file_key(rel_path));
+    }
+}
+
+Result<std::string> OverlayFS::read_layer_file(Layer layer, std::string_view rel_path) const {
+    if (layer == Layer::Project && project_source_ == ProjectSource::Snapshot) {
+        if (lock_mode_ == OverlayLock::None) {
+            std::lock_guard<std::mutex> lk(snapshot_->mu);
+            auto it = snapshot_->files.find(overlay_file_key(rel_path));
+            if (it != snapshot_->files.end()) return Result<std::string>::Ok(it->second.content);
+        }
+        return Result<std::string>::Err("Not in the project folder: " + std::string(rel_path));
+    }
+    const std::string& root = layer_root(layer);
+    if (root.empty()) {
+        return Result<std::string>::Err(std::string("No folder for layer ") + layer_name(layer));
+    }
+    return read_raw_file(join_path(root, rel_path));
+}
+
+std::vector<std::string> OverlayFS::list_layer_files(Layer layer, std::string_view rel_dir) const {
+    std::vector<std::string> names;
+    if (layer == Layer::Project && project_source_ == ProjectSource::Snapshot) {
+        if (lock_mode_ == OverlayLock::None) {
+            const std::string prefix = overlay_file_key(rel_dir) + "/";
+            std::lock_guard<std::mutex> lk(snapshot_->mu);
+            for (const auto& [key, file] : snapshot_->files) {
+                if (key.starts_with(prefix) && key.find('/', prefix.size()) == std::string::npos) {
+                    names.push_back(file.path.substr(prefix.size()));
+                }
+            }
+        }
+    } else if (const std::string& root = layer_root(layer); !root.empty()) {
+        if (DIR* dir = opendir(join_path(root, rel_dir).c_str())) {
+            while (struct dirent* ent = readdir(dir)) {
+                std::string name(ent->d_name);
+                if (name != "." && name != "..") names.push_back(std::move(name));
+            }
+            closedir(dir);
+        }
+    }
+    sort_strings(names);
+    return names;
 }
 
 Result<std::string> OverlayFS::read_zip_file(std::string_view rel_path) const {
@@ -390,25 +475,13 @@ Result<std::string> OverlayFS::read_raw_file(const std::string& path) {
 }
 
 Result<OverlayFile> OverlayFS::read_overlay_file(std::string_view rel_path) const {
-    struct Candidate {
-        const std::string* root;
-        Layer layer;
-    };
-    const Candidate candidates[] = {
-        {&project_root(), Layer::Project},
-        {&user_root(),    Layer::User},
-        {&zip_root_,      Layer::Zip},
-    };
-
-    for (const auto& c : candidates) {
-        if (c.root->empty()) continue;
-        std::string full = join_path(*c.root, rel_path);
-        auto res = read_raw_file(full);
+    for (Layer layer : {Layer::Project, Layer::User, Layer::Zip}) {
+        auto res = read_layer_file(layer, rel_path);
         if (res.ok()) {
             OverlayFile f;
             f.content = std::move(*res.value);
-            f.resolved_path = std::move(full);
-            f.layer = c.layer;
+            f.resolved_path = join_path(layer_root(layer), rel_path);
+            f.layer = layer;
             return Result<OverlayFile>::Ok(std::move(f));
         }
     }
@@ -479,7 +552,7 @@ std::vector<Skill> OverlayFS::list_skills() const {
     // Ascending precedence so Project > User > Zip.
     scan_skills_in_layer(zip_root_, Layer::Zip, merged);
     scan_skills_in_layer(user_root(), Layer::User, merged);
-    scan_skills_in_layer(project_root(), Layer::Project, merged);
+    scan_skills_in_layer(project_skills_root(), Layer::Project, merged);
 
     std::vector<Skill> result;
     result.reserve(merged.size());
@@ -654,15 +727,10 @@ Result<AppConfig> OverlayFS::load_config() const {
         cfg.providers["copilot"] = std::move(p);
     }
 
-    const std::string* roots[] = {&zip_root_, &user_root(), &project_root()};
-    for (size_t i = 0; i < 3; ++i) {
-        const std::string* root = roots[i];
-        if (root->empty()) continue;
-        auto raw = read_raw_file(join_path(*root, "config.json"));
-        if (raw.ok()) {
-            // Only expand ${ENV_VAR} placeholders from the trusted /zip/ Apparatus layer
-            // so untrusted project configs (./.proteus/config.json) cannot exfiltrate env vars.
-            merge_config_json(*raw.value, cfg, /*expand_env=*/(i == 0));
+    for (Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
+        if (auto raw = read_layer_file(layer, "config.json"); raw.ok()) {
+            // Only the packed /zip/ layer may name environment variables inside its values.
+            merge_config_json(*raw.value, cfg, /*expand_env=*/layer == Layer::Zip);
         }
     }
     return Result<AppConfig>::Ok(std::move(cfg));

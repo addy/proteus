@@ -76,9 +76,11 @@ static bool defines_mcp_server(const McpServerConfig& cfg) {
 // for servers that out already has.
 static void merge_mcp_json(const std::string& raw,
                            std::map<std::string, McpServerConfig>& out,
+                           bool expand_env = true,
                            bool only_switches = false) {
     yyjson_doc* doc = yyjson_read(raw.c_str(), raw.size(), 0);
     if (!doc) return;
+    auto value = [&](const std::string& s) { return expand_env ? expand_env_vars(s) : s; };
     yyjson_val* root = yyjson_doc_get_root(doc);
     yyjson_val* servers = yyjson_obj_get(root, "mcpServers");
     if (!yyjson_is_obj(servers)) servers = yyjson_obj_get(root, "servers");
@@ -111,11 +113,11 @@ static void merge_mcp_json(const std::string& raw,
 
         if (std::string url = j_str(val, "url"); !url.empty()) {
             cfg.transport = McpTransportKind::StreamableHttp;
-            cfg.url = expand_env_vars(url);
+            cfg.url = value(url);
         }
         if (std::string cmd = j_str(val, "command"); !cmd.empty()) {
             cfg.transport = McpTransportKind::Stdio;
-            cfg.command = expand_env_vars(cmd);
+            cfg.command = value(cmd);
         }
 
         if (yyjson_val* args = yyjson_obj_get(val, "args"); yyjson_is_arr(args)) {
@@ -123,7 +125,7 @@ static void merge_mcp_json(const std::string& raw,
             size_t ai = 0, am = 0;
             yyjson_val* av = nullptr;
             yyjson_arr_foreach(args, ai, am, av) {
-                if (yyjson_is_str(av)) cfg.args.push_back(expand_env_vars(yyjson_get_str(av)));
+                if (yyjson_is_str(av)) cfg.args.push_back(value(yyjson_get_str(av)));
             }
         }
         if (yyjson_val* env = yyjson_obj_get(val, "env"); yyjson_is_obj(env)) {
@@ -132,7 +134,7 @@ static void merge_mcp_json(const std::string& raw,
             yyjson_val* ev = nullptr;
             yyjson_obj_foreach(env, ei, em, ek, ev) {
                 if (yyjson_is_str(ek) && yyjson_is_str(ev)) {
-                    cfg.env[yyjson_get_str(ek)] = expand_env_vars(yyjson_get_str(ev));
+                    cfg.env[yyjson_get_str(ek)] = value(yyjson_get_str(ev));
                 }
             }
         }
@@ -143,7 +145,7 @@ static void merge_mcp_json(const std::string& raw,
                 yyjson_val* hv = nullptr;
                 yyjson_obj_foreach(hdrs, hi, hm, hk, hv) {
                     if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
-                        cfg.headers[yyjson_get_str(hk)] = expand_env_vars(yyjson_get_str(hv));
+                        cfg.headers[yyjson_get_str(hk)] = value(yyjson_get_str(hv));
                     }
                 }
             }
@@ -152,16 +154,16 @@ static void merge_mcp_json(const std::string& raw,
         merge_headers("http_headers");
         if (yyjson_val* oa = yyjson_obj_get(val, "oauth"); yyjson_is_obj(oa)) {
             if (std::string cid = j_str(oa, "client_id"); !cid.empty())
-                cfg.oauth.client_id = expand_env_vars(cid);
+                cfg.oauth.client_id = value(cid);
             if (std::string cs = j_str(oa, "client_secret"); !cs.empty())
-                cfg.oauth.client_secret = expand_env_vars(cs);
+                cfg.oauth.client_secret = value(cs);
             if (std::string sc = j_str(oa, "scope"); !sc.empty()) cfg.oauth.scope = sc;
             if (int64_t cp = j_i64(oa, "callback_port", 0); cp > 0)
                 cfg.oauth.callback_port = static_cast<int>(cp);
             if (std::string ch = j_str(oa, "callback_host"); !ch.empty())
                 cfg.oauth.callback_host = ch;
             if (std::string ru = j_str(oa, "redirect_uri"); !ru.empty())
-                cfg.oauth.redirect_uri = expand_env_vars(ru);
+                cfg.oauth.redirect_uri = value(ru);
             if (j_bool(oa, "insecure_skip_verify", false)) cfg.oauth.insecure_skip_verify = true;
         }
         // Propagate configured server HTTP headers (e.g. X-Grafana-URL) into OAuth discovery.
@@ -170,19 +172,13 @@ static void merge_mcp_json(const std::string& raw,
     yyjson_doc_free(doc);
 }
 
-static std::map<std::string, McpServerConfig> parse_mcp_servers(const std::string& json) {
-    std::map<std::string, McpServerConfig> out;
-    merge_mcp_json(json, out);
-    return out;
-}
-
 // Adds a project's servers. One with the name of a server of the user's replaces it as a whole.
 static void add_project_servers(const std::string& json,
                                 const std::string& explicit_json,
                                 std::map<std::string, McpServerConfig>& out) {
-    const auto named = parse_mcp_servers(explicit_json);
-    merge_mcp_json(json, out, /*only_switches=*/true);
-    for (auto& [name, entry] : parse_mcp_servers(json)) {
+    const auto named = parse_mcp_servers(explicit_json, true);
+    merge_mcp_json(json, out, true, /*only_switches=*/true);
+    for (auto& [name, entry] : parse_mcp_servers(json, true)) {
         // The user's own server stays when the file on the command line is about it.
         auto n = named.find(name);
         const bool kept = n != named.end() && (out.count(name) || defines_mcp_server(n->second));
@@ -228,6 +224,30 @@ static std::string build_jsonrpc_error(const std::string& id_json,
 
 }  // namespace
 
+std::map<std::string, McpServerConfig> parse_mcp_servers(const std::string& json, bool expand_env) {
+    std::map<std::string, McpServerConfig> out;
+    merge_mcp_json(json, out, expand_env);
+    return out;
+}
+
+std::set<std::string> mcp_server_variables(const McpServerConfig& unexpanded) {
+    const McpServerConfig& s = unexpanded;
+    std::vector<std::string> texts = {s.url, s.command, s.oauth.client_id, s.oauth.client_secret,
+                                      s.oauth.redirect_uri};
+    texts.insert(texts.end(), s.args.begin(), s.args.end());
+    for (const auto& [_, v] : s.env) texts.push_back(v);
+    for (const auto& [_, v] : s.headers) texts.push_back(v);
+    std::set<std::string> names;
+    for (const auto& text : texts) {
+        for (size_t p = text.find("${"); p != std::string::npos; p = text.find("${", p + 2)) {
+            const size_t end = text.find('}', p);
+            if (end == std::string::npos) break;
+            names.insert(text.substr(p + 2, end - p - 2));
+        }
+    }
+    return names;
+}
+
 Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const OverlayFS& overlay,
     const std::string& explicit_mcp_json,
@@ -240,12 +260,10 @@ Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
         explicit_json = std::move(*raw.value);
     }
     if (!strict_explicit) {
-        const std::string* roots[] = {&overlay.zip_root(), &overlay.user_root(), &overlay.project_root()};
-        for (const std::string* r : roots) {
-            if (r->empty()) continue;
-            auto raw = OverlayFS::read_raw_file(join_path(*r, "mcp.json"));
+        for (Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
+            auto raw = overlay.read_layer_file(layer, "mcp.json");
             if (!raw.ok()) continue;
-            if (r == &overlay.project_root() && !overlay.project_is_home()) {
+            if (layer == Layer::Project && !overlay.project_is_home()) {
                 add_project_servers(*raw.value, explicit_json, out);
             } else {
                 merge_mcp_json(*raw.value, out);

@@ -242,6 +242,22 @@ def prompt_with_a_tool_call(box):
 
 
 @check
+def project_folder_needs_trust(box):
+    """A project's .proteus folder is used once the user has trusted it, and not before."""
+    # The default limit of 10 seconds is too short on GitHub's Windows machines: PowerShell starts slowly there.
+    hook = {"command": f"echo ran > '{box.path('ran.txt')}'", "timeoutMs": TIMEOUT * 1000}
+    box.write(".proteus/hooks.json", json.dumps({"hooks": {"SessionStart": [hook]}}).encode())
+    prompt = ("--print", "hi", *start_mock_model())
+    code, output = box.run(*prompt)
+    assert code == 0 and "--trust-project" in output, (code, output)
+    assert not os.path.exists(box.path("ran.txt")), "the hook ran before the answer"
+    code, output = box.run("trust")
+    assert code == 0 and "ran.txt" in output, (code, output)  # it lists what the folder runs
+    code, output = box.run(*prompt)
+    assert code == 0 and os.path.exists(box.path("ran.txt")), (code, output)
+
+
+@check
 def terminal_interface(box):
     """The terminal interface sends a prompt, shows the answer and ends on Ctrl+C."""
     if SYSTEM == "windows":
