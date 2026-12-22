@@ -91,7 +91,7 @@ Your last choice ends when you change the default provider, model or effort in `
 
 If a provider needs a key and there is none, Proteus sends it nothing. The welcome screen shows the steps to a key, with the commands for your system and shell, and your prompt stays in the composer. Without the TUI, the steps are on stderr, and Proteus exits with `1`. If nobody has named a provider, all ways are there: `proteus auth copilot`, and the pages where Anthropic, Google and OpenAI make keys. Otherwise the steps are for the provider that you have named, and the ones that have a key come first, because switching is quicker.
 
-If you add the key to `config.json` or log in to Copilot from another terminal while Proteus runs, the next prompt uses it. A new environment variable needs a new start.
+If you add the key of the session's provider to `config.json` while Proteus runs, the next prompt uses it. So does a login to Copilot from another terminal, if Copilot is the session's provider. If another provider has a key now, the steps name it, for example with `/provider copilot`. A new environment variable needs a new start.
 
 Only the provider itself can tell if a key is missing at an address of your own (`base_url` or `--base-url`), and for Amazon Bedrock your AWS credentials can be in many places. So Proteus asks for nothing there.
 
@@ -334,7 +334,7 @@ Or check in a declarative `apparatus-spec.json` and run `proteus pack --manifest
 | `--lock-mode` | Prevent downgrading approval mode below locked policy |
 | `--lock-overlay <none\|project\|all>` | Ignore `./.proteus/` (`project`) or both `./.proteus/` and `~/.proteus/` (`all`) |
 | `--default-mode <ask\|auto\|yolo>` | Set default runtime approval mode |
-| `--default-print` | Default to headless `--print` mode. All words that belong to no option are the prompt, also without quotes. If there are none, stdin is the prompt |
+| `--default-print` | Default to headless `--print` mode. All words that belong to no option are the prompt, also without quotes, unless the first one is a subcommand such as `models`. If there are none, stdin is the prompt |
 | `--disable-tool <name>` | Disable a tool in locked Apparatus policy (repeatable) |
 | `--allow-secrets-unsafe` | Bypass the default literal-secret preflight check on packed JSON |
 | `--verify <file.com>` | Inspect Apparatus manifest, policy lock, CA bundle, and SHA-256 entry digests (alias: `--verify-pack`) |
