@@ -76,6 +76,7 @@ proteus/
 │   │   ├── program.cpp/hpp     # Finds and starts every other program: shells, MCP servers, hooks, git
 │   │   ├── version.hpp         # The version, for --version, servers and packed programs
 │   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes
+│   │   ├── win_files.cpp/hpp   # Windows: listing folders and asking for size and time without opening files
 │   │   ├── zip_file_close.cpp  # Corrects how Cosmopolitan closes files while another thread opens one in /zip
 │   │   ├── sched_yield.cpp     # Corrects how Cosmopolitan's threads wait on Intel Macs
 │   │   └── result.hpp          # Result<T> / Status (no exceptions), and all error codes
@@ -138,6 +139,7 @@ proteus/
     ├── mcp.cpp                 # MCP over stdio & HTTP, OAuth, serve-mcp
     ├── bg.cpp                  # Background tasks & watchers
     ├── programs.cpp            # Finding & starting other programs
+    ├── shell-and-watchers.cpp  # Watchers, and what a shell command does while & after it runs
     ├── js.cpp                  # Type stripper, Code Mode, SQL views, promoted tools, verify.ts
     ├── tui.cpp                 # Drawing, input, Markdown, images
     ├── trust.cpp               # A project's .proteus folder, & what stays the user's own

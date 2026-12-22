@@ -1,6 +1,7 @@
 #include "core/win_process.hpp"
 
 #include "core/utf8.hpp"
+#include "core/win_files.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -45,7 +46,6 @@ extern "C" [[noreturn]] void __wrap_TerminateThisProcess(uint32_t wait_status) {
 }
 
 // The same for the function that starts a process. See windows_spawn() in the header.
-extern "C" int __mkntpath2(const char* path, char16_t* out, int flags);
 extern "C" int __real_ntspawn(NtSpawnArgs* args);
 extern "C" int __wrap_ntspawn(NtSpawnArgs* args);
 
@@ -68,14 +68,6 @@ namespace {
 
 thread_local WindowsStart* g_win_start = nullptr;  // what windows_spawn() is starting right now
 
-// The Windows form of a path, as Cosmopolitan's own file functions use it.
-std::u16string win_native_path(const std::string& path) {
-    std::u16string out(PATH_MAX, u'\0');
-    const int n = __mkntpath2(path.c_str(), out.data(), -1);
-    out.resize(n > 0 ? static_cast<size_t>(n) : 0);
-    return out;
-}
-
 void* win_kernel_function(const char* name) {
     return GetProcAddress(GetModuleHandle("KERNEL32.DLL"), name);
 }
@@ -89,8 +81,8 @@ std::string win_error_text(uint32_t code) {
 }
 
 int win_create_process(WindowsStart& start, NtSpawnArgs* args) {
-    const std::u16string program = win_native_path(start.program);
-    const std::u16string folder = start.folder.empty() ? u"" : win_native_path(start.folder);
+    const std::u16string program = windows_native_path(start.program);
+    const std::u16string folder = start.folder.empty() ? u"" : windows_native_path(start.folder);
     std::u16string command = utf8_to_utf16(start.command_line);
 
     // Cosmopolitan's own variables tell a program built with it about its descriptors.
@@ -298,7 +290,7 @@ void windows_release_job(int64_t job) {
 }
 
 ProgramFile windows_look_at_program(const std::string& file) {
-    const std::u16string path = win_native_path(file);
+    const std::u16string path = windows_native_path(file);
     const uint32_t attributes = path.empty() ? -1u : GetFileAttributes(path.c_str());
     if (attributes == -1u) return ProgramFile::Missing;
     if (attributes & kNtFileAttributeDirectory) return ProgramFile::CantStart;
