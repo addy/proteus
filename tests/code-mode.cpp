@@ -525,7 +525,7 @@ TEST(a_script_can_still_compile_code) {
     }
 }
 
-TEST(a_plugin_that_needs_too_much_memory_is_stopped) {
+TEST(plugins_that_need_too_much_memory_are_stopped) {
     proteus::HookEngine hooks;
     const auto loaded = hooks.load_js_plugin_source("greedy", R"js(
         export default function (agent) {
@@ -538,8 +538,8 @@ TEST(a_plugin_that_needs_too_much_memory_is_stopped) {
         })js", "greedy.js", proteus::Layer::Project);
     EXPECT_TRUE(loaded.ok());
     for (const char* tool : {"collect", "write"}) {
-        const auto refused = hooks.execute_plugin_tool(tool, *tool == 'c' ? R"({"count":3000000})" : R"({"count":500000000})");
-        CHECK_CASE(refused.is_error && refused.output == std::string("Plugin tool error: ") + kTooMuchMemory, refused.output);
+        const auto refused = hooks.execute_plugin_tool(tool, *tool == 'c' ? R"({"count":6000000})" : R"({"count":1000000000})");
+        CHECK_CASE(refused.is_error && refused.output == "Plugin tool error: The plugins need more than 256 MiB of memory", refused.output);
         const auto wrong = hooks.execute_plugin_tool("write", R"({"count":-1})");
         CHECK_CASE(wrong.is_error && has(wrong.output, "RangeError"), "another error: " + wrong.output);
         const auto fine = hooks.execute_plugin_tool(tool, R"({"count":1000})");

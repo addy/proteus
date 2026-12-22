@@ -207,7 +207,7 @@ Plugins can:
 
 A plugin may compute for 10 seconds when an event fires, and for 30 seconds in a tool or a command. The time in which it waits for an MCP server [doesn't count](#how-long-a-call-may-take). **Esc** ends a plugin at once. A call, prompt or subagent that its hook was asked about doesn't go ahead then. Only `PostToolUse` plugins have 2 more seconds, because they may want to change the output of the call. If that isn't enough, the output is left out, and the model reads that instead.
 
-All plugins together can use 64 MiB of memory. A call that needs more ends with an error that says so.
+All plugins together can use 256 MiB of memory. A call that needs more ends with an error that says so.
 
 ### 2. External JSON Hooks (`hooks.json`)
 

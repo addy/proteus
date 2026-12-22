@@ -15,6 +15,7 @@ constexpr size_t kLargeJsBlock = 64 * 1024;
 
 struct JsMemory {
     size_t max_bytes = 0;
+    const char* who_needs = "";
     size_t used = 0;
     JSRuntime* rt = nullptr;
     int compilers = 0;             // while there are some, nothing is refused
@@ -88,9 +89,9 @@ JSValue js_script_can_compile(JSContext* ctx, JSValueConst /*this_val*/, int /*a
 
 }  // namespace
 
-JSRuntime* new_js_runtime(size_t max_bytes) {
+JSRuntime* new_js_runtime(size_t max_bytes, const char* who_needs) {
     const JSMallocFunctions functions = {js_memory_calloc, js_memory_malloc, js_memory_free, js_memory_realloc, js_memory_size};
-    auto* memory = new JsMemory{max_bytes};
+    auto* memory = new JsMemory{max_bytes, who_needs};
     JSRuntime* rt = JS_NewRuntime2(&functions, memory);
     if (rt) JS_SetRuntimeOpaque(rt, memory);
     return rt;
@@ -125,7 +126,7 @@ std::string explain_memory_error(JSRuntime* rt, const std::string& error) {
     JsMemory& memory = js_memory_of(rt);
     if (!std::exchange(memory.stopped_script, false) && !error.starts_with("InternalError: out of memory")) return error;
     const size_t stack = error.find('\n');
-    return "The script needs more than " + std::to_string(memory.max_bytes >> 20) + " MiB of memory" +
+    return std::string(memory.who_needs) + " more than " + std::to_string(memory.max_bytes >> 20) + " MiB of memory" +
            (stack == std::string::npos ? "" : error.substr(stack));
 }
 
