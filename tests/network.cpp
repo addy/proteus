@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -159,8 +160,9 @@ struct Asked {
     size_t requests = 0;
 };
 
-// Sends one prompt.
-Asked ask_at(ApiKind kind, const std::string& base_url, const proteus::RetryLimits& limits = short_pauses()) {
+// Sends one prompt. `in_pause` runs when a pause before another try begins.
+Asked ask_at(ApiKind kind, const std::string& base_url, const proteus::RetryLimits& limits = short_pauses(),
+             const std::function<void()>& in_pause = {}) {
     proteus::CompletionRequest request;
     request.provider = kind;
     request.base_url = base_url;
@@ -171,7 +173,10 @@ Asked ask_at(ApiKind kind, const std::string& base_url, const proteus::RetryLimi
     prompt.text = "hi";
     request.messages.push_back(prompt);
     Asked asked;
-    request.on_pause = [&asked](const proteus::RetryPause& pause) { asked.pauses.push_back(pause); };
+    request.on_pause = [&](const proteus::RetryPause& pause) {
+        asked.pauses.push_back(pause);
+        if (pause.ms > 0 && in_pause) in_pause();
+    };
     proteus::HttpClient http;
     http.set_ca_bundle_pem(read_file_str("/zip/certs/cacert.pem"));
     asked.status = proteus::stream_completion(http, request, [&asked](const proteus::StreamEvent& ev) {
@@ -588,8 +593,8 @@ struct FakeLookup {
 };
 
 // Makes sure that nobody answers at an address of this computer. While the queue of a listening socket is full,
-// Linux and macOS ignore new connections to it. Windows takes two seconds to refuse one where nobody listens. On
-// macOS, 127.0.0.1 is the only address of its kind, and nobody answers at the others anyway.
+// Linux and macOS ignore new connections to it. Windows refuses them, like any port where nobody listens. On macOS,
+// 127.0.0.1 is the only address of its kind, and nobody answers at the others anyway.
 class SilentAddress {
 public:
     explicit SilentAddress(const std::string& address, int port = 0) {  // 0 for any free port
@@ -637,8 +642,8 @@ struct sockaddr_in here(int port) {  // on this computer
     return at;
 }
 
-// A port of this computer where nobody listens. One end of a connection holds it, so that no other program gets it.
-// A socket that is only bound isn't enough: macOS ignores connections to it instead of refusing them.
+// A port of this computer where nobody listens before open(). One end of a connection holds it, so that no other
+// program gets it. A socket that is only bound isn't enough: macOS ignores connections to it instead of refusing them.
 class ClosedPort {
 public:
     ClosedPort() : holder_(bound(0)) {
@@ -652,22 +657,33 @@ public:
                    std::string("no closed port: ") + std::strerror(errno));
         number_ = ntohs(at.sin_port);
     }
-    ~ClosedPort() {
-        close(holder_);
-        close(listener_);
-    }
+    ~ClosedPort() { release(); }
     ClosedPort(const ClosedPort&) = delete;
     ClosedPort& operator=(const ClosedPort&) = delete;
 
     int number() const { return number_; }
+    int open() {  // starts to listen, and returns the socket
+        release();
+        const int server = bound(number_);
+        CHECK_CASE(listen(server, 8) == 0, std::string("listen: ") + std::strerror(errno));
+        return server;
+    }
 
 private:
     static int bound(int port) {
         const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        const int on = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));  // the port may still have a connection that ends
         const struct sockaddr_in at = here(port);
         CHECK_CASE(bind(fd, reinterpret_cast<const struct sockaddr*>(&at), sizeof(at)) == 0,
                    "port " + std::to_string(port) + ": " + std::strerror(errno));
         return fd;
+    }
+    void release() {
+        for (int* fd : {&listener_, &holder_}) {
+            if (*fd >= 0) close(*fd);
+            *fd = -1;
+        }
     }
 
     int holder_ = -1;
@@ -733,6 +749,41 @@ TEST(a_server_that_cannot_be_reached_is_given_up) {
     const Answer answer = send_request(request);
     CHECK_CASE(answer.text == "TLS handshake failed: no answer within 500 ms", answer.text);
     close(listener);
+}
+
+TEST(a_server_on_this_computer_that_is_not_running) {
+    ClosedPort closed;
+    const std::string port = std::to_string(closed.number());
+    for (const std::string host : {"127.0.0.1", "localhost"}) {
+        const std::string message = "No server is running at " + host + ":" + port + " (connection refused). Start it, or check the address";
+        // One more try, in case it is just starting
+        const Asked asked = ask_at(ApiKind::OpenAIChat, "http://" + host + ":" + port);
+        const std::string told = asked.status.ok() ? "ok" : asked.status.error->message;
+        CHECK_CASE(told == message && asked.pauses.size() == 2 && asked.pauses[0].reason == message + ".",
+                   told + ", " + std::to_string(asked.pauses.size()) + " reports");
+        // Windows would take two seconds for that.
+        HttpRequest request;
+        request.url = "http://" + host + ":" + port + "/";
+        const Answer answer = send_request(request);
+        CHECK_CASE(!IsWindows() || answer.took_ms < 1900, answer.text + " after " + std::to_string(answer.took_ms) + " ms");
+    }
+    std::thread late;
+    const Asked asked = ask_at(ApiKind::OpenAIChat, "http://127.0.0.1:" + port, short_pauses(), [&] {
+        if (late.joinable()) return;
+        late = std::thread([server = closed.open()] {
+            struct pollfd waiting {server, POLLIN, 0};
+            if (poll(&waiting, 1, 20000) > 0) {
+                const int client = accept_client(server);
+                (void)recv_http_request(client);
+                const std::string reply = chat_text("ok");
+                (void)send(client, reply.data(), reply.size(), 0);
+                close(client);
+            }
+            close(server);
+        });
+    });
+    CHECK_CASE(asked.text == "ok" && asked.pauses.size() == 2, "a server that is just starting: " + (asked.status.ok() ? asked.text : asked.status.error->message));
+    if (late.joinable()) late.join();
 }
 
 TEST(a_name_lookup_can_be_cancelled) {
@@ -1164,7 +1215,7 @@ TEST(a_proxy_that_refuses_is_explained) {
         HttpRequest request;
         request.url = "https://model.test/";
         const Answer answer = send_request(request);
-        CHECK_CASE(answer.text.starts_with("The proxy " + address + " (HTTPS_PROXY) can't be reached: TCP connect failed to " + address), answer.text);
+        CHECK_CASE(answer.text.starts_with("The proxy " + address + " (HTTPS_PROXY) can't be reached: No server is running at " + address), answer.text);
     }
     // One that shows a certificate of its own
     {

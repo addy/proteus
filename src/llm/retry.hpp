@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/result.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -28,6 +30,7 @@ struct RetryPause {
 struct RequestFailure {
     enum class Kind {
         Lasting,    // it would fail again, also because there is no credit or quota left
+        NotRunning, // a server on this computer doesn't run
         Lost,       // no connection, or it ended too early
         Error,      // the provider had an error
         Busy,       // the provider has too much to do
@@ -37,6 +40,9 @@ struct RequestFailure {
     int64_t wait_ms = 0;  // how long the provider asks to wait; 0 if it doesn't say
     std::string detail;   // "HTTP 529: Overloaded"
 };
+
+// Reads an error of the HTTP client, when there was no answer.
+RequestFailure read_connection_failure(const Error& error);
 
 // Reads an answer with an error status. Header names are in lower case. `now` is the time in seconds, for a
 // `retry-after` that is a date.

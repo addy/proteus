@@ -2285,8 +2285,7 @@ Status stream_completion(const HttpClient& http,
             return Status::Err(std::move(msg), kErrConnectionLost);
         }
         if (!meta_res.ok() && status_code == 0) {
-            const auto kind = meta_res.error->code == kErrLasting ? RequestFailure::Kind::Lasting : RequestFailure::Kind::Lost;
-            if (again({kind, 0, meta_res.error->message})) continue;
+            if (again(read_connection_failure(*meta_res.error))) continue;
             return Status::Err(meta_res.error->message, meta_res.error->code);
         }
         if (status_code < 200 || status_code >= 300) {

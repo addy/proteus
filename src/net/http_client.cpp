@@ -33,6 +33,13 @@
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
+#include <libc/nt/enum/sio.h>
+#include <libc/nt/winsock.h>
+// The next header describes Cosmopolitan's table of open files. It is C, and C++ has no _Atomic().
+#define _Atomic(type) type
+#include <libc/intrin/fds.h>
+#undef _Atomic
+extern "C" struct Fds g_fds;
 #endif
 
 extern "C" int mbedtls_hardware_poll(void* /*data*/,
@@ -761,6 +768,30 @@ struct NetLookup {
     }
 };
 
+static bool net_is_this_computer(const NetAddress& a) {
+    if (a.data.ss_family == AF_INET) {
+        return ntohl(reinterpret_cast<const struct sockaddr_in&>(a.data).sin_addr.s_addr) >> 24 == 127;
+    }
+    return a.data.ss_family == AF_INET6 &&
+           std::memcmp(&reinterpret_cast<const struct sockaddr_in6&>(a.data).sin6_addr, &in6addr_loopback, sizeof(in6addr_loopback)) == 0;
+}
+
+// If nobody listens at an address, Windows tries it three times, which takes two seconds. On this computer that is
+// of no use, so this turns it off for a socket. Versions before Windows 10 1709 don't know the setting.
+static void net_refuse_at_once([[maybe_unused]] int fd) {
+#ifdef __COSMOPOLITAN__
+    if (!IsWindows()) return;
+    const struct {
+        uint16_t rtt = 0xFFFF;           // TCP_INITIAL_RTO_UNSPECIFIED_RTT
+        uint8_t retransmissions = 0xFE;  // TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS
+    } setting;
+    char none = 0;
+    uint32_t size = 0;
+    (void)WSAIoctl(static_cast<uint64_t>(g_fds.p[fd].handle), kNtSioTcpInitialRto, &setting, sizeof(setting), &none, 0,
+                   &size, nullptr, nullptr);
+#endif
+}
+
 // Connects to the first address of the host that answers. `timeout_ms` is for the name lookup and all addresses
 // together.
 static Result<int> connect_tcp(const std::string& host,
@@ -793,9 +824,10 @@ static Result<int> connect_tcp(const std::string& host,
         addresses = net_alternate(lookup->addresses);
     }
 
-    // An address that doesn't answer soon gets company from the next one, and the first to answer wins. For localhost
-    // that is sooner still: Windows needs 2 seconds to say that nobody listens on this computer.
-    const int64_t head_start_ms = loopback.empty() ? 250 : 100;
+    // An address that doesn't answer soon gets company from the next one, and the first to answer wins. On this
+    // computer that is sooner still, for versions of Windows that take their time to refuse.
+    const bool local = std::all_of(addresses.begin(), addresses.end(), net_is_this_computer);
+    const int64_t head_start_ms = local ? 100 : 250;
     struct Attempt {
         int fd;
         int flags;
@@ -804,6 +836,12 @@ static Result<int> connect_tcp(const std::string& host,
     size_t next = 0;
     int64_t next_at = 0;
     int last_err = 0;
+    bool refused = false;
+    auto failed = [&](int fd, int error) {
+        last_err = error;
+        refused = refused || error == ECONNREFUSED;
+        close(fd);
+    };
     bool timed_out = false;
     int connected = -1;
     while (connected < 0 && !is_cancelled()) {
@@ -822,12 +860,12 @@ static Result<int> connect_tcp(const std::string& host,
             (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             const int flags = fcntl(fd, F_GETFL, 0);
             (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            if (local) net_refuse_at_once(fd);
             if (connect(fd, reinterpret_cast<const struct sockaddr*>(&a.data), a.size) == 0 || errno == EINPROGRESS ||
                 errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
                 attempts.push_back({fd, flags});
             } else {
-                last_err = errno;
-                close(fd);
+                failed(fd, errno);
             }
             continue;
         }
@@ -851,8 +889,7 @@ static Result<int> connect_tcp(const std::string& host,
                 connected = attempts[i].fd;
                 (void)fcntl(connected, F_SETFL, attempts[i].flags);
             } else {
-                last_err = error;
-                close(attempts[i].fd);
+                failed(attempts[i].fd, error);
             }
         }
         attempts = std::move(still_waiting);
@@ -862,6 +899,10 @@ static Result<int> connect_tcp(const std::string& host,
     if (cancelled) {
         if (connected >= 0) close(connected);
         return Result<int>::Err("Cancelled by user", -2);
+    }
+    if (connected < 0 && local && refused && !timed_out) {
+        return Result<int>::Err("No server is running at " + host + ":" + std::to_string(port) +
+                                " (connection refused). Start it, or check the address", kErrNotRunning);
     }
     if (connected < 0) {
         return Result<int>::Err("TCP connect failed to " + host + ":" + std::to_string(port) + " (" +
