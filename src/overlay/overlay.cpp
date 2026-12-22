@@ -574,9 +574,10 @@ static std::string overlay_expand_env_vars(std::string_view in) {
     return out;
 }
 
-static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool expand_env) {
+// Returns false if this isn't valid JSON.
+static bool merge_config_json(const std::string& json_str, AppConfig& cfg, bool expand_env) {
     yyjson_doc* doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
-    if (!doc) return;
+    if (!doc) return false;
 
     yyjson_val* root = yyjson_doc_get_root(doc);
     if (yyjson_is_obj(root)) {
@@ -679,6 +680,7 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
         }
     }
     yyjson_doc_free(doc);
+    return true;
 }
 
 // `settings` with everything that `changes` has.
@@ -796,13 +798,14 @@ Result<AppConfig> OverlayFS::load_config() const {
     return Result<AppConfig>::Ok(std::move(cfg));
 }
 
-AppConfig OverlayFS::written_config(const std::vector<Layer>& layers) const {
+Result<AppConfig> OverlayFS::written_config(const std::vector<Layer>& layers) const {
     AppConfig cfg;
     cfg.default_provider.clear();
     for (const Layer layer : layers) {
-        if (auto raw = read_layer_file(layer, "config.json"); raw.ok()) merge_config_json(*raw.value, cfg, false);
+        const auto raw = read_layer_file(layer, "config.json");
+        if (raw.ok() && !merge_config_json(*raw.value, cfg, false)) return Result<AppConfig>::Err("config.json isn't valid JSON");
     }
-    return cfg;
+    return Result<AppConfig>::Ok(std::move(cfg));
 }
 
 std::string OverlayFS::packed_defaults() const {
