@@ -323,14 +323,15 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
         });
     }
     if (ctx_.agent && ctx_.store) {
-        const std::string folder = path_key(real_path(ctx_.agent->config().workspace_dir).path);
-        composer_.keep_history_in({[this, folder] {
-                                       auto prompts = ctx_.store->load_prompts(folder);
+        prompt_folder_ = path_key(real_path(ctx_.agent->config().workspace_dir).path);
+        composer_.keep_history_in({[this] {
+                                       auto prompts = ctx_.store->load_prompts(prompt_folder_);
                                        return prompts.ok() ? std::move(*prompts.value) : std::vector<std::string>{};
                                    },
-                                   [this, folder](const std::string& text) {
+                                   [this](const std::string& text) {
                                        if (text == "/exit" || text == "/quit") return;  // Up is for what comes back
-                                       (void)ctx_.store->add_prompt(ctx_.agent->session_id(), folder, text);
+                                       unsaved_prompts_.push_back({ctx_.agent->session_id(), text});
+                                       save_prompts(100);
                                    }});
     }
     sync_from_session();
@@ -356,6 +357,16 @@ TuiApp::~TuiApp() {
     join_models_worker();
     join_mcp_auth_worker();
     if (prewarm_worker_.joinable()) prewarm_worker_.join();
+    save_prompts(kStoreWaitMs);
+}
+
+// The user is writing, so this doesn't wait long for a database that another program has locked. What is left then is
+// saved with the next prompt, or at the end.
+void TuiApp::save_prompts(int wait_ms) {
+    for (; !unsaved_prompts_.empty(); unsaved_prompts_.pop_front()) {
+        const UnsavedPrompt& next = unsaved_prompts_.front();
+        if (!ctx_.store->add_prompt(next.session_id, prompt_folder_, next.text, wait_ms).ok()) return;
+    }
 }
 
 // The row below a command that the user ran. It is open, because they want to read the output.

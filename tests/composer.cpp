@@ -21,7 +21,9 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1125,6 +1127,42 @@ TEST(prompts_survive_a_restart) {
     EXPECT_TRUE(all.size() == 7 && all[0] == "from two" && all[1] == "from one" && all[2] == "after the restart");
 }
 
+// The keys don't wait long for a database that another program has locked. What they wrote is saved later.
+TEST(a_locked_database_stops_no_key) {
+    if (skip_on_windows("one process can't lock a database for itself there")) return;
+    AgentRig rig("proteus_locked_prompts", "http://127.0.0.1:9");
+    auto agent = rig.agent();
+    int64_t longest = 0;
+    const auto clear = [&](Keyboard& kb, const std::string& text) {
+        kb.type(text);
+        const int64_t start = proteus::unix_now_ms();
+        (void)kb.ctrl('c');
+        longest = std::max(longest, proteus::unix_now_ms() - start);
+    };
+    sqlite3* other = nullptr;
+    EXPECT_EQ(sqlite3_open((rig.ws + "/state.db").c_str(), &other), SQLITE_OK);
+    {
+        Keyboard kb(saving_context_of(rig, *agent));
+        clear(kb, "one");
+        EXPECT_EQ(sqlite3_exec(other, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+        clear(kb, "two");
+        // A turn that saves something waits longer, and nobody else can use the database meanwhile.
+        std::thread turn([&] { (void)rig.store.kv_set(agent->session_id(), "key", "value"); });
+        usleep(200000);
+        clear(kb, "three");
+        EXPECT_EQ(sqlite3_exec(other, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
+        turn.join();
+        CHECK_CASE(longest < 2000, std::to_string(longest) + " ms");
+        clear(kb, "four");
+        EXPECT_EQ(sqlite3_exec(other, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+        clear(kb, "five");
+        EXPECT_EQ(sqlite3_exec(other, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+    sqlite3_close(other);
+    Keyboard kb(saving_context_of(rig, *agent));
+    EXPECT_TRUE((earlier_prompts(kb) == std::vector<std::string>{"five", "four", "three", "two", "one"}));
+}
+
 TEST(long_prompts_are_stored_once) {
     const auto log = [](const std::string& name) {
         std::string text = name + ":";
@@ -1214,6 +1252,23 @@ TEST(prompts_go_with_their_session) {
     EXPECT_TRUE(gone.ok() && gone.value->size() == 1);
     Keyboard kb(saving_context_of(rig, *agent));
     EXPECT_TRUE(earlier_prompts(kb) == std::vector<std::string>{"in the second"});
+}
+
+// The history of one folder doesn't rely on what another session has stored, and may delete.
+TEST(a_long_prompt_belongs_to_its_session) {
+    proteus::Store store;
+    EXPECT_TRUE(store.open(":memory:").ok());
+    const std::string log(5000, 'x');
+    EXPECT_TRUE(store.add_prompt("ses_1", "/one", log).ok() && store.add_prompt("ses_2", "/two", log).ok());
+    proteus::SessionRecord second;
+    second.id = "ses_2";
+    EXPECT_TRUE(store.append_message("ses_2", "user", R"({"text":")" + log + "\"}", 0, 0, "", second).ok());
+    EXPECT_TRUE(store.load_prompts("/two").value->size() == 1);
+    const int64_t before = proteus::unix_now_sec() + 1;
+    const auto sessions = store.unused_sessions(before);
+    EXPECT_TRUE(sessions.ok() && sessions.value->size() == 1 && store.delete_sessions(*sessions.value, before).ok());
+    EXPECT_TRUE(store.load_prompts("/two").value->empty());
+    EXPECT_TRUE(*store.load_prompts("/one").value == std::vector<std::string>{log});
 }
 
 TEST(the_newest_prompts_are_kept) {

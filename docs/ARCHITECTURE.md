@@ -200,7 +200,7 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer.
 - `permission_rules` — `scope` (`project:<path>`; `global` for rules from 0.7.1 or earlier, which no longer apply), `effect`, `tool_pattern`, `target_pattern`
 - `told_once` — `key`: messages that are shown only once
-- `prompt_history` — `session_id`, `folder`, `bytes`, `message_id`, `start`, `text`, `created_at`: what the user has written in the TUI, also what wasn't sent. When `append_message()` stores a message that has the text of a long prompt, the prompt's own copy goes, and `message_id` and `start` say where it is. `Composer` loads the prompts with the first `↑` or `Ctrl+R` that needs them.
+- `prompt_history` — `session_id`, `folder`, `bytes`, `message_id`, `start`, `text`, `created_at`: what the user has written in the TUI, also what wasn't sent. When `append_message()` stores a message that has the text of a long prompt of the same session, the prompt's own copy goes, and `message_id` and `start` say where it is. A key waits only about 0.1 s for a database that another program has locked. What it wrote is then saved with the next prompt, or when Proteus ends. `Composer` loads the prompts with the first `↑` or `Ctrl+R` that needs them.
 
 ### 4.5 The Conversation
 
