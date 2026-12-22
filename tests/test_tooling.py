@@ -195,7 +195,7 @@ class RunTests(ScratchTest):
             time.sleep(0.05)
         run.send_signal(signal.SIGINT)
         output = run.communicate(timeout=20)[0]
-        self.assertNotEqual(run.returncode, 0, output)
+        self.assertIn("KeyboardInterrupt", output)  # so the signal didn't just end the script
         self.assertNotIn("PASS", output)
 
     def test_unknown_name(self):
