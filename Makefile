@@ -96,9 +96,10 @@ CXX_FLAGS   := -mcosmo -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(T
 DEV_DEFS     := -DPROTEUS_WITH_TLS_SERVER
 DEV_CFLAGS   := $(C_FLAGS) $(DEV_DEFS) -g $(DEV_MAP) -ffunction-sections -fdata-sections
 DEV_CXXFLAGS := $(CXX_FLAGS) $(DEV_DEFS) -O1 -g $(DEV_MAP) -ffunction-sections -fdata-sections -MMD -MP
-# --wrap: programs, pipes and exit codes on Windows, see src/core/win_process.cpp, and closing files, see
+# --wrap: programs, pipes, files and exit codes on Windows, see src/core/win_process.cpp, and closing files, see
 # src/core/zip_file_close.cpp (scripts/link_compact.py does the same)
-WRAP_X86     := -Wl,--wrap=TerminateThisProcess -Wl,--wrap=ntspawn -Wl,--wrap=CreateNamedPipe
+WRAP_X86     := -Wl,--wrap=TerminateThisProcess -Wl,--wrap=ntspawn -Wl,--wrap=CreateNamedPipe \
+                -Wl,--wrap=IsWindowsExecutable
 WRAP_CLOSE   := -Wl,--wrap=__zipos_close -Wl,--wrap=__releasefd
 DEV_LDFLAGS  := -Wl,--gc-sections $(WRAP_X86) $(WRAP_CLOSE)
 

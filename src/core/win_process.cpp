@@ -18,7 +18,9 @@
 #include <libc/nt/dll.h>
 #include <libc/nt/enum/creationdisposition.h>
 #include <libc/nt/enum/fileflagandattributes.h>
+#include <libc/nt/enum/filemovemethod.h>
 #include <libc/nt/enum/filesharemode.h>
+#include <libc/nt/enum/filetype.h>
 #include <libc/nt/enum/formatmessageflags.h>
 #include <libc/nt/enum/fsctl.h>
 #include <libc/nt/enum/processaccess.h>
@@ -59,6 +61,29 @@ extern "C" int64_t __wrap_CreateNamedPipe(const char16_t* name, uint32_t open_mo
                                           const NtSecurityAttributes* security) {
     constexpr uint32_t kSize = 1 << 20;
     return __real_CreateNamedPipe(name, open_mode, pipe_mode, instances, kSize, kSize, timeout, security);
+}
+
+// fstat() reads the first two bytes of a file, to see whether it is a program, and that moves the position of the handle.
+// Cosmopolitan calls it for stdin before main(). If a shell reads a list or a script from the same file, it would go on at
+// byte 2 after each start of Proteus, and never come to the end. This puts the position back.
+extern "C" int __real_IsWindowsExecutable(int64_t file, const char16_t* path);
+extern "C" int __wrap_IsWindowsExecutable(int64_t file, const char16_t* path);
+
+// Where a handle is in its file. -1: it has no position. Windows uses only the lower half of `high`.
+static int64_t win_file_position(int64_t file) {
+    long high = 0;
+    const uint32_t low = SetFilePointer(file, 0, &high, kNtFileCurrent);
+    return low == 0xFFFFFFFFu && GetLastError() != 0 ? -1 : static_cast<int64_t>(high) << 32 | low;
+}
+
+int __wrap_IsWindowsExecutable(int64_t file, const char16_t* path) {
+    const int64_t position = win_file_position(file);
+    const int is_program = __real_IsWindowsExecutable(file, path);
+    if (position >= 0) {
+        long high = position >> 32;
+        (void)SetFilePointer(file, static_cast<int32_t>(position), &high, kNtFileBegin);
+    }
+    return is_program;
 }
 
 namespace proteus {
@@ -358,9 +383,13 @@ void require_native_exit_codes() {
 #endif
 }
 
-void continue_redirected_output() {
-#ifdef __COSMOPOLITAN__
+void continue_inherited_files() {
+#if defined(__COSMOPOLITAN__) && defined(__x86_64__)
     if (!IsWindows()) return;
+    const int64_t in = GetStdHandle(kNtStdInputHandle);
+    if (const int64_t position = GetFileType(in) == kNtFileTypeDisk ? win_file_position(in) : 0; position > 0) {
+        (void)lseek(STDIN_FILENO, position, SEEK_SET);
+    }
     struct stat out {};
     struct stat err {};
     const bool out_is_file = fstat(STDOUT_FILENO, &out) == 0 && S_ISREG(out.st_mode);
