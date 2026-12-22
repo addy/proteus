@@ -119,9 +119,9 @@ Request read_request(ApiKind kind, const std::string& body) {
                     else if (last_type == "tool_result") on_result(text_at(part, "tool_use_id"), text_at(part, "content"));
                     else if (role != "assistant") fail(last_type + " in a user message");
                 }
+                if (has(last_type, "thinking")) fail("a message ends with a thinking block");
                 r.items.push_back(canon(msg));
             }
-            if (has(last_type, "thinking")) fail("the request ends with a thinking block");
             break;
         }
         case ApiKind::OpenAIChat:
@@ -138,10 +138,13 @@ Request read_request(ApiKind kind, const std::string& body) {
                 r.items.push_back(canon(msg));
             }
             break;
-        case ApiKind::OpenAIResponses:
+        case ApiKind::OpenAIResponses: {
             r.system = canon(yyjson_obj_get(root, "instructions"));
+            bool after_reasoning = false;
             yyjson_arr_foreach(yyjson_obj_get(root, "input"), i, n, msg) {
                 const std::string type = text_at(msg, "type"), role = text_at(msg, "role");
+                if (after_reasoning && role != "assistant" && type != "function_call" && type != "reasoning") fail("reasoning without the item that it led to");
+                after_reasoning = type == "reasoning";
                 if (role == "developer" || role == "system") {
                     r.system += canon(msg);
                     continue;
@@ -151,7 +154,9 @@ Request read_request(ApiKind kind, const std::string& body) {
                 else if (type != "reasoning") on_text(role, text_at(msg, "content"));
                 r.items.push_back(canon(msg));
             }
+            if (after_reasoning) fail("reasoning at the end");
             break;
+        }
         case ApiKind::Gemini:
             r.system = canon(yyjson_obj_get(root, "system_instruction"));
             // Neighbouring messages of one role are sent as one, so the parts are what stays the same.
@@ -834,6 +839,78 @@ TEST(a_run_without_tools_leaves_the_list_of_tools_alone) {
         CHECK_CASE(!has(canon(server.log().back().body), "none\""), api + "tools are on again");
         CHECK_CASE(!file_exists(rig.ws + "/x.txt"), api + "no call ran that the settings don't allow");
         for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
+}
+
+TEST(the_last_turn_gives_an_answer) {
+    const auto look = [](const char* id) { return call(id, "read", R"({"path":"missing.txt"})"); };
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            {look("c1")}, {look("c2")}, {think("Enough."), say("Found two.")},
+            {look("c3")}, {think("Hm."), say("Half."), think("One more."), look("c4")},
+            {look("c5")}, {think("One more."), look("c6")},
+            {say("Hello.")},
+        });
+        AgentRig rig("proteus_last_turn", server.url());
+        use_api(rig, kind);
+        rig.cfg.max_turns = 3;
+        auto agent = rig.agent();
+        const auto res = agent->run_turn("Look around", {});
+        auto problem = proteus::turn_problem(res);
+        CHECK_CASE(res.ok() && res.value->final_text == "Found two." && res.value->turns_executed == 3, api + "the answer: " + problem.message);
+        CHECK_CASE(problem.kind == "turn_limit" && has(problem.message, "The turn limit (3) was reached"), api + "marked: " + problem.message);
+        // The tools are still in the last request, but switched off, and the model knows why.
+        const auto tools_off = [&](const Exchange& x) {
+            return has(canon(x.body), kind == ApiKind::Anthropic ? R"("tool_choice":{"type":"none"})"
+                                      : kind == ApiKind::Gemini  ? R"("mode":"NONE")"
+                                                                 : R"("tool_choice":"none")");
+        };
+        const auto log = server.log();
+        for (size_t i = 0; i < log.size(); ++i) {
+            CHECK_CASE(tools_off(log[i]) == (i == 2) && has(log[i].body, "your last reply") == (i == 2), api + "request " + std::to_string(i));
+        }
+        for (const auto& p : session_problems(kind, log)) CHECK_CASE(false, api + p);
+
+        // A server that doesn't know the setting: the calls don't run, and the session stays usable.
+        rig.cfg.max_turns = 2;
+        agent = rig.agent(agent->session_id());
+        const auto half = agent->run_turn("Look again", {});
+        problem = proteus::turn_problem(half);
+        CHECK_CASE(half.ok() && half.value->final_text == "Half." && half.value->tool_calls_executed == 1 && problem.kind == "turn_limit",
+                   api + "with a call: " + problem.message);
+        const auto none = agent->run_turn("Look again", {});
+        problem = proteus::turn_problem(none);
+        CHECK_CASE(!none.ok() && problem.kind == "turn_limit" && has(problem.message, "The turn limit (2) was reached before"),
+                   api + "only a call: " + problem.message);
+
+        // With one turn, there is nothing that could be missing from the answer.
+        rig.cfg.max_turns = 1;
+        agent = rig.agent(agent->session_id());
+        const auto one = agent->run_turn("Hello?", {});
+        CHECK_CASE(one.ok() && one.value->final_text == "Hello." && proteus::turn_problem(one).message.empty(), api + "one turn");
+        CHECK_CASE(tools_off(server.log().back()), api + "one turn: the tools are off");
+        for (const auto& x : server.log()) CHECK_CASE(x.refused.empty(), api + x.refused);
+    }
+
+    // The finish gate would like another turn. There is none, so the answer has to do.
+    {
+        StrictServer server(ApiKind::OpenAIChat, {{call("c1", "write", R"({"path":"x.txt","content":"x"})")}, {say("Done.")}});
+        AgentRig rig("proteus_last_turn_gate", server.url());
+        rig.cfg.max_turns = 2;
+        rig.cfg.finish_gate = true;
+        const auto res = rig.agent()->run_turn("Write x", {});
+        CHECK_CASE(res.ok() && res.value->final_text == "Done." && proteus::turn_problem(res).kind == "turn_limit" && server.log().size() == 2,
+                   "finish gate: " + proteus::turn_problem(res).message);
+    }
+    // What a subagent found gets to the agent that asked.
+    {
+        StrictServer server(ApiKind::OpenAIChat, {{call("s1", "subagent", R"({"prompt":"look around"})")}, {look("c1")}, {say("Found one.")}, {say("Thanks.")}});
+        AgentRig rig("proteus_last_turn_subagent", server.url());
+        rig.cfg.max_turns = 2;
+        CHECK_CASE(rig.agent()->run_turn("go", {}).ok(), "subagent");
+        const std::string body = server.log().back().body;
+        CHECK_CASE(has(body, "Found one.") && has(body, "The subagent used up its 2 turns"), "subagent: " + body.substr(body.size() - std::min<size_t>(body.size(), 1500)));
     }
 }
 

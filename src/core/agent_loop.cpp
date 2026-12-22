@@ -885,13 +885,14 @@ static bool is_json_object_text(const std::string& text) {
 
 TurnProblem turn_problem(const Result<TurnSummary>& res) {
     if (res.ok()) {
-        if (!res.value->incomplete_reason.empty()) return {"output_limit", res.value->incomplete_reason};
+        if (!res.value->incomplete_reason.empty()) return {res.value->incomplete_kind, res.value->incomplete_reason};
         if (res.value->declined) return {"refused", "The model declined the request."};
         return {};
     }
     const int code = res.error->code;
     return {code == kErrConnectionLost ? "connection_lost"
             : code == kErrOutputLimit  ? "output_limit"
+            : code == kErrTurnLimit    ? "turn_limit"
             : code == kErrRefused || code == kErrRefusedLater ? "refused"
                                        : "",
             res.error->message};
@@ -2677,7 +2678,11 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                 final_detail = "done (" + std::to_string(turns) + "t · " +
                                std::to_string(tools_count) + " tools)";
                 res = {tr.value->final_text, false, "", "allow"};
-                if (!tr.value->incomplete_reason.empty()) {
+                if (tr.value->incomplete_kind == "turn_limit") {
+                    res.output += "\n\n[The subagent used up its " + std::to_string(child.config().max_turns) +
+                                  " turns, so its work may not be finished. Split the task, or start another "
+                                  "subagent for the rest.]";
+                } else if (!tr.value->incomplete_reason.empty()) {
                     res.output += "\n\n[The subagent's answer was cut off at the output limit. "
                                   "Split the task, or ask for a shorter answer.]";
                 } else if (tr.value->declined) {
@@ -3724,6 +3729,23 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     return verdict;
 }
 
+static constexpr const char* kTurnLimitAdvice =
+    ", so the work may not be finished. Ask to continue, or raise the limit with --max-turns.";
+
+// Takes the calls from `first` on out of a reply, because they don't run. Reasoning at its end has then lost what it led
+// to, and providers refuse that.
+static void reply_drop_calls(Message& reply, size_t first) {
+    if (first < reply.tool_calls.size()) reply.tool_calls.resize(first);
+    size_t calls = 0;
+    std::erase_if(reply.parts, [&](const ReplyPart& p) { return p.kind == ReplyPart::Kind::Call && calls++ >= first; });
+    while (!reply.parts.empty()) {
+        const auto kind = reply.parts.back().kind;
+        if (kind != ReplyPart::Kind::Thinking && kind != ReplyPart::Kind::Hidden && kind != ReplyPart::Kind::Reasoning) break;
+        if (kind == ReplyPart::Kind::Reasoning && !reply.reasoning_items_json.empty()) reply.reasoning_items_json.pop_back();
+        reply.parts.pop_back();
+    }
+}
+
 Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                         const AgentCallbacks& cbs,
                                         std::vector<ImageAttachment> images) {
@@ -3821,6 +3843,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     int turns_since_auto_compact = 0;
     bool did_auto_compact = false;
     bool was_too_long = false;
+    bool told_last_turn = false;
+    const std::string turn_limit = "The turn limit (" + std::to_string(cfg_.max_turns) + ") was reached";
     const auto compact_and_tell = [&](const std::string& why, bool too_long) {
         if (cbs.on_info) cbs.on_info(why + " Compacting it...");
         auto res = compact("", cbs.should_cancel, too_long);
@@ -3833,6 +3857,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 go_on.notes = std::exchange(next_note_, "");
                 add_message(std::move(go_on));
                 save_session_state();
+                told_last_turn = false;
             }
         }
         did_auto_compact = true;
@@ -4002,11 +4027,19 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
         ++turns_since_auto_compact;
 
+        // The last turn is for the answer. The tools stay in the request, because the conversation has to begin as before.
+        const bool last_turn = cfg_.max_turns > 0 && turn + 1 >= cfg_.max_turns;
+        if (last_turn && cfg_.enable_tools && !std::exchange(told_last_turn, true)) {
+            add_to_next_message("The turn limit is reached. This is your last reply to this prompt, and you can't use tools "
+                                "in it. Give your final answer now: what you have done and found, and what is still open.");
+        }
+
         ++total_requests_;
         last_request_sec_ = unix_now_sec();
 
         prepare_history();
         CompletionRequest creq = make_session_request();
+        if (last_turn) creq.no_tools = true;
         // Only the initial top-level user prompt should consume X-Initiator: user;
         // follow-up tool loops, recovery/verify/finish nudges, and subagents use X-Initiator: agent.
         creq.force_agent_initiator = (turn > 0) || (cfg_.subagent_depth > 0);
@@ -4185,6 +4218,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             summary.last_context_tokens = context_tokens();
         }
 
+        if (last_turn) reply_drop_calls(assistant_msg, 0);  // not every server knows that the tools are off
+
         // The output limit can cut the last tool call in the middle. Such a call never runs.
         const bool hit_output_limit = is_output_limit_stop(last_stop_reason);
         std::string cut_call;
@@ -4192,7 +4227,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             const ToolCall& last = assistant_msg.tool_calls.back();
             if (last.args_json == "{}" || !is_json_object_text(last.args_json)) {
                 cut_call = last.name;
-                assistant_msg.tool_calls.pop_back();
+                reply_drop_calls(assistant_msg, assistant_msg.tool_calls.size() - 1);
             }
         }
         cut_calls_in_a_row = cut_call.empty() ? 0 : cut_calls_in_a_row + 1;
@@ -4209,7 +4244,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (cbs.on_notice) cbs.on_notice(notice);
         }
         if (!cut_call.empty() && (assistant_msg.tool_calls.empty() || cut_calls_in_a_row >= 3)) {
-            assistant_msg.tool_calls.clear();
+            reply_drop_calls(assistant_msg, 0);
             if (!is_blank_text(assistant_msg.text)) {
                 add_message(assistant_msg, turn_in, turn_out);
             }
@@ -4227,7 +4262,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
 
         // Self-recovery for Gemini malformed/unexpected tool calls or blank STOP/MAX_TOKENS turns.
-        if (assistant_msg.tool_calls.empty()) {
+        if (assistant_msg.tool_calls.empty() && !last_turn) {
             bool is_malformed = (last_stop_reason == "MALFORMED_FUNCTION_CALL" ||
                                  last_stop_reason == "UNEXPECTED_TOOL_CALL");
             if (is_malformed && malformed_tool_recoveries < 2) {
@@ -4268,8 +4303,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (!assistant_msg.tool_calls.empty() || !is_blank_text(assistant_msg.text)) {
             add_message(assistant_msg, turn_in, turn_out);
         }
+        if (last_turn && is_blank_text(assistant_msg.text)) break;
 
         if (assistant_msg.tool_calls.empty()) {
+            summary.final_text = assistant_msg.text;
             bool verify_enabled = cfg_.finish_gate || !cfg_.verify_script_path.empty();
             if (verify_enabled && (verify_pipeline_dirty || verify_retry_pending)) {
                 std::vector<std::string> mod_vec(modified_files.begin(), modified_files.end());
@@ -4338,9 +4375,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     }
                 }
             }
-            summary.final_text = assistant_msg.text;
             summary.declined = last_stop_reason == kDeclinedStop;
             summary.incomplete_reason.clear();
+            summary.incomplete_kind = "output_limit";
             if (last_stop_reason == "model_context_window_exceeded") {
                 summary.incomplete_reason =
                     "The answer was cut off because the context window is full. Use /compact and ask to "
@@ -4348,6 +4385,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             } else if (hit_output_limit) {
                 summary.incomplete_reason =
                     "The answer was cut off at the output limit. Ask to continue" + raise_limit + ".";
+            } else if (last_turn && turn > 0) {
+                summary.incomplete_kind = "turn_limit";
+                summary.incomplete_reason = turn_limit + kTurnLimitAdvice;
             }
             if (hooks_) {
                 std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text,
@@ -4621,8 +4661,14 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (!changes.empty()) save_session_state();
     }
 
-    return Result<TurnSummary>::Err("Reached max_turns (" + std::to_string(cfg_.max_turns) +
-                                    ") without final response");
+    if (is_blank_text(summary.final_text)) {
+        return Result<TurnSummary>::Err(turn_limit + " before the model gave an answer. Ask to continue, or raise the "
+                                        "limit with --max-turns.", kErrTurnLimit);
+    }
+    // A hook or a check wanted another turn after this answer.
+    summary.incomplete_kind = "turn_limit";
+    summary.incomplete_reason = turn_limit + kTurnLimitAdvice;
+    return Result<TurnSummary>::Ok(std::move(summary));
 }
 
 Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,

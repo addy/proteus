@@ -107,7 +107,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 |---|---|---|
 | `default_provider` | `"openai"` | Provider used when `--provider` is omitted |
 | `default_effort` | `""` (the model's own) | Default reasoning effort (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`) |
-| `max_turns` | `0` (unlimited) | Cap on agent loop turns per prompt (`0` = unlimited) |
+| `max_turns` | `0` (unlimited) | How many requests a prompt may take (`0` = unlimited). The last one is for the answer, so the model can't use tools in it |
 | `context_window` | what suits the [model](#models) | How many tokens a conversation can have |
 | `max_tokens` | what suits the [model](#models) | Output limit per reply in tokens, including the model's thinking |
 | `auto_compact_percent` | `85` | Compact the conversation when this percentage of `context_window` is used (`0`: only with `/compact`, also if the provider says that the conversation is too long) |
