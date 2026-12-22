@@ -269,7 +269,13 @@ std::string keys_of(std::string_view bytes) {
         if (ev.mods & proteus::tui::kModCtrl) out += "ctrl+";
         if (ev.mods & proteus::tui::kModAlt) out += "alt+";
         if (ev.mods & proteus::tui::kModShift) out += "shift+";
-        out += ev.key == KeyCode::Enter ? "enter" : ev.key == KeyCode::Char ? ev.text : "other";
+        out += ev.key == KeyCode::Enter       ? "enter"
+               : ev.key == KeyCode::Char      ? ev.text
+               : ev.key == KeyCode::Backspace ? "backspace"
+               : ev.key == KeyCode::Left      ? "left"
+               : ev.key == KeyCode::Right     ? "right"
+               : ev.key == KeyCode::Escape    ? "esc"
+                                              : "other";
     }
     return out;
 }
@@ -437,6 +443,154 @@ TEST(clear_says_that_the_conversation_goes_on) {
     EXPECT_TRUE(!kb.shows("hello"));
     EXPECT_TRUE(kb.shows("The conversation goes on"));
     EXPECT_TRUE(kb.shows("/new"));
+}
+
+TEST(long_lines_wrap) {
+    std::string mixed = "a\tb\tc  two  spaces  " + std::string(90, 'x') + " end\n\n";
+    mixed += "👩‍👩‍👧 a family, an e\xcc\x81 of two parts\nand the last line   ";
+    const std::string texts[] = {
+        "The quick brown fox jumps over the lazy dog, and then the line goes on until it is much longer than "
+        "the screen is wide.",
+        "漢字かな交じり文は単語の間に空白がないので、どこでも折り返せる。それでも一文字も失われてはいけない。",
+        mixed,
+    };
+    for (const int cols : {24, 37, 61}) {
+        for (const std::string& text : texts) {
+            // Wherever the cursor is, it stands on the character that comes next.
+            Keyboard kb;
+            kb.paste(text);
+            const auto characters = proteus::tui::split_graphemes(text);
+            CellBuffer screen;
+            int wrong = 0;
+            for (size_t i = characters.size() + 1; i-- > 0;) {
+                kb.app->render_frame(screen, cols, 60);
+                const std::string next = i < characters.size() ? std::string(characters[i].bytes) : "\n";
+                const std::string& cell = screen.at(screen.cursor_x(), screen.cursor_y()).text;
+                const bool blank = next == " " || next == "\t" || next == "\n";
+                if (!screen.cursor_visible() || cell != (blank ? " " : next)) ++wrong;
+                (void)kb.press(KeyCode::Left);
+            }
+            CHECK_CASE(wrong == 0, std::to_string(cols) + " columns, " + std::to_string(wrong) + " wrong: " + text);
+        }
+    }
+
+    // Words stay whole.
+    Keyboard kb;
+    kb.paste(texts[0]);
+    const std::string screen = kb.screen(37, 30);
+    size_t at = 0;
+    while (at < texts[0].size()) {
+        const size_t end = std::min(texts[0].find(' ', at), texts[0].size());
+        CHECK_CASE(screen.find(texts[0].substr(at, end - at)) != std::string::npos, texts[0].substr(at, end - at));
+        at = end + 1;
+    }
+}
+
+TEST(the_composer_grows_to_a_third_of_the_screen) {
+    std::string text = "item 1";
+    for (int i = 2; i <= 40; ++i) text += "\nitem " + std::to_string(i);
+    const auto items_on = [](const std::string& screen) {
+        size_t count = 0;
+        for (size_t at = screen.find("item "); at != std::string::npos; at = screen.find("item ", at + 1)) ++count;
+        return count;
+    };
+    Keyboard kb;
+    kb.paste(text);
+    EXPECT_EQ(items_on(kb.screen(100, 60)), size_t{18});
+    std::string screen = kb.screen(100, 30);
+    EXPECT_EQ(items_on(screen), size_t{8});
+    EXPECT_TRUE(screen.find("↑ 32 more rows") != std::string::npos);
+    EXPECT_TRUE(screen.find("item 40") != std::string::npos);
+
+    // It scrolls only when the cursor would leave it.
+    for (int i = 0; i < 7; ++i) (void)kb.press(KeyCode::Up);
+    screen = kb.screen(100, 30);
+    EXPECT_TRUE(screen.find("item 33") != std::string::npos && screen.find("item 40") != std::string::npos);
+    (void)kb.press(KeyCode::Up);
+    screen = kb.screen(100, 30);
+    EXPECT_TRUE(screen.find("item 32") != std::string::npos && screen.find("item 40") == std::string::npos);
+    EXPECT_TRUE(screen.find("↑ 31 more rows") != std::string::npos);
+    EXPECT_TRUE(screen.find("↓ 1 more row ") != std::string::npos);
+    EXPECT_EQ(items_on(kb.screen(100, 12)), size_t{2});
+}
+
+TEST(up_and_down_move_by_row) {
+    // Seven words to a row.
+    std::string text;
+    for (int i = 101; i <= 121; ++i) text += "w" + std::to_string(i) + (i < 121 ? " " : "");
+    Keyboard kb;
+    kb.send("older");
+    kb.send(text);
+    kb.paste(text);
+    CellBuffer before, after;
+    kb.app->render_frame(before, 40, 40);
+    (void)kb.press(KeyCode::Up);
+    kb.app->render_frame(after, 40, 40);
+    EXPECT_EQ(after.cursor_x(), before.cursor_x());
+    EXPECT_EQ(after.cursor_y(), before.cursor_y() - 1);
+    kb.type("|");
+    EXPECT_TRUE(kb.text().find("w114|") != std::string::npos);
+    (void)kb.press(KeyCode::Backspace);
+
+    // The history begins above the first row. While nothing else is pressed, each key is one prompt.
+    (void)kb.press(KeyCode::Up);
+    kb.type("|");
+    EXPECT_TRUE(kb.text().find("w107|") != std::string::npos);
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), text);
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), std::string("older"));
+    (void)kb.press(KeyCode::Down);
+    EXPECT_EQ(kb.text(), text);
+    (void)kb.press(KeyCode::Left);
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), text);
+    (void)kb.press(KeyCode::Down);
+    (void)kb.press(KeyCode::Down);
+    EXPECT_TRUE(kb.text().find("w107|") != std::string::npos);
+
+    // A short row in between doesn't change the column.
+    Keyboard rows;
+    rows.paste("0123456789\nab\n0123456789");
+    (void)rows.press(KeyCode::Up);
+    (void)rows.press(KeyCode::Up);
+    rows.type("!");
+    EXPECT_EQ(rows.text(), std::string("0123456789!\nab\n0123456789"));
+}
+
+TEST(keys_that_move_or_delete_by_word) {
+    EXPECT_EQ(keys_of("\x1b[1;5D\x1b[1;5C"), std::string("ctrl+left ctrl+right"));
+    EXPECT_EQ(keys_of("\x1b" "b\x1b" "f"), std::string("alt+b alt+f"));  // Option and an arrow on a Mac
+    EXPECT_EQ(keys_of("\x1b\x7f"), std::string("alt+backspace"));
+    EXPECT_EQ(keys_of("\x1b[127;5u"), std::string("ctrl+backspace"));
+
+    using proteus::tui::kModAlt;
+    using proteus::tui::kModCtrl;
+    Keyboard kb;
+    kb.type("fix src/a_b.cpp,  grün");
+    const auto marked = [&] {
+        kb.type("|");
+        const std::string text = kb.text();
+        (void)kb.press(KeyCode::Backspace);
+        return text;
+    };
+    for (const char* expected : {"fix src/a_b.cpp,  |grün", "fix src/a_b.|cpp,  grün", "fix src/|a_b.cpp,  grün",
+                                 "fix |src/a_b.cpp,  grün", "|fix src/a_b.cpp,  grün", "|fix src/a_b.cpp,  grün"}) {
+        (void)kb.press(KeyCode::Left, kModCtrl);
+        EXPECT_EQ(marked(), std::string(expected));
+    }
+    for (const char* expected : {"fix| src/a_b.cpp,  grün", "fix src|/a_b.cpp,  grün", "fix src/a_b|.cpp,  grün"}) {
+        (void)kb.press(KeyCode::Right, kModAlt);
+        EXPECT_EQ(marked(), std::string(expected));
+    }
+    (void)kb.press(KeyCode::Char, kModAlt, "f");
+    (void)kb.press(KeyCode::Char, kModAlt, "f");
+    EXPECT_EQ(marked(), std::string("fix src/a_b.cpp,  grün|"));
+    (void)kb.press(KeyCode::Char, kModAlt, "b");
+    EXPECT_EQ(marked(), std::string("fix src/a_b.cpp,  |grün"));
+    (void)kb.press(KeyCode::End);
+    for (const uint8_t mods : {kModAlt, kModCtrl}) (void)kb.press(KeyCode::Backspace, mods);
+    EXPECT_EQ(kb.text(), std::string("fix "));
 }
 
 }  // namespace

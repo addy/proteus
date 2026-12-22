@@ -254,44 +254,8 @@ void scan_files_bounded(const std::string& base,
     closedir(dir);
 }
 
-// Computes line/column cursor mapping inside a wrapped or line-split composer.
-struct ComposerLayout {
-    std::vector<std::string> lines;
-    std::vector<size_t> line_starts;
-    int cur_line = 0;
-    int cur_col = 0;
-};
-
-ComposerLayout layout_composer(const std::string& text, size_t cursor) {
-    ComposerLayout lay;
-    size_t pos = 0;
-    while (true) {
-        size_t nl = text.find('\n', pos);
-        lay.line_starts.push_back(pos);
-        if (nl == std::string::npos) {
-            lay.lines.push_back(text.substr(pos));
-            break;
-        }
-        lay.lines.push_back(text.substr(pos, nl - pos));
-        pos = nl + 1;
-    }
-    if (lay.lines.empty()) {
-        lay.lines.push_back("");
-        lay.line_starts.push_back(0);
-    }
-
-    size_t c = std::min(cursor, text.size());
-    for (size_t i = 0; i < lay.line_starts.size(); ++i) {
-        size_t start = lay.line_starts[i];
-        size_t end = start + lay.lines[i].size();
-        if (c >= start && c <= end) {
-            lay.cur_line = static_cast<int>(i);
-            lay.cur_col = display_width(std::string_view(lay.lines[i]).substr(0, c - start));
-            break;
-        }
-    }
-    return lay;
-}
+// The columns that a prompt gets, between the "❯ " and a last one for the cursor behind a full row.
+int composer_columns(int width) { return std::max(1, width - 4); }
 
 static std::string strip_matching_quotes(std::string_view sv) {
     std::string s = trim(std::string(sv));
@@ -4596,10 +4560,9 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     } else if (picker_kind_ != PickerKind::None) {
         dock_h = compute_picker_dock_height(std::min(max_dock_h, 16));
     } else {
-        auto clay = layout_composer(composer_.text(), composer_.cursor());
-        int comp_inner_h = std::clamp(static_cast<int>(clay.lines.size()), 1, 6);
-        int attach_h = composer_.images().empty() ? 0 : 1;
-        dock_h = std::min(comp_inner_h + attach_h + 2, std::max(4, rows / 3));
+        composer_.set_columns(composer_columns(main_w));
+        const int attach_h = composer_.images().empty() ? 0 : 1;
+        dock_h = std::min(static_cast<int>(composer_.rows().size()) + attach_h + 2, std::max(4, rows / 3));
     }
 
     int avail_for_tray = std::max(0, rows - header_h - status_h - queue_h - dock_h - 3);
@@ -6016,7 +5979,7 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
     int px = r.x + 1;
     int ix = r.x + 3;
     int iy = r.y + 1;
-    int iw = std::max(1, r.w - 4);
+    int iw = composer_columns(r.w);
     int ih = std::max(1, r.h - 2);
 
     const auto& images = composer_.images();
@@ -6053,31 +6016,30 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
         return;
     }
 
-    auto lay = layout_composer(composer_.text(), composer_.cursor());
-    int start_line = 0;
-    if (lay.cur_line >= ih) start_line = lay.cur_line - ih + 1;
+    const std::string_view text = composer_.text();
+    const auto& rows = composer_.rows();
+    const Composer::Place at = composer_.cursor_place();
+    const size_t room = static_cast<size_t>(ih);
+    // Scrolls no further than the cursor needs it.
+    if (at.row >= composer_top_ + room) composer_top_ = at.row - room + 1;
+    composer_top_ = std::min({composer_top_, at.row, rows.size() - std::min(rows.size(), room)});
+    const size_t below = rows.size() - std::min(rows.size(), composer_top_ + room);
 
-    for (int row = 0; row < ih && start_line + row < static_cast<int>(lay.lines.size()); ++row) {
-        const std::string& ln = lay.lines[static_cast<size_t>(start_line + row)];
-        std::string_view slice = ln;
-        int col_off = 0;
-        if (start_line + row == lay.cur_line && lay.cur_col >= iw) {
-            col_off = lay.cur_col - iw + 1;
-            int skipped = 0;
-            size_t b = 0;
-            for (const auto& g : split_graphemes(ln)) {
-                if (skipped >= col_off) break;
-                skipped += g.width;
-                b += g.bytes.size();
-            }
-            slice = std::string_view(ln).substr(std::min(b, ln.size()));
-        }
-        buf.put_text(ix, iy + row, iw, slice, make_style(theme_.fg, theme_.bg));
-        if (start_line + row == lay.cur_line && modal_kind_ == ModalKind::None && !bg_tray_expanded_) {
-            int cx = ix + std::clamp(lay.cur_col - col_off, 0, iw - 1);
-            buf.set_cursor(cx, iy + row, true);
-        }
+    for (size_t i = composer_top_; i < rows.size() - below; ++i) {
+        const int y = iy + static_cast<int>(i - composer_top_);
+        buf.put_text(ix, y, iw, text.substr(rows[i].start, rows[i].end - rows[i].start),
+                     make_style(theme_.fg, theme_.bg));
+        if (i == at.row && modal_kind_ == ModalKind::None && !bg_tray_expanded_) buf.set_cursor(ix + at.column, y, true);
     }
+
+    const auto say_more = [&](const char* arrow, size_t count, int y) {
+        if (count == 0) return;
+        const std::string more =
+            " " + std::string(arrow) + " " + std::to_string(count) + (count == 1 ? " more row " : " more rows ");
+        buf.put_text(r.x + r.w - 2 - display_width(more), y, r.w, more, make_style(theme_.muted, theme_.bg));
+    };
+    say_more("↑", composer_top_, r.y);
+    say_more("↓", below, r.y + r.h - 1);
 }
 
 void TuiApp::draw_bg_tray_compact(CellBuffer& buf, Rect r) {
