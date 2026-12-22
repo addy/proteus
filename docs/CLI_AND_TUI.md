@@ -385,6 +385,7 @@ A session goes together with those of its subagents, once none of them has been 
 Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. Control characters in what it shows, such as a reply, the output of a tool or a file name, are left out. By default it inherits your terminal's background and foreground with the Pelagic Seafoam Truecolor palette, customizable via `themes/default.json`.
 
 - **Inline thinking summaries:** Reasoning/thinking summaries render directly inline in the transcript as clean markdown bullets tagged with `· summary` (capped to 4 lines for long chains of thought; click or press `Ctrl+O` to expand). Between read-only steps they are part of the `Explored` row.
+- **Reading back:** When you scroll up, the view stays where it is, whatever comes in below. `↓ new output · End` then says that there is more. `End`, a click on that line, or sending a prompt takes you back to the newest line.
 - **Running commands:** Once a `shell` command has run for a second, its row shows the last four lines of its output until it ends. If it takes longer than its limit, it [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers): the row then says `→ background`, and the tray shows the task.
 - **Inline docks (no blocking modals):** Permission approvals, MCP forms, and `/model` · `/provider` · `/effort` · `/mode` · `/mcp` pickers dock cleanly in place of the composer so the transcript remains scrollable above. If you are writing or moving in the draft when an approval or an MCP form opens, your keys go on into the draft until you pause for 0.7 s; only then does it take them.
 - **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work; collapses to a single line once all steps finish and auto-clears when the turn completes (while incomplete or failed plans stay pinned until resolved, cleared, or replaced by a new turn).
@@ -441,6 +442,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `Ctrl+G` | Toggle / expand above-the-prompt live step checklist (`/steps`) |
 | `Ctrl+L` | Force full screen repaint |
 | Mouse wheel / `PgUp` / `PgDn` / `Alt+↑/↓` | Scroll transcript (works while docks are open) |
+| `End` *(scrolled up)* | Back to the newest line |
 | `y` / `1`, `s` / `2` | Approval dialog: allow once, allow for this session |
 | `a` / `3`, then `Enter` | Approval dialog: always allow in this project. The row shows the rule that is saved |
 | `n` / `4` | Approval dialog: say no and tell Proteus what to do instead (`Enter` alone just says no) |

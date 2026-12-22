@@ -16,6 +16,7 @@
 #include "tui/question_line.hpp"
 #include "tui/session_list.hpp"
 #include "tui/terminal.hpp"
+#include "tui/transcript.hpp"
 
 #include <atomic>
 #include <deque>
@@ -370,7 +371,8 @@ private:
     void ensure_item_lines(const TranscriptItem& it, int content_w, bool next_is_tool) const;
     void build_transcript_lines(int content_w,
                                 std::vector<const StyledLine*>& lines_out,
-                                std::vector<CardHitbox>& card_hits_out) const;
+                                std::vector<CardHitbox>& card_hits_out,
+                                std::vector<TranscriptRow>& rows_out) const;
 
     static std::vector<ElicitationField> parse_elicitation_schema(const std::string& schema_json);
     static std::string serialize_elicitation_fields(const std::vector<ElicitationField>& fields);
@@ -385,10 +387,9 @@ private:
     std::atomic<bool> running_{true};
     bool show_sidebar_ = false;
     bool all_expanded_ = false;
-    bool follow_tail_ = true;
-    int scroll_offset_ = 0;  // lines scrolled UP from bottom when !follow_tail_
+    TranscriptScroll scroll_;
     int last_transcript_h_ = 10;
-    int last_total_lines_ = 0;
+    int new_output_y_ = -1;  // the screen row that says there is new output, or -1
     uint32_t spinner_tick_ = 0;
     int64_t last_spinner_ms_ = 0;
     int64_t last_render_ms_ = 0;

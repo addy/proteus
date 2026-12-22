@@ -495,8 +495,7 @@ void TuiApp::sync_from_session() {
             }
         }
     }
-    follow_tail_ = true;
-    scroll_offset_ = 0;
+    scroll_.to_end();
 }
 
 void TuiApp::add_notice(std::string text, bool is_error) {
@@ -521,7 +520,6 @@ void TuiApp::push_notice(std::string text, bool is_error) {
     it.text = std::move(text);
     it.is_error = is_error;
     items_.push_back(std::move(it));
-    if (follow_tail_) scroll_offset_ = 0;
 }
 
 void TuiApp::add_error(std::string text, std::string details) {
@@ -584,8 +582,6 @@ void TuiApp::add_user_item(std::string text, std::vector<std::string> image_labe
     it.image_labels = std::move(image_labels);
     it.badge = std::move(badge);
     items_.push_back(std::move(it));
-    follow_tail_ = true;
-    scroll_offset_ = 0;
 }
 
 void TuiApp::attach_image(ImageAttachment img) {
@@ -639,7 +635,6 @@ void TuiApp::add_assistant_item(std::string text, std::string reasoning) {
     it.text = std::move(text);
     it.reasoning = std::move(reasoning);
     items_.push_back(std::move(it));
-    if (follow_tail_) scroll_offset_ = 0;
 }
 
 void TuiApp::add_tool_item(std::string id, std::string name, std::string args, ToolExecutionResult res) {
@@ -657,7 +652,6 @@ void TuiApp::add_tool_item(std::string id, std::string name, std::string args, T
     it.running = false;
     it.expanded = !it.diff_preview.empty() || it.is_error;
     items_.push_back(std::move(it));
-    if (follow_tail_) scroll_offset_ = 0;
 }
 
 void TuiApp::notify_tool_start_for_test(const ToolCall& tc) {
@@ -3094,8 +3088,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
     if (name == "/clear") {
         items_.clear();
         expanded_group_starts_.clear();
-        scroll_offset_ = 0;
-        follow_tail_ = true;
+        scroll_.to_end();
         add_notice("View cleared. The conversation goes on; /new starts a fresh one.");
         return;
     }
@@ -3492,15 +3485,8 @@ bool TuiApp::handle_event(const InputEvent& ev) {
 
     // Mouse scroll & card click inside transcript — works EVEN while inline approval/picker dock is open!
     if (ev.kind == InputEvent::Kind::Mouse) {
-        if (ev.mouse_kind == MouseKind::WheelUp) {
-            follow_tail_ = false;
-            int max_scroll = std::max(0, last_total_lines_ - last_transcript_h_);
-            scroll_offset_ = std::min(max_scroll, scroll_offset_ + 3);
-            return true;
-        }
-        if (ev.mouse_kind == MouseKind::WheelDown) {
-            scroll_offset_ = std::max(0, scroll_offset_ - 3);
-            if (scroll_offset_ == 0) follow_tail_ = true;
+        if (ev.mouse_kind == MouseKind::WheelUp || ev.mouse_kind == MouseKind::WheelDown) {
+            scroll_.move(ev.mouse_kind == MouseKind::WheelUp ? -3 : 3);
             return true;
         }
         if (ev.mouse_kind == MouseKind::Press && ev.mouse_button == 0 &&
@@ -3532,6 +3518,10 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         }
         if (ev.mouse_kind == MouseKind::Press && ev.mouse_button == 0 &&
             last_transcript_rect_.contains(ev.mouse_x, ev.mouse_y)) {
+            if (ev.mouse_y == new_output_y_) {
+                scroll_.to_end();
+                return true;
+            }
             for (const auto& hb : card_hitboxes_) {
                 if (hb.screen_y == ev.mouse_y && hb.item_index < items_.size()) {
                     if (hb.is_group) {
@@ -3569,16 +3559,16 @@ bool TuiApp::handle_event(const InputEvent& ev) {
     // Transcript PageUp/PageDown / Alt+Up/Down also work while permission dock is active!
     if (ev.kind == InputEvent::Kind::Key) {
         if (ev.key == KeyCode::PageUp || (ev.key == KeyCode::Up && (ev.mods & kModAlt))) {
-            follow_tail_ = false;
-            int step = (ev.key == KeyCode::PageUp) ? std::max(3, last_transcript_h_ - 2) : 2;
-            int max_scroll = std::max(0, last_total_lines_ - last_transcript_h_);
-            scroll_offset_ = std::min(max_scroll, scroll_offset_ + step);
+            scroll_.move(ev.key == KeyCode::PageUp ? -std::max(3, last_transcript_h_ - 2) : -2);
             return true;
         }
         if (ev.key == KeyCode::PageDown || (ev.key == KeyCode::Down && (ev.mods & kModAlt))) {
-            int step = (ev.key == KeyCode::PageDown) ? std::max(3, last_transcript_h_ - 2) : 2;
-            scroll_offset_ = std::max(0, scroll_offset_ - step);
-            if (scroll_offset_ == 0) follow_tail_ = true;
+            scroll_.move(ev.key == KeyCode::PageDown ? std::max(3, last_transcript_h_ - 2) : 2);
+            return true;
+        }
+        // While the newest line is in view, End belongs to the input box.
+        if (ev.key == KeyCode::End && !scroll_.at_end()) {
+            scroll_.to_end();
             return true;
         }
     }
@@ -4510,12 +4500,14 @@ void TuiApp::submit_composer() {
     if (const auto command = shell_command_in(composer_.text()); command && ctx_.agent) {
         if (command->empty() || busy_.load() || !ctx_.agent->why_no_commands().empty()) return;  // the hint says why
         last_typed_ms_ = 0;
+        scroll_.to_end();
         (void)composer_.take_command();
         start_command_worker(*command);
         return;
     }
     last_typed_ms_ = 0;  // sent, so a question that opens now interrupts nobody
     if (slash.kind == SlashText::Kind::Command) {
+        if (!busy_.load()) scroll_.to_end();
         execute_slash_command(composer_.take_command());
         return;
     }
@@ -4527,6 +4519,7 @@ void TuiApp::submit_composer() {
         if (cancel_requested_.load()) steer_requested_ = true;  // for the next turn, because this one stops
         return;
     }
+    scroll_.to_end();  // where the answer will be
     if (!ctx_.agent) {
         add_user_item(trim(prompt.text), tui_image_labels(prompt.images));
         return;
@@ -5594,7 +5587,8 @@ std::string format_exploration_group_summary(const std::vector<TranscriptItem>& 
 
 void TuiApp::build_transcript_lines(int content_w,
                                     std::vector<const StyledLine*>& out,
-                                    std::vector<CardHitbox>& card_hits_out) const {
+                                    std::vector<CardHitbox>& card_hits_out,
+                                    std::vector<TranscriptRow>& rows_out) const {
     group_header_lines_.clear();
     const ShellContext shell =
         ctx_.agent ? shell_context_for("", ctx_.agent->config().shell) : ShellContext{};
@@ -5602,6 +5596,7 @@ void TuiApp::build_transcript_lines(int content_w,
     auto emit_single = [&](size_t idx, bool next_is_tool) {
         const auto& it = items_[idx];
         ensure_item_lines(it, content_w, next_is_tool);
+        rows_out.push_back(TranscriptRow{idx, false, static_cast<int>(out.size())});
         if (it.cached_card_rel_line >= 0) {
             card_hits_out.push_back(
                 CardHitbox{static_cast<int>(out.size()) + it.cached_card_rel_line, idx, false, 0});
@@ -5645,6 +5640,7 @@ void TuiApp::build_transcript_lines(int content_w,
                 }
 
                 card_hits_out.push_back(CardHitbox{static_cast<int>(out.size()), idx, true, run_end});
+                rows_out.push_back(TranscriptRow{idx, true, static_cast<int>(out.size())});
                 group_header_lines_.push_back(std::move(hdr));
                 out.push_back(&group_header_lines_.back());
 
@@ -5679,6 +5675,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     last_transcript_rect_ = r;
     last_transcript_h_ = r.h;
     card_hitboxes_.clear();
+    new_output_y_ = -1;
     buf.fill_rect(r, make_style(theme_.fg, theme_.bg));
 
     if (items_.empty()) {
@@ -5781,7 +5778,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         if (!key_help_.missing.empty()) {
             const int in = static_cast<int>(indent.size());
             draw_key_help(buf, Rect{tx + in, y, tw - in, y_end - y}, key_help_, theme_);
-            last_total_lines_ = 0;
+            scroll_ = {};
             return;
         }
         if (y < y_end) {
@@ -5794,7 +5791,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
                          truncate_display(indent + "Enter send · Ctrl+J newline · Esc stop · ^P palette · ^B sidebar", tw),
                          make_style(theme_.muted, theme_.bg));
         }
-        last_total_lines_ = 0;
+        scroll_ = {};
         return;
     }
 
@@ -5805,20 +5802,26 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     int content_w = std::max(8, r.w - 3);
     std::vector<const StyledLine*> lines;
     std::vector<CardHitbox> card_hits;
-    build_transcript_lines(content_w, lines, card_hits);
+    std::vector<TranscriptRow> rows;
+    build_transcript_lines(content_w, lines, card_hits, rows);
 
-    last_total_lines_ = static_cast<int>(lines.size());
-    int max_scroll = std::max(0, last_total_lines_ - avail_h);
-    if (follow_tail_) {
-        scroll_offset_ = 0;
-    } else {
-        scroll_offset_ = std::clamp(scroll_offset_, 0, max_scroll);
+    size_t content = items_.size();
+    for (const auto& it : items_) {
+        content += it.text.size() + it.reasoning.size() + it.tool_output.size() + it.live_output.size();
     }
-
-    int first_line = std::max(0, last_total_lines_ - avail_h - scroll_offset_);
-    for (int row = 0; row < avail_h; ++row) {
+    const int total_lines = static_cast<int>(lines.size());
+    const int first_line = scroll_.place(std::move(rows), total_lines, content_w, avail_h, content);
+    int text_h = avail_h;
+    if (scroll_.has_new_output() && avail_h >= 3) {
+        const std::string marker = "↓ new output · End";
+        --text_h;
+        new_output_y_ = r.y + pad_top + text_h;
+        buf.put_text(r.x + 1 + std::max(0, (content_w - display_width(marker)) / 2), new_output_y_, content_w, marker,
+                     make_style(theme_.accent, theme_.bg, kAttrBold));
+    }
+    for (int row = 0; row < text_h; ++row) {
         int li = first_line + row;
-        if (li >= last_total_lines_) break;
+        if (li >= total_lines) break;
         draw_styled_line(buf, r.x + 1, r.y + pad_top + row, content_w, *lines[static_cast<size_t>(li)], theme_.bg);
         for (const auto& ch : card_hits) {
             if (ch.screen_y == li) {
@@ -5829,10 +5832,10 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     }
 
     // Minimalist scrollbar on right edge when overflowing
-    if (last_total_lines_ > avail_h && avail_h >= 3) {
-        int thumb_h = std::max(1, (avail_h * avail_h) / last_total_lines_);
+    if (total_lines > avail_h && avail_h >= 3) {
+        int thumb_h = std::max(1, (avail_h * avail_h) / total_lines);
         int track = std::max(1, avail_h - thumb_h);
-        int thumb_y = (max_scroll > 0) ? ((max_scroll - scroll_offset_) * track) / max_scroll : track;
+        int thumb_y = first_line * track / scroll_.last_top();
         for (int row = 0; row < avail_h; ++row) {
             bool on_thumb = (row >= thumb_y && row < thumb_y + thumb_h);
             buf.set_cell(r.x + r.w - 1, r.y + pad_top + row, on_thumb ? "┃" : "│", 1,
