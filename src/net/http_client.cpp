@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,12 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <thread>
 #include <unistd.h>
+
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
 
 extern "C" int mbedtls_hardware_poll(void* /*data*/,
                                      unsigned char* output,
@@ -50,6 +56,10 @@ extern "C" int mbedtls_hardware_poll(void* /*data*/,
 }
 
 namespace proteus {
+
+static HostLookup g_net_lookup_for_tests;
+
+void set_host_lookup_for_tests(HostLookup lookup) { g_net_lookup_for_tests = std::move(lookup); }
 
 std::vector<std::string> loopback_addresses(std::string_view host) {
     std::string name = to_lower(host);
@@ -328,6 +338,11 @@ static int64_t monotonic_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
+static std::string net_no_answer(int timeout_ms) {
+    return "no answer within " +
+           (timeout_ms % 1000 == 0 ? std::to_string(timeout_ms / 1000) + " s" : std::to_string(timeout_ms) + " ms");
+}
+
 static void apply_socket_timeouts(int fd, int timeout_ms) {
     struct timeval tv {};
     tv.tv_sec = timeout_ms / 1000;
@@ -403,26 +418,54 @@ static bool http_peer_dropped(int err) {
     return err == ECONNRESET || err == ECONNABORTED || err == EPIPE;
 }
 
-static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
-    auto* bc = static_cast<HttpBioCtx*>(ctx);
-    if (bc->should_cancel && *bc->should_cancel) {
-        int w = http_wait_socket_cancelable(bc->fd, POLLOUT, bc->timeout_ms,
-                                            bc->should_cancel, bc->cancelled);
-        if (w == -2) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
-        if (w == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
-        if (w < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
-    }
+// On Windows, send() waits up to the send timeout of the socket, whatever the socket or a flag says.
+static bool net_send_always_waits() {
+#ifdef __COSMOPOLITAN__
+    return IsWindows();
+#else
+    return false;
+#endif
+}
+
+// Sends what there is room for, without waiting for more room. That is a setting of the socket for this moment,
+// because macOS heeds MSG_DONTWAIT only when it receives.
+static ssize_t net_send_now(int fd, const void* data, size_t len) {
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
-    ssize_t n = send(bc->fd, buf, len, flags);
-    if (n < 0) {
-        if (errno == EINTR) return MBEDTLS_ERR_SSL_WANT_WRITE;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_WRITE;
-        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    if (net_send_always_waits()) return send(fd, data, len, flags);
+    const int mode = fcntl(fd, F_GETFL, 0);
+    (void)fcntl(fd, F_SETFL, mode | O_NONBLOCK);
+    const ssize_t n = send(fd, data, len, flags);
+    const int error = errno;
+    (void)fcntl(fd, F_SETFL, mode);
+    errno = error;
+    return n;
+}
+
+// Sends a part of the data, once the peer takes more. Returns the number of bytes, or an error of mbedTLS:
+// MBEDTLS_ERR_SSL_TIMEOUT if the peer took nothing for `timeout_ms`.
+static int http_send_some(HttpBioCtx& bc, const void* data, size_t len) {
+    const int64_t deadline = monotonic_now_ms() + bc.timeout_ms;
+    while (true) {
+        const int64_t left_ms = std::max<int64_t>(1, deadline - monotonic_now_ms());
+        const int w = http_wait_socket_cancelable(bc.fd, POLLOUT, static_cast<int>(left_ms), bc.should_cancel, bc.cancelled);
+        if (w == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
+        if (w < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        // Only a small part, because there is room for that when the socket is ready.
+        const ssize_t n = net_send_now(bc.fd, data, std::min<size_t>(len, 16384));
+        if (n >= 0) return static_cast<int>(n);
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        // After waiting in send(), it's unknown how much was sent, so that ends the connection.
+        if (net_send_always_waits() || monotonic_now_ms() >= deadline) return MBEDTLS_ERR_SSL_TIMEOUT;
+        (void)poll(nullptr, 0, 1);
     }
-    return static_cast<int>(n);
+}
+
+static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
+    return http_send_some(*static_cast<HttpBioCtx*>(ctx), buf, len);
 }
 
 static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
@@ -507,6 +550,7 @@ struct TlsSession {
         if (active && !bio_ctx.cancelled) {
             // Avoid dangling cancel callback during destructor teardown.
             bio_ctx.should_cancel = nullptr;
+            bio_ctx.timeout_ms = 1;  // a peer that takes no more data doesn't hear of the end
             mbedtls_ssl_close_notify(&ssl);
         }
         mbedtls_ssl_free(&ssl);
@@ -610,7 +654,8 @@ struct TlsSession {
                     mbedtls_x509_crt_verify_info(vbuf, sizeof(vbuf), " ", flags);
                     extra = " (" + trim(vbuf) + ")";
                 }
-                return Status::Err("TLS handshake failed: " + mbedtls_err_str(ret) + extra);
+                return Status::Err("TLS handshake failed: " +
+                                   (ret == MBEDTLS_ERR_SSL_TIMEOUT ? net_no_answer(timeout_ms) : mbedtls_err_str(ret) + extra));
             }
         }
 
@@ -639,7 +684,72 @@ struct PooledConn {
     }
 };
 
-// Connects to the first address of the host that answers.
+struct NetAddress {
+    struct sockaddr_storage data {};
+    socklen_t size = 0;
+};
+
+// Adds the addresses of a host. Returns 0 or an error of getaddrinfo().
+static int net_add_addresses(const std::string& host, int port, int flags, std::vector<NetAddress>& out) {
+    struct addrinfo hints {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = flags;
+    struct addrinfo* list = nullptr;
+    if (const int error = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &list); error != 0) return error;
+    for (const struct addrinfo* a = list; a != nullptr; a = a->ai_next) {
+        NetAddress address;
+        address.size = std::min<socklen_t>(a->ai_addrlen, sizeof(address.data));
+        std::memcpy(&address.data, a->ai_addr, address.size);
+        out.push_back(address);
+    }
+    freeaddrinfo(list);
+    return 0;
+}
+
+// Puts IPv6 and IPv4 addresses in turns. Where one of the two doesn't work, the other then comes early.
+static std::vector<NetAddress> net_alternate(const std::vector<NetAddress>& addresses) {
+    std::vector<NetAddress> kinds[2], out;
+    for (const NetAddress& a : addresses) kinds[a.data.ss_family != addresses[0].data.ss_family].push_back(a);
+    for (size_t i = 0; i < addresses.size(); ++i) {
+        for (const auto& kind : kinds) {
+            if (i < kind.size()) out.push_back(kind[i]);
+        }
+    }
+    return out;
+}
+
+// A name lookup. Nothing can interrupt the one of the system, so it has a thread of its own, which goes on
+// when nobody waits for it any more.
+struct NetLookup {
+    std::mutex mu;
+    std::condition_variable changed;
+    bool done = false;
+    int error = 0;
+    std::vector<NetAddress> addresses;
+
+    static std::shared_ptr<NetLookup> start(const std::string& host, int port) {
+        auto lookup = std::make_shared<NetLookup>();
+        std::thread([lookup, host, port, for_tests = g_net_lookup_for_tests] {
+            std::vector<NetAddress> found;
+            int error = EAI_NONAME;
+            if (for_tests) {
+                for (const std::string& a : for_tests(host)) error = net_add_addresses(a, port, AI_NUMERICHOST, found);
+            } else {
+                error = net_add_addresses(host, port, 0, found);
+            }
+            std::lock_guard<std::mutex> lk(lookup->mu);
+            lookup->addresses = std::move(found);
+            lookup->error = error;
+            lookup->done = true;
+            lookup->changed.notify_all();
+        }).detach();
+        return lookup;
+    }
+};
+
+// Connects to the first address of the host that answers. `timeout_ms` is for the name lookup and all addresses
+// together.
 static Result<int> connect_tcp(const std::string& host,
                                int port,
                                int timeout_ms,
@@ -648,53 +758,49 @@ static Result<int> connect_tcp(const std::string& host,
     const bool has_cancel = should_cancel && *should_cancel;
     auto is_cancelled = [&] { return cancelled = cancelled || (has_cancel && (*should_cancel)()); };
     if (is_cancelled()) return Result<int>::Err("Cancelled by user", -2);
+    const int64_t deadline = monotonic_now_ms() + timeout_ms;
 
-    struct Addresses {
-        std::vector<struct addrinfo*> lists;
-        ~Addresses() {
-            for (struct addrinfo* list : lists) freeaddrinfo(list);
-        }
-    } found;
-    std::vector<const struct addrinfo*> addresses;
+    std::vector<NetAddress> addresses;
     const std::vector<std::string> loopback = loopback_addresses(host);
-    struct addrinfo hints {};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (!loopback.empty()) hints.ai_flags = AI_NUMERICHOST;
-    int lookup_error = 0;
     for (const std::string& name : loopback.empty() ? std::vector<std::string>{host} : loopback) {
-        struct addrinfo* list = nullptr;
-        if (const int e = getaddrinfo(name.c_str(), std::to_string(port).c_str(), &hints, &list); e != 0) {
-            lookup_error = e;
-            continue;
-        }
-        found.lists.push_back(list);
-        for (const struct addrinfo* a = list; a != nullptr; a = a->ai_next) addresses.push_back(a);
+        (void)net_add_addresses(name, port, AI_NUMERICHOST, addresses);
     }
-    if (addresses.empty()) {
-        return Result<int>::Err("DNS lookup failed for " + host + ": " + gai_strerror(lookup_error));
+    if (addresses.empty()) {  // a name
+        const auto lookup = NetLookup::start(host, port);
+        std::unique_lock<std::mutex> lk(lookup->mu);
+        while (!lookup->done) {
+            if (is_cancelled()) return Result<int>::Err("Cancelled by user", -2);
+            const int64_t left_ms = deadline - monotonic_now_ms();
+            if (left_ms <= 0) return Result<int>::Err("DNS lookup failed for " + host + ": " + net_no_answer(timeout_ms));
+            lookup->changed.wait_for(lk, std::chrono::milliseconds(has_cancel ? std::min<int64_t>(left_ms, 25) : left_ms));
+        }
+        if (lookup->addresses.empty()) {
+            return Result<int>::Err("DNS lookup failed for " + host + ": " + gai_strerror(lookup->error));
+        }
+        addresses = net_alternate(lookup->addresses);
     }
 
-    // The next address is tried when those before it have failed. But Windows needs 2 seconds to say that
-    // nobody listens on this computer, so for localhost the second one doesn't wait for that.
-    const int64_t patience_ms = timeout_ms > 0 ? timeout_ms : 60000;
-    const int64_t head_start_ms = loopback.empty() ? patience_ms : 100;
+    // An address that doesn't answer soon gets company from the next one, and the first to answer wins. For localhost
+    // that is sooner still: Windows needs 2 seconds to say that nobody listens on this computer.
+    const int64_t head_start_ms = loopback.empty() ? 250 : 100;
     struct Attempt {
         int fd;
         int flags;
-        int64_t deadline;
     };
     std::vector<Attempt> attempts;
     size_t next = 0;
     int64_t next_at = 0;
     int last_err = 0;
+    bool timed_out = false;
     int connected = -1;
     while (connected < 0 && !is_cancelled()) {
         const int64_t now = monotonic_now_ms();
+        timed_out = now >= deadline;
+        if (timed_out) break;
         if (next < addresses.size() && (attempts.empty() || now >= next_at)) {
-            const struct addrinfo* a = addresses[next++];
+            const NetAddress& a = addresses[next++];
             next_at = now + head_start_ms;
-            const int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+            const int fd = socket(a.data.ss_family, SOCK_STREAM, IPPROTO_TCP);
             if (fd < 0) {
                 last_err = errno;
                 continue;
@@ -703,9 +809,9 @@ static Result<int> connect_tcp(const std::string& host,
             (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             const int flags = fcntl(fd, F_GETFL, 0);
             (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-            if (connect(fd, a->ai_addr, a->ai_addrlen) == 0 || errno == EINPROGRESS || errno == EWOULDBLOCK ||
-                errno == EAGAIN || errno == EINTR) {
-                attempts.push_back({fd, flags, now + patience_ms});
+            if (connect(fd, reinterpret_cast<const struct sockaddr*>(&a.data), a.size) == 0 || errno == EINPROGRESS ||
+                errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
+                attempts.push_back({fd, flags});
             } else {
                 last_err = errno;
                 close(fd);
@@ -715,34 +821,26 @@ static Result<int> connect_tcp(const std::string& host,
         if (attempts.empty()) break;  // all have failed
 
         std::vector<struct pollfd> waiting;
-        int64_t until = next < addresses.size() ? next_at : now + patience_ms;
-        for (const Attempt& attempt : attempts) {
-            waiting.push_back({attempt.fd, POLLOUT, 0});
-            until = std::min(until, attempt.deadline);
-        }
+        for (const Attempt& attempt : attempts) waiting.push_back({attempt.fd, POLLOUT, 0});
+        const int64_t until = next < addresses.size() ? std::min(next_at, deadline) : deadline;
         const int64_t wait_ms = std::clamp<int64_t>(until - now, 0, has_cancel ? 25 : 30000);
-        const bool answered = poll(waiting.data(), waiting.size(), static_cast<int>(wait_ms)) > 0;
+        if (poll(waiting.data(), waiting.size(), static_cast<int>(wait_ms)) <= 0) continue;
         std::vector<Attempt> still_waiting;
         for (size_t i = 0; i < attempts.size(); ++i) {
-            int error = 0;
-            if (answered && waiting[i].revents != 0) {
-                socklen_t size = sizeof(error);
-                if (getsockopt(attempts[i].fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) error = errno;
-                if (error == 0 && connected < 0) {
-                    connected = attempts[i].fd;
-                    (void)fcntl(connected, F_SETFL, attempts[i].flags);
-                    apply_socket_timeouts(connected, timeout_ms);
-                    continue;
-                }
-            } else if (monotonic_now_ms() >= attempts[i].deadline) {
-                error = ETIMEDOUT;
-            }
-            if (error == 0) {
+            if (waiting[i].revents == 0 || connected >= 0) {
                 still_waiting.push_back(attempts[i]);
                 continue;
             }
-            last_err = error;
-            close(attempts[i].fd);
+            int error = 0;
+            socklen_t size = sizeof(error);
+            if (getsockopt(attempts[i].fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) error = errno;
+            if (error == 0) {
+                connected = attempts[i].fd;
+                (void)fcntl(connected, F_SETFL, attempts[i].flags);
+            } else {
+                last_err = error;
+                close(attempts[i].fd);
+            }
         }
         attempts = std::move(still_waiting);
     }
@@ -754,7 +852,7 @@ static Result<int> connect_tcp(const std::string& host,
     }
     if (connected < 0) {
         return Result<int>::Err("TCP connect failed to " + host + ":" + std::to_string(port) + " (" +
-                                std::strerror(last_err) + ")");
+                                (timed_out ? net_no_answer(timeout_ms) : std::string(std::strerror(last_err))) + ")");
     }
     return Result<int>::Ok(connected);
 }
@@ -768,65 +866,26 @@ static bool write_all(int fd,
                       bool& cancelled,
                       bool& timed_out,
                       std::string& err_out) {
-    size_t sent = 0;
-    while (sent < len) {
-        if (should_cancel && *should_cancel && (*should_cancel)()) {
-            cancelled = true;
-            if (tls) tls->bio_ctx.cancelled = true;
-            err_out = "Cancelled by user";
-            return false;
+    HttpBioCtx plain;
+    plain.fd = fd;
+    plain.timeout_ms = timeout_ms;
+    plain.should_cancel = should_cancel;
+    while (len > 0) {
+        const int n = tls ? mbedtls_ssl_write(&tls->ssl, reinterpret_cast<const unsigned char*>(data), len)
+                          : http_send_some(plain, data, len);
+        if (n > 0) {
+            data += n;
+            len -= static_cast<size_t>(n);
+            continue;
         }
-        if (tls) {
-            int n = mbedtls_ssl_write(&tls->ssl,
-                                      reinterpret_cast<const unsigned char*>(data + sent),
-                                      len - sent);
-            if (n > 0) {
-                sent += static_cast<size_t>(n);
-            } else if (tls->bio_ctx.cancelled) {
-                cancelled = true;
-                err_out = "Cancelled by user";
-                return false;
-            } else if (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ) {
-                continue;
-            } else {
-                timed_out = (n == MBEDTLS_ERR_SSL_TIMEOUT);
-                err_out = "TLS write failed: " + mbedtls_err_str(n);
-                return false;
-            }
-        } else {
-            if (should_cancel && *should_cancel) {
-                int w = http_wait_socket_cancelable(fd, POLLOUT, timeout_ms,
-                                                    should_cancel, cancelled);
-                if (w == -2) {
-                    err_out = "Cancelled by user";
-                    return false;
-                }
-                if (w == 0) {
-                    timed_out = true;
-                    err_out = "Socket write timed out";
-                    return false;
-                }
-                if (w < 0) {
-                    err_out = std::string("Socket poll failed: ") + std::strerror(errno);
-                    return false;
-                }
-            }
-            int flags = 0;
-#ifdef MSG_NOSIGNAL
-            flags |= MSG_NOSIGNAL;
-#endif
-            ssize_t n = send(fd, data + sent, len - sent, flags);
-            if (n > 0) {
-                sent += static_cast<size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                timed_out = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
-                err_out = timed_out ? std::string("Socket write timed out")
-                                    : std::string("Socket write failed: ") + std::strerror(errno);
-                return false;
-            }
-        }
+        if (tls && (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ)) continue;
+        cancelled = tls ? tls->bio_ctx.cancelled : plain.cancelled;
+        timed_out = n == MBEDTLS_ERR_SSL_TIMEOUT;
+        err_out = cancelled   ? "Cancelled by user"
+                  : timed_out ? "Socket write timed out"
+                  : tls       ? "TLS write failed: " + mbedtls_err_str(n)
+                              : std::string("Socket write failed: ") + std::strerror(errno);
+        return false;
     }
     return true;
 }
@@ -1147,6 +1206,10 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         return Result<HttpResponseMeta>::Err(url_res.error->message);
     }
     const ParsedUrl& u = *url_res.value;
+    const int timeout_ms = req.timeout_ms > 0 ? req.timeout_ms : HttpRequest().timeout_ms;
+    // A long timeout is meant for slow answers. A server that can't be reached should fail sooner.
+    const int connect_ms =
+        std::min(timeout_ms, req.connect_timeout_ms > 0 ? req.connect_timeout_ms : HttpRequest().connect_timeout_ms);
 
     // Build HTTP/1.1 request wire payload once (reused if a stale pooled socket triggers retry).
     std::string wire;
@@ -1220,17 +1283,15 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             conn = impl_->acquire(u.scheme, u.host, u.port, req.insecure_skip_verify);
             if (conn) {
                 reused = true;
-                apply_socket_timeouts(conn->fd, req.timeout_ms);
+                apply_socket_timeouts(conn->fd, timeout_ms);
                 if (conn->tls) {
-                    conn->tls->bio_ctx.timeout_ms = req.timeout_ms;
+                    conn->tls->bio_ctx.timeout_ms = timeout_ms;
                     conn->tls->bio_ctx.should_cancel = cancel_ptr;
                     conn->tls->bio_ctx.cancelled = false;
                 }
             }
         }
         if (!conn) {
-            // A long timeout is meant for slow answers. A server that can't be reached should fail sooner.
-            const int connect_ms = std::min(req.timeout_ms, req.connect_timeout_ms);
             auto sock_res = connect_tcp(u.host, u.port, connect_ms, cancel_ptr, cancelled);
             if (!sock_res.ok()) {
                 return Result<HttpResponseMeta>::Err(sock_res.error->message, sock_res.error->code);
@@ -1241,9 +1302,9 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             conn->port = u.port;
             conn->insecure = req.insecure_skip_verify;
             conn->fd = *sock_res.value;
-            apply_socket_timeouts(conn->fd, req.timeout_ms);
 
             if (u.scheme == "https") {
+                apply_socket_timeouts(conn->fd, connect_ms);
                 auto tls = std::make_unique<TlsSession>();
                 auto ca = impl_ ? impl_->get_ca_bundle() : nullptr;
                 auto resume = impl_ ? impl_->get_tls_session(u.host, u.port, req.insecure_skip_verify)
@@ -1259,12 +1320,14 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                     };
                 }
                 auto hs = tls->handshake(conn->fd, u.host, std::move(ca), resume,
-                                         req.insecure_skip_verify, req.timeout_ms, cancel_ptr);
+                                         req.insecure_skip_verify, connect_ms, cancel_ptr);
                 if (!hs.ok()) {
                     return Result<HttpResponseMeta>::Err(hs.error->message, hs.error->code);
                 }
+                tls->bio_ctx.timeout_ms = timeout_ms;
                 conn->tls = std::move(tls);
             }
+            apply_socket_timeouts(conn->fd, timeout_ms);
         }
 
         // Only a connection that turns out to be dead is worth a second try. After a timeout the
@@ -1272,7 +1335,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         std::string io_err;
         bool write_timed_out = false;
         if (!write_all(conn->fd, conn->tls.get(), wire.data(), wire.size(),
-                       req.timeout_ms, cancel_ptr, cancelled, write_timed_out, io_err)) {
+                       timeout_ms, cancel_ptr, cancelled, write_timed_out, io_err)) {
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (reused && !write_timed_out) {
                 conn.reset();
@@ -1286,7 +1349,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         bool stale = false;
         while (header_end == std::string::npos) {
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
-                                  req.timeout_ms, cancel_ptr, cancelled, io_err);
+                                  timeout_ms, cancel_ptr, cancelled, io_err);
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n <= 0) {
                 if (reused && header_buf.empty() && n != kHttpReadError) {
@@ -1384,7 +1447,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                     }
                 }
             }
-            int read_timeout = dec.aborted() ? kPostAbortDrainTimeoutMs : req.timeout_ms;
+            int read_timeout = dec.aborted() ? kPostAbortDrainTimeoutMs : timeout_ms;
             if (dec.aborted() && conn->tls) conn->tls->bio_ctx.timeout_ms = read_timeout;
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
                                   read_timeout, cancel_ptr, cancelled, io_err);
@@ -1436,7 +1499,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         }
         while (!has_content_length || total_read < content_length) {
             ssize_t n = read_some(conn->fd, conn->tls.get(), rbuf, sizeof(rbuf),
-                                  req.timeout_ms, cancel_ptr, cancelled, io_err);
+                                  timeout_ms, cancel_ptr, cancelled, io_err);
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n < 0) return Result<HttpResponseMeta>::Err(io_err);
             if (n == 0) break;

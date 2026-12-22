@@ -23,6 +23,11 @@ Result<ParsedUrl> parse_url(std::string_view url);
 // 127.0.0.1 and ::1 for localhost and names that end with .localhost, as in browsers. Empty for others.
 std::vector<std::string> loopback_addresses(std::string_view host);
 
+// For tests: replaces the name lookup of the system, until it is called with nullptr. The function returns
+// addresses such as "127.0.0.1" and runs on a thread of its own.
+using HostLookup = std::function<std::vector<std::string>(const std::string& host)>;
+void set_host_lookup_for_tests(HostLookup lookup);
+
 struct SseEvent {
     std::string event;
     std::string data;
@@ -59,8 +64,10 @@ struct HttpRequest {
     std::string url;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
-    int timeout_ms = 60000;           // for each wait: to send, and until the next part of the answer
-    int connect_timeout_ms = 120000;  // the most to wait for a connection, however long timeout_ms is
+    // Both timeouts: 0 stands for the default.
+    int timeout_ms = 60000;          // for each wait: to send, and until the next part of the answer
+    int connect_timeout_ms = 10000;  // for the name lookup and all addresses together, and then for each wait of the
+                                     // TLS handshake; never more than timeout_ms
     bool insecure_skip_verify = false;
     std::function<bool()> should_cancel;
 };
