@@ -21,7 +21,7 @@ Expose a fast, safe, **read-only SQL query engine** inside Code Mode (`await ses
 - *"List every nested MCP call executed under `code_exec`."*
 
 ### Critical Build Constraint Discovery (`Makefile:43–66`)
-Proteus currently compiles `sqlite3.c` with:
+When this was designed, Proteus compiled `sqlite3.c` with these flags. (Since then, the database for sessions has brought back `ALTER TABLE`, which needs virtual tables, and `VACUUM`, which needs `ATTACH`. Queries can use none of them.)
 - `-DSQLITE_OMIT_VIRTUALTABLE=1`
 - `-DSQLITE_OMIT_VIEW=1`
 - `-DSQLITE_OMIT_AUTHORIZATION=1`

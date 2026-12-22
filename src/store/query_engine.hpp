@@ -40,8 +40,8 @@ struct RepoSymbolRow {
 };
 
 // Ephemeral, read-only :memory: SQLite query engine over the current session
-// and workspace. Preserves all SQLITE_OMIT_* flags (no virtual tables, views,
-// authorizer, or progress callback required).
+// and workspace. It has a database of its own, and only SELECT and WITH get through, so queries can't
+// reach files. Needs no virtual tables, views, authorizer or progress callback.
 class QueryEngine {
 public:
     QueryEngine(Store* store, std::string session_id, std::string workspace_dir);
