@@ -67,6 +67,7 @@ proteus/
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
+│   │   ├── text_regex.cpp/hpp  # Regexes for UTF-8 text, on QuickJS's regex engine
 │   │   ├── file_read.cpp/hpp   # Reads a regular file up to a size limit
 │   │   ├── file_write.cpp/hpp  # Writes a whole file or leaves it as it was; follows symbolic links
 │   │   ├── glob_pattern.cpp/hpp # Patterns for paths in searches and .gitignore: *, **, ?, [a-z], {a,b}

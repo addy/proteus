@@ -4,8 +4,7 @@
 #include "core/glob_pattern.hpp"
 #include "core/process_util.hpp"
 #include "core/replay.hpp"
-#include "libregexp.h"
-#include "quickjs.h"
+#include "core/text_regex.hpp"
 #include "security/path_policy.hpp"
 #include "tools/text_format.hpp"
 
@@ -251,43 +250,6 @@ private:
     GlobPattern pattern_{"", GlobStyle::Search};
 };
 
-// A regular expression that is applied to one line at a time.
-class LineRegex {
-public:
-    LineRegex() = default;
-    LineRegex(const LineRegex&) = delete;
-    LineRegex& operator=(const LineRegex&) = delete;
-    ~LineRegex() {
-        if (code_) lre_realloc(ctx_, code_, 0);
-        if (ctx_) JS_FreeContext(ctx_);
-        if (rt_) JS_FreeRuntime(rt_);
-    }
-
-    Status compile(const std::string& pattern, bool ignore_case) {
-        rt_ = JS_NewRuntime();
-        ctx_ = rt_ ? JS_NewContextRaw(rt_) : nullptr;
-        if (!ctx_) return Status::Err("failed to initialize regex engine");
-        int length = 0;
-        char problem[128]{};
-        code_ = lre_compile(&length, problem, sizeof(problem), pattern.c_str(), pattern.size(),
-                            ignore_case ? LRE_FLAG_IGNORECASE : 0, ctx_);
-        if (!code_) return Status::Err("invalid regex: " + std::string(problem));
-        captures_.resize(static_cast<size_t>(std::max(lre_get_capture_count(code_), 1)) * 2);
-        return Status::Ok();
-    }
-
-    bool matches(std::string_view line) {
-        return lre_exec(captures_.data(), code_, reinterpret_cast<const uint8_t*>(line.data()), 0,
-                        static_cast<int>(line.size()), 0, ctx_) == 1;
-    }
-
-private:
-    JSRuntime* rt_ = nullptr;
-    JSContext* ctx_ = nullptr;
-    uint8_t* code_ = nullptr;
-    std::vector<uint8_t*> captures_;
-};
-
 // `lower` has no capital letters.
 bool contains_ignoring_case(std::string_view text, std::string_view lower) {
     return std::search(text.begin(), text.end(), lower.begin(), lower.end(), [](char a, char b) {
@@ -295,17 +257,41 @@ bool contains_ignoring_case(std::string_view text, std::string_view lower) {
            }) != text.end();
 }
 
+bool is_ascii(std::string_view text) {
+    return std::none_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
+}
+
+// Only the regex engine knows that É and é are the same letter.
+bool needs_regex(const GrepRequest& req) { return req.regex || (req.ignore_case && !is_ascii(req.pattern)); }
+
+// Why a search may have found nothing although the text is there.
+std::string hint(const GrepRequest& req) {
+    const bool line_break = req.pattern.find('\n') != std::string::npos;
+    if (line_break && (req.regex || req.ignore_case)) return "(the pattern has a line break, but lines are searched one by one)\n";
+    if (req.regex) {
+        const bool escaped_bar = req.pattern.find("\\|") != std::string::npos;
+        return escaped_bar ? "(\\| stands for the character |. To find a or b, write a|b)\n" : "";
+    }
+    TextRegex signs;
+    TextRegex pattern;
+    const bool looks_like_regex =
+        signs.compile(R"(\\[bBdDsSwW.()[\]{}|*+?^$]|\.[*+]|[\])][*+?]|\[\^|\[(a-z|A-Z|0-9)|\w\|\w|^\^|[^\s({]\$$|\(\?)", false).ok() &&
+        signs.find(req.pattern) && pattern.compile(req.pattern, false).ok();
+    return looks_like_regex ? "(the pattern was taken as plain text. If it is a regex, set 'regex' to true)\n" : "";
+}
+
 size_t count_lines(std::string_view text) {
     return static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
 }
 
 // Calls `found` with the number and the text of each line that matches, until it returns false.
-bool each_match(std::string_view data, const GrepRequest& req, LineRegex& regex, const std::string& lower,
+bool each_match(std::string_view data, const GrepRequest& req, TextRegex& regex, const std::string& lower,
                 const std::function<bool(size_t number, std::string_view line)>& found) {
+    const bool use_regex = needs_regex(req);
     size_t number = 1;
     size_t pos = 0;
     while (pos < data.size()) {
-        if (!req.regex && !req.ignore_case) {
+        if (!use_regex && !req.ignore_case) {
             // Jumps to the next hit, because most files have none.
             const void* hit = memmem(data.data() + pos, data.size() - pos, req.pattern.data(), req.pattern.size());
             if (!hit) return true;
@@ -318,7 +304,7 @@ bool each_match(std::string_view data, const GrepRequest& req, LineRegex& regex,
         const size_t nl = data.find('\n', pos);
         std::string_view line = data.substr(pos, nl == std::string_view::npos ? nl : nl - pos);
         if (line.ends_with('\r')) line.remove_suffix(1);
-        const bool hit = req.regex         ? regex.matches(line)
+        const bool hit = use_regex         ? regex.find(line).has_value()
                          : req.ignore_case ? contains_ignoring_case(line, lower)
                                            : true;
         if (hit && !found(number, line)) return false;
@@ -380,11 +366,10 @@ ToolExecutionResult glob_files(const ToolRuntime& rt, const GlobRequest& req) {
 
 ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     using namespace search_detail;
-    LineRegex regex;
-    if (req.regex) {
-        if (Status st = regex.compile(req.pattern, req.ignore_case); !st.ok()) {
-            return {"Error: " + st.error->message, true, "", "allow"};
-        }
+    TextRegex regex;
+    if (needs_regex(req)) {
+        const Status st = regex.compile(req.regex ? req.pattern : TextRegex::quote(req.pattern), req.ignore_case);
+        if (!st.ok()) return {"Error: invalid regex: " + st.error->message, true, "", "allow"};
     }
     Search search(rt, req.path, true);
     if (!search.error().empty()) return {"Error: " + search.error(), true, "", "allow"};
@@ -448,7 +433,7 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     if (matches == 0) {
         const bool misfit = !req.glob.empty() && !search.is_file() && !any_file;
         out = misfit ? "(no file matches the 'glob' filter " + req.glob + ")\n"
-                     : "(no matches in " + number_of(searched, "file", "files") + ")\n";
+                     : "(no matches in " + number_of(searched, "file", "files") + ")\n" + hint(req);
     }
     return {out + search.notes("not searched", matches > 0), false, "", "allow"};
 }

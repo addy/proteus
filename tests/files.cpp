@@ -776,6 +776,81 @@ TEST(a_walk_shows_what_git_tracks) {
     }
 }
 
+// --- grep ---
+
+TEST(grep_finds_text_in_every_language) {
+    FileWorkspace ws("proteus_languages");
+    ws.put("a.txt", "Die Straße nach Überlingen\nune école, un café\nsmile 😀 now\nПривет\n");
+    ws.put("latin1.txt", "caf\xE9 and needle\n");
+    auto grep = [&](const std::string& pattern, const std::string& more = "") {
+        return ws.run("grep", {{"pattern", pattern}}, more).output;
+    };
+    const std::string regex = "\"regex\":true";
+    const std::string any_case = "\"ignore_case\":true";
+    CHECK_CASE(grep("Straße") == "a.txt:1: Die Straße nach Überlingen\n", "plain text");
+    CHECK_CASE(grep("ÉCOLE", any_case) == "a.txt:2: une école, un café\n", "plain text in any case");
+    CHECK_CASE(grep("ПРИВЕТ", any_case) == "a.txt:4: Привет\n", "plain text in any case, Cyrillic");
+    CHECK_CASE(grep("C.F", any_case) == "(no matches in 2 files)\n", "plain text stays plain: " + grep("C.F", any_case));
+    CHECK_CASE(grep("caf[éè]", regex) == "a.txt:2: une école, un café\n", "a set of characters");
+    CHECK_CASE(grep("^une? .cole", regex) == "a.txt:2: une école, un café\n", "a dot is one character");
+    CHECK_CASE(grep("smile . now", regex) == "a.txt:3: smile 😀 now\n", "also outside of the first 65,536");
+    CHECK_CASE(grep("übER.*", regex + "," + any_case) == "a.txt:1: Die Straße nach Überlingen\n", "a regex in any case");
+    CHECK_CASE(has(grep("caf. and", regex), "latin1.txt:1: "), "a line that isn't valid UTF-8");
+    CHECK_CASE(grep("\\p{Lu}\\p{Ll}+ет", regex) == "a.txt:4: Привет\n", "classes of characters");
+}
+
+TEST(grep_understands_regexes) {
+    FileWorkspace ws("proteus_regexes");
+    struct Case { const char* pattern; const char* text; bool found; };
+    for (const Case& c : std::initializer_list<Case>{
+             {"^b+$", "bbb", true}, {"^b+$", "abbb", false}, {"a{2}", "baab", true}, {"a{2,}", "bab", false},
+             // as in grep
+             {"[[:digit:]]+[[:space:]]", "x 12 y", true}, {"^[[:alpha:]_][[:alnum:]_]*$", "a_1", true},
+             {"^[[:alpha:]_][[:alnum:]_]*$", "1a", false}, {"^[^[:space:]]+$", "a b", false}, {"^[]a]+$", "a]a", true},
+             {"^[^]]+$", "a]", false}, {"\\<word\\>", "a word", true}, {"\\<word\\>", "swords", false},
+             // backslashes that aren't needed, and brackets that stand for themselves
+             {"\\<div\\>", "<div>", true}, {"\\\"a\\\"\\-\\'b\\' \\#\\:\\@\\_", "\"a\"-'b' #:@_", true}, {"interface{}", "interface{}", true},
+             {"f\\(\\) {", "f() {", true}, {"^a[0]]$", "a0]", true}, {"x{,2}", "x{,2}", true}, {"[\\w-.]+@", "a-b.c@", true},
+             {"^[\\w-.]+$", "a b", false}, {"^[a-c-]+$", "a-c", true}, {"^[+--]+$", "+,-", true}, {"[[]x[]]", "[x]", true},
+             // from other languages
+             {"(?i)hello", "HeLLO", true}, {"\\Ahello\\z", "hello", true}, {"\\Ahello\\z", "hello you", false},
+             {"(?<=\\$)\\d+", "$15", true}, {"(a|b)\\1", "abba", true}, {"\\u{1F600}|\\x41", "A", true}}) {
+        ws.put("a.txt", std::string(c.text) + "\n");
+        const auto r = ws.run("grep", {{"pattern", c.pattern}}, "\"regex\":true");
+        CHECK_CASE(!r.is_error && has(r.output, "a.txt:1: ") == c.found,
+                   std::string(c.pattern) + (c.found ? " matches " : " doesn't match ") + c.text + ": " + r.output);
+    }
+    for (const char* wrong : {"(", "a\\", "[a", "a**", "\\Qa.b\\E", "\\hx", "[[:letter:]]", "[:alpha:]", "x{3,2}", "(?x)a"}) {
+        const auto r = ws.run("grep", {{"pattern", wrong}}, "\"regex\":true");
+        CHECK_CASE(r.is_error && has(r.output, "invalid regex"), std::string(wrong) + " is an error: " + r.output);
+    }
+
+    // Counters for many repeats in each other.
+    std::string repeats = "a";
+    for (int i = 0; i < 40; ++i) repeats = "(?:" + repeats + "){1,2}";
+    ws.put("a.txt", "bab\n");
+    for (int i = 0; i < 20; ++i) {
+        CHECK_CASE(has(ws.run("grep", {{"pattern", repeats}}, "\"regex\":true").output, "a.txt:1: bab"), "repeats in repeats");
+    }
+}
+
+TEST(grep_tells_why_it_may_have_found_nothing) {
+    FileWorkspace ws("proteus_grep_hints");
+    ws.put("a.txt", "int main() {\n  return a || b;\n}\n");
+    auto grep = [&](const std::string& pattern, const std::string& more = "") {
+        return ws.run("grep", {{"pattern", pattern}}, more).output;
+    };
+    for (const char* pattern : {"int .*main", "foo|main", "\\bmain\\b", "^int", "main\\(", "[a-z]+ main", "return.*;$"}) {
+        CHECK_CASE(has(grep(pattern), "'regex'"), std::string("plain text that looks like a regex: ") + pattern + ": " + grep(pattern));
+    }
+    for (const char* pattern : {"main(int", "a.b()", "x || y", "arr[0]", "a ? b : c", "$HOME", "C:\\Users\\me", "(["}) {
+        CHECK_CASE(!has(grep(pattern), "'regex'"), std::string("just plain text: ") + pattern + ": " + grep(pattern));
+    }
+    CHECK_CASE(!has(grep("return a |"), "'regex'"), "no hint if there is a match");
+    CHECK_CASE(has(grep("foo\\|main", "\"regex\":true"), "a|b"), "tells what stands for one or the other");
+    CHECK_CASE(has(grep("INT MAIN() {\n  return", "\"ignore_case\":true"), "line break"), "tells that lines are searched one by one");
+}
+
 TEST(searches_say_when_they_stopped_early) {
     FileWorkspace ws("proteus_stopped");
     for (int i = 0; i < 6; ++i) ws.put("f" + std::to_string(i) + ".txt", "needle\nneedle\n");
