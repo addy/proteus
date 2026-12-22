@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 #include "llm/model_facts.hpp"
 #include "llm/provider_auth.hpp"
+#include "llm/retry.hpp"
 #include "net/http_client.hpp"
 #include "tools/tools.hpp"
 
@@ -181,13 +182,15 @@ struct CompletionRequest {
     bool omit_reasoning_summary = false; // Fallback if OpenAI refuses summaries to an unverified organization
     bool gemini_compat_mode = false;     // Fallback to legacy OpenAPI `parameters` / AUTO mode if a proxy rejects modern fields
     int max_tokens = 0;                  // 0: the model's default, see model_facts.hpp
-    int max_retries = 3;
+    int max_retries = 3;                 // after errors and lost connections; 0: never try again
+    RetryLimits retry;                   // for a busy provider
     int timeout_ms = 120000;
     bool insecure_skip_verify = false;
     // Report no events until the reply is complete. For callers that don't show the reply while it
     // arrives: a lost connection can then always be retried.
     bool hold_events = false;
     std::function<bool()> should_cancel;
+    std::function<void(const RetryPause&)> on_pause;  // before a pause between two tries, and after it
 };
 
 enum class StreamEventKind {
@@ -256,6 +259,7 @@ public:
 
     // Whether the provider said that the reply is over or that it failed.
     bool ended() const { return ended_; }
+    const std::string& error_json() const { return error_json_; }  // the event that said that it failed
     bool saw_event() const { return saw_event_; }
 
 private:
@@ -271,7 +275,9 @@ private:
     StreamEventCallback cb_;
     SseParser sse_;
     bool ended_ = false;
+    bool failed_ = false;
     bool saw_event_ = false;
+    std::string error_json_;
     bool done_emitted_ = false;
     bool active_tool_ = false;
     bool active_tool_has_args_ = false;

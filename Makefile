@@ -174,6 +174,7 @@ LIB_SRCS    := \
 	src/js/code_mode.cpp \
 	src/pack/pack.cpp \
 	src/llm/model_facts.cpp \
+	src/llm/retry.cpp \
 	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
 	src/core/program.cpp \

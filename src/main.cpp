@@ -2352,6 +2352,13 @@ int main(int argc, char** argv) {
         return cbs;
     };
 
+    agent.set_pause_callback([](const proteus::RetryPause& pause) {
+        if (pause.ms <= 0) return;
+        std::fprintf(stderr, "\n%s%s Trying again in %s.\n", pause.of_subagent ? "Subagent: " : "", pause.reason.c_str(),
+                     proteus::duration_text(pause.ms).c_str());
+        std::fflush(stderr);
+    });
+
     // Reports a turn that failed or whose answer is incomplete. Returns whether all went well.
     auto report_turn = [&](const proteus::Result<proteus::TurnSummary>& res) {
         const proteus::TurnProblem problem = proteus::turn_problem(res);

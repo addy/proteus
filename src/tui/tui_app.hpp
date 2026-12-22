@@ -212,6 +212,7 @@ private:
             BgWakeup,
             StepsUpdated,
             Notice,
+            Pause,
         };
         Kind kind = Kind::TextDelta;
         std::string text;
@@ -221,6 +222,7 @@ private:
         int64_t tokens_in = 0;
         int64_t tokens_out = 0;
         int64_t tokens_cache_read = 0;
+        int64_t pause_until_ms = 0;  // Pause: 0 when it is over
         uint64_t fetch_gen = 0;
         std::vector<std::string> models;
         std::vector<PlanStep> steps;
@@ -283,6 +285,7 @@ private:
     void join_mcp_auth_worker();
     void push_ui_event(UiEvent ev);
     void drain_ui_events();
+    std::string pause_text() const;  // the countdown to the next try of a request, or ""
     void launch_next_queued_turn();
     void maybe_launch_bg_wakeup();
     BackgroundTracker* tracker() const;
@@ -361,6 +364,9 @@ private:
     int64_t total_tokens_out_ = 0;
     int64_t total_tokens_cache_read_ = 0;
     std::string transient_status_;
+    std::string pause_reason_;     // why a request waits for its next try
+    int64_t pause_until_ms_ = 0;   // 0: it doesn't
+    bool pause_has_item_ = false;  // the pause has added an item to show itself in
     std::string initial_prompt_;
     bool initial_prompt_waiting_mcp_ = false;
     int64_t initial_prompt_wait_start_ms_ = 0;

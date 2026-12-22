@@ -353,6 +353,16 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
     if (BackgroundTracker* tr = tracker()) {
         tr->set_auto_turns_deferred(true);
     }
+    if (ctx_.agent) {
+        ctx_.agent->set_pause_callback([this](const RetryPause& pause) {
+            if (pause.of_subagent) return;  // the task tray shows it
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::Pause;
+            ev.text = pause.reason;
+            if (pause.ms > 0) ev.pause_until_ms = unix_now_ms() + pause.ms;
+            push_ui_event(std::move(ev));
+        });
+    }
     sync_from_session();
 }
 
@@ -371,6 +381,7 @@ TuiApp::~TuiApp() {
     resolve_elicitation("cancel");
     if (ctx_.mcp) ctx_.mcp->shutdown();
     join_worker();
+    if (ctx_.agent) ctx_.agent->set_pause_callback(nullptr);
     join_models_worker();
     join_mcp_auth_worker();
     if (prewarm_worker_.joinable()) prewarm_worker_.join();
@@ -1343,6 +1354,12 @@ void TuiApp::start_mcp_reconnect_worker(std::string server_name) {
     });
 }
 
+std::string TuiApp::pause_text() const {
+    if (pause_until_ms_ == 0) return "";
+    const int64_t left_ms = pause_until_ms_ - unix_now_ms();
+    return left_ms > 0 ? "Trying again in " + duration_text(left_ms) : "Trying again…";
+}
+
 void TuiApp::drain_ui_events() {
     std::deque<UiEvent> batch;
     {
@@ -1725,6 +1742,28 @@ void TuiApp::drain_ui_events() {
                 }
                 add_notice(std::move(ev.text), ev.is_error);
                 if (waiting) items_.push_back(std::move(*waiting));
+                break;
+            }
+            case UiEvent::Kind::Pause: {
+                // The pause shows itself in the place of "Thinking…".
+                auto is_empty_reply = [](const TranscriptItem& it) {
+                    return it.kind == TranscriptItem::Kind::Assistant && it.running && it.text.empty() &&
+                           it.reasoning.empty();
+                };
+                if (ev.pause_until_ms > 0 && (items_.empty() || !is_empty_reply(items_.back()))) {
+                    TranscriptItem it;
+                    it.kind = TranscriptItem::Kind::Assistant;
+                    it.running = true;
+                    items_.push_back(std::move(it));
+                    pause_has_item_ = true;
+                } else if (ev.pause_until_ms == 0 && pause_has_item_) {
+                    const auto it = std::find_if(items_.rbegin(), items_.rend(), is_empty_reply);
+                    if (it != items_.rend()) items_.erase(std::next(it).base());
+                    pause_has_item_ = false;
+                }
+                if (!items_.empty()) items_.back().cached_width = -1;  // draw it again, also in the same spinner frame
+                pause_until_ms_ = ev.pause_until_ms;
+                pause_reason_ = std::move(ev.text);
                 break;
             }
         }
@@ -4927,7 +4966,10 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
             waiting.spans.push_back(StyledSpan{
                 std::string(kSpinnerFrames[spin]) + " ",
                 make_style(theme_.accent, theme_.bg, kAttrBold)});
-            waiting.spans.push_back(StyledSpan{"Thinking…", make_style(theme_.muted, theme_.bg, kAttrItalic)});
+            const std::string pause = pause_text();
+            const std::string status = pause.empty() ? "Thinking…" : pause + " (Esc cancels) · " + pause_reason_;
+            waiting.spans.push_back(StyledSpan{truncate_display(status, std::max(6, content_w - 2)),
+                                               make_style(theme_.muted, theme_.bg, kAttrItalic)});
             out.push_back(std::move(waiting));
         }
         blank_line();
@@ -5619,7 +5661,7 @@ void TuiApp::draw_steps_strip(CellBuffer& buf, Rect r) {
 
     std::string live;
     if (active_now) {
-        live = !steps_activity_.empty() ? steps_activity_ : transient_status_;
+        live = pause_until_ms_ > 0 ? pause_text() : !steps_activity_.empty() ? steps_activity_ : transient_status_;
     } else if (!has_open && done_n == total) {
         live = "Done";
     } else if (has_failed) {
@@ -6460,8 +6502,11 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
         st_text = "awaiting approval";
     } else if (auto_turns_paused_) {
         st_text = "auto-turns paused";
-    } else if (transient_status_ == "Cancelling…" || transient_status_ == "Steering…" ||
-               transient_status_ == "Compacting session…" || transient_status_ == "Connecting MCP…") {
+    } else if (transient_status_ == "Cancelling…" || transient_status_ == "Steering…") {
+        st_text = transient_status_;
+    } else if (pause_until_ms_ > 0) {
+        st_text = pause_text();
+    } else if (transient_status_ == "Compacting session…" || transient_status_ == "Connecting MCP…") {
         st_text = transient_status_;
     } else if (!pending_auto_turns_.empty()) {
         st_text = std::to_string(pending_auto_turns_.size()) + " auto-turn queued · Ctrl+T";
