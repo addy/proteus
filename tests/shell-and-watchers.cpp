@@ -376,13 +376,20 @@ TEST(a_file_watcher_forgets_a_look_that_proteus_overtook) {
     CHECK_CASE(ws.look_up(*id.value).trigger_count == 0, "nor the one of a turn: " + ws.next_report(*id.value, 100));
     ws.put("a.txt", "written by somebody else");
     CHECK_CASE(has(ws.next_report(*id.value), "~ a.txt"), "but the next one of somebody else");
+
+    // `/triggers clear` during a turn ends the watcher, so the turn doesn't look for it any more.
+    std::atomic<int> looks_here{0};
+    ws.tracker.set_after_look([&, here = std::this_thread::get_id()] { looks_here += std::this_thread::get_id() == here; });
+    CHECK_CASE(ws.tracker.rebaseline_file_watcher(*id.value) && looks_here == 1, "a look after a turn");
+    EXPECT_TRUE(ws.tracker.cancel_item(*id.value).ok());
+    CHECK_CASE(!ws.tracker.rebaseline_file_watcher(*id.value) && looks_here == 1, "but not for a watcher that has ended");
 }
 
 TEST(ctrl_c_doesnt_wait_for_a_look_at_many_files) {
     const auto here = std::this_thread::get_id();
     std::atomic<int> looks{0};  // whole ones in this thread
     std::atomic<bool> stop{true};
-    ScriptedServer model({chat_text("Noted.")});
+    ScriptedServer model({chat_text("Noted."), chat_text("Noted.")});
     Workspace ws("proteus_watch_leave");
     ws.put("src/a.txt", "1");
     AgentRig rig("proteus_watch_leave_rig", model.url());
@@ -397,7 +404,7 @@ TEST(ctrl_c_doesnt_wait_for_a_look_at_many_files) {
     opts.should_cancel = [&] { return stop.load(); };
     opts.on_started = [&](const proteus::BgItemSnapshot&) {
         ++started;
-        ws.put("src/a.txt", "changed");
+        ws.put("src/a.txt", "changed " + std::to_string(started));
     };
     auto res = proteus::run_reactive_watch_loop(*agent, rig.tracker, &rig.tasks, opts, {});
     CHECK_CASE(res.ok() && res.value->cancelled && started == 0, "the first look ends early, and that isn't an error");
@@ -408,6 +415,12 @@ TEST(ctrl_c_doesnt_wait_for_a_look_at_many_files) {
     res = proteus::run_reactive_watch_loop(*agent, rig.tracker, &rig.tasks, opts, cbs);
     CHECK_CASE(res.ok() && res.value->cancelled && started == 1 && res.value->auto_turns_executed == 1, "a turn runs");
     CHECK_CASE(looks == 0, "the look after it ends early as well");
+
+    stop = false;
+    opts.max_auto_turns = 1;
+    res = proteus::run_reactive_watch_loop(*agent, rig.tracker, &rig.tasks, opts, {});
+    CHECK_CASE(res.ok() && !res.value->cancelled && res.value->auto_turns_executed == 1, "the last turn");
+    CHECK_CASE(looks == 0, "nobody waits for changes after it");
 }
 
 TEST(the_terminal_interface_doesnt_wait_for_a_look_at_many_files) {
@@ -644,6 +657,7 @@ TEST(a_command_in_a_temporary_worktree_ends_at_its_limit) {
         CHECK_CASE(!res.is_error && has(res.output, "child done"), what + res.output);
         const std::string told = model.body(1);
         CHECK_CASE(has(told, "timed out after 1000 ms") != keep && has(told, "goes on in the background") == keep, what + told);
+        CHECK_CASE(!has(told, "or set background=true"), what + "a task in the background would lose its folder");
         const auto tasks = rig.tasks.list_ids();
         CHECK_CASE(tasks.size() == (keep ? 1 : 0), what + std::to_string(tasks.size()) + " tasks");
         for (const std::string& id : tasks) CHECK_CASE(rig.tasks.kill_task(id).ok(), what + id);

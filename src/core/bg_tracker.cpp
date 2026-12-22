@@ -958,7 +958,7 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id,
         std::lock_guard<std::mutex> lock(mu_);
         auto it = items_.find(watcher_id);
         if (it == items_.end() || it->second->kind != BgItemKind::Watcher ||
-            it->second->watcher_kind != WatcherKind::FileChange) {
+            it->second->watcher_kind != WatcherKind::FileChange || it->second->state != BgItemState::Running) {
             return false;
         }
         watch = it->second->file_watch;
