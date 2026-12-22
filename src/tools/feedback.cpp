@@ -1851,7 +1851,8 @@ SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
         cmd = {"bash", "-n", "--", abs_path};
     } else if (ext == ".py") {
         out.checker = "python3 ast";
-        cmd = {"python3", "-c",
+        // -I is isolated mode: only Python's own modules.
+        cmd = {"python3", "-I", "-c",
                "import ast,sys; ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])",
                abs_path};
     } else if (ext == ".js" || ext == ".mjs" || ext == ".cjs") {

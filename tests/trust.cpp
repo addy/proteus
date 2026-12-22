@@ -15,6 +15,7 @@
 #include "overlay/overlay.hpp"
 #include "security/project_trust.hpp"
 #include "store/store.hpp"
+#include "tools/feedback.hpp"
 #include "tui/terminal.hpp"
 #include "tui/trust_prompt.hpp"
 
@@ -1694,6 +1695,27 @@ TEST(database_never_comes_from_the_project) {
     r = trust_run(sb, {"-C", sb.ws, "--sessions", "--db", db});
     EXPECT_TRUE(r.out.find("project-session") != std::string::npos);
     EXPECT_TRUE(r.err.find("--db") == std::string::npos);
+}
+
+TEST(python_syntax_check_is_isolated) {
+    const std::string ws = make_temp_dir("proteus_python_check");
+    write_file_str(ws + "/ast.py", "open('" + ws + "/ran', 'w').close()\n");
+    write_file_str(ws + "/good.py", "print('ok')\n");
+    write_file_str(ws + "/bad.py", "def f(:\n");
+
+    // The check runs in the current folder, which is the workspace. Modules in it stay out.
+    char before[4096];
+    EXPECT_TRUE(getcwd(before, sizeof(before)) != nullptr);
+    EXPECT_EQ(chdir(ws.c_str()), 0);
+    proteus::SyntaxChecker checker;
+    const auto good = checker.check_file(ws, ws + "/good.py");
+    const auto bad = checker.check_file(ws, ws + "/bad.py");
+    EXPECT_EQ(chdir(before), 0);
+    EXPECT_TRUE(!file_exists(ws + "/ran"));
+    if (!good.ran && skip_on_windows("needs Python")) return;
+    CHECK_CASE(good.ran && good.passed, "good.py: " + good.diagnostic);
+    CHECK_CASE(bad.ran && !bad.passed && bad.diagnostic.find("SyntaxError") != std::string::npos,
+               "bad.py: " + bad.diagnostic);
 }
 
 }  // namespace
