@@ -1039,6 +1039,14 @@ TEST(errors_inside_a_reply_show_no_key) {
         CHECK_CASE(contains(report, "Sorry, [hidden]") && !contains(report, "Xy7Q"), code + ": " + report);
         CHECK_CASE(events == "Sorry, [hidden]", code + ", event: " + events);
     }
+
+    // The same for an answer that is no reply at all.
+    ScriptedServer server({refusal("200 OK", R"({"error":{"message":"Sorry, sk-proj-*****Xy7Q"}})")});
+    AgentRig rig("proteus_error_as_reply", server.url());
+    rig.cfg.api_key = "sk-proj-SECRETab12cd34Xy7Q";
+    const auto turn = rig.agent()->run_turn("hi", {});
+    const std::string report = turn.ok() ? "no error" : proteus::error_report(*turn.error);
+    CHECK_CASE(contains(report, "isn't from a model") && contains(report, "Sorry, [hidden]") && !contains(report, "Xy7Q"), report);
 }
 
 TEST(program_prints_the_providers_words_below) {
