@@ -525,6 +525,11 @@ TEST(searches_say_what_they_left_out) {
     CHECK_CASE(has(no_file.output, "no matching files") && has(no_file.output, "2 ignored folders"),
                "glob without a match says it too: " + no_file.output);
 
+    if (proteus::process_is_windows_host()) {
+        EXPECT_TRUE(make_junction(ws, "src", "joined"));
+        const auto g = ws.run("grep", {{"pattern", "needle"}});
+        CHECK_CASE(!has(g.output, "joined/") && has(g.output, "1 symbolic link"), "a junction counts as a link: " + g.output);
+    }
     if (make_symlink("src/a.txt", ws.path("link.txt")) && make_symlink("src", ws.path("linked"))) {
         const auto g = ws.run("grep", {{"pattern", "needle"}});
         CHECK_CASE(has(g.output, "2 symbolic links"), "grep says that it didn't follow links: " + g.output);
