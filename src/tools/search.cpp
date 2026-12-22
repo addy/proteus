@@ -156,9 +156,8 @@ public:
         }
     }
 
-    // Whether the search may go on in a file. `line` is the last line that it has looked at.
-    bool may_go_on(size_t line) {
-        line_ = line;
+    // Whether the search may go on in a file.
+    bool may_go_on() {
         if (rt_.should_cancel && rt_.should_cancel()) stopped_ = FileWalkReport::End::Cancelled;
         else if (unix_now_ms() > deadline_ms_) stopped_ = FileWalkReport::End::OutOfTime;
         return !stopped_;
@@ -169,14 +168,16 @@ public:
 
     std::vector<std::string> too_large;
     std::vector<std::string> unreadable;
+    std::vector<std::string> too_hard;  // lines, such as "a.txt:12"
     size_t binary = 0;
+    size_t line = 0;  // the last line that was searched, if the search is about one file
 
     // The last lines of the answer: why the search ended early, and what it left out.
     std::string notes(std::string_view verb, bool found) const {
         using End = FileWalkReport::End;
         std::string out;
         const End end = stopped_.value_or(walk_.end);
-        const std::string done = is_file_ ? "line " + std::to_string(line_) : number_of(walk_.files, "file", "files");
+        const std::string done = is_file_ ? "line " + std::to_string(line) : number_of(walk_.files, "file", "files");
         const std::string rest = is_file_ ? ")\n" : ". Name a smaller folder as 'path' to search the rest.)\n";
         if (end == End::TooManyFiles) out += "(stopped after " + done + rest;
         if (end == End::OutOfTime) out += "(out of time after " + done + rest;
@@ -202,6 +203,7 @@ public:
         add(walk_.ignored_files, "ignored file", "ignored files");
         add(too_large.size(), "file over 4 MiB", "files over 4 MiB", too_large);
         add(binary, "binary file", "binary files");
+        add(too_hard.size(), "line where the regex ran out of time or memory", "lines where the regex ran out of time or memory", too_hard);
         add(walk_.links, "symbolic link", "symbolic links");
         add(unreadable.size() + walk_.unreadable_folders, "file or folder that can't be read",
             "files or folders that can't be read", unreadable);
@@ -241,7 +243,6 @@ private:
     int64_t deadline_ms_ = 0;
     FileWalkReport walk_;
     std::optional<FileWalkReport::End> stopped_;  // why the search ended inside a file
-    size_t line_ = 0;
 };
 
 // The 'glob' argument of grep: a pattern for file names or, with a slash, for paths. With a ! in front
@@ -338,11 +339,11 @@ ToolExecutionResult glob_files(const ToolRuntime& rt, const GlobRequest& req) {
 
 ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     using namespace search_detail;
+    Search search(rt, req.path, true);
     LineMatcher matcher;
-    if (const Status st = matcher.compile(req.pattern, req.regex, req.ignore_case); !st.ok()) {
+    if (const Status st = matcher.compile(req.pattern, req.regex, req.ignore_case, rt.search_limits.max_regex_ms, [&] { return !search.may_go_on(); }); !st.ok()) {
         return {"Error: invalid regex: " + st.error->message, true, "", "allow"};
     }
-    Search search(rt, req.path, true);
     if (!search.error().empty()) return {"Error: " + search.error(), true, "", "allow"};
 
     const FileFilter filter(req.glob, normalize_slashes(rt.workspace_dir));
@@ -398,6 +399,17 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
         };
         while (true) {
             while (const auto match = matcher.find(text, at)) {
+                if (match->search != TextRegex::End::Complete) {
+                    move_to(match->line.start);
+                    search.line = number - 1;
+                    if (match->search == TextRegex::End::Stopped) {
+                        printer.finish(text, at);
+                        return false;
+                    }
+                    search.too_hard.push_back(shown + ":" + std::to_string(number));
+                    move_to(match->line.next);
+                    continue;
+                }
                 more = matches == req.max_results || printer.out.size() > kMaxShownBytes;
                 if (more) {
                     printer.finish(text, match->line.start);
@@ -416,7 +428,8 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
             if (!reader || reader->at_end()) return true;
 
             move_to(text.size());
-            if (!search.may_go_on(number - 1)) return false;
+            search.line = number - 1;
+            if (!search.may_go_on()) return false;
             // The last lines stay, because they may come right before the next match.
             size_t keep = text.size();
             for (size_t i = 0; i < req.context && keep > 0; ++i) keep = keep < 2 ? 0 : text.rfind('\n', keep - 2) + 1;

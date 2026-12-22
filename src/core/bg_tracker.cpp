@@ -1834,6 +1834,26 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
             bool matched = false;
             if (w.regex) {
                 matched = w.regex->find(cleaned).has_value();
+                if (w.regex->end() != TextRegex::End::Complete) {  // everybody waits for the lock, so not again
+                    w.state = BgItemState::Failed;
+                    w.finished_at_ms = w.updated_at_ms = unix_now_ms();
+                    w.detail = "the regex ran out of time or memory";
+                    w.result_summary = "Output watcher " + w.id + " ended: its regex /" + w.pattern +
+                                       "/ ran out of time or memory in a line of " + target_id + ". Try a simpler one.";
+                    push_tail_line(w.tail_lines, w.detail);
+                    if (w.notify_on_complete) {
+                        BgEvent ev;
+                        ev.item_id = w.id;
+                        ev.kind = BgItemKind::Watcher;
+                        ev.state = w.state;
+                        ev.title = w.title;
+                        ev.summary = w.result_summary;
+                        ev.timestamp_ms = w.finished_at_ms;
+                        ev.wake_idle = true;
+                        push_event_locked(std::move(ev), emitted_events);
+                    }
+                    ui_dirty = true;
+                }
             } else if (w.ignore_case) {
                 matched = contains_icase(cleaned, w.pattern_lower);
             } else {
