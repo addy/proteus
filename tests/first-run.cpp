@@ -417,6 +417,7 @@ TEST(steps_to_a_key_fit_the_system_and_shell) {
     const struct {
         KeyPlace place;
         std::string command;
+        bool lasts = true;  // the key is there in a new terminal, too
     } cases[] = {
         {{"windows", ""}, R"(setx ANTHROPIC_API_KEY "your key")"},
         {{"windows", "bash"}, R"(setx ANTHROPIC_API_KEY "your key")"},  // Git Bash
@@ -425,14 +426,29 @@ TEST(steps_to_a_key_fit_the_system_and_shell) {
         {{"linux", "bash"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.bashrc)"},
         {{"linux", "zsh"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.zshrc)"},
         {{"linux", "fish"}, R"(set -Ux ANTHROPIC_API_KEY "your key")"},
-        {{"linux", "dash"}, R"(export ANTHROPIC_API_KEY="your key")"},
-        {{"freebsd", ""}, R"(export ANTHROPIC_API_KEY="your key")"},
+        {{"linux", "dash"}, R"(export ANTHROPIC_API_KEY="your key")", false},
+        {{"linux", ""}, R"(export ANTHROPIC_API_KEY="your key")", false},  // in a container, for example
+        {{"freebsd", "tcsh"}, R"(setenv ANTHROPIC_API_KEY "your key")", false},
+        {{"macos", "nu"}, R"($env.ANTHROPIC_API_KEY = "your key")", false},
+        {{"linux", "pwsh"}, R"($env:ANTHROPIC_API_KEY = "your key")", false},
     };
     for (const auto& c : cases) {
-        const auto help = setup.key_help("", c.place);
-        CHECK_CASE(contains(steps_text(help), "     " + c.command + "\n"), c.place.system + ", " + c.place.shell + ": " + steps_text(help));
-        // What is to be copied is marked, and nothing else.
-        for (const auto& line : help.steps) CHECK_CASE(line.to_copy == line.text.starts_with("     "), line.text);
+        const std::string command = " it under the name in front of the page:\n     " + c.command + "\n";
+        for (const bool in_tui : {false, true}) {
+            KeyPlace place = c.place;
+            place.in_tui = in_tui;
+            const auto help = setup.key_help("", place);
+            const std::string expected = c.lasts  ? "  2. Save" + command + "  3. Open a new terminal and start Proteus again.\n\n"
+                                         : in_tui ? "  2. Leave with Ctrl+C twice.\n  3. Set" + command +
+                                                        "  4. Start Proteus again in the same terminal.\n"
+                                                        "  5. To keep the key, put that line into your shell's start file.\n\n"
+                                                  : "  2. Set" + command +
+                                                        "  3. Start Proteus again in the same terminal.\n"
+                                                        "  4. To keep the key, put that line into your shell's start file.\n\n";
+            CHECK_CASE(contains(steps_text(help), expected), c.place.system + ", " + c.place.shell + ": " + steps_text(help));
+            // What is to be copied is marked, and nothing else.
+            for (const auto& line : help.steps) CHECK_CASE(line.to_copy == line.text.starts_with("     "), line.text);
+        }
     }
     const WithEnv shell("SHELL", "/usr/local/bin/fish");
     EXPECT_EQ(proteus::this_key_place(true).shell, "fish");
@@ -540,12 +556,22 @@ TEST(welcome_screen_shows_the_steps_to_a_key) {
     ctx.choice.no_key = true;
     Screen screen(ctx);
 
-    const auto help = proteus::key_help(rig.cfg, ctx.choice, cfg, &setup.store, proteus::this_key_place(true));
-    EXPECT_TRUE(!help.missing.empty());
-    for (const auto& [columns, rows] : {std::pair{110, 34}, {80, 24}}) {
-        const std::string shown = screen.text(columns, rows);
-        CHECK_CASE(contains(shown, help.missing) && contains(shown, "Ask Proteus"), shown);
-        for (const auto& line : help.steps) CHECK_CASE(contains(shown, line.text), std::to_string(columns) + " columns, no \"" + line.text + "\":\n" + shown);
+    const auto help_here = [&] { return proteus::key_help(rig.cfg, ctx.choice, cfg, &setup.store, proteus::this_key_place(true)); };
+    const auto has_room = [](Screen& at, const proteus::KeyHelp& steps) {
+        EXPECT_TRUE(!steps.missing.empty());
+        for (const auto& [columns, rows] : {std::pair{110, 34}, {80, 24}}) {
+            const std::string shown = at.text(columns, rows);
+            CHECK_CASE(contains(shown, steps.missing) && contains(shown, "Ask Proteus"), shown);
+            for (const auto& line : steps.steps) CHECK_CASE(contains(shown, line.text), std::to_string(columns) + " columns, no \"" + line.text + "\":\n" + shown);
+        }
+    };
+    const auto help = help_here();
+    has_room(screen, help);
+    {
+        const WithEnv other_shell("SHELL", "/bin/dash");  // has the most steps
+        Screen other(ctx);
+        EXPECT_TRUE(help_here().steps.size() > help.steps.size());
+        has_room(other, help_here());
     }
     // Where the steps have no room, the screen says so.
     const std::string small = screen.text(60, 14);

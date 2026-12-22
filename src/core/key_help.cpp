@@ -9,15 +9,25 @@ namespace proteus {
 
 namespace {
 
-// The command that keeps a key for good.
-std::string key_command(const std::string& variable, const KeyPlace& place) {
-    const std::string line = "export " + variable + "=\"your key\"";
-    if (place.system == "windows") return "setx " + variable + " \"your key\"";
-    if (place.shell == "fish") return "set -Ux " + variable + " \"your key\"";
-    if (place.shell == "zsh") return "echo '" + line + "' >> ~/.zshrc";
+// How to give Proteus a key. Some commands save it. The others are for shells whose start file Proteus doesn't know:
+// they set the key only for this terminal.
+struct KeyCommand {
+    std::string line;
+    bool lasts = true;
+};
+
+KeyCommand key_command(const std::string& variable, const KeyPlace& place) {
+    const std::string value = "\"your key\"";
+    const std::string line = "export " + variable + "=" + value;
+    if (place.system == "windows") return {"setx " + variable + " " + value};
+    if (place.shell == "fish") return {"set -Ux " + variable + " " + value};
+    if (place.shell == "zsh") return {"echo '" + line + "' >> ~/.zshrc"};
     // A terminal on macOS starts Bash as a login shell, and that doesn't read .bashrc.
-    if (place.shell == "bash") return "echo '" + line + "' >> " + (place.system == "macos" ? "~/.bash_profile" : "~/.bashrc");
-    return line;
+    if (place.shell == "bash") return {"echo '" + line + "' >> " + (place.system == "macos" ? "~/.bash_profile" : "~/.bashrc")};
+    if (place.shell == "csh" || place.shell == "tcsh") return {"setenv " + variable + " " + value, false};
+    if (place.shell == "nu") return {"$env." + variable + " = " + value, false};
+    if (place.shell == "pwsh") return {"$env:" + variable + " = " + value, false};
+    return {line, false};
 }
 
 }  // namespace
@@ -83,7 +93,6 @@ KeyHelp key_help(const AgentConfig& agent, const ProviderChoice& choice, const A
             const std::string name_of_variable = provider_pages(api).variable;
             copy(name_of_variable + std::string(19 - name_of_variable.size(), ' ') + provider_pages(api).keys);
         }
-        next("Save it under the name in front of the page:");
     } else {
         next("Create one:");
         copy(pages.keys);
@@ -91,10 +100,13 @@ KeyHelp key_help(const AgentConfig& agent, const ProviderChoice& choice, const A
             next("Name a variable for it in config.json, in the entry of " + name + ":");
             copy("\"api_key_env\": \"" + variable + "\"");
         }
-        next("Save it:");
     }
-    copy(key_command(variable, place));
-    next("Open a new terminal and start Proteus again.");
+    const KeyCommand command = key_command(variable, place);
+    if (!command.lasts && place.in_tui) next("Leave with Ctrl+C twice.");
+    next(std::string(command.lasts ? "Save it" : "Set it") + (any ? " under the name in front of the page:" : ":"));
+    copy(command.line);
+    next(command.lasts ? "Open a new terminal and start Proteus again." : "Start Proteus again in the same terminal.");
+    if (!command.lasts) next("To keep the key, put that line into your shell's start file.");
     if (any) {
         say("");
         say("Also: --provider bedrock-mantle (AWS), --base-url (own server)");
