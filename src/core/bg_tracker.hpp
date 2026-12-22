@@ -280,7 +280,9 @@ private:
 
     void ensure_monitor_started_locked();
     void monitor_loop();
+    // `open_line_counts`: whether the last line is looked at if it has no end.
     void check_output_watchers_locked(const std::string& target_id,
+                                      bool open_line_counts,
                                       std::vector<BgEvent>& emitted_events,
                                       std::vector<BgEvent>& gated_auto_events,
                                       bool& ui_dirty);
