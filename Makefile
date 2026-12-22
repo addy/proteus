@@ -77,8 +77,9 @@ CXX_FLAGS   := -mcosmo -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(T
 
 DEV_CFLAGS   := $(C_FLAGS) -g -ffunction-sections -fdata-sections
 DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g -ffunction-sections -fdata-sections -MMD -MP
-# --wrap: exit codes on Windows, see src/core/win_process.cpp (scripts/link_compact.py does the same)
-DEV_LDFLAGS  := -Wl,--gc-sections -Wl,--wrap=TerminateThisProcess
+# --wrap: exit codes on Windows, see src/core/win_process.cpp, and closing files, see src/core/zip_file_close.cpp
+# (scripts/link_compact.py does the same)
+DEV_LDFLAGS  := -Wl,--gc-sections -Wl,--wrap=TerminateThisProcess -Wl,--wrap=__zipos_close -Wl,--wrap=__releasefd
 
 SIZE_BASE    := -mtiny -DNDEBUG -Oz -fno-ident \
                 -ffunction-sections -fdata-sections \
@@ -138,6 +139,7 @@ LIB_SRCS    := \
 	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
 	src/core/win_process.cpp \
+	src/core/zip_file_close.cpp \
 	src/core/bg_tracker.cpp \
 	src/core/replay.cpp \
 	src/core/agent_loop.cpp \
