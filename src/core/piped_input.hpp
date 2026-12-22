@@ -33,4 +33,8 @@ Result<PrintPrompt> read_print_prompt(const std::string& prompt, const PipedLimi
 // The part of a prompt that the user has written.
 std::string_view before_piped_input(std::string_view prompt);
 
+// Whether `bytes` are UTF-8, maybe with some damage, and not text in one of the old code pages of Windows. Read as UTF-8,
+// such text has more bad bytes than characters outside of ASCII. A NUL says nothing about that.
+bool mostly_utf8(std::string_view bytes);
+
 }  // namespace proteus

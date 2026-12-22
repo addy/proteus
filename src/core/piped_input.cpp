@@ -132,7 +132,7 @@ std::string piped_size(size_t bytes) {
 std::string piped_text(const std::string& bytes, std::string& remark) {
     size_t replaced = 0;
     std::string text = to_valid_utf8(bytes, &replaced);
-    if (replaced > 0 && process_is_windows_host() && !has_utf16_bom(bytes)) {
+    if (replaced > 0 && process_is_windows_host() && !has_utf16_bom(bytes) && !mostly_utf8(bytes)) {
         struct stat st {};
         const bool is_file = fstat(STDIN_FILENO, &st) == 0 && S_ISREG(st.st_mode);
         uint32_t code_page = kPipedUtf8;
@@ -202,6 +202,17 @@ Result<PrintPrompt> read_print_prompt(const std::string& prompt, const PipedLimi
         out.remark = "Added " + piped_size(size) + " of piped input to the prompt." + (out.remark.empty() ? "" : " ") + out.remark;
     }
     return R::Ok(std::move(out));
+}
+
+bool mostly_utf8(std::string_view bytes) {
+    size_t characters = 0, bad = 0;
+    for (size_t pos = 0; pos < bytes.size();) {
+        const size_t start = pos;
+        (void)utf8_next(bytes, pos);
+        if (pos - start > 1) ++characters;
+        else if (static_cast<unsigned char>(bytes[start]) >= 0x80) ++bad;
+    }
+    return bad <= characters;
 }
 
 std::string_view before_piped_input(std::string_view prompt) {

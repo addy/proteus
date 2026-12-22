@@ -213,6 +213,24 @@ TEST(piped_bytes_that_are_no_text_are_reported) {
     CHECK_CASE(ran.code == 0 && has(ran.err, "Not all of the input is text. The model gets � in 1 place.") && has(prompt_in(server.body(0)), "\na�b\n"), ran.err);
 }
 
+TEST(utf8_with_a_few_bad_bytes_stays_utf8) {
+    using namespace std::string_view_literals;
+    // With a byte from another file, cut at the start and at the end, and with NULs between names
+    for (const std::string_view text : {"Grüße, schöne \xFC"sv, "\x9C\x93 Grüße"sv, "Grüße \xE2\x9C"sv, "Grüße.txt\0schön.txt\0"sv, "a\0b\0"sv}) {
+        CHECK_CASE(proteus::mostly_utf8(text), std::string(text));
+    }
+    // "Grüße" in the code pages 437 and 1252, and a question in 932, where many pairs of bytes look like UTF-8
+    for (const std::string_view text : {"Gr\x81\xE1" "e"sv, "Gr\xFC\xDF" "e"sv,
+                                        "\x82\xB1\x82\xCC\x82\xB1\x81\x5B\x82\xC7\x82\xCC\x82\xE0\x82\xF1\x82\xBE\x82\xA2\x82\xCD\x82\xC8\x82\xF1\x82\xC5\x82\xB7\x82\xA9"sv}) {
+        CHECK_CASE(!proteus::mostly_utf8(text), std::string(text));
+    }
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const Ran ran = run_with_text(home, {"--print", "-"}, "Grüße, schöne \xFC\n");
+    CHECK_CASE(prompt_in(server.body(0)) == "Grüße, schöne �" && has(ran.err, "The model gets � in 1 place.") && !has(ran.err, "code page"),
+               prompt_in(server.body(0)) + " | " + ran.err);
+}
+
 TEST(an_open_but_silent_input_holds_nothing_up) {
     ScriptedServer server(says_fine);
     const Home home(server.url());

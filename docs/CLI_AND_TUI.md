@@ -172,7 +172,7 @@ proteus --print "Why did this build fail?" < build.log
   ```
 
 - **Size:** Input that is too large for the model is an error that names its size. Nothing is cut. Some local servers cut a long prompt themselves, without an error. Set [`context_window`](CONFIGURATION.md#top-level-fields) to the size that yours was started with, and Proteus refuses what doesn't fit.
-- **Encoding on Windows:** Proteus expects UTF-8. It reads other text in the code page of console programs, or if it comes from a file, in the one of Windows, and names it on stderr. Windows PowerShell 5.1 replaces all letters outside of ASCII by `?` before it passes them on. This line stops that, and PowerShell 7 doesn't need it:
+- **Encoding on Windows:** Proteus expects UTF-8. It reads other text in the code page of console programs, or if it comes from a file, in the one of Windows, and names it on stderr. If only a few bytes of a text aren't UTF-8, for example because a character was cut in two, the model gets `�` for those. Windows PowerShell 5.1 replaces all letters outside of ASCII by `?` before it passes them on. This line stops that, and PowerShell 7 doesn't need it:
 
   ```powershell
   $OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8
