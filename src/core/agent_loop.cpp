@@ -4578,6 +4578,16 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             tool_msg.tool_results.push_back(std::move(tr_msg));
         };
 
+        // Limits what the model gets. A script that calls a tool gets everything, because it can pick
+        // out what matters.
+        auto run_tool = [&](const ToolCall& tc) {
+            ToolExecutionResult res = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+            if (tc.name != "web_fetch") {  // has a limit of its own, max_bytes
+                res.output = shape_large_output(res.output, spill_dir_, "tool", kMaxToolResultBytes);
+            }
+            return res;
+        };
+
         // Runs `count` calls at the same time, starting with call `first`.
         auto run_parallel = [&](size_t first, size_t count, const auto& run_call) {
             const ToolCall* calls = &assistant_msg.tool_calls[first];
@@ -4644,19 +4654,16 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
             if (batch_end - idx >= 2) {
                 run_parallel(idx, batch_end - idx, [&](const ToolCall& tc) {
-                    if (tc.name != "read") {
-                        return dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
-                    }
+                    if (tc.name != "read") return run_tool(tc);
                     std::string p = extract_path_from_args(tc.args_json);
                     std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
                     FileStamp before = stat_file_stamp(abs_p);
-                    ToolExecutionResult tr =
-                        dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+                    ToolExecutionResult tr = run_tool(tc);
                     FileStamp after = stat_file_stamp(abs_p);
                     if (before.valid && after.valid && before != after) {
                         // File mutated mid-read; clear dedup entry and retry once to avoid torn reads.
                         read_ledger_.forget(abs_p);
-                        tr = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+                        tr = run_tool(tc);
                     }
                     return tr;
                 });
@@ -4683,9 +4690,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
 
             if (batch_end - idx >= 2) {
-                run_parallel(idx, batch_end - idx, [&](const ToolCall& tc) {
-                    return dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
-                });
+                run_parallel(idx, batch_end - idx, run_tool);
                 idx = batch_end;
                 continue;
             }
@@ -4693,7 +4698,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             const auto& tc = assistant_msg.tool_calls[idx];
             if (cbs.on_tool_start) cbs.on_tool_start(tc);
             ToolExecutionResult tr{"Error: `" + tc.name + "` is switched off in this run.", true, "", "deny"};
-            if (may_use(tc.name)) tr = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+            if (may_use(tc.name)) tr = run_tool(tc);
             add_result(tc, tr);
             ++idx;
         }

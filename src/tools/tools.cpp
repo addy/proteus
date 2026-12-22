@@ -2174,6 +2174,9 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
 
 done_builtin_tool:
     res.output = to_valid_utf8(std::move(res.output));
+    if (tool_name != "web_fetch") {  // has a limit of its own, max_bytes
+        res.output = shape_large_output(res.output, rt.spill_dir, tool_name, kMaxToolResultBytes);
+    }
     res.decision_label = decision_label;
     yyjson_doc_free(doc);
 
