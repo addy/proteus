@@ -1089,7 +1089,8 @@ TEST(a_refusal_takes_out_all_prompts_of_the_request) {
     const struct {
         const char *prompt, *message;
         bool both;
-    } cases[] = {{"something bad", "and be brief", true}, {"hello", "something bad", true}, {"look around", "something bad", false}};
+    } cases[] = {{"something bad", "and be brief", true}, {"hello", "something bad", true}, {"look around", "something bad", false},
+                 {"something bad", "something bad", true}};
     for (const auto& c : cases) {
         const size_t before = agent->messages().size();
         proteus::AgentCallbacks cbs;
