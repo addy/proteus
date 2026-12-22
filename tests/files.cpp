@@ -85,15 +85,6 @@ bool is_symlink(const std::string& path) {
     return lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
 }
 
-// Makes `link` a junction, a folder on Windows that is really another one. Everybody may do that.
-bool make_junction(const FileWorkspace& ws, const std::string& target, const std::string& link) {
-    proteus::ProgramStart start;
-    start.argv = {"cmd.exe", "/c", "mklink", "/J", link, target};
-    start.cwd = ws.dir;
-    const auto end = proteus::run_program(std::move(start), 60000, [](std::string_view) {});
-    return end.ok() && end.value->exit_code == 0;
-}
-
 int permission_bits(const std::string& path) {
     struct stat st {};
     return stat(path.c_str(), &st) == 0 ? static_cast<int>(st.st_mode & 07777) : -1;
@@ -181,7 +172,7 @@ TEST(edit_and_write_follow_links_as_the_system_does) {
     }
     std::vector<std::string> folders = {"real/sub", "linked"};
     if (proteus::process_is_windows_host()) {
-        EXPECT_TRUE(make_junction(ws, "real\\sub", "joined"));
+        EXPECT_TRUE(make_folder_link(ws.path("real/sub"), ws.path("joined")));
         folders.push_back("joined");
     }
     for (const std::string& folder : folders) {
@@ -526,7 +517,7 @@ TEST(searches_say_what_they_left_out) {
                "glob without a match says it too: " + no_file.output);
 
     if (proteus::process_is_windows_host()) {
-        EXPECT_TRUE(make_junction(ws, "src", "joined"));
+        EXPECT_TRUE(make_folder_link(ws.path("src"), ws.path("joined")));
         const auto g = ws.run("grep", {{"pattern", "needle"}});
         CHECK_CASE(!has(g.output, "joined/") && has(g.output, "1 symbolic link"), "a junction counts as a link: " + g.output);
     }

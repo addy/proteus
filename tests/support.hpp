@@ -121,6 +121,10 @@ bool skip_on_macos(const char* reason);
 // depend on who runs it.
 bool make_symlink(const std::string& target, const std::string& link);
 
+// Makes `link` lead to the folder `target`, both with their whole paths. On Windows it's a junction, a folder that is
+// really another one. Everybody may create those.
+bool make_folder_link(const std::string& target, const std::string& link);
+
 std::string make_temp_dir(const char* prefix);
 // What the test program prints with --print-log: numbered lines, and some that answers leave out.
 std::string long_log(int lines);

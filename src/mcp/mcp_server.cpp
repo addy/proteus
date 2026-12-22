@@ -5,6 +5,7 @@
 #include "core/utf8.hpp"
 #include "core/version.hpp"
 #include "js/code_mode.hpp"
+#include "security/path_policy.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -331,88 +332,13 @@ static std::string mcpsrv_norm_no_collapse(std::string_view input) {
     return out;
 }
 
-static bool mcpsrv_resolve_real_with_ancestors(const std::string& raw_abs,
-                                               const std::string& canon_ws,
-                                               std::string& out_real,
-                                               std::string& err_out) {
-    constexpr int kMaxIterations = 8;
-    std::string cur = raw_abs;
-    char rbuf[4096]{};
-
-    for (int iter = 0; iter < kMaxIterations; ++iter) {
-        // Resolve existing paths directly via realpath() BEFORE any lexical collapsing,
-        // matching POSIX kernel symlink-before-'..' resolution.
-        if (realpath(cur.c_str(), rbuf)) {
-            out_real = mcpsrv_collapse_lexical(rbuf);
-            return true;
-        }
-
-        // Walk ancestors right-to-left, rejecting unresolvable/dangling symlinks.
-        std::string probe = cur;
-        std::vector<std::string> tail;
-        bool resolved_ancestor = false;
-        while (true) {
-            struct stat lst {};
-            if (lstat(probe.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
-                err_out = "Access denied: path traverses an unresolvable symlink";
-                return false;
-            }
-            size_t sl = probe.find_last_of('/');
-            if (sl == std::string::npos) break;
-            std::string leaf = probe.substr(sl + 1);
-            std::string parent = (sl == 0) ? "/" : probe.substr(0, sl);
-            if (!leaf.empty()) tail.push_back(std::move(leaf));
-            if (parent == probe) break;
-            probe = std::move(parent);
-
-            if (realpath(probe.c_str(), rbuf)) {
-                std::string canon_anc = mcpsrv_collapse_lexical(rbuf);
-                if (!mcpsrv_is_within_root(canon_anc, canon_ws)) {
-                    err_out = "Access denied: path escapes workspace directory (" + cur + ")";
-                    return false;
-                }
-                std::string rebuilt = canon_anc;
-                for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
-                    if (rebuilt != "/") rebuilt.push_back('/');
-                    rebuilt += *it;
-                    // Ensure intermediate '..' segments never step outside canon_ws
-                    // (prevents mkdir-outside-ws via ensure_parent_dirs on write).
-                    std::string step_collapsed = mcpsrv_collapse_lexical(rebuilt);
-                    if (!mcpsrv_is_within_root(step_collapsed, canon_ws)) {
-                        err_out = "Access denied: path escapes workspace directory (" + cur + ")";
-                        return false;
-                    }
-                    rebuilt = std::move(step_collapsed);
-                }
-                std::string next = mcpsrv_collapse_lexical(rebuilt);
-                if (next == cur) {
-                    out_real = std::move(next);
-                    return true;
-                }
-                cur = std::move(next);
-                resolved_ancestor = true;
-                break;
-            }
-        }
-
-        if (!resolved_ancestor) {
-            err_out = "Access denied: unable to canonicalize target path";
-            return false;
-        }
-    }
-
-    err_out = "Access denied: path resolution exceeded maximum iterations";
-    return false;
-}
-
 // Whether a path leads to the saved output of this session. Those files lie outside the workspace, but
 // the client has got their paths in earlier answers.
 static bool mcpsrv_is_saved_output(std::string_view path, const std::string& output_folder) {
     const std::string norm = normalize_slashes(std::string(path));
-    char real[4096]{}, folder[4096]{};
-    return !output_folder.empty() && mcpsrv_is_abs(norm) && realpath(norm.c_str(), real) &&
-           realpath(output_folder.c_str(), folder) &&
-           mcpsrv_is_within_root(mcpsrv_collapse_lexical(real), mcpsrv_collapse_lexical(folder));
+    if (output_folder.empty() || !mcpsrv_is_abs(norm)) return false;
+    const RealPath real = real_path(norm);
+    return real.certain && mcpsrv_is_within_root(real.path, real_path(output_folder).path);
 }
 
 static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
@@ -437,14 +363,6 @@ static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
     }
 
     std::string raw_norm = normalize_slashes(std::string(raw_path));
-    std::string ws_collapsed = mcpsrv_collapse_lexical(workspace_dir);
-    std::string canon_ws = ws_collapsed;
-    {
-        char wbuf[4096]{};
-        if (realpath(ws_collapsed.c_str(), wbuf)) {
-            canon_ws = mcpsrv_collapse_lexical(wbuf);
-        }
-    }
 
     // Permit /zip and /zip/... strictly for read-only `read`, only when the original
     // normalized path itself starts with /zip (prevents ../../../zip/... mismatch) AND
@@ -467,31 +385,33 @@ static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
         return true;
     }
 
-    // Build joined_raw WITHOUT collapsing '..' so realpath() resolves symlinks before '..'.
-    std::string raw_win_norm = mcpsrv_norm_no_collapse(raw_norm);
-    std::string joined_raw = mcpsrv_is_abs(raw_norm)
-                                 ? raw_win_norm
-                                 : mcpsrv_norm_no_collapse(join_path(ws_collapsed, raw_win_norm));
-    std::string joined_collapsed = mcpsrv_collapse_lexical(joined_raw);
-
-    std::string resolved_real;
-    if (!mcpsrv_resolve_real_with_ancestors(joined_raw, canon_ws, resolved_real, err_out)) {
+    const std::string asked = resolve_workspace_path(workspace_dir, raw_path);  // the tool opens this one
+    const std::string real_ws = real_path(workspace_dir).path;
+    const RealPath real = real_path(asked);
+    if (!real.certain) {
+        err_out = "Access denied: path traverses an unresolvable symlink";
         return false;
     }
-
-    if (!mcpsrv_is_within_root(resolved_real, canon_ws)) {
+    bool inside = mcpsrv_is_within_root(real.path, real_ws);
+    // A tool may create the folders that are missing on the way, also one that a ".." leaves again.
+    for (size_t up = asked.find("/..", 1); inside && up != std::string::npos; up = asked.find("/..", up + 1)) {
+        const std::string folder = asked.substr(0, up);
+        struct stat st {};
+        inside = stat(folder.c_str(), &st) == 0 || mcpsrv_is_within_root(real_path(folder).path, real_ws);
+    }
+    if (!inside) {
         err_out = "Access denied: path escapes workspace directory (" + std::string(raw_path) + ")";
         return false;
     }
 
     // Block sensitive paths case-insensitively on both the lexical path and the
     // canonical/symlink-resolved path (catches symlinks pointing to .env, .ENV, etc.).
-    std::string rel_real = mcpsrv_rel_under_root(resolved_real, canon_ws);
-    std::string rel_lex = mcpsrv_rel_under_root(joined_collapsed, ws_collapsed);
+    std::string rel_real = mcpsrv_rel_under_root(real.path, real_ws);
+    std::string rel_lex = mcpsrv_rel_under_root(mcpsrv_collapse_lexical(asked), mcpsrv_collapse_lexical(workspace_dir));
     if (is_sensitive_secret_path(rel_real) ||
         (!rel_lex.empty() && is_sensitive_secret_path(rel_lex)) ||
         (!mcpsrv_is_abs(raw_norm) && is_sensitive_secret_path(raw_norm)) ||
-        is_own_secret_file(real_path(user_config_dir()).path, real_path(resolved_real).path)) {
+        is_own_secret_file(real_path(user_config_dir()).path, real.path)) {
         err_out = "Access denied: sensitive path is blocked (" + std::string(raw_path) + ")";
         return false;
     }
@@ -549,11 +469,8 @@ static bool mcpsrv_validate_tool_args(const std::string& workspace_dir,
 }
 
 static std::string mcpsrv_realpath_clean(const std::string& p) {
-    char rbuf[4096]{};
-    if (realpath(p.c_str(), rbuf)) {
-        return mcpsrv_collapse_lexical(rbuf);
-    }
-    return "";
+    const RealPath real = real_path(p);
+    return real.certain ? real.path : "";
 }
 
 static std::string mcpsrv_find_git_root(const std::string& start_dir) {
