@@ -273,9 +273,9 @@ TEST(bg_tracker_watchers_and_async_subagents) {
             }
         }
         EXPECT_TRUE(saw_sa);
-        EXPECT_TRUE(tracker.pending_event_count() >= 1);
 
-        // Next turn should automatically receive the reactive <proteus-note ... bg-events> injection
+        // Next turn should automatically receive the reactive <proteus-note ... bg-events> injection. If the subagent was
+        // quick, it was already in the first one.
         auto tr2 = agent.run_turn("Next user turn", {});
         EXPECT_TRUE(tr2.ok());
         server_thr.join();
