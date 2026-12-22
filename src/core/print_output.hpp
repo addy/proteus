@@ -27,6 +27,10 @@ public:
 
     bool jsonl() const { return jsonl_; }
 
+    // For a mode that ends by itself after a signal: `stop` says whether one has come. From then on, nothing waits for a
+    // reader that doesn't read any more.
+    void ends_when(bool (*stop)());
+
     // The first line. What there is to say before waits for it.
     void session(const AgentLoop& agent);
 
