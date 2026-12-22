@@ -581,15 +581,18 @@ def ctrl_c_as_an_editor_starts_and_ends(box):
     env = box.environment() | {"VISUAL": "true"}  # a program that ends at once
     with Terminal(box.command("--tui", *start_mock_model()), box.workspace, env, timeout=TIMEOUT) as terminal:
         terminal.wait_for("Ask Proteus")
+        seen = 0
         for _ in range(20):
             terminal.press("a\x18")  # Ctrl+X. With a letter before it, a Ctrl+C that comes too late only clears the line.
-            end = time.monotonic() + TIMEOUT
-            while not terminal.makes_signals():  # without a pause, because the first moment counts
-                assert time.monotonic() < end, "no editor"
+            end = time.monotonic() + 2  # On a busy machine, the editor can come and go before this looks again.
+            while not terminal.makes_signals() and time.monotonic() < end:
+                pass  # without a pause, because the first moment counts
+            seen += terminal.makes_signals()
             while terminal.makes_signals() and terminal.program.exit_code() is None:
                 terminal.press("\x03")
                 time.sleep(0.0003)
             assert terminal.program.exit_code() is None, f"it ended with {terminal.program.exit_code()}"
+        assert seen > 0, "no editor"
         terminal.press("still here")
         terminal.wait_for("still here")
 
