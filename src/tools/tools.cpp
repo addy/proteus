@@ -13,7 +13,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,7 +24,7 @@
 #include <initializer_list>
 #include <set>
 #include <sys/stat.h>
-#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_set>
 #include <utility>
@@ -703,30 +705,150 @@ static Result<PreparedShell> prepare_shell(const std::string& command,
     return R::Ok(std::move(shell));
 }
 
+// Adds to a text of which only the last `max_bytes` or a bit more are kept.
 static void append_capped(std::string& dst, std::string_view chunk, size_t max_bytes) {
     dst.append(chunk);
-    if (dst.size() > max_bytes) {
-        // Keep the tail (most recent errors/output are usually at the end).
-        dst.erase(0, dst.size() - utf8_suffix(dst, max_bytes).size());
-    }
+    if (dst.size() > 2 * max_bytes) dst.erase(0, dst.size() - utf8_suffix(dst, max_bytes).size());
 }
 
 }  // namespace
 
-// --- BackgroundTask & ShellTaskManager ---
+// --- Background tasks ---
 
-BackgroundTask::~BackgroundTask() {
-    if (running.load() && pid > 0) {
-        terminate_process_tree(pid, is_windows_host());
+namespace {
+
+constexpr int64_t kTaskPatienceMs = 2000;    // how long a task may take to end when it's asked to
+constexpr int64_t kLeavingPatienceMs = 500;  // the same when Proteus ends
+
+}  // namespace
+
+// A command in the background. A thread of its own reads what it prints, stops it when somebody asks
+// for that, and looks after the programs that it leaves running.
+struct BackgroundTask {
+    std::string id;
+    std::string command;
+    int64_t started_at_ms = 0;
+    std::thread thread;
+
+    std::mutex mu;  // for everything below
+    std::condition_variable changed;
+    std::string output;
+    bool running = true;       // the shell, or whoever else can print to our pipe
+    bool killed = false;
+    bool detached = false;     // something it started got away, and still holds the pipe
+    bool left_running = false; // it has finished, but some programs that it started still run
+    bool settled = false;      // there is nothing left to stop, and the tracker knows it
+    bool leaving = false;      // Proteus ends
+    int exit_code = -1;
+    int64_t finished_at_ms = 0;
+    int64_t stop_by_ms = 0;    // 0: nobody wants to stop it
+
+    // Stops the task and all it started: gently at first, and after `patience_ms` for good. Doesn't wait.
+    void stop(int64_t patience_ms) {
+        std::lock_guard<std::mutex> lock(mu);
+        const int64_t by = unix_now_ms() + patience_ms;
+        stop_by_ms = stop_by_ms == 0 ? by : std::min(stop_by_ms, by);
+        changed.notify_all();
     }
-    if (reader_thread.joinable()) {
-        reader_thread.join();
+
+    void look_after(StartedProgram program, PipeReader pipe, const std::string& script_path,
+                    BackgroundTracker* tracker);
+};
+
+void BackgroundTask::look_after(StartedProgram program, PipeReader pipe, const std::string& script_path,
+                                BackgroundTracker* tracker) {
+    auto wants_to_stop = [&] {
+        std::lock_guard<std::mutex> lock(mu);
+        return stop_by_ms;
+    };
+    bool shell_runs = true, asked = false;
+    int code = -1;
+    // Returns whether everything has ended.
+    auto stop_programs = [&](int64_t by) {
+        if (!asked) program.ask_to_stop();
+        asked = true;
+        if (!shell_runs && !program.anything_runs()) return true;
+        if (is_windows_host() || unix_now_ms() >= by) program.kill_all();
+        return false;
+    };
+
+    int64_t all_ended_ms = 0;
+    while (shell_runs || pipe.is_open()) {
+        const int64_t by = wants_to_stop();
+        if (by != 0 && stop_programs(by)) {
+            if (all_ended_ms == 0) all_ended_ms = unix_now_ms();
+            if (unix_now_ms() - all_ended_ms > 300) break;
+        }
+        pipe.read_for(by != 0 ? 10 : 50, [&](std::string_view text) {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                append_capped(output, text, 262144);
+                if (leaving) return;
+            }
+            if (tracker) tracker->append_output(id, text);
+        });
+        if (shell_runs && program.has_ended(&code)) shell_runs = false;
     }
+    if (!script_path.empty()) std::remove(script_path.c_str());
+
+    bool left = program.anything_runs();
+    for (int i = 0; i < 10 && left; ++i) {  // some helpers end a moment after the shell
+        usleep(10000);
+        left = program.anything_runs();
+    }
+    program.outlive_us();
+    std::string tail;
+    bool report = false;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        running = false;
+        killed = asked;
+        detached = pipe.is_open();
+        left_running = left;
+        exit_code = code;
+        finished_at_ms = unix_now_ms();
+        tail = utf8_suffix(output, 4096);
+        report = tracker && !leaving;
+    }
+    if (report) {
+        const BgItemState state = asked ? BgItemState::Cancelled
+                                  : code == 0 ? BgItemState::Completed
+                                              : BgItemState::Failed;
+        tracker->finish_item(id, state, code, asked ? "killed" : "exit " + std::to_string(code),
+                             clean_terminal_output(without_exit_code_script(tail)));
+    }
+
+    asked = false;
+    while (left) {
+        int64_t by = 0;
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            changed.wait_for(lock, std::chrono::seconds(1), [&] { return stop_by_ms != 0 || leaving; });
+            if (leaving && stop_by_ms == 0) return;
+            by = stop_by_ms;
+        }
+        left = by != 0 ? !stop_programs(by) : program.anything_runs();
+        if (by != 0 && left) usleep(10000);
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    left_running = false;
+    settled = true;
+    changed.notify_all();
 }
 
 ShellTaskManager::~ShellTaskManager() {
     std::lock_guard<std::mutex> lock(mu_);
-    tasks_.clear();
+    for (auto& [_, task] : tasks_) {
+        bool runs = false;
+        {
+            std::lock_guard<std::mutex> task_lock(task->mu);
+            task->leaving = true;
+            runs = task->running;
+            task->changed.notify_all();
+        }
+        if (runs) task->stop(kLeavingPatienceMs);
+    }
+    for (auto& [_, task] : tasks_) task->thread.join();
 }
 
 Result<std::string> ShellTaskManager::start_background(const std::string& command,
@@ -735,126 +857,85 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
                                                        const std::string& label,
                                                        bool notify_on_complete,
                                                        const std::string& shell) {
+    using R = Result<std::string>;
     auto prepared = prepare_shell(command, cwd, use_sandbox, shell, "");
-    if (!prepared.ok()) return Result<std::string>::Err(prepared.error->message);
+    if (!prepared.ok()) return R::Err(prepared.error->message);
     std::string script_path = std::move(prepared.value->script_path);
     int fds[2]{-1, -1};
-    std::string error = open_pipe(fds) ? "" : std::string("pipe() failed: ") + std::strerror(errno);
-    prepared.value->start.out = prepared.value->start.err = fds[1];
-    auto program = error.empty() ? start_program(prepared.value->start) : Result<StartedProgram>::Err(error);
-    if (fds[1] >= 0) close(fds[1]);
+    if (!open_pipe(fds)) return R::Err(std::string("pipe() failed: ") + std::strerror(errno));
+    ProgramStart& start = prepared.value->start;
+    start.out = start.err = fds[1];
+    start.own_group = start.ends_with_us = true;
+    auto program = start_program(start);
+    close(fds[1]);
+    PipeReader pipe(fds[0]);
     if (!program.ok()) {
-        if (fds[0] >= 0) close(fds[0]);
         if (!script_path.empty()) std::remove(script_path.c_str());
-        return Result<std::string>::Err(program.error->message);
+        return R::Err(program.error->message);
     }
 
-    auto task = std::make_unique<BackgroundTask>();
+    auto task = std::make_shared<BackgroundTask>();
     task->id = generate_id("bg");
     task->command = command;
-    task->cwd = cwd;
-    task->pid = program.value->pid();
     task->started_at_ms = unix_now_ms();
-
-    std::string id = task->id;
-    BackgroundTracker* tracker = tracker_;
-    if (tracker) {
-        tracker->register_shell(id, command, label, notify_on_complete,
-                                [this, id]() { (void)kill_task(id); });
+    if (tracker_) {
+        tracker_->register_shell(task->id, command, label, notify_on_complete,
+                                 [weak = std::weak_ptr<BackgroundTask>(task)] {
+                                     if (auto t = weak.lock()) t->stop(kTaskPatienceMs);
+                                 });
     }
-
-    int read_fd = fds[0];
-    BackgroundTask* raw = task.get();
-    task->reader_thread = std::thread([raw, read_fd, script_path = std::move(script_path), tracker, id]() {
-        char buf[4096];
-        while (true) {
-            ssize_t n = read(read_fd, buf, sizeof(buf));
-            if (n > 0) {
-                std::string_view chunk(buf, static_cast<size_t>(n));
-                {
-                    std::lock_guard<std::mutex> lk(raw->out_mu);
-                    append_capped(raw->output, chunk, 262144);
-                }
-                if (tracker) {
-                    tracker->append_output(id, chunk);
-                }
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                break;
-            }
-        }
-        close(read_fd);
-        int status = 0;
-        int code = -1;
-        if (raw->pid > 0) {
-            waitpid(raw->pid, &status, 0);
-            code = decode_wait_status(status);
-            raw->exit_code.store(code);
-        }
-        if (!script_path.empty()) {
-            std::remove(script_path.c_str());
-        }
-        raw->finished_at_ms = unix_now_ms();
-        raw->running.store(false);
-        if (tracker) {
-            bool was_killed = raw->killed.load();
-            BgItemState st = was_killed ? BgItemState::Cancelled
-                                        : (code == 0 ? BgItemState::Completed : BgItemState::Failed);
-            std::string det = was_killed ? "killed" : ("exit " + std::to_string(code));
-            std::string tail;
-            {
-                std::lock_guard<std::mutex> lk(raw->out_mu);
-                tail = utf8_suffix(raw->output, 4096);
-            }
-            tracker->finish_item(id, st, code, det, clean_terminal_output(without_exit_code_script(tail)));
-        }
-    });
-
     std::lock_guard<std::mutex> lock(mu_);
-    tasks_[id] = std::move(task);
-    return Result<std::string>::Ok(std::move(id));
+    tasks_[task->id] = task;
+    task->thread = std::thread([t = task.get(), program = std::move(*program.value), pipe = std::move(pipe),
+                                script_path, tracker = tracker_]() mutable {
+        t->look_after(std::move(program), std::move(pipe), script_path, tracker);
+    });
+    return R::Ok(task->id);
+}
+
+std::shared_ptr<BackgroundTask> ShellTaskManager::find(const std::string& task_id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = tasks_.find(task_id);
+    return it == tasks_.end() ? nullptr : it->second;
 }
 
 Result<std::string> ShellTaskManager::get_status(const std::string& task_id) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = tasks_.find(task_id);
-    if (it == tasks_.end()) return Result<std::string>::Err("Unknown background task: " + task_id);
-    const auto& t = *it->second;
-    int64_t end_ms = t.running.load() ? unix_now_ms() : t.finished_at_ms;
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "task_id: %s\nstatus: %s\nexit_code: %d\nelapsed_ms: %lld\ncommand: %s",
-                  t.id.c_str(),
-                  t.running.load() ? "running" : (t.killed.load() ? "killed" : "finished"),
-                  t.exit_code.load(),
-                  static_cast<long long>(end_ms - t.started_at_ms),
-                  t.command.c_str());
-    std::string out(buf);
-    out.resize(utf8_complete_length(out));
+    const auto t = find(task_id);
+    if (!t) return Result<std::string>::Err("Unknown background task: " + task_id);
+    std::lock_guard<std::mutex> lock(t->mu);
+    const int64_t end_ms = t->running ? unix_now_ms() : t->finished_at_ms;
+    std::string out = "task_id: " + t->id +
+                      "\nstatus: " + (t->running ? "running" : t->killed ? "killed" : "finished") +
+                      "\nexit_code: " + std::to_string(t->exit_code) +
+                      "\nelapsed_ms: " + std::to_string(end_ms - t->started_at_ms) +
+                      "\ncommand: " + std::string(utf8_prefix(t->command, 400));
+    if (t->left_running) out += "\nPrograms that it started are still running. shell_kill stops them.";
     return Result<std::string>::Ok(std::move(out));
 }
 
-Result<std::string> ShellTaskManager::get_output(const std::string& task_id,
-                                                 size_t max_bytes) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = tasks_.find(task_id);
-    if (it == tasks_.end()) return Result<std::string>::Err("Unknown background task: " + task_id);
-    const auto& t = *it->second;
-    std::lock_guard<std::mutex> olk(t.out_mu);
-    return Result<std::string>::Ok(without_exit_code_script(utf8_suffix(t.output, max_bytes)));
+Result<std::string> ShellTaskManager::get_output(const std::string& task_id, size_t max_bytes) const {
+    const auto t = find(task_id);
+    if (!t) return Result<std::string>::Err("Unknown background task: " + task_id);
+    std::lock_guard<std::mutex> lock(t->mu);
+    return Result<std::string>::Ok(without_exit_code_script(utf8_suffix(t->output, max_bytes)));
 }
 
-Status ShellTaskManager::kill_task(const std::string& task_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = tasks_.find(task_id);
-    if (it == tasks_.end()) return Status::Err("Unknown background task: " + task_id);
-    auto& t = *it->second;
-    if (t.running.load() && t.pid > 0) {
-        t.killed.store(true);
-        terminate_process_tree(t.pid, is_windows_host());
+Result<std::string> ShellTaskManager::kill_task(const std::string& task_id) {
+    using R = Result<std::string>;
+    const auto t = find(task_id);
+    if (!t) return R::Err("Unknown background task: " + task_id);
+    std::unique_lock<std::mutex> lock(t->mu);
+    if (t->settled) return R::Ok("Background task " + task_id + " had already ended");
+    const bool had_finished = !t->running;
+    lock.unlock();
+    t->stop(kTaskPatienceMs);
+    lock.lock();
+    if (!t->changed.wait_for(lock, std::chrono::milliseconds(kTaskPatienceMs + 3000), [&] { return t->settled; })) {
+        return R::Err("Background task " + task_id + " doesn't end");
     }
-    return Status::Ok();
+    if (had_finished) return R::Ok("Stopped what background task " + task_id + " had left running");
+    return R::Ok("Killed background task: " + task_id +
+                 (t->detached ? "\nBut a program that it started has detached itself, and still runs." : ""));
 }
 
 std::vector<std::string> ShellTaskManager::list_ids() const {
@@ -1180,7 +1261,7 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         },
         {
             "shell_kill",
-            "Terminate a running background shell task.",
+            "Stop a background shell task with everything that it started.",
             R"JSON({"type":"object","properties":{"task_id":{"type":"string","description":"Background task ID"}},"required":["task_id"]})JSON",
         },
         {
@@ -2396,10 +2477,10 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                      : ToolExecutionResult{"Error: " + s.error->message, true, "", decision_label};
     } else if (tool_name == "shell_kill") {
         std::string id = json_get_str(args, "task_id");
-        auto st = rt.shell_tasks ? rt.shell_tasks->kill_task(id)
-                                 : Status::Err("Task manager unavailable");
-        res = st.ok() ? ToolExecutionResult{"Killed background task: " + id, false, "", decision_label}
-                      : ToolExecutionResult{"Error: " + st.error->message, true, "", decision_label};
+        auto s = rt.shell_tasks ? rt.shell_tasks->kill_task(id)
+                                : Result<std::string>::Err("Task manager unavailable");
+        res = s.ok() ? ToolExecutionResult{*s.value, false, "", decision_label}
+                     : ToolExecutionResult{"Error: " + s.error->message, true, "", decision_label};
     } else if (tool_name == "watch") {
         if (!rt.bg_tracker) {
             res = {"Error: background tracker unavailable", true, "", decision_label};

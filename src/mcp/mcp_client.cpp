@@ -697,6 +697,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         req.method = "POST";
         req.url = cfg_.url;
         req.timeout_ms = timeout_ms;
+        req.should_cancel = [this] { return !connected_.load(); };
         req.insecure_skip_verify = cfg_.oauth.insecure_skip_verify;
         req.headers.emplace_back("Content-Type", "application/json");
         req.headers.emplace_back("Accept", "application/json, text/event-stream");
@@ -1576,7 +1577,9 @@ void McpManager::shutdown() {
         }
     }
     connect_cv_.notify_all();
-    for (auto& c : to_stop) c->disconnect();
+    std::vector<std::thread> stopping;  // all at once, because each may take a moment
+    for (auto& c : to_stop) stopping.emplace_back([&c] { c->disconnect(); });
+    for (auto& t : stopping) t.join();
     join_bg_threads();
     {
         std::lock_guard<std::mutex> lk(mu_);

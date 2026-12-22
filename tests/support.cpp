@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <ftw.h>
 #include <mutex>
 #include <netinet/in.h>
@@ -237,6 +238,13 @@ int print_log(int lines) {
     return 0;
 }
 
+// Writes to a file 50 times a second, to show that it runs. Ends when somebody deletes the file.
+int beat(const char* path) {
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    for (int i = 0; i < 3000 && write(fd, "x", 1) == 1 && file_exists(path); ++i) usleep(20000);
+    return 0;
+}
+
 // Runs a command with the shell tool, prints the result and ends.
 int run_shell_command(const char* shell, const char* folder, const std::string& args_json) {
     proteus::ToolRuntime rt;
@@ -445,6 +453,7 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "--mock-slow-hook") == 0) return run_mock_slow_hook(argv[2]);
     if (argc >= 4 && std::strcmp(argv[1], "--check-syntax") == 0) return run_syntax_check(argv[2], argv[3]);
     if (argc >= 3 && std::strcmp(argv[1], "--print-log") == 0) return print_log(std::atoi(argv[2]));
+    if (argc >= 3 && std::strcmp(argv[1], "--beat") == 0) return beat(argv[2]);
     if (argc >= 5 && std::strcmp(argv[1], "--shell") == 0) return run_shell_command(argv[2], argv[3], argv[4]);
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);

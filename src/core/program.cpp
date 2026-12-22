@@ -227,6 +227,26 @@ Result<StartedProgram> prog_start_error(const std::string& program, const std::s
     return Result<StartedProgram>::Err("Can't start " + program + ": " + reason);
 }
 
+// Whether a program shouldn't inherit that Proteus ignores this signal. SIGPIPE it always ignores, and
+// programs would complain in `yes | head -1`. SIGINT it ignores if a script has started it with &, but
+// a group is stopped with that.
+bool prog_resets_signal(int sig, const ProgramStart& start) {
+    return sig == SIGPIPE || (sig == SIGINT && start.own_group);
+}
+
+// posix_spawn() only resets signals that this process has changed itself. So change them to what they
+// were when it started.
+void prog_repeat_ignored_signals() {
+    static const bool done = [] {
+        for (int sig : {SIGPIPE, SIGINT}) {
+            struct sigaction now {};
+            if (sigaction(sig, nullptr, &now) == 0 && now.sa_handler == SIG_IGN) (void)sigaction(sig, &now, nullptr);
+        }
+        return true;
+    }();
+    (void)done;
+}
+
 // The new process for the sandbox, which has to be set up between fork() and exec().
 int prog_fork(pid_t* pid, const ProgramStart& start, const char* program, char* const* argv,
               char* const* envp) {
@@ -247,7 +267,9 @@ int prog_fork(pid_t* pid, const ProgramStart& start, const char* program, char* 
             fail();
         }
         if (!start.cwd.empty() && chdir(start.cwd.c_str()) != 0) fail();
-        signal(SIGPIPE, SIG_DFL);
+        for (int sig : {SIGPIPE, SIGINT}) {
+            if (prog_resets_signal(sig, start)) signal(sig, SIG_DFL);
+        }
         start.before_exec();
         execve(program, argv, envp);
         fail();
@@ -327,7 +349,7 @@ Result<StartedProgram> prog_start_windows(const ProgramStart& start, const std::
                                              " characters, and the limit is " + std::to_string(limit));
     }
 
-    if (start.own_group) win.job = windows_new_job(start.ends_with_us);
+    win.job = windows_new_job(start.ends_with_us);
     pid_t pid = -1;
     const Status spawned = windows_spawn(&pid, win, actions);
     if (win.job != 0 && !win.in_job) {
@@ -541,16 +563,74 @@ std::vector<std::string> windows_environment(const std::vector<std::string>& env
     return entries;
 }
 
+namespace {
+
+bool prog_reap(pid_t pid, int* status, int flags) {
+    pid_t r = 0;
+    do r = waitpid(pid, status, flags);
+    while (r < 0 && errno == EINTR);
+    return r != 0;
+}
+
+std::string prog_proc_file(const std::string& path) {
+    std::string out;
+    char buf[4096];
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    for (ssize_t n = 0; fd >= 0 && (n = read(fd, buf, sizeof(buf))) > 0;) out.append(buf, static_cast<size_t>(n));
+    if (fd >= 0) close(fd);
+    return out;
+}
+
+// What still runs in a group, in a form that kill() takes: on Linux the programs, elsewhere the group.
+// `all` includes programs that ignore Ctrl+C. They were started with & or nohup, to go on.
+std::vector<pid_t> prog_left_in_group(pid_t group, bool all) {
+    std::vector<pid_t> left;
+    if (kill(-group, 0) != 0 && errno != EPERM) return left;
+    DIR* proc = process_is_linux_host() ? opendir("/proc") : nullptr;
+    if (!proc) left.push_back(-group);
+    while (const dirent* entry = proc ? readdir(proc) : nullptr) {
+        const pid_t pid = std::atoi(entry->d_name);
+        if (pid <= 0) continue;
+        const std::string folder = "/proc/" + std::to_string(pid);
+        const std::string stat = prog_proc_file(folder + "/stat");  // pid (name) state parent group
+        const size_t name_end = stat.rfind(") ");
+        char state = 0;
+        int parent = 0, its_group = 0;
+        if (name_end == std::string::npos ||
+            std::sscanf(stat.c_str() + name_end + 2, "%c %d %d", &state, &parent, &its_group) != 3 ||
+            its_group != group || state == 'Z') {
+            continue;
+        }
+        const std::string status = all ? "" : prog_proc_file(folder + "/status");
+        const size_t ignored = status.find("\nSigIgn:");
+        const bool ignores_it = ignored != std::string::npos &&
+                                (std::strtoull(status.c_str() + ignored + 8, nullptr, 16) >> (SIGINT - 1) & 1) != 0;
+        if (all || pid == group || !ignores_it) left.push_back(pid);
+    }
+    if (proc) closedir(proc);
+    return left;
+}
+
+}  // namespace
+
 StartedProgram::StartedProgram(pid_t pid, bool own_group, int64_t job)
-    : pid_(pid), own_group_(own_group), job_(job) {
-    if (own_group_ && !process_is_windows_host()) prog_remember_group(pid_);
+    : pid_(pid), own_group_(own_group), ends_with_us_(own_group && !process_is_windows_host()), job_(job) {
+    if (ends_with_us_) prog_remember_group(pid_);
 }
 
 StartedProgram& StartedProgram::operator=(StartedProgram&& other) noexcept {
     std::swap(pid_, other.pid_);
     std::swap(own_group_, other.own_group_);
+    std::swap(ends_with_us_, other.ends_with_us_);
     std::swap(job_, other.job_);
     return *this;
+}
+
+bool StartedProgram::has_ended(int* exit_code) {
+    int status = 0;
+    if (!prog_reap(pid_, &status, WNOHANG)) return false;
+    *exit_code = decode_wait_status(status);
+    return true;
 }
 
 void StartedProgram::ask_to_stop() {
@@ -560,7 +640,7 @@ void StartedProgram::ask_to_stop() {
 void StartedProgram::kill_all() {
     if (pid_ <= 0) return;
     if (process_is_windows_host()) {
-        if (job_ == 0 || !windows_end_job(job_)) terminate_process_tree(pid_, true);
+        if (job_ == 0 || !windows_end_job(job_)) (void)kill(pid_, SIGKILL);
     } else {
         (void)kill(own_group_ ? -pid_ : pid_, SIGKILL);
     }
@@ -569,11 +649,19 @@ void StartedProgram::kill_all() {
 bool StartedProgram::anything_runs() const {
     if (pid_ <= 0) return false;
     if (process_is_windows_host()) return job_ != 0 && windows_job_runs(job_);
-    return kill(own_group_ ? -pid_ : pid_, 0) == 0 || errno == EPERM;
+    if (own_group_) return !prog_left_in_group(pid_, /*all=*/true).empty();
+    return kill(pid_, 0) == 0 || errno == EPERM;
+}
+
+void StartedProgram::outlive_us() {
+    if (ends_with_us_) prog_forget_group(pid_);
+    ends_with_us_ = false;
+    if (job_ != 0) windows_keep_job(job_);
 }
 
 void StartedProgram::release() {
-    if (pid_ > 0 && own_group_ && !process_is_windows_host()) prog_forget_group(pid_);
+    if (ends_with_us_) prog_forget_group(pid_);
+    ends_with_us_ = false;
     if (job_ != 0) windows_release_job(job_);
     pid_ = -1;
     job_ = 0;
@@ -636,10 +724,12 @@ Result<StartedProgram> start_program(const ProgramStart& start) {
         if (!start.cwd.empty()) posix_spawn_file_actions_addchdir_np(&actions, start.cwd.c_str());
         posix_spawnattr_t attr;
         posix_spawnattr_init(&attr);
-        // Proteus ignores SIGPIPE. A program would inherit that, and complain in `yes | head -1`.
+        prog_repeat_ignored_signals();
         sigset_t usual;
         sigemptyset(&usual);
-        sigaddset(&usual, SIGPIPE);
+        for (int sig : {SIGPIPE, SIGINT}) {
+            if (prog_resets_signal(sig, start)) sigaddset(&usual, sig);
+        }
         posix_spawnattr_setsigdefault(&attr, &usual);
         posix_spawnattr_setpgroup(&attr, 0);
         posix_spawnattr_setflags(&attr, static_cast<short>(POSIX_SPAWN_SETSIGDEF |
@@ -656,73 +746,28 @@ Result<StartedProgram> start_program(const ProgramStart& start) {
 
 namespace {
 
-bool prog_reap(pid_t pid, int* status, int flags) {
-    pid_t r = 0;
-    do r = waitpid(pid, status, flags);
-    while (r < 0 && errno == EINTR);
-    return r != 0;
-}
-
-std::string prog_proc_file(const std::string& path) {
-    std::string out;
-    char buf[4096];
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    for (ssize_t n = 0; fd >= 0 && (n = read(fd, buf, sizeof(buf))) > 0;) out.append(buf, static_cast<size_t>(n));
-    if (fd >= 0) close(fd);
-    return out;
-}
-
-// What Ctrl+C has left running in a group, in a form that kill() takes. On Linux without programs that
-// ignore Ctrl+C: they were started with & or nohup, to go on.
-std::vector<pid_t> prog_left_in_group(pid_t group) {
-    std::vector<pid_t> left;
-    DIR* proc = process_is_linux_host() ? opendir("/proc") : nullptr;
-    if (!proc && kill(-group, 0) == 0) left.push_back(-group);
-    while (const dirent* entry = proc ? readdir(proc) : nullptr) {
-        const pid_t pid = std::atoi(entry->d_name);
-        if (pid <= 0) continue;
-        const std::string folder = "/proc/" + std::to_string(pid);
-        const std::string stat = prog_proc_file(folder + "/stat");  // pid (name) state parent group
-        const size_t name_end = stat.rfind(") ");
-        char state = 0;
-        int parent = 0, its_group = 0;
-        if (name_end == std::string::npos ||
-            std::sscanf(stat.c_str() + name_end + 2, "%c %d %d", &state, &parent, &its_group) != 3 ||
-            its_group != group || state == 'Z') {
-            continue;
-        }
-        const std::string status = prog_proc_file(folder + "/status");
-        const size_t ignored = status.find("\nSigIgn:");
-        const bool ignores_it = ignored != std::string::npos &&
-                                (std::strtoull(status.c_str() + ignored + 8, nullptr, 16) >> (SIGINT - 1) & 1) != 0;
-        if (pid == group || !ignores_it) left.push_back(pid);
-    }
-    if (proc) closedir(proc);
-    return left;
-}
-
-// Stops a program and all it started: as Ctrl+C does it, and after `patience_ms` for good. Returns how it ended.
-int prog_stop(StartedProgram& program, int patience_ms) {
-    int status = 0;
+// Stops a program and all it started: as Ctrl+C does it, and after `patience_ms` for good.
+void prog_stop(StartedProgram& program, int patience_ms, int* exit_code) {
     const pid_t pid = program.pid();
     if (process_is_windows_host()) {
         program.kill_all();
-        (void)prog_reap(pid, &status, 0);
-        return status;
+    } else {
+        (void)kill(-pid, SIGINT);
+        const int64_t until = unix_now_ms() + patience_ms;
+        bool ended = false;
+        std::vector<pid_t> left;
+        while (true) {
+            ended = ended || program.has_ended(exit_code);
+            left = prog_left_in_group(pid, /*all=*/false);
+            if (left.empty() || unix_now_ms() >= until) break;
+            usleep(10000);
+        }
+        for (const pid_t p : left) (void)kill(p, SIGKILL);
+        if (ended) return;
     }
-    (void)kill(-pid, SIGINT);
-    const int64_t until = unix_now_ms() + patience_ms;
-    bool ended = false;
-    std::vector<pid_t> left;
-    while (true) {
-        ended = ended || prog_reap(pid, &status, WNOHANG);
-        left = prog_left_in_group(pid);
-        if (left.empty() || unix_now_ms() >= until) break;
-        usleep(10000);
-    }
-    for (const pid_t p : left) (void)kill(p, SIGKILL);
-    if (!ended) (void)prog_reap(pid, &status, 0);
-    return status;
+    int status = 0;
+    (void)prog_reap(pid, &status, 0);
+    *exit_code = decode_wait_status(status);
 }
 
 // Lets another program read what programs print that have been left running, or they would end at
@@ -744,6 +789,28 @@ void prog_read_on(int fd) {
 
 }  // namespace
 
+PipeReader::PipeReader(int fd) : fd_(fd) { (void)fcntl(fd_, F_SETFL, O_NONBLOCK); }
+
+void PipeReader::close() {
+    if (is_open()) (void)::close(take());
+}
+
+void PipeReader::read_for(int64_t ms, const std::function<void(std::string_view)>& printed) {
+    if (!is_open()) {
+        usleep(static_cast<unsigned>(ms) * 1000);
+        return;
+    }
+    struct pollfd pfd {fd_, POLLIN, 0};
+    (void)poll(&pfd, 1, static_cast<int>(ms));
+    buf_.resize(65536);
+    for (int i = 0; is_open() && i < 64; ++i) {
+        const ssize_t n = read(fd_, buf_.data(), buf_.size());
+        if (n > 0) printed(std::string_view(buf_.data(), static_cast<size_t>(n)));
+        else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        else if (n == 0 || errno != EINTR) close();
+    }
+}
+
 Result<ProgramEnd> run_program(ProgramStart start, int64_t timeout_ms,
                                const std::function<void(std::string_view)>& printed,
                                const std::function<bool()>& cancelled) {
@@ -751,51 +818,27 @@ Result<ProgramEnd> run_program(ProgramStart start, int64_t timeout_ms,
     int fds[2]{-1, -1};
     if (!open_pipe(fds)) return R::Err(std::string("pipe() failed: ") + std::strerror(errno));
     start.out = start.err = fds[1];
-    start.own_group = true;
+    start.own_group = start.ends_with_us = true;
     const int64_t deadline = unix_now_ms() + timeout_ms;
-    auto started = start_program(start);
-    close(fds[1]);
-    if (!started.ok()) {
-        close(fds[0]);
-        return R::Err(started.error->message);
-    }
-    (void)fcntl(fds[0], F_SETFL, O_NONBLOCK);
-
-    std::string buf(65536, '\0');
-    bool open = true;
-    int pause_ms = 1;
-    auto read_for = [&](int64_t ms) {
-        if (!open) {
-            usleep(static_cast<unsigned>(std::min<int64_t>(ms, pause_ms)) * 1000);
-            pause_ms = std::min(pause_ms * 2, 35);
-            return;
-        }
-        struct pollfd pfd {fds[0], POLLIN, 0};
-        (void)poll(&pfd, 1, static_cast<int>(ms));
-        for (int i = 0; open && i < 64; ++i) {  // after 4 MB, the caller has a look at the clock
-            const ssize_t n = read(fds[0], buf.data(), buf.size());
-            if (n > 0) printed(std::string_view(buf.data(), static_cast<size_t>(n)));
-            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            else if (n == 0 || errno != EINTR) open = false;
-        }
-    };
+    auto program = start_program(start);
+    ::close(fds[1]);
+    PipeReader out(fds[0]);
+    if (!program.ok()) return R::Err(program.error->message);
 
     ProgramEnd end;
-    int status = 0;
-    while (true) {
-        read_for(std::clamp<int64_t>(deadline - unix_now_ms(), 0, 35));
-        if (prog_reap(started.value->pid(), &status, WNOHANG)) break;
+    for (int64_t pause = 1;; pause = std::min<int64_t>(pause * 2, 35)) {
+        // If nothing can print any more, the program is about to end.
+        out.read_for(std::clamp<int64_t>(deadline - unix_now_ms(), 0, out.is_open() ? 35 : pause), printed);
+        if (program.value->has_ended(&end.exit_code)) break;
         end.cancelled = cancelled && cancelled();
         end.timed_out = !end.cancelled && unix_now_ms() >= deadline;
         if (end.cancelled || end.timed_out) {
-            status = prog_stop(*started.value, end.cancelled ? 200 : 1500);
+            prog_stop(*program.value, end.cancelled ? 200 : 1500, &end.exit_code);
             break;
         }
     }
-    if (open) read_for(0);  // what it printed last
-    if (open) prog_read_on(fds[0]);
-    else close(fds[0]);
-    end.exit_code = decode_wait_status(status);
+    if (out.is_open()) out.read_for(0, printed);  // what it printed last
+    if (out.is_open()) prog_read_on(out.take());
     return R::Ok(end);
 }
 

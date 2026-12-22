@@ -168,18 +168,25 @@ class McpClient:
             raise AssertionError("serve-mcp was still running 10 s after its input closed") from None
 
 
+def call_tool(name: str, **arguments) -> dict:
+    """What a model says when it calls a tool."""
+    function = {"name": name, "arguments": json.dumps(arguments)}
+    return {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": function}]}
+
+
 class MockModel(http.server.BaseHTTPRequestHandler):
     """An OpenAI-style model. It asks to read note.txt, then says what it found there."""
 
+    def answer(self, messages: list[dict]) -> dict:
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        if not results:
+            return call_tool("read", path="note.txt")
+        return {"content": "The note says PLUM." if "plum" in results[-1] else "The note is empty."}
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        results = [m["content"] for m in request["messages"] if m["role"] == "tool"]
-        if results:
-            delta = {"content": "The note says PLUM." if "plum" in results[-1] else "The note is empty."}
-        else:
-            function = {"name": "read", "arguments": json.dumps({"path": "note.txt"})}
-            delta = {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": function}]}
-        choice = {"index": 0, "delta": delta, "finish_reason": "stop" if results else "tool_calls"}
+        delta = self.answer(request["messages"])
+        choice = {"index": 0, "delta": delta, "finish_reason": "tool_calls" if "tool_calls" in delta else "stop"}
         body = f"data: {json.dumps({'choices': [choice]})}\n\ndata: [DONE]\n\n".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -191,9 +198,9 @@ class MockModel(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def start_mock_model() -> list[str]:
+def start_mock_model(model: type[MockModel] = MockModel) -> list[str]:
     """Starts a mock model on a free port and returns the options that make Proteus use it."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockModel)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return ["--provider", "openai", "--base-url", f"http://127.0.0.1:{server.server_port}/v1",
             "--model", "mock", "--api-key", "unused"]
@@ -420,6 +427,44 @@ def saved_output(box):
         assert "line 0 " in content and "line 3999 " in content, f"{len(content)} characters saved"
         answer = mcp.call("read", path=saved[1], offset=2000, limit=1)
         assert "line 1999 " in answer[0] and not answer[1], answer
+
+
+@check
+def leaving(box):
+    """Proteus doesn't wait for a background task when it ends, and the task ends too."""
+    box.write("work.py", b"import time\nfor _ in range(1200):\n    open('log', 'a').write('x')\n    time.sleep(0.05)\n")
+    with box.serve() as mcp:
+        # The shell ends at once, and the program that it has started goes on.
+        command = (f"Start-Process -NoNewWindow '{sys.executable}' work.py; echo up" if SYSTEM == "windows"
+                   else f"'{sys.executable}' work.py & echo up")
+        answer = mcp.call("shell", command=command, background=True)
+        for _ in range(TIMEOUT * 10):
+            if os.path.exists(box.path("log")):
+                break
+            time.sleep(0.1)
+        assert os.path.exists(box.path("log")), answer
+    before = len(box.read("log"))
+    time.sleep(0.5)
+    assert len(box.read("log")) == before, "the task still runs"
+
+
+@check
+def leaving_a_subagent(box):
+    """--print ends after the answer, although a subagent in the background isn't done."""
+    requests = threading.Semaphore(0)
+
+    class Model(MockModel):
+        def answer(self, messages):
+            if any(m["role"] == "user" and "Never stop." in str(m["content"]) for m in messages):
+                requests.release()
+                return call_tool("shell", command="echo busy", background=True)
+            if not any(m["role"] == "tool" for m in messages):
+                return call_tool("subagent", prompt="Never stop.", background=True)
+            at_work = all(requests.acquire(timeout=TIMEOUT / 4) for _ in range(3))
+            return {"content": "It is at work." if at_work else "It doesn't start."}
+
+    code, output = box.run("--print", "Start a subagent.", "--yolo", *start_mock_model(Model))
+    assert code == 0 and "It is at work." in output, (code, output)
 
 
 @check

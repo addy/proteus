@@ -147,7 +147,10 @@ int win_create_process(WindowsStart& start, NtSpawnArgs* args) {
     return 0;
 }
 
-void win_limit_job(int64_t job, bool ends_with_us) {
+constexpr uint32_t kWinJobCanBeLeft = 0x800;    // JOB_OBJECT_LIMIT_BREAKAWAY_OK
+constexpr uint32_t kWinJobEndsWithUs = 0x2000;  // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+
+void win_set_job_flags(int64_t job, uint32_t flags) {
     // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
     struct {
         int64_t times[2];
@@ -155,8 +158,7 @@ void win_limit_job(int64_t job, bool ends_with_us) {
         uint64_t rest[15];
     } limits{};
     static_assert(sizeof(limits) == 144);
-    limits.flags = 0x800;                       // JOB_OBJECT_LIMIT_BREAKAWAY_OK
-    if (ends_with_us) limits.flags |= 0x2000;  // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    limits.flags = flags;
     auto set = reinterpret_cast<int(PROTEUS_MSABI*)(int64_t, int, const void*, uint32_t)>(
         win_kernel_function("SetInformationJobObject"));
     if (set) (void)set(job, 9, &limits, sizeof(limits));
@@ -267,7 +269,8 @@ int64_t windows_new_job(bool ends_with_us) {
     auto create = reinterpret_cast<int64_t(PROTEUS_MSABI*)(const void*, const char16_t*)>(
         win_kernel_function("CreateJobObjectW"));
     const int64_t job = create ? create(nullptr, nullptr) : 0;
-    if (job != 0) win_limit_job(job, ends_with_us);
+    // Whatever Git Bash starts would leave the job if it could.
+    if (job != 0) win_set_job_flags(job, ends_with_us ? kWinJobEndsWithUs : 0);
     return job;
 }
 
@@ -287,8 +290,10 @@ bool windows_job_runs(int64_t job) {
     return query && query(job, 1, &info, sizeof(info), nullptr) != 0 && info.active > 0;
 }
 
+void windows_keep_job(int64_t job) { win_set_job_flags(job, 0); }
+
 void windows_release_job(int64_t job) {
-    win_limit_job(job, /*ends_with_us=*/false);
+    win_set_job_flags(job, kWinJobCanBeLeft);
     (void)CloseHandle(job);
 }
 
@@ -340,6 +345,7 @@ Status windows_spawn(pid_t*, WindowsStart&, const posix_spawn_file_actions_t*) {
 int64_t windows_new_job(bool) { return 0; }
 bool windows_end_job(int64_t) { return false; }
 bool windows_job_runs(int64_t) { return false; }
+void windows_keep_job(int64_t) {}
 void windows_release_job(int64_t) {}
 ProgramFile windows_look_at_program(const std::string&) { return ProgramFile::Missing; }
 std::string windows_system_folder() { return ""; }

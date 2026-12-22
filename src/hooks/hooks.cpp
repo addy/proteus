@@ -937,8 +937,8 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     start.in = in_pipe[0];
     start.out = out_pipe[1];
     start.err = err_pipe[1];
-    // A hook may ask something on the terminal, and only the group of Proteus can read from it.
-    start.own_group = is_win;
+    // Without a group of its own: a hook may ask something on the terminal, and only the group of
+    // Proteus can read from it.
     auto started = start_program(start);
     close(in_pipe[0]);
     close(out_pipe[1]);
