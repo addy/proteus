@@ -156,7 +156,7 @@ An answer is incomplete if the connection was lost before the provider ended it,
 
 `reason` is `connection_lost`, `output_limit`, `turn_limit` or `refused` (see below). `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
 
-- **Lost connection:** Proteus tries again as long as nothing was shown yet. After that it keeps the partial text in the session, marked as cut off, so you can ask to continue. Tool calls in such a reply don't run.
+- **Lost connection:** Proteus tries again as long as nothing was shown yet. After that it keeps the partial text in the session, marked as cut off, so you can ask to continue. Tool calls in such a reply don't run. The same goes for a reply that you interrupt with `Esc`: the model knows what you have already read.
 - **Output limit:** You can ask to continue, or raise the limit with `--max-tokens`. If the limit cut off a tool call, the call doesn't run. Proteus warns you and tells the model to split the work, and ends the turn with an error after three such replies in a row.
 - **Turn limit (`--max-turns`):** In its last turn, the model can't use tools. It is told to give its final answer, with what it has done and what is still open. That answer always counts as incomplete, because Proteus can't know if the model would have gone on. Ask to continue: the next prompt has all of its turns again. A subagent has at most 100 turns, and its answer is marked in the same way for the agent that started it.
 
