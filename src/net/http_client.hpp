@@ -20,6 +20,9 @@ struct ParsedUrl {
 
 Result<ParsedUrl> parse_url(std::string_view url);
 
+// 127.0.0.1 and ::1 for localhost and names that end with .localhost, as in browsers. Empty for others.
+std::vector<std::string> loopback_addresses(std::string_view host);
+
 struct SseEvent {
     std::string event;
     std::string data;

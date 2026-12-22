@@ -120,6 +120,8 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 
 Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, `context_window`, and `max_tokens`. They win over the top-level fields. A provider can have any name; `--provider`, `default_provider`, `/provider` and `proteus models` take it as it is written here, in upper or lower case. If the name is another one for a built-in provider, such as `claude` for `anthropic` or `google` for `gemini`, the entry uses that provider's API. Without a `base_url` of its own, it also starts from that provider's settings.
 
+In a `base_url` and in the `url` of an MCP server, `localhost` and names that end with `.localhost` stand for this computer: `127.0.0.1`, or `::1` if nothing answers there. They need no DNS lookup.
+
 ## Shell Configuration (Windows & POSIX)
 
 Proteus resolves the shell used for the `shell` tool and external shell hooks in this precedence order:
