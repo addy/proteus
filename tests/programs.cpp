@@ -274,13 +274,14 @@ std::vector<std::string> self(const std::vector<std::string>& args) {
 
 // Starts a program and returns what it printed, or why it didn't start.
 std::string output_of(const std::vector<std::string>& argv, const std::string& cwd = "",
-                      const std::function<void()>& before_exec = {}) {
+                      const std::function<void()>& before_exec = {}, const std::vector<std::string>& env = {}) {
     int fds[2]{-1, -1};
     if (!proteus::open_pipe(fds)) return "no pipe";
     proteus::ProgramStart start;
     start.argv = argv;
     start.cwd = cwd;
     start.before_exec = before_exec;
+    start.env = env;
     start.out = start.err = fds[1];
     auto program = proteus::start_program(start);
     close(fds[1]);
@@ -504,6 +505,88 @@ TEST(hooks_have_to_end_within_their_time_limit) {
                                  std::to_string(took) + " ms: " + r.reason;
         CHECK_CASE(r.action == c.action && has(r.reason, c.reason), what);
         CHECK_CASE(took < (c.limit_ms < 1000 ? 5000 : c.limit_ms), what);
+    }
+}
+
+// --- Syntax checks ---
+
+TEST(syntax_checks_find_errors_in_every_language) {
+    const std::string ws = make_temp_dir("proteus syntax check");
+    struct Case { const char* file; const char* good; const char* bad; std::vector<const char*> programs; };
+    for (const Case& c : {Case{"a.sh", "if true; then echo x; fi\n", "if true; then\n", {"bash"}},
+                          Case{"a.py", "print('x')\n", "def f(:\n", {"python3", "python", "py"}},
+                          Case{"a.js", "let x = 1;\n", "let x = ;\n", {"node"}},
+                          Case{"a.go", "package a\n", "package a\nfunc {\n", {"gofmt"}}}) {
+        bool installed = false;
+        for (const char* p : c.programs) installed = installed || proteus::find_program(p).ok();
+        if (proteus::process_is_windows_host() && std::string_view(c.file) == "a.sh") {
+            installed = !proteus::find_windows_bash("bash").empty();
+        }
+        if (!installed) {
+            (void)skip_on_windows((std::string("needs ") + c.programs[0]).c_str());
+            continue;
+        }
+        proteus::SyntaxChecker checker;
+        for (const bool good : {true, false}) {
+            const std::string path = ws + "/" + c.file;
+            write_file_str(path, good ? c.good : c.bad);
+            for (const std::string& name : {path, proteus::native_path(path)}) {
+                auto r = checker.check_file(ws, name);
+                CHECK_CASE(r.ran && r.passed == good, name + (good ? " is right: " : " is wrong: ") + r.diagnostic);
+                CHECK_CASE(good || has(r.diagnostic, c.file), r.diagnostic);
+            }
+        }
+    }
+}
+
+// Adds a program that prints its name and arguments and ends with this code.
+void add_stand_in(const std::string& dir, const std::string& name, int code) {
+    const bool windows = proteus::process_is_windows_host();
+    const std::string file = dir + "/" + name + (windows ? ".cmd" : ""), end = std::to_string(code);
+    write_file_str(file, windows ? "@echo " + name + " %*\r\n@exit /b " + end + "\r\n"
+                                 : "#!/bin/sh\necho " + name + " \"$@\"; exit " + end + "\n");
+    chmod(file.c_str(), 0755);
+}
+
+// What the syntax check says about a file, if only the programs in its folder are on PATH.
+std::string syntax_check(const std::string& dir, const std::string& name) {
+    return output_of(self({"--check-syntax", dir, dir + "/" + name}), "", {},
+                     proteus::build_sanitized_env_storage({{"PATH", proteus::native_path(dir)}}));
+}
+
+TEST(syntax_checks_need_a_checker_that_works) {
+    const std::string dir = make_temp_dir("proteus_broken_checker");
+    write_file_str(dir + "/a.js", "let x = 1;\n");
+    write_file_str(dir + "/a.py", "x = 1\n");
+    EXPECT_EQ(syntax_check(dir, "a.js"), "not checked\n");
+    for (const int code : {0, 1, 2, 3, 49, 127}) {
+        add_stand_in(dir, "node", code);
+        const std::string r = syntax_check(dir, "a.js");
+        CHECK_CASE(r.starts_with(code == 0 ? "right" : code <= 2 ? "wrong: node " : "not checked"),
+                   "ended with " + std::to_string(code) + ": " + r);
+    }
+    // On Windows, python3 can be a program that only leads to the Microsoft Store and ends with 9009.
+    const bool windows = proteus::process_is_windows_host();
+    add_stand_in(dir, "python3", windows ? 9009 : 49);
+    EXPECT_EQ(syntax_check(dir, "a.py"), "not checked\n");
+    for (const char* name : {"py", "python"}) {
+        add_stand_in(dir, name, 1);
+        const std::string r = syntax_check(dir, "a.py");
+        CHECK_CASE(r.starts_with(windows ? "wrong: " + std::string(name) + " " : "not checked"), r);
+    }
+}
+
+TEST(syntax_checks_use_the_flags_of_the_project) {
+    const std::string dir = make_temp_dir("proteus_syntax_flags");
+    std::string listed = proteus::native_path(dir + "/a.cpp");
+    if (proteus::process_is_windows_host()) std::replace(listed.begin(), listed.end(), '/', '\\');
+    write_file_str(dir + "/compile_commands.json",
+                   "[{\"file\":" + json_quote(listed) + ",\"arguments\":[\"clang++\",\"-DTHE_FLAG\",\"-c\"]}]");
+    add_stand_in(dir, "clang++", 1);
+    for (const char* name : {"a.cpp", "neighbour.cpp"}) {
+        write_file_str(dir + "/" + name, "int x;\n");
+        const std::string r = syntax_check(dir, name);
+        CHECK_CASE(has(r, "-DTHE_FLAG") && has(r, name), r);
     }
 }
 

@@ -5,6 +5,7 @@
 #include "core/win_process.hpp"
 #include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
+#include "tools/feedback.hpp"
 #include "tui/terminal.hpp"
 
 #include "yyjson.h"
@@ -224,6 +225,14 @@ int run_mock_slow_hook(std::string_view mode) {
     return 0;
 }
 
+// Runs the syntax check for a file in this workspace and prints what it says.
+int run_syntax_check(const char* workspace, const char* path) {
+    proteus::SyntaxChecker checker;
+    const auto r = checker.check_file(workspace, path);
+    std::printf("%s%s\n", !r.ran ? "not checked" : r.passed ? "right" : "wrong: ", r.diagnostic.c_str());
+    return 0;
+}
+
 }  // namespace
 
 TestRegistration::TestRegistration(const char* name, void (*fn)()) {
@@ -403,6 +412,7 @@ int main(int argc, char** argv) {
         return run_mock_direct_hook(argc, argv);
     }
     if (argc >= 3 && std::strcmp(argv[1], "--mock-slow-hook") == 0) return run_mock_slow_hook(argv[2]);
+    if (argc >= 4 && std::strcmp(argv[1], "--check-syntax") == 0) return run_syntax_check(argv[2], argv[3]);
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);
         return 0;
