@@ -17,6 +17,7 @@
 #include "hooks/zero_ape.hpp"
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
+#include "llm/error_text.hpp"
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
@@ -915,7 +916,7 @@ int cmd_auth_subcommand(const std::vector<std::string>& pos,
     if (proteus::canonical_provider_name(pos[1]) == "copilot") {
         auto res = proteus::copilot_login_device_flow(http, &store, enterprise_domain, insecure);
         if (!res.ok()) {
-            std::fprintf(stderr, "Copilot auth failed: %s\n", res.error->message.c_str());
+            std::fprintf(stderr, "Copilot auth failed: %s\n", proteus::error_report(*res.error).c_str());
             return 1;
         }
         std::string base = proteus::copilot_base_url_from_token(
@@ -989,7 +990,7 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
     auto res = proteus::fetch_provider_models(http, &store, *name.value, pcfg, insecure);
     if (!res.ok()) {
         std::fprintf(stderr, "Failed to list models for '%s': %s\n",
-                     name.value->c_str(), res.error->message.c_str());
+                     name.value->c_str(), proteus::error_report(*res.error).c_str());
         return 1;
     }
     std::fprintf(stdout, "== %s (%zu model(s)) ==\n", name.value->c_str(), res.value->size());
@@ -2568,7 +2569,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             std::fprintf(stderr, "Compacting the conversation...\n");
             const auto res = agent.compact(focus);
             if (res.ok()) std::fprintf(stderr, "%s\n", proteus::describe_compaction(*res.value).c_str());
-            else std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
+            else std::fprintf(stderr, "Error: %s\n", proteus::error_report(*res.error).c_str());
             continue;
         }
         if (input[0] == '/') {

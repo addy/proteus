@@ -3,6 +3,7 @@
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/utf8.hpp"
+#include "llm/error_text.hpp"
 #include "mcp/oauth.hpp"
 
 #include <algorithm>
@@ -2151,8 +2152,14 @@ std::string explain_model_error(const CompletionRequest& req, int http_status, c
             return req.model + " was shut down on " + std::string(retired->date) + "; use " +
                    std::string(retired->replacement) + " instead" + how + ".";
         }
+        const ModelFamily family = !is_official_address(req.provider, req.base_url) ? ModelFamily::Other
+                                   : req.provider == ProviderKind::Anthropic        ? ModelFamily::Claude
+                                   : req.provider == ProviderKind::Gemini           ? ModelFamily::Gemini
+                                                                                    : ModelFamily::OpenAI;
+        std::string similar;
+        for (const auto& name : similar_models(provider, family, req.model, today)) similar += (similar.empty() ? " Similar ones: " : ", ") + name;
         return "The provider \"" + provider + "\" has no model \"" + req.model + "\" for this key; choose one that `proteus models " +
-               provider + "` lists" + how + ".";
+               provider + "` lists" + how + "." + similar + (similar.empty() ? "" : ".");
     }
 
     if (http_status == 400 && req.provider == ProviderKind::OpenAIChat && !req.tools.empty() &&
@@ -2201,7 +2208,7 @@ Status stream_completion(const HttpClient& http,
             if (!tok.ok()) {
                 const bool cancelled = effective.should_cancel && effective.should_cancel();
                 if (!cancelled && retries.wait_for_next(read_connection_failure(*tok.error))) continue;
-                return Status::Err(tok.error->message, tok.error->code);
+                return Status::Err(std::move(*tok.error));
             }
             effective.api_key = tok.value->access_token;
             if (effective.base_url.empty()) {
@@ -2228,6 +2235,18 @@ Status stream_completion(const HttpClient& http,
     if (!http_req.ok()) {
         return Status::Err(http_req.error->message);
     }
+
+    const auto refused = [&]() {
+        RefusedRequest request;
+        request.provider = req.provider_name.empty() ? provider_kind_name(req.provider) : req.provider_name;
+        request.api = req.provider;
+        request.auth = req.auth_kind;
+        request.base_url = req.base_url;
+        request.url = http_req.value->url;
+        request.key = req.key_source;
+        request.has_key = !effective.api_key.empty();
+        return request;
+    };
 
     int gemini_compat_retries = 0;
     while (true) {
@@ -2323,9 +2342,15 @@ Status stream_completion(const HttpClient& http,
         auto again = [&](const RequestFailure& failure) { return !shown && retries.wait_for_next(failure); };
         if (status_code >= 200 && status_code < 300) {
             if (decoder.finish() && decoder.ended()) {
-                if (!shown && !decoder.error_json().empty()) {
-                    if (again(read_stream_failure(decoder.error_json()))) continue;
-                    if (!retries.gave_up().empty()) return Status::Err(retries.gave_up());
+                if (!decoder.error_json().empty()) {
+                    const std::string said = hide_keys(decoder.error_json(), attempt_req);
+                    const RequestFailure failure = read_stream_failure(said);
+                    if (again(failure)) continue;
+                    const std::string& gave_up = retries.gave_up();
+                    if (!gave_up.empty() || failure.cause != RequestFailure::Cause::Other) {
+                        if (gave_up.empty()) (void)deliver_held();
+                        return Status::Err(provider_error(refused(), failure, 0, answer_text(0, "", said), gave_up));
+                    }
                 }
                 (void)deliver_held();
                 return Status::Ok();
@@ -2393,24 +2418,26 @@ Status stream_completion(const HttpClient& http,
                     }
                 }
             }
-            if (again(read_http_failure(status_code, headers, err_body, unix_now_sec()))) continue;
-            if (!retries.gave_up().empty()) return Status::Err(retries.gave_up(), status_code);
-            if (yyjson_doc* doc = prov_read_event(err_body)) {
-                yyjson_val* err = yyjson_obj_get(yyjson_doc_get_root(doc), "error");
-                const std::string code = json_str_or(err, "code");
-                const std::string message = json_str_or(err, "message");
-                yyjson_doc_free(doc);
-                if (prov_is_policy_code(code)) {
-                    if (cb) (void)cb(prov_refused_event(code, "The provider refused the request (" + code + ")", message));
-                    return Status::Ok();
+            err_body = hide_keys(err_body, attempt_req);
+            const RequestFailure failure = read_http_failure(status_code, headers, err_body, unix_now_sec());
+            if (again(failure)) continue;
+            const std::string answer = answer_text(status_code, status_text, err_body);
+            if (retries.gave_up().empty()) {
+                if (yyjson_doc* doc = prov_read_event(err_body)) {
+                    yyjson_val* err = yyjson_obj_get(yyjson_doc_get_root(doc), "error");
+                    const std::string code = json_str_or(err, "code");
+                    const std::string message = json_str_or(err, "message");
+                    yyjson_doc_free(doc);
+                    if (prov_is_policy_code(code)) {
+                        if (cb) (void)cb(prov_refused_event(code, "The provider refused the request (" + code + ")", message));
+                        return Status::Ok();
+                    }
+                }
+                if (std::string msg = explain_model_error(effective, status_code, err_body, prov_utc_today()); !msg.empty()) {
+                    return Status::Err(Error{std::move(msg), status_code, answer});
                 }
             }
-            std::string msg = explain_model_error(effective, status_code, err_body, prov_utc_today());
-            if (msg.empty()) {
-                msg = "HTTP " + std::to_string(status_code) + " " + status_text;
-                if (!err_body.empty()) msg += ": " + trim(err_body);
-            }
-            return Status::Err(std::move(msg), status_code);
+            return Status::Err(provider_error(refused(), failure, status_code, answer, retries.gave_up()));
         }
     }
 }

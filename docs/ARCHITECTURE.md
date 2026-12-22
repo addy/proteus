@@ -74,6 +74,7 @@ proteus/
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
+│   │   ├── typos.cpp/hpp       # How many typos are between two words
 │   │   ├── text_regex.cpp/hpp  # Regexes for UTF-8 text, on QuickJS's regex engine
 │   │   ├── file_read.cpp/hpp   # Reads a regular file, all of it or part by part
 │   │   ├── file_write.cpp/hpp  # Writes a whole file or leaves it as it was; follows symbolic links
@@ -95,7 +96,8 @@ proteus/
 │   │   └── proteus_mbedtls_user_config.h
 │   ├── llm/
 │   │   ├── model_facts.cpp/hpp # Table of models: limits, effort levels, prices, room for a conversation
-│   │   ├── retry.cpp/hpp       # Whether and when a request is sent again after an error
+│   │   ├── retry.cpp/hpp       # What kind of error an answer is, and whether and when a request is sent again
+│   │   ├── error_text.cpp/hpp  # Errors of a provider in one sentence with the next step, without a key in them
 │   │   ├── provider.cpp/hpp    # Anthropic, OpenAI Chat/Responses, Gemini streaming adapters
 │   │   └── provider_auth.cpp/hpp # AWS SigV4 (Bedrock Mantle), Copilot OAuth Device Flow, /models
 │   ├── tools/
@@ -143,6 +145,7 @@ proteus/
     ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
     ├── claude.cpp              # The conversation as providers get it, checked by strict servers for all four APIs
     ├── composer.cpp            # What keys do to a prompt, driven through the whole interface
+    ├── first-run.cpp           # Which provider a new user gets, the steps to a key, errors of a provider
     ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
     ├── approvals.cpp           # Commands that only read, saved rules, the approval dialog, refused deletes
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools

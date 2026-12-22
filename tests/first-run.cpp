@@ -6,11 +6,15 @@
 #include "core/key_help.hpp"
 #include "core/provider_choice.hpp"
 #include "core/sessions.hpp"
+#include "llm/error_text.hpp"
+#include "llm/model_facts.hpp"
 #include "llm/provider_auth.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 #include "tui/tui_app.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -24,6 +28,8 @@ namespace {
 using proteus::KeyPlace;
 using proteus::KeySource;
 using proteus::ModelFlags;
+using ApiKind = proteus::ProviderKind;
+using KeyKind = proteus::KeySource::Kind;
 
 // Every variable that can hold a key, and the folders with logins. They are empty until the end of the block.
 struct NoKeys {
@@ -104,6 +110,12 @@ std::string gemini_text(const std::string& text) {
                     "\n\n");
 }
 
+// The answer to a request that the provider refuses.
+std::string refusal(const std::string& status, const std::string& body) {
+    return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+           "\r\nConnection: close\r\n\r\n" + body;
+}
+
 // An interface without a terminal: it gets a text and keys, and its screen is read as text.
 struct Screen {
     proteus::tui::TuiApp app;
@@ -123,6 +135,15 @@ struct Screen {
         ev.text = text;
         (void)app.handle_event(ev);
         press(proteus::tui::KeyCode::Enter);
+    }
+    void click(int row) {
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Mouse;
+        ev.mouse_kind = proteus::tui::MouseKind::Press;
+        ev.mouse_button = 0;
+        ev.mouse_x = 4;
+        ev.mouse_y = row;
+        (void)app.handle_event(ev);
     }
     std::string text(int columns = 100, int rows = 34) {
         proteus::tui::CellBuffer buf(columns, rows);
@@ -543,6 +564,336 @@ TEST(nothing_is_sent_without_a_key) {
     ScriptedServer local([](const std::string&, const std::string&) { return chat_text("from here"); });
     const auto run = run_program("", env, "--no-mcp --base-url " + local.url() + "/v1 --model m --print hi");
     CHECK_CASE(run.code == 0 && run.out == "from here\n" && run.err.empty(), "own server: " + run.out + run.err);
+}
+
+TEST(errors_say_what_is_wrong_and_what_to_do) {
+    const auto to = [](const char* provider, ApiKind api, const KeySource& key, const std::string& base_url = "") {
+        proteus::RefusedRequest request;
+        request.provider = provider;
+        request.api = api;
+        request.base_url = base_url;
+        request.url = base_url + "/chat/completions";
+        request.key = key;
+        request.has_key = key.kind != KeyKind::Unknown;
+        return request;
+    };
+    const auto claude = to("anthropic", ApiKind::Anthropic, {KeyKind::Environment, "ANTHROPIC_API_KEY"});
+    const auto openai = to("openai", ApiKind::OpenAIResponses, {KeyKind::Settings, "config.json"});
+    const auto gemini = to("gemini", ApiKind::Gemini, {KeyKind::Environment, "GEMINI_API_KEY"});
+    const auto far = to("far", ApiKind::OpenAIChat, {KeyKind::Environment, "FAR_KEY"}, "https://far.test/v2");
+    const auto far_without = to("far", ApiKind::OpenAIChat, {KeyKind::Unknown, "FAR_KEY"}, "https://far.test/v2");
+    const auto local = to("local", ApiKind::OpenAIChat, {}, "http://127.0.0.1:1");
+    auto unnamed = to("openai", ApiKind::OpenAIChat, {});
+    unnamed.has_key = true;
+    auto copilot = to("copilot", ApiKind::OpenAIChat, {KeyKind::Login, ""});
+    copilot.auth = proteus::ProviderAuthKind::GitHubCopilot;
+    auto aws = to("bedrock-mantle", ApiKind::OpenAIResponses, {KeyKind::Unknown, "AWS_BEARER_TOKEN_BEDROCK"});
+    aws.auth = proteus::ProviderAuthKind::AwsSigV4;
+    auto aws_work = aws;
+    aws_work.key = {KeyKind::AwsProfile, "work"};
+    const std::string other_model = " Try again later, or use another model (--model or /model).";
+    const std::string other_provider = " or use another provider (--provider or /provider).";
+
+    const struct {
+        const char* what;
+        const proteus::RefusedRequest& request;
+        int status;
+        std::string body, expected;
+    } cases[] = {
+        {"a wrong key", claude, 401, R"({"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}})",
+         "The provider \"anthropic\" doesn't accept the key from ANTHROPIC_API_KEY; check it, or create a new one at "
+         "https://platform.claude.com/keys/api-keys, and start Proteus again."},
+        {"a wrong key in config.json", openai, 401, R"({"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}})",
+         "The provider \"openai\" doesn't accept the key from config.json; check it, or create a new one at "
+         "https://platform.openai.com/api-keys, and start Proteus again."},
+        {"Google says it with another status", gemini, 400,
+         R"({"error":{"code":400,"message":"Please pass another one.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}})",
+         "The provider \"gemini\" doesn't accept the key from GEMINI_API_KEY; check it, or create a new one at "
+         "https://aistudio.google.com/apikey, and start Proteus again."},
+        {"others do that only in words", far, 400, R"({"code":"invalid argument","error":"Incorrect API key provided."})",
+         "The provider \"far\" doesn't accept the key from FAR_KEY; check it, and start Proteus again."},
+        {"a key from nowhere", unnamed, 401, "{}",
+         "The provider \"openai\" doesn't accept the key; check it, or create a new one at https://platform.openai.com/api-keys, and start Proteus again."},
+        {"no key, and a variable for it", far_without, 401, "{}", "The provider \"far\" wants a key; set FAR_KEY, and start Proteus again."},
+        {"no key, and no variable", local, 401, "",
+         "The provider \"local\" wants a key; give it one with --api-key, or name a variable that has it as \"api_key_env\" in config.json."},
+        {"an old login for Copilot", copilot, 401, "unauthorized: token expired",
+         "The provider \"copilot\" doesn't accept your login; log in again with `proteus auth copilot`."},
+        {"old AWS credentials", aws, 403, R"({"message":"The security token included in the request is expired"})",
+         "The provider \"bedrock-mantle\" doesn't accept your AWS credentials; log in again with `aws sso login`, or set AWS_BEARER_TOKEN_BEDROCK."},
+        {"an old AWS profile", aws_work, 401, "{}",
+         "The provider \"bedrock-mantle\" doesn't accept the AWS profile \"work\"; log in again with `aws sso login --profile work`, or set "
+         "AWS_BEARER_TOKEN_BEDROCK."},
+
+        {"no access", openai, 403, R"({"error":{"message":"Country not supported.","code":"unsupported_country"}})",
+         "The provider \"openai\" denies access with the key from config.json (HTTP 403: Country not supported); check your account there," + other_provider},
+        {"no access with a login", copilot, 403, "<html>", "The provider \"copilot\" denies access with your login (HTTP 403); check your account there," + other_provider},
+        {"no access without a key", local, 403, "", "The provider \"local\" denies access (HTTP 403); check your account there," + other_provider},
+        {"OpenAI has another status for it", openai, 401, R"({"error":{"message":"You must be a member of an organization to use the API"}})",
+         "The provider \"openai\" denies access with the key from config.json (HTTP 401: You must be a member of an organization to use the API); "
+         "check your account there," + other_provider},
+
+        {"an empty account", claude, 400, R"({"error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the API."}})",
+         "The provider \"anthropic\" has no credit or quota left for the key from ANTHROPIC_API_KEY (HTTP 400: Your credit balance is too low to "
+         "access the API); see https://platform.claude.com/spending/billing," + other_provider},
+        {"no quota", openai, 429, R"({"error":{"message":"No quota","type":"insufficient_quota"}})",
+         "The provider \"openai\" has no credit or quota left for the key from config.json (HTTP 429: No quota); see "
+         "https://platform.openai.com/settings/organization/billing," + other_provider},
+        {"an empty account elsewhere", far, 402, "",
+         "The provider \"far\" has no credit or quota left for the key from FAR_KEY (HTTP 402); check your account there," + other_provider},
+        {"no quota until tomorrow", gemini, 429,
+         R"({"error":{"code":429,"message":"Daily quota","status":"RESOURCE_EXHAUSTED","details":[{"violations":[{"quotaId":"RequestsPerDay"}]}]}})",
+         "The provider \"gemini\" accepts no more requests for this model today (HTTP 429: Daily quota); try again tomorrow, or use another model "
+         "(--model or /model)."},
+
+        {"too many requests", claude, 429, R"({"error":{"type":"rate_limit_error","message":"Too fast"}})",
+         "The provider \"anthropic\" gets too many requests from you (HTTP 429: Too fast)." + other_model},
+        {"a rate limit with another status", far, 403, R"({"message":"You have exceeded a secondary rate limit"})",
+         "The provider \"far\" gets too many requests from you (HTTP 403: You have exceeded a secondary rate limit)." + other_model},
+        {"a busy provider", claude, 529, R"({"error":{"type":"overloaded_error","message":"Overloaded"}})",
+         "The provider \"anthropic\" is busy (HTTP 529: Overloaded)." + other_model},
+        {"an error of the server", openai, 500, "<html>Oops</html>", "The provider \"openai\" had an error (HTTP 500)." + other_model},
+        {"an error inside a reply", claude, 0, R"({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}})",
+         "The provider \"anthropic\" is busy (Overloaded)." + other_model},
+
+        {"a wrong address", far, 404, "no such page",
+         "The provider \"far\" has nothing at https://far.test/v2/chat/completions (HTTP 404: no such page); check the base URL (--base-url, or "
+         "\"base_url\" in config.json)."},
+        {"something else", openai, 404, R"({"error":{"message":"Bad field."}})", "The provider \"openai\" refused the request (HTTP 404: Bad field)."},
+        {"a request that is too large", openai, 429, R"({"error":{"message":"Request too large for this model","code":"rate_limit_exceeded"}})",
+         "The provider \"openai\" refused the request (HTTP 429: Request too large for this model)."},
+    };
+    for (const auto& c : cases) {
+        const auto failure = c.status ? proteus::read_http_failure(c.status, {}, c.body, 0) : proteus::read_stream_failure(c.body);
+        const std::string answer = proteus::answer_text(c.status, "Status", c.body);
+        const proteus::Error error = proteus::provider_error(c.request, failure, c.status, answer);
+        CHECK_CASE(error.message == c.expected, std::string(c.what) + ": " + error.message);
+        CHECK_CASE(error.details == answer && error.code == (c.status ? c.status : -1), std::string(c.what) + ": " + error.details);
+    }
+    EXPECT_EQ(proteus::answer_text(401, "Unauthorized", " {}\n"), "HTTP 401 Unauthorized: {}");
+    EXPECT_EQ(proteus::answer_text(502, "", ""), "HTTP 502");
+    EXPECT_EQ(proteus::answer_text(0, "", "{\"a\":\"\x1b[2J\"}"), "{\"a\":\"\\x1b[2J\"}");
+
+    // The retries have a text of their own.
+    const auto gave_up = proteus::provider_error(claude, {}, 529, "", "The provider is still busy after 10 min (HTTP 529).");
+    EXPECT_EQ(gave_up.message, "The provider is still busy after 10 min (HTTP 529)." + other_model);
+    EXPECT_EQ(proteus::error_report({"Sentence.", 1, "HTTP 401"}), "Sentence.\nThe provider's answer: HTTP 401");
+    EXPECT_EQ(proteus::error_report({"Sentence.", 1}), "Sentence.");
+}
+
+TEST(login_errors_for_copilot_say_what_to_do) {
+    const std::string no_copilot = "; see https://github.com/settings/copilot, or log in with another account: `proteus auth copilot`.";
+    const struct {
+        int status;
+        bool given;
+        std::string body, expected;
+    } cases[] = {
+        {401, false, R"({"message":"Bad credentials"})", "GitHub doesn't accept your login for Copilot; log in again with `proteus auth copilot`."},
+        {401, true, R"({"message":"Bad credentials"})",
+         "GitHub doesn't accept the token that is set for Copilot; set another COPILOT_GITHUB_TOKEN, or remove it and log in with `proteus auth copilot`."},
+        {403, false, R"({"error_details":{"message":"No access to GitHub Copilot found."},"message":"Resource not accessible by integration"})",
+         "Your GitHub account has no access to Copilot (HTTP 403: No access to GitHub Copilot found)" + no_copilot},
+        {404, true, R"({"message":"Not Found"})", "Your GitHub account has no access to Copilot (HTTP 404: Not Found)" + no_copilot},
+        {429, false, R"({"message":"Slower"})", "GitHub gets too many requests from you (HTTP 429: Slower). Try again later, or use another provider (--provider or /provider)."},
+        {502, false, "<html>", "GitHub had an error (HTTP 502). Try again later, or use another provider (--provider or /provider)."},
+        {400, false, R"({"message":"Bad field"})", "GitHub refused the login for Copilot (HTTP 400: Bad field)."},
+    };
+    for (const auto& c : cases) {
+        const auto error = proteus::copilot_login_error(proteus::read_http_failure(c.status, {}, c.body, 0), c.status, c.body, c.given);
+        CHECK_CASE(error.message == c.expected && error.details == c.body, std::to_string(c.status) + ": " + error.message);
+        // Only what may pass is asked again.
+        const bool lasting = proteus::read_connection_failure(error).kind == proteus::RequestFailure::Kind::Lasting;
+        CHECK_CASE(lasting == (c.status < 429), std::to_string(c.status) + (lasting ? " lasts" : " may pass"));
+    }
+    // A pause is no time for advice.
+    EXPECT_EQ(proteus::read_connection_failure({"GitHub had an error (HTTP 502). Try again later.", -1, "HTTP 502"}).detail, "GitHub had an error (HTTP 502)");
+}
+
+TEST(no_part_of_a_key_is_shown) {
+    proteus::HttpRequest request;
+    request.headers = {{"Authorization", "Bearer sk-proj-SECRETab12cd34Xy7Q"}, {"X-Amz-Security-Token", "FwoGtoken/with+signs=="}, {"User-Agent", "proteus"}};
+    const struct {
+        std::string text, expected;
+    } cases[] = {
+        {"Incorrect API key provided: sk-proj-SECRETab12cd34Xy7Q.", "Incorrect API key provided: [hidden]."},
+        {"Incorrect API key provided: sk-pr*************Xy7Q. You can find", "Incorrect API key provided: [hidden]. You can find"},
+        {"your key sk-p...Xy7Q is invalid", "your key [hidden] is invalid"},
+        {"your key sk-p…Xy7Q", "your key [hidden]"},
+        {"****Xy7Q", "[hidden]"},
+        {"the key that ends with Xy7Q", "the key that ends with [hidden]"},
+        {"the key that starts with sk-proj-SECR", "the key that starts with [hidden]"},
+        {R"({"key":"sk-proj-SECRETab12cd34Xy7Q","n":1})", R"({"key":"[hidden]","n":1})"},
+        {"token:FwoGtoken/with+signs==\\n", "token:[hidden]\\n"},
+        {"proteus has no key like *** or sk, see https://a.test/api-keys...", "proteus has no key like *** or sk, see https://a.test/api-keys..."},
+        {"", ""},
+    };
+    for (const auto& c : cases) {
+        const std::string got = proteus::hide_keys(c.text, request);
+        CHECK_CASE(got == c.expected, c.text + " became " + got);
+    }
+    EXPECT_EQ(proteus::hide_keys("nothing to hide", {}), "nothing to hide");
+    // Servers that need no key often get a made-up one.
+    request.headers = {{"Authorization", "Bearer x"}, {"x-api-key", "none"}};
+    EXPECT_EQ(proteus::hide_keys("Limit exceeded, x none.", request), "Limit exceeded, [hidden] [hidden].");
+}
+
+TEST(errors_keep_the_providers_words) {
+    const NoKeys none;
+    const WithEnv key("OPENAI_API_KEY", "sk-proj-SECRETab12cd34Xy7Q");
+    const std::string from = "the key from OPENAI_API_KEY";
+    const struct {
+        const char* what;
+        std::string answer, sentence, details;
+    } cases[] = {
+        {"a wrong key", refusal("401 Unauthorized", R"({"error":{"message":"Incorrect API key provided: sk-proj-*****Xy7Q.","code":"invalid_api_key"}})"),
+         "The provider \"openai\" doesn't accept " + from + "; check it, and start Proteus again.",
+         R"(HTTP 401 Unauthorized: {"error":{"message":"Incorrect API key provided: [hidden].","code":"invalid_api_key"}})"},
+        {"no access", refusal("403 Forbidden", R"({"error":{"message":"Not in your country"}})"),
+         "The provider \"openai\" denies access with " + from + " (HTTP 403: Not in your country); ", R"(HTTP 403 Forbidden: {"error":{"message":"Not in your country"}})"},
+        {"an empty account", refusal("429 Too Many Requests", R"({"error":{"message":"No quota","type":"insufficient_quota"}})"),
+         "The provider \"openai\" has no credit or quota left for " + from + " (HTTP 429: No quota); ",
+         R"(HTTP 429 Too Many Requests: {"error":{"message":"No quota","type":"insufficient_quota"}})"},
+        {"too many requests", refusal("429 Too Many Requests", R"({"error":{"message":"Too fast"}})"), "The provider's rate limit is still reached after ",
+         R"(HTTP 429 Too Many Requests: {"error":{"message":"Too fast"}})"},
+        {"an error of the server", refusal("500 Internal Server Error", "Oops"), "The provider \"openai\" had an error (HTTP 500: Oops). ",
+         "HTTP 500 Internal Server Error: Oops"},
+        {"no quota, said in a reply", sse_http("data: {\"error\":{\"message\":\"No quota: sk-proj-*****Xy7Q\",\"code\":\"insufficient_quota\"}}\n\n"),
+         "The provider \"openai\" has no credit or quota left for " + from + " (No quota: [hidden]); ",
+         R"({"error":{"message":"No quota: [hidden]","code":"insufficient_quota"}})"},
+    };
+    for (const auto& c : cases) {
+        std::atomic<bool> refuse{false};
+        ScriptedServer server([&](const std::string&, const std::string&) { return refuse ? c.answer : chat_text("An answer."); });
+        AgentRig rig("proteus_refusals", "");
+        rig.cfg.api_key.clear();
+        proteus::ProviderConfig flags;
+        flags.base_url = server.url();
+        flags.model = "mock";
+        flags.api_mode = "chat";
+        const proteus::ProviderConfig settings = proteus::provider_settings(*rig.overlay.load_config().value, "openai", flags);
+        proteus::use_provider(rig.cfg, "openai", settings);
+        rig.cfg.retry = {.busy_ms = 20, .first_pause_ms = 1, .longest_pause_ms = 5};
+        auto agent = rig.agent();
+        for (const char* prompt : {"One", "Two"}) CHECK_CASE(agent->run_turn(prompt, {}).ok(), prompt);
+        refuse = true;
+
+        const auto turn = agent->run_turn("Three", {});
+        CHECK_CASE(!turn.ok() && turn.error->message.starts_with(c.sentence) && turn.error->details == c.details,
+                   std::string(c.what) + ": " + (turn.ok() ? "no error" : proteus::error_report(*turn.error)));
+        const auto summary = agent->compact("");
+        CHECK_CASE(!summary.ok() && contains(summary.error->message, "stays as it was. " + c.sentence) && summary.error->details == c.details,
+                   std::string(c.what) + ", /compact: " + (summary.ok() ? "no error" : proteus::error_report(*summary.error)));
+        if (contains(c.answer, "text/event-stream")) continue;
+        const auto models = proteus::fetch_provider_models(rig.http, &rig.store, "openai", settings);
+        CHECK_CASE(!models.ok() && models.error->details == c.details && (c.sentence.starts_with("The provider's") || models.error->message.starts_with(c.sentence)),
+                   std::string(c.what) + ", /model: " + (models.ok() ? "no error" : proteus::error_report(*models.error)));
+    }
+}
+
+TEST(similar_models_are_named) {
+    using proteus::ModelFamily;
+    const auto similar = [](const char* provider, ModelFamily family, const std::string& model, const char* today = "2026-12-22") {
+        std::string out;
+        for (const auto& name : proteus::similar_models(provider, family, model, today)) out += (out.empty() ? "" : " ") + name;
+        return out;
+    };
+    proteus::forget_reported_models();
+    const struct {
+        const char* provider;
+        ModelFamily family;
+        const char* model;
+        const char* expected;
+    } cases[] = {
+        {"anthropic", ModelFamily::Claude, "claude-opus-9", "claude-opus-5-6 claude-opus-5-5 claude-opus-5"},
+        {"anthropic", ModelFamily::Claude, "claude-opsu-5.5", "claude-opus-5-5 claude-opus-5-6 claude-opus-5"},
+        {"anthropic", ModelFamily::Claude, "Sonnet 5.6", "claude-sonnet-5-6 claude-sonnet-5-5 claude-sonnet-5"},
+        {"openai", ModelFamily::OpenAI, "gpt-6.2", "gpt-6.2-astra gpt-6.2-sol gpt-6.3-astra"},
+        {"openai", ModelFamily::OpenAI, "gpt-6.2-sol-high", "gpt-6.2-sol"},
+        {"openai", ModelFamily::OpenAI, "llama-3", ""},
+        {"openai", ModelFamily::OpenAI, "mock", ""},
+        {"openai", ModelFamily::OpenAI, "o9", ""},
+        {"openai", ModelFamily::OpenAI, "", ""},
+        {"gemini", ModelFamily::Gemini, "gemini-3-pro", "gemini-3.1-pro-preview"},
+        {"far", ModelFamily::Other, "claude-opus-9", ""},
+    };
+    for (const auto& c : cases) CHECK_CASE(similar(c.provider, c.family, c.model) == c.expected, std::string(c.model) + ": " + similar(c.provider, c.family, c.model));
+    // One that is shut down isn't there any more.
+    EXPECT_EQ(similar("openai", ModelFamily::OpenAI, "gpt-5.3-codexx"), "gpt-5.3-codex");
+    EXPECT_EQ(similar("openai", ModelFamily::OpenAI, "gpt-5.3-codexx", "2027-04-01"), "");
+
+    // The list of the provider itself counts more than what Proteus knows.
+    proteus::remember_reported_model("anthropic", "claude-opus-5-5", {});
+    proteus::remember_reported_model("anthropic", "claude-haiku-5-5", {});
+    proteus::remember_reported_model("far", "claude-opus-7", {});
+    EXPECT_EQ(similar("anthropic", ModelFamily::Claude, "claude-opus-9"), "claude-opus-5-5");
+    EXPECT_EQ(similar("far", ModelFamily::Other, "claude-opus-9"), "claude-opus-7");
+    proteus::forget_reported_models();
+
+    proteus::CompletionRequest request;
+    request.provider = ApiKind::Anthropic;
+    request.provider_name = "anthropic";
+    request.model = "claude-opus-9";
+    const std::string body = R"({"error":{"type":"not_found_error","message":"model: claude-opus-9"}})";
+    const std::string ending = "\"model\" in config.json).";
+    EXPECT_TRUE(proteus::explain_model_error(request, 404, body, "2026-12-22").ends_with(ending + " Similar ones: claude-opus-5-6, claude-opus-5-5, claude-opus-5."));
+    request.base_url = "https://far.test";  // who knows what this server has
+    EXPECT_TRUE(proteus::explain_model_error(request, 404, body, "2026-12-22").ends_with(ending));
+}
+
+TEST(the_providers_words_are_one_key_press_away) {
+    ScriptedServer server([](const std::string&, const std::string&) { return refusal("401 Unauthorized", R"({"error":{"message":"THE ANSWER"}})"); });
+    AgentRig rig("proteus_error_row", server.url());
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &rig.overlay;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+    const auto fails = [&](size_t errors) { return screen.wait_until([&] { return screen.notices("doesn't accept the key") == errors; }); };
+    const auto row_of = [&](const std::string& part) {
+        const std::string shown = screen.text();
+        const size_t at = shown.find(part);
+        return at == std::string::npos ? -1 : static_cast<int>(std::count(shown.begin(), shown.begin() + static_cast<long>(at), '\n'));
+    };
+    screen.send("hi");
+    EXPECT_TRUE(fails(1));
+    CHECK_CASE(row_of("Error: The provider \"openai\" doesn't accept the key") >= 0 && row_of("▸ The provider's answer  (Ctrl+O)") >= 0 && row_of("THE ANSWER") < 0, screen.text());
+
+    screen.press(proteus::tui::KeyCode::Char, "o", proteus::tui::kModCtrl);
+    CHECK_CASE(row_of("▾ The provider's answer") >= 0 && row_of("HTTP 401 Unauthorized: {\"error\":{\"message\":\"THE ANSWER\"}}") >= 0, screen.text());
+    // With all rows open, the next error is open, too.
+    screen.send("again");
+    EXPECT_TRUE(fails(2));
+    CHECK_CASE(!contains(screen.text(), "▸ The provider's answer") && row_of("THE ANSWER") >= 0, screen.text());
+    screen.press(proteus::tui::KeyCode::Char, "o", proteus::tui::kModCtrl);
+    CHECK_CASE(row_of("THE ANSWER") < 0, screen.text());
+
+    // A click opens and closes one of them.
+    for (const bool open : {true, false}) {
+        screen.click(row_of("The provider's answer"));
+        CHECK_CASE((row_of("THE ANSWER") >= 0) == open, screen.text());
+    }
+    // Other notices have nothing to open.
+    screen.app.add_notice("Something else.", true);
+    EXPECT_EQ(screen.notices("Something else."), 1u);
+    screen.press(proteus::tui::KeyCode::Char, "o", proteus::tui::kModCtrl);
+    CHECK_CASE(!screen.app.items().back().expanded, "an ordinary notice is open");
+}
+
+TEST(program_prints_the_providers_words_below) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string&) {
+        return refusal("401 Unauthorized", R"({"error":{"message":"Incorrect API key provided: sk-pr****Xy7Q."}})");
+    });
+    const std::string env = "FAR_KEY=sk-proj-SECRETXy7Q";
+    const std::string config = R"({"default_provider":"far","providers":{"far":{"base_url":")" + server.url() + R"(","model":"m","api_key_env":"FAR_KEY"}}})";
+    const std::string report = "The provider \"far\" doesn't accept the key from FAR_KEY; check it, and start Proteus again.\n"
+                               "The provider's answer: HTTP 401 Unauthorized: {\"error\":{\"message\":\"Incorrect API key provided: [hidden].\"}}\n";
+    for (const char* args : {"--no-mcp --print hi", "--no-mcp --output-format jsonl --print hi", "watch --every 1s --max-turns-auto 1 --yolo --no-mcp --prompt hi", "models"}) {
+        const auto run = run_program(config, env, args);
+        CHECK_CASE(run.code == 1 && contains(run.err, report), std::string(args) + ": " + std::to_string(run.code) + " " + run.err);
+        CHECK_CASE(!contains(run.out + run.err, "Xy7Q") && !contains(run.out + run.err, "sk-pr"), std::string(args) + " shows a part of the key: " + run.out + run.err);
+    }
 }
 
 }  // namespace

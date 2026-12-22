@@ -1,8 +1,10 @@
 #include "llm/model_facts.hpp"
 
 #include "core/result.hpp"
+#include "core/typos.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -439,6 +441,42 @@ const RetiredModel* retired_model(std::string_view model, std::string_view today
         if (r.id == name) return r.date <= today ? &r : nullptr;
     }
     return nullptr;
+}
+
+std::vector<std::string> similar_models(std::string_view provider, ModelFamily family, std::string_view model,
+                                        std::string_view today) {
+    std::vector<std::string> known;
+    {
+        const std::string start = mf_reported_key(provider, "");
+        std::lock_guard<std::mutex> lk(g_mf_reported_mu);
+        for (auto it = g_mf_reported.lower_bound(start); it != g_mf_reported.end() && it->first.starts_with(start); ++it) {
+            known.push_back(it->first.substr(start.size()));
+        }
+    }
+    if (known.empty() && family != ModelFamily::Other) {
+        for (const MfRow& row : kMfModels) {
+            if (model_family(row.id) == family && !retired_model(row.id, today)) known.emplace_back(row.id);
+        }
+    }
+
+    // "Opus 5.6" is the same to a user as "opus-5-6".
+    const auto bare = [](std::string_view name) {
+        std::string out = mf_bare_name(name);
+        std::erase_if(out, [](unsigned char c) { return !std::isalnum(c); });
+        return out;
+    };
+    const std::string wanted = bare(model);
+    if (wanted.size() < 3) return {};
+    std::vector<std::pair<size_t, std::string>> found;  // with the number of typos
+    for (const std::string& name : known) {
+        const std::string other = bare(name);
+        const size_t typos = wanted.starts_with(other) ? 0 : count_typos(wanted, other, true);
+        if (typos <= wanted.size() / 4) found.emplace_back(typos, name);
+    }
+    std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::string> out;
+    for (size_t i = 0; i < found.size() && i < 3; ++i) out.push_back(std::move(found[i].second));
+    return out;
 }
 
 }  // namespace proteus

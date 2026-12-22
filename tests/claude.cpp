@@ -1101,7 +1101,7 @@ TEST(a_compaction_that_fails_changes_nothing) {
             {"no words", {think("Hm.")}, "stays as it was. The model wrote no summary.", claude ? 2u : 1u},
             {"a refusal", claude ? Reply{decline()} : Reply{say("Half a summary"), decline()}, "stays as it was. ", 1},
             {"Esc", {say("Half a summary"), stall()}, "Cancelled by user", 1},
-            {"an error", {fail("out of order")}, "stays as it was. HTTP 400", claude ? 2u : 1u},
+            {"an error", {fail("out of order")}, " refused the request (HTTP 400: out of order).", claude ? 2u : 1u},
         };
         for (const auto& [what, reply, message, asked] : cases) {
             for (size_t i = 0; i < asked; ++i) server.spoil_summary(reply);
@@ -2061,7 +2061,7 @@ TEST(a_reply_in_between_is_tried_once) {
     rig.cfg.base_url = other.url();
     agent = rig.agent();
     res = speak_after_a_tool(*agent, false);
-    CHECK_CASE(!res.ok() && has(res.error->message, "The key has expired"), res.ok() ? "" : res.error->message);
+    CHECK_CASE(!res.ok() && has(res.error->details, "The key has expired"), res.ok() ? "" : res.error->message);
 }
 
 // An error about something else leads to no second request. Neither does one that a reply in between can't help with, or one

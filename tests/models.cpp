@@ -755,13 +755,14 @@ TEST(model_errors_say_what_to_change) {
          R"({"type":"error","error":{"type":"invalid_request_error","message":"In order to access this model, your organization or workspace must have data retention enabled."}})",
          "claude-opus-5-6 needs an organization with 30-day data retention; turn that on in the Claude Console, or use claude-sonnet-5-6, "
          "which doesn't need it (--model, /model, or \"model\" in config.json)."},
-        // These aren't about the model, so they stay as they are.
+        // These aren't about the model.
         {"data retention at OpenAI", "openai", "gpt-6.2-sol", "400 Bad Request", R"({"error":{"message":"Not available with zero data retention."}})",
-         R"(HTTP 400 Bad Request: {"error":{"message":"Not available with zero data retention."}})"},
+         "The provider \"openai\" refused the request (HTTP 400: Not available with zero data retention)."},
         {"wrong address", "openai", "gpt-6.2-sol", "404 Not Found", R"({"error":{"message":"no such page"}})",
-         R"(HTTP 404 Not Found: {"error":{"message":"no such page"}})"},
+         "The provider \"openai\" has nothing at SERVER/v1/chat/completions (HTTP 404: no such page); check the base URL (--base-url, or \"base_url\" "
+         "in config.json)."},
         {"wrong key", "anthropic", "claude-sonnet-4-20250514", "401 Unauthorized", R"({"type":"error","error":{"type":"authentication_error","message":"bad key"}})",
-         R"(HTTP 401 Unauthorized: {"type":"error","error":{"type":"authentication_error","message":"bad key"}})"},
+         "The provider \"anthropic\" doesn't accept the key from --api-key; check it, and start Proteus again."},
     };
     for (const Case& c : cases) {
         ScriptedServer server({json_http(c.status, c.body)});
@@ -772,7 +773,10 @@ TEST(model_errors_say_what_to_change) {
         flags.model = c.model;
         choose_provider(rig.cfg, c.provider, flags);
         const auto res = rig.agent()->run_turn("hi", {});
-        CHECK_CASE(!res.ok() && res.error->message == c.expect, std::string(c.what) + ": " + (res.ok() ? "no error" : res.error->message));
+        std::string expect = c.expect;
+        if (const size_t at = expect.find("SERVER"); at != std::string::npos) expect.replace(at, 6, server.url());
+        CHECK_CASE(!res.ok() && res.error->message == expect, std::string(c.what) + ": " + (res.ok() ? "no error" : res.error->message));
+        CHECK_CASE(!res.ok() && res.error->details == std::string("HTTP ") + c.status + ": " + c.body, std::string(c.what) + ": the provider's words");
     }
 
     proteus::CompletionRequest req;

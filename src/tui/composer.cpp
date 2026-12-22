@@ -1,6 +1,7 @@
 #include "tui/composer.hpp"
 
 #include "core/result.hpp"
+#include "core/typos.hpp"
 #include "core/utf8.hpp"
 
 #include <algorithm>
@@ -88,24 +89,6 @@ bool composer_in_word(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80;
 }
 
-// How many letters to add, leave out, change, or swap with their neighbour to get from one word to the other.
-size_t composer_count_typos(std::string_view a, std::string_view b) {
-    std::vector<size_t> before, last(b.size() + 1), row(b.size() + 1);
-    for (size_t j = 0; j <= b.size(); ++j) last[j] = j;
-    for (size_t i = 1; i <= a.size(); ++i) {
-        row[0] = i;
-        for (size_t j = 1; j <= b.size(); ++j) {
-            row[j] = std::min({last[j] + 1, row[j - 1] + 1, last[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
-            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
-                row[j] = std::min(row[j], before[j - 2] + 1);
-            }
-        }
-        before = last;
-        last = row;
-    }
-    return last.back();
-}
-
 // The command that was probably meant, or "". Short names allow one typo, longer ones two.
 std::string composer_closest_command(std::string_view word, const std::vector<std::string>& commands) {
     const std::string typed = to_lower(word);
@@ -114,7 +97,7 @@ std::string composer_closest_command(std::string_view word, const std::vector<st
     for (const std::string& command : commands) {
         const std::string name = to_lower(command);
         const bool begun = typed.size() > 3 && name.starts_with(typed);
-        const size_t typos = begun ? 1 : composer_count_typos(typed, name);
+        const size_t typos = begun ? 1 : count_typos(typed, name);
         if (typos < limit) {
             closest = command;
             limit = typos;

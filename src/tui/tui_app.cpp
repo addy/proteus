@@ -507,6 +507,12 @@ void TuiApp::push_notice(std::string text, bool is_error) {
     if (follow_tail_) scroll_offset_ = 0;
 }
 
+void TuiApp::add_error(std::string text, std::string details) {
+    add_notice(std::move(text), true);
+    items_.back().expanded = all_expanded_ && !details.empty();
+    items_.back().details = std::move(details);
+}
+
 // Finds out if the provider lacks a key. This reads files, so it isn't for every frame. The welcome screen shows the
 // steps to a key itself. Without it, they become a part of the conversation.
 void TuiApp::check_key() {
@@ -1237,6 +1243,7 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             UiEvent ev;
             ev.kind = UiEvent::Kind::TurnError;
             ev.text = res.error->message;
+            ev.details = res.error->details;
             if (res.error->code == kErrRefused) {
                 ev.text += " (Up: edit the prompt, /model: change the model, /new: start a new session)";
             } else if (res.error->code == kErrRefusedLater) {
@@ -1261,6 +1268,7 @@ void TuiApp::start_compact_worker(std::string focus) {
         ev.kind = UiEvent::Kind::CompactDone;
         ev.is_error = !res.ok();
         ev.text = res.ok() ? describe_compaction(*res.value) : res.error->message;
+        if (!res.ok()) ev.details = res.error->details;
         if (res.ok()) {
             ev.tokens_in = res.value->input_tokens;
             ev.tokens_out = res.value->output_tokens;
@@ -1691,7 +1699,7 @@ void TuiApp::drain_ui_events() {
                         add_notice("Turn cancelled.");
                         if (term_.active()) term_.set_program_status("idle");
                     } else {
-                        add_notice("Error: " + ev.text, true);
+                        add_error("Error: " + ev.text, std::move(ev.details));
                         if (term_.active()) term_.set_program_status("error");
                     }
                     (void)restore_queued_prompts();
@@ -1706,7 +1714,8 @@ void TuiApp::drain_ui_events() {
                 transient_status_.clear();
                 const bool cancelled = ev.text == "Cancelled by user";
                 const bool failed = ev.is_error && !cancelled;
-                add_notice(cancelled ? "Compaction cancelled. The conversation stays as it was." : ev.text, failed);
+                if (failed) add_error(ev.text, std::move(ev.details));
+                else add_notice(cancelled ? "Compaction cancelled. The conversation stays as it was." : ev.text);
                 if (term_.active()) term_.set_program_status(failed ? "error" : "idle");
                 go_on_after_job();
                 break;
@@ -1753,7 +1762,8 @@ void TuiApp::drain_ui_events() {
                 if (picker_kind_ == PickerKind::Model &&
                     ev.fetch_gen == models_fetch_gen_.load()) {
                     if (!ev.text.empty()) {
-                        picker_loading_note_ = "Model fetch failed: " + ev.text;
+                        picker_loading_note_ = "The list didn't load, for the reason above";
+                        add_error(ev.text, std::move(ev.details));
                     } else {
                         picker_loading_note_.clear();
                         std::string cur_model = ctx_.agent ? ctx_.agent->config().model : "";
@@ -2079,6 +2089,7 @@ void TuiApp::open_model_picker() {
         if (!acfg.base_url.empty()) pcfg.base_url = acfg.base_url;
         if (!acfg.api_mode.empty()) pcfg.api_mode = acfg.api_mode;
         if (!acfg.api_key.empty()) pcfg.api_key = acfg.api_key;
+        pcfg.api_key_from = acfg.key_source.from;
         if (!acfg.aws_profile.empty()) pcfg.aws_profile = acfg.aws_profile;
         if (!acfg.aws_region.empty()) pcfg.aws_region = acfg.aws_region;
         if (!acfg.enterprise_domain.empty()) pcfg.enterprise_domain = acfg.enterprise_domain;
@@ -2093,6 +2104,7 @@ void TuiApp::open_model_picker() {
                 ev.models = std::move(*res.value);
             } else {
                 ev.text = res.error->message;
+                ev.details = res.error->details;
             }
             push_ui_event(std::move(ev));
         });
@@ -2470,7 +2482,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/every",    "built-in", "Auto-run prompt on interval (/every <interval> <prompt>)"},
         {"/triggers", "built-in", "List or control auto-turn triggers (/triggers [pause|resume|clear])"},
         {"/steps",    "built-in", "Toggle or clear the above-the-prompt live step checklist (Ctrl+G)"},
-        {"/expand",   "built-in", "Expand/collapse all tool & reasoning rows (Ctrl+O)"},
+        {"/expand",   "built-in", "Expand/collapse all tool, reasoning & error rows (Ctrl+O)"},
         {"/skills",   "built-in", "List discovered skills across /zip/, user, project"},
         {"/promoted", "built-in", "List promoted Code Mode micro-tools (session/project/user/zip)"},
         {"/hooks",    "built-in", "List active JS/TS plugins and shell hooks"},
@@ -2961,7 +2973,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         all_expanded_ = !all_expanded_;
         expanded_group_starts_.clear();
         for (auto& it : items_) {
-            if (it.kind == TranscriptItem::Kind::ToolCard ||
+            if (it.kind == TranscriptItem::Kind::ToolCard || !it.details.empty() ||
                 (it.kind == TranscriptItem::Kind::Assistant && !it.reasoning.empty())) {
                 it.expanded = all_expanded_;
             }
@@ -5362,6 +5374,18 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
             row.spans.push_back(StyledSpan{k == 0 ? "• " : "  ", make_style(col, theme_.bg)});
             for (auto& sp : nlines[k].spans) row.spans.push_back(std::move(sp));
             out.push_back(std::move(row));
+        }
+        if (!it.details.empty()) {
+            const CellStyle style = make_style(theme_.muted, theme_.bg);
+            it.cached_card_rel_line = static_cast<int>(out.size());
+            StyledLine header{{{it.expanded ? "  ▾ The provider's answer" : "  ▸ The provider's answer  (Ctrl+O)", style}}, true, theme_.bg};
+            out.push_back(std::move(header));
+            if (it.expanded) {
+                for (auto& line : render_plain_wrapped(it.details, std::max(4, content_w - 4), style, true, theme_.bg)) {
+                    line.spans.insert(line.spans.begin(), StyledSpan{"    ", style});
+                    out.push_back(std::move(line));
+                }
+            }
         }
         blank_line();
     }

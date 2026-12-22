@@ -36,9 +36,21 @@ struct RequestFailure {
         Busy,       // the provider has too much to do
         RateLimit,  // this account has sent too much for the moment
     };
+    // What the user is told. A provider can say of each of them that another try makes no sense.
+    enum class Cause {
+        Other,
+        WrongKey,
+        NoAccess,      // the key is right, but this account may not do that
+        NoCredit,      // also if a quota or a limit for spending is used up
+        NoQuotaToday,  // only for this model, and until tomorrow
+        RateLimit,
+        Busy,
+        Error,
+    };
     Kind kind = Kind::Lasting;
     int64_t wait_ms = 0;  // how long the provider asks to wait; 0 if it doesn't say
     std::string detail;   // "HTTP 529: Overloaded"
+    Cause cause = Cause::Other;
 };
 
 // Reads an error of the HTTP client, when there was no answer.

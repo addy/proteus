@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 
+#include "llm/error_text.hpp"
 #include "llm/model_facts.hpp"
 #include "llm/provider.hpp"
 #include "mcp/oauth.hpp"
@@ -838,7 +839,8 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
                                                const std::string& github_token,
                                                const std::string& enterprise_domain,
                                                bool insecure_skip_verify,
-                                               std::function<bool()> should_cancel) {
+                                               std::function<bool()> should_cancel,
+                                               bool given) {
     if (github_token.empty()) {
         return Result<CopilotTokenSet>::Err("GitHub OAuth token is empty", kErrLasting);
     }
@@ -865,10 +867,10 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
     }
     const int status = resp.value->meta.status_code;
     if (status < 200 || status >= 300) {
-        std::string message = "Copilot token exchange HTTP " + std::to_string(status) + ": " + trim(resp.value->body);
-        if (status == 401) message += "\nLog in again with 'proteus auth copilot', or set another COPILOT_GITHUB_TOKEN.";
-        if (status == 429 || status >= 500) return Result<CopilotTokenSet>::Err(message);  // that may pass
-        return Result<CopilotTokenSet>::Err(message, kErrLasting);
+        const std::string body = hide_keys(resp.value->body, req);
+        const RequestFailure failure = read_http_failure(status, resp.value->meta.headers, body, unix_now_sec());
+        return Result<CopilotTokenSet>::Err(
+            copilot_login_error(failure, status, answer_text(status, resp.value->meta.status_text, body), given));
     }
 
     yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);
@@ -918,10 +920,10 @@ Result<CopilotTokenSet> copilot_login_device_flow(
     if (!dresp.ok()) {
         return Result<CopilotTokenSet>::Err("GitHub device flow start failed: " + dresp.error->message);
     }
-    if (dresp.value->meta.status_code < 200 || dresp.value->meta.status_code >= 300) {
-        return Result<CopilotTokenSet>::Err(
-            "GitHub device flow HTTP " + std::to_string(dresp.value->meta.status_code) + ": " +
-            trim(dresp.value->body));
+    if (const int status = dresp.value->meta.status_code; status < 200 || status >= 300) {
+        const RequestFailure failure = read_http_failure(status, dresp.value->meta.headers, dresp.value->body, unix_now_sec());
+        return Result<CopilotTokenSet>::Err(Error{"GitHub didn't start the login (" + failure.detail + "). Try again later.", -1,
+                                                  answer_text(status, dresp.value->meta.status_text, dresp.value->body)});
     }
 
     yyjson_doc* ddoc = yyjson_read(dresp.value->body.c_str(), dresp.value->body.size(), 0);
@@ -1056,7 +1058,7 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
             return Result<CopilotTokenSet>::Ok(std::move(*cached));
         }
         auto ex = copilot_exchange_token(http, explicit_token, enterprise_domain,
-                                         insecure_skip_verify, should_cancel);
+                                         insecure_skip_verify, should_cancel, true);
         if (!ex.ok()) return ex;
         ex.value->source = "env";
         save_copilot_session_cache(store, enterprise_domain, explicit_token, *ex.value);
@@ -1119,7 +1121,7 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
         }
     }
 
-    if (login_error) return Result<CopilotTokenSet>::Err(std::move(login_error->message), login_error->code);
+    if (login_error) return Result<CopilotTokenSet>::Err(std::move(*login_error));
     return Result<CopilotTokenSet>::Err(
         "GitHub Copilot not authenticated. Run 'proteus auth copilot' or set COPILOT_GITHUB_TOKEN.", kErrLasting);
 }
@@ -1308,7 +1310,8 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
     const std::string api_key = find_api_key(provider_name, pcfg);
 
     const bool is_copilot = builtin == "copilot" || pcfg.auth_mode == "copilot";
-    if (const KeySource source = find_key_source(provider_name, pcfg, store); source.kind == KeySource::Kind::Missing && !is_copilot) {
+    const KeySource source = find_key_source(provider_name, pcfg, store);
+    if (source.kind == KeySource::Kind::Missing && !is_copilot) {
         return Result<std::vector<std::string>>::Err(missing_key_error(provider_name, source), kErrLasting);
     }
 
@@ -1348,7 +1351,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
     } else if (is_copilot) {
         auto tok = resolve_copilot_token(http, store, api_key, pcfg.enterprise_domain,
                                          insecure_skip_verify, should_cancel);
-        if (!tok.ok()) return Result<std::vector<std::string>>::Err(tok.error->message);
+        if (!tok.ok()) return Result<std::vector<std::string>>::Err(std::move(*tok.error));
         std::string base = strip_trailing_slash(pcfg.base_url);
         if (base.empty()) {
             base = copilot_base_url_from_token(tok.value->access_token, tok.value->enterprise_domain);
@@ -1392,9 +1395,21 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
         resp = http.request(req);
         if (!resp.ok()) return Result<std::vector<std::string>>::Err(resp.error->message);
     }
-    if (resp.value->meta.status_code < 200 || resp.value->meta.status_code >= 300) {
+    if (const int status = resp.value->meta.status_code; status < 200 || status >= 300) {
+        RefusedRequest refused;
+        refused.provider = provider_name;
+        refused.api = api;
+        refused.auth = is_copilot   ? ProviderAuthKind::GitHubCopilot
+                       : is_bedrock ? ProviderAuthKind::AwsSigV4
+                                    : ProviderAuthKind::ApiKey;
+        refused.base_url = pcfg.base_url;
+        refused.url = req.url;
+        refused.key = source;
+        refused.has_key = !api_key.empty();
+        const std::string body = hide_keys(resp.value->body, req);
+        const RequestFailure failure = read_http_failure(status, resp.value->meta.headers, body, unix_now_sec());
         return Result<std::vector<std::string>>::Err(
-            "HTTP " + std::to_string(resp.value->meta.status_code) + ": " + trim(resp.value->body));
+            provider_error(refused, failure, status, answer_text(status, resp.value->meta.status_text, body)));
     }
 
     yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);

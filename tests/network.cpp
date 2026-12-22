@@ -943,9 +943,12 @@ TEST(a_copilot_token_is_asked_for_again) {
         {"the connection is lost twice", {hang_up, hang_up, new_token}, 3, ""},
         {"GitHub has an error", {http_answer("502 Bad Gateway", "{}"), new_token}, 2, ""},
         {"no connection lasts", {}, 4, "Copilot token exchange failed: "},
+        {"GitHub's error lasts", std::vector<std::string>(5, http_answer("502 Bad Gateway", "{}")), 4, "GitHub had an error (HTTP 502). Try again later, "},
         {"GitHub doesn't accept the login", {http_answer("401 Unauthorized", R"({"message":"Bad credentials"})")}, 1,
-         "Copilot token exchange HTTP 401: {\"message\":\"Bad credentials\"}\nLog in again with 'proteus auth copilot'"},
-        {"the account has no Copilot", {http_answer("403 Forbidden", "no access")}, 1, "Copilot token exchange HTTP 403: no access"},
+         "GitHub doesn't accept your login for Copilot; log in again with `proteus auth copilot`."},
+        {"the account has no Copilot", {http_answer("403 Forbidden", "no access")}, 1,
+         "Your GitHub account has no access to Copilot (HTTP 403: no access); see https://github.com/settings/copilot, or log in with another "
+         "account: `proteus auth copilot`."},
     };
     const FakeLookup lookup([](const std::string&) { return std::vector<std::string>{"127.0.0.1"}; });
     for (const Case& c : cases) {

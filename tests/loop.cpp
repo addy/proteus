@@ -1788,7 +1788,7 @@ TEST(cut_replies_are_reported) {
                        res.error->message.find("Sign in") != std::string::npos && server.count() == 1,
                    "a login page instead of a reply: " + (res.ok() ? "taken for a reply" : res.error->message));
         res = rig.agent()->run_turn("go", {});
-        CHECK_CASE(!res.ok() && res.error->message.starts_with("HTTP 401"), "HTTP 401 with a cut body");
+        CHECK_CASE(!res.ok() && res.error->details.starts_with("HTTP 401 Unauthorized: bad key"), "HTTP 401 with a cut body");
 
         proteus::McpServerConfig cfg;
         cfg.name = "remote";
