@@ -3412,6 +3412,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         resource.tool_name = "mcp:" + resource_server + ":resource";
         resource.summary = "Read a resource from MCP server " + resource_server;
         resource.details = effective_args;
+        resource.reads_mcp_resource = true;
     }
     if (dry_run_.load()) {
         const bool is_resource = !resource.tool_name.empty();

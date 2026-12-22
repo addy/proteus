@@ -391,6 +391,40 @@ struct TimedCall {
 const std::string kMoreTime = " A longer \"timeout\" in mcp.json gives it more time.";
 const std::string kMayHaveRun = "\nThe server was told to stop, but may have carried out the call.";
 
+// Servers choose the names of their tools. What a question offers to allow from now on is exactly this tool of this server,
+// or the resources of a server.
+TEST(approvals_tell_tools_from_resources) {
+    StdioServer server({"offers x:resource resource"});
+    AgentRig rig("mcp_approvals", "http://127.0.0.1:9");
+    rig.perms.set_mode(proteus::ApprovalMode::Ask);
+    std::string offered;
+    rig.perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
+        offered = proteus::describe_rules(req.remember);
+        return proteus::ApprovalResult{proteus::UserApproval::AllowSession};
+    });
+    proteus::McpManager mcp(&rig.http, &rig.store, &rig.perms);
+    for (const char* name : {"notes", "notes:x"}) {
+        proteus::McpServerConfig cfg = server.mcp.configs().at("notes");
+        cfg.name = name;
+        mcp.add_server_config(cfg);
+    }
+    rig.mcp = &mcp;
+    const auto agent = rig.agent();
+    // The first three have the same name for hooks and rules, "mcp:notes:x:resource".
+    for (const auto& [tool, args, expected] : {std::tuple<const char*, const char*, const char*>{"mcp_read_resource", R"({"server":"notes:x","uri":"a:b"})", "read resources from notes:x"},
+                                               {"mcp__notes__x:resource", R"({"server":"notes:x","uri":"a:b"})", "use x:resource of notes"},
+                                               {"mcp__notes:x__resource", "{}", "use resource of notes:x"},
+                                               {"mcp__notes__resource", "{}", "use resource of notes"},
+                                               {"mcp_read_resource", R"({"server":"notes","uri":"a:b"})", "read resources from notes"}}) {
+        for (const bool again : {false, true}) {
+            offered.clear();
+            const auto res = agent->dispatch_tool_governed(tool, args, "");
+            CHECK_CASE(!res.is_error && offered == (again ? "" : expected), std::string(tool) + " " + args + ": " + offered + ", " + res.output);
+        }
+    }
+    mcp.shutdown();
+}
+
 // The names of servers and tools can have the two underscores that stand between them.
 TEST(calls_find_the_server_by_the_longest_name) {
     StdioServer notes({"offers b__c other _x"}, 60000, "direct"), longer({"offers c other"}, 60000, "direct"), last({"offers x"}, 60000, "direct");
