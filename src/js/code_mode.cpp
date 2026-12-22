@@ -2,6 +2,7 @@
 
 #include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
+#include "js/js_memory.hpp"
 #include "js/script_clock.hpp"
 #include "js/script_engine.hpp"
 #include "js/ts_stripper.hpp"
@@ -78,7 +79,7 @@ struct SandboxState {
     int last_timer_id = 0;
 };
 
-int qjs_interrupt_handler(JSContext* /*ctx*/, void* opaque) {
+int qjs_interrupt_handler(JSContext* ctx, void* opaque) {
     auto* st = static_cast<SandboxState*>(opaque);
     if (!st) return 0;
     if (st->should_cancel && (*st->should_cancel)()) {
@@ -91,7 +92,7 @@ int qjs_interrupt_handler(JSContext* /*ctx*/, void* opaque) {
         st->async_cv.notify_all();
         return 1;
     }
-    return 0;
+    return memory_stops_script(JS_GetRuntime(ctx)) ? 1 : 0;
 }
 
 std::string js_val_to_string(JSContext* ctx, JSValueConst val) {
@@ -231,20 +232,22 @@ const char* const kResultTooLarge = "The result is too large for the memory of a
 
 // An exception if the result doesn't fit into the memory of the script.
 JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) {
-    std::string trimmed = trim(res.output);
-    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
-        JSValue parsed = JS_ParseJSON(ctx, trimmed.c_str(), trimmed.size(), "<tool>");
-        if (!JS_IsException(parsed)) {
-            return parsed;
+    const std::string trimmed = trim(res.output);
+    bool is_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+    JSValue value = JS_UNDEFINED;
+    if (is_json) {
+        value = JS_ParseJSON(ctx, trimmed.c_str(), trimmed.size(), "<tool>");
+        if (JS_IsException(value)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            // Its text could still fit, but the script expects an object.
+            yyjson_doc* doc = yyjson_read(trimmed.c_str(), trimmed.size(), 0);
+            is_json = doc != nullptr;
+            yyjson_doc_free(doc);
         }
-        JS_FreeValue(ctx, JS_GetException(ctx));
-        // Its text could still fit, but the script expects an object.
-        yyjson_doc* doc = yyjson_read(trimmed.c_str(), trimmed.size(), 0);
-        yyjson_doc_free(doc);
-        if (doc) return js_throw_error(ctx, kResultTooLarge);
     }
-    JSValue text = JS_NewStringLen(ctx, res.output.data(), res.output.size());
-    if (!JS_IsException(text)) return text;
+    if (!is_json) value = JS_NewStringLen(ctx, res.output.data(), res.output.size());
+    if (!JS_IsException(value) && !uses_too_much_memory(JS_GetRuntime(ctx))) return value;
+    JS_FreeValue(ctx, value);
     JS_FreeValue(ctx, JS_GetException(ctx));
     return js_throw_error(ctx, kResultTooLarge);
 }
@@ -753,10 +756,9 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                     std::to_string(opts.max_nested_depth) + ")",
                 true, 0, "", false, false};
     }
-    JSRuntime* rt = JS_NewRuntime();
+    JSRuntime* rt = new_js_runtime(opts.memory_limit_bytes);
     if (!rt) return {"Error: failed to create QuickJS runtime", true, 0, "", false, false};
 
-    JS_SetMemoryLimit(rt, opts.memory_limit_bytes);
     JS_SetMaxStackSize(rt, stack_for_script(opts.stack_limit_bytes));
 
     QueryEngine query_engine(store_, session_id, workspace_dir_);
@@ -781,7 +783,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     JS_SetInterruptHandler(rt, qjs_interrupt_handler, &state);
     JS_SetModuleLoaderFunc(rt, nullptr, js_refuse_module, nullptr);
 
-    JSContext* ctx = JS_NewContext(rt);
+    JSContext* ctx = new_js_context(rt);
     if (!ctx) {
         JS_FreeRuntime(rt);
         return {"Error: failed to create QuickJS context", true, 0, "", false, false};
@@ -919,7 +921,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             state.timed_out.store(true);
             return true;
         }
-        return state.cancelled.load() || state.timed_out.load();
+        return state.cancelled.load() || state.timed_out.load() || memory_stops_script(rt);
     };
     // If the script was stopped, that is the reason why it failed.
     auto fail = [&](const std::string& error) {
@@ -927,7 +929,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         out.is_error = true;
         out.cancelled = state.cancelled.load();
         out.timed_out = state.timed_out.load();
-        out.output = (state.logs.empty() ? "" : state.logs + "\n") + "Error: " + (stopped.empty() ? error : stopped);
+        out.output = (state.logs.empty() ? "" : state.logs + "\n") + "Error: " +
+                     (stopped.empty() ? explain_memory_error(rt, error) : stopped);
     };
     if (JS_IsException(promise)) {
         fail(js_exception_to_string(ctx));
@@ -1063,10 +1066,17 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                         JS_FreeValue(ctx, j);
                     }
                 }
+                JS_FreeValue(ctx, JS_GetException(ctx));
                 std::string res_str = JS_IsUndefined(val) ? "" : js_val_to_string(ctx, val);
                 JS_FreeValue(ctx, val);
+                JSValue problem = JS_GetException(ctx);
+                const bool stopped = JS_IsUncatchableError(problem);  // there is no time or memory left for the text
+                const std::string why = stopped ? js_val_to_string(ctx, problem) : "";
+                JS_FreeValue(ctx, problem);
                 if (stringify_failed) {
                     fail("verify script returned non-JSON-serializable value: " + stringify_err);
+                } else if (stopped) {
+                    fail(why);
                 } else if (!state.logs.empty() && !res_str.empty()) {
                     out.output = state.logs + "\nResult:\n" + res_str;
                 } else if (!res_str.empty()) {

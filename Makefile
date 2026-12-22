@@ -172,6 +172,7 @@ LIB_SRCS    := \
 	src/mcp/mcp_content.cpp \
 	src/mcp/mcp_client.cpp \
 	src/mcp/mcp_server.cpp \
+	src/js/js_memory.cpp \
 	src/js/ts_stripper.cpp \
 	src/js/script_engine.cpp \
 	src/js/web_api.cpp \

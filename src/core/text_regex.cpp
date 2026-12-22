@@ -2,6 +2,7 @@
 
 #include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
+#include "js/js_memory.hpp"
 #include "libregexp.h"
 #include "quickjs.h"
 
@@ -197,7 +198,8 @@ Status TextRegex::compile(std::string_view pattern, bool ignore_case) {
     std::string rewritten;
     if (Status st = text_regex_detail::rewrite(pattern, rewritten); !st.ok()) return st;
 
-    rt_ = JS_NewRuntime();
+    constexpr size_t kMaxMemory = 256 * 1024 * 1024;
+    rt_ = new_js_runtime(kMaxMemory);
     ctx_ = rt_ ? JS_NewContextRaw(rt_) : nullptr;
     if (!ctx_) return Status::Err("out of memory");
     JS_SetMaxStackSize(rt_, stack_for_script(JS_DEFAULT_STACK_SIZE));  // for groups within groups
@@ -208,7 +210,7 @@ Status TextRegex::compile(std::string_view pattern, bool ignore_case) {
     if (!code_) return Status::Err(problem);
     state_.resize(static_cast<size_t>(lre_get_alloc_count(code_)));
     if (!ignore_case) required_ = text_regex_detail::required_text(rewritten);
-    JS_SetMemoryLimit(rt_, 256 * 1024 * 1024);
+    JS_SetMemoryLimit(rt_, kMaxMemory);  // enough here, because no script runs, and lre_exec() copes with every refusal
     JS_SetInterruptHandler(rt_, poll, this);
     return Status::Ok();
 }

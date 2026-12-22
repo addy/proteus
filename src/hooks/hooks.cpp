@@ -6,6 +6,7 @@
 #include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
 
+#include "js/js_memory.hpp"
 #include "js/script_clock.hpp"
 #include "js/script_engine.hpp"
 #include "llm/provider_auth.hpp"
@@ -137,11 +138,12 @@ std::string js_exc_str(JSContext* ctx) {
     JSValue exc = JS_GetException(ctx);
     std::string msg = js_to_str(ctx, exc);
     JS_FreeValue(ctx, exc);
-    return msg;
+    return explain_memory_error(JS_GetRuntime(ctx), msg);
 }
 
-int plugin_interrupt_cb(JSContext* /*ctx*/, void* opaque) {
-    return static_cast<const HookEngine::Impl*>(opaque)->has_to_stop() ? 1 : 0;
+int plugin_interrupt_cb(JSContext* ctx, void* opaque) {
+    if (static_cast<const HookEngine::Impl*>(opaque)->has_to_stop()) return 1;
+    return memory_stops_script(JS_GetRuntime(ctx)) ? 1 : 0;
 }
 
 // Registers something under its name, in place of what had the name before.
@@ -560,7 +562,7 @@ static Result<std::string> pump_and_extract_promise(JSRuntime* rt, JSContext* ct
         JSValue r = JS_PromiseResult(ctx, promise);
         std::string err = js_to_str(ctx, r);
         JS_FreeValue(ctx, r);
-        return Result<std::string>::Err(err);
+        return Result<std::string>::Err(explain_memory_error(rt, err));
     }
     if (st == JS_PROMISE_FULFILLED) {
         JSValue r = JS_PromiseResult(ctx, promise);
@@ -703,13 +705,12 @@ Status HookEngine::ensure_js_runtime_locked() {
     impl_ = new Impl();
     impl_->mcp = mcp_;
     impl_->registered = &registered_;
-    impl_->rt = JS_NewRuntime();
+    impl_->rt = new_js_runtime(64 * 1024 * 1024);
     if (!impl_->rt) return Status::Err("Failed to create plugin QuickJS runtime");
-    JS_SetMemoryLimit(impl_->rt, 64 * 1024 * 1024);
     use_stack_of_this_thread(impl_->rt);
     JS_SetInterruptHandler(impl_->rt, plugin_interrupt_cb, impl_);
 
-    impl_->ctx = JS_NewContext(impl_->rt);
+    impl_->ctx = new_js_context(impl_->rt);
     if (!impl_->ctx) return Status::Err("Failed to create plugin QuickJS context");
     JS_SetContextOpaque(impl_->ctx, impl_);
 

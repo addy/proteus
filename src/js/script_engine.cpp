@@ -1,5 +1,6 @@
 #include "js/script_engine.hpp"
 
+#include "js/js_memory.hpp"
 #include "js/ts_stripper.hpp"
 
 namespace proteus {
@@ -10,6 +11,7 @@ JSValue eval_script(JSContext* ctx,
                     const char* file_name,
                     bool only_compile) {
     const auto compile = [&](const StrippedScript& script) {
+        const CompilerMemory memory(ctx);
         const std::string code = frame.before + script.js + frame.after;
         return JS_Eval(ctx, code.c_str(), code.size(), file_name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
     };
