@@ -369,7 +369,8 @@ private:
             while (more() && w_[i_] != ";" && !(w_[i_] == "+" && w_[i_ - 1] == "{}")) run.push_back(next());
             const bool at_once = next() == "+";  // then the program's answer isn't a test
             run = without_wrappers(std::move(run));
-            if (run.empty() || program_name(run[0]) != "rm") return at_once ? Passes::All : Passes::Named;
+            // Nobody knows how many files another program says yes to.
+            if (run.empty() || program_name(run[0]) != "rm") return at_once ? Passes::All : Passes::Rest;
             deleted_ = std::max(deleted_.value_or(reach), reach);
             return Passes::All;
         }

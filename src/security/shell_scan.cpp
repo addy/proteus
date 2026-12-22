@@ -231,11 +231,15 @@ struct Scanner {
         return in.run(s, i, true);
     }
 
-    // What a substitution leaves in its word: the current folder for $(pwd), like $PWD, and otherwise a
-    // mark for text that isn't known.
-    static const char* result_of(std::string_view command) {
+    // What a substitution leaves in its word: the folder that it prints, if that is clear, and otherwise
+    // a mark for text that isn't known.
+    std::string result_of(std::string_view command) const {
         if (command.ends_with(')')) command.remove_suffix(1);
-        return in_list("pwd get-location gl", to_lower(trim(command))) ? "." : "$()";
+        const std::string text = to_lower(trim(command));
+        if (in_list("pwd get-location gl", text)) return ".";
+        // The workspace or a folder above it.
+        if (text == "git rev-parse --show-toplevel" && !ctx.workspace_dir.empty()) return ctx.workspace_dir;
+        return "$()";
     }
 
     void open(char by, ScannedGroup group) {
@@ -800,13 +804,29 @@ struct Scanner {
         };
         if (prog == "eval" || prog == "iex" || prog == "invoke-expression") {
             nested(joined(w, 1), ctx, false);
-        } else if (in_list("bash sh zsh dash ksh gash fish nu", prog)) {
-            for (size_t i = 1; i + 1 < w.size(); ++i) {
-                if (w[i].size() > 1 && w[i][0] == '-' && w[i][1] != '-' && w[i].back() == 'c') {
-                    start(prog == "fish" || prog == "nu" ? prog.c_str() : "bash", w[i + 1]);
-                    break;
-                }
+        } else if (prog == "fish" || prog == "nu") {
+            for (size_t i = 1; i < w.size(); ++i) {
+                const size_t eq = w[i].find('=');
+                const std::string option = w[i].substr(0, eq);
+                const bool letters = option.size() > 1 && option[0] == '-' && option[1] != '-';
+                if (!(letters && option.back() == 'c') && !in_list("--command --commands", option)) continue;
+                if (eq != kNone) start(prog.c_str(), w[i].substr(eq + 1));
+                else if (i + 1 < w.size()) start(prog.c_str(), w[i + 1]);
+                break;
             }
+        } else if (in_list("bash sh zsh dash ksh gash", prog)) {
+            // With -c, the first word that isn't an option is the text to run. Otherwise it is a file.
+            bool has_text = false;
+            size_t i = 1;
+            for (; i < w.size() && w[i].size() > 1 && (w[i][0] == '-' || w[i][0] == '+'); ++i) {
+                if (w[i][1] == '-') {
+                    if (in_list("--rcfile --init-file", w[i])) ++i;
+                    continue;
+                }
+                has_text = has_text || (w[i][0] == '-' && w[i].find('c') != kNone);
+                if (w[i].back() == 'o' || w[i].back() == 'O') ++i;  // -eo pipefail
+            }
+            if (has_text && i < w.size()) start("bash", w[i]);
         } else if (prog == "powershell" || prog == "pwsh") {
             size_t i = 1;
             while (i < w.size() && w[i].starts_with('-') && !to_lower(w[i]).starts_with("-c")) {
@@ -923,9 +943,10 @@ std::vector<std::string> without_wrappers(std::vector<std::string> words) {
             ++i;  // NAME=value
             continue;
         }
+        const std::string prog = shscan::program_of({w});  // /usr/bin/env is env
         if (shscan::in_list("then do else elif if while until and or not begin ! { command builtin exec nohup setsid "
                             "winpty caffeinate call busybox time",
-                            w)) {
+                            prog)) {
             ++i;
             continue;
         }
@@ -937,7 +958,7 @@ std::vector<std::string> without_wrappers(std::vector<std::string> words) {
         };
         const char* with_value = nullptr;
         for (const auto& [name, options] : kWrappers) {
-            if (w == name) with_value = options;
+            if (prog == name) with_value = options;
         }
         if (with_value == nullptr) break;
         for (++i; i < words.size(); ++i) {
@@ -946,7 +967,7 @@ std::vector<std::string> without_wrappers(std::vector<std::string> words) {
                 if (shscan::in_list(with_value, o)) ++i;
                 continue;
             }
-            if (w == "timeout" && !o.empty() && std::isdigit(static_cast<unsigned char>(o[0]))) continue;
+            if (prog == "timeout" && !o.empty() && std::isdigit(static_cast<unsigned char>(o[0]))) continue;
             break;
         }
         if (i > words.size()) i = words.size();
