@@ -1,6 +1,7 @@
 #include "core/file_write.hpp"
 
 #include "core/process_util.hpp"
+#include "security/path_policy.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -61,7 +62,8 @@ int follow_links(std::string& path, bool& followed) {
             return 0;
         }
         std::string next(target, static_cast<size_t>(n));
-        path = next.front() == '/' ? next : folder_of(path) + next;
+        // Windows would take ".." in `next` out of the path before it looks where the folder leads.
+        path = next.front() == '/' ? next : join_path(real_path(folder_of(path)).path, next);
     }
     return ELOOP;
 }
