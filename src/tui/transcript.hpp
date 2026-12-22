@@ -2,11 +2,13 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "llm/provider.hpp"
 #include "tui/markdown.hpp"
 #include "tui/terminal.hpp"
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace proteus::tui {
@@ -62,6 +64,13 @@ std::vector<RowPart> tool_row_parts(const TranscriptItem& item, int width, const
 
 // Leaves only what the transcript shows, with a line that says how many are missing. Returns where that line is, or -1.
 int cut_row_part(RowPart& part, const Theme& theme);
+
+// Adds a text to a reply in which something else came before it, such as a tool call: after an empty line. False if the
+// text has only line ends, so that the next one still has to stand apart.
+bool add_paragraph(std::string& reply, std::string_view text);
+
+// What a saved reply says, with such empty lines.
+std::string reply_text(const Message& reply);
 
 // What /copy takes: the last answer, or with a number one of its code blocks.
 struct CopiedText {

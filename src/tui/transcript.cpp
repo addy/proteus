@@ -162,6 +162,32 @@ int cut_row_part(RowPart& part, const Theme& theme) {
     return static_cast<int>(at);
 }
 
+bool add_paragraph(std::string& reply, std::string_view text) {
+    const size_t start = text.find_first_not_of("\r\n");
+    if (start == std::string_view::npos) return false;
+    reply.resize(reply.find_last_not_of("\r\n") + 1);
+    if (!reply.empty()) reply += "\n\n";
+    reply += text.substr(start);
+    return true;
+}
+
+std::string reply_text(const Message& reply) {
+    std::string text;
+    std::string_view rest = reply.text;
+    bool apart = false;
+    for (const ReplyPart& part : reply.parts) {
+        if (part.kind != ReplyPart::Kind::Text) {
+            apart = true;
+            continue;
+        }
+        const std::string_view words = rest.substr(0, part.size);
+        rest.remove_prefix(words.size());
+        if (!apart) text += words;
+        else if (add_paragraph(text, words)) apart = false;
+    }
+    return text.append(rest);
+}
+
 Result<CopiedText> text_to_copy(const std::vector<TranscriptItem>& items, std::string_view code_block) {
     using R = Result<CopiedText>;
     const auto answer = std::find_if(items.rbegin(), items.rend(), [](const TranscriptItem& item) {
