@@ -8,6 +8,7 @@
 #include "core/process_util.hpp"
 #include "core/version.hpp"
 #include "llm/provider.hpp"
+#include "llm/provider_auth.hpp"
 #include "llm/retry.hpp"
 #include "mcp/mcp_client.hpp"
 #include "mcp/mcp_server.hpp"
@@ -466,6 +467,37 @@ TEST(a_wait_can_be_cancelled) {
         CHECK_CASE(agent->messages().size() == 8 && agent->messages()[0].text == "words",
                    "the conversation after it: " + std::to_string(agent->messages().size()) + " messages");
     }
+}
+
+// Copilot's token is only valid for minutes, so it can run out during a wait.
+TEST(every_try_has_a_valid_copilot_token) {
+    ScriptedServer server({http_answer("529 Overloaded", kOverloaded), chat_text("ok")});
+    AgentRig rig("proteus_wait_copilot", server.url());
+    const auto new_token = [&rig](const std::string& name) {
+        const int64_t until = std::time(nullptr) + 1200;
+        const std::string token = R"({"access_token":"tid=)" + name + R"(;proxy-ep=x","expires_at":)" + std::to_string(until) + "}";
+        EXPECT_TRUE(rig.store.save_oauth_token(proteus::kCopilotOAuthStoreKey, token, until).ok());
+        proteus::clear_provider_auth_caches();  // it holds the token that has run out
+    };
+    new_token("first");
+
+    proteus::CompletionRequest request;
+    request.provider = ApiKind::OpenAIChat;
+    request.auth_kind = proteus::ProviderAuthKind::GitHubCopilot;
+    request.store = &rig.store;
+    request.base_url = server.url();
+    request.model = "mock";
+    request.retry = short_pauses();
+    request.on_pause = [&](const proteus::RetryPause& pause) {
+        if (pause.ms > 0) new_token("second");
+    };
+    const auto status = proteus::stream_completion(proteus::HttpClient(), request, {});
+    const auto has_token = [&server](size_t i, const std::string& name) {
+        return server.head(i).find("Bearer tid=" + name + ";") != std::string::npos;
+    };
+    CHECK_CASE(status.ok() && server.count() == 2, status.ok() ? std::to_string(server.count()) + " requests" : status.error->message);
+    CHECK_CASE(has_token(0, "first") && has_token(1, "second"), server.head(0) + "\n" + server.head(1));
+    proteus::clear_provider_auth_caches();
 }
 
 TEST(waits_are_shown) {
