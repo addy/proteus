@@ -106,7 +106,6 @@ struct ProgramStart {
     int in = -1;                    // descriptors for the program's input and outputs.
     int out = -1;                   // -1 stands for the null device
     int err = -1;
-    std::string output_file;        // instead of `out` and `err`: a file that gets both
     bool own_group = false;         // can be stopped together with everything it starts
     bool ends_with_us = false;      // Windows: the group ends when Proteus ends, however that happens
     std::function<void()> before_exec;  // POSIX: called in the new process, for the sandbox
@@ -117,5 +116,18 @@ Result<StartedProgram> start_program(const ProgramStart& start);
 
 // A pipe whose ends other programs don't inherit, unless start_program() is given them.
 bool open_pipe(int fds[2]);
+
+struct ProgramEnd {
+    int exit_code = -1;
+    bool timed_out = false;
+    bool cancelled = false;
+};
+
+// Starts a program, passes on what it prints, and waits until it has ended. When its time is up, or
+// `cancelled` returns true, it's stopped with everything it started, at first as Ctrl+C does it.
+// Whatever it leaves running can go on, but its output isn't passed on any more.
+Result<ProgramEnd> run_program(ProgramStart start, int64_t timeout_ms,
+                               const std::function<void(std::string_view)>& printed,
+                               const std::function<bool()>& cancelled = {});
 
 }  // namespace proteus

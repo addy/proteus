@@ -94,7 +94,7 @@ def main() -> int:
             f"-Wl,-T,{lds}",
             "-Wl,-z,common-page-size=4096", "-Wl,-z,max-page-size=16384",
             # exit codes and starting programs on Windows: src/core/win_process.cpp
-            "-Wl,--wrap=TerminateThisProcess", "-Wl,--wrap=ntspawn",
+            "-Wl,--wrap=TerminateThisProcess", "-Wl,--wrap=ntspawn", "-Wl,--wrap=CreateNamedPipe",
             *WRAP_CLOSE,
             *args.inputs,
             "-lcxx", "-lcosmo",

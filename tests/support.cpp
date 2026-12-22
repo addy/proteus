@@ -6,6 +6,7 @@
 #include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "tools/feedback.hpp"
+#include "tools/tools.hpp"
 #include "tui/terminal.hpp"
 
 #include "yyjson.h"
@@ -225,6 +226,26 @@ int run_mock_slow_hook(std::string_view mode) {
     return 0;
 }
 
+// Prints long_log() in pieces, as Python and many others do, with colors in its last line.
+int print_log(int lines) {
+    std::string text = long_log(lines);
+    text.replace(text.rfind("error"), 5, "\x1b[31merror\x1b[0m");
+    for (size_t at = 0, n = 0; at < text.size(); at += n) {
+        n = std::min<size_t>(text.size() - at, 8192);
+        if (write(STDOUT_FILENO, text.data() + at, n) != static_cast<ssize_t>(n)) return 1;
+    }
+    return 0;
+}
+
+// Runs a command with the shell tool, prints the result and ends.
+int run_shell_command(const char* shell, const char* folder, const std::string& args_json) {
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = folder;
+    rt.shell = shell;
+    std::printf("%s\n", proteus::execute_builtin_tool(rt, "shell", args_json).output.c_str());
+    return 0;
+}
+
 // Runs the syntax check for a file in this workspace and prints what it says.
 int run_syntax_check(const char* workspace, const char* path) {
     proteus::SyntaxChecker checker;
@@ -268,6 +289,16 @@ std::string make_temp_dir(const char* prefix) {
     std::lock_guard<std::mutex> lock(g_temp_dirs_mutex);
     g_temp_dirs.push_back(dir);
     return dir;
+}
+
+std::string long_log(int lines) {
+    std::string out;
+    char line[128];
+    for (int i = 1; i <= lines; ++i) {
+        out.append(line, static_cast<size_t>(std::snprintf(line, sizeof(line), "line %d %050d\n", i, i)));
+    }
+    for (int i = 1; i <= 4; ++i) out += "gcc -c " + std::to_string(i) + ".c " + std::string(200, '-') + "\n";
+    return out + "error: the end\n";
 }
 
 void write_file_str(const std::string& path, const std::string& content) {
@@ -413,6 +444,8 @@ int main(int argc, char** argv) {
     }
     if (argc >= 3 && std::strcmp(argv[1], "--mock-slow-hook") == 0) return run_mock_slow_hook(argv[2]);
     if (argc >= 4 && std::strcmp(argv[1], "--check-syntax") == 0) return run_syntax_check(argv[2], argv[3]);
+    if (argc >= 3 && std::strcmp(argv[1], "--print-log") == 0) return print_log(std::atoi(argv[2]));
+    if (argc >= 5 && std::strcmp(argv[1], "--shell") == 0) return run_shell_command(argv[2], argv[3], argv[4]);
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);
         return 0;

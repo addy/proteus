@@ -13,17 +13,14 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <set>
-#include <signal.h>
 #include <sys/random.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #ifdef __COSMOPOLITAN__
@@ -99,83 +96,18 @@ bool is_sensitive_or_excluded_path(std::string_view abs_path) {
 Result<std::pair<int, std::string>> run_parse_checker_cmd(
     const std::vector<std::string>& argv_s,
     int timeout_ms) {
-    int pipefd[2]{-1, -1};
-    if (!open_pipe(pipefd)) {
-        return Result<std::pair<int, std::string>>::Err("pipe() failed");
-    }
+    using R = Result<std::pair<int, std::string>>;
     ProgramStart start;
     start.argv = argv_s;
     // Without this, the Python install manager for Windows downloads a Python if there is none.
     start.env = build_sanitized_env_storage({{"PYTHON_MANAGER_AUTOMATIC_INSTALL", "false"}});
-    start.out = start.err = pipefd[1];
-    start.own_group = true;
-    auto started = start_program(start);
-    close(pipefd[1]);
-    if (!started.ok()) {
-        close(pipefd[0]);
-        return Result<std::pair<int, std::string>>::Err(started.error->message);
-    }
-    const pid_t pid = started.value->pid();
-
-    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
     std::string out;
-    int64_t deadline = unix_now_ms() + timeout_ms;
-    bool timed_out = false;
-    char buf[4096];
-    while (true) {
-        int64_t rem = deadline - unix_now_ms();
-        if (rem <= 0) {
-            timed_out = true;
-            started.value->kill_all();
-            break;
-        }
-        struct pollfd pfd {};
-        pfd.fd = pipefd[0];
-        pfd.events = POLLIN;
-        int pr = poll(&pfd, 1, static_cast<int>(rem > 150 ? 150 : rem));
-        if (pr > 0) {
-            ssize_t n = read(pipefd[0], buf, sizeof(buf));
-            if (n > 0) {
-                if (out.size() < 8192) out.append(buf, static_cast<size_t>(n));
-            } else if (n == 0) {
-                break;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                break;
-            } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-                break;
-            }
-        } else if (pr == 0 || (pr < 0 && errno != EINTR)) {
-            if (pr < 0) {
-                ssize_t n = read(pipefd[0], buf, sizeof(buf));
-                if (n > 0) {
-                    if (out.size() < 8192) out.append(buf, static_cast<size_t>(n));
-                } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    break;
-                }
-            }
-            int st = 0;
-            if (waitpid(pid, &st, WNOHANG) == pid) {
-                while (true) {
-                    ssize_t n = read(pipefd[0], buf, sizeof(buf));
-                    if (n > 0) {
-                        if (out.size() < 8192) out.append(buf, static_cast<size_t>(n));
-                    } else {
-                        break;
-                    }
-                }
-                close(pipefd[0]);
-                int code = decode_wait_status(st);
-                return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
-            }
-            if (pr < 0) usleep(10000);
-        }
-    }
-    close(pipefd[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
-    if (timed_out) return Result<std::pair<int, std::string>>::Err("timeout");
-    int code = decode_wait_status(st);
-    return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
+    auto end = run_program(std::move(start), timeout_ms, [&](std::string_view text) {
+        out += text.substr(0, 8192 - std::min<size_t>(out.size(), 8192));
+    });
+    if (!end.ok()) return R::Err(end.error->message);
+    if (end.value->timed_out) return R::Err("timeout");
+    return R::Ok({end.value->exit_code, std::move(out)});
 }
 
 // The same for every way to write the path of a file.
@@ -349,11 +281,10 @@ std::string strip_spoofed_tags(std::string_view text, std::string_view tag) {
     return out;
 }
 
-std::string clean_terminal_output(std::string_view raw) {
+std::string terminal_text(std::string_view raw) {
     std::string converted;
     if (has_utf16_bom(raw)) raw = converted = to_valid_utf8(std::string(raw));
 
-    // 1. Strip ANSI/CSI/OSC escape sequences and resolve '\r' progress redraws (keeping '\n').
     enum class St { Text, Esc, Csi, Osc, OscEsc, Charset };
     St st = St::Text;
     std::string cleaned;
@@ -411,8 +342,11 @@ std::string clean_terminal_output(std::string_view raw) {
         }
     }
     if (!cur_line.empty()) cleaned.append(cur_line);
+    return to_valid_utf8(std::move(cleaned));
+}
 
-    // 2. Collapse runs of 3+ identical non-blank lines.
+std::string collapse_repeated_lines(const std::string& cleaned) {
+    // 1. Collapse runs of 3+ identical non-blank lines.
     std::string out;
     out.reserve(cleaned.size());
     size_t pos = 0;
@@ -451,7 +385,7 @@ std::string clean_terminal_output(std::string_view raw) {
         pos = next;
     }
 
-    // 3. Collapse consecutive runs of 3+ verbose compiler/linker invocation echo lines
+    // 2. Collapse consecutive runs of 3+ verbose compiler/linker invocation echo lines
     // (preserving any line containing error/warning/PASS/FAIL diagnostics).
     auto is_verbose_compile_echo = [](std::string_view ln) -> bool {
         if (ln.size() < 160) return false;
@@ -514,7 +448,48 @@ std::string clean_terminal_output(std::string_view raw) {
             out = std::move(compact);
         }
     }
-    return to_valid_utf8(std::move(out));
+    return out;
+}
+
+std::string clean_terminal_output(std::string_view raw) { return collapse_repeated_lines(terminal_text(raw)); }
+
+std::string new_output_folder(const std::string& session_id) {
+    return temp_folder() + "/proteus-spill-" + session_id + "-" + generate_session_tag();
+}
+
+void remove_output_folder(const std::string& folder) {
+    DIR* dir = folder.empty() ? nullptr : opendir(folder.c_str());
+    if (!dir) return;
+    std::vector<std::string> files;
+    while (const dirent* entry = readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name != "." && name != "..") files.push_back(join_path(folder, name));
+    }
+    closedir(dir);
+    for (const std::string& file : files) (void)unlink(file.c_str());
+    (void)rmdir(folder.c_str());
+}
+
+FILE* create_output_file(const std::string& folder, std::string_view label, std::string* path) {
+    if (folder.empty()) return nullptr;
+    (void)ensure_dir_recursive(folder);
+    (void)chmod(folder.c_str(), 0700);
+    *path = join_path(folder, generate_id(label) + ".log");
+    const int fd = open(path->c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    FILE* f = fd < 0 ? nullptr : fdopen(fd, "wb");
+    if (!f && fd >= 0) close(fd);
+    if (!f) path->clear();
+    return f;
+}
+
+std::string save_output(std::string_view text, const std::string& folder, std::string_view label) {
+    std::string path;
+    FILE* f = create_output_file(folder, label, &path);
+    if (!f) return "";
+    const bool written = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (std::fclose(f) == 0 && written) return native_path(path);
+    std::remove(path.c_str());
+    return "";
 }
 
 std::string shape_large_output(std::string_view cleaned,
@@ -522,23 +497,14 @@ std::string shape_large_output(std::string_view cleaned,
                                std::string_view label,
                                size_t max_chars) {
     if (cleaned.size() <= max_chars) return std::string(cleaned);
+    const std::string path = save_output(cleaned, spill_dir, label);
+    return shorten_output(cleaned, max_chars, path.empty() ? "" : "full output saved to " + path);
+}
 
-    // Save full output to private spill file if spill_dir is configured.
-    std::string saved_path;
-    if (!spill_dir.empty()) {
-        (void)ensure_dir_recursive(spill_dir);
-        chmod(spill_dir.c_str(), 0700);
-        std::string fname = generate_id(label.empty() ? "out" : label) + ".log";
-        std::string full = join_path(spill_dir, fname);
-        FILE* f = std::fopen(full.c_str(), "wb");
-        if (f) {
-            (void)std::fwrite(cleaned.data(), 1, cleaned.size(), f);
-            std::fclose(f);
-            chmod(full.c_str(), 0600);
-            saved_path = std::move(full);
-        }
+std::string shorten_output(std::string_view cleaned, size_t max_chars, const std::string& saved) {
+    if (cleaned.size() <= max_chars) {
+        return std::string(cleaned) + (saved.empty() ? "" : "\n[" + saved + "]\n");
     }
-
     size_t head_budget = max_chars * 40 / 100;
     size_t tail_budget = max_chars * 40 / 100;
 
@@ -579,9 +545,7 @@ std::string shape_large_output(std::string_view cleaned,
     if (!out.empty() && out.back() != '\n') out.push_back('\n');
     out += "\n... [omitted " + std::to_string(tail_start - head_end) + " chars of " +
            std::to_string(cleaned.size()) + " total";
-    if (!saved_path.empty()) {
-        out += "; full output saved to " + saved_path;
-    }
+    if (!saved.empty()) out += "; " + saved;
     out += "] ...\n";
     if (!middle_notes.empty()) {
         out += "[Notable lines from omitted section]:\n" + middle_notes;
@@ -772,26 +736,6 @@ std::string find_closest_match_hint(std::string_view file_content,
         if (idx + 1 < to) out.push_back('\n');
     }
     return out;
-}
-
-static std::string spill_text_to_dir(std::string_view text,
-                                     const std::string& spill_dir,
-                                     std::string_view prefix) {
-    if (spill_dir.empty()) return "";
-    (void)ensure_dir_recursive(spill_dir);
-    chmod(spill_dir.c_str(), 0700);
-    std::string fname = generate_id(prefix.empty() ? "pruned" : prefix) + ".log";
-    std::string full = join_path(spill_dir, fname);
-    FILE* f = std::fopen(full.c_str(), "wb");
-    if (!f) return "";
-    size_t w = std::fwrite(text.data(), 1, text.size(), f);
-    std::fclose(f);
-    if (w != text.size()) {
-        std::remove(full.c_str());
-        return "";
-    }
-    chmod(full.c_str(), 0600);
-    return full;
 }
 
 FoldResult fold_aged_tool_results(std::vector<Message>& messages,
@@ -994,7 +938,7 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
         auto& content = messages[c.msg_idx].tool_results[c.item_idx].content;
         // Skip redundant spill for `read` when we already know the source file path on disk.
         if (!spill_dir.empty() && c.read_path.empty()) {
-            std::string saved_path = spill_text_to_dir(content, spill_dir, "pruned");
+            std::string saved_path = save_output(content, spill_dir, "pruned");
             if (!saved_path.empty()) {
                 std::string old_hdr = c.header_base + (c.is_read_fallback ? "; " : "]");
                 std::string new_hdr = c.header_base + "; full output saved to " + saved_path +

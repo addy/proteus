@@ -32,6 +32,16 @@ inline bool process_is_windows_host() {
 #endif
 }
 
+inline bool process_is_linux_host() {
+#ifdef __COSMOPOLITAN__
+    return IsLinux();
+#elif defined(__linux__)
+    return true;
+#else
+    return false;
+#endif
+}
+
 // Decodes a waitpid() status integer into a process exit code across POSIX and Windows.
 //
 // On POSIX, standard WIFEXITED / WIFSIGNALED semantics apply.
@@ -94,6 +104,19 @@ inline std::string to_windows_shell_path(std::string_view p) {
 // A path in the form that other programs and people know: C:/a, where Proteus itself has /C/a.
 inline std::string native_path(const std::string& path) {
     return process_is_windows_host() ? to_windows_shell_path(path) : path;
+}
+
+// The folder for temporary files, with forward slashes.
+inline std::string temp_folder() {
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        const char* value = std::getenv(var);
+        if (!value || !*value) continue;
+        std::string folder = value;
+        for (char& c : folder) c = c == '\\' ? '/' : c;
+        while (folder.size() > 1 && folder.back() == '/') folder.pop_back();
+        return folder;
+    }
+    return "/tmp";
 }
 
 // Resolves the absolute System32 path to taskkill.exe on Windows so PATH hijacking

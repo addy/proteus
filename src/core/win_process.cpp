@@ -23,6 +23,7 @@
 #include <libc/nt/enum/processaccess.h>
 #include <libc/nt/enum/processcreationflags.h>
 #include <libc/nt/files.h>
+#include <libc/nt/ipc.h>
 #include <libc/nt/process.h>
 #include <libc/nt/runtime.h>
 #include <libc/nt/startupinfo.h>
@@ -47,6 +48,18 @@ extern "C" [[noreturn]] void __wrap_TerminateThisProcess(uint32_t wait_status) {
 extern "C" int __mkntpath2(const char* path, char16_t* out, int flags);
 extern "C" int __real_ntspawn(NtSpawnArgs* args);
 extern "C" int __wrap_ntspawn(NtSpawnArgs* args);
+
+// Cosmopolitan's pipes hold only 4 KB, and its poll() looks at them every 10 ms. A program that prints
+// a lot would spend most of its time waiting for us.
+extern "C" int64_t __real_CreateNamedPipe(const char16_t* name, uint32_t open_mode, uint32_t pipe_mode,
+                                          uint32_t instances, uint32_t out_size, uint32_t in_size,
+                                          uint32_t timeout, const NtSecurityAttributes* security);
+extern "C" int64_t __wrap_CreateNamedPipe(const char16_t* name, uint32_t open_mode, uint32_t pipe_mode,
+                                          uint32_t instances, uint32_t, uint32_t, uint32_t timeout,
+                                          const NtSecurityAttributes* security) {
+    constexpr uint32_t kSize = 1 << 20;
+    return __real_CreateNamedPipe(name, open_mode, pipe_mode, instances, kSize, kSize, timeout, security);
+}
 
 namespace proteus {
 namespace {
