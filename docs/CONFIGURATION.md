@@ -18,7 +18,7 @@ Assets resolved through the overlay:
 - `themes/default.json`
 - `skills/<name>/SKILL.md` (merged by skill `name`; companion files stay accessible)
 - `hooks/*.js`, `hooks/*.ts`, and `hooks.json`
-- `certs/cacert.pem` (overridable via `SSL_CERT_FILE` or `--ca-bundle`)
+- `certs/cacert.pem` (overridable via `SSL_CERT_FILE` or `--ca-bundle`, see [Proxies & Certificates](#proxies--certificates))
 
 ## Providers & Authentication
 
@@ -64,6 +64,36 @@ Proteus has a table of the current Claude, GPT and Gemini models, with their lim
 - **Effort:** A level that a model doesn't have becomes the next lower one. `off` becomes the lowest level for models that always think, such as `claude-opus-5-6` and `gpt-6.2-sol`. Only some Gemini models have `minimal`. Without a setting, the model's own default applies.
 
 If a provider doesn't offer a model any more, the error message names the replacement that the provider recommends. `proteus models <provider>` lists the models that your key can use.
+
+## Proxies & Certificates
+
+Proteus uses the HTTP proxy that the environment names, for providers, MCP servers and `web_fetch`:
+
+| Variable | Used for |
+|---|---|
+| `HTTPS_PROXY` | `https://` addresses |
+| `HTTP_PROXY` | `http://` addresses |
+| `ALL_PROXY` | Both, unless the variable above is set |
+| `NO_PROXY` | Servers that Proteus connects to directly |
+
+```sh
+export HTTPS_PROXY=http://proxy.example.com:3128
+export NO_PROXY=.example.com,10.0.0.0/8
+```
+
+In PowerShell, that is `$env:HTTPS_PROXY = "http://proxy.example.com:3128"`. The names also work in lower case, which then comes first. `proteus --info` shows what Proteus uses, and `proteus --probe-https <url>` tries it out.
+
+- **Login:** Write it into the address: `http://user:password@proxy.example.com:3128`, with `%40` for an `@` and `%25` for a `%`. Proteus sends it only to the proxy, and leaves it out of its messages, `--info` and the session database. Commands that the agent runs inherit the variables, though, so the output of a command such as `env` contains it.
+- **`NO_PROXY`:** Names, addresses and networks, separated by commas. `example.com` also stands for the names that end with `.example.com`, `example.com:8080` only for that port, and `*` for every server. Add the servers in your own network, for example a model server on another computer. `localhost` and the other addresses of this computer are never reached through a proxy.
+- **Not supported:** SOCKS proxies, proxies with an `https://` address, and logins other than Basic, such as NTLM and Kerberos. If a request needs one of these, it ends with an error that says so. With `ALL_PROXY=socks5://...`, set `HTTPS_PROXY` as well, or `NO_PROXY=*`. Proteus doesn't read the proxy settings of Windows or macOS.
+
+Some proxies, mostly in companies, replace the certificates of the servers with their own. Proteus then ends with "certificate verification failed". Save the certificate of the proxy in the PEM format, and name that file:
+
+```sh
+export SSL_CERT_FILE=/home/me/company.pem
+```
+
+This file takes the place of the built-in list, so it needs every certificate that counts. If the proxy leaves some servers alone, append its certificate to a copy of [the usual list](https://curl.se/ca/cacert.pem) and name that. `--ca-bundle <path>` does the same for one run. `proteus --info` shows the list in use: if the file can't be read, that is still the built-in one.
 
 ## `config.json` Reference
 

@@ -14,6 +14,7 @@
 #include "mcp/mcp_client.hpp"
 #include "mcp/mcp_server.hpp"
 #include "net/http_client.hpp"
+#include "net/proxy.hpp"
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
 #include "security/permissions.hpp"
@@ -473,6 +474,12 @@ int cmd_info(const proteus::OverlayFS& overlay,
     } else {
         std::fprintf(stdout, "  CA Bundle:    MISSING (%s)\n", ca.error->message.c_str());
     }
+
+    std::string proxies;
+    for (const auto& line : proteus::ProxySettings::from_environment().describe()) {
+        proxies += (proxies.empty() ? "" : "\n                ") + line;
+    }
+    std::fprintf(stdout, "  Proxy:        %s\n", proxies.empty() ? "(none)" : proxies.c_str());
 
     auto sys = overlay.read_overlay_file("prompts/system.md");
     if (sys.ok()) {

@@ -8,7 +8,7 @@
 | `proteus --tui [opts]` | Explicitly launch the interactive TUI |
 | `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn (reads stdin when prompt is `-`) |
 | `proteus --chat [opts]` | Lightweight line-mode REPL |
-| `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, `AGENTS.md`, skills, hooks, MCPs, and providers |
+| `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, and providers |
 | `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
 | `proteus --show-skill <name>` | Print a skill's metadata and full markdown body |
 | `proteus --sessions` | List saved SQLite sessions |
@@ -85,7 +85,7 @@
 | `--no-tools` / `--no-mcp` | Disable all tools or skip MCP connections. A resumed session keeps its list of tools, but none of them runs |
 | `--no-feedback` | Disable post-edit syntax checks, read ledger & folding (overwrite guard stays on) |
 | `--no-instructions` | Disable `AGENTS.md` / `CLAUDE.md` discovery |
-| `--ca-bundle <path>` | Override CA bundle (default: `/zip/certs/cacert.pem`) |
+| `--ca-bundle <path>` | Override CA bundle (default: `/zip/certs/cacert.pem`). See [Proxies & Certificates](CONFIGURATION.md#proxies--certificates) |
 | `--insecure` | Skip TLS certificate verification (local dev only) |
 | `--output-format <text\|jsonl>` | Output format for `--print`. In `jsonl`, the `input_tokens` of a `usage` event are the whole prompt, including `cache_read_tokens` and `cache_write_tokens` |
 | `--show-reasoning` | Stream reasoning/thinking deltas to stderr |
