@@ -55,6 +55,9 @@ EditorSignals::EditorSignals() {
 }
 
 EditorSignals::~EditorSignals() {
+    // A Ctrl+C from the last moment can still be waiting for a thread. Ignoring the signal discards it.
+    (void)signal(SIGINT, SIG_IGN);
+    (void)signal(SIGQUIT, SIG_IGN);
     (void)sigaction(SIGINT, &interrupt_, nullptr);
     (void)sigaction(SIGQUIT, &quit_, nullptr);
 }
