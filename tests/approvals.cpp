@@ -211,6 +211,8 @@ TEST(approvals_readonly_commands) {
         {"bash", false, true, "grep -rn process.env.* src"},
         {"bash", false, true, "cat src/*/a.cpp"},
         {"bash", false, true, "ls .github/*/ci.yml"},
+        {"bash", false, true, "cat ~/[.]ssh/config"},  // a set never stands for the dot at the start, except in PowerShell
+        {"powershell", true, false, "Get-Content ~/[.]ssh/config"},
         {"powershell", true, false, "Get-Content ~/*aws/credentials"},
         {"powershell", true, true, "Get-ChildItem src/*/*.ts"},
         {"bash", false, true, "grep '.*' notes.txt"},
