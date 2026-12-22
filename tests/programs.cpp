@@ -917,6 +917,46 @@ TEST(stopping_mcp_servers_ends_calls_that_wait_for_them) {
     close(silent);
 }
 
+TEST(stopping_mcp_servers_ends_requests_that_they_dont_read) {
+    proteus::McpManager mcp(nullptr, nullptr, nullptr);
+    const proteus::McpServerConfig cfg = mock_mcp_server_config();
+    mcp.add_server_config(cfg);
+    EXPECT_TRUE(mcp.connect_server(cfg.name).ok());
+    std::thread busy([&] { (void)mcp.execute_tool(cfg.name, "stops_reading", "{}", "ses"); });
+    usleep(300000);
+    std::string answer;
+    std::thread call([&] {  // more than the pipe holds
+        const std::string text(4 << 20, 'x');
+        answer = mcp.execute_tool(cfg.name, "echo", R"({"msg":")" + text + "\"}", "ses").output;
+    });
+    usleep(300000);
+    const int64_t start = proteus::unix_now_ms();
+    mcp.shutdown();
+    busy.join();
+    call.join();
+    const int64_t took = proteus::unix_now_ms() - start;
+    CHECK_CASE(took < 5000, std::to_string(took) + " ms");
+    CHECK_CASE(answer == "Error: The server was stopped", answer);
+}
+
+TEST(mcp_servers_dont_start_once_they_were_stopped) {
+    proteus::HttpClient http;
+    proteus::McpServerConfig remote;
+    int port = 0;
+    const int silent = create_loopback_listener(port);
+    remote.name = "remote";
+    remote.transport = proteus::McpTransportKind::StreamableHttp;
+    remote.url = "http://127.0.0.1:" + std::to_string(port) + "/mcp";
+    for (const proteus::McpServerConfig& cfg : {mock_mcp_server_config(), remote}) {
+        proteus::McpClient client(cfg, &http, nullptr);
+        client.disconnect();
+        const auto st = client.connect(false, 3000);
+        CHECK_CASE(!st.ok() && st.error->message == "The server was stopped",
+                   cfg.name + ": " + (st.ok() ? "connected" : st.error->message));
+    }
+    close(silent);
+}
+
 // --- MCP servers that fail ---
 
 TEST(the_line_that_says_what_went_wrong_is_found) {

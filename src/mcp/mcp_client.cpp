@@ -513,7 +513,6 @@ Status McpClient::connect_stdio() {
         }
         child_stdin_ = to_child[1];
         child_stdout_ = from_child[0];
-        stopped_.store(false);
         connected_.store(true);
         read_errors_.store(true);
         errors_thread_ = std::thread([this, pipe = std::move(error_pipe)]() mutable { read_errors(std::move(pipe)); });
@@ -1053,6 +1052,10 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     } else {
         connected_.store(true);
     }
+    if (stopped_.load()) {  // before there was anything to stop
+        disconnect();
+        return Status::Err("The server was stopped");
+    }
 
     const std::string init_params =
         R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":"0.5.1"}})";
@@ -1086,18 +1089,27 @@ void McpClient::disconnect() {
     std::lock_guard<std::mutex> dlk(disconnect_mu_);
     stopped_.store(true);
     connected_.store(false);
-    {
-        std::lock_guard<std::mutex> wlk(write_mu_);
-        if (child_stdin_ >= 0) {
-            close(child_stdin_);
-            child_stdin_ = -1;
-        }
-    }
     auto with_child = [this](auto&& what) {
         std::lock_guard<std::mutex> clk(child_mu_);
         what(child_);
         return child_.pid() > 0;
     };
+    {
+        // If a server doesn't read a long request, whoever sends it waits until the server ends.
+        std::unique_lock<std::mutex> wlk(write_mu_, std::try_to_lock);
+        for (int i = 0; i < 10 && !wlk.owns_lock(); ++i) {
+            usleep(15000);
+            (void)wlk.try_lock();
+        }
+        if (!wlk.owns_lock()) {
+            with_child([](StartedProgram& child) { child.kill_all(); });
+            wlk.lock();
+        }
+        if (child_stdin_ >= 0) {
+            close(child_stdin_);
+            child_stdin_ = -1;
+        }
+    }
     // The whole group, so that what npx has started ends too. Closing its input was the first sign.
     if (with_child([](StartedProgram& child) { child.ask_to_stop(); })) {
         int code = 0;
