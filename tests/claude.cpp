@@ -1553,9 +1553,11 @@ TEST(compacting_in_the_tui) {
 
 TEST(the_user_hears_once_that_a_session_is_not_saved) {
     const std::string notice = "This session could not be saved (disk is full).";
-    const auto script = []() {
+    const auto script = [](bool with_calls = false) {
         std::vector<Reply> replies;
         for (int i = 1; i <= 9; ++i) replies.push_back({think("Hm."), say("Answer " + std::to_string(i))});
+        const auto save = [](const char* id) { return call(id, "write", R"({"path":")" + std::string(id) + R"(.txt","content":"x"})"); };
+        if (with_calls) replies.insert(replies.begin() + 1, Reply{think("Hm."), save("c1"), save("c2")});
         return replies;
     };
     // Lets the database refuse one kind of change until `broken` is dropped.
@@ -1590,13 +1592,15 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
 
     const struct { const char *what, *change; int max_turns; } cases[] = {
         {"new messages: ", "INSERT ON messages", 0},
+        {"calls and their results: ", "INSERT ON messages", 0},
+        {"the result of the second call: ", "UPDATE ON messages", 0},
         {"a note for the last turn: ", "UPDATE ON messages", 1},
         {"the beginning: ", "INSERT ON session_prefix", 0},
         {"what the model was told: ", "UPDATE ON session_prefix", 0},
     };
     for (const auto& c : cases) {
         what = c.what;
-        StrictServer server(ApiKind::Anthropic, script());
+        StrictServer server(ApiKind::Anthropic, script(has(what, "call")));
         AgentRig rig("proteus_unsaved", server.url());
         use_api(rig, ApiKind::Anthropic);
         rig.cfg.max_turns = c.max_turns;
@@ -1627,6 +1631,22 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         ask("One?");
         check_restart(rig, server);
         CHECK_CASE(!has(saved_form(agent->messages()), "Something bad"), what + "it came back");
+    }
+    {
+        // Gemini gets a second request when it has only thought. By then the database works again.
+        what = "saved just before the prompt is declined: ";
+        StrictServer server(ApiKind::Gemini, {{say("Answer 1")}, {think("Hm.")}, {decline()}});
+        AgentRig rig("proteus_unsaved_until_refusal", server.url());
+        use_api(rig, ApiKind::Gemini);
+        agent = rig.agent();
+        refuse(rig, "INSERT ON messages");
+        ask("Hello?");
+        proteus::AgentCallbacks on_thought;
+        on_thought.on_reasoning_delta = [&](std::string_view) { sql(rig, "DROP TRIGGER IF EXISTS broken"); };
+        CHECK_CASE(!agent->run_turn("Something bad", on_thought).ok() && server.log().size() == 3, what + "it wasn't declined");
+        const std::string before = saved_form(agent->messages());
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(saved_form(agent->messages()) == before, what + "after a restart: " + saved_form(agent->messages()) + "\nBefore: " + before);
     }
 
     what = "a summary: ";
