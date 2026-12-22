@@ -1,6 +1,6 @@
 # Proteus Architecture
 
-> **Proteus** (`proteus.com`, v0.7.1) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
+> **Proteus** (`proteus.com`, v0.8.0) is a zero-dependency, fat **Actually Portable Executable** (`x86_64` + `aarch64` across Linux, macOS, Windows, FreeBSD, OpenBSD, and NetBSD) built with **C++20** and Cosmopolitan Libc (`cosmoc++`).
 
 ---
 
@@ -215,34 +215,34 @@ Claude signs its thinking together with everything before it, and refuses a requ
 
 ### Measured Startup & Memory
 
-Medians for `proteus.com` v0.7.1. A range means that two series of runs differed.
+Medians for `proteus.com` v0.8.0. A range means that two series of runs differed.
 
 | | Windows 11 | Linux (WSL2) |
 | :--- | ---: | ---: |
-| `--version` | 9 ms | 1–2 ms |
-| `--info` | 14–19 ms | 3–15 ms |
-| `--print` against a local mock model | 40 ms | 12–24 ms |
-| Memory of an idle `serve-mcp` | 9 MB | 3 MB |
-| Memory of an idle TUI | 9 MB | 3–4 MB |
+| `--version` | 10–11 ms | 1 ms |
+| `--info` | 17–18 ms | 4 ms |
+| `--print` with one tool call, against a local mock model | 72–75 ms | 40 ms |
+| Memory of an idle `serve-mcp` | 10 MB | 3 MB |
+| Memory of an idle TUI | 10 MB | 4 MB |
 | CPU use of an idle TUI | 2% of one core | 0% |
 
 ### Measured Fat-Binary Footprint
 
-`build/proteus.com` v0.7.1: **6.06 MiB / 6.35 MB**. `make release-host` builds a file for one architecture: 3.4 MB for `x86_64`, 3.1 MB for `aarch64`.
+`build/proteus.com` v0.8.0: **6.06 MiB / 6.35 MB**. `make release-host` builds a file for one architecture: 3.4 MB for `x86_64`, 3.1 MB for `aarch64`.
 
-What is in the fat file, measured by symbol size. The parts add up to slightly more than the file:
+What is in the fat file, measured from the linker's map:
 
 | Component | Role | Footprint (Fat `x86_64`+`aarch64`) |
 | :--- | :--- | ---: |
-| **Core C++20 Harness** *(Unity Clang `-Oz` + outliner)* | Loop, TUI, MCP, Providers, Tools, TS Stripper, `BgTracker` | ~1.67 MB |
-| `sqlite3` *(amalgamation + `SQLITE_OMIT_*` + `sqlite_stubs.c`)* | Session, audit, KV, and token persistence | ~1.11 MB |
-| `quickjs-ng` *(`-DNDEBUG -D__STDC_NO_ATOMICS__=1`)* | Code Mode sandbox, JS plugins, and `libregexp` grep | ~1.10 MB |
-| Cosmopolitan `-mtiny` (`libcosmo`) and `libgrapheme` | Portable 6-OS runtime, allocators, `pledge`/`unveil`; Unicode 15 grapheme cluster & width tables | ~0.77 MB |
-| `mbedTLS` *(trimmed TLS 1.2/1.3 client, safe on several threads, `RSA_NO_CRT`, HW AES)* | TLS 1.2/1.3, SHA-256 (PKCE & AWS SigV4), crypto | ~0.32 MB |
-| `yyjson` *(trimmed reader + mutable writer)* | Fast C JSON parser/serializer | ~0.22 MB |
-| `libcxx` | C++ standard library | ~0.18 MB |
-| `/zip/` runtime assets *(level-9 deflate, stripped `cacert.pem`)* | Mozilla CA bundle (~98 KB), PNG marks, skills, prompts, zoneinfo | ~0.15 MB |
+| **Core C++20 Harness** *(Unity Clang `-Oz` + outliner)* | Loop, TUI, MCP, Providers, Tools, TS Stripper, `BgTracker` | ~3.08 MB |
+| `quickjs-ng` *(`-DNDEBUG -D__STDC_NO_ATOMICS__=1`)* | Code Mode sandbox, JS plugins, and `libregexp` grep | ~1.03 MB |
+| `sqlite3` *(amalgamation + `SQLITE_OMIT_*` + `sqlite_stubs.c`)* | Session, audit, KV, and token persistence | ~0.86 MB |
+| Cosmopolitan `-mtiny` (`libcosmo`) and `libgrapheme` | Portable 6-OS runtime, allocators, `pledge`/`unveil`; Unicode 15 grapheme cluster & width tables | ~0.65 MB |
+| `mbedTLS` *(trimmed TLS 1.2/1.3 client, safe on several threads, `RSA_NO_CRT`, HW AES)* | TLS 1.2/1.3, SHA-256 (PKCE & AWS SigV4), crypto | ~0.36 MB |
+| `/zip/` runtime assets *(level-9 deflate, stripped `cacert.pem`)* | Mozilla CA bundle (~98 KB), PNG marks, skills, prompts, zoneinfo | ~0.17 MB |
+| `yyjson` *(trimmed reader + mutable writer)* | Fast C JSON parser/serializer | ~0.11 MB |
 | `miniz` *(trimmed inflate/deflate/ZIP reader)* | APE `pack` + HTTP gzip | ~0.05 MB |
+| `libcxx` | C++ standard library, without the templates compiled into the core | ~0.04 MB |
 | **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **6.06 MiB / 6.35 MB** |
 
 ---
