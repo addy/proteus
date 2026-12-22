@@ -460,25 +460,23 @@ def shell_missing_folder(box):
 
 @check
 def slow_command(box):
-    """A command that takes longer than its limit goes on, and with --print the model can wait for it."""
+    """A command that takes longer than its limit goes on. Where Proteus ends by itself, the model can wait for it."""
     box.write("slow.py", b"import time\nprint('one', flush=True)\ntime.sleep(4)\nprint('two')\n")
+    warning = "Warning: Proteus ends and stops what still runs in the background: "
 
-    class Model(MockModel):
+    class Patient(MockModel):
         def answer(self, messages):
             results = [m["content"] for m in messages if m["role"] == "tool"]
             if not results:
                 return call_tool("shell", command=run_python("slow.py"), timeout=1)
             task = re.search(r"goes on in the background as task (bg_\w+)", results[0])
-            if not task or "Proteus ends with your final answer" not in results[0]:
-                return {"content": f"There is no task, or no word about its end: {results[0]}"}
+            if not task:
+                return {"content": f"There is no task: {results[0]}"}
             if len(results) == 1:
                 return call_tool("bg_wait", id=task[1], timeout=TIMEOUT / 2)
             if len(results) == 2:
                 return call_tool("shell_output", task_id=task[1])
-            return {"content": f"It has printed: {results[2]}"}
-
-    code, output = box.run("--print", "Run slow.py.", "--yolo", *start_mock_model(Model))
-    assert code == 0 and re.search(r"It has printed: one\r?\ntwo", output) and "Warning" not in output, (code, output)
+            return {"content": f"It was told: {results[0]}\nIt has printed: {results[2]}"}
 
     class Hasty(MockModel):
         def answer(self, messages):
@@ -486,9 +484,22 @@ def slow_command(box):
                 return call_tool("shell", command=run_python("slow.py"), timeout=1)
             return {"content": "It is at work."}
 
-    code, output = box.run("--print", "Run slow.py.", "--yolo", *start_mock_model(Hasty))
-    warning = "Warning: Proteus ends and stops what still runs in the background: "
-    assert code == 0 and warning in output, (code, output)
+    once = ("--max-turns-auto", "1", "--yolo", "--prompt", "Run slow.py.")
+    for mode, note in ((("--print", "Run slow.py.", "--yolo"), "Proteus ends with your final answer"),
+                       (("watch", "--every", "250ms", *once), "after the last turn Proteus stops everything")):
+        code, output = box.run(*mode, *start_mock_model(Patient))
+        assert code == 0 and note in output and "Warning" not in output, (mode, code, output)
+        assert re.search(r"It has printed: one\r?\ntwo", output), (mode, output)
+        code, output = box.run(*mode, *start_mock_model(Hasty))
+        assert code == 0 and warning in output, (mode, code, output)
+
+    class Quick(MockModel):
+        def answer(self, messages):
+            return {"content": "It has begun."}
+
+    # The command that watch has started itself is stopped on purpose.
+    code, output = box.run("watch", "--cmd", run_python("slow.py"), "--output", "one", *once, *start_mock_model(Quick))
+    assert code == 0 and "It has begun." in output and "Warning" not in output, (code, output)
 
     class Told(MockModel):
         def answer(self, messages):

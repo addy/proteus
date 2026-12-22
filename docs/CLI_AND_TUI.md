@@ -131,7 +131,7 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--prompt <template>` | required | Prompt template (`{{event}}`, `{{target}}`, `{{summary}}`, `{{match}}`, `{{exit_code}}`, `{{count}}`) |
 | `--only-on-failure` | `false` | For exit watchers, fire only on non-zero exit or failure/timeout |
 | `--cooldown <duration>` | `5s` | Minimum spacing between auto-turns to coalesce bursts (min `250ms`) |
-| `--max-turns-auto <n>` | `5` | Hard cap on auto-turns (clamped `1..50`) |
+| `--max-turns-auto <n>` | `5` | Hard cap on auto-turns (clamped `1..50`). After the last one, Proteus [stops what still runs in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers) |
 | `--max-triggers <n>` | `50` | Max raw watcher triggers for repeating watches |
 | `--output-format <text\|jsonl>` | `text` | Emit JSONL events (`watch_trigger`, `watch_turn_done`, `watch_done`) |
 
