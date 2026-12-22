@@ -1732,8 +1732,8 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
     yyjson_mut_val* out_obj = yyjson_mut_obj(out_doc);
     yyjson_mut_doc_set_root(out_doc, out_obj);
 
-    if (yyjson_doc* sdoc = yyjson_read(req.requested_schema_json.c_str(),
-                                       req.requested_schema_json.size(), 0)) {
+    yyjson_doc* sdoc = yyjson_read(req.requested_schema_json.c_str(), req.requested_schema_json.size(), 0);
+    if (sdoc) {
         yyjson_val* props = yyjson_obj_get(yyjson_doc_get_root(sdoc), "properties");
         if (yyjson_is_obj(props)) {
             size_t idx = 0, max = 0;
@@ -1762,11 +1762,11 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
                 }
             }
         }
-        yyjson_doc_free(sdoc);
     }
 
     std::string cjson = mut_to_json(out_doc);
     yyjson_mut_doc_free(out_doc);
+    yyjson_doc_free(sdoc);  // the names of the fields in the answer are still in it
     if (!line) return McpElicitationResponse{"cancel", "{}"};
     return McpElicitationResponse{"accept", std::move(cjson)};
 }
