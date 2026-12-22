@@ -1,7 +1,7 @@
 #include "llm/retry.hpp"
 
-#include "core/result.hpp"
 #include "core/utf8.hpp"
+#include "net/http_client.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 
@@ -191,6 +191,13 @@ double retry_random() {
 
 }  // namespace
 
+RequestFailure read_connection_failure(const Error& error) {
+    const RetryKind kind = error.code == kErrLasting      ? RetryKind::Lasting
+                           : error.code == kErrNotRunning ? RetryKind::NotRunning
+                                                          : RetryKind::Lost;
+    return {kind, 0, error.message};
+}
+
 RequestFailure read_http_failure(int status, const std::map<std::string, std::string>& headers,
                                  std::string_view body, int64_t now) {
     RequestFailure failure = retry_read(status, headers, body, now);
@@ -229,7 +236,9 @@ RetryPlan::Step RetryPlan::next(const RequestFailure& failure, int64_t now_ms, i
                                               : "The provider is still busy after ") + duration_text(busy_ms) + detail;
         return step;
     }
-    if (!busy && quick_tries_ >= max_retries_) return step;
+    // One more try is enough for a server that is just starting.
+    const int most = failure.kind == RetryKind::NotRunning ? 1 : max_retries_;
+    if (!busy && quick_tries_ >= most) return step;
 
     const int tries = busy ? busy_tries_++ : quick_tries_++;
     const int64_t longest = std::min(limits_.longest_pause_ms, limits_.first_pause_ms << std::min(tries, 20));

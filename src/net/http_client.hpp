@@ -87,6 +87,9 @@ constexpr int kErrConnectionLost = -3;
 // the server isn't valid.
 constexpr int kErrLasting = -8;
 
+// Error code when nobody listens at an address of this computer.
+constexpr int kErrNotRunning = -9;
+
 struct HttpResponse {
     HttpResponseMeta meta;
     std::string body;
