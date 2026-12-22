@@ -1,5 +1,5 @@
 // The file tools: read, write, edit, glob and grep.
-#include "support.hpp"
+#include "mock_model.hpp"
 
 #include "core/bg_tracker.hpp"
 #include "core/file_walk.hpp"
@@ -14,9 +14,11 @@
 #include "tools/tools.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <cstdint>
 #include <dirent.h>
+#include <fcntl.h>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -24,26 +26,12 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace {
-
-std::string json_quote(std::string_view text) {
-    std::string out = "\"";
-    for (char c : text) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default: out.push_back(c);
-        }
-    }
-    return out + "\"";
-}
 
 // A workspace folder with the tools at work in it.
 struct FileWorkspace {
@@ -892,6 +880,162 @@ TEST(output_watchers_understand_the_same_regexes) {
         CHECK_CASE(state() == proteus::BgItemState::Running, "waits for " + pattern);
         tracker.append_output("bg_1", std::string(line) + "\n");
         CHECK_CASE(state() == proteus::BgItemState::Completed, "sees " + pattern);
+    }
+}
+
+// --- Long lines, large files, large results ---
+
+std::string repeated(size_t n, std::string_view text) {
+    std::string out;
+    while (n-- > 0) out += text;
+    return out;
+}
+
+// For messages: the start and the end of a text.
+std::string brief(const std::string& text) {
+    return text.size() < 400 ? text : text.substr(0, 200) + " [...] " + text.substr(text.size() - 200);
+}
+
+TEST(long_lines_are_shortened) {
+    FileWorkspace ws("proteus_long");
+    const std::string half(2'500'000, 'x');
+    ws.put("min.js", "first\n" + half + "needle" + half + "\nlast\n");
+    const std::string shown = ws.run("read", {{"path", "min.js"}}).output;
+    CHECK_CASE(shown == "1: first\n2: " + std::string(2000, 'x') + "… [4998006 more characters]\n3: last\n",
+               "read says how much is missing: " + brief(shown));
+    auto over = ws.run("write", {{"path", "min.js"}, {"content", "short\n"}});
+    CHECK_CASE(over.is_error && has(over.output, "shorten"), "a shortened line counts as unread: " + over.output);
+
+    ws.put("accents.txt", repeated(2000, "é") + "\n" + repeated(2001, "é") + "\r\n");
+    const std::string accents = ws.run("read", {{"path", "accents.txt"}}).output;
+    CHECK_CASE(accents == "1: " + repeated(2000, "é") + "\n2: " + repeated(2000, "é") + "… [1 more character]\n",
+               "read counts characters, not bytes: " + brief(accents));
+
+    auto grep = [&](const std::string& pattern, const std::string& more = "") {
+        return ws.run("grep", {{"pattern", pattern}, {"path", "min.js"}}, more).output;
+    };
+    const std::string side(147, 'x');
+    const std::string length = " [line of 5000006 characters]\n";
+    for (const char* more : {"", "\"regex\":true", "\"ignore_case\":true"}) {
+        const std::string out = grep("needle", more);
+        CHECK_CASE(out == "min.js:2: …" + side + "needle" + side + "…" + length,
+                   std::string("grep shows the part around the match, with ") + more + ": " + brief(out));
+    }
+    CHECK_CASE(grep("first", "\"context\":1") == "min.js:1: first\nmin.js-2- " + std::string(300, 'x') + "…" + length,
+               "a long line next to a match: " + brief(grep("first", "\"context\":1")));
+    CHECK_CASE(grep("x+needle", "\"regex\":true") == "min.js:2: " + std::string(300, 'x') + "…" + length,
+               "a match that is long itself: " + brief(grep("x+needle", "\"regex\":true")));
+    CHECK_CASE(grep("needlex+", "\"regex\":true") == "min.js:2: …needle" + std::string(294, 'x') + "…" + length,
+               "a long match in the middle: " + brief(grep("needlex+", "\"regex\":true")));
+
+    ws.put("min.js", repeated(1000, "é") + "needle\n" + std::string(494, 'x') + "needle\n");
+    CHECK_CASE(grep("needle") == "min.js:1: …" + repeated(294, "é") + "needle [line of 1006 characters]\n" +
+                                     "min.js:2: " + std::string(494, 'x') + "needle\n",
+               "a match at the end, and a line of 500 characters: " + brief(grep("needle")));
+
+    ws.put("min.js", repeated(400, "needle " + std::string(300, 'y') + "\n"));
+    const std::string part = grep("needle", "\"max_results\":500");
+    CHECK_CASE(part.size() < 50'000 && has(part, " matches; there are more)"), "many long matches: " + brief(part));
+}
+
+TEST(large_files_are_read_in_parts) {
+    FileWorkspace ws("proteus_large");
+    std::string log;
+    for (size_t i = 1; i <= 1'000'000; ++i) log += "line " + std::to_string(i) + "\n";
+    ws.put("big.log", log);
+    ws.rt.read_ledger = nullptr;  // shows the same lines twice
+    auto read = [&](size_t offset, size_t limit) {
+        return ws.run("read", {{"path", "big.log"}}, "\"offset\":" + std::to_string(offset) + ",\"limit\":" + std::to_string(limit)).output;
+    };
+    auto grep = [&](const std::string& pattern, const std::string& more = "") {
+        return ws.run("grep", {{"pattern", pattern}, {"path", "big.log"}}, more).output;
+    };
+    CHECK_CASE(read(3, 2) == "3: line 3\n4: line 4\n[Showing lines 3-4; there are more. The file has 11.3 MiB]",
+               "doesn't count the lines: " + brief(read(3, 2)));
+    for (size_t border = 4u << 20; border < log.size(); border += 4u << 20) {
+        const size_t line = 1 + static_cast<size_t>(std::count(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(border), '\n'));
+        std::string lines, matches;
+        for (size_t n = line - 2; n <= line + 2; ++n) {
+            const std::string number = std::to_string(n);
+            const std::string mark = n == line ? ":" : "-";
+            lines += number + ": line " + number + "\n";
+            matches += "big.log" + mark + number + mark + " line " + number + "\n";
+        }
+        CHECK_CASE(read(line - 2, 5).starts_with(lines), "lines around " + std::to_string(line) + ": " + brief(read(line - 2, 5)));
+        const std::string found = grep("line " + std::to_string(line), "\"context\":2");
+        CHECK_CASE(found == matches, "a match in line " + std::to_string(line) + ": " + brief(found));
+    }
+    CHECK_CASE(read(999'999, 10) == "999999: line 999999\n1000000: line 1000000\n", "the last lines: " + brief(read(999'999, 10)));
+    CHECK_CASE(read(1'000'001, 10) == "(EOF: file has 1000000 lines)", "after the end: " + brief(read(1'000'001, 10)));
+    CHECK_CASE(grep("line 0") == "(no matches in 1 file)\n", "no match: " + brief(grep("line 0")));
+    const std::string all = ws.run("grep", {{"pattern", "line 7"}}).output;
+    CHECK_CASE(has(all, "(not searched: 1 file over 4 MiB (big.log). Name a large file as 'path' to search it)"),
+               "a search of the folder leaves it out and says so: " + brief(all));
+
+    ws.put("no-end.log", log + "the end");
+    const std::string no_end = ws.run("read", {{"path", "no-end.log"}}, "\"offset\":1000000").output;
+    CHECK_CASE(no_end == "1000000: line 1000000\n1000001: the end\n", "a last line without a line break: " + brief(no_end));
+    const std::string end_found = ws.run("grep", {{"pattern", "the end"}, {"path", "no-end.log"}}).output;
+    CHECK_CASE(end_found == "no-end.log:1000001: the end\n", "grep finds it: " + brief(end_found));
+
+    ws.rt.search_limits.max_ms = 0;
+    auto late = ws.run("read", {{"path", "big.log"}}, "\"offset\":900000");
+    CHECK_CASE(late.is_error && has(late.output, "out of time"), "read has a time limit: " + brief(late.output));
+    CHECK_CASE(has(grep("line 1000000"), "(out of time after line "), "grep has a time limit: " + brief(grep("line 1000000")));
+
+    ws.put("huge.ts", repeated(500, "export const a = 1;\n"));
+    EXPECT_EQ(truncate(ws.path("huge.ts").c_str(), 65 << 20), 0);
+    auto outline = ws.run("read", {{"path", "huge.ts"}}, "\"outline\":true");
+    CHECK_CASE(outline.is_error && has(outline.output, "64 MiB"), "an outline needs the whole file: " + brief(outline.output));
+    const std::string end = ws.run("read", {{"path", "huge.ts"}}, "\"offset\":500").output;
+    CHECK_CASE(end.starts_with("500: export const a = 1;\n501: ") && has(end, "… [more than ") && !has(end, "502: "),
+               "a line that is too long for one part: " + brief(end));
+}
+
+TEST(only_regular_files_are_read) {
+    FileWorkspace ws("proteus_regular");
+    ws.put("sub/a.txt", "needle\n");
+    auto folder = ws.run("read", {{"path", "sub"}});
+    CHECK_CASE(folder.is_error && has(folder.output, "'sub' is a folder"), "read of a folder: " + folder.output);
+    for (const char* tool : {"read", "edit"}) {
+        auto missing = ws.run(tool, {{"path", "none.txt"}, {"target", "a"}, {"replacement", "b"}});
+        CHECK_CASE(missing.is_error && has(missing.output, "'none.txt' doesn't exist. Paths are relative to " + proteus::native_path(ws.dir) + "."),
+                   std::string(tool) + " of a missing file: " + missing.output);
+    }
+    auto over_folder = ws.run("write", {{"path", "sub"}, {"content", "b"}});
+    CHECK_CASE(over_folder.is_error && has(over_folder.output, "cannot write " + proteus::native_path(ws.path("sub")) + ": it is a folder."),
+               "write over a folder: " + over_folder.output);
+    auto unread = ws.run("write", {{"path", "sub/a.txt"}, {"content", "b"}});
+    CHECK_CASE(unread.is_error && has(unread.output, "'" + proteus::native_path(ws.path("sub/a.txt")) + "' before reading"),
+               "write over a file that wasn't read: " + unread.output);
+    if (skip_on_windows("needs a named pipe in a folder")) return;
+
+    const std::string pipe = ws.path("pipe");
+    EXPECT_EQ(std::system(("mkfifo '" + pipe + "'").c_str()), 0);
+    std::atomic<bool> done{false};
+    std::thread rescue([&] {  // a tool that waits for the pipe gets an end of file after a while
+        for (int i = 0; i < 100 && !done.load(); ++i) usleep(50'000);
+        while (!done.load()) {
+            const int fd = open(pipe.c_str(), O_WRONLY | O_NONBLOCK);
+            if (fd >= 0) close(fd);
+            usleep(10'000);
+        }
+    });
+    auto refused = [&](const char* tool, const proteus::ToolExecutionResult& result) {
+        CHECK_CASE(result.is_error && has(result.output, "not a regular file"), std::string(tool) + " of a named pipe: " + result.output);
+    };
+    refused("read", ws.run("read", {{"path", "pipe"}}));
+    refused("edit", ws.run("edit", {{"path", "pipe"}, {"target", "a"}, {"replacement", "b"}}));
+    refused("write", ws.run("write", {{"path", "pipe"}, {"content", "b"}}));
+    auto named = ws.run("grep", {{"pattern", "needle"}, {"path", "pipe"}});
+    CHECK_CASE(named.is_error && has(named.output, "neither a file nor a folder"), "grep in a named pipe: " + named.output);
+    CHECK_CASE(ws.run("grep", {{"pattern", "needle"}}).output == "sub/a.txt:1: needle\n", "grep in a folder with a named pipe");
+    done.store(true);
+    rescue.join();
+    CHECK_CASE(ws.run("read", {{"path", "/dev/null"}}).is_error, "read of a device");
+    if (access("/proc/self/status", R_OK) == 0) {
+        const std::string status = ws.run("read", {{"path", "/proc/self/status"}}).output;
+        CHECK_CASE(has(status, "Name:") && has(status, "Pid:"), "files whose size isn't known in advance: " + brief(status));
     }
 }
 

@@ -1,6 +1,7 @@
 #include "tools/tools.hpp"
 
 #include "core/bg_tracker.hpp"
+#include "core/file_read.hpp"
 #include "core/file_write.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
@@ -8,6 +9,7 @@
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 #include "core/json_compact.hpp"
+#include "tools/line_search.hpp"
 #include "tools/search.hpp"
 #include "tools/text_format.hpp"
 
@@ -23,10 +25,12 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <initializer_list>
+#include <memory>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -1165,6 +1169,18 @@ static ToolExecutionResult finish_read(std::string shown) {
     return {std::move(shown), false, "", "allow"};
 }
 
+constexpr size_t kReadWholeBytes = 8 * 1024 * 1024;     // of a larger file, `read` loads only a part
+constexpr size_t kReadOutlineBytes = 64 * 1024 * 1024;  // declarations can be anywhere in the file
+constexpr size_t kReadShownBytes = 48 * 1024;
+
+// Why a file can't be read.
+static std::string file_error_text(const ToolRuntime& rt, const std::string& path, const Error& error) {
+    const std::string start = "Error: '" + path + "' ";
+    if (error.code == ENOENT || error.code == ENOTDIR) return start + "doesn't exist. Paths are relative to " + native_path(rt.workspace_dir) + ".";
+    if (error.code == EISDIR) return start + "is a folder. `glob` lists the files in it.";
+    return start + "can't be read: " + error.message + ".";
+}
+
 static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args) {
     std::string raw_path = json_get_str_alias(
         args, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
@@ -1188,91 +1204,125 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     if (limit < 1) limit = 1;
     if (limit > 2000) limit = 2000;
 
-    bool from_virtual = false;
-    std::string raw_text;
+    const bool needs_all = outline || !symbol.empty();
+    std::string text;                    // whole lines: all of the file, or a part of a large one
+    std::unique_ptr<LineReader> reader;  // delivers the parts. None for a file that is staged in a dry run
     FileStamp stamp;
-    if (rt.dry_run_overlay) {
-        if (auto vf = rt.dry_run_overlay->get_virtual_file(path); vf.has_value()) {
-            from_virtual = true;
-            raw_text = std::move(*vf);
-        }
-    }
-    if (!from_virtual) {
+    if (auto staged = rt.dry_run_overlay ? rt.dry_run_overlay->get_virtual_file(path) : std::nullopt) {
+        text = std::move(*staged);
+    } else {
         stamp = stat_file_stamp(path);
-        auto content = OverlayFS::read_raw_file(path);
-        if (!content.ok()) return {"Error: " + content.error->message, true, "", "allow"};
-        raw_text = std::move(*content.value);
+        auto opened = LineReader::open(path);
+        if (!opened.ok()) return {file_error_text(rt, raw_path, *opened.error), true, "", "allow"};
+        reader = std::move(*opened.value);
+        const Status st = reader->read(text, needs_all ? kReadOutlineBytes : kReadWholeBytes);
+        if (!st.ok()) return {file_error_text(rt, raw_path, *st.error), true, "", "allow"};
     }
-    if (looks_binary(raw_text)) {
-        return {"Error: file appears to be binary (" + std::to_string(raw_text.size()) +
-                    " bytes)",
-                true, "", "allow"};
+    if (looks_binary(text)) {
+        const size_t size = reader ? std::max(reader->size(), text.size()) : text.size();
+        return {"Error: file appears to be binary (" + std::to_string(size) + " bytes)", true, "", "allow"};
     }
-
-    auto lines = split_lines(raw_text);
+    const bool whole = !reader || reader->at_end();
+    const std::string dry_run_note = reader ? "" : "[dry-run virtual buffer]";
 
     // Outline & symbol modes never count as full reads for the overwrite guard.
-    if (outline) {
-        std::string res_out = extract_file_outline(raw_path, lines);
-        if (from_virtual) res_out += "\n[dry-run virtual buffer]";
-        return finish_read(std::move(res_out));
-    }
-    if (!symbol.empty()) {
-        auto sres = extract_file_symbol(raw_path, lines, symbol);
-        if (!sres.ok()) return {"Error: " + sres.error->message, true, "", "allow"};
-        if (from_virtual) *sres.value += "\n[dry-run virtual buffer]";
-        return finish_read(std::move(*sres.value));
-    }
-
-    size_t start_idx = static_cast<size_t>(offset - 1);
-    if (start_idx >= lines.size()) {
-        if (!from_virtual && lines.empty() && rt.read_ledger && stamp.valid) {
-            rt.read_ledger->record_read(path, stamp, sha256_hex(raw_text), 1, 0, 0, raw_text);
+    if (needs_all) {
+        if (!whole) {
+            return {"Error: '" + raw_path + "' is larger than 64 MiB. Find the place with `grep`, and read it with 'offset' and 'limit'.",
+                    true, "", "allow"};
         }
-        std::string eof_msg = "(EOF: file has " + std::to_string(lines.size()) + " lines)";
-        if (from_virtual) eof_msg += " [dry-run virtual buffer]";
-        return {std::move(eof_msg), false, "", "allow"};
+        const auto lines = split_lines(text);
+        auto found = outline ? Result<std::string>::Ok(extract_file_outline(raw_path, lines))
+                             : extract_file_symbol(raw_path, lines, symbol);
+        if (!found.ok()) return {"Error: " + found.error->message, true, "", "allow"};
+        return finish_read(*found.value + (reader ? "" : "\n" + dry_run_note));
     }
-    size_t end_idx = std::min(lines.size(), start_idx + static_cast<size_t>(limit));
 
-    if (!from_virtual && rt.read_ledger && rt.enable_feedback && stamp.valid &&
-        rt.read_ledger->check_and_mark_repeated_read(path, stamp, start_idx + 1, end_idx)) {
-        std::string note = "Not shown again: lines " + std::to_string(start_idx + 1) + "-" +
-                           std::to_string(end_idx) + " of " + raw_path +
+    // Lines are counted from 1. How many a large file has isn't known.
+    const auto count_lines_in = [](std::string_view part) {
+        const auto breaks = static_cast<size_t>(std::count(part.begin(), part.end(), '\n'));
+        return breaks + (part.empty() || part.ends_with('\n') ? 0 : 1);
+    };
+    const size_t total = whole ? count_lines_in(text) : 0;
+    const std::string sha = reader && whole ? sha256_hex(text) : "";
+    const size_t first = static_cast<size_t>(offset);
+    size_t last = first + static_cast<size_t>(limit) - 1;
+    const auto after_the_end = [&](size_t lines) -> ToolExecutionResult {
+        return {"(EOF: file has " + std::to_string(lines) + " lines)" + (reader ? "" : " " + dry_run_note), false, "", "allow"};
+    };
+    if (whole && first > total) {
+        if (reader && total == 0 && rt.read_ledger && stamp.valid) rt.read_ledger->record_read(path, stamp, sha, 1, 0, 0, text);
+        return after_the_end(total);
+    }
+    if (whole) last = std::min(last, total);
+
+    if (reader && rt.read_ledger && rt.enable_feedback && stamp.valid &&
+        rt.read_ledger->check_and_mark_repeated_read(path, stamp, first, last)) {
+        std::string note = "Not shown again: lines " + std::to_string(first) + "-" +
+                           std::to_string(last) + " of " + raw_path +
                            " are already in context and unchanged (call read once more to force re-display).";
         return {rt.session_tag.empty() ? note : wrap_harness_note(rt.session_tag, "note", note),
                 false, "", "allow"};
     }
 
     std::string out;
-    char lnum[32];
-    size_t shown_end = start_idx;
-    bool truncated = false;
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        std::snprintf(lnum, sizeof(lnum), "%zu: ", i + 1);
-        out += lnum;
-        out += lines[i];
-        out.push_back('\n');
-        shown_end = i + 1;
-        if (out.size() > 49152) {
-            out += "...(truncated at 48 KiB)\n";
-            truncated = true;
-            break;
+    std::vector<std::pair<size_t, size_t>> complete;  // the lines that are shown without a gap
+    size_t number = 0;                                // the last line looked at
+    size_t shown_to = 0;
+    bool more = false;
+    bool full = false;
+    bool line_goes_on = false;  // a line so long that it comes in several parts
+    const int64_t deadline_ms = unix_now_ms() + rt.search_limits.max_ms;
+    while (true) {
+        const bool last_part = !reader || reader->at_end();
+        for (size_t at = 0; at < text.size() && !more;) {
+            const TextLine line = line_at(text, at);
+            at = line.next;
+            if (std::exchange(line_goes_on, !last_part && text[line.next - 1] != '\n')) continue;
+            if (++number < first) continue;
+            bool shortened = false;
+            std::string shown = std::to_string(number) + ": " +
+                                line_start(std::string_view(text).substr(line.start, line.end - line.start), shortened) + "\n";
+            if (line_goes_on) shown.insert(shown.rfind('[') + 1, "more than ");
+            full = number <= last && !out.empty() && out.size() + shown.size() > kReadShownBytes;
+            more = full || number > last;
+            if (more) break;
+            out += shown;
+            shown_to = number;
+            if (shortened) continue;
+            if (complete.empty() || complete.back().second + 1 != number) complete.emplace_back(number, number);
+            complete.back().second = number;
+        }
+        if (more || last_part) break;
+        if (rt.should_cancel && rt.should_cancel()) return {"Error: interrupted", true, "", "allow"};
+        if (number < first && unix_now_ms() > deadline_ms) {
+            return {"Error: out of time after " + std::to_string(number) + " lines. Line " + std::to_string(first) + " comes later in the file.",
+                    true, "", "allow"};
+        }
+        text.clear();
+        if (const Status st = reader->read(text, kReadWholeBytes); !st.ok()) {
+            return {file_error_text(rt, raw_path, *st.error), true, "", "allow"};
         }
     }
-    if (shown_end < lines.size()) {
-        out += "[Showing lines " + std::to_string(start_idx + 1) + "-" +
-               std::to_string(shown_end) + " of " + std::to_string(lines.size()) + "]";
-    }
-    if (from_virtual) {
-        out += (out.empty() || out.back() == '\n') ? "[dry-run virtual buffer]"
-                                                   : "\n[dry-run virtual buffer]";
-    }
+    if (shown_to == 0) return after_the_end(number);
 
-    if (!from_virtual && rt.read_ledger && stamp.valid) {
-        size_t recorded_end = truncated ? shown_end : end_idx;
-        rt.read_ledger->record_read(path, stamp, sha256_hex(raw_text),
-                                    start_idx + 1, recorded_end, lines.size(), raw_text);
+    if (full) out += "...(truncated at 48 KiB)\n";
+    if (more) {
+        out += "[Showing lines " + std::to_string(first) + "-" + std::to_string(shown_to);
+        if (whole) {
+            out += " of " + std::to_string(total) + "]";
+        } else {
+            const size_t tenths = reader->size() * 10 / (1024 * 1024);
+            out += "; there are more. The file has " + std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " MiB]";
+        }
+    }
+    if (!reader) out += (out.ends_with('\n') ? "" : "\n") + dry_run_note;
+
+    if (reader && rt.read_ledger && stamp.valid) {
+        const size_t lines = whole ? total : more ? SIZE_MAX : number;
+        const std::string_view content = whole ? std::string_view(text) : "";
+        if (complete.empty()) complete.emplace_back(1, 0);  // no line is known completely
+        for (const auto& [from, to] : complete) rt.read_ledger->record_read(path, stamp, sha, from, to, lines, content);
     }
     return finish_read(std::move(out));
 }
@@ -1322,7 +1372,7 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
                 }
             }
             orig_stamp = stat_file_stamp(path);
-            if (auto prev = OverlayFS::read_raw_file(path); prev.ok()) {
+            if (auto prev = read_regular_file(path, SIZE_MAX); prev.ok()) {
                 existed_orig = true;
                 old_content = std::move(*prev.value);
             }
@@ -1347,7 +1397,7 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
     }
 
     std::string old_content;
-    if (auto prev = OverlayFS::read_raw_file(path); prev.ok()) {
+    if (auto prev = read_regular_file(path, SIZE_MAX); prev.ok()) {
         old_content = std::move(*prev.value);
     }
     content = keep_text_format(old_content, std::move(content), kept);
@@ -1431,8 +1481,8 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
     }
     if (!edit_from_virtual) {
         if (rt.dry_run_overlay) orig_stamp = stat_file_stamp(path);
-        auto orig_res = OverlayFS::read_raw_file(path);
-        if (!orig_res.ok()) return {"Error: " + orig_res.error->message, true, "", "allow"};
+        auto orig_res = read_regular_file(path, SIZE_MAX);
+        if (!orig_res.ok()) return {file_error_text(rt, raw_path, *orig_res.error), true, "", "allow"};
         orig = std::move(*orig_res.value);
     }
     const EditableText editable(orig);

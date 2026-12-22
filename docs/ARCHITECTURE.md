@@ -68,7 +68,7 @@ proteus/
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
 │   │   ├── text_regex.cpp/hpp  # Regexes for UTF-8 text, on QuickJS's regex engine
-│   │   ├── file_read.cpp/hpp   # Reads a regular file up to a size limit
+│   │   ├── file_read.cpp/hpp   # Reads a regular file, all of it or part by part
 │   │   ├── file_write.cpp/hpp  # Writes a whole file or leaves it as it was; follows symbolic links
 │   │   ├── glob_pattern.cpp/hpp # Patterns for paths in searches and .gitignore: *, **, ?, [a-z], {a,b}
 │   │   ├── git_files.cpp/hpp   # What git ignores (.gitignore) and what it tracks (.git/index)
@@ -88,7 +88,7 @@ proteus/
 │   │   └── provider_auth.cpp/hpp # AWS SigV4 (Bedrock Mantle), Copilot OAuth Device Flow, /models
 │   ├── tools/
 │   │   ├── tools.cpp/hpp       # read, write, edit, web_fetch, piped/bg shell
-│   │   ├── line_search.cpp/hpp # Which lines match, and how grep shows them and the lines around them
+│   │   ├── line_search.cpp/hpp # Which lines match, and how read and grep show lines
 │   │   ├── search.cpp/hpp      # glob and grep
 │   │   ├── text_format.cpp/hpp # Keeps line endings and the byte order mark when a file is changed
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker

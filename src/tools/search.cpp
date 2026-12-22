@@ -1,5 +1,6 @@
 #include "tools/search.hpp"
 
+#include "core/file_read.hpp"
 #include "core/file_walk.hpp"
 #include "core/glob_pattern.hpp"
 #include "core/process_util.hpp"
@@ -13,6 +14,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,7 +26,8 @@ namespace proteus {
 namespace search_detail {
 
 constexpr size_t kMaxListedFiles = 500;
-constexpr int64_t kMaxSearchedBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxSearchedBytes = 4 * 1024 * 1024;  // a larger file is searched only if it is named, part by part
+constexpr size_t kMaxShownBytes = 48 * 1024;
 
 std::string number_of(size_t n, std::string_view one, std::string_view many) {
     return std::to_string(n) + " " + std::string(n == 1 ? one : many);
@@ -116,6 +120,7 @@ public:
     // Visits the file or the files in the folder, also those that exist only in a dry run. The search
     // ends when `visit` returns false.
     void each_file(FileWalkOptions options, const std::function<bool(const std::string& rel)>& visit) {
+        deadline_ms_ = unix_now_ms() + rt_.search_limits.max_ms;
         if (is_file_) {
             (void)visit("");
             return;
@@ -127,7 +132,7 @@ public:
             options.max_depth = 3;
         }
         max_depth_ = options.max_depth;
-        options.deadline_ms = unix_now_ms() + rt_.search_limits.max_ms;
+        options.deadline_ms = deadline_ms_;
         options.should_cancel = rt_.should_cancel;
         if (skip_secrets_) {
             options.skip = [this, relevant = options.relevant](const std::string& rel, bool) {
@@ -151,6 +156,14 @@ public:
         }
     }
 
+    // Whether the search may go on in a file. `line` is the last line that it has looked at.
+    bool may_go_on(size_t line) {
+        line_ = line;
+        if (rt_.should_cancel && rt_.should_cancel()) stopped_ = FileWalkReport::End::Cancelled;
+        else if (unix_now_ms() > deadline_ms_) stopped_ = FileWalkReport::End::OutOfTime;
+        return !stopped_;
+    }
+
     // How many files the search looked at.
     size_t files() const { return is_file_ ? 1 : walk_.files; }
 
@@ -162,14 +175,12 @@ public:
     std::string notes(std::string_view verb, bool found) const {
         using End = FileWalkReport::End;
         std::string out;
-        const std::string rest = " Name a smaller folder as 'path' to search the rest.)\n";
-        if (walk_.end == End::TooManyFiles) {
-            out += "(stopped after " + number_of(walk_.files, "file", "files") + "." + rest;
-        } else if (walk_.end == End::OutOfTime) {
-            out += "(out of time after " + number_of(walk_.files, "file", "files") + "." + rest;
-        } else if (walk_.end == End::Cancelled) {
-            out += "(interrupted after " + number_of(walk_.files, "file", "files") + ")\n";
-        }
+        const End end = stopped_.value_or(walk_.end);
+        const std::string done = is_file_ ? "line " + std::to_string(line_) : number_of(walk_.files, "file", "files");
+        const std::string rest = is_file_ ? ")\n" : ". Name a smaller folder as 'path' to search the rest.)\n";
+        if (end == End::TooManyFiles) out += "(stopped after " + done + rest;
+        if (end == End::OutOfTime) out += "(out of time after " + done + rest;
+        if (end == End::Cancelled) out += "(interrupted after " + done + ")\n";
 
         std::vector<std::string> parts;
         auto add = [&](size_t n, std::string_view one, std::string_view many, const std::vector<std::string>& names = {}) {
@@ -199,7 +210,9 @@ public:
         if (!parts.empty()) {
             out += "(" + std::string(verb) + ": ";
             for (size_t i = 0; i < parts.size(); ++i) out += (i > 0 ? ", " : "") + parts[i];
-            if (!found && folders > 0) out += ". Name an ignored folder as 'path' to search it";
+            std::string which = folders > 0 ? "an ignored folder" : "";
+            if (!too_large.empty()) which += which.empty() ? "a large file" : " or a large file";
+            if (!found && !which.empty()) out += ". Name " + which + " as 'path' to search it";
             out += ")\n";
         }
         if (!secrets_.empty() && !rt_.exclude_sensitive_files) {
@@ -225,7 +238,10 @@ private:
     std::vector<std::string> secrets_;  // files and folders that were passed over
     std::set<std::string> staged_;  // files of a dry run that the walk hasn't seen yet
     int max_depth_ = 0;
+    int64_t deadline_ms_ = 0;
     FileWalkReport walk_;
+    std::optional<FileWalkReport::End> stopped_;  // why the search ended inside a file
+    size_t line_ = 0;
 };
 
 // The 'glob' argument of grep: a pattern for file names or, with a slash, for paths. With a ! in front
@@ -346,26 +362,26 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     search.each_file(options, [&](const std::string& rel) {
         const std::string path = search.path(rel);
         const std::string shown = search.shown(rel);
-        std::string text;
+        std::string text;                    // whole lines: all of the file, or a part of a large one
+        std::unique_ptr<LineReader> reader;  // delivers the parts
         auto staged = rt.dry_run_overlay ? rt.dry_run_overlay->get_virtual_file(path) : std::nullopt;
         if (staged) {
             text = std::move(*staged);
         } else {
-            struct stat st {};
             if (!search.is_file() && has_binary_extension(path)) {
                 ++search.binary;
                 return true;
             }
-            if (stat(path.c_str(), &st) == 0 && st.st_size > kMaxSearchedBytes) {
+            auto opened = LineReader::open(path);
+            if (opened.ok()) reader = std::move(*opened.value);
+            if (reader && !search.is_file() && reader->size() > kMaxSearchedBytes) {
                 search.too_large.push_back(shown);
                 return true;
             }
-            auto raw = OverlayFS::read_raw_file(path);
-            if (!raw.ok()) {
+            if (!reader || !reader->read(text, kMaxSearchedBytes).ok()) {
                 search.unreadable.push_back(shown);
                 return true;
             }
-            text = std::move(*raw.value);
         }
         if (looks_binary(text)) {
             ++search.binary;
@@ -376,24 +392,42 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
         printer.start_file(shown);
         size_t at = 0;
         size_t number = 1;  // of the line that starts there
-        while (const auto match = matcher.find(text, at)) {
-            more = matches == req.max_results;
-            if (more) {
-                printer.finish(text, match->line.start);
-                return false;
+        auto move_to = [&](size_t next) {
+            number += count_lines(std::string_view(text).substr(at, next - at));
+            at = next;
+        };
+        while (true) {
+            while (const auto match = matcher.find(text, at)) {
+                more = matches == req.max_results || printer.out.size() > kMaxShownBytes;
+                if (more) {
+                    printer.finish(text, match->line.start);
+                    return false;
+                }
+                ++matches;
+                if (req.files_only) {
+                    printer.out += shown + "\n";
+                    return true;
+                }
+                move_to(match->line.start);
+                printer.add(text, *match, number);
+                move_to(match->line.next);
             }
-            ++matches;
-            if (req.files_only) {
-                printer.out += shown + "\n";
+            printer.finish(text, text.size());
+            if (!reader || reader->at_end()) return true;
+
+            move_to(text.size());
+            if (!search.may_go_on(number - 1)) return false;
+            // The last lines stay, because they may come right before the next match.
+            size_t keep = text.size();
+            for (size_t i = 0; i < req.context && keep > 0; ++i) keep = keep < 2 ? 0 : text.rfind('\n', keep - 2) + 1;
+            printer.forget(keep);
+            text.erase(0, keep);
+            at = text.size();
+            if (!reader->read(text, kMaxSearchedBytes).ok()) {
+                search.unreadable.push_back(shown);
                 return true;
             }
-            number += count_lines(std::string_view(text).substr(at, match->line.start - at));
-            printer.add(text, *match, number);
-            at = match->line.next;
-            ++number;
         }
-        printer.finish(text, text.size());
-        return true;
     });
 
     std::string out = std::move(printer.out);
