@@ -202,6 +202,12 @@ void Composer::replace(size_t start, std::string_view text) {
     goal_column_ = -1;
 }
 
+void Composer::rewrite(std::string_view text) {
+    if (text.empty()) (void)take_command();
+    cursor_ = shown_.text.size();
+    replace(0, text);
+}
+
 std::vector<ImageAttachment> Composer::take_images() { return std::exchange(shown_.images, {}); }
 
 bool Composer::is_new_line(const InputEvent& ev) const {

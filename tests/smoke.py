@@ -508,6 +508,44 @@ def composer_keys(box):
 
 
 @check
+def prompt_in_an_editor(box):
+    """Ctrl+X opens the prompt in $VISUAL. The keys are for the editor until that ends, Ctrl+C too."""
+    prompts = []
+
+    class Model(MockModel):
+        def answer(self, messages):
+            prompts.append(messages[-1]["content"])
+            return {"content": f"Answer {len(prompts)}."}
+
+    box.write("editor.py", b"""import sys
+with open(sys.argv[1], encoding="utf-8") as file:
+    print("The prompt is:", file.read())
+while True:
+    try:
+        line = input("Your line: ")
+        break
+    except KeyboardInterrupt:
+        print("The editor goes on")
+with open(sys.argv[1], "a", encoding="utf-8") as file:
+    file.write(line + "\\n")
+""")
+    env = box.environment() | {"VISUAL": f'"{sys.executable}" "{box.path("editor.py")}"', "EDITOR": "not-this-one"}
+    with Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, env, timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("a draft\x18")  # Ctrl+X
+        terminal.wait_for("The prompt is: a draft")
+        terminal.wait_for("Your line:")
+        terminal.press("\x03")
+        terminal.wait_for("The editor goes on")
+        terminal.press("and more\r")
+        terminal.wait_until(lambda: "and more" in terminal.text() and "Your line" not in terminal.text(),
+                            "the prompt in the composer")
+        terminal.press(" words\r")
+        terminal.wait_for("Answer 1.")
+        assert prompts == ["a draft\nand more words"], prompts
+
+
+@check
 def message_during_a_turn(box):
     """A message that is sent while the model works reaches it with the next request."""
     box.write("note.txt", b"plum\n")

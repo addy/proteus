@@ -191,6 +191,7 @@ LIB_SRCS    := \
 	src/tui/terminal.cpp \
 	src/tui/markdown.cpp \
 	src/tui/composer.cpp \
+	src/tui/editor.cpp \
 	src/tui/trust_prompt.cpp \
 	src/tui/session_list.cpp \
 	src/tui/tui_app.cpp

@@ -1,0 +1,156 @@
+#include "tui/editor.hpp"
+
+#include "core/file_read.hpp"
+#include "core/file_write.hpp"
+#include "core/process_util.hpp"
+#include "core/utf8.hpp"
+#include "store/store.hpp"
+#include "tools/text_format.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <string_view>
+#include <unistd.h>
+
+namespace proteus::tui {
+namespace {
+
+constexpr size_t kEditorMaxBytes = 16u << 20;
+
+// Ctrl+C is for the editor while that has the terminal, but the system tells every program there. The handler does
+// nothing. With SIG_IGN, the editor would ignore the signal too.
+class EditorSignals {
+public:
+    EditorSignals() {
+        struct sigaction nothing {};
+        nothing.sa_handler = [](int) {};
+        nothing.sa_flags = SA_RESTART;
+        (void)sigaction(SIGINT, &nothing, &interrupt_);
+        (void)sigaction(SIGQUIT, &nothing, &quit_);
+    }
+    ~EditorSignals() {
+        (void)sigaction(SIGINT, &interrupt_, nullptr);
+        (void)sigaction(SIGQUIT, &quit_, nullptr);
+    }
+    EditorSignals(const EditorSignals&) = delete;
+    EditorSignals& operator=(const EditorSignals&) = delete;
+
+private:
+    struct sigaction interrupt_ {}, quit_ {};
+};
+
+// A new file that only the user can read.
+Status editor_write_file(const std::string& path, std::string_view content) {
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return Status::Err(std::strerror(errno));
+    close(fd);
+    return write_whole_file(path, content);
+}
+
+}  // namespace
+
+std::string users_editor() {
+    return choose_editor(original_env_value("VISUAL"), original_env_value("EDITOR"), process_is_windows_host());
+}
+
+std::string choose_editor(const std::string& visual, const std::string& editor, bool windows) {
+    for (const std::string& choice : {trim(visual), trim(editor)}) {
+        if (!choice.empty()) return choice;
+    }
+    return windows ? "notepad" : "";
+}
+
+ProgramStart editor_start(const std::string& command, const std::string& file, const std::string& folder,
+                          const ProgramPlaces& places) {
+    ProgramStart start;
+    start.cwd = folder;
+    if (!places.windows) {
+        // The trap keeps the shell there when Ctrl+C is pressed in the editor. The editor itself still gets the signal.
+        start.argv = {"/bin/sh", "-c", "trap : INT QUIT\n" + command + " \"$@\"", command, file};
+        return start;
+    }
+    std::vector<std::string>& words = start.argv;
+    if (find_program(command, places).ok()) {
+        words = {command};
+    } else {
+        char quote = '\0';
+        bool in_word = false;
+        for (const char c : command) {
+            const bool blank = quote == '\0' && (c == ' ' || c == '\t');
+            if (!blank && !in_word) words.emplace_back();
+            in_word = !blank;
+            if (quote == '\0' ? c == '"' || c == '\'' : c == quote) quote = quote == '\0' ? c : '\0';
+            else if (!blank) words.back() += c;
+        }
+    }
+    // Windows 11 opens the Store's Notepad instead of this one. That happens inside the program that starts it, and an
+    // exception there would end Proteus, although Windows handles it and opens the old Notepad. So cmd.exe starts it.
+    // It can't work in a network folder, but Notepad doesn't need the folder.
+    if (const auto program = words.empty() ? Result<std::string>::Err("") : find_program(words[0], places);
+        program.ok() && to_lower(*program.value).ends_with("\\notepad.exe")) {
+        std::vector<std::string> arguments(words.begin() + 1, words.end());
+        arguments.push_back(file);
+        if (auto line = batch_file_arguments(*program.value, arguments); line.ok()) {
+            start.argv = {places.system + "\\cmd.exe"};
+            start.raw_arguments = std::move(*line.value);
+            start.cwd = places.system;
+            return start;
+        }
+    }
+    words.push_back(file);
+    return start;
+}
+
+Result<std::string> edit_text(const std::string& text, const std::string& command, const std::string& folder) {
+    using R = Result<std::string>;
+    const ProgramPlaces places = system_program_places();
+    // The Notepad of Windows 11 would show and save a .md file as formatted text.
+    const bool notepad = to_lower(command).find("notepad") != std::string::npos;
+    const std::string path = own_path(temp_folder()) + "/proteus_" + generate_id("prompt") + (notepad ? ".txt" : ".md");
+    std::string shown = native_path(path);
+    if (places.windows) std::replace(shown.begin(), shown.end(), '/', '\\');
+
+    const std::string before = text.empty() || text.ends_with('\n') ? text : text + "\n";
+    if (const Status written = editor_write_file(path, before); !written.ok()) {
+        (void)std::remove(path.c_str());
+        return R::Err("Can't write " + shown + " for the editor: " + written.error->message);
+    }
+
+    ProgramStart start = editor_start(command, shown, folder, places);
+    start.in = STDIN_FILENO;
+    start.out = STDOUT_FILENO;
+    start.err = STDERR_FILENO;
+    int exit_code = 0;
+    {
+        const EditorSignals signals;
+        auto editor = start_program(start);
+        if (!editor.ok()) {
+            (void)std::remove(path.c_str());
+            return R::Err("Can't open the editor. " + editor.error->message);
+        }
+        while (!editor.value->has_ended(&exit_code)) usleep(10000);
+    }
+
+    auto content = read_regular_file(path, kEditorMaxBytes);
+    std::string problem;
+    if (exit_code == 127 && !places.windows) problem = "Can't open the editor. " + command + " wasn't found.";
+    else if (exit_code != 0) problem = "The editor ended with exit code " + std::to_string(exit_code) + ".";
+    else if (!content.ok()) problem = "Can't read what the editor has saved: " + content.error->message + ".";
+    if (!problem.empty()) {
+        problem += " The prompt is as it was.";
+        const bool saved = content.ok() ? *content.value != before : content.error->code != ENOENT;
+        if (saved) return R::Err(problem + " The text from the editor is in " + shown);
+    }
+    (void)std::remove(path.c_str());
+    if (!problem.empty()) return R::Err(problem);
+    if (*content.value == before) return R::Ok(text);
+    std::string edited = EditableText(to_valid_utf8(std::move(*content.value))).text();
+    edited.resize(edited.find_last_not_of('\n') + 1);  // npos + 1 is 0
+    return R::Ok(std::move(edited));
+}
+
+}  // namespace proteus::tui

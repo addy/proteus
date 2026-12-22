@@ -332,14 +332,22 @@ public:
     // Drops everything typed so far.
     void discard_input();
 
+    // Gives the terminal to another program, in the modes that Proteus found. Until the program shows something itself,
+    // the screen has only `text`. Nothing may read or draw before take_back(), which drops what was typed meanwhile.
+    void lend(std::string_view text);
+    void take_back();
+
     // Polls stdin + wake pipe + SIGWINCH for up to timeout_ms, appending decoded events to `out`.
     // Returns true if woken by input, resize, or wake().
     bool poll_events(int timeout_ms, std::vector<InputEvent>& out);
 
 private:
+    bool set_own_modes();
+    void restore_modes();
+
     bool active_ = false;
     bool title_pushed_ = false;
-    bool nt_console_active_ = false;
+    bool nt_console_active_ = false;  // Windows: saved_nt_in_mode_ and saved_nt_out_mode_ are what Proteus found
     uint32_t saved_nt_in_mode_ = 0;
     uint32_t saved_nt_out_mode_ = 0;
     uint32_t last_nt_mouse_buttons_ = 0;
