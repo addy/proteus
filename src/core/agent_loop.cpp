@@ -2503,17 +2503,35 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     }
 
     // 5. MCP tools & resources
+    PermissionRequest resource;  // reading a resource is governed like calling a tool
+    std::string resource_server;
+    if (tool_name == "mcp_read_resource") {
+        yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
+        resource_server = d ? j_str(yyjson_doc_get_root(d), "server") : "";
+        resource.target = d ? j_str(yyjson_doc_get_root(d), "uri") : "";
+        if (d) yyjson_doc_free(d);
+        if (resource_server.empty() || resource.target.empty()) {
+            return apply_post_hook(
+                {"Error: mcp_read_resource needs 'server' and 'uri'", true, "", "allow"});
+        }
+        resource.tool_name = "mcp:" + resource_server + ":resource";
+        resource.summary = "Read a resource from MCP server " + resource_server;
+        resource.details = effective_args;
+    }
     if (dry_run_.load()) {
         std::string dsrv, dtool;
-        if (McpManager::parse_qualified_tool_name(tool_name, dsrv, dtool)) {
-            std::string perm_tool_name = "mcp:" + dsrv + ":" + dtool;
+        const bool is_resource = !resource.tool_name.empty();
+        if (is_resource || McpManager::parse_qualified_tool_name(tool_name, dsrv, dtool)) {
+            std::string perm_tool_name = is_resource ? resource.tool_name : "mcp:" + dsrv + ":" + dtool;
             std::string dry_decision = "allow";
             if (permissions_) {
-                PermissionRequest preq;
-                preq.tool_name = perm_tool_name;
-                preq.target = dsrv + "/" + dtool;
-                preq.summary = "Call MCP tool " + dsrv + "." + dtool;
-                preq.details = effective_args;
+                PermissionRequest preq = resource;
+                if (!is_resource) {
+                    preq.tool_name = perm_tool_name;
+                    preq.target = dsrv + "/" + dtool;
+                    preq.summary = "Call MCP tool " + dsrv + "." + dtool;
+                    preq.details = effective_args;
+                }
                 bool is_locked_ask = false;
                 PermissionEffect eff = permissions_->evaluate_with_meta(preq, &is_locked_ask);
                 if (eff == PermissionEffect::Deny) {
@@ -2541,9 +2559,13 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                     dry_decision = "ask";
                 }
             }
-            dry_run_overlay_->record_skipped_command(perm_tool_name, "mutating MCP tool call");
+            dry_run_overlay_->record_skipped_command(
+                perm_tool_name, is_resource ? "MCP resource read" : "mutating MCP tool call");
             ToolExecutionResult res{
-                "[dry-run] Skipped MCP tool call: " + sanitize_terminal_preview(dsrv + "." + dtool),
+                is_resource ? "[dry-run] Skipped MCP resource read: " +
+                                  sanitize_terminal_preview(resource_server + " " + resource.target)
+                            : "[dry-run] Skipped MCP tool call: " +
+                                  sanitize_terminal_preview(dsrv + "." + dtool),
                 false, "", dry_decision};
             if (store_ && store_->is_open() && !session_id_.empty()) {
                 ToolAuditRecord aud;
@@ -2565,17 +2587,33 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
             return apply_post_hook(mcp_->execute_tool(srv, tool, effective_args, session_id_, parent_call_id));
         }
-        if (tool_name == "mcp_read_resource") {
-            yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
-            std::string server = d ? j_str(yyjson_doc_get_root(d), "server") : "";
-            std::string uri = d ? j_str(yyjson_doc_get_root(d), "uri") : "";
-            if (d) yyjson_doc_free(d);
-            auto c = mcp_->get_client_shared(server);
-            if (!c) return apply_post_hook({"Error: MCP server not connected: " + server, true, "", "allow"});
-            auto res = c->read_resource(uri);
-            return apply_post_hook(res.ok()
-                                       ? ToolExecutionResult{std::move(*res.value), false, "", "allow"}
-                                       : ToolExecutionResult{"Error: " + res.error->message, true, "", "allow"});
+        if (!resource.tool_name.empty()) {
+            PermissionDecision dec{true, "allow", ""};
+            if (permissions_) dec = permissions_->check(resource);
+            t0 = unix_now_ms();  // leaves out the time the question was open
+            ToolExecutionResult res{"Permission denied: " + dec.reason, true, "", dec.decision_label};
+            if (dec.allowed) {
+                auto c = mcp_->get_client_shared(resource_server);
+                auto content = c ? c->read_resource(resource.target)
+                                 : Result<std::string>::Err("MCP server not connected: " + resource_server);
+                res = content.ok()
+                          ? ToolExecutionResult{std::move(*content.value), false, "", dec.decision_label}
+                          : ToolExecutionResult{"Error: " + content.error->message, true, "", dec.decision_label};
+            }
+            if (store_ && store_->is_open() && !session_id_.empty()) {
+                ToolAuditRecord aud;
+                aud.session_id = session_id_;
+                aud.parent_call_id = parent_call_id;
+                aud.tool_name = resource.tool_name;
+                aud.args_json = effective_args;
+                aud.decision = dec.decision_label;
+                aud.duration_ms = unix_now_ms() - t0;
+                aud.result_summary = utf8_prefix(res.output, 512);
+                aud.is_error = res.is_error;
+                (void)store_->log_tool_audit(aud);
+            }
+            if (!dec.allowed) return res;
+            return apply_post_hook(std::move(res));
         }
     }
 

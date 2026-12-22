@@ -1,7 +1,10 @@
 // Approvals: what runs without a question, what an answer saves, and what the dialog shows.
 #include "support.hpp"
 
+#include "core/agent_loop.hpp"
 #include "core/replay.hpp"
+#include "mcp/mcp_client.hpp"
+#include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
 #include "security/approval_rules.hpp"
 #include "security/path_policy.hpp"
@@ -1188,6 +1191,97 @@ TEST(approvals_dialog) {
     app.render_frame(narrow, 60, 30);
     EXPECT_TRUE(buffer_contains(narrow, "npm install …"));
     EXPECT_TRUE(buffer_contains(narrow, "docker compose up"));
+}
+
+// Reading an MCP resource is checked, logged and skipped in a dry run, like calling a tool.
+TEST(approvals_mcp_resources) {
+    std::string ws = make_temp_dir("proteus_mcpres");
+    proteus::Store store;
+    EXPECT_TRUE(store.open(":memory:").ok());
+    proteus::HttpClient http;
+    proteus::OverlayFS overlay("/zip", "", "");
+    proteus::PermissionEngine perms(&store);
+    perms.load_defaults(ws);
+    perms.set_mode(proteus::ApprovalMode::Ask);
+    perms.set_non_interactive(true);
+    proteus::ShellTaskManager shells;
+    proteus::McpManager mcp(&http, &store, &perms);
+    proteus::McpServerConfig server = mock_mcp_server_config();
+    server.name = "docs";
+    mcp.add_server_config(server);
+    EXPECT_TRUE(mcp.connect_server("docs", false, 15000).ok());
+    proteus::AgentConfig cfg;
+    cfg.workspace_dir = ws;
+    proteus::AgentLoop agent(cfg, &http, &overlay, &store, &perms, &shells, &mcp);
+    EXPECT_TRUE(agent.init_session("").ok());
+    const std::string args = R"({"server":"docs","uri":"pleroma://status"})";
+    auto last_row = [&]() -> proteus::ToolAuditRecord {
+        auto rows = store.list_tool_audit(agent.session_id());
+        return rows.ok() && !rows.value->empty() ? rows.value->back() : proteus::ToolAuditRecord{};
+    };
+    auto count_rows = [&] { return store.list_tool_audit(agent.session_id()).value->size(); };
+
+    // Without a terminal a question is a refusal, and it leaves a trace.
+    auto refused = agent.dispatch_tool_governed("mcp_read_resource", args);
+    EXPECT_TRUE(refused.is_error);
+    EXPECT_TRUE(refused.output.find("Permission denied") != std::string::npos);
+    EXPECT_TRUE(refused.output.find("healthy") == std::string::npos);
+    EXPECT_EQ(count_rows(), static_cast<size_t>(1));
+    EXPECT_EQ(last_row().tool_name, std::string("mcp:docs:resource"));
+    EXPECT_EQ(last_row().decision, std::string("deny"));
+    EXPECT_EQ(last_row().args_json, args);
+
+    // The question names the server and the address, and "always" covers this server's resources.
+    Answers user;
+    user.attach(perms);
+    user.next = proteus::UserApproval::AllowAlways;
+    auto allowed = agent.dispatch_tool_governed("mcp_read_resource", args);
+    EXPECT_TRUE(!allowed.is_error);
+    EXPECT_EQ(allowed.output, std::string("healthy"));
+    EXPECT_EQ(user.last.target, std::string("pleroma://status"));
+    EXPECT_EQ(proteus::describe_rules(user.last.remember), std::string("read resources from docs"));
+    EXPECT_EQ(count_rows(), static_cast<size_t>(2));
+    EXPECT_EQ(last_row().decision, std::string("allow_always"));
+    user.next = proteus::UserApproval::Deny;
+    EXPECT_TRUE(!agent.dispatch_tool_governed(
+                     "mcp_read_resource", R"({"server":"docs","uri":"pleroma://other"})").is_error);
+    EXPECT_EQ(user.asked, 1);
+    EXPECT_TRUE(agent.dispatch_tool_governed(
+                    "mcp_read_resource", R"({"server":"other","uri":"pleroma://status"})").is_error);
+    EXPECT_EQ(user.asked, 2);
+    // A tool that happens to be called "resource" is something else.
+    EXPECT_TRUE(!perms.check({"mcp:docs:resource", "docs/resource", "", ""}).allowed);
+
+    // A deny rule for the server covers its resources, also from Code Mode.
+    perms.set_yolo(true);
+    perms.add_rule({proteus::PermissionEffect::Deny, "mcp:docs:*", "", "test"});
+    EXPECT_TRUE(agent.dispatch_tool_governed("mcp_read_resource", args).is_error);
+    auto script = agent.dispatch_tool_governed(
+        "code_exec", R"JS({"code":"return await mcp.readResource('docs', 'pleroma://status');"})JS");
+    EXPECT_TRUE(script.output.find("healthy") == std::string::npos);
+
+    // Dry run: nothing is read, and the summary lists it.
+    proteus::PermissionEngine yolo(&store);
+    yolo.load_defaults(ws);
+    yolo.set_yolo(true);
+    proteus::AgentLoop dry(cfg, &http, &overlay, &store, &yolo, &shells, &mcp);
+    EXPECT_TRUE(dry.init_session("").ok());
+    dry.set_dry_run(true);
+    auto skipped = dry.dispatch_tool_governed("mcp_read_resource", args);
+    EXPECT_TRUE(skipped.output.find("[dry-run] Skipped MCP resource read: docs pleroma://status") !=
+                std::string::npos);
+    EXPECT_TRUE(dry.dry_run_overlay().summary().find("mcp:docs:resource") != std::string::npos);
+
+    // Replaying the log judges it by the same rules.
+    proteus::PermissionEngine again(&store);
+    again.load_defaults(ws);
+    again.set_mode(proteus::ApprovalMode::Ask);
+    EXPECT_TRUE(again.load_from_store().ok());
+    auto report = proteus::replay_session_policies(store, agent.session_id(), ws, &again, nullptr);
+    EXPECT_TRUE(report.ok() && !report.value->steps.empty());
+    EXPECT_EQ(report.value->steps[0].tool_name, std::string("mcp:docs:resource"));
+    EXPECT_EQ(report.value->steps[0].replayed_decision, std::string("allow"));
+    mcp.shutdown();
 }
 
 }  // namespace
