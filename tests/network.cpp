@@ -1,4 +1,4 @@
-// Connections: HTTPS from many threads at once, busy providers, and addresses that don't answer.
+// Connections: HTTPS from many threads at once, busy providers, addresses that don't answer, and proxies.
 
 #include "mock_model.hpp"
 #include "support.hpp"
@@ -7,18 +7,23 @@
 #include "core/agent_loop.hpp"
 #include "llm/provider.hpp"
 #include "llm/retry.hpp"
+#include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
+#include "net/proxy.hpp"
 #include "tui/tui_app.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <set>
 #include <string>
@@ -154,12 +159,11 @@ struct Asked {
     size_t requests = 0;
 };
 
-// Sends one prompt to a server that gives these answers.
-Asked ask(ApiKind kind, std::vector<std::string> answers, const proteus::RetryLimits& limits = short_pauses()) {
-    ScriptedServer server(std::move(answers));
+// Sends one prompt.
+Asked ask_at(ApiKind kind, const std::string& base_url, const proteus::RetryLimits& limits = short_pauses()) {
     proteus::CompletionRequest request;
     request.provider = kind;
-    request.base_url = server.url();
+    request.base_url = base_url;
     request.api_key = "x";
     request.model = "mock";
     request.retry = limits;
@@ -168,11 +172,20 @@ Asked ask(ApiKind kind, std::vector<std::string> answers, const proteus::RetryLi
     request.messages.push_back(prompt);
     Asked asked;
     request.on_pause = [&asked](const proteus::RetryPause& pause) { asked.pauses.push_back(pause); };
-    asked.status = proteus::stream_completion(proteus::HttpClient(), request, [&asked](const proteus::StreamEvent& ev) {
+    proteus::HttpClient http;
+    http.set_ca_bundle_pem(read_file_str("/zip/certs/cacert.pem"));
+    asked.status = proteus::stream_completion(http, request, [&asked](const proteus::StreamEvent& ev) {
         if (ev.kind == proteus::StreamEventKind::TextDelta) asked.text += ev.text;
         if (ev.kind == proteus::StreamEventKind::Error) asked.errors.push_back(ev.text);
         return true;
     });
+    return asked;
+}
+
+// The same for a server that gives these answers.
+Asked ask(ApiKind kind, std::vector<std::string> answers, const proteus::RetryLimits& limits = short_pauses()) {
+    ScriptedServer server(std::move(answers));
+    Asked asked = ask_at(kind, server.url(), limits);
     asked.requests = server.count();
     return asked;
 }
@@ -180,6 +193,7 @@ Asked ask(ApiKind kind, std::vector<std::string> answers, const proteus::RetryLi
 struct ProgramRun {
     int code = -1;
     std::string out, err;
+    std::string home;  // its home folder, also with the files that hold `out` and `err`
 };
 
 // Runs the finished program in an empty home folder. It sees only PATH and `env` from the environment.
@@ -190,6 +204,7 @@ ProgramRun run_program(const std::string& env, const std::string& args) {
     const std::string cmd = "env -i PATH=\"$PATH\" HOME='" + home + "' " + env + " sh '" + exe + "' -C '" + home + "/work' --no-mcp " +
                             args + " >'" + home + "/out.txt' 2>'" + home + "/err.txt' </dev/null";
     ProgramRun run;
+    run.home = home;
     const int st = std::system(cmd.c_str());
     if (WIFEXITED(st)) run.code = WEXITSTATUS(st);
     run.out = proteus::OverlayFS::read_raw_file(home + "/out.txt").value.value_or("");
@@ -539,10 +554,37 @@ TEST(waits_are_shown) {
 
 using proteus::HttpRequest;
 
-// Replaces the name lookup for as long as it exists.
+using Variables = std::vector<std::pair<std::string, std::string>>;
+
+// Sets variables for as long as it exists. The others that name proxies are unset for that time.
+class ProxyVariables {
+public:
+    explicit ProxyVariables(const Variables& variables) {
+        for (const char* name : {"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"}) {
+            if (const char* value = std::getenv(name)) before_.emplace_back(name, value);
+            names_.push_back(name);
+        }
+        for (const std::string& name : names_) unsetenv(name.c_str());
+        for (const auto& [name, value] : variables) setenv(name.c_str(), value.c_str(), 1);
+    }
+    ~ProxyVariables() {
+        for (const std::string& name : names_) unsetenv(name.c_str());
+        for (const auto& [name, value] : before_) setenv(name.c_str(), value.c_str(), 1);
+    }
+    ProxyVariables(const ProxyVariables&) = delete;
+    ProxyVariables& operator=(const ProxyVariables&) = delete;
+
+private:
+    std::vector<std::string> names_;
+    Variables before_;
+};
+
+// Replaces the name lookup for as long as it exists. A proxy that the environment of the tests names would look up
+// the names itself, so it is unset for that time.
 struct FakeLookup {
     explicit FakeLookup(proteus::HostLookup lookup) { proteus::set_host_lookup_for_tests(std::move(lookup)); }
     ~FakeLookup() { proteus::set_host_lookup_for_tests(nullptr); }
+    const ProxyVariables no_proxy{Variables{}};
 };
 
 // Makes sure that nobody answers at an address of this computer. While the queue of a listening socket is full,
@@ -585,6 +627,52 @@ public:
 private:
     std::vector<int> sockets_;
     int port_ = 0;
+};
+
+struct sockaddr_in here(int port) {  // on this computer
+    struct sockaddr_in at {};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(static_cast<uint16_t>(port));
+    return at;
+}
+
+// A port of this computer where nobody listens. One end of a connection holds it, so that no other program gets it.
+// A socket that is only bound isn't enough: macOS ignores connections to it instead of refusing them.
+class ClosedPort {
+public:
+    ClosedPort() : holder_(bound(0)) {
+        int other = 0;
+        listener_ = create_loopback_listener(other);
+        const struct sockaddr_in to = here(other);
+        struct sockaddr_in at {};
+        socklen_t size = sizeof(at);
+        CHECK_CASE(connect(holder_, reinterpret_cast<const struct sockaddr*>(&to), sizeof(to)) == 0 &&
+                       getsockname(holder_, reinterpret_cast<struct sockaddr*>(&at), &size) == 0,
+                   std::string("no closed port: ") + std::strerror(errno));
+        number_ = ntohs(at.sin_port);
+    }
+    ~ClosedPort() {
+        close(holder_);
+        close(listener_);
+    }
+    ClosedPort(const ClosedPort&) = delete;
+    ClosedPort& operator=(const ClosedPort&) = delete;
+
+    int number() const { return number_; }
+
+private:
+    static int bound(int port) {
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        const struct sockaddr_in at = here(port);
+        CHECK_CASE(bind(fd, reinterpret_cast<const struct sockaddr*>(&at), sizeof(at)) == 0,
+                   "port " + std::to_string(port) + ": " + std::strerror(errno));
+        return fd;
+    }
+
+    int holder_ = -1;
+    int listener_ = -1;
+    int number_ = 0;
 };
 
 struct Answer {
@@ -731,6 +819,397 @@ TEST(sending_has_a_time_limit) {
         plain.join();
     }
     close(listener);
+}
+
+// --- Proxies ---
+
+std::string basic(const std::string& login) {
+    return "Basic " + proteus::base64_encode(reinterpret_cast<const unsigned char*>(login.data()), login.size());
+}
+
+// How a request goes out: "direct", the name of the proxy, or an error.
+std::string route(const Variables& variables, const std::string& url) {
+    const ProxyVariables environment(variables);
+    const auto u = proteus::parse_url(url);
+    if (!u.ok()) return u.error->message;
+    const auto proxy = proteus::ProxySettings::from_environment().find(u.value->scheme, u.value->host, u.value->port);
+    if (!proxy.ok()) return proxy.error->message;
+    return proxy.value->has_value() ? (*proxy.value)->name() : "direct";
+}
+
+TEST(the_environment_names_the_proxy) {
+    const Variables all = {{"ALL_PROXY", "http://a:1"}};
+    auto but = [](const std::string& exceptions) { return Variables{{"ALL_PROXY", "http://a:1"}, {"NO_PROXY", exceptions}}; };
+    const struct {
+        Variables variables;
+        std::string url, way;
+    } cases[] = {
+        {{}, "https://model.test/", "direct"},
+        {{{"HTTPS_PROXY", "http://s:1"}}, "https://model.test/", "s:1 (HTTPS_PROXY)"},
+        {{{"HTTPS_PROXY", "http://s:1"}}, "http://model.test/", "direct"},
+        {{{"HTTP_PROXY", "http://h:1"}}, "http://model.test/", "h:1 (HTTP_PROXY)"},
+        {{{"HTTP_PROXY", "http://h:1"}}, "https://model.test/", "direct"},
+        {all, "https://model.test/", "a:1 (ALL_PROXY)"},
+        {all, "http://model.test/", "a:1 (ALL_PROXY)"},
+        {{{"ALL_PROXY", "http://a:1"}, {"HTTPS_PROXY", "http://s:1"}}, "https://model.test/", "s:1 (HTTPS_PROXY)"},
+        {{{"ALL_PROXY", "http://a:1"}, {"HTTPS_PROXY", " "}}, "https://model.test/", "a:1 (ALL_PROXY)"},
+        // Ways to write an address
+        {{{"HTTPS_PROXY", "s.example:3128"}}, "https://model.test/", "s.example:3128 (HTTPS_PROXY)"},
+        {{{"HTTPS_PROXY", "HTTP://s.example/"}}, "https://model.test/", "s.example:80 (HTTPS_PROXY)"},
+        {{{"HTTPS_PROXY", "http://me:secret@[fd00::1]:3128/"}}, "https://model.test/", "[fd00::1]:3128 (HTTPS_PROXY)"},
+        // This computer
+        {all, "http://localhost:11434/", "direct"},
+        {all, "https://LOCALHOST./", "direct"},
+        {all, "http://ollama.localhost/", "direct"},
+        {all, "http://127.0.0.1:8080/", "direct"},
+        {all, "http://127.8.9.1/", "direct"},
+        {all, "http://127.1/", "direct"},
+        {all, "http://[::1]:8080/", "direct"},
+        {all, "http://[::ffff:127.0.0.1]/", "direct"},
+        {all, "http://0.0.0.0:8000/", "direct"},
+        {all, "http://localhost.example/", "a:1 (ALL_PROXY)"},
+        {all, "http://127.0.0.1.example/", "a:1 (ALL_PROXY)"},
+        {all, "http://128.0.0.1/", "a:1 (ALL_PROXY)"},
+        // Exceptions
+        {but("*"), "https://model.test/", "direct"},
+        {but("model.test"), "https://model.test/", "direct"},
+        {but("Model.Test."), "https://model.test/", "direct"},
+        {but("model.test"), "https://eu.model.test/", "direct"},
+        {but(".model.test"), "https://eu.model.test/", "direct"},
+        {but("*.model.test"), "https://eu.model.test/", "direct"},
+        {but("other.test, ,model.test"), "https://model.test/", "direct"},
+        {but("other.test model.test"), "https://model.test/", "direct"},
+        {but("del.test,model.tes,eu.model.test"), "https://model.test/", "a:1 (ALL_PROXY)"},
+        {but("model.test:443"), "https://model.test/", "direct"},
+        {but("model.test:8443"), "https://model.test/", "a:1 (ALL_PROXY)"},
+        {but("10.1.2.3"), "http://10.1.2.3/", "direct"},
+        {but("10.1.2.3:8080"), "http://10.1.2.3:8080/", "direct"},
+        {but("10.1.2.3:8080"), "http://10.1.2.3/", "a:1 (ALL_PROXY)"},
+        {but("10.0.0.0/8"), "http://10.1.2.3/", "direct"},
+        {but("10.0.0.0/8"), "http://11.1.2.3/", "a:1 (ALL_PROXY)"},
+        {but("10.0.0.0/33,10.0.0.0/x,10.0.0.0/"), "http://10.1.2.3/", "a:1 (ALL_PROXY)"},
+        {but("192.168.4.0/22"), "http://192.168.7.255/", "direct"},
+        {but("192.168.4.0/22"), "http://192.168.8.0/", "a:1 (ALL_PROXY)"},
+        {but("fd00::/8"), "http://[fd12::1]/", "direct"},
+        {but("fd00::/8"), "http://[fe80::1]/", "a:1 (ALL_PROXY)"},
+        {but("0.0.0.0/0"), "http://[fe80::1]/", "a:1 (ALL_PROXY)"},
+        {but("[fd12::1]:8080"), "http://[fd12:0::1]:8080/", "direct"},
+        // Proxies of another kind only matter where one is needed.
+        {{{"ALL_PROXY", "socks5h://me:secret@a:1"}}, "https://model.test/",
+         "ALL_PROXY names a socks5h:// proxy, which Proteus doesn't support. Set HTTPS_PROXY to an http:// proxy, or NO_PROXY to * to connect directly"},
+        {{{"HTTP_PROXY", "https://me:secret@a:1"}}, "http://model.test/",
+         "HTTP_PROXY names an https:// proxy, which Proteus doesn't support. Set HTTP_PROXY to an http:// proxy, or NO_PROXY to * to connect directly"},
+        {{{"ALL_PROXY", "socks5://a:1"}, {"HTTPS_PROXY", "http://s:1"}}, "https://model.test/", "s:1 (HTTPS_PROXY)"},
+        {{{"ALL_PROXY", "socks5://a:1"}, {"NO_PROXY", "*"}}, "https://model.test/", "direct"},
+        {{{"ALL_PROXY", "socks5://a:1"}}, "http://localhost:11434/", "direct"},
+    };
+    for (const auto& c : cases) {
+        const std::string way = route(c.variables, c.url);
+        std::string what = c.url + " with";
+        for (const auto& [name, value] : c.variables) what += " " + name + "=" + value;
+        CHECK_CASE(way == c.way, what + ": " + way);
+    }
+    if (!IsWindows()) {  // which doesn't tell these names apart
+        const std::string way = route({{"https_proxy", "http://low:1"}, {"HTTPS_PROXY", "http://up:1"}}, "https://model.test/");
+        CHECK_CASE(way == "low:1 (https_proxy)", "lower case first: " + way);
+        const std::string none = route({{"ALL_PROXY", "http://a:1"}, {"no_proxy", "model.test"}, {"NO_PROXY", "other.test"}}, "https://model.test/");
+        CHECK_CASE(none == "direct", "no_proxy: " + none);
+    }
+    // An address that makes no sense. The message can't show it, because it may hold a password.
+    for (const std::string value : {"http://", "http://me:secret@", "http://me:secret@host:secret", "http://me:secret@ho st:1", "me:secret", "secret://a:1",
+                                    "http://me:secret@[fd00::1", "http://me:secret@[fd00::1]secret", "http://me:secret@a:0", "http://me:secret@a:70000"}) {
+        const std::string way = route({{"HTTPS_PROXY", value}}, "https://model.test/");
+        CHECK_CASE(way.starts_with("HTTPS_PROXY isn't the address of a proxy.") && way.find("secret") == std::string::npos, value + ": " + way);
+    }
+    // Logins
+    const struct {
+        std::string url, login;
+    } logins[] = {
+        {"http://a:1", ""},
+        {"http://me:pass@a:1", basic("me:pass")},
+        {"me:pass@a:1", basic("me:pass")},
+        {"http://me@a:1", basic("me:")},
+        {"http://m%65%40corp:p%40ss+%3aw%6Frd@a:1", basic("me@corp:p@ss+:word")},
+        {"http://me:p@ss/w#rd%@a:1", basic("me:p@ss/w#rd%")},
+    };
+    for (const auto& c : logins) {
+        const ProxyVariables environment({{"HTTPS_PROXY", c.url}});
+        const auto settings = proteus::ProxySettings::from_environment();
+        const auto proxy = settings.find("https", "model.test", 443);
+        CHECK_CASE(proxy.ok() && proxy.value->has_value() && (*proxy.value)->login == c.login && (*proxy.value)->name() == "a:1 (HTTPS_PROXY)", c.url);
+        std::string info;
+        for (const std::string& line : settings.describe()) info += line + "\n";
+        CHECK_CASE(info == std::string("https: a:1 (HTTPS_PROXY)") + (c.login.empty() ? "" : ", with a login") + "\nhttp: (none)\ndirect: localhost\n", info);
+    }
+}
+
+bool send_text(int fd, std::string_view text) {
+    while (!text.empty()) {
+        const ssize_t n = send(fd, text.data(), text.size(), 0);
+        if (n <= 0) return false;
+        text.remove_prefix(static_cast<size_t>(n));
+    }
+    return true;
+}
+
+// An HTTP proxy on this computer. It leads every CONNECT to the same port of this computer, and answers other
+// requests itself. With a refusal, it answers everything with that.
+class MockProxy {
+public:
+    explicit MockProxy(int target, std::string refusal = "") : target_(target), refusal_(std::move(refusal)) {
+        srv_ = create_loopback_listener(port_);
+        acceptor_ = std::thread([this] {
+            while (!stop_.load()) {
+                struct pollfd pfd {srv_, POLLIN, 0};
+                if (poll(&pfd, 1, 20) <= 0) continue;
+                const int client = accept_client(srv_);
+                if (client >= 0) threads_.emplace_back([this, client] {
+                    serve(client);
+                    close(client);
+                });
+            }
+        });
+    }
+    ~MockProxy() {
+        stop_.store(true);
+        acceptor_.join();
+        for (std::thread& t : threads_) t.join();
+        close(srv_);
+    }
+    MockProxy(const MockProxy&) = delete;
+    MockProxy& operator=(const MockProxy&) = delete;
+
+    std::string address() const { return "127.0.0.1:" + std::to_string(port_); }
+    std::vector<std::string> requests() {  // each with its headers
+        std::lock_guard<std::mutex> lk(mu_);
+        return requests_;
+    }
+
+    static constexpr char kHangUp[] = "hang up";
+    static constexpr char kSilence[] = "silence";
+
+private:
+    void serve(int client) {
+        const std::string request = recv_http_request(client);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            requests_.push_back(request);
+        }
+        if (refusal_ == kHangUp) return;
+        if (refusal_ == kSilence) {
+            while (!stop_.load()) usleep(10000);
+        } else if (!refusal_.empty()) {
+            (void)send_text(client, refusal_);
+        } else if (!request.starts_with("CONNECT ")) {
+            (void)send_text(client, http_answer("200 OK", "from the proxy"));
+        } else {
+            const struct sockaddr_in to = here(target_);
+            const int server = socket(AF_INET, SOCK_STREAM, 0);
+            if (connect(server, reinterpret_cast<const struct sockaddr*>(&to), sizeof(to)) == 0 &&
+                send_text(client, "HTTP/1.1 200 Connection established\r\nVia: 1.1 mock\r\n\r\n")) {
+                pass_on(client, server);
+            }
+            close(server);
+        }
+    }
+    void pass_on(int client, int server) {
+        char buf[16384];
+        while (!stop_.load()) {
+            struct pollfd both[2] = {{client, POLLIN, 0}, {server, POLLIN, 0}};
+            if (poll(both, 2, 20) <= 0) continue;
+            for (int i = 0; i < 2; ++i) {
+                if (both[i].revents == 0) continue;
+                const ssize_t n = recv_some(both[i].fd, buf, sizeof(buf));
+                if (n <= 0 || !send_text(both[1 - i].fd, std::string_view(buf, static_cast<size_t>(n)))) return;
+            }
+        }
+    }
+
+    int target_;
+    std::string refusal_;
+    std::mutex mu_;
+    std::vector<std::string> requests_;
+    std::list<std::thread> threads_;
+    std::atomic<bool> stop_{false};
+    int port_ = 0;
+    int srv_ = -1;
+    std::thread acceptor_;
+};
+
+TEST(requests_go_through_the_proxy) {
+    std::mutex mu;
+    std::vector<std::string> served;  // requests that reached the server
+    TlsServer server([&](TlsConnection& c) {
+        while (true) {
+            const std::string request = c.read_request();
+            if (request.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                served.push_back(request);
+            }
+            if (!c.write("HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nfrom the server")) return;
+        }
+    });
+    MockProxy proxy(server.port());
+    std::atomic<int> lookups{0};
+    const FakeLookup lookup([&lookups](const std::string&) {
+        ++lookups;
+        return std::vector<std::string>{"127.0.0.1"};
+    });
+    const std::string url = "http://me:p%40ss@" + proxy.address();
+    const std::string login = "\r\nProxy-Authorization: " + basic("me:p@ss") + "\r\n";
+    auto get = [](const proteus::HttpClient& http, const std::string& address) {
+        HttpRequest request;
+        request.url = address;
+        request.connect_timeout_ms = 2000;
+        const auto res = http.request(request);
+        return res.ok() ? res.value->body : res.error->message;
+    };
+    {
+        const ProxyVariables environment({{"HTTPS_PROXY", url}, {"HTTP_PROXY", url}});
+        proteus::HttpClient http;
+        http.set_ca_bundle_pem(kTestCertificate);
+        // Both requests take the same connection. Only the proxy gets the login, and it looks up the name.
+        for (const char* path : {"/one", "/two"}) {
+            const std::string text = get(http, std::string("https://model.test") + path);
+            CHECK_CASE(text == "from the server", path + (": " + text));
+        }
+        auto asked = proxy.requests();
+        CHECK_CASE(asked.size() == 1 && asked[0].starts_with("CONNECT model.test:443 HTTP/1.1\r\nHost: model.test:443\r\n") &&
+                       asked[0].find(login) != std::string::npos,
+                   std::to_string(asked.size()) + " requests to the proxy, " + (asked.empty() ? "" : asked[0]));
+        CHECK_CASE(served.size() == 2 && served[0].starts_with("GET /one HTTP/1.1\r\nHost: model.test\r\n") &&
+                       proteus::to_lower(served[0] + served[1]).find("proxy-") == std::string::npos,
+                   std::to_string(served.size()) + " requests to the server, " + (served.empty() ? "" : served[0]));
+        // Without TLS, the proxy gets the whole address.
+        const struct {
+            std::string url, start;
+        } plain[] = {
+            {"http://model.test/a?b=c", "GET http://model.test/a?b=c HTTP/1.1\r\nHost: model.test\r\n"},
+            {"http://model.test:8080", "GET http://model.test:8080/ HTTP/1.1\r\nHost: model.test:8080\r\n"},
+            {"http://[fd00::1]:8080/", "GET http://[fd00::1]:8080/ HTTP/1.1\r\nHost: [fd00::1]:8080\r\n"},
+        };
+        for (const auto& c : plain) {
+            const std::string text = get(http, c.url);
+            asked = proxy.requests();
+            CHECK_CASE(text == "from the proxy" && asked.back().starts_with(c.start) && asked.back().find(login) != std::string::npos,
+                       c.url + ": " + text + ", " + (asked.empty() ? "" : asked.back()));
+        }
+        CHECK_CASE(lookups.load() == 0, "Proteus looked up " + std::to_string(lookups.load()) + " names");
+        // This computer doesn't need it.
+        const std::string text = get(http, server.url());
+        CHECK_CASE(text == "from the server" && proxy.requests().size() == asked.size(), server.url() + ": " + text);
+    }
+    {
+        const ProxyVariables environment({{"HTTPS_PROXY", url}, {"NO_PROXY", "model.test"}});
+        proteus::HttpClient http;
+        http.set_ca_bundle_pem(kTestCertificate);
+        const size_t before = proxy.requests().size();
+        const std::string text = get(http, "https://eu.model.test:" + std::to_string(server.port()) + "/");
+        CHECK_CASE(text == "from the server" && proxy.requests().size() == before && lookups.load() == 1, "NO_PROXY: " + text);
+    }
+}
+
+TEST(a_proxy_that_refuses_is_explained) {
+    const struct {
+        std::string answer, message;  // {proxy} and {at} stand for its name and its address
+        size_t requests;              // 1 where trying again doesn't help
+        std::string scheme = "https", login = "";
+    } cases[] = {
+        {"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=\"x\"\r\n\r\n",
+         "The proxy {proxy} wants a login (HTTP 407). Set HTTPS_PROXY to http://user:password@{at}", 1},
+        {"HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic realm=\"x\"\r\n\r\n", "The proxy {proxy} doesn't accept the login (HTTP 407)", 1, "https", "me:secret@"},
+        {"HTTP/1.1 407 Login\r\nProxy-Authenticate: Negotiate\r\nProxy-Authenticate: NTLM\r\n\r\n",
+         "The proxy {proxy} wants a kind of login that Proteus doesn't support (HTTP 407). Proteus supports Basic", 1, "https", "me:secret@"},
+        {http_answer("407 Login", "secret", "Proxy-Authenticate: Basic\r\n"), "The proxy {proxy} doesn't accept the login (HTTP 407)", 1, "http", "me:secret@"},
+        {"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\nsecret", "The proxy {proxy} doesn't allow a connection to model.test:443 (HTTP 403)", 1},
+        {"HTTP/1.1 502 Bad Gateway\r\n\r\n", "The proxy {proxy} has no connection to model.test:443 (HTTP 502)", 4},
+        {MockProxy::kHangUp, "The proxy {proxy} closed the connection without an answer", 4},
+        {"\x05\xff", "The proxy {proxy} doesn't answer like an HTTP proxy", 1},
+        {"220 mail.test ESMTP\r\n", "The proxy {proxy} doesn't answer like an HTTP proxy", 1},
+    };
+    for (const auto& c : cases) {
+        MockProxy proxy(0, c.answer);
+        const std::string variable = c.scheme == "https" ? "HTTPS_PROXY" : "HTTP_PROXY";
+        const ProxyVariables environment({{variable, "http://" + c.login + proxy.address()}});
+        const Asked asked = ask_at(ApiKind::Anthropic, c.scheme + "://model.test");
+        std::string expected = c.message;
+        for (const auto& [mark, text] : Variables{{"{proxy}", proxy.address() + " (" + variable + ")"}, {"{at}", proxy.address()}}) {
+            if (const size_t at = expected.find(mark); at != std::string::npos) expected.replace(at, mark.size(), text);
+        }
+        const std::string told = asked.status.ok() ? "ok" : asked.status.error->message;
+        CHECK_CASE(told == expected && proxy.requests().size() == c.requests && asked.pauses.size() == 2 * (c.requests - 1),
+                   c.answer.substr(0, 30) + ": " + told + ", " + std::to_string(proxy.requests().size()) + " requests");
+    }
+    // One that never answers
+    {
+        MockProxy proxy(0, MockProxy::kSilence);
+        const ProxyVariables environment({{"HTTPS_PROXY", proxy.address()}});
+        HttpRequest request;
+        request.url = "https://model.test/";
+        request.timeout_ms = 300;
+        Answer answer = send_request(request);
+        CHECK_CASE(answer.text == "The proxy " + proxy.address() + " (HTTPS_PROXY) has no connection to model.test:443 (no answer within 300 ms)", answer.text);
+        request.timeout_ms = 60000;
+        request.should_cancel = [&proxy] { return !proxy.requests().empty(); };
+        request.url = "https://eu.model.test/";
+        answer = send_request(request);
+        CHECK_CASE(answer.text == "Cancelled by user", "Esc: " + answer.text);
+    }
+    // One that isn't there
+    {
+        const ClosedPort closed;
+        const std::string address = "127.0.0.1:" + std::to_string(closed.number());
+        const ProxyVariables environment({{"HTTPS_PROXY", address}});
+        HttpRequest request;
+        request.url = "https://model.test/";
+        const Answer answer = send_request(request);
+        CHECK_CASE(answer.text.starts_with("The proxy " + address + " (HTTPS_PROXY) can't be reached: TCP connect failed to " + address), answer.text);
+    }
+    // One that shows a certificate of its own
+    {
+        TlsServer server([](TlsConnection&) {});
+        MockProxy proxy(server.port());
+        const ProxyVariables environment({{"HTTPS_PROXY", proxy.address()}});
+        const Asked asked = ask_at(ApiKind::Anthropic, "https://model.test");
+        const std::string told = asked.status.ok() ? "ok" : asked.status.error->message;
+        CHECK_CASE(told.starts_with("TLS handshake failed: certificate verification failed") && proxy.requests().size() == 1 &&
+                       told.ends_with(". If a proxy replaces certificates, set SSL_CERT_FILE to a file with the certificate of the proxy"),
+                   told + ", " + std::to_string(proxy.requests().size()) + " requests");
+    }
+}
+
+TEST(nobody_sees_the_password_of_the_proxy) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    TlsServer server([](TlsConnection& c) {
+        if (!c.read_request().empty()) (void)c.write(ok_reply(ApiKind::Anthropic));
+    });
+    MockProxy proxy(server.port());
+    MockProxy strict(0, "HTTP/1.1 407 Login\r\nProxy-Authenticate: Basic\r\n\r\n");
+    const std::string certificate = make_temp_dir("proteus_proxy_cert") + "/cert.pem";
+    write_file_str(certificate, kTestCertificate);
+    const std::string prompt = "--print go --provider anthropic --api-key x --model mock --base-url https://model.test";
+    const struct {
+        const char* name;
+        std::string address, args;
+        int code;
+        std::string shown;
+    } cases[] = {
+        {"a proxy that works", proxy.address(), prompt, 0, "ok"},
+        {"a login that is wrong", strict.address(), prompt, 1, "The proxy " + strict.address() + " (HTTPS_PROXY) doesn't accept the login (HTTP 407)"},
+        {"--info", proxy.address(), "--info", 0, "\n  Proxy:        https: " + proxy.address() + " (HTTPS_PROXY), with a login\n                http: (none)\n"},
+    };
+    for (const auto& c : cases) {
+        const auto run = run_program("SSL_CERT_FILE='" + certificate + "' HTTPS_PROXY='http://me:hunter2%40x@" + c.address + "'", c.args);
+        CHECK_CASE(run.code == c.code && (run.out + run.err).find(c.shown) != std::string::npos,
+                   std::string(c.name) + ": " + std::to_string(run.code) + "\n" + run.out + "\n" + run.err);
+        // Neither in what it prints nor in any file that it leaves behind, such as the database
+        const std::string search = "grep -rqaF -e hunter2 -e '" + basic("me:hunter2@x").substr(6) + "' '" + run.home + "'";
+        const int st = std::system(search.c_str());
+        CHECK_CASE(WIFEXITED(st) && WEXITSTATUS(st) == 1, std::string(c.name) + ": the password is in " + run.home);
+    }
+    CHECK_CASE(proxy.requests().size() == 1 && strict.requests().size() == 1,
+               std::to_string(proxy.requests().size()) + " and " + std::to_string(strict.requests().size()) + " requests");
 }
 
 }  // namespace

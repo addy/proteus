@@ -1,5 +1,7 @@
 #include "net/http_client.hpp"
 
+#include "net/proxy.hpp"
+
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ssl.h"
@@ -343,6 +345,13 @@ static std::string net_no_answer(int timeout_ms) {
            (timeout_ms % 1000 == 0 ? std::to_string(timeout_ms / 1000) + " s" : std::to_string(timeout_ms) + " ms");
 }
 
+// The server as it stands in a URL: "example.com:8443", or "[::1]:8080".
+static std::string net_authority(const ParsedUrl& u, bool always_with_port) {
+    const std::string host = u.host.find(':') == std::string::npos ? u.host : "[" + u.host + "]";
+    const bool with_port = always_with_port || u.port != (u.scheme == "https" ? 443 : 80);
+    return with_port ? host + ":" + std::to_string(u.port) : host;
+}
+
 static void apply_socket_timeouts(int fd, int timeout_ms) {
     struct timeval tv {};
     tv.tv_sec = timeout_ms / 1000;
@@ -653,9 +662,13 @@ struct TlsSession {
                     char vbuf[256];
                     mbedtls_x509_crt_verify_info(vbuf, sizeof(vbuf), " ", flags);
                     extra = " (" + trim(vbuf) + ")";
+                    if ((flags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) != 0) {
+                        extra += ". If a proxy replaces certificates, set SSL_CERT_FILE to a file with the certificate of the proxy";
+                    }
                 }
                 return Status::Err("TLS handshake failed: " +
-                                   (ret == MBEDTLS_ERR_SSL_TIMEOUT ? net_no_answer(timeout_ms) : mbedtls_err_str(ret) + extra));
+                                       (ret == MBEDTLS_ERR_SSL_TIMEOUT ? net_no_answer(timeout_ms) : mbedtls_err_str(ret) + extra),
+                                   ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED ? kErrLasting : -1);
             }
         }
 
@@ -1005,6 +1018,69 @@ static Result<HttpResponseMeta> parse_response_headers(std::string_view header_b
     return Result<HttpResponseMeta>::Ok(std::move(meta));
 }
 
+// How long a proxy may take to answer. It has to reach the server in that time.
+constexpr int kNetProxyAnswerMs = 30000;
+
+constexpr char kNetUserAgent[] = "User-Agent: proteus/0.5.1\r\n";
+
+static Status net_proxy_wants_login(const HttpProxy& proxy, const HttpResponseMeta& answer) {
+    const std::string kinds = to_lower(answer.get_header("proxy-authenticate"));
+    std::string what;
+    if (!kinds.empty() && kinds.find("basic") == std::string::npos) {
+        what = " wants a kind of login that Proteus doesn't support (HTTP 407). Proteus supports Basic";
+    } else if (proxy.login.empty()) {
+        what = " wants a login (HTTP 407). Set " + proxy.variable + " to http://user:password@" + proxy.address();
+    } else {
+        what = " doesn't accept the login (HTTP 407)";
+    }
+    return Status::Err("The proxy " + proxy.name() + what, kErrLasting);
+}
+
+// Asks a proxy for a connection to a server. If that works, the socket leads there from then on.
+static Status net_open_tunnel(int fd,
+                              const HttpProxy& proxy,
+                              const ParsedUrl& u,
+                              int timeout_ms,
+                              const std::function<bool()>* should_cancel,
+                              bool& cancelled) {
+    const std::string server = net_authority(u, true);
+    const std::string name = "The proxy " + proxy.name();
+    std::string wire = "CONNECT " + server + " HTTP/1.1\r\nHost: " + server + "\r\n" + kNetUserAgent;
+    if (!proxy.login.empty()) wire += "Proxy-Authorization: " + proxy.login + "\r\n";
+    wire += "\r\n";
+
+    const int64_t deadline = monotonic_now_ms() + timeout_ms;
+    bool timed_out = false;
+    std::string error;
+    if (!write_all(fd, nullptr, wire.data(), wire.size(), timeout_ms, should_cancel, cancelled, timed_out, error)) {
+        return cancelled ? Status::Err(error, -2) : Status::Err(name + " can't be reached: " + error);
+    }
+    std::string answer;
+    size_t end = std::string::npos;
+    while ((end = answer.find("\r\n\r\n")) == std::string::npos) {
+        const int64_t left_ms = std::max<int64_t>(1, deadline - monotonic_now_ms());
+        const int ready = http_wait_socket_cancelable(fd, POLLIN, static_cast<int>(left_ms), should_cancel, cancelled);
+        if (cancelled) return Status::Err("Cancelled by user", -2);
+        if (ready == 0) return Status::Err(name + " has no connection to " + server + " (" + net_no_answer(timeout_ms) + ")");
+        char buf[4096];
+        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 && answer.empty()) return Status::Err(name + " closed the connection without an answer");
+        if (n > 0) answer.append(buf, static_cast<size_t>(n));
+        constexpr std::string_view kStart = "HTTP/1.";
+        if (n <= 0 || answer.size() > 65536 || answer.substr(0, kStart.size()) != kStart.substr(0, answer.size())) {
+            return Status::Err(name + " doesn't answer like an HTTP proxy", kErrLasting);
+        }
+    }
+    const auto head = parse_response_headers(std::string_view(answer).substr(0, end));
+    const int status = head.ok() ? head.value->status_code : 0;
+    if (status >= 200 && status < 300) return Status::Ok();
+    if (status == 407) return net_proxy_wants_login(proxy, *head.value);
+    const std::string code = " (HTTP " + std::to_string(status) + ")";
+    if (status >= 500) return Status::Err(name + " has no connection to " + server + code);
+    return Status::Err(name + " doesn't allow a connection to " + server + code, kErrLasting);
+}
+
 static Result<std::string> gunzip_buffer(const std::string& input) {
     // Minimal RFC 1952 gzip header validation + raw deflate inflate via miniz.
     if (input.size() < 18 ||
@@ -1054,6 +1130,9 @@ struct HttpClient::Impl {
     static constexpr int64_t kIdleTtlMs = 120000;
     static constexpr size_t kMaxTlsSessions = 32;
     static constexpr int64_t kTlsSessionTtlMs = 600000;  // 10 minutes
+
+    // Read once, so that all requests to a server take the same way and can share a connection.
+    ProxySettings proxies = ProxySettings::from_environment();
 
     mutable std::mutex ca_mu;
     std::string ca_pem;
@@ -1211,10 +1290,20 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     const int connect_ms =
         std::min(timeout_ms, req.connect_timeout_ms > 0 ? req.connect_timeout_ms : HttpRequest().connect_timeout_ms);
 
+    std::optional<HttpProxy> proxy;
+    if (impl_) {
+        auto found = impl_->proxies.find(u.scheme, u.host, u.port);
+        if (!found.ok()) return Result<HttpResponseMeta>::Err(found.error->message, found.error->code);
+        proxy = std::move(*found.value);
+    }
+    // For https, the proxy only passes on what it can't read. For http, it reads the request and sends its own.
+    const bool ask_proxy = proxy && u.scheme == "http";
+
     // Build HTTP/1.1 request wire payload once (reused if a stale pooled socket triggers retry).
     std::string wire;
     wire.reserve(512 + req.body.size());
-    wire += req.method + " " + u.target + " HTTP/1.1\r\n";
+    const std::string authority = net_authority(u, false);
+    wire += req.method + " " + (ask_proxy ? "http://" + authority : "") + u.target + " HTTP/1.1\r\n";
 
     bool has_host = false;
     bool has_ua = false;
@@ -1233,16 +1322,9 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         else if (lk == "accept-encoding") has_ae = true;
     }
 
-    if (!has_host) {
-        wire += "Host: " + u.host;
-        bool default_port = (u.scheme == "https" && u.port == 443) ||
-                            (u.scheme == "http" && u.port == 80);
-        if (!default_port) {
-            wire += ":" + std::to_string(u.port);
-        }
-        wire += "\r\n";
-    }
-    if (!has_ua) wire += "User-Agent: proteus/0.5.1\r\n";
+    if (!has_host) wire += "Host: " + authority + "\r\n";
+    if (ask_proxy && !proxy->login.empty()) wire += "Proxy-Authorization: " + proxy->login + "\r\n";
+    if (!has_ua) wire += kNetUserAgent;
     if (!has_ae) wire += "Accept-Encoding: identity\r\n";
     if (!has_conn) wire += "Connection: keep-alive\r\n";
 
@@ -1292,9 +1374,11 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             }
         }
         if (!conn) {
-            auto sock_res = connect_tcp(u.host, u.port, connect_ms, cancel_ptr, cancelled);
+            auto sock_res = connect_tcp(proxy ? proxy->host : u.host, proxy ? proxy->port : u.port, connect_ms, cancel_ptr, cancelled);
             if (!sock_res.ok()) {
-                return Result<HttpResponseMeta>::Err(sock_res.error->message, sock_res.error->code);
+                std::string message = sock_res.error->message;
+                if (proxy && !cancelled) message = "The proxy " + proxy->name() + " can't be reached: " + message;
+                return Result<HttpResponseMeta>::Err(std::move(message), sock_res.error->code);
             }
             conn = std::make_unique<PooledConn>();
             conn->scheme = u.scheme;
@@ -1302,6 +1386,10 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             conn->port = u.port;
             conn->insecure = req.insecure_skip_verify;
             conn->fd = *sock_res.value;
+            if (proxy && !ask_proxy) {
+                const Status tunnel = net_open_tunnel(conn->fd, *proxy, u, std::min(timeout_ms, kNetProxyAnswerMs), cancel_ptr, cancelled);
+                if (!tunnel.ok()) return Result<HttpResponseMeta>::Err(tunnel.error->message, tunnel.error->code);
+            }
 
             if (u.scheme == "https") {
                 apply_socket_timeouts(conn->fd, connect_ms);
@@ -1378,6 +1466,10 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     auto meta_res = parse_response_headers(header_buf);
     if (!meta_res.ok()) return meta_res;
     HttpResponseMeta meta = std::move(*meta_res.value);
+    if (ask_proxy && meta.status_code == 407) {
+        const Status login = net_proxy_wants_login(*proxy, meta);
+        return Result<HttpResponseMeta>::Err(login.error->message, login.error->code);
+    }
 
     if (on_headers && !on_headers(meta)) {
         if (conn && conn->tls) conn->tls->bio_ctx.cancelled = true;

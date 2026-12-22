@@ -83,6 +83,10 @@ struct HttpResponseMeta {
 // Error code for a response whose connection ended before all of it had arrived.
 constexpr int kErrConnectionLost = -3;
 
+// Error code for a request that would fail again: the proxy refuses it or can't be used, or the certificate of
+// the server isn't valid.
+constexpr int kErrLasting = -8;
+
 struct HttpResponse {
     HttpResponseMeta meta;
     std::string body;

@@ -81,6 +81,7 @@ proteus/
 │   ├── overlay/overlay.cpp/hpp # 3-layer VFS, SKILL.md YAML parser, hierarchical AGENTS.md discovery
 │   ├── net/
 │   │   ├── http_client.cpp/hpp # mbedTLS 3.6 keep-alive pool, HTTP/1.1 + SSE + gzip
+│   │   ├── proxy.cpp/hpp       # Finds the HTTP proxy for a request: HTTPS_PROXY, NO_PROXY and the like
 │   │   └── proteus_mbedtls_user_config.h
 │   ├── llm/
 │   │   ├── model_facts.cpp/hpp # Table of models: limits, effort levels, prices, room for a conversation
@@ -131,7 +132,7 @@ proteus/
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools
     ├── tools.cpp               # Built-in tools, shells, read ledger, output shortening
     ├── provider.cpp            # Provider protocols, sign-in, caching, retries, timeouts
-    ├── network.cpp             # HTTPS on many threads, busy providers, addresses that don't answer
+    ├── network.cpp             # HTTPS on many threads, busy providers, addresses that don't answer, proxies
     ├── tls_server.hpp          # An HTTPS server for tests
     ├── mcp.cpp                 # MCP over stdio & HTTP, OAuth, serve-mcp
     ├── bg.cpp                  # Background tasks & watchers

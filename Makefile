@@ -149,6 +149,7 @@ LIB_SRCS    := \
 	src/core/file_walk.cpp \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \
+	src/net/proxy.cpp \
 	src/store/store.cpp \
 	src/store/query_engine.cpp \
 	src/security/path_policy.cpp \
