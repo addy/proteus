@@ -883,7 +883,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     }
 
     std::vector<std::string> argv_s;
-    std::string temp_script;
+    std::string raw_arguments, temp_script;
     const bool is_win = hooks_is_windows_host();
     if (should_direct_exec_hook(spec, is_win)) {
         std::string prog = trim(spec.command);
@@ -905,19 +905,20 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         argv_s.push_back(std::move(prog));
         for (const auto& a : spec.args) argv_s.push_back(a);
     } else if (!shell_.empty()) {
-        ResolvedShell rs = resolve_shell_spec(shell_, is_win);
-        Status prep = prepare_shell_argv(rs, spec.command, "", is_win,
-                                         argv_s, temp_script);
-        if (!prep.ok()) {
+        auto call = prepare_shell_call(resolve_shell_spec(shell_, is_win), spec.command, "", is_win);
+        if (!call.ok()) {
             close(in_pipe[0]); close(in_pipe[1]);
             close(out_pipe[0]); close(out_pipe[1]);
             close(err_pipe[0]); close(err_pipe[1]);
             if (spec.fail_closed) {
                 out.action = HookAction::Deny;
-                out.reason = "Fail-closed hook prep failed: " + prep.error->message;
+                out.reason = "Fail-closed hook prep failed: " + call.error->message;
             }
             return out;
         }
+        argv_s = std::move(call.value->argv);
+        raw_arguments = std::move(call.value->raw_arguments);
+        temp_script = std::move(call.value->script_path);
     } else if (is_win) {
         argv_s = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", spec.command};
     } else {
@@ -931,6 +932,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     };
     ProgramStart start;
     start.argv = argv_s;
+    start.raw_arguments = raw_arguments;
     start.in = in_pipe[0];
     start.out = out_pipe[1];
     start.err = err_pipe[1];

@@ -620,8 +620,8 @@ TEST(configurable_shell_resolution_and_execution) {
         auto cmd = proteus::resolve_shell_spec("cmd", true);
         EXPECT_EQ(cmd.program, std::string("cmd.exe"));
         EXPECT_EQ(cmd.kind, std::string("cmd"));
-        EXPECT_EQ(cmd.prefix_args.size(), static_cast<size_t>(1));
-        EXPECT_EQ(cmd.prefix_args[0], std::string("/c"));
+        EXPECT_EQ(cmd.prefix_args.size(), static_cast<size_t>(3));
+        EXPECT_EQ(cmd.prefix_args[2], std::string("/c"));
     }
 
     // 3. Explicit paths infer flags from executable basename and normalize backslashes
@@ -1018,11 +1018,11 @@ TEST(windows_process_wait_and_gash_script) {
     {
         std::string tmp = make_temp_dir("proteus_gash_prep");
         auto rs = proteus::resolve_shell_spec("gash", true);
-        std::vector<std::string> argv_out;
-        std::string script_path;
         std::string cmd = "git commit -m \"hello 'world'\" && echo \"ok\"";
-        auto st = proteus::prepare_shell_argv(rs, cmd, tmp, true, argv_out, script_path);
-        EXPECT_TRUE(st.ok());
+        auto call = proteus::prepare_shell_call(rs, cmd, tmp, true);
+        EXPECT_TRUE(call.ok());
+        const auto& argv_out = call.value->argv;
+        const std::string& script_path = call.value->script_path;
         EXPECT_TRUE(!script_path.empty());
         EXPECT_EQ(argv_out.size(), static_cast<size_t>(2));
         EXPECT_EQ(argv_out[0], std::string("gash.exe"));
@@ -1038,18 +1038,17 @@ TEST(windows_process_wait_and_gash_script) {
             body.assign(buf, n);
             std::fclose(f);
         }
-        EXPECT_EQ(body, cmd + "\n");
+        EXPECT_EQ(body, cmd);
         std::remove(script_path.c_str());
     }
 
     // 5. Non-Windows gash / POSIX sh keeps -c <cmd> without temp script
     {
         auto rs = proteus::resolve_shell_spec("/bin/sh", false);
-        std::vector<std::string> argv_out;
-        std::string script_path;
-        auto st = proteus::prepare_shell_argv(rs, "echo \"hi\"", "", false, argv_out, script_path);
-        EXPECT_TRUE(st.ok());
-        EXPECT_TRUE(script_path.empty());
+        auto call = proteus::prepare_shell_call(rs, "echo \"hi\"", "", false);
+        EXPECT_TRUE(call.ok());
+        const auto& argv_out = call.value->argv;
+        EXPECT_TRUE(call.value->script_path.empty());
         EXPECT_EQ(argv_out.size(), static_cast<size_t>(3));
         EXPECT_EQ(argv_out[1], std::string("-c"));
         EXPECT_EQ(argv_out[2], std::string("echo \"hi\""));
@@ -1091,13 +1090,13 @@ TEST(windows_process_wait_and_gash_script) {
         EXPECT_TRUE(r_eof.output.find("exit_code: 0") != std::string::npos);
     }
 
-    // 8. Relative temp_dir in prepare_shell_argv resolves to an absolute script path
+    // 8. Relative temp_dir in prepare_shell_call resolves to an absolute script path
     {
         auto rs = proteus::resolve_shell_spec("gash", true);
-        std::vector<std::string> argv_out;
-        std::string script_path;
-        auto st = proteus::prepare_shell_argv(rs, "echo rel_ok", ".", true, argv_out, script_path);
-        EXPECT_TRUE(st.ok());
+        auto call = proteus::prepare_shell_call(rs, "echo rel_ok", ".", true);
+        EXPECT_TRUE(call.ok());
+        const auto& argv_out = call.value->argv;
+        const std::string& script_path = call.value->script_path;
         EXPECT_TRUE(!script_path.empty());
         bool is_abs = script_path[0] == '/' ||
                       (script_path.size() >= 2 && script_path[1] == ':');

@@ -423,6 +423,49 @@ Result<std::string> find_program(std::string_view name, const ProgramPlaces& pla
     return R::Err(std::move(message));
 }
 
+bool is_wsl_bash(std::string_view program) {
+    std::string file = to_lower(program);
+    std::replace(file.begin(), file.end(), '\\', '/');
+    return file.ends_with("/system32/bash.exe") || file.ends_with("/microsoft/windowsapps/bash.exe");
+}
+
+std::string find_windows_bash(std::string_view name, const ProgramPlaces& places,
+                              const std::vector<std::string>& git_folders) {
+    std::vector<std::string> folders;
+    if (auto git = find_program("git", places); git.ok()) {
+        // Git\cmd\git.exe, Git\bin\git.exe or Git\mingw64\bin\git.exe
+        std::string folder = *git.value;
+        for (size_t slash = folder.rfind('\\');
+             slash != std::string::npos && slash > 2 && folders.size() < 3; slash = folder.rfind('\\')) {
+            folder.resize(slash);
+            folders.push_back(folder);
+        }
+    }
+    folders.insert(folders.end(), git_folders.begin(), git_folders.end());
+    for (const std::string& folder : folders) {
+        const std::string file = folder + "\\bin\\" + std::string(name) + ".exe";
+        if (places.look_at(folder + "\\usr\\bin\\msys-2.0.dll") != ProgramFile::Missing &&
+            places.look_at(file) == ProgramFile::CanStart) {
+            return file;
+        }
+    }
+    ProgramPlaces without_wsl = places;
+    without_wsl.look_at = [&places](const std::string& file) {
+        return is_wsl_bash(file) ? ProgramFile::Missing : places.look_at(file);
+    };
+    auto other = find_program(name, without_wsl);
+    return other.ok() ? *other.value : "";
+}
+
+std::string find_windows_bash(std::string_view name) {
+    std::vector<std::string> git_folders;
+    if (const std::string f = original_env_value("ProgramFiles"); !f.empty()) git_folders.push_back(f + "\\Git");
+    if (const std::string f = original_env_value("LOCALAPPDATA"); !f.empty()) {
+        git_folders.push_back(f + "\\Programs\\Git");
+    }
+    return find_windows_bash(name, system_program_places(), git_folders);
+}
+
 std::string quote_windows_argument(std::string_view arg, ArgumentRules rules) {
     const bool msys = rules == ArgumentRules::Msys;
     if (!msys && !arg.empty() && arg.find_first_of(" \t\r\n\v\"'*?") == std::string_view::npos) {
@@ -548,7 +591,7 @@ Result<StartedProgram> start_program(const ProgramStart& start) {
     using R = Result<StartedProgram>;
     if (start.argv.empty()) return R::Err("No program was given");
     for (const std::string& arg : start.argv) {
-        if (arg.find('\0') != std::string::npos) {
+        if (arg.find('\0') != std::string::npos || start.raw_arguments.find('\0') != std::string::npos) {
             return prog_start_error(start.argv[0], "an argument contains a NUL character, which can't be passed on");
         }
     }
