@@ -8,7 +8,7 @@
 | `proteus --tui [opts]` | Explicitly launch the interactive TUI |
 | `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn (reads stdin when prompt is `-`) |
 | `proteus --chat [opts]` | Lightweight line-mode REPL |
-| `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, and providers |
+| `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, the shell and why it was picked, and providers |
 | `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
 | `proteus --show-skill <name>` | Print a skill's metadata and full markdown body |
 | `proteus --sessions` | List saved SQLite sessions |

@@ -143,6 +143,7 @@ Plugins can:
 
 External hooks receive event JSON on `stdin` and return JSON decisions on `stdout`. Exit code `2` blocks the action using `stderr` as the reason. That works in every shell, also for a program that the hook's command starts, such as `python check.py`.
 
+- **Which shell:** the one that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names in the settings. On Windows, the default `auto` means `powershell.exe` here, even if the model's commands run in `gash`. On POSIX, hooks run in `/bin/sh` if `shell` isn't set.
 - Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
 - Supports `"timeoutMs"` (default `10000`) and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing). The time limit covers everything from the start of the hook to its end, so a hook that doesn't read its input can't hold up Proteus. On Linux and macOS, programs that the hook has started go on when its time is up.
 - **Shell-free direct execution:**

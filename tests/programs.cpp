@@ -36,28 +36,6 @@ bool has(const std::string& text, std::string_view part) { return text.find(part
 
 // --- Finding a program ---
 
-// A made-up Windows machine with these files.
-proteus::ProgramPlaces windows_machine(const std::string& path, const std::vector<std::string>& files) {
-    proteus::ProgramPlaces places;
-    places.windows = true;
-    places.path = path;
-    places.pathext = ".COM;.EXE;.BAT;.CMD;.VBS;.JS";
-    places.system = "C:\\Windows\\System32";
-    places.folder = "/C/work";
-    places.look_at = [files](const std::string& file) {
-        for (const std::string& f : files) {
-            if (f != file) continue;
-            const std::string low = proteus::to_lower(file);
-            for (const char* e : {".com", ".exe", ".bat", ".cmd"}) {
-                if (low.ends_with(e)) return proteus::ProgramFile::CanStart;
-            }
-            return proteus::ProgramFile::CantStart;
-        }
-        return proteus::ProgramFile::Missing;
-    };
-    return places;
-}
-
 // The path of the program, or the error.
 std::string found(std::string_view name, const proteus::ProgramPlaces& places) {
     auto r = proteus::find_program(name, places);

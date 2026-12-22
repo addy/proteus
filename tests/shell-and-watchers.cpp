@@ -704,6 +704,61 @@ TEST(syntax_checks_look_only_at_folders_inside_the_project) {
     }
 }
 
+// --- The shell for commands ---
+
+TEST(windows_runs_commands_in_gash_if_path_has_it) {
+    const std::string gash = "C:\\tools\\gash.exe", path = "C:\\Windows;C:\\tools";
+    const proteus::ProgramPlaces with = windows_machine(path, {gash}), without = windows_machine(path, {});
+    proteus::ProgramPlaces elsewhere;
+    elsewhere.path = "/usr/bin";
+    elsewhere.look_at = [](const std::string&) { return proteus::ProgramFile::CanStart; };
+
+    for (const char* setting : {"", "auto", " Auto "}) {
+        proteus::ToolShell shell = proteus::pick_tool_shell(setting, with);
+        CHECK_CASE(shell.spec == gash && shell.why == "auto: gash is on PATH", shell.spec + ", " + shell.why);
+        CHECK_CASE(proteus::resolve_shell_spec(shell.spec, true).kind == "gash", setting);
+        const std::string told = proteus::describe_shell_tool(shell.spec, true);
+        CHECK_CASE(told.find("gash on Windows") != std::string::npos, told);
+
+        shell = proteus::pick_tool_shell(setting, without);
+        CHECK_CASE(shell.why == "auto: gash isn't on PATH", shell.why);
+        CHECK_CASE(proteus::resolve_shell_spec(shell.spec, true).kind == "powershell", setting);
+
+        shell = proteus::pick_tool_shell(setting, elsewhere);
+        CHECK_CASE(shell.spec == setting && shell.why == "auto", shell.spec + ", " + shell.why);
+
+        // What hooks get
+        CHECK_CASE(proteus::resolve_shell_spec(setting, true).kind == "powershell", setting);
+    }
+    for (const char* setting : {"powershell", "pwsh", "cmd", "bash", "gash", "D:\\other\\gash.exe"}) {
+        const proteus::ToolShell shell = proteus::pick_tool_shell(setting, with);
+        CHECK_CASE(shell.spec == setting && shell.why.empty(), shell.spec + ", " + shell.why);
+    }
+}
+
+TEST(the_change_to_gash_is_announced_once) {
+    const proteus::ToolShell gash{"C:\\tools\\gash.exe", "auto: gash is on PATH"}, named{"gash", ""};
+    const proteus::ToolShell powershell{"powershell", "auto: gash isn't on PATH"};
+    struct Start { proteus::ToolShell shell; bool used_before; };
+    struct Case { const char* who; std::vector<Start> starts; const char* announced; };  // x: with this start
+    for (const Case& c : {
+             Case{"somebody who installs gash", {{powershell, false}, {powershell, true}, {gash, true}, {gash, true}}, "..x."},
+             Case{"somebody who upgrades", {{gash, true}, {powershell, true}, {gash, true}}, "x.."},
+             Case{"a new user", {{gash, false}, {gash, true}}, ".."},
+             Case{"somebody who has set gash", {{named, true}, {gash, true}}, ".."}}) {
+        Workspace ws("proteus_gash_notice");
+        proteus::Store store;
+        EXPECT_TRUE(store.open(ws.path("state.db")).ok());
+        std::string announced;
+        for (const Start& s : c.starts) {
+            const std::string notice = proteus::new_shell_notice(store, s.shell, s.used_before);
+            announced += notice.empty() ? "." : "x";
+            CHECK_CASE(notice.empty() || notice.find("\"shell\": \"powershell\"") != std::string::npos, notice);
+        }
+        CHECK_CASE(announced == c.announced, std::string(c.who) + ": " + announced);
+    }
+}
+
 // --- Windows ---
 
 TEST(windows_folders_are_listed_completely) {

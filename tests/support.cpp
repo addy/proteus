@@ -454,6 +454,27 @@ void send_sse_response(int c, const std::string& sse) {
     }
 }
 
+proteus::ProgramPlaces windows_machine(const std::string& path, const std::vector<std::string>& files) {
+    proteus::ProgramPlaces places;
+    places.windows = true;
+    places.path = path;
+    places.pathext = ".COM;.EXE;.BAT;.CMD;.VBS;.JS";
+    places.system = "C:\\Windows\\System32";
+    places.folder = "/C/work";
+    places.look_at = [files](const std::string& file) {
+        for (const std::string& f : files) {
+            if (f != file) continue;
+            const std::string low = proteus::to_lower(file);
+            for (const char* e : {".com", ".exe", ".bat", ".cmd"}) {
+                if (low.ends_with(e)) return proteus::ProgramFile::CanStart;
+            }
+            return proteus::ProgramFile::CantStart;
+        }
+        return proteus::ProgramFile::Missing;
+    };
+    return places;
+}
+
 std::string buffer_row_text(const proteus::tui::CellBuffer& buf, int y) {
     std::string out;
     for (int x = 0; x < buf.cols(); ++x) {

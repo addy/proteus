@@ -96,10 +96,10 @@ class Sandbox:
         # The program file is also a shell script. Linux and macOS may not be able to start it directly.
         return ([] if SYSTEM == "windows" else ["/bin/sh"]) + [self.program, *args]
 
-    def run(self, *args: str) -> tuple[int, str]:
+    def run(self, *args: str, first_path_entry: str = "") -> tuple[int, str]:
         """Runs the program to its end. Returns its exit code and everything it printed."""
         with tempfile.TemporaryFile() as output:
-            code = subprocess.run(self.command(*args), cwd=self.workspace, env=self.environment(),
+            code = subprocess.run(self.command(*args), cwd=self.workspace, env=self.environment(first_path_entry),
                                   stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                   timeout=TIMEOUT).returncode
             output.seek(0)
@@ -289,6 +289,52 @@ def project_folder_needs_trust(box):
     assert code == 0 and "ran.txt" in output, (code, output)  # it lists what the folder runs
     code, output = box.run(*prompt)
     assert code == 0 and os.path.exists(box.path("ran.txt")), (code, output)
+
+
+@check
+def which_shell(box):
+    """--info says which shell runs commands and why. With "auto", Windows uses gash if PATH has it."""
+    windows = SYSTEM == "windows"
+    default = "powershell.exe (Windows PowerShell 5.1) [auto: gash isn't on PATH]" if windows else "[auto]"
+    box.write("config/.proteus/config.json", b'{"shell": "nu"}')
+    for options, expected in (([], default), (["--shell", "auto"], default), (["--shell", "cmd"], "cmd.exe [--shell]"),
+                              (["-C", "config", "--trust-project"], "(Nushell) [config.json]")):
+        code, output = box.run("--info", *options)
+        assert code == 0 and re.search(rf"  Shell: .*{re.escape(expected)}\n", output), (options, output)
+    if not windows:
+        return
+
+    # This "gash" is sort.exe. It prints the lines of the file that it gets, so it prints the command.
+    tools = box.path("tools")
+    os.makedirs(tools)
+    shutil.copy(rf"{os.environ['SystemRoot']}\System32\sort.exe", rf"{tools}\gash.exe")
+    code, output = box.run("--info", first_path_entry=tools)
+    assert f"{tools}/gash.exe".replace("\\", "/") + " [auto: gash is on PATH]" in output, output
+    assert "Hook Shell:   powershell.exe" in output, output
+    with box.serve(first_path_entry=tools) as mcp:
+        assert "echo plum" in mcp.call("shell", command="echo plum")[0]
+
+    class Model(MockModel):
+        def answer(self, messages):
+            if messages[-1]["role"] == "tool":
+                return {"content": "The shell says: " + messages[-1]["content"]}
+            return call_tool("shell", command="echo plum")
+
+    # The change is announced once, and only if there are earlier sessions. Hooks stay with PowerShell.
+    hook = {"command": "Add-Content hooks.txt $PSVersionTable.PSVersion.Major", "shell": True}
+    box.write("hooks.json", json.dumps({"hooks": {"PostToolUse": [hook]}}).encode())
+    options = ["--yolo", "--hooks-config", box.path("hooks.json"), *start_mock_model(Model)]
+    for database, folder, says, announced in (("a.db", "", "plum", False), ("a.db", tools, "echo plum", True),
+                                              ("a.db", tools, "echo plum", False), ("b.db", tools, "echo plum", False)):
+        code, output = box.run("--print", "Go.", "--db", box.path(database), *options, first_path_entry=folder)
+        result = rf"The shell says: exit_code: 0( \[took .+\])?\r?\n{says}\r?\n"  # a new computer's first PowerShell is slow
+        assert code == 0 and re.search(result, output), (folder, code, output)
+        assert ("Commands now run in gash" in output) == announced, (database, folder, announced, output)
+    # So does the command of `proteus watch`.
+    code, output = box.run("watch", "--cmd", "Add-Content watched.txt $PSVersionTable.PSVersion.Major", "--prompt", "Go.",
+                           "--max-turns-auto", "1", *options, first_path_entry=tools)
+    assert code == 0 and "echo plum" in output, (code, output)
+    assert box.read("hooks.txt").split() == [b"5"] * 5 and box.read("watched.txt").split() == [b"5"], output
 
 
 @check
