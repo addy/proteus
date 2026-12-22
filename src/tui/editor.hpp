@@ -4,9 +4,23 @@
 #include "core/program.hpp"
 #include "core/result.hpp"
 
+#include <csignal>
 #include <string>
 
 namespace proteus::tui {
+
+// While this lives, Ctrl+C doesn't end Proteus. It is for the editor while that has the terminal, but the system tells
+// every program there. So this has to live from before the terminal is lent until it is taken back.
+class EditorSignals {
+public:
+    EditorSignals();
+    ~EditorSignals();
+    EditorSignals(const EditorSignals&) = delete;
+    EditorSignals& operator=(const EditorSignals&) = delete;
+
+private:
+    struct sigaction interrupt_ {}, quit_ {};
+};
 
 // The command that starts the editor: what $VISUAL says, or else $EDITOR, or else Notepad on Windows. "" if there is none.
 std::string users_editor();

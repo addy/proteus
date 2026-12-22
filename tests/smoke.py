@@ -509,7 +509,7 @@ def composer_keys(box):
 
 @check
 def prompt_in_an_editor(box):
-    """Ctrl+X opens the prompt in $VISUAL. The keys are for the editor until that ends, Ctrl+C too."""
+    """Ctrl+X opens the prompt in $VISUAL. The keys are for the editor until that ends, Ctrl+C too. Then its modes end, too."""
     prompts = []
 
     class Model(MockModel):
@@ -517,29 +517,32 @@ def prompt_in_an_editor(box):
             prompts.append(messages[-1]["content"])
             return {"content": f"Answer {len(prompts)}."}
 
-    box.write("editor.py", b"""import sys
+    box.write("editor.py", b"""import sys, time
 with open(sys.argv[1], encoding="utf-8") as file:
-    print("The prompt is:", file.read())
-while True:
-    try:
-        line = input("Your line: ")
-        break
-    except KeyboardInterrupt:
-        print("The editor goes on")
+    text = file.read()
+try:
+    print("\x1b[?1h\x1b[?1003hThe prompt is:", text, flush=True)  # modes for its keys and the mouse
+    while True:
+        time.sleep(0.02)
+except KeyboardInterrupt:
+    line = input("The editor goes on. Your line: ")
 with open(sys.argv[1], "a", encoding="utf-8") as file:
     file.write(line + "\\n")
 """)
     env = box.environment() | {"VISUAL": f'"{sys.executable}" "{box.path("editor.py")}"', "EDITOR": "not-this-one"}
     with Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, env, timeout=TIMEOUT) as terminal:
         terminal.wait_for("Ask Proteus")
-        terminal.press("a draft\x18")  # Ctrl+X
+        terminal.press("a draft")
+        terminal.wait_for("a draft")
+        before = terminal.modes()
+        terminal.press("\x18")  # Ctrl+X
         terminal.wait_for("The prompt is: a draft")
-        terminal.wait_for("Your line:")
         terminal.press("\x03")
         terminal.wait_for("The editor goes on")
         terminal.press("and more\r")
         terminal.wait_until(lambda: "and more" in terminal.text() and "Your line" not in terminal.text(),
                             "the prompt in the composer")
+        assert terminal.modes() == before, (before, terminal.modes())
         terminal.press(" words\r")
         terminal.wait_for("Answer 1.")
         assert prompts == ["a draft\nand more words"], prompts

@@ -1379,6 +1379,8 @@ void TerminalSession::lend(std::string_view text, bool only_screen) {
 void TerminalSession::take_back() {
     if (!active_) return;
     (void)set_own_modes();
+    // An editor that was killed has left its own modes on: for keys, for the mouse, and for the focus.
+    write_all("\x1b[>4m\x1b[?1l\x1b>\x1b[?1002l\x1b[?1003l\x1b[?1004l");
     write_all(kTermOwnScreen);
     discard_input();
 }

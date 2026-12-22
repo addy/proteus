@@ -1378,6 +1378,7 @@ TEST(the_prompt_stays_if_the_editor_fails) {
     EXPECT_TRUE(!failing.file().empty());
     EXPECT_TRUE(contains(last_item(kb), failing.file()));
     EXPECT_EQ(read_file_str(failing.file()), std::string("Half of it\n"));
+    EXPECT_EQ(unlink(failing.file().c_str()), 0);
 
     const FakeEditor gives_up(std::nullopt, 1);
     Keyboard second(gives_up.context);
