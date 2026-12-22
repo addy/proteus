@@ -54,10 +54,13 @@ proteus --provider bedrock-mantle --aws-profile my-profile --aws-region us-east-
 
 Proteus takes the provider that has a key, and the welcome screen says which one it is. If there are several, `/provider` or `--provider <name>` chooses. If none has one, the welcome screen shows how to get and save a key, with the commands for your system and shell. See [Providers & Authentication](docs/CONFIGURATION.md#providers--authentication).
 
+Type what you want to have done and press `Enter`. `/help` lists all commands and keys.
+
 ## Common commands
 
 ```sh
 proteus                                          # Interactive TUI
+proteus "fix the failing test"                   # The same, starting with a prompt
 proteus --print "explain the auth flow"          # One-shot agentic turn
 git diff | proteus --print "review this"         # The same, with piped input
 proteus --chat                                   # Line-mode REPL

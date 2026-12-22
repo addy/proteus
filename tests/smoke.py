@@ -382,6 +382,27 @@ def terminal_interface(box):
 
 
 @check
+def prompt_on_the_command_line(box):
+    """The words after the program's name are the first prompt. Without a terminal, Proteus says what to write instead."""
+    prompts = []
+
+    class Model(MockModel):
+        def answer(self, messages):
+            prompts.append(messages[-1]["content"])
+            return {"content": f"Answer {len(prompts)}."}
+
+    options = start_mock_model(Model)
+    for n, words in enumerate((["fix the bug"], ["fix", "the", "bug"]), 1):
+        with Terminal(box.command(*words, *options), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+            terminal.wait_for(f"Answer {n}.")
+            terminal.wait_for("Ask Proteus")
+    assert prompts == ["fix the bug"] * 2, prompts
+    for words, instead in ((["fix the bug"], 'proteus --print "fix the bug"'), (["sesions"], "`proteus sessions`")):
+        code, output = box.run(*words, *options)
+        assert code == 2 and instead in output and "Usage:" not in output, (code, output)
+
+
+@check
 def start_without_a_key(box):
     """Without a key, Proteus sends nothing and shows the steps to one for this system."""
     step = 'setx ANTHROPIC_API_KEY "your key"' if SYSTEM == "windows" else 'export ANTHROPIC_API_KEY="your key"'

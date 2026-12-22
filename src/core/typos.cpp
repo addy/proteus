@@ -1,7 +1,8 @@
 #include "core/typos.hpp"
 
+#include "core/result.hpp"
+
 #include <algorithm>
-#include <vector>
 
 namespace proteus {
 
@@ -20,6 +21,22 @@ size_t count_typos(std::string_view typed, std::string_view word, bool inside) {
         last = row;
     }
     return inside ? *std::min_element(last.begin(), last.end()) : last.back();
+}
+
+std::string closest_word(std::string_view typed, const std::vector<std::string>& words) {
+    const std::string wanted = to_lower(typed);
+    std::string closest;
+    size_t limit = wanted.size() / 3 + 1;
+    for (const std::string& word : words) {
+        const std::string name = to_lower(word);
+        const bool begun = wanted.size() > 3 && name.starts_with(wanted);
+        const size_t typos = begun ? 1 : count_typos(wanted, name);
+        if (typos < limit) {
+            closest = word;
+            limit = typos;
+        }
+    }
+    return closest;
 }
 
 }  // namespace proteus

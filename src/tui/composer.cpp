@@ -89,23 +89,6 @@ bool composer_in_word(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80;
 }
 
-// The command that was probably meant, or "". Short names allow one typo, longer ones two.
-std::string composer_closest_command(std::string_view word, const std::vector<std::string>& commands) {
-    const std::string typed = to_lower(word);
-    std::string closest;
-    size_t limit = typed.size() / 3 + 1;
-    for (const std::string& command : commands) {
-        const std::string name = to_lower(command);
-        const bool begun = typed.size() > 3 && name.starts_with(typed);
-        const size_t typos = begun ? 1 : count_typos(typed, name);
-        if (typos < limit) {
-            closest = command;
-            limit = typos;
-        }
-    }
-    return closest;
-}
-
 }  // namespace
 
 std::optional<std::string> shell_command_in(std::string_view text) {
@@ -130,7 +113,7 @@ SlashText read_slash_text(std::string_view text, const std::vector<std::string>&
     });
     if (!name || (out.word.size() > 1 && access(out.word.c_str(), F_OK) == 0)) return out;
 
-    out.closest = composer_closest_command(out.word, commands);
+    out.closest = closest_word(out.word, commands);
     const bool alone = text.find_first_not_of(kSpace, end) == std::string_view::npos;
     if (alone || !out.closest.empty()) out.kind = SlashText::Kind::Typo;
     return out;
