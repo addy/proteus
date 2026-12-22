@@ -2061,8 +2061,9 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         return {"Error: command cancelled by user" + elapsed + (shown.empty() ? "" : "\n" + shown), true, "", "allow"};
     }
     if (end.value->timed_out) {
+        const std::string background = rt.workspace_is_temporary ? "" : ", or set background=true";
         return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms" + elapsed +
-                    "\nIf the command needs longer, re-run with a larger timeout (seconds) or timeout_ms, or set background=true.\n" +
+                    "\nIf the command needs longer, re-run with a larger timeout (seconds) or timeout_ms" + background + ".\n" +
                     shown,
                 true, "", "allow"};
     }
