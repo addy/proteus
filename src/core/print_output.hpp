@@ -62,9 +62,10 @@ private:
     std::mutex mu_;
     bool jsonl_ = false;
     std::string session_id_;
+    const AgentLoop* agent_ = nullptr;    // of the session
     std::string waiting_;                 // lines from before the session
     TurnProblem problem_;                 // what `result` says about the last turn or error
-    std::optional<TurnSummary> summary_;
+    std::optional<TurnSummary> summary_;  // without a text if the turn had an error
     bool turn_without_result_ = false;
 };
 

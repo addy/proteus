@@ -131,6 +131,7 @@ struct TurnSummary {
     int64_t total_output_tokens = 0;
     int64_t total_cache_read_tokens = 0;
     int64_t last_context_tokens = 0;
+    std::optional<bool> verified;  // whether a verification script let the answer pass, if there was one
 };
 
 // What went wrong in a turn. `kind` is "connection_lost", "output_limit" or "turn_limit" if the answer is
@@ -258,6 +259,9 @@ public:
     Result<TurnSummary> run_turn(const std::string& user_prompt,
                                  const AgentCallbacks& cbs,
                                  std::vector<ImageAttachment> images = {});
+
+    // How far the last turn came, also if it ended with an error.
+    const TurnSummary& last_turn() const { return last_turn_; }
 
     // Replaces all but the last messages by a summary that the model writes. PreCompact hooks can add what
     // has to stay word for word. Nothing changes if it fails or is cancelled. With `too_long`, the model
@@ -392,6 +396,7 @@ private:
     std::string no_compaction_;  // the provider and model that turned out not to have Claude's compaction on demand
     bool told_mended_ = false;
     bool told_unsaved_ = false;
+    TurnSummary last_turn_;
     std::string unsaved_notice_;  // for the user, as soon as there is a way to tell
     std::string refused_row_;     // a prompt that the provider refused, until the database knows
     FrozenPrefix prefix_;

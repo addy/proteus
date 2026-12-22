@@ -4036,6 +4036,8 @@ std::optional<AgentLoop::PromptInTurn> AgentLoop::add_prompt_in_turn(const Agent
 Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                         const AgentCallbacks& cbs,
                                         std::vector<ImageAttachment> images) {
+    TurnSummary& summary = last_turn_;
+    summary = {};
     if (session_id_.empty()) {
         auto st = init_session();
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message);
@@ -4115,7 +4117,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     if (!user_msg.notes.empty()) save_session_state();
     save_settings();
 
-    TurnSummary summary;
     int stop_blocks = 0;
     // The prompts that the model hasn't replied to, and how far the turn was when the first of them came.
     struct {
@@ -4255,7 +4256,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     // One request more than the turn limit allows: it is for a report.
     for (int turn = 0; cfg_.max_turns <= 0 || turn <= cfg_.max_turns; ++turn) {
-        ++summary.turns_executed;
         tell_unsaved(cbs);
 
         if (cfg_.enable_feedback && may_shorten_results()) {
@@ -4452,7 +4452,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
         if (!st.ok() && mend_conversation(*st.error, cbs)) {
             --turn;  // the same request again
-            --summary.turns_executed;
             continue;
         }
         const std::string& failure = st.ok() ? stream_err : st.error->message;
@@ -4467,7 +4466,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     }
                     if (res.ok() && !res.value->summary_text.empty()) {
                         --turn;
-                        --summary.turns_executed;
                         continue;
                     }
                     if (!res.ok()) advice = res.error->message;
@@ -4519,7 +4517,6 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 save_session_state();
                 order_refused = std::move(error);
                 --turn;  // the same request again
-                --summary.turns_executed;
                 continue;
             }
             // If that is refused as well, the first answer is the one about the conversation that the user knows.
@@ -4529,6 +4526,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
 
         from_user = false;
+        ++summary.turns_executed;
         summary.total_input_tokens += turn_in;
         summary.total_output_tokens += turn_out;
         summary.total_cache_read_tokens += turn_cache_read;
@@ -4649,6 +4647,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                         if (verdict.cancelled || (cbs.should_cancel && cbs.should_cancel())) {
                             return Result<TurnSummary>::Err("Cancelled by user");
                         }
+                        summary.verified = verdict.passed && !verdict.script_error;
                         if (!verdict.passed) {
                             ++verify_attempts;
                             if (verdict.non_retryable) {
@@ -4736,7 +4735,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (cfg_.subagent_depth == 0 && steps_all_completed(steps())) {
                 set_steps({});
             }
-            return Result<TurnSummary>::Ok(std::move(summary));
+            return Result<TurnSummary>::Ok(summary);
         }
 
         Message tool_msg;
@@ -5006,7 +5005,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     // A hook or a check wanted another turn after this answer.
     summary.incomplete_kind = "turn_limit";
     summary.incomplete_reason = turn_limit + kTurnLimitAdvice;
-    return Result<TurnSummary>::Ok(std::move(summary));
+    return Result<TurnSummary>::Ok(summary);
 }
 
 Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
