@@ -1145,7 +1145,10 @@ Result<ShellCall> prepare_shell_call(const ResolvedShell& rs,
     const bool takes_a_script = rs.kind == "bash" || rs.kind == "sh" || rs.kind == "gash" ||
                                 rs.kind == "zsh" || rs.kind == "fish";
     if (windows_host && takes_a_script) {
-        auto script = write_shell_script(command, temp_dir);
+        // With -c, bash keeps a single backslash at the very end. At the end of a file it needs two for that.
+        const size_t slashes = command.size() - (command.find_last_not_of('\\') + 1);
+        const bool one_more = slashes % 2 == 1 && (rs.kind == "bash" || rs.kind == "sh");
+        auto script = write_shell_script(one_more ? command + '\\' : command, temp_dir);
         if (!script.ok()) return R::Err(script.error->message);
         call.script_path = std::move(*script.value);
         std::string path = to_windows_shell_path(call.script_path);
