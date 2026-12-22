@@ -1011,7 +1011,7 @@ McpElicitationResponse TuiApp::request_elicitation_blocking(const McpElicitation
 void TuiApp::show_open_permission_question() {
     const auto open = permission_questions_.open();
     if (open == shown_permission_) return;
-    if (shown_permission_) note_unneeded_answer(shown_permission_->request.target);
+    if (shown_permission_) note_unneeded_answer(shown_permission_->request.target, shown_permission_->stopped);
     shown_permission_ = open;
     if (!open) return close_permission_dock();
     open_permission_question(open->request);
@@ -1023,7 +1023,7 @@ void TuiApp::show_open_form() {
     // The approval dialog goes first. Somebody may be typing a reason into it.
     if (perm_dock_active_ && open != shown_form_) open = nullptr;
     if (open == shown_form_) return;
-    if (shown_form_) note_unneeded_answer(shown_form_->request.server_name);
+    if (shown_form_) note_unneeded_answer(shown_form_->request.server_name, shown_form_->stopped);
     shown_form_ = open;
     if (!open) return resolve_elicitation("cancel");
     open_elicitation_preview(open->request);
@@ -1031,15 +1031,14 @@ void TuiApp::show_open_form() {
     if (term_.active()) term_.set_program_status("blocked", "question");
 }
 
-// Unless we are leaving, only the question of an MCP server ends without an answer.
-void TuiApp::note_unneeded_answer(const std::string& server_name) {
-    if (running_ && !cancel_requested_.load()) add_notice("The MCP server " + server_name + " doesn't wait for your answer any more.");
+// Unless we are leaving or the user has stopped something, only the question of an MCP server ends without an answer.
+void TuiApp::note_unneeded_answer(const std::string& server_name, bool stopped) {
+    if (running_ && !stopped && !cancel_requested_.load()) add_notice("The MCP server " + server_name + " doesn't wait for your answer any more.");
 }
 
 void TuiApp::resolve_permission(UserApproval choice, std::string feedback) {
     if (const auto shown = std::exchange(shown_permission_, nullptr)) {
-        const std::string server = shown->request.target;
-        if (!permission_questions_.answer(shown, {choice, std::move(feedback)})) note_unneeded_answer(server);
+        if (!permission_questions_.answer(shown, {choice, std::move(feedback)})) note_unneeded_answer(shown->request.target, shown->stopped);
         last_typed_ms_ = 0;  // done, so the next question interrupts nobody
     }
     close_permission_dock();
@@ -1062,7 +1061,7 @@ void TuiApp::resolve_elicitation(const std::string& action) {
     resp.action = action;
     resp.content_json = (action == "accept") ? serialize_elicitation_fields(elicit_fields_) : "{}";
     if (const auto shown = std::exchange(shown_form_, nullptr)) {
-        if (!forms_.answer(shown, std::move(resp))) note_unneeded_answer(shown->request.server_name);
+        if (!forms_.answer(shown, std::move(resp))) note_unneeded_answer(shown->request.server_name, shown->stopped);
         last_typed_ms_ = 0;
     }
     if (modal_kind_ == ModalKind::Elicitation) modal_kind_ = ModalKind::None;
@@ -1122,9 +1121,19 @@ bool TuiApp::restore_queued_prompts() {
 
 // Messages that came during a compaction or a verification start a turn, unless the user has stopped that.
 void TuiApp::go_on_after_job() {
-    if (cancel_requested_.load() && !steer_requested_) (void)restore_queued_prompts();
+    const bool stopped = cancel_requested_.load() && !steer_requested_;
+    forget_stop();
+    if (stopped) (void)restore_queued_prompts();
     else launch_next_queued_turn();
     steer_requested_ = false;
+}
+
+// Esc was for the turn, compaction, command or check that has now ended, and for nothing that comes later.
+void TuiApp::forget_stop() {
+    if (!cancel_requested_.exchange(false)) return;
+    // A server may notice only now that nobody waits for these any more.
+    if (shown_permission_) shown_permission_->stopped = true;
+    if (shown_form_) shown_form_->stopped = true;
 }
 
 bool TuiApp::esc_was_for_waiting() {
@@ -1431,7 +1440,7 @@ void TuiApp::start_mcp_auth_worker(std::string server_name) {
         }
         ocfg.should_cancel = [this] { return mcp_auth_cancel_.load(); };
         auto auth_res = ctx_.mcp->oauth().authenticate(cfg.oauth_server(), "", ocfg);
-        bool cancelled = mcp_auth_cancel_.load() || cancel_requested_.load();
+        bool cancelled = mcp_auth_cancel_.load();
 
         UiEvent ev;
         ev.kind = UiEvent::Kind::McpAuthDone;
@@ -1697,6 +1706,7 @@ void TuiApp::drain_ui_events() {
                 busy_.store(false);
                 transient_status_.clear();
                 if (cancel_requested_.load() && !steer_requested_) (void)restore_queued_prompts();
+                forget_stop();
                 steer_requested_ = false;
                 if (!steps_.empty()) {
                     bool all_done = true;
@@ -1737,6 +1747,7 @@ void TuiApp::drain_ui_events() {
                 busy_.store(false);
                 transient_status_.clear();
                 active_auto_turn_watcher_id_.clear();
+                forget_stop();
                 if (steer_requested_ && !waiting_.empty()) {
                     steer_requested_ = false;
                     add_notice("Interrupted for your message.");
