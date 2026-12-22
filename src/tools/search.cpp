@@ -285,8 +285,15 @@ size_t lines_before(std::string_view text, size_t pos, size_t lines) {
     return pos;
 }
 
-// Whether a regex asks for a line break, as \n or as the character itself. [^\n] doesn't.
+// Whether a regex asks for a line break: as \n, as the character itself, with a set such as [\s\S], or with
+// the flag s, which lets a dot stand for it. [^\n] doesn't.
 bool has_line_break(std::string_view regex) {
+    for (const char* any : {"[\\s\\S]", "[\\S\\s]", "[\\d\\D]", "[\\D\\d]", "[\\w\\W]", "[\\W\\w]"}) {
+        if (regex.find(any) != std::string_view::npos) return true;
+    }
+    const std::string_view flags = regex.substr(0, regex.starts_with("(?") ? regex.find_first_not_of("ims", 2) : 0);
+    if (flags.find('s') != std::string_view::npos && regex.substr(flags.size()).starts_with(')')) return true;
+
     bool none_of = false;  // in [^...]
     for (size_t i = 0; i < regex.size(); ++i) {
         const bool escape = regex[i] == '\\' && i + 1 < regex.size();
@@ -301,7 +308,7 @@ bool has_line_break(std::string_view regex) {
 // Why a search may have found nothing although the text is there.
 std::string hint(const GrepRequest& req) {
     const bool line_break = req.regex ? has_line_break(req.pattern) : req.ignore_case && count_lines(req.pattern) > 0;
-    if (line_break) return "(the pattern has a line break, but lines are searched one by one)\n";
+    if (line_break) return "(lines are searched one by one, so the pattern can't match a line break)\n";
     if (req.regex) {
         const bool escaped_bar = req.pattern.find("\\|") != std::string::npos;
         return escaped_bar ? "(\\| stands for the character |. To find a or b, write a|b)\n" : "";
