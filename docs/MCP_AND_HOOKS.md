@@ -33,7 +33,7 @@ If several of these files have an entry for the same server, the entries are mer
 | Field | Transport | Description |
 |---|---|---|
 | `command`, `args`, `env` | `stdio` | Child process JSON-RPC over newline-delimited stdin/stdout. `command` is a name on `PATH`, such as `npx` (on Windows, too), or a path. See [how programs are started](TOOLS_AND_SAFETY.md#how-programs-are-started) |
-| `url`, `headers` | `Streamable HTTP` | HTTP POST JSON-RPC with SSE response streaming and `Mcp-Session-Id` tracking |
+| `url`, `headers` | `Streamable HTTP` | HTTP POST JSON-RPC with SSE response streaming and `Mcp-Session-Id` tracking. `MCP-Protocol-Version` is the version that the server has answered with |
 | `expose` | Both | `"codemode"` *(default)*, `"direct"`, or `"both"` |
 | `timeout` | Both | [How long a call may take](#how-long-a-call-may-take), in milliseconds. The default is `60000`, the least is `1000` |
 | `disabled` | Both | Set `true` in a higher overlay layer to disable a baked-in server |
@@ -150,7 +150,7 @@ Use `proteus serve-mcp` to expose Proteus's native pure-C++ tools (`read`, `writ
 }
 ```
 
-- **Protocol:** Newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (CRLF-safe; all diagnostics strictly to `stderr`; 16 MiB line limit).
+- **Protocol:** Newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (CRLF-safe; all diagnostics strictly to `stderr`; 16 MiB line limit). `serve-mcp` speaks the MCP versions 2024-11-05, 2025-03-26, and 2025-06-18. It answers a client that asks for another one with the newest of them.
 - **Safe defaults:** `shell` is off unless `--allow-shell` is passed, `--read-only` blocks mutations both directly and through nested `code_exec` calls, and baseline deny rules protect `.env`, `.ssh`, `.aws`, and private keys even with `--yolo`.
 - **Governance:** Every tool call (including nested `code_exec` calls) routes through `HookEngine`, `PermissionEngine`, and SQLite `tool_audit` (pass `--db <path>` to persist audit logs and `session.state`).
 - **Config redaction:** `proteus://config` uses a strict allowlist and redacts `api_key` and `headers`.
