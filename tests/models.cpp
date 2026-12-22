@@ -1179,6 +1179,22 @@ TEST(providers_can_have_any_name) {
                        json_at(server.body(0), "model") == R"("local-model")",
                    std::string(as) + ": " + std::to_string(run.code) + " " + run.err);
     }
+    // Google's own variables are for Google, and for any address that the entry `gemini` has.
+    for (const std::string name : {"google", "gemini"}) {
+        ScriptedServer server({json_http("200 OK", R"({"models":[]})"), wire_answer(ApiKind::Gemini, "hello")});
+        const std::string config = R"({"providers":{")" + name + R"(":{"base_url":")" + server.url() + R"(","model":"m"}}})";
+        (void)run_program(config, "GOOGLE_API_KEY=SECRET", "models " + name);
+        (void)run_program(config, "GOOGLE_API_KEY=SECRET", "--print hi --provider " + name);
+        const auto info = run_program(config, "GOOGLE_API_KEY=SECRET", "--info");
+        const bool expected = name == "gemini";
+        const size_t line = info.out.find("- " + name + " ");
+        const std::string shown = line == std::string::npos ? "" : info.out.substr(line, info.out.find('\n', line) - line);
+        CHECK_CASE(server.head(0).starts_with("GET ") && server.head(1).starts_with("POST ") &&
+                       (server.head(0).find("SECRET") != std::string::npos) == expected &&
+                       (server.head(1).find("SECRET") != std::string::npos) == expected &&
+                       (shown.find("key=set") != std::string::npos) == expected,
+                   "$GOOGLE_API_KEY for " + name + ": " + server.head(0) + " | " + server.head(1) + " | " + shown);
+    }
     // The command that an error suggests works.
     {
         ScriptedServer server({json_http("404 Not Found", R"({"error":{"message":"no such model","code":"model_not_found"}})"),

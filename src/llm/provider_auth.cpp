@@ -1237,6 +1237,28 @@ ReportedModel auth_read_copilot_model(yyjson_val* item) {
 
 }  // namespace
 
+std::vector<std::string> api_key_variables(const std::string& name, const ProviderConfig& settings) {
+    std::vector<std::string> out;
+    if (!settings.api_key_env.empty()) out.push_back(settings.api_key_env);
+    // Google's own variables are for Google, and for any address that the user gives the entry `gemini`.
+    const bool gemini = canonical_provider_name(name) == "gemini" && settings.auth_mode != "copilot" &&
+                        settings.auth_mode != "aws_sigv4";
+    if (gemini && (name == "gemini" || is_official_address(ProviderKind::Gemini, settings.base_url))) {
+        for (const char* variable : {"GEMINI_API_KEY", "GOOGLE_API_KEY"}) {
+            if (settings.api_key_env != variable) out.push_back(variable);
+        }
+    }
+    return out;
+}
+
+std::string find_api_key(const std::string& name, const ProviderConfig& settings) {
+    std::string key = settings.api_key;
+    for (const auto& variable : api_key_variables(name, settings)) {
+        if (key.empty()) key = env_str(variable.c_str());
+    }
+    return key;
+}
+
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        Store* store,
                                                        const std::string& provider_name,
@@ -1256,10 +1278,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
         req.headers.emplace_back(k, v);
     }
 
-    std::string api_key = pcfg.api_key;
-    if (api_key.empty() && !pcfg.api_key_env.empty()) {
-        api_key = env_str(pcfg.api_key_env.c_str());
-    }
+    const std::string api_key = find_api_key(provider_name, pcfg);
 
     std::string bedrock_fallback_url;
     std::string bedrock_region;
@@ -1310,10 +1329,6 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
         }
         req.headers.emplace_back("X-GitHub-Api-Version", kCopilotApiVersion);
     } else if (is_gemini) {
-        if (api_key.empty()) {
-            api_key = env_str("GEMINI_API_KEY");
-            if (api_key.empty()) api_key = env_str("GOOGLE_API_KEY");
-        }
         std::string base = strip_trailing_slash(pcfg.base_url);
         if (base.empty()) base = "https://generativelanguage.googleapis.com";
         req.url = base + "/v1beta/models?pageSize=200";

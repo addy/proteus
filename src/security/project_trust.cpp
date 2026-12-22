@@ -498,15 +498,11 @@ std::vector<std::string> trust_credentials(const std::string& name, const Provid
         return {"Your API key"};
     }
     std::vector<std::string> out;
-    if (!p.api_key_env.empty()) out.push_back("$" + p.api_key_env);
+    for (const auto& variable : api_key_variables(name, p)) out.push_back("$" + variable);
     if (trust_uses_aws(name, p)) {
         out.push_back("Your AWS login" + (p.aws_profile.empty() ? "" : " (profile " + p.aws_profile + ")"));
     } else if (trust_uses_copilot(name, p)) {
         out.push_back("Your GitHub Copilot login");
-    } else if (canonical_provider_name(name) == "gemini") {
-        for (const char* var : {"$GEMINI_API_KEY", "$GOOGLE_API_KEY"}) {
-            if (std::find(out.begin(), out.end(), var) == out.end()) out.push_back(var);
-        }
     }
     return out;
 }

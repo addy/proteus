@@ -107,6 +107,11 @@ std::string copilot_auth_status_summary(Store* store, const ProviderConfig& pcfg
 // Clears in-memory AWS & Copilot credential/model caches (useful for tests or logout).
 void clear_provider_auth_caches();
 
+// The environment variables that a provider's API key comes from. The first one that is set counts.
+std::vector<std::string> api_key_variables(const std::string& name, const ProviderConfig& settings);
+// The API key from the settings, or else from those variables; empty if there is none.
+std::string find_api_key(const std::string& name, const ProviderConfig& settings);
+
 // Lists the models that a provider offers. Anthropic, Google and Copilot also report the limits of each
 // model, which model_facts() uses from then on.
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
