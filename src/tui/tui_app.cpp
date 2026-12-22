@@ -1019,7 +1019,10 @@ bool TuiApp::restore_queued_prompts() {
         composer_.put_back(std::move(*prompt));
         any = true;
     }
-    if (any) waiting_on_screen_ = false;
+    if (any) {
+        waiting_on_screen_ = false;
+        if (ac_open_) update_autocomplete();  // what they belong to has moved
+    }
     return any;
 }
 
