@@ -65,6 +65,13 @@ struct StoredPermissionRule {
     int64_t created_at = 0;
 };
 
+// What every request of a session begins with, and what Proteus has to know about it to go on.
+struct SessionPrefix {
+    std::string system_prompt;
+    std::string tools_json;
+    std::string state_json;
+};
+
 std::string generate_id(std::string_view prefix);
 int64_t unix_now_sec();
 int64_t unix_now_ms();
@@ -113,6 +120,11 @@ public:
     Status log_tool_audit(const ToolAuditRecord& rec);
     Result<std::vector<ToolAuditRecord>> list_tool_audit(const std::string& session_id,
                                                          int limit = 100);
+
+    // Not in the session KV, because scripts can write there.
+    Status save_session_prefix(const std::string& session_id, const SessionPrefix& prefix);
+    Status update_session_state(const std::string& session_id, const std::string& state_json);
+    Result<std::optional<SessionPrefix>> load_session_prefix(const std::string& session_id);
 
     // Session KV (for Code Mode session.state & plugin state)
     Status kv_set(const std::string& session_id,

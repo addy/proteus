@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -139,6 +140,17 @@ struct CompactSummary {
     std::string summary_text;
 };
 
+// What every request of a session begins with. It stays the same, also after a restart: Claude's current
+// models refuse a conversation whose beginning has changed, and providers cache only an unchanged one.
+// What changes later is told at the end of the conversation.
+struct FrozenPrefix {
+    bool set = false;
+    std::string system_prompt;
+    std::vector<ToolSpec> tools;
+    std::map<std::string, std::string> told;  // what the model knows: a name for each part and tool, and its digest
+    bool outdated = false;                    // something was told since
+};
+
 // Serialization helpers for SQLite message persistence.
 std::string serialize_message_json(const Message& msg);
 Result<Message> deserialize_message_json(const std::string& role_str, const std::string& json);
@@ -175,7 +187,7 @@ public:
     PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
     const std::vector<Message>& messages() const { return messages_; }
-    const std::vector<OverlayFile>& loaded_instructions() const { return loaded_instructions_; }
+    std::vector<OverlayFile> loaded_instructions() const;
     const PromotedToolRegistry& promoted_tools() const { return promoted_tools_; }
     PromotedToolRegistry& promoted_tools() { return promoted_tools_; }
     BackgroundTracker* bg_tracker() const { return bg_tracker_; }
@@ -236,6 +248,8 @@ public:
 
 private:
     CompletionRequest make_base_completion_request() const;
+    // The whole conversation with its frozen beginning.
+    CompletionRequest make_session_request() const;
     std::vector<ToolSpec> collect_tools() const;
     std::set<std::string> reserved_tool_names() const;
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
@@ -245,12 +259,21 @@ private:
                                          const std::string& scope_str,
                                          const std::string& session_id,
                                          const std::string& parent_call_id);
-    std::string build_effective_system_prompt() const;
+    // The parts of the system prompt, each with a name that stays the same when its text changes.
+    std::vector<std::pair<std::string, std::string>> prompt_sections() const;
+    std::string system_prompt() const;
+    void load_instructions();
+    void freeze_prefix();
+    bool restore_prefix(const SessionPrefix& saved);
+    bool can_tell_changes() const;
+    std::string tell_changes();
+    std::string session_state_json() const;
+    void save_session_state();
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
-    // Returns the ID of the saved row, or "" if nothing was saved.
-    std::string persist_message(const Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
+    void add_message(Message msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
+    void save_message(Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     void persist_steps_locked();
     void ask_for_model_limits(const std::function<bool()>& should_cancel);
     int output_limit_for(int64_t answer_tokens, const std::string& effort) const;
@@ -269,12 +292,13 @@ private:
     std::string last_msg_id_;
     std::string session_extra_context_;
     std::string session_tag_;
+    FrozenPrefix prefix_;
     std::string spill_dir_;
     bool session_started_ = false;
     std::vector<Message> messages_;
     std::vector<OverlayFile> loaded_instructions_;
     std::set<std::string> loaded_instruction_dirs_;
-    std::mutex inst_mu_;
+    mutable std::mutex inst_mu_;
     mutable std::mutex tool_search_mu_;
     std::set<std::string> seen_tool_search_decls_;
     mutable std::mutex steps_mu_;

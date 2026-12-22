@@ -1,6 +1,7 @@
 #include "store/store.hpp"
 
 #include "core/process_util.hpp"
+#include "llm/provider_auth.hpp"
 
 #include "sqlite3.h"
 
@@ -238,6 +239,19 @@ CREATE TABLE IF NOT EXISTS session_kv (
     value_json TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(session_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS session_prefix (
+    session_id TEXT PRIMARY KEY,
+    system_prompt_id TEXT NOT NULL,
+    tools_id TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prefix_texts (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS oauth_tokens (
@@ -658,6 +672,75 @@ Result<std::vector<ToolAuditRecord>> Store::list_tool_audit(const std::string& s
         out.push_back(std::move(rec));
     }
     return Result<std::vector<ToolAuditRecord>>::Ok(std::move(out));
+}
+
+Status Store::save_session_prefix(const std::string& session_id, const SessionPrefix& prefix) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    // Most sessions begin with the same texts, so each text is stored once.
+    const std::string system_prompt_id = sha256_hex(prefix.system_prompt);
+    const std::string tools_id = sha256_hex(prefix.tools_json);
+    for (const auto& [id, text] : {std::pair{&system_prompt_id, &prefix.system_prompt},
+                                   std::pair{&tools_id, &prefix.tools_json}}) {
+        StmtGuard sg;
+        if (sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO prefix_texts(id, text) VALUES(?, ?)", -1, &sg.stmt,
+                               nullptr) != SQLITE_OK) {
+            return Status::Err(sqlite3_errmsg(db_));
+        }
+        sqlite3_bind_text(sg.stmt, 1, id->c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(sg.stmt, 2, text->c_str(), static_cast<int>(text->size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    }
+
+    StmtGuard sg;
+    const char* sql =
+        "INSERT OR REPLACE INTO session_prefix(session_id, system_prompt_id, tools_id, state_json, updated_at) "
+        "VALUES(?, ?, ?, ?, ?)";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, system_prompt_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 3, tools_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 4, prefix.state_json.c_str(), static_cast<int>(prefix.state_json.size()),
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 5, unix_now_sec());
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Status Store::update_session_state(const std::string& session_id, const std::string& state_json) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql = "UPDATE session_prefix SET state_json = ?, updated_at = ? WHERE session_id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, state_json.c_str(), static_cast<int>(state_json.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(sg.stmt, 2, unix_now_sec());
+    sqlite3_bind_text(sg.stmt, 3, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
+Result<std::optional<SessionPrefix>> Store::load_session_prefix(const std::string& session_id) {
+    using Found = Result<std::optional<SessionPrefix>>;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Found::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "SELECT s.text, t.text, p.state_json FROM session_prefix p JOIN prefix_texts s ON s.id = p.system_prompt_id "
+        "JOIN prefix_texts t ON t.id = p.tools_id WHERE p.session_id = ?";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Found::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_ROW) return Found::Ok(std::nullopt);
+    return Found::Ok(SessionPrefix{col_text(sg.stmt, 0), col_text(sg.stmt, 1), col_text(sg.stmt, 2)});
 }
 
 Status Store::kv_set(const std::string& session_id,
