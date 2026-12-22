@@ -253,7 +253,7 @@ private:
     // A request of the server's that we work on.
     struct Question {
         std::string id;        // as JSON
-        int64_t for_call = 0;  // over HTTP: it came with the answer to this call
+        int64_t for_call = 0;  // the call that it came for. Only the answer to a call over HTTP tells. 0 if nobody knows
         std::atomic<bool> over{false};       // nobody waits for the answer any more
         std::atomic<bool> withdrawn{false};  // because the server said so. Then it gets none
     };
@@ -287,16 +287,24 @@ private:
                                           const CallPtr& call = nullptr,
                                           const std::function<bool()>& should_cancel = nullptr,
                                           bool last_words = false);
+    // What all requests over HTTP have in common.
+    HttpRequest http_request(const char* method, const std::string& token, bool* in_session = nullptr);
+    // The login for the next request. It comes from the store each time, so that everyone uses a new one at once.
+    // `refused` is the token that the server doesn't take any more.
+    OAuthAccess login_for_request(const std::string& refused, const std::function<bool()>& should_cancel);
+    // Holds a stream open on which a server over HTTP can say something outside of a call.
+    void listen();
     static Result<std::string> answer_of(Call& call);
     // Ends a call without an answer, tells the server, and says why. Needs calls_mu_.
     Result<std::string> give_up(const CallPtr& call, bool by_user);
     void tell_server_to_stop(const Call& call, const char* reason);  // needs calls_mu_, too
 
     // Reads a message from the server: an answer, a request or a notification. Returns false if it isn't one.
-    // `for_call` is the call that it came for, over HTTP.
+    // `for_call` as in Question.
     bool handle_incoming_message(const std::string& json_msg, int64_t for_call = 0);
     // The same for one that is too long to read. Whoever waits for it hears that.
     void refuse_long_message(const std::string& id_json, bool is_request);
+    void tools_have_changed();
     void handle_server_request(const std::string& id_json,
                                const std::string& method,
                                const std::string& params_json,
@@ -306,7 +314,7 @@ private:
     // From now on, the server doesn't wait for us any more, and its time runs again. Needs calls_mu_.
     void end_question(Question& question);
     void close_question(const QuestionPtr& question);
-    bool waits_for_us(int64_t call) const;  // whether we work on a question that belongs to this call. Needs calls_mu_
+    bool waits_for_us(int64_t call) const;  // whether we work on a question that may belong to this call. Needs calls_mu_
     void reply_to_server(const std::string& reply_json);
 
     McpServerConfig cfg_;
@@ -322,6 +330,7 @@ private:
     std::atomic<int64_t> next_id_{1};
     std::string server_info_;
     bool says_it_has_tools_ = false;
+    bool says_when_they_change_ = false;
     std::atomic<bool> tools_outdated_{false};
 
     mutable std::mutex calls_mu_;       // for everything about calls, questions and what the writer has to send
@@ -354,6 +363,7 @@ private:
     // Streamable HTTP state
     std::mutex http_mu_;
     std::string session_id_;
+    std::thread listener_thread_;
     std::atomic<int64_t> last_words_until_ms_{0};
 };
 

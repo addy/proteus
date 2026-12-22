@@ -47,6 +47,11 @@ constexpr int kMcpcLastWordsMs = 300;       // for messages that are under way w
 constexpr int kMcpcRenewPauseMs = 1000;     // the least between two looks at the tools of a server that has changed them
 constexpr int kMcpcMostRenewPauseMs = 60000;
 constexpr int kMcpcRenewWaitMs = 2000;      // for the tools that a call has changed
+// For the stream on which a server over HTTP can say something outside of a call:
+constexpr int kMcpcListenPauseMs = 1000;    // the least before we open it again. It doubles if that doesn't last
+constexpr int kMcpcMostListenPauseMs = 5 * 60000;
+constexpr int kMcpcLongStreamMs = 10000;
+constexpr int kMcpcMostSilenceMs = 5 * 60000;  // then the connection may be dead
 constexpr size_t kMcpcMostQuestions = 8;    // of one server at the same time
 constexpr size_t kMcpcMostWaiting = 1000;   // answers to a server that doesn't read them
 
@@ -878,11 +883,10 @@ Result<std::string> McpClient::give_up(const CallPtr& call, bool by_user) {
     } else if (call->started || call->sent) {
         tell_server_to_stop(*call, by_user ? "The user cancelled the call" : "The client's time limit is over");
     }
-    // Over stdio, nobody knows which call a question belongs to. It may be for one that goes on.
-    const bool http = cfg_.transport == McpTransportKind::StreamableHttp;
+    // If nobody knows which call a question belongs to, it may be for one that goes on.
     const bool others_wait = std::any_of(calls_.begin(), calls_.end(), [](const auto& c) { return !c.second->done; });
     for (auto& question : questions_) {
-        if (http ? question->for_call == call->id : !others_wait) question->over.store(true);
+        if (question->for_call == 0 ? !others_wait : question->for_call == call->id) question->over.store(true);
     }
 
     if (by_user) return Result<std::string>::Err(kMcpcCancelledText, call->sent ? kMcpcGivenUp : kMcpcCancelled);
@@ -905,7 +909,7 @@ void McpClient::tell_server_to_stop(const Call& call, const char* reason) {
 
 bool McpClient::waits_for_us(int64_t call) const {
     return std::any_of(questions_.begin(), questions_.end(), [&](const QuestionPtr& q) {
-        return !q->over.load() && (cfg_.transport == McpTransportKind::Stdio || q->for_call == call);
+        return !q->over.load() && (q->for_call == 0 || q->for_call == call);
     });
 }
 
@@ -921,7 +925,7 @@ void McpClient::reply_to_server(const std::string& reply_json) {
 void McpClient::end_question(Question& question) {
     if (question.over.exchange(true)) return;
     for (auto& [id, call] : calls_) {
-        if (cfg_.transport == McpTransportKind::Stdio || question.for_call == id) call->limit.restart(mcpc_now_ms());
+        if (question.for_call == 0 || question.for_call == id) call->limit.restart(mcpc_now_ms());
     }
     calls_cv_.notify_all();
 }
@@ -1099,8 +1103,7 @@ bool McpClient::handle_incoming_message(const std::string& json_msg, int64_t for
             end_question(*question);
         }
     } else if (method == "notifications/tools/list_changed") {
-        tools_outdated_.store(true);
-        if (tools_changed_cb_) tools_changed_cb_();
+        tools_have_changed();
     } else if (method.empty() && yyjson_is_int(id_v)) {
         bool is_error = false;
         int error_code = -1;
@@ -1117,6 +1120,31 @@ bool McpClient::handle_incoming_message(const std::string& json_msg, int64_t for
     }
     yyjson_doc_free(doc);
     return true;
+}
+
+void McpClient::tools_have_changed() {
+    tools_outdated_.store(true);
+    if (tools_changed_cb_) tools_changed_cb_();
+}
+
+HttpRequest McpClient::http_request(const char* method, const std::string& token, bool* in_session) {
+    HttpRequest req;
+    req.method = method;
+    req.url = cfg_.url;
+    req.insecure_skip_verify = cfg_.oauth.insecure_skip_verify;
+    req.headers.emplace_back("MCP-Protocol-Version", "2025-06-18");
+    for (const auto& [k, v] : cfg_.headers) req.headers.emplace_back(k, v);
+    if (!token.empty()) req.headers.emplace_back("Authorization", "Bearer " + token);
+    std::lock_guard<std::mutex> lk(http_mu_);
+    if (!session_id_.empty()) req.headers.emplace_back("Mcp-Session-Id", session_id_);
+    if (in_session) *in_session = !session_id_.empty();
+    return req;
+}
+
+OAuthAccess McpClient::login_for_request(const std::string& refused, const std::function<bool()>& should_cancel) {
+    const bool own_header = std::any_of(cfg_.headers.begin(), cfg_.headers.end(),
+                                        [](const auto& header) { return to_lower(header.first) == "authorization"; });
+    return oauth_ && !own_header ? oauth_->access(cfg_.oauth_server(), refused, should_cancel) : OAuthAccess{};
 }
 
 Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
@@ -1157,14 +1185,11 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
     auto do_post = [&](const std::string& bearer,
                        std::string& www_auth_out,
                        int& status_out) -> Answer {
-        HttpRequest req;
-        req.method = "POST";
-        req.url = cfg_.url;
+        bool in_session = false, sent = false;
+        HttpRequest req = http_request("POST", bearer, &in_session);
         req.timeout_ms = call ? std::min(call->timeout_ms, kMcpcSendMs) : kMcpcPostMs;
         if (call) req.answer_timeout_ms = INT32_MAX;  // has_ended() knows better
         req.should_cancel = has_ended;
-        req.insecure_skip_verify = cfg_.oauth.insecure_skip_verify;
-        bool sent = false;
         req.send_once = call && call->method == "tools/call";
         req.on_sent = [&] {
             sent = true;
@@ -1174,18 +1199,6 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         };
         req.headers.emplace_back("Content-Type", "application/json");
         req.headers.emplace_back("Accept", "application/json, text/event-stream");
-        req.headers.emplace_back("MCP-Protocol-Version", "2025-06-18");
-
-        for (const auto& [k, v] : cfg_.headers) req.headers.emplace_back(k, v);
-        if (!bearer.empty()) req.headers.emplace_back("Authorization", "Bearer " + bearer);
-        bool in_session = false;
-        {
-            std::lock_guard<std::mutex> lk(http_mu_);
-            if (!session_id_.empty()) {
-                req.headers.emplace_back("Mcp-Session-Id", session_id_);
-                in_session = true;
-            }
-        }
         req.body = json_body;
 
         status_out = 0;
@@ -1258,14 +1271,10 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         return Answer::Ok(std::move(raw_body));
     };
 
-    // The login comes from the store for each request, so that everyone uses a new one at once.
-    const bool own_header = std::any_of(cfg_.headers.begin(), cfg_.headers.end(),
-                                        [](const auto& header) { return to_lower(header.first) == "authorization"; });
     std::string www_auth, refused, problem;
     int status = 0;
     for (;;) {
-        OAuthAccess login;
-        if (oauth_ && !own_header) login = oauth_->access(cfg_.oauth_server(), refused, has_ended);
+        const OAuthAccess login = login_for_request(refused, has_ended);
         if (has_ended()) {
             if (end != End::TimeUp) return ended();
             return Answer::Err("The login for " + cfg_.name + " couldn't be renewed within " + mcpc_time_text(call->timeout_ms));
@@ -1302,6 +1311,54 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         call->limit.restart(mcpc_now_ms());
     }
     return do_post(auth_res.value->access_token, www_auth, status);
+}
+
+void McpClient::listen() {
+    const std::function<bool()> stopped = [this] { return stopped_.load(); };
+    std::string refused;
+    int64_t pause_ms = 0;
+    for (bool again = false; !stopped(); again = true) {
+        const OAuthAccess login = login_for_request(refused, stopped);
+        const bool may_ask = refused.empty() || !login.token.empty();
+        if (!may_ask && login.problem.empty()) return;  // the user has to sign in, and that connects the server again
+
+        int status = 0;
+        bool is_open = false;
+        const int64_t start_ms = mcpc_now_ms();
+        SseParser sse([this](const SseEvent& ev) {
+            if (!ev.data.empty()) handle_incoming_message(ev.data);
+            return true;
+        }, kMcpcMostMessage);
+        if (may_ask) {
+            HttpRequest req = http_request("GET", login.token);
+            req.headers.emplace_back("Accept", "text/event-stream");
+            req.timeout_ms = kMcpcPostMs;
+            req.answer_timeout_ms = kMcpcMostSilenceMs;
+            req.should_cancel = stopped;
+            (void)http_->request_stream(
+                req,
+                [&](const HttpResponseMeta& meta) {
+                    status = meta.status_code;
+                    is_open = status == 200 && to_lower(meta.get_header("content-type")).find("text/event-stream") != std::string::npos;
+                    if (is_open && again) tools_have_changed();  // maybe, while there was no stream
+                    return is_open;
+                },
+                [&](std::string_view chunk) { return sse.feed(chunk); });
+        }
+        if (status == 401) {
+            if (login.token.empty() || login.is_new) return;
+            refused = login.token;
+            continue;
+        }
+        // The server has no such stream, or has forgotten the session. Then the next call gets a new one.
+        if (status == 404 || status == 405 || status == 501) return;
+
+        const int64_t least_ms = std::clamp<int64_t>(sse.retry_ms(), kMcpcListenPauseMs, kMcpcMostListenPauseMs);
+        const bool has_lasted = is_open && mcpc_now_ms() - start_ms >= kMcpcLongStreamMs;
+        pause_ms = has_lasted ? least_ms : std::clamp<int64_t>(2 * pause_ms, least_ms, kMcpcMostListenPauseMs);
+        std::unique_lock<std::mutex> lk(calls_mu_);
+        calls_cv_.wait_for(lk, std::chrono::milliseconds(pause_ms), stopped);
+    }
 }
 
 McpClient::Call::Call(int64_t id_, const std::string& method_, int timeout_ms_)
@@ -1371,7 +1428,9 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     }
 
     if (yyjson_doc* d = yyjson_read(init_res.value->c_str(), init_res.value->size(), 0)) {
-        says_it_has_tools_ = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(d), "capabilities"), "tools") != nullptr;
+        yyjson_val* tools = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(d), "capabilities"), "tools");
+        says_it_has_tools_ = tools != nullptr;
+        says_when_they_change_ = j_bool(tools, "listChanged", false);
         yyjson_val* si = yyjson_obj_get(yyjson_doc_get_root(d), "serverInfo");
         const std::string sname = mcp_line(j_str(si, "name"), 100);
         const std::string sver = mcp_line(j_str(si, "version"), 50);
@@ -1382,6 +1441,10 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     }
 
     (void)rpc_notify("notifications/initialized", "");
+    if (cfg_.transport == McpTransportKind::StreamableHttp && says_when_they_change_) {
+        std::lock_guard<std::mutex> dlk(disconnect_mu_);
+        if (!stopped_.load()) listener_thread_ = std::thread(&McpClient::listen, this);
+    }
     return Status::Ok();
 }
 
@@ -1411,6 +1474,7 @@ void McpClient::disconnect() {
             with_child([](StartedProgram& child) { child.kill_all(); });
         }
     }
+    if (listener_thread_.joinable()) listener_thread_.join();
     if (writer_thread_.joinable()) writer_thread_.join();
     if (child_stdin_ >= 0) {
         close(child_stdin_);
@@ -1839,7 +1903,7 @@ Status McpManager::start_server(const std::string& name,
                                 bool allow_interactive_oauth,
                                 int init_timeout_ms,
                                 bool recovering) {
-    std::shared_ptr<McpClient> client, previous;
+    std::shared_ptr<McpClient> client, previous, left;  // the end of a client may take a moment, so never under the lock
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (shutting_down_.load()) return Status::Err(kMcpcStoppedText, kMcpcStopped);
@@ -1862,7 +1926,7 @@ Status McpManager::start_server(const std::string& name,
             // Other calls may still get their answers in the old session.
             std::erase_if(left_clients_, [](const auto& left) { return left.expired(); });
             left_clients_.push_back(previous);
-            previous.reset();
+            left = std::move(previous);
         }
         McpServerStatus& status = statuses_[name];
         status.state = McpServerState::Connecting;
@@ -1871,6 +1935,7 @@ Status McpManager::start_server(const std::string& name,
     }
     if (previous) previous->disconnect();
     previous.reset();
+    left.reset();
 
     auto st = client->connect(allow_interactive_oauth, init_timeout_ms);
     std::vector<McpToolInfo> tools_vec;
