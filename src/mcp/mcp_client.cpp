@@ -68,8 +68,15 @@ static std::string expand_env_vars(std::string_view in) {
     return out;
 }
 
+static bool defines_mcp_server(const McpServerConfig& cfg) {
+    return !cfg.url.empty() || !cfg.command.empty();
+}
+
+// With only_switches, takes over just "disabled" and "expose", from entries without url and command,
+// for servers that out already has.
 static void merge_mcp_json(const std::string& raw,
-                           std::map<std::string, McpServerConfig>& out) {
+                           std::map<std::string, McpServerConfig>& out,
+                           bool only_switches = false) {
     yyjson_doc* doc = yyjson_read(raw.c_str(), raw.size(), 0);
     if (!doc) return;
     yyjson_val* root = yyjson_doc_get_root(doc);
@@ -86,6 +93,10 @@ static void merge_mcp_json(const std::string& raw,
     yyjson_obj_foreach(servers, idx, max, key, val) {
         if (!yyjson_is_str(key) || !yyjson_is_obj(val)) continue;
         std::string name = yyjson_get_str(key);
+        if (only_switches && (!j_str(val, "url").empty() || !j_str(val, "command").empty() ||
+                              !out.count(name))) {
+            continue;
+        }
         McpServerConfig& cfg = out[name];
         cfg.name = name;
 
@@ -95,6 +106,8 @@ static void merge_mcp_json(const std::string& raw,
         if (std::string exp = j_str(val, "expose"); !exp.empty()) {
             cfg.expose = exp;
         }
+        // One server is never a mix of the project's settings and the user's.
+        if (only_switches || cfg.from_project) continue;
 
         if (std::string url = j_str(val, "url"); !url.empty()) {
             cfg.transport = McpTransportKind::StreamableHttp;
@@ -157,6 +170,28 @@ static void merge_mcp_json(const std::string& raw,
     yyjson_doc_free(doc);
 }
 
+static std::map<std::string, McpServerConfig> parse_mcp_servers(const std::string& json) {
+    std::map<std::string, McpServerConfig> out;
+    merge_mcp_json(json, out);
+    return out;
+}
+
+// Adds a project's servers. One with the name of a server of the user's replaces it as a whole.
+static void add_project_servers(const std::string& json,
+                                const std::string& explicit_json,
+                                std::map<std::string, McpServerConfig>& out) {
+    const auto named = parse_mcp_servers(explicit_json);
+    merge_mcp_json(json, out, /*only_switches=*/true);
+    for (auto& [name, entry] : parse_mcp_servers(json)) {
+        // The user's own server stays when the file on the command line is about it.
+        auto n = named.find(name);
+        const bool kept = n != named.end() && (out.count(name) || defines_mcp_server(n->second));
+        if (kept || !defines_mcp_server(entry)) continue;
+        entry.from_project = true;
+        out[name] = std::move(entry);
+    }
+}
+
 static std::string build_jsonrpc_request(int64_t id,
                                          const std::string& method,
                                          const std::string& params_json) {
@@ -198,20 +233,26 @@ Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const std::string& explicit_mcp_json,
     bool strict_explicit) {
     std::map<std::string, McpServerConfig> out;
+    std::string explicit_json;
+    if (!explicit_mcp_json.empty()) {
+        auto raw = OverlayFS::read_raw_file(explicit_mcp_json);
+        if (!raw.ok()) return Result<std::map<std::string, McpServerConfig>>::Err(raw.error->message);
+        explicit_json = std::move(*raw.value);
+    }
     if (!strict_explicit) {
         const std::string* roots[] = {&overlay.zip_root(), &overlay.user_root(), &overlay.project_root()};
         for (const std::string* r : roots) {
             if (r->empty()) continue;
-            if (auto raw = OverlayFS::read_raw_file(join_path(*r, "mcp.json")); raw.ok()) {
+            auto raw = OverlayFS::read_raw_file(join_path(*r, "mcp.json"));
+            if (!raw.ok()) continue;
+            if (r == &overlay.project_root() && !overlay.project_is_home()) {
+                add_project_servers(*raw.value, explicit_json, out);
+            } else {
                 merge_mcp_json(*raw.value, out);
             }
         }
     }
-    if (!explicit_mcp_json.empty()) {
-        auto raw = OverlayFS::read_raw_file(explicit_mcp_json);
-        if (!raw.ok()) return Result<std::map<std::string, McpServerConfig>>::Err(raw.error->message);
-        merge_mcp_json(*raw.value, out);
-    }
+    if (!explicit_json.empty()) merge_mcp_json(explicit_json, out);
     return Result<std::map<std::string, McpServerConfig>>::Ok(std::move(out));
 }
 

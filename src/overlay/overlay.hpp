@@ -133,6 +133,8 @@ public:
     const std::string& project_root() const;
     const std::string& raw_user_root() const { return user_root_; }
     const std::string& raw_project_root() const { return project_root_; }
+    // True when the project search found the user's own ~/.proteus.
+    bool project_is_home() const { return project_is_home_; }
 
     OverlayLock lock_mode() const { return lock_mode_; }
     bool overlay_locked() const { return lock_mode_ != OverlayLock::None; }
@@ -174,6 +176,7 @@ private:
     std::string user_root_;
     std::string project_root_;
     std::string empty_root_;
+    bool project_is_home_ = false;
     OverlayLock lock_mode_ = OverlayLock::None;
     std::optional<ApparatusManifest> apparatus_;
 

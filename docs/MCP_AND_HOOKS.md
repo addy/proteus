@@ -22,6 +22,12 @@ Configure MCP servers in `~/.proteus/mcp.json`, `./.proteus/mcp.json`, `/zip/mcp
 }
 ```
 
+If several of these files have an entry for the same server, the entries are merged field by field. A project's entry is never mixed with yours:
+
+- With a `url` or `command`, it replaces your entry completely.
+- Without them, it can only switch your server with `disabled` and `expose`.
+- It can't replace a server that the `--mcp-config` file names.
+
 ### Server Options
 
 | Field | Transport | Description |

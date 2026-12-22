@@ -56,6 +56,7 @@ struct McpServerConfig {
     bool disabled = false;
     std::string expose = "codemode";  // "direct", "codemode", "both"
     OAuthConfig oauth;
+    bool from_project = false;  // defined by the project's mcp.json, not by the user
 };
 
 struct McpToolInfo {
@@ -106,6 +107,9 @@ struct McpElicitationResponse {
 };
 
 // Loads & merges mcp.json across /zip/ -> user -> project -> optional explicit path.
+// /zip/, user and explicit entries of one name are merged. A project entry replaces the user's entry
+// as a whole. Without url and command it only switches the user's server ("disabled", "expose"), and
+// so does an explicit entry for a project's server.
 // When strict_explicit is true, skips /zip/, user, and project layers and loads only explicit_mcp_json.
 Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const OverlayFS& overlay,
