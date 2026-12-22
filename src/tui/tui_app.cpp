@@ -213,7 +213,8 @@ std::string summarize_tool_args(const std::string& tool_name, const std::string&
             if (out.empty()) out = "any active";
         }
     } else if (tool_name == "mcp_read_resource") {
-        out = get_s("server") + ":" + get_s("uri");
+        const std::string uri = get_s("uri");
+        out = get_s("server") + (uri.empty() ? "" : ":" + uri);
     } else if (tool_name == "verify_pipeline") {
         std::string sc = get_s("script");
         yyjson_val* att = yyjson_obj_get(root, "attempt");

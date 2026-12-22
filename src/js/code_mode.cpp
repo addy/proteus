@@ -152,9 +152,8 @@ std::optional<std::string> js_text(JSContext* ctx, JSValueConst string) {
 
 // Whether a line of a stack is about the script. The others are about our code around it.
 bool is_line_of_script(const SandboxState& st, std::string_view line) {
-    for (const char* ours : {"(<bootstrap>:", "(<web_api>:", "    at __"}) {
-        if (line.find(ours) != std::string_view::npos) return false;
-    }
+    if (line.find("(<bootstrap>:") != std::string_view::npos || line.find("(<web_api>:") != std::string_view::npos) return false;
+    if (line.starts_with("    at __") && line.ends_with("(native)")) return false;
     const std::string place = "(" + st.script_name + ":";
     const size_t at = line.find(place);
     if (at == std::string_view::npos) return true;
@@ -415,9 +414,9 @@ JSValue js_host_list_mcp_tools(JSContext* ctx, JSValueConst /*this_val*/, int ar
         for (const auto& t : st->mcp->all_tools()) {
             if (!server_filter.empty() && t.server_name != server_filter) continue;
             yyjson_mut_val* o = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_str(doc, o, "server", t.server_name.c_str());
-            yyjson_mut_obj_add_str(doc, o, "name", t.name.c_str());
-            yyjson_mut_obj_add_str(doc, o, "description", t.description.c_str());
+            yyjson_mut_obj_add_strcpy(doc, o, "server", t.server_name.c_str());
+            yyjson_mut_obj_add_strcpy(doc, o, "name", t.name.c_str());
+            yyjson_mut_obj_add_strcpy(doc, o, "description", t.description.c_str());
             yyjson_mut_arr_append(arr, o);
         }
     }
@@ -709,7 +708,8 @@ globalThis.tools = new Proxy({}, {
 
 globalThis.mcp = new Proxy({
   call: (server, tool, args) => __invoke_host_call("mcp__" + server + "__" + tool, args),
-  readResource: (server, uri) => __invoke_host_call("mcp_read_resource", { server, uri }),
+  listResources: (server) => __invoke_host_call("mcp_read_resource", { server }),
+  readResource: (server, uri) => __invoke_host_call("mcp_read_resource", { server, uri: uri ?? "" }),
   listTools: (server) => JSON.parse(__host_list_mcp_tools(server ?? "")),
 }, {
   get(target, serverName) {
@@ -773,7 +773,7 @@ std::vector<ToolSpec> code_mode_tool_specs() {
         },
         {
             "code_exec",
-            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`. Independent calls inside `Promise.all(...)` execute concurrently. The result of an MCP tool is an object if the server sends data or JSON, and otherwise text. An image from an MCP server is a line with the path of its file, in the text or in the field `_attachments` of the object. You see the image if the script's output has that line.",
+            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.listResources(server)`, `mcp.readResource(server, uri)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`. Independent calls inside `Promise.all(...)` execute concurrently. The result of an MCP tool is an object if the server sends data or JSON, and otherwise text. An image from an MCP server is a line with the path of its file, in the text or in the field `_attachments` of the object. You see the image if the script's output has that line.",
             R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await, Promise.all concurrency, and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000). Waiting for the user or for a slow MCP server doesn't count"}},"required":["code"]})JSON",
         },
     };

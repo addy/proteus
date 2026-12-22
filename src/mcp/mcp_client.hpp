@@ -230,7 +230,7 @@ public:
                                  const std::function<bool()>& should_cancel = nullptr,
                                  const std::string& folder = "");
 
-    Result<std::vector<McpResourceInfo>> list_resources();
+    Result<std::vector<McpResourceInfo>> list_resources(const std::function<bool()>& should_cancel = nullptr);
     Result<McpContent> read_resource(const std::string& uri,
                                      const std::function<bool()>& should_cancel = nullptr,
                                      const std::string& folder = "");
@@ -481,6 +481,7 @@ public:
                                  const std::string& args_json,
                                  const std::function<bool()>& should_cancel = nullptr,
                                  const std::string& folder = "");
+    Result<std::vector<McpResourceInfo>> list_resources(const std::string& server_name, const std::function<bool()>& should_cancel = nullptr);
     Result<McpContent> read_resource(const std::string& server_name,
                                      const std::string& uri,
                                      const std::function<bool()>& should_cancel = nullptr,

@@ -3,21 +3,27 @@
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/replay.hpp"
 #include "core/text_regex.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
+#include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "store/query_engine.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 
+#include "yyjson.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -396,6 +402,106 @@ TEST(a_failed_call_in_verify_ts_counts) {
     // The script has found something itself.
     const auto failed = verdict("{ pass: false, summary: 'No tests for a.cpp' }", false);
     CHECK_CASE(!failed.passed && failed.summary == "No tests for a.cpp", "its own verdict: " + failed.summary);
+}
+
+// --- MCP servers ---
+
+// An MCP server with two tools, and with three resources on two pages. With "no resources", it doesn't know that request.
+TEST_PROGRAM(mcp_library) {
+    char* line = nullptr;
+    size_t size = 0;
+    while (getline(&line, &size, stdin) > 0) {
+        yyjson_doc* doc = yyjson_read(line, std::strlen(line), 0);
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        yyjson_val* params = yyjson_obj_get(root, "params");
+        const std::string method = proteus::json_str(root, "method");
+        const std::string id = yyjson_obj_get(root, "id") ? std::to_string(yyjson_get_sint(yyjson_obj_get(root, "id"))) : "";
+        const std::string cursor = proteus::json_str(params, "cursor"), uri = proteus::json_str(params, "uri");
+        yyjson_doc_free(doc);
+        if (id.empty()) continue;
+        std::string result;
+        if (method == "initialize") {
+            result = R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"library","version":"1"}})";
+        } else if (method == "tools/list") {
+            result = R"({"tools":[{"name":"find_book","description":"Finds a book by its title, or by a part of it","inputSchema":{"type":"object"}},)"
+                     R"({"name":"lend_book","description":"Lends a book to a reader for the next four weeks","inputSchema":{"type":"object"}}]})";
+        } else if (method == "resources/list" && args.empty() && cursor.empty()) {
+            result = R"({"resources":[{"uri":"book:1","name":"Emma","description":"A novel by Jane Austen","mimeType":"text/plain"},{"uri":"book:2","name":"Ulysses"}],"nextCursor":"3"})";
+        } else if (method == "resources/list" && args.empty()) {
+            result = R"({"resources":[{"uri":"book:)" + cursor + R"(","name":"Dune"}]})";
+        } else if (method == "resources/read") {
+            result = R"({"contents":[{"uri":")" + uri + R"(","text":"Text of )" + uri + "\"}]}";
+        }
+        const std::string answer = result.empty() ? R"("error":{"code":-32601,"message":"Method not found"}})" : "\"result\":" + result + "}";
+        std::fputs((R"({"jsonrpc":"2.0","id":)" + id + "," + answer + "\n").c_str(), stdout);
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+TEST(scripts_see_the_tools_and_resources_of_a_server) {
+    AgentRig rig("proteus_library", kNoServer);
+    proteus::McpManager mcp(&rig.http, &rig.store, &rig.perms);
+    for (const char* name : {"library", "empty"}) {
+        proteus::McpServerConfig server = mock_mcp_server_config();
+        server.name = name;
+        server.args.back() = "--mcp_library";
+        if (server.name == "empty") server.args.push_back("no resources");
+        mcp.add_server_config(server);
+    }
+    rig.mcp = &mcp;
+    const auto agent = rig.agent();
+    EXPECT_TRUE(mcp.connect_server("library").ok());
+
+    const std::string resources = R"([{"uri":"book:1","name":"Emma","description":"A novel by Jane Austen","mimeType":"text/plain"},)"
+                                  R"({"uri":"book:2","name":"Ulysses","description":"","mimeType":""},{"uri":"book:3","name":"Dune","description":"","mimeType":""}])";
+    const std::string needs = "Error: mcp_read_resource needs 'server' and 'uri'. Without 'uri', it lists the resources.\n    at <anonymous> (<code_exec>:1)";
+    struct Case {
+        const char* what;
+        const char* code;
+        std::string output;
+    };
+    for (const Case& c : {
+             Case{"its tools", "return mcp.listTools('library');",
+                  R"([{"server":"library","name":"find_book","description":"Finds a book by its title, or by a part of it"},)"
+                  R"({"server":"library","name":"lend_book","description":"Lends a book to a reader for the next four weeks"}])"},
+             {"its resources", "return await mcp.listResources('library');", resources},
+             {"the same with the tool", "return await tools.mcp_read_resource({ server: 'library' });", resources},
+             {"all of them", "const all = await mcp.listResources('library');\nreturn (await Promise.all(all.map((r) => mcp.readResource('library', r.uri)))).join(', ');",
+              "Text of book:1, Text of book:2, Text of book:3"},
+             {"a server without resources", "return await mcp.listResources('empty');", "[]"},
+             {"no such server", "return await mcp.listResources('other');", "Error: There is no MCP server named other\n    at <anonymous> (<code_exec>:1)"},
+             {"no server", "return await mcp.listResources();", needs},
+             {"a mistake in the name of the property", "return await mcp.readResource('library', { uri: 'book:1' }.url);", needs},
+         }) {
+        const auto res = run_script(*agent, c.code);
+        CHECK_CASE(res.is_error == c.output.starts_with("Error: ") && lines_only(res.output) == c.output, std::string(c.what) + ": " + res.output);
+    }
+
+    // The list has the approvals of the resources in it.
+    std::string asked;
+    rig.perms.set_yolo(false);
+    rig.perms.set_mode(proteus::ApprovalMode::Ask);
+    rig.perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
+        asked += req.tool_name + ": " + req.summary + ", to " + proteus::describe_rules(req.remember) + "\n";
+        return proteus::ApprovalResult{proteus::UserApproval::AllowSession, ""};
+    });
+    const auto careful = rig.agent();
+    EXPECT_EQ(careful->dispatch_tool_governed("mcp_read_resource", R"({"server":"library"})").output, resources);
+    EXPECT_EQ(careful->dispatch_tool_governed("mcp_read_resource", R"({"server":"library","uri":"book:2"})").output, std::string("Text of book:2"));
+    EXPECT_EQ(asked, std::string("mcp:library:resource: List the resources of MCP server library, to read resources from library\n"));
+    const auto replay = proteus::replay_session_policies(rig.store, careful->session_id(), rig.ws, &rig.perms, nullptr);
+    EXPECT_TRUE(replay.ok() && replay.value->steps.size() == 2);
+    for (const auto& step : replay.value->steps) CHECK_CASE(step.replayed_decision == "allow", step.tool_name + ": " + step.replayed_decision);
+
+    careful->set_dry_run(true);
+    const std::string skipped = careful->dispatch_tool_governed("mcp_read_resource", R"({"server":"library"})").output;
+    CHECK_CASE(has(skipped, "[dry-run] Skipped MCP resource read: library (list)"), skipped);
+    careful->set_dry_run(false);
+    rig.perms.add_rule({proteus::PermissionEffect::Deny, "mcp:library:*", "", "test"});
+    const auto refused = careful->dispatch_tool_governed("mcp_read_resource", R"({"server":"library"})");
+    CHECK_CASE(refused.is_error && !has(refused.output, "book:"), refused.output);
+    mcp.shutdown();
 }
 
 // --- The audit log ---

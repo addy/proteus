@@ -475,6 +475,22 @@ static std::string role_to_str(Role r) {
     return "user";
 }
 
+static std::string mcp_resources_json(const std::vector<McpResourceInfo>& resources) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* list = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, list);
+    for (const McpResourceInfo& r : resources) {
+        yyjson_mut_val* item = yyjson_mut_arr_add_obj(doc, list);
+        yyjson_mut_obj_add_strcpy(doc, item, "uri", r.uri.c_str());
+        yyjson_mut_obj_add_strcpy(doc, item, "name", r.name.c_str());
+        yyjson_mut_obj_add_strcpy(doc, item, "description", r.description.c_str());
+        yyjson_mut_obj_add_strcpy(doc, item, "mimeType", r.mime_type.c_str());
+    }
+    std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
 static std::string make_hook_payload(const std::string& session_id,
                                      const std::string& tool_name,
                                      const std::string& args_json,
@@ -2355,8 +2371,8 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
         if (!mcp_->configs().empty()) {
             specs.push_back(ToolSpec{
                 "mcp_read_resource",
-                "Read an MCP resource URI from a connected MCP server.",
-                R"JSON({"type":"object","properties":{"server":{"type":"string","description":"MCP server name"},"uri":{"type":"string","description":"Resource URI"}},"required":["server","uri"]})JSON",
+                "Read a resource of an MCP server, or list its resources.",
+                R"JSON({"type":"object","properties":{"server":{"type":"string","description":"MCP server name"},"uri":{"type":"string","description":"Resource URI. Leave it out to get the list"}},"required":["server"]})JSON",
             });
         }
     }
@@ -3448,19 +3464,22 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     }
 
     // 5. MCP tools & resources
-    PermissionRequest resource;  // reading a resource is governed like calling a tool
+    PermissionRequest resource;  // reading a resource, or their list, is governed like calling a tool
     std::string resource_server;
+    bool lists_resources = false;
     if (tool_name == "mcp_read_resource") {
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
-        resource_server = d ? j_str(yyjson_doc_get_root(d), "server") : "";
-        resource.target = d ? j_str(yyjson_doc_get_root(d), "uri") : "";
-        if (d) yyjson_doc_free(d);
-        if (resource_server.empty() || resource.target.empty()) {
+        yyjson_val* args = yyjson_doc_get_root(d);
+        lists_resources = yyjson_obj_get(args, "uri") == nullptr;
+        resource_server = j_str(args, "server");
+        resource.target = j_str(args, "uri");
+        yyjson_doc_free(d);
+        if (resource_server.empty() || (resource.target.empty() && !lists_resources)) {
             return apply_post_hook(
-                {"Error: mcp_read_resource needs 'server' and 'uri'", true, "", "allow"});
+                {"Error: mcp_read_resource needs 'server' and 'uri'. Without 'uri', it lists the resources.", true, "", "allow"});
         }
         resource.tool_name = "mcp:" + resource_server + ":resource";
-        resource.summary = "Read a resource from MCP server " + resource_server;
+        resource.summary = (lists_resources ? "List the resources of MCP server " : "Read a resource from MCP server ") + resource_server;
         resource.details = effective_args;
         resource.reads_mcp_resource = true;
     }
@@ -3508,7 +3527,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                 perm_tool_name, is_resource ? "MCP resource read" : "mutating MCP tool call");
             ToolExecutionResult res{
                 is_resource ? "[dry-run] Skipped MCP resource read: " +
-                                  sanitize_terminal_preview(resource_server + " " + resource.target)
+                                  sanitize_terminal_preview(resource_server + " " + (lists_resources ? "(list)" : resource.target))
                             : "[dry-run] Skipped MCP tool call: " +
                                   sanitize_terminal_preview(mcp_server + "." + mcp_tool),
                 false, "", dry_decision};
@@ -3537,7 +3556,10 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             if (permissions_) dec = permissions_->check(resource, hook_question);
             t0 = unix_now_ms();  // leaves out the time the question was open
             ToolExecutionResult res{"Permission denied: " + dec.reason, true, "", dec.decision_label};
-            if (dec.allowed) {
+            if (dec.allowed && lists_resources) {
+                const auto list = mcp_->list_resources(resource_server, should_cancel);
+                res = {list.ok() ? mcp_resources_json(*list.value) : "Error: " + list.error->message, !list.ok(), "", dec.decision_label};
+            } else if (dec.allowed) {
                 auto content = mcp_->read_resource(resource_server, resource.target, should_cancel, spill_dir_);
                 res = content.ok()
                           ? ToolExecutionResult{std::move(content.value->text), false, "", dec.decision_label}

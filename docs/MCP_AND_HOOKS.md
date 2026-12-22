@@ -133,9 +133,9 @@ Proteus renews a login by itself when it has expired. Many login servers end a l
 
 ### Resources, Prompts & Server-Initiated Requests
 
-- **Resources:** `resources/list` and `resources/read` via `mcp.readResource(...)` in Code Mode and CLI `proteus mcp resources` / `read-resource`.
+- **Resources:** `resources/list` and `resources/read` via `mcp.listResources(server)` and `mcp.readResource(server, uri)` in Code Mode, the tool `mcp_read_resource`, which lists the resources if it gets no `uri`, and CLI `proteus mcp resources` / `read-resource`.
 - **Prompts:** `prompts/list` and `prompts/get` via `proteus mcp prompts`.
-- **Approvals:** Calling a tool is checked as `mcp:<server>:<tool>`, and reading a resource as `mcp:<server>:resource` with its URI as the target. Both are logged in `tool_audit` and skipped in a dry run.
+- **Approvals:** Calling a tool is checked as `mcp:<server>:<tool>`, and reading a resource as `mcp:<server>:resource` with its URI as the target. Listing them is checked under the same name, without a target. All of that is logged in `tool_audit` and skipped in a dry run.
 - **`sampling/createMessage`:** Gated by permissions and the `McpSampling` hook; shows server, prompt preview, requested model preferences, and token cap before dispatching to the active LLM provider.
 - **`elicitation/create`:** Shows a form in the TUI (string, number, boolean and enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook. The form contains the whole message and the description of each field. It can be longer than the screen, and you can only accept it when all of it has been on the screen. Without the TUI, the question appears on the terminal, with a bar in front of each line that comes from the server.
 - **One question at a time:** If servers ask several questions at once, the next one opens when you have answered the first. A form also waits until an open approval dialog is answered. If you are typing when it opens, your letters go on into the draft until you pause for 0.7 seconds. A question closes by itself when its call has ended or the server takes it back. A `stdio` server doesn't say which call a question is for, so there it closes when all calls have ended that were open when it came. The transcript then says that the server doesn't wait for your answer any more.

@@ -67,7 +67,8 @@ constexpr size_t kMcpcMostFormSchema = 64 * 1024;
 constexpr size_t kMcpcMostFormFields = 50;
 constexpr size_t kMcpcMostInstructions = 300;
 constexpr size_t kMcpcMostTools = 2000;
-constexpr int kMcpcMostToolPages = 100;
+constexpr size_t kMcpcMostResources = 2000;
+constexpr int kMcpcMostPages = 100;                 // of a list
 constexpr size_t kMcpcMostToolName = 200;
 constexpr size_t kMcpcMostToolDescription = 16 * 1024;
 constexpr size_t kMcpcMostToolSchema = 256 * 1024;
@@ -1624,6 +1625,12 @@ static std::string mcpc_tool_schema(yyjson_val* schema) {
     return json;
 }
 
+// The parameters that get the rest of a list, or nothing if there is no more.
+static std::string mcpc_next_page(yyjson_val* result) {
+    yyjson_val* cursor = yyjson_obj_get(result, "nextCursor");
+    return yyjson_get_len(cursor) > 0 ? "{\"cursor\":" + val_to_json(cursor) + "}" : "";
+}
+
 Result<std::vector<McpToolInfo>> McpClient::list_tools(int timeout_ms) {
     using Tools = Result<std::vector<McpToolInfo>>;
     tools_outdated_.store(false);
@@ -1631,7 +1638,7 @@ Result<std::vector<McpToolInfo>> McpClient::list_tools(int timeout_ms) {
     std::vector<McpToolInfo> out;
     std::set<std::string> names;
     std::string params = "{}";
-    for (int page = 0; page < kMcpcMostToolPages && out.size() < kMcpcMostTools; ++page) {
+    for (int page = 0; page < kMcpcMostPages && out.size() < kMcpcMostTools; ++page) {
         const int64_t left_ms = std::max<int64_t>(until - mcpc_now_ms(), 1);
         const auto res = rpc_request("tools/list", params, static_cast<int>(left_ms));
         if (!res.ok()) {
@@ -1662,8 +1669,7 @@ Result<std::vector<McpToolInfo>> McpClient::list_tools(int timeout_ms) {
             out.push_back(std::move(t));
             if (out.size() == kMcpcMostTools) break;
         }
-        yyjson_val* cursor = yyjson_obj_get(yyjson_doc_get_root(doc), "nextCursor");
-        const std::string next = yyjson_get_len(cursor) > 0 ? "{\"cursor\":" + val_to_json(cursor) + "}" : "";
+        const std::string next = mcpc_next_page(yyjson_doc_get_root(doc));
         const bool is_empty = yyjson_arr_size(tools) == 0;
         yyjson_doc_free(doc);
         // Some servers name a next page although they always send the same one.
@@ -1717,29 +1723,40 @@ Result<McpContent> McpClient::call_tool(const std::string& tool_name,
     return is_err ? Result<McpContent>::Err(std::move(content.text)) : Result<McpContent>::Ok(std::move(content));
 }
 
-Result<std::vector<McpResourceInfo>> McpClient::list_resources() {
-    auto res = rpc_request("resources/list", "{}");
-    if (!res.ok()) return Result<std::vector<McpResourceInfo>>::Err(res.error->message);
-
+Result<std::vector<McpResourceInfo>> McpClient::list_resources(const std::function<bool()>& should_cancel) {
+    using Resources = Result<std::vector<McpResourceInfo>>;
     std::vector<McpResourceInfo> out;
-    yyjson_doc* doc = yyjson_read(res.value->c_str(), res.value->size(), 0);
-    if (!doc) return Result<std::vector<McpResourceInfo>>::Err("Invalid JSON from resources/list");
-    yyjson_val* items = yyjson_obj_get(yyjson_doc_get_root(doc), "resources");
-    if (yyjson_is_arr(items)) {
+    std::set<std::string> uris;
+    std::string params = "{}";
+    const int64_t until = mcpc_now_ms() + cfg_.timeout_ms;
+    for (int page = 0; page < kMcpcMostPages && out.size() < kMcpcMostResources; ++page) {
+        const int64_t left_ms = std::max<int64_t>(until - mcpc_now_ms(), 1);
+        const auto res = mcpc_with_timeout_hint(rpc_request("resources/list", params, static_cast<int>(left_ms), should_cancel));
+        if (!res.ok() && res.error->code == kMcpcNoMethod) break;  // it has none
+        if (!res.ok()) return Resources::Err(res.error->message, res.error->code);
+        yyjson_doc* doc = yyjson_read(res.value->c_str(), res.value->size(), 0);
+        if (!doc) return Resources::Err("Invalid JSON from resources/list");
+        yyjson_val* items = yyjson_obj_get(yyjson_doc_get_root(doc), "resources");
+        const size_t had = uris.size();
         size_t i = 0, max = 0;
         yyjson_val* item = nullptr;
         yyjson_arr_foreach(items, i, max, item) {
             McpResourceInfo r;
             r.server_name = cfg_.name;
             r.uri = j_str(item, "uri");
+            if (r.uri.empty() || out.size() == kMcpcMostResources || !uris.insert(r.uri).second) continue;
             r.name = j_str(item, "name");
-            r.description = j_str(item, "description");
+            r.description = mcpc_cut(j_str(item, "description"), kMcpcMostToolDescription);
             r.mime_type = j_str(item, "mimeType");
-            if (!r.uri.empty()) out.push_back(std::move(r));
+            out.push_back(std::move(r));
         }
+        std::string next = mcpc_next_page(yyjson_doc_get_root(doc));
+        const bool says_it_again = uris.size() == had && yyjson_arr_size(items) > 0;
+        yyjson_doc_free(doc);
+        if (next.empty() || next == params || says_it_again) break;
+        params = std::move(next);
     }
-    yyjson_doc_free(doc);
-    return Result<std::vector<McpResourceInfo>>::Ok(std::move(out));
+    return Resources::Ok(std::move(out));
 }
 
 Result<McpContent> McpClient::read_resource(const std::string& uri,
@@ -2560,6 +2577,11 @@ Result<McpContent> McpManager::call_tool(const std::string& server_name,
     }
     wait_for_new_tools(server_name, should_cancel);
     return answer;
+}
+
+Result<std::vector<McpResourceInfo>> McpManager::list_resources(const std::string& server_name, const std::function<bool()>& should_cancel) {
+    return ask_server<std::vector<McpResourceInfo>>(server_name, should_cancel,
+                                                    [&](McpClient& client) { return client.list_resources(should_cancel); });
 }
 
 Result<McpContent> McpManager::read_resource(const std::string& server_name,
