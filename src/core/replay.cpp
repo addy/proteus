@@ -272,6 +272,25 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
     }
 
+    if (tool_name == "verify_pipeline") {
+        std::string script, content;
+        if (yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0)) {
+            script = normalize_slashes(replay_j_str(yyjson_doc_get_root(d), "script"));
+            yyjson_doc_free(d);
+        }
+        if (script.starts_with("/zip/")) return "allow";  // built into the program, so Proteus runs it without asking
+        // An answer covers a script until somebody changes it, so what counts is the script as it is now. Other computers
+        // aren't contacted for that.
+        struct stat st {};
+        if (!script.starts_with("//") && stat(script.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            if (auto raw = OverlayFS::read_raw_file(script); raw.ok()) content = std::move(*raw.value);
+        }
+        const PermissionRequest preq = build_verify_script_request(*permissions, script, content);
+        bool is_locked_ask = false;
+        const PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+    }
+
     PermissionRequest preq = build_builtin_permission_request(workspace_dir, tool_name, args_json);
     if (tool_name == "watch" && preq.tool_name == "watch:auto_turn") {
         std::string base_target = preq.target;

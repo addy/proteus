@@ -2,11 +2,13 @@
 #include "mock_model.hpp"
 #include "support.hpp"
 
+#include "core/agent_loop.hpp"
 #include "core/cli_args.hpp"
 #include "core/json_compact.hpp"
 #include "core/piped_input.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
+#include "core/replay.hpp"
 #include "llm/provider.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
@@ -16,6 +18,7 @@
 #include <cctype>
 #include <fcntl.h>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -702,6 +705,78 @@ TEST(replay_finds_no_change_where_a_rule_still_asks) {
     CHECK_CASE(lines.of_type("tool_refused").size() == 1, lines.ran.out);
     const Ran again = run(home, {"--replay", field(lines.first(), "session_id"), "--fail-on-drift"});
     CHECK_CASE(again.code == 0 && has(again.out, "Steps: 1 | matched: 1 |"), again.out + again.err);
+}
+
+TEST(replay_finds_the_rules_for_a_verification_script) {
+    using proteus::PermissionEffect;
+    using Rules = std::vector<proteus::PermissionRule>;
+    const Home home("");
+    const std::string script = home.ws + "/check.js";
+    write_file_str(script, "export default () => true;\n");
+    proteus::Store store;
+    EXPECT_TRUE(store.open(home.base + "/verify.db").ok());
+    proteus::HttpClient http;
+    proteus::ShellTaskManager tasks;
+    proteus::AgentConfig config;
+    config.workspace_dir = home.ws;
+    config.verify_script_path = "check.js";
+
+    // Runs the script, and gives the session that has recorded this. Without an answer, nobody is there to ask.
+    const auto record = [&](const Rules& rules, std::optional<proteus::UserApproval> answer = {}) {
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(home.ws);
+        (void)perms.load_from_store();
+        perms.set_non_interactive(true);
+        if (answer) perms.set_ask_callback([&](const proteus::PermissionRequest&) { return proteus::ApprovalResult{*answer, ""}; });
+        for (const auto& rule : rules) perms.add_rule(rule);
+        proteus::AgentLoop agent(config, &http, nullptr, &store, &perms, &tasks, nullptr);
+        CHECK_CASE(agent.init_session().ok() && agent.run_verify_pipeline({}, "", 1, 1).ran, "the script isn't there");
+        return agent.session_id();
+    };
+    const auto describe = [](const proteus::Result<proteus::ReplayReport>& report) -> std::string {
+        if (!report.ok() || report.value->steps.size() != 1) return "no report";
+        const auto& step = report.value->steps[0];
+        return step.recorded_decision + " -> " + step.replayed_decision + (step.decision_changed ? ", changed" : "");
+    };
+    const auto replay = [&](const std::string& session, const Rules& rules) {
+        proteus::PermissionEngine perms(&store);
+        perms.load_defaults(home.ws);
+        (void)perms.load_from_store();
+        for (const auto& rule : rules) perms.add_rule(rule);
+        return describe(proteus::replay_session_policies(store, session, home.ws, &perms, nullptr));
+    };
+
+    const proteus::PermissionRule allow{PermissionEffect::Allow, "verify_script", "**", "test"};
+    const proteus::PermissionRule deny{PermissionEffect::Deny, "verify_script", "**/check.js", "test"};
+    struct Case {
+        Rules then, now;
+        std::string expected;
+    };
+    const std::vector<Case> cases = {
+        {{allow}, {allow}, "allow -> allow"},
+        {{allow}, {}, "allow -> ask, changed"},
+        {{deny}, {deny}, "deny -> deny"},
+        {{deny}, {}, "deny -> ask, changed"},
+        {{}, {}, "deny -> ask"},  // nobody to ask
+        {{}, {allow}, "deny -> allow, changed"},
+    };
+    for (const Case& c : cases) {
+        const std::string got = replay(record(c.then), c.now);
+        CHECK_CASE(got == c.expected, got + " instead of " + c.expected);
+    }
+
+    // "Always" covers the script until somebody changes it.
+    EXPECT_EQ(replay(record({}, proteus::UserApproval::AllowAlways), {}), std::string("allow_always -> allow"));
+    const std::string later = record({});
+    EXPECT_EQ(replay(later, {}), std::string("allow -> allow"));
+    write_file_str(script, "export default () => false;\n");
+    EXPECT_EQ(replay(later, {}), std::string("allow -> ask, changed"));
+
+    // Nobody is asked about a script that is built into the program.
+    proteus::PermissionEngine perms;
+    perms.load_defaults(home.ws);
+    const proteus::CassetteEntry built_in{"1", "", "verify_pipeline", R"({"script":"/zip/verify.js","attempt":1,"max_attempts":3})", "allow", false, ""};
+    EXPECT_EQ(describe(proteus::replay_entries_policies({built_in}, "test", home.ws, &perms, nullptr)), std::string("allow -> allow"));
 }
 
 TEST(the_model_learns_that_the_user_said_no) {

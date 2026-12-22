@@ -1291,6 +1291,22 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
     return req;
 }
 
+PermissionRequest build_verify_script_request(const PermissionEngine& permissions,
+                                              const std::string& path,
+                                              const std::string& content) {
+    const std::string sha = sha256_hex(content);
+    PermissionRequest req{
+        "verify_script",
+        normalize_slashes(path),
+        "Run verification pipeline (sha256:" + sha.substr(0, 12) + ")",
+        "sha256: " + sha + "\n\n" + sanitize_terminal_preview(utf8_prefix(content, 4096)),
+    };
+    bool always_asks = false;
+    const PermissionEffect for_path = permissions.evaluate_with_meta(req, &always_asks);
+    if (for_path != PermissionEffect::Deny && !always_asks) req.target += "@" + sha;
+    return req;
+}
+
 // Cleans what `read` shows. The result says so, because writing that text back would change the file.
 static ToolExecutionResult finish_read(std::string shown) {
     size_t replaced = 0;
