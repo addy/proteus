@@ -189,6 +189,7 @@ LIB_SRCS    := \
 	src/core/agent_loop.cpp \
 	src/core/sessions.cpp \
 	src/core/saved_sessions.cpp \
+	src/core/piped_input.cpp \
 	src/tui/terminal.cpp \
 	src/tui/markdown.cpp \
 	src/tui/composer.cpp \

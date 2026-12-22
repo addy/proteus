@@ -1,5 +1,6 @@
 #include "core/agent_loop.hpp"
 
+#include "core/piped_input.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/utf8.hpp"
@@ -1709,11 +1710,18 @@ CompletionRequest AgentLoop::make_session_request() const {
 int64_t AgentLoop::estimate_tokens(std::span<const Message> messages, bool with_prefix) const {
     int64_t tokens = estimate_messages_tokens(messages);  // four bytes each
     if (with_prefix) {
-        size_t bytes = prefix_.system_prompt.size();
-        for (const auto& t : prefix_.tools) bytes += t.name.size() + t.description.size() + t.input_schema_json.size();
+        const FrozenPrefix fresh = prefix_.set ? FrozenPrefix{} : new_prefix();  // for the first prompt
+        const FrozenPrefix& prefix = prefix_.set ? prefix_ : fresh;
+        size_t bytes = prefix.system_prompt.size();
+        for (const auto& t : prefix.tools) bytes += t.name.size() + t.description.size() + t.input_schema_json.size();
         tokens += static_cast<int64_t>(bytes / 4);
     }
     return model().family == ModelFamily::Claude ? tokens * 8 / 5 : tokens;  // current models: 2.5 bytes
+}
+
+int64_t AgentLoop::prefix_tokens() {
+    if (!prefix_.set) load_instructions();
+    return estimate_tokens({}, true);
 }
 
 // The size of the conversation: what the provider counted for the last reply, and an estimate for what came after it.
@@ -1959,21 +1967,26 @@ void AgentLoop::load_instructions() {
     loaded_instructions_ = std::move(files);
 }
 
+FrozenPrefix AgentLoop::new_prefix() const {
+    FrozenPrefix prefix;
+    prefix.set = true;
+    for (const auto& [name, text] : prompt_sections()) {
+        prefix.system_prompt += (prefix.system_prompt.empty() ? "" : "\n\n") + text;
+        prefix.told[name] = section_digest(text, session_tag_);
+    }
+    std::erase(prefix.system_prompt, kStoredTag);
+    prefix.tools = collect_tools();
+    for (const auto& tool : prefix.tools) prefix.told[kToolSection + tool.name] = prefix_digest(prefix_tool_text(tool));
+    return prefix;
+}
+
 // Decides what the requests begin with from now on. Thinking only goes with the beginning that it was made
 // with, so the earlier messages go without theirs.
 void AgentLoop::freeze_prefix() {
-    FrozenPrefix fresh;
-    fresh.set = true;
+    FrozenPrefix fresh = new_prefix();
     fresh.strict_at = std::move(prefix_.strict_at);
     fresh.reply_after_results = prefix_.reply_after_results;
     prefix_ = std::move(fresh);
-    for (const auto& [name, text] : prompt_sections()) {
-        prefix_.system_prompt += (prefix_.system_prompt.empty() ? "" : "\n\n") + text;
-        prefix_.told[name] = section_digest(text, session_tag_);
-    }
-    std::erase(prefix_.system_prompt, kStoredTag);
-    prefix_.tools = collect_tools();
-    for (const auto& tool : prefix_.tools) prefix_.told[kToolSection + tool.name] = prefix_digest(prefix_tool_text(tool));
     for (auto& m : messages_) m.thinking_out = true;
     save_prefix();
 }
@@ -4092,7 +4105,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     // The first prompt says what the session is about. Commands before it don't.
     if (std::all_of(messages_.begin(), messages_.end(),
                     [](const Message& m) { return users_command_output(m).has_value(); })) {
-        std::string title_src = effective_prompt;
+        std::string title_src(before_piped_input(effective_prompt));
         if (title_src.empty() && !user_msg.images.empty()) {
             title_src = "[Image] " + (user_msg.images[0].label.empty() ? "attachment" : user_msg.images[0].label);
         }
@@ -4460,6 +4473,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     if (!res.ok()) advice = res.error->message;
                 }
             }
+            if (user_msg.text.size() > 10000) advice += " The prompt alone has " + format_image_size(user_msg.text.size()) + ".";
             return Result<TurnSummary>::Err(
                 "The conversation is too long for the model. " + advice + " (" + failure + ")", st.ok() ? 0 : st.error->code);
         }

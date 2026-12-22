@@ -6,7 +6,7 @@
 |---|---|
 | `proteus [opts]` | Launch the interactive alternate-screen TUI (default on a TTY) |
 | `proteus --tui [opts]` | Explicitly launch the interactive TUI |
-| `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn (reads stdin when prompt is `-`) |
+| `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn. What is [piped in](#piped-input) is added to the prompt; with `-`, it is the prompt |
 | `proteus --chat [opts]` | Lightweight line-mode REPL |
 | `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, the shell and why it was picked, and providers |
 | `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
@@ -136,6 +136,33 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--max-turns-auto <n>` | `5` | Hard cap on auto-turns (clamped `1..50`). After the last one, Proteus [stops what still runs in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers) |
 | `--max-triggers <n>` | `50` | Max raw watcher triggers for repeating watches |
 | `--output-format <text\|jsonl>` | `text` | Emit JSONL events (`watch_trigger`, `watch_turn_done`, `watch_done`) |
+
+## Pipes & Scripts
+
+### Piped Input
+
+`--print` adds what another program or a file sends to it to the prompt, marked as piped input, and says on stderr how much it was. With `-` in place of a prompt, the input itself is the prompt.
+
+```sh
+git diff | proteus --print "Review this."
+proteus --print "Why did this build fail?" < build.log
+```
+
+- **Input that never comes:** Many programs start others with an open stdin and never send anything. If nothing arrives within 3 seconds, Proteus goes on without it and says so on stderr. To skip the wait, close stdin, for example with `< /dev/null` (`< NUL` in `cmd`). Once something has arrived, Proteus reads to the end, however long that takes. If a program needs more than 3 seconds for its first line, save its output to a file first.
+- **Loops:** A loop that reads a list passes that list on to the programs in it. Proteus would read the rest of it in the first round, unless it gets another input:
+
+  ```sh
+  while read -r name; do
+    proteus --print "Explain $name." < /dev/null
+  done < names.txt
+  ```
+
+- **Size:** Input that is too large for the model is an error that names its size. Nothing is cut. Some local servers cut a long prompt themselves, without an error. Set [`context_window`](CONFIGURATION.md#top-level-fields) to the size that yours was started with, and Proteus refuses what doesn't fit.
+- **Encoding on Windows:** Proteus expects UTF-8. It reads other text in the code page of console programs, or if it comes from a file, in the one of Windows, and names it on stderr. Windows PowerShell 5.1 replaces all letters outside of ASCII by `?` before it passes them on. This line stops that, and PowerShell 7 doesn't need it:
+
+  ```powershell
+  $OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8
+  ```
 
 ## Exit Codes
 

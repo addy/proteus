@@ -2,6 +2,7 @@
 #include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
+#include "core/piped_input.hpp"
 #include "core/process_util.hpp"
 #include "core/saved_sessions.hpp"
 #include "core/sessions.hpp"
@@ -121,6 +122,7 @@ void print_usage() {
         "  proteus.com --audit <session_id>             Show tool & Code Mode audit log for a session\n"
         "  proteus.com --probe-https <url>              Verify TLS (mbedTLS + /zip/certs/cacert.pem)\n"
         "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
+        "  <command> | proteus.com --print <prompt>     The same, with the output of the command after the prompt\n"
         "  proteus.com --chat [opts]                    Lightweight line-mode REPL (/compact, /status, plugins)\n"
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
         "  proteus.com hook <inspect|verify|patch> ...  Inspect, verify, or mint zero-ape hook binaries\n"
@@ -201,17 +203,6 @@ void print_usage() {
         "  --show-reasoning           Print reasoning/thinking deltas to stderr\n"
         "  --version                  Print version and exit\n",
         kVersion);
-}
-
-std::string read_stdin_all() {
-    std::string out;
-    char buf[4096];
-    while (true) {
-        size_t n = std::fread(buf, 1, sizeof(buf), stdin);
-        if (n > 0) out.append(buf, n);
-        if (n < sizeof(buf)) break;
-    }
-    return out;
 }
 
 int cmd_pack(int argc, char** argv) {
@@ -2594,7 +2585,6 @@ int main(int argc, char** argv) {
     }
 
     if (has_print) {
-        if (prompt == "-") prompt = proteus::trim(proteus::to_valid_utf8(read_stdin_all()));
         std::vector<proteus::ImageAttachment> cli_images;
         for (const auto& ip : cli_image_paths) {
             auto img = proteus::load_image_attachment(ip);
@@ -2605,7 +2595,17 @@ int main(int argc, char** argv) {
             }
             cli_images.push_back(std::move(*img.value));
         }
-        if (proteus::trim(prompt).empty() && cli_images.empty()) {
+        const auto is_empty = [&] { return proteus::trim(prompt).empty() && cli_images.empty(); };
+        if (!is_empty()) {
+            auto whole = proteus::read_print_prompt(prompt, proteus::piped_limit(agent));
+            if (!whole.ok()) {
+                std::fprintf(stderr, "Error: %s\n", whole.error->message.c_str());
+                return 1;
+            }
+            if (!whole.value->remark.empty()) std::fprintf(stderr, "proteus: %s\n", whole.value->remark.c_str());
+            prompt = std::move(whole.value->text);
+        }
+        if (is_empty()) {
             std::fprintf(stderr, "Error: prompt is empty\n");
             return 2;
         }
