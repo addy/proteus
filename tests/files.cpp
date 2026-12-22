@@ -685,6 +685,8 @@ TEST(a_walk_leaves_out_what_git_ignores) {
                "reports the ignored folders");
     CHECK_CASE(report.ignored_files == 17, "reports the ignored files: " + std::to_string(report.ignored_files));
 
+    CHECK_CASE(walked(ws.path("sub/")) == sub && walked(ws.dir + "//") == all, "a slash at the end changes nothing");
+
     // Whoever names an ignored folder wants to see what is in it.
     CHECK_CASE(walked(ws.path("cache")) == "a.txt\n", "an ignored folder that is named");
     CHECK_CASE(walked(ws.path("node_modules")) == "pkg/dist/index.js\n", "a folder without sources that is named");
