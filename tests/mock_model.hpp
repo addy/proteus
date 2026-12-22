@@ -5,6 +5,7 @@
 //     auto agent = rig.agent();
 //
 // server.body(i) is the body of request number i, and server.head(i) its request line and headers.
+// Instead of a script, a server can also have a function that makes each reply from the request.
 #pragma once
 
 #include "support.hpp"
@@ -24,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -38,10 +40,10 @@
 // bodies. Requests beyond the script get HTTP 400, so one request too many can't hang a test.
 class ScriptedServer {
 public:
-    explicit ScriptedServer(std::vector<std::string> replies) : replies_(std::move(replies)) {
-        srv_ = create_loopback_listener(port_);
-        thread_ = std::thread([this]() { run(); });
-    }
+    using Answer = std::function<std::string(const std::string& head, const std::string& body)>;
+
+    explicit ScriptedServer(std::vector<std::string> replies) : replies_(std::move(replies)) { start(); }
+    explicit ScriptedServer(Answer answer) : answer_(std::move(answer)) { start(); }
     ~ScriptedServer() {
         stop_.store(true);
         thread_.join();
@@ -63,6 +65,10 @@ public:
     }
 
 private:
+    void start() {
+        srv_ = create_loopback_listener(port_);
+        thread_ = std::thread([this]() { run(); });
+    }
     void run() {
         while (!stop_.load()) {
             struct pollfd pfd {srv_, POLLIN, 0};
@@ -77,7 +83,8 @@ private:
                 size_t head = raw.find("\r\n\r\n");
                 heads_.push_back(raw.substr(0, head));
                 bodies_.push_back(head == std::string::npos ? "" : raw.substr(head + 4));
-                if (bodies_.size() <= replies_.size()) reply = replies_[bodies_.size() - 1];
+                if (answer_) reply = answer_(heads_.back(), bodies_.back());
+                else if (bodies_.size() <= replies_.size()) reply = replies_[bodies_.size() - 1];
             }
             size_t sent = 0;
             while (sent < reply.size()) {
@@ -90,6 +97,7 @@ private:
     }
 
     std::vector<std::string> replies_;
+    Answer answer_;
     std::vector<std::string> heads_;
     std::vector<std::string> bodies_;
     std::mutex mu_;

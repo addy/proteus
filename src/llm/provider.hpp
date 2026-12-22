@@ -80,6 +80,21 @@ std::vector<std::string> extract_image_paths_from_paste(std::string_view pasted_
 // Formats a compact human-readable byte size like "142 KB" or "1.4 MB".
 std::string format_image_size(size_t bytes);
 
+// One block of a reply. What it says is in the fields of Message; a part tells which of that belongs together.
+struct ReplyPart {
+    enum class Kind {
+        Text,
+        Thinking,
+        Hidden,     // thinking that the provider sent only in encrypted form
+        Reasoning,  // the next of reasoning_items_json
+        Call,       // the next of tool_calls
+        Other,      // a block that Proteus doesn't know
+    };
+    Kind kind = Kind::Text;
+    size_t size = 0;   // Text and Thinking: how many bytes of Message::text or Message::thinking
+    std::string more;  // the block's other fields as a JSON object, like a signature; Hidden and Other: all of it
+};
+
 struct Message {
     Role role = Role::User;
     std::string text;
@@ -89,8 +104,20 @@ struct Message {
     std::string thinking_signature;
     std::vector<std::string> reasoning_items_json;  // OpenAI Responses opaque reasoning items
     std::string reasoning_model;                    // Model that generated thinking/reasoning
+    // A reply's blocks in the order in which they came, so that they can go back unchanged. Only the API that
+    // they came through gets them like that. Empty if they aren't known, as in sessions from Proteus 0.7.
+    std::vector<ReplyPart> parts;
+    std::string parts_api;       // provider_kind_name() of that API
+    std::string parts_provider;  // the provider's name
     std::vector<ImageAttachment> images;            // Multimodal user image attachments
 };
+
+// Adds to the thinking of a reply that is arriving, and returns what was added: each thinking block starts
+// a new paragraph.
+std::string_view append_thinking(Message& reply, std::string_view text);
+
+// Ends a block of a reply that is arriving. All text or thinking since the last such block belongs to it.
+void end_reply_part(Message& reply, ReplyPart::Kind kind, std::string more);
 
 struct CompletionRequest {
     ProviderKind provider = ProviderKind::OpenAIChat;
@@ -135,6 +162,7 @@ enum class StreamEventKind {
     ToolCallStart,
     ToolCallArgDelta,
     ToolCallEnd,
+    PartEnd,  // the end of a block, for end_reply_part(); not part of the jsonl output
     Usage,
     Done,
     Error,
@@ -142,6 +170,7 @@ enum class StreamEventKind {
 
 struct StreamEvent {
     StreamEventKind kind = StreamEventKind::TextDelta;
+    ReplyPart::Kind part = ReplyPart::Kind::Text;  // PartEnd: what has ended; `text` has its other fields
     std::string text;
     std::string tool_id;
     std::string tool_name;
@@ -195,6 +224,7 @@ private:
     bool handle_openai_responses(const SseEvent& ev);
     bool handle_gemini(const SseEvent& ev);
     bool emit(const StreamEvent& ev);
+    bool end_part(ReplyPart::Kind kind, std::string more = "");
 
     ProviderKind kind_;
     StreamEventCallback cb_;
@@ -206,6 +236,11 @@ private:
     bool active_tool_has_args_ = false;
     bool saw_reasoning_opaque_ = false;
     bool declined_ = false;  // OpenAI: the answer is a refusal in the model's own words
+    bool in_part_ = false;   // Anthropic: inside a content block
+    ReplyPart::Kind part_kind_ = ReplyPart::Kind::Text;
+    std::string part_more_;
+    std::string part_signature_;
+    bool open_text_ = false;  // Gemini: text came that isn't in a part yet
     bool has_pending_gemini_usage_ = false;
     bool gemini_usage_emitted_ = false;
     int64_t pending_gemini_in_ = 0;

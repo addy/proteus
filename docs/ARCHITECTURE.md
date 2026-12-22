@@ -115,6 +115,7 @@ proteus/
 └── tests/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
     ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
+    ├── claude.cpp              # The conversation as providers get it, checked by strict servers for all four APIs
     ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
     ├── approvals.cpp           # Commands that only read, saved rules, the approval dialog, refused deletes
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools
@@ -169,6 +170,12 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer.
 - `permission_rules` — `scope` (`project:<path>`; `global` for rules from 0.7.1 or earlier, which no longer apply), `effect`, `tool_pattern`, `target_pattern`
 - `told_once` — `key`: messages that are shown only once
+
+### 4.5 The Conversation
+
+Claude signs its thinking together with everything before it, and refuses a request in which any of that has changed. OpenAI drops the reasoning behind a change, and every provider caches only an unchanged beginning. So what was sent once stays as it was.
+
+- **Replies go back as they came.** A `Message` has a reply's text, thinking and tool calls, for the TUI, for hooks and for other providers. Its `parts` say how the provider had divided it: the blocks in their order, how much of the text or thinking each one covers, and the fields that only this provider understands, such as signatures, encrypted thinking, or OpenAI's `phase`. The API that a reply came through gets these blocks back. Any other API gets the text and the calls, and the first one gets its own blocks again when the user switches back. In `content_json`, `parts` is a key of its own that Proteus 0.7 ignores, and no text is stored twice.
 
 ---
 

@@ -303,7 +303,7 @@ TEST(bedrock_sigv4_and_copilot_wirings) {
 // --- Prompt Caching, Retries, Effort & Reasoning Replay Tests ---
 
 TEST(caching_retries_effort_and_reasoning) {
-    // 1. Anthropic cache_control + thinking + thinking/signature replay (and drop on model switch)
+    // 1. Anthropic cache_control + thinking, and which models get the thinking back
     {
         proteus::CompletionRequest creq;
         creq.provider = proteus::ProviderKind::Anthropic;
@@ -320,8 +320,9 @@ TEST(caching_retries_effort_and_reasoning) {
         m2.role = proteus::Role::Assistant;
         m2.text = "Reading file.";
         m2.thinking = "Let me check main.cpp first.";
-        m2.thinking_signature = "sig_abc_123";
         m2.reasoning_model = "claude-sonnet-5";
+        m2.parts_api = "anthropic";
+        proteus::end_reply_part(m2, proteus::ReplyPart::Kind::Thinking, R"({"signature":"sig_abc_123"})");
         creq.messages = {m1, m2};
 
         auto hreq = proteus::build_provider_http_request(creq);
@@ -332,11 +333,26 @@ TEST(caching_retries_effort_and_reasoning) {
         EXPECT_TRUE(hreq.value->body.find("\"signature\":\"sig_abc_123\"") != std::string::npos);
         EXPECT_TRUE(hreq.value->body.find("Let me check main.cpp first.") != std::string::npos);
 
-        // Switching models drops prior model's thinking/signature block cleanly!
+        // Another Claude model gets it too, because the API leaves out what that model can't read.
         creq.model = "claude-opus-5";
         auto hreq2 = proteus::build_provider_http_request(creq);
         EXPECT_TRUE(hreq2.ok());
-        EXPECT_TRUE(hreq2.value->body.find("sig_abc_123") == std::string::npos);
+        EXPECT_TRUE(hreq2.value->body.find("sig_abc_123") != std::string::npos);
+
+        // Other models with this API don't.
+        creq.model = "kimi-k3";
+        auto hreq3 = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(hreq3.ok());
+        EXPECT_TRUE(hreq3.value->body.find("sig_abc_123") == std::string::npos);
+
+        // Sessions from Proteus 0.7 don't say how the reply was divided, so only its text goes back.
+        creq.model = "claude-sonnet-5";
+        creq.messages[1].parts.clear();
+        creq.messages[1].thinking_signature = "sig_abc_123";
+        auto hreq4 = proteus::build_provider_http_request(creq);
+        EXPECT_TRUE(hreq4.ok());
+        EXPECT_TRUE(hreq4.value->body.find("sig_abc_123") == std::string::npos);
+        EXPECT_TRUE(hreq4.value->body.find("Reading file.") != std::string::npos);
     }
 
     // 2. OpenAI Responses prompt_cache_key + parallel_tool_calls + effort + encrypted reasoning replay
