@@ -116,10 +116,12 @@ A `Streamable HTTP` server that announces such changes (`listChanged`) gets a se
 
 ### OAuth 2.1 (DCR + PKCE S256)
 
-Remote Streamable HTTP servers returning `401 Unauthorized` trigger discovery (`/.well-known/oauth-protected-resource` → `/.well-known/oauth-authorization-server`), Dynamic Client Registration (RFC 7591), PKCE S256 with a local loopback callback listener, and token persistence in SQLite (`0600`). Trigger or manage auth via:
+Remote Streamable HTTP servers returning `401 Unauthorized` trigger discovery (`/.well-known/oauth-protected-resource` → `/.well-known/oauth-authorization-server`), Dynamic Client Registration (RFC 7591, as a `native` application), PKCE S256 with a local loopback callback listener, and token persistence in SQLite (`0600`). Trigger or manage auth via:
 
 - CLI: `proteus auth <server>` / `proteus auth logout <server>`. If no server of that name is in use where you run `logout`, it removes every login stored under that name, whichever project it came from.
 - TUI: `/mcp`, `/mcp auth <name>`, `/mcp reconnect`
+
+While you sign in, Proteus waits up to 3 minutes for your browser to come back to that local address. It takes only the answer that belongs to this login, and only from the login server that it has asked. If the answer names another one (`iss`, RFC 9207), or none although the server says that it names itself, Proteus doesn't use it. **Esc** ends a login at once.
 
 A login belongs to the server it was made for. Proteus stores it with the server's address and the issuer, sends it only to that address, and renews it only with that issuer. A server from a project's `mcp.json` needs a login of its own, unless you are signed in to a server of yours with the same name and address.
 

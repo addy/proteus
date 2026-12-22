@@ -934,6 +934,8 @@ struct LoginServer {
     // Can answer a request instead of this server, if it returns something.
     std::function<std::string(const std::string& head)> instead = [](const std::string&) { return ""; };
     std::string hello = kHello;
+    std::string about = R"("issuer":"URL")";  // more about the login server. URL stands for its address
+    std::string registration, exchange;       // what Proteus has sent to register itself, and for the first tokens
     std::atomic<int> streams{0};    // that somebody has opened for messages outside of a call
     std::atomic<bool> cut{false};  // ends them
     KeepAliveServer server{[this](const RpcMessage& m, const KeepAliveServer::Connection& c) { return answer(m, c); }};
@@ -964,13 +966,23 @@ private:
             return http_answer("200 OK", R"({"resource":")" + url + R"(/mcp","authorization_servers":[")" + url + R"("]})", close);
         }
         if (has(c.head, "/.well-known/oauth-authorization-server")) {
-            return http_answer("200 OK", R"({"issuer":")" + url + R"(","authorization_endpoint":")" + url + R"(/authorize","token_endpoint":")" +
-                                             url + R"(/token","registration_endpoint":")" + url + R"(/register"})", close);
+            std::string more = about;
+            if (const size_t at = more.find("URL"); at != std::string::npos) more.replace(at, 3, url);
+            return http_answer("200 OK", R"({"authorization_endpoint":")" + url + R"(/authorize","token_endpoint":")" + url +
+                                             R"(/token","registration_endpoint":")" + url + R"(/register")" + (more.empty() ? "" : "," + more) + "}", close);
         }
-        if (has(c.head, "POST /register")) return http_answer("201 Created", R"({"client_id":"client"})", close);
+        if (has(c.head, "POST /register")) {
+            std::lock_guard<std::mutex> lk(mu);
+            registration = c.body;
+            return http_answer("201 Created", R"({"client_id":"client"})", close);
+        }
         if (has(c.head, "POST /token")) {
             const bool new_login = has(c.body, "grant_type=authorization_code");
             if (!new_login) ++renewals;
+            if (new_login) {
+                std::lock_guard<std::mutex> lk(mu);
+                exchange = c.body;
+            }
             if (const std::string instead = new_login ? "" : at_renewal(); !instead.empty()) return instead;
             std::lock_guard<std::mutex> lk(mu);
             over = !new_login && (over || !has(c.body + "&", "refresh_token=refresh-" + std::to_string(number) + "&"));
@@ -1028,20 +1040,33 @@ std::string files_in(const std::string& folder) {
     return names;
 }
 
-// Signs in like somebody who says yes in the browser.
-proteus::Result<proteus::OAuthTokenSet> sign_in(proteus::McpManager& mcp, const proteus::HttpClient& http) {
+// Where the login server sends the browser back to.
+struct ComeBack {
+    std::string address, state;
+};
+
+// Signs in like somebody who says yes in the browser, or does something else there.
+proteus::Result<proteus::OAuthTokenSet> sign_in(proteus::McpManager& mcp, const proteus::HttpClient& http,
+                                                const std::function<void(const ComeBack&)>& in_the_browser = nullptr,
+                                                const std::function<bool()>& should_cancel = nullptr) {
     std::thread browser;
     mcp.oauth().set_authorize_handler([&](const std::string& page) {
         const auto parameter = [&](const std::string& name) {
             const size_t at = page.find(name + "=") + name.size() + 1;
             return proteus::url_decode(page.substr(at, page.find('&', at) - at));
         };
-        proteus::HttpRequest req;
-        req.url = parameter("redirect_uri") + "?code=c&state=" + parameter("state");
-        browser = std::thread([&http, req] { (void)http.request(req); });
+        const ComeBack to{parameter("redirect_uri"), parameter("state")};
+        browser = std::thread([&http, &in_the_browser, to] {
+            if (in_the_browser) return in_the_browser(to);
+            proteus::HttpRequest req;
+            req.url = to.address + "?code=c&state=" + to.state;
+            (void)http.request(req);
+        });
     });
     const proteus::McpServerConfig cfg = mcp.configs().find("notes")->second;
-    auto login = mcp.oauth().authenticate(cfg.oauth_server(), "", cfg.oauth);
+    proteus::OAuthConfig how = cfg.oauth;
+    how.should_cancel = should_cancel;
+    auto login = mcp.oauth().authenticate(cfg.oauth_server(), "", how);
     if (browser.joinable()) browser.join();
     return login;
 }
@@ -1119,6 +1144,171 @@ struct Gate {
         (void)wait_until([this] { return open.load(); });
     }
 };
+
+// A connection of a browser to the address where a login waits for it.
+struct BrowserConnection {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    explicit BrowserConnection(const std::string& address) {
+        struct timeval limit {5, 0};
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+        struct sockaddr_in to {};
+        to.sin_family = AF_INET;
+        to.sin_addr.s_addr = htonl(0x7f000001);
+        to.sin_port = htons(static_cast<uint16_t>(std::atoi(address.c_str() + address.rfind(':') + 1)));
+        CHECK_CASE(connect(fd, reinterpret_cast<struct sockaddr*>(&to), sizeof(to)) == 0, "no connection to " + address);
+    }
+    ~BrowserConnection() { close(fd); }
+    BrowserConnection(const BrowserConnection&) = delete;
+    BrowserConnection& operator=(const BrowserConnection&) = delete;
+
+    void say(const std::string& text) const { (void)send(fd, text.data(), text.size(), 0); }
+    // What comes back, for 5 seconds at most.
+    std::string answer() const {
+        std::string all;
+        char part[4096];
+        for (ssize_t n; (n = recv_some(fd, part, sizeof(part))) > 0;) all.append(part, static_cast<size_t>(n));
+        return all;
+    }
+};
+
+TEST(logins_wait_for_the_right_answer_of_the_browser) {
+    using Open = std::vector<std::unique_ptr<BrowserConnection>>;
+    const auto ask = [](const ComeBack& to, const std::string& request) {
+        const BrowserConnection connection(to.address);
+        connection.say(request + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        return connection.answer();
+    };
+    const auto keep = [](const ComeBack& to, Open& open, int count, const std::string& text = "") {
+        for (int i = 0; i < count; ++i) {
+            open.push_back(std::make_unique<BrowserConnection>(to.address));
+            open.back()->say(text);
+        }
+        return std::string();
+    };
+    struct Case {
+        const char* what;
+        // Before the browser brings the right answer. The connections stay open until then.
+        std::function<std::string(const ComeBack&, Open&)> before;
+        std::string answer;  // to that
+    };
+    for (const Case& c : {
+             Case{"a spare connection", [&](const ComeBack& to, Open& open) { return keep(to, open, 1); }, ""},
+             Case{"many of them", [&](const ComeBack& to, Open& open) { return keep(to, open, 80); }, ""},
+             Case{"half a request", [&](const ComeBack& to, Open& open) { return keep(to, open, 1, "GET /callback?code="); }, ""},
+             Case{"an icon", [&](const ComeBack& to, Open&) { return ask(to, "GET /favicon.ico?state=" + to.state); }, "HTTP/1.1 404 "},
+             Case{"another login", [&](const ComeBack& to, Open&) { return ask(to, "GET /callback?code=x&state=st_other"); }, "HTTP/1.1 400 "},
+             Case{"none at all", [&](const ComeBack& to, Open&) { return ask(to, "GET /callback?error=access_denied"); }, "HTTP/1.1 400 "},
+             Case{"something else than a visit", [&](const ComeBack& to, Open&) { return ask(to, "OPTIONS /callback?code=x&state=" + to.state); }, "HTTP/1.1 404 "},
+         }) {
+        LoginServer server;
+        proteus::HttpClient http;
+        proteus::Store store;
+        EXPECT_TRUE(store.open(":memory:").ok());
+        proteus::McpManager mcp(&http, &store, nullptr);
+        mcp.add_server_config(http_server_config(server.server.url()));
+        std::string first, page;
+        const TimedCall login([&] {
+            const auto done = sign_in(mcp, http, [&](const ComeBack& to) {
+                Open open;
+                first = c.before(to, open);
+                const BrowserConnection connection(to.address);
+                for (const std::string& part : {std::string("GET /callb"), "ack?code=c&state=" + to.state + " HTTP/1.1\r\nHost: ", std::string("127.0.0.1\r\n\r\n")}) {
+                    connection.say(part);
+                    usleep(50000);
+                }
+                page = connection.answer();
+            });
+            return said(done.ok() ? "signed in" : done.error->message);
+        });
+        CHECK_CASE(first.starts_with(c.answer), std::string(c.what) + ": " + first);
+        CHECK_CASE(login.output == "signed in" && login.ms < 4000 && has(server.exchange, "code=c&"), std::string(c.what) + ": " + login.what() + " " + server.exchange);
+        CHECK_CASE(page.starts_with("HTTP/1.1 200 OK\r\n") && has(page, "Proteus authenticated"), std::string(c.what) + ": " + page);
+    }
+}
+
+TEST(logins_check_who_has_answered) {
+    const std::string names_itself = R"("issuer":"URL","authorization_response_iss_parameter_supported":true)";
+    const std::string another = "&iss=https%3A%2F%2Flogin.example";
+    const std::string kAnother = "The answer to the login came from https://login.example, not from URL. It wasn't used";
+    struct Case {
+        const char* what;
+        std::string about;   // the login server
+        std::string answer;  // what the browser brings from it, besides the state
+        std::string error;
+    };
+    for (const Case& c : {
+             Case{"a server that names itself", names_itself, "code=c&iss=URL", ""},
+             Case{"one that should have", names_itself, "code=c", "The login server didn't name itself in its answer, although it says that it does. The answer wasn't used"},
+             Case{"one that does without saying so", R"("issuer":"URL")", "code=c&iss=URL", ""},
+             Case{"one that doesn't", R"("issuer":"URL")", "code=c", ""},
+             Case{"another one", R"("issuer":"URL")", "code=c" + another, kAnother},
+             Case{"another one that says no", R"("issuer":"URL")", "error=access_denied&error_description=Call+us" + another, kAnother},
+             Case{"one that says no", names_itself, "error=access_denied&error_description=Not+today&iss=URL", "OAuth authorization denied: access_denied (Not today)"},
+             Case{"one that claims to be another", R"("issuer":"https://login.example")", "code=c" + another, kAnother},
+             Case{"the same without a name in the answer", R"("issuer":"https://login.example")", "code=c", ""},
+             Case{"a slash at the end", R"("issuer":"URL/")", "code=c&iss=URL%2F", ""},
+             Case{"no name in the description", "", "code=c&iss=URL", ""},
+             Case{"no code", names_itself, "iss=URL", "OAuth callback missing code"},
+         }) {
+        LoginServer server;
+        server.about = c.about;
+        const auto here = [&](std::string text) {
+            if (const size_t at = text.find("URL"); at != std::string::npos) text.replace(at, 3, server.server.url());
+            return text;
+        };
+        proteus::HttpClient http;
+        proteus::Store store;
+        EXPECT_TRUE(store.open(":memory:").ok());
+        proteus::McpManager mcp(&http, &store, nullptr);
+        mcp.add_server_config(http_server_config(server.server.url()));
+        std::string page;
+        const auto login = sign_in(mcp, http, [&](const ComeBack& to) {
+            proteus::HttpRequest req;
+            req.url = to.address + "?state=" + to.state + "&" + here(c.answer);
+            const auto answer = http.request(req);
+            page = answer.ok() ? std::to_string(answer.value->meta.status_code) + " " + answer.value->body : answer.error->message;
+        });
+        const std::string error = login.ok() ? "" : login.error->message;
+        CHECK_CASE(error == here(c.error), std::string(c.what) + ": " + error);
+        CHECK_CASE(server.exchange.empty() == !c.error.empty(), std::string(c.what) + ": " + server.exchange);
+        CHECK_CASE(has(page, c.error.empty() ? "200 " : "400 ") && has(page, c.error.empty() ? "Proteus authenticated" : "Proteus authorization failed"), std::string(c.what) + ": " + page);
+        // A program on the user's computer, not a website.
+        CHECK_CASE(has(server.registration, R"("application_type":"native")"), server.registration);
+    }
+}
+
+TEST(logins_end_when_the_user_cancels) {
+    for (const char* where : {"/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "POST /register", "in the browser", "POST /token"}) {
+        LoginServer server;
+        Gate gate;
+        std::atomic<bool> waits{false};
+        server.instead = [&](const std::string& head) {
+            if (has(head, where)) {
+                waits.store(true);
+                gate.wait();
+            }
+            return "";
+        };
+        proteus::HttpClient http;
+        proteus::Store store;
+        EXPECT_TRUE(store.open(":memory:").ok());
+        proteus::McpManager mcp(&http, &store, nullptr);
+        mcp.add_server_config(http_server_config(server.server.url()));
+        const bool at_the_token = has(where, "/token");
+        const TimedCall login([&] {
+            const auto done = sign_in(mcp, http, [&](const ComeBack& to) {
+                const BrowserConnection connection(to.address);
+                if (at_the_token) connection.say("GET /callback?code=c&state=" + to.state + " HTTP/1.1\r\n\r\n");
+                else waits.store(true);
+                (void)connection.answer();
+            }, [&] { return waits.load(); });
+            gate.open.store(true);
+            return said(done.ok() ? "signed in" : done.error->message);
+        });
+        CHECK_CASE(login.output == "OAuth login cancelled" && login.ms < 4000, std::string(where) + ": " + login.what());
+    }
+}
 
 TEST(renewals_of_logins_go_on_without_the_call) {
     // The old refresh token is used up, so nobody may throw away the answer.
