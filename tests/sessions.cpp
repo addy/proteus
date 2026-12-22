@@ -1388,6 +1388,7 @@ std::string rows_of(const SavedSession& s) {
     rows += "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, result_summary, created_at) VALUES('aud_" + s.id + "', " + id +
             ", 'shell', '{}', 'allow', '" + text + "', " + at + ");";
     rows += "INSERT INTO session_kv VALUES(" + id + ", 'notes', '\"" + s.id + "\"', " + at + ");";
+    rows += "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES(" + id + ", '/work', 3000, '" + text + "', " + at + ");";
     rows += "INSERT INTO session_prefix VALUES(" + id + ", 'prompt " + s.prompt + "', 'tools " + s.tools + "', '{}', " + at + ");";
     for (const std::string& name : {"prompt " + s.prompt, "tools " + s.tools}) rows += "INSERT OR IGNORE INTO prefix_texts VALUES('" + name + "', '" + text + "');";
     return rows;
@@ -1419,7 +1420,7 @@ TEST(pruning_deletes_unused_sessions_and_nothing_else) {
     EXPECT_TRUE(store.open(db).ok());
     // A new table with rows of sessions belongs to the list in store.cpp, to rows_of(), and here.
     EXPECT_EQ(sql(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND sql LIKE '%session_id%' ORDER BY name"),
-              std::string("messages\nsession_kv\nsession_prefix\nsessions\ntool_audit\n"));
+              std::string("messages\nprompt_history\nsession_kv\nsession_prefix\nsessions\ntool_audit\n"));
 
     std::string rows;
     for (const SavedSession& s : std::vector<SavedSession>{
@@ -1438,6 +1439,7 @@ TEST(pruning_deletes_unused_sessions_and_nothing_else) {
     // These belong to no session, or to one that has no row.
     rows += "INSERT INTO session_kv VALUES('', 'last_choice', '{}', 1), ('ses_unknown', 'x', '1', 1);"
             "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, created_at) VALUES('aud_2', 'ses_unknown', 'read', '{}', 'allow', 1);"
+            "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES('ses_unknown', '/work', 8, 'not sent', 1);"
             "INSERT INTO oauth_tokens VALUES('server', '{}', 1, 1); INSERT INTO told_once VALUES('something', 1);"
             "INSERT INTO permission_rules(scope, effect, tool_pattern, created_at) VALUES('project:/work', 'allow', 'read', 1);"
             "INSERT INTO prefix_texts VALUES('prompt from before', 'nobody uses it any more');";

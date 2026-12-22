@@ -200,7 +200,7 @@ A session is saved from its first message on, and each message as soon as it is 
 
 ### Deleting Sessions
 
-Proteus never deletes a session on its own. `proteus sessions prune` shows the sessions that haven't been used for 30 days and how much space they take, and asks. Then it deletes them with everything that belongs to them, and gives the space back to the disk. This can't be undone.
+Proteus never deletes a session on its own. `proteus sessions prune` shows the sessions that haven't been used for 30 days and how much space they take, and asks. Then it deletes them with everything that belongs to them, and gives the space back to the disk. `↑` and `Ctrl+R` no longer find the prompts that you wrote there. This can't be undone.
 
 | Option | Description |
 |---|---|

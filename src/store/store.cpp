@@ -286,13 +286,16 @@ CREATE TABLE IF NOT EXISTS told_once (
 
 CREATE TABLE IF NOT EXISTS prompt_history (
     id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
     folder TEXT NOT NULL,
     bytes INTEGER NOT NULL,
     message_id TEXT NOT NULL DEFAULT '',
     start INTEGER NOT NULL DEFAULT 0,
-    text TEXT NOT NULL
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_prompt_history_folder ON prompt_history(folder, id);
+CREATE INDEX IF NOT EXISTS idx_prompt_history_session ON prompt_history(session_id);
 )SQL";
 
 // What later versions have added to these tables. "PRAGMA user_version" is the version of a database: 0 if it
@@ -308,7 +311,10 @@ constexpr AddedColumn kAddedColumns[] = {
     {2, "tool_audit", "args_message_id", "TEXT NOT NULL DEFAULT ''"},
     {2, "tool_audit", "args_call", "INTEGER NOT NULL DEFAULT 0"},
 };
-constexpr int64_t kSchemaVersion = std::end(kAddedColumns)[-1].version;
+// A new table with rows of sessions needs a new version, too. Otherwise an older Proteus that deletes a session would
+// leave them behind.
+constexpr int64_t kSchemaVersion = 3;  // with prompt_history
+static_assert(std::end(kAddedColumns)[-1].version <= kSchemaVersion);
 
 int64_t store_number(sqlite3* db, const char* sql) {
     StmtGuard sg;
@@ -356,6 +362,7 @@ struct SessionTable {
 constexpr SessionTable kSessionTables[] = {
     {"messages", "created_at", "octet_length(content_json)", true},
     {"tool_audit", "created_at", "octet_length(args_json) + octet_length(result_summary)", true},
+    {"prompt_history", "created_at", "octet_length(text)", false},
     {"session_kv", "updated_at", "octet_length(value_json)", false},
     {"session_prefix", "updated_at", "octet_length(state_json)", false},
 };
@@ -1234,14 +1241,15 @@ Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {
     return Result<std::vector<StoredPermissionRule>>::Ok(std::move(out));
 }
 
-Status Store::add_prompt(const std::string& folder, const std::string& typed) {
+Status Store::add_prompt(const std::string& session_id, const std::string& folder, const std::string& typed) {
     const std::string text = to_valid_utf8(typed);  // as the message has it
     if (text.size() > kMaxPromptBytes) return Status::Ok();
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Status::Err("Store not open");
 
     const int64_t bytes = static_cast<int64_t>(text.size());
-    const Status st = run_sql(db_, "INSERT INTO prompt_history(folder, bytes, text) VALUES(?, ?, ?)", {folder, bytes, text});
+    const Status st = run_sql(db_, "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES(?, ?, ?, ?, ?)",
+                              {session_id, folder, bytes, text, unix_now_sec()});
     if (!st.ok()) return st;
     // The same prompt from before makes way. Without one, this writes nothing.
     return run_sql(db_, "DELETE FROM prompt_history WHERE folder = ? AND bytes = ? AND text = ? AND id < ?",
