@@ -2354,8 +2354,9 @@ TEST(esc_and_the_messages_of_a_turn) {
 
 // Esc stops the turn or the command that is running. Questions and logins that come after its end aren't affected.
 TEST(esc_ends_with_what_it_has_stopped) {
-    std::atomic<bool> over{false};
+    std::atomic<bool> over{false}, asked{false};
     ScriptedServer model([&](const std::string&, const std::string&) {
+        asked.store(true);
         (void)wait_until([&] { return over.load(); });
         return chat_text("done");
     });
@@ -2377,7 +2378,7 @@ TEST(esc_ends_with_what_it_has_stopped) {
     for (const bool command : {true, false}) {
         const std::string what = command ? "a command" : "a turn";
         send(command ? "!sleep 60" : "go");
-        CHECK_CASE(command ? screen.shows("Esc stops it") : wait_until([&] { return model.count() == 1; }), what);
+        CHECK_CASE(command ? screen.shows("Esc stops it") : wait_until([&] { return asked.load(); }), what);
         screen.press("Esc");
         CHECK_CASE(wait_until([&] { return command ? !screen.shows("Esc stops it") : screen.shows("Turn cancelled."); }), what + ": its end");
         // An agent in the background wants to do something.
