@@ -1258,10 +1258,11 @@ TEST(grep_tells_why_it_may_have_found_nothing) {
     CHECK_CASE(!has(grep("return a |"), "'regex'"), "no hint if there is a match");
     CHECK_CASE(has(grep("foo\\|main", "\"regex\":true"), "a|b"), "tells what stands for one or the other");
     CHECK_CASE(has(grep("INT MAIN() {\n  return", "\"ignore_case\":true"), "line break"), "tells that lines are searched one by one");
-    for (const char* pattern : {"main\\(\\) \\{\\n", "\\{\\s*\\r?\\n\\s*return", "\\{\n", "[;\\n]foo"}) {
+    for (const char* pattern : {"main\\(\\) \\{\\n", "\\{\\s*\\r?\\n\\s*return", "\\{\n", "[;\\n]foo", "main[\\s\\S]*?foo",
+                                "main[\\W\\w]+foo", "(?s)main.*foo", "(?is)main.*foo"}) {
         CHECK_CASE(has(grep(pattern, "\"regex\":true"), "line break"), std::string("a regex with a line break: ") + pattern);
     }
-    for (const char* pattern : {"main[^\\n]*foo", "main\\\\n", "[^\n;]foo"}) {
+    for (const char* pattern : {"main[^\\n]*foo", "main\\\\n", "[^\n;]foo", "main\\s\\S*foo", "main[\\s\\d]foo", "(?i)mains.*foo", "(?:s)foo"}) {
         CHECK_CASE(!has(grep(pattern, "\"regex\":true"), "line break"), std::string("a regex without a line break: ") + pattern);
     }
 }
