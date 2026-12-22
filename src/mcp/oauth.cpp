@@ -301,6 +301,7 @@ constexpr size_t kOauthMostAddress = 8000;
 constexpr size_t kOauthMostVisit = 64 * 1024;   // bytes of a request from the browser
 constexpr size_t kOauthMostVisitors = 32;       // connections at the same time. The oldest one has to go
 constexpr const char* kOauthCancelledText = "OAuth login cancelled";
+constexpr const char* kOauthNoClientText = "HttpClient unavailable";
 
 int64_t oauth_now_ms() {
     using namespace std::chrono;
@@ -484,7 +485,7 @@ std::string oauth_store_key(const OAuthServer& server) {
 
 }  // namespace
 
-OAuthManager::OAuthManager(const HttpClient& http, Store* store) : http_(http), store_(store) {}
+OAuthManager::OAuthManager(const HttpClient* http, Store* store) : http_(http), store_(store) {}
 
 bool OAuthManager::save_token(OAuthTokenSet& tok) const {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
@@ -687,6 +688,7 @@ Result<OAuthTokenSet> OAuthManager::parse_token_response(const std::string& body
 
 Result<OAuthTokenSet> OAuthManager::refresh_token(const OAuthTokenSet& existing,
                                                   bool insecure_skip_verify) const {
+    if (!http_) return Result<OAuthTokenSet>::Err(kOauthNoClientText);
     if (existing.refresh_token.empty() || existing.token_endpoint.empty()) {
         return Result<OAuthTokenSet>::Err("No refresh_token or token_endpoint available");
     }
@@ -728,7 +730,7 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const OAuthTokenSet& existing,
         return late || now - leaving_at_.load() >= (sent ? kOauthLastMs : 0);
     };
 
-    auto resp = http_.request(req);
+    auto resp = http_->request(req);
     if (late) {
         return Result<OAuthTokenSet>::Err("the login server didn't answer within " +
                                           std::to_string(kOauthRenewalMs / 1000) + " seconds");
@@ -836,6 +838,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
     bool insecure_skip_verify,
     const std::map<std::string, std::string>& extra_headers,
     const std::function<bool()>& should_cancel) const {
+    if (!http_) return Result<OAuthDiscovery>::Err(kOauthNoClientText);
     const auto is_cancelled = [&] { return should_cancel && should_cancel(); };
     auto u_res = parse_url(mcp_endpoint_url);
     if (!u_res.ok()) return Result<OAuthDiscovery>::Err(u_res.error->message);
@@ -860,7 +863,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
         }
         probe.body = std::string(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":")") + kMcpProtocolVersion +
                      R"(","capabilities":{},"clientInfo":{"name":"proteus","version":")" + kVersion + R"("}}})";
-        (void)http_.request_stream(
+        (void)http_->request_stream(
             probe,
             [&](const HttpResponseMeta& meta) {
                 if (meta.status_code == 401) effective_www_auth = meta.get_header("www-authenticate");
@@ -899,7 +902,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
         for (const auto& [k, v] : extra_headers) {
             if (to_lower(k) != "authorization") req.headers.emplace_back(k, v);
         }
-        auto resp = http_.request(req);
+        auto resp = http_->request(req);
         if (resp.ok() && resp.value->meta.status_code == 200) {
             yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);
             if (doc) {
@@ -964,7 +967,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
         req.timeout_ms = 10000;
         req.insecure_skip_verify = insecure_skip_verify;
         req.headers.emplace_back("Accept", "application/json");
-        auto resp = http_.request(req);
+        auto resp = http_->request(req);
         if (resp.ok() && resp.value->meta.status_code == 200) {
             yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);
             if (doc) {
@@ -1094,7 +1097,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
             dcr_req.body = serialize_mut(doc);
             yyjson_mut_doc_free(doc);
 
-            auto dcr_resp = http_.request(dcr_req);
+            auto dcr_resp = http_->request(dcr_req);
             if (is_cancelled()) return Result<OAuthTokenSet>::Err(kOauthCancelledText);
             if (!dcr_resp.ok()) {
                 return Result<OAuthTokenSet>::Err("OAuth DCR failed: " + dcr_resp.error->message);
@@ -1218,7 +1221,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
     tok_req.body = std::move(form);
     tok_req.send_once = true;  // the code is good for one request
 
-    auto tok_resp = http_.request(tok_req);
+    auto tok_resp = http_->request(tok_req);
     if (!tok_resp.ok() && is_cancelled()) return Result<OAuthTokenSet>::Err(kOauthCancelledText);
     if (!tok_resp.ok()) {
         return Result<OAuthTokenSet>::Err("OAuth token exchange failed: " +

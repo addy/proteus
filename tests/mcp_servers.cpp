@@ -1278,6 +1278,18 @@ TEST(logins_check_who_has_answered) {
     }
 }
 
+TEST(logins_need_an_http_client) {
+    // With servers over stdio only, there may be none.
+    proteus::McpManager mcp(nullptr, nullptr, nullptr);
+    const proteus::McpServerConfig cfg = http_server_config("http://127.0.0.1:9");
+    mcp.add_server_config(cfg);
+    const auto login = sign_in(mcp, proteus::HttpClient());
+    CHECK_CASE(!login.ok() && login.error->message == "HttpClient unavailable", login.ok() ? "signed in" : login.error->message);
+    const auto found = mcp.oauth().discover(cfg.url, "");
+    CHECK_CASE(!found.ok() && found.error->message == "HttpClient unavailable", found.ok() ? "found" : found.error->message);
+    CHECK_CASE(has(mcp.execute_tool("notes", "echo", "{}").output, "HttpClient unavailable"), mcp.execute_tool("notes", "echo", "{}").output);
+}
+
 TEST(logins_end_when_the_user_cancels) {
     for (const char* where : {"/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "POST /register", "in the browser", "POST /token"}) {
         LoginServer server;

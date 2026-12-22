@@ -1767,7 +1767,7 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
 // --- McpManager ---
 
 McpManager::McpManager(const HttpClient* http, Store* store, PermissionEngine* permissions)
-    : http_(http), store_(store), permissions_(permissions), oauth_(*http, store) {}
+    : http_(http), store_(store), permissions_(permissions), oauth_(http, store) {}
 
 McpManager::~McpManager() { shutdown(); }
 

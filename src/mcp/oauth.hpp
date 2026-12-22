@@ -111,7 +111,9 @@ public:
     // Optional hook called with the authorize URL (default: prints URL + launches OS browser).
     using AuthorizeUrlHandler = std::function<void(const std::string& authorize_url)>;
 
-    OAuthManager(const HttpClient& http, Store* store = nullptr);
+    // Without an HTTP client, nobody can sign in and no login can be renewed.
+    OAuthManager(const HttpClient* http, Store* store);
+    explicit OAuthManager(const HttpClient& http, Store* store = nullptr) : OAuthManager(&http, store) {}
     ~OAuthManager() { finish(); }
     OAuthManager(const OAuthManager&) = delete;
     OAuthManager& operator=(const OAuthManager&) = delete;
@@ -177,7 +179,7 @@ private:
     Result<int> delete_token(const std::string& store_key) const;
     std::string lock_path(const std::string& store_key) const;
 
-    const HttpClient& http_;
+    const HttpClient* http_ = nullptr;
     Store* store_ = nullptr;
     AuthorizeUrlHandler auth_handler_;
 
