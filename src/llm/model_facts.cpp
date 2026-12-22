@@ -469,6 +469,7 @@ std::vector<std::string> similar_models(std::string_view provider, ModelFamily f
     if (wanted.size() < 3) return {};
     std::vector<std::pair<size_t, std::string>> found;  // with the number of typos
     for (const std::string& name : known) {
+        if (name == model) continue;  // the one that the provider has just refused
         const std::string other = bare(name);
         const size_t typos = wanted.starts_with(other) ? 0 : count_typos(wanted, other, true);
         if (typos <= wanted.size() / 4) found.emplace_back(typos, name);

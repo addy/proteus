@@ -793,6 +793,7 @@ TEST(errors_say_what_is_wrong_and_what_to_do) {
     aws.auth = proteus::ProviderAuthKind::AwsSigV4;
     auto aws_work = aws;
     aws_work.key = {KeyKind::AwsProfile, "work"};
+    const NoKeys none;
     const std::string other_model = " Try again later, or use another model (--model or /model).";
     const std::string other_provider = " or use another provider (--provider or /provider).";
 
@@ -819,22 +820,30 @@ TEST(errors_say_what_is_wrong_and_what_to_do) {
         {"others do that only in words", far, 400, R"({"code":"invalid argument","error":"Incorrect API key provided."})",
          "The provider \"far\" doesn't accept the key from FAR_KEY; check it, and start Proteus again."},
         {"a key from nowhere", unnamed, 401, "{}",
-         "The provider \"openai\" doesn't accept the key; check it, or create a new one at https://platform.openai.com/api-keys, and start Proteus again."},
+         "The provider \"openai\" doesn't accept the key (HTTP 401); check it, or create a new one at https://platform.openai.com/api-keys, and start "
+         "Proteus again."},
+        {"a key that may not do that", openai, 401,
+         R"({"error":{"message":"You have insufficient permissions for this operation. Missing scopes: model.request.","type":"invalid_request_error","code":null}})",
+         "The provider \"openai\" doesn't accept the key from config.json (HTTP 401: You have insufficient permissions for this operation. Missing "
+         "scopes: model.request); check it, or create a new one at https://platform.openai.com/api-keys, and start Proteus again."},
         {"no key, and a variable for it", far_without, 401, "{}", "The provider \"far\" wants a key; set FAR_KEY, and start Proteus again."},
         {"no key, and no variable", local, 401, "",
          "The provider \"local\" wants a key; give it one with --api-key, or name a variable that has it as \"api_key_env\" in config.json."},
         {"an old login for Copilot", copilot, 401, "unauthorized: token expired",
-         "The provider \"copilot\" doesn't accept your login; log in again with `proteus auth copilot`."},
+         "The provider \"copilot\" doesn't accept your login (HTTP 401: unauthorized: token expired); log in again with `proteus auth copilot`."},
         {"old AWS credentials", aws, 403, R"({"message":"The security token included in the request is expired"})",
-         "The provider \"bedrock-mantle\" doesn't accept your AWS credentials; log in again with `aws sso login`, or set AWS_BEARER_TOKEN_BEDROCK."},
+         "The provider \"bedrock-mantle\" doesn't accept your AWS credentials (HTTP 403: The security token included in the request is expired); log in "
+         "again with `aws sso login`, or set AWS_BEARER_TOKEN_BEDROCK."},
         {"an old AWS profile", aws_work, 401, "{}",
-         "The provider \"bedrock-mantle\" doesn't accept the AWS profile \"work\"; log in again with `aws sso login --profile work`, or set "
+         "The provider \"bedrock-mantle\" doesn't accept the AWS profile \"work\" (HTTP 401); log in again with `aws sso login --profile work`, or set "
          "AWS_BEARER_TOKEN_BEDROCK."},
 
         {"no access", openai, 403, R"({"error":{"message":"Country not supported.","code":"unsupported_country"}})",
          "The provider \"openai\" denies access with the key from config.json (HTTP 403: Country not supported); check your account there," + other_provider},
         {"no access with a login", copilot, 403, "<html>", "The provider \"copilot\" denies access with your login (HTTP 403); check your account there," + other_provider},
         {"no access without a key", local, 403, "", "The provider \"local\" denies access (HTTP 403); check your account there," + other_provider},
+        {"a kind of error that says so", openai, 401, R"({"error":{"message":"Not you","type":"insufficient_permissions"}})",
+         "The provider \"openai\" denies access with the key from config.json (HTTP 401: Not you); check your account there," + other_provider},
         {"OpenAI has another status for it", openai, 401, R"({"error":{"message":"You must be a member of an organization to use the API"}})",
          "The provider \"openai\" denies access with the key from config.json (HTTP 401: You must be a member of an organization to use the API); "
          "check your account there," + other_provider},
@@ -851,6 +860,14 @@ TEST(errors_say_what_is_wrong_and_what_to_do) {
          R"({"error":{"code":429,"message":"Daily quota","status":"RESOURCE_EXHAUSTED","details":[{"violations":[{"quotaId":"RequestsPerDay"}]}]}})",
          "The provider \"gemini\" accepts no more requests for this model today (HTTP 429: Daily quota); try again tomorrow, or use another model "
          "(--model or /model)."},
+
+        {"a model that free keys can't use", gemini, 429,
+         R"({"error":{"code":429,"message":"You exceeded your quota.\n* Quota exceeded for metric: free_tier_requests, limit: 0, model: x","status":"RESOURCE_EXHAUSTED",)"
+         R"("details":[{"violations":[{"quotaId":"RequestsPerDay"}]}]}})",
+         "The provider \"gemini\" has no quota for this model with the key from GEMINI_API_KEY (HTTP 429: You exceeded your quota. * Quota exceeded for "
+         "metric: free_tier_requests, limit: 0, model: x); see https://aistudio.google.com/billing, or use another model (--model or /model)."},
+        {"a small quota", gemini, 429, R"({"error":{"code":429,"message":"Quota exceeded, limit: 05","status":"RESOURCE_EXHAUSTED"}})",
+         "The provider \"gemini\" gets too many requests from you (HTTP 429: Quota exceeded, limit: 05)." + other_model},
 
         {"too many requests", claude, 429, R"({"error":{"type":"rate_limit_error","message":"Too fast"}})",
          "The provider \"anthropic\" gets too many requests from you (HTTP 429: Too fast)." + other_model},
@@ -876,6 +893,22 @@ TEST(errors_say_what_is_wrong_and_what_to_do) {
         CHECK_CASE(error.message == c.expected, std::string(c.what) + ": " + error.message);
         CHECK_CASE(error.details == answer && error.code == (c.status ? c.status : -1), std::string(c.what) + ": " + error.details);
     }
+    {
+        // Credentials in variables have nothing to do with `aws sso login`.
+        const WithEnv id("AWS_ACCESS_KEY_ID", "k"), secret("AWS_SECRET_ACCESS_KEY", "SECRET");
+        const auto failure = proteus::read_http_failure(403, {}, R"({"message":"The request signature we calculated does not match"})", 0);
+        const std::string says = " (HTTP 403: The request signature we calculated does not match); ";
+        EXPECT_EQ(proteus::provider_error(aws, failure, 403, "").message, "The provider \"bedrock-mantle\" doesn't accept your AWS credentials" + says +
+                  "check AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN, or set AWS_BEARER_TOKEN_BEDROCK.");
+        EXPECT_TRUE(contains(proteus::provider_error(aws_work, failure, 403, "").message, says + "log in again with `aws sso login --profile work`"));
+    }
+    // Asking again makes no sense if not even one request is allowed.
+    const auto kind_of = [](const std::string& message) {
+        return proteus::read_http_failure(429, {{"retry-after", "20"}}, R"({"error":{"message":)" + json_quote(message) + R"(,"status":"RESOURCE_EXHAUSTED"}})", 0).kind;
+    };
+    EXPECT_TRUE(kind_of(std::string(300, 'x') + " limit: 0, model: x") == proteus::RequestFailure::Kind::Lasting);
+    EXPECT_TRUE(kind_of("limit: 10, model: x") == proteus::RequestFailure::Kind::RateLimit);
+
     EXPECT_EQ(proteus::answer_text(401, "Unauthorized", " {}\n"), "HTTP 401 Unauthorized: {}");
     EXPECT_EQ(proteus::answer_text(502, "", ""), "HTTP 502");
     EXPECT_EQ(proteus::answer_text(0, "", "{\"a\":\"\x1b[2J\"}"), "{\"a\":\"\\x1b[2J\"}");
@@ -918,7 +951,7 @@ TEST(login_errors_for_copilot_say_what_to_do) {
 TEST(no_part_of_a_key_is_shown) {
     proteus::HttpRequest request;
     request.headers = {{"Authorization", "Bearer sk-proj-SECRETab12cd34Xy7Q"}, {"X-Amz-Security-Token", "FwoGtoken/with+signs=="}, {"User-Agent", "proteus"},
-                       {"Api-Key", "gw-4f9c2b7e11aa"}};  // for a gateway, with --header
+                       {"Api-Key", "gw-4f9c2b7e11aa"}, {"X-Token", "abcd-1f3e5d7c-wxyz"}};  // for a gateway, with --header
     const struct {
         std::string text, expected;
     } cases[] = {
@@ -932,6 +965,10 @@ TEST(no_part_of_a_key_is_shown) {
         {R"({"key":"sk-proj-SECRETab12cd34Xy7Q","n":1})", R"({"key":"[hidden]","n":1})"},
         {"token:FwoGtoken/with+signs==\\n", "token:[hidden]\\n"},
         {"Unknown key gw-4f9c2b7e11aa for this gateway", "Unknown key [hidden] for this gateway"},
+        {"key=sk-pr****Xy7Q&user=me", "[hidden]&user=me"},
+        {"not allowed for sk-proj: write", "not allowed for sk-proj: write"},
+        {"starts with FwoG and FwoGtoken", "starts with [hidden] and [hidden]"},
+        {"the token abcd ends with wxyz", "the token abcd ends with [hidden]"},
         {"proteus has no key like *** or sk, see https://a.test/api-keys...", "proteus has no key like *** or sk, see https://a.test/api-keys..."},
         {"", ""},
     };
@@ -940,9 +977,9 @@ TEST(no_part_of_a_key_is_shown) {
         CHECK_CASE(got == c.expected, c.text + " became " + got);
     }
     EXPECT_EQ(proteus::hide_keys("nothing to hide", {}), "nothing to hide");
-    // Servers that need no key often get a made-up one.
-    request.headers = {{"Authorization", "Bearer x"}, {"x-api-key", "none"}};
-    EXPECT_EQ(proteus::hide_keys("Limit exceeded, x none.", request), "Limit exceeded, [hidden] [hidden].");
+    // Servers that need no key often get a made-up one. Such a word is no secret, but a short password is.
+    request.headers = {{"Authorization", "Bearer lm-studio"}, {"x-api-key", "none"}, {"api-key", "EMPTY"}, {"X-Auth", "tr0ub"}, {"X-Token", "aBcDe"}};
+    EXPECT_EQ(proteus::hide_keys("Run lm-studio, or none. EMPTY tr0ub aBcDe", request), "Run lm-studio, or none. EMPTY [hidden] [hidden]");
 }
 
 TEST(errors_keep_the_providers_words) {
@@ -1017,6 +1054,7 @@ TEST(similar_models_are_named) {
         {"anthropic", ModelFamily::Claude, "Sonnet 5.6", "claude-sonnet-5-6 claude-sonnet-5-5 claude-sonnet-5"},
         {"openai", ModelFamily::OpenAI, "gpt-6.2", "gpt-6.2-astra gpt-6.2-sol gpt-6.3-astra"},
         {"openai", ModelFamily::OpenAI, "gpt-6.2-sol-high", "gpt-6.2-sol"},
+        {"anthropic", ModelFamily::Claude, "claude-opus-5-6", "claude-opus-5 claude-opus-5-5 claude-opus-4-6"},  // never the one that is refused
         {"openai", ModelFamily::OpenAI, "llama-3", ""},
         {"openai", ModelFamily::OpenAI, "mock", ""},
         {"openai", ModelFamily::OpenAI, "o9", ""},
@@ -1049,7 +1087,7 @@ TEST(similar_models_are_named) {
 }
 
 TEST(the_providers_words_are_one_key_press_away) {
-    ScriptedServer server([](const std::string&, const std::string&) { return refusal("401 Unauthorized", R"({"error":{"message":"THE ANSWER"}})"); });
+    ScriptedServer server([](const std::string&, const std::string&) { return refusal("401 Unauthorized", R"({"error":{"note":"THE ANSWER"}})"); });
     AgentRig rig("proteus_error_row", server.url());
     auto agent = rig.agent();
     proteus::tui::TuiContext ctx;
@@ -1068,7 +1106,7 @@ TEST(the_providers_words_are_one_key_press_away) {
     CHECK_CASE(row_of("Error: The provider \"openai\" doesn't accept the key") >= 0 && row_of("▸ The provider's answer  (Ctrl+O)") >= 0 && row_of("THE ANSWER") < 0, screen.text());
 
     screen.press(proteus::tui::KeyCode::Char, "o", proteus::tui::kModCtrl);
-    CHECK_CASE(row_of("▾ The provider's answer") >= 0 && row_of("HTTP 401 Unauthorized: {\"error\":{\"message\":\"THE ANSWER\"}}") >= 0, screen.text());
+    CHECK_CASE(row_of("▾ The provider's answer") >= 0 && row_of("HTTP 401 Unauthorized: {\"error\":{\"note\":\"THE ANSWER\"}}") >= 0, screen.text());
     // With all rows open, the next error is open, too.
     screen.send("again");
     EXPECT_TRUE(fails(2));

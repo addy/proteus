@@ -9,6 +9,7 @@
 #include "yyjson.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -100,6 +101,13 @@ bool retry_daily_quota(yyjson_val* error) {
     return false;
 }
 
+// Whether Google says "limit: 0". A free key has no quota at all for some models.
+bool retry_limit_is_zero(const std::string& message) {
+    constexpr std::string_view kZero = "limit: 0";
+    const size_t at = message.find(kZero);
+    return at != std::string::npos && (at + kZero.size() == message.size() || !std::isdigit(static_cast<unsigned char>(message[at + kZero.size()])));
+}
+
 // The provider's own words, on one line and not too long. They become a part of a sentence, so they have no full stop.
 std::string retry_message(std::string_view body, yyjson_val* root, yyjson_val* error) {
     // GitHub has one text for people, and another one in the usual place.
@@ -162,7 +170,8 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
     // Google also names a short wait when the quota of the day is used up.
     const bool daily_quota = retry_daily_quota(error);
     const bool wait_for_tomorrow = daily_quota && failure.wait_ms < 3600 * 1000;
-    if (no_credit || refused || wait_for_tomorrow || should_retry == "false") {
+    const bool no_quota = rate_limit && retry_limit_is_zero(retry_text(error, "message"));
+    if (no_credit || refused || no_quota || wait_for_tomorrow || should_retry == "false") {
         failure.kind = RetryKind::Lasting;
     } else if (client_error) {
         failure.kind = should_retry == "true" ? RetryKind::Error : RetryKind::Lasting;
@@ -176,17 +185,19 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
 
     // Google and others don't use 401 for a wrong key, and OpenAI also uses it for other reasons.
     const bool wrong_key = retry_has_reason(error, "API_KEY_INVALID") || named({"invalid_api_key", "authentication_error"}) ||
-                           says("security token") || says("request signature") ||  // AWS
                            (says("api key") && (says("invalid") || says("incorrect") || says("not valid") || says("expired") || says("leaked")));
+    const bool aws_key = says("security token") || says("request signature");  // too old, or wrong
     // For a key that was leaked, Google says PERMISSION_DENIED.
-    const bool no_access = says("member of an organization") || says("ip address") || (named({"permission"}) && !wrong_key);
+    const bool no_access = says("member of an organization") || says("ip address") || (named({"permission"}) && !wrong_key && !aws_key);
     using Cause = RequestFailure::Cause;
     failure.cause = refused                              ? Cause::Other
+                    : no_quota                           ? Cause::NoQuota
                     : no_credit                          ? Cause::NoCredit
                     : daily_quota                        ? Cause::NoQuotaToday
                     : rate_limit || says("rate limit")   ? Cause::RateLimit
                     : no_access                          ? Cause::NoAccess
-                    : status == 401 || wrong_key         ? Cause::WrongKey
+                    : wrong_key                          ? Cause::WrongKey
+                    : status == 401 || aws_key           ? Cause::KeyRefused
                     : status == 403                      ? Cause::NoAccess
                     : busy                               ? Cause::Busy
                     : server_error                       ? Cause::Error

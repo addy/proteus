@@ -40,8 +40,10 @@ struct RequestFailure {
     enum class Cause {
         Other,
         WrongKey,
+        KeyRefused,    // the provider's words say why: it is too old, or it may not do that
         NoAccess,      // the key is right, but this account may not do that
         NoCredit,      // also if a quota or a limit for spending is used up
+        NoQuota,       // for this model, not even one request
         NoQuotaToday,  // only for this model, and until tomorrow
         RateLimit,
         Busy,

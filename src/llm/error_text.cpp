@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -40,8 +41,8 @@ std::string error_key(const RefusedRequest& request) {
     return request.auth == ProviderAuthKind::AwsSigV4 ? "your AWS credentials" : "";
 }
 
-// What to do about a key that the provider doesn't accept, or about one that is missing.
-std::string error_wrong_key(const RefusedRequest& request, const std::string& key, bool official) {
+// What to do about a key that the provider doesn't accept, or about one that is missing. `words` may be empty.
+std::string error_wrong_key(const RefusedRequest& request, const std::string& key, const std::string& words, bool official) {
     using Kind = KeySource::Kind;
     const Kind kind = request.key.kind;
     if (key.empty()) {
@@ -50,9 +51,16 @@ std::string error_wrong_key(const RefusedRequest& request, const std::string& ke
         }
         return "wants a key; set " + request.key.from + ", and start Proteus again.";
     }
-    std::string text = "doesn't accept " + key + "; ";
+    std::string text = "doesn't accept " + key + words + "; ";
     if (kind == Kind::Login || kind == Kind::OtherProgram) return text + "log in again with `proteus auth copilot`.";
     if (request.auth == ProviderAuthKind::AwsSigV4 && kind != Kind::Settings && kind != Kind::Environment) {
+        const auto is_set = [](const char* variable) {
+            const char* value = std::getenv(variable);
+            return value && *value;
+        };
+        if (kind != Kind::AwsProfile && is_set("AWS_ACCESS_KEY_ID") && is_set("AWS_SECRET_ACCESS_KEY")) {
+            return text + "check AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN, or set AWS_BEARER_TOKEN_BEDROCK.";
+        }
         return text + "log in again with `aws sso login" + (kind == Kind::AwsProfile ? " --profile " + request.key.from : "") +
                "`, or set AWS_BEARER_TOKEN_BEDROCK.";
     }
@@ -71,8 +79,17 @@ std::string error_address(std::string url) {
 
 // Whether a word shows a part of the key. A provider often leaves only its first and last characters: "sk-pr***4x7Q".
 bool error_shows_key(std::string_view word, std::string_view key) {
-    if (word == key) return true;
-    if (key.size() < 8) return false;  // a made-up one, for a server that needs none
+    // An ordinary word at the beginning of a key says nothing about it, such as "bedrock". It can also be the whole key, if
+    // somebody has made one up for a server that needs none: "ollama" or "EMPTY".
+    const auto ordinary = [](std::string_view text) {
+        if (text.empty() || text.size() >= 12) return false;
+        const auto all = [rest = text.substr(1)](int (*is)(int)) {
+            return std::all_of(rest.begin(), rest.end(), [is](unsigned char c) { return is(c) || c == '-' || c == '_'; });
+        };
+        return std::isalpha(static_cast<unsigned char>(text[0])) && (all(std::islower) || all(std::isupper));
+    };
+    if (word == key) return !ordinary(word);
+    if (key.size() < 8) return false;
     if (word.find(key) != std::string_view::npos) return true;
     size_t front = 0, back = 0;
     const size_t both = std::min(word.size(), key.size());
@@ -81,7 +98,7 @@ bool error_shows_key(std::string_view word, std::string_view key) {
     const bool masked = word.find('*') != std::string_view::npos || word.find("..") != std::string_view::npos ||
                         std::any_of(word.begin(), word.end(), [](unsigned char c) { return c >= 0x80; });
     if (masked) return front >= 3 || back >= 3;
-    return word.size() >= 4 && std::max(front, back) == word.size();
+    return word.size() >= 4 && (back == word.size() || (front == word.size() && !ordinary(word)));
 }
 
 }  // namespace
@@ -118,7 +135,8 @@ Error provider_error(const RefusedRequest& request, const RequestFailure& failur
     const bool copilot = request.auth == ProviderAuthKind::GitHubCopilot;
     std::string text;
     switch (failure.cause) {
-        case ErrorCause::WrongKey: text = error_wrong_key(request, key, official); break;
+        case ErrorCause::WrongKey: text = error_wrong_key(request, key, "", official); break;
+        case ErrorCause::KeyRefused: text = error_wrong_key(request, key, words, official); break;
         case ErrorCause::NoAccess:
             text = "denies access" + (key.empty() ? "" : " with " + key) + words + "; check your account there" + kErrorOtherProvider;
             break;
@@ -128,6 +146,11 @@ Error provider_error(const RefusedRequest& request, const RequestFailure& failur
                     : copilot ? std::string("see https://github.com/settings/copilot")
                               : std::string("check your account there")) +
                    kErrorOtherProvider;
+            break;
+        case ErrorCause::NoQuota:
+            text = "has no quota for this model" + (key.empty() ? "" : " with " + key) + words + "; " +
+                   (official ? std::string("see ") + provider_pages(request.api).billing : std::string("check your account there")) +
+                   ", or use another model (--model or /model).";
             break;
         case ErrorCause::NoQuotaToday:
             text = "accepts no more requests for this model today" + words + "; try again tomorrow, or use another model (--model or /model).";
@@ -190,7 +213,11 @@ std::string hide_keys(std::string_view text, const HttpRequest& request) {
         while (end < text.size() && in_key(static_cast<unsigned char>(text[end]))) ++end;
         std::string_view word = text.substr(at, end - at);
         if (word.ends_with('.')) word.remove_suffix(1);  // the end of the sentence
-        const bool hide = std::any_of(keys.begin(), keys.end(), [&](const std::string& key) { return !word.empty() && error_shows_key(word, key); });
+        // Also "key=sk-pr***4x7Q".
+        const std::string_view value = word.substr(word.rfind('=') + 1);
+        const bool hide = std::any_of(keys.begin(), keys.end(), [&](const std::string& key) {
+            return !word.empty() && (error_shows_key(word, key) || (!value.empty() && error_shows_key(value, key)));
+        });
         out += hide ? "[hidden]" : word;
         at += word.size();
         if (at < text.size()) out += text[at++];
