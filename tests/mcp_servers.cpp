@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -91,6 +92,18 @@ std::string text_result(const std::string& text) {
     return R"({"content":[{"type":"text","text":)" + json_quote(text) + "}]}";
 }
 
+std::string images_result(const std::string& sizes) {
+    std::string parts;
+    std::istringstream in(sizes);
+    for (std::string size; in >> size;) {
+        int width = 0, height = 0, more = 0;
+        (void)std::sscanf(size.c_str(), "%dx%d+%d", &width, &height, &more);
+        const std::string image = png_image(width, height) + std::string(static_cast<size_t>(more), 'x');
+        parts += std::string(parts.empty() ? "" : ",") + R"({"type":"image","mimeType":"image/png","data":")" + base64_of(image) + "\"}";
+    }
+    return R"({"content":[)" + parts + "]}";
+}
+
 std::string rpc_progress(const std::string& token, int step) {
     return R"({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":)" + token + R"(,"progress":)" +
            std::to_string(step) + "}}";
@@ -118,6 +131,7 @@ const char* const kTools = R"({"tools":[{"name":"echo","description":"Says it ag
 //
 //     echo         says its text again
 //     send         returns its text as the whole result, which has to be JSON
+//     look         returns images of these sizes, such as "640x480 3840x2160+20000", which is 20,000 bytes larger
 //     leave        answers and ends
 //     crash        ends without an answer
 //     wait         doesn't answer, and writes down "waiting ID"
@@ -201,7 +215,7 @@ TEST_PROGRAM(mcp_server) {
             asked[id] = "null";
             usleep(static_cast<useconds_t>(until_answer_ms) * 1000);
         }
-        say(rpc_result(m.id, m.tool == "send" ? m.text : text_result(m.tool == "leave" ? "bye" : m.text)));
+        say(rpc_result(m.id, m.tool == "send" ? m.text : m.tool == "look" ? images_result(m.text) : text_result(m.tool == "leave" ? "bye" : m.text)));
         if (m.tool == "leave") return 0;
     }
     return 0;
@@ -1818,6 +1832,48 @@ TEST(a_result_shows_a_limited_number_of_images) {
     const auto& result = notes.agent->messages()[2].tool_results[0];
     CHECK_CASE(result.images.size() == 20 && result.images.back().width == 20, std::to_string(result.images.size()) + " images");
     CHECK_CASE(has(result.content, "\n[Only the first 20 images are shown]"), result.content);
+}
+
+TEST(a_request_has_a_limited_size_of_images) {
+    constexpr size_t kMiB = 1024 * 1024;
+    const auto image = [](size_t size) { return proteus::ImageAttachment{"image/png", std::string(size, 'x'), "", size, 640, 480}; };
+    // The number of each result whose images have to go. Each message has results of these sizes, or "me" for an image of the user's.
+    const auto left_out = [&](const std::vector<std::vector<size_t>>& results, size_t from_user, proteus::ProviderKind api, const std::string& model) {
+        std::vector<proteus::Message> messages(1);
+        if (from_user > 0) messages[0].images.push_back(image(from_user));
+        for (const auto& sizes : results) {
+            messages.emplace_back().role = proteus::Role::Assistant;
+            messages.emplace_back().role = proteus::Role::Tool;
+            for (const size_t size : sizes) messages.back().tool_results.push_back({"c", "look", "A page", false, "", {image(size)}});
+        }
+        proteus::CompletionRequest here;
+        here.provider = api;
+        here.model = model;
+        const auto out = proteus::images_without_room(messages, here);
+        std::string text;
+        for (const auto& m : messages) {
+            for (const auto& tr : m.tool_results) text += std::find(out.begin(), out.end(), &tr) != out.end() ? "x" : ".";
+        }
+        return text;
+    };
+    using Kind = proteus::ProviderKind;
+    struct Case {
+        std::vector<std::vector<size_t>> results;
+        size_t from_user;
+        std::string left_out;
+    };
+    for (const Case& c : {
+             Case{{{6 * kMiB}, {6 * kMiB}, {6 * kMiB}}, 0, "..."},
+             Case{{{6 * kMiB}, {6 * kMiB}, {6 * kMiB}, {1}}, 0, "xx.."},       // half of the room is free then
+             Case{{{1}, {6 * kMiB, 6 * kMiB, 6 * kMiB}}, 0, "x..."},           // new ones stay if they can
+             Case{{{1}, {6 * kMiB, 6 * kMiB, 6 * kMiB, 6 * kMiB}}, 0, "xx..."},
+             Case{{{6 * kMiB}, {1}, {6 * kMiB}}, 7 * kMiB, "xx."},             // the user's own count, too
+             Case{{{6 * kMiB}, {1}}, 20 * kMiB, "xx"}}) {
+        const std::string out = left_out(c.results, c.from_user, Kind::Gemini, "gemini-3.8-flash");
+        CHECK_CASE(out == c.left_out, out + ", not " + c.left_out);
+    }
+    // What isn't sent needs no room.
+    EXPECT_EQ(left_out({{9 * kMiB}, {9 * kMiB}, {9 * kMiB}}, 0, Kind::OpenAIChat, "gpt-6-sol"), std::string("..."));
 }
 
 }  // namespace

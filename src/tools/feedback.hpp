@@ -16,6 +16,8 @@
 namespace proteus {
 
 struct Message;  // forward decl from llm/provider.hpp
+struct ToolResultMessage;
+struct CompletionRequest;
 
 // Generates a random 8-hex-char per-session nonce to prevent prompt-injection tag spoofing.
 std::string generate_session_tag();
@@ -79,6 +81,14 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
 
 // Puts back everything that fold_aged_tool_results() has shortened.
 void unfold_tool_results(std::vector<Message>& messages);
+
+// How many of the messages the model has answered already.
+size_t count_answered(std::span<const Message> messages);
+
+// The results whose images have to go, because a request to this provider can't hold them all. The oldest go first, until
+// half of the room is free. Those that the model hasn't seen yet go only if there is no other way.
+constexpr size_t kMostImageBytes = 18 * 1024 * 1024;  // in Base64, of all images in a request
+std::vector<const ToolResultMessage*> images_without_room(std::span<const Message> messages, const CompletionRequest& here);
 
 // Finds the closest whitespace-insensitive match window for a failed `edit` target.
 // Returns a formatted line-numbered hint (tabs shown as '→') or "" if nothing close exists.

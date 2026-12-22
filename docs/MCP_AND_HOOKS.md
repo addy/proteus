@@ -80,6 +80,8 @@ The model gets the text of a result as it is. Everything else becomes a line tha
 
 Scripts (`code_exec`) and plugins get the same text. The model sees an image of theirs if what they return contains its line. If a call has failed, its images are only named.
 
+Images stay in the conversation until there are too many for one request: more than 100, more than 18 MB in Base64, or at Claude more than 20 if one of them has over 3,000 pixels on a side. Then the oldest ones from tools leave it until half of that is free. If a provider refuses images from tools, for example because it can't read a file, Proteus takes them out, tells you, and sends the request again. In both cases, the results say so to the model, and the files stay.
+
 `proteus mcp call` and `proteus mcp read-resource` print the same lines. They leave the files where the lines say.
 
 ### GitHub Tokens

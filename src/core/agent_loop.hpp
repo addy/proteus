@@ -335,6 +335,8 @@ private:
     };
     std::optional<PromptInTurn> add_prompt_in_turn(const AgentCallbacks& cbs);
     void keep_shown_images(ToolExecutionResult& res) const;
+    void take_out_images(const std::vector<const ToolResultMessage*>& results, const std::string& why);
+    bool take_out_refused_images(int status, const std::string& message, const AgentCallbacks& cbs);
     std::vector<ToolSpec> collect_tools() const;
     std::set<std::string> reserved_tool_names() const;
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
