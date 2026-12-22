@@ -253,20 +253,12 @@ std::string generate_session_tag() {
 }
 
 std::string wrap_harness_note(std::string_view tag, std::string_view kind, std::string_view body) {
-    std::string out;
-    out.reserve(body.size() + 64);
-    out += "<proteus-";
-    out.append(kind);
-    if (!tag.empty()) {
-        out.push_back(' ');
-        out.append(tag);
-    }
-    out += ">\n";
+    std::string name(kind);
+    if (!tag.empty()) name.append(" ").append(tag);
+    std::string out = "<proteus-" + name + ">\n";
     out.append(body);
     if (!body.empty() && body.back() != '\n') out.push_back('\n');
-    out += "</proteus-";
-    out.append(kind);
-    out += ">";
+    out += "</proteus-" + name + ">";
     return out;
 }
 

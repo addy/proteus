@@ -870,6 +870,7 @@ TEST(read_ledger_diff_updates) {
         // Only the outer wrapper should contain the real session tag
         EXPECT_TRUE(wrapped.find("<proteus-note " + tag + ">") == 0);
         EXPECT_TRUE(wrapped.find("<proteus-note " + tag + ">", 1) == std::string::npos);
+        EXPECT_TRUE(wrapped.ends_with("\n</proteus-note " + tag + ">"));
     }
 
     // 8. LRU eviction keeps compressed bytes <= kMaxLedgerCompressedBytes and preserves metadata
