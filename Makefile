@@ -168,6 +168,7 @@ LIB_SRCS    := \
 	src/core/program.cpp \
 	src/core/win_process.cpp \
 	src/core/zip_file_close.cpp \
+	src/core/sched_yield.cpp \
 	src/core/bg_tracker.cpp \
 	src/core/replay.cpp \
 	src/core/agent_loop.cpp \

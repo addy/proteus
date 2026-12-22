@@ -70,6 +70,7 @@ proteus/
 │   │   ├── program.cpp/hpp     # Finds and starts every other program: shells, MCP servers, hooks, git
 │   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes
 │   │   ├── zip_file_close.cpp  # Corrects how Cosmopolitan closes files while another thread opens one in /zip
+│   │   ├── sched_yield.cpp     # Corrects how Cosmopolitan's threads wait on Intel Macs
 │   │   └── result.hpp          # Result<T> / Status (no exceptions)
 │   ├── overlay/overlay.cpp/hpp # 3-layer VFS, SKILL.md YAML parser, hierarchical AGENTS.md discovery
 │   ├── net/
