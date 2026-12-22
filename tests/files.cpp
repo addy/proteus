@@ -1148,6 +1148,42 @@ TEST(a_regex_knows_which_text_it_needs) {
     }
 }
 
+TEST(json_may_have_comments_where_its_readers_allow_them) {
+    FileWorkspace ws("proteus_jsonc");
+    proteus::SyntaxChecker checker;
+    ws.rt.syntax_checker = &checker;
+    ws.rt.read_ledger = nullptr;
+    auto write = [&](const std::string& path, const std::string& json) {
+        return ws.run("write", {{"path", path}, {"content", json}}).output;
+    };
+    const std::string commented =
+        "// for the editor\n{\n  \"compilerOptions\": { /* \"strict\": false,\n */ \"paths\": { \"@/*\": [\"./src/*\", \"a\\\"//b\",], }, },\n"
+        "  \"docs\": \"https://example.com/, ]\", // last,\n}\n/* end */";
+    for (const char* path : {"tsconfig.json", "tsconfig.build.json", "app/jsconfig.json", ".vscode/settings.json", "app/.vscode/launch.json"}) {
+        const std::string out = write(path, commented);
+        CHECK_CASE(!has(out, "Syntax check"), std::string("no warning for ") + path + ": " + out);
+    }
+    for (const char* path : {"package.json", "vscode/settings.json", "tsconfig/a.json"}) {
+        CHECK_CASE(has(write(path, commented), "Syntax check failed"), std::string("a warning for ") + path);
+    }
+    // Everything else stays an error, at the right place.
+    for (const auto& [json, byte] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"{ /* a */ \"a\": 1 \"b\": 2 }", "byte 17"}, {"[1,,]", "byte 3"}, {"[,]", "byte 1"}, {"{,}", "byte 1"}, {"{\"a\":,}", "byte 5"},
+             {"[1, // x\n2 3]", "byte 11"}, {"[1 /* never closed ]", "byte 3"}, {"[1] /", "byte 4"}, {"{\"a\": \"// no end}", "byte"}, {"// only this", "byte"}}) {
+        const std::string out = write("tsconfig.json", json);
+        CHECK_CASE(has(out, "Syntax check failed") && has(out, byte), std::string(json) + " is an error at " + byte + ": " + out);
+    }
+    // Visual Studio writes a byte order mark into such files.
+    ws.put("appsettings.json", "\xEF\xBB\xBF{\"a\": 1}");
+    auto edit = [&](const char* from, const char* to) {
+        return ws.run("edit", {{"path", "appsettings.json"}, {"target", from}, {"replacement", to}}).output;
+    };
+    const std::string good = edit("1", "2");
+    CHECK_CASE(!has(good, "Syntax check"), "a byte order mark is no error: " + good);
+    const std::string bad = edit("2", "x");
+    CHECK_CASE(has(bad, "Syntax check failed") && has(bad, "byte 9"), "it counts for the place of an error: " + bad);
+}
+
 TEST(grep_tells_why_it_may_have_found_nothing) {
     FileWorkspace ws("proteus_grep_hints");
     ws.put("a.txt", "int main() {\n  return a || b;\n}\n");

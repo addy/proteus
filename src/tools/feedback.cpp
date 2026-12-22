@@ -1767,6 +1767,41 @@ std::vector<std::string> SyntaxChecker::lookup_compile_flags(const std::string& 
     return {};
 }
 
+// TypeScript and VS Code allow comments and trailing commas in these files.
+static bool may_have_json_comments(const std::string& path) {
+    const std::string lower = "/" + to_lower(path);
+    const std::string name = lower.substr(lower.rfind('/') + 1);
+    return name.starts_with("tsconfig") || name.starts_with("jsconfig") || lower.ends_with("/.vscode/" + name);
+}
+
+// Puts spaces in the place of comments and trailing commas, so that errors keep their position.
+static void blank_json_comments(std::string& json) {
+    char previous = '\0';              // the last character that is neither space nor in a comment
+    size_t comma = std::string::npos;  // where it is, if it's a comma that may be a trailing one
+    for (size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        const bool line_comment = json.compare(i, 2, "//") == 0;
+        if (line_comment || json.compare(i, 2, "/*") == 0) {
+            size_t end = json.find(line_comment ? "\n" : "*/", i + 2);
+            if (end == std::string::npos && !line_comment) return;  // never ends: an error
+            end = line_comment ? std::min(end, json.size()) : end + 2;
+            json.replace(i, end - i, end - i, ' ');
+            i = end - 1;
+            continue;
+        }
+        if ((c == '}' || c == ']') && comma != std::string::npos) json[comma] = ' ';
+        const bool after_value = previous != '\0' && std::strchr("[{,:", previous) == nullptr;
+        comma = c == ',' && after_value ? i : std::string::npos;
+        previous = c;
+        if (c == '"') {
+            for (++i; i < json.size() && json[i] != '"'; ++i) {
+                if (json[i] == '\\') ++i;
+            }
+        }
+    }
+}
+
 SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
                                              const std::string& abs_path) {
     SyntaxCheckOutcome out;
@@ -1784,15 +1819,17 @@ SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
         if (!raw.ok()) return out;
         out.ran = true;
         out.checker = "json";
+        std::string& json = *raw.value;
+        const size_t bom = json.starts_with("\xEF\xBB\xBF") ? 3 : 0;  // Visual Studio writes one
+        if (may_have_json_comments(norm)) blank_json_comments(json);
         yyjson_read_err err{};
-        yyjson_doc* doc = yyjson_read_opts(const_cast<char*>(raw.value->data()),
-                                           raw.value->size(), 0, nullptr, &err);
+        yyjson_doc* doc = yyjson_read_opts(json.data() + bom, json.size() - bom, 0, nullptr, &err);
         if (doc) {
             yyjson_doc_free(doc);
             out.passed = true;
         } else {
             out.passed = false;
-            out.diagnostic = "JSON parse error at byte " + std::to_string(err.pos) + ": " +
+            out.diagnostic = "JSON parse error at byte " + std::to_string(bom + err.pos) + ": " +
                              (err.msg ? err.msg : "invalid JSON");
         }
         return out;
