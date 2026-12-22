@@ -610,6 +610,42 @@ TEST(a_command_ends_at_its_limit_if_nobody_can_look_after_it) {
     }
 }
 
+TEST(a_command_in_a_temporary_worktree_ends_at_its_limit) {
+    Workspace ws("proteus_limit_worktree");
+    const auto git = [&](const std::vector<std::string>& args) {
+        proteus::ProgramStart start;
+        start.argv = {"git", "-c", "user.name=t", "-c", "user.email=t@example.com"};
+        start.argv.insert(start.argv.end(), args.begin(), args.end());
+        start.cwd = ws.dir;
+        const auto end = proteus::run_program(std::move(start), 60000, [](std::string_view) {});
+        return end.ok() && end.value->exit_code == 0;
+    };
+    ws.put("a.txt", "x");
+    EXPECT_TRUE(git({"init"}) && git({"add", "."}) && git({"commit", "-m", "first"}));
+    const std::string command = shell_command(ws.rt.shell, {"--print-until", ws.path("stop")});
+    for (const bool keep : {false, true}) {
+        const std::string what = keep ? "a worktree that stays: " : "a temporary worktree: ";
+        ScriptedServer model({chat_tools({{"c1", "shell", "{\"command\":" + json_quote(command) + ",\"timeout\":1}"}}), chat_text("child done")});
+        AgentRig rig("proteus_limit_worktree_rig", model.url());
+        rig.cfg.workspace_dir = ws.dir;
+        rig.cfg.shell = ws.rt.shell;
+        const auto res = rig.agent()->dispatch_tool_governed("subagent", std::string(R"({"prompt":"wait","worktree":true,"keep_worktree":)") + (keep ? "true}" : "false}"));
+        CHECK_CASE(!res.is_error && has(res.output, "child done"), what + res.output);
+        const std::string told = model.body(1);
+        CHECK_CASE(has(told, "timed out after 1000 ms") != keep && has(told, "goes on in the background") == keep, what + told);
+        const auto tasks = rig.tasks.list_ids();
+        CHECK_CASE(tasks.size() == (keep ? 1 : 0), what + std::to_string(tasks.size()) + " tasks");
+        for (const std::string& id : tasks) CHECK_CASE(rig.tasks.kill_task(id).ok(), what + id);
+        const std::string mark = "Worktree kept at: ";
+        const size_t at = res.output.find(mark);
+        CHECK_CASE((at != std::string::npos) == keep, what + res.output);
+        if (at != std::string::npos) {
+            const std::string folder = res.output.substr(at + mark.size());
+            CHECK_CASE(git({"worktree", "remove", "--force", folder.substr(0, folder.find('\n'))}), what + folder);
+        }
+    }
+}
+
 TEST(a_cancelled_command_keeps_its_output) {
     for (const std::string shell : {"bash", "cmd", "powershell"}) {
         if (!has_shell(shell)) continue;

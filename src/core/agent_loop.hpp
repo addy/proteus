@@ -36,6 +36,7 @@ struct AgentConfig {
     std::string model;
     std::string system_prompt;
     std::string workspace_dir;
+    bool workspace_is_temporary = false;  // it is deleted when the agent is done
     std::string aws_profile;
     std::string aws_region;
     std::string aws_service;

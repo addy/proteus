@@ -2635,6 +2635,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
         }
 
         child_cfg.workspace_dir = workspace_in_repo.empty() ? wt_path : join_path(wt_path, workspace_in_repo);
+        child_cfg.workspace_is_temporary = !keep_worktree;
         while (child_cfg.workspace_dir.back() == '/') child_cfg.workspace_dir.pop_back();
         (void)ensure_dir_recursive(child_cfg.workspace_dir);  // git leaves it out if it has no committed files
     }
@@ -3307,6 +3308,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     // 6. Built-in pure-C++ coding tools
     ToolRuntime rt;
     rt.workspace_dir = cfg_.workspace_dir;
+    rt.workspace_is_temporary = cfg_.workspace_is_temporary;
     rt.overlay = overlay_;
     rt.http = http_;
     rt.permissions = permissions_;

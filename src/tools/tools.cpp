@@ -2025,7 +2025,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     std::function<void(StartedProgram, PipeReader)> go_on;
     // A script would leave tasks behind that nobody looks after. Its commands are stopped, and so are those
     // of a model that couldn't do anything with a task.
-    if (rt.shell_tasks && !for_script && has_tool("shell_output") && has_tool("shell_kill")) {
+    if (rt.shell_tasks && !for_script && !rt.workspace_is_temporary && has_tool("shell_output") && has_tool("shell_kill")) {
         go_on = [&](StartedProgram program, PipeReader pipe) {
             shown = output->shown(kShownOutputBytes);
             task_id = rt.shell_tasks->take_over(
