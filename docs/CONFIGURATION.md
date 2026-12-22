@@ -181,7 +181,7 @@ Proteus automatically tailors the `shell` tool description sent to the model so 
 | `"cmd"` | `cmd.exe /d /s /c` | Windows Command Prompt. A command has to be a single line, because `cmd.exe` would ignore the others |
 | *Explicit path* | e.g. `C:\tools\gash.exe` or `/usr/local/bin/zsh` | Flags are inferred from the executable basename |
 
-On Windows, each of these shells runs exactly the text of the command, with all its quotes and backslashes. Bash, sh, and gash get it in a temporary file (`<file>`). The model sees the exit code of the program that ran last: PowerShell would report 1 for every failed program, so Proteus adds a line after the command that passes the real code on.
+On Windows, each of these shells runs exactly the text of the command, with all its quotes and backslashes. Bash, sh, and gash get it in a temporary file (`<file>`); their error messages show the name of the shell instead, as with `-c`. The model sees the exit code of the program that ran last: PowerShell would report 1 for every failed program, so Proteus adds a line after the command that passes the real code on.
 
 ### Recommended on Windows: [`gash`](https://github.com/hex2f/gash)
 

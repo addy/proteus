@@ -563,6 +563,32 @@ TEST(a_command_that_became_a_task_can_be_stopped) {
     }
 }
 
+TEST(error_messages_name_the_shell_and_not_a_file) {
+    for (const std::string shell : {"bash", "sh", "gash"}) {
+        if (!has_shell(shell)) continue;
+        Workspace ws("proteus_shell_errors");
+        ws.rt.shell = shell;
+        // On Windows, these shells get their commands in a temporary file.
+        const std::string error = proteus::process_is_windows_host() ? "\n" + shell + ": line 1: no-such-program: command not found\n"
+                                                                     : "no-such-program";
+        const auto check = [&](const std::string& output, const char* where) {
+            CHECK_CASE(has("\n" + output, error) && !has(output, "proteus_sh_"), shell + ", " + where + ": " + output);
+        };
+        std::string shown;
+        ws.rt.on_output = [&](const std::string& lines) {
+            shown = lines + "\n";
+            ws.put("stop", "x");
+        };
+        const std::string wait = "no-such-program; until [ -e stop ]; do sleep 0.1; done";
+        check(ws.run("shell", "{\"timeout_ms\":20000,\"command\":" + json_quote(wait) + "}").output, "the answer");
+        check(shown, "while it runs");
+
+        const std::string id = task_in(ws.run("shell", "{\"background\":true,\"command\":" + json_quote(wait) + "}").output);
+        check(ws.run("bg_wait", "{\"id\":\"" + id + "\",\"timeout\":60}").output, "the end of a task");
+        check(ws.output_of_task(id), "the output of a task");
+    }
+}
+
 // --- What a running command shows ---
 
 TEST(a_running_command_shows_its_last_lines) {
