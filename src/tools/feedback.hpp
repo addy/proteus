@@ -162,7 +162,10 @@ public:
     Status check_write_allowed(const std::string& abs_path) const;
 
     // Updates stamp/hash/snapshot after Proteus's own write/edit so it won't trigger a stale-read warning.
-    void record_harness_write(const std::string& abs_path, const std::string& new_content);
+    // For an edit, pass the old content: the model knows the whole new file only if it knew the old one.
+    // Without it, the model supplied all of the new content.
+    void record_harness_write(const std::string& abs_path, const std::string& new_content,
+                              const std::string* old_content = nullptr);
 
     // Legacy wrapper returning stale file paths only. Always invalidates full_read/snapshot
     // without crediting diffs, since callers receive only paths and not diff contents.
