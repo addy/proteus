@@ -186,6 +186,12 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
                                                    const std::string& args_json,
                                                    const std::string& shell_spec = "");
 
+// The same for a verification script. A rule that refuses its path, or a policy that always asks about it, comes first.
+// Everything else names the content, too, so an answer covers the script until somebody changes it.
+PermissionRequest build_verify_script_request(const PermissionEngine& permissions,
+                                              const std::string& path,
+                                              const std::string& content);
+
 // How a shell command given to the `shell` tool will be run, for the checks in shell_command.hpp.
 ShellContext shell_context_for(const std::string& workspace_dir,
                                const std::string& shell_spec,

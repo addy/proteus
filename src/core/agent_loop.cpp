@@ -3841,33 +3841,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     bool is_zip_virt = disc.layer == Layer::Zip &&
                        (disc.path == "/zip" || disc.path.starts_with("/zip/"));
     if (permissions_ && !is_zip_virt) {
-        std::string norm_path = normalize_slashes(disc.path);
-        std::string script_sha = sha256_hex(disc.content);
-        std::string preview(utf8_prefix(disc.content, 4096));
-        std::string details = "sha256: " + script_sha + "\n\n" + sanitize_terminal_preview(preview);
-        // Evaluate path-based policy rules (e.g. locked Deny or locked Ask on
-        // "**/.proteus/verify.ts") against the plain script path without "@<sha>" first
-        // so glob rules still match, while content-bound approvals use "<path>@<sha>".
-        PermissionRequest path_req{
-            "verify_script",
-            norm_path,
-            "Run verification pipeline (sha256:" + script_sha.substr(0, 12) + ")",
-            details,
-        };
-        bool path_locked_ask = false;
-        PermissionEffect path_eff = permissions_->evaluate_with_meta(path_req, &path_locked_ask);
-        PermissionDecision dec;
-        if (path_eff == PermissionEffect::Deny || path_locked_ask) {
-            dec = permissions_->check(path_req);
-        } else {
-            PermissionRequest preq{
-                "verify_script",
-                norm_path + "@" + script_sha,
-                "Run verification pipeline (sha256:" + script_sha.substr(0, 12) + ")",
-                std::move(details),
-            };
-            dec = permissions_->check(preq);
-        }
+        const PermissionDecision dec = permissions_->check(build_verify_script_request(*permissions_, disc.path, disc.content));
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             VerifyVerdict v;
