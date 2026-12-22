@@ -3334,9 +3334,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             t0 = unix_now_ms();  // leaves out the time the question was open
             ToolExecutionResult res{"Permission denied: " + dec.reason, true, "", dec.decision_label};
             if (dec.allowed) {
-                auto c = mcp_->get_client_shared(resource_server);
-                auto content = c ? c->read_resource(resource.target)
-                                 : Result<std::string>::Err("MCP server not connected: " + resource_server);
+                auto content = mcp_->read_resource(resource_server, resource.target);
                 res = content.ok()
                           ? ToolExecutionResult{std::move(*content.value), false, "", dec.decision_label}
                           : ToolExecutionResult{"Error: " + content.error->message, true, "", dec.decision_label};

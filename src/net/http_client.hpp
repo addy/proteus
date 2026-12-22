@@ -70,6 +70,11 @@ struct HttpRequest {
                                      // TLS handshake; never more than timeout_ms
     bool insecure_skip_verify = false;
     std::function<bool()> should_cancel;
+    // For a request that does something each time. Others are sent again if the server closes the connection
+    // without an answer, because it may just have been open for too long. This one gets a connection that isn't
+    // old, and isn't sent again once the server may have read all of it.
+    bool send_once = false;
+    std::function<void()> on_sent = nullptr;  // from now on, the server may have read all of the request
 };
 
 struct HttpResponseMeta {
