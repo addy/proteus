@@ -25,6 +25,8 @@ import tempfile
 import threading
 import time
 
+from terminal import Terminal
+
 SYSTEM = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
 WINDOWS = ("windows",)
 EVERYWHERE = ("linux", "macos", "windows")
@@ -287,57 +289,19 @@ def project_folder_needs_trust(box):
 @check
 def terminal_interface(box):
     """The terminal interface sends a prompt, shows the answer and ends on Ctrl+C."""
-    if SYSTEM == "windows":
-        raise Skip("Python can't open a terminal of its own there")
-    import fcntl
-    import pty
-    import struct
-    import termios
-
     box.write("note.txt", b"plum\n")
-    terminal, program_end = pty.openpty()
-    fcntl.ioctl(program_end, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-    process = subprocess.Popen(box.command("--tui", *start_mock_model()), cwd=box.workspace,
-                               env=box.environment(), stdin=program_end, stdout=program_end,
-                               stderr=program_end, start_new_session=True)
-    os.close(program_end)
-    output = bytearray()
-
-    def read_terminal() -> None:
-        try:
-            while chunk := os.read(terminal, 65536):
-                output.extend(chunk)
-        except OSError:
-            pass  # this is how Linux reports that the program has closed the terminal
-
-    def press(key: bytes, until) -> None:
-        """Presses a key every second until the condition is true."""
-        started = time.monotonic()
-        presses = 0
-        while not until():
-            waited = time.monotonic() - started
-            assert waited < TIMEOUT, (key, bytes(output[-500:]))
-            if waited >= presses:
-                os.write(terminal, key)
-                presses += 1
-            time.sleep(0.02)
-
-    reader = threading.Thread(target=read_terminal, daemon=True)
-    reader.start()
-    redraw, interrupt = b"\x0c", b"\x03"  # Ctrl+L and Ctrl+C
-    try:
-        press(redraw, until=lambda: b"mock" in output)  # the name of the model
-        os.write(terminal, b"hello")
-        press(redraw, until=lambda: b"hello" in output)
-        os.write(terminal, b"\r")
-        press(redraw, until=lambda: b"PLUM" in output)
-        press(interrupt, until=lambda: process.poll() is not None)
-        assert process.returncode == 0, (process.returncode, bytes(output[-500:]))
-    finally:
-        process.kill()
-        process.wait()
-        reader.join(5)
-        os.close(terminal)
+    command = box.command("--tui", *start_mock_model())
+    with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        # On most keyboards there is no key for these characters. Windows reports them in a way of their own.
+        terminal.press("5 \u20ac f\u00fcr \U0001f352")
+        terminal.wait_for("5 \u20ac f\u00fcr \U0001f352")
+        terminal.press("\r")
+        terminal.wait_for("The note says PLUM.")
+        terminal.wait_for("Ask Proteus")  # until then, Ctrl+C would only end the turn
+        terminal.press("\x03")
+        code = terminal.wait_for_exit()
+        assert code == 0 and not terminal.shows_alternate_screen(), f"exit code {code}. The screen:\n{terminal.text()}"
 
 
 # --- Tools, through serve-mcp ---
@@ -516,7 +480,7 @@ def run_checks(checks, make_sandbox, expected_failures=EXPECTED_FAILURES, system
         except Skip as reason:
             result, detail = "SKIP", str(reason)
         except Exception as error:  # whatever goes wrong, the other checks still run
-            result, detail = "FAIL", f"{type(error).__name__}: {error}".replace("\n", " | ")[:1000]
+            result, detail = "FAIL", f"{type(error).__name__}: {error}"[:4000].replace("\n", "\n        ")
             if expected:
                 result, detail = "KNOWN", f"Expected until {branch} is merged. {detail[:200]}"
         counts[result] += 1
