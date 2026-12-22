@@ -3546,6 +3546,10 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
 
     read_ledger_.on_compact();
     {
+        std::lock_guard<std::mutex> ilk(inst_mu_);
+        loaded_instruction_dirs_.clear();  // they were in the results of tools, so the model gets them again
+    }
+    {
         std::lock_guard<std::mutex> tlk(tool_search_mu_);
         seen_tool_search_decls_.clear();
     }

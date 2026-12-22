@@ -1744,6 +1744,29 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
     CHECK_CASE(shown == 3, what + "the user still sees all messages");
 }
 
+// They are in the result of the first tool that touches the folder, and that is gone after a compaction.
+TEST(instructions_of_a_subfolder_come_again_after_a_compaction) {
+    const auto look = [](const char* id) { return call(id, "read", R"({"path":"sub/a.txt"})"); };
+    StrictServer server(ApiKind::Anthropic, {{look("c1")}, {say("One.")}, {look("c2")}, {say("Two.")}, {say("Three.")}, {look("c3")}, {say("Four.")}});
+    AgentRig rig("proteus_subfolder", server.url());
+    use_api(rig, ApiKind::Anthropic);
+    proteus::ensure_dir_recursive(rig.ws + "/sub");
+    write_file_str(rig.ws + "/sub/AGENTS.md", "Write in rhymes.");
+    write_file_str(rig.ws + "/sub/a.txt", "one\n");
+    auto agent = rig.agent();
+    const auto times = [&]() {
+        size_t n = 0;
+        const std::string body = server.log().back().body;
+        for (size_t at = body.find("in rhymes"); at != std::string::npos; at = body.find("in rhymes", at + 1)) ++n;
+        return n;
+    };
+    for (const char* prompt : {"One?", "Two?", "Three?"}) EXPECT_TRUE(agent->run_turn(prompt, {}).ok());
+    EXPECT_EQ(times(), static_cast<size_t>(1));
+    EXPECT_TRUE(agent->compact().ok());
+    EXPECT_TRUE(agent->run_turn("Four?", {}).ok());
+    EXPECT_EQ(times(), static_cast<size_t>(1));
+}
+
 TEST(a_summary_stays_when_the_prompt_behind_it_is_declined) {
     for (const ApiKind kind : kApis) {
         const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
