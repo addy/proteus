@@ -194,8 +194,9 @@ public:
 
     // What the user has written in a folder, for the history of the interface. The newest 1000 prompts stay, each of
     // them once. One of more than 4 KiB that was sent isn't kept twice: when append_message() stores a message with
-    // its text, the history keeps only the place. More than 1 MiB isn't kept at all.
-    Status add_prompt(const std::string& folder, const std::string& text);
+    // its text, the history keeps only the place. More than 1 MiB isn't kept at all. If a session is deleted, what was
+    // written in it goes, too.
+    Status add_prompt(const std::string& session_id, const std::string& folder, const std::string& text);
     Result<std::vector<std::string>> load_prompts(const std::string& folder);  // the oldest first
 
 private:

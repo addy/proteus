@@ -330,7 +330,7 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
                                    },
                                    [this, folder](const std::string& text) {
                                        if (text == "/exit" || text == "/quit") return;  // Up is for what comes back
-                                       (void)ctx_.store->add_prompt(folder, text);
+                                       (void)ctx_.store->add_prompt(ctx_.agent->session_id(), folder, text);
                                    }});
     }
     sync_from_session();

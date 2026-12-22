@@ -1136,12 +1136,40 @@ TEST(a_long_prompt_that_was_sent_twice_is_there_once) {
     EXPECT_TRUE((earlier_prompts(kb) == std::vector<std::string>{log, "in between"}));
 }
 
+TEST(prompts_go_with_their_session) {
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Done."); });
+    AgentRig rig("proteus_prompts_session", server.url());
+    auto agent = rig.agent();
+    const std::string first = agent->session_id();
+    {
+        Keyboard kb(saving_context_of(rig, *agent));
+        for (const std::string& prompt : {std::string("in the first"), "a long one\n" + std::string(5000, 'x')}) {
+            kb.paste(prompt);
+            (void)kb.press(KeyCode::Enter);
+            EXPECT_TRUE(turn_is_over(kb));
+        }
+        kb.type("not sent");
+        (void)kb.ctrl('c');
+        kb.send("/new");
+        kb.send("in the second");
+        EXPECT_TRUE(turn_is_over(kb));
+    }
+    const int64_t before = proteus::unix_now_sec() + 1;
+    auto sessions = rig.store.unused_sessions(before);
+    EXPECT_TRUE(sessions.ok() && sessions.value->size() == 2);
+    std::erase_if(*sessions.value, [&](const proteus::SessionTree& tree) { return tree.session.id != first; });
+    const auto gone = rig.store.delete_sessions(*sessions.value, before);
+    EXPECT_TRUE(gone.ok() && gone.value->size() == 1);
+    Keyboard kb(saving_context_of(rig, *agent));
+    EXPECT_TRUE(earlier_prompts(kb) == std::vector<std::string>{"in the second"});
+}
+
 TEST(the_newest_prompts_are_kept) {
     proteus::Store store;
     EXPECT_TRUE(store.open(":memory:").ok());
-    EXPECT_TRUE(store.add_prompt("/elsewhere", "another folder").ok());
-    for (int i = 0; i < 1005; ++i) EXPECT_TRUE(store.add_prompt("/here", "prompt " + std::to_string(i)).ok());
-    EXPECT_TRUE(store.add_prompt("/here", "prompt 700").ok());
+    EXPECT_TRUE(store.add_prompt("ses_1", "/elsewhere", "another folder").ok());
+    for (int i = 0; i < 1005; ++i) EXPECT_TRUE(store.add_prompt("ses_1", "/here", "prompt " + std::to_string(i)).ok());
+    EXPECT_TRUE(store.add_prompt("ses_1", "/here", "prompt 700").ok());
     auto prompts = store.load_prompts("/here");
     EXPECT_TRUE(prompts.ok() && prompts.value->size() == 1000);
     EXPECT_EQ(prompts.value->front(), std::string("prompt 5"));
@@ -1149,9 +1177,9 @@ TEST(the_newest_prompts_are_kept) {
     EXPECT_EQ(prompts.value->at(998), std::string("prompt 1004"));
 
     // Large ones that weren't sent don't push out the others, and don't fill the memory.
-    EXPECT_TRUE(store.add_prompt("/large", "a small one").ok());
-    for (int i = 0; i < 20; ++i) EXPECT_TRUE(store.add_prompt("/large", std::string(1000000, static_cast<char>('a' + i))).ok());
-    EXPECT_TRUE(store.add_prompt("/large", std::string(2000000, 'z')).ok());
+    EXPECT_TRUE(store.add_prompt("ses_1", "/large", "a small one").ok());
+    for (int i = 0; i < 20; ++i) EXPECT_TRUE(store.add_prompt("ses_1", "/large", std::string(1000000, static_cast<char>('a' + i))).ok());
+    EXPECT_TRUE(store.add_prompt("ses_1", "/large", std::string(2000000, 'z')).ok());
     prompts = store.load_prompts("/large");
     EXPECT_TRUE(prompts.ok() && prompts.value->size() > 5 && prompts.value->size() < 12);
     EXPECT_EQ(prompts.value->front(), std::string("a small one"));
