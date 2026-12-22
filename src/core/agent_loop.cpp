@@ -1227,48 +1227,13 @@ Result<std::string> find_provider(const AppConfig& cfg, const std::string& name)
     return Result<std::string>::Err("Unknown provider: " + name + ". Choose one of these, or add it to config.json: " + list);
 }
 
-// `settings` with everything that `changes` has.
-static ProviderConfig with_changes(ProviderConfig settings, const ProviderConfig& changes) {
-    auto take = [](std::string& setting, const std::string& change) {
-        if (!change.empty()) setting = change;
-    };
-    if (!changes.api_key_env.empty()) settings.api_key.clear();  // or the key would win over the variable
-    take(settings.base_url, changes.base_url);
-    take(settings.model, changes.model);
-    take(settings.effort, changes.effort);
-    take(settings.api_key_env, changes.api_key_env);
-    take(settings.api_key, changes.api_key);
-    take(settings.api_mode, changes.api_mode);
-    take(settings.auth_mode, changes.auth_mode);
-    take(settings.aws_profile, changes.aws_profile);
-    take(settings.aws_region, changes.aws_region);
-    take(settings.aws_service, changes.aws_service);
-    take(settings.enterprise_domain, changes.enterprise_domain);
-    if (changes.context_window > 0) settings.context_window = changes.context_window;
-    if (changes.max_tokens > 0) settings.max_tokens = changes.max_tokens;
-    for (const auto& [header, value] : changes.headers) settings.headers[header] = value;
-    return settings;
-}
-
 ProviderConfig provider_settings(const AppConfig& cfg, const std::string& name, const ProviderConfig& flags) {
-    auto entry = [&](const std::string& key) {
-        auto it = cfg.providers.find(key);
-        return it != cfg.providers.end() ? it->second : ProviderConfig{};
-    };
-    ProviderConfig settings = entry(name);
-    const std::string builtin = canonical_provider_name(name);
-    const bool shares_openai = builtin == "openai-responses" || builtin == "openai-chat";
-    const std::string base = shares_openai ? "openai" : builtin;
-    if (name != base && settings.base_url.empty()) {
-        ProviderConfig defaults = entry(base);
-        if (shares_openai) defaults.api_mode.clear();  // the name says which API
-        settings = with_changes(std::move(defaults), settings);
-    }
+    ProviderConfig settings = provider_entry(cfg, name);
     if (settings.effort.empty()) settings.effort = cfg.default_effort;
     if (settings.context_window <= 0) settings.context_window = cfg.context_window;
     if (settings.max_tokens <= 0) settings.max_tokens = cfg.max_tokens;
 
-    const bool bedrock = builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4";
+    const bool bedrock = canonical_provider_name(name) == "bedrock-mantle" || settings.auth_mode == "aws_sigv4";
     if (bedrock && !flags.aws_region.empty()) {
         settings.base_url = "https://bedrock-mantle." + flags.aws_region + ".api.aws/openai/v1";
     }

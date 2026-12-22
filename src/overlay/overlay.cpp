@@ -2,6 +2,7 @@
 
 #include "core/json_compact.hpp"
 #include "core/utf8.hpp"
+#include "llm/provider.hpp"
 #include "security/github_tokens.hpp"
 
 #include <algorithm>
@@ -690,6 +691,54 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
     yyjson_doc_free(doc);
 }
 
+// `settings` with everything that `changes` has.
+ProviderConfig with_changes(ProviderConfig settings, const ProviderConfig& changes) {
+    auto take = [](std::string& setting, const std::string& change) {
+        if (!change.empty()) setting = change;
+    };
+    if (!changes.api_key_env.empty()) settings.api_key.clear();  // or the key would win over the variable
+    take(settings.base_url, changes.base_url);
+    take(settings.model, changes.model);
+    take(settings.effort, changes.effort);
+    take(settings.api_key_env, changes.api_key_env);
+    take(settings.api_key, changes.api_key);
+    take(settings.api_mode, changes.api_mode);
+    take(settings.auth_mode, changes.auth_mode);
+    take(settings.aws_profile, changes.aws_profile);
+    take(settings.aws_region, changes.aws_region);
+    take(settings.aws_service, changes.aws_service);
+    take(settings.enterprise_domain, changes.enterprise_domain);
+    if (changes.context_window > 0) settings.context_window = changes.context_window;
+    if (changes.max_tokens > 0) settings.max_tokens = changes.max_tokens;
+    for (const auto& [header, value] : changes.headers) settings.headers[header] = value;
+    return settings;
+}
+
+// What the built-in provider behind a name has: "claude" is another name for "anthropic", and
+// "openai-responses" uses the settings of "openai", except for the API chosen there.
+static ProviderConfig settings_behind(const AppConfig& cfg, const std::string& name) {
+    const std::string builtin = canonical_provider_name(name);
+    const bool shares_openai = builtin == "openai-responses" || builtin == "openai-chat";
+    const auto it = cfg.providers.find(shares_openai ? "openai" : builtin);
+    if (it == cfg.providers.end() || it->first == name) return {};
+    ProviderConfig settings = it->second;
+    if (shares_openai) settings.api_mode.clear();  // the name says which API
+    return settings;
+}
+
+ProviderConfig provider_entry(const AppConfig& cfg, const std::string& name) {
+    const auto it = cfg.providers.find(name);
+    return it != cfg.providers.end() ? it->second : settings_behind(cfg, name);
+}
+
+// An entry without an address of its own takes everything it leaves out from the provider behind its name.
+static void complete_providers(AppConfig& cfg) {
+    const AppConfig written = cfg;
+    for (auto& [name, settings] : cfg.providers) {
+        if (settings.base_url.empty()) settings = with_changes(settings_behind(written, name), settings);
+    }
+}
+
 Result<AppConfig> OverlayFS::load_config() const {
     AppConfig cfg;
     // The same as assets/config.json, for when that is absent. A test compares them.
@@ -734,15 +783,21 @@ Result<AppConfig> OverlayFS::load_config() const {
         cfg.providers["copilot"] = std::move(p);
     }
 
+    AppConfig own;  // without the project's changes
+    bool has_project = false;
     for (Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
         if (auto raw = read_layer_file(layer, "config.json"); raw.ok()) {
-            const AppConfig own = cfg;
+            has_project = layer == Layer::Project && !project_is_home_;
+            if (has_project) own = cfg;
             // Only the packed /zip/ layer may name environment variables inside its values.
             merge_config_json(*raw.value, cfg, /*expand_env=*/layer == Layer::Zip);
-            if (layer == Layer::Project && !project_is_home_) {
-                keep_github_tokens_home(cfg, own, join_path(user_root_, "config.json"));
-            }
         }
+    }
+    complete_providers(cfg);
+    if (has_project) {
+        // Last, because nothing may change an address or a key after this.
+        complete_providers(own);
+        keep_github_tokens_home(cfg, own, join_path(user_root_, "config.json"));
     }
     return Result<AppConfig>::Ok(std::move(cfg));
 }

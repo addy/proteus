@@ -1064,6 +1064,8 @@ TEST(providers_can_have_any_name) {
                    std::string(name) + " shares the settings of openai: " + agent.base_url + " " + agent.model);
     }
     CHECK_CASE(agent_config_for("my-copilot", {}, dir).auth_kind == proteus::ProviderAuthKind::GitHubCopilot, "auth_mode of an own entry");
+    // --info and the provider list read the entries, so those are complete too.
+    CHECK_CASE(cfg.value->providers.at("google").api_key_env == "GEMINI_API_KEY", "the key of google, as --info shows it");
 
     // The model picker asks the server that belongs to the entry, in its way.
     {

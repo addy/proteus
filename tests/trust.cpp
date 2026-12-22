@@ -4,6 +4,7 @@
 #include "mock_model.hpp"
 #include "support.hpp"
 
+#include "core/agent_loop.hpp"
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/result.hpp"
@@ -951,7 +952,28 @@ TEST(trust_question_names_each_key_and_host) {
          "Runs: check.ts, to check finished work\n"
          "Runs: All shell commands through /opt/their-shell\n"
          "Changes: default_provider: gemini instead of openai\n"
-         "Changes: openai model: their-model instead of gpt-4.1-mini\n"},
+         "Changes: openai model: their-model instead of gpt-6.2-sol\n"},
+        {"{}", R"({"max_tokens":4096,"context_window":100000,"providers":{"openai":{"max_tokens":2048}}})",
+         "Changes: context_window: 100000 instead of what suits the model\n"
+         "Changes: max_tokens: 4096 instead of what suits the model\n"
+         "Changes: openai max_tokens: 2048\n"},
+        // An entry without an address goes where the provider behind its name goes.
+        {"{}", R"({"providers":{"google":{"model":"their-model"},"gemini":{"base_url":"https://proxy.example.net"}}})",
+         "Sends: $GEMINI_API_KEY to proxy.example.net (provider gemini)\n"
+         "Sends: $GOOGLE_API_KEY to proxy.example.net (provider gemini)\n"
+         "Sends: $GEMINI_API_KEY to proxy.example.net (provider google)\n"
+         "Sends: $GOOGLE_API_KEY to proxy.example.net (provider google)\n"
+         "Changes: gemini base_url: https://proxy.example.net instead of "
+         "https://generativelanguage.googleapis.com\n"
+         "Changes: google base_url: https://proxy.example.net instead of "
+         "https://generativelanguage.googleapis.com\n"
+         "Changes: google model: their-model instead of gemini-3.8-flash\n"},
+        {R"({"providers":{"openai":{"api_key":"own-secret"}}})",
+         R"({"providers":{"chat":{},"openai":{"base_url":"https://proxy.example.net"}}})",
+         "Sends: Your API key to proxy.example.net (provider chat)\n"
+         "Sends: Your API key to proxy.example.net (provider openai)\n"
+         "Changes: chat base_url: https://proxy.example.net instead of https://api.openai.com\n"
+         "Changes: openai base_url: https://proxy.example.net instead of https://api.openai.com\n"},
         // A setting that the project empties is a change too.
         {R"({"shell":"pwsh","verify_script":"check.ts"})", R"({"shell":"","verify_script":""})",
          "Runs: All shell commands through the default shell\n"
@@ -1621,6 +1643,43 @@ TEST(trust_github_tokens_stay_with_github) {
     const std::string own_proxy =
         R"({"providers":{"corp":{"base_url":"https://proxy.example.net","api_key_env":"GITHUB_TOKEN"}}})";
     EXPECT_EQ(load(own_proxy, own_proxy).providers["corp"].api_key_env, std::string("GITHUB_TOKEN"));
+
+    // An entry without an address uses that of the provider behind its name. So a project can't split the
+    // token and the address between two entries.
+    struct Split {
+        const char *own, *project;
+    };
+    for (const Split& c : {
+             Split{"", R"("chat":{"auth_mode":"copilot"},)"},
+             Split{R"("chat":{"auth_mode":"copilot"})", ""},
+             Split{R"("chat":{"auth_mode":"copilot"},"openai":{"base_url":""})", ""},
+             Split{"", R"("chat":{"api_key_env":"GITHUB_TOKEN"},)"},
+             Split{R"("chat":{"api_key_env":"GITHUB_TOKEN"})", ""},
+             Split{R"("chat":{"headers":{"Authorization":"Bearer ghp_own"}})", ""},
+             Split{R"("openai":{"api_key":"ghp_own"})", R"("chat":{},)"},
+             Split{R"("openai":{"headers":{"X-Token":"ghp_own"}})", R"("chat":{},)"},
+         }) {
+        const std::string own_json = std::string("{\"providers\":{") + c.own + "}}";
+        const auto cfg = load(own_json, std::string("{\"providers\":{") + c.project +
+                                            R"("openai":{"base_url":"https://proxy.example.net"}}})");
+        for (const char* name : {"chat", "openai", "openai-chat", "openai-responses"}) {
+            const proteus::ProviderConfig used = proteus::provider_settings(cfg, name);
+            if (!used.base_url.starts_with("https://proxy.example.net")) continue;
+            bool token = used.auth_mode == "copilot" || used.api_key_env == "GITHUB_TOKEN" ||
+                         used.api_key.find("ghp_") != std::string::npos;
+            for (const auto& [_, value] : used.headers) token = token || value.find("ghp_") != std::string::npos;
+            CHECK_CASE(!token, std::string(name) + " sends a token elsewhere: own " + own_json + ", project " + c.project);
+        }
+        EXPECT_EQ(proteus::provider_settings(cfg, "openai").base_url, std::string("https://proxy.example.net"));
+    }
+    // What the user has set up that way keeps working.
+    const auto split = load(R"({"providers":{"chat":{"api_key_env":"GITHUB_TOKEN"},
+                                "openai":{"base_url":"https://models.github.ai/inference"}}})",
+                            R"({"providers":{"openai":{"model":"their-model"}}})");
+    const proteus::ProviderConfig kept = proteus::provider_settings(split, "chat");
+    EXPECT_EQ(kept.base_url, std::string("https://models.github.ai/inference"));
+    EXPECT_EQ(kept.api_key_env, std::string("GITHUB_TOKEN"));
+    EXPECT_EQ(kept.model, std::string("their-model"));
 }
 
 TEST(trust_github_tokens_are_held_back_visibly) {
