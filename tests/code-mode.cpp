@@ -206,6 +206,8 @@ TEST(the_time_limit_waits_for_the_users_answers) {
         {"in verify.ts", "return await tools.write({});", "done", 2200, 0, true},
         {"where the time of servers counts", "return await mcp.notes.add({});", over.c_str(), 2200, 0, true},
         {"next to a call that takes long", "await Promise.all([tools.write({}), tools.slow({})]);", over.c_str(), 60000},
+        {"for a call that the script didn't await", "tools.write({});\nreturn 'asked';", "asked"},
+        {"for a server that nobody waits for", "mcp.notes.add({});\nreturn 'asked';", "asked\n\n[Stopped at the time limit of 2000 ms: mcp__notes__add {}]"},
     };
     std::vector<std::thread> threads;
     for (const Case& c : cases) {
@@ -384,6 +386,58 @@ TEST(a_failed_call_that_nobody_awaits_is_an_error) {
     }
 }
 
+// When the time is over, the script has ended, but not all of its calls.
+TEST(a_script_that_has_ended_keeps_its_result) {
+    struct Case {
+        const char* what;
+        const char* code;
+        const char* start;
+        const char* end;
+        bool is_error = false;
+        bool timed_out = false;
+    };
+    const char* const note = "\n[Stopped at the time limit of 500 ms: slow {\"n\":1}]";
+    const char* const over = "\nError: Code Mode timed out after 500 ms";
+    const Case cases[] = {
+        {"a result", "const late = new Promise((resolve) => setTimeout(() => resolve('too slow'), 50));\nreturn await Promise.race([tools.slow({ n: 1 }), late]);", "too slow\n", note},
+        {"a result that takes work", "tools.slow({ n: 1 });\nreturn Array.from({ length: 30000 }, (_, i) => new Date(i));", "[\"1970-01-01T", note},
+        {"only a log", "console.log('one');\ntools.slow({ n: 1 });", "one\n", note},
+        {"nothing", "tools.slow({ n: 1 });", "(completed with undefined result)\n", note},
+        {"a failed call", "await Promise.all([tools.bad({}), tools.slow({ n: 1 })]);", "Error: no such file\n    at <anonymous> (<code_exec>:1)", note, true},
+        {"an error", "tools.slow({ n: 1 });\nthrow new Error('the file has no rows');", "Error: the file has no rows\n    at <anonymous> (<code_exec>:2)", note, true},
+        {"more calls than run at the same time", "for (let n = 1; n <= 10; ++n) tools.slow({ n });\nreturn 'done';", "done\n\n[Stopped at the time limit of 500 ms: slow {\"n\":1}, ",
+         ", slow {\"n\":5} and 3 more. Not started: slow {\"n\":9}, slow {\"n\":10}]"},
+        {"long arguments", "tools.slow({ text: 'x'.repeat(5000) });\nreturn 'done';", "done\n\n[Stopped at the time limit of 500 ms: slow {\"text\":\"xxxxx", "xxxxx...]"},
+        // The script itself still runs.
+        {"no end", "return await tools.slow({ n: 1 });", "Error: Code Mode timed out after 500 ms", "", true, true},
+        {"code after the end", "tools.quick({}).then(() => { for (;;); });\nreturn 'done';", "done\n", over, true, true},
+    };
+    std::vector<std::thread> threads;
+    for (const Case& c : cases) {
+        threads.emplace_back([&c] {
+            std::atomic<int> unstopped{0};
+            proteus::CodeModeEngine engine(nullptr, nullptr, [&](const std::string& tool, const std::string&, const std::string&, const std::function<bool()>& script_is_over) {
+                if (tool == "bad") return proteus::ToolExecutionResult{"Error: no such file", true, "", ""};
+                for (int i = 0; tool == "slow" && !script_is_over(); ++i) {
+                    if (i == 1000) {
+                        ++unstopped;
+                        break;
+                    }
+                    usleep(10000);
+                }
+                return proteus::ToolExecutionResult{"done", false, "", ""};
+            });
+            proteus::CodeModeOptions opts;
+            opts.timeout_ms = 500;
+            const auto res = engine.execute(c.code, "s", "c", opts);
+            const std::string output = lines_only(res.output), shown = output.substr(0, 300) + (output.size() > 300 ? " ... " + output.substr(output.size() - 100) : "");
+            CHECK_CASE(output.starts_with(c.start) && output.ends_with(c.end) && res.is_error == c.is_error && res.timed_out == c.timed_out && unstopped == 0,
+                       std::string(c.what) + ": " + shown);
+        });
+    }
+    for (auto& t : threads) t.join();
+}
+
 TEST(a_failed_call_in_verify_ts_counts) {
     proteus::CodeModeEngine engine(nullptr, nullptr, [](const std::string&, const std::string&, const std::string&, const std::function<bool()>&) {
         return proteus::ToolExecutionResult{"Error: 2 tests failed", true, "", ""};
@@ -403,6 +457,24 @@ TEST(a_failed_call_in_verify_ts_counts) {
     // The script has found something itself.
     const auto failed = verdict("{ pass: false, summary: 'No tests for a.cpp' }", false);
     CHECK_CASE(!failed.passed && failed.summary == "No tests for a.cpp", "its own verdict: " + failed.summary);
+}
+
+TEST(a_check_that_was_stopped_counts) {
+    proteus::CodeModeEngine engine(nullptr, nullptr, [](const std::string&, const std::string&, const std::string&, const std::function<bool()>& script_is_over) {
+        for (int i = 0; i < 1000 && !script_is_over(); ++i) usleep(10000);
+        return proteus::ToolExecutionResult{"", false, "", ""};
+    });
+    proteus::CodeModeOptions opts;
+    opts.capture_return_json = opts.export_default_fn = true;
+    opts.timeout_ms = 500;
+    const auto verdict = [&](const std::string& returned) {
+        const auto res = engine.execute("export default async (ctx) => {\n  ctx.tools.shell({ command: 'make test' });\n  return " + returned + ";\n};", "s", "c", opts);
+        return proteus::parse_verify_verdict(res, "verify.ts", 1, true);
+    };
+    const auto good = verdict("true");
+    CHECK_CASE(!good.passed && good.summary == "verify.ts execution error: Stopped at the time limit of 500 ms: shell {\"command\":\"make test\"}", good.summary);
+    const auto bad = verdict("{ pass: false, summary: 'No tests for a.cpp' }");
+    CHECK_CASE(!bad.passed && bad.summary == "No tests for a.cpp", "its own verdict: " + bad.summary);
 }
 
 // --- MCP servers ---
