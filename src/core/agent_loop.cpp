@@ -4578,8 +4578,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             tool_msg.tool_results.push_back(std::move(tr_msg));
         };
 
-        // Limits what the model gets. A script that calls a tool gets everything, because it can pick
-        // out what matters.
+        // Limits what the model gets. A script that calls a plugin or MCP tool gets everything, because it
+        // can pick out what matters. Our own tools have limits for everyone.
         auto run_tool = [&](const ToolCall& tc) {
             ToolExecutionResult res = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
             if (tc.name != "web_fetch") {  // has a limit of its own, max_bytes
