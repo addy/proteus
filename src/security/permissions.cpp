@@ -2,6 +2,7 @@
 
 #include "core/json_compact.hpp"
 #include "core/utf8.hpp"
+#include "security/delete_guard.hpp"
 #include "security/path_policy.hpp"
 #include "security/shell_scan.hpp"
 
@@ -496,8 +497,6 @@ void PermissionEngine::load_defaults(const std::string& workspace_dir) {
     rules_.clear();
     workspace_dir_ = normalize_slashes(workspace_dir);
 
-    rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf /*", "default"});
-    rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf ~*", "default"});
     rules_.push_back({PermissionEffect::Ask, "tool:promote", "", "default"});
 
     // Reading files inside the workspace is allowed too: see evaluate_with_meta.
@@ -735,6 +734,15 @@ bool PermissionEngine::only_reads(const PermissionRequest& req) const {
     return is_readonly_shell_command(req.target, ctx);
 }
 
+std::string PermissionEngine::deletes_too_much(const PermissionRequest& req) const {
+    std::string workspace;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        workspace = workspace_dir_;
+    }
+    return why_delete_is_refused(req.target, req.shell, workspace);
+}
+
 // Allow rules written as patterns. One without wildcards stands for that whole command. One with
 // wildcards has to match each part of a chain, unless the part only reads.
 bool PermissionEngine::shell_allowed(const std::vector<PermissionRule>& rules, const PermissionRequest& req,
@@ -791,6 +799,8 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     const PermissionRequest req = complete(asked);
     const bool file_tool = perm_detail::is_file_tool(req.tool_name);
     const bool shell = req.tool_name == "shell";
+    // Comes before every rule and mode.
+    if (shell && !deletes_too_much(req).empty()) return PermissionEffect::Deny;
     std::lock_guard<std::mutex> lock(mu_);
 
     // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
@@ -948,6 +958,9 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
     bool is_locked_ask = false;
     PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
     if (eff == PermissionEffect::Deny) {
+        if (std::string why = req.tool_name == "shell" ? deletes_too_much(req) : ""; !why.empty()) {
+            return PermissionDecision{false, "deny", "Refused in every mode: " + why};
+        }
         if (read_only()) {
             if (req.tool_name == "write" || req.tool_name == "edit") {
                 return PermissionDecision{false, "deny",

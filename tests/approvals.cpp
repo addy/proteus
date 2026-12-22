@@ -1,4 +1,5 @@
-// Approvals: what runs without a question, what an answer saves, and what the dialog shows.
+// Approvals: what runs without a question, what an answer saves, what the dialog shows, and which
+// deletes are always refused.
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
@@ -9,6 +10,7 @@
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
 #include "security/approval_rules.hpp"
+#include "security/delete_guard.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "security/shell_command.hpp"
@@ -20,6 +22,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/stat.h>
@@ -1407,6 +1410,415 @@ TEST(approvals_hook_questions) {
         EXPECT_EQ(read_ok.load(), 3);
         EXPECT_EQ(read_refused.load(), 3);
     }
+}
+
+// Sets an environment variable until the end of the block, or removes it for nullptr.
+class WithEnv {
+public:
+    WithEnv(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name)) old_ = old;
+        set(value);
+    }
+    ~WithEnv() { set(old_ ? old_->c_str() : nullptr); }
+
+private:
+    void set(const char* value) {
+        if (value) setenv(name_, value, 1);
+        else unsetenv(name_);
+    }
+    const char* name_;
+    std::optional<std::string> old_;
+};
+
+// A recursive delete of something irreplaceable is refused in every mode and every shell.
+TEST(approvals_delete_guard) {
+    std::string top = proteus::real_path(make_temp_dir("proteus_del")).path;
+    for (const char* d : {"/home", "/home/me", "/home/me/code", "/home/me/code/ws", "/home/me/code/ws/build",
+                          "/home/me/code/ws/build/deep", "/home/me/code/other"}) {
+        EXPECT_TRUE(mkdir((top + d).c_str(), 0755) == 0);
+    }
+    const std::string home = top + "/home/me";
+    const std::string ws = home + "/code/ws";
+    const bool linked = make_symlink(home, ws + "/to-home");
+    WithEnv home_variable("HOME", home.c_str());
+    WithEnv profile("USERPROFILE", "C:\\Users\\me");
+    WithEnv no_value("PT_NONE", nullptr);
+    WithEnv a_value("PT_BUILD", "build");
+
+    struct Case {
+        const char* shell;
+        bool refused;
+        std::string cmd;
+    };
+    std::vector<Case> cases = {
+        {"bash", true, "rm -rf /"},
+        {"bash", true, "rm -fr /"},
+        {"bash", true, "rm -r -f /"},
+        {"bash", true, "rm --recursive --force /"},
+        {"bash", true, "rm / -Rf"},
+        {"bash", true, "rm -rf -- /"},
+        {"bash", true, "rm -rf /*"},
+        {"bash", true, "rm -rf //"},
+        {"bash", true, "rm -rf /./"},
+        {"bash", true, "sudo rm -rf --no-preserve-root /"},
+        {"bash", true, "/bin/rm -rf /"},
+        {"bash", true, "\\rm -rf /"},
+        {"bash", true, "FOO=1 rm -rf /"},
+        {"bash", true, "rm -rf build /"},
+        {"bash", true, "rm -rf ~"},
+        {"bash", true, "rm -rf ~/"},
+        {"bash", true, "rm -rf ~/*"},
+        {"bash", true, "rm -rf \"$HOME\""},
+        {"bash", true, "rm -rf ${HOME}/"},
+        {"bash", true, "rm -rf $HOME/{*,.*}"},
+        {"bash", true, "rm -rf '" + home + "'"},
+        {"bash", true, "rm -rf '" + home + "/code/..'"},
+        {"bash", true, "rm -rf '" + top + "/home'"},
+        {"bash", true, "rm -rf '" + top + "'/ho*"},
+        {"bash", true, "rm -rf ."},
+        {"bash", true, "rm -rf ./"},
+        {"bash", true, "rm -rf *"},
+        {"bash", true, "rm -rf ./*"},
+        {"bash", true, "rm -rf \"$PWD\""},
+        {"bash", true, "rm -rf .."},
+        {"bash", true, "rm -rf ../ws"},
+        {"bash", true, "rm -rf '" + ws + "/'"},
+        {"bash", true, "cd / && rm -rf *"},
+        {"bash", true, "cd ~; rm -rf ./*"},
+        {"bash", true, "cd build && cd .. && rm -rf *"},
+        {"bash", true, "echo hi\nrm -rf /"},
+        {"bash", true, "true && (rm -rf ~)"},
+        {"bash", true, "echo \"$(rm -rf ~)\""},
+        {"bash", true, "if true; then rm -rf ~; fi"},
+        {"bash", true, "bash -c 'rm -rf ~'"},
+        {"bash", true, "eval \"rm -rf /\""},
+        {"bash", true, "find / -delete"},
+        {"bash", true, "find . -mindepth 1 -delete"},
+        {"bash", true, "find ~ -type f -exec rm -f {} +"},
+        {"bash", true, "find . -type f,l -delete"},
+        {"bash", true, "rm -rf /mnt/c"},
+        {"zsh", true, "rm -rf ~"},
+        {"fish", true, "rm -rf $HOME"},
+        {"nu", true, "rm --recursive ~"},
+        {"nu", true, "rm -rf $env.HOME"},
+        {"pwsh", true, "rm -rf ~"},
+        {"custom", true, "rm -rf /"},
+
+        {"bash", false, "rm -rf build"},
+        {"bash", false, "rm -rf ./build/"},
+        {"bash", false, "rm -rf build/*"},
+        {"bash", false, "cd build && rm -rf *"},
+        {"bash", false, "rm -f *"},
+        {"bash", false, "rm -rf *.o"},
+        {"bash", false, "rm -rf ../other"},
+        {"bash", false, "rm -rf ~/code/other"},
+        {"bash", false, "rm -rf \"$UNKNOWN\""},
+        {"bash", false, "rm -rf /tmp/some-folder-of-mine"},
+        {"bash", false, "find . -name '*.pyc' -delete"},
+        {"bash", false, "find . -xtype l -delete"},
+        {"bash", false, "find . -type l,s -delete"},
+        {"bash", false, "find build -delete"},
+        {"bash", false, "echo 'rm -rf /'"},
+        {"bash", false, "git commit -m 'never rm -rf /'"},
+        {"bash", false, "rm -rf build # not /"},
+        {"bash", false, "grep -r rm /"},
+        {"nu", false, "rm -rf build"},
+    };
+    if (linked) {
+        cases.push_back({"bash", true, "rm -rf to-home/"});
+        cases.push_back({"bash", false, "rm -rf to-home"});  // only removes the link
+    }
+    // Windows spellings, for a workspace at C:\Users\me\code\ws.
+    std::vector<Case> windows_cases = {
+        {"powershell", true, "Remove-Item -Recurse -Force C:\\"},
+        {"powershell", true, "Remove-Item C:\\* -Recurse"},
+        {"powershell", true, "Remove-Item D:/ -Rec"},
+        {"powershell", true, "ri -r C:/"},
+        {"powershell", true, "rm -r -fo ~"},
+        {"powershell", true, "del ~\\* -Recurse"},
+        {"powershell", true, "Remove-Item $HOME -Recurse"},
+        {"powershell", true, "Remove-Item -Recurse \"$env:USERPROFILE\\*\""},
+        {"powershell", true, "Remove-Item -Path '.' -Recurse"},
+        {"powershell", true, "Remove-Item * -Recurse -Force"},
+        {"powershell", true, "Remove-Item build, ~ -Recurse"},
+        {"powershell", true, "Remove-Item -LiteralPath 'C:\\Users\\me\\code' -Recurse"},
+        {"powershell", true, "remove-item c:\\USERS\\me\\code\\ws -recurse"},
+        {"powershell", true, "Get-ChildItem C:\\ -Recurse | Remove-Item -Force"},
+        {"powershell", true, "gci | ri -Recurse -Force"},
+        {"powershell", true, "cd C:\\; rm * -r"},
+        {"powershell", true, "if ($true) { Remove-Item -Recurse ~ }"},
+        {"powershell", true, "cmd /c rd /s /q C:\\"},
+        {"powershell", true, "cmd /c \"rd /s /q %USERPROFILE%\""},
+        {"cmd", true, "rd /s /q C:\\"},
+        {"cmd", true, "rmdir /S /Q %USERPROFILE%"},
+        {"cmd", true, "rd/s/q D:\\"},
+        {"cmd", true, "del /s /q C:\\*.*"},
+        {"cmd", true, "cd /d C:\\ & rd /s /q ."},
+        {"gash", true, "rm -rf C:/"},
+        {"gash", true, "rm -rf \"C:\\Users\\me\""},
+        {"gash", true, "rm -rf /c"},
+        {"gash", true, "powershell -NoProfile -Command \"Remove-Item -Recurse C:/\""},
+        {"gash", true, "wsl rm -rf /mnt/c/Users/me"},
+        {"nu", true, "rm -rf C:/"},
+
+        {"powershell", false, "Remove-Item build -Recurse -Force"},
+        {"powershell", false, "Remove-Item C:\\"},
+        {"powershell", false, "Remove-Item * -Recurse -Include *.tmp"},
+        {"powershell", false, "Get-ChildItem -Recurse -Filter *.log | Remove-Item"},
+        {"powershell", false, "Get-ChildItem -Exclude keep | Remove-Item -Recurse"},
+        {"powershell", false, "Remove-Item C:\\Users\\me\\code\\other -Recurse"},
+        {"powershell", false, "Remove-Item -Recurse $env:TEMP\\x"},
+        {"cmd", false, "rd /s /q build"},
+        {"cmd", false, "del /q *.tmp"},
+        {"gash", false, "rm -rf C:/Users/me/code/ws/build"},
+    };
+    // Where a delete runs, if a `cd` before it worked, failed or was skipped. `build` exists.
+    const std::vector<Case> folder_cases = {
+        {"bash", true, "cd missing; rm -rf *"},
+        {"bash", true, "cd missing\nrm -rf *"},
+        {"bash", true, "cd missing && make; rm -rf *"},
+        {"bash", true, "cd missing/..; rm -rf *"},
+        {"bash", true, "cd missing || rm -rf *"},
+        {"bash", true, "! cd missing && rm -rf *"},
+        {"bash", true, "make && cd build; rm -rf *"},
+        {"bash", true, "false && cd build; rm -rf *"},
+        {"bash", true, "cd build & rm -rf *"},
+        {"bash", true, "cd build | cat; rm -rf *"},
+        {"bash", true, "(cd build && make); rm -rf *"},
+        {"bash", true, "(cd build && make) && rm -rf *"},
+        {"bash", true, "x=$(cd build && pwd); rm -rf *"},
+        {"bash", true, "echo \"$(cd build && pwd)\"; rm -rf *"},
+        {"bash", true, "echo `cd build`; rm -rf *"},
+        {"bash", true, "bash -c \"cd build && make\"; rm -rf *"},
+        {"bash", true, "false && { cd build; }; rm -rf *"},
+        {"bash", true, "f() { cd build; }; rm -rf *"},
+        {"bash", true, "if [ -d x ]; then cd build; fi; rm -rf *"},
+        {"bash", true, "if [ -d x ]; then cd build; else rm -rf *; fi"},
+        {"bash", true, "case $x in a) cd build;; b) rm -rf *;; esac"},
+        {"bash", true, "for d in a b; do cd $d; rm -rf *; cd ..; done"},
+        {"bash", true, "cd build; for i in 1 2; do rm -rf *; cd ..; done"},
+        {"bash", true, "cd build/deep; while make; do rm -rf *; cd ..; done"},
+        {"bash", true, "up() { cd ..; }; cd build && while make; do rm -rf *; up; done"},
+        {"bash", true, "cat <<END\ncd build\nEND\nrm -rf *"},
+        {"bash", true, "cd build && cd $OLDPWD && rm -rf *"},
+        {"bash", true, "pushd build; make; popd; rm -rf *"},
+        {"bash", true, "cd build; cd -; rm -rf *"},
+        {"bash", true, "sudo cd build; rm -rf *"},
+        {"bash", true, "cd my build; rm -rf *"},
+        {"bash", true, "rm -rf build; cd build; rm -rf *"},
+        {"bash", true, "cd missing; find . -delete"},
+        {"bash", true, "cd missing || { echo gone; }; rm -rf *"},
+        {"bash", true, "if ! cd missing; then rm -rf *; fi"},
+        {"bash", true, "if cd missing; then make; else rm -rf *; fi"},
+        {"bash", true, "if cd missing; then make; fi; rm -rf *"},
+        {"bash", true, "until cd missing; do rm -rf *; done"},
+        {"bash", true, "for d in a b; do cd \"$d\" || continue; make; done; rm -rf *"},
+        {"bash", true, "clean() { cd missing || return 1; }; rm -rf *"},
+        {"bash", true, "cd missing || return 1; rm -rf *"},
+        {"bash", true, "up() { cd ..; }; cd build && up && rm -rf *"},
+        {"bash", true, "function up { cd ..; }; cd build; up; rm -rf *"},
+        {"powershell", true, "cd missing -ErrorAction SilentlyContinue; Remove-Item * -Recurse"},
+        {"powershell", true, "try { cd missing -ErrorAction Stop } catch { }; Remove-Item * -Recurse"},
+        {"powershell", true, "function up { cd .. }; cd build; up; Remove-Item * -Recurse"},
+        {"powershell", true, "cd build; $null = cd ..; Remove-Item * -Recurse"},
+        {"powershell", true, "$out = Remove-Item ../ws -Recurse"},
+        {"bash", true, "pushd build || if a; then b; else c | cd build; fi & rm -rf *"},
+        {"bash", true, "cd missing && if a; then b; else c; fi; rm -rf *"},
+        {"bash", true, "if a; then cd build; else x=$(rm -rf *); fi"},
+        {"bash", true, "if a; then cd build; else while b; do cd build; done; fi; rm -rf *"},
+        {"bash", true, "for i in 1 2; do cd a; cd b; cd c; cd d; cd e; done; rm -rf *"},
+        // PT_NONE has no value, PT_BUILD is "build".
+        {"bash", true, "cd $PT_NONE && rm -rf *"},
+        {"bash", true, "cd \"$PT_NONE\" && rm -rf *"},
+        {"bash", true, "rm -rf \"$PT_NONE\"/*"},
+        {"bash", true, "rm -rf ${PT_NONE}/"},
+        {"bash", true, "rm -rf \"$PT_BUILD/..\""},
+        {"bash", true, "mkdir -p \"$PT_NONE\"; rm -rf \"$PT_NONE\"/*"},
+        {"powershell", true, "Remove-Item \"$env:PT_NONE\\*\" -Recurse"},
+        {"powershell", true, "Remove-Item \"$pt_none\\*\" -Recurse -Force"},
+        {"powershell", true, "Get-ChildItem $pt_none; Remove-Item \"$pt_none\\*\" -Recurse -Force"},
+        {"powershell", true, "Remove-Item $PSScriptRoot\\* -Recurse"},
+        {"bash", true, "cd build && ../go; cd .. && rm -rf ./*"},
+        {"fish", true, "cd missing; rm -rf *"},
+        {"fish", true, "if test -d x; cd build; end; rm -rf *"},
+        {"nu", true, "do { cd build }; rm -rf *"},
+        {"cmd", true, "cd missing & rd /s /q ."},
+        {"cmd", true, "pushd build & make & popd & rd /s /q ."},
+        {"cmd", true, "(cd build) & (popd) & rd /s /q ."},
+        {"powershell", true, "cd missing; Remove-Item * -Recurse -Force"},
+        {"powershell", true, "cd missing\nRemove-Item * -Recurse -Force"},
+        {"powershell", true, "Push-Location build; make; Pop-Location; Remove-Item * -Recurse"},
+        {"powershell", true, "if ($x) { cd build }; Remove-Item * -Recurse"},
+        {"powershell", true, "if ($x) { cd build } else { Remove-Item * -Recurse }"},
+        {"powershell", true, "cd (Join-Path $root build); Remove-Item * -Recurse"},
+        {"pwsh", true, "make && cd build; rm * -r"},
+        // The number in 2>file belongs to the redirection. What counts as one depends on the shell.
+        {"bash", true, "find . -mindepth 1 -delete 2>/dev/null"},
+        {"bash", true, "find . -mindepth 1 -delete 12>/dev/null"},
+        {"bash", true, "find / -delete 2>/dev/null"},
+        {"bash", true, "cd build && cd .. 2>/dev/null && rm -rf *"},
+        {"bash", true, "cd missing >&/dev/null; rm -rf *"},
+        {"bash", true, "2>/dev/null rm -rf ~"},
+        {"bash", true, "rm -rf *>/dev/null"},
+        {"bash", true, "cd 12>/dev/null && rm -rf *"},
+        {"sh", true, "cd 12>/dev/null || rm -rf *"},  // 12 is a folder there
+        {"sh", true, "cd build; cd .. x; rm -rf *"},  // goes to the first one there
+        {"sh", true, "cd build &>/dev/null && rm -rf *"},  // there & ends the command
+        {"cmd", true, "cd .. 2>nul && rd /s /q ."},
+        {"powershell", true, "Get-ChildItem -Force 2>$null | Remove-Item -Recurse -Force"},
+        {"powershell", true, "Get-ChildItem \"$env:PT_NONE\" | Remove-Item -Recurse"},  // lists this folder
+        {"powershell", true, "Get-ChildItem .,build | Remove-Item -Recurse"},
+        {"powershell", true, "Remove-Item * *>$null -Recurse"},
+        {"powershell", true, "cd build>$null; Remove-Item * -Recurse"},  // the folder "build>"
+        {"powershell", true, "cd build; cd..; Remove-Item * -Recurse"},
+        {"pwsh", true, "cd build; cd~; Remove-Item * -Recurse"},
+        {"cmd", true, "cd build && cd..&& rd /s /q ."},
+        {"bash", true, "find . -ls -delete"},
+        {"bash", true, "find . -printf '%p\\n' -delete"},
+        {"bash", true, "cd .. || > log; rm -rf *"},
+        {"bash", true, "make; > log | cd build; rm -rf *"},
+        {"bash", true, "{ cd build & }; rm -rf *"},
+        {"bash", true, "if make; then cd build & else cd build; fi; rm -rf *"},
+        {"bash", true, "eval 'cd build &'; rm -rf *"},
+        // A here-document is code if a shell reads it, or if something after it may run the file.
+        {"bash", true, "bash <<'END'\nrm -rf \"$PT_NONE\"/*\nEND"},
+        {"bash", true, "cat <<'END' | bash\nrm -rf \"$PT_NONE\"/*\nEND"},
+        {"bash", true, "bash -c \"$(cat <<'END'\nrm -rf \"$PT_NONE\"/*\nEND\n)\""},
+        {"bash", true, "x=$(cat <<'END'\nrm -rf *\nEND\n); eval \"$x\""},
+        {"bash", true, "cat > x.sh <<'END'\nrm -rf *\nEND\nbash x.sh"},
+        {"bash", true, "cat > x.sh <<'END' && chmod +x x.sh && ./x.sh\nrm -rf \"$PT_NONE\"/*\nEND"},
+        {"bash", true, "cat > notes.txt <<END\n$(rm -rf *)\nEND"},
+        {"bash", true, "ssh host <<END\nrm -rf \"$PT_NONE\"/*\nEND"},
+
+        {"bash", false, "cd build && rm -rf *"},
+        {"bash", false, "(cd build && rm -rf *)"},
+        {"bash", false, "cd build; rm -rf *"},
+        {"bash", false, "cd build; make; rm -rf *"},
+        {"bash", false, "cd build && make; rm -rf *"},
+        {"bash", false, "cd missing && rm -rf *"},
+        {"bash", false, "cd missing && make && rm -rf *"},
+        {"bash", false, "cd missing && if a; then b; else c; fi && rm -rf *"},
+        {"bash", false, "rm -rf \"$PT_NONE\""},
+        {"bash", false, "rm -rf \"$PT_BUILD\"/*"},
+        {"bash", false, "rm -rf \"${PT_NONE:?}\"/*"},
+        {"bash", false, "PT_NONE=/tmp/x; rm -rf \"$PT_NONE\"/*"},
+        {"bash", false, "for PT_NONE in a b; do rm -rf \"$PT_NONE\"/*; done"},
+        {"bash", false, "source env.sh; rm -rf \"$PT_NONE\"/*"},
+        {"bash", false, ": \"${PT_NONE:=out}\"; rm -rf \"$PT_NONE\"/*"},
+        {"bash", false, "read PT_NONE; rm -rf \"$PT_NONE\"/*"},
+        {"bash", false, "HOME=$(mktemp -d); rm -rf \"$HOME\""},
+        {"zsh", false, "rm -rf \"$PT_NONE\"/*"},
+        {"powershell", false, "$env:PT_NONE = 'x'; Remove-Item \"$env:PT_NONE\\*\" -Recurse"},
+        {"powershell", false, "$pt_none = 'x'; Remove-Item \"$PT_NONE\\*\" -Recurse"},
+        {"powershell", false, "foreach ($pt_none in 'a','b') { Remove-Item \"$pt_none\\*\" -Recurse }"},
+        {"powershell", false, "Get-Item x -OutVariable pt_none; Remove-Item \"$pt_none\\*\" -Recurse"},
+        {"powershell", false, "Get-ChildItem out | ForEach-Object { Remove-Item \"$_\\*\" -Recurse }"},
+        {"bash", false, "mkdir -p out && cd out && rm -rf *"},
+        {"bash", false, "cd build || exit 1; rm -rf *"},
+        {"bash", false, "cd missing || exit 1; rm -rf *"},
+        {"bash", false, "cd missing || { echo gone; exit 1; }; rm -rf *"},
+        {"bash", false, "if ! cd missing; then exit 1; fi; rm -rf *"},
+        {"bash", false, "if cd missing; then rm -rf *; fi"},
+        {"bash", false, "if cd missing; then make; rm -rf *; fi"},
+        {"bash", false, "if cd missing; then if a; then rm -rf *; fi; fi"},
+        {"bash", false, "for d in a b; do cd \"$d\" || continue; rm -rf *; cd ..; done"},
+        {"bash", false, "for d in a b; do if ! cd \"$d\"; then continue; fi; rm -rf *; cd ..; done"},
+        {"bash", false, "clean() { cd \"$1\" || return 1; rm -rf *; }"},
+        {"bash", false, "while cd missing; do rm -rf *; done"},
+        {"powershell", false, "cd missing -ErrorAction Stop; Remove-Item * -Recurse"},
+        {"powershell", false, "Set-Location -LiteralPath missing -EA:Stop; Remove-Item * -Recurse"},
+        {"powershell", false, "cd build -ErrorAction SilentlyContinue; Remove-Item * -Recurse"},
+        {"powershell", false, "foreach ($d in 'a','b') { cd $d -ErrorAction Stop; Remove-Item * -Recurse; cd .. }"},
+        {"bash", false, "PT_NONE=out; cd \"$PT_NONE\" && rm -rf *"},
+        {"bash", false, "cd \"$PT_BUILD\" && rm -rf *"},
+        {"bash", false, "cd $(mktemp -d) && rm -rf *"},
+        {"bash", false, "cd \"$(dirname \"$0\")/out\" && rm -rf *"},
+        {"bash", false, "cd build && (cd .. && make) && rm -rf *"},
+        {"bash", false, "pushd build && rm -rf * && popd"},
+        {"bash", false, "for i in 1 2; do cd build; rm -rf *; cd ..; done"},
+        {"bash", false, "for d in a b; do cd $d && rm -rf * && cd ..; done"},
+        {"bash", false, "cd missing; rm -rf out"},
+        {"bash", false, "if [ -d build ]; then cd build; rm -rf *; fi"},
+        {"fish", false, "cd missing; and rm -rf *"},
+        {"cmd", false, "cd build & rd /s /q ."},
+        {"powershell", false, "cd build; Remove-Item * -Recurse"},
+        {"powershell", false, "$null = cd build; Remove-Item * -Recurse"},
+        {"powershell", false, "cd build | Out-Null; Remove-Item * -Recurse"},
+        {"powershell", false, "if (Test-Path build) { cd build; Remove-Item * -Recurse }"},
+        {"pwsh", false, "cd missing && Remove-Item * -Recurse"},
+        {"bash", false, "cd build 2>/dev/null && rm -rf *"},
+        {"bash", false, "cd build >&/dev/null && rm -rf *"},
+        {"bash", false, "cd build >| log && rm -rf *"},
+        {"bash", false, "pushd build >/dev/null 2>&1 && rm -rf * && popd"},
+        {"bash", false, "cd build || > log; rm -rf *"},
+        {"bash", false, "{ cd build; } > log && rm -rf *"},
+        {"powershell", false, "cd build 2>$null; Remove-Item * -Recurse"},
+        {"powershell", false, "cd build *>$null; Remove-Item * -Recurse"},
+        {"powershell", false, "Remove-Item build -Recurse -Force *>$null"},
+        {"bash", false, "rm -rf \"$PT_NONE\"; cd build; rm -rf *"},
+        {"powershell", false, "Remove-Item dist, other -Recurse; cd build; Remove-Item * -Recurse"},
+        {"powershell", false, "cd build; Get-ChildItem | Remove-Item -Recurse; cd ..; cd build; ri * -Recurse"},
+        {"bash", false, "if ! cd missing; then echo \"$(date)\"; exit 1; fi; rm -rf *"},
+        {"bash", false, "if ! cd missing; then bash -c 'echo gone'; exit 1; fi; rm -rf *"},
+        {"bash", false, "cat > clean.sh <<'END'\nrm -rf *\nEND"},
+        {"bash", false, "cat <<END > clean.sh\nrm -rf *\nEND\n"},
+        {"bash", false, "cat > clean.sh <<'END'\nrm -rf \"$PT_NONE\"/* *\nEND\nchmod +x clean.sh"},
+        {"bash", false, "ssh host <<'END'\nrm -rf \"$PT_NONE\"/*\nEND"},
+        {"bash", false, "git commit -m \"$(cat <<'END'\nNo more `rm -rf *`\nEND\n)\" && git log -1"},
+        {"bash", false, "git commit -F - <<'END'\nNo more `rm -rf *`\nEND\ngit log -1"},
+    };
+    auto run = [&](const std::vector<Case>& list, bool windows, const std::string& folder) {
+        for (const auto& c : list) {
+            proteus::ShellContext ctx = shell_in(c.shell, windows);
+            ctx.workspace_dir = folder;
+            const std::string why = proteus::why_delete_is_refused(c.cmd, ctx);
+            CHECK_CASE(why.empty() != c.refused,
+                       c.shell + std::string(c.refused ? " should be refused: " : " should be left alone: ") +
+                           c.cmd + " (" + why + ")");
+        }
+    };
+    run(cases, false, ws);
+    run(folder_cases, false, ws);
+    if (!proteus::paths_ignore_case()) {
+        std::erase_if(windows_cases, [](const Case& c) { return c.cmd.find("USERS") != std::string::npos; });
+    }
+    run(windows_cases, true, "C:/Users/me/code/ws");
+
+    // No mode, answer or rule gets past it, and the model is told why.
+    proteus::PermissionEngine perms;
+    perms.load_defaults(ws);
+    perms.add_rule({proteus::PermissionEffect::Allow, "shell", "", "test"});
+    perms.set_yolo(true);
+    Answers user;
+    user.attach(perms);
+    user.next = proteus::UserApproval::AllowAlways;
+    proteus::PermissionRequest r{"shell", "", "", "", shell_in("bash")};
+    // Why a command is refused, or "" if it may run.
+    auto refusal = [&](const std::string& cmd) {
+        r.target = cmd;
+        auto d = perms.check(r);
+        return d.allowed ? std::string() : d.reason;
+    };
+    EXPECT_TRUE(refusal("rm -rf ~/").starts_with("Refused in every mode: this would delete the home folder"));
+    const std::string hook = "Sure?";
+    EXPECT_TRUE(!perms.check(r, &hook).allowed);
+    EXPECT_TRUE(refusal("cd missing; rm -rf *").find("Write `cd missing && ...`") != std::string::npos);
+    EXPECT_TRUE(refusal("rm -rf \"$PT_NONE\"/*").find("$PT_NONE has no value") != std::string::npos);
+    EXPECT_TRUE(!refusal("rm -rf * >$PT_NONE").empty());
+    EXPECT_TRUE(refusal("rm -rf * >$PT_NONE").find("has no value") == std::string::npos);
+    r.shell.cwd = ws + "/build";
+    EXPECT_EQ(refusal("rm -rf *"), std::string());
+    r.shell = shell_in("powershell");  // Windows PowerShell has no &&
+    EXPECT_TRUE(refusal("cd missing; Remove-Item * -Recurse").find("Write `cd missing -ErrorAction Stop; ...`") !=
+                std::string::npos);
+    // A subagent in a folder of its own can't delete the main workspace either.
+    r.shell = shell_in("bash");
+    r.shell.workspace_dir = r.shell.cwd = top + "/elsewhere";
+    EXPECT_TRUE(!refusal("rm -rf '" + ws + "'").empty());
+    EXPECT_EQ(user.asked, 0);
+
+    // Rules see a variable as it was written, whether it has a value or not.
+    EXPECT_TRUE(proteus::shell_pattern_hits("rm -rf $PT_BUILD/*", "sudo rm -rf $PT_BUILD/x", shell_in("bash")));
 }
 
 }  // namespace

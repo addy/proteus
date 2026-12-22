@@ -144,6 +144,7 @@ LIB_SRCS    := \
 	src/security/path_policy.cpp \
 	src/security/shell_command.cpp \
 	src/security/shell_scan.cpp \
+	src/security/delete_guard.cpp \
 	src/security/approval_rules.cpp \
 	src/security/permissions.cpp \
 	src/security/github_tokens.cpp \

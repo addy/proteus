@@ -73,7 +73,7 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 |---|---|
 | `auto` *(default)* | Allows `read`, `glob` and `grep` inside the workspace, except for secret files, and [shell commands that only read](#safety-controls); prompts on edits/writes, mutating commands, `code_exec`, and MCP calls |
 | `ask` | Prompts before every shell command, write/edit, `code_exec`, and MCP call |
-| `yolo` | Auto-approves `Ask` rules (explicit `Deny` rules like `rm -rf /*` and deny hooks still block) |
+| `yolo` | Auto-approves `Ask` rules. `Deny` rules, deny hooks and [deletes that go too far](#safety-controls) are still blocked |
 
 ### Safety Controls
 
@@ -97,6 +97,10 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
   - On Windows, `--shell bash` and `--shell sh` ask for every command with double quotes or `\\`, because those don't reach the shell as written.
   - A command that names a secret file asks (`.env*`, `.ssh`, `.aws`, private keys and similar), and so does a wildcard that could stand for one. So does `git` in a folder that has a repository of its own.
   - The read-only Apparatus lock and `--dry-run` use the same check.
+- **Deletes that go too far:** A recursive delete of `/`, a drive, the home folder, the workspace or a folder above either is refused in every mode, including `yolo`, and whatever rules allow. Proteus recognizes `rm -r`, `find -delete`, `Remove-Item -Recurse` and its aliases, `rd /s` and `del /s`, also with `~`, `$HOME` or `*`, and inside nested shells. It is a net for mistakes, not a sandbox.
+  - A delete is checked in every folder it could run in. `cd build; rm -rf *` is refused if there is no folder `build`, because the delete would still run. `cd build && rm -rf *` and `cd build || exit 1` in front of it are fine. So is `cd build -ErrorAction Stop; ...` in Windows PowerShell, which has no `&&`.
+  - A variable without a value counts as empty: `rm -rf "$OUT"/*` is refused if nothing sets `OUT`. Every command starts in a new shell, so it has to be set in the same command.
+  - A here-document is read as commands too, because a shell may run it. Two kinds are left alone: text that `cat` or `tee` writes, unless something else in the same command may run it, and messages for `git` or `gh`.
 - **File tools and paths:** `read`, `write`, `edit`, `glob` and `grep` follow links and `..` before any rule is checked, and ignore case on Windows and macOS. The prompt shows where a path really leads.
   - Reading, listing and searching outside the workspace asks. Folders where Proteus saves long command output for the session don't.
   - One list of secret files applies to all five tools: `.env*`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `id_*` keys, `*.key`, `*.pem` and other key stores, and Proteus's own `config.json`, `mcp.json`, `trust.json` and `state.db`. Naming such a file asks.
