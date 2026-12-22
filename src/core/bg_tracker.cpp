@@ -1297,6 +1297,10 @@ BgWaitResult BackgroundTracker::wait_for(const std::vector<std::string>& ids,
     int64_t deadline = unix_now_ms() + clamped_to;
 
     std::unique_lock<std::mutex> lock(mu_);
+    for (const auto& id : ids) {
+        if (!items_.contains(id)) res.unknown.push_back(id);
+    }
+    if (!res.unknown.empty()) return res;
     std::vector<std::string> targets = ids;
     if (targets.empty()) {
         for (const auto& id : insertion_order_) {

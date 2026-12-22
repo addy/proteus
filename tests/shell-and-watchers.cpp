@@ -376,6 +376,20 @@ TEST(an_output_watcher_sees_a_question_without_a_line_end) {
     CHECK_CASE(ws.look_up(never).trigger_count == 0 && ws.look_up(whole).trigger_count == 1, "nothing else matched");
 }
 
+TEST(waiting_for_an_unknown_id_is_an_error) {
+    Workspace ws("proteus_wait_unknown");
+    ws.tracker.register_shell("bg_known", "known", "known", true, nullptr);
+    const int64_t start = proteus::unix_now_ms();
+    for (const char* json : {R"({"id":"bg_nope"})", R"({"ids":["bg_known","bg_nope"],"mode":"all"})", R"({"ids":"bg_nope"})"}) {
+        const auto res = ws.run("bg_wait", json);
+        CHECK_CASE(res.is_error && has(res.output, "Unknown background item: bg_nope"), std::string(json) + ": " + res.output);
+    }
+    CHECK_CASE(proteus::unix_now_ms() - start < 20000, "nobody waits for it");
+    ws.tracker.finish_item("bg_known", proteus::BgItemState::Completed, 0, "done", "all good");
+    const auto res = ws.run("bg_wait", R"({"ids":"bg_known"})");
+    CHECK_CASE(!res.is_error && has(res.output, "Wait satisfied") && has(res.output, "all good"), "a known one: " + res.output);
+}
+
 // --- Windows ---
 
 TEST(windows_folders_are_listed_completely) {

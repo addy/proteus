@@ -146,6 +146,7 @@ struct BgWaitResult {
     bool satisfied = false;
     bool timed_out = false;
     bool cancelled = false;
+    std::vector<std::string> unknown;  // IDs that nothing has. Then nobody waits
     std::vector<BgItemSnapshot> items;
     std::vector<BgEvent> events;
 };
