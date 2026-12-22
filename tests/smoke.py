@@ -376,6 +376,53 @@ def shell_missing_folder(box):
 
 
 @check
+def slow_command(box):
+    """A command that takes longer than its limit goes on, and with --print the model can wait for it."""
+    box.write("slow.py", b"import time\nprint('one', flush=True)\ntime.sleep(4)\nprint('two')\n")
+    call_operator = "& " if SYSTEM == "windows" else ""
+
+    class Model(MockModel):
+        def answer(self, messages):
+            results = [m["content"] for m in messages if m["role"] == "tool"]
+            if not results:
+                return call_tool("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+            task = re.search(r"goes on in the background as task (bg_\w+)", results[0])
+            if not task or "Proteus ends with your final answer" not in results[0]:
+                return {"content": f"There is no task, or no word about its end: {results[0]}"}
+            if len(results) == 1:
+                return call_tool("bg_wait", id=task[1], timeout=TIMEOUT / 2)
+            if len(results) == 2:
+                return call_tool("shell_output", task_id=task[1])
+            return {"content": f"It has printed: {results[2]}"}
+
+    code, output = box.run("--print", "Run slow.py.", "--yolo", *start_mock_model(Model))
+    assert code == 0 and re.search(r"It has printed: one\r?\ntwo", output) and "Warning" not in output, (code, output)
+
+    class Hasty(MockModel):
+        def answer(self, messages):
+            if not any(m["role"] == "tool" for m in messages):
+                return call_tool("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+            return {"content": "It is at work."}
+
+    code, output = box.run("--print", "Run slow.py.", "--yolo", *start_mock_model(Hasty))
+    warning = "Warning: Proteus ends and stops what still runs in the background: "
+    assert code == 0 and warning in output, (code, output)
+
+    class Told(MockModel):
+        def answer(self, messages):
+            if messages[-1]["role"] == "tool":
+                return {"content": messages[-1]["content"]}
+            return call_tool("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+
+    code, output = box.run("--print", "Run slow.py.", "--yolo", "--disable-tool", "shell_kill", *start_mock_model(Told))
+    assert code == 0 and "timed out after 1000 ms" in output and warning not in output, (code, output)
+    for tools, expected in (("shell", "timed out after 1000 ms"), ("shell,shell_output,shell_kill", "goes on in the background")):
+        with box.serve("--tools", tools) as mcp:
+            answer = mcp.call("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+            assert expected in answer[0], (tools, answer)
+
+
+@check
 def odd_path_entry(box):
     """shell works although the first entry of PATH isn't an absolute path."""
     with box.serve(first_path_entry="C" if SYSTEM == "windows" else "some/folder") as mcp:

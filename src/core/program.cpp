@@ -816,7 +816,8 @@ void PipeReader::read_for(int64_t ms, const std::function<void(std::string_view)
 
 Result<ProgramEnd> run_program(ProgramStart start, int64_t timeout_ms,
                                const std::function<void(std::string_view)>& printed,
-                               const std::function<bool()>& cancelled) {
+                               const std::function<bool()>& cancelled,
+                               const std::function<void(StartedProgram, PipeReader)>& goes_on) {
     using R = Result<ProgramEnd>;
     int fds[2]{-1, -1};
     if (!open_pipe(fds)) return R::Err(std::string("pipe() failed: ") + std::strerror(errno));
@@ -835,6 +836,10 @@ Result<ProgramEnd> run_program(ProgramStart start, int64_t timeout_ms,
         if (program.value->has_ended(&end.exit_code)) break;
         end.cancelled = cancelled && cancelled();
         end.timed_out = !end.cancelled && unix_now_ms() >= deadline;
+        if (end.timed_out && goes_on) {
+            goes_on(std::move(*program.value), std::move(out));
+            return R::Ok(end);
+        }
         if (end.cancelled || end.timed_out) {
             prog_stop(*program.value, end.cancelled ? 200 : 1500, &end.exit_code);
             break;

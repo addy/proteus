@@ -36,6 +36,7 @@ struct ToolExecutionResult {
 };
 
 struct BackgroundTask;
+struct RunningCommand;
 
 // The commands that run in the background. When the manager goes, it stops those that still run. What a
 // finished one has left running goes on.
@@ -50,14 +51,25 @@ public:
     void set_tracker(BackgroundTracker* tracker) { tracker_ = tracker; }
     BackgroundTracker* tracker() const { return tracker_; }
 
+    // Something else that the model has to know about every task.
+    void set_note(std::string note) { note_ = std::move(note); }
+    const std::string& note() const { return note_; }
+
+    // `output_folder` is for output that is too long to stay in memory.
     Result<std::string> start_background(const std::string& command,
                                          const std::string& cwd,
                                          bool use_sandbox,
                                          const std::string& label = "",
                                          bool notify_on_complete = true,
-                                         const std::string& shell = "");
+                                         const std::string& shell = "",
+                                         const std::string& output_folder = "");
+    // Makes a task of a command that already runs, and returns its ID.
+    std::string take_over(RunningCommand command, const std::string& label, bool notify_on_complete);
     Result<std::string> get_status(const std::string& task_id) const;
-    Result<std::string> get_output(const std::string& task_id, size_t max_bytes = 16384) const;
+    // What a task has printed so far, or the end of it if that is longer. All of it is then in a file in
+    // `folder`, and the text says where.
+    Result<std::string> get_output(const std::string& task_id, size_t max_bytes = 16384,
+                                   const std::string& folder = "") const;
     // Stops a task with everything it started, waits until that is done, and says what happened.
     Result<std::string> kill_task(const std::string& task_id);
     std::vector<std::string> list_ids() const;
@@ -68,6 +80,7 @@ private:
     mutable std::mutex mu_;
     std::map<std::string, std::shared_ptr<BackgroundTask>> tasks_;
     BackgroundTracker* tracker_ = nullptr;
+    std::string note_;
 };
 
 // No tool gives the model more than this. Only `web_fetch` can, with a larger 'max_bytes'.
@@ -99,6 +112,7 @@ struct ToolRuntime {
     BackgroundTracker* bg_tracker = nullptr;
     DryRunOverlay* dry_run_overlay = nullptr;
     std::function<bool()> should_cancel;
+    std::function<bool(std::string_view)> has_tool;  // whether the model can use a tool, if it doesn't have all
     bool exclude_sensitive_files = false;
     const std::string* hook_question = nullptr;  // a hook wants the user to confirm this call
     bool insecure_skip_verify = false;

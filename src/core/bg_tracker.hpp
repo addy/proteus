@@ -168,6 +168,8 @@ public:
     using AutoTurnHookCallback = std::function<AutoTurnHookDecision(const BgEvent&)>;
     using PidWatchFactory = std::function<std::unique_ptr<PidExitWatch>(pid_t)>;
 
+    static constexpr size_t kMaxOutputBytes = 262144;  // how much of the latest output it keeps
+
     BackgroundTracker();
     ~BackgroundTracker();
 
@@ -193,7 +195,8 @@ public:
                         const std::string& command,
                         const std::string& label,
                         bool notify_on_complete,
-                        std::function<void()> cancel_fn);
+                        std::function<void()> cancel_fn,
+                        int64_t started_at_ms = 0);  // 0: just now
 
     void register_subagent(const std::string& id,
                            const std::string& role,

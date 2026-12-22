@@ -1002,6 +1002,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     rt.enable_feedback = opts_.enable_feedback;
     rt.exclude_sensitive_files = true;
     rt.insecure_skip_verify = opts_.insecure_skip_verify;
+    rt.has_tool = [this](std::string_view tool) { return is_tool_exposed(tool); };
 
     ToolExecutionResult res = execute_builtin_tool(rt, name, effective_args, parent_call_id);
     if (opts_.enable_feedback && !session_tag_.empty() &&

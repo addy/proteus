@@ -275,15 +275,6 @@ TEST(windows_environment_values_stay_as_they_are) {
 
 // --- Starting a program ---
 
-// This test program, started again with `args`.
-std::vector<std::string> self(const std::vector<std::string>& args) {
-    const auto cfg = mock_mcp_server_config();
-    std::vector<std::string> argv = {*proteus::find_program(cfg.command).value};
-    argv.insert(argv.end(), cfg.args.begin(), cfg.args.end() - 1);
-    argv.insert(argv.end(), args.begin(), args.end());
-    return argv;
-}
-
 // Starts a program and returns what it printed, or why it didn't start.
 std::string output_of(const std::vector<std::string>& argv, const std::string& cwd = "",
                       const std::function<void()>& before_exec = {}, const std::vector<std::string>& env = {}) {
@@ -345,15 +336,6 @@ TEST(started_programs_get_the_environment) {
         EXPECT_EQ(output_of({"/bin/sh", "-c", "printf %s \"$PROTEUS_TEST_NOTE\""}), "C:\\a;note: x");
     }
     unsetenv("PROTEUS_TEST_NOTE");
-}
-
-// The command that starts this test program with `args` from the shell.
-std::string shell_command(const std::string& shell, const std::vector<std::string>& args) {
-    std::string out = shell == "powershell" || shell == "pwsh" ? "& " : shell == "nu" ? "^" : "";
-    const char quote = shell == "cmd" ? '"' : '\'';
-    for (const std::string& arg : self(args)) out += quote + proteus::native_path(arg) + quote + " ";
-    out.pop_back();
-    return out;
 }
 
 TEST(started_programs_dont_ignore_signals) {
@@ -485,15 +467,6 @@ TEST(shells_get_exactly_the_text) {
     const std::string message = "Write-Error x" + ("\r\n\r\n" + wrapped) + " : x\r\nnext ";
     EXPECT_EQ(proteus::without_exit_code_script(message + added), "Write-Error x : x\r\nnext ");
     EXPECT_EQ(proteus::without_exit_code_script("a\n" + added.substr(0, 60)), "a\n" + added.substr(0, 60));
-}
-
-// Whether the shell can be tested here. Those that Windows machines often lack are reported there.
-bool has_shell(const std::string& name) {
-    if (!proteus::process_is_windows_host()) return name == "bash" || name == "sh";
-    const std::string program = proteus::resolve_shell_spec(name).program;
-    if (proteus::find_program(program).ok() && !proteus::is_wsl_bash(program)) return true;
-    (void)skip_on_windows(("needs " + name).c_str());
-    return false;
 }
 
 TEST(installed_shells_keep_texts_and_exit_codes) {

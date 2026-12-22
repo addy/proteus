@@ -270,6 +270,18 @@ int beat(const char* path) {
     return 0;
 }
 
+// Prints a line 20 times a second until a file exists, and then a last one. Ends with exit code 7.
+int print_until(const char* path) {
+    proteus::require_native_exit_codes();
+    for (int i = 1; i <= 2400 && !file_exists(path); ++i) {
+        std::printf("line %d\n", i);
+        std::fflush(stdout);
+        usleep(50000);
+    }
+    std::puts("the end");
+    return 7;
+}
+
 // Runs a command with the shell tool, prints the result and ends.
 int run_shell_command(const char* shell, const char* folder, const std::string& args_json) {
     proteus::ToolRuntime rt;
@@ -481,6 +493,30 @@ proteus::McpServerConfig mock_mcp_server_config() {
     return cfg;
 }
 
+std::vector<std::string> self(const std::vector<std::string>& args) {
+    const auto cfg = mock_mcp_server_config();
+    std::vector<std::string> argv = {*proteus::find_program(cfg.command).value};
+    argv.insert(argv.end(), cfg.args.begin(), cfg.args.end() - 1);
+    argv.insert(argv.end(), args.begin(), args.end());
+    return argv;
+}
+
+std::string shell_command(const std::string& shell, const std::vector<std::string>& args) {
+    std::string out = shell == "powershell" || shell == "pwsh" ? "& " : shell == "nu" ? "^" : "";
+    const char quote = shell == "cmd" ? '"' : '\'';
+    for (const std::string& arg : self(args)) out += quote + proteus::native_path(arg) + quote + " ";
+    out.pop_back();
+    return out;
+}
+
+bool has_shell(const std::string& name) {
+    if (!proteus::process_is_windows_host()) return name == "bash" || name == "sh";
+    const std::string program = proteus::resolve_shell_spec(name).program;
+    if (proteus::find_program(program).ok() && !proteus::is_wsl_bash(program)) return true;
+    (void)skip_on_windows(("needs " + name).c_str());
+    return false;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mock-mcp-stdio") == 0) {
         return run_mock_mcp_stdio_server(argc >= 3 && std::strcmp(argv[2], "ends_early") == 0);
@@ -492,6 +528,7 @@ int main(int argc, char** argv) {
     if (argc >= 4 && std::strcmp(argv[1], "--check-syntax") == 0) return run_syntax_check(argv[2], argv[3]);
     if (argc >= 3 && std::strcmp(argv[1], "--print-log") == 0) return print_log(std::atoi(argv[2]));
     if (argc >= 3 && std::strcmp(argv[1], "--beat") == 0) return beat(argv[2]);
+    if (argc >= 3 && std::strcmp(argv[1], "--print-until") == 0) return print_until(argv[2]);
     if (argc >= 5 && std::strcmp(argv[1], "--shell") == 0) return run_shell_command(argv[2], argv[3], argv[4]);
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);

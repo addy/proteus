@@ -403,73 +403,6 @@ static bool is_windows_host() {
 #endif
 }
 
-// What a command prints. Up to 16 MB stay in memory. More goes to a file as it is, while only its
-// beginning and its end stay here.
-class ShellOutput {
-public:
-    explicit ShellOutput(std::string folder) : folder_(std::move(folder)) {}
-    ~ShellOutput() {
-        if (file_) std::fclose(file_);
-    }
-    ShellOutput(const ShellOutput&) = delete;
-    ShellOutput& operator=(const ShellOutput&) = delete;
-
-    void add(std::string_view text) {
-        size_ += text.size();
-        if (size_ <= kInMemory) {
-            start_ += text;
-            return;
-        }
-        if (end_.empty()) {
-            file_ = create_output_file(folder_, "sh", &path_);
-            save(start_);
-            end_ = start_.substr(start_.size() - kPart);
-            start_.resize(kPart);
-        }
-        save(text);
-        end_ += text;
-        if (end_.size() > 2 * kPart) end_.erase(0, end_.size() - kPart);
-    }
-
-    // The output as the model gets it: readable, and if it's long, shortened and with the path of a
-    // file that has all of it.
-    std::string shown(size_t max_chars) {
-        if (end_.empty()) {
-            const std::string text = terminal_text(without_exit_code_script(start_));
-            const std::string folded = collapse_repeated_lines(text);
-            if (folded.size() <= max_chars) return folded;
-            const std::string path = save_output(text, folder_, "sh");
-            return shorten_output(folded, max_chars, path.empty() ? "" : "full output saved to " + path);
-        }
-        start_.resize(utf8_complete_length(start_));
-        end_.erase(0, utf8_broken_start(end_));
-        const std::string missing = std::to_string(size_ - start_.size() - end_.size());
-        const std::string text = clean_terminal_output(start_ + "\n... [" + missing + " bytes left out] ...\n" + end_);
-        if (file_ && std::fclose(std::exchange(file_, nullptr)) != 0) broken_ = true;
-        std::string saved;
-        if (broken_) std::remove(path_.c_str());
-        else if (!path_.empty()) saved = (saved_ < size_ ? "first GB of the output" : "full output") +
-                                         (" saved to " + native_path(path_));
-        return shorten_output(text, max_chars, saved);
-    }
-
-private:
-    static constexpr size_t kInMemory = 16 << 20, kPart = 256 << 10;
-    static constexpr uint64_t kMaxSaved = 1 << 30;
-
-    void save(std::string_view text) {
-        text = text.substr(0, kMaxSaved - saved_);
-        if (!file_ || text.empty()) return;
-        saved_ += text.size();
-        if (std::fwrite(text.data(), 1, text.size(), file_) != text.size()) broken_ = true;
-    }
-
-    std::string folder_, path_, start_, end_;
-    uint64_t size_ = 0, saved_ = 0;
-    FILE* file_ = nullptr;
-    bool broken_ = false;
-};
-
 struct PreparedShell {
     ProgramStart start;
     std::string script_path;  // temporary file with the command, to be deleted when it has run
@@ -497,13 +430,128 @@ static Result<PreparedShell> prepare_shell(const std::string& command,
     return R::Ok(std::move(shell));
 }
 
-// Adds to a text of which only the last `max_bytes` or a bit more are kept.
-static void append_capped(std::string& dst, std::string_view chunk, size_t max_bytes) {
-    dst.append(chunk);
-    if (dst.size() > 2 * max_bytes) dst.erase(0, dst.size() - utf8_suffix(dst, max_bytes).size());
-}
-
 }  // namespace
+
+// What a command prints. Up to 16 MB stay in memory. More goes to a file as it is, while only its
+// beginning and its end stay here.
+class ShellOutput {
+public:
+    explicit ShellOutput(std::string folder) : folder_(std::move(folder)) {}
+    ~ShellOutput() {
+        if (file_) std::fclose(file_);
+    }
+    ShellOutput(const ShellOutput&) = delete;
+    ShellOutput& operator=(const ShellOutput&) = delete;
+
+    void add(std::string_view text) {
+        size_ += text.size();
+        if (size_ <= kInMemory) {
+            start_ += text;
+            return;
+        }
+        if (end_.empty()) {
+            saved_ = 0;
+            path_.clear();
+            file_ = create_output_file(folder_, "sh", &path_);
+            save(start_);
+            end_ = start_.substr(start_.size() - kPart);
+            start_.resize(kPart);
+            start_.shrink_to_fit();
+        }
+        save(text);
+        end_ += text;
+        if (end_.size() > 2 * kPart) end_.erase(0, end_.size() - kPart);
+    }
+
+    // The end of the output, as the command has printed it.
+    std::string_view last(size_t max_bytes) const { return utf8_suffix(end_.empty() ? start_ : end_, max_bytes); }
+
+    // The output so far as the model gets it: readable, and if it's long, shortened and with the path of a
+    // file that has all of it.
+    std::string shown(size_t max_chars) {
+        const auto [text, saved] = readable(max_chars);
+        return shorten_output(text, max_chars, saved);
+    }
+
+    // The same, but only the end of a long output. The file is in `folder`.
+    std::string shown_end(size_t max_chars, const std::string& folder) {
+        if (!file_ && folder != folder_) {
+            folder_ = folder;
+            path_.clear();
+        }
+        const auto [text, saved] = readable(max_chars);
+        if (text.size() <= max_chars) return text;
+        std::string_view end = utf8_suffix(text, max_chars);
+        if (const size_t line = end.find('\n') + 1; line != 0 && line < end.size()) end.remove_prefix(line);
+        return "... [the end of " + std::to_string(size_) + " bytes of output" + (saved.empty() ? "" : "; " + saved) +
+               "] ...\n" + std::string(end);
+    }
+
+private:
+    static constexpr size_t kInMemory = 16 << 20, kPart = 256 << 10;
+    static constexpr uint64_t kMaxSaved = 1 << 30;
+
+    struct Readable {
+        std::string text;
+        std::string saved;  // where the file is, if the text is longer than wanted
+    };
+
+    Readable readable(size_t max_chars) {
+        if (end_.empty()) {
+            const std::string text = terminal_text(without_exit_code_script(start_));
+            std::string folded = collapse_repeated_lines(text);
+            const bool fits = folded.size() <= max_chars;
+            return {std::move(folded), fits ? "" : save_so_far(text)};
+        }
+        const std::string start = start_.substr(0, utf8_complete_length(start_));
+        const std::string end = end_.substr(utf8_broken_start(end_));
+        const std::string missing = std::to_string(size_ - start.size() - end.size());
+        Readable out{clean_terminal_output(start + "\n... [" + missing + " bytes left out] ...\n" + end), ""};
+        if (file_ && std::fflush(file_) != 0) broken_ = true;
+        if (broken_) std::remove(path_.c_str());
+        else if (!path_.empty() && access(path_.c_str(), R_OK) == 0) {
+            out.saved = (saved_ < size_ ? "first GB of the output" : "full output") + (" saved to " + native_path(path_));
+        }
+        return out;
+    }
+
+    // Saves the output so far. A running command prints more later, and that goes to the same file.
+    std::string save_so_far(const std::string& text) {
+        if (path_.empty() || saved_ != size_) {
+            FILE* f = path_.empty() ? create_output_file(folder_, "sh", &path_) : std::fopen(path_.c_str(), "wbe");
+            const bool written = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+            if (f && (std::fclose(f) != 0 || !written)) {
+                std::remove(path_.c_str());
+                path_.clear();
+            }
+            if (!f || path_.empty()) return "";
+            saved_ = size_;
+        }
+        return "full output saved to " + native_path(path_);
+    }
+
+    void save(std::string_view text) {
+        text = text.substr(0, kMaxSaved - saved_);
+        if (!file_ || text.empty()) return;
+        saved_ += text.size();
+        if (std::fwrite(text.data(), 1, text.size(), file_) != text.size()) broken_ = true;
+    }
+
+    std::string folder_, path_, start_, end_;
+    uint64_t size_ = 0, saved_ = 0;
+    FILE* file_ = nullptr;
+    bool broken_ = false;
+};
+
+// A command that runs, and what belongs to it.
+struct RunningCommand {
+    std::string command;
+    std::string script_path;  // see PreparedShell
+    int64_t started_at_ms;
+    StartedProgram program;
+    PipeReader pipe;
+    std::unique_ptr<ShellOutput> output;  // what it has printed so far
+};
 
 // --- Background tasks ---
 
@@ -524,7 +572,7 @@ struct BackgroundTask {
 
     std::mutex mu;  // for everything below
     std::condition_variable changed;
-    std::string output;
+    std::unique_ptr<ShellOutput> output;
     bool running = true;       // the shell, or whoever else can print to our pipe
     bool killed = false;
     bool detached = false;     // something it started got away, and still holds the pipe
@@ -574,7 +622,7 @@ void BackgroundTask::look_after(StartedProgram program, PipeReader pipe, const s
         pipe.read_for(by != 0 ? 10 : 50, [&](std::string_view text) {
             {
                 std::lock_guard<std::mutex> lock(mu);
-                append_capped(output, text, 262144);
+                output->add(text);
                 if (leaving) return;
             }
             if (tracker) tracker->append_output(id, text);
@@ -599,7 +647,7 @@ void BackgroundTask::look_after(StartedProgram program, PipeReader pipe, const s
         left_running = left;
         exit_code = code;
         finished_at_ms = unix_now_ms();
-        tail = utf8_suffix(output, 4096);
+        tail = output->last(4096);
         report = tracker && !leaving;
     }
     if (report) {
@@ -648,7 +696,8 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
                                                        bool use_sandbox,
                                                        const std::string& label,
                                                        bool notify_on_complete,
-                                                       const std::string& shell) {
+                                                       const std::string& shell,
+                                                       const std::string& output_folder) {
     using R = Result<std::string>;
     auto prepared = prepare_shell(command, cwd, use_sandbox, shell, "");
     if (!prepared.ok()) return R::Err(prepared.error->message);
@@ -665,24 +714,31 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
         if (!script_path.empty()) std::remove(script_path.c_str());
         return R::Err(program.error->message);
     }
+    return R::Ok(take_over({command, std::move(script_path), unix_now_ms(), std::move(*program.value), std::move(pipe),
+                            std::make_unique<ShellOutput>(output_folder)},
+                           label, notify_on_complete));
+}
 
+std::string ShellTaskManager::take_over(RunningCommand command, const std::string& label, bool notify_on_complete) {
     auto task = std::make_shared<BackgroundTask>();
     task->id = generate_id("bg");
-    task->command = command;
-    task->started_at_ms = unix_now_ms();
+    task->command = command.command;
+    task->started_at_ms = command.started_at_ms;
+    task->output = std::move(command.output);
     if (tracker_) {
-        tracker_->register_shell(task->id, command, label, notify_on_complete,
+        tracker_->register_shell(task->id, task->command, label, notify_on_complete,
                                  [weak = std::weak_ptr<BackgroundTask>(task)] {
                                      if (auto t = weak.lock()) t->stop(kTaskPatienceMs);
-                                 });
+                                 },
+                                 task->started_at_ms);
+        tracker_->append_output(task->id, task->output->last(BackgroundTracker::kMaxOutputBytes));
     }
     std::lock_guard<std::mutex> lock(mu_);
     tasks_[task->id] = task;
-    task->thread = std::thread([t = task.get(), program = std::move(*program.value), pipe = std::move(pipe),
-                                script_path, tracker = tracker_]() mutable {
-        t->look_after(std::move(program), std::move(pipe), script_path, tracker);
+    task->thread = std::thread([t = task.get(), command = std::move(command), tracker = tracker_]() mutable {
+        t->look_after(std::move(command.program), std::move(command.pipe), command.script_path, tracker);
     });
-    return R::Ok(task->id);
+    return task->id;
 }
 
 std::shared_ptr<BackgroundTask> ShellTaskManager::find(const std::string& task_id) const {
@@ -705,11 +761,12 @@ Result<std::string> ShellTaskManager::get_status(const std::string& task_id) con
     return Result<std::string>::Ok(std::move(out));
 }
 
-Result<std::string> ShellTaskManager::get_output(const std::string& task_id, size_t max_bytes) const {
+Result<std::string> ShellTaskManager::get_output(const std::string& task_id, size_t max_bytes,
+                                                 const std::string& folder) const {
     const auto t = find(task_id);
     if (!t) return Result<std::string>::Err("Unknown background task: " + task_id);
     std::lock_guard<std::mutex> lock(t->mu);
-    return Result<std::string>::Ok(without_exit_code_script(utf8_suffix(t->output, max_bytes)));
+    return Result<std::string>::Ok(t->output->shown_end(max_bytes, folder));
 }
 
 Result<std::string> ShellTaskManager::kill_task(const std::string& task_id) {
@@ -993,7 +1050,9 @@ std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) 
         lead = "Execute a non-interactive POSIX/bash shell command (" + rs.display_label + ").";
     }
     return lead +
-           " Default timeout is 120s (max 3600s); pass 'timeout' (seconds) or 'timeout_ms' (milliseconds). "
+           " A command that isn't done after 120s goes on as a background task, and you get its ID and its output so far. "
+           "Set another limit with 'timeout' (seconds) or 'timeout_ms' (milliseconds), at most 3600s. "
+           "It is stopped instead if a script runs it, or if you don't have shell_output and shell_kill. "
            "What it leaves running in the background doesn't hold up the result. "
            "Set background=true to spawn a tracked background task and return its task handle immediately (auto-notifies on completion).";
 }
@@ -1042,7 +1101,7 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         {
             "shell",
             describe_shell_tool(shell_spec, is_windows_host()),
-            R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout":{"type":"number","description":"Timeout in seconds (default 120, max 3600)"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 3600000)"},"background":{"type":"boolean","description":"Run as a tracked background task and return a task handle immediately (default false)"},"label":{"type":"string","description":"Optional short display label for the background tracker"},"notify":{"type":"boolean","description":"Emit a reactive completion notification when a background shell finishes (default true)"}},"required":["command"]})JSON",
+            R"JSON({"type":"object","properties":{"command":{"type":"string","description":"Command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout":{"type":"number","description":"Time limit in seconds (default 120, max 3600)"},"timeout_ms":{"type":"integer","description":"Time limit in milliseconds (default 120000, max 3600000)"},"background":{"type":"boolean","description":"Run as a tracked background task and return a task handle immediately (default false)"},"label":{"type":"string","description":"Optional short display label for the background tracker"},"notify":{"type":"boolean","description":"Emit a reactive completion notification when a background shell finishes (default true)"}},"required":["command"]})JSON",
         },
         {
             "shell_status",
@@ -1051,7 +1110,7 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         },
         {
             "shell_output",
-            "Read recent stdout/stderr output from a background shell task.",
+            "Read what a background shell task has printed so far. Of long output you get the end, and the path of a file with all of it.",
             R"JSON({"type":"object","properties":{"task_id":{"type":"string","description":"Background task ID"},"max_bytes":{"type":"integer","description":"Maximum tail bytes (default 16384)"}},"required":["task_id"]})JSON",
         },
         {
@@ -1818,15 +1877,39 @@ static ToolExecutionResult run_web_fetch_tool(const ToolRuntime& rt, yyjson_val*
     return {hdr + body, is_err, "", "allow"};
 }
 
-static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* args) {
+// How much of its output a command shows the model.
+constexpr size_t kShownOutputBytes = 14336;
+
+static std::string seconds_text(int64_t ms) {
+    const std::string tenths = ms % 1000 >= 100 ? "." + std::to_string(ms % 1000 / 100) : "";
+    return std::to_string(ms / 1000) + tenths + " s";
+}
+
+// What the model can do with a background task, and what else it has to know about it.
+static std::string about_task(const ToolRuntime& rt) {
+    std::string out;
+    const auto add = [&](const char* tool, const char* what) {
+        if (rt.has_tool && !rt.has_tool(tool)) return false;
+        out.append(out.empty() ? "\n" : ", ").append(tool).append(what);
+        return true;
+    };
+    if (!add("bg_wait", " waits until it has ended")) add("shell_status", " tells whether it has ended");
+    add("shell_output", " shows its output");
+    add("shell_kill", " stops it");
+    if (!out.empty()) out += ".";
+    const std::string& note = rt.shell_tasks->note();
+    return note.empty() ? out : out + "\n" + note;
+}
+
+static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* args, bool for_script) {
     std::string command = json_get_str_alias(args, {"command", "cmd", "script"});
     if (command.empty()) {
         return {format_missing_args_error(
                     "shell", args,
                     {{"command", "required shell command"},
                      {"cwd", "optional working directory"},
-                     {"timeout", "timeout in seconds (default 120, max 3600)"},
-                     {"timeout_ms", "timeout in milliseconds (default 120000, max 3600000)"},
+                     {"timeout", "time limit in seconds (default 120, max 3600)"},
+                     {"timeout_ms", "time limit in milliseconds (default 120000, max 3600000)"},
                      {"background", "bool, run as background task"}},
                     {"command"}),
                 true, "", "allow"};
@@ -1850,31 +1933,52 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     if (timeout_ms < 500) timeout_ms = 500;
     if (timeout_ms > 3600000) timeout_ms = 3600000;
 
-    bool background = json_get_bool(args, "background", false);
-    bool use_sandbox = rt.permissions && rt.permissions->sandbox_enabled();
+    const bool background = json_get_bool(args, "background", false);
+    const bool use_sandbox = rt.permissions && rt.permissions->sandbox_enabled();
+    const std::string label = json_get_str(args, "label");
+    const bool notify = json_get_bool(args, "notify", true);
+    const auto has_tool = [&](const char* tool) { return !rt.has_tool || rt.has_tool(tool); };
 
     if (background) {
         if (!rt.shell_tasks) {
             return {"Error: background shell task manager unavailable", true, "", "allow"};
         }
-        std::string label = json_get_str(args, "label");
-        bool notify = json_get_bool(args, "notify", true);
-        auto id = rt.shell_tasks->start_background(command, cwd, use_sandbox, label, notify, rt.shell);
+        auto id = rt.shell_tasks->start_background(command, cwd, use_sandbox, label, notify, rt.shell, rt.spill_dir);
         if (!id.ok()) return {"Error: " + id.error->message, true, "", "allow"};
-        return {"Started background shell task: " + *id.value, false, "", "allow"};
+        // Usually it knows all that, and is told when the task has ended.
+        const bool usual = rt.shell_tasks->note().empty() && has_tool("bg_wait");
+        return {"Started background shell task: " + *id.value + (usual ? "" : about_task(rt)), false, "", "allow"};
     }
 
     auto prepared = prepare_shell(command, cwd, use_sandbox, rt.shell, rt.spill_dir);
     if (!prepared.ok()) return {"Error: " + prepared.error->message, true, "", "allow"};
-    ShellOutput output(rt.spill_dir);
+    const std::string script_path = prepared.value->script_path;
+    auto output = std::make_unique<ShellOutput>(rt.spill_dir);
     const int64_t started = unix_now_ms();
+    std::string task_id, shown;
+    std::function<void(StartedProgram, PipeReader)> go_on;
+    // A script would leave tasks behind that nobody looks after. Its commands are stopped, and so are those
+    // of a model that couldn't do anything with a task.
+    if (rt.shell_tasks && !for_script && has_tool("shell_output") && has_tool("shell_kill")) {
+        go_on = [&](StartedProgram program, PipeReader pipe) {
+            shown = output->shown(kShownOutputBytes);
+            task_id = rt.shell_tasks->take_over(
+                {command, script_path, started, std::move(program), std::move(pipe), std::move(output)}, label, notify);
+        };
+    }
     auto end = run_program(std::move(prepared.value->start), timeout_ms,
-                           [&](std::string_view text) { output.add(text); }, rt.should_cancel);
+                           [&](std::string_view text) { output->add(text); }, rt.should_cancel, go_on);
+    if (!task_id.empty()) {
+        return {"Still running after " + seconds_text(timeout_ms) + ". The command goes on in the background as task " +
+                    task_id + "." + about_task(rt) +
+                    (shown.empty() ? "\nIt has printed nothing so far." : "\nIts output so far:\n" + shown),
+                false, "", "allow"};
+    }
     const std::string elapsed = format_elapsed_suffix(unix_now_ms() - started);
-    if (!prepared.value->script_path.empty()) std::remove(prepared.value->script_path.c_str());
+    if (!script_path.empty()) std::remove(script_path.c_str());
     if (!end.ok()) return {"Error: " + end.error->message, true, "", "allow"};
     if (end.value->cancelled) return {"Error: command cancelled by user" + elapsed, true, "", "allow"};
-    const std::string shown = output.shown(14336);
+    shown = output->shown(kShownOutputBytes);
     if (end.value->timed_out) {
         return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms" + elapsed +
                     "\nIf the command needs longer, re-run with a larger timeout (seconds) or timeout_ms, or set background=true.\n" +
@@ -1962,7 +2066,7 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
     else if (tool_name == "grep") res = run_grep_tool(rt, args);
     else if (tool_name == "web_fetch") res = run_web_fetch_tool(rt, args);
     else if (tool_name == "shell") {
-        res = run_shell_tool(rt, args);
+        res = run_shell_tool(rt, args, /*for_script=*/!parent_call_id.empty());
         res.only_read = is_readonly_shell_command(
             json_get_str_alias(args, {"command", "cmd", "script"}),
             shell_context_for(rt.workspace_dir, rt.shell, json_get_str(args, "cwd")));
@@ -1975,8 +2079,8 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
                      : ToolExecutionResult{"Error: " + s.error->message, true, "", decision_label};
     } else if (tool_name == "shell_output") {
         std::string id = json_get_str(args, "task_id");
-        size_t mb = static_cast<size_t>(json_get_i64(args, "max_bytes", 16384));
-        auto s = rt.shell_tasks ? rt.shell_tasks->get_output(id, mb)
+        const int64_t max_bytes = std::clamp<int64_t>(json_get_i64(args, "max_bytes", 16384), 0, kMaxToolResultBytes - 1024);
+        auto s = rt.shell_tasks ? rt.shell_tasks->get_output(id, static_cast<size_t>(max_bytes), rt.spill_dir)
                                 : Result<std::string>::Err("Task manager unavailable");
         res = s.ok() ? ToolExecutionResult{*s.value, false, "", decision_label}
                      : ToolExecutionResult{"Error: " + s.error->message, true, "", decision_label};
@@ -2145,13 +2249,15 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
             if (!wr.items.empty()) {
                 out += "\nItems:\n" + BackgroundTracker::format_item_list(wr.items, false);
                 for (const auto& s : wr.items) {
-                    if (bg_state_is_terminal(s.state) && !s.result_summary.empty()) {
-                        std::string sn = s.result_summary.size() > 1200
-                                             ? std::string(utf8_prefix(s.result_summary, 1200)) +
-                                                   "\n...(use bg_inspect)"
-                                             : s.result_summary;
-                        out += "\n[" + s.id + " summary]\n" + sn + "\n";
+                    if (!bg_state_is_terminal(s.state) || s.result_summary.empty()) continue;
+                    std::string sn = s.result_summary;
+                    if (sn.size() > 1200) {
+                        // How a command ends says more than how it began.
+                        sn = s.kind == BgItemKind::Shell
+                                 ? "(shell_output has all of it) ...\n" + std::string(utf8_suffix(sn, 1200))
+                                 : std::string(utf8_prefix(sn, 1200)) + "\n...(use bg_inspect)";
                     }
+                    out += "\n[" + s.id + " summary]\n" + sn + "\n";
                 }
             }
             res = {std::move(out), wr.cancelled, "", decision_label};

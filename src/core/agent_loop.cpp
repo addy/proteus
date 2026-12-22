@@ -3323,6 +3323,11 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.enable_feedback = cfg_.enable_feedback;
     rt.dry_run_overlay = dry_run_.load() ? dry_run_overlay_.get() : nullptr;
     rt.should_cancel = should_cancel;
+    rt.has_tool = [this](std::string_view name) {
+        const auto &off = cfg_.disabled_tools, &on = cfg_.allowed_tools;
+        return std::find(off.begin(), off.end(), name) == off.end() &&
+               (on.empty() || std::find(on.begin(), on.end(), name) != on.end());
+    };
     ToolExecutionResult res = execute_builtin_tool(rt, tool_name, effective_args, parent_call_id);
 
     // Prevent untrusted file/command outputs from spoofing session harness tags
