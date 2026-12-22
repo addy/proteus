@@ -4,7 +4,8 @@
 
 - `make`
 - `curl`, `tar`, `unzip`
-- `python3` (used by `scripts/link_compact.py`, `scripts/pack_zip.py`, `scripts/gen_compile_commands.py`, and `scripts/bench.py`)
+- `python3` (used by `scripts/link_compact.py`, `scripts/pack_zip.py`, `scripts/gen_compile_commands.py`, `scripts/bench.py`, and `tests/run_tests.py`)
+- Optional: `ccache`, for the [compiler cache](#compiler-cache)
 
 Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG`, `libgrapheme`, `yyjson`, `miniz`, and Mozilla's `cacert.pem` — is downloaded by `make fetch` in fixed versions.
 
@@ -25,6 +26,15 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 | `make clean` | — | Remove `build/` (keeps `third_party/`) |
 
 The Makefile also includes `local.mk` if you have one. It is the place for targets of your own, and git ignores it.
+
+## Compiler Cache
+
+If `ccache` is installed, `make dev` and `make test` use it without any setup. A file that was already compiled with the same content and flags comes from the cache, also in another worktree, after `make clean`, or after switching branches. In a new worktree, an unchanged tree then builds in seconds.
+
+- `make CCACHE= test` builds without the cache.
+- `ccache -s` shows how much came from the cache.
+- With the cache, debug information has paths relative to the repository, so start a debugger there.
+- Release builds don't use it, because `cosmocc` writes a second object file for `aarch64`, which `ccache` doesn't know about.
 
 ## Release Optimization Pipeline
 
@@ -50,11 +60,14 @@ Run the test suite on a native POSIX filesystem whenever possible:
 make test                                         # build and run all tests
 make test TESTS="sqlite_store ts_type_stripper"   # run only these tests
 ./build/proteus-tests.com --list                  # print the names of all tests
+python3 tests/run_tests.py build/proteus-tests.com -j4   # run a program that is already built
 ```
+
+`make test` starts `tests/run_tests.py`, which gives every test a process and a temporary folder of its own and runs as many at once as there are processor cores (at least 2, at most 16). A test therefore can't rely on what an earlier one has left behind, and it has to pass while others keep the machine busy. The folder of a failed test is kept, and its path is in the list at the end. A test that isn't done after 5 minutes is stopped. Without the script, `./build/proteus-tests.com` runs the tests one after another in one process.
 
 Every test ends as `PASS`, `SKIP` or `FAIL`. On Windows, some tests leave out the parts that need a POSIX shell, symbolic links or the like. They are reported as `SKIP` with the reason, and their other checks still run. The test program exits with 0 if no test failed, 1 if one did, and 2 if there is no test with a given name.
 
-To add a test, write `TEST(name) { ... }` in the file in `tests/` that fits its topic, or in a new one. It needs no entry anywhere else. `tests/support.hpp` has the checks and helpers, and `tests/mock_model.hpp` has a model server that answers from a script. `make test` also runs `tests/test_tooling.py`, which tests the scripts.
+To add a test, write `TEST(name) { ... }` in the file in `tests/` that fits its topic, or in a new one. It needs no entry anywhere else. `tests/support.hpp` has the checks and helpers, and `tests/mock_model.hpp` has a model server that answers from a script. `make test` also runs `tests/test_tooling.py`, which tests the scripts, at the same time.
 
 The 76-test suite in `tests/` covers `/zip/` VFS & overlay precedence, SSE/provider adapters (incl. Bedrock SigV4, Copilot `/models` limits & `X-Initiator`, and multimodal image attachments), caching/retries/reasoning replay, SQLite store, permission engine (incl. concurrent approval serialization) & read-only shell analyzer, project trust (which files count, saved answers, the question), MCP logins & GitHub tokens that stay with their server, built-in tools & parallel read/subagent worktrees, configurable shell resolution & Windows Cosmopolitan process/gash handling, stdio & Streamable HTTP MCP with OAuth 2.1 DCR/PKCE & SSE keep-alive pooling, MCP server mode (`serve-mcp`), Code Mode (compact/deduplicated `tool_search`, concurrent `Promise.all` `code_exec`, `session.query()` virtual SQL, persistent `session.promoteTool()` micro-tools, `.proteus/verify.ts` verification pipelines, TS stripper), deterministic policy replay & `--dry-run` overlay, dual hooks (incl. direct-exec, `/zip/` hook materialization, `has_tool_hooks()` fast-path & native `zero-ape` inspect/verify/patch), `pack`/Apparatus policy-lock roundtrip, feedback/diff-only read ledger/cache-aware folding/edit diagnostics, background tracker/reactive watcher loops/async subagents, live step tracker, image pasting, headless TUI frame rendering, and everything that once lost work: watched PIDs, resent requests, exit codes, text that isn't UTF-8, interrupted tools, and cut-off replies.
 
