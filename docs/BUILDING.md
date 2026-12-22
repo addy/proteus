@@ -82,6 +82,8 @@ python3 tests/smoke.py build/proteus.com                # all checks
 python3 tests/smoke.py build/proteus.com glob_braces    # only this one
 ```
 
+Checks of the terminal interface use `tests/terminal.py`. It runs a program in a real terminal, a pty or a Windows pseudoconsole, presses keys and tells what is on the screen. When such a check fails, its message shows the screen.
+
 Checks that are known to fail are listed in `EXPECTED_FAILURES`, each with the branch that will fix it. When one of them passes, the run fails until its entry is removed.
 
 ### Continuous Integration

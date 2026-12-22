@@ -21,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import smoke  # noqa: E402
+from terminal import Screen, Terminal  # noqa: E402
 
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import check_docs  # noqa: E402
@@ -108,6 +109,102 @@ class SmokeResults(unittest.TestCase):
     def test_list_names_existing_checks(self):
         names = {function.__name__ for function in smoke.CHECKS}
         self.assertLessEqual(set(smoke.EXPECTED_FAILURES), names)
+
+
+class ScreenOfATerminal(unittest.TestCase):
+    """What tests/terminal.py makes of the output of a program."""
+
+    def show(self, *parts: str, columns: int = 10, rows: int = 4) -> list:
+        screen = Screen(columns, rows)
+        for part in parts:
+            screen.write(part)
+        self.assertEqual(screen.unknown, set())
+        return screen.text().split("\n")
+
+    def test_text_and_colors(self):
+        self.assertEqual(self.show("one\r\n\x1b[1;38;2;9;9;9mtwo\x1b[0m!"), ["one", "two!", "", ""])
+
+    def test_long_lines_wrap(self):
+        self.assertEqual(self.show("0123456789ab"), ["0123456789", "ab", "", ""])
+        self.assertEqual(self.show("0123456789\r\nab"), ["0123456789", "ab", "", ""])
+
+    def test_wide_and_combined_characters(self):
+        self.assertEqual(self.show("🍒\x1b[3Gx, e\u0301\x1b[7G!"), ["🍒x, e\u0301!", "", "", ""])
+        # Changing one half of a wide character removes the other half, too.
+        self.assertEqual(self.show("-🍒-\x1b[2Ga", "\r\n-🍒-\x1b[3Ga", "\r\n-🍒-\x1b[3G\x1b[X"), ["-a -", "- a-", "-  -", ""])
+        self.assertEqual(self.show("-🍒-\x1b[3G\x1b[P", "\r\n-🍒-\x1b[3G\x1b[@", "\r\n-🍒-\x1b[3G\x1b[K"), ["- -", "-   -", "-", ""])
+
+    def test_moves_and_erasing(self):
+        self.assertEqual(self.show("abcdef\x1b[3G\x1b[K\x1b[3;2Hx\x1b[Ay\x1b[2Dz\x1b[1;1H\x1b[X"), [" b", " zy", " x", ""])
+        self.assertEqual(self.show("abcdef\x1b[2G\x1b[2P\x1b[@"), ["a def", "", "", ""])
+        self.assertEqual(self.show("a\r\nb\r\nc\x1b[2;1H\x1b[J"), ["a", "", "", ""])
+
+    def test_scrolling(self):
+        self.assertEqual(self.show("a\r\nb\r\nc\r\nd\r\ne"), ["b", "c", "d", "e"])
+        lines = "a\r\nb\r\nc\r\nd\x1b[2;3r"  # only the second and the third line scroll
+        self.assertEqual(self.show(lines, "\x1b[3;1H\nx"), ["a", "c", "x", "d"])
+        self.assertEqual(self.show(lines, "\x1b[2;1H\x1bMx"), ["a", "x", "b", "d"])
+        self.assertEqual(self.show(lines, "\x1b[2;1H\x1b[M"), ["a", "c", "", "d"])
+
+    def test_alternate_screen(self):
+        self.assertEqual(self.show("shell\x1b[?1049h\x1b[Hprogram"), ["program", "", "", ""])
+        self.assertEqual(self.show("shell\x1b[?1049h\x1b[Hprogram\r\n\x1b[?1049l>"), ["shell>", "", "", ""])
+
+    def test_messages_and_questions_show_nothing(self):
+        self.assertEqual(self.show("a\x1b]0;title\x07b\x1b_Gi=31;AAAA\x1b\\c\x1b[c\x1b[?25ld\x1b(Be"), ["abcde", "", "", ""])
+
+    def test_sequences_that_arrive_in_pieces(self):
+        self.assertEqual(self.show("ab\x1b", "[", "1;", "1Hc\x1b]0;ti", "tle\x1b", "\\d"), ["cd", "", "", ""])
+
+    def test_what_no_terminal_knows_is_left_out(self):
+        screen = Screen(10, 2)
+        for part in ("a\x1b", "\x1b[1mb", "\x1b\r\nc"):
+            screen.write(part)
+        self.assertEqual(screen.text(), "ab\nc")
+        self.assertEqual(len(screen.unknown), 2)
+
+
+class ProgramsInATerminal(ScratchTest):
+    """tests/terminal.py with a small program."""
+
+    PROGRAM = """if True:
+        import os, sys
+        size = os.get_terminal_size()
+        print(f"{size.columns} x {size.lines}, {sys.stdin.isatty()}, {os.environ['FRUIT']}")
+        name = input("Name? ")
+        print(f"Hello {name}")
+        while name != "stop":
+            name = input()
+        print("\\n".join(f"line {n}" for n in range(2000)))
+        sys.exit(3)
+    """
+
+    def run_program(self) -> Terminal:
+        env = {**os.environ, "FRUIT": "plum", "PYTHONIOENCODING": "utf-8"}
+        return Terminal([sys.executable, "-c", self.PROGRAM], self.dir, env, columns=50, rows=10, timeout=30)
+
+    def test_keys_screen_and_exit_code(self):
+        with self.run_program() as terminal:
+            terminal.wait_for("50 x 10, True, plum")
+            terminal.wait_for("Name?")
+            terminal.press("Zoë\r")
+            terminal.wait_for("Hello Zoë")
+            terminal.press("stop\r")
+            self.assertEqual(terminal.wait_for_exit(), 3)
+            self.assertIn("line 1999", terminal.text())  # the last output has arrived, too
+
+    def test_a_program_that_still_runs_is_ended(self):
+        with self.run_program() as terminal:
+            terminal.wait_for("Name?")
+        self.assertIsNotNone(terminal.program.exit_code())
+
+    def test_waiting_in_vain_shows_the_screen(self):
+        with self.run_program() as terminal:
+            terminal.wait_for("Name?")
+            terminal.timeout = 0.2
+            with self.assertRaises(AssertionError) as raised:
+                terminal.wait_for("a cherry")
+        self.assertIn("waited 0.2 s for 'a cherry'. The screen:\n50 x 10, True, plum\nName?", str(raised.exception))
 
 
 class RunTests(ScratchTest):
