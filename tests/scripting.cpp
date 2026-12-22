@@ -977,6 +977,17 @@ TEST(replay_finds_the_rules_for_a_verification_script) {
     perms.load_defaults(home.ws);
     const proteus::CassetteEntry built_in{"1", "", "verify_pipeline", R"({"script":"/zip/verify.js","attempt":1,"max_attempts":3})", "allow", false, ""};
     EXPECT_EQ(describe(proteus::replay_entries_policies({built_in}, "test", home.ws, &perms, nullptr)), std::string("allow -> allow"));
+
+    // A script that can't be read is refused without a decision, so that none can change.
+    config.verify_script_path = "missing.js";
+    EXPECT_EQ(replay(record({allow}), {allow}), std::string("deny -> deny"));
+}
+
+// A mistyped ID must not look like a session in which nothing has changed.
+TEST(replay_of_an_unknown_session_is_an_error) {
+    const Home home("http://127.0.0.1:9");
+    const Ran ran = run(home, {"--replay", "ses_typo", "--fail-on-drift"});
+    CHECK_CASE(ran.code == 1 && ran.out.empty() && has(ran.err, "ses_typo"), std::to_string(ran.code) + " " + ran.out + ran.err);
 }
 
 TEST(the_model_learns_that_the_user_said_no) {
