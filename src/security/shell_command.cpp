@@ -618,6 +618,21 @@ static bool is_absolute(std::string_view p) {
     return !p.empty() && (is_slash(p[0]) || (p.size() >= 2 && is_alpha(p[0]) && p[1] == ':'));
 }
 
+// Whether this is a link to a secret file, or goes through one, under a name that doesn't show it. Without
+// a workspace the command is only being displayed, on every frame, so nothing is looked up then.
+static bool leads_to_secret(std::string_view text, const Check& c) {
+    if (c.ctx.workspace_dir.empty() || text.empty()) return false;
+    std::string path(text);
+    if (!is_absolute(text)) {
+        const std::string& base = c.moved ? c.cwd : c.ctx.workspace_dir;
+        if (base.empty()) return false;
+        path = join_path(base, text);
+    }
+    const std::string real = real_path(path).path;
+    return !same_path(real, plain_path(path)) &&
+           names_secret(path_below(real_path(c.ctx.workspace_dir).path, real), c.ctx.windows);
+}
+
 // A file or folder that may be read without asking.
 static bool path_ok(std::string_view text, bool glob, const Check& c) {
     if (names_network_path(text, c) || names_secret(text, c.ctx.windows)) return false;
@@ -627,7 +642,7 @@ static bool path_ok(std::string_view text, bool glob, const Check& c) {
         names_secret(below_workspace(join_path(c.cwd, text), c), c.ctx.windows)) {
         return false;
     }
-    return true;
+    return !leads_to_secret(text, c);
 }
 
 static bool path_ok(const ShellWord& w, const Check& c) { return path_ok(w.text, w.glob, c); }
@@ -1286,6 +1301,15 @@ static bool ro_jq(const Words& w, Check& c) {
     return true;
 }
 
+// On these systems `ps -e` prints each process's environment. Everywhere else it means all processes.
+static bool ps_e_shows_variables() {
+#ifdef __COSMOPOLITAN__
+    return IsFreebsd() || IsNetbsd() || IsOpenbsd();
+#else
+    return false;
+#endif
+}
+
 // Lists processes. The forms that also print each process's environment are left out.
 static bool ro_ps(const Words& w, Check&) {
     static const char* kColumns =
@@ -1332,6 +1356,7 @@ static bool ro_ps(const Words& w, Check&) {
                 break;
             }
             if (!in(dash ? "AadefFjlLMTwHmcxyrvSN" : "axuwfjlmrSvXhHTL", t[k])) return false;
+            if (dash && t[k] == 'e' && ps_e_shows_variables()) return false;
         }
     }
     return true;

@@ -27,6 +27,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -516,6 +517,32 @@ TEST(approvals_file_tools) {
     EXPECT_TRUE(!deny_read("certs/../src/a.cpp"));
     EXPECT_TRUE(deny_read("notes.txt"));
 
+    // Reading in the shell follows links too, because the name of a link doesn't show what is behind it.
+    if (links) {
+        EXPECT_TRUE(make_symlink("home/.aws", ws + "/settings") && make_symlink("src/a.cpp", ws + "/plain-code"));
+        const std::tuple<const char*, const char*, const char*, bool> kReads[] = {
+            {"bash", "cat src/a.cpp", "", true},
+            {"bash", "cat plain-code", "", true},
+            {"bash", "cat link/plain.txt", "", true},
+            {"bash", "cat plain-name", "", false},
+            {"bash", "grep -n KEY ./plain-name", "", false},
+            {"bash", "cat settings/credentials", "", false},
+            {"bash", "ls settings/*", "", false},
+            {"bash", "cd src && cat ../plain-name", "", false},
+            {"bash", "cat ../plain-name", "/src", false},
+            {"bash", "wc -l <plain-name", "", false},
+            {"pwsh", "Get-Content plain-name", "", false},
+            {"pwsh", "Get-Content plain-code", "", true},
+        };
+        for (const auto& [shell, cmd, cwd, readonly] : kReads) {
+            proteus::ShellContext c = shell_in(shell, proteus::shell_host_is_windows());
+            c.workspace_dir = ws;
+            if (*cwd) c.cwd = ws + cwd;
+            CHECK_CASE(proteus::is_readonly_shell_command(cmd, c) == readonly,
+                       std::string(cmd) + (readonly ? " should run without a question" : " should ask"));
+        }
+    }
+
     // Searching a folder passes over secret files and says so, whatever the mode.
     proteus::PermissionEngine yolo;
     yolo.load_defaults(ws);
@@ -751,6 +778,12 @@ TEST(approvals_saved_rules) {
         EXPECT_TRUE(!perms.check(file("write", "../other/b.txt")).allowed);
         EXPECT_TRUE(!perms.check(file("write", ".env")).allowed);
         EXPECT_TRUE(!perms.check(file("edit", "a.txt")).allowed);
+        // git runs programs that its own files name.
+        EXPECT_TRUE(!perms.check(file("write", ".git/config")).allowed);
+        EXPECT_TRUE(!perms.check(file("write", "vendor/lib/.git")).allowed);
+        EXPECT_TRUE(perms.check(file("write", ".gitignore")).allowed);
+        EXPECT_TRUE(ask_once(file("write", ".git/info/exclude"), ("write " + ws + "/.git/info/exclude").c_str()));
+        EXPECT_TRUE(!perms.check(file("write", ".git/config")).allowed);
         EXPECT_TRUE(ask_once(file("read", ".env"), ("read " + ws + "/.env").c_str()));
         EXPECT_TRUE(!perms.check(file("read", ".env.local")).allowed);
         EXPECT_TRUE(ask_once(file("grep", "../other"), ("search in " + top + "/other").c_str()));
@@ -938,6 +971,9 @@ TEST(approvals_policy_patterns) {
         {"powershell", "cd x; git push", deny},
         {"powershell", "if ($x) { git push }", deny},
         {"powershell", "& git push", deny},
+        {"powershell", ". git push", deny},
+        {"nu", "^git push", deny},
+        {"cmd", "@git push", deny},
         {"powershell", "git.exe push", deny},
         {"powershell", "echo 'a\xE2\x80\x99; git push; echo \xE2\x80\x98" "b'", deny},
         {"powershell", "echo @'\nit's\n'@; git push", deny},
@@ -1496,11 +1532,22 @@ TEST(approvals_delete_guard) {
         {"bash", true, "find . -mindepth 1 -delete"},
         {"bash", true, "find ~ -type f -exec rm -f {} +"},
         {"bash", true, "find . -type f,l -delete"},
+        {"bash", true, "find \"$PT_NONE/\" ! -name .gitkeep -delete"},
+        {"bash", true, "find / -not -name keep -delete"},
+        {"bash", true, "find ~ -mindepth 1 ! -name keep -exec rm -rf {} +"},
+        {"bash", true, "find ~ ! \\( -name a -o -name b \\) -delete"},
+        {"bash", true, "find ~ \\( -name a -o ! -name b \\) -delete"},
+        {"bash", true, "find ~ -name keep -prune -o -delete"},
+        {"bash", true, "find ~ -name keep , -delete"},
+        {"bash", true, "find .. ! -name ws -delete"},
+        {"bash", true, "find . -name '*' -delete"},
+        {"bash", true, "find . -path './*' -type f -delete"},
         {"bash", true, "rm -rf /mnt/c"},
         {"zsh", true, "rm -rf ~"},
         {"fish", true, "rm -rf $HOME"},
         {"nu", true, "rm --recursive ~"},
         {"nu", true, "rm -rf $env.HOME"},
+        {"nu", true, "^rm -rf ~"},
         {"pwsh", true, "rm -rf ~"},
         {"custom", true, "rm -rf /"},
 
@@ -1517,6 +1564,12 @@ TEST(approvals_delete_guard) {
         {"bash", false, "find . -name '*.pyc' -delete"},
         {"bash", false, "find . -xtype l -delete"},
         {"bash", false, "find . -type l,s -delete"},
+        {"bash", false, "find . ! -name .gitkeep -delete"},
+        {"bash", false, "find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +"},
+        {"bash", false, "find ~ \\( -name '*.pyc' -o -name '*.pyo' \\) -delete"},
+        {"bash", false, "find ~ -name '*.tmp' ! -name keep.tmp -delete"},
+        {"bash", false, "find ~ -name node_modules -prune -o -name '*.log' -delete"},
+        {"bash", false, "find . -type f -exec grep -q generated {} \\; -delete"},
         {"bash", false, "find build -delete"},
         {"bash", false, "echo 'rm -rf /'"},
         {"bash", false, "git commit -m 'never rm -rf /'"},
@@ -1545,6 +1598,14 @@ TEST(approvals_delete_guard) {
         {"powershell", true, "remove-item c:\\USERS\\me\\code\\ws -recurse"},
         {"powershell", true, "Get-ChildItem C:\\ -Recurse | Remove-Item -Force"},
         {"powershell", true, "gci | ri -Recurse -Force"},
+        {"powershell", true, "Remove-Item C:\\* -Recurse -Exclude keep"},
+        {"powershell", true, "Remove-Item ~\\* -Recurse -Exclude a, b"},
+        {"powershell", true, "Get-ChildItem ~ -Exclude a, b | Remove-Item -Recurse"},
+        {"powershell", true, "Get-ChildItem ~ | Remove-Item -Recurse -Exclude a, b"},
+        {"powershell", true, "Remove-Item * -Recurse -Include *"},
+        {"powershell", true, "Get-ChildItem -Filter *.* | Remove-Item -Recurse"},
+        {"powershell", true, "Get-ChildItem C:\\ -Recurse -File | Remove-Item -Force"},
+        {"powershell", true, ". Remove-Item ~ -Recurse"},
         {"powershell", true, "cd C:\\; rm * -r"},
         {"powershell", true, "if ($true) { Remove-Item -Recurse ~ }"},
         {"powershell", true, "cmd /c rd /s /q C:\\"},
@@ -1554,6 +1615,7 @@ TEST(approvals_delete_guard) {
         {"cmd", true, "rd/s/q D:\\"},
         {"cmd", true, "del /s /q C:\\*.*"},
         {"cmd", true, "cd /d C:\\ & rd /s /q ."},
+        {"cmd", true, "@rd /s /q C:\\"},
         {"gash", true, "rm -rf C:/"},
         {"gash", true, "rm -rf \"C:\\Users\\me\""},
         {"gash", true, "rm -rf /c"},
@@ -1566,6 +1628,9 @@ TEST(approvals_delete_guard) {
         {"powershell", false, "Remove-Item * -Recurse -Include *.tmp"},
         {"powershell", false, "Get-ChildItem -Recurse -Filter *.log | Remove-Item"},
         {"powershell", false, "Get-ChildItem -Exclude keep | Remove-Item -Recurse"},
+        {"powershell", false, "Remove-Item * -Recurse -Exclude .git, .env"},
+        {"powershell", false, "Remove-Item * -Recurse -Include *.tmp, *.log"},
+        {"powershell", false, "Get-ChildItem C:\\ -File | Remove-Item"},
         {"powershell", false, "Remove-Item C:\\Users\\me\\code\\other -Recurse"},
         {"powershell", false, "Remove-Item -Recurse $env:TEMP\\x"},
         {"cmd", false, "rd /s /q build"},

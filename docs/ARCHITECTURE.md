@@ -193,7 +193,7 @@ Medians for `proteus.com` v0.7.1. A range means that two series of runs differed
 
 ### Measured Fat-Binary Footprint
 
-`build/proteus.com` v0.7.1: **5.71 MiB / 5.99 MB**. `make release-host` builds a file for one architecture: 3.1 MB for `x86_64`, 2.7 MB for `aarch64`.
+`build/proteus.com` v0.7.1: **5.73 MiB / 6.01 MB**. `make release-host` builds a file for one architecture: 3.1 MB for `x86_64`, 2.7 MB for `aarch64`.
 
 What is in the fat file, measured by symbol size. The parts add up to slightly more than the file:
 
@@ -208,7 +208,7 @@ What is in the fat file, measured by symbol size. The parts add up to slightly m
 | `libcxx` | C++ standard library | ~0.18 MB |
 | `/zip/` runtime assets *(level-9 deflate, stripped `cacert.pem`)* | Mozilla CA bundle (~98 KB), PNG marks, skills, prompts, zoneinfo | ~0.15 MB |
 | `miniz` *(trimmed inflate/deflate/ZIP reader)* | APE `pack` + HTTP gzip | ~0.05 MB |
-| **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **5.71 MiB / 5.99 MB** |
+| **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **5.73 MiB / 6.01 MB** |
 
 ---
 
