@@ -74,6 +74,9 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
                                   int64_t* next_prune_at_tokens = nullptr,
                                   int64_t step_tokens = 60000);
 
+// Puts back everything that fold_aged_tool_results() has shortened.
+void unfold_tool_results(std::vector<Message>& messages);
+
 // Finds the closest whitespace-insensitive match window for a failed `edit` target.
 // Returns a formatted line-numbered hint (tabs shown as '→') or "" if nothing close exists.
 std::string find_closest_match_hint(std::string_view file_content,

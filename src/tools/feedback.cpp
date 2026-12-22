@@ -929,16 +929,18 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     std::set<std::string> seen_folded_reads;
     for (auto& c : cands) {
         if (c.is_tool_call_arg) {
-            messages[c.msg_idx].tool_calls[c.item_idx].args_json = std::move(c.replacement);
+            ToolCall& tc = messages[c.msg_idx].tool_calls[c.item_idx];
+            if (tc.unfolded_args.empty()) tc.unfolded_args = std::move(tc.args_json);
+            tc.args_json = std::move(c.replacement);
             continue;
         }
         if (!c.read_path.empty() && seen_folded_reads.insert(c.read_path).second) {
             res.folded_read_paths.push_back(c.read_path);
         }
-        auto& content = messages[c.msg_idx].tool_results[c.item_idx].content;
+        ToolResultMessage& tr = messages[c.msg_idx].tool_results[c.item_idx];
         // Skip redundant spill for `read` when we already know the source file path on disk.
         if (!spill_dir.empty() && c.read_path.empty()) {
-            std::string saved_path = save_output(content, spill_dir, "pruned");
+            std::string saved_path = save_output(tr.content, spill_dir, "pruned");
             if (!saved_path.empty()) {
                 std::string old_hdr = c.header_base + (c.is_read_fallback ? "; " : "]");
                 std::string new_hdr = c.header_base + "; full output saved to " + saved_path +
@@ -948,7 +950,8 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
                 }
             }
         }
-        content = std::move(c.replacement);
+        if (tr.unfolded.empty()) tr.unfolded = std::move(tr.content);
+        tr.content = std::move(c.replacement);
     }
     if (next_prune_at_tokens != nullptr) {
         int64_t post_est = estimate_messages_tokens(messages);
@@ -958,6 +961,17 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     res.folded_count = cands.size();
     res.tokens_saved = total_saved;
     return res;
+}
+
+void unfold_tool_results(std::vector<Message>& messages) {
+    for (auto& m : messages) {
+        for (auto& tc : m.tool_calls) {
+            if (!tc.unfolded_args.empty()) tc.args_json = std::exchange(tc.unfolded_args, "");
+        }
+        for (auto& tr : m.tool_results) {
+            if (!tr.unfolded.empty()) tr.content = std::exchange(tr.unfolded, "");
+        }
+    }
 }
 
 std::string extract_file_outline(std::string_view path,

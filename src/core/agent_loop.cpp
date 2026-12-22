@@ -1355,6 +1355,22 @@ CompletionRequest AgentLoop::make_base_completion_request() const {
     return creq;
 }
 
+// Whether old tool results may be shortened to save tokens. Not where the model's own reasoning comes back to it:
+// Claude refuses a conversation in which something before its thinking has changed, and OpenAI drops the reasoning
+// behind the change. "When replaying reasoning items, preserve the history that produced them", says
+// developers.openai.com/api/docs/guides/conversation-state, also about store: false. The page keep-prefix-unchanged
+// next to it advises "either using compaction, or shortening long tool outputs [...] before they're sent to the model
+// for the first time".
+bool AgentLoop::may_shorten_results() const {
+    return cfg_.provider == ProviderKind::OpenAIChat || cfg_.provider == ProviderKind::Gemini;
+}
+
+// Makes the history ready for a request to the current provider.
+void AgentLoop::prepare_history() {
+    repair_history(messages_);
+    if (!may_shorten_results()) unfold_tool_results(messages_);  // the session may come from another provider
+}
+
 CompletionRequest AgentLoop::make_session_request() const {
     CompletionRequest creq = make_base_completion_request();
     creq.system_prompt = system_prompt();
@@ -3601,7 +3617,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     for (int turn = 0; cfg_.max_turns <= 0 || turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
 
-        if (cfg_.enable_feedback) {
+        if (cfg_.enable_feedback && may_shorten_results()) {
             int64_t now_s = unix_now_sec();
             // Treat both elapsed idle time and an observed cache miss on the previous turn as cold,
             // so folding happens while free instead of busting warm caches.
@@ -3669,7 +3685,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         ++total_requests_;
         last_request_sec_ = unix_now_sec();
 
-        repair_history(messages_);
+        prepare_history();
         CompletionRequest creq = make_session_request();
         // Only the initial top-level user prompt should consume X-Initiator: user;
         // follow-up tool loops, recovery/verify/finish nudges, and subagents use X-Initiator: agent.
