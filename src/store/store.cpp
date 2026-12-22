@@ -498,13 +498,16 @@ Result<SessionRecord> Store::get_session(const std::string& session_id) {
     return Result<SessionRecord>::Ok(read_session_row(sg.stmt));
 }
 
-Result<std::vector<SessionRecord>> Store::find_sessions(const std::string& condition_and_order, int limit) {
+Result<std::vector<SessionRecord>> Store::find_sessions(const std::string& condition, int limit) {
     using Found = Result<std::vector<SessionRecord>>;
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Found::Err("Store not open");
 
     StmtGuard sg;
-    const std::string sql = std::string("SELECT ") + kSessionColumns + " FROM sessions s " + condition_and_order + " LIMIT ?";
+    // Times are in seconds, so the last message decides between two sessions of the same second.
+    const std::string sql = std::string("SELECT ") + kSessionColumns + " FROM sessions s WHERE " + condition +
+                            " ORDER BY updated_at DESC, "
+                            "(SELECT m.rowid FROM messages m WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1) DESC LIMIT ?";
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) return Found::Err(sqlite3_errmsg(db_));
     sqlite3_bind_int(sg.stmt, 1, limit);
     std::vector<SessionRecord> out;
@@ -515,15 +518,12 @@ Result<std::vector<SessionRecord>> Store::find_sessions(const std::string& condi
 }
 
 Result<std::vector<SessionRecord>> Store::list_sessions(int limit) {
-    return find_sessions("ORDER BY updated_at DESC", limit);
+    return find_sessions("(EXISTS (SELECT 1 FROM messages WHERE session_id = s.id) OR "
+                         "EXISTS (SELECT 1 FROM tool_audit WHERE session_id = s.id))", limit);
 }
 
 Result<std::vector<SessionRecord>> Store::sessions_to_resume() {
-    // Times are in seconds, so the last message decides between two sessions of the same second.
-    return find_sessions(
-        "WHERE parent_session_id = '' AND EXISTS (SELECT 1 FROM messages WHERE session_id = s.id) ORDER BY updated_at DESC, "
-        "(SELECT m.rowid FROM messages m WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1) DESC",
-        -1);
+    return find_sessions("parent_session_id = '' AND EXISTS (SELECT 1 FROM messages WHERE session_id = s.id)", -1);
 }
 
 Status Store::save_session_settings(const SessionRecord& session) {

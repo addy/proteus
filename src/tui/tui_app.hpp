@@ -9,6 +9,7 @@
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 #include "tui/markdown.hpp"
+#include "tui/session_list.hpp"
 #include "tui/terminal.hpp"
 
 #include <atomic>
@@ -440,8 +441,7 @@ private:
     ModalKind modal_kind_ = ModalKind::None;
     std::string palette_query_;
     int palette_selected_ = 0;
-    std::vector<SessionRecord> session_list_;
-    int session_selected_ = 0;
+    SessionList session_list_;
     ModelFlags session_flags_;  // from the command line, for the list that --resume opens
 
     // Message queueing while streaming

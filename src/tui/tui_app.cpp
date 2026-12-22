@@ -1,6 +1,7 @@
 #include "tui/tui_app.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/saved_sessions.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 
@@ -1809,13 +1810,12 @@ void TuiApp::open_slash_palette() {
 }
 
 void TuiApp::open_session_switcher() {
-    session_list_.clear();
+    std::vector<SessionRecord> sessions;
     if (ctx_.store && ctx_.store->is_open()) {
-        if (auto res = ctx_.store->list_sessions(30); res.ok()) {
-            session_list_ = std::move(*res.value);
-        }
+        if (auto res = ctx_.store->sessions_to_resume(); res.ok()) sessions = std::move(*res.value);
     }
-    session_selected_ = 0;
+    const std::string folder = ctx_.agent ? ctx_.agent->config().workspace_dir : "";
+    session_list_.show(folder_first(std::move(sessions), folder), folder, ctx_.agent ? ctx_.agent->session_id() : "");
     session_flags_ = {};
     modal_kind_ = ModalKind::SessionSwitcher;
     ac_open_ = false;
@@ -3388,6 +3388,19 @@ bool TuiApp::handle_event(const InputEvent& ev) {
 }
 
 bool TuiApp::handle_modal_event(const InputEvent& ev) {
+    if (modal_kind_ == ModalKind::SessionSwitcher) {
+        const auto choice = session_list_.handle(ev);
+        if (choice == SessionList::Choice::None) return true;
+        modal_kind_ = ModalKind::None;
+        if (choice == SessionList::Choice::New) {
+            execute_slash_command("/new");
+        } else if (choice == SessionList::Choice::Open && busy_.load()) {
+            add_notice("Cannot switch sessions while a turn is running.", true);
+        } else if (choice == SessionList::Choice::Open) {
+            resume_session(session_list_.selected()->id);
+        }
+        return true;
+    }
     if (ev.kind != InputEvent::Kind::Key && ev.kind != InputEvent::Kind::Paste) return true;
 
     if (modal_kind_ == ModalKind::SlashPalette) {
@@ -3427,36 +3440,6 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
         if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
             palette_query_ += ev.text;
             palette_selected_ = 0;
-            return true;
-        }
-        return true;
-    }
-
-    if (modal_kind_ == ModalKind::SessionSwitcher) {
-        int total = static_cast<int>(session_list_.size()) + 1;  // +1 for "+ New Session"
-        if (ev.key == KeyCode::Escape) {
-            modal_kind_ = ModalKind::None;
-            return true;
-        }
-        if (ev.key == KeyCode::Up) {
-            session_selected_ = (session_selected_ + total - 1) % total;
-            return true;
-        }
-        if (ev.key == KeyCode::Down) {
-            session_selected_ = (session_selected_ + 1) % total;
-            return true;
-        }
-        if (ev.key == KeyCode::Enter) {
-            modal_kind_ = ModalKind::None;
-            if (session_selected_ == 0) {
-                execute_slash_command("/new");
-            } else if (ctx_.agent && session_selected_ - 1 < static_cast<int>(session_list_.size())) {
-                if (busy_.load()) {
-                    add_notice("Cannot switch sessions while a turn is running.", true);
-                    return true;
-                }
-                resume_session(session_list_[static_cast<size_t>(session_selected_ - 1)].id);
-            }
             return true;
         }
         return true;
@@ -6650,34 +6633,7 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
     }
 
     if (modal_kind_ == ModalKind::SessionSwitcher) {
-        int mw = std::min(cols - 4, 72);
-        int mh = std::min(rows - 4, 16);
-        Rect mr{(cols - mw) / 2, (rows - mh) / 2, mw, mh};
-        CellStyle ttl = make_style(theme_.accent, theme_.panel_bg, kAttrBold);
-        buf.draw_box(mr, make_style(theme_.accent, theme_.panel_bg),
-                     make_style(theme_.fg, theme_.panel_bg), true, "Sessions (Enter to select, Esc cancel)", &ttl);
-
-        int total = static_cast<int>(session_list_.size()) + 1;
-        int list_h = std::max(1, mh - 2);
-        for (int i = 0; i < list_h && i < total; ++i) {
-            bool sel = (i == session_selected_);
-            bool use_rev = sel && theme_.selection_bg.is_default();
-            Rgb rbg = sel ? theme_.selection_bg : theme_.panel_bg;
-            uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
-            buf.fill_rect(Rect{mr.x + 1, mr.y + 1 + i, mw - 2, 1},
-                          make_style(sel ? theme_.accent : theme_.fg, rbg, rev));
-            if (i == 0) {
-                buf.put_text(mr.x + 2, mr.y + 1 + i, mw - 4, "+ New Session",
-                             make_style(theme_.success, rbg, kAttrBold | rev));
-            } else {
-                const auto& rec = session_list_[static_cast<size_t>(i - 1)];
-                bool current = ctx_.agent && rec.id == ctx_.agent->session_id();
-                std::string label = (current ? "● " : "  ") + rec.id + "  [" + rec.model + "]  " + rec.title;
-                buf.put_text(mr.x + 2, mr.y + 1 + i, mw - 4, truncate_display(label, mw - 4),
-                             make_style(use_rev ? theme_.accent : (sel ? theme_.fg : theme_.muted),
-                                        rbg, (sel ? kAttrBold : kAttrNone) | rev));
-            }
-        }
+        session_list_.draw(buf, theme_, now_ms() / 1000);
         return;
     }
 

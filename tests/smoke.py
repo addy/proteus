@@ -388,6 +388,34 @@ def running_command(box):
         assert code == 0, f"exit code {code}. The screen:\n{terminal.text()}"
 
 
+class EchoModel(MockModel):
+    """Repeats everything the user has said in the conversation."""
+
+    def answer(self, messages: list[dict]) -> dict:
+        return {"content": "You said " + " and ".join(m["content"] for m in messages if m["role"] == "user") + "."}
+
+
+@check
+def saved_sessions(box):
+    """A session that is picked in the list goes on, and then it's the one that --continue takes."""
+    model = start_mock_model(EchoModel)
+    for prompt in ("apricot", "blueberry"):
+        code, output = box.run("--print", prompt, *model)
+        assert code == 0 and f"You said {prompt}." in output, (code, output)
+    with Terminal(box.command("--resume", *model), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("blueberry")
+        terminal.press("apri")
+        terminal.wait_until(lambda: "blueberry" not in terminal.text(), "the filtered list")
+        terminal.press("\r")
+        terminal.wait_for("You said apricot.")
+        terminal.press("cherry")
+        terminal.wait_for("cherry")
+        terminal.press("\r")
+        terminal.wait_for("You said apricot and cherry.")
+    code, output = box.run("--continue", "--print", "damson", *model)
+    assert code == 0 and "You said apricot and cherry and damson." in output, (code, output)
+
+
 # --- Tools, through serve-mcp ---
 
 @check

@@ -59,7 +59,7 @@ proteus                                          # Interactive TUI
 proteus --print "explain the auth flow"          # One-shot agentic turn
 proteus --chat                                   # Line-mode REPL
 proteus --info                                   # Environment, overlay, skills, hooks, MCPs
-proteus --sessions                               # List saved SQLite sessions
+proteus --sessions                               # List saved sessions
 proteus --continue                               # Go on with the last session of this folder
 proteus --resume                                 # Choose a session to go on with
 proteus trust                                    # Allow this project's .proteus folder

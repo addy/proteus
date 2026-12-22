@@ -64,6 +64,7 @@ proteus/
 │   ├── core/
 │   │   ├── agent_loop.cpp/hpp  # AgentLoop, parallel reads, update_steps, compaction, finish gate
 │   │   ├── sessions.cpp/hpp    # Opens a saved session, and decides which provider, model and effort a session gets
+│   │   ├── saved_sessions.cpp/hpp # Age, folder and title of saved sessions, for lists
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
@@ -126,6 +127,7 @@ proteus/
 │       ├── terminal.cpp/hpp    # Cell buffer, DEC 2026 diff renderer, Kitty keys, libgrapheme
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
 │       ├── trust_prompt.cpp/hpp # The question whether to trust a project
+│       ├── session_list.cpp/hpp # The list of saved sessions, with its filter
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
