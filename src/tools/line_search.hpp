@@ -26,7 +26,7 @@ TextLine line_at(std::string_view text, size_t start);
 std::string line_start(std::string_view line, bool& shortened);
 
 struct LineMatch {
-    TextLine line;
+    TextLine line;  // where the match starts. If the pattern has line breaks, it may end in a later line
     size_t start = 0;
     size_t end = 0;
     TextRegex::End search = TextRegex::End::Complete;  // otherwise this is no match, but where it got stuck

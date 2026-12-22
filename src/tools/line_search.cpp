@@ -36,6 +36,21 @@ size_t find_text(std::string_view text, std::string_view wanted, size_t from) {
     return found ? static_cast<size_t>(static_cast<const char*>(found) - text.data()) : std::string_view::npos;
 }
 
+// The first place where `text` has `wanted`, at `from` or later, and where that ends. A line break in
+// `wanted` also stands for \r\n, because `read` doesn't show the difference.
+std::optional<std::pair<size_t, size_t>> find_lines(std::string_view text, std::string_view wanted, size_t from) {
+    const std::string_view first = wanted.substr(0, std::max<size_t>(wanted.find('\n'), 1));
+    for (size_t start = from; (start = find_text(text, first, start)) != std::string_view::npos; ++start) {
+        size_t end = start;
+        const bool fits = std::all_of(wanted.begin(), wanted.end(), [&](char c) {
+            if (c == '\n' && text.substr(end).starts_with("\r\n")) ++end;
+            return end < text.size() && text[end++] == c;
+        });
+        if (fits) return std::pair(start, end);
+    }
+    return std::nullopt;
+}
+
 // The start of the line that `pos` is in. `from` is the start of a line before it.
 size_t line_with(std::string_view text, size_t from, size_t pos) {
     const size_t line_break = pos == from ? std::string_view::npos : text.substr(from, pos - from).rfind('\n');
@@ -78,9 +93,9 @@ Status LineMatcher::compile(const std::string& pattern, bool regex, bool ignore_
 std::optional<LineMatch> LineMatcher::find(std::string_view text, size_t from) {
     namespace detail = line_search_detail;
     if (!regex_ && !ignore_case_) {
-        const size_t start = detail::find_text(text, pattern_, from);
-        if (start == std::string_view::npos) return std::nullopt;
-        return LineMatch{line_at(text, detail::line_with(text, from, start)), start, start + pattern_.size()};
+        const auto found = detail::find_lines(text, pattern_, from);
+        if (!found) return std::nullopt;
+        return LineMatch{line_at(text, detail::line_with(text, from, found->first)), found->first, found->second};
     }
     while (from < text.size()) {
         if (regex_ && !regex_->required().empty()) {  // goes straight to the next line that can match

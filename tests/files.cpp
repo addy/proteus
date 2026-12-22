@@ -975,18 +975,22 @@ TEST(large_files_are_read_in_parts) {
     };
     CHECK_CASE(read(3, 2) == "3: line 3\n4: line 4\n[Showing lines 3-4; there are more. The file has 11.3 MiB]",
                "doesn't count the lines: " + brief(read(3, 2)));
-    for (size_t border = 4u << 20; border < log.size(); border += 4u << 20) {
+    for (size_t border = 1u << 20; border < log.size(); border += 1u << 20) {  // some of them are between two parts
         const size_t line = 1 + static_cast<size_t>(std::count(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(border), '\n'));
+        auto shown = [](size_t n, const std::string& mark) {
+            return "big.log" + mark + std::to_string(n) + mark + " line " + std::to_string(n) + "\n";
+        };
         std::string lines, matches;
         for (size_t n = line - 2; n <= line + 2; ++n) {
-            const std::string number = std::to_string(n);
-            const std::string mark = n == line ? ":" : "-";
-            lines += number + ": line " + number + "\n";
-            matches += "big.log" + mark + number + mark + " line " + number + "\n";
+            lines += std::to_string(n) + ": line " + std::to_string(n) + "\n";
+            matches += shown(n, n == line ? ":" : "-");
         }
         CHECK_CASE(read(line - 2, 5).starts_with(lines), "lines around " + std::to_string(line) + ": " + brief(read(line - 2, 5)));
-        const std::string found = grep("line " + std::to_string(line), "\"context\":2");
+        const std::string found = grep("line " + std::to_string(line) + "$", "\"context\":2,\"regex\":true");
         CHECK_CASE(found == matches, "a match in line " + std::to_string(line) + ": " + brief(found));
+        const std::string over_lines = grep("\nline " + std::to_string(line) + "\nline ", "\"context\":1");
+        CHECK_CASE(over_lines == shown(line - 2, "-") + shown(line - 1, ":") + shown(line, "-"),
+                   "a match over the lines around " + std::to_string(line) + ": " + brief(over_lines));
     }
     CHECK_CASE(read(999'999, 10) == "999999: line 999999\n1000000: line 1000000\n", "the last lines: " + brief(read(999'999, 10)));
     CHECK_CASE(read(1'000'001, 10) == "(EOF: file has 1000000 lines)", "after the end: " + brief(read(1'000'001, 10)));
@@ -1221,6 +1225,27 @@ TEST(grep_tells_why_it_may_have_found_nothing) {
     CHECK_CASE(!has(grep("return a |"), "'regex'"), "no hint if there is a match");
     CHECK_CASE(has(grep("foo\\|main", "\"regex\":true"), "a|b"), "tells what stands for one or the other");
     CHECK_CASE(has(grep("INT MAIN() {\n  return", "\"ignore_case\":true"), "line break"), "tells that lines are searched one by one");
+    for (const char* pattern : {"main\\(\\) \\{\\n", "\\{\\s*\\r?\\n\\s*return", "\\{\n", "[;\\n]foo"}) {
+        CHECK_CASE(has(grep(pattern, "\"regex\":true"), "line break"), std::string("a regex with a line break: ") + pattern);
+    }
+    for (const char* pattern : {"main[^\\n]*foo", "main\\\\n", "[^\n;]foo"}) {
+        CHECK_CASE(!has(grep(pattern, "\"regex\":true"), "line break"), std::string("a regex without a line break: ") + pattern);
+    }
+}
+
+TEST(grep_finds_plain_text_over_several_lines) {
+    FileWorkspace ws("proteus_several_lines");
+    ws.put("crlf.txt", "int a;\r\nint b;\r\n\r\nint c;\r\n");
+    ws.put("lf.txt", "int a;\nint b;\n\nint c;\n");
+    ws.put("mixed.txt", "int a;\nint b;\r\n\nint c;\n");
+    for (const auto& [pattern, line] : std::vector<std::pair<std::string, std::string>>{
+             {"a;\nint b", "1: int a;\n"}, {"b;\n\nint c;\n", "2: int b;\n"}, {"\nint c", "3: \n"}}) {
+        const std::string found = ws.run("grep", {{"pattern", pattern}}).output;
+        CHECK_CASE(found == "crlf.txt:" + line + "lf.txt:" + line + "mixed.txt:" + line, "a line break stands for both endings: " + found);
+    }
+    const std::string windows = ws.run("grep", {{"pattern", "a;\r\nint b"}}).output;
+    CHECK_CASE(windows == "crlf.txt:1: int a;\n", "\\r\\n means just that: " + windows);
+    CHECK_CASE(has(ws.run("grep", {{"pattern", "a;\nint c"}}).output, "(no matches in 3 files)"), "all lines have to fit");
 }
 
 TEST(searches_say_when_they_stopped_early) {
