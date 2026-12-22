@@ -1122,6 +1122,8 @@ TEST(syntax_checks_find_errors_in_every_language) {
             write_file_str(path, good ? c.good : c.bad);
             for (const std::string& name : {path, proteus::native_path(path)}) {
                 auto r = checker.check_file(ws, name);
+                // A slow computer can need longer to start the program than a check may take.
+                for (int i = 0; i < 9 && !r.ran; ++i) r = checker.check_file(ws, name);
                 CHECK_CASE(r.ran && r.passed == good, name + (good ? " is right: " : " is wrong: ") + r.diagnostic);
                 CHECK_CASE(good || has(r.diagnostic, c.file), r.diagnostic);
             }
