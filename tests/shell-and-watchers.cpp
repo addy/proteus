@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <dirent.h>
 #include <fcntl.h>
@@ -293,8 +294,18 @@ TEST(a_look_that_runs_out_of_time_loses_nothing) {
                "the next one reports everything");
 
     proteus::WatchedFiles first = slow.look(never);
-    CHECK_CASE(has(first.status(), "there are more") && has(first.notes(), "can look at"), first.status() + ": " + first.notes());
+    CHECK_CASE(has(first.status(), "there are more") && has(first.notes(), "watches nothing yet"), first.status() + ": " + first.notes());
     CHECK_CASE(first.update(watch.look(never)).count() == 0, "what the first look didn't reach isn't new");
+    std::string notes;
+    for (int64_t limit_ms = 300; limit_ms < 60000 && !has(notes, "up to b.txt"); limit_ms *= 10) {  // busy machines need more
+        const proteus::FileWatch half(ws.dir, "", ws.dir, {.max_files = 50000, .max_ms = limit_ms});
+        int asked = 0;  // before the folder, before b.txt, and before c.txt
+        notes = half.look([&] {
+            if (++asked == 3) std::this_thread::sleep_for(std::chrono::milliseconds(limit_ms + 100));
+            return false;
+        }).notes();
+    }
+    CHECK_CASE(has(notes, "(watches only the files up to b.txt, because there are more than it can look at in "), notes);
     CHECK_CASE(watch.look([] { return true; }).cancelled(), "can be interrupted");
     auto request = ws.file_request(".");
     request.should_cancel = [] { return true; };
