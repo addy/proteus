@@ -84,6 +84,11 @@ struct SavedRule {
     std::string text;
 };
 
+// How `reason` starts if the user said no (a comment follows after ": "), and if nobody was there to ask. Sessions are
+// recorded with it, and the replay looks for it.
+inline constexpr std::string_view kDeniedByUser = "Denied by user";
+inline constexpr std::string_view kNobodyToAsk = "Tool requires interactive approval";
+
 struct PermissionDecision {
     bool allowed = false;
     std::string decision_label;  // "allow", "allow_once", "allow_session", "allow_always", "yolo", "deny"
@@ -196,6 +201,9 @@ public:
     // `hook_question` is set when a hook wants a confirmation: then the user is asked even if a rule
     // allows the call, and that one answer settles both. Deny rules still come first.
     PermissionDecision check(const PermissionRequest& req, const std::string* hook_question = nullptr);
+
+    // What an answer "for this session" to this request does.
+    void approve_for_session(const PermissionRequest& req);
 
     // Default interactive terminal prompt handler.
     static ApprovalResult default_cli_prompt(const PermissionRequest& req);

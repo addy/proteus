@@ -96,6 +96,16 @@ static bool is_deny_decision(std::string_view d) {
     return d == "deny" || d == "denied" || d == "block" || d == "blocked";
 }
 
+// Whether a rule or a hook asked about this call: the user agreed or refused, or nobody was there to ask.
+static bool was_asked(const CassetteEntry& e) {
+    if (e.decision == "allow_once" || e.decision == "allow_session" || e.decision == "allow_always") return true;
+    if (!is_deny_decision(e.decision) || !e.output.starts_with("Permission denied")) return false;
+    const size_t colon = e.output.find(": ");
+    if (colon == std::string::npos) return false;
+    const std::string_view reason = std::string_view(e.output).substr(colon + 2);
+    return reason.starts_with(kDeniedByUser) || reason.starts_with(kNobodyToAsk);
+}
+
 static std::string rel_display_path(const std::string& workspace_dir,
                                     const std::string& abs_path) {
     std::string ws = normalize_slashes(workspace_dir);
@@ -161,7 +171,8 @@ static bool replay_is_abs_path(std::string_view p) {
 static std::string effect_to_replay_decision(PermissionEffect eff,
                                              const PermissionRequest& preq,
                                              bool is_locked_ask,
-                                             const PermissionEngine* permissions) {
+                                             PermissionEngine* permissions,
+                                             const std::string& recorded) {
     if (eff == PermissionEffect::Deny) return "deny";
     if (eff == PermissionEffect::Allow) return "allow";
     if (!is_locked_ask && permissions) {
@@ -171,6 +182,8 @@ static std::string effect_to_replay_decision(PermissionEffect eff,
             return "allow_auto_ro";
         }
     }
+    // Such an answer covers later calls, too. They are recorded as allowed.
+    if (permissions && (recorded == "allow_session" || recorded == "allow_always")) permissions->approve_for_session(preq);
     return "ask";
 }
 
@@ -197,7 +210,8 @@ static std::string extract_promote_target(const std::string& workspace_dir,
 static std::string evaluate_replay_permission(const std::string& workspace_dir,
                                               const std::string& tool_name,
                                               const std::string& args_json,
-                                              const PermissionEngine* permissions) {
+                                              PermissionEngine* permissions,
+                                              const std::string& recorded) {
     if (!permissions) return "allow";
 
     std::string srv, mtool;
@@ -219,14 +233,14 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         }
         bool is_locked_ask = false;
         PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
     }
 
     if (tool_name == "code_exec") {
         PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", args_json};
         bool is_locked_ask = false;
         PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
     }
 
     if (tool_name.starts_with("promoted:")) {
@@ -245,9 +259,9 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         }
         if ((bare_locked_ask || (bare_explicit_ask && eff == PermissionEffect::Allow)) &&
             bare_eff == PermissionEffect::Ask) {
-            return effect_to_replay_decision(bare_eff, bare_req, bare_locked_ask, permissions);
+            return effect_to_replay_decision(bare_eff, bare_req, bare_locked_ask, permissions, recorded);
         }
-        return effect_to_replay_decision(eff, preq, locked_ask, permissions);
+        return effect_to_replay_decision(eff, preq, locked_ask, permissions, recorded);
     }
 
     if (tool_name == "tool:promote") {
@@ -255,7 +269,7 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         PermissionRequest preq{"tool:promote", target, "Promote micro-tool", args_json};
         bool is_locked_ask = false;
         PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
     }
 
     PermissionRequest preq = build_builtin_permission_request(workspace_dir, tool_name, args_json);
@@ -274,7 +288,7 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
     }
     bool is_locked_ask = false;
     PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
-    return effect_to_replay_decision(eff, preq, is_locked_ask, permissions);
+    return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
 }
 
 static std::string effective_hook_cwd(const std::string& workspace_dir,
@@ -434,7 +448,7 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
 
         if (!hook_denied) {
             std::string perm_dec = replay_detail::evaluate_replay_permission(
-                workspace_dir, e.tool_name, effective_args, permissions);
+                workspace_dir, e.tool_name, effective_args, permissions, step.recorded_decision);
             if (hook_ask && perm_dec != "deny" &&
                 !(permissions && permissions->yolo())) {
                 step.replayed_decision = "ask";
@@ -451,6 +465,8 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
         };
         int rec_cls = decision_class(step.recorded_decision);
         int rep_cls = decision_class(step.replayed_decision);
+        // The rule asked then and asks now, whatever the answer was.
+        if (step.replayed_decision == "ask" && replay_detail::was_asked(e)) rec_cls = rep_cls;
         step.decision_changed = (rec_cls != 0 && rep_cls != 0)
                                     ? (rec_cls != rep_cls)
                                     : (step.replayed_decision != step.recorded_decision);

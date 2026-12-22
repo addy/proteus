@@ -62,7 +62,7 @@
 | `--replay <session_id>` | Replay recorded SQLite `tool_audit` calls against current hooks, `disabled_tools`, and permission rules (offline, zero LLM calls) |
 | `--replay-cassette <path>` | Replay a portable JSONL cassette against current hooks, `disabled_tools`, and permission rules |
 | `--export-cassette <session_id> -o <file.jsonl>` | Export a session's `tool_audit` log as a JSONL cassette (also accepts `--output`) |
-| `--fail-on-drift` | Exit `1` from `--replay` / `--replay-cassette` if any recorded decision changed |
+| `--fail-on-drift` | Exit `1` from `--replay` / `--replay-cassette` if any recorded decision changed. A rule that asked then and still asks [hasn't changed](TOOLS_AND_SAFETY.md#deterministic-policy-replay--dry-run-mode---replay----dry-run) |
 | `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt |
 | `--image <path>` | Attach an image file (PNG/JPEG/WebP/GIF, up to 20 MB; repeatable) |
 | `-C, --cwd <dir>` | Change working directory before launching |

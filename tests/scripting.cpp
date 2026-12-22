@@ -493,6 +493,75 @@ TEST(print_names_each_refused_tool_and_the_reason) {
     CHECK_CASE(count_of(ran.err, refusal("verify_pipeline", rule)) == 1, ran.err);
 }
 
+// --- Replay ---
+
+TEST(replay_finds_no_change_where_a_rule_still_asks) {
+    ScriptedServer server({chat_tools({{"c1", "shell", R"({"command":"npm test"})"}}), chat_text("Fine.")});
+    const Home home(server.url());
+    struct Call {
+        std::string command, decision, output = "";
+    };
+    const auto replay = [&](const std::vector<Call>& calls, Args more = {}) {
+        std::string cassette;
+        for (const Call& c : calls) {
+            cassette += R"({"tool_name":"shell","args_json":"{\"command\":\")" + c.command + R"(\"}","decision":")" + c.decision + R"(","output":")" + c.output + "\"}\n";
+        }
+        const std::string path = home.base + "/cassette.jsonl";
+        write_file_str(path, cassette);
+        more.insert(more.begin(), {"--replay-cassette", path, "--fail-on-drift"});
+        return run(home, more);
+    };
+    struct Case {
+        std::string what;
+        std::vector<Call> calls;
+        int changed;
+    };
+    const std::vector<Case> cases = {
+        {"yes, once", {{"npm test", "allow_once"}}, 0},
+        {"yes, for the session", {{"npm test", "allow_session"}}, 0},
+        {"yes, always", {{"npm test", "allow_always"}}, 0},
+        // Such an answer covers later calls, which are recorded as allowed.
+        {"yes for the session, twice", {{"npm test", "allow_session"}, {"npm test", "allow"}}, 0},
+        {"yes always, twice", {{"npm test", "allow_always"}, {"npm test", "allow"}}, 0},
+        {"yes for the session, then another command", {{"npm test", "allow_session"}, {"npm publish", "allow"}}, 1},
+        {"yes once, then allowed", {{"npm test", "allow_once"}, {"npm test", "allow"}}, 1},
+        {"no", {{"npm test", "deny", "Permission denied: Denied by user"}}, 0},
+        {"no, with a comment", {{"npm test", "deny", "Permission denied: Denied by user: use make"}}, 0},
+        {"no, to a verification script", {{"npm test", "deny", "Permission denied for verify script: Denied by user"}}, 0},
+        {"nobody to ask", {{"npm test", "deny", "Permission denied: Tool requires interactive approval (pass --yolo or add an allow rule)"}}, 0},
+        {"yes, and now there is no question", {{"git status", "allow_once"}}, 0},
+        {"no, and now there is no question", {{"git status", "deny", "Permission denied: Denied by user"}}, 1},
+        {"an allow rule that is gone", {{"npm test", "allow"}}, 1},
+        {"a deny rule that is gone", {{"npm test", "deny", "Permission denied: Blocked by deny permission rule"}}, 1},
+        {"a hook that is gone", {{"npm test", "deny", "Blocked by PreToolUse hook: Denied by user"}}, 1},
+    };
+    for (const Case& c : cases) {
+        const Ran ran = replay(c.calls);
+        CHECK_CASE(ran.code == (c.changed ? 1 : 0) && has(ran.out, "| changed: " + std::to_string(c.changed) + " |"), c.what + ": " + ran.out + ran.err);
+    }
+    const Ran refused = replay({{"npm test", "allow_once"}}, {"--disable-tool", "shell"});
+    CHECK_CASE(refused.code == 1 && has(refused.out, "| newly_denied: 1 |"), refused.out + refused.err);
+
+    // A real session in which a call was refused
+    const Lines lines(run(home, as_jsonl({"--print", "Test it."})));
+    CHECK_CASE(lines.of_type("tool_refused").size() == 1, lines.ran.out);
+    const Ran again = run(home, {"--replay", field(lines.first(), "session_id"), "--fail-on-drift"});
+    CHECK_CASE(again.code == 0 && has(again.out, "Steps: 1 | matched: 1 |"), again.out + again.err);
+}
+
+TEST(the_model_learns_that_the_user_said_no) {
+    proteus::PermissionEngine perms;
+    perms.load_defaults("/work");
+    std::string comment;
+    perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+        return proteus::ApprovalResult{proteus::UserApproval::Deny, comment};
+    });
+    const proteus::PermissionRequest push{"shell", "git push", "Run shell command", ""};
+    EXPECT_EQ(perms.check(push).reason, std::string("Denied by user"));
+    comment = "ask me again tomorrow";
+    EXPECT_EQ(perms.check(push).reason, std::string("Denied by user: ask me again tomorrow"));
+}
+
 TEST(jsonl_has_a_last_line_after_a_signal) {
     if (skip_on_windows("has no signals between programs")) return;
     std::atomic<bool> asked{false}, answer{false};
