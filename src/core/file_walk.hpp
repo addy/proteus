@@ -37,8 +37,8 @@ struct FileWalkReport {
     size_t too_deep = 0;  // folders below max_depth
 };
 
-// Visits the files below a folder, sorted by name. `folder` is an absolute path, `rel` the path below it.
-// The walk ends when `visit` returns false. It leaves out:
+// Visits the files below a folder, sorted by name. `folder` is an absolute path with forward slashes, and
+// `rel` the path below it. The walk ends when `visit` returns false. It leaves out:
 // - What git ignores. The .gitignore files count from the top of the repository down.
 // - Folders that rarely hold anything written by hand, such as node_modules.
 // - .git, which is the only thing that the report doesn't mention.

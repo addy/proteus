@@ -77,9 +77,9 @@ std::string top_folder(const std::string& folder, const std::string& workspace) 
 
 class Walk {
 public:
-    Walk(const std::string& folder, const FileWalkOptions& options,
+    Walk(std::string folder, const FileWalkOptions& options,
          const std::function<bool(const std::string&)>& visit)
-        : folder_(folder), options_(options), visit_(visit) {}
+        : folder_(std::move(folder)), options_(options), visit_(visit) {}
 
     FileWalkReport run() {
         look_above();
@@ -222,7 +222,7 @@ private:
         return repository_.tracked->has(fold_case(path.substr(start_below(repository_.top))));
     }
 
-    const std::string& folder_;
+    const std::string folder_;
     const FileWalkOptions& options_;
     const std::function<bool(const std::string&)>& visit_;
     Repository repository_;
@@ -235,7 +235,9 @@ private:
 
 FileWalkReport walk_files(const std::string& folder, const FileWalkOptions& options,
                           const std::function<bool(const std::string& rel)>& visit) {
-    return file_walk_detail::Walk(folder, options, visit).run();
+    // Without slashes at the end, except for the one in / and C:/.
+    const size_t end = std::max(folder.find_last_not_of('/') + 1, folder.find('/') + 1);
+    return file_walk_detail::Walk(folder.substr(0, end), options, visit).run();
 }
 
 bool has_binary_extension(std::string_view name) {
