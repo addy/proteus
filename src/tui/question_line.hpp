@@ -19,6 +19,7 @@ public:
     struct Question {
         Request request;
         std::optional<Answer> answer{};
+        bool stopped = false;  // for the thread that draws: the user has stopped what it was for, so its end is no news
     };
     using Ptr = std::shared_ptr<Question>;
 

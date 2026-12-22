@@ -1313,30 +1313,38 @@ struct ComeBack {
     std::string address, state;
 };
 
-// Signs in like somebody who says yes in the browser, or does something else there.
+// The browser of somebody who says yes to a login, or does something else with it.
+struct Browser {
+    std::thread thread;
+
+    Browser(proteus::McpManager& mcp, const proteus::HttpClient& http, const std::function<void(const ComeBack&)>& instead = nullptr) {
+        mcp.oauth().set_authorize_handler([this, &http, instead](const std::string& page) {
+            const auto parameter = [&](const std::string& name) {
+                const size_t at = page.find(name + "=") + name.size() + 1;
+                return proteus::url_decode(page.substr(at, page.find('&', at) - at));
+            };
+            const ComeBack to{parameter("redirect_uri"), parameter("state")};
+            thread = std::thread([&http, instead, to] {
+                if (instead) return instead(to);
+                proteus::HttpRequest req;
+                req.url = to.address + "?code=c&state=" + to.state;
+                (void)http.request(req);
+            });
+        });
+    }
+    ~Browser() {
+        if (thread.joinable()) thread.join();
+    }
+};
+
 proteus::Result<proteus::OAuthTokenSet> sign_in(proteus::McpManager& mcp, const proteus::HttpClient& http,
                                                 const std::function<void(const ComeBack&)>& in_the_browser = nullptr,
                                                 const std::function<bool()>& should_cancel = nullptr) {
-    std::thread browser;
-    mcp.oauth().set_authorize_handler([&](const std::string& page) {
-        const auto parameter = [&](const std::string& name) {
-            const size_t at = page.find(name + "=") + name.size() + 1;
-            return proteus::url_decode(page.substr(at, page.find('&', at) - at));
-        };
-        const ComeBack to{parameter("redirect_uri"), parameter("state")};
-        browser = std::thread([&http, &in_the_browser, to] {
-            if (in_the_browser) return in_the_browser(to);
-            proteus::HttpRequest req;
-            req.url = to.address + "?code=c&state=" + to.state;
-            (void)http.request(req);
-        });
-    });
+    const Browser browser(mcp, http, in_the_browser);
     const proteus::McpServerConfig cfg = mcp.configs().find("notes")->second;
     proteus::OAuthConfig how = cfg.oauth;
     how.should_cancel = should_cancel;
-    auto login = mcp.oauth().authenticate(cfg.oauth_server(), "", how);
-    if (browser.joinable()) browser.join();
-    return login;
+    return mcp.oauth().authenticate(cfg.oauth_server(), "", how);
 }
 
 const std::string kLoginNeeded = "Authentication required (run: /mcp auth notes or proteus auth notes)";
@@ -2330,6 +2338,80 @@ TEST(esc_and_the_messages_of_a_turn) {
         for (const auto& m : notes.agent->messages()) CHECK_CASE(!has(m.text, "French"), which + ": " + m.text);
         CHECK_CASE(asked == (which == "the first message" ? 0 : 1), which + ": " + std::to_string(asked) + " requests");
     }
+}
+
+// Esc stops the turn or the command that is running. Questions and logins that come after its end aren't affected.
+TEST(esc_ends_with_what_it_has_stopped) {
+    std::atomic<bool> over{false};
+    ScriptedServer model([&](const std::string&, const std::string&) {
+        (void)wait_until([&] { return over.load(); });
+        return chat_text("done");
+    });
+    NotesAgent notes(model.url(), R"JS(
+        export default (agent) => agent.registerCommand("ask", "Asks the user", () => agent.mcp.call("notes", "form", {}));
+    )JS");
+    LoginServer bank;
+    proteus::McpManager with_login(&notes.rig.http, &notes.rig.store, nullptr);
+    with_login.add_server_config(http_server_config(bank.server.url()));
+    const Browser browser(with_login, notes.rig.http);
+    Screen screen(&notes.plugins, &with_login, notes.agent.get());
+    notes.server.mcp.set_elicitation_handler(notes.agent->make_mcp_elicitation_handler(
+        [&](const proteus::McpElicitationRequest& form) { return screen.app->request_elicitation_blocking(form); }));
+    const auto send = [&](const std::string& text) {
+        screen.press(text);
+        screen.press("Enter");
+    };
+
+    for (const bool command : {true, false}) {
+        const std::string what = command ? "a command" : "a turn";
+        send(command ? "!sleep 60" : "go");
+        CHECK_CASE(command ? screen.shows("Esc stops it") : wait_until([&] { return model.count() == 1; }), what);
+        screen.press("Esc");
+        CHECK_CASE(wait_until([&] { return command ? !screen.shows("Esc stops it") : screen.shows("Turn cancelled."); }), what + ": its end");
+        // An agent in the background wants to do something.
+        proteus::ApprovalResult answer;
+        std::thread agent([&] { answer = screen.app->request_permission_blocking({"shell", "make install", "Run shell command", "make install"}); });
+        CHECK_CASE(wait_until([&] { return screen.shows("make install"); }), what + ": the question");
+        screen.now += 5000;
+        if (screen.app->has_permission_dock()) screen.press("y");
+        agent.join();
+        CHECK_CASE(answer.choice == proteus::UserApproval::AllowOnce, what + ": the answer");
+    }
+
+    send("/ask now");
+    CHECK_CASE(AskedForm::opens(screen, "notes"), "the form for a command of a plugin");
+    screen.press("Enter");
+    CHECK_CASE(wait_until([&] { return notes.server.noted("answer") == "accept"; }), notes.server.noted("answer"));
+    send("/mcp auth notes");
+    CHECK_CASE(wait_until([&] { return screen.shows("Authenticated and connected 'notes' (1 tools ready)."); }), "the login");
+    over.store(true);
+}
+
+// Whoever has pressed Esc knows why a form goes.
+TEST(forms_that_esc_has_ended_close_without_a_word) {
+    std::atomic<bool> over{false}, turn_is_over{false};
+    ScriptedServer model([&](const std::string&, const std::string&) {
+        (void)wait_until([&] { return over.load(); });
+        return chat_text("done");
+    });
+    NotesAgent notes(model.url());
+    Screen screen(nullptr, nullptr, notes.agent.get());
+    screen.press("go");
+    screen.press("Enter");
+    // This form comes together with Esc, and learns only after the end of the turn that nobody waits for it.
+    std::atomic<int> looks{0};
+    const proteus::McpElicitationRequest form{"notes", "Which note?", "{}", [&] { return ++looks > 1 && wait_until([&] { return turn_is_over.load(); }); }};
+    std::string answer;
+    std::thread server([&] { answer = screen.app->request_elicitation_blocking(form).action; });
+    CHECK_CASE(wait_until([&] { return looks > 1; }), "the form");
+    screen.press("Esc");
+    CHECK_CASE(screen.shows("(notes)"), "the form isn't on the screen");
+    CHECK_CASE(wait_until([&] { return screen.shows("Turn cancelled."); }), "the end of the turn");
+    turn_is_over.store(true);
+    server.join();
+    CHECK_CASE(answer == "cancel" && wait_until([&] { return !screen.shows("(notes)"); }), answer);
+    CHECK_CASE(!screen.shows("doesn't wait for your answer"), "a notice about the form");
+    over.store(true);
 }
 
 TEST(forms_of_mcp_servers_wait_in_line) {

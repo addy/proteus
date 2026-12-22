@@ -304,6 +304,7 @@ private:
     std::string pause_text() const;  // the countdown to the next try of a request, or ""
     void launch_next_queued_turn();
     void go_on_after_job();
+    void forget_stop();
     void maybe_launch_bg_wakeup();
     BackgroundTracker* tracker() const;
     std::vector<BgItemSnapshot> collect_bg_tray_items(bool apply_filter) const;
@@ -343,7 +344,7 @@ private:
     void show_open_permission_question();
     void show_open_form();
     void close_permission_dock();
-    void note_unneeded_answer(const std::string& server_name);
+    void note_unneeded_answer(const std::string& server_name, bool stopped);
 
     // Rendering helpers
     void draw_header(CellBuffer& buf, Rect r);
