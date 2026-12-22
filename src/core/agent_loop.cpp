@@ -4910,15 +4910,17 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
                     const std::string& wid;
                     const std::function<bool()>& should_cancel;
                     bool active;
+                    bool last;  // nobody waits for changes after this turn
                     explicit FileTurnPauseGuard(BackgroundTracker& t, const std::string& id,
-                                                const std::function<bool()>& cancel, bool act)
-                        : tr(t), wid(id), should_cancel(cancel), active(act) {
+                                                const std::function<bool()>& cancel, bool act, bool last_turn)
+                        : tr(t), wid(id), should_cancel(cancel), active(act), last(last_turn) {
                         if (active) (void)tr.set_watcher_paused(wid, true);
                     }
                     ~FileTurnPauseGuard() {
-                        if (active) (void)tr.rebaseline_file_watcher(wid, should_cancel);
+                        if (active && !last) (void)tr.rebaseline_file_watcher(wid, should_cancel);
                     }
-                } pause_guard(tracker, summary.watcher_id, opts.should_cancel, wreq.kind == WatcherKind::FileChange);
+                } pause_guard(tracker, summary.watcher_id, opts.should_cancel, wreq.kind == WatcherKind::FileChange,
+                              summary.auto_turns_executed + 1 >= max_auto);
                 tres = agent.run_turn(ev.auto_turn_prompt, cbs);
             }
             ++summary.auto_turns_executed;
