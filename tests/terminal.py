@@ -341,6 +341,7 @@ class WindowsProgram:
                                                ctypes.c_void_p]
         kernel32.VirtualProtectEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD,
                                               ctypes.c_void_p]
+        kernel32.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
 
         def check(succeeded) -> None:
             if not succeeded:
@@ -399,6 +400,12 @@ class WindowsProgram:
             self.kernel32.GetExitCodeProcess(self.process, self.ctypes.byref(code))
             self.code = code.value
         return self.code
+
+    def requests(self) -> int:
+        """How often the program has asked Windows for something else than reading or writing, such as the number of keys."""
+        counters = (self.ctypes.c_ulonglong * 6)()
+        self.kernel32.GetProcessIoCounters(self.process, counters)
+        return counters[2]
 
     def crash(self, text: str) -> None:
         """Takes the memory with this text away from the program, which crashes when it uses the text again."""
