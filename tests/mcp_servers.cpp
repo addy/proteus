@@ -674,6 +674,24 @@ TEST(answers_over_http_belong_to_the_request_of_their_connection) {
     }
 }
 
+// JSON-RPC 1.0 did it like this, and some servers still do.
+TEST(results_can_come_with_an_empty_error) {
+    for (const std::string id : {"", "7"}) {  // over HTTP, the answer can have another one
+        KeepAliveServer server([&](const RpcMessage& m, const KeepAliveServer::Connection&) -> std::optional<std::string> {
+            if (m.method.starts_with("notifications/")) return http_answer("202 Accepted", "");
+            const std::string result = m.method == "initialize" ? kHello : m.method == "tools/list" ? kTools : text_result(m.text);
+            return http_answer("200 OK", R"({"id":)" + (id.empty() ? m.id : id) + R"(,"error":null,"result":)" + result + "}");
+        });
+        proteus::HttpClient http;
+        proteus::McpManager mcp(&http, nullptr, nullptr);
+        mcp.add_server_config(http_server_config(server.url()));
+        const auto connected = mcp.connect_server("notes", false);
+        CHECK_CASE(connected.ok(), connected.ok() ? "" : connected.error->message);
+        const auto call = mcp.execute_tool("notes", "echo", R"({"text":"hello"})");
+        CHECK_CASE(call.output == "hello" && !call.is_error, call.output);
+    }
+}
+
 // The model, a script, a plugin or the command line has written them.
 TEST(arguments_of_mcp_tools_are_one_json_object) {
     std::atomic<int> calls_over_http{0}, questions{0};

@@ -1050,9 +1050,15 @@ std::string McpClient::answer_elicitation(const QuestionPtr& question, const std
     return build_jsonrpc_result(question->id, res_json + "}");
 }
 
+// Servers that know JSON-RPC 1.0 send "error": null together with a result.
+static yyjson_val* mcpc_error_in(yyjson_val* message) {
+    yyjson_val* error = yyjson_obj_get(message, "error");
+    return yyjson_is_null(error) ? nullptr : error;
+}
+
 // Reads the answer to a request of ours. Needs calls_mu_.
 static void mcpc_read_answer(yyjson_val* message, bool& is_error, int& error_code, std::string& payload) {
-    yyjson_val* error = yyjson_obj_get(message, "error");
+    yyjson_val* error = mcpc_error_in(message);
     is_error = error != nullptr;
     error_code = j_i64(error, "code") == -32601 ? kMcpcNoMethod : -1;  // others could be mistaken for ours
     payload = error ? j_str(error, "message") : val_to_json(yyjson_obj_get(message, "result"));
@@ -1305,7 +1311,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         if (is_done()) return answer_of(*call);
         if (yyjson_doc* doc = yyjson_read(raw_body.c_str(), raw_body.size(), 0)) {
             yyjson_val* root = yyjson_doc_get_root(doc);
-            const bool is_answer = yyjson_obj_get(root, "result") || yyjson_obj_get(root, "error");
+            const bool is_answer = yyjson_obj_get(root, "result") || mcpc_error_in(root);
             std::lock_guard<std::mutex> lk(calls_mu_);
             if (is_answer) mcpc_read_answer(root, call->is_error, call->error_code, call->payload);
             yyjson_doc_free(doc);
