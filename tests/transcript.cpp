@@ -989,3 +989,27 @@ TEST(terminals_are_told_in_a_way_that_they_know) {
     }
     EXPECT_EQ(got, "a(here)b(elsewhere)(up)");
 }
+
+TEST(the_answer_of_a_provider_opens_on_the_whole_screen) {
+    const std::string body = R"({"error":{"message":"THE ANSWER"}})";
+    ScriptedServer server([&](const std::string&, const std::string&) {
+        return "HTTP/1.1 400 Bad Request\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    });
+    AgentRig rig("proteus_details", server.url());
+    auto agent = rig.agent();
+    TuiContext ctx;
+    ctx.agent = agent.get();
+    TestScreen s(ctx);
+    s.draw();
+    s.press(typed("Go."));
+    s.press(KeyCode::Enter);
+    for (int i = 0; i < 6000 && s.row_with("The provider's answer") < 0; ++i) {
+        usleep(5000);
+        s.app.handle_waiting_events_for_test();
+        s.draw();
+    }
+    EXPECT_TRUE(!s.shows("{\"error\""));
+    s.press(KeyCode::Up, kModShift);
+    s.press(KeyCode::Enter);
+    EXPECT_TRUE(s.app.has_row_view() && s.row(0).find("The provider's answer") != std::string::npos && s.shows("{\"error\""));
+}
