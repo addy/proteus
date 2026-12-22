@@ -1,4 +1,5 @@
 #include "mcp/mcp_client.hpp"
+#include "llm/provider.hpp"
 #include "security/github_tokens.hpp"
 #include "security/project_trust.hpp"
 #include "tools/feedback.hpp"
@@ -2373,6 +2374,7 @@ std::map<std::string, McpManager::Summary> McpManager::summaries() const {
 std::vector<ToolSpec> McpManager::direct_tool_specs() {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<ToolSpec> out;
+    std::set<std::string> names;  // a provider refuses a list with two tools of the same name
     for (const auto& [sname, list] : cached_tools_) {
         auto cfg_it = configs_.find(sname);
         if (cfg_it != configs_.end() && cfg_it->second.expose == "codemode") {
@@ -2381,6 +2383,7 @@ std::vector<ToolSpec> McpManager::direct_tool_specs() {
         for (const auto& t : list) {
             ToolSpec spec;
             spec.name = make_qualified_tool_name(sname, t.name);
+            if (!names.insert(provider_tool_name(spec.name)).second) continue;
             spec.description = "[MCP:" + sname + "] " + t.description;
             spec.input_schema_json = t.input_schema_json;
             out.push_back(std::move(spec));

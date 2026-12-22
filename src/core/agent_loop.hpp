@@ -338,6 +338,7 @@ private:
     void take_out_images(const std::vector<const ToolResultMessage*>& results, const std::string& why);
     bool take_out_refused_images(int status, const std::string& message, const AgentCallbacks& cbs);
     std::vector<ToolSpec> collect_tools() const;
+    std::string own_tool_name(const std::string& name) const;
     std::set<std::string> reserved_tool_names() const;
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
                                                   const std::string& session_id,

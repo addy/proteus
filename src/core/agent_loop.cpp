@@ -1170,7 +1170,7 @@ static std::string prefix_quote(const std::string& words, const std::string& ses
 static std::string prefix_tool_names(const std::vector<std::string>& names) {
     constexpr size_t kShown = 40;
     std::string out;
-    for (size_t i = 0; i < names.size() && i < kShown; ++i) out += (i > 0 ? ", `" : "`") + names[i] + "`";
+    for (size_t i = 0; i < names.size() && i < kShown; ++i) out += (i > 0 ? ", `" : "`") + provider_tool_name(names[i]) + "`";
     if (names.size() > kShown) out += " and " + std::to_string(names.size() - kShown) + " more";
     return out;
 }
@@ -2273,7 +2273,7 @@ std::string AgentLoop::tell_changes() {
             if (frozen && prefix_tool_text(*frozen) == prefix_tool_text(tool)) {
                 back.push_back(tool.name);
             } else if (frozen || entry != told.end()) {
-                add("The tool `" + tool.name + "` has changed. Its description is now: " + prefix_quote(tool.description, session_tag_) +
+                add("The tool `" + provider_tool_name(tool.name) + "` has changed. Its description is now: " + prefix_quote(tool.description, session_tag_) +
                     "\nIts parameters are now: " + strip_spoofed_tags(tool.input_schema_json, session_tag_));
             } else {
                 added.push_back(tool.name);
@@ -2372,6 +2372,14 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
         return filtered;
     }
     return specs;
+}
+
+// The model knows some tools by another name (see provider_tool_name()), and can use that in scripts, too.
+std::string AgentLoop::own_tool_name(const std::string& name) const {
+    for (const auto& tool : collect_tools()) {
+        if (provider_tool_name(tool.name) == name) return tool.name;
+    }
+    return name;
 }
 
 std::set<std::string> AgentLoop::reserved_tool_names() const {
@@ -2797,7 +2805,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
         size_t i = 0, m = 0;
         yyjson_val* v = nullptr;
         yyjson_arr_foreach(arr, i, m, v) {
-            if (yyjson_is_str(v)) allowed.emplace_back(yyjson_get_str(v));
+            if (yyjson_is_str(v)) allowed.push_back(own_tool_name(yyjson_get_str(v)));
         }
     }
     yyjson_doc_free(d);
@@ -3136,12 +3144,13 @@ void AgentLoop::keep_shown_images(ToolExecutionResult& res) const {
     }
 }
 
-ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_name,
+ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& called_name,
                                                       const std::string& args_json,
                                                       const std::string& parent_call_id,
                                                       const std::function<bool()>& should_cancel,
                                                       const std::function<void(const std::string&)>& on_output,
                                                       bool typed_by_user) {
+    const std::string tool_name = own_tool_name(called_name);
     ToolExecutionResult res = check_and_run_tool(tool_name, args_json, parent_call_id, should_cancel, on_output, typed_by_user);
     if (res.decision_label == "deny") tell_refusal(tool_name, res.output);
     return res;

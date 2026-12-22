@@ -103,7 +103,7 @@ A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKE
 ### Tool Exposure
 
 - `"codemode"` *(default)*: Only server summaries appear in the system prompt; the model discovers exact TypeScript signatures via `tool_search` and invokes them inside `code_exec` as `mcp.<server>.<tool>(args)`.
-- `"direct"`: Injects the server's tool schemas directly into the LLM request.
+- `"direct"`: Injects the server's tool schemas directly into the LLM request, under names such as `mcp__docs__search`. Providers take only letters, digits, `_` and `-` there, and at most 64 of them. If a name doesn't fit, `_` stands for each other character, the rest is cut, and a short code follows that belongs to this name: `admin.reset` becomes `mcp__docs__admin_reset_a99794e2`. Only the model sees that. Hooks, permission rules and lists of tools have the server's own name.
 - `"both"`: Exposes tools both directly and inside Code Mode.
 
 If a server says how to use it (`instructions`), the first 300 characters stand in the system prompt, in quotes and marked as the server's own words.
