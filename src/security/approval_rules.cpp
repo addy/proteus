@@ -5,6 +5,7 @@
 #include "security/permissions.hpp"
 #include "security/shell_command.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <utility>
@@ -264,14 +265,6 @@ static std::string site_of(std::string_view url) {
     return scheme + "://" + host;
 }
 
-static bool is_mcp_resource(const PermissionRequest& req) {
-    const std::string& t = req.tool_name;
-    if (!t.starts_with("mcp:") || !t.ends_with(":resource")) return false;
-    // A tool that is called "resource" has the target "<server>/resource"; a resource has a URI.
-    std::string server = t.substr(4, t.size() - 4 - std::strlen(":resource"));
-    return req.target != server + "/resource" && req.target.find(':') != std::string::npos;
-}
-
 static bool bound_to_target(std::string_view tool) {
     return tool == "tool:promote" || tool == "verify_script" || tool == "watch" ||
            tool == "watch:auto_turn" || tool.starts_with("promoted:") || tool.starts_with("mcp:") ||
@@ -304,9 +297,9 @@ static bool other_covered(const ApprovalRule& r, const PermissionRequest& req) {
         case Kind::Site:
             return r.value.size() == 1 && !r.value[0].empty() && r.value[0] == site_of(req.target);
         case Kind::Target:
-            return r.value.size() == 1 && r.value[0] == req.target && !is_mcp_resource(req);
+            return r.value.size() == 1 && r.value[0] == req.target && !req.reads_mcp_resource;
         case Kind::Resources:
-            return is_mcp_resource(req);
+            return req.reads_mcp_resource;
         case Kind::Tool:
             return true;
         default:
@@ -345,7 +338,7 @@ std::vector<ApprovalRule> rules_for_request(const PermissionRequest& req) {
         if (site.empty()) return {};
         return {{0, tool, Kind::Site, {std::move(site)}}};
     }
-    if (apprule::is_mcp_resource(req)) return {{0, tool, Kind::Resources, {}}};
+    if (req.reads_mcp_resource) return {{0, tool, Kind::Resources, {}}};
     if (apprule::bound_to_target(tool)) return {{0, tool, Kind::Target, {req.target}}};
     return {{0, tool, Kind::Tool, {}}};
 }
@@ -384,10 +377,10 @@ std::string describe_rule(const ApprovalRule& r) {
             return "read resources from " + r.tool.substr(4, r.tool.size() - 4 - std::strlen(":resource"));
         case Kind::Target:
             if (r.tool.starts_with("mcp:")) {
-                size_t c = r.tool.find(':', 4);
-                if (c != std::string::npos) {
-                    return "use " + r.tool.substr(c + 1) + " of " + r.tool.substr(4, c - 4);
-                }
+                // Both names can have a ':' in them. The target has a '/' between them, and is the same otherwise.
+                const std::string names = r.tool.substr(4), target = first();
+                const auto at = std::mismatch(names.begin(), names.end(), target.begin(), target.end()).second;
+                if (at != target.end() && *at == '/') return "use " + std::string(at + 1, target.end()) + " of " + std::string(target.begin(), at);
             }
             return r.tool + " " + first();
         case Kind::Tool:

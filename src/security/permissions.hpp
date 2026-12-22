@@ -61,6 +61,10 @@ struct PermissionRequest {
 
     // For questions that can end before the answer: true once nobody waits for it any more.
     std::function<bool()> withdrawn{};
+
+    // To read a resource of an MCP server, with its address as the target. The name of the tool doesn't tell, because servers
+    // name their tools themselves.
+    bool reads_mcp_resource = false;
 };
 
 // Replaces the target of a file tool's request with the file it really leads to. Requests for other
