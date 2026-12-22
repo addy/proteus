@@ -485,8 +485,6 @@ def terminal_is_given_back(box):
 @check
 def terminal_that_is_gone(box):
     """Without its terminal, the terminal interface ends in order, even if no signal has told it."""
-    if SYSTEM == "windows":
-        raise Skip("Windows ends the programs of a console that closes")
     box.write("work.py", b"import time\nwhile True:\n    open('log', 'a').write('x')\n    time.sleep(0.05)\n")
 
     class Model(MockModel):
@@ -495,7 +493,9 @@ def terminal_that_is_gone(box):
                 return call_tool("shell", command="echo hi > allowed.txt")
             return call_tool("shell", command=run_python("work.py"), background=True)
 
-    command = ["/bin/sh", "-c", "trap '' HUP; exec \"$@\"", "sh", *box.command("--tui", *start_mock_model(Model))]
+    command = box.command("--tui", *start_mock_model(Model))
+    if SYSTEM != "windows":
+        command = ["/bin/sh", "-c", "trap '' HUP; exec \"$@\"", "sh", *command]
     with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
         terminal.wait_for("Ask Proteus")
         terminal.press("Work.\r")
@@ -506,7 +506,7 @@ def terminal_that_is_gone(box):
         terminal.program.hang_up()
         start = time.monotonic()
         code = terminal.wait_for_exit()
-        assert code == 128 + signal.SIGHUP and time.monotonic() - start < 10, (code, time.monotonic() - start)
+        assert code == 129 and time.monotonic() - start < 10, (code, time.monotonic() - start)  # as after SIGHUP
     written = len(box.read("log"))
     time.sleep(0.5)
     assert len(box.read("log")) == written, "the task still runs"

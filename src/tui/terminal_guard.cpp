@@ -155,6 +155,11 @@ bool guard_terminal(std::string_view undo, void (*wake)()) {
 }
 
 bool restore_terminal_modes() {
+#ifdef __COSMOPOLITAN__
+    // Without the console, Cosmopolitan's tcsetattr() would crash.
+    uint32_t mode = 0;
+    if (g_guard_has_console && !GetConsoleMode(g_guard_console[0], &mode)) return false;
+#endif
     if (tcsetattr(STDIN_FILENO, TCSANOW, &g_guard_modes) != 0) return false;
 #ifdef __COSMOPOLITAN__
     for (int i = 0; i < 2 && g_guard_has_console; ++i) (void)SetConsoleMode(g_guard_console[i], g_guard_console_modes[i]);
