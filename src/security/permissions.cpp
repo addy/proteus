@@ -908,8 +908,9 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
 }
 
 // In the order of evaluate_with_meta().
-bool PermissionEngine::can_allow(const std::string& tool) const {
+bool PermissionEngine::can_allow(const std::string& tool, std::optional<ApprovalMode> in_mode) const {
     std::lock_guard<std::mutex> lock(mu_);
+    const ApprovalMode mode = in_mode.value_or(mode_);
     const auto any = [&](const std::vector<PermissionRule>& rules, PermissionEffect effect, const auto& also) {
         return std::any_of(rules.begin(), rules.end(), [&](const PermissionRule& r) {
             return r.effect == effect && (r.tool_pattern.empty() || glob_match(r.tool_pattern, tool)) && also(r);
@@ -924,12 +925,12 @@ bool PermissionEngine::can_allow(const std::string& tool) const {
     if (any(locked_rules_, PermissionEffect::Deny, every_call) || any(rules_, PermissionEffect::Deny, every_call)) return false;
     if (!non_interactive_ || ask_cb_) return true;
     if (any(locked_rules_, PermissionEffect::Ask, every_call)) return false;
-    if (mode_ == ApprovalMode::Yolo) return true;
+    if (mode == ApprovalMode::Yolo) return true;
     if (any(locked_rules_, PermissionEffect::Allow, some_calls) || any(rules_, PermissionEffect::Allow, not_by_default)) return true;
     if (std::any_of(approvals_.begin(), approvals_.end(), [&](const ApprovalRule& r) { return r.tool == tool; })) return true;
     if (any(rules_, PermissionEffect::Ask, every_call)) return false;
     if (any(rules_, PermissionEffect::Allow, some_calls)) return true;
-    return tool == "read" || tool == "glob" || tool == "grep" || (tool == "shell" && mode_ == ApprovalMode::Auto);
+    return tool == "read" || tool == "glob" || tool == "grep" || (tool == "shell" && mode == ApprovalMode::Auto);
 }
 
 // Waits for a lock, but not longer than somebody waits for us.

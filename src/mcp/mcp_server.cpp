@@ -665,12 +665,15 @@ bool McpServer::can_work(const std::string& name) const {
 }
 
 std::string McpServer::start_notice() const {
-    if (permissions_ && permissions_->yolo()) return "";
+    if (!permissions_ || permissions_->yolo()) return "";
     std::string names;
     for (const auto& spec : exposed_tool_specs(/*also_useless=*/true)) {
-        if (!can_work(spec.name) && !spec.name.starts_with("shell_")) names += (names.empty() ? "" : ", ") + spec.name;
+        // Whoever has forbidden the others with a rule knows why they are missing.
+        const bool needs_approval = !can_work(spec.name) && permissions_->can_allow(spec.name, ApprovalMode::Yolo);
+        if (needs_approval && !spec.name.starts_with("shell_")) names += (names.empty() ? "" : ", ") + spec.name;
     }
-    return names.empty() ? "" : "Not offered: " + names + ". They need approval, and there is nobody to ask. --yolo allows them.";
+    if (names.empty()) return "";
+    return "Not offered: " + names + ". They need approval, and there is nobody to ask." + (permissions_->yolo_locked() ? "" : " --yolo allows them.");
 }
 
 std::vector<ToolSpec> McpServer::exposed_tool_specs(bool also_useless) const {
