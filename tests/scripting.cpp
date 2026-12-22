@@ -922,6 +922,25 @@ TEST(replay_finds_no_change_where_a_rule_still_asks) {
     CHECK_CASE(again.code == 0 && has(again.out, "Steps: 1 | matched: 1 |"), again.out + again.err);
 }
 
+// Such a rule asks every time, so an answer to it covers nothing else.
+TEST(replay_remembers_no_answer_to_a_locked_rule) {
+    const std::string ws = make_temp_dir("proteus_replay_locked");
+    const auto shell = [](const char* command, const char* decision) {
+        return proteus::CassetteEntry{"1", "", "shell", std::string(R"({"command":")") + command + "\"}", decision, false, ""};
+    };
+    const std::vector<proteus::CassetteEntry> calls = {shell("npm test", "allow_session"), shell("npm test -- fast", "allow")};
+    for (const bool locked : {false, true}) {
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws);
+        if (locked) perms.add_locked_rule({proteus::PermissionEffect::Ask, "shell", "npm test", "policy"});
+        const auto report = proteus::replay_entries_policies(calls, "test", ws, &perms, nullptr);
+        EXPECT_TRUE(report.ok() && report.value->steps.size() == 2);
+        const auto& steps = report.value->steps;
+        CHECK_CASE(steps[0].replayed_decision == "ask" && steps[1].replayed_decision == (locked ? "ask" : "allow"),
+                   std::string(locked ? "locked: " : "usual: ") + steps[0].replayed_decision + ", " + steps[1].replayed_decision);
+    }
+}
+
 TEST(replay_finds_the_rules_for_a_verification_script) {
     using proteus::PermissionEffect;
     using Rules = std::vector<proteus::PermissionRule>;
