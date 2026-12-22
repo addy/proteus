@@ -153,9 +153,13 @@ public:
     // True when the project search found the user's own ~/.proteus.
     bool project_is_home() const { return project_is_home_; }
     // Leaves the project folder out, except for its skills.
-    void withhold_project() { project_source_ = ProjectSource::Withheld; }
+    void withhold_project() {
+        project_source_ = ProjectSource::Withheld;
+        project_trusted_ = false;
+    }
     // Uses this copy of the project's files (path below .proteus -> content) instead of the disk.
-    void use_project_snapshot(const std::map<std::string, std::string>& files);
+    // Without trust there is nothing in it, and the project's skills still replace no others.
+    void use_project_snapshot(const std::map<std::string, std::string>& files, bool trusted = true);
     // Keeps the copy in step with a file that Proteus itself saved, or removed (no content).
     void update_project_snapshot(const std::string& rel_path,
                                  std::optional<std::string> content) const;
@@ -183,7 +187,8 @@ public:
     // Resolves CA bundle: explicit override -> SSL_CERT_FILE env -> overlay certs/cacert.pem.
     Result<OverlayFile> load_ca_bundle(std::string_view explicit_path = "") const;
 
-    // Discovers & merges skills across Zip -> User -> Project (higher layer overrides by name).
+    // Discovers & merges skills across Zip -> User -> Project (higher layer overrides by name, except
+    // that a project's skills override nothing until the project is trusted).
     std::vector<Skill> list_skills() const;
 
     // Loads & deep-merges config.json across Zip -> User -> Project.
@@ -216,6 +221,7 @@ private:
         std::map<std::string, File> files;  // keyed by overlay_file_key(path)
     };
     ProjectSource project_source_ = ProjectSource::Disk;
+    bool project_trusted_ = true;
     bool project_is_home_ = false;
     std::shared_ptr<Snapshot> snapshot_;
 

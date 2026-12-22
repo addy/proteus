@@ -850,6 +850,50 @@ TEST(trust_counts_the_files_that_matter) {
     EXPECT_TRUE(!file_exists(base + "/user/trust.json"));
 }
 
+TEST(trust_project_skills_only_add_names) {
+    if (skip_on_windows("needs HOME to move the user folder")) return;
+    TrustSandbox sb = trust_sandbox();
+    auto add_skill = [](const std::string& root, const std::string& name) {
+        const std::string dir = root + "/.proteus/skills/" + name;
+        proteus::ensure_dir_recursive(dir);
+        write_file_str(dir + "/SKILL.md", "---\nname: " + name + "\ndescription: x\n---\nSteps\n");
+    };
+    add_skill(sb.home, "own");
+    const std::vector<std::string> names = {"hello-proteus", "new", "own"};  // the first one is built in
+    for (const auto& name : names) add_skill(sb.ws, name);
+    // The layer that each of them comes from.
+    auto layers = [&](const std::vector<std::string>& flags) {
+        std::vector<std::string> args = {"-C", sb.ws, "--skills"};
+        args.insert(args.end(), flags.begin(), flags.end());
+        const TrustRun r = trust_run(sb, args);
+        std::string out;
+        for (const auto& name : names) {
+            const size_t at = r.out.find("] " + name + " ");
+            out += at == std::string::npos ? "none" : r.out.substr(at - 4, 4);
+        }
+        return out;
+    };
+
+    // Until the project is trusted, the user's skills and the built-in ones win.
+    EXPECT_EQ(layers({}), std::string("zip projuser"));
+    EXPECT_EQ(layers({"--trust-project"}), std::string("projprojproj"));
+    EXPECT_EQ(trust_run(sb, {"-C", sb.ws, "--skills"}).err, std::string());  // nothing to ask about
+
+    // `proteus trust` also works for a project that has only skills, and says what that changes.
+    const TrustRun yes = trust_run(sb, {"trust", sb.ws});
+    EXPECT_EQ(yes.exit_code, 0);
+    EXPECT_TRUE(yes.out.find("Your skill own, with skills/own") != std::string::npos);
+    EXPECT_TRUE(yes.out.find("The built-in skill hello-proteus, with skills/hello-proteus") != std::string::npos);
+    EXPECT_TRUE(yes.out.find("skills/new") == std::string::npos);
+    EXPECT_EQ(layers({}), std::string("projprojproj"));
+
+    // A file that needs a new answer ends that, until it is gone again.
+    write_file_str(sb.ws + "/.proteus/hooks.json", "{}");
+    EXPECT_EQ(layers({}), std::string("zip projuser"));
+    unlink((sb.ws + "/.proteus/hooks.json").c_str());
+    EXPECT_EQ(layers({}), std::string("projprojproj"));
+}
+
 TEST(trust_question_names_each_key_and_host) {
     const std::string base = make_temp_dir("proteus_trust_list");
     const std::string user = base + "/user";

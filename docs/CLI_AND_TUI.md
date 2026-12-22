@@ -172,7 +172,7 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 
 ### Trusting a Project
 
-A project's `.proteus/` folder can run commands, start servers, and change where requests go. When you start the TUI or `--chat` in a project with such a folder, Proteus asks before it does anything else. The question lists what the folder would do: the commands it runs, the MCP servers it starts or connects to, the keys it sends and to which host, and the settings it changes.
+A project's `.proteus/` folder can run commands, start servers, and change where requests go. When you start the TUI or `--chat` in a project with such a folder, Proteus asks before it does anything else. The question lists what the folder would do: the commands it runs, the MCP servers it starts or connects to, the keys it sends and to which host, the settings it changes, and the skills it replaces.
 
 | Answer | Effect |
 |---|---|

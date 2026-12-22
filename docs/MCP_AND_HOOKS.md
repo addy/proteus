@@ -151,7 +151,7 @@ proteus hook patch   --base ./template.com --x86 ./leaf_x86.hex --arm ./leaf_arm
 
 ## Skills (`SKILL.md`)
 
-Place skills at `skills/<name>/SKILL.md` in any overlay layer (`./.proteus/`, `~/.proteus/`, or `/zip/`). Skills are text, so a project's skills load even if you don't trust the project. Skills use YAML frontmatter followed by a Markdown body:
+Place skills at `skills/<name>/SKILL.md` in any overlay layer (`./.proteus/`, `~/.proteus/`, or `/zip/`). Skills are text, so a project's skills load even if you don't [trust the project](TOOLS_AND_SAFETY.md#project-trust). Until you do, your own skills and the built-in ones win over a project's skill of the same name. Proteus doesn't ask about a project that has only skills, but `proteus trust` works there too. Skills use YAML frontmatter followed by a Markdown body:
 
 ```markdown
 ---
