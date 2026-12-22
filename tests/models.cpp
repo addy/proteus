@@ -592,11 +592,13 @@ TEST(limits_that_a_provider_reports_are_used) {
                                                    R"("capabilities":{"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},)"
                                                    R"("high":{"supported":true},"max":{"supported":true},"xhigh":null},"thinking":{"supported":true,)"
                                                    R"("types":{"adaptive":{"supported":true},"disabled":{"supported":true},"enabled":{"supported":false}}}}},)"
+                                                   R"({"type":"model","id":"claude-haiku-5-5","max_input_tokens":1000000,"max_tokens":128000,"capabilities":{)"
+                                                   R"("effort":{"low":{"supported":true}},"thinking":{"types":{"adaptive":{"supported":true}}}}},)"
                                                    R"({"type":"model","id":"claude-old-1","max_input_tokens":null,"max_tokens":null}],"has_more":false})")});
         pcfg.base_url = server.url();
         const auto models = proteus::fetch_provider_models(http, nullptr, "anthropic", pcfg);
         const std::string head = proteus::to_lower(server.head(0));
-        CHECK_CASE(models.ok() && models.value->size() == 2, "Anthropic's model list");
+        CHECK_CASE(models.ok() && models.value->size() == 3, "Anthropic's model list");
         CHECK_CASE(head.starts_with("get /v1/models?limit=1000 ") && head.find("x-api-key: key") != std::string::npos &&
                        head.find("anthropic-version: 2023-06-01") != std::string::npos && head.find("authorization") == std::string::npos,
                    "request for Anthropic's model list: " + head);
@@ -606,6 +608,9 @@ TEST(limits_that_a_provider_reports_are_used) {
                    "limits from Anthropic");
         CHECK_CASE(json_at(first_body("anthropic", "claude-next-7", "off"), "thinking") == R"({"type":"disabled"})", "levels from Anthropic");
         CHECK_CASE(proteus::model_facts("anthropic", "claude-old-1").max_prompt == 200000, "limits that Anthropic doesn't report");
+        const auto haiku = proteus::model_facts("anthropic", "claude-haiku-5-5");
+        CHECK_CASE(haiku.accepts(Effort::Off) && haiku.accepts(Effort::Low) && !haiku.accepts(Effort::High),
+                   "a list that doesn't say whether thinking can be turned off");
     }
     // Google
     {
