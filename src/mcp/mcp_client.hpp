@@ -287,6 +287,8 @@ private:
     // Reads a message from the server: an answer, a request or a notification. Returns false if it isn't one.
     // `for_call` is the call that it came for, over HTTP.
     bool handle_incoming_message(const std::string& json_msg, int64_t for_call = 0);
+    // The same for one that is too long to read. Whoever waits for it hears that.
+    void refuse_long_message(const std::string& id_json, bool is_request);
     void handle_server_request(const std::string& id_json,
                                const std::string& method,
                                const std::string& params_json,

@@ -4,6 +4,7 @@
 #include "core/program.hpp"
 #include "core/json_compact.hpp"
 #include "core/version.hpp"
+#include "mcp/mcp_content.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -441,6 +442,9 @@ constexpr int kOauthRenewalMs = 30000;       // for the login server
 constexpr int kOauthOtherRenewalMs = 40000;  // for another running Proteus that renews the same login
 constexpr int kOauthLastMs = 5000;           // for the login server, when Proteus ends
 constexpr int kOauthLoginOver = 400;         // or another status from 400 to 499: the user has to sign in again
+constexpr size_t kOauthMostBody = 1024 * 1024;  // bytes of a login server's answer
+constexpr size_t kOauthMostError = 500;         // of them, in a message
+constexpr size_t kOauthMostAddress = 8000;
 
 int64_t oauth_now_ms() {
     using namespace std::chrono;
@@ -645,8 +649,8 @@ Result<OAuthTokenSet> OAuthManager::parse_token_response(const std::string& body
     if (!err.empty()) {
         std::string desc = json_str(root, "error_description");
         yyjson_doc_free(doc);
-        return Result<OAuthTokenSet>::Err("OAuth token error: " + err +
-                                              (desc.empty() ? "" : (" (" + desc + ")")),
+        return Result<OAuthTokenSet>::Err("OAuth token error: " + mcp_line(err) +
+                                              (desc.empty() ? "" : (" (" + mcp_line(desc) + ")")),
                                           kOauthLoginOver);
     }
 
@@ -705,6 +709,7 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const OAuthTokenSet& existing,
     }
 
     HttpRequest req;
+    req.most_body = kOauthMostBody;
     req.method = "POST";
     req.url = existing.token_endpoint;
     req.insecure_skip_verify = insecure_skip_verify;
@@ -858,10 +863,13 @@ Result<OAuthDiscovery> OAuthManager::discover(
         probe.body =
             R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":")" +
             std::string(kVersion) + R"("}}})";
-        auto presp = http_.request(probe);
-        if (presp.ok() && presp.value->meta.status_code == 401) {
-            effective_www_auth = presp.value->meta.get_header("www-authenticate");
-        }
+        (void)http_.request_stream(
+            probe,
+            [&](const HttpResponseMeta& meta) {
+                if (meta.status_code == 401) effective_www_auth = meta.get_header("www-authenticate");
+                return false;
+            },
+            [](std::string_view) { return false; });
     }
 
     OAuthDiscovery disc;
@@ -883,6 +891,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
 
     for (const auto& prm_url : prm_candidates) {
         HttpRequest req;
+        req.most_body = kOauthMostBody;
         req.method = "GET";
         req.url = prm_url;
         req.timeout_ms = 10000;
@@ -947,6 +956,7 @@ Result<OAuthDiscovery> OAuthManager::discover(
 
     for (const auto& murl : meta_urls) {
         HttpRequest req;
+        req.most_body = kOauthMostBody;
         req.method = "GET";
         req.url = murl;
         req.timeout_ms = 10000;
@@ -1064,6 +1074,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
             yyjson_mut_obj_add_val(doc, root, "response_types", rtypes);
 
             HttpRequest dcr_req;
+            dcr_req.most_body = kOauthMostBody;
             dcr_req.method = "POST";
             dcr_req.url = disc.registration_endpoint;
             dcr_req.insecure_skip_verify = cfg.insecure_skip_verify;
@@ -1079,7 +1090,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
             if (dcr_resp.value->meta.status_code < 200 || dcr_resp.value->meta.status_code >= 300) {
                 return Result<OAuthTokenSet>::Err("OAuth DCR HTTP " +
                                                   std::to_string(dcr_resp.value->meta.status_code) +
-                                                  ": " + dcr_resp.value->body);
+                                                  ": " + mcp_line(dcr_resp.value->body, kOauthMostError));
             }
             yyjson_doc* rdoc = yyjson_read(dcr_resp.value->body.c_str(), dcr_resp.value->body.size(), 0);
             if (!rdoc) return Result<OAuthTokenSet>::Err("Invalid JSON from OAuth DCR endpoint");
@@ -1128,6 +1139,9 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
         auth_url += "&resource=" + url_encode(disc.resource_url);
     }
 
+    if (build_browser_launch_argv(auth_url, false, false).empty() || mcp_line(auth_url, kOauthMostAddress) != auth_url) {
+        return Result<OAuthTokenSet>::Err("The login server's address can't be opened in a browser: " + mcp_line(auth_url));
+    }
     if (auth_handler_) {
         auth_handler_(auth_url);
     } else {
@@ -1144,8 +1158,8 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
 
     if (auto it = params.find("error"); it != params.end()) {
         std::string desc = params.count("error_description") ? params.at("error_description") : "";
-        return Result<OAuthTokenSet>::Err("OAuth authorization denied: " + it->second +
-                                          (desc.empty() ? "" : (" (" + desc + ")")));
+        return Result<OAuthTokenSet>::Err("OAuth authorization denied: " + mcp_line(it->second) +
+                                          (desc.empty() ? "" : (" (" + mcp_line(desc) + ")")));
     }
     auto st_it = params.find("state");
     if (st_it == params.end() || st_it->second != state) {
@@ -1174,6 +1188,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
     }
 
     HttpRequest tok_req;
+    tok_req.most_body = kOauthMostBody;
     tok_req.method = "POST";
     tok_req.url = disc.token_endpoint;
     tok_req.insecure_skip_verify = cfg.insecure_skip_verify;
@@ -1193,7 +1208,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
     if (tok_resp.value->meta.status_code < 200 || tok_resp.value->meta.status_code >= 300) {
         return Result<OAuthTokenSet>::Err("OAuth token HTTP " +
                                           std::to_string(tok_resp.value->meta.status_code) + ": " +
-                                          tok_resp.value->body);
+                                          mcp_line(tok_resp.value->body, kOauthMostError));
     }
 
     auto parsed = parse_token_response(tok_resp.value->body, client_id, client_secret,

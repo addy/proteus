@@ -16,6 +16,7 @@
 #include "tui/terminal.hpp"
 #include "tui/tui_app.hpp"
 
+#include "miniz.h"
 #include "yyjson.h"
 
 #include <algorithm>
@@ -113,11 +114,25 @@ std::string rpc_cancel(const std::string& id) {
     return R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":)" + id + "}}";
 }
 
-// A question of a server's: "ask" is for the model, and "form" for the user.
-std::string rpc_question(const std::string& id, const std::string& kind) {
+// A question of a server's: "ask" is for the model, and "form" for the user. `how` can be "long" or "many fields".
+std::string rpc_question(const std::string& id, const std::string& kind, const std::string& how = "") {
+    std::string words = "Which note?", fields;
+    if (how == "long") words += std::string(kind == "form" ? 10000 : 300000, '?');
+    for (int i = 0; how == "many fields" && i < 51; ++i) fields += std::string(i > 0 ? "," : "") + "\"field" + std::to_string(i) + "\":{}";
     return R"({"jsonrpc":"2.0","id":)" + id +
-           (kind == "form" ? R"(,"method":"elicitation/create","params":{"message":"Which note?","requestedSchema":{"type":"object"}}})"
-                           : R"(,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"Which note?"}}],"maxTokens":100}})");
+           (kind == "form" ? R"(,"method":"elicitation/create","params":{"message":")" + words + R"(","requestedSchema":{"type":"object","properties":{)" + fields + "}}}}"
+                           : R"(,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":")" + words + R"("}}],"maxTokens":100}})");
+}
+
+constexpr size_t kMiB = 1024 * 1024;
+
+// An answer with this many MiB, or a "question". Servers write the id first or last. Another one in the result means nothing.
+std::string large_message(const std::string& id, int mib, const std::string& form) {
+    const std::string result = R"({"isError":false,"id":4321,"content":[{"type":"text","text":"a \"quote }], \\)" +
+                               std::string(static_cast<size_t>(mib) * kMiB, 'x') + "\"}]}";
+    if (form == "last") return R"({"result":)" + result + R"(,"jsonrpc":"2.0", "id" : )" + id + "}";
+    if (form == "question") return R"({"jsonrpc":"2.0","id":)" + id + R"(,"method":"sampling/createMessage","params":)" + result + "}";
+    return rpc_result(id, result);
 }
 
 const char* const kHello =
@@ -138,8 +153,9 @@ const char* const kTools = R"({"tools":[{"name":"echo","description":"Says it ag
 //     work N MS    reports progress N times, MS milliseconds apart, and answers. With "stall" behind it, it doesn't
 //                  answer, and with "stray", its progress is that of another request
 //     sleep        reads nothing until the test calls wake_up(), and answers then
+//     flood N HOW  answers with N MiB, and has the id "first" or "last". With "question", it sends such a request, and answers
 //     ask, form    asks the model or the user, and returns the answer. With "withdraw N M", it takes the question back
-//                  after N milliseconds, and answers M milliseconds later
+//                  after N milliseconds, and answers M milliseconds later. See rpc_question() for others
 //
 // It has a resource "a:b", and never answers a request for "a:wait". A URI that is JSON gets that as the whole result.
 // With "one start", it doesn't start again. With "slow start", it says hello only after wake_up().
@@ -204,10 +220,17 @@ TEST_PROGRAM(mcp_server) {
             }
             if (has(m.text, "stall")) continue;
         }
+        if (m.tool == "flood") {
+            int mib = 0;
+            char how[16] = "";
+            (void)std::sscanf(m.text.c_str(), "%d %15s", &mib, how);
+            say(large_message(m.id, mib, how));
+            if (how != std::string("question")) continue;
+        }
         if (m.tool == "ask" || m.tool == "form") {
             const std::string id = "\"q" + std::to_string(asked.size() + 1) + "\"";
             asked[id] = m.id;
-            say(rpc_question(id, m.tool));
+            say(rpc_question(id, m.tool, m.text));
             int until_cancel_ms = 0, until_answer_ms = 0;
             if (std::sscanf(m.text.c_str(), "withdraw %d %d", &until_cancel_ms, &until_answer_ms) != 2) continue;
             usleep(static_cast<useconds_t>(until_cancel_ms) * 1000);
@@ -850,6 +873,8 @@ struct LoginServer {
     std::atomic<int> renewals{0}, refusals{0};  // what the login server was asked for, and the MCP server refused
     // Runs at each renewal. What it returns is the answer instead of a new login.
     std::function<std::string()> at_renewal = [] { return ""; };
+    // Can answer a request instead of this server, if it returns something.
+    std::function<std::string(const std::string& head)> instead = [](const std::string&) { return ""; };
     KeepAliveServer server{[this](const RpcMessage& m, const KeepAliveServer::Connection& c) { return answer(m, c); }};
 
     void expire() {
@@ -869,6 +894,7 @@ struct LoginServer {
 private:
     std::optional<std::string> answer(const RpcMessage& m, const KeepAliveServer::Connection& c) {
         const std::string close = "Connection: close\r\n", url = server.url();
+        if (const std::string other = instead(c.head); !other.empty()) return other;
         if (has(c.head, "/.well-known/oauth-protected-resource")) {
             return http_answer("200 OK", R"({"resource":")" + url + R"(/mcp","authorization_servers":[")" + url + R"("]})", close);
         }
@@ -1781,7 +1807,6 @@ TEST(images_that_a_model_cant_see_are_only_named) {
     const auto image = [](const char* type, int width = 640, int height = 480, size_t size = 1000) {
         return proteus::ImageAttachment{type, std::string(size, 'x'), "", size, width, height};
     };
-    constexpr size_t kMiB = 1024 * 1024;
     for (const Case& c : {
              Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/gif"), ""},
              Case{Kind::Anthropic, "anthropic", "claude-opus-5-6", image("image/png", 8000, 1), ""},
@@ -1835,7 +1860,6 @@ TEST(a_result_shows_a_limited_number_of_images) {
 }
 
 TEST(a_request_has_a_limited_size_of_images) {
-    constexpr size_t kMiB = 1024 * 1024;
     const auto image = [](size_t size) { return proteus::ImageAttachment{"image/png", std::string(size, 'x'), "", size, 640, 480}; };
     // The number of each result whose images have to go. Each message has results of these sizes, or "me" for an image of the user's.
     const auto left_out = [&](const std::vector<std::vector<size_t>>& results, size_t from_user, proteus::ProviderKind api, const std::string& model) {
@@ -1874,6 +1898,193 @@ TEST(a_request_has_a_limited_size_of_images) {
     }
     // What isn't sent needs no room.
     EXPECT_EQ(left_out({{9 * kMiB}, {9 * kMiB}, {9 * kMiB}}, 0, Kind::OpenAIChat, "gpt-6-sol"), std::string("..."));
+}
+
+// --- How much servers may send ---
+
+const std::string kTooLong = "Error: The server's answer is larger than 16 MiB, so it wasn't read.\nThe server has probably carried out the call.";
+
+TEST(messages_of_mcp_servers_have_a_limited_size) {
+    StdioServer server;
+    const auto large = server.call("flood", "15 first");
+    CHECK_CASE(!large.is_error && large.output.size() > 15 * kMiB, large.output.substr(0, 200));
+    for (const char* form : {"17 first", "17 last"}) {
+        const TimedCall flood([&] { return server.call("flood", form); });
+        CHECK_CASE(flood.output == kTooLong && flood.ms < 20000, std::string(form) + ": " + flood.output.substr(0, 200) + ", after " + std::to_string(flood.ms) + " ms");
+        CHECK_CASE(server.call("echo", "still here").output == "still here", form);
+    }
+    // A request of the server's may have the same id as our call.
+    const auto question = server.call("flood", "17 question");
+    CHECK_CASE(question.output == "17 question", question.output.substr(0, 200));
+    CHECK_CASE(wait_until([&] { return server.noted("answer") == "error: The message is larger than 16 MiB"; }), server.noted("answer"));
+    EXPECT_EQ(server.count("start"), 1);
+}
+
+TEST(messages_over_http_have_a_limited_size) {
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        const RpcMessage m = read_rpc(body);
+        const std::string close = "Connection: close\r\n";
+        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello), close);
+        if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools), close);
+        if (m.method != "tools/call") return http_answer("202 Accepted", "", close);
+        if (m.text == "document") return http_answer("200 OK", large_message(m.id, 17, "first"), close);
+        if (m.text == "events") return sse_http("data: " + large_message(m.id, 17, "first") + "\n\n");
+        if (m.text == "broken") return http_answer("500 Oops", "<html>\n  <h1>Broken</h1>\n" + std::string(kMiB, 'x'), close);
+        if (m.text == "refused") {
+            const std::string error = R"({"code":-32000,"message":"No.\nReally )" + std::string(kMiB, 'x') + "\"}";
+            return http_answer("200 OK", R"({"jsonrpc":"2.0","id":)" + m.id + R"(,"error":)" + error + "}", close);
+        }
+        return http_answer("200 OK", rpc_result(m.id, text_result(m.text)), close);
+    });
+    proteus::HttpClient http;
+    proteus::McpManager mcp(&http, nullptr, nullptr);
+    mcp.add_server_config(http_server_config(server.url()));
+    EXPECT_TRUE(mcp.connect_server("notes", false).ok());
+    struct Case {
+        const char* text;
+        std::string start;
+        size_t most;  // bytes of the output
+    };
+    for (const Case& c : {Case{"document", kTooLong, kTooLong.size()}, Case{"events", kTooLong, kTooLong.size()},
+                          Case{"broken", "Error: MCP HTTP 500: <html> <h1>Broken</h1> xxx", 600},
+                          Case{"refused", "Error: MCP error (tools/call): No.\nReally xxx", 9000}, Case{"hello", "hello", 5}}) {
+        const std::string output = mcp.execute_tool("notes", "echo", "{\"text\":" + json_quote(c.text) + "}").output;
+        CHECK_CASE(output.starts_with(c.start) && output.size() <= c.most, std::string(c.text) + ": " + std::to_string(output.size()) + " bytes: " + output.substr(0, 200));
+    }
+}
+
+TEST(what_mcp_servers_say_about_themselves_has_a_limit) {
+    std::string tools;
+    const auto add = [&](const std::string& name, const std::string& description, const std::string& schema) {
+        tools += std::string(tools.empty() ? "" : ",") + "{\"name\":" + json_quote(name) + ",\"description\":" + json_quote(description) + ",\"inputSchema\":" + schema + "}";
+    };
+    add("echo", "Says it again", R"({"type":"object","properties":{"text":{"type":"string"}}})");
+    add("long", std::string(20000, 'd'), R"({"type":"object"})");
+    add("large", "", R"({"type":"object","description":")" + std::string(300000, 's') + "\"}");
+    std::string deep = "{}";
+    for (int i = 0; i < 200; ++i) deep = R"({"type":"array","items":)" + deep + "}";
+    add("deep", "", deep);
+    add("two\nlines", "", "{}");
+    add("clear\x1b[2J", "", "{}");
+    add(std::string(300, 'n'), "", "{}");
+    for (int i = 0; i < 2100; ++i) add("tool" + std::to_string(i), "", "{}");
+    ScriptedServer server([&](const std::string&, const std::string& body) {
+        const RpcMessage m = read_rpc(body);
+        const std::string close = "Connection: close\r\n";
+        const std::string name = json_quote("notes\n\x1b[2J" + std::string(500, 'n'));
+        if (m.method == "initialize") {
+            return http_answer("200 OK", rpc_result(m.id, R"({"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":)" + name + R"(,"version":)" + name + "}}"), close);
+        }
+        if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, "{\"tools\":[" + tools + "]}"), close);
+        return http_answer("202 Accepted", "", close);
+    });
+    proteus::HttpClient http;
+    proteus::McpManager mcp(&http, nullptr, nullptr);
+    mcp.add_server_config(http_server_config(server.url()));
+    EXPECT_TRUE(mcp.connect_server("notes", false).ok());
+    const std::string info = mcp.get_client("notes")->server_info();
+    CHECK_CASE(info.starts_with("notes \\x1b[2Jnnn") && info.size() < 300 && !has(info, "\n"), info);
+
+    const auto all = mcp.all_tools();
+    std::map<std::string, proteus::McpToolInfo> by_name;
+    for (const auto& tool : all) by_name[tool.name] = tool;
+    EXPECT_EQ(all.size(), 2000u);
+    EXPECT_EQ(by_name["echo"].input_schema_json, std::string(R"({"type":"object","properties":{"text":{"type":"string"}}})"));
+    EXPECT_TRUE(by_name["long"].description == std::string(16384, 'd') + "...");
+    for (const char* name : {"large", "deep"}) {
+        CHECK_CASE(by_name[name].input_schema_json == R"({"type":"object"})", by_name[name].input_schema_json.substr(0, 100));
+    }
+    // Such a name could look like something else in a list, and an altered one couldn't be called.
+    for (const auto& [name, tool] : by_name) CHECK_CASE(name.size() < 200 && !has(name, "\n") && !has(name, "\x1b"), name);
+}
+
+TEST(questions_of_mcp_servers_have_a_limited_size) {
+    StdioServer server;
+    std::string message;
+    int asked = 0;
+    server.mcp.set_elicitation_handler([&](const proteus::McpElicitationRequest& form) {
+        ++asked;
+        message = form.message;
+        return proteus::McpElicitationResponse{"accept", "{}"};
+    });
+    server.mcp.set_sampling_handler([&](const proteus::McpSamplingRequest& request) {
+        ++asked;
+        message = request.user_prompt_preview;
+        return proteus::Result<proteus::McpSamplingResponse>::Ok({"The first one.", "mock", "endTurn"});
+    });
+    const auto form = server.call("form", "long");
+    CHECK_CASE(form.output == "accept" && message == "Which note?" + std::string(3989, '?') + "...", form.output + ", " + std::to_string(message.size()) + " bytes");
+    const auto fields = server.call("form", "many fields");
+    CHECK_CASE(fields.output == "error: The form is too large. It can have 50 fields and 64 KiB", fields.output);
+    const auto request = server.call("ask", "long");
+    CHECK_CASE(request.output == "error: The request is too large. It can have 256 KiB", request.output);
+    EXPECT_EQ(asked, 1);
+    CHECK_CASE(server.call("ask").output == "The first one." && message == "Which note?", message);
+}
+
+TEST(scripts_hear_when_a_result_doesnt_fit) {
+    for (const bool json : {false, true}) {
+        for (const int depth : {0, 1}) {  // tools of the model's own have another way
+            proteus::CodeModeOptions opts;
+            opts.nested_depth = depth;
+            proteus::CodeModeEngine engine(nullptr, nullptr, [&](const std::string& tool, const std::string&, const std::string&, const std::function<bool()>&) {
+                if (tool != "mcp__notes__flood") return said("still here");
+                return said((json ? "{\"text\":\"" : "") + std::string(70 * kMiB, 'x') + (json ? "\"}" : ""));
+            });
+            const std::string output = engine.execute(R"(
+                try { console.log("a result: " + typeof await mcp.notes.flood({})); } catch (e) { console.log(e.message); }
+                console.log(await mcp.notes.echo({}));)", "s", "c", opts).output;
+            CHECK_CASE(output == "The result is too large for the memory of a script (64 MiB)\nstill here\n", std::to_string(json) + std::to_string(depth) + ": " + output);
+        }
+    }
+}
+
+std::string gzip(const std::string& text) {
+    const auto number = [](uint32_t n) {
+        std::string out;
+        for (int i = 0; i < 4; ++i) out += static_cast<char>(n >> (8 * i) & 0xff);
+        return out;
+    };
+    size_t size = 0;
+    void* deflated = tdefl_compress_mem_to_heap(text.data(), text.size(), &size, TDEFL_DEFAULT_MAX_PROBES);
+    const std::string out = std::string("\x1f\x8b\x08\0\0\0\0\0\0\x03", 10) + std::string(static_cast<const char*>(deflated), size) +
+                            number(static_cast<uint32_t>(mz_crc32(0, reinterpret_cast<const unsigned char*>(text.data()), text.size()))) +
+                            number(static_cast<uint32_t>(text.size()));
+    mz_free(deflated);
+    return out;
+}
+
+TEST(answers_of_login_servers_have_a_limited_size) {
+    LoginServer server;
+    proteus::HttpClient http;
+    proteus::McpManager mcp(&http, nullptr, nullptr);
+    mcp.add_server_config(http_server_config(server.server.url()));
+    const std::string url = server.server.url(), close = "Connection: close\r\n", page = "<html>\n" + std::string(100000, 'x');
+    const auto addresses = [&](const std::string& path) {
+        return "{\"authorization_endpoint\":" + json_quote(url + path) + ",\"token_endpoint\":" + json_quote(url + "/token") +
+               ",\"registration_endpoint\":" + json_quote(url + "/register") + "}";
+    };
+    const std::string metadata = "/.well-known/oauth-authorization-server", not_found = "Failed to discover OAuth 2.1 authorization_endpoint";
+    struct Case {
+        const char* what;
+        std::string request, answer, error;
+    };
+    for (const Case& c : {
+             Case{"a small document", metadata, http_answer("200 OK", gzip(addresses("/authorize")), close + "Content-Encoding: gzip\r\n"), "signed in"},
+             Case{"a large one", metadata, http_answer("200 OK", addresses("/authorize") + std::string(2 * kMiB, ' '), close), not_found},
+             Case{"one that grows", metadata, http_answer("200 OK", gzip(addresses("/authorize") + std::string(50 * kMiB, ' ')), close + "Content-Encoding: gzip\r\n"), not_found},
+             Case{"a strange address", metadata, http_answer("200 OK", addresses("/\x1b[2J"), close), "The login server's address can't be opened in a browser: " + url + "/\\x1b[2J"},
+             Case{"no registration", "POST /register", http_answer("500 Oops", page, close), "OAuth DCR HTTP 500: <html> xxx"},
+             Case{"no login", "POST /token", http_answer("500 Oops", page, close), "OAuth token HTTP 500: <html> xxx"},
+             Case{"a long reason", "POST /token", http_answer("200 OK", R"({"error":"no\nway","error_description":")" + std::string(100000, 'x') + "\"}", close), "OAuth token error: no way (xxx"},
+         }) {
+        server.instead = [&](const std::string& head) { return has(head, c.request) ? c.answer : ""; };
+        const auto login = sign_in(mcp, http);
+        const std::string error = login.ok() ? "signed in" : login.error->message;
+        CHECK_CASE(error.starts_with(c.error) && error.size() < 1000, std::string(c.what) + ": " + std::to_string(error.size()) + " bytes: " + error.substr(0, 300));
+    }
+    // Such an address would add lines to the request.
+    EXPECT_TRUE(!proteus::parse_url("http://127.0.0.1/a\r\nX: y").ok() && proteus::parse_url("http://127.0.0.1/a").ok());
 }
 
 }  // namespace

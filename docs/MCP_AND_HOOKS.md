@@ -82,7 +82,17 @@ Scripts (`code_exec`) and plugins get the same text. The model sees an image of 
 
 Images stay in the conversation until there are too many for one request: more than 100, more than 18 MB in Base64, or at Claude more than 20 if one of them has over 3,000 pixels on a side. Then the oldest ones from tools leave it until half of that is free. If a provider refuses images from tools, for example because it can't read a file, Proteus takes them out, tells you, and sends the request again. In both cases, the results say so to the model, and the files stay.
 
-`proteus mcp call` and `proteus mcp read-resource` print the same lines. They leave the files where the lines say.
+`proteus mcp call` and `proteus mcp read-resource` print the same lines. They leave the files where the lines say. On a terminal, they leave out control characters.
+
+### Limits
+
+What a server sends has limits, so that it can't fill the memory or the conversation:
+
+- **Messages:** at most 16 MiB each. If an answer is larger, its call fails and says so. The server stays connected.
+- **Tools:** the first 2,000 of a server, with at most 16 KiB of description each. If the description of a tool's parameters has more than 256 KiB or 100 levels, the model doesn't see it. A tool is left out if its name has more than 200 bytes, line breaks or control characters.
+- **Forms:** at most 50 fields and 64 KiB. The message above them is cut after 4,000 bytes.
+- **Requests to the model:** at most 256 KiB. The server gets an error for a larger request or form.
+- **Errors:** at most 8 KiB, and 500 bytes of an error page. A login server's answers can have 1 MiB.
 
 ### GitHub Tokens
 

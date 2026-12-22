@@ -203,12 +203,19 @@ JSValue js_host_log(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValue
     return JS_UNDEFINED;
 }
 
-JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
+// An exception if there is no memory left for it.
+JSValue js_make_error_val(JSContext* ctx, const std::string& msg) {
+    JSValue text = JS_NewStringLen(ctx, msg.data(), msg.size());
+    if (JS_IsException(text)) return text;
     JSValue err = JS_NewError(ctx);
-    JS_DefinePropertyValueStr(ctx, err, "message",
-                              JS_NewStringLen(ctx, msg.data(), msg.size()),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    return JS_Throw(ctx, err);
+    if (JS_IsException(err)) JS_FreeValue(ctx, text);
+    else JS_DefinePropertyValueStr(ctx, err, "message", text, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    return err;
+}
+
+JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
+    JSValue err = js_make_error_val(ctx, msg);
+    return JS_IsException(err) ? err : JS_Throw(ctx, err);
 }
 
 bool calls_mcp_server(std::string_view tool_name) {
@@ -248,6 +255,9 @@ int64_t waits_for_servers_since(const SandboxState& st) {
     return since;
 }
 
+const char* const kResultTooLarge = "The result is too large for the memory of a script (64 MiB)";
+
+// An exception if the result doesn't fit into the memory of the script.
 JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) {
     std::string trimmed = trim(res.output);
     if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
@@ -256,16 +266,30 @@ JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) 
             return parsed;
         }
         JS_FreeValue(ctx, JS_GetException(ctx));
+        // Its text could still fit, but the script expects an object.
+        yyjson_doc* doc = yyjson_read(trimmed.c_str(), trimmed.size(), 0);
+        yyjson_doc_free(doc);
+        if (doc) return js_throw_error(ctx, kResultTooLarge);
     }
-    return JS_NewStringLen(ctx, res.output.data(), res.output.size());
+    JSValue text = JS_NewStringLen(ctx, res.output.data(), res.output.size());
+    if (!JS_IsException(text)) return text;
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return js_throw_error(ctx, kResultTooLarge);
 }
 
-JSValue js_make_error_val(JSContext* ctx, const std::string& msg) {
-    JSValue err = JS_NewError(ctx);
-    JS_DefinePropertyValueStr(ctx, err, "message",
-                              JS_NewStringLen(ctx, msg.data(), msg.size()),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    return err;
+// Gives the result of a host call to the script that waits for it.
+void settle_host_call(JSContext* ctx, const ToolExecutionResult& res, JSValue resolve, JSValue reject) {
+    bool failed = res.is_error;
+    JSValue arg = failed ? js_make_error_val(ctx, res.output) : tool_result_to_js_value(ctx, res);
+    if (JS_IsException(arg)) {
+        failed = true;
+        arg = JS_GetException(ctx);  // the error that says why
+    }
+    JSValue r = JS_Call(ctx, failed ? reject : resolve, JS_UNDEFINED, 1, &arg);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, resolve);
+    JS_FreeValue(ctx, reject);
 }
 
 JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
@@ -311,15 +335,7 @@ JSValue js_host_call_tool_async(JSContext* ctx, JSValueConst /*this_val*/, int a
 
     // Preserve thread-local recursion depth checks for nested promoted-tool execution.
     if (st->nested_depth > 0) {
-        const ToolExecutionResult res = run_host_call(st, tool_name, args_json);
-        JSValue arg = res.is_error ? js_make_error_val(ctx, res.output)
-                                   : tool_result_to_js_value(ctx, res);
-        JSValue fn = res.is_error ? resolving[1] : resolving[0];
-        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
-        JS_FreeValue(ctx, r);
-        JS_FreeValue(ctx, arg);
-        JS_FreeValue(ctx, resolving[0]);
-        JS_FreeValue(ctx, resolving[1]);
+        settle_host_call(ctx, run_host_call(st, tool_name, args_json), resolving[0], resolving[1]);
         return promise;
     }
 
@@ -1109,17 +1125,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 }
                 if (call->worker.joinable()) call->worker.join();
                 state.completed_count.fetch_sub(1);
-                JSValue arg = call->result.is_error
-                                  ? js_make_error_val(ctx, call->result.output)
-                                  : tool_result_to_js_value(ctx, call->result);
-                JSValue fn = call->result.is_error ? call->reject : call->resolve;
-                JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
-                JS_FreeValue(ctx, r);
-                JS_FreeValue(ctx, arg);
-                JS_FreeValue(ctx, call->resolve);
-                call->resolve = JS_UNDEFINED;
-                JS_FreeValue(ctx, call->reject);
-                call->reject = JS_UNDEFINED;
+                settle_host_call(ctx, call->result, call->resolve, call->reject);
+                call->resolve = call->reject = JS_UNDEFINED;
                 it = state.active_calls.erase(it);
                 settled_any = true;
             }

@@ -22,6 +22,7 @@
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/mcp_content.hpp"
 #include "mcp/mcp_server.hpp"
 #include "net/http_client.hpp"
 #include "net/proxy.hpp"
@@ -30,6 +31,7 @@
 #include "security/permissions.hpp"
 #include "security/project_trust.hpp"
 #include "store/store.hpp"
+#include "tools/feedback.hpp"
 #include "tools/tools.hpp"
 #include "tui/editor.hpp"
 #include "tui/trust_prompt.hpp"
@@ -694,6 +696,15 @@ int cmd_probe_https(const proteus::HttpClient& http, const std::string& url, boo
 // Goes to stderr, so that it doesn't get into an answer.
 void print_notice(const std::string& text) { std::fprintf(stderr, "%s\n", text.c_str()); }
 
+// What a server has sent, for one line of a list.
+std::string mcp_words(const std::string& text) { return proteus::mcp_line(text, 20000); }
+
+// The same for a program or a file, which get it unchanged, or for a terminal, which mustn't obey it.
+std::string mcp_output(const std::string& text, FILE* out) {
+    if (!isatty(fileno(out))) return text;
+    return proteus::sanitize_terminal_preview(proteus::clean_terminal_output(text));
+}
+
 int cmd_mcp_subcommand(const std::vector<std::string>& pos,
                        proteus::McpManager& mcp,
                        const std::string& output_path) {
@@ -764,13 +775,13 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
             auto* c = mcp.get_client(srv);
             auto tools = c->list_tools();
             if (!tools.ok()) {
-                std::fprintf(stderr, "Error listing tools on '%s': %s\n", srv.c_str(), tools.error->message.c_str());
+                std::fprintf(stderr, "Error listing tools on '%s': %s\n", srv.c_str(), mcp_words(tools.error->message).c_str());
                 continue;
             }
             std::fprintf(stdout, "== %s (%s) — %zu tool(s) ==\n",
                          srv.c_str(), c->server_info().c_str(), tools.value->size());
             for (const auto& t : *tools.value) {
-                std::fprintf(stdout, "  %-28s %s\n", t.name.c_str(), t.description.c_str());
+                std::fprintf(stdout, "  %-28s %s\n", t.name.c_str(), mcp_words(t.description).c_str());
             }
         }
         return 0;
@@ -783,12 +794,12 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
             auto* c = mcp.get_client(srv);
             auto res = c->list_resources();
             if (!res.ok()) {
-                std::fprintf(stderr, "Error listing resources on '%s': %s\n", srv.c_str(), res.error->message.c_str());
+                std::fprintf(stderr, "Error listing resources on '%s': %s\n", srv.c_str(), mcp_words(res.error->message).c_str());
                 continue;
             }
             std::fprintf(stdout, "== %s — %zu resource(s) ==\n", srv.c_str(), res.value->size());
             for (const auto& r : *res.value) {
-                std::fprintf(stdout, "  %-36s %s (%s)\n", r.uri.c_str(), r.name.c_str(), r.mime_type.c_str());
+                std::fprintf(stdout, "  %-36s %s (%s)\n", mcp_words(r.uri).c_str(), mcp_words(r.name).c_str(), mcp_words(r.mime_type).c_str());
             }
         }
         return 0;
@@ -803,10 +814,10 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         if (targets.empty()) return 1;
         auto res = mcp.get_client(pos[2])->read_resource(pos[3], nullptr, proteus::new_output_folder("mcp"));
         if (!res.ok()) {
-            std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
+            std::fprintf(stderr, "Error: %s\n", mcp_output(res.error->message, stderr).c_str());
             return 1;
         }
-        std::fprintf(stdout, "%s\n", res.value->text.c_str());
+        std::fprintf(stdout, "%s\n", mcp_output(res.value->text, stdout).c_str());
         return 0;
     }
 
@@ -817,12 +828,12 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
             auto* c = mcp.get_client(srv);
             auto res = c->list_prompts();
             if (!res.ok()) {
-                std::fprintf(stderr, "Error listing prompts on '%s': %s\n", srv.c_str(), res.error->message.c_str());
+                std::fprintf(stderr, "Error listing prompts on '%s': %s\n", srv.c_str(), mcp_words(res.error->message).c_str());
                 continue;
             }
             std::fprintf(stdout, "== %s — %zu prompt(s) ==\n", srv.c_str(), res.value->size());
             for (const auto& p : *res.value) {
-                std::fprintf(stdout, "  %-28s %s\n", p.name.c_str(), p.description.c_str());
+                std::fprintf(stdout, "  %-28s %s\n", mcp_words(p.name).c_str(), mcp_words(p.description).c_str());
             }
         }
         return 0;
@@ -837,7 +848,8 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         if (targets.empty()) return 1;
         std::string args = pos.size() >= 5 ? pos[4] : "{}";
         auto res = mcp.execute_tool(pos[2], pos[3], args, "", "", nullptr, nullptr, proteus::new_output_folder("mcp"));
-        std::fprintf(res.is_error ? stderr : stdout, "%s\n", res.output.c_str());
+        FILE* out = res.is_error ? stderr : stdout;
+        std::fprintf(out, "%s\n", mcp_output(res.output, out).c_str());
         return res.is_error ? 1 : 0;
     }
 
