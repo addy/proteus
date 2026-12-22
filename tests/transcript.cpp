@@ -59,11 +59,24 @@ InputEvent typed(std::string text) {
     return ev;
 }
 
+InputEvent ctrl(std::string letter) {
+    InputEvent ev = typed(std::move(letter));
+    ev.mods = kModCtrl;
+    return ev;
+}
+
 InputEvent wheel(MouseKind kind) {
     InputEvent ev;
     ev.kind = InputEvent::Kind::Mouse;
     ev.mouse_kind = kind;
     return ev;
+}
+
+// "word 1" to "word 40", each in a line of its own
+std::string numbered(std::string_view word, int count) {
+    std::string out;
+    for (int i = 1; i <= count; ++i) out += std::string(word) + " " + std::to_string(i) + "\n";
+    return out;
 }
 
 // The TUI without a terminal, drawn into `screen`.
@@ -74,6 +87,12 @@ struct TestScreen {
 
     explicit TestScreen(TuiContext ctx = {}) : app(std::move(ctx)) {}
     std::string row(int y) const { return buffer_row_text(buf, y); }
+    int row_with(std::string_view text) const {  // or -1
+        for (int y = 0; y < rows; ++y) {
+            if (row(y).find(text) != std::string::npos) return y;
+        }
+        return -1;
+    }
     bool shows(std::string_view text) const { return buffer_contains(buf, std::string(text)); }
     void draw() { app.render_frame(buf, cols, rows); }
     void press(const InputEvent& ev) {
@@ -81,7 +100,27 @@ struct TestScreen {
         draw();
     }
     void press(KeyCode code, uint8_t mods = 0) { press(key(code, mods)); }
+    void click(std::string_view text) {
+        InputEvent ev = wheel(MouseKind::Press);
+        ev.mouse_x = 10;
+        ev.mouse_y = row_with(text);
+        press(ev);
+    }
+    // The first line that is marked as selected
+    std::string selected() const {
+        for (int y = 0; y < rows; ++y) {
+            if (buf.at(0, y).text == "▌") return row(y);
+        }
+        return "";
+    }
 };
+
+ToolExecutionResult tool_result(std::string output, bool is_error = false) {
+    ToolExecutionResult result;
+    result.output = std::move(output);
+    result.is_error = is_error;
+    return result;
+}
 
 }  // namespace
 
@@ -150,20 +189,14 @@ TEST(the_view_stays_where_the_user_scrolled) {
     EXPECT_EQ(s.row(4), top);
     EXPECT_EQ(s.row(9), below);
     EXPECT_TRUE(s.shows(marker));
-    ToolExecutionResult result;
-    result.output = "1\n2\n3\n4\n5\n6\n7";
-    result.is_error = true;
-    s.app.notify_tool_end_for_test(slow, result);
+    s.app.notify_tool_end_for_test(slow, tool_result("1\n2\n3\n4\n5\n6\n7", true));
     s.app.add_user_item("a watcher has seen something", {}, "auto");
     s.draw();
     EXPECT_EQ(s.row(4), top);
     EXPECT_EQ(s.row(9), below);
 
     // A click on the marker or End returns to the newest line. After that, End belongs to the input box again.
-    InputEvent click = wheel(MouseKind::Press);
-    click.mouse_x = 40;
-    while (click.mouse_y < s.rows && s.row(click.mouse_y).find(marker) == std::string::npos) ++click.mouse_y;
-    s.press(click);
+    s.click(marker);
     EXPECT_TRUE(s.shows("a watcher has seen something") && !s.shows(marker));
     s.press(KeyCode::PageUp);
     s.press(KeyCode::Up, kModAlt);
@@ -246,4 +279,147 @@ TEST(the_line_at_the_top_is_kept_when_rows_change) {
     short_one.move(-3);
     EXPECT_TRUE(short_one.at_end());
     EXPECT_EQ(short_one.place(rows, 50, 80, 20, 2), 30);
+}
+
+TEST(rows_say_how_much_they_leave_out) {
+    TestScreen s;
+    s.rows = 60;
+    // A command that has failed shows its exit code and its last lines.
+    s.app.add_tool_item("1", "shell", R"({"command":"make"})",
+                        tool_result("exit_code: 2 (3.1s)\n" + numbered("checked", 40) + "error: the last line\n", true));
+    s.draw();
+    EXPECT_TRUE(s.shows("exit_code: 2") && s.shows("error: the last line") && s.shows("checked 27"));
+    EXPECT_TRUE(!s.shows("checked 26") && s.shows("(+26 lines"));
+
+    // Others show their first lines.
+    TestScreen t;
+    t.rows = 90;
+    ToolExecutionResult edited;
+    edited.diff_preview = "--- a.txt\n+++ a.txt\n@@ -1,0 +1,60 @@\n" + numbered("+added", 60);
+    t.app.add_tool_item("2", "edit", R"({"path":"a.txt"})", edited);
+    std::string script;
+    for (int i = 1; i <= 30; ++i) script += "log(" + std::to_string(i) + ");\\n";
+    t.app.add_tool_item("3", "code_exec", R"({"code":")" + script + "log('" + std::string(90, '-') + R"(end of the long line');"})",
+                        tool_result(numbered("printed", 50)));
+    t.press(ctrl("o"));
+    EXPECT_TRUE(t.shows("added 21") && !t.shows("added 22") && t.shows("(+39 lines"));
+    EXPECT_TRUE(t.shows("log(18)") && !t.shows("log(19)") && t.shows("(+14 lines"));
+    EXPECT_TRUE(t.shows("printed 16") && !t.shows("printed 17") && t.shows("(+34 lines"));
+}
+
+TEST(a_row_opens_on_the_whole_screen) {
+    TestScreen s;
+    int64_t now = 100000;
+    s.app.set_clock_for_test([&] { return now; });
+    s.app.add_user_item("go");
+    s.app.add_tool_item("1", "shell", R"({"command":"echo a\necho b"})", tool_result("exit_code: 0\n" + numbered("alpha", 50)));
+    s.app.add_tool_item("2", "shell", R"({"command":"make test"})", tool_result("exit_code: 2\n" + numbered("beta", 100), true));
+    s.app.add_assistant_item("It has failed.");
+    s.draw();
+    const auto screen = [&] {
+        std::string all;
+        for (int y = 0; y < s.rows; ++y) all += s.row(y) + "\n";
+        return all;
+    };
+    const std::string transcript = screen();
+
+    // The row that leaves something out. After a failure it opens at the end.
+    s.press(ctrl("f"));
+    EXPECT_TRUE(s.app.has_row_view() && s.row(0).find("shell(make test)") != std::string::npos);
+    EXPECT_TRUE(s.shows("beta 100") && s.shows("2 of 2") && s.shows("of 103") && !s.shows("It has failed."));
+    s.press(KeyCode::Home);
+    EXPECT_TRUE(s.shows("command: make test") && s.shows("exit_code: 2") && s.shows("beta 1 ") && !s.shows("beta 100"));
+    s.press(KeyCode::PageDown);
+    s.press(KeyCode::Down);
+    s.press(wheel(MouseKind::WheelDown));
+    EXPECT_TRUE(s.shows("beta 40") && !s.shows("beta 19 ") && s.shows("lines 25–45 of 103"));
+
+    // Its neighbour succeeded and opens at the start, with the command as it was written.
+    s.press(KeyCode::Left);
+    EXPECT_TRUE(s.shows("1 of 2") && s.shows("echo b") && s.shows("alpha 1 ") && !s.shows("alpha 50"));
+    s.press(KeyCode::Left);
+    EXPECT_TRUE(s.shows("1 of 2"));
+
+    // A question opens below it. Until the user pauses, the keys are still for the view.
+    PermissionRequest question;
+    question.tool_name = "shell";
+    question.target = question.details = "rm old.txt";
+    now += 5000;
+    s.press(KeyCode::Home);
+    EXPECT_TRUE(s.shows("command: echo a"));
+    s.app.open_permission_question(question);
+    now += 500;
+    s.press(KeyCode::Down);
+    EXPECT_TRUE(s.shows("Allow shell") && s.shows("alpha 1 ") && !s.shows("command: echo a"));
+    // Then the question gets them, and the view only goes on scrolling.
+    now += 5000;
+    s.press(KeyCode::PageDown);
+    EXPECT_TRUE(s.shows("Allow shell") && !s.shows("alpha 1 ") && s.shows("alpha 1"));
+    s.press(KeyCode::Escape);
+    EXPECT_TRUE(!s.shows("Allow shell") && s.app.has_row_view());
+    s.press(KeyCode::Escape);
+    EXPECT_TRUE(!s.app.has_row_view());
+    EXPECT_EQ(screen(), transcript);
+
+    // The line that says how much is missing opens its row, too.
+    s.click("lines · Ctrl+F shows all)");
+    EXPECT_TRUE(s.app.has_row_view() && s.shows("beta 100"));
+    s.app.open_permission_question(question);
+    s.press(typed("q"));
+    EXPECT_TRUE(!s.app.has_row_view() && s.shows("Allow shell"));
+    EXPECT_EQ(s.app.composer_text(), std::string());
+    now += 5000;
+    s.press(KeyCode::Escape);
+    EXPECT_EQ(screen(), transcript);
+}
+
+TEST(rows_can_be_selected_with_the_keyboard) {
+    TestScreen s;
+    s.app.add_tool_item("1", "read", R"({"path":"one.txt"})", tool_result("content of one"));
+    s.app.add_tool_item("2", "read", R"({"path":"two.txt"})", tool_result("content of two"));
+    s.app.add_user_item("go");
+    s.app.add_tool_item("3", "shell", R"({"command":"make"})", tool_result("exit_code: 1\n" + numbered("line", 60), true));
+    s.app.add_tool_item("4", "write", R"({"path":"new.txt"})", tool_result("written"));
+    s.app.add_assistant_item(numbered("- point", 30));
+    s.draw();
+    EXPECT_EQ(s.selected(), std::string());
+
+    // From the lowest row in view upwards. The view follows.
+    s.press(KeyCode::Up, kModShift);
+    s.press(KeyCode::Up, kModShift);
+    EXPECT_TRUE(s.selected().find("shell(make)") != std::string::npos);
+    s.press(KeyCode::Up, kModShift);
+    s.press(KeyCode::Up, kModShift);
+    EXPECT_TRUE(s.selected().find("Explored") != std::string::npos);
+
+    // Enter opens it. A group shows all that is in it.
+    s.press(KeyCode::Enter);
+    EXPECT_TRUE(s.app.has_row_view() && s.shows("path: one.txt") && s.shows("content of one") && s.shows("content of two"));
+    s.press(KeyCode::Right);
+    s.press(KeyCode::Right);
+    s.press(KeyCode::Escape);
+    EXPECT_TRUE(s.selected().find("write(new.txt)") != std::string::npos);
+
+    // Esc or typing ends the selection, and Enter belongs to the input box again.
+    s.press(KeyCode::Escape);
+    EXPECT_EQ(s.selected(), std::string());
+    s.press(KeyCode::Up, kModShift);
+    EXPECT_TRUE(!s.selected().empty());
+    s.press(typed("x"));
+    EXPECT_TRUE(s.selected().empty() && s.app.composer_text() == "x");
+    s.press(KeyCode::Enter);
+    EXPECT_TRUE(!s.app.has_row_view() && s.app.composer_text().empty() && s.shows("❯ x"));
+}
+
+TEST(the_diff_of_an_edit_is_complete) {
+    const std::string folder = make_temp_dir("proteus_whole_diff");
+    ToolRuntime rt;
+    rt.workspace_dir = folder;
+    std::string content;
+    for (int i = 1; i <= 300; ++i) content += "line " + std::to_string(i) + "\\n";
+    const auto written = execute_builtin_tool(rt, "write", R"({"path":"a.txt","content":")" + content + "\"}");
+    EXPECT_TRUE(!written.is_error);
+    EXPECT_TRUE(written.diff_preview.find("+line 1\n") != std::string::npos);
+    EXPECT_TRUE(written.diff_preview.find("+line 150\n") != std::string::npos);
+    EXPECT_TRUE(written.diff_preview.find("+line 300\n") != std::string::npos);
 }

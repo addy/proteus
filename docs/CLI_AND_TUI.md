@@ -386,6 +386,7 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 
 - **Inline thinking summaries:** Reasoning/thinking summaries render directly inline in the transcript as clean markdown bullets tagged with `· summary` (capped to 4 lines for long chains of thought; click or press `Ctrl+O` to expand). Between read-only steps they are part of the `Explored` row.
 - **Reading back:** When you scroll up, the view stays where it is, whatever comes in below. `↓ new output · End` then says that there is more. `End`, a click on that line, or sending a prompt takes you back to the newest line.
+- **Long output:** An open row shows the start of a long script, diff or output, and how many lines are missing. If a tool has failed, you see the end of its output instead. `Ctrl+F` or a click on `… (+N lines)` shows everything on the whole screen. An approval that comes up meanwhile opens below it.
 - **Running commands:** Once a `shell` command has run for a second, its row shows the last four lines of its output until it ends. If it takes longer than its limit, it [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers): the row then says `→ background`, and the tray shows the task.
 - **Inline docks (no blocking modals):** Permission approvals, MCP forms, and `/model` · `/provider` · `/effort` · `/mode` · `/mcp` pickers dock cleanly in place of the composer so the transcript remains scrollable above. If you are writing or moving in the draft when an approval or an MCP form opens, your keys go on into the draft until you pause for 0.7 s; only then does it take them.
 - **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work; collapses to a single line once all steps finish and auto-clears when the turn completes (while incomplete or failed plans stay pinned until resolved, cleared, or replaced by a new turn).
@@ -443,6 +444,8 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `Ctrl+L` | Force full screen repaint |
 | Mouse wheel / `PgUp` / `PgDn` / `Alt+↑/↓` | Scroll transcript (works while docks are open) |
 | `End` *(scrolled up)* | Back to the newest line |
+| `Ctrl+F` or click `… (+N lines)` | Show all of a row: the selected one, or the lowest one in view that leaves something out. `↑`/`↓`, `PgUp`/`PgDn` and `Home`/`End` scroll, `←`/`→` go to the other rows, `Esc` goes back |
+| `Shift+↑` / `Shift+↓` | Select a row: a tool call, a thought or a group. `Enter` shows all of it, `Esc` ends the selection |
 | `y` / `1`, `s` / `2` | Approval dialog: allow once, allow for this session |
 | `a` / `3`, then `Enter` | Approval dialog: always allow in this project. The row shows the rule that is saved |
 | `n` / `4` | Approval dialog: say no and tell Proteus what to do instead (`Enter` alone just says no) |

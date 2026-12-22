@@ -330,8 +330,8 @@ static std::string make_tool_diff_preview(const std::string& path,
                                           std::string_view new_text) {
     UnifiedDiffOptions opts;
     opts.context_lines = 2;
-    opts.max_changed_lines_per_side = 80;
-    opts.max_output_bytes = 0;  // Uncapped for TUI diff previews
+    opts.max_changed_lines_per_side = 0;  // The TUI cuts the diff itself, and can show all of it.
+    opts.max_output_bytes = 0;
     return build_unified_diff(path, old_text, new_text, opts);
 }
 
