@@ -29,7 +29,7 @@
 
 ### A Prompt Without an Option
 
-`proteus "fix the bug"` opens the TUI and sends the prompt. It also works with other options, such as `--continue`. Several words without quotes are one prompt, too, but your shell may change some characters in them.
+`proteus "fix the bug"` opens the TUI and sends the prompt. It also works with other options, such as `--continue`. Several words without quotes are one prompt, too, but your shell may change some characters in them. The text always goes to the model, also if it begins with `!` or `/`.
 
 A mistake never reaches the model as a prompt. In these cases, Proteus says what to write instead and exits with `2`:
 

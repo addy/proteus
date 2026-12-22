@@ -626,6 +626,41 @@ TEST(a_prompt_from_the_command_line_comes_with_the_choice) {
                screen.text());
 }
 
+TEST(a_prompt_from_the_command_line_is_never_a_command) {
+    const NoKeys none;
+    for (const std::string prompt : {"!touch ran", "/exit", "/etc/hosts is broken"}) {
+        ScriptedServer server({chat_text("It works.")});
+        Setup setup(R"({"providers":{"local":{"base_url":")" + server.url() + R"(","model":"mock"}}})");
+        const proteus::AppConfig cfg = *setup.overlay.load_config().value;
+        AgentRig rig("proteus_prompt_stays", "");
+        rig.cfg.api_key.clear();
+        proteus::use_provider(rig.cfg, "openai", proteus::provider_settings(cfg, "openai"), &setup.store);
+        auto agent = rig.agent();
+        proteus::tui::TuiContext ctx;
+        ctx.agent = agent.get();
+        ctx.overlay = &setup.overlay;
+        ctx.store = &setup.store;
+        ctx.permissions = &rig.perms;
+        Screen screen(ctx);
+
+        // Without a key, it waits in the composer, however often somebody presses Enter.
+        screen.app.set_initial_prompt(prompt);
+        screen.app.send_initial_prompt_for_test();
+        for (int i = 0; i < 3; ++i) {
+            CHECK_CASE(proteus::trim(screen.app.composer_text()) == prompt && screen.app.items().empty() && contains(screen.text(), "Not sent"),
+                       prompt + " after " + std::to_string(i) + " times Enter:\n" + screen.text());
+            screen.press(proteus::tui::KeyCode::Enter);
+        }
+        EXPECT_TRUE(access((rig.ws + "/ran").c_str(), F_OK) != 0);
+
+        // With one, the model gets what was written.
+        agent->set_provider("local", proteus::provider_settings(cfg, "local"));
+        screen.press(proteus::tui::KeyCode::Enter);
+        EXPECT_TRUE(screen.wait_until([&] { return screen.notices("It works.") == 1; }));
+        CHECK_CASE(contains(server.body(0), json_quote(prompt)), server.body(0));
+    }
+}
+
 TEST(nothing_is_sent_without_a_key) {
     // Every request to a provider has to pass this proxy.
     ScriptedServer proxy([](const std::string&, const std::string&) -> std::string { return "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; });

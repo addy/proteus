@@ -30,6 +30,9 @@ SlashText read_slash_text(std::string_view text, const std::vector<std::string>&
 // The command in a text that begins with an exclamation mark, which can be empty. Nothing if the text is a prompt.
 std::optional<std::string> shell_command_in(std::string_view text);
 
+// The text as a prompt. One that begins like a command gets a space in front, so that Enter sends it.
+std::string as_prompt(std::string text);
+
 // Where the text of prompts stays when Proteus ends.
 struct PromptArchive {
     std::function<std::optional<std::vector<std::string>>()> load;  // the oldest first, or nothing if it has to be tried again

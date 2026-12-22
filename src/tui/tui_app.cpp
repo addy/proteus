@@ -556,7 +556,7 @@ void TuiApp::send_initial_prompt() {
         start_turn_worker(std::move(prompt), composer_.take_images());
         return;
     }
-    (void)composer_.put_back({std::move(prompt), composer_.take_images()});
+    (void)composer_.put_back({as_prompt(std::move(prompt)), composer_.take_images()});
     transient_status_.clear();
     if (term_.active()) term_.set_program_status("idle");
     (void)lacks_key();
@@ -3693,8 +3693,8 @@ std::string TuiApp::composer_hint() const {
             return (command->empty() ? "Type a command. It runs in " : "Enter runs it in ") +
                    (shell_name_ == "custom" ? "your shell" : shell_name_) + ", and the model sees the output";
         }
-        if (composer_.text().starts_with(" !")) return "Sent as a prompt  ·  Without the space in front, it runs in the shell";
-        return !composer_.text().empty() && composer_.text() == unsent_text_ ? unsent_hint_ : "";
+        if (!composer_.text().empty() && composer_.text() == unsent_text_) return unsent_hint_;
+        return composer_.text().starts_with(" !") ? "Sent as a prompt  ·  Without the space in front, it runs in the shell" : "";
     }
     std::string hint = "Ctrl+C again to leave";
     const size_t staged = ctx_.agent ? ctx_.agent->dry_run_overlay().staged_file_count() : 0;
