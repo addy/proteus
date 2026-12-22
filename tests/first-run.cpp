@@ -749,6 +749,10 @@ TEST(errors_say_what_is_wrong_and_what_to_do) {
          R"({"error":{"code":400,"message":"Please pass another one.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}})",
          "The provider \"gemini\" doesn't accept the key from GEMINI_API_KEY; check it, or create a new one at "
          "https://aistudio.google.com/api-keys, and start Proteus again."},
+        {"Google has blocked the key", gemini, 403,
+         R"({"error":{"code":403,"message":"Your API key was reported as leaked. Please use another API key.","status":"PERMISSION_DENIED"}})",
+         "The provider \"gemini\" doesn't accept the key from GEMINI_API_KEY; check it, or create a new one at "
+         "https://aistudio.google.com/api-keys, and start Proteus again."},
         {"others do that only in words", far, 400, R"({"code":"invalid argument","error":"Incorrect API key provided."})",
          "The provider \"far\" doesn't accept the key from FAR_KEY; check it, and start Proteus again."},
         {"a key from nowhere", unnamed, 401, "{}",
