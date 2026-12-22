@@ -11,6 +11,7 @@
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
 #include "store/query_engine.hpp"
 #include "store/store.hpp"
@@ -502,6 +503,67 @@ TEST(scripts_see_the_tools_and_resources_of_a_server) {
     const auto refused = careful->dispatch_tool_governed("mcp_read_resource", R"({"server":"library"})");
     CHECK_CASE(refused.is_error && !has(refused.output, "book:"), refused.output);
     mcp.shutdown();
+}
+
+// --- Approvals ---
+
+// session.query() has tables with the files of the workspace. Whoever can't search it doesn't see them there either.
+TEST(session_query_follows_the_rules_for_searching) {
+    using proteus::PermissionEffect;
+    struct Case {
+        const char* what;
+        std::function<void(AgentRig&)> set_up;
+        const char* files;
+        const char* symbols;
+    };
+    const auto rule = [](PermissionEffect effect, const char* tool, bool locked) {
+        return [=](AgentRig& rig) {
+            if (locked) rig.perms.add_locked_rule({effect, tool, "", "test"});
+            else rig.perms.add_rule({effect, tool, "", "test"});
+        };
+    };
+    const char* const file = "code.py";
+    const char* const symbol = "def find_me():";
+    const auto query = [](const char* sql) { return "return (await session.query(" + json_quote(sql) + ")).rows.map((row) => row.found).join();"; };
+    for (const Case& c : {
+             Case{"no rules", nullptr, file, symbol},
+             {"a rule against glob", rule(PermissionEffect::Deny, "glob", false), "The rules for `glob` don't allow it", symbol},
+             {"a rule against grep", rule(PermissionEffect::Deny, "grep", false), file, "The rules for `grep` don't allow it"},
+             {"a rule to ask", rule(PermissionEffect::Ask, "grep", false), file, "The rules for `grep` don't allow it"},
+             {"a policy to ask", rule(PermissionEffect::Ask, "glob", true), "The rules for `glob` don't allow it", symbol},
+             {"a tool that is switched off", [](AgentRig& rig) { rig.cfg.disabled_tools = {"glob"}; }, "Tool 'glob' is disabled.", symbol},
+             {"a list of tools", [](AgentRig& rig) { rig.cfg.allowed_tools = {"code_exec", "glob"}; }, file, "Tool 'grep' isn't available to this subagent."},
+         }) {
+        AgentRig rig("proteus_query_rules", kNoServer);
+        write_file_str(rig.ws + "/code.py", "def find_me():\n    return 1\n");
+        if (c.set_up) c.set_up(rig);
+        const auto agent = rig.agent();
+        const std::string files = run_script(*agent, query("SELECT path AS found FROM repo_files WHERE path LIKE '%.py'")).output;
+        const std::string symbols = run_script(*agent, query("SELECT signature AS found FROM repo_symbols")).output;
+        CHECK_CASE(has(files, c.files), std::string(c.what) + ", repo_files: " + files);
+        CHECK_CASE(has(symbols, c.symbols), std::string(c.what) + ", repo_symbols: " + symbols);
+        const auto log = run_script(*agent, query("SELECT count(*) AS found FROM tool_audit"));
+        CHECK_CASE(!log.is_error, std::string(c.what) + ", tool_audit: " + log.output);
+    }
+
+    // serve-mcp has rules of its own.
+    AgentRig rig("proteus_query_rules_mcp", kNoServer);
+    write_file_str(rig.ws + "/code.py", "def find_me():\n    return 1\n");
+    for (const bool offers_glob : {true, false}) {
+        proteus::McpServerOptions options;
+        options.workspace_dir = rig.ws;
+        if (!offers_glob) options.disable_tools = {"glob"};
+        proteus::PermissionEngine perms;
+        perms.load_defaults(rig.ws);
+        perms.set_mode(proteus::ApprovalMode::Auto);
+        perms.set_non_interactive(true);
+        proteus::apply_mcp_server_baseline_rules(perms, rig.ws, proteus::ApprovalMode::Auto);
+        proteus::McpServer server(options, &rig.overlay, &rig.http, &perms, &rig.store);
+        const std::string answer = server.handle_message_json(
+            R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":)" +
+            json_quote(query("SELECT path AS found FROM repo_files")) + "}}}");
+        CHECK_CASE(has(answer, offers_glob ? "code.py" : "This server doesn't offer `glob`."), answer);
+    }
 }
 
 // --- The audit log ---

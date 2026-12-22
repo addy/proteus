@@ -854,6 +854,9 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
 
         CodeModeOptions cm_opts;
         cm_opts.timeout_ms = timeout_ms;
+        cm_opts.why_no_files = [this](const std::string& tool) {
+            return is_tool_exposed(tool) ? why_no_search(permissions_, opts_.workspace_dir, tool) : "This server doesn't offer `" + tool + "`.";
+        };
         CodeModeEngine engine(
             store_, nullptr,
             [this](const std::string& nested_tool,
@@ -861,7 +864,8 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
                    const std::string& parent_id,
                    const std::function<bool()>& /*script_is_over*/) {
                 return dispatch_tool(nested_tool, nested_args, parent_id);
-            });
+            },
+            opts_.workspace_dir);
         auto cm = engine.execute(code, session_id_, call_id, cm_opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
         log_audit_entry(call_id, decision_label, res);

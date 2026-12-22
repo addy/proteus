@@ -1291,6 +1291,11 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
     return req;
 }
 
+std::string why_no_search(const PermissionEngine* permissions, const std::string& workspace_dir, const std::string& tool) {
+    if (!permissions || permissions->allows_at_once(build_builtin_permission_request(workspace_dir, tool, "{}"))) return "";
+    return "The rules for `" + tool + "` don't allow it without a question.";
+}
+
 PermissionRequest build_verify_script_request(const PermissionEngine& permissions,
                                               const std::string& path,
                                               const std::string& content) {

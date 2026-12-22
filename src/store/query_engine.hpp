@@ -46,6 +46,10 @@ class QueryEngine {
 public:
     QueryEngine(Store* store, std::string session_id, std::string workspace_dir);
 
+    // `repo_files` shows what `glob` would find in the workspace, and `repo_symbols` what `grep` would. `why_not` says why
+    // this tool can't be used there, or "".
+    void set_file_check(std::function<std::string(const std::string& tool)> why_not) { why_no_files_ = std::move(why_not); }
+
     // Returns compact JSON metadata describing all queryable tables & columns.
     static std::string schema_description_json();
 
@@ -86,6 +90,7 @@ private:
     Store* store_ = nullptr;
     std::string session_id_;
     std::string workspace_dir_;
+    std::function<std::string(const std::string& tool)> why_no_files_;
 
     std::mutex cache_mu_;
     int64_t files_cached_at_ms_ = 0;

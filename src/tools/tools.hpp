@@ -201,6 +201,9 @@ PermissionRequest build_verify_script_request(const PermissionEngine& permission
                                               const std::string& path,
                                               const std::string& content);
 
+// Why `glob` or `grep` can't search the whole workspace without a question, or "".
+std::string why_no_search(const PermissionEngine* permissions, const std::string& workspace_dir, const std::string& tool);
+
 // How a shell command given to the `shell` tool will be run, for the checks in shell_command.hpp.
 ShellContext shell_context_for(const std::string& workspace_dir,
                                const std::string& shell_spec,
