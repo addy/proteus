@@ -934,6 +934,10 @@ TEST(long_lines_are_shortened) {
                                      "min.js:2: " + std::string(494, 'x') + "needle\n",
                "a match at the end, and a line of 500 characters: " + brief(grep("needle")));
 
+    ws.put("min.js", std::string(600, 'x') + "\r\nneedle\r\n");
+    CHECK_CASE(grep("\nneedle") == "min.js:1: …" + std::string(300, 'x') + " [line of 600 characters]\n",
+               "a match that starts with a line break: " + brief(grep("\nneedle")));
+
     ws.put("min.js", repeated(400, "needle " + std::string(300, 'y') + "\n"));
     const std::string part = grep("needle", "\"max_results\":500");
     CHECK_CASE(part.size() < 50'000 && has(part, " matches; there are more)"), "many long matches: " + brief(part));

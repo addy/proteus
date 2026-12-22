@@ -117,8 +117,9 @@ void LinePrinter::start_file(std::string name) {
 void LinePrinter::show(std::string_view text, const LineMatch& match, size_t number, char mark) {
     const TextLine& line = match.line;
     out += name_ + mark + std::to_string(number) + mark + ' ';
-    line_search_detail::append_around(out, text.substr(line.start, line.end - line.start), match.start - line.start,
-                                      std::min(match.end, line.end) - line.start);
+    // A match can start in the line break, and end in a later line.
+    line_search_detail::append_around(out, text.substr(line.start, line.end - line.start),
+                                      std::min(match.start, line.end) - line.start, std::min(match.end, line.end) - line.start);
     out += '\n';
 }
 
