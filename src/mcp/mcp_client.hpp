@@ -479,7 +479,10 @@ public:
                                      const std::function<bool()>& should_cancel = nullptr,
                                      const std::string& folder = "");
 
-    // Parses "mcp__<server>__<tool>" naming convention used for direct LLM tool dispatch.
+    // Splits the name that a tool has for the model and in scripts, "mcp__<server>__<tool>". Both parts can have "__" in
+    // them, so this finds the server with the longest name that fits. If there is none, it splits at the first "__".
+    bool find_server_of_tool(std::string_view full_name, std::string& server_out, std::string& tool_out) const;
+    // The same without knowing the servers.
     static bool parse_qualified_tool_name(std::string_view full_name,
                                           std::string& server_out,
                                           std::string& tool_out);
@@ -493,6 +496,7 @@ private:
     };
     using AttemptPtr = std::shared_ptr<ConnectAttempt>;
 
+    bool split_tool_name(std::string_view full_name, std::string& server_out, std::string& tool_out) const;  // Needs mu_.
     // The attempt under way, or a new one, which the caller has to pass to make_attempt(). Needs mu_.
     AttemptPtr attempt_for(const std::string& name, bool& is_new);
     // `recovering` is true if a call found the server ended or its session forgotten.

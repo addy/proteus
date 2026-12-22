@@ -2435,6 +2435,24 @@ bool McpManager::parse_qualified_tool_name(std::string_view full_name,
     return true;
 }
 
+bool McpManager::split_tool_name(std::string_view full_name, std::string& server_out, std::string& tool_out) const {
+    if (!parse_qualified_tool_name(full_name, server_out, tool_out)) return false;
+    size_t longest = 0;
+    for (const auto& [name, cfg] : configs_) {
+        const std::string start = make_qualified_tool_name(name, "");
+        if (cfg.disabled || name.size() < longest || !full_name.starts_with(start) || full_name.size() == start.size()) continue;
+        longest = name.size();
+        server_out = name;
+        tool_out = std::string(full_name.substr(start.size()));
+    }
+    return true;
+}
+
+bool McpManager::find_server_of_tool(std::string_view full_name, std::string& server_out, std::string& tool_out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return split_tool_name(full_name, server_out, tool_out);
+}
+
 std::vector<McpToolInfo> McpManager::all_tools() {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<McpToolInfo> out;
@@ -2468,7 +2486,8 @@ std::map<std::string, McpManager::Summary> McpManager::summaries() const {
 std::vector<ToolSpec> McpManager::direct_tool_specs() {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<ToolSpec> out;
-    std::set<std::string> names;  // a provider refuses a list with two tools of the same name
+    std::set<std::string> names;
+    std::string server, tool;
     for (const auto& [sname, list] : cached_tools_) {
         auto cfg_it = configs_.find(sname);
         if (cfg_it != configs_.end() && cfg_it->second.expose == "codemode") {
@@ -2477,6 +2496,8 @@ std::vector<ToolSpec> McpManager::direct_tool_specs() {
         for (const auto& t : list) {
             ToolSpec spec;
             spec.name = make_qualified_tool_name(sname, t.name);
+            // A provider refuses a list with two tools of the same name. The model gets the one that a call finds.
+            if (!split_tool_name(spec.name, server, tool) || server != sname) continue;
             if (!names.insert(provider_tool_name(spec.name)).second) continue;
             spec.description = "[MCP:" + sname + "] " + t.description;
             spec.input_schema_json = t.input_schema_json;
