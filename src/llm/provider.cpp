@@ -458,8 +458,19 @@ static bool prov_reads_compaction_blocks(const ModelFacts& facts) {
     return facts.family == ModelFamily::Claude && facts.thinking == ThinkingControl::Adaptive;
 }
 
+// Several betas go into one header.
+static void prov_add_beta(std::vector<std::pair<std::string, std::string>>& headers, const std::string& beta) {
+    for (auto& [key, value] : headers) {
+        if (to_lower(key) != "anthropic-beta") continue;
+        if (value.find(beta) == std::string::npos) value = beta.find(value) == std::string::npos ? value + "," + beta : beta;
+        return;
+    }
+    headers.emplace_back("anthropic-beta", beta);
+}
+
 static void prov_add_claude_thinking(yyjson_mut_doc* doc, yyjson_mut_val* root, const ModelFacts& facts,
-                                     const CompletionRequest& req, int max_tokens) {
+                                     const CompletionRequest& req, int max_tokens,
+                                     std::vector<std::pair<std::string, std::string>>& headers) {
     const auto effort = effort_to_send(facts, req.reasoning_effort);
     yyjson_mut_val* thinking = yyjson_mut_obj(doc);
     if (facts.thinking == ThinkingControl::Adaptive) {
@@ -469,6 +480,12 @@ static void prov_add_claude_thinking(yyjson_mut_doc* doc, yyjson_mut_val* root, 
             yyjson_mut_obj_add_str(doc, thinking, "type", "adaptive");
             // Newer models leave their thinking out unless asked. Copilot's own client doesn't ask.
             if (!prov_is_copilot(req)) yyjson_mut_obj_add_str(doc, thinking, "display", "summarized");
+            if (req.drop_unbound_thinking) {
+                yyjson_mut_val* binding = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, binding, "prefix_mismatch_behavior", "drop_block");
+                yyjson_mut_obj_add_val(doc, thinking, "block_binding", binding);
+                prov_add_beta(headers, "thinking-binding-controls-2026-08-01");
+            }
             if (effort) {
                 yyjson_mut_val* output = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_str(doc, output, "effort", effort_name(*effort));
@@ -694,16 +711,6 @@ bool read_compaction_block(const std::string& json, std::string& summary, std::s
     return found;
 }
 
-// Several betas go into one header.
-static void prov_add_beta(std::vector<std::pair<std::string, std::string>>& headers, const std::string& beta) {
-    for (auto& [key, value] : headers) {
-        if (to_lower(key) != "anthropic-beta") continue;
-        if (value.find(beta) == std::string::npos) value = beta.find(value) == std::string::npos ? value + "," + beta : beta;
-        return;
-    }
-    headers.emplace_back("anthropic-beta", beta);
-}
-
 Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     if (req.model.empty()) {
         return Result<HttpRequest>::Err("Model name must not be empty");
@@ -741,7 +748,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             yyjson_mut_obj_add_str(doc, root, "model", req.model.c_str());
             // This API needs a limit, also for models that get none in OpenAI's.
             const int limit = max_tokens > 0 ? max_tokens : facts.max_output > 0 ? facts.max_output : 16384;
-            prov_add_claude_thinking(doc, root, facts, req, limit);
+            prov_add_claude_thinking(doc, root, facts, req, limit, http.headers);
             yyjson_mut_obj_add_int(doc, root, "max_tokens", limit);
             yyjson_mut_obj_add_bool(doc, root, "stream", true);
             if (!req.system_prompt.empty()) {
@@ -842,7 +849,8 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     for (const auto& part : prov_reply_blocks(m, req.provider)) {
                         yyjson_mut_val* b = nullptr;
                         const bool thinking = part.kind == ReplyPart::Kind::Thinking || part.kind == ReplyPart::Kind::Hidden;
-                        if (thinking && m.thinking_out) continue;
+                        // Earlier models don't compare, but need the thinking before their last tool calls.
+                        if (thinking && m.thinking_out && facts.thinking == ThinkingControl::Adaptive) continue;
                         if (part.kind == ReplyPart::Kind::Text) {
                             if (own ? part.words.empty() : prov_is_blank(part.words)) continue;
                             b = last = add_block("text");
