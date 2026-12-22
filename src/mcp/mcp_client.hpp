@@ -48,6 +48,7 @@ struct McpServerStatus {
     std::string server_info;
     size_t tool_count = 0;
     std::string output;  // what a server that failed has printed last. See McpManager::server_output()
+    std::string instructions{};  // see McpClient
 };
 
 // The line that says best what went wrong, from the error output of a program.
@@ -200,6 +201,8 @@ public:
     bool is_connected() const { return connected_.load(); }
     const McpServerConfig& config() const { return cfg_; }
     const std::string& server_info() const { return server_info_; }
+    // What the server says about how to use it: one line with the first 300 characters.
+    const std::string& instructions() const { return instructions_; }
     // The last 4 KB that a stdio server has printed, apart from its messages to us.
     std::string printed() const;
 
@@ -329,7 +332,7 @@ private:
     std::atomic<bool> stopped_{false};  // by disconnect(), and for good
     std::atomic<bool> allow_interactive_oauth_{true};
     std::atomic<int64_t> next_id_{1};
-    std::string server_info_;
+    std::string server_info_, instructions_;
     bool says_it_has_tools_ = false;
     bool says_when_they_change_ = false;
     std::atomic<bool> tools_outdated_{false};
@@ -435,6 +438,13 @@ public:
     McpServerStatus server_status(const std::string& name) const;
     // "Waiting for the MCP server docs…", with all that are being connected. Empty if there is none.
     std::string waiting_text() const;
+
+    // What the system prompt says about each server that has tools or instructions.
+    struct Summary {
+        size_t tools = 0;
+        std::string instructions;
+    };
+    std::map<std::string, Summary> summaries() const;
 
     // Returns LLM ToolSpecs for all connected MCP servers exposed directly ("mcp__<srv>__<tool>").
     std::vector<ToolSpec> direct_tool_specs();

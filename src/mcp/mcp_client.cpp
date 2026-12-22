@@ -65,6 +65,7 @@ constexpr size_t kMcpcMostSampling = 256 * 1024;
 constexpr size_t kMcpcMostFormText = 4000;
 constexpr size_t kMcpcMostFormSchema = 64 * 1024;
 constexpr size_t kMcpcMostFormFields = 50;
+constexpr size_t kMcpcMostInstructions = 300;
 constexpr size_t kMcpcMostTools = 2000;
 constexpr int kMcpcMostToolPages = 100;
 constexpr size_t kMcpcMostToolName = 200;
@@ -1437,6 +1438,7 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
         if (!sname.empty()) {
             server_info_ = sname + (sver.empty() ? "" : (" " + sver));
         }
+        instructions_ = mcp_line(j_str(yyjson_doc_get_root(d), "instructions"), kMcpcMostInstructions);
         yyjson_doc_free(d);
     }
 
@@ -1967,6 +1969,7 @@ Status McpManager::start_server(const std::string& name,
     if (st.ok()) {
         ms.state = McpServerState::Connected;
         ms.server_info = client->server_info();
+        ms.instructions = client->instructions();
         ms.tool_count = tools_vec.size();
         cached_tools_[name] = std::move(tools_vec);
         clients_[name] = std::move(client);
@@ -2336,6 +2339,19 @@ std::vector<McpToolInfo> McpManager::all_tools() {
         if (cfg_it == configs_.end() || cfg_it->second.disabled) continue;
         for (const auto& t : list) out.push_back(t);
     }
+    return out;
+}
+
+std::map<std::string, McpManager::Summary> McpManager::summaries() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::map<std::string, Summary> out;
+    for (const auto& [name, tools] : schema_cache_) {
+        const auto cfg = configs_.find(name);
+        if (cfg != configs_.end() && !cfg->second.disabled) out[name].tools = tools.size();
+    }
+    for (const auto& [name, tools] : cached_tools_) out[name].tools = tools.size();
+    for (const auto& [name, status] : statuses_) out[name].instructions = status.instructions;
+    std::erase_if(out, [](const auto& server) { return server.second.tools == 0 && server.second.instructions.empty(); });
     return out;
 }
 
