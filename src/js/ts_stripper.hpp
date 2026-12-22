@@ -5,9 +5,12 @@
 
 namespace proteus {
 
+inline constexpr const char* kNoModules =
+    "modules can't be loaded here. In a script, use `tools`, such as `await tools.read({ path: 'a.txt' })`.";
+
 struct StrippedScript {
     std::string js;           // has as many lines as the source, so that the line numbers of errors stay right
-    std::string unsupported;  // the first thing in the source that is more than a type, such as an enum
+    std::string unsupported;  // the first thing in the source that can't run, such as an enum, and what to write instead
     bool has_default_export = false;
 };
 

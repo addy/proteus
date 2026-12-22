@@ -53,6 +53,7 @@ public:
 
 private:
     static constexpr size_t kNone = std::string_view::npos;
+    static constexpr const char* kUseReturn = " isn't supported in a script. Use `return` to give back the result.";
     static constexpr int kMaxDepth = 200;  // of nested code, because each level takes some of the stack
 
     struct Edit {
@@ -243,7 +244,7 @@ private:
         return true;
     }
 
-    void more_than_a_type(size_t at, std::string_view what) {
+    void cant_run(size_t at, std::string_view what) {
         if (!unsupported_.empty()) return;
         unsupported_at_ = at;
         const std::string_view before = src_.substr(0, at);
@@ -436,14 +437,14 @@ private:
         next();
         if (!is_name(tok_)) return false;
         const std::string name(text(tok_));
-        more_than_a_type(start, "`enum " + name + "` isn't supported. Use a plain object, such as `const " + name +
-                                    " = { Red: 0, Green: 1 };`");
+        cant_run(start, "`enum " + name + "` isn't supported. Use a plain object, such as `const " + name +
+                            " = { Red: 0, Green: 1 };`");
         next();
         return is("{") && brackets();
     }
 
     bool namespace_declaration(size_t start) {
-        more_than_a_type(start, "a namespace isn't supported. Use a plain object.");
+        cant_run(start, "a namespace isn't supported. Use a plain object.");
         next();
         do {
             next();
@@ -462,6 +463,7 @@ private:
     bool import_declaration(size_t start) {
         next();
         const bool only_types = is("type") && !is_one_of(peek(), {",", "from"});
+        if (!only_types) cant_run(start, "`import` isn't supported, because " + std::string(kNoModules));
         while (tok_.kind != TsKind::Text) {
             if (tok_.kind == TsKind::End || is(";")) return false;
             next();
@@ -470,7 +472,7 @@ private:
         return end_of_statement() && (!only_types || cut_all_since(start));
     }
 
-    // Nobody imports a script, so "export" does nothing in it, except in "export default".
+    // Nobody imports a plugin or a tool, so "export" does nothing in it, except in "export default".
     bool export_declaration(size_t start) {
         next();
         const bool only_types = is("type") && is_one_of(peek(), {"{", "*"});
@@ -482,11 +484,16 @@ private:
                     return false;
                 }
             } while (!is(";") && !tok_.on_new_line);
+            if (!only_types && export_target_.empty()) cant_run(start, "`export`" + std::string(kUseReturn));
             return end_of_statement() && (!only_types || cut_all_since(start));
         }
         const bool is_default = eat("default");
         const bool is_type = is_only_a_type();
-        if (!is_type && (export_target_.empty() || !(is_default || starts_declaration(tok_)))) return false;
+        if (!is_type && export_target_.empty()) {
+            cant_run(start, (is_default ? "`export default`" : "`export`") + std::string(kUseReturn));
+            return false;
+        }
+        if (!is_type && !is_default && !starts_declaration(tok_)) return false;
         cut(start, last_end_, "", true);
         if (!is_default || is_type) return statement();
 
@@ -550,9 +557,9 @@ private:
             }
             while (is_one_of({"public", "private", "protected", "readonly", "override"}) && is_name(peek())) next();
             if (tok_.start != start) {
-                more_than_a_type(start, "`" + std::string(src_.substr(start, tok_.end - start)) +
-                                            "` in the parameters of a constructor isn't supported. Declare the field in "
-                                            "the class, and set it in the constructor.");
+                cant_run(start, "`" + std::string(src_.substr(start, tok_.end - start)) +
+                                    "` in the parameters of a constructor isn't supported. Declare the field in "
+                                    "the class, and set it in the constructor.");
             }
             eat("...");
             if (!binding()) return false;

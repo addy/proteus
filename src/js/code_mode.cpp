@@ -4,6 +4,8 @@
 #include "core/utf8.hpp"
 #include "js/script_clock.hpp"
 #include "js/script_engine.hpp"
+#include "js/ts_stripper.hpp"
+#include "js/web_api.hpp"
 #include "quickjs.h"
 #include "core/json_compact.hpp"
 #include "store/query_engine.hpp"
@@ -35,6 +37,14 @@ struct PendingHostCall {
     std::thread worker;
 };
 
+// What setTimeout() or setInterval() has planned
+struct ScriptTimer {
+    int id = 0;
+    int64_t due_ms = 0;
+    int64_t every_ms = 0;  // 0: only once
+    JSValue fn = JS_UNDEFINED;
+};
+
 struct SandboxState {
     static constexpr size_t kMaxConcurrentHostCalls = 8;
 
@@ -63,6 +73,9 @@ struct SandboxState {
     std::atomic<int> completed_count{0};
     std::vector<std::shared_ptr<PendingHostCall>> active_calls;
     std::deque<std::shared_ptr<PendingHostCall>> queued_calls;
+
+    std::vector<ScriptTimer> timers;
+    int last_timer_id = 0;
 };
 
 int qjs_interrupt_handler(JSContext* /*ctx*/, void* opaque) {
@@ -154,6 +167,35 @@ JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
 
 bool calls_mcp_server(std::string_view tool_name) {
     return tool_name.starts_with("mcp__") || tool_name == "mcp_read_resource";
+}
+
+// For "await import('fs')"
+JSModuleDef* js_refuse_module(JSContext* ctx, const char* /*name*/, void* /*opaque*/) {
+    JS_ThrowReferenceError(ctx, "`import` isn't supported, because %s", kNoModules);
+    return nullptr;
+}
+
+// (fn, ms, repeat)
+JSValue js_set_timer(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    double ms = 0;
+    if (JS_ToFloat64(ctx, &ms, argv[1])) return JS_EXCEPTION;
+    const int64_t wait_ms = ms >= 1 ? static_cast<int64_t>(std::min(ms, 1e9)) : 1;  // also if it isn't a number
+    st->timers.push_back({++st->last_timer_id, unix_now_ms() + wait_ms, JS_ToBool(ctx, argv[2]) ? wait_ms : 0,
+                          JS_DupValue(ctx, argv[0])});
+    return JS_NewInt32(ctx, st->last_timer_id);
+}
+
+JSValue js_clear_timer(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* argv) {
+    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
+    int id = 0;
+    if (JS_ToInt32(ctx, &id, argv[0])) return JS_EXCEPTION;
+    const auto timer = std::find_if(st->timers.begin(), st->timers.end(), [&](const ScriptTimer& t) { return t.id == id; });
+    if (timer != st->timers.end()) {
+        JS_FreeValue(ctx, timer->fn);
+        st->timers.erase(timer);
+    }
+    return JS_UNDEFINED;
 }
 
 void launch_host_call_worker(SandboxState* st, const std::shared_ptr<PendingHostCall>& call) {
@@ -538,11 +580,41 @@ JSValue js_session_delete_promoted_tool(JSContext* ctx, JSValueConst /*this_val*
 }
 
 constexpr const char* kBootstrapJs = R"JS(
+// Rows for console.table() in Markdown, because a model reads them
+const __table = (data, columns) => {
+  if (Object(data) !== data) return data;
+  const isRow = (row) => Object(row) === row;
+  const rows = data instanceof Map ? [...data] : Object.entries(data instanceof Set ? [...data] : data);
+  const names = columns ?? [...new Set(rows.flatMap(([, row]) => (isRow(row) ? Object.keys(row) : [])))];
+  const others = rows.some(([, row]) => !isRow(row)) ? ["Values"] : [];
+  const line = (cells) =>
+    "| " + cells.map((c) => (isRow(c) ? JSON.stringify(c) : String(c ?? "")).replace(/\s+/g, " ").replaceAll("|", "\\|")).join(" | ") + " |";
+  return [
+    line(["(index)", ...names, ...others]),
+    line(["-", ...names, ...others].map(() => "---")),
+    ...rows.map(([index, row]) => line([index, ...names.map((name) => (isRow(row) ? row[name] : "")), ...others.map(() => (isRow(row) ? "" : row))])),
+  ].join("\n");
+};
+
 globalThis.console = {
   log: (...a) => __host_log(...a),
   info: (...a) => __host_log(...a),
+  debug: (...a) => __host_log(...a),
   warn: (...a) => __host_log("[warn]", ...a),
   error: (...a) => __host_log("[error]", ...a),
+  table: (data, columns) => __host_log(__table(data, columns)),
+};
+
+const __timer = (name, repeat) => (fn, ms, ...args) => {
+  if (typeof fn !== "function") throw new TypeError(name + " needs a function");
+  return __set_timer(() => fn(...args), ms, repeat);
+};
+globalThis.setTimeout = __timer("setTimeout", false);
+globalThis.setInterval = __timer("setInterval", true);
+globalThis.clearTimeout = globalThis.clearInterval = (id) => __clear_timer(id);
+
+globalThis.require = () => {
+  throw new Error("`require` isn't supported, because " + __no_modules);
 };
 
 const __invoke_host_call = (toolName, args) => {
@@ -707,6 +779,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     state.max_nested_depth = opts.max_nested_depth;
 
     JS_SetInterruptHandler(rt, qjs_interrupt_handler, &state);
+    JS_SetModuleLoaderFunc(rt, nullptr, js_refuse_module, nullptr);
 
     JSContext* ctx = JS_NewContext(rt);
     if (!ctx) {
@@ -718,6 +791,9 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     // Expose only explicit sandboxed host bindings (zero std/os/fs/net).
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__host_log", JS_NewCFunction(ctx, js_host_log, "__host_log", 1));
+    JS_SetPropertyStr(ctx, global, "__set_timer", JS_NewCFunction(ctx, js_set_timer, "__set_timer", 3));
+    JS_SetPropertyStr(ctx, global, "__clear_timer", JS_NewCFunction(ctx, js_clear_timer, "__clear_timer", 1));
+    JS_SetPropertyStr(ctx, global, "__no_modules", JS_NewString(ctx, kNoModules));
     JS_SetPropertyStr(ctx, global, "__host_call",
                       JS_NewCFunction(ctx, js_host_call_tool, "__host_call", 2));
     JS_SetPropertyStr(ctx, global, "__host_call_async",
@@ -751,8 +827,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     }
     JS_FreeValue(ctx, global);
 
-    JSValue boot = JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>",
-                           JS_EVAL_TYPE_GLOBAL);
+    JSValue boot = add_web_apis(ctx) ? JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>", JS_EVAL_TYPE_GLOBAL)
+                                     : JS_EXCEPTION;
     if (JS_IsException(boot)) {
         std::string err = js_exception_to_string(ctx);
         JS_FreeValue(ctx, boot);
@@ -824,6 +900,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             }
         }
         state.queued_calls.clear();
+        for (const ScriptTimer& timer : state.timers) JS_FreeValue(ctx, timer.fn);
+        state.timers.clear();
     };
     auto abort_reason = [&]() -> std::string {
         if (state.cancelled.load()) return "Code Mode cancelled by user";
@@ -843,23 +921,22 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         }
         return state.cancelled.load() || state.timed_out.load();
     };
-    if (JS_IsException(promise)) {
-        std::string ab = abort_reason();
-        std::string err = !ab.empty() ? ab : js_exception_to_string(ctx);
+    // If the script was stopped, that is the reason why it failed.
+    auto fail = [&](const std::string& error) {
+        const std::string stopped = abort_reason();
         out.is_error = true;
         out.cancelled = state.cancelled.load();
         out.timed_out = state.timed_out.load();
-        out.output = state.logs.empty() ? ("Error: " + err) : (state.logs + "\nError: " + err);
+        out.output = (state.logs.empty() ? "" : state.logs + "\n") + "Error: " + (stopped.empty() ? error : stopped);
+    };
+    if (JS_IsException(promise)) {
+        fail(js_exception_to_string(ctx));
     } else {
         // Pump QuickJS microtasks + concurrent async host-call completions until settled,
         // cancelled, or timed out.
         while (true) {
             if (check_abort()) {
-                out.is_error = true;
-                out.cancelled = state.cancelled.load();
-                out.timed_out = state.timed_out.load();
-                out.output = state.logs.empty() ? ("Error: " + abort_reason())
-                                                : (state.logs + "\nError: " + abort_reason());
+                fail("");
                 break;
             }
 
@@ -867,11 +944,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             bool job_failed = false;
             while (true) {
                 if (check_abort()) {
-                    out.is_error = true;
-                    out.cancelled = state.cancelled.load();
-                    out.timed_out = state.timed_out.load();
-                    out.output = state.logs.empty() ? ("Error: " + abort_reason())
-                                                    : (state.logs + "\nError: " + abort_reason());
+                    fail("");
                     job_failed = true;
                     break;
                 }
@@ -879,14 +952,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 int rc = JS_ExecutePendingJob(rt, &job_ctx);
                 if (rc == 0) break;
                 if (rc < 0) {
-                    std::string ab = abort_reason();
-                    std::string err =
-                        !ab.empty() ? ab : js_exception_to_string(job_ctx ? job_ctx : ctx);
-                    out.is_error = true;
-                    out.cancelled = state.cancelled.load();
-                    out.timed_out = state.timed_out.load();
-                    out.output = state.logs.empty() ? ("Error: " + err)
-                                                    : (state.logs + "\nError: " + err);
+                    fail(js_exception_to_string(job_ctx ? job_ctx : ctx));
                     job_failed = true;
                     break;
                 }
@@ -917,15 +983,37 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             }
             if (settled_any) continue;
 
-            // 3. If no async calls remain in flight, all microtasks are drained -> done!
-            if (state.active_calls.empty() && state.queued_calls.empty()) {
+            // 3. Run the next timer that is due. Once the script has returned, no timer runs anymore.
+            const auto timer = std::min_element(state.timers.begin(), state.timers.end(),
+                                                [](const ScriptTimer& a, const ScriptTimer& b) { return a.due_ms < b.due_ms; });
+            const bool has_timer = timer != state.timers.end() && JS_PromiseState(ctx, promise) == JS_PROMISE_PENDING;
+            if (has_timer && timer->due_ms <= unix_now_ms()) {
+                JSValue fn = timer->fn;
+                if (timer->every_ms > 0) {
+                    timer->due_ms = unix_now_ms() + timer->every_ms;
+                    JS_DupValue(ctx, fn);
+                } else {
+                    state.timers.erase(timer);
+                }
+                JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 0, nullptr);
+                JS_FreeValue(ctx, fn);
+                JS_FreeValue(ctx, r);
+                if (!JS_IsException(r)) continue;
+                fail(js_exception_to_string(ctx));
                 break;
             }
 
-            // 4. Wait briefly for any worker completion (wakes immediately on finish, or 25ms for cancel/deadline).
+            // 4. If no async calls remain in flight, all microtasks are drained -> done!
+            if (state.active_calls.empty() && state.queued_calls.empty() && !has_timer) {
+                break;
+            }
+
+            // 5. Wait briefly for any worker completion (wakes immediately on finish, for the next timer, or 25ms for
+            // cancel/deadline).
+            const int64_t wait_ms = has_timer ? std::clamp<int64_t>(timer->due_ms - unix_now_ms(), 0, 25) : 25;
             std::unique_lock<std::mutex> lk(state.async_mu);
             if (!opts.count_server_time) state.clock.stand_still(waits_for_servers_since(state));
-            state.async_cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
+            state.async_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
                 return state.completed_count.load() > 0 || state.cancelled.load() ||
                        state.timed_out.load();
             });
@@ -936,9 +1024,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             JSPromiseStateEnum pst = JS_PromiseState(ctx, promise);
             if (pst == JS_PROMISE_REJECTED) {
                 JSValue reason = JS_PromiseResult(ctx, promise);
-                std::string ab = abort_reason();
-                std::string msg = !ab.empty() ? ab : js_val_to_string(ctx, reason);
-                if (ab.empty() && JS_IsError(reason)) {
+                std::string msg = js_val_to_string(ctx, reason);
+                if (JS_IsError(reason)) {
                     JSValue stack = JS_GetPropertyStr(ctx, reason, "stack");
                     if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
                         msg += "\n" + js_val_to_string(ctx, stack);
@@ -946,11 +1033,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                     JS_FreeValue(ctx, stack);
                 }
                 JS_FreeValue(ctx, reason);
-                out.is_error = true;
-                out.cancelled = state.cancelled.load();
-                out.timed_out = state.timed_out.load();
-                out.output = state.logs.empty() ? ("Error: " + msg)
-                                                : (state.logs + "\nError: " + msg);
+                fail(msg);
             } else if (pst == JS_PROMISE_FULFILLED) {
                 JSValue val = JS_PromiseResult(ctx, promise);
                 bool stringify_failed = false;
@@ -983,10 +1066,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 std::string res_str = JS_IsUndefined(val) ? "" : js_val_to_string(ctx, val);
                 JS_FreeValue(ctx, val);
                 if (stringify_failed) {
-                    out.is_error = true;
-                    std::string err_msg = "verify script returned non-JSON-serializable value: " + stringify_err;
-                    out.output = state.logs.empty() ? ("Error: " + err_msg)
-                                                    : (state.logs + "\nError: " + err_msg);
+                    fail("verify script returned non-JSON-serializable value: " + stringify_err);
                 } else if (!state.logs.empty() && !res_str.empty()) {
                     out.output = state.logs + "\nResult:\n" + res_str;
                 } else if (!res_str.empty()) {
@@ -998,14 +1078,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 }
             } else {
                 if (opts.capture_return_json) {
-                    out.is_error = true;
-                    out.cancelled = state.cancelled.load();
-                    out.timed_out = state.timed_out.load();
-                    std::string err_msg = !abort_reason().empty()
-                                              ? abort_reason()
-                                              : "verify script promise did not settle";
-                    out.output = state.logs.empty() ? ("Error: " + err_msg)
-                                                    : (state.logs + "\nError: " + err_msg);
+                    fail("verify script promise did not settle");
                 } else {
                     out.output = state.logs.empty() ? "(pending promise did not settle)" : state.logs;
                 }
