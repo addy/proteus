@@ -422,10 +422,11 @@ void TuiApp::sync_from_session() {
             }
             items_.push_back(std::move(it));
         } else if (msg.role == Role::Assistant) {
-            if (!msg.text.empty()) {
+            if (!msg.text.empty() || !msg.thinking.empty()) {
                 TranscriptItem it;
                 it.kind = TranscriptItem::Kind::Assistant;
                 it.text = msg.text;
+                it.reasoning = msg.thinking;
                 items_.push_back(std::move(it));
             }
             for (const auto& tc : msg.tool_calls) {
@@ -4533,34 +4534,96 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
         return;
     }
 
-    // Claude Code-style assistant message: clean `● ` inline on prose, compact expandable thought
+    // Claude Code-style assistant message: inline thinking summary (`● ... · summary`) + clean `● ` prose
     if (it.kind == TranscriptItem::Kind::Assistant) {
+        bool emitted_reasoning = false;
         if (!it.reasoning.empty()) {
-            it.cached_card_rel_line = static_cast<int>(out.size());
-            StyledLine rh;
-            rh.has_line_bg = true;
-            rh.line_bg = theme_.bg;
-            rh.spans.push_back(StyledSpan{it.expanded ? "▾ " : "▸ ", make_style(theme_.muted, theme_.bg)});
-            rh.spans.push_back(StyledSpan{"thought", make_style(theme_.muted, theme_.bg, kAttrItalic)});
-            rh.spans.push_back(StyledSpan{" (" + std::to_string(it.reasoning.size()) + " chars)",
-                                          make_style(theme_.border, theme_.bg)});
-            out.push_back(std::move(rh));
-            if (it.expanded) {
-                auto rlines = render_plain_wrapped(it.reasoning, std::max(4, content_w - 3),
-                                                   make_style(theme_.muted, theme_.bg, kAttrItalic),
-                                                   true, theme_.bg);
-                for (auto& rl : rlines) {
-                    StyledLine row;
-                    row.has_line_bg = true;
-                    row.line_bg = theme_.bg;
-                    row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.bg)});
-                    for (auto& sp : rl.spans) row.spans.push_back(std::move(sp));
-                    out.push_back(std::move(row));
+            std::string_view rsv = it.reasoning;
+            while (!rsv.empty() && (rsv.front() == '\n' || rsv.front() == '\r' ||
+                                    rsv.front() == ' ' || rsv.front() == '\t')) {
+                rsv.remove_prefix(1);
+            }
+            while (!rsv.empty() && (rsv.back() == '\n' || rsv.back() == '\r' ||
+                                    rsv.back() == ' ' || rsv.back() == '\t')) {
+                rsv.remove_suffix(1);
+            }
+            if (!rsv.empty()) {
+                int body_w = std::max(6, content_w - 2);
+                auto rmd = render_markdown(rsv, body_w, theme_, theme_.bg);
+                while (!rmd.empty() && rmd.front().spans.empty()) rmd.erase(rmd.begin());
+                while (!rmd.empty() && rmd.back().spans.empty()) rmd.pop_back();
+                if (!rmd.empty()) {
+                    emitted_reasoning = true;
+                    it.cached_card_rel_line = static_cast<int>(out.size());
+                    constexpr size_t kMaxCollapsedSummaryLines = 4;
+                    bool thinking_now = it.running && it.text.empty();
+                    bool truncated = (!it.expanded && rmd.size() > kMaxCollapsedSummaryLines);
+
+                    size_t start_k = 0;
+                    size_t end_k = rmd.size();
+                    if (truncated) {
+                        if (thinking_now) {
+                            start_k = rmd.size() - kMaxCollapsedSummaryLines;
+                            while (start_k + 1 < end_k && rmd[start_k].spans.empty()) ++start_k;
+                        } else {
+                            end_k = kMaxCollapsedSummaryLines;
+                            while (end_k > start_k + 1 && rmd[end_k - 1].spans.empty()) --end_k;
+                        }
+                    }
+
+                    std::string rlead = thinking_now
+                                            ? std::string(kSpinnerFrames[spin]) + " "
+                                            : "● ";
+                    Rgb rlead_col = thinking_now ? theme_.accent : theme_.fg;
+                    uint8_t rlead_attr = thinking_now ? kAttrBold : kAttrNone;
+
+                    for (size_t k = start_k; k < end_k; ++k) {
+                        StyledLine row;
+                        row.has_line_bg = rmd[k].has_line_bg;
+                        row.line_bg = rmd[k].line_bg;
+                        if (k == start_k) {
+                            row.spans.push_back(
+                                StyledSpan{rlead, make_style(rlead_col, row.line_bg, rlead_attr)});
+                        } else {
+                            row.spans.push_back(StyledSpan{"  ", make_style(theme_.fg, row.line_bg)});
+                        }
+                        for (auto& sp : rmd[k].spans) row.spans.push_back(std::move(sp));
+                        out.push_back(std::move(row));
+                    }
+
+                    std::string suffix;
+                    if (thinking_now) {
+                        suffix = " · thinking";
+                    } else if (truncated) {
+                        size_t hidden = rmd.size() - end_k;
+                        suffix = "… · summary (+" + std::to_string(hidden) + " lines)";
+                    } else {
+                        suffix = " · summary";
+                    }
+
+                    auto& last_row = out.back();
+                    int last_w = 0;
+                    for (const auto& sp : last_row.spans) last_w += display_width(sp.text);
+                    if (last_w + display_width(suffix) <= content_w) {
+                        last_row.spans.push_back(
+                            StyledSpan{suffix, make_style(theme_.muted, last_row.line_bg)});
+                    } else {
+                        StyledLine srow;
+                        srow.has_line_bg = true;
+                        srow.line_bg = theme_.bg;
+                        std::string_view sv = suffix;
+                        if (sv.starts_with(" ")) sv.remove_prefix(1);
+                        srow.spans.push_back(StyledSpan{"  ", make_style(theme_.fg, theme_.bg)});
+                        srow.spans.push_back(
+                            StyledSpan{std::string(sv), make_style(theme_.muted, theme_.bg)});
+                        out.push_back(std::move(srow));
+                    }
                 }
             }
         }
 
         if (!it.text.empty()) {
+            if (emitted_reasoning) blank_line();
             auto md = render_markdown(it.text, std::max(6, content_w - 2), theme_, theme_.bg);
             std::string lead = it.running
                                    ? std::string(kSpinnerFrames[spin]) + " "
@@ -4578,7 +4641,7 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
                 for (auto& sp : md[k].spans) row.spans.push_back(std::move(sp));
                 out.push_back(std::move(row));
             }
-        } else if (it.running && it.reasoning.empty()) {
+        } else if (it.running && !emitted_reasoning) {
             StyledLine waiting;
             waiting.has_line_bg = true;
             waiting.line_bg = theme_.bg;

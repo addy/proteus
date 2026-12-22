@@ -163,6 +163,7 @@ An answer is incomplete if the connection was lost before the provider ended it,
 
 Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. By default it inherits your terminal's background and foreground with the Pelagic Seafoam Truecolor palette, customizable via `themes/default.json`.
 
+- **Inline thinking summaries:** Reasoning/thinking summaries render directly inline in the transcript as clean markdown bullets tagged with `· summary` (capped to 4 lines for long chains of thought; click or press `Ctrl+O` to expand). Between read-only steps they are part of the `Explored` row.
 - **Inline docks (no blocking modals):** Permission approvals, MCP forms, and `/model` · `/provider` · `/effort` · `/mode` · `/mcp` pickers dock cleanly in place of the composer so the transcript remains scrollable above.
 - **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work; collapses to a single line once all steps finish and auto-clears when the turn completes (while incomplete or failed plans stay pinned until resolved, cleared, or replaced by a new turn).
 - **Below-the-prompt background tray (`Ctrl+T`):** Summarizes active and recent background shells, async subagents, and reactive watchers.
