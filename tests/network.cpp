@@ -271,6 +271,7 @@ TEST(busy_providers_are_asked_again) {
 
     // Other errors get three quick tries.
     for (const std::string& answer : {http_answer("500 Internal Server Error", R"({"error":{"message":"Oops"}})"),
+                                      http_answer("524 A Timeout Occurred", "<html>Cloudflare</html>"),
                                       sse_http("data: {\"error\":{\"message\":\"Oops\",\"type\":\"server_error\"}}\n\n")}) {
         const Asked asked = ask(ApiKind::OpenAIChat, std::vector<std::string>(9, answer));
         CHECK_CASE(asked.requests == 4 && asked.pauses.size() == 6 && asked.pauses[0].reason.starts_with("The provider had an error ("),
@@ -313,6 +314,7 @@ TEST(no_second_request_where_waiting_does_not_help) {
         // Errors of the request itself
         {ApiKind::OpenAIChat, http_answer("400 Bad Request", R"({"error":{"message":"Bad field","type":"invalid_request_error"}})"), "Bad field"},
         {ApiKind::OpenAIChat, stream_error(R"({"error":{"message":"Bad field","type":"invalid_request_error"}})"), "Bad field"},
+        {ApiKind::OpenAIChat, http_answer("501 Not Implemented", R"({"error":{"message":"No streaming here"}})"), "No streaming here"},
         // A part of the reply was shown already
         {ApiKind::Anthropic, sse_http("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\ndata: " + kOverloaded + "\n\n"), "Overloaded"},
     };
