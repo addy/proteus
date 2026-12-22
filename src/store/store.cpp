@@ -283,10 +283,10 @@ CREATE TABLE IF NOT EXISTS told_once (
 );
 )SQL";
 
-// What later versions have added to these tables. "PRAGMA user_version" is the version of a database: 0 if
-// Proteus 0.7.1 or an earlier one has made it. 0.7.1 can still use a newer database, because it names all
-// columns that it reads and writes. That is why a new column needs a default, and why no column or table may
-// get another name or go away.
+// What later versions have added to these tables. "PRAGMA user_version" is the version of a database: 0 if it
+// is from before there were versions, like those of Proteus 0.7.1. An older Proteus can still use a newer
+// database, because it names all columns that it reads and writes. That is why a new column needs a default, and
+// why no column or table may get another name or go away.
 struct AddedColumn {
     int version;
     const char *table, *name, *type;

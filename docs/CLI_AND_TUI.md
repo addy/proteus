@@ -194,7 +194,7 @@ A resumed session uses the provider, model and effort that it used last. `--prov
 | the session's provider isn't in `config.json` any more | Go on with the provider of a new session and say so | Stop with an error, so that nothing goes to another provider unseen. `--provider <name>` chooses one |
 | there is no session for `--continue` in this folder, or none that is free | Start a new one and say so | Stop with an error |
 
-A session is open in one Proteus at a time, so two of them never mix their messages. While another one has it open, `--resume <id>` and `--session-id <id>` stop with an error, the lists show `open` instead of its age, and `--continue` takes the last session that is free and says so. As soon as the other Proteus ends, the session is free again, also after a crash. Versions up to 0.7.1 don't know about this and open every session.
+A session is open in one Proteus at a time, so two of them never mix their messages. While another one has it open, `--resume <id>` and `--session-id <id>` stop with an error, the lists show `open` instead of its age, and `--continue` takes the last session that is free and says so. As soon as the other Proteus ends, the session is free again, also after a crash. Older versions don't know about this and open every session.
 
 A session is saved from its first message on, and each message as soon as it is complete, so you can resume a session even after a crash. If that fails, for example because the disk is full, Proteus tells you once per session (`--print` on stderr). It tries again with every message and then also saves what is missing. What isn't saved by the time Proteus ends is lost.
 
@@ -208,7 +208,7 @@ Proteus never deletes a session on its own. `proteus sessions prune` shows the s
 | `--yes` | Don't ask. Without a terminal, for example in a script, nothing is deleted unless you pass this |
 | `--db <path>` | Use another database |
 
-A session goes together with those of its subagents, once none of them has been used for that long. One that another Proteus has open stays (versions up to 0.7.1 don't show that they have it open). If something goes wrong on the way, for example because the disk is full, all of the sessions are still there. The last step, making the file smaller, needs about as much free space on the disk as the smaller file takes. If it fails, the sessions are deleted, new ones use their space, and the next `proteus sessions prune` tries it again.
+A session goes together with those of its subagents, once none of them has been used for that long. One that another Proteus has open stays (older versions don't show that they have it open). If something goes wrong on the way, for example because the disk is full, all of the sessions are still there. The last step, making the file smaller, needs about as much free space on the disk as the smaller file takes. If it fails, the sessions are deleted, new ones use their space, and the next `proteus sessions prune` tries it again.
 
 ## Interactive TUI
 
