@@ -5,11 +5,13 @@
 #include "tls_server.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/process_util.hpp"
 #include "llm/provider.hpp"
 #include "llm/retry.hpp"
 #include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "net/proxy.hpp"
+#include "overlay/overlay.hpp"
 #include "tui/tui_app.hpp"
 
 #include <atomic>
@@ -1261,6 +1263,49 @@ TEST(nobody_sees_the_password_of_the_proxy) {
     }
     CHECK_CASE(proxy.requests().size() == 1 && strict.requests().size() == 1,
                std::to_string(proxy.requests().size()) + " and " + std::to_string(strict.requests().size()) + " requests");
+}
+
+// --- Certificates ---
+
+TEST(a_certificate_file_that_cannot_be_read_is_reported) {
+    const std::string dir = make_temp_dir("proteus_certificates");
+    const std::string missing = dir + "/missing.pem", company = dir + "/company.pem", builtin = "/zip/certs/cacert.pem";
+    const std::string user = dir + "/user", own = user + "/certs/cacert.pem";  // a list in ~/.proteus
+    proteus::ensure_dir_recursive(user + "/certs");
+    for (const std::string& path : {company, own}) write_file_str(path, kTestCertificate);
+    const std::string start = "SSL_CERT_FILE has no effect, because " + proteus::native_path(missing) + " can't be read. Proteus uses ";
+    const std::string notice = start + "its built-in list of certificates.";
+    const struct {
+        std::string variable, option, user, used, notice;
+    } cases[] = {
+        {missing, "", "", builtin, notice},
+        {missing, "", user, own, start + "the certificates in " + proteus::native_path(own) + "."},
+        {missing, company, "", company, ""},  // --ca-bundle comes first
+        {company, "", user, company, ""},
+        {"", "", "", builtin, ""},
+    };
+    for (const auto& c : cases) {
+        setenv("SSL_CERT_FILE", c.variable.c_str(), 1);
+        std::string told;
+        const auto list = proteus::OverlayFS("/zip", c.user, "").load_ca_bundle(c.option, &told);
+        CHECK_CASE(list.ok() && list.value->resolved_path == c.used && told == c.notice,
+                   "'" + c.variable + "', '" + c.option + "': " + (list.ok() ? list.value->resolved_path : list.error->message) + ", " + told);
+    }
+    unsetenv("SSL_CERT_FILE");
+
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server({ok_reply(ApiKind::Anthropic)});
+    auto run = run_program("SSL_CERT_FILE='" + missing + "'",
+                           "--print go --provider anthropic --api-key x --model mock --base-url " + server.url());
+    const std::string line = "proteus: " + notice + "\n";
+    CHECK_CASE(run.code == 0 && run.out.find("ok") != std::string::npos && run.err.find(line) != std::string::npos &&
+                   run.err.find(line) == run.err.rfind(line),
+               "--print: " + std::to_string(run.code) + "\n" + run.out + "\n" + run.err);
+    run = run_program("SSL_CERT_FILE='" + missing + "'", "--info");
+    CHECK_CASE(run.out.find("\n  CA Bundle:    [zip] " + builtin + " (") != std::string::npos &&
+                   run.out.find(" bytes)\n                " + notice + "\n") != std::string::npos &&
+                   run.err.find("SSL_CERT_FILE") == std::string::npos,
+               "--info: " + run.out + "\n" + run.err);
 }
 
 }  // namespace

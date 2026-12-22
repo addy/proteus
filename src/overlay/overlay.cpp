@@ -1,6 +1,7 @@
 #include "overlay/overlay.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/process_util.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider.hpp"
 #include "security/github_tokens.hpp"
@@ -491,21 +492,29 @@ Result<OverlayFile> OverlayFS::read_overlay_file(std::string_view rel_path) cons
     return Result<OverlayFile>::Err("Overlay file not found: " + std::string(rel_path));
 }
 
-Result<OverlayFile> OverlayFS::load_ca_bundle(std::string_view explicit_path) const {
+Result<OverlayFile> OverlayFS::load_ca_bundle(std::string_view explicit_path, std::string* notice) const {
     if (!explicit_path.empty()) {
         std::string p(explicit_path);
         auto res = read_raw_file(p);
         if (!res.ok()) return Result<OverlayFile>::Err(res.error->message);
         return Result<OverlayFile>::Ok(OverlayFile{std::move(*res.value), std::move(p), Layer::Explicit});
     }
+    std::string unreadable;
     if (const char* env_ca = std::getenv("SSL_CERT_FILE"); env_ca && *env_ca) {
         std::string p(env_ca);
         auto res = read_raw_file(p);
         if (res.ok()) {
             return Result<OverlayFile>::Ok(OverlayFile{std::move(*res.value), std::move(p), Layer::Explicit});
         }
+        unreadable = std::move(p);
     }
-    return read_overlay_file("certs/cacert.pem");
+    auto list = read_overlay_file("certs/cacert.pem");
+    if (notice && !unreadable.empty() && list.ok()) {
+        *notice = "SSL_CERT_FILE has no effect, because " + native_path(unreadable) + " can't be read. Proteus uses " +
+                  (list.value->layer == Layer::Zip ? "its built-in list of certificates"
+                                                   : "the certificates in " + native_path(list.value->resolved_path)) + ".";
+    }
+    return list;
 }
 
 void OverlayFS::scan_skills_in_layer(const std::string& root,
