@@ -420,6 +420,7 @@ void Composer::load_older() {
     std::vector<Prompt> older;
     for (std::string& text : std::exchange(archive_.load, nullptr)()) {
         const auto same = [&](const Prompt& p) { return p.text == text; };
+        std::erase_if(older, same);  // a long one that was sent twice
         if (std::none_of(history_.begin(), history_.end(), same)) older.push_back({std::move(text), {}});
     }
     history_.insert(history_.begin(), std::make_move_iterator(older.begin()), std::make_move_iterator(older.end()));

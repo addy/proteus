@@ -3991,7 +3991,8 @@ bool TuiApp::picker_shows(const PickerOption& option) const {
 }
 
 bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
-    if (ev.kind != InputEvent::Kind::Key) return true;
+    const bool pasted = ev.kind == InputEvent::Kind::Paste;
+    if (ev.kind != InputEvent::Kind::Key && !pasted) return true;
 
     if (picker_kind_ == PickerKind::McpAuthWait) {
         if (ev.key == KeyCode::Escape) {
@@ -4169,8 +4170,11 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
         }
         return true;
     }
-    if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
-        picker_query_ += ev.text;
+    if (pasted || (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt)))) {
+        std::string text(utf8_prefix(ev.text, 1000));
+        text.resize(text.find_last_not_of("\r\n") + 1);  // npos + 1 is 0
+        std::replace_if(text.begin(), text.end(), [](char c) { return c == '\r' || c == '\n' || c == '\t'; }, ' ');
+        picker_query_ += text;
         picker_selected_ = 0;
         if (picker_kind_ == PickerKind::History) search_history();
         return true;

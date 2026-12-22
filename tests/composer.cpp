@@ -1119,6 +1119,23 @@ TEST(long_prompts_are_stored_once) {
     EXPECT_TRUE((earlier_prompts(kb) == std::vector<std::string>{cleared, refused, waited, "a short one", sent}));
 }
 
+TEST(a_long_prompt_that_was_sent_twice_is_there_once) {
+    const std::string log = "What does this mean?\n" + std::string(5000, 'x');
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Done."); });
+    AgentRig rig("proteus_long_twice", server.url());
+    auto agent = rig.agent();
+    {
+        Keyboard kb(saving_context_of(rig, *agent));
+        for (const std::string& prompt : {log, std::string("in between"), log}) {
+            kb.paste(prompt);
+            (void)kb.press(KeyCode::Enter);
+            EXPECT_TRUE(turn_is_over(kb));
+        }
+    }
+    Keyboard kb(saving_context_of(rig, *agent));
+    EXPECT_TRUE((earlier_prompts(kb) == std::vector<std::string>{log, "in between"}));
+}
+
 TEST(the_newest_prompts_are_kept) {
     proteus::Store store;
     EXPECT_TRUE(store.open(":memory:").ok());
@@ -1186,6 +1203,12 @@ TEST(ctrl_r_searches_earlier_prompts) {
     EXPECT_EQ(kb.text(), std::string("explain the parser!"));
     (void)kb.press(KeyCode::Up);
     EXPECT_EQ(kb.text(), std::string("a draft"));
+
+    // A pasted text is searched for like one that was typed.
+    (void)kb.ctrl('r');
+    kb.paste("Parser slow?\r\nLook\r\n");
+    EXPECT_TRUE(kb.shows("Why is the Parser slow?") && !kb.shows("explain") && !kb.shows("flaky"));
+    EXPECT_TRUE(kb.shows("❯ Parser slow?  Look "));
 }
 
 TEST(the_search_shows_what_it_has_found) {
