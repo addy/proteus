@@ -747,18 +747,35 @@ Result<std::optional<OAuthTokenRecord>> Store::load_oauth_token(const std::strin
     return Result<std::optional<OAuthTokenRecord>>::Ok(std::nullopt);
 }
 
-Status Store::delete_oauth_token(const std::string& server_id) {
+Result<std::vector<std::string>> Store::list_oauth_server_ids() {
+    using Ids = Result<std::vector<std::string>>;
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return Status::Err("Store not open");
+    if (!db_) return Ids::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql = "SELECT server_id FROM oauth_tokens ORDER BY server_id";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Ids::Err(sqlite3_errmsg(db_));
+    }
+    std::vector<std::string> ids;
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) ids.push_back(col_text(sg.stmt, 0));
+    if (rc != SQLITE_DONE) return Ids::Err(sqlite3_errmsg(db_));
+    return Ids::Ok(std::move(ids));
+}
+
+Result<int> Store::delete_oauth_token(const std::string& server_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<int>::Err("Store not open");
 
     StmtGuard sg;
     const char* sql = "DELETE FROM oauth_tokens WHERE server_id = ?";
     if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        return Status::Err(sqlite3_errmsg(db_));
+        return Result<int>::Err(sqlite3_errmsg(db_));
     }
     sqlite3_bind_text(sg.stmt, 1, server_id.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
-    return Status::Ok();
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Result<int>::Err(sqlite3_errmsg(db_));
+    return Result<int>::Ok(sqlite3_changes(db_));
 }
 
 Status Store::add_permission_rule(const std::string& scope,

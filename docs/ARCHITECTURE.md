@@ -148,7 +148,7 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 - `messages` — `id`, `session_id`, `parent_msg_id`, `role`, `content_json`, `tokens_in`, `tokens_out`, `created_at`. The results of one reply's tool calls share a row, which is updated as the tools finish. `repair_history()` runs after loading and before each request: it gives each unanswered tool call an error result and leaves out results without a call and empty replies. It changes only the history in memory and always gives the same output for the same rows, so prompt caches stay valid.
 - `tool_audit` — `id`, `session_id`, `parent_call_id`, `tool_name`, `args_json`, `decision`, `duration_ms`, `result_summary`, `created_at`
 - `session_kv` — `session_id`, `key`, `value_json` (backs Code Mode `session.state`)
-- `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions)
+- `oauth_tokens` — `server_id`, `token_json`, `expires_at` (`0600` file permissions). `server_id` is the server's name, followed by its address for a project's server. `token_json` includes the server's address and the issuer.
 - `permission_rules` — `scope`, `rule_json`
 
 ---

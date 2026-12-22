@@ -643,7 +643,6 @@ int cmd_probe_https(const proteus::HttpClient& http, const std::string& url, boo
 
 int cmd_mcp_subcommand(const std::vector<std::string>& pos,
                        proteus::McpManager& mcp,
-                       proteus::Store& store,
                        const std::string& output_path) {
     if (pos.size() < 2) {
         std::fprintf(stderr,
@@ -657,10 +656,7 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
             return 0;
         }
         for (const auto& [name, cfg] : mcp.configs()) {
-            auto tok = store.is_open()
-                           ? store.load_oauth_token(name)
-                           : proteus::Result<std::optional<proteus::OAuthTokenRecord>>::Ok(std::nullopt);
-            bool has_tok = tok.ok() && tok.value->has_value();
+            bool has_tok = mcp.oauth().find_login(cfg.oauth_server()).has_value();
             bool has_auth_hdr = false;
             for (const auto& [hk, _] : cfg.headers) {
                 if (proteus::to_lower(hk) == "authorization") has_auth_hdr = true;
@@ -836,15 +832,27 @@ int cmd_auth_subcommand(const std::vector<std::string>& pos,
             std::fprintf(stderr, "Usage: proteus.com auth logout <copilot|server>\n");
             return 2;
         }
-        std::string target = proteus::canonical_provider_name(pos[2]);
-        std::string key = (target == "copilot") ? std::string(proteus::kCopilotOAuthStoreKey) : pos[2];
-        auto st = store.delete_oauth_token(key);
+        const std::string& name = pos[2];
+        const bool copilot = proteus::canonical_provider_name(name) == "copilot";
+        auto srv = mcp.configs().find(name);
+        // A server that isn't in use here can still have logins, from a project somewhere else or from
+        // this one while it isn't trusted.
+        auto removed = copilot ? store.delete_oauth_token(proteus::kCopilotOAuthStoreKey)
+                       : srv != mcp.configs().end() ? mcp.oauth().forget_login(srv->second.oauth_server())
+                                                    : mcp.oauth().forget_logins(name);
         proteus::clear_provider_auth_caches();
-        if (!st.ok()) {
-            std::fprintf(stderr, "Error: %s\n", st.error->message.c_str());
+        if (!removed.ok()) {
+            std::fprintf(stderr, "Error: %s\n", removed.error->message.c_str());
             return 1;
         }
-        std::fprintf(stdout, "Cleared stored OAuth token for '%s'.\n", pos[2].c_str());
+        if (*removed.value == 0) {
+            std::fprintf(stderr, "There is no stored login for '%s'.\n", name.c_str());
+            return 1;
+        }
+        const std::string what = *removed.value == 1
+                                     ? "stored OAuth token"
+                                     : std::to_string(*removed.value) + " stored OAuth tokens";
+        std::fprintf(stdout, "Cleared %s for '%s'.\n", what.c_str(), name.c_str());
         return 0;
     }
 
@@ -879,7 +887,7 @@ int cmd_auth_subcommand(const std::vector<std::string>& pos,
     if (ocfg.extra_headers.empty() && !it->second.headers.empty()) {
         ocfg.extra_headers = it->second.headers;
     }
-    auto res = mcp.oauth().authenticate(srv, it->second.url, "", ocfg);
+    auto res = mcp.oauth().authenticate(it->second.oauth_server(), "", ocfg);
     if (!res.ok()) {
         std::fprintf(stderr, "OAuth failed for '%s': %s\n", srv.c_str(), res.error->message.c_str());
         return 1;
@@ -2041,7 +2049,7 @@ int main(int argc, char** argv) {
     }
 
     if (!positional.empty() && positional[0] == "mcp") {
-        return cmd_mcp_subcommand(positional, mcp, store, output_path_arg);
+        return cmd_mcp_subcommand(positional, mcp, output_path_arg);
     }
     if (!positional.empty() && positional[0] == "auth") {
         return cmd_auth_subcommand(positional, http, mcp, store, enterprise_arg, insecure);

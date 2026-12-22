@@ -776,7 +776,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         bearer = bearer_token_;
     }
     if (bearer.empty() && oauth_) {
-        auto tok = oauth_->get_valid_token(cfg_.name, cfg_.oauth.insecure_skip_verify);
+        auto tok = oauth_->get_valid_token(cfg_.oauth_server());
         if (tok.ok() && tok.value->has_value()) {
             bearer = (*tok.value)->access_token;
             std::lock_guard<std::mutex> lk(http_mu_);
@@ -792,7 +792,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
     }
 
     // 401 Unauthorized -> first try a silent refresh if we have a stored refresh_token.
-    if (auto ref = oauth_->try_refresh_stored_token(cfg_.name, cfg_.oauth.insecure_skip_verify);
+    if (auto ref = oauth_->try_refresh_stored_token(cfg_.oauth_server());
         ref.ok() && ref.value->has_value()) {
         std::string refreshed_tok = (*ref.value)->access_token;
         {
@@ -817,7 +817,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
     if (ocfg.extra_headers.empty() && !cfg_.headers.empty()) {
         ocfg.extra_headers = cfg_.headers;
     }
-    auto auth_res = oauth_->authenticate(cfg_.name, cfg_.url, www_auth, ocfg);
+    auto auth_res = oauth_->authenticate(cfg_.oauth_server(), www_auth, ocfg);
     if (!auth_res.ok()) {
         return Result<std::string>::Err("MCP OAuth failed for '" + cfg_.name + "': " +
                                         auth_res.error->message);
