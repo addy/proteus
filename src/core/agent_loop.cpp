@@ -1167,28 +1167,26 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
                                const std::string& parent_session_id,
                                bool create_if_missing) {
     // What can fail comes first, so that the current session isn't lost if it does.
-    const bool stored = store_ && store_->is_open();
-    std::string id = resume_session_id;
+    SessionRecord session;  // a new one gets its row with the first message
+    session.id = resume_session_id.empty() ? generate_id("ses") : resume_session_id;
+    session.parent_session_id = parent_session_id;
     bool found = false;
     std::vector<MessageRecord> rows;
-    if (stored && !id.empty()) {
-        const auto saved = store_->get_session(id);
-        if (!saved.ok() && !create_if_missing) return Status::Err(saved.error->message);
+    if (store_ && store_->is_open() && !resume_session_id.empty()) {
+        const auto saved = store_->get_session(resume_session_id);
+        if (!saved.ok() && (!create_if_missing || saved.error->code != kErrNoSession)) return Status::Err(saved.error->message);
         if (saved.ok()) {
-            auto loaded = store_->load_messages(id);
+            auto loaded = store_->load_messages(resume_session_id);
             if (!loaded.ok()) return Status::Err(loaded.error->message);
+            session = *saved.value;
             rows = std::move(*loaded.value);
             found = true;
         }
     }
-    if (stored && !found) {
-        const auto created = store_->create_session(cfg_.workspace_dir, cfg_.provider_label(), cfg_.model, "",
-                                                    parent_session_id, id, cfg_.reasoning_effort);
-        if (!created.ok()) return Status::Err(created.error->message);
-        id = created.value->id;
-    }
     if (session_started_) close_session();
-    session_id_ = id.empty() ? generate_id("ses") : id;
+    session_id_ = session.id;
+    parent_session_id_ = session.parent_session_id;
+    session_title_ = session.title;
 
     messages_.clear();
     last_msg_id_.clear();
@@ -1479,15 +1477,22 @@ void AgentLoop::set_provider(const std::string& name, const ProviderConfig& sett
     limits_asked_for_.clear();
 }
 
+// What its row in the database says about the session.
+SessionRecord AgentLoop::session_record() const {
+    SessionRecord rec;
+    rec.id = session_id_;
+    rec.parent_session_id = parent_session_id_;
+    rec.workspace_path = cfg_.workspace_dir;
+    rec.title = session_title_;
+    rec.provider = cfg_.provider_label();
+    rec.model = cfg_.model;
+    rec.effort = cfg_.reasoning_effort;
+    return rec;
+}
+
 void AgentLoop::save_settings() {
     if (!store_ || !store_->is_open() || session_id_.empty()) return;
-    SessionRecord now;
-    now.id = session_id_;
-    now.workspace_path = cfg_.workspace_dir;
-    now.provider = cfg_.provider_label();
-    now.model = cfg_.model;
-    now.effort = cfg_.reasoning_effort;
-    (void)store_->save_session_settings(now);
+    (void)store_->save_session_settings(session_record());
 }
 
 // Adds a message to the end of the conversation and saves it.
@@ -1535,7 +1540,7 @@ bool AgentLoop::write_message(Message& msg, int64_t tokens_in, int64_t tokens_ou
     } else {
         // Proteus 0.7 knows a summary as a message from the assistant.
         const std::string role = msg.checkpoint ? "assistant" : role_to_str(msg.role);
-        auto res = store_->append_message(session_id_, role, json, tokens_in, tokens_out, last_msg_id_);
+        auto res = store_->append_message(session_id_, role, json, tokens_in, tokens_out, last_msg_id_, session_record());
         if (res.ok()) msg.row_id = last_msg_id_ = res.value->id;
         problem = res.error;
         prefix_.unsaved |= msg.thinking_out && res.ok();
@@ -3953,17 +3958,16 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     } else {
         freeze_prefix();
     }
-    add_message(user_msg);
-    if (!user_msg.notes.empty()) save_session_state();
-    save_settings();
-
-    if (store_ && store_->is_open() && messages_.size() == 1) {
+    if (messages_.empty()) {
         std::string title_src = effective_prompt;
         if (title_src.empty() && !user_msg.images.empty()) {
             title_src = "[Image] " + (user_msg.images[0].label.empty() ? "attachment" : user_msg.images[0].label);
         }
-        (void)store_->update_session_title(session_id_, std::string(utf8_prefix(title_src, 72)));
+        session_title_ = utf8_prefix(title_src, 72);
     }
+    add_message(user_msg);
+    if (!user_msg.notes.empty()) save_session_state();
+    save_settings();
 
     TurnSummary summary;
     int stop_blocks = 0;

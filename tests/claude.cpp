@@ -1688,6 +1688,7 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         {"the result of the second call: ", "UPDATE ON messages", 2, 0},
         {"the note about the turn limit: ", "UPDATE ON messages", 1, 1},
         {"the beginning: ", "INSERT ON session_prefix", 0, 0},
+        {"the session: ", "INSERT ON sessions", 2, 0},
         {"what the model was told: ", "UPDATE ON session_prefix", 0, 0},
     };
     for (const auto& c : cases) {
@@ -1698,7 +1699,7 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         rig.cfg.max_turns = c.max_turns;
         write_file_str(rig.ws + "/AGENTS.md", "Be brief.");
         agent = rig.agent();
-        if (what != "the beginning: ") ask("Hello?");
+        if (what != "the beginning: " && what != "the session: ") ask("Hello?");
         CHECK_CASE(told.empty(), what + "told too early: " + told);
         refuse(rig, c.change);
         write_file_str(rig.ws + "/AGENTS.md", "Be thorough.");

@@ -5,6 +5,7 @@
 #include "core/agent_loop.hpp"
 #include "core/process_util.hpp"
 #include "core/sessions.hpp"
+#include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 #include "tui/terminal.hpp"
@@ -212,6 +213,10 @@ TEST(a_session_that_cannot_be_opened_leaves_the_current_one_alone) {
     EXPECT_EQ(sql(db, "ALTER TABLE messages RENAME TO away"), std::string());
     EXPECT_TRUE(!proteus::open_session(*agent, rig.store, cfg, {.id = "ses_other"}).ok());
     EXPECT_EQ(sql(db, "ALTER TABLE away RENAME TO messages"), std::string());
+    // With --session-id, one that can't be read isn't taken for a new one.
+    EXPECT_EQ(sql(db, "ALTER TABLE sessions RENAME TO away"), std::string());
+    EXPECT_TRUE(!proteus::open_session(*agent, rig.store, cfg, {.id = "ses_other", .create = true}).ok());
+    EXPECT_EQ(sql(db, "ALTER TABLE away RENAME TO sessions"), std::string());
     EXPECT_EQ(agent->session_id(), id);
     EXPECT_EQ(agent->messages().size(), static_cast<size_t>(2));
     EXPECT_TRUE(agent->run_turn("Still there?", {}).ok());
@@ -254,7 +259,7 @@ TEST(continue_opens_the_newest_session_of_the_folder) {
     const std::string middle_id = start(here, "Middle one")->session_id();
     (void)start(here, "New one");
     (void)start(there, "Elsewhere");
-    (void)start(here, "");  // without a message
+    (void)rig.store.create_session(here, "first", "first-model");  // without a message, as older versions left them
     EXPECT_EQ(continued(here), std::string("New one|"));
     EXPECT_EQ(continued(here, true), std::string("New one|"));
     EXPECT_EQ(continued(there), std::string("Elsewhere|"));
@@ -277,6 +282,75 @@ TEST(continue_opens_the_newest_session_of_the_folder) {
     // Sessions of subagents aren't conversations of the user.
     sql(db, "UPDATE sessions SET updated_at = updated_at + 300, parent_session_id = '" + old_id + "' WHERE title = 'New one'");
     EXPECT_EQ(continued(here), std::string("Middle one|"));
+}
+
+TEST(a_session_is_saved_with_its_first_message) {
+    const std::string declined = sse_http("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n");
+    ScriptedServer server([&](const std::string&, const std::string& body) {
+        return has(body, "Something bad") ? declined : chat_text("Fine.");
+    });
+    AgentRig rig("proteus_first_message", server.url());
+    use_default(rig, two_providers(server.url(), server.url()));
+    const std::string db = rig.ws + "/state.db";
+    const auto count = [&](const std::string& table) { return sql(db, "SELECT count(*) FROM " + table); };
+    const auto title = [&](const std::string& id) { return sql(db, "SELECT title FROM sessions WHERE id = '" + id + "'"); };
+
+    // A start, /new and --session-id leave nothing behind, and neither does another model.
+    auto agent = rig.agent();
+    EXPECT_TRUE(agent->init_session().ok());
+    EXPECT_TRUE(agent->init_session("my-own-id", "", true).ok());
+    agent->set_model("picked-model");
+    agent->save_settings();
+    EXPECT_EQ(count("sessions"), std::string("0\n"));
+
+    EXPECT_TRUE(agent->run_turn("One?", {}).ok());
+    EXPECT_EQ(sql(db, "SELECT id, parent_session_id, workspace_path, title, provider, model, effort FROM sessions"),
+              "my-own-id||" + rig.ws + "|One?|first|picked-model|\n");
+    EXPECT_EQ(rig.agent("my-own-id")->messages().size(), static_cast<size_t>(2));
+
+    // The database gets the session and the message together, or none of them, and then with the next message.
+    for (const std::string table : {"sessions", "messages"}) {
+        const std::string before = count("sessions"), what = "refused in " + table;
+        EXPECT_EQ(sql(db, "CREATE TRIGGER broken BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(FAIL, 'disk is full'); END"), std::string());
+        agent = rig.agent();
+        const std::string id = agent->session_id();
+        EXPECT_TRUE(agent->run_turn("Kept?", {}).ok());
+        CHECK_CASE(count("sessions") == before && title(id).empty(), what + ": " + count("sessions"));
+        EXPECT_EQ(sql(db, "DROP TRIGGER broken"), std::string());
+        EXPECT_TRUE(agent->run_turn("And now?", {}).ok());
+        CHECK_CASE(title(id) == "Kept?\n", what + ": " + title(id));
+        agent = rig.agent(id);
+        CHECK_CASE(agent->messages().size() == 4 && agent->messages()[0].text == "Kept?" && agent->messages()[2].text == "And now?", what);
+    }
+
+    // The title is the first prompt that is part of the conversation.
+    agent = rig.agent();
+    EXPECT_TRUE(!agent->run_turn("Something bad", {}).ok());
+    EXPECT_TRUE(agent->run_turn("Something good", {}).ok());
+    EXPECT_TRUE(agent->run_turn("Something else", {}).ok());
+    EXPECT_EQ(title(agent->session_id()), std::string("Something good\n"));
+    agent = rig.agent(agent->session_id());
+    EXPECT_TRUE(agent->run_turn("After a restart", {}).ok());
+    EXPECT_EQ(title(agent->session_id()), std::string("Something good\n"));
+}
+
+TEST(serve_mcp_saves_a_session_with_the_first_tool_call) {
+    AgentRig rig("proteus_serve", "http://127.0.0.1:1");
+    const std::string db = rig.ws + "/state.db";
+    write_file_str(rig.ws + "/a.txt", "some text\n");
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store);
+    (void)server.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})");
+    (void)server.handle_message_json(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
+    EXPECT_EQ(sql(db, "SELECT count(*) FROM sessions"), std::string("0\n"));
+
+    for (const char* call : {R"({"name":"read","arguments":{"path":"a.txt"}})", R"({"name":"glob","arguments":{"pattern":"*.txt"}})"}) {
+        const std::string answer = server.handle_message_json(std::string(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":)") + call + "}");
+        CHECK_CASE(has(answer, "some text") || has(answer, "a.txt"), answer);
+    }
+    EXPECT_EQ(sql(db, "SELECT id, title, workspace_path FROM sessions"), server.session_id() + "|serve-mcp|" + rig.ws + "\n");
+    EXPECT_EQ(sql(db, "SELECT count(*) FROM tool_audit WHERE session_id = '" + server.session_id() + "'"), std::string("2\n"));
 }
 
 // The finished program, with a home folder of its own and a project to work in.
@@ -472,6 +546,22 @@ TEST(continue_and_resume_on_the_command_line) {
     for (int i = 0; i < 1000 && server.count() < 5; ++i) (void)term.wait("");
     CHECK_CASE(has(server.body(4), "Say one") && has(server.body(4), "Say five") && has(server.body(4), "\"small-model\"") && has(server.body(4), "\"low\""),
                "picked in the list: " + server.body(4).substr(0, 400));
+}
+
+TEST(a_start_without_a_message_saves_no_session) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    const Home home(server.url());
+    const std::string count = "SELECT count(*) FROM sessions";
+    Terminal term(home, "");
+    EXPECT_TRUE(term.wait("mock/mock-model"));
+    term.type("/new\r");
+    EXPECT_TRUE(term.wait("Started new session"));
+    EXPECT_TRUE(has(run(home, "--chat --session-id my-own-id").err, "my-own-id"));
+    EXPECT_EQ(sql(home.db, count), std::string("0\n"));
+    term.type("Hello?\r");
+    EXPECT_TRUE(term.wait("Fine."));
+    EXPECT_EQ(sql(home.db, count), std::string("1\n"));
 }
 
 TEST(a_conversation_that_can_only_be_read_in_part_is_not_opened) {

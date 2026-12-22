@@ -191,7 +191,7 @@ A resumed session uses the provider, model and effort that it used last. `--prov
 | the session's provider isn't in `config.json` any more | Go on with the provider of a new session and say so | Stop with an error, so that nothing goes to another provider unseen. `--provider <name>` chooses one |
 | there is no session for `--continue` in this folder | Start a new one and say so | Stop with an error |
 
-Each message is saved as soon as it is complete, so you can resume a session even after a crash. If that fails, for example because the disk is full, Proteus tells you once per session (`--print` on stderr). It tries again with every message and then also saves what is missing. What isn't saved by the time Proteus ends is lost.
+A session is saved from its first message on, and each message as soon as it is complete, so you can resume a session even after a crash. If that fails, for example because the disk is full, Proteus tells you once per session (`--print` on stderr). It tries again with every message and then also saves what is missing. What isn't saved by the time Proteus ends is lost.
 
 ## Interactive TUI
 

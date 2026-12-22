@@ -710,16 +710,7 @@ McpServer::McpServer(McpServerOptions opts,
       hooks_(hooks) {
     shell_tasks_.set_tracker(&bg_tracker_);
     session_tag_ = generate_session_tag();
-    if (store_ && store_->is_open()) {
-        auto created = store_->create_session(opts_.workspace_dir, "mcp-server",
-                                              opts_.server_name, "serve-mcp");
-        if (created.ok()) {
-            session_id_ = created.value->id;
-        }
-    }
-    if (session_id_.empty()) {
-        session_id_ = generate_id("mcp");
-    }
+    session_id_ = generate_id("ses");
     if (opts_.enable_feedback) {
         spill_dir_ = new_output_folder(session_id_);
         if (permissions_) permissions_->add_readable_dir(spill_dir_);
@@ -1095,6 +1086,10 @@ std::string McpServer::handle_tools_call(std::string_view id_json, yyjson_val* p
         args_json = mcpsrv::mcpsrv_val_to_json(args_val);
     }
 
+    // The session gets its row with the first call.
+    if (!session_saved_ && store_ && store_->is_open()) {
+        session_saved_ = store_->create_session(opts_.workspace_dir, "mcp-server", opts_.server_name, "serve-mcp", "", session_id_).ok();
+    }
     ToolExecutionResult res = dispatch_tool(tool_name, args_json, "");
 
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
