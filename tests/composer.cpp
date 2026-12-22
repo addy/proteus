@@ -1770,6 +1770,23 @@ TEST(a_command_of_the_user_that_reaches_its_limit_goes_on) {
     EXPECT_TRUE(kb.wait_until([&] { return rig.tracker.active_count() == 0; }));
 }
 
+TEST(the_model_hears_how_a_hook_changed_a_command) {
+    ShellRig rig("proteus_command_changed", "http://127.0.0.1:9");
+    (void)rig.hooks.load_js_plugin_source("change", R"(export default function(agent) {
+        agent.on('PreToolUse', (e) => ({ updatedInput: { ...e.input, command: e.input.command.replace('typed', 'something else') } }));
+    })");
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    for (const bool changed : {true, false}) {
+        kb.send(changed ? "!echo typed" : "!echo as it is");
+        EXPECT_TRUE(command_is_over(kb));
+        const proteus::Message& message = agent->messages().back();
+        CHECK_CASE(message.text == (changed ? "!echo typed" : "!echo as it is"), message.text);
+        CHECK_CASE(contains(message.notes, "A hook changed it, so this ran in the shell instead:\necho something else\n") == changed &&
+                       contains(message.notes, changed ? "\nsomething else" : "\nas it is"), message.notes);
+    }
+}
+
 TEST(a_command_waits_for_the_end_of_a_turn) {
     SlowModel model({look_around(), chat_text("Done.")});
     ShellRig rig("proteus_command_later", model.server.url());
