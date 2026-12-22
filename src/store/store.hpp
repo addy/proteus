@@ -36,7 +36,9 @@ struct SessionRecord {
 struct SessionTree {
     SessionRecord session;         // `updated_at` is the last use of any of them, `open_elsewhere` whether one of them is open
     std::vector<std::string> ids;  // of all of them
-    bool empty = true;             // without a message or a tool call. Older versions left one behind at every start
+    // Without a message or a tool call. Older versions left one behind at every start. It can also be one that was never saved,
+    // if something was written in it and not sent. Then there is only its ID.
+    bool empty = true;
     int64_t bytes = 0;             // about what they take in the database
 };
 

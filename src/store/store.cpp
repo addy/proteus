@@ -694,6 +694,13 @@ Result<std::vector<SessionTree>> Store::unused_sessions_locked(int64_t before) {
         const std::string id = session.id;
         all[id].session = std::move(session);
     });
+    // Something can have been written in a session that was never saved. Nobody can open that one again, so it counts as empty.
+    std::set<std::string> never_saved;
+    if (st.ok()) {
+        st = run_sql(db_, "SELECT DISTINCT session_id FROM prompt_history WHERE session_id <> '' AND session_id NOT IN "
+                          "(SELECT id FROM sessions)", {}, [&](sqlite3_stmt* stmt) { never_saved.insert(col_text(stmt, 0)); });
+    }
+    for (const auto& id : never_saved) all[id].session.id = id;
     for (const SessionTable& table : kSessionTables) {
         if (!st.ok()) break;
         // Besides its texts, a row takes about 150 bytes, most of them for IDs and indexes.
@@ -703,7 +710,7 @@ Result<std::vector<SessionTree>> Store::unused_sessions_locked(int64_t before) {
             if (it == all.end()) return;  // such as the choices of the user, which belong to no session
             it->second.session.updated_at = std::max(it->second.session.updated_at, int64_t{sqlite3_column_int64(stmt, 1)});
             it->second.bytes += sqlite3_column_int64(stmt, 2);
-            if (table.used) it->second.empty = false;
+            if (table.used && !never_saved.count(it->first)) it->second.empty = false;
         });
     }
     if (!st.ok()) return Trees::Err(st.error->message);
