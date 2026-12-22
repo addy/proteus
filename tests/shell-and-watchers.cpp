@@ -267,13 +267,13 @@ TEST(a_file_watcher_says_when_there_are_more_files) {
 
     // One more at the start moves the last one out of sight. That one hasn't been deleted.
     ws.put("a.txt", "x");
-    const std::string report = ws.next_report(*some.value);
-    CHECK_CASE(has(report, ":\n+ a.txt\n"), "reports only the new file: " + report);
+    for (const auto& id : {*some.value, *all.value}) {
+        const std::string report = ws.next_report(id);
+        CHECK_CASE(report.ends_with("(1 path(s)) for watcher " + id + ":\n+ a.txt\n"), "reports only the new file: " + report);
+    }
     EXPECT_EQ(unlink(ws.path("a.txt").c_str()), 0);
     const std::string back = ws.next_report(*some.value);
-    CHECK_CASE(has(back, ":\n- a.txt\n"), "the one that is in sight again isn't new: " + back);
-    const std::string full = ws.next_report(*all.value);
-    CHECK_CASE(has(full, "+ a.txt") || has(full, "- a.txt"), "the other watcher: " + full);
+    CHECK_CASE(back.ends_with("(1 path(s)) for watcher " + *some.value + ":\n- a.txt\n"), "the one that is in sight again isn't new: " + back);
 }
 
 TEST(a_look_that_runs_out_of_time_loses_nothing) {
@@ -383,6 +383,35 @@ TEST(a_file_watcher_forgets_a_look_that_proteus_overtook) {
     CHECK_CASE(ws.tracker.rebaseline_file_watcher(*id.value) && looks_here == 1, "a look after a turn");
     EXPECT_TRUE(ws.tracker.cancel_item(*id.value).ok());
     CHECK_CASE(!ws.tracker.rebaseline_file_watcher(*id.value) && looks_here == 1, "but not for a watcher that has ended");
+    ws.tracker.shutdown();  // its thread may still be looking, and the counters go before the tracker does
+}
+
+TEST(a_slow_look_after_a_turn_doesnt_report_the_turn) {
+    for (int64_t limit_ms = 50;; limit_ms *= 3) {  // busy machines need more for three files
+        Workspace ws("proteus_watch_slow_look");
+        for (const char* name : {"a.txt", "b.txt", "c.txt"}) ws.put(name, "x");
+        auto request = ws.file_request(".");
+        request.file_limits.max_ms = limit_ms;
+        const auto id = ws.tracker.add_watcher(request);
+        EXPECT_TRUE(id.ok());
+        const auto detail = [&] { return ws.look_up(*id.value).detail; };
+        if (detail() != "watching 3 files" && limit_ms < 10000) continue;
+
+        EXPECT_TRUE(ws.tracker.set_watcher_paused(*id.value, true));
+        ws.put("c.txt", "written by Proteus in a turn");
+        int asked = 0;  // before the folder, before a.txt, and before b.txt
+        EXPECT_TRUE(ws.tracker.rebaseline_file_watcher(*id.value, [&] {
+            if (++asked == 3) std::this_thread::sleep_for(std::chrono::milliseconds(limit_ms + 20));
+            return false;
+        }));
+        CHECK_CASE(has(detail(), ", and there are more"), "the look after the turn ran out of time: " + detail());
+        CHECK_CASE(soon([&] { return detail() == "watching 3 files"; }, 60000), "a later look reaches all files: " + detail());
+        CHECK_CASE(ws.look_up(*id.value).trigger_count == 0, "what the turn has written isn't news: " + ws.next_report(*id.value, 100));
+        ws.put("c.txt", "written by somebody else");
+        const std::string report = ws.next_report(*id.value, 60000);
+        CHECK_CASE(has(report, "~ c.txt"), "but the next change is: " + report);
+        return;
+    }
 }
 
 TEST(ctrl_c_doesnt_wait_for_a_look_at_many_files) {
