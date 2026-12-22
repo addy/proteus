@@ -1055,6 +1055,51 @@ TEST(help_scrolls_and_leaves_the_rest_alone) {
     CHECK_CASE(!screen.app.has_modal() && screen.app.has_permission_dock() && contains(shown(), "make install"), shown());
 }
 
+TEST(palette_puts_the_best_match_on_top) {
+    AgentRig rig("proteus_palette", "");
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &rig.overlay;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+    using proteus::tui::KeyCode;
+    const auto type = [&](const std::string& text) {
+        screen.press(KeyCode::Char, "p", proteus::tui::kModCtrl);
+        for (const char c : text) screen.press(KeyCode::Char, std::string(1, c));
+    };
+    // The commands in the palette, from top to bottom
+    const auto rows = [&] {
+        std::vector<std::string> out;
+        const std::string shown = screen.text();
+        for (size_t at = shown.find("Command Palette"); (at = shown.find("│ /", at)) != std::string::npos; ++at) {
+            const size_t name = at + std::string("│ ").size();
+            out.push_back(shown.substr(name, shown.find(' ', name) - name));
+        }
+        return out;
+    };
+
+    type("");
+    const std::vector<std::string> all = rows();
+    CHECK_CASE(all.size() > 20 && all[0] == "/model", "nothing typed: the usual order");
+    screen.press(KeyCode::Escape);
+    const std::pair<const char*, const char*> cases[] = {
+        {"/help", "/help"}, {"help", "/help"}, {"/mode", "/mode"}, {"mode", "/mode"}, {"/model", "/model"}, {"/comp", "/compact"}, {"exit", "/exit"},
+        {"saved session", "/sessions"},  // only in the description
+    };
+    for (const auto& [typed, top] : cases) {
+        type(typed);
+        const auto found = rows();
+        CHECK_CASE(!found.empty() && found[0] == top, std::string(typed) + ": " + (found.empty() ? "nothing" : found[0]));
+        screen.press(KeyCode::Escape);
+    }
+
+    // Enter runs what stands on top.
+    type("/help");
+    screen.press(KeyCode::Enter);
+    CHECK_CASE(contains(screen.text(), "Commands: model"), screen.text());
+}
+
 TEST(usage_starts_with_what_people_do_most) {
     if (skip_on_windows("needs a POSIX shell to start the program")) return;
     const auto run = run_program("", "", "--help");
