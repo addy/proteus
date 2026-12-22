@@ -52,6 +52,16 @@ std::vector<TestCase>& all_tests() {
     return tests;
 }
 
+struct TestProgram {
+    std::string_view option;
+    int (*fn)(const std::vector<std::string>& args);
+};
+
+std::vector<TestProgram>& all_programs() {
+    static std::vector<TestProgram> programs;
+    return programs;
+}
+
 const TestCase* find_test(std::string_view name) {
     for (const auto& t : all_tests()) {
         if (t.name == name) return &t;
@@ -306,6 +316,10 @@ TestRegistration::TestRegistration(const char* name, void (*fn)()) {
     all_tests().push_back({name, fn});
 }
 
+ProgramRegistration::ProgramRegistration(const char* option, int (*fn)(const std::vector<std::string>& args)) {
+    all_programs().push_back({option, fn});
+}
+
 static bool skip_if(bool on_this_system, const char* reason) {
     if (on_this_system && g_skip_reasons.find(reason) == std::string::npos) {
         if (!g_skip_reasons.empty()) g_skip_reasons += "; ";
@@ -540,6 +554,9 @@ bool has_shell(const std::string& name) {
 }
 
 int main(int argc, char** argv) {
+    for (const auto& program : all_programs()) {
+        if (argc >= 2 && program.option == argv[1]) return program.fn({argv + 2, argv + argc});
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--mock-mcp-stdio") == 0) {
         return run_mock_mcp_stdio_server(argc >= 3 && std::strcmp(argv[2], "ends_early") == 0);
     }

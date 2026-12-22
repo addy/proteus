@@ -1042,10 +1042,11 @@ TEST(servers_can_print_while_they_work) {
     CHECK_CASE(!noisy.is_error && has(noisy.output, "printed 2 MB"), noisy.output);
     for (int i = 0; i < 300 && !has(mcp.server_output(cfg.name), "That was all."); ++i) usleep(10000);
     CHECK_CASE(mcp.server_output(cfg.name).ends_with("That was all."), mcp.server_output(cfg.name));
-    // The second call finds nobody there any more.
+    // The second call starts it again.
     for (int i = 0; i < 2; ++i) {
         const auto crash = mcp.execute_tool(cfg.name, "crash", "{}");
-        CHECK_CASE(crash.output == "Error: The server ended with exit code 9: MemoryError: too many notes", crash.output);
+        CHECK_CASE(crash.output.starts_with("Error: The server ended with exit code 9: MemoryError: too many notes\n"),
+                   crash.output);
     }
 }
 

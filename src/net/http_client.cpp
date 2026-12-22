@@ -1170,6 +1170,7 @@ static Result<std::string> gunzip_buffer(const std::string& input) {
 struct HttpClient::Impl {
     static constexpr size_t kMaxPoolSize = 16;
     static constexpr int64_t kIdleTtlMs = 120000;
+    static constexpr int64_t kFreshConnectionMs = 1000;  // servers wait longer before they close one
     static constexpr size_t kMaxTlsSessions = 32;
     static constexpr int64_t kTlsSessionTtlMs = 600000;  // 10 minutes
 
@@ -1240,7 +1241,8 @@ struct HttpClient::Impl {
     std::unique_ptr<PooledConn> acquire(const std::string& scheme,
                                         const std::string& host,
                                         int port,
-                                        bool insecure) const {
+                                        bool insecure,
+                                        int64_t max_idle_ms) const {
         int64_t now = monotonic_now_ms();
         std::lock_guard<std::mutex> lk(pool_mu);
         for (auto it = pool.begin(); it != pool.end();) {
@@ -1249,7 +1251,7 @@ struct HttpClient::Impl {
                 continue;
             }
             if ((*it)->scheme == scheme && (*it)->host == host &&
-                (*it)->port == port && (*it)->insecure == insecure) {
+                (*it)->port == port && (*it)->insecure == insecure && now - (*it)->last_used_ms <= max_idle_ms) {
                 auto conn = std::move(*it);
                 pool.erase(it);
                 if (is_socket_alive_idle(conn->fd)) {
@@ -1404,7 +1406,8 @@ Result<HttpResponseMeta> HttpClient::request_stream(
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool reused = false;
         if (attempt == 0 && impl_ && !caller_requested_close) {
-            conn = impl_->acquire(u.scheme, u.host, u.port, req.insecure_skip_verify);
+            conn = impl_->acquire(u.scheme, u.host, u.port, req.insecure_skip_verify,
+                                  req.send_once ? Impl::kFreshConnectionMs : Impl::kIdleTtlMs);
             if (conn) {
                 reused = true;
                 apply_socket_timeouts(conn->fd, timeout_ms);
@@ -1474,6 +1477,8 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             return Result<HttpResponseMeta>::Err(io_err);
         }
 
+        if (req.on_sent) req.on_sent();
+
         header_buf.clear();
         header_end = std::string::npos;
         bool stale = false;
@@ -1482,7 +1487,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
                                   timeout_ms, cancel_ptr, cancelled, io_err);
             if (cancelled) return Result<HttpResponseMeta>::Err("Cancelled by user", -2);
             if (n <= 0) {
-                if (reused && header_buf.empty() && n != kHttpReadError) {
+                if (reused && !req.send_once && header_buf.empty() && n != kHttpReadError) {
                     stale = true;
                     break;
                 }
@@ -1537,7 +1542,8 @@ Result<HttpResponseMeta> HttpClient::request_stream(
 
     std::string resp_conn = to_lower(meta.get_header("connection"));
     bool can_keep_alive = impl_ && !caller_requested_close &&
-                          (resp_conn.find("close") == std::string::npos);
+                          (header_buf.starts_with("HTTP/1.0") ? resp_conn.find("keep-alive") != std::string::npos
+                                                              : resp_conn.find("close") == std::string::npos);
     bool clean_body_end = false;
     std::string io_err;
     const char* const kBodyEndedEarly = "Connection closed before the response was complete";

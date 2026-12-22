@@ -190,7 +190,7 @@ private:
         std::condition_variable cv;
         bool done = false;
         bool is_error = false;
-        bool server_ended = false;
+        int error_code = -1;
         std::string payload;
     };
 
@@ -203,12 +203,14 @@ private:
     // Whether the server has ended, and how. If so, what it has left running ends too.
     bool has_ended(int* exit_code);
     // Why the server doesn't answer any more. Waits a moment for its end, and for its last words.
-    std::string why_it_ended();
+    // The code says whether it was us.
+    Error why_it_ended();
 
     // Streamable HTTP transport helpers
     Result<std::string> http_post_jsonrpc(const std::string& json_body,
                                           bool expect_response,
-                                          int timeout_ms);
+                                          int timeout_ms,
+                                          bool send_once = false);
     Status send_server_reply(const std::string& reply_json);
 
     // Incoming JSON-RPC dispatch (responses + server-initiated sampling/elicitation/ping)
@@ -237,6 +239,8 @@ private:
     std::mutex disconnect_mu_;
     std::mutex child_mu_;  // for how the program has ended, which it tells only once
     std::optional<int> exit_code_;
+    std::mutex end_mu_;
+    std::string end_reason_;  // once the server has ended by itself
     StartedProgram child_;
     int child_stdin_ = -1;
     int child_stdout_ = -1;
@@ -323,13 +327,19 @@ public:
     std::vector<ToolSpec> direct_tool_specs();
     std::vector<McpToolInfo> all_tools();
 
-    // Executes an MCP tool with PermissionEngine ("mcp:<srv>:<tool>") + SQLite tool_audit.
+    // Executes an MCP tool with PermissionEngine ("mcp:<srv>:<tool>") + SQLite tool_audit. Like the two below, it
+    // connects a server that isn't connected or has ended.
     ToolExecutionResult execute_tool(const std::string& server_name,
                                      const std::string& tool_name,
                                      const std::string& args_json,
                                      const std::string& session_id = "",
                                      const std::string& parent_call_id = "",
                                      const std::string* hook_question = nullptr);
+    // These don't ask PermissionEngine and write no audit.
+    Result<std::string> call_tool(const std::string& server_name,
+                                  const std::string& tool_name,
+                                  const std::string& args_json);
+    Result<std::string> read_resource(const std::string& server_name, const std::string& uri);
 
     // Parses "mcp__<server>__<tool>" naming convention used for direct LLM tool dispatch.
     static bool parse_qualified_tool_name(std::string_view full_name,
@@ -338,10 +348,34 @@ public:
     static std::string make_qualified_tool_name(std::string_view server, std::string_view tool);
 
 private:
-    Status connect_server_impl(const std::string& name,
-                               bool allow_interactive_oauth,
-                               int init_timeout_ms,
-                               bool already_in_flight);
+    // One attempt to connect a server. Whoever needs the server meanwhile waits for its result.
+    struct ConnectAttempt {
+        bool done = false;
+        Status result;
+    };
+    using AttemptPtr = std::shared_ptr<ConnectAttempt>;
+
+    // The attempt under way, or a new one, which the caller has to pass to make_attempt(). Needs mu_.
+    AttemptPtr attempt_for(const std::string& name, bool& is_new);
+    // `recovering` is true if a call found the server ended or its session forgotten.
+    Status make_attempt(const std::string& name,
+                        const AttemptPtr& attempt,
+                        bool allow_interactive_oauth,
+                        int init_timeout_ms,
+                        bool recovering);
+    Status wait_for_attempt(const AttemptPtr& attempt, int timeout_ms);
+    Status start_server(const std::string& name,
+                        bool allow_interactive_oauth,
+                        int init_timeout_ms,
+                        bool recovering);
+    // A client that works, as far as we know: not the `broken` one. Connects the server if there is none.
+    Result<std::shared_ptr<McpClient>> working_client(const std::string& name,
+                                                      const std::shared_ptr<McpClient>& broken,
+                                                      bool& is_new);
+    // Asks a server. If it has ended or forgotten the session before it got the request, connects again, once,
+    // and repeats the request.
+    template <typename T>
+    Result<T> ask_server(const std::string& name, const std::function<Result<T>(McpClient&)>& ask);
     void join_bg_threads();
 
     const HttpClient* http_ = nullptr;
@@ -356,7 +390,8 @@ private:
     std::map<std::string, McpServerConfig> configs_;
     std::map<std::string, std::shared_ptr<McpClient>> clients_;
     std::map<std::string, std::shared_ptr<McpClient>> connecting_clients_;
-    std::set<std::string> in_flight_connects_;
+    std::vector<std::weak_ptr<McpClient>> left_clients_;  // replaced, but maybe with calls that still run
+    std::map<std::string, AttemptPtr> attempts_;
     std::condition_variable connect_cv_;
     std::map<std::string, std::vector<McpToolInfo>> cached_tools_;
     std::map<std::string, std::vector<McpToolInfo>> schema_cache_;

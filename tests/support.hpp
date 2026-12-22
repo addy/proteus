@@ -67,6 +67,18 @@ struct TestRegistration {
     static const TestRegistration registered_##name(#name, test_##name);               \
     static void test_##name()
 
+// A program for tests to start: this test program with "--name" as its first argument.
+//
+//     TEST_PROGRAM(name_of_the_program) { ... return 0; }     // `args` has the arguments after its name
+struct ProgramRegistration {
+    ProgramRegistration(const char* option, int (*fn)(const std::vector<std::string>& args));
+};
+
+#define TEST_PROGRAM(name)                                                             \
+    static int program_##name(const std::vector<std::string>& args);                   \
+    static const ProgramRegistration registered_program_##name("--" #name, program_##name); \
+    static int program_##name([[maybe_unused]] const std::vector<std::string>& args)
+
 #define EXPECT_TRUE(cond)                                                              \
     do {                                                                               \
         if (!(cond)) {                                                                 \

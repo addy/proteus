@@ -53,6 +53,12 @@ The error says why: the server's exit code, or that it didn't answer in time, an
 
 The model sees the error only if it calls a tool of that server, and never the rest of the output.
 
+### When a Server Ends While You Work
+
+Proteus connects it again when the next call needs it, and that call works as if nothing had happened. This covers a `stdio` server that has ended, and a `Streamable HTTP` server that has forgotten the session (it answers with 404, or with 400 and a text about the session). It is tried once for each call, with the same configuration and the stored login. No browser opens.
+
+A call that was under way when the server ended or closed the connection fails. It isn't repeated, because the server may have carried it out. The error tells the model so.
+
 ### GitHub Tokens
 
 A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKEN}` in its `headers`, only at GitHub's own addresses or at a server that your own `mcp.json` also names. Otherwise the server stays off, and Proteus shows the host, the variable, and what to add to your `mcp.json` to allow it. If you have a server of the same name, yours is used then. A `stdio` server of a project you trust can get such a token, and the [question](CLI_AND_TUI.md#trusting-a-project) lists it.

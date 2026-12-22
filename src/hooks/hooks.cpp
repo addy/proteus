@@ -497,9 +497,7 @@ static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValu
     std::string srv = js_to_str(ctx, argv[0]);
     std::string tool = js_to_str(ctx, argv[1]);
     std::string args = (argc >= 3) ? js_to_str(ctx, argv[2]) : "{}";
-    McpClient* c = impl->mcp->get_client(srv);
-    if (!c) return JS_ThrowInternalError(ctx, "MCP server not connected: %s", srv.c_str());
-    auto res = c->call_tool(tool, args);
+    auto res = impl->mcp->call_tool(srv, tool, args);
     if (!res.ok()) return JS_ThrowInternalError(ctx, "%s", res.error->message.c_str());
     return JS_NewStringLen(ctx, res.value->data(), res.value->size());
 }

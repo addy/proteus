@@ -25,8 +25,13 @@ namespace proteus {
 namespace {
 
 // Error codes of rpc_request().
-constexpr int kMcpcServerEnded = -1001;
+constexpr int kMcpcServerEnded = -1001;  // after it got the request, or may have got it
 constexpr int kMcpcNoAnswer = -1002;
+constexpr int kMcpcNotReceived = -1003;  // the server had ended, or forgotten the session. It can be asked again
+constexpr int kMcpcStopped = -1004;      // by us
+
+constexpr const char* kMcpcStoppedText = "The server was stopped";
+constexpr int kMcpcLazyConnectMs = 15000;  // for a call that needs a server which isn't connected
 
 #define j_str  proteus::json_str
 #define j_i64  proteus::json_i64
@@ -561,7 +566,9 @@ bool McpClient::has_ended(int* exit_code) {
     return exit_code_.has_value();
 }
 
-std::string McpClient::why_it_ended() {
+Error McpClient::why_it_ended() {
+    std::lock_guard<std::mutex> lk(end_mu_);
+    if (!end_reason_.empty()) return {end_reason_, kMcpcServerEnded};
     int code = 0;
     bool ended = has_ended(&code);
     for (int i = 0; i < 50 && !ended && !stopped_.load(); ++i) {
@@ -569,10 +576,11 @@ std::string McpClient::why_it_ended() {
         ended = has_ended(&code);
     }
     for (int i = 0; i < 20 && read_errors_.load() && !stopped_.load(); ++i) usleep(10000);
-    if (stopped_.load()) return "The server was stopped";
+    if (stopped_.load()) return {kMcpcStoppedText, kMcpcStopped};
     const std::string line = main_error_line(printed());
-    return (ended ? "The server ended with exit code " + std::to_string(code) : "The server closed the connection") +
-           (line.empty() ? "" : ": " + line);
+    end_reason_ = (ended ? "The server ended with exit code " + std::to_string(code) : "The server closed the connection") +
+                  (line.empty() ? "" : ": " + line);
+    return {end_reason_, kMcpcServerEnded};
 }
 
 void McpClient::stdio_reader_loop() {
@@ -612,14 +620,14 @@ void McpClient::stdio_reader_loop() {
 
     // Nobody will answer those who still wait.
     connected_.store(false);
-    const std::string reason = why_it_ended();
+    const Error reason = why_it_ended();
     std::lock_guard<std::mutex> lk(pending_mu_);
     for (auto& [_, p] : pending_) {
         std::lock_guard<std::mutex> plk(p->mu);
         p->done = true;
         p->is_error = true;
-        p->server_ended = true;
-        p->payload = reason;
+        p->error_code = reason.code;
+        p->payload = reason.message;
         p->cv.notify_all();
     }
     pending_.clear();
@@ -815,8 +823,10 @@ bool McpClient::handle_incoming_message(const std::string& json_msg,
 
 Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
                                                  bool expect_response,
-                                                 int timeout_ms) {
+                                                 int timeout_ms,
+                                                 bool send_once) {
     if (!http_) return Result<std::string>::Err("HttpClient unavailable");
+    if (!connected_.load()) return Result<std::string>::Err(kMcpcStoppedText, kMcpcNotReceived);
 
     auto do_post = [&](const std::string& bearer,
                        std::string& www_auth_out,
@@ -827,6 +837,9 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         req.timeout_ms = timeout_ms;
         req.should_cancel = [this] { return !connected_.load(); };
         req.insecure_skip_verify = cfg_.oauth.insecure_skip_verify;
+        bool sent = false;
+        req.send_once = send_once;
+        req.on_sent = [&sent] { sent = true; };
         req.headers.emplace_back("Content-Type", "application/json");
         req.headers.emplace_back("Accept", "application/json, text/event-stream");
         req.headers.emplace_back("MCP-Protocol-Version", "2025-06-18");
@@ -839,10 +852,12 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         if (!bearer.empty() && !has_auth_hdr) {
             req.headers.emplace_back("Authorization", "Bearer " + bearer);
         }
+        bool in_session = false;
         {
             std::lock_guard<std::mutex> lk(http_mu_);
             if (!session_id_.empty()) {
                 req.headers.emplace_back("Mcp-Session-Id", session_id_);
+                in_session = true;
             }
         }
         req.body = json_body;
@@ -903,19 +918,27 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         if (status_out == 401) {
             return Result<std::string>::Err("HTTP 401 Unauthorized", 401);
         }
-        if (!meta_res.ok()) return Result<std::string>::Err(meta_res.error->message);
+        if (!meta_res.ok()) {
+            if (!connected_.load()) return Result<std::string>::Err(kMcpcStoppedText, kMcpcStopped);
+            return Result<std::string>::Err(meta_res.error->message, sent ? kMcpcServerEnded : -1);
+        }
         if (status_out == 202 || !expect_response) {
             return Result<std::string>::Ok("{}");
         }
         if (status_out < 200 || status_out >= 300) {
+            // For a session that the server doesn't know, the specification asks for 404. Some servers
+            // answer with 400 and "No valid session ID provided".
+            const bool forgotten =
+                in_session && (status_out == 404 ||
+                               (status_out == 400 && to_lower(raw_body).find("session") != std::string::npos));
             return Result<std::string>::Err("MCP HTTP " + std::to_string(status_out) + ": " +
                                             trim(raw_body),
-                                            status_out);
+                                            forgotten ? kMcpcNotReceived : status_out);
         }
         if (is_sse) {
             sse.finish();
             if (!got_sse_reply) {
-                return Result<std::string>::Err("MCP SSE stream closed without RPC response");
+                return Result<std::string>::Err("MCP SSE stream closed without RPC response", kMcpcServerEnded);
             }
             if (sse_is_error) return Result<std::string>::Err("MCP error: " + sse_result);
             return Result<std::string>::Ok(std::move(sse_result));
@@ -997,7 +1020,7 @@ Result<std::string> McpClient::rpc_request(const std::string& method,
     std::string req_json = build_jsonrpc_request(id, method, params_json);
 
     if (cfg_.transport == McpTransportKind::StreamableHttp) {
-        return http_post_jsonrpc(req_json, true, timeout_ms);
+        return http_post_jsonrpc(req_json, true, timeout_ms, /*send_once=*/method == "tools/call");
     }
 
     auto waiter = std::make_shared<PendingRpc>();
@@ -1010,13 +1033,15 @@ Result<std::string> McpClient::rpc_request(const std::string& method,
         std::lock_guard<std::mutex> lk(pending_mu_);
         pending_.erase(id);
     };
-    const bool sent = stdio_send_line(req_json).ok();
-    std::unique_lock<std::mutex> plk(waiter->mu);
-    if (!waiter->done && (!sent || !connected_.load())) {
-        plk.unlock();
+    const bool was_running = connected_.load();
+    if (!was_running || !stdio_send_line(req_json).ok()) {
         stop_waiting();
-        return Result<std::string>::Err(why_it_ended(), kMcpcServerEnded);
+        const Error reason = why_it_ended();
+        // If we have stopped the server while it was reading this, nobody wants it to go on.
+        const bool given_up = was_running && reason.code == kMcpcStopped;
+        return Result<std::string>::Err(reason.message, given_up ? kMcpcStopped : kMcpcNotReceived);
     }
+    std::unique_lock<std::mutex> plk(waiter->mu);
     bool ready = waiter->cv.wait_for(plk, std::chrono::milliseconds(timeout_ms),
                                      [&]() { return waiter->done; });
     if (!ready) {
@@ -1027,8 +1052,8 @@ Result<std::string> McpClient::rpc_request(const std::string& method,
                                                       : std::to_string(timeout_ms / 1000) + " seconds";
         return Result<std::string>::Err("The server didn't answer within " + limit, kMcpcNoAnswer);
     }
-    if (waiter->server_ended) return Result<std::string>::Err(waiter->payload, kMcpcServerEnded);
     if (waiter->is_error) {
+        if (waiter->error_code != -1) return Result<std::string>::Err(waiter->payload, waiter->error_code);
         return Result<std::string>::Err("MCP error (" + method + "): " + waiter->payload);
     }
     return Result<std::string>::Ok(std::move(waiter->payload));
@@ -1045,6 +1070,7 @@ Status McpClient::rpc_notify(const std::string& method, const std::string& param
 
 Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     if (connected_.load()) return Status::Ok();
+    if (stopped_.load()) return Status::Err(kMcpcStoppedText, kMcpcStopped);
     allow_interactive_oauth_.store(allow_interactive_oauth);
 
     if (cfg_.transport == McpTransportKind::Stdio) {
@@ -1055,7 +1081,7 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     }
     if (stopped_.load()) {  // before there was anything to stop
         disconnect();
-        return Status::Err("The server was stopped");
+        return Status::Err(kMcpcStoppedText, kMcpcStopped);
     }
 
     const std::string init_params =
@@ -1450,91 +1476,86 @@ void McpManager::add_server_config(McpServerConfig cfg) {
 Status McpManager::connect_server(const std::string& name,
                                   bool allow_interactive_oauth,
                                   int init_timeout_ms) {
-    return connect_server_impl(name, allow_interactive_oauth, init_timeout_ms,
-                               /*already_in_flight=*/false);
+    for (;;) {
+        AttemptPtr attempt;
+        bool is_new = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            attempt = attempt_for(name, is_new);
+        }
+        if (is_new) {
+            return make_attempt(name, attempt, allow_interactive_oauth, init_timeout_ms, /*recovering=*/false);
+        }
+        const Status st = wait_for_attempt(attempt, init_timeout_ms);
+        // If only a login is missing, an attempt that may open a browser is worth it.
+        if (st.ok() || st.error->code != 401 || !allow_interactive_oauth) return st;
+    }
 }
 
-Status McpManager::connect_server_impl(const std::string& name,
-                                       bool allow_interactive_oauth,
-                                       int init_timeout_ms,
-                                       bool already_in_flight) {
-    McpServerConfig cfg;
-    McpClient::SamplingHandler samp;
-    McpClient::ElicitationHandler elic;
-    std::shared_ptr<McpClient> prev_client;
+McpManager::AttemptPtr McpManager::attempt_for(const std::string& name, bool& is_new) {
+    AttemptPtr& attempt = attempts_[name];
+    is_new = !attempt;
+    if (is_new) attempt = std::make_shared<ConnectAttempt>();
+    return attempt;
+}
 
+Status McpManager::make_attempt(const std::string& name,
+                                const AttemptPtr& attempt,
+                                bool allow_interactive_oauth,
+                                int init_timeout_ms,
+                                bool recovering) {
+    const Status result = start_server(name, allow_interactive_oauth, init_timeout_ms, recovering);
+    std::lock_guard<std::mutex> lk(mu_);
+    attempt->result = result;
+    attempt->done = true;
+    attempts_.erase(name);
+    connect_cv_.notify_all();
+    return result;
+}
+
+Status McpManager::wait_for_attempt(const AttemptPtr& attempt, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu_);
+    connect_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : kMcpcLazyConnectMs),
+                         [&] { return attempt->done || shutting_down_.load(); });
+    if (attempt->done) return attempt->result;
+    return Status::Err(shutting_down_.load() ? kMcpcStoppedText : "It is still connecting");
+}
+
+Status McpManager::start_server(const std::string& name,
+                                bool allow_interactive_oauth,
+                                int init_timeout_ms,
+                                bool recovering) {
+    std::shared_ptr<McpClient> client, previous;
     {
-        std::unique_lock<std::mutex> lk(mu_);
-        // If another thread is already connecting this server, wait for it instead of
-        // spawning a duplicate stdio process or overwriting the live client entry.
-        if (!already_in_flight && in_flight_connects_.count(name) > 0) {
-            int wait_ms = init_timeout_ms > 0 ? init_timeout_ms : 15000;
-            connect_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
-                return in_flight_connects_.count(name) == 0 || shutting_down_.load();
-            });
-            if (shutting_down_.load()) {
-                return Status::Err("MCP manager shutting down");
-            }
-            if (clients_.count(name) > 0) {
-                return Status::Ok();
-            }
-            if (in_flight_connects_.count(name) > 0) {
-                return Status::Err("Timed out waiting for in-flight MCP connection: " + name);
-            }
-        }
-
+        std::lock_guard<std::mutex> lk(mu_);
+        if (shutting_down_.load()) return Status::Err(kMcpcStoppedText, kMcpcStopped);
         auto it = configs_.find(name);
-        if (it == configs_.end()) {
-            if (already_in_flight) {
-                in_flight_connects_.erase(name);
-                connect_cv_.notify_all();
-            }
-            return Status::Err("Unknown MCP server: " + name);
-        }
+        if (it == configs_.end()) return Status::Err("Unknown MCP server: " + name);
         if (it->second.disabled) {
-            if (already_in_flight) {
-                in_flight_connects_.erase(name);
-                connect_cv_.notify_all();
-            }
             statuses_[name] = McpServerStatus{McpServerState::Disabled, "", "", 0, ""};
             return Status::Err("MCP server is disabled: " + name);
         }
-        cfg = it->second;
-        samp = sampling_cb_;
-        elic = elicitation_cb_;
+        client = std::make_shared<McpClient>(it->second, http_, &oauth_);
+        if (sampling_cb_) client->set_sampling_handler(sampling_cb_);
+        if (elicitation_cb_) client->set_elicitation_handler(elicitation_cb_);
+        connecting_clients_[name] = client;  // from now on, shutdown() stops it
         if (auto cit = clients_.find(name); cit != clients_.end()) {
-            prev_client = std::move(cit->second);
+            previous = std::move(cit->second);
             clients_.erase(cit);
         }
-        in_flight_connects_.insert(name);
-        statuses_[name].state = McpServerState::Connecting;
-        statuses_[name].error.clear();
-        statuses_[name].output.clear();
-    }
-
-    struct InFlightGuard {
-        McpManager* mgr;
-        std::string srv;
-        ~InFlightGuard() {
-            std::lock_guard<std::mutex> lk(mgr->mu_);
-            mgr->in_flight_connects_.erase(srv);
-            mgr->connect_cv_.notify_all();
+        if (previous && recovering && it->second.transport == McpTransportKind::StreamableHttp) {
+            // Other calls may still get their answers in the old session.
+            std::erase_if(left_clients_, [](const auto& left) { return left.expired(); });
+            left_clients_.push_back(previous);
+            previous.reset();
         }
-    } flight_guard{this, name};
-
-    if (prev_client) {
-        prev_client->disconnect();
-        prev_client.reset();
+        McpServerStatus& status = statuses_[name];
+        status.state = McpServerState::Connecting;
+        status.error.clear();
+        status.output.clear();
     }
-
-    auto client = std::make_shared<McpClient>(cfg, http_, &oauth_);
-    if (samp) client->set_sampling_handler(samp);
-    if (elic) client->set_elicitation_handler(elic);
-
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        connecting_clients_[name] = client;
-    }
+    if (previous) previous->disconnect();
+    previous.reset();
 
     auto st = client->connect(allow_interactive_oauth, init_timeout_ms);
     std::vector<McpToolInfo> tools_vec;
@@ -1542,47 +1563,72 @@ Status McpManager::connect_server_impl(const std::string& name,
         auto tools = client->list_tools();
         if (tools.ok()) {
             tools_vec = std::move(*tools.value);
-        } else if (tools.error->code == kMcpcServerEnded) {  // right after its first answer
-            client->disconnect();
-            st = Status::Err(tools.error->message);
+        } else if (const int code = tools.error->code;
+                   code == kMcpcServerEnded || code == kMcpcNotReceived || code == kMcpcStopped) {
+            client->disconnect();  // it has ended right after its first answer
+            st = Status::Err(tools.error->message, code);
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto cit = connecting_clients_.find(name);
-        if (cit != connecting_clients_.end() && cit->second == client) {
-            connecting_clients_.erase(cit);
-        }
-    }
-
-    if (!st.ok()) {
-        std::lock_guard<std::mutex> lk(mu_);
-        McpServerStatus ms;
-        ms.state = (st.error->code == 401) ? McpServerState::AuthRequired : McpServerState::Error;
-        ms.error = st.error->message;
-        ms.output = client->printed();
-        statuses_[name] = std::move(ms);
-        cached_tools_.erase(name);
-        return st;
-    }
-
-    {
-        std::unique_lock<std::mutex> lk(mu_);
-        if (shutting_down_.load()) {
-            lk.unlock();
-            client->disconnect();
-            return Status::Err("MCP manager shutting down");
-        }
-        McpServerStatus ms;
+    std::lock_guard<std::mutex> lk(mu_);
+    connecting_clients_.erase(name);
+    McpServerStatus ms;
+    if (st.ok()) {
         ms.state = McpServerState::Connected;
         ms.server_info = client->server_info();
         ms.tool_count = tools_vec.size();
         cached_tools_[name] = std::move(tools_vec);
         clients_[name] = std::move(client);
-        statuses_[name] = std::move(ms);
+    } else {
+        ms.state = (st.error->code == 401) ? McpServerState::AuthRequired : McpServerState::Error;
+        ms.error = st.error->message;
+        ms.output = client->printed();
+        cached_tools_.erase(name);
     }
-    return Status::Ok();
+    statuses_[name] = std::move(ms);
+    return st;
+}
+
+Result<std::shared_ptr<McpClient>> McpManager::working_client(const std::string& name,
+                                                              const std::shared_ptr<McpClient>& broken,
+                                                              bool& is_new) {
+    using Found = Result<std::shared_ptr<McpClient>>;
+    AttemptPtr attempt;
+    bool is_ours = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        is_new = broken != nullptr;
+        if (auto it = clients_.find(name); it != clients_.end() && it->second != broken && it->second->is_connected()) {
+            return Found::Ok(it->second);
+        }
+        auto cfg = configs_.find(name);
+        if (cfg == configs_.end()) return Found::Err("There is no MCP server named " + name);
+        if (cfg->second.disabled) return Found::Err("The MCP server " + name + " is disabled");
+        attempt = attempt_for(name, is_ours);
+    }
+    is_new = true;
+    const Status st = is_ours ? make_attempt(name, attempt, /*allow_interactive_oauth=*/false, kMcpcLazyConnectMs,
+                                             /*recovering=*/true)
+                              : wait_for_attempt(attempt, kMcpcLazyConnectMs);
+    std::string problem = st.ok() ? kMcpcStoppedText : st.error->message;
+    if (st.ok()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = clients_.find(name); it != clients_.end()) return Found::Ok(it->second);
+    }
+    return Found::Err("The MCP server " + name + " isn't available: " + problem);
+}
+
+template <typename T>
+Result<T> McpManager::ask_server(const std::string& name, const std::function<Result<T>(McpClient&)>& ask) {
+    std::shared_ptr<McpClient> client;
+    for (;;) {
+        bool is_new = false;
+        auto found = working_client(name, client, is_new);
+        if (!found.ok()) return Result<T>::Err(found.error->message);
+        client = std::move(*found.value);
+        auto answer = ask(*client);
+        if (answer.ok() || answer.error->code != kMcpcNotReceived || is_new) return answer;
+    }
 }
 
 std::vector<std::string> McpManager::connect_all(std::vector<std::string>* errors_out,
@@ -1642,7 +1688,7 @@ void McpManager::connect_all_async(std::function<void(const std::string& name)> 
                                    bool allow_interactive_oauth,
                                    int init_timeout_ms,
                                    bool skip_cached_codemode) {
-    std::vector<std::string> targets;
+    std::vector<std::pair<std::string, AttemptPtr>> targets;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto& [name, cfg] : configs_) {
@@ -1651,9 +1697,10 @@ void McpManager::connect_all_async(std::function<void(const std::string& name)> 
                 auto sit = schema_cache_.find(name);
                 if (sit != schema_cache_.end() && !sit->second.empty()) continue;
             }
-            if (in_flight_connects_.count(name) > 0) continue;
-            in_flight_connects_.insert(name);
-            targets.push_back(name);
+            bool is_new = false;
+            AttemptPtr attempt = attempt_for(name, is_new);
+            if (!is_new) continue;
+            targets.emplace_back(name, std::move(attempt));
             statuses_[name].state = McpServerState::Connecting;
             statuses_[name].error.clear();
             statuses_[name].output.clear();
@@ -1673,15 +1720,8 @@ void McpManager::connect_all_async(std::function<void(const std::string& name)> 
                 while (true) {
                     size_t i = next_idx.fetch_add(1);
                     if (i >= targets.size()) break;
-                    const std::string& name = targets[i];
-                    if (shutting_down_.load()) {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        in_flight_connects_.erase(name);
-                        connect_cv_.notify_all();
-                        continue;
-                    }
-                    (void)connect_server_impl(name, allow_interactive_oauth, init_timeout_ms,
-                                              /*already_in_flight=*/true);
+                    const auto& [name, attempt] = targets[i];
+                    (void)make_attempt(name, attempt, allow_interactive_oauth, init_timeout_ms, /*recovering=*/false);
                     if (on_update && !shutting_down_.load()) {
                         on_update(name);
                     }
@@ -1731,6 +1771,9 @@ void McpManager::shutdown() {
         }
         for (auto& [_, c] : clients_) {
             if (c) to_stop.push_back(c);
+        }
+        for (auto& left : left_clients_) {
+            if (auto c = left.lock()) to_stop.push_back(std::move(c));
         }
     }
     connect_cv_.notify_all();
@@ -1842,6 +1885,21 @@ std::vector<ToolSpec> McpManager::direct_tool_specs() {
     return out;
 }
 
+Result<std::string> McpManager::call_tool(const std::string& server_name,
+                                          const std::string& tool_name,
+                                          const std::string& args_json) {
+    auto answer = ask_server<std::string>(
+        server_name, [&](McpClient& client) { return client.call_tool(tool_name, args_json); });
+    if (!answer.ok() && answer.error->code == kMcpcServerEnded) {
+        answer.error->message += "\nThe call isn't repeated, because the server may have carried it out.";
+    }
+    return answer;
+}
+
+Result<std::string> McpManager::read_resource(const std::string& server_name, const std::string& uri) {
+    return ask_server<std::string>(server_name, [&](McpClient& client) { return client.read_resource(uri); });
+}
+
 ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
                                              const std::string& tool_name,
                                              const std::string& args_json,
@@ -1882,30 +1940,7 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
     // Reset timer after interactive permission check so tool_audit.duration_ms reflects execution time.
     t0 = unix_now_ms();
 
-    auto c = get_client_shared(server_name);
-    if (!c) {
-        // Lazy connect on first actual call when server is configured (e.g. from embedded cache).
-        bool can_lazy_connect = false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = configs_.find(server_name);
-            can_lazy_connect = (it != configs_.end() && !it->second.disabled);
-        }
-        if (can_lazy_connect) {
-            auto cst = connect_server(server_name, /*allow_interactive_oauth=*/false, 15000);
-            if (!cst.ok()) {
-                return {"Error: lazy MCP connect failed for '" + server_name + "': " +
-                            cst.error->message,
-                        true, "", decision_label};
-            }
-            c = get_client_shared(server_name);
-        }
-    }
-    if (!c) {
-        return {"Error: MCP server not connected: " + server_name, true, "", decision_label};
-    }
-
-    auto call_res = c->call_tool(tool_name, args_json);
+    auto call_res = call_tool(server_name, tool_name, args_json);
     ToolExecutionResult out =
         call_res.ok()
             ? ToolExecutionResult{std::move(*call_res.value), false, "", decision_label}
