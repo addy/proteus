@@ -357,6 +357,27 @@ TEST(new_lines_in_every_terminal) {
     EXPECT_TRUE(fresh.shows("Ctrl+J newline"));
 }
 
+// In a command, a backslash at the end of a line is for the shell, if that joins lines with it.
+TEST(a_backslash_joins_the_lines_of_a_command) {
+    const std::pair<const char*, bool> shells[] = {{"/bin/sh", true},     {"bash", true},  {"zsh", true},  {"fish", true}, {"gash", true},
+                                                   {"powershell", false}, {"pwsh", false}, {"cmd", false}, {"nu", false}};
+    for (const auto& [shell, joins] : shells) {
+        AgentRig rig("proteus_backslash", "http://127.0.0.1:9");
+        rig.cfg.shell = shell;
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        for (const char* first : {"!git log \\", "git log \\"}) {
+            kb.type(first);
+            (void)kb.press(KeyCode::Enter);
+            kb.type("--oneline");
+            const bool stays = joins && first[0] == '!';
+            CHECK_CASE(kb.text() == std::string(first).substr(0, std::string(first).size() - (stays ? 0 : 1)) + "\n--oneline",
+                       std::string(shell) + ": " + kb.text());
+            (void)kb.ctrl('c');
+        }
+    }
+}
+
 // What Enter does with a text: "sent", "run" or "stays".
 std::string fate_of(std::string_view text) {
     Keyboard kb;
@@ -1724,6 +1745,62 @@ TEST(a_message_during_a_command_waits_for_its_end) {
     EXPECT_TRUE(contains(model.server.body(0), "exit_code: 0"));
 }
 
+// Ctrl+C stops everything, so what is waiting doesn't start the next turn.
+TEST(ctrl_c_sends_no_waiting_message) {
+    SlowModel model({chat_text("Done."), chat_text("Too much.")});
+    ShellRig rig("proteus_ctrl_c_waiting", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    kb.send("in French");
+    model.answer();
+    // The turn has ended by itself, and the interface doesn't know it yet.
+    for (int i = 0; i < 1500; ++i) {
+        const auto rows = rig.store.load_messages(agent->session_id());
+        if (rows.ok() && rows.value->size() == 2) break;
+        usleep(20000);
+    }
+    usleep(100000);
+    (void)kb.ctrl('c');
+    EXPECT_TRUE(kb.wait_until([&] { return kb.app->queued_count() == 0; }));
+    EXPECT_EQ(kb.text(), std::string("in French"));
+    EXPECT_EQ(transcript_of(*kb.app), std::string("you: look around | Done."));
+
+    // The same with a command.
+    (void)kb.ctrl('u');
+    kb.send("!" + shell_command(rig.cfg.shell, {"--print-until", rig.ws + "/never.txt"}));
+    kb.send("what is it?");
+    (void)kb.ctrl('c');
+    EXPECT_TRUE(command_is_over(kb));
+    EXPECT_EQ(kb.text(), std::string("what is it?"));
+    EXPECT_EQ(model.asked.load(), size_t{1});
+}
+
+// Esc takes back what is waiting before it stops anything. A command that is being written can't be a part of that.
+TEST(a_command_makes_way_for_a_message_that_comes_back) {
+    SlowModel model({look_around(), chat_text("Done.")});
+    ShellRig rig("proteus_command_makes_way", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    kb.type("!echo now");
+    EXPECT_TRUE(kb.shows("when this is done  ·  Esc stops it"));
+    (void)kb.ctrl('u');
+    kb.send("in French");
+    kb.type("!echo now");
+    EXPECT_TRUE(kb.shows("when this is done") && !kb.shows("Esc stops it"));
+    (void)kb.press(KeyCode::Escape);
+    EXPECT_EQ(kb.text(), std::string("in French"));
+    EXPECT_TRUE(kb.shows("↑ brings your command back"));
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), std::string("!echo now"));
+    EXPECT_TRUE(!kb.shows("↑ brings your command back"));
+    (void)kb.press(KeyCode::Down);
+    EXPECT_EQ(kb.text(), std::string("in French"));
+    model.answer(2);
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+}
+
 TEST(esc_stops_a_command) {
     ShellRig rig("proteus_command_esc", "http://127.0.0.1:9");
     auto agent = rig.agent();
@@ -1732,12 +1809,17 @@ TEST(esc_stops_a_command) {
                                                : "!echo before; echo x > started.txt; sleep 30");
     EXPECT_TRUE(kb.wait_until([&] { return file_exists(rig.ws + "/started.txt"); }));
     EXPECT_TRUE(kb.shows("Esc stops it"));
+    kb.send("a message");
+    EXPECT_TRUE(!contains(kb.screen(101), "Esc stops it"));  // another width, so that nothing comes from the cache of lines
+    (void)kb.press(KeyCode::Escape);
+    EXPECT_TRUE(kb.text() == "a message" && command_row(kb).running && contains(kb.screen(102), "Esc stops it"));
     (void)kb.press(KeyCode::Escape);
     EXPECT_TRUE(command_is_over(kb));
     // What it had printed until then is kept.
     const TranscriptItem row = command_row(kb);
     EXPECT_TRUE(row.is_error && contains(row.tool_output, "cancelled") && contains(row.tool_output, "\nbefore"));
     EXPECT_TRUE(agent->messages().size() == 1 && proteus::users_command_output(agent->messages()[0]) == row.tool_output);
+    (void)kb.ctrl('u');
     EXPECT_TRUE(turn_is_over(kb));
 }
 
@@ -1763,6 +1845,11 @@ TEST(a_command_runs_as_it_was_typed) {
         (void)kb.press(KeyCode::Enter);
         EXPECT_TRUE(command_is_over(kb));
         EXPECT_TRUE(contains(command_row(kb).tool_output, "number 1\nnumber 2"));
+        kb.type("!echo one \\");
+        (void)kb.press(KeyCode::Enter);
+        kb.send("two");
+        EXPECT_TRUE(command_is_over(kb));
+        EXPECT_TRUE(contains(command_row(kb).tool_output, "one two"));
     }
 }
 
@@ -1851,6 +1938,22 @@ TEST(a_waiting_message_never_becomes_a_command) {
     }
 }
 
+TEST(no_command_runs_without_the_shell_tool) {
+    for (const bool no_tools : {true, false}) {
+        ShellRig rig("proteus_command_off", "http://127.0.0.1:9");
+        if (no_tools) rig.cfg.enable_tools = false;
+        else rig.cfg.disabled_tools = {"shell"};
+        const std::string why = no_tools ? "No command runs with --no-tools" : "The shell tool is disabled", command = "echo x>ran.txt";
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        kb.send("!" + command);
+        CHECK_CASE(kb.shows(why + "  ·  Start with a space to send it") && !kb.shows("Enter runs it"), why);
+        CHECK_CASE(kb.text() == "!" + command && kb.app->items().empty(), why);
+        const auto res = agent->run_users_command(command);
+        CHECK_CASE(res.is_error && res.output == why + "." && agent->messages().empty() && !file_exists(rig.ws + "/ran.txt"), why);
+    }
+}
+
 TEST(a_command_that_is_denied_stays_out) {
     ShellRig rig("proteus_command_denied", "http://127.0.0.1:9");
     rig.perms.add_rule({proteus::PermissionEffect::Deny, "shell", "echo secret*", "config"});
@@ -1860,10 +1963,20 @@ TEST(a_command_that_is_denied_stays_out) {
     EXPECT_TRUE(command_is_over(kb));
     EXPECT_TRUE(command_row(kb).is_error && kb.shows("deny permission rule") && kb.shows("not run"));
     EXPECT_TRUE(!kb.shows("added to the conversation") && agent->messages().empty());
+    // It is logged, and so the session is there, too. What runs first gives it a title.
+    const auto title = [&] {
+        const auto session = rig.store.get_session(agent->session_id());
+        return session.ok() ? session.value->title : "no session";
+    };
+    EXPECT_EQ(title(), std::string());
+    kb.send("!echo open");
+    EXPECT_TRUE(command_is_over(kb));
+    EXPECT_EQ(title(), std::string("!echo open"));
 }
 
 TEST(commands_come_back_after_a_restart) {
-    ShellRig rig("proteus_command_resume", "http://127.0.0.1:9");
+    ScriptedServer server({chat_text("Two commands.")});
+    ShellRig rig("proteus_command_resume", server.url());
     auto agent = rig.agent();
     std::vector<std::string> before, after;
     const auto rows = [](const Keyboard& kb) {
@@ -1889,5 +2002,13 @@ TEST(commands_come_back_after_a_restart) {
     after = rows(kb);
     EXPECT_TRUE(after == before);
     EXPECT_TRUE(kb.shows("!exit 3") && kb.shows("exit_code: 3") && kb.shows("added to the conversation"));
+
+    // The system prompt, which comes only now, still tells the model which notes are from Proteus.
+    kb.send("what was that?");
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Two commands."; }));
+    std::string tag;
+    EXPECT_TRUE(proteus::users_command_output(agent->messages()[0], &tag).has_value() && !tag.empty());
+    const std::string body = server.body(0);
+    EXPECT_TRUE(body.find("<proteus-note " + tag + ">") < body.find("\"role\":\"user\""));
 }
 }  // namespace

@@ -257,8 +257,9 @@ Composer::Did Composer::key(const InputEvent& ev) {
     const std::string_view line = std::string_view(text).substr(start, end - start);
 
     if (is_new_line(ev)) {
-        const bool replaces_backslash = ev.key == KeyCode::Enter && !(ev.mods & kComposerModifiers);
-        replace(cursor_ - (replaces_backslash ? 1 : 0), "\n");
+        const bool after_backslash = ev.key == KeyCode::Enter && !(ev.mods & kComposerModifiers);
+        const bool stays = shell_joins_lines_ && shell_command_in(text);
+        replace(cursor_ - (after_backslash && !stays ? 1 : 0), "\n");
         return Did::Changed;
     }
     const bool by_word = ev.mods & (kModCtrl | kModAlt);
@@ -404,8 +405,10 @@ void Composer::remember(Prompt prompt) {
     }
 }
 
-void Composer::put_back(Prompt prompt) {
+bool Composer::put_back(Prompt prompt) {
     if (place_ != history_.size()) show(history_.size());
+    const bool makes_way = shell_command_in(shown_.text).has_value();
+    if (makes_way) (void)take_command();
     browsing_ = false;
     goal_column_ = -1;
     if (!prompt.text.empty() && !shown_.text.empty()) prompt.text += "\n\n";
@@ -413,6 +416,7 @@ void Composer::put_back(Prompt prompt) {
     cursor_ += prompt.text.size();
     shown_.images.insert(shown_.images.begin(), std::make_move_iterator(prompt.images.begin()),
                          std::make_move_iterator(prompt.images.end()));
+    return makes_way;
 }
 
 void Composer::load_older() {

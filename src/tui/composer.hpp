@@ -63,6 +63,9 @@ public:
     // Whether the key makes a new line: Ctrl+J, Enter after a backslash, or Enter with Shift, Alt or Ctrl.
     // Few terminals tell the last three from Enter alone.
     bool is_new_line(const InputEvent& ev) const;
+    // Whether the shell for commands goes on in the next line after a backslash. Then the backslash is a part of the
+    // command and stays when Enter makes a new line. Everywhere else it goes away.
+    void set_shell_joins_lines(bool joins) { shell_joins_lines_ = joins; }
 
     // Line ends can be of any kind. A text that begins with an exclamation mark gets a space in front.
     void paste(std::string_view text);
@@ -80,8 +83,9 @@ public:
     bool clear();
     // Like take(), but the images stay for the next prompt.
     std::string take_command();
-    // For a prompt that couldn't be sent. It comes before the draft.
-    void put_back(Prompt prompt);
+    // For a prompt that couldn't be sent. It comes before the draft. A command can't be a part of a prompt, so it makes
+    // way: put_back() returns true, and Up brings it back.
+    bool put_back(Prompt prompt);
 
     // From now on, the history begins with the prompts from there, and new ones go there.
     void keep_history_in(PromptArchive archive) { archive_ = std::move(archive); }
@@ -116,6 +120,7 @@ private:
     bool browsing_ = false;  // the history, however many rows a prompt has
     int goal_column_ = -1;   // the column they started from, or -1
 
+    bool shell_joins_lines_ = false;
     int columns_ = 0;  // 0: unknown, so rows are as long as the lines
     mutable std::vector<Row> rows_;  // of rows_text_ in rows_columns_
     mutable std::string rows_text_;

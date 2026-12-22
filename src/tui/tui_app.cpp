@@ -334,6 +334,11 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
                                        save_prompts(100);
                                    }});
     }
+    if (ctx_.agent) {
+        shell_name_ = resolve_shell_spec(ctx_.agent->config().shell).kind;
+        composer_.set_shell_joins_lines(shell_name_ != "powershell" && shell_name_ != "pwsh" && shell_name_ != "cmd" &&
+                                        shell_name_ != "nu");
+    }
     sync_from_session();
 }
 
@@ -1027,7 +1032,7 @@ void TuiApp::launch_next_queued_turn() {
 bool TuiApp::restore_queued_prompts() {
     bool any = false;
     while (auto prompt = waiting_.take_newest()) {
-        composer_.put_back(std::move(*prompt));
+        if (composer_.put_back(std::move(*prompt))) brief_hint_ = "↑ brings your command back";
         any = true;
     }
     if (any) {
@@ -3280,7 +3285,7 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
-    if (ev.kind != InputEvent::Kind::Mouse) editor_hint_.clear();
+    if (ev.kind != InputEvent::Kind::Mouse) brief_hint_.clear();
     if (ev.kind == InputEvent::Kind::Key && ev.key == KeyCode::Char &&
         (ev.mods & kModCtrl) && ev.text == "c") {
         return handle_ctrl_c();
@@ -3555,9 +3560,9 @@ void TuiApp::edit_in_editor() {
     } else if (*edited.value != before) {
         composer_.rewrite(*edited.value);
     } else {
-        editor_hint_ = "Nothing was saved in the editor";
+        brief_hint_ = "Nothing was saved in the editor";
         const bool at_once = last_typed_ms_ - opened_ms < 3000;
-        if (at_once) editor_hint_ += "  ·  Still open? Make it wait: code --wait";
+        if (at_once) brief_hint_ += "  ·  Still open? Make it wait: code --wait";
     }
 }
 
@@ -3571,10 +3576,11 @@ std::string TuiApp::composer_hint() const {
         return "The model has your message already  ·  Esc again stops the turn";
     }
     if (!asked_to_leave()) {
-        if (!editor_hint_.empty()) return editor_hint_;
+        if (!brief_hint_.empty()) return brief_hint_;
         if (const auto command = shell_command_in(composer_.text()); command && ctx_.agent) {
-            if (busy_.load()) return "A command can run when this is done  ·  Esc stops it";
-            if (shell_name_.empty()) shell_name_ = resolve_shell_spec(ctx_.agent->config().shell).kind;
+            if (const std::string why = ctx_.agent->why_no_commands(); !why.empty()) return why + "  ·  Start with a space to send it";
+            // Before that, Esc takes the messages back that are waiting.
+            if (busy_.load()) return std::string("A command can run when this is done") + (waiting_.empty() ? "  ·  Esc stops it" : "");
             return (command->empty() ? "Type a command. It runs in " : "Enter runs it in ") +
                    (shell_name_ == "custom" ? "your shell" : shell_name_) + ", and the model sees the output";
         }
@@ -4255,7 +4261,7 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
 
     if (ev.key == KeyCode::Up && composer_.text().empty()) {
         if (auto newest = waiting_.take_newest()) {  // to change it
-            composer_.put_back(std::move(*newest));
+            (void)composer_.put_back(std::move(*newest));
             if (waiting_.empty()) waiting_on_screen_ = false;
             return true;
         }
@@ -4300,7 +4306,7 @@ void TuiApp::submit_composer() {
         return;
     }
     if (const auto command = shell_command_in(composer_.text()); command && ctx_.agent) {
-        if (command->empty() || busy_.load()) return;  // the hint says why
+        if (command->empty() || busy_.load() || !ctx_.agent->why_no_commands().empty()) return;  // the hint says why
         last_typed_ms_ = 0;
         (void)composer_.take_command();
         start_command_worker(*command);
@@ -5182,7 +5188,9 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
                                            make_style(it.is_error ? theme_.error : theme_.success, theme_.bg)});
         }
         if (it.typed) {
-            const char* state = it.running ? "  Esc stops it" : it.decision_label == "deny" ? "  not run" : "  added to the conversation";
+            const char* state = it.running                       ? (waiting_.empty() ? "  Esc stops it" : "")
+                                : it.decision_label == "deny" ? "  not run"
+                                                              : "  added to the conversation";
             hdr.spans.push_back(StyledSpan{state, make_style(theme_.muted, theme_.bg)});
         }
         hdr.spans.push_back(StyledSpan{it.expanded ? " ▾" : " ▸",
