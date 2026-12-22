@@ -11,8 +11,10 @@
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
 #include "tools/tools.hpp"
+#include "tui/tui_app.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <dirent.h>
 #include <fcntl.h>
@@ -446,7 +448,7 @@ TEST(a_command_that_reaches_its_limit_goes_on_as_a_task) {
         });
         const auto started = ws.run_past_limit(shell_command(shell, {"--print-until", ws.path("stop")}));
         const std::string id = task_in(started.output);
-        CHECK_CASE(!started.is_error && has(started.output, "Still running after ") && has(started.output, "bg_wait"), shell + ": " + started.output);
+        CHECK_CASE(!started.is_error && started.in_background && has(started.output, "Still running after ") && has(started.output, "bg_wait"), shell + ": " + started.output);
         CHECK_CASE(questions == 1, shell + ": the user is asked once and not again for the task");
         CHECK_CASE(has(ws.run("shell_status", "{\"task_id\":\"" + id + "\"}").output, "status: running"), shell);
         CHECK_CASE(has(ws.run("bg_inspect", "{\"id\":\"" + id + "\",\"tail_lines\":200}").output, "\nline 1\n"), shell + ": its first lines, too");
@@ -486,7 +488,9 @@ TEST(all_output_of_a_task_can_be_read) {
     for (const int lines : {20, 300000, 12000}) {  // fits, is too long to stay in memory, and is saved when asked for
         const std::string what = std::to_string(lines) + " lines: ";
         const std::string command = shell_command(ws.rt.shell, {"--print-log", std::to_string(lines)});
-        id = task_in(ws.run("shell", "{\"command\":" + json_quote(command) + ",\"background\":true}").output);
+        const auto started = ws.run("shell", "{\"command\":" + json_quote(command) + ",\"background\":true}");
+        id = task_in(started.output);
+        CHECK_CASE(started.in_background, what + started.output);
         const std::string waited = ws.run("bg_wait", "{\"id\":\"" + id + "\",\"timeout\":60}").output;
         CHECK_CASE(has(waited, "exit 0") && has(waited, "\nTail (shell_output has all of it):\n") && has(waited, "error: the end"), what + waited);
         const std::string output = ws.output_of_task(id);
@@ -557,6 +561,130 @@ TEST(a_command_that_became_a_task_can_be_stopped) {
         CHECK_CASE(took < 5000 && !ws.beats("beat"), (leaving ? "leaving took " : "stopping took ") + std::to_string(took) + " ms");
         ws.rt.shell_tasks = nullptr;
     }
+}
+
+// --- What a running command shows ---
+
+TEST(a_running_command_shows_its_last_lines) {
+    for (const bool bar : {false, true}) {
+        Workspace ws("proteus_live_lines");
+        const std::string what = bar ? "a progress bar: " : "lines: ";
+        std::vector<std::string> shown;
+        std::vector<int64_t> times = {proteus::unix_now_ms() + 800};  // nothing in the first second
+        ws.rt.on_output = [&](const std::string& lines) {
+            shown.push_back(lines);
+            times.push_back(proteus::unix_now_ms());
+            if (shown.size() == 5) ws.put("stop", "x");
+        };
+        std::vector<std::string> args = {"--print-until", ws.path("stop")};
+        if (bar) args.push_back("bar");
+        const auto res = ws.run("shell", "{\"command\":" + json_quote(shell_command(ws.rt.shell, args)) + "}");
+        CHECK_CASE(has(res.output, "the end") && shown.size() >= 5, what + res.output);
+        int last = 0;
+        for (size_t i = 0; i < shown.size(); ++i) {
+            CHECK_CASE(times[i + 1] - times[i] >= 200, what + std::to_string(times[i + 1] - times[i]) + " ms between two looks");
+            if (has(shown[i], "the end")) continue;
+            const int newest = std::atoi(shown[i].c_str() + shown[i].rfind(' ') + 1);
+            std::string expected = "line " + std::to_string(newest);
+            for (int k = newest - 1; k > 0 && k > newest - 4 && !bar; --k) expected = "line " + std::to_string(k) + "\n" + expected;
+            CHECK_CASE(shown[i] == expected && newest > last, what + shown[i]);
+            last = newest;
+        }
+    }
+
+    // What it has printed at the beginning isn't shown again while it says nothing more.
+    Workspace ws("proteus_live_quiet");
+    std::vector<std::string> shown;
+    int64_t shown_at = 0;
+    ws.rt.on_output = [&](const std::string& lines) {
+        shown.push_back(lines);
+        shown_at = proteus::unix_now_ms();
+    };
+    const int64_t start = proteus::unix_now_ms();
+    EXPECT_TRUE(!ws.run("shell", R"({"command":"echo quick"})").is_error);
+    CHECK_CASE(shown.empty() || proteus::unix_now_ms() - start >= 1000, "a short command doesn't flicker");
+    ws.rt.should_cancel = [&] { return !shown.empty() && proteus::unix_now_ms() - shown_at > 700; };
+    const std::string then = ws.rt.shell == "cmd" ? "& " : "; ", quiet = shell_command(ws.rt.shell, {"--beat", ws.path("beat")});
+    const std::string x(1500, 'x');
+    for (const auto& [command, expected] : std::initializer_list<std::pair<std::string, std::string>>{
+             {"echo one" + then + "echo two", "one\ntwo"},
+             {"echo 1" + x + then + "echo 2" + x + then + "echo 3" + x + then + "echo 4" + x, "3" + x + "\n4" + x}}) {  // no half lines
+        shown.clear();
+        (void)ws.run("shell", "{\"command\":" + json_quote(command + then + quiet) + ",\"timeout\":20}");
+        const bool again = std::adjacent_find(shown.begin(), shown.end()) != shown.end();
+        CHECK_CASE(!shown.empty() && shown.back() == expected && !again, std::to_string(shown.size()) + " times: " + (shown.empty() ? "" : shown.back()));
+    }
+}
+
+TEST(running_commands_show_their_last_lines_in_the_terminal) {
+    using namespace proteus::tui;
+    proteus::OverlayFS overlay("/zip", "", "");
+    proteus::PermissionEngine perms;
+    TuiContext ctx;
+    ctx.overlay = &overlay;
+    ctx.permissions = &perms;
+    TuiApp app(ctx);
+    CellBuffer buf(60, 40);
+    auto rows = [&] {  // from the first tool to the end of the last one
+        app.render_frame(buf, 60, 40);
+        std::vector<std::string> out;
+        for (int y = 0; y < buf.rows(); ++y) {
+            std::string row = buffer_row_text(buf, y);
+            row.erase(row.find_last_not_of(' ') + 1);
+            if (has(row, "shell(") || has(row, "  │ ")) out.push_back(row.substr(row.find_first_not_of(' ')));
+        }
+        return out;
+    };
+    auto check = [&](const std::string& what, const std::vector<std::string>& expected) {
+        const auto drawn = rows();
+        std::string all;
+        for (const auto& row : drawn) all += "\n" + row;
+        bool same = drawn.size() == expected.size();
+        for (size_t i = 0; same && i < expected.size(); ++i) same = drawn[i].ends_with(expected[i]);
+        CHECK_CASE(same, what + all);
+    };
+    app.add_user_item("Build it.");
+    const std::string build = R"({"command":"make"})", test = R"({"command":"ctest"})";
+    const proteus::ToolCall a{"c1", "shell", build, ""}, b{"c2", "shell", test, ""};
+    app.notify_tool_start_for_test(a);
+    app.notify_tool_start_for_test(b);
+    check("at first", {"shell(make) ▸", "shell(ctest) ▸"});
+    app.notify_tool_output_for_test(b, "1 of 9 passed");
+    app.notify_tool_output_for_test(a, "cc a.c\n" + std::string(100, 'x') + "\ncc b.c");
+    check("each its own", {"shell(make) ▸", "│ cc a.c", "xxx…", "│ cc b.c", "shell(ctest) ▸", "│ 1 of 9 passed"});
+    app.notify_tool_output_for_test(a, "cc c.c");
+    check("only the newest", {"shell(make) ▸", "│ cc c.c", "shell(ctest) ▸", "│ 1 of 9 passed"});
+    app.notify_tool_end_for_test(a, {"all of it", false, "", "allow"});
+    app.notify_tool_output_for_test(a, "too late");
+    check("the end of one", {"shell(make)  ✓ ▸", "shell(ctest) ▸", "│ 1 of 9 passed"});
+    app.notify_tool_end_for_test(b, {"Still running", false, "", "allow", /*only_read=*/true, /*in_background=*/true});
+    app.add_tool_item("c3", "read", R"({"path":"a.txt"})", {"text", false, "", "allow"});
+    check("one goes on, and isn't part of a group", {"shell(make)  ✓ ▸", "shell(ctest)  → background ▸"});
+}
+
+TEST(a_turn_reports_the_last_lines_with_the_call) {
+    AgentRig rig("proteus_live_turn", "");
+    const std::string shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
+    std::vector<std::array<std::string, 3>> calls;
+    for (const char* id : {"c1", "c2"}) {
+        const std::string command = shell_command(shell, {"--print-until", rig.ws + "/" + id});
+        calls.push_back({id, "shell", "{\"command\":" + json_quote(command) + "}"});
+    }
+    ScriptedServer model({chat_tools(calls), chat_text("done")});
+    rig.cfg.base_url = model.url();
+    rig.cfg.shell = shell;
+    auto agent = rig.agent();
+    std::string events;
+    proteus::AgentCallbacks cbs;
+    cbs.on_tool_start = [&](const proteus::ToolCall& tc) { events += tc.id + " starts, "; };
+    cbs.on_tool_output = [&](const proteus::ToolCall& tc, const std::string& lines) {
+        CHECK_CASE(lines.starts_with("line "), tc.id + ": " + lines);
+        if (!events.ends_with(" prints, ")) events += tc.id + " prints, ";
+        write_file_str(rig.ws + "/" + tc.id, "x");  // the command ends
+    };
+    cbs.on_tool_end = [&](const proteus::ToolCall& tc, const proteus::ToolExecutionResult&) { events += tc.id + " ends, "; };
+    CHECK_CASE(agent->run_turn("go", cbs).ok(), "the turn");
+    CHECK_CASE(events == "c1 starts, c1 prints, c1 ends, c2 starts, c2 prints, c2 ends, ", events);
 }
 
 // --- Syntax checks ---

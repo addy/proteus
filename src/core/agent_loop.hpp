@@ -90,6 +90,8 @@ struct AgentCallbacks {
     std::function<void(std::string_view)> on_reasoning_delta;
     std::function<void(const ToolCall&)> on_tool_start;
     std::function<void(const ToolCall&, const ToolExecutionResult&)> on_tool_end;
+    // The last lines of a running shell command. Calls that run in parallel report from threads of their own.
+    std::function<void(const ToolCall&, const std::string&)> on_tool_output;
     std::function<void(const std::vector<struct PlanStep>&)> on_steps_updated;
     std::function<void(const StreamEvent&)> on_raw_event;
     std::function<void(const std::string&)> on_notice;  // a problem that the user should know about
@@ -249,7 +251,8 @@ public:
     ToolExecutionResult dispatch_tool_governed(const std::string& tool_name,
                                                const std::string& args_json,
                                                const std::string& parent_call_id = "",
-                                               const std::function<bool()>& should_cancel = nullptr);
+                                               const std::function<bool()>& should_cancel = nullptr,
+                                               const std::function<void(const std::string&)>& on_output = nullptr);
 
     // Runs the discovered verify.ts/verify.js verification pipeline in QuickJS-NG.
     // Returns ran=false when no script is found (and no explicit script failed).

@@ -168,6 +168,11 @@ class McpClient:
             raise AssertionError("serve-mcp was still running 10 s after its input closed") from None
 
 
+def run_python(script: str) -> str:
+    """A command that runs a Python script in the default shell of the system."""
+    return ("& " if SYSTEM == "windows" else "") + f"'{sys.executable}' {script}"
+
+
 def call_tool(name: str, **arguments) -> dict:
     """What a model says when it calls a tool."""
     function = {"name": name, "arguments": json.dumps(arguments)}
@@ -304,6 +309,38 @@ def terminal_interface(box):
         assert code == 0 and not terminal.shows_alternate_screen(), f"exit code {code}. The screen:\n{terminal.text()}"
 
 
+@check
+def running_command(box):
+    """The terminal interface shows the last lines of a command while it runs."""
+    box.write("slow.py", b"import os, time\nfor i in range(1, 6): print(f'Step {i} of 5', flush=True)\n"
+                         b"while not os.path.exists('go.txt'): time.sleep(0.05)\n")
+
+    class Model(MockModel):
+        def answer(self, messages):
+            if messages[-1]["role"] == "tool":
+                return {"content": "It is done."}
+            return call_tool("shell", command=run_python("slow.py"))
+
+    def steps() -> list[str]:
+        return re.findall(r"Step \d of 5", terminal.text())
+
+    command = box.command("--tui", "--yolo", *start_mock_model(Model))
+    with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("Run slow.py.")
+        terminal.wait_for("Run slow.py.")
+        terminal.press("\r")
+        terminal.wait_until(lambda: steps() == [f"Step {i} of 5" for i in range(2, 6)], "the last four lines")
+        assert "It is done." not in terminal.text(), terminal.text()
+        box.write("go.txt", b"")
+        terminal.wait_for("It is done.")
+        terminal.wait_until(lambda: not steps(), "the end of these lines")
+        terminal.wait_for("Ask Proteus")
+        terminal.press("\x03")
+        code = terminal.wait_for_exit()
+        assert code == 0, f"exit code {code}. The screen:\n{terminal.text()}"
+
+
 # --- Tools, through serve-mcp ---
 
 @check
@@ -379,13 +416,12 @@ def shell_missing_folder(box):
 def slow_command(box):
     """A command that takes longer than its limit goes on, and with --print the model can wait for it."""
     box.write("slow.py", b"import time\nprint('one', flush=True)\ntime.sleep(4)\nprint('two')\n")
-    call_operator = "& " if SYSTEM == "windows" else ""
 
     class Model(MockModel):
         def answer(self, messages):
             results = [m["content"] for m in messages if m["role"] == "tool"]
             if not results:
-                return call_tool("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+                return call_tool("shell", command=run_python("slow.py"), timeout=1)
             task = re.search(r"goes on in the background as task (bg_\w+)", results[0])
             if not task or "Proteus ends with your final answer" not in results[0]:
                 return {"content": f"There is no task, or no word about its end: {results[0]}"}
@@ -401,7 +437,7 @@ def slow_command(box):
     class Hasty(MockModel):
         def answer(self, messages):
             if not any(m["role"] == "tool" for m in messages):
-                return call_tool("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+                return call_tool("shell", command=run_python("slow.py"), timeout=1)
             return {"content": "It is at work."}
 
     code, output = box.run("--print", "Run slow.py.", "--yolo", *start_mock_model(Hasty))
@@ -412,13 +448,13 @@ def slow_command(box):
         def answer(self, messages):
             if messages[-1]["role"] == "tool":
                 return {"content": messages[-1]["content"]}
-            return call_tool("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+            return call_tool("shell", command=run_python("slow.py"), timeout=1)
 
     code, output = box.run("--print", "Run slow.py.", "--yolo", "--disable-tool", "shell_kill", *start_mock_model(Told))
     assert code == 0 and "timed out after 1000 ms" in output and warning not in output, (code, output)
     for tools, expected in (("shell", "timed out after 1000 ms"), ("shell,shell_output,shell_kill", "goes on in the background")):
         with box.serve("--tools", tools) as mcp:
-            answer = mcp.call("shell", command=f"{call_operator}'{sys.executable}' slow.py", timeout=1)
+            answer = mcp.call("shell", command=run_python("slow.py"), timeout=1)
             assert expected in answer[0], (tools, answer)
 
 
@@ -435,8 +471,7 @@ def saved_output(box):
     """Long output is saved in full, in the file that the answer names, and read opens it."""
     box.write("long.py", b"for i in range(4000): print('line', i, 'x' * 90)\n")
     with box.serve() as mcp:
-        call_operator = "& " if SYSTEM == "windows" else ""
-        text, _ = mcp.call("shell", command=f"{call_operator}'{sys.executable}' long.py")
+        text, _ = mcp.call("shell", command=run_python("long.py"))
         saved = re.search(r"full output saved to (.+?\.log)", text)
         assert saved, text[-500:]
         assert os.path.exists(saved[1]), f"{saved[1]} doesn't exist"

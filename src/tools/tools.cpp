@@ -466,6 +466,28 @@ public:
     // The end of the output, as the command has printed it.
     std::string_view last(size_t max_bytes) const { return utf8_suffix(end_.empty() ? start_ : end_, max_bytes); }
 
+    // The last lines that aren't empty, for the user to look at.
+    std::string last_lines(size_t count) const {
+        std::string_view end = last(4096);
+        if (end.size() < size_) {
+            const size_t next = end.find_first_of("\r\n") + 1;
+            if (next < end.size()) end.remove_prefix(next);  // the rest of a line
+        }
+        std::string text = sanitize_terminal_preview(to_valid_utf8(terminal_text(end)));
+        std::replace(text.begin(), text.end(), '\t', ' ');
+        std::string lines;
+        for (std::string_view rest = text; !rest.empty() && count > 0;) {
+            const size_t start = rest.rfind('\n') + 1;  // 0 for the first line
+            const std::string_view line = rest.substr(start);
+            if (line.find_first_not_of(' ') != std::string_view::npos) {
+                lines.insert(0, std::string(line) + (lines.empty() ? "" : "\n"));
+                --count;
+            }
+            rest = rest.substr(0, start == 0 ? 0 : start - 1);
+        }
+        return lines;
+    }
+
     // The output so far as the model gets it: readable, and if it's long, shortened and with the path of a
     // file that has all of it.
     std::string shown(size_t max_chars) {
@@ -1880,6 +1902,10 @@ static ToolExecutionResult run_web_fetch_tool(const ToolRuntime& rt, yyjson_val*
 // How much of its output a command shows the model.
 constexpr size_t kShownOutputBytes = 14336;
 
+// The user sees the last lines while a command runs. Those of a short command would only flicker.
+constexpr size_t kLiveLines = 4;
+constexpr int64_t kLiveAfterMs = 1000, kLiveEveryMs = 200;
+
 static std::string seconds_text(int64_t ms) {
     const std::string tenths = ms % 1000 >= 100 ? "." + std::to_string(ms % 1000 / 100) : "";
     return std::to_string(ms / 1000) + tenths + " s";
@@ -1947,7 +1973,8 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         if (!id.ok()) return {"Error: " + id.error->message, true, "", "allow"};
         // Usually it knows all that, and is told when the task has ended.
         const bool usual = rt.shell_tasks->note().empty() && has_tool("bg_wait");
-        return {"Started background shell task: " + *id.value + (usual ? "" : about_task(rt)), false, "", "allow"};
+        return {"Started background shell task: " + *id.value + (usual ? "" : about_task(rt)), false, "", "allow",
+                /*only_read=*/false, /*in_background=*/true};
     }
 
     auto prepared = prepare_shell(command, cwd, use_sandbox, rt.shell, rt.spill_dir);
@@ -1966,13 +1993,26 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                 {command, script_path, started, std::move(program), std::move(pipe), std::move(output)}, label, notify);
         };
     }
-    auto end = run_program(std::move(prepared.value->start), timeout_ms,
-                           [&](std::string_view text) { output->add(text); }, rt.should_cancel, go_on);
+    bool new_output = false;
+    int64_t next_look = started + kLiveAfterMs;
+    const auto printed = [&](std::string_view text) {
+        output->add(text);
+        new_output = true;
+    };
+    const auto cancelled = [&] {  // asked many times a second
+        if (rt.on_output && new_output && unix_now_ms() >= next_look) {
+            rt.on_output(output->last_lines(kLiveLines));
+            new_output = false;
+            next_look = unix_now_ms() + kLiveEveryMs;
+        }
+        return rt.should_cancel && rt.should_cancel();
+    };
+    auto end = run_program(std::move(prepared.value->start), timeout_ms, printed, cancelled, go_on);
     if (!task_id.empty()) {
         return {"Still running after " + seconds_text(timeout_ms) + ". The command goes on in the background as task " +
                     task_id + "." + about_task(rt) +
                     (shown.empty() ? "\nIt has printed nothing so far." : "\nIts output so far:\n" + shown),
-                false, "", "allow"};
+                false, "", "allow", /*only_read=*/false, /*in_background=*/true};
     }
     const std::string elapsed = format_elapsed_suffix(unix_now_ms() - started);
     if (!script_path.empty()) std::remove(script_path.c_str());

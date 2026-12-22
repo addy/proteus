@@ -33,6 +33,7 @@ struct ToolExecutionResult {
     std::string diff_preview;
     std::string decision_label = "allow";
     bool only_read = false;  // for shell and code_exec: known to have changed nothing
+    bool in_background = false;  // for shell: the command runs on as a background task
 };
 
 struct BackgroundTask;
@@ -112,6 +113,8 @@ struct ToolRuntime {
     BackgroundTracker* bg_tracker = nullptr;
     DryRunOverlay* dry_run_overlay = nullptr;
     std::function<bool()> should_cancel;
+    // Gets the last lines of a running command, several times a second as long as there are new ones.
+    std::function<void(const std::string&)> on_output;
     std::function<bool(std::string_view)> has_tool;  // whether the model can use a tool, if it doesn't have all
     bool exclude_sensitive_files = false;
     const std::string* hook_question = nullptr;  // a hook wants the user to confirm this call
