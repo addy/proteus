@@ -570,15 +570,11 @@ int cmd_info(const proteus::OverlayFS& overlay,
             } else {
                 bool has_key = !p.api_key.empty();
                 std::string key_env = p.api_key_env;
-                if (!has_key && !p.api_key_env.empty()) {
-                    const char* ev = std::getenv(p.api_key_env.c_str());
-                    has_key = (ev && *ev);
-                }
-                if (!has_key && canon == "gemini") {
-                    if (const char* gv = std::getenv("GOOGLE_API_KEY"); gv && *gv) {
-                        has_key = true;
-                        key_env = "GOOGLE_API_KEY";
-                    }
+                for (const auto& variable : proteus::api_key_variables(name, p)) {
+                    if (has_key) break;
+                    const char* value = std::getenv(variable.c_str());
+                    has_key = value && *value;
+                    if (has_key) key_env = variable;
                 }
                 std::fprintf(stdout, "    - %-15s model=%-26s key=%s (%s)\n",
                              name.c_str(),

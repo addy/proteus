@@ -1264,17 +1264,7 @@ void use_provider(AgentConfig& agent, const std::string& name, const ProviderCon
     if (!agent.context_window_explicit) agent.context_window = settings.context_window;
     if (!agent.max_tokens_explicit) agent.max_tokens = settings.max_tokens;
 
-    agent.api_key = settings.api_key;
-    auto take_key = [&](const char* variable) {
-        const char* value = agent.api_key.empty() && *variable ? std::getenv(variable) : nullptr;
-        if (value) agent.api_key = value;
-    };
-    take_key(settings.api_key_env.c_str());
-    if (agent.provider == ProviderKind::Gemini &&
-        (name == "gemini" || is_official_address(agent.provider, agent.base_url))) {
-        take_key("GEMINI_API_KEY");
-        take_key("GOOGLE_API_KEY");
-    }
+    agent.api_key = find_api_key(name, settings);
 }
 
 ModelFacts AgentLoop::model() const {

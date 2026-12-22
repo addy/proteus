@@ -29,7 +29,7 @@ Assets resolved through the overlay:
 | `anthropic` | `ANTHROPIC_API_KEY` | Anthropic Messages (`/v1/messages`) |
 | `openai` | `OPENAI_API_KEY` | OpenAI Responses (`/v1/responses`); with another `base_url`, Chat Completions (`/v1/chat/completions`) |
 | `openai-responses` | `OPENAI_API_KEY` | OpenAI Responses at every address, with the other settings of `openai` |
-| `gemini` | `GEMINI_API_KEY` | Google Gemini (`streamGenerateContent`) |
+| `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | Google Gemini (`streamGenerateContent`) |
 | a name of your own in [`config.json`](#top-level-fields) | `api_key` or `api_key_env` | OpenAI Chat Completions, for example for a local model server |
 
 `--api-mode`, or `api_mode` in `config.json`, chooses the protocol instead: `chat`, `responses` or `anthropic`. The built-in `anthropic` and `gemini` have only their own. OpenAI's current models can use tools only with `responses`.

@@ -968,7 +968,6 @@ TEST(trust_question_names_each_key_and_host) {
          "Sends: $GEMINI_API_KEY to proxy.example.net (provider gemini)\n"
          "Sends: $GOOGLE_API_KEY to proxy.example.net (provider gemini)\n"
          "Sends: $GEMINI_API_KEY to proxy.example.net (provider google)\n"
-         "Sends: $GOOGLE_API_KEY to proxy.example.net (provider google)\n"
          "Changes: gemini base_url: https://proxy.example.net instead of "
          "https://generativelanguage.googleapis.com\n"
          "Changes: google base_url: https://proxy.example.net instead of "
