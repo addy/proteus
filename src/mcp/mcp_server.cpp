@@ -1184,10 +1184,21 @@ std::string McpServer::handle_message_json(std::string_view json_line) {
     }
 
     yyjson_val* root = yyjson_doc_get_root(doc);
+    const std::string not_a_message = mcpsrv::mcpsrv_jsonrpc_error("null", -32600, "Invalid Request: expected JSON object");
+    if (yyjson_arr_size(root) > 0) {  // a batch, as in version 2025-03-26
+        std::string replies;
+        size_t i = 0, n = 0;
+        yyjson_val* message = nullptr;
+        yyjson_arr_foreach(root, i, n, message) {
+            const std::string reply = yyjson_is_obj(message) ? handle_message_json(mcpsrv::mcpsrv_val_to_json(message)) : not_a_message;
+            if (!reply.empty()) replies += (replies.empty() ? "[" : ",") + reply;
+        }
+        yyjson_doc_free(doc);
+        return replies.empty() ? "" : replies + "]";
+    }
     if (!root || !yyjson_is_obj(root)) {
         yyjson_doc_free(doc);
-        return mcpsrv::mcpsrv_jsonrpc_error("null", -32600,
-                                            "Invalid Request: expected JSON object");
+        return not_a_message;
     }
 
     yyjson_val* id_val = yyjson_obj_get(root, "id");

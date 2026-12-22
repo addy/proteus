@@ -158,6 +158,11 @@ const char* const kToolsChanged = R"({"jsonrpc":"2.0","method":"notifications/to
 const char* const kHelloWithStream = R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}}})";
 const char* const kStreamHead = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
 
+// Three messages at once, as version 2025-03-26 has them. Only the last one is the answer.
+std::string rpc_batch(const std::string& id, const std::string& text) {
+    return std::string("[") + kToolsChanged + ",[" + rpc_result(id, text_result("nested")) + "]," + rpc_result(id, text_result(text)) + "]";
+}
+
 // The same from a server that says how to use it.
 std::string hello_with(const std::string& instructions) {
     return std::string(kHello, std::strlen(kHello) - 1) + ",\"instructions\":" + json_quote(instructions) + "}";
@@ -196,6 +201,7 @@ std::string tool_names(proteus::McpManager& mcp) {
 //                  answer, and with "stray", its progress is that of another request
 //     sleep        reads nothing until the test calls wake_up(), and answers then
 //     flood N HOW  answers with N MiB, and has the id "first" or "last". With "question", it sends such a request, and answers
+//     batch        answers with several messages at once
 //     ask, form    asks the model or the user, and returns the answer. With "withdraw N M", it takes the question back
 //                  after N milliseconds, and answers M milliseconds later. With "go on", it answers the call at once.
 //                  See rpc_question() for others
@@ -295,6 +301,10 @@ TEST_PROGRAM(mcp_server) {
             (void)std::sscanf(m.text.c_str(), "%d %15s", &mib, how);
             say(large_message(m.id, mib, how));
             if (how != std::string("question")) continue;
+        }
+        if (m.tool == "batch") {
+            say(rpc_batch(m.id, m.text));
+            continue;
         }
         if (m.tool == "ask" || m.tool == "form") {
             const std::string id = "\"q" + std::to_string(asked.size() + 1) + "\"";
@@ -3565,6 +3575,37 @@ TEST(serve_mcp_answers_with_the_newest_version_it_knows) {
         CHECK_CASE(has(hello, R"("protocolVersion":")" + answer + "\""), asked + ": " + hello);
     }
     CHECK_CASE(has(ask_proteus(server, "initialize", "{}"), newest), "no version");
+}
+
+TEST(messages_can_come_in_batches) {
+    StdioServer stdio_server;
+    EXPECT_EQ(stdio_server.call("batch", "hello").output, "hello");
+    for (const bool stream : {false, true}) {
+        KeepAliveServer server([&](const RpcMessage& m, const KeepAliveServer::Connection&) -> std::optional<std::string> {
+            if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
+            if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
+            if (m.method != "tools/call") return http_answer("202 Accepted", "");
+            return stream ? sse_http("data: " + rpc_batch(m.id, m.text) + "\n\n") : http_answer("200 OK", rpc_batch(m.id, m.text));
+        });
+        proteus::HttpClient http;
+        proteus::McpManager mcp(&http, nullptr, nullptr);
+        mcp.add_server_config(http_server_config(server.url()));
+        const std::string answer = mcp.execute_tool("notes", "echo", R"({"text":"hello"})").output;
+        CHECK_CASE(answer == "hello", (stream ? "as a stream: " : "as JSON: ") + answer);
+    }
+
+    // And from a client, in a line for serve-mcp.
+    AgentRig rig("serve_batch", "http://127.0.0.1:9");
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store);
+    const auto ping = [](const std::string& id) { return R"({"jsonrpc":"2.0","id":)" + id + R"(,"method":"ping"})"; };
+    const std::string ready = R"({"jsonrpc":"2.0","method":"notifications/initialized"})";
+    const std::string invalid = rpc_error("null", -32600, "Invalid Request: expected JSON object");
+    EXPECT_EQ(server.handle_message_json("[" + ping("1") + "," + ready + ",[" + ping("2") + "]," + ping("3") + "]"),
+              "[" + rpc_result("1", "{}") + "," + invalid + "," + rpc_result("3", "{}") + "]");
+    EXPECT_EQ(server.handle_message_json("[" + ready + "]"), "");
+    EXPECT_EQ(server.handle_message_json("[]"), invalid);
 }
 
 TEST(mcp_servers_get_the_version_they_agreed_to) {

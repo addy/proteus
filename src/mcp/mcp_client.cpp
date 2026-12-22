@@ -1094,8 +1094,15 @@ bool McpClient::handle_incoming_message(const std::string& json_msg, int64_t for
     if (!doc) return false;
     yyjson_val* root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) {
+        // Version 2025-03-26 has batches.
+        bool known = false;
+        size_t i = 0, n = 0;
+        yyjson_val* message = nullptr;
+        yyjson_arr_foreach(root, i, n, message) {
+            if (yyjson_is_obj(message) && handle_incoming_message(val_to_json(message), for_call)) known = true;
+        }
         yyjson_doc_free(doc);
-        return false;
+        return known;
     }
 
     const std::string method = j_str(root, "method");
