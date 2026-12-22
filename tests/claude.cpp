@@ -131,20 +131,26 @@ Request read_request(ApiKind kind, const std::string& body) {
             }
             break;
         }
-        case ApiKind::OpenAIChat:
+        case ApiKind::OpenAIChat: {
+            std::string last_role;
             yyjson_arr_foreach(yyjson_obj_get(root, "messages"), i, n, msg) {
                 const std::string role = text_at(msg, "role");
                 if (role == "system") {
                     r.system = canon(msg);
                     continue;
                 }
+                // The chat templates of some models refuse this.
+                if (role == "user" && last_role == role) fail("the roles user and assistant don't alternate");
+                last_role = role;
                 yyjson_val* calls = yyjson_obj_get(msg, "tool_calls");
+                yyjson_val* content = yyjson_obj_get(msg, "content");
                 if (role == "tool") on_result(text_at(msg, "tool_call_id"), text_at(msg, "content"));
-                else if (!calls || yyjson_is_str(yyjson_obj_get(msg, "content"))) on_text(role, text_at(msg, "content"));
+                else if (!calls || yyjson_is_str(content)) on_text(role, yyjson_is_arr(content) ? "parts" : text_at(msg, "content"));
                 yyjson_arr_foreach(calls, j, m, part) open_calls.push_back(text_at(part, "id"));
                 r.items.push_back(canon(msg));
             }
             break;
+        }
         case ApiKind::OpenAIResponses: {
             r.system = canon(yyjson_obj_get(root, "instructions"));
             bool after_reasoning = false;
@@ -576,6 +582,13 @@ bool goes_on_after_summary(const std::vector<std::string>& before, const std::ve
     return false;
 }
 
+// On the chat API, a prompt without a reply goes on in the same message as the next one, behind a blank line.
+bool goes_on_in_one_message(const std::string& before, const std::string& now) {
+    const std::string end = R"(","role":"user"})";
+    return before.starts_with(R"({"content":")") && before.ends_with(end) && now.ends_with(end) &&
+           now.starts_with(before.substr(0, before.size() - end.size()) + R"(\n\n)");
+}
+
 // Checks a whole session. Each request has to repeat the one before it and the reply to that, and then only adds
 // something. A summary may replace the oldest messages, and a prompt that was declined may go.
 std::vector<std::string> session_problems(ApiKind kind, const std::vector<Exchange>& log) {
@@ -617,6 +630,8 @@ std::vector<std::string> session_problems(ApiKind kind, const std::vector<Exchan
         } else {
             for (size_t k = 0; k < expected.size(); ++k) {
                 if (k < items.size() && items[k] == expected[k]) continue;
+                const bool no_reply = kind == ApiKind::OpenAIChat && k + 1 == expected.size() && k < items.size();
+                if (no_reply && goes_on_in_one_message(expected[k], items[k])) continue;
                 problems.push_back(at + "item " + std::to_string(k) + " changed from " + shortened(expected[k]) + " to " +
                                    (k < items.size() ? shortened(items[k]) : "nothing"));
                 break;
@@ -697,6 +712,47 @@ TEST(replies_go_back_as_they_came) {
         CHECK_CASE(saved.ok() && saved.value->thinking == "Two files.\n\nAnd then?", api + "the saved thinking");
         CHECK_CASE(saved.ok() && proteus::serialize_message_json(*saved.value) == proteus::serialize_message_json(agent->messages()[1]),
                    api + "a saved message comes back the same");
+    }
+}
+
+// Servers whose chat template insists on alternating roles refuse two prompts in a row.
+TEST(prompts_in_a_row_are_one_message_on_the_chat_api) {
+    const auto user = [](std::string text, const char* image = nullptr) {
+        Message m;
+        m.role = proteus::Role::User;
+        m.text = std::move(text);
+        if (image) m.images.push_back({"image/png", image, "", 3});
+        return m;
+    };
+    const auto text = [](const std::string& words) { return R"({"text":")" + words + R"(","type":"text"})"; };
+    const auto image = [](const std::string& data) { return R"({"image_url":{"url":"data:image/png;base64,)" + data + R"("},"type":"image_url"})"; };
+    Message reply, notes = user("Three");
+    reply.role = proteus::Role::Assistant;
+    reply.text = "Fine.";
+    notes.notes = "NOTES";
+    const std::string fine = R"(,{"content":"Fine.","role":"assistant"},)";
+    const auto sent = [&](const std::string& content) { return R"({"content":)" + content + R"(,"role":"user"})"; };
+
+    const std::tuple<const char*, std::vector<Message>, std::string> cases[] = {
+        {"texts", {user("One"), user("Two"), notes, reply, user("Four")},
+         "[" + sent(R"("One\n\nTwo\n\nNOTES\n\nThree")") + fine + sent(R"("Four")") + "]"},
+        {"an image in the first", {user("One", "AAAA"), user("Two")}, "[" + sent("[" + image("AAAA") + "," + text(R"(One\n\nTwo)") + "]") + "]"},
+        {"an image in the second", {user("One"), user("Two", "BBBB")},
+         "[" + sent("[" + text("One") + "," + image("BBBB") + "," + text("Two") + "]") + "]"},
+        {"images in both", {user("One", "AAAA"), user("", "BBBB")},
+         "[" + sent("[" + image("AAAA") + "," + text("One") + "," + image("BBBB") + "," + text("See attached image(s).") + "]") + "]"},
+    };
+    for (const auto& [name, messages, expected] : cases) {
+        proteus::CompletionRequest req;
+        req.provider = ApiKind::OpenAIChat;
+        req.model = "mock";
+        req.messages = messages;
+        const auto http = proteus::build_provider_http_request(req);
+        EXPECT_TRUE(http.ok());
+        yyjson_doc* doc = yyjson_read(http.value->body.data(), http.value->body.size(), 0);
+        const std::string found = canon(yyjson_obj_get(yyjson_doc_get_root(doc), "messages"));
+        yyjson_doc_free(doc);
+        CHECK_CASE(found == expected, std::string(name) + ": " + found);
     }
 }
 
@@ -2156,6 +2212,8 @@ std::vector<std::string> conformance_problems(ApiKind kind) {
         {think("A long answer."), say("The first half of the answer"), stall()},
         {think("Another file."), say("Reading."), call("c5", "read", R"({"path":"b.txt"})")},
         {think("It is short."), say("It says two.")},
+        {think("Only a thought."), stall()},
+        {say("Better.")},
         {think("Once more."), say("Reading again."), call("c6", "read", R"({"path":"a.txt"})")},
         {think("It was killed."), say("Nothing is lost.")},
         {say("Bye.")},
@@ -2195,8 +2253,12 @@ std::vector<std::string> conformance_problems(ApiKind kind) {
     check(!prompt("Explain it").ok(), "Esc in an answer");
     cbs.on_text_delta = nullptr;
     check(prompt("And b.txt?").ok(), "the prompt after Esc in an answer");
+    check(!server.log().empty() && has(server.log().back().body, "The first half"), "the text that the user saw stays in the conversation");
+    cbs.on_raw_event = [&](const proteus::StreamEvent& ev) { cancelled = cancelled || ev.kind == proteus::StreamEventKind::ReasoningDelta; };
+    check(!prompt("Think about it").ok(), "Esc before an answer");
+    cbs.on_raw_event = nullptr;
+    check(prompt("Shorter, please").ok(), "the prompt after one without an answer");
     const size_t before = server.log().size();
-    check(before > 0 && has(server.log().back().body, "The first half"), "the text that the user saw stays in the conversation");
 
     const auto compacted = agent->compact();
     check(compacted.ok() && compacted.value->messages_after < compacted.value->messages_before && server.log().size() == before + 1,

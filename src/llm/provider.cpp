@@ -606,6 +606,25 @@ static std::string prov_prompt_text(const Message& m) {
     return m.notes.empty() ? text : m.notes + "\n\n" + text;
 }
 
+// A prompt on the chat API: images and texts.
+struct ProvChatPart {
+    const ImageAttachment* image = nullptr;
+    std::string text;
+};
+
+// The chat templates of some models insist that user and assistant take turns, so prompts in a row are one message there,
+// each of them behind the one before it. `next` moves on to what follows them.
+static std::vector<ProvChatPart> prov_chat_prompt(const std::vector<Message>& messages, size_t& next) {
+    std::vector<ProvChatPart> parts;
+    for (; next < messages.size() && messages[next].role == Role::User; ++next) {
+        const Message& m = messages[next];
+        for (const auto& img : m.images) parts.push_back({&img, ""});
+        if (parts.empty() || parts.back().image) parts.push_back({nullptr, prov_prompt_text(m)});
+        else parts.back().text += "\n\n" + prov_prompt_text(m);
+    }
+    return parts;
+}
+
 static bool prov_is_blank(std::string_view text) { return text.find_first_not_of(" \t\r\n") == std::string_view::npos; }
 
 // What Claude gets back of a reply. It refuses a text of only white space, although it sometimes writes one. Its thinking
@@ -909,7 +928,35 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 yyjson_mut_obj_add_str(doc, sys, "content", req.system_prompt.c_str());
                 yyjson_mut_arr_append(msgs, sys);
             }
-            for (const auto& m : req.messages) {
+            for (size_t next = 0; next < req.messages.size();) {
+                if (req.messages[next].role == Role::User) {
+                    const auto parts = prov_chat_prompt(req.messages, next);
+                    yyjson_mut_val* obj = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, obj, "role", "user");
+                    if (parts.size() == 1) {
+                        yyjson_mut_obj_add_strcpy(doc, obj, "content", parts[0].text.c_str());
+                    } else {
+                        yyjson_mut_val* content = yyjson_mut_arr(doc);
+                        for (const ProvChatPart& p : parts) {
+                            yyjson_mut_val* part = yyjson_mut_obj(doc);
+                            yyjson_mut_obj_add_str(doc, part, "type", p.image ? "image_url" : "text");
+                            if (p.image) {
+                                yyjson_mut_val* iu = yyjson_mut_obj(doc);
+                                const std::string data_url =
+                                    "data:" + p.image->mime_type + ";base64," + p.image->base64_data;
+                                yyjson_mut_obj_add_strcpy(doc, iu, "url", data_url.c_str());
+                                yyjson_mut_obj_add_val(doc, part, "image_url", iu);
+                            } else {
+                                yyjson_mut_obj_add_strcpy(doc, part, "text", p.text.c_str());
+                            }
+                            yyjson_mut_arr_append(content, part);
+                        }
+                        yyjson_mut_obj_add_val(doc, obj, "content", content);
+                    }
+                    yyjson_mut_arr_append(msgs, obj);
+                    continue;
+                }
+                const Message& m = req.messages[next++];
                 if (m.role == Role::Tool) {
                     for (const auto& tr : m.tool_results) {
                         yyjson_mut_val* obj = yyjson_mut_obj(doc);
@@ -920,33 +967,14 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     }
                 } else {
                     yyjson_mut_val* obj = yyjson_mut_obj(doc);
-                    yyjson_mut_obj_add_str(doc, obj, "role",
-                                           m.role == Role::Assistant ? "assistant" : "user");
-                    if (m.role == Role::User && !m.images.empty()) {
-                        yyjson_mut_val* parts = yyjson_mut_arr(doc);
-                        for (const auto& img : m.images) {
-                            yyjson_mut_val* ip = yyjson_mut_obj(doc);
-                            yyjson_mut_obj_add_str(doc, ip, "type", "image_url");
-                            yyjson_mut_val* iu = yyjson_mut_obj(doc);
-                            std::string data_url =
-                                "data:" + img.mime_type + ";base64," + img.base64_data;
-                            yyjson_mut_obj_add_strcpy(doc, iu, "url", data_url.c_str());
-                            yyjson_mut_obj_add_val(doc, ip, "image_url", iu);
-                            yyjson_mut_arr_append(parts, ip);
-                        }
-                        yyjson_mut_val* tp = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, tp, "type", "text");
-                        yyjson_mut_obj_add_strcpy(doc, tp, "text", prov_prompt_text(m).c_str());
-                        yyjson_mut_arr_append(parts, tp);
-                        yyjson_mut_obj_add_val(doc, obj, "content", parts);
-                    } else if (!prov_is_blank(m.text) || m.tool_calls.empty()) {
-                        yyjson_mut_obj_add_strcpy(doc, obj, "content", prov_prompt_text(m).c_str());
+                    yyjson_mut_obj_add_str(doc, obj, "role", "assistant");
+                    if (!prov_is_blank(m.text) || m.tool_calls.empty()) {
+                        yyjson_mut_obj_add_strcpy(doc, obj, "content", m.text.c_str());
                     } else {
                         yyjson_mut_obj_add_null(doc, obj, "content");
                     }
                     // Copilot /chat/completions round-trips extended thinking via reasoning_opaque + reasoning_text.
-                    if (m.role == Role::Assistant && req.add_copilot_headers && chat_eff != "off" &&
-                        !m.thinking_signature.empty() &&
+                    if (req.add_copilot_headers && chat_eff != "off" && !m.thinking_signature.empty() &&
                         (m.reasoning_model.empty() || m.reasoning_model == req.model)) {
                         yyjson_mut_obj_add_str(doc, obj, "reasoning_opaque",
                                                m.thinking_signature.c_str());
