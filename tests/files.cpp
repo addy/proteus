@@ -1,6 +1,7 @@
 // The file tools: read, write, edit, glob and grep.
 #include "support.hpp"
 
+#include "core/glob_pattern.hpp"
 #include "core/replay.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
@@ -488,6 +489,98 @@ TEST(searches_say_what_they_left_out) {
         CHECK_CASE(has(f.output, "link.txt\n") && has(f.output, "1 symbolic link"),
                    "glob lists a link to a file, but doesn't enter one to a folder: " + f.output);
     }
+}
+
+TEST(glob_patterns) {
+    struct Case { const char* pattern; const char* path; bool matches; };
+    for (const Case& c : std::initializer_list<Case>{
+             {"*.ts", "a.ts", true}, {"*.ts", ".ts", true}, {"*.ts", "src/a.ts", false}, {"*.ts", "a.tsx", false},
+             {"**/*.ts", "a.ts", true}, {"**/*.ts", "src/deep/a.ts", true}, {"src/**/*.ts", "src/a.ts", true},
+             {"src/**/*.ts", "src/x/y/a.ts", true}, {"src/**/*.ts", "lib/src/a.ts", false},
+             {"a/**/b", "a/b", true}, {"a/**/b", "a/x/y/b", true}, {"a/**/b", "ab", false}, {"a/**/b", "a/xb", false},
+             {"**", "a/b/c", true}, {"src/**", "src/a/b", true}, {"src/**", "src", false}, {"src/**", "srcs/a", false},
+             {"**/test/**", "a/test/b/c", true}, {"**/test/**", "test/c", true}, {"**/test/**", "a/latest/c", false},
+             {"src/**.ts", "src/a/b.ts", true}, {"**.ts", "a/b.ts", true},
+             {"./src/*.ts", "src/a.ts", true}, {"src/", "src/a/b.ts", true}, {"src/", "src2/a.ts", false},
+             {"a?c", "abc", true}, {"a?c", "a/c", false}, {"a?c", "ac", false}, {"a?c", "a\xC3\xA9" "c", true},
+             {"caf\xC3\xA9*", "caf\xC3\xA9s.txt", true}, {"", "a", false},
+             // sets
+             {"*.[tj]s", "a.js", true}, {"*.[tj]s", "a.cs", false}, {"[a-c]1", "b1", true}, {"[a-c]1", "d1", false},
+             {"[!a-c]1", "d1", true}, {"[!a-c]1", "b1", false}, {"[^a]1", "b1", true}, {"[^a]1", "a1", false},
+             {"a[!b]c", "a/c", false}, {"[]a]", "]", true}, {"[a-]", "-", true}, {"[ab", "[ab", true},
+             {"[\xC3\xA0-\xC3\xBC]", "\xC3\xA9", true}, {"[\xC3\xA0-\xC3\xBC]", "e", false},
+             // folders with names like these are common in web projects
+             {"app/[slug]/page.tsx", "app/[slug]/page.tsx", true}, {"app/[slug]/page.tsx", "app/s/page.tsx", true},
+             {"app/[[...slug]]/*.tsx", "app/[[...slug]]/page.tsx", true}, {"app/(shop)/*", "app/(shop)/a.ts", true},
+             // alternatives
+             {"**/*.{ts,tsx}", "src/a.tsx", true}, {"**/*.{ts,tsx}", "src/a.js", false},
+             {"{src,test}/**/*.cpp", "test/x/a.cpp", true}, {"{a,b{c,d}}.txt", "bd.txt", true},
+             {"{a,b{c,d}}.txt", "b.txt", false}, {"file{,s}.txt", "file.txt", true}, {"file{,s}.txt", "files.txt", true},
+             {"*.{py}", "a.py", true}, {"{x}", "{x}", true}, {"a{b", "a{b", true}, {"a}b", "a}b", true},
+             {"\\{a,b\\}", "{a,b}", true}, {"\\{a,b\\}", "a", false}, {"\\*", "*", true}, {"\\*", "a", false},
+         }) {
+        const proteus::GlobPattern pattern(c.pattern, proteus::GlobStyle::Search, false);
+        CHECK_CASE(pattern.valid() && pattern.matches(c.path) == c.matches,
+                   std::string(c.pattern) + (c.matches ? " matches " : " doesn't match ") + c.path);
+    }
+
+    using proteus::GlobPattern;
+    using proteus::GlobStyle;
+    CHECK_CASE(GlobPattern("*.TS", GlobStyle::Search, true).matches("A.ts"), "ignores case if it should");
+    CHECK_CASE(GlobPattern("[a-c]X", GlobStyle::Search, true).matches("Bx"), "ignores case in sets, too");
+    CHECK_CASE(!GlobPattern("*.TS", GlobStyle::Search, false).matches("A.ts"), "minds case otherwise");
+    CHECK_CASE(!GlobPattern("{a,b}", GlobStyle::Git, false).matches("a"), "git has no alternatives");
+    CHECK_CASE(!GlobPattern("[id]", GlobStyle::Git, false).matches("[id]"), "a set in git is only a set");
+
+    std::string many;
+    for (int i = 0; i < 40; ++i) many += "{a,b}";
+    CHECK_CASE(!GlobPattern(many, GlobStyle::Search, false).valid(), "too many alternatives");
+    std::string stars;
+    for (int i = 0; i < 40; ++i) stars += "*a";
+    const std::string long_name(4000, 'a');
+    CHECK_CASE(!GlobPattern("**/" + stars + "b", GlobStyle::Search, false).matches(long_name), "many stars are no problem");
+
+    // Through the tools.
+    FileWorkspace ws("proteus_globs");
+    ws.put("top.ts", "needle\n");
+    ws.put("src/a.ts", "needle\n");
+    ws.put("src/b.tsx", "needle\n");
+    ws.put("src/a.test.ts", "needle\n");
+    ws.put("src/c.js", "needle\n");
+    auto glob = [&](const std::string& pattern, const std::string& path = "") {
+        return ws.run("glob", {{"pattern", pattern}, {"path", path}});
+    };
+    CHECK_CASE(glob("**/*.{ts,tsx}").output == "src/a.test.ts\nsrc/a.ts\nsrc/b.tsx\ntop.ts\n", "glob with alternatives");
+    CHECK_CASE(glob(ws.path("src/*.js")).output == "src/c.js\n", "glob with an absolute pattern");
+    CHECK_CASE(glob(ws.path("src/*.js"), "src").output == "src/c.js\n", "glob with an absolute pattern and a path");
+    std::string native = proteus::plain_path(ws.path("src/*.js"));  // on Windows, C:\...
+    if (proteus::shell_host_is_windows()) std::replace(native.begin(), native.end(), '/', '\\');
+    CHECK_CASE(glob(native).output == "src/c.js\n", "glob with " + native + ": " + glob(native).output);
+    for (const std::string& out : {std::string("../*.ts"), std::string("src/../../*.ts"), std::string("/elsewhere/*.ts")}) {
+        CHECK_CASE(glob(out).is_error && has(glob(out).output, "'path'"), "a pattern can't lead out of the folder: " + out);
+    }
+    CHECK_CASE(has(glob("*.js").output, "**/*.js"), "glob tells how to find files further down: " + glob("*.js").output);
+    CHECK_CASE(has(glob("*.ts").output, "top.ts\n") && has(glob("*.ts").output, "**/*.ts"),
+               "glob tells that there are more files further down: " + glob("*.ts").output);
+    CHECK_CASE(!has(glob("**/*.ts").output, "("), "glob tells nothing if it found everything: " + glob("**/*.ts").output);
+    CHECK_CASE(glob(many).is_error && glob(std::string(100000, '{') + std::string(100000, '}')).is_error,
+               "glob with too many alternatives");
+    ws.put("lib/deep/d.py", "");
+    for (const auto& [pattern, better] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"lib/*.py", " lib/**/*.py)"}, {"lib/*", " lib/**/*)"}, {"lib", " lib/** "}, {"**/deep", " **/deep/** "}}) {
+        const std::string answer = glob(pattern).output;
+        CHECK_CASE(has(answer, "no matching files") && has(answer, better), std::string("glob tells what finds more than ") + pattern + ": " + answer);
+    }
+
+    auto grep = [&](const std::string& filter, const std::string& path = "") {
+        return ws.run("grep", {{"pattern", "needle"}, {"glob", filter}, {"path", path}}).output;
+    };
+    CHECK_CASE(grep("*.{js,tsx}") == "src/b.tsx:1: needle\nsrc/c.js:1: needle\n", "grep filter: file names");
+    CHECK_CASE(grep("src/*.js") == "src/c.js:1: needle\n", "grep filter: a path");
+    CHECK_CASE(grep("src/*.js", "src") == "src/c.js:1: needle\n", "grep filter: a path from the workspace");
+    CHECK_CASE(grep(ws.path("src/*.js")) == "src/c.js:1: needle\n", "grep filter: an absolute path");
+    CHECK_CASE(grep(native) == "src/c.js:1: needle\n", "grep filter: " + native);
+    CHECK_CASE(!has(grep("!*.test.ts"), "test") && has(grep("!*.test.ts"), "src/a.ts:1"), "grep filter: all others");
 }
 
 TEST(searches_say_when_they_stopped_early) {

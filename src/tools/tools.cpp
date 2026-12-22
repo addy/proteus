@@ -1023,12 +1023,12 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         {
             "glob",
             "Find files matching a glob pattern. Leaves out what .gitignore names and says so. Paths in the answer are relative to the workspace.",
-            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern such as **/*.cpp or src/*.hpp"},"path":{"type":"string","description":"Optional root directory (defaults to workspace)"}},"required":["pattern"]})JSON",
+            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern such as **/*.{cpp,hpp} or src/*.hpp"},"path":{"type":"string","description":"Optional root directory (defaults to workspace)"}},"required":["pattern"]})JSON",
         },
         {
             "grep",
             "Search file contents for a literal string or extended regex. Leaves out what .gitignore names and says so. Paths in the answer are relative to the workspace.",
-            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern"},"path":{"type":"string","description":"Optional directory or file path (defaults to workspace)"},"glob":{"type":"string","description":"Optional file glob filter (e.g. *.cpp)"},"regex":{"type":"boolean","description":"Interpret pattern as POSIX extended regex (default false)"},"ignore_case":{"type":"boolean","description":"Case-insensitive match (default false)"},"max_results":{"type":"integer","description":"Maximum matches to return (default 100)"}},"required":["pattern"]})JSON",
+            R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern"},"path":{"type":"string","description":"Optional directory or file path (defaults to workspace)"},"glob":{"type":"string","description":"Optional filter for files, such as *.{ts,tsx} or src/**/*.py. A ! in front leaves them out"},"regex":{"type":"boolean","description":"Interpret pattern as POSIX extended regex (default false)"},"ignore_case":{"type":"boolean","description":"Case-insensitive match (default false)"},"max_results":{"type":"integer","description":"Maximum matches to return (default 100)"}},"required":["pattern"]})JSON",
         },
         {
             "web_fetch",

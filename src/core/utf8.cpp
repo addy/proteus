@@ -144,17 +144,13 @@ std::u16string utf8_to_utf16(std::string_view text) {
     std::u16string out;
     out.reserve(text.size());
     for (size_t pos = 0; pos < text.size();) {
-        const size_t len = utf8_char_length(text, pos);
-        uint32_t cp = len == 0 ? 0xFFFD : static_cast<unsigned char>(text[pos]);
-        if (len > 1) cp &= 0x7Fu >> len;
-        for (size_t i = 1; i < len; ++i) cp = cp << 6 | (static_cast<unsigned char>(text[pos + i]) & 0x3Fu);
-        if (cp >= 0x10000) {
-            out += static_cast<char16_t>(0xD800 + ((cp - 0x10000) >> 10));
-            out += static_cast<char16_t>(0xDC00 + ((cp - 0x10000) & 0x3FF));
+        const char32_t c = utf8_next(text, pos);
+        if (c >= 0x10000) {
+            out += static_cast<char16_t>(0xD800 + ((c - 0x10000) >> 10));
+            out += static_cast<char16_t>(0xDC00 + ((c - 0x10000) & 0x3FF));
         } else {
-            out += static_cast<char16_t>(cp);
+            out += static_cast<char16_t>(c);
         }
-        pos += len == 0 ? 1 : len;
     }
     return out;
 }
@@ -172,6 +168,19 @@ std::string utf16_to_utf8(std::u16string_view text) {
 
 bool has_utf16_bom(std::string_view text) {
     return text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF");
+}
+
+char32_t utf8_next(std::string_view text, size_t& pos) {
+    const size_t length = utf8_char_length(text, pos);
+    if (length == 0) {
+        ++pos;
+        return 0xFFFD;
+    }
+    const auto byte = [&](size_t offset) -> uint32_t { return static_cast<unsigned char>(text[pos + offset]); };
+    uint32_t character = length == 1 ? byte(0) : byte(0) & (0x7Fu >> length);
+    for (size_t i = 1; i < length; ++i) character = character << 6 | (byte(i) & 0x3Fu);
+    pos += length;
+    return character;
 }
 
 size_t utf8_complete_length(std::string_view text) {
