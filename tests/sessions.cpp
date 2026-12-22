@@ -4,6 +4,7 @@
 
 #include "core/agent_loop.hpp"
 #include "core/process_util.hpp"
+#include "core/replay.hpp"
 #include "core/saved_sessions.hpp"
 #include "core/sessions.hpp"
 #include "mcp/mcp_server.hpp"
@@ -1154,6 +1155,95 @@ TEST(only_people_get_the_last_choice) {
     EXPECT_TRUE(term.wait("Effort: low, also for new sessions"));
     ran = run(home, "--info");
     CHECK_CASE(has(ran.out, "mock/chat-model, effort: low"), ran.out);
+}
+
+// What a model sends to write a file that has this letter so many times
+std::string write_args(const std::string& path, char letter, size_t size) {
+    return R"({"path":")" + path + R"(","content":")" + std::string(size, letter) + R"("})";
+}
+
+TEST(a_write_is_stored_once) {
+    const std::string a = write_args("a.txt", 'a', 20000), b = write_args("b.txt", 'b', 20000), c = write_args("c.txt", 'c', 3);
+    const std::string script = R"({"code":"return await tools.write({path: 'd.txt', content: 'd'.repeat(20000)});"})";
+    ScriptedServer server({chat_tools({{"call_1", "write", a}, {"call_2", "write", b}, {"call_3", "write", c}}), chat_text("Done."),
+                           chat_tools({{"call_4", "code_exec", script}}), chat_text("Done.")});
+    AgentRig rig("proteus_once", server.url());
+    const std::string db = rig.ws + "/state.db";
+    auto agent = rig.agent();
+    const std::string id = agent->session_id();
+    EXPECT_TRUE(agent->run_turn("Write three files.", {}).ok() && agent->run_turn("And one more.", {}).ok());
+    for (const char letter : {'a', 'b', 'd'}) {
+        CHECK_CASE(read_file_str(rig.ws + "/" + letter + ".txt") == std::string(20000, letter), std::string("the file ") + letter);
+    }
+
+    // The arguments are there for whoever asks, but only the message has them.
+    const auto arguments = [&]() {
+        const auto rows = rig.store.list_tool_audit(id);
+        std::string all;
+        if (rows.ok()) {
+            for (const auto& row : *rows.value) all += row.tool_name + " " + row.args_json + "\n";
+        }
+        return all;
+    };
+    const std::string nested = R"({"path":"d.txt","content":")" + std::string(20000, 'd') + R"("})";
+    const std::string expected = "write " + a + "\nwrite " + b + "\nwrite " + c + "\nwrite " + nested + "\ncode_exec " + script + "\n";
+    CHECK_CASE(arguments() == expected, "what was called: " + sql(db, "SELECT tool_name, substr(args_json, 1, 60), length(args_json) FROM tool_audit"));
+    const auto stored = [&](char letter) {
+        const std::string text = "%" + std::string(1000, letter) + "%";
+        return sql(db, "SELECT (SELECT count(*) FROM messages WHERE content_json LIKE '" + text + "'), "
+                       "(SELECT count(*) FROM tool_audit WHERE args_json LIKE '" + text + "')");
+    };
+    EXPECT_EQ(stored('a'), std::string("1|0\n"));
+    EXPECT_EQ(stored('b'), std::string("1|0\n"));
+    EXPECT_EQ(stored('d'), std::string("0|1\n"));  // the message has only the script
+
+    // A row has its own text if it differs from what the model sent, or if the message is from another session.
+    proteus::ToolAuditRecord changed;
+    changed.tool_name = "write";
+    changed.decision = "allow";
+    changed.session_id = id;
+    changed.args_json = write_args("a.txt", 'z', 20000);
+    EXPECT_TRUE(rig.store.log_tool_audit(changed).ok());
+    EXPECT_EQ(arguments(), expected + "write " + changed.args_json + "\n");
+    changed.session_id = "ses_other";
+    changed.args_json = a;
+    EXPECT_TRUE(rig.store.log_tool_audit(changed).ok());
+    EXPECT_EQ(sql(db, "SELECT length(args_json) FROM tool_audit WHERE session_id = 'ses_other'"), std::to_string(a.size()) + "\n");
+
+    // A message that the provider refused keeps its row, and so the arguments.
+    const std::string first = sql(db, "SELECT id FROM messages WHERE session_id = '" + id + "' ORDER BY seq LIMIT 1");
+    EXPECT_TRUE(rig.store.refuse_messages_from(first.substr(0, first.size() - 1)).ok());
+    EXPECT_TRUE(arguments().starts_with(expected));
+    // An answer without them would look like calls that had none.
+    EXPECT_EQ(sql(db, "ALTER TABLE messages RENAME TO away"), std::string());
+    EXPECT_TRUE(!rig.store.list_tool_audit(id).ok());
+}
+
+TEST(replay_works_for_old_and_new_audit_rows) {
+    const std::string a = write_args("a.txt", 'a', 20000), b = write_args("b.txt", 'b', 20000), old = write_args("old.txt", 'o', 20000);
+    ScriptedServer server({chat_tools({{"call_1", "write", a}, {"call_2", "write", b}}), chat_text("Done.")});
+    AgentRig rig("proteus_replay_rows", server.url());
+    auto agent = rig.agent();
+    const std::string id = agent->session_id();
+    EXPECT_TRUE(agent->run_turn("Write two files.", {}).ok());
+    // Proteus 0.7.1 repeated the arguments in every row.
+    EXPECT_EQ(sql(rig.ws + "/state.db", "INSERT INTO tool_audit(id, session_id, parent_call_id, tool_name, args_json, decision, duration_ms, "
+                                        "result_summary, is_error, created_at) VALUES('aud_old', '" + id + "', '', 'write', '" + old + "', 'yolo', 3, 'ok', 0, 1700000050)"),
+              std::string());
+
+    proteus::PermissionEngine perms;
+    perms.load_defaults(rig.ws);
+    perms.set_yolo(true);
+    for (const char* name : {"/a.txt", "/old.txt"}) perms.add_rule({proteus::PermissionEffect::Deny, "write", rig.ws + name, "test"});
+    const std::string cassette = rig.ws + "/session.jsonl";
+    EXPECT_TRUE(proteus::export_session_cassette(rig.store, id, cassette).ok());
+    for (const auto& report : {proteus::replay_session_policies(rig.store, id, rig.ws, &perms, nullptr),
+                               proteus::replay_cassette_policies(cassette, rig.ws, &perms, nullptr)}) {
+        EXPECT_TRUE(report.ok() && report.value->steps.size() == 3);
+        std::string decisions;
+        for (const auto& step : report.value->steps) decisions += step.replayed_decision + " ";
+        EXPECT_EQ(decisions, std::string("deny deny yolo "));  // old.txt, a.txt, b.txt
+    }
 }
 
 // The tables as Proteus 0.7.1 creates them, without those that have nothing to do with sessions.
