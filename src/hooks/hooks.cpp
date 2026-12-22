@@ -714,6 +714,8 @@ Status HookEngine::ensure_js_runtime_locked() {
     return Status::Ok();
 }
 
+static constexpr int kHookCancelled = -2;  // the code of an error
+
 Result<std::string> HookEngine::call_js_locked(const char* function,
                                                const std::string& first,
                                                const std::string& second,
@@ -741,7 +743,7 @@ Result<std::string> HookEngine::call_js_locked(const char* function,
     Answer res = pump_and_extract_promise(impl_->rt, ctx, prom);
     JS_FreeValue(ctx, prom);
 
-    if (!res.ok() && impl_->is_cancelled()) res = Answer::Err("Cancelled by user", -2);
+    if (!res.ok() && impl_->is_cancelled()) res = Answer::Err("Cancelled by user", kHookCancelled);
     else if (!res.ok() && impl_->clock.is_over()) res = Answer::Err("It took longer than " + duration_text(limit_ms));
     impl_->should_cancel = nullptr;
     return res;
@@ -1223,6 +1225,8 @@ HookOutcome HookEngine::fire(HookEvent ev,
         if (res.ok()) {
             apply_hook_decision_json(clean_json_text(std::move(*res.value)), combined);
             if (combined.action == HookAction::Deny) return combined;
+        } else {
+            combined.cut_off = res.error->code == kHookCancelled;
         }
     }
 

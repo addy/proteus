@@ -205,7 +205,7 @@ Plugins can:
 - Register custom slash commands and status-bar/sidebar slots.
 - Call the tools of MCP servers: `await agent.mcp.call("github", "get_issue", { number: 7 })`.
 
-A plugin may compute for 10 seconds when an event fires, and for 30 seconds in a tool or a command. The time in which it waits for an MCP server [doesn't count](#how-long-a-call-may-take). **Esc** ends a plugin at once. A call, prompt or subagent that its hook was asked about doesn't go ahead then.
+A plugin may compute for 10 seconds when an event fires, and for 30 seconds in a tool or a command. The time in which it waits for an MCP server [doesn't count](#how-long-a-call-may-take). **Esc** ends a plugin at once. A call, prompt or subagent that its hook was asked about doesn't go ahead then. Only `PostToolUse` plugins have 2 more seconds, because they may want to change the output of the call. If that isn't enough, the output is left out, and the model reads that instead.
 
 ### 2. External JSON Hooks (`hooks.json`)
 
