@@ -174,8 +174,9 @@ Error copilot_login_error(const RequestFailure& failure, int status, std::string
 std::string hide_keys(std::string_view text, const HttpRequest& request) {
     std::vector<std::string> keys;
     for (const auto& [name, value] : request.headers) {
-        const std::string header = to_lower(name);
-        if (header == "authorization" || header == "x-api-key" || header == "x-goog-api-key" || header == "x-amz-security-token") {
+        const std::string header = to_lower(name);  // "authorization", "x-api-key", "x-amz-security-token", or one from --header
+        const auto has = [&header](const char* part) { return header.find(part) != std::string::npos; };
+        if (has("auth") || has("key") || has("token") || has("secret") || has("cookie")) {
             keys.push_back(value.starts_with("Bearer ") ? value.substr(7) : value);
         }
     }

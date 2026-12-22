@@ -1403,6 +1403,7 @@ ProviderConfig provider_settings(const AppConfig& cfg, const std::string& name, 
     }
     settings = with_changes(std::move(settings), flags);
     if (!flags.api_key.empty()) settings.api_key_from = "--api-key";
+    else if (has_key_header(flags.headers)) settings.api_key_from = "--header";
     return settings;
 }
 
