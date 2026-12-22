@@ -60,7 +60,7 @@ Proteus has a table of the current Claude, GPT and Gemini models, with their lim
 - **Output limit (`max_tokens`):** By default the most that the model can write, including its thinking. It is 32,768 on Bedrock, which counts the limit against your quota. Unknown models get a lower one, mostly 16,384.
 - **Effort:** A level that a model doesn't have becomes the next lower one. `off` becomes the lowest level for models that always think, such as `claude-opus-5-6` and `gpt-6.2-sol`. Without a setting, the model's own default applies.
 
-`proteus models <provider>` lists the models that your key can use.
+If a provider doesn't offer a model any more, the error message names the replacement that the provider recommends. `proteus models <provider>` lists the models that your key can use.
 
 ## `config.json` Reference
 

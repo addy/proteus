@@ -160,6 +160,11 @@ constexpr int kErrOutputLimit = -4;
 // Whether a stop reason, of any provider, means that the reply reached the output limit.
 bool is_output_limit_stop(std::string_view stop_reason);
 
+// One sentence that says what to change, for errors that a setting can fix: a model that is retired,
+// unknown or not allowed for the organization. Empty for all others. `today` is YYYY-MM-DD.
+std::string explain_model_error(const CompletionRequest& req, int http_status, const std::string& body,
+                                std::string_view today);
+
 // Pure request builder (decoupled from network for unit testing).
 Result<HttpRequest> build_provider_http_request(const CompletionRequest& req);
 

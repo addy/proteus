@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <poll.h>
 #include <sys/stat.h>
 
@@ -1809,6 +1810,60 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
     return cont;
 }
 
+std::string explain_model_error(const CompletionRequest& req, int http_status, const std::string& body,
+                                std::string_view today) {
+    yyjson_doc* doc = yyjson_read(body.c_str(), body.size(), 0);
+    yyjson_val* root = doc ? yyjson_doc_get_root(doc) : nullptr;
+    if (yyjson_is_arr(root)) root = yyjson_arr_get_first(root);
+    yyjson_val* err = yyjson_obj_get(root, "error");
+    const std::string message = to_lower(json_str_or(err, "message"));
+    const std::string type = json_str_or(err, "type");
+    std::string code = json_str_or(err, "code");
+    if (code.empty()) code = json_str_or(err, "status");  // Gemini, whose code is a number
+    if (doc) yyjson_doc_free(doc);
+
+    const std::string how = " (--model, /model, or \"model\" in config.json)";
+    if (http_status == 400 && req.provider == ProviderKind::Anthropic && model_family(req.model) == ModelFamily::Claude &&
+        message.find("data retention") != std::string::npos) {
+        return req.model + " needs an organization with 30-day data retention; turn that on in the Claude "
+               "Console, or use claude-sonnet-5-6, which doesn't need it" + how + ".";
+    }
+
+    // A wrong base URL also gives a 404, so it has to be about the model.
+    const bool unknown_model =
+        code == "model_not_found" || code == "model_not_supported" ||
+        (http_status == 404 && (type == "not_found_error" || code == "NOT_FOUND" || code == "not_found") &&
+         (message.find("model") != std::string::npos ||
+          (req.provider == ProviderKind::Anthropic && is_official_address(req.provider, req.base_url))));
+    if (unknown_model) {
+        const std::string provider = req.provider_name.empty() ? provider_kind_name(req.provider) : req.provider_name;
+        if (const RetiredModel* retired = retired_model(req.model, today)) {
+            return req.model + " was shut down on " + std::string(retired->date) + "; use " +
+                   std::string(retired->replacement) + " instead" + how + ".";
+        }
+        return "The provider \"" + provider + "\" has no model \"" + req.model + "\" for this key; choose one that `proteus models " +
+               provider + "` lists" + how + ".";
+    }
+
+    if (http_status == 400 && req.provider == ProviderKind::OpenAIChat && !req.tools.empty() &&
+        is_official_address(req.provider, req.base_url) && prov_model_facts(req).chat_tools != ChatTools::Yes &&
+        message.find("responses") != std::string::npos) {
+        return req.model + " can use tools only through OpenAI's Responses API; remove --api-mode chat, or "
+               "\"api_mode\": \"chat\" from config.json.";
+    }
+    return "";
+}
+
+// YYYY-MM-DD
+static std::string prov_utc_today() {
+    const time_t now = static_cast<time_t>(unix_now_sec());
+    struct tm t {};
+    gmtime_r(&now, &t);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+    return buf;
+}
+
 Status stream_completion(const HttpClient& http,
                          const CompletionRequest& req,
                          const StreamEventCallback& cb) {
@@ -2032,8 +2087,11 @@ Status stream_completion(const HttpClient& http,
                 if (!sleep_cancelable(delay_ms)) return Status::Ok();
                 continue;
             }
-            std::string msg = "HTTP " + std::to_string(status_code) + " " + status_text;
-            if (!err_body.empty()) msg += ": " + trim(err_body);
+            std::string msg = explain_model_error(effective, status_code, err_body, prov_utc_today());
+            if (msg.empty()) {
+                msg = "HTTP " + std::to_string(status_code) + " " + status_text;
+                if (!err_body.empty()) msg += ": " + trim(err_body);
+            }
             return Status::Err(std::move(msg), status_code);
         }
     }

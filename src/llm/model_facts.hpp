@@ -102,4 +102,14 @@ void remember_reported_model(std::string_view provider, std::string_view model, 
 std::optional<ReportedModel> reported_model(std::string_view provider, std::string_view model);
 void forget_reported_models();
 
+// A model that its provider has shut down, with the replacement that the provider recommends.
+struct RetiredModel {
+    std::string_view id;
+    std::string_view date;  // YYYY-MM-DD
+    std::string_view replacement;
+};
+
+// Null if the model isn't on the list, or if its date is later than `today` (YYYY-MM-DD).
+const RetiredModel* retired_model(std::string_view model, std::string_view today);
+
 }  // namespace proteus
