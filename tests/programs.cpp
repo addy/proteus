@@ -460,7 +460,12 @@ TEST(shells_get_exactly_the_text) {
     };
     for (const char* shell : {"bash", "sh", "gash", "C:\\msys64\\usr\\bin\\zsh.exe", "C:\\Windows\\System32\\bash.exe"}) {
         auto r = call(shell, text);
-        CHECK_CASE(r.ok() && r.value->argv.size() == 2 && read_file_str(r.value->script_path) == text, shell);
+        // At the end of a file, bash needs two backslashes for one.
+        const bool bash = !has(shell, "gash") && !has(shell, "zsh");
+        CHECK_CASE(r.ok() && r.value->argv.size() == 2 &&
+                       read_file_str(r.value->script_path) == text + (bash ? "\\" : ""), shell);
+        r = call(shell, text + "\\");
+        CHECK_CASE(r.ok() && read_file_str(r.value->script_path) == text + "\\", shell);
         const bool wsl = has(shell, "System32") && proteus::process_is_windows_host();
         CHECK_CASE(r.ok() && r.value->argv[1].starts_with("/mnt/") == wsl, shell);
     }
@@ -528,6 +533,12 @@ TEST(installed_shells_keep_texts_and_exit_codes) {
             CHECK_CASE(out.starts_with("exit_code: " + std::to_string(code)), name + ", " + command + ": " + out);
         }
         if (name == "cmd") EXPECT_TRUE(has(run("echo \"C:\\tmp\\\" b"), "\n\"C:\\tmp\\\" b"));
+        if (name == "bash" || name == "sh" || name == "gash") {  // a command that ends with a backslash
+            for (const std::string end : {"\\", "\\\\", "\\\\\\"}) {
+                const std::string out = run("printf '[%s]' x" + end);
+                CHECK_CASE(has(out, "[x" + end.substr(end.size() / 2) + "]"), name + " with x" + end + ": " + out);
+            }
+        }
         if (name == "powershell") {
             // Text on stderr doesn't make a program fail, a failed cmdlet does.
             const std::string noisy = run(end_with + "0 'some progress' 2>&1");
