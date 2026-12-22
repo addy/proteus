@@ -14,6 +14,7 @@
 
 #include <cstdlib>
 #include <fcntl.h>
+#include <functional>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -310,7 +311,7 @@ Ran run(const Home& home, const std::string& args) {
     return ran;
 }
 
-// The program in a terminal of its own.
+// The program in a terminal of its own, 110 columns wide and 40 lines high
 class Terminal {
 public:
     Terminal(const Home& home, const std::string& args) {
@@ -319,8 +320,8 @@ public:
         const std::string name = ptsname(master_);
         slave_ = open(name.c_str(), O_RDWR | O_NOCTTY);
         struct winsize size {};
-        size.ws_col = 110;
-        size.ws_row = 40;
+        size.ws_col = kColumns;
+        size.ws_row = kLines;
         (void)ioctl(master_, TIOCSWINSZ, &size);
         (void)fcntl(master_, F_SETFL, fcntl(master_, F_GETFL, 0) | O_NONBLOCK);
         posix_spawn_file_actions_t files;
@@ -344,24 +345,86 @@ public:
         if (master_ >= 0) close(master_);
     }
     void type(const std::string& keys) { (void)!write(master_, keys.data(), keys.size()); }
-    // Waits until the program has drawn the text. It draws only what changes, so this is for new text.
-    bool wait(const std::string& text) {
+    std::string screen() const {
+        std::string text;
+        for (const auto& line : cells_) {
+            for (const auto& cell : line) text += cell;
+            while (text.ends_with(" ")) text.pop_back();
+            text += "\n";
+        }
+        return text;
+    }
+    // Waits until this is true for what the screen shows.
+    bool wait_for(const std::function<bool(const std::string&)>& shown, const std::string& what) {
         for (int waited = 0; waited < 20000; waited += 20) {
             struct pollfd ready {master_, POLLIN, 0};
             (void)poll(&ready, 1, 20);
             char buf[8192];
-            for (ssize_t n = 0; (n = read(master_, buf, sizeof(buf))) > 0;) drawn_.append(buf, static_cast<size_t>(n));
-            if (has(drawn_, text)) return true;
+            for (ssize_t n = 0; (n = read(master_, buf, sizeof(buf))) > 0;) draw(std::string(buf, static_cast<size_t>(n)));
+            if (shown(screen())) return true;
         }
-        std::fprintf(stderr, "    never drawn: %s\n%s\n", text.c_str(), drawn_.substr(drawn_.size() - std::min<size_t>(drawn_.size(), 3000)).c_str());
+        std::fprintf(stderr, "    %s never came:\n%s\n", what.c_str(), screen().c_str());
         return false;
     }
-    void forget() { drawn_.clear(); }
+    bool wait(const std::string& text) {
+        return wait_for([&](const std::string& now) { return has(now, text); }, text);
+    }
 
 private:
+    static constexpr size_t kColumns = 110, kLines = 40;
+
+    // Understands as much as Proteus uses: moving the cursor, clearing the screen, and lines that scroll.
+    void draw(const std::string& bytes) {
+        pending_ += bytes;
+        size_t i = 0;
+        while (i < pending_.size()) {
+            const auto first = static_cast<unsigned char>(pending_[i]);
+            size_t end = i + (first < 0xc0 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4);
+            if (end > pending_.size()) break;  // the rest is still to come
+            if (first == 0x1b) {
+                if (end == pending_.size()) break;
+                const char kind = pending_[end++];
+                if (kind == '[') {
+                    end = pending_.find_first_not_of("0123456789;:<=>?!$ ", end);
+                    if (end == std::string::npos) break;
+                    if (pending_[end] == 'H') {
+                        int line = 1, column = 1;
+                        (void)std::sscanf(pending_.c_str() + i + 2, "%d;%d", &line, &column);
+                        y_ = std::min<size_t>(static_cast<size_t>(line), kLines) - 1;
+                        x_ = std::min<size_t>(static_cast<size_t>(column), kColumns) - 1;
+                    } else if (pending_[end] == 'J') {
+                        cells_ = blank();
+                    }
+                    ++end;
+                } else if (kind == ']' || kind == '_' || kind == 'P') {
+                    const size_t bell = pending_.find('\a', end), stop = pending_.find("\x1b\\", end);
+                    if (bell == std::string::npos && stop == std::string::npos) break;
+                    end = bell < stop ? bell + 1 : stop + 2;
+                }
+            } else if (first == '\r') {
+                x_ = 0;
+            } else if (first == '\n') {
+                if (++y_ == kLines) {
+                    cells_.erase(cells_.begin());
+                    cells_.push_back(blank()[0]);
+                    --y_;
+                }
+            } else if (first >= ' ' && x_ < kColumns) {
+                cells_[y_][x_++] = pending_.substr(i, end - i);
+            }
+            i = end;
+        }
+        pending_.erase(0, i);
+    }
+    static std::vector<std::vector<std::string>> blank() {
+        return std::vector<std::vector<std::string>>(kLines, std::vector<std::string>(kColumns, " "));
+    }
+
     int master_ = -1, slave_ = -1;
     pid_t pid_ = -1;
-    std::string drawn_;
+    std::string pending_;
+    std::vector<std::vector<std::string>> cells_ = blank();
+    size_t x_ = 0, y_ = 0;
 };
 
 TEST(continue_and_resume_on_the_command_line) {
@@ -432,6 +495,161 @@ TEST(a_conversation_that_can_only_be_read_in_part_is_not_opened) {
     EXPECT_TRUE(store.open(db).ok());
     EXPECT_TRUE(store.get_session("ses_long").ok());
     EXPECT_TRUE(!store.load_messages("ses_long").ok());
+}
+
+// config.json in the layers of the overlay, and a database for the last choice
+struct Layers {
+    std::string base = make_temp_dir("proteus_choice");
+    proteus::Store store;
+
+    Layers() { EXPECT_TRUE(store.open(base + "/state.db").ok()); }
+    void set(const std::string& layer, const std::string& json) {
+        proteus::ensure_dir_recursive(base + "/" + layer);
+        write_file_str(base + "/" + layer + "/config.json", json);
+    }
+    proteus::OverlayFS overlay(const std::string& project) const {
+        return proteus::OverlayFS(base + "/zip", base + "/user", base + "/" + project);
+    }
+    void pick(const proteus::ModelChoice& choice, const std::string& project = "project") {
+        EXPECT_TRUE(proteus::remember_choice(store, overlay(project), choice));
+    }
+    // What a new session gets
+    std::string start(const proteus::ModelFlags& flags = {}, const std::string& project = "project") {
+        const auto files = overlay(project);
+        proteus::AppConfig cfg = *files.load_config().value;
+        proteus::use_last_choice(store, files, cfg, flags);
+        const auto provider = proteus::find_provider(cfg, flags.provider.empty() ? cfg.default_provider : flags.provider);
+        if (!provider.ok()) return provider.error->message;
+        const auto settings = proteus::provider_settings(cfg, *provider.value, flags.settings);
+        return *provider.value + "/" + settings.model + (settings.effort.empty() ? "" : " " + settings.effort);
+    }
+};
+
+std::string with(std::string text, const std::string& old, const std::string& now) {
+    CHECK_CASE(has(text, old), "nothing to replace: " + old);
+    return text.replace(text.find(old), old.size(), now);
+}
+
+TEST(new_sessions_start_with_the_last_choice) {
+    const std::string config = R"({"default_provider":"first","default_effort":"medium","providers":{)"
+                               R"("first":{"base_url":"http://127.0.0.1:1","model":"first-model"},)"
+                               R"("second":{"base_url":"http://127.0.0.1:2","model":"second-model"}}})";
+    Layers at;
+    at.set("user", config);
+    EXPECT_EQ(at.start(), std::string("first/first-model medium"));
+
+    // Only what was picked is remembered. The rest still comes from config.json.
+    at.pick({.provider = "second"});
+    EXPECT_EQ(at.start(), std::string("second/second-model medium"));
+    at.pick({.provider = "second", .model = "large"});
+    at.pick({.effort = "high"});
+    EXPECT_EQ(at.start(), std::string("second/large high"));
+    at.pick({.provider = "first"});
+    EXPECT_EQ(at.start(), std::string("first/first-model high"));
+    at.pick({.effort = "default"});
+    EXPECT_EQ(at.start(), std::string("first/first-model default"));
+    at.pick({.provider = "openai-responses", .model = "gpt-x"});  // a name without an entry of its own
+    EXPECT_EQ(at.start(), std::string("openai-responses/gpt-x default"));
+
+    // Flags win. If they name a provider, a model or a server, the last choice of those doesn't count.
+    const proteus::ModelChoice choice{"second", "large", "high"};
+    at.pick(choice);
+    const auto flags = [](const std::function<void(proteus::ModelFlags&)>& set) {
+        proteus::ModelFlags f;
+        set(f);
+        return f;
+    };
+    EXPECT_EQ(at.start(flags([](auto& f) { f.provider = "first"; })), std::string("first/first-model high"));
+    EXPECT_EQ(at.start(flags([](auto& f) { f.settings.model = "small"; })), std::string("first/small high"));
+    EXPECT_EQ(at.start(flags([](auto& f) { f.settings.base_url = "http://127.0.0.1:3"; })), std::string("first/first-model high"));
+    EXPECT_EQ(at.start(flags([](auto& f) { f.settings.api_key = "key"; })), std::string("first/first-model high"));
+    EXPECT_EQ(at.start(flags([](auto& f) { f.settings.api_mode = "chat"; })), std::string("first/first-model high"));
+    EXPECT_EQ(at.start(flags([](auto& f) { f.settings.effort = "low"; })), std::string("second/large low"));
+
+    // Another default in config.json wins, and the choice doesn't come back with the old default.
+    const std::vector<std::pair<std::string, std::string>> changes = {
+        {with(config, R"("default_provider":"first")", R"("default_provider":"second")"), "second/second-model medium"},
+        {with(config, R"("default_effort":"medium")", R"("default_effort":"max")"), "first/first-model max"},
+        {with(config, "first-model", "new-model"), "first/new-model medium"},
+        {with(config, R"("model":"first-model")", R"("model":"first-model","effort":"low")"), "first/first-model low"},
+        {with(config, "second-model", "new-model"), "first/first-model medium"},
+        {with(config, R"("second":)", R"("third":)"), "first/first-model medium"},
+        {"{}", "openai/" + at.overlay("project").load_config().value->providers["openai"].model},
+    };
+    for (const auto& [changed, expected] : changes) {
+        at.set("user", config);
+        at.pick(choice);
+        EXPECT_EQ(at.start(), std::string("second/large high"));
+        at.set("user", changed);
+        CHECK_CASE(at.start() == expected, changed + ": " + at.start());
+        at.set("user", config);
+        CHECK_CASE(at.start() == "first/first-model medium", "changed back from " + changed + ": " + at.start());
+    }
+    // Other changes don't matter.
+    at.pick(choice);
+    at.set("user", with(config, R"({"default_provider")", R"({"max_turns":5,"default_provider")"));
+    EXPECT_EQ(at.start(), std::string("second/large high"));
+    at.set("project", R"({"max_turns":7})");
+    EXPECT_EQ(at.start(), std::string("second/large high"));
+
+    // A project with its own model has its own choice, and so has a packed program.
+    at.set("own", R"({"providers":{"first":{"model":"project-model"}}})");
+    EXPECT_EQ(at.start({}, "own"), std::string("first/project-model medium"));
+    at.pick({.effort = "off"}, "own");
+    EXPECT_EQ(at.start({}, "own"), std::string("first/project-model off"));
+    EXPECT_EQ(at.start(), std::string("second/large high"));
+    at.set("zip", R"({"default_provider":"second","default_effort":"minimal"})");
+    EXPECT_EQ(at.start(), std::string("first/first-model medium"));
+    at.pick({.provider = "second"});
+    EXPECT_EQ(at.start(), std::string("second/second-model medium"));
+    at.set("zip", "{}");
+    EXPECT_EQ(at.start(), std::string("second/large high"));
+}
+
+TEST(only_people_get_the_last_choice) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    const Home home(server.url());
+    {
+        Terminal term(home, "");
+        EXPECT_TRUE(term.wait("mock/mock-model"));
+        term.type("/model picked-model\r");
+        EXPECT_TRUE(term.wait("Switched model to mock/picked-model, also for new sessions"));
+        term.type("/effort high\r");
+        EXPECT_TRUE(term.wait("set to high, also for new sessions"));
+    }
+    {
+        Terminal term(home, "");
+        EXPECT_TRUE(term.wait("mock/picked-model"));
+        term.type("Hello?\r");
+        EXPECT_TRUE(term.wait("Fine."));
+        CHECK_CASE(has(server.body(0), "\"picked-model\"") && has(server.body(0), "\"high\""), server.body(0).substr(0, 300));
+    }
+    // A script gets what config.json says.
+    Ran ran = run(home, "--print 'Hello?'");
+    CHECK_CASE(ran.code == 0 && has(server.body(1), "\"mock-model\"") && !has(server.body(1), "\"high\""), server.body(1).substr(0, 300));
+    ran = run(home, "--chat");
+    CHECK_CASE(has(ran.err, "(mock / mock-model)"), ran.err);
+    ran = run(home, "--info");
+    CHECK_CASE(has(ran.out, "mock/picked-model, effort: high"), ran.out);
+
+    // Models of another server stay there.
+    {
+        Terminal term(home, "--base-url '" + server.url() + "/'");
+        EXPECT_TRUE(term.wait("mock/mock-model"));
+        term.type("/model foreign-model\r");
+        EXPECT_TRUE(term.wait("Switched model to mock/foreign-model"));
+        term.type("/provider other\r");
+        EXPECT_TRUE(term.wait("Switched provider to other/other-model"));
+    }
+    Terminal term(home, "--chat");
+    EXPECT_TRUE(term.wait("(mock / picked-model)"));
+    term.type("/model chat-model\r");
+    EXPECT_TRUE(term.wait("Model: mock/chat-model, also for new sessions"));
+    term.type("/effort low\r");
+    EXPECT_TRUE(term.wait("Effort: low, also for new sessions"));
+    ran = run(home, "--info");
+    CHECK_CASE(has(ran.out, "mock/chat-model, effort: low"), ran.out);
 }
 
 // The tables as Proteus 0.7.1 creates them, without those that have nothing to do with sessions.

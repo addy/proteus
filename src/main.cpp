@@ -599,6 +599,13 @@ int cmd_info(const proteus::OverlayFS& overlay,
         } else {
             std::fprintf(stdout, "  Providers (default: %s):\n", cfg.value->default_provider.c_str());
         }
+        if (const auto last = store ? proteus::last_choice(*store, overlay) : proteus::ModelChoice{};
+            !last.provider.empty() || !last.effort.empty()) {
+            const std::string model = last.provider + (last.model.empty() ? "" : "/" + last.model);
+            const std::string effort = last.effort.empty() ? "" : "effort: " + last.effort;
+            std::fprintf(stdout, "    Picked last, for new sessions in the TUI: %s%s%s\n", model.c_str(),
+                         !model.empty() && !effort.empty() ? ", " : "", effort.c_str());
+        }
         for (const auto& [name, p] : cfg.value->providers) {
             std::string canon = proteus::canonical_provider_name(name);
             if (canon == "bedrock-mantle" || p.auth_mode == "aws_sigv4") {
@@ -2195,6 +2202,11 @@ int main(int argc, char** argv) {
     // Resolve LLM provider configuration
     auto cfg_res = overlay.load_config();
     proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
+    const proteus::ModelFlags model_flags{provider_arg, provider_flags};
+    // Not in scripts: what somebody picks in the TUI must not change their model.
+    const bool has_user = tui_mode || (chat_mode && isatty(STDIN_FILENO));
+    if (has_user) proteus::use_last_choice(store, overlay, cfg, model_flags);
+    const bool remembers = has_user && provider_flags.base_url.empty();  // another server may have other models
     const auto provider = proteus::find_provider(cfg, provider_arg.empty() ? cfg.default_provider : provider_arg);
     if (!provider.ok()) {
         std::fprintf(stderr, "Error: %s\n", provider.error->message.c_str());
@@ -2291,7 +2303,6 @@ int main(int argc, char** argv) {
     request.create = !explicit_session_id.empty();
     request.newest = continue_newest;
     request.scripted = !tui_mode && !chat_mode;
-    const proteus::ModelFlags model_flags{provider_arg, provider_flags};
     const auto opened = proteus::open_session(agent, store, cfg, request, model_flags);
     if (!opened.ok()) {
         std::fprintf(stderr, "Error: %s\n", opened.error->message.c_str());
@@ -2338,6 +2349,7 @@ int main(int argc, char** argv) {
         tctx.http = &http;
         tctx.overlay = &overlay;
         tctx.store = &store;
+        tctx.remembers_choices = remembers;
         tctx.permissions = &perms;
         tctx.shell_tasks = &shell_tasks;
         tctx.bg_tracker = &bg_tracker;
@@ -2685,8 +2697,9 @@ int main(int argc, char** argv) {
             if (!m.empty()) {
                 agent.set_model(m);
                 agent.save_settings();
-                std::fprintf(stderr, "Model: %s/%s\n",
-                             agent.config().provider_label().c_str(), agent.config().model.c_str());
+                const bool kept = remembers && proteus::remember_choice(store, overlay, {.provider = agent.config().provider_label(), .model = m});
+                std::fprintf(stderr, "Model: %s/%s%s\n", agent.config().provider_label().c_str(), agent.config().model.c_str(),
+                             kept ? ", also for new sessions" : "");
             }
             continue;
         }
@@ -2698,9 +2711,9 @@ int main(int argc, char** argv) {
             }
             agent.set_reasoning_effort(level);
             agent.save_settings();
-            std::fprintf(stderr, "Effort: %s\n",
-                         agent.config().reasoning_effort.empty() ? "default"
-                                                                 : agent.config().reasoning_effort.c_str());
+            const std::string effort = agent.config().reasoning_effort.empty() ? "default" : agent.config().reasoning_effort;
+            const bool kept = remembers && proteus::remember_choice(store, overlay, {.effort = effort});
+            std::fprintf(stderr, "Effort: %s%s\n", effort.c_str(), kept ? ", also for new sessions" : "");
             continue;
         }
         if (input.starts_with("/mode ")) {

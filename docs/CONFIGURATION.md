@@ -65,6 +65,21 @@ Proteus has a table of the current Claude, GPT and Gemini models, with their lim
 
 If a provider doesn't offer a model any more, the error message names the replacement that the provider recommends. `proteus models <provider>` lists the models that your key can use.
 
+### Which Model a Session Gets
+
+A session takes its provider, model and effort from the first of these that names one:
+
+1. `--provider`, `--model` and `--effort`.
+2. The session itself, if you [resume](CLI_AND_TUI.md#saved-sessions) it.
+3. What you picked last with `/provider`, `/model` or `/effort`, in the TUI or in `--chat` at a terminal. `--print`, `watch` and a `--chat` that reads from a pipe leave this out, so a script never changes its model because of something you did in the TUI.
+4. `config.json`.
+
+Your last choice ends when you change the default provider, model or effort in `config.json`, or what it says about the provider that you picked. `proteus --info` shows the choice.
+
+- **With `--provider`, `--model`, `--base-url`, `--api-key` or `--api-mode`,** only the effort of your last choice counts.
+- **With `--base-url`,** nothing that you pick is remembered, because another server may have other models.
+- **A project** whose `config.json` has a `default_provider`, a `default_effort` or `providers` has a last choice of its own. So has a [packed program](#custom-binaries-with-proteus-pack) with other defaults.
+
 ## Proxies & Certificates
 
 Proteus uses the HTTP proxy that the environment names, for providers, MCP servers and `web_fetch`:
@@ -137,7 +152,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 
 | Key | Default | Description |
 |---|---|---|
-| `default_provider` | `"openai"` | Provider used when `--provider` is omitted |
+| `default_provider` | `"openai"` | Provider of new sessions, unless `--provider` or your [last choice](#which-model-a-session-gets) names another one |
 | `default_effort` | `""` (the model's own) | Default reasoning effort (`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`) |
 | `max_turns` | `0` (unlimited) | How many turns a prompt may take (`0` = unlimited). If the model isn't done by then, it gets one more request for a report, without tools |
 | `context_window` | what suits the [model](#models) | How many tokens a conversation can have |

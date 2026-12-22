@@ -729,9 +729,9 @@ static void complete_providers(AppConfig& cfg) {
     }
 }
 
-Result<AppConfig> OverlayFS::load_config() const {
+// The same as assets/config.json, for when that is absent. A test compares them.
+static AppConfig built_in_config() {
     AppConfig cfg;
-    // The same as assets/config.json, for when that is absent. A test compares them.
     cfg.default_provider = "openai";
     {
         ProviderConfig p;
@@ -772,7 +772,11 @@ Result<AppConfig> OverlayFS::load_config() const {
         p.auth_mode = "copilot";
         cfg.providers["copilot"] = std::move(p);
     }
+    return cfg;
+}
 
+Result<AppConfig> OverlayFS::load_config() const {
+    AppConfig cfg = built_in_config();
     AppConfig own;  // without the project's changes
     bool has_project = false;
     for (Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
@@ -790,6 +794,27 @@ Result<AppConfig> OverlayFS::load_config() const {
         keep_github_tokens_home(cfg, own, join_path(user_root_, "config.json"));
     }
     return Result<AppConfig>::Ok(std::move(cfg));
+}
+
+AppConfig OverlayFS::written_config(const std::vector<Layer>& layers) const {
+    AppConfig cfg;
+    cfg.default_provider.clear();
+    for (const Layer layer : layers) {
+        if (auto raw = read_layer_file(layer, "config.json"); raw.ok()) merge_config_json(*raw.value, cfg, false);
+    }
+    return cfg;
+}
+
+std::string OverlayFS::packed_defaults() const {
+    const auto text = [](const AppConfig& cfg) {
+        const ProviderConfig entry = provider_entry(cfg, cfg.default_provider);
+        return cfg.default_provider + "/" + entry.model + "/" + (entry.effort.empty() ? cfg.default_effort : entry.effort);
+    };
+    const AppConfig usual = built_in_config();
+    AppConfig packed = usual;
+    if (auto raw = read_layer_file(Layer::Zip, "config.json"); raw.ok()) merge_config_json(*raw.value, packed, false);
+    const std::string name = has_apparatus() ? apparatus_->name + "/" : "";
+    return name.empty() && text(packed) == text(usual) ? "" : name + text(packed);
 }
 
 namespace {
