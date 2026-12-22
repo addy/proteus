@@ -87,6 +87,7 @@ struct TranscriptItem {
     mutable uint32_t cached_spinner_frame = 0;
     mutable int cached_card_rel_line = -1;
     mutable std::vector<StyledLine> cached_lines;
+    mutable std::vector<int> cached_cut_lines;  // those that say how many more there are
 };
 
 struct ElicitationField {
@@ -181,6 +182,8 @@ public:
 
     bool has_dry_run_dock() const { return dry_run_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
+    bool has_dock() const { return perm_dock_active_ || dry_run_dock_active_ || has_picker_dock(); }
+    bool has_row_view() const { return row_view_.is_open(); }
     size_t queued_count() const { return waiting_.size(); }
     const std::string& composer_text() const { return composer_.text(); }
     const std::vector<TranscriptItem>& items() const { return items_; }
@@ -268,6 +271,15 @@ private:
         size_t item_index = 0;
         bool is_group = false;
         size_t group_end = 0;
+        int lines = 1;          // that the row has here
+        bool cut_note = false;  // the line that says how many lines are missing
+    };
+
+    // A row that can be selected and opened. An open group has the same first item as the row below it.
+    struct RowId {
+        static constexpr size_t kNone = static_cast<size_t>(-1);
+        size_t item = kNone;
+        bool group = false;
     };
 
     struct BgTrayHitbox {
@@ -374,6 +386,16 @@ private:
                                 std::vector<CardHitbox>& card_hits_out,
                                 std::vector<TranscriptRow>& rows_out) const;
 
+    // Selecting a row of the transcript, and showing all of it
+    std::vector<CardHitbox> openable_rows() const;
+    static int find_row(const std::vector<CardHitbox>& rows, RowId id);  // or -1
+    int row_in_view(const std::vector<CardHitbox>& rows) const;          // the lowest one, or -1
+    void select_row(int step);
+    void open_row();
+    void open_row(const CardHitbox& row);
+    void handle_row_view(const InputEvent& ev);
+    void draw_row_view(CellBuffer& buf, Rect r);
+
     static std::vector<ElicitationField> parse_elicitation_schema(const std::string& schema_json);
     static std::string serialize_elicitation_fields(const std::vector<ElicitationField>& fields);
 
@@ -390,6 +412,9 @@ private:
     TranscriptScroll scroll_;
     int last_transcript_h_ = 10;
     int new_output_y_ = -1;  // the screen row that says there is new output, or -1
+    RowView row_view_;
+    RowId viewed_row_;
+    RowId selected_row_;  // always in view; what is typed goes to the input box again and ends the selection
     uint32_t spinner_tick_ = 0;
     int64_t last_spinner_ms_ = 0;
     int64_t last_render_ms_ = 0;

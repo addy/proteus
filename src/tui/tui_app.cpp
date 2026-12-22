@@ -222,15 +222,6 @@ std::string summarize_tool_args(const std::string& tool_name, const std::string&
     return out;
 }
 
-std::string extract_code_exec_script(const std::string& args_json) {
-    yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
-    if (!d) return "";
-    yyjson_val* v = yyjson_obj_get(yyjson_doc_get_root(d), "code");
-    std::string code = yyjson_is_str(v) ? std::string(yyjson_get_str(v)) : "";
-    yyjson_doc_free(d);
-    return code;
-}
-
 void scan_files_bounded(const std::string& base,
                         const std::string& rel,
                         int depth,
@@ -403,6 +394,8 @@ static TranscriptItem tui_command_row() {
 
 void TuiApp::sync_from_session() {
     items_.clear();
+    row_view_.close();
+    selected_row_ = {};
     expanded_group_starts_.clear();
     steps_.clear();
     steps_started_ms_ = 0;
@@ -3449,6 +3442,29 @@ bool TuiApp::handle_event(const InputEvent& ev) {
     }
 
     if (ev.kind != InputEvent::Kind::Mouse) brief_hint_.clear();
+
+    // Someone who writes or moves in the draft, a filter, a form, a reason or the view of a row must not answer a
+    // question that opens meanwhile, so every key counts.
+    const bool waits_for_pause = waiting_for_typing_pause();  // without this key
+    const bool still_in_view = row_view_.is_open() && waits_for_pause;
+    if ((!perm_dock_active_ || perm_deny_typing_ || modal_kind_ != ModalKind::None || still_in_view) && ev.kind != InputEvent::Kind::Mouse) {
+        last_typed_ms_ = now_ms();
+        // For a question that is already open, unless this is its reason. A new one looks at the time.
+        perm_opened_.while_typing = !perm_deny_typing_;
+        if (still_in_view) form_opened_.while_typing = true;
+    }
+
+    // While a question is open below the view of a row, only scrolling belongs to the view, and until the user pauses,
+    // all else as well. A form covers the view, so it gets everything after the pause.
+    if (row_view_.is_open() && (modal_kind_ == ModalKind::None || still_in_view) && !(perm_dock_active_ && perm_full_view_)) {
+        const bool scrolls = ev.kind == InputEvent::Kind::Mouse || ev.key == KeyCode::PageUp || ev.key == KeyCode::PageDown;
+        const bool repaints = ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "l";
+        if (!repaints && (scrolls || still_in_view || !has_dock())) {
+            handle_row_view(ev);
+            return true;
+        }
+    }
+
     if (ev.kind == InputEvent::Kind::Key && ev.key == KeyCode::Char &&
         (ev.mods & kModCtrl) && ev.text == "c") {
         return handle_ctrl_c();
@@ -3463,16 +3479,8 @@ bool TuiApp::handle_event(const InputEvent& ev) {
     }
 
     if (modal_kind_ == ModalKind::Elicitation && (ev.kind == InputEvent::Kind::Key || ev.kind == InputEvent::Kind::Paste)) {
-        if (waiting_for_typing_pause()) return type_into_draft(ev);
+        if (waits_for_pause) return type_into_draft(ev);
         form_opened_ = {};  // from now on, the form gets everything
-    }
-
-    // Someone who writes or moves in the draft, a filter, a form or a reason must not answer a question
-    // that opens meanwhile, so every key counts.
-    if ((!perm_dock_active_ || perm_deny_typing_ || modal_kind_ != ModalKind::None) && ev.kind != InputEvent::Kind::Mouse) {
-        last_typed_ms_ = now_ms();
-        // For a question that is already open, unless this is its reason. A new one looks at the time.
-        perm_opened_.while_typing = !perm_deny_typing_;
     }
 
     if (modal_kind_ != ModalKind::None) {
@@ -3524,7 +3532,9 @@ bool TuiApp::handle_event(const InputEvent& ev) {
             }
             for (const auto& hb : card_hitboxes_) {
                 if (hb.screen_y == ev.mouse_y && hb.item_index < items_.size()) {
-                    if (hb.is_group) {
+                    if (hb.cut_note) {
+                        open_row(CardHitbox(hb));
+                    } else if (hb.is_group) {
                         bool was_open = (expanded_group_starts_.count(hb.item_index) > 0);
                         if (!was_open) {
                             for (size_t k = hb.item_index; k < hb.group_end && k < items_.size(); ++k) {
@@ -3569,6 +3579,14 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         // While the newest line is in view, End belongs to the input box.
         if (ev.key == KeyCode::End && !scroll_.at_end()) {
             scroll_.to_end();
+            return true;
+        }
+        if (ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "f") {
+            open_row();
+            return true;
+        }
+        if ((ev.key == KeyCode::Up || ev.key == KeyCode::Down) && (ev.mods & kModShift) && !ac_open_) {
+            select_row(ev.key == KeyCode::Up ? -1 : 1);
             return true;
         }
     }
@@ -3636,6 +3654,10 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 ac_open_ = false;
                 return true;
             }
+            if (selected_row_.item != RowId::kNone) {
+                selected_row_ = {};
+                return true;
+            }
             if (busy_.load()) {
                 if (restore_queued_prompts()) return true;
                 if (esc_was_for_waiting()) {
@@ -3666,8 +3688,13 @@ bool TuiApp::handle_event(const InputEvent& ev) {
             }
             return true;
         }
+        if (ev.key == KeyCode::Enter && selected_row_.item != RowId::kNone) {
+            open_row();
+            return true;
+        }
     }
 
+    selected_row_ = {};
     return handle_composer_event(ev);
 }
 
@@ -4050,8 +4077,11 @@ void TuiApp::draw_dry_run_dock(CellBuffer& buf, Rect r) {
     if (diff_avail > 0 && !dry_run_dock_diff_.empty()) {
         std::string safe_diff = sanitize_terminal_preview(dry_run_dock_diff_);
         auto dlines = render_unified_diff(safe_diff, std::max(6, max_w), theme_);
-        int max_scroll = std::max(0, static_cast<int>(dlines.size()) - diff_avail);
-        int start = std::clamp(dry_run_dock_scroll_, 0, max_scroll);
+        const int total = static_cast<int>(dlines.size());
+        const bool cut = total > diff_avail;
+        if (cut) --diff_avail;
+        int max_scroll = std::max(0, total - diff_avail);
+        int start = dry_run_dock_scroll_ = std::clamp(dry_run_dock_scroll_, 0, max_scroll);
         for (int i = 0; i < diff_avail && (start + i) < static_cast<int>(dlines.size()); ++i) {
             int dx = x;
             for (const auto& sp : dlines[static_cast<size_t>(start + i)].spans) {
@@ -4059,6 +4089,11 @@ void TuiApp::draw_dry_run_dock(CellBuffer& buf, Rect r) {
                 dx += buf.put_text(dx, y, (r.x + r.w - 1) - dx, sp.text, sp.style);
             }
             ++y;
+        }
+        if (cut) {
+            const std::string note = "lines " + std::to_string(start + 1) + "–" + std::to_string(start + diff_avail) + " of " +
+                                     std::to_string(total) + "  ·  PgUp/PgDn scroll";
+            buf.put_text(x, y++, max_w, truncate_display(note, max_w), make_style(theme_.warning, theme_.panel_bg));
         }
     }
 
@@ -4976,6 +5011,14 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
         return;
     }
 
+    // Somebody who looks at a single row sees nothing else, until there is a question to answer.
+    if (row_view_.is_open() && !has_dock()) {
+        draw_row_view(buf, Rect{0, 0, cols, rows - 1});
+        draw_status_bar(buf, Rect{0, rows - 1, cols, 1});
+        if (modal_kind_ != ModalKind::None) draw_modal(buf, cols, rows);
+        return;
+    }
+
     int header_h = 0;  // Clean Claude Code / Agy layout: no redundant top bar
     int status_h = 1;
     bool effective_sidebar = show_sidebar_ && cols >= 92;
@@ -5021,7 +5064,8 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     int body_y = header_h;
     int body_h = std::max(1, rows - header_h - steps_h - queue_h - dock_h - bg_tray_h - status_h);
 
-    draw_transcript(buf, Rect{0, body_y, main_w, body_h});
+    if (row_view_.is_open()) draw_row_view(buf, Rect{0, body_y, main_w, body_h});
+    else draw_transcript(buf, Rect{0, body_y, main_w, body_h});
     if (effective_sidebar) {
         draw_sidebar(buf, Rect{main_w, body_y, sidebar_w, body_h});
     }
@@ -5168,6 +5212,7 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
     it.cached_spinner_frame = spin;
     it.cached_card_rel_line = -1;
     it.cached_lines.clear();
+    it.cached_cut_lines.clear();
 
     auto& out = it.cached_lines;
     auto blank_line = [&]() {
@@ -5308,6 +5353,7 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
                             StyledSpan{std::string(sv), make_style(theme_.muted, theme_.bg)});
                         out.push_back(std::move(srow));
                     }
+                    if (truncated && !thinking_now) it.cached_cut_lines.push_back(static_cast<int>(out.size()) - 1);
                 }
             }
         }
@@ -5395,78 +5441,16 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
         out.push_back(std::move(hdr));
 
         if (it.expanded) {
-            int inner_w = std::max(4, content_w - 4);
-            if (it.tool_name == "code_exec") {
-                std::string script = extract_code_exec_script(it.tool_args);
-                if (!script.empty()) {
-                    SyntaxState st{};
-                    size_t p = 0;
-                    int line_cap = 0;
-                    while (p <= script.size() && line_cap < 18) {
-                        size_t nl = script.find('\n', p);
-                        std::string_view ln = (nl == std::string::npos)
-                                                  ? std::string_view(script).substr(p)
-                                                  : std::string_view(script).substr(p, nl - p);
-                        auto hl = SyntaxHighlighter::highlight_line("ts", ln, st, theme_, theme_.code_bg);
-                        StyledLine row;
-                        row.has_line_bg = true;
-                        row.line_bg = theme_.code_bg;
-                        row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.code_bg)});
-                        for (auto& sp : hl.spans) row.spans.push_back(std::move(sp));
-                        out.push_back(std::move(row));
-                        ++line_cap;
-                        if (nl == std::string::npos) break;
-                        p = nl + 1;
-                    }
-                }
-            } else if (!it.tool_args.empty() && it.tool_args != "{}" && it.diff_preview.empty()) {
-                auto alines = render_plain_wrapped(it.tool_args, inner_w,
-                                                   make_style(theme_.muted, theme_.bg), true, theme_.bg);
-                for (size_t k = 0; k < alines.size() && k < 3; ++k) {
+            for (RowPart& part : tool_row_parts(it, std::max(4, content_w - 4), theme_)) {
+                const int note = cut_row_part(part, theme_);
+                if (note >= 0) it.cached_cut_lines.push_back(static_cast<int>(out.size()) + note);
+                for (auto& line : part.lines) {
                     StyledLine row;
                     row.has_line_bg = true;
-                    row.line_bg = theme_.bg;
-                    row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.bg)});
-                    for (auto& sp : alines[k].spans) row.spans.push_back(std::move(sp));
+                    row.line_bg = line.line_bg;
+                    row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, line.line_bg)});
+                    for (auto& sp : line.spans) row.spans.push_back(std::move(sp));
                     out.push_back(std::move(row));
-                }
-            }
-
-            if (!it.diff_preview.empty()) {
-                auto dlines = render_unified_diff(it.diff_preview, inner_w, theme_);
-                size_t cap = std::min<size_t>(dlines.size(), 24);
-                for (size_t k = 0; k < cap; ++k) {
-                    StyledLine row;
-                    row.has_line_bg = true;
-                    row.line_bg = dlines[k].line_bg;
-                    row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, dlines[k].line_bg)});
-                    for (auto& sp : dlines[k].spans) row.spans.push_back(std::move(sp));
-                    out.push_back(std::move(row));
-                }
-            }
-
-            if (!it.tool_output.empty()) {
-                CellStyle ost = make_style(it.is_error ? theme_.error : theme_.fg, theme_.code_bg);
-                std::string_view shown = it.tool_output;
-                while (it.typed && shown.ends_with('\n')) shown.remove_suffix(1);
-                auto olines = render_plain_wrapped(shown, inner_w, ost, true, theme_.code_bg);
-                // Whoever ran a command wants to read all that it printed.
-                size_t cap = it.typed ? olines.size() : std::min<size_t>(olines.size(), 16);
-                for (size_t k = 0; k < cap; ++k) {
-                    StyledLine row;
-                    row.has_line_bg = true;
-                    row.line_bg = theme_.code_bg;
-                    row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.code_bg)});
-                    for (auto& sp : olines[k].spans) row.spans.push_back(std::move(sp));
-                    out.push_back(std::move(row));
-                }
-                if (olines.size() > cap) {
-                    StyledLine more;
-                    more.has_line_bg = true;
-                    more.line_bg = theme_.code_bg;
-                    more.spans.push_back(StyledSpan{"  │ … (+" + std::to_string(olines.size() - cap) + " lines)",
-                                                    make_style(theme_.muted, theme_.code_bg, kAttrItalic)});
-                    out.push_back(std::move(more));
                 }
             }
         }
@@ -5597,9 +5581,13 @@ void TuiApp::build_transcript_lines(int content_w,
         const auto& it = items_[idx];
         ensure_item_lines(it, content_w, next_is_tool);
         rows_out.push_back(TranscriptRow{idx, false, static_cast<int>(out.size())});
+        const int start = static_cast<int>(out.size());
         if (it.cached_card_rel_line >= 0) {
-            card_hits_out.push_back(
-                CardHitbox{static_cast<int>(out.size()) + it.cached_card_rel_line, idx, false, 0});
+            // Without the empty line at the end
+            int count = static_cast<int>(it.cached_lines.size()) - it.cached_card_rel_line;
+            if (count > 1 && it.cached_lines.back().spans.empty()) --count;
+            card_hits_out.push_back(CardHitbox{start + it.cached_card_rel_line, idx, false, 0, count});
+            for (const int line : it.cached_cut_lines) card_hits_out.push_back(CardHitbox{start + line, idx, false, 0, 1, true});
         }
         for (const auto& ln : it.cached_lines) {
             out.push_back(&ln);
@@ -5804,6 +5792,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
     std::vector<CardHitbox> card_hits;
     std::vector<TranscriptRow> rows;
     build_transcript_lines(content_w, lines, card_hits, rows);
+    const int selected = find_row(card_hits, selected_row_);
 
     size_t content = items_.size();
     for (const auto& it : items_) {
@@ -5825,11 +5814,20 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         draw_styled_line(buf, r.x + 1, r.y + pad_top + row, content_w, *lines[static_cast<size_t>(li)], theme_.bg);
         for (const auto& ch : card_hits) {
             if (ch.screen_y == li) {
-                card_hitboxes_.push_back(
-                    CardHitbox{r.y + pad_top + row, ch.item_index, ch.is_group, ch.group_end});
+                card_hitboxes_.push_back(ch);
+                card_hitboxes_.back().screen_y = r.y + pad_top + row;
             }
         }
     }
+    bool selection_in_view = false;
+    for (int row = 0; selected >= 0 && row < text_h; ++row) {
+        const CardHitbox& sel = card_hits[static_cast<size_t>(selected)];
+        const int line = first_line + row;
+        if (line < sel.screen_y || line >= sel.screen_y + sel.lines) continue;
+        selection_in_view = true;
+        buf.set_cell(r.x, r.y + pad_top + row, "▌", 1, make_style(theme_.accent, theme_.bg));
+    }
+    if (!selection_in_view) selected_row_ = {};
 
     // Minimalist scrollbar on right edge when overflowing
     if (total_lines > avail_h && avail_h >= 3) {
@@ -5842,6 +5840,98 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
                          make_style(on_thumb ? theme_.accent : theme_.border, theme_.bg));
         }
     }
+}
+
+std::vector<TuiApp::CardHitbox> TuiApp::openable_rows() const {
+    std::vector<const StyledLine*> lines;
+    std::vector<CardHitbox> hits;
+    std::vector<TranscriptRow> rows;
+    build_transcript_lines(std::max(8, last_transcript_rect_.w - 3), lines, hits, rows);
+    std::erase_if(hits, [](const CardHitbox& hit) { return hit.cut_note; });
+    return hits;
+}
+
+int TuiApp::find_row(const std::vector<CardHitbox>& rows, RowId id) {
+    int found = -1;
+    for (size_t i = 0; id.item != RowId::kNone && i < rows.size(); ++i) {
+        const CardHitbox& row = rows[i];
+        if (row.cut_note) continue;
+        if (row.item_index == id.item && row.is_group == id.group) return static_cast<int>(i);
+        // It has become part of a group, or its group is gone.
+        if (row.item_index <= id.item && id.item < (row.is_group ? row.group_end : row.item_index + 1)) found = static_cast<int>(i);
+    }
+    return found;
+}
+
+// If some of them leave something out, the lowest of those.
+int TuiApp::row_in_view(const std::vector<CardHitbox>& rows) const {
+    int lowest = -1, cut = -1;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const CardHitbox& row = rows[i];
+        if (row.screen_y >= scroll_.top() + scroll_.height()) break;
+        lowest = static_cast<int>(i);
+        const bool in_view = row.screen_y + row.lines > scroll_.top();
+        if (in_view && !row.is_group && !items_[row.item_index].cached_cut_lines.empty()) cut = lowest;
+    }
+    return cut >= 0 ? cut : lowest;
+}
+
+void TuiApp::select_row(int step) {
+    const auto rows = openable_rows();
+    int at = find_row(rows, selected_row_);
+    at = at < 0 ? row_in_view(rows) : std::clamp(at + step, 0, static_cast<int>(rows.size()) - 1);
+    if (at < 0) return;
+    const CardHitbox& row = rows[static_cast<size_t>(at)];
+    selected_row_ = {row.item_index, row.is_group};
+    scroll_.show(row.screen_y, row.lines);
+}
+
+// The selected row, or the one that somebody most likely wants to see more of.
+void TuiApp::open_row() {
+    const auto rows = openable_rows();
+    int at = find_row(rows, selected_row_);
+    if (at < 0) at = row_in_view(rows);
+    if (at >= 0) open_row(rows[static_cast<size_t>(at)]);
+}
+
+void TuiApp::open_row(const CardHitbox& row) {
+    viewed_row_ = {row.item_index, row.is_group};
+    // After a failure, the end is what matters.
+    row_view_.open(row.item_index, row.is_group ? row.group_end : row.item_index + 1, !row.is_group && items_[row.item_index].is_error);
+}
+
+void TuiApp::handle_row_view(const InputEvent& ev) {
+    const RowView::Choice choice = row_view_.handle(ev);
+    if (choice == RowView::Choice::None) return;
+    const auto rows = openable_rows();
+    const int at = find_row(rows, viewed_row_);
+    if (choice != RowView::Choice::Close) {
+        const int next = at + (choice == RowView::Choice::Previous ? -1 : 1);
+        if (at >= 0 && next >= 0 && next < static_cast<int>(rows.size())) open_row(rows[static_cast<size_t>(next)]);
+        return;
+    }
+    row_view_.close();
+    // Without a selection, the transcript is where it was.
+    if (at >= 0 && selected_row_.item != RowId::kNone) {
+        selected_row_ = viewed_row_;
+        scroll_.show(rows[static_cast<size_t>(at)].screen_y, rows[static_cast<size_t>(at)].lines);
+    }
+}
+
+void TuiApp::draw_row_view(CellBuffer& buf, Rect r) {
+    const auto rows = openable_rows();
+    const int at = find_row(rows, viewed_row_);
+    if (at < 0) return;
+    const CardHitbox& row = rows[static_cast<size_t>(at)];
+    const TranscriptItem& it = items_[row.item_index];
+    std::string title = "Thoughts";
+    if (row.is_group) {
+        title = "Explored  " + format_exploration_group_summary(items_, row.item_index, row.group_end);
+    } else if (it.kind == TranscriptItem::Kind::ToolCard) {
+        const std::string arguments = summarize_tool_args(it.tool_name, it.tool_args);
+        title = it.tool_name + (arguments.empty() || arguments == "{}" ? "" : "(" + arguments + ")");
+    }
+    row_view_.draw(buf, r, theme_, items_, title, std::to_string(at + 1) + " of " + std::to_string(rows.size()));
 }
 
 void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
