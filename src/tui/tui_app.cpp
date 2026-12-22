@@ -557,6 +557,7 @@ void TuiApp::send_initial_prompt() {
         return;
     }
     (void)composer_.put_back({as_prompt(std::move(prompt)), composer_.take_images()});
+    if (ac_open_) update_autocomplete();  // what somebody has typed by now has moved
     transient_status_.clear();
     if (term_.active()) term_.set_program_status("idle");
     (void)lacks_key();
