@@ -248,6 +248,7 @@ int prog_fork(pid_t* pid, const ProgramStart& start, const char* program, char* 
             fail();
         }
         if (!start.cwd.empty() && chdir(start.cwd.c_str()) != 0) fail();
+        signal(SIGPIPE, SIG_DFL);
         start.before_exec();
         execve(program, argv, envp);
         fail();
@@ -637,10 +638,14 @@ Result<StartedProgram> start_program(const ProgramStart& start) {
         if (!start.cwd.empty()) posix_spawn_file_actions_addchdir_np(&actions, start.cwd.c_str());
         posix_spawnattr_t attr;
         posix_spawnattr_init(&attr);
-        if (start.own_group) {
-            posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-            posix_spawnattr_setpgroup(&attr, 0);
-        }
+        // Proteus ignores SIGPIPE. A program would inherit that, and complain in `yes | head -1`.
+        sigset_t usual;
+        sigemptyset(&usual);
+        sigaddset(&usual, SIGPIPE);
+        posix_spawnattr_setsigdefault(&attr, &usual);
+        posix_spawnattr_setpgroup(&attr, 0);
+        posix_spawnattr_setflags(&attr, static_cast<short>(POSIX_SPAWN_SETSIGDEF |
+                                                           (start.own_group ? POSIX_SPAWN_SETPGROUP : 0)));
         rc = posix_spawn(&pid, program.value->c_str(), &actions, &attr, argv.data(), env);
         posix_spawnattr_destroy(&attr);
     }

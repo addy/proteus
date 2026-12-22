@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <functional>
 #include <map>
+#include <signal.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -271,12 +273,14 @@ std::vector<std::string> self(const std::vector<std::string>& args) {
 }
 
 // Starts a program and returns what it printed, or why it didn't start.
-std::string output_of(const std::vector<std::string>& argv, const std::string& cwd = "") {
+std::string output_of(const std::vector<std::string>& argv, const std::string& cwd = "",
+                      const std::function<void()>& before_exec = {}) {
     int fds[2]{-1, -1};
     if (!proteus::open_pipe(fds)) return "no pipe";
     proteus::ProgramStart start;
     start.argv = argv;
     start.cwd = cwd;
+    start.before_exec = before_exec;
     start.out = start.err = fds[1];
     auto program = proteus::start_program(start);
     close(fds[1]);
@@ -328,6 +332,18 @@ TEST(started_programs_get_the_environment) {
         EXPECT_EQ(output_of({"/bin/sh", "-c", "printf %s \"$PROTEUS_TEST_NOTE\""}), "C:\\a;note: x");
     }
     unsetenv("PROTEUS_TEST_NOTE");
+}
+
+TEST(started_programs_dont_ignore_sigpipe) {
+    if (skip_on_windows("needs /bin/sh")) return;
+    // Proteus does ignore it, or it would end when it writes to a program that has already ended.
+    proteus::HttpClient http;
+    EXPECT_EQ(output_of({"/bin/sh", "-c", "yes | head -1"}), "y\n");
+    const std::vector<std::string> signalled = {"/bin/sh", "-c", "kill -PIPE $$; echo ignored"};
+    EXPECT_EQ(output_of(signalled), "");
+    EXPECT_EQ(output_of(signalled, "", [] {}), "");  // with something to do before it starts
+    struct sigaction ours {};
+    EXPECT_TRUE(sigaction(SIGPIPE, nullptr, &ours) == 0 && ours.sa_handler == SIG_IGN);
 }
 
 // --- Shells ---
