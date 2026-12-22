@@ -399,6 +399,15 @@ ShellSetting shell_setting(const std::string& arg, const proteus::Result<proteus
     return {cfg.ok() ? cfg.value->shell : std::string(), "config.json"};
 }
 
+// For modes that end by themselves: names what still runs in the background, because it is stopped now.
+void warn_about_unfinished_tasks(const proteus::BackgroundTracker& tracker) {
+    for (const auto& item : tracker.list_snapshots()) {
+        if (item.kind == proteus::BgItemKind::Watcher || proteus::bg_state_is_terminal(item.state)) continue;
+        std::fprintf(stderr, "Warning: Proteus ends and stops what still runs in the background: %s\n",
+                     proteus::sanitize_terminal_preview(item.title).c_str());
+    }
+}
+
 int cmd_info(const proteus::OverlayFS& overlay,
              const proteus::HookEngine& hooks,
              proteus::Store* store,
@@ -2236,7 +2245,10 @@ int main(int argc, char** argv) {
     proteus::BackgroundTracker bg_tracker;
     proteus::ShellTaskManager shell_tasks;
     shell_tasks.set_tracker(&bg_tracker);
-    if (has_print) {
+    if (watch_mode) {
+        shell_tasks.set_note("Once this turn is over, you learn of its end only when the watch triggers again, and "
+                             "after the last turn Proteus stops everything in the background. So wait for what you need.");
+    } else if (has_print) {
         shell_tasks.set_note("Proteus ends with your final answer and stops everything in the background then, "
                              "so wait for what you need.");
     }
@@ -2519,6 +2531,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Error: %s\n", wres.error->message.c_str());
             return 1;
         }
+        warn_about_unfinished_tasks(bg_tracker);
         if (jsonl) {
             yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
             yyjson_mut_val* root = yyjson_mut_obj(doc);
@@ -2567,11 +2580,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         const bool turn_ok = report_turn(res);
-        for (const auto& item : bg_tracker.list_snapshots()) {
-            if (item.kind == proteus::BgItemKind::Watcher || proteus::bg_state_is_terminal(item.state)) continue;
-            std::fprintf(stderr, "Warning: Proteus ends and stops what still runs in the background: %s\n",
-                         proteus::sanitize_terminal_preview(item.title).c_str());
-        }
+        warn_about_unfinished_tasks(bg_tracker);
         if (!res.ok()) return 1;
         if (agent.dry_run()) {
             std::string summary = agent.dry_run_overlay().summary();
