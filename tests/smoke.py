@@ -78,7 +78,8 @@ class Sandbox:
 
     def environment(self, first_path_entry: str = "") -> dict[str, str]:
         if SYSTEM == "windows":
-            keep = ("SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "ProgramData", "ProgramFiles")
+            # The last one says where PowerShell's list of modules is. Without it, a start takes 16 s on GitHub's machines.
+            keep = ("SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "ProgramData", "ProgramFiles", "PSModuleAnalysisCachePath")
             env = {name: os.environ[name] for name in keep if name in os.environ}
             root = os.environ["SystemRoot"]
             folders = [rf"{root}\System32", root, rf"{root}\System32\Wbem",
@@ -278,8 +279,7 @@ def redirected_output(box):
 @check
 def project_folder_needs_trust(box):
     """A project's .proteus folder is used once the user has trusted it, and not before."""
-    # The default limit of 10 seconds is too short on GitHub's Windows machines: PowerShell starts slowly there.
-    hook = {"command": f"echo ran > '{box.path('ran.txt')}'", "timeoutMs": TIMEOUT * 1000}
+    hook = {"command": f"echo ran > '{box.path('ran.txt')}'"}
     box.write(".proteus/hooks.json", json.dumps({"hooks": {"SessionStart": [hook]}}).encode())
     prompt = ("--print", "hi", *start_mock_model())
     code, output = box.run(*prompt)
