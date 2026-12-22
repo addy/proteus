@@ -345,6 +345,13 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
         composer_.set_shell_joins_lines(shell_name_ != "powershell" && shell_name_ != "pwsh" && shell_name_ != "cmd" &&
                                         shell_name_ != "nu");
     }
+    if (ctx_.mcp) {  // until shutdown() in the destructor
+        ctx_.mcp->set_update_handler([this](const std::string&) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::McpUpdated;
+            push_ui_event(std::move(ev));
+        });
+    }
     sync_from_session();
     check_key();
 }

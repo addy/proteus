@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <set>
 #include <signal.h>
 #include <sstream>
 #include <sys/wait.h>
@@ -33,6 +34,7 @@ constexpr int kMcpcStopped = -1004;      // by us
 constexpr int kMcpcNotRead = -1005;      // the server runs, but hasn't read the request in time
 constexpr int kMcpcGivenUp = -1006;      // by the user, after the server got the request
 constexpr int kMcpcTooLong = -1007;      // the answer, so we haven't read it
+constexpr int kMcpcNoMethod = -1008;     // the server doesn't know such a request
 constexpr int kMcpcCancelled = -2;       // by the user, before that
 
 constexpr const char* kMcpcStoppedText = "The server was stopped";
@@ -42,6 +44,9 @@ constexpr int kMcpcLazyConnectMs = 15000;   // for a call that needs a server wh
 constexpr int kMcpcPostMs = 15000;          // for a message over HTTP that has no answer
 constexpr int kMcpcSendMs = 60000;          // for each wait until a server over HTTP takes more of a request
 constexpr int kMcpcLastWordsMs = 300;       // for messages that are under way when we disconnect
+constexpr int kMcpcRenewPauseMs = 1000;     // the least between two looks at the tools of a server that has changed them
+constexpr int kMcpcMostRenewPauseMs = 60000;
+constexpr int kMcpcRenewWaitMs = 2000;      // for the tools that a call has changed
 constexpr size_t kMcpcMostQuestions = 8;    // of one server at the same time
 constexpr size_t kMcpcMostWaiting = 1000;   // answers to a server that doesn't read them
 
@@ -56,6 +61,7 @@ constexpr size_t kMcpcMostFormText = 4000;
 constexpr size_t kMcpcMostFormSchema = 64 * 1024;
 constexpr size_t kMcpcMostFormFields = 50;
 constexpr size_t kMcpcMostTools = 2000;
+constexpr int kMcpcMostToolPages = 100;
 constexpr size_t kMcpcMostToolName = 200;
 constexpr size_t kMcpcMostToolDescription = 16 * 1024;
 constexpr size_t kMcpcMostToolSchema = 256 * 1024;
@@ -860,8 +866,8 @@ Result<std::string> McpClient::stdio_request(const CallPtr& call,
 
 Result<std::string> McpClient::answer_of(Call& call) {
     if (!call.is_error) return Result<std::string>::Ok(std::move(call.payload));
-    if (call.error_code != -1) return Result<std::string>::Err(call.payload, call.error_code);
-    return Result<std::string>::Err("MCP error (" + call.method + "): " + call.payload);
+    const bool is_the_servers = call.error_code == -1 || call.error_code == kMcpcNoMethod;
+    return Result<std::string>::Err(is_the_servers ? "MCP error (" + call.method + "): " + call.payload : call.payload, call.error_code);
 }
 
 Result<std::string> McpClient::give_up(const CallPtr& call, bool by_user) {
@@ -1033,9 +1039,10 @@ std::string McpClient::answer_elicitation(const QuestionPtr& question, const std
 }
 
 // Reads the answer to a request of ours. Needs calls_mu_.
-static void mcpc_read_answer(yyjson_val* message, bool& is_error, std::string& payload) {
+static void mcpc_read_answer(yyjson_val* message, bool& is_error, int& error_code, std::string& payload) {
     yyjson_val* error = yyjson_obj_get(message, "error");
     is_error = error != nullptr;
+    error_code = j_i64(error, "code") == -32601 ? kMcpcNoMethod : -1;  // others could be mistaken for ours
     payload = error ? j_str(error, "message") : val_to_json(yyjson_obj_get(message, "result"));
     if (payload.empty()) payload = val_to_json(error);
     if (is_error) payload = mcpc_cut(std::move(payload), kMcpcMostError);
@@ -1091,14 +1098,19 @@ bool McpClient::handle_incoming_message(const std::string& json_msg, int64_t for
             question->withdrawn.store(true);
             end_question(*question);
         }
+    } else if (method == "notifications/tools/list_changed") {
+        tools_outdated_.store(true);
+        if (tools_changed_cb_) tools_changed_cb_();
     } else if (method.empty() && yyjson_is_int(id_v)) {
         bool is_error = false;
+        int error_code = -1;
         std::string payload;
-        mcpc_read_answer(root, is_error, payload);
+        mcpc_read_answer(root, is_error, error_code, payload);
         std::lock_guard<std::mutex> lk(calls_mu_);
         if (const auto it = calls_.find(yyjson_get_sint(id_v)); it != calls_.end() && !it->second->done) {
             it->second->done = true;
             it->second->is_error = is_error;
+            it->second->error_code = error_code;
             it->second->payload = std::move(payload);
             calls_cv_.notify_all();
         }
@@ -1239,7 +1251,7 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
             yyjson_val* root = yyjson_doc_get_root(doc);
             const bool is_answer = yyjson_obj_get(root, "result") || yyjson_obj_get(root, "error");
             std::lock_guard<std::mutex> lk(calls_mu_);
-            if (is_answer) mcpc_read_answer(root, call->is_error, call->payload);
+            if (is_answer) mcpc_read_answer(root, call->is_error, call->error_code, call->payload);
             yyjson_doc_free(doc);
             if (is_answer) return answer_of(*call);
         }
@@ -1359,6 +1371,7 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     }
 
     if (yyjson_doc* d = yyjson_read(init_res.value->c_str(), init_res.value->size(), 0)) {
+        says_it_has_tools_ = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(d), "capabilities"), "tools") != nullptr;
         yyjson_val* si = yyjson_obj_get(yyjson_doc_get_root(d), "serverInfo");
         const std::string sname = mcp_line(j_str(si, "name"), 100);
         const std::string sver = mcp_line(j_str(si, "version"), 50);
@@ -1443,23 +1456,42 @@ static McpContent mcpc_read_result(const std::string& json, const char* key, con
     return out;
 }
 
-Result<std::vector<McpToolInfo>> McpClient::list_tools() {
-    auto res = rpc_request("tools/list", "{}");
-    if (!res.ok()) return Result<std::vector<McpToolInfo>>::Err(res.error->message, res.error->code);
+// Proteus's own notes name tools, as in "New tools: `mcp__docs__search`". A name that could end the quotation, or that
+// can't be shown as it is, doesn't fit there. Without the strange characters, it would be another one.
+static bool mcpc_is_tool_name(const std::string& name) {
+    return !name.empty() && name == mcp_line(name, kMcpcMostToolName) && name.find_first_of("\"`<>\\") == std::string::npos;
+}
 
+Result<std::vector<McpToolInfo>> McpClient::list_tools(int timeout_ms) {
+    using Tools = Result<std::vector<McpToolInfo>>;
+    tools_outdated_.store(false);
+    const int64_t until = mcpc_now_ms() + timeout_ms;
     std::vector<McpToolInfo> out;
-    yyjson_doc* doc = yyjson_read(res.value->c_str(), res.value->size(), 0);
-    if (!doc) return Result<std::vector<McpToolInfo>>::Err("Invalid JSON from tools/list");
-    yyjson_val* tools = yyjson_obj_get(yyjson_doc_get_root(doc), "tools");
-    if (yyjson_is_arr(tools)) {
+    std::set<std::string> names;
+    std::string params = "{}";
+    for (int page = 0; page < kMcpcMostToolPages && out.size() < kMcpcMostTools; ++page) {
+        const int64_t left_ms = std::max<int64_t>(until - mcpc_now_ms(), 1);
+        const auto res = rpc_request("tools/list", params, static_cast<int>(left_ms));
+        if (!res.ok()) {
+            const int code = res.error->code;
+            const bool is_lost = code == kMcpcServerEnded || code == kMcpcNotReceived || code == kMcpcStopped || code == 401;
+            if (code == kMcpcNoMethod || (!says_it_has_tools_ && !is_lost)) break;
+            if (code == kMcpcNoAnswer) return Tools::Err("It took longer than " + mcpc_time_text(timeout_ms), code);
+            return Tools::Err(res.error->message, code);
+        }
+        yyjson_doc* doc = yyjson_read(res.value->c_str(), res.value->size(), 0);
+        if (!doc) return Tools::Err("Invalid JSON from tools/list");
+        yyjson_val* tools = yyjson_obj_get(yyjson_doc_get_root(doc), "tools");
+        bool is_new = false;
         size_t i = 0, max = 0;
         yyjson_val* item = nullptr;
         yyjson_arr_foreach(tools, i, max, item) {
             McpToolInfo t;
             t.server_name = cfg_.name;
             t.name = j_str(item, "name");
-            // Without its strange characters, a name would be another one.
-            if (t.name.empty() || t.name != mcp_line(t.name, kMcpcMostToolName)) continue;
+            if (!names.insert(t.name).second) continue;
+            is_new = true;
+            if (!mcpc_is_tool_name(t.name)) continue;
             t.description = mcpc_cut(j_str(item, "description"), kMcpcMostToolDescription);
             yyjson_val* sch = yyjson_obj_get(item, "inputSchema");
             t.input_schema_json = sch ? val_to_json(sch) : R"({"type":"object","properties":{}})";
@@ -1469,9 +1501,15 @@ Result<std::vector<McpToolInfo>> McpClient::list_tools() {
             out.push_back(std::move(t));
             if (out.size() == kMcpcMostTools) break;
         }
+        yyjson_val* cursor = yyjson_obj_get(yyjson_doc_get_root(doc), "nextCursor");
+        const std::string next = yyjson_get_len(cursor) > 0 ? "{\"cursor\":" + val_to_json(cursor) + "}" : "";
+        const bool is_empty = yyjson_arr_size(tools) == 0;
+        yyjson_doc_free(doc);
+        // Some servers name a next page although they always send the same one.
+        if (next.empty() || next == params || (!is_new && !is_empty)) break;
+        params = next;
     }
-    yyjson_doc_free(doc);
-    return Result<std::vector<McpToolInfo>>::Ok(std::move(out));
+    return Tools::Ok(std::move(out));
 }
 
 Result<McpContent> McpClient::call_tool(const std::string& tool_name,
@@ -1662,6 +1700,11 @@ void McpManager::set_elicitation_handler(McpClient::ElicitationHandler h) {
     }
 }
 
+void McpManager::set_update_handler(std::function<void(const std::string& name)> h) {
+    std::lock_guard<std::mutex> lk(mu_);
+    update_cb_ = std::move(h);
+}
+
 Status McpManager::load_configs(const OverlayFS& overlay,
                                 const std::string& explicit_mcp_json,
                                 bool strict_explicit) {
@@ -1809,6 +1852,7 @@ Status McpManager::start_server(const std::string& name,
         client = std::make_shared<McpClient>(it->second, http_, &oauth_);
         if (sampling_cb_) client->set_sampling_handler(sampling_cb_);
         if (elicitation_cb_) client->set_elicitation_handler(elicitation_cb_);
+        client->set_tools_changed_handler([this, name, from = client.get()] { tools_have_changed(name, from); });
         connecting_clients_[name] = client;  // from now on, shutdown() stops it
         if (auto cit = clients_.find(name); cit != clients_.end()) {
             previous = std::move(cit->second);
@@ -1834,16 +1878,21 @@ Status McpManager::start_server(const std::string& name,
         auto tools = client->list_tools();
         if (tools.ok()) {
             tools_vec = std::move(*tools.value);
-        } else if (const int code = tools.error->code;
-                   code == kMcpcServerEnded || code == kMcpcNotReceived || code == kMcpcStopped) {
-            client->disconnect();  // it has ended right after its first answer
-            st = Status::Err(tools.error->message, code);
+        } else {
+            const int code = tools.error->code;
+            const bool is_gone = code == kMcpcServerEnded || code == kMcpcNotReceived || code == kMcpcStopped;
+            const std::string what = is_gone || code == 401 ? "" : "The list of tools couldn't be read: ";
+            client->disconnect();
+            st = Status::Err(what + mcp_line(mcpc_one_line(tools.error->message), kMcpcMostErrorLine), code);
         }
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
+    const McpClient* const from = client.get();
+    std::unique_lock<std::mutex> lk(mu_);
     connecting_clients_.erase(name);
     McpServerStatus ms;
+    // From now on, the client's handler finds it in `clients_`.
+    const bool outdated = st.ok() && client->tools_are_outdated();
     if (st.ok()) {
         ms.state = McpServerState::Connected;
         ms.server_info = client->server_info();
@@ -1857,7 +1906,67 @@ Status McpManager::start_server(const std::string& name,
         cached_tools_.erase(name);
     }
     statuses_[name] = std::move(ms);
+    lk.unlock();
+    if (outdated) tools_have_changed(name, from);
     return st;
+}
+
+void McpManager::tools_have_changed(const std::string& name, const McpClient* from) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto client = clients_.find(name);
+    // While it is being connected, start_server() takes care of it.
+    if (client == clients_.end() || client->second.get() != from || renewing_.count(name)) return;
+    if (connecting_.start([this, name] { renew_tools(name); })) renewing_[name] = true;
+}
+
+void McpManager::renew_tools(const std::string& name) {
+    int pause_ms = kMcpcRenewPauseMs;
+    for (;;) {
+        std::shared_ptr<McpClient> client;  // its end may take a moment, and mustn't come while we hold the lock
+        std::unique_lock<std::mutex> lk(mu_);
+        const auto found = clients_.find(name);
+        if (shutting_down_.load() || found == clients_.end() || !found->second->tools_are_outdated()) {
+            renewing_.erase(name);
+            connect_cv_.notify_all();
+            return;
+        }
+        client = found->second;
+        renewing_[name] = true;
+        lk.unlock();
+        auto tools = client->list_tools();
+        lk.lock();
+        renewing_[name] = false;
+        bool is_new = false;
+        // After an error, those that we know have to do.
+        if (const auto now = clients_.find(name); tools.ok() && now != clients_.end() && now->second == client) {
+            auto& known = cached_tools_[name];
+            is_new = known != *tools.value;
+            known = std::move(*tools.value);
+            statuses_[name].tool_count = known.size();
+        }
+        connect_cv_.notify_all();
+        const auto tell = is_new && !shutting_down_.load() ? update_cb_ : nullptr;
+        lk.unlock();
+        if (tell) tell(name);
+        // A server that says it for no reason is asked less and less often.
+        pause_ms = is_new ? kMcpcRenewPauseMs : std::min(2 * pause_ms, kMcpcMostRenewPauseMs);
+        lk.lock();
+        connect_cv_.wait_for(lk, std::chrono::milliseconds(pause_ms), [this] { return shutting_down_.load(); });
+    }
+}
+
+void McpManager::wait_for_new_tools(const std::string& name, const std::function<bool()>& should_cancel) {
+    const int64_t until = mcpc_now_ms() + kMcpcRenewWaitMs;
+    std::unique_lock<std::mutex> lk(mu_);
+    while (mcpc_now_ms() < until && !shutting_down_.load()) {
+        const auto renewal = renewing_.find(name);
+        if (renewal == renewing_.end() || !renewal->second) return;
+        connect_cv_.wait_for(lk, std::chrono::milliseconds(25));
+        lk.unlock();
+        const bool cancelled = should_cancel && should_cancel();
+        lk.lock();
+        if (cancelled) return;
+    }
 }
 
 Result<std::shared_ptr<McpClient>> McpManager::working_client(const std::string& name,
@@ -2194,6 +2303,7 @@ Result<McpContent> McpManager::call_tool(const std::string& server_name,
     } else if (code == kMcpcTooLong) {
         answer.error->message += ".\nThe server has probably carried out the call.";
     }
+    wait_for_new_tools(server_name, should_cancel);
     return answer;
 }
 

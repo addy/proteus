@@ -47,13 +47,13 @@ A server that keeps reporting progress has one hour in total, or its `timeout` i
 
 When the time is up, the call fails, and Proteus tells the server to stop (`notifications/cancelled`). **Esc** does the same at once. The call isn't sent again. The error tells the model that the server may have carried it out.
 
-Connecting to a server has a limit of its own, 10 to 20 seconds. Whenever a start has to wait for servers, Proteus names them: `--print`, `--chat` and `proteus mcp` do so on stderr after a second. In the TUI, only the prompt from `--initial-prompt` waits, for 3.5 seconds at most, and the status bar shows the names.
+Connecting to a server has a limit of its own, 10 to 20 seconds, and then it has 30 seconds to list its tools. Whenever a start has to wait for servers, Proteus names them: `--print`, `--chat` and `proteus mcp` do so on stderr after a second. In the TUI, only the prompt from `--initial-prompt` waits, for 3.5 seconds at most, and the status bar shows the names.
 
 Scripts (`code_exec`) and plugins can wait for a server as long as a direct call can. Their own limits are for what they do themselves: while they only wait for a server, just the first second of each call counts. A project's [`verify.ts`](TOOLS_AND_SAFETY.md) has 60 seconds for everything.
 
 ### When a Server Doesn't Start
 
-The error says why: the server's exit code, or that it didn't answer in time, and the line of its output that tells the most. Proteus keeps the last 4 KB that a `stdio` server has printed to stderr, and to stdout if it isn't a message. It is shown in these places:
+The error says why: the server's exit code, or that it didn't answer in time, and the line of its output that tells the most. A server that has tools but can't list them counts as failed, too. Proteus keeps the last 4 KB that a `stdio` server has printed to stderr, and to stdout if it isn't a message. It is shown in these places:
 
 | Where | What you see |
 |---|---|
@@ -89,7 +89,7 @@ Images stay in the conversation until there are too many for one request: more t
 What a server sends has limits, so that it can't fill the memory or the conversation:
 
 - **Messages:** at most 16 MiB each. If an answer is larger, its call fails and says so. The server stays connected.
-- **Tools:** the first 2,000 of a server, with at most 16 KiB of description each. If the description of a tool's parameters has more than 256 KiB or 100 levels, the model doesn't see it. A tool is left out if its name has more than 200 bytes, line breaks or control characters.
+- **Tools:** the first 2,000 of a server, with at most 16 KiB of description each. If the description of a tool's parameters has more than 256 KiB or 100 levels, the model doesn't see it. A tool is left out if its name has more than 200 bytes, line breaks, control characters, quotation marks, backticks, backslashes, `<` or `>`.
 - **Forms:** at most 50 fields and 64 KiB. The message above them is cut after 4,000 bytes.
 - **Requests to the model:** at most 256 KiB. The server gets an error for a larger request or form.
 - **Errors:** at most 8 KiB, and 500 bytes of an error page. A login server's answers can have 1 MiB.
@@ -105,6 +105,8 @@ A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKE
 - `"both"`: Exposes tools both directly and inside Code Mode.
 
 The list of tools stays the same for a whole session, because Claude refuses a conversation whose beginning has changed. If a server connects after the first prompt, the model is told about its tools and calls them in Code Mode, whatever `expose` says. After a compaction, `"direct"` tools are in the list too.
+
+A server can change its tools while you work, and say so (`notifications/tools/list_changed`). Proteus then reads its list again, and the model hears of the changes with the next request. If a call has changed the tools, the new ones are usually there together with its result. If the new list can't be read, the old one stays. A server that says so all the time is asked less and less often, at least once a minute.
 
 ### OAuth 2.1 (DCR + PKCE S256)
 
