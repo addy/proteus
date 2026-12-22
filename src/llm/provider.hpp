@@ -131,6 +131,7 @@ struct Message {
 
     // Not saved with the message:
     std::string row_id;         // its row in the database, "" if it has none
+    bool unsaved = false;       // it couldn't be written to the database yet
     int64_t context_tokens = 0;  // the size of the conversation up to this reply, if the provider has counted it
     bool thinking_out = false;  // something before its thinking has changed, so Claude doesn't get that any more
 };

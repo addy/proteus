@@ -1904,9 +1904,13 @@ int main(int argc, char** argv) {
     proteus::Store store;
     bool cassette_replay_only = !replay_cassette_path.empty() && replay_session_id.empty() &&
                                 export_cassette_path.empty();
+    std::string store_problem;
     if (!show_info && !list_skills && show_skill_name.empty() &&
         !(cassette_replay_only && db_override.empty())) {
         if (!open_database(store, db_path, !db_override.empty())) return 1;
+        if (!store.is_open()) {
+            store_problem = "Can't open the database " + proteus::native_path(db_path) + ". Nothing is saved after this run.";
+        }
     } else if (show_info || (cassette_replay_only && db_override.empty())) {
         struct stat st_db {};
         if (stat(db_path.c_str(), &st_db) == 0 && !open_database(store, db_path, !db_override.empty())) return 1;
@@ -2297,6 +2301,7 @@ int main(int argc, char** argv) {
         if (!initial_prompt.empty()) {
             app.set_initial_prompt(std::move(initial_prompt));
         }
+        if (!store_problem.empty()) app.add_notice(store_problem, true);
         if (!trust.notice.empty()) app.add_notice(trust.notice, false);
         for (const auto& line : held_back) app.add_notice(line, false);
         if (!old_rules.empty()) app.add_notice(old_rules);

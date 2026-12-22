@@ -1170,6 +1170,8 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     session_extra_context_.clear();
     next_note_.clear();
     told_mended_ = false;
+    told_unsaved_ = false;
+    unsaved_notice_.clear();
     prefix_ = {};
     {
         std::lock_guard<std::mutex> ilk(inst_mu_);
@@ -1482,18 +1484,48 @@ void AgentLoop::add_message(Message msg, int64_t tokens_in, int64_t tokens_out) 
     messages_.push_back(std::move(msg));
 }
 
-// Writes a message to the database. If it is there already, it is written again in the same place.
+// Saves a message. What couldn't be saved before comes first, so that the rows are in order.
 void AgentLoop::save_message(Message& msg, int64_t tokens_in, int64_t tokens_out) {
     if (!store_ || !store_->is_open() || session_id_.empty()) return;
+    msg.unsaved = true;
+    if (save_what_is_missing() && msg.unsaved) write_message(msg, tokens_in, tokens_out);
+}
+
+bool AgentLoop::save_what_is_missing() {
+    if (!store_ || !store_->is_open()) return false;
+    const bool all = std::all_of(messages_.begin(), messages_.end(), [&](Message& m) { return !m.unsaved || write_message(m); });
+    if (prefix_.unsaved) save_prefix();  // names the rows of messages, so it comes after them
+    return all;
+}
+
+// Writes a message to the database. If it is there already, it is written again in the same place.
+bool AgentLoop::write_message(Message& msg, int64_t tokens_in, int64_t tokens_out) {
     const std::string json = serialize_message_json(msg);
+    std::optional<Error> problem;
     if (!msg.row_id.empty()) {
-        (void)store_->update_message(msg.row_id, json);
-        return;
+        problem = store_->update_message(msg.row_id, json).error;
+    } else {
+        // Proteus 0.7 knows a summary as a message from the assistant.
+        const std::string role = msg.checkpoint ? "assistant" : role_to_str(msg.role);
+        auto res = store_->append_message(session_id_, role, json, tokens_in, tokens_out, last_msg_id_);
+        if (res.ok()) msg.row_id = last_msg_id_ = res.value->id;
+        problem = res.error;
+        prefix_.unsaved |= msg.thinking_out && res.ok();
     }
-    // Proteus 0.7 knows a summary as a message from the assistant.
-    const std::string role = msg.checkpoint ? "assistant" : role_to_str(msg.role);
-    auto res = store_->append_message(session_id_, role, json, tokens_in, tokens_out, last_msg_id_);
-    if (res.ok()) msg.row_id = last_msg_id_ = res.value->id;
+    msg.unsaved = problem.has_value();
+    if (problem) note_unsaved(problem->message);
+    return !msg.unsaved;
+}
+
+// The user hears about it once per session.
+void AgentLoop::note_unsaved(const std::string& reason) {
+    if (std::exchange(told_unsaved_, true)) return;
+    unsaved_notice_ = "This session could not be saved (" + reason + "). Proteus tries again with every message. Until that "
+                      "works, what was said since is lost when Proteus ends.";
+}
+
+void AgentLoop::tell_unsaved(const AgentCallbacks& cbs) {
+    if (!unsaved_notice_.empty() && cbs.on_notice) cbs.on_notice(std::exchange(unsaved_notice_, ""));
 }
 
 CompletionRequest request_with_settings(const AgentConfig& cfg) {
@@ -1805,7 +1837,10 @@ void AgentLoop::freeze_prefix() {
     prefix_.tools = collect_tools();
     for (const auto& tool : prefix_.tools) prefix_.told[kToolSection + tool.name] = prefix_digest(prefix_tool_text(tool));
     for (auto& m : messages_) m.thinking_out = true;
+    save_prefix();
+}
 
+void AgentLoop::save_prefix() {
     if (cfg_.subagent_depth > 0 || !store_ || !store_->is_open()) return;
     // The session tag is the only part that differs between most sessions. Without it, their prompts are
     // the same text, which is stored once.
@@ -1813,7 +1848,9 @@ void AgentLoop::freeze_prefix() {
     for (size_t at = 0; (at = prompt.find(session_tag_, at)) != std::string::npos; ++at) {
         prompt.replace(at, session_tag_.size(), 1, kStoredTag);
     }
-    (void)store_->save_session_prefix(session_id_, {prompt, prefix_tools_to_json(prefix_.tools), session_state_json()});
+    const auto st = store_->save_session_prefix(session_id_, {prompt, prefix_tools_to_json(prefix_.tools), session_state_json()});
+    prefix_.unsaved = !st.ok();
+    if (!st.ok()) note_unsaved(st.error->message);
 }
 
 bool AgentLoop::restore_prefix(const SessionPrefix& saved) {
@@ -1910,7 +1947,10 @@ std::string AgentLoop::session_state_json() const {
 
 void AgentLoop::save_session_state() {
     if (cfg_.subagent_depth > 0 || !store_ || !store_->is_open()) return;
-    (void)store_->update_session_state(session_id_, session_state_json());
+    if (prefix_.unsaved) return save_prefix();
+    const auto st = store_->update_session_state(session_id_, session_state_json());
+    prefix_.unsaved = !st.ok();
+    if (!st.ok()) note_unsaved(st.error->message);
 }
 
 // Tools that came later are called through code_exec, because the list of tools stays as it is. Without
@@ -3465,6 +3505,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
     begin.role = Role::User;
     begin.text = std::string(kSummaryMark) + out.summary_text;
     begin.checkpoint = Checkpoint{};
+    (void)save_what_is_missing();  // the summarized messages leave the memory now
     for (size_t i = cut; i > 0 && begin.checkpoint->last_row.empty(); --i) {
         begin.checkpoint->last_row = messages_[i - 1].row_id;
     }
@@ -3497,6 +3538,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
         for (const auto& s : plan) note += "\n- [" + std::string(step_status_name(s.status)) + "] " + s.title;
     }
     add_to_next_message(note);
+    if (!unsaved_notice_.empty()) out.remark += (out.remark.empty() ? "" : " ") + std::exchange(unsaved_notice_, "");
     return Res::Ok(std::move(out));
 }
 
@@ -3772,6 +3814,12 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
     } steps_cb_guard(steps_mu_, active_steps_cb_, cbs.on_steps_updated);
 
+    struct UnsavedGuard {
+        AgentLoop* self;
+        const AgentCallbacks& cbs;
+        ~UnsavedGuard() { self->tell_unsaved(cbs); }
+    } unsaved_guard{this, cbs};
+
     // Clear any leftover finished/failed checklist from a previous turn before starting fresh.
     if (cfg_.subagent_depth == 0 && steps_all_terminal(steps())) {
         set_steps({});
@@ -3966,6 +4014,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     for (int turn = 0; cfg_.max_turns <= 0 || turn < cfg_.max_turns; ++turn) {
         ++summary.turns_executed;
+        tell_unsaved(cbs);
 
         if (cfg_.enable_feedback && may_shorten_results()) {
             int64_t now_s = unix_now_sec();

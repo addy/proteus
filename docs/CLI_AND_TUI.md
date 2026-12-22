@@ -169,6 +169,10 @@ A provider can stop a reply because of its content, for example with a content f
 
 If the model itself declines, its answer is kept and you can reply to it. `--print` still exits with `1`.
 
+### Saved Sessions
+
+Each message is saved as soon as it is complete, so you can resume a session even after a crash. If that fails, for example because the disk is full, Proteus tells you once per session (`--print` on stderr). It tries again with every message and then also saves what is missing. What isn't saved by the time Proteus ends is lost.
+
 ## Interactive TUI
 
 Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. By default it inherits your terminal's background and foreground with the Pelagic Seafoam Truecolor palette, customizable via `themes/default.json`.

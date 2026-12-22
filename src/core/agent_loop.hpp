@@ -159,6 +159,7 @@ struct FrozenPrefix {
     std::map<std::string, std::string> told;  // what the model knows: a name for each part and tool, and its digest
     bool outdated = false;                    // something was told since
     std::string lenient_at;  // the provider whose Claude may drop thinking that doesn't fit, see mend_conversation()
+    bool unsaved = false;    // it couldn't be written to the database yet
 };
 
 // Serialization helpers for SQLite message persistence.
@@ -303,6 +304,11 @@ private:
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
     void add_message(Message msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     void save_message(Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
+    bool write_message(Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
+    bool save_what_is_missing();
+    void save_prefix();
+    void note_unsaved(const std::string& reason);
+    void tell_unsaved(const AgentCallbacks& cbs);
     void persist_steps_locked();
     void ask_for_model_limits(const std::function<bool()>& should_cancel);
     int output_limit_for(int64_t answer_tokens, const std::string& effort) const;
@@ -324,6 +330,8 @@ private:
     std::string next_note_;  // for the model, with the next prompt
     std::string no_compaction_;  // the provider and model that turned out not to have Claude's compaction on demand
     bool told_mended_ = false;
+    bool told_unsaved_ = false;
+    std::string unsaved_notice_;  // for the user, as soon as there is a way to tell
     FrozenPrefix prefix_;
     std::string spill_dir_;
     bool session_started_ = false;
