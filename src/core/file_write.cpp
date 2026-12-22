@@ -154,12 +154,13 @@ int overwrite_file(const std::string& path, std::string_view content, bool& dama
     size_t replaced = 0;
     err = write_at(fd, content.substr(common), common);
     if (!err) err = write_at(fd, content.substr(0, common), 0, &replaced);
-    if (!err && content.size() < old.size() &&
-        ftruncate(fd, static_cast<off_t>(content.size())) != 0) {
-        err = errno;
-    }
     // Some network drives report a full disk only now.
     if (!err && fsync(fd) != 0 && errno != EINVAL && errno != ENOSYS) err = errno;
+    // The rest of the old content goes last, when nothing else can fail any more.
+    if (!err && content.size() < old.size()) {
+        if (ftruncate(fd, static_cast<off_t>(content.size())) != 0) err = errno;
+        else (void)fsync(fd);
+    }
     if (err) {
         damaged = write_at(fd, std::string_view(old).substr(0, replaced), 0) != 0 ||
                   ftruncate(fd, static_cast<off_t>(old.size())) != 0;
