@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ftw.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -40,6 +42,14 @@ const TestCase* find_test(std::string_view name) {
         if (t.name == name) return &t;
     }
     return nullptr;
+}
+
+std::mutex g_temp_dirs_mutex;
+std::vector<std::string> g_temp_dirs;  // everything that make_temp_dir() has created
+
+int remove_entry(const char* path, const struct stat*, int, struct FTW*) {
+    std::remove(path);  // on Windows, a file that is still open stays
+    return 0;
 }
 
 std::string g_skip_reasons;  // of the running test
@@ -204,7 +214,10 @@ std::string make_temp_dir(const char* prefix) {
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     char* dir = mkdtemp(buf.data());
-    return dir ? std::string(dir) : "";
+    if (!dir) return "";
+    std::lock_guard<std::mutex> lock(g_temp_dirs_mutex);
+    g_temp_dirs.push_back(dir);
+    return dir;
 }
 
 void write_file_str(const std::string& path, const std::string& content) {
@@ -387,5 +400,7 @@ int main(int argc, char** argv) {
     for (const auto& t : selected) run_test(t);
 
     std::printf("\nSummary: %d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
-    return g_failed == 0 ? 0 : 1;
+    if (g_failed > 0) return 1;  // and leave the temporary folders for a look at what went wrong
+    for (const auto& dir : g_temp_dirs) nftw(dir.c_str(), remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+    return 0;
 }
