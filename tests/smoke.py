@@ -415,8 +415,8 @@ def start_without_a_key(box):
     # Without $SHELL, Proteus doesn't know a file that would keep the key.
     again = "Open a new terminal" if SYSTEM == "windows" else "in the same terminal"
     code, output = box.run("--print", "hi")
-    assert code == 1 and "Error" not in output, (code, output)
-    for part in ("No provider has a key yet.", "proteus auth copilot", step, again):
+    assert code == 1 and output.strip().startswith("Error: No provider has a key yet.") and output.count("Error") == 1, (code, output)
+    for part in ("proteus auth copilot", step, again):
         assert part in output, (part, output)
     with Terminal(box.command("--tui", "-i", "fix the bug"), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
         for part in ("No provider has a key yet.", "proteus auth copilot", step, again, "Not sent"):

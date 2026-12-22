@@ -14,7 +14,7 @@ namespace proteus {
 // What the steps depend on.
 struct KeyPlace {
     std::string system;   // as in PlatformInfo: "windows", "macos", "linux" and others
-    std::string shell;    // the user's: "zsh", "bash", "fish", or one that Proteus has no steps for
+    std::string shell;    // the name of the user's: "zsh", "bash", "fish" and others. "" if nobody knows it
     bool in_tui = false;  // where /provider works, but nothing else before the user has left
 };
 KeyPlace this_key_place(bool in_tui);
