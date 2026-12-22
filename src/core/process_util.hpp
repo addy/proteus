@@ -97,6 +97,21 @@ inline std::string native_path(const std::string& path) {
     return process_is_windows_host() ? to_windows_shell_path(path) : path;
 }
 
+// The other way round: C:\a and C:/a as /C/a. File functions take both, but SQLite needs a / at the start.
+inline std::string from_windows_path(std::string_view p) {
+    std::string out(p);
+    for (char& c : out) c = c == '\\' ? '/' : c;
+    if (out.size() >= 3 && std::isalpha(static_cast<unsigned char>(out[0])) && out[1] == ':' && out[2] == '/') {
+        out[1] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+        out[0] = '/';
+    }
+    return out;
+}
+
+inline std::string own_path(const std::string& path) {
+    return process_is_windows_host() ? from_windows_path(path) : path;
+}
+
 // The folder for temporary files, with forward slashes.
 inline std::string temp_folder() {
     for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {

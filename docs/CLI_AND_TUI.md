@@ -67,7 +67,7 @@
 | `-C, --cwd <dir>` | Change working directory before launching |
 | `--session <id>` / `--resume <id>` | Resume an existing SQLite session |
 | `--session-id <id>` | Start or resume a session with an explicit ID |
-| `--db <path>` | Override SQLite database path (default: `~/.proteus/state.db`; without a home folder, nothing is saved) |
+| `--db <path>` | Override SQLite database path (default: `~/.proteus/state.db`; without a home folder, nothing is saved). If it can't be opened, that is an error |
 
 ### Tools, Safety, Output & TLS
 
@@ -108,7 +108,7 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--mode <auto\|ask\|yolo>` | `auto` | Non-interactive permission mode (`ask` fails closed on non-allowed tools) |
 | `--yolo` | `false` | Allow writes/shell within workspace (explicit `deny` rules still block) |
 | `--sandbox` | `false` | Apply OS `pledge`/`unveil` sandbox to child shell processes when supported |
-| `--db <path>` | `:memory:` | Optional SQLite path for `tool_audit` and `session_kv` |
+| `--db <path>` | `:memory:` | Optional SQLite path for `tool_audit` and `session_kv`. If it can't be opened, that is an error |
 | `--shell <name\|path>` | `auto` | Override shell backend |
 | `--hooks-config <path>` | none | Load an explicit `hooks.json` file (repeatable) |
 | `--trust-project` | `false` | Use the project's `.proteus/` folder for this run |

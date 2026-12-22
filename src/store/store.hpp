@@ -80,7 +80,7 @@ public:
     Store& operator=(const Store&) = delete;
 
     // Opens (or creates) SQLite database at db_path, running schema migrations.
-    Status open(const std::string& db_path);
+    Status open(const std::string& path);  // or ":memory:"
     void close();
     bool is_open() const { return db_ != nullptr; }
     const std::string& path() const { return db_path_; }

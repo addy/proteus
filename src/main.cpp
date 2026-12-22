@@ -90,6 +90,17 @@ std::string default_db_path(const proteus::OverlayFS& overlay) {
     return ":memory:";
 }
 
+// Opens the database, and returns whether Proteus can go on. One that the user has named has to work. If
+// the usual one doesn't, nothing is saved.
+bool open_database(proteus::Store& store, const std::string& path, bool named) {
+    const auto opened = store.open(path);
+    if (opened.ok()) return true;
+    std::fprintf(stderr, "%s: Can't open the database %s: %s\n%s", named ? "Error" : "Warning",
+                 proteus::native_path(path).c_str(), opened.error->message.c_str(),
+                 named ? "" : "Nothing is saved after this run.\n");
+    return !named;
+}
+
 void print_usage() {
     std::fprintf(
         stdout,
@@ -1079,10 +1090,7 @@ int cmd_serve_mcp(int argc, char** argv) {
 
     proteus::Store store;
     const std::string target_db = opts.db_path.empty() ? ":memory:" : opts.db_path;
-    if (auto st = store.open(target_db); !st.ok()) {
-        std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
-                     target_db.c_str(), st.error->message.c_str());
-    }
+    if (!open_database(store, target_db, /*named=*/true)) return 1;
 
     proteus::PermissionEngine perms(&store);
     perms.load_defaults(workspace);
@@ -1889,15 +1897,10 @@ int main(int argc, char** argv) {
                                 export_cassette_path.empty();
     if (!show_info && !list_skills && show_skill_name.empty() &&
         !(cassette_replay_only && db_override.empty())) {
-        if (auto st = store.open(db_path); !st.ok()) {
-            std::fprintf(stderr, "Warning: could not open SQLite store (%s): %s\n",
-                         db_path.c_str(), st.error->message.c_str());
-        }
+        if (!open_database(store, db_path, !db_override.empty())) return 1;
     } else if (show_info || (cassette_replay_only && db_override.empty())) {
         struct stat st_db {};
-        if (stat(db_path.c_str(), &st_db) == 0) {
-            (void)store.open(db_path);
-        }
+        if (stat(db_path.c_str(), &st_db) == 0 && !open_database(store, db_path, !db_override.empty())) return 1;
     }
 
     proteus::PermissionEngine perms(&store);

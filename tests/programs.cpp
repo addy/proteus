@@ -9,6 +9,7 @@
 #include "core/result.hpp"
 #include "mcp/mcp_client.hpp"
 #include "mcp/mcp_server.hpp"
+#include "store/store.hpp"
 #include "tools/tools.hpp"
 
 #include <algorithm>
@@ -364,6 +365,27 @@ TEST(started_programs_dont_ignore_signals) {
         "sh", {"--shell", "/bin/sh", "/tmp", R"({"command":"echo starts; kill -INT $$; echo ignored"})"});
     const std::string answer = output_of({"/bin/sh", "-c", "trap '' INT; " + started});
     CHECK_CASE(has(answer, "starts") && !has(answer, "ignored"), answer);
+}
+
+// --- Paths ---
+
+TEST(databases_open_with_paths_of_every_form) {
+    for (const auto& [given, own] : std::vector<std::pair<const char*, const char*>>{
+             {"C:\\a b\\c.db", "/C/a b/c.db"}, {"d:/a\\b", "/D/a/b"}, {"/C/a", "/C/a"}, {"a\\b.db", "a/b.db"},
+             {"C:a.db", "C:a.db"}, {"\\\\pc\\share\\a.db", "//pc/share/a.db"}, {":memory:", ":memory:"}, {"", ""}}) {
+        CHECK_CASE(proteus::from_windows_path(given) == own, given);
+    }
+    const std::string folder = proteus::native_path(make_temp_dir("proteus db ü"));
+    std::string backslashes = folder;
+    for (char& c : backslashes) c = c == '/' && proteus::process_is_windows_host() ? '\\' : c;
+    for (const std::string& path : {folder + "/a.db", backslashes + "/new/b.db", proteus::own_path(folder) + "/c.db"}) {
+        proteus::Store store;
+        const auto opened = store.open(path);
+        CHECK_CASE(opened.ok() && file_exists(path), path + ": " + (opened.ok() ? "" : opened.error->message));
+    }
+    proteus::Store store;
+    const auto opened = store.open(folder);
+    EXPECT_TRUE(!opened.ok() && !store.is_open());
 }
 
 // --- Shells ---

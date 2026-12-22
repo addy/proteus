@@ -32,7 +32,6 @@ EVERYWHERE = ("linux", "macos", "windows")
 # Checks that fail today, the systems they fail on, and the branch that will fix them. A check that
 # passes although it is listed here fails the run, so the list can only get shorter.
 EXPECTED_FAILURES = {
-    "absolute_db_path": (WINDOWS, "programs"),
     "glob_braces": (EVERYWHERE, "files"),
 }
 
@@ -235,6 +234,15 @@ def absolute_db_path(box):
     """--db takes an absolute path."""
     code, output = box.run("--db", box.path("state.db"), "--sessions")
     assert code == 0 and os.path.exists(box.path("state.db")), (code, output)
+
+
+@check
+def db_that_cant_be_opened(box):
+    """A database named with --db that can't be opened is an error."""
+    box.write("notes.txt", b"This is no database. " * 100)
+    for command in (["--print", "What does the note say?", *start_mock_model()], ["--info"], ["serve-mcp"]):
+        code, output = box.run(*command, "--db", box.path("notes.txt"))
+        assert code == 1 and "Can't open the database" in output and "notes.txt" in output, (command[0], code, output)
 
 
 @check
