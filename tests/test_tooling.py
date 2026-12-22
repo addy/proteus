@@ -189,7 +189,8 @@ class RunTests(ScratchTest):
     def test_an_interrupt_stops_the_running_tests(self):
         run = subprocess.Popen([*self.command, "-j1", "hangs", "passes"], env={**os.environ, **self.env},
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               # A shell may have turned the signal off for what it runs in the background.
+                               # A shell may have turned the signal off for what it runs in the background,
+                               # and then the script's Python wouldn't install its handler.
                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         while not os.path.exists(self.path("shared", "hangs")) and run.poll() is None:
             time.sleep(0.05)
