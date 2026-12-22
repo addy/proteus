@@ -1977,8 +1977,10 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     const std::string elapsed = format_elapsed_suffix(unix_now_ms() - started);
     if (!script_path.empty()) std::remove(script_path.c_str());
     if (!end.ok()) return {"Error: " + end.error->message, true, "", "allow"};
-    if (end.value->cancelled) return {"Error: command cancelled by user" + elapsed, true, "", "allow"};
     shown = output->shown(kShownOutputBytes);
+    if (end.value->cancelled) {
+        return {"Error: command cancelled by user" + elapsed + (shown.empty() ? "" : "\n" + shown), true, "", "allow"};
+    }
     if (end.value->timed_out) {
         return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms" + elapsed +
                     "\nIf the command needs longer, re-run with a larger timeout (seconds) or timeout_ms, or set background=true.\n" +

@@ -519,6 +519,19 @@ TEST(a_command_ends_at_its_limit_if_nobody_can_look_after_it) {
     }
 }
 
+TEST(a_cancelled_command_keeps_its_output) {
+    for (const std::string shell : {"bash", "cmd", "powershell"}) {
+        if (!has_shell(shell)) continue;
+        Workspace ws("proteus_cancel_output");
+        ws.rt.shell = shell;
+        ws.rt.should_cancel = [&] { return !read_file_str(ws.path("beat")).empty(); };
+        const std::string command = "echo first" + std::string(shell == "cmd" ? " & " : "; ") + shell_command(shell, {"--beat", ws.path("beat")});
+        const auto res = ws.run("shell", "{\"command\":" + json_quote(command) + "}");
+        CHECK_CASE(res.is_error && has(res.output, "cancelled by user") && has(res.output, "\nfirst"), shell + ": " + res.output);
+        CHECK_CASE(ws.tasks.list_ids().empty() && !ws.beats("beat"), shell + ": it is stopped");
+    }
+}
+
 TEST(a_command_that_became_a_task_can_be_stopped) {
     for (const bool leaving : {false, true}) {
         Workspace ws("proteus_limit_stop");
