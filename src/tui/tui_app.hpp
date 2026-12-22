@@ -457,6 +457,14 @@ private:
     std::string editor_hint_;  // until the next key
     mutable std::string shell_name_;  // for the hint about a command of the user
 
+    // What the user has written, until the history has it.
+    struct UnsavedPrompt {
+        std::string session_id, text;
+    };
+    std::deque<UnsavedPrompt> unsaved_prompts_;
+    std::string prompt_folder_;
+    void save_prompts(int wait_ms);
+
     // Inline @file / /cmd autocomplete popup
     bool ac_open_ = false;
     size_t ac_token_start_ = 0;

@@ -179,7 +179,7 @@ Status migrate_windows_wal_to_delete(const std::string& db_path) {
         if (shm_fd >= 0) ::close(shm_fd);
         return Status::Err("SQLite WAL migration open failed: " + err, rc);
     }
-    sqlite3_busy_timeout(mig, 5000);
+    sqlite3_busy_timeout(mig, kStoreWaitMs);
     char* errmsg = nullptr;
     rc = sqlite3_exec(mig, "PRAGMA journal_mode=DELETE;", nullptr, nullptr, &errmsg);
     std::string err;
@@ -504,7 +504,7 @@ Status Store::open(const std::string& path, const std::function<void()>& on_wait
         return st;
     }
 
-    sqlite3_busy_timeout(db_, 5000);
+    sqlite3_busy_timeout(db_, kStoreWaitMs);
     db_path_ = db_path;
     // SQLite knows the real path, also if this one goes through a link. It has none for a database in memory.
     const std::string file = sqlite3_db_filename(db_, "main");
@@ -1241,11 +1241,23 @@ Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {
     return Result<std::vector<StoredPermissionRule>>::Ok(std::move(out));
 }
 
-Status Store::add_prompt(const std::string& session_id, const std::string& folder, const std::string& typed) {
+Status Store::add_prompt(const std::string& session_id, const std::string& folder, const std::string& typed, int wait_ms) {
     const std::string text = to_valid_utf8(typed);  // as the message has it
     if (text.size() > kMaxPromptBytes) return Status::Ok();
-    std::lock_guard<std::mutex> lock(mu_);
+    // Another thread that waits for the database keeps the mutex meanwhile.
+    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    while (!lock.owns_lock()) {
+        if (std::chrono::steady_clock::now() >= until) return Status::Err("The database is in use");
+        usleep(2000);
+        (void)lock.try_lock();
+    }
     if (!db_) return Status::Err("Store not open");
+    struct ShortWait {
+        sqlite3* db;
+        ShortWait(sqlite3* d, int ms) : db(d) { sqlite3_busy_timeout(db, ms); }
+        ~ShortWait() { sqlite3_busy_timeout(db, kStoreWaitMs); }
+    } short_wait(db_, wait_ms);
 
     const int64_t bytes = static_cast<int64_t>(text.size());
     const Status st = run_sql(db_, "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES(?, ?, ?, ?, ?)",
@@ -1262,7 +1274,8 @@ void Store::share_long_prompts_locked(const MessageRecord& message) {
     if (text.size() <= kLongPromptBytes) return;
     std::vector<std::pair<int64_t, int64_t>> found;
     (void)run_sql(db_, "SELECT id, text FROM prompt_history WHERE id > (SELECT MAX(id) FROM prompt_history) - 100 "
-                       "AND message_id = '' AND bytes > ?", {static_cast<int64_t>(kLongPromptBytes)}, [&](sqlite3_stmt* row) {
+                       "AND session_id = ? AND message_id = '' AND bytes > ?",
+                  {message.session_id, static_cast<int64_t>(kLongPromptBytes)}, [&](sqlite3_stmt* row) {
         const size_t start = text.find(col_text(row, 1));
         if (start != std::string::npos) found.emplace_back(sqlite3_column_int64(row, 0), static_cast<int64_t>(start));
     });

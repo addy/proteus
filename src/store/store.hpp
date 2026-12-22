@@ -17,6 +17,8 @@ namespace proteus {
 
 class SessionLocks;
 
+constexpr int kStoreWaitMs = 5000;  // for a database that another program has locked
+
 struct SessionRecord {
     std::string id;
     std::string parent_session_id;
@@ -195,8 +197,9 @@ public:
     // What the user has written in a folder, for the history of the interface. The newest 1000 prompts stay, each of
     // them once. One of more than 4 KiB that was sent isn't kept twice: when append_message() stores a message with
     // its text, the history keeps only the place. More than 1 MiB isn't kept at all. If a session is deleted, what was
-    // written in it goes, too.
-    Status add_prompt(const std::string& session_id, const std::string& folder, const std::string& text);
+    // written in it goes, too. add_prompt() fails if the database is still in use after about `wait_ms`.
+    Status add_prompt(const std::string& session_id, const std::string& folder, const std::string& text,
+                      int wait_ms = kStoreWaitMs);
     Result<std::vector<std::string>> load_prompts(const std::string& folder);  // the oldest first
 
 private:
