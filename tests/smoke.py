@@ -279,6 +279,27 @@ def redirected_output(box):
 
 
 @check
+def shared_input(box):
+    """A shell that reads a list from a file goes on after the line where it was, and Proteus reads from there, too."""
+    prompts = []
+
+    class Listener(MockModel):
+        def answer(self, messages):
+            prompts.append(str(messages[-1]["content"]))
+            return {"content": "Fine."}
+
+    box.write("names.txt", b"first\nsecond\nthird\n")
+    options = start_mock_model(Listener)
+    with open(box.path("names.txt"), "rb", buffering=0) as names:
+        for args, position in (("--version",), 6), (("--print", "-", *options), 19):
+            names.seek(6)
+            code = subprocess.run(box.command(*args), cwd=box.workspace, env=box.environment(), stdin=names,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIMEOUT).returncode
+            assert (code, names.tell()) == (0, position), (args[0], code, names.tell())
+    assert len(prompts) == 1 and "second\nthird" in prompts[0] and "first" not in prompts[0], prompts
+
+
+@check
 def project_folder_needs_trust(box):
     """A project's .proteus folder is used once the user has trusted it, and not before."""
     hook = {"command": f"echo ran > '{box.path('ran.txt')}'"}
