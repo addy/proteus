@@ -67,6 +67,14 @@ struct ImageAttachment {
     size_t byte_size = 0;     // Original raw byte count
 };
 
+// What the user has written, with the images that belong to it.
+struct Prompt {
+    std::string text;
+    std::vector<ImageAttachment> images;
+
+    bool empty() const { return text.empty() && images.empty(); }
+};
+
 // Detects image MIME type from raw file magic bytes (PNG, JPEG, GIF, WebP); "" if unrecognized.
 std::string detect_image_mime(std::string_view raw_bytes);
 

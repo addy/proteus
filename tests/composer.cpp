@@ -8,8 +8,10 @@
 #include "tui/tui_app.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -85,6 +87,28 @@ TuiContext context_of(AgentRig& rig, proteus::AgentLoop& agent) {
     ctx.overlay = &rig.overlay;
     ctx.permissions = &rig.perms;
     return ctx;
+}
+
+// A model whose replies wait until the test lets them go.
+struct SlowModel {
+    std::vector<std::string> replies;
+    std::atomic<size_t> asked{0}, allowed{0};
+    ScriptedServer server;  // last, because its thread uses the others
+
+    explicit SlowModel(std::vector<std::string> script)
+        : replies(std::move(script)), server([this](const std::string&, const std::string&) {
+              const size_t i = asked.fetch_add(1);
+              while (allowed.load() <= i) usleep(5000);
+              return i < replies.size() ? replies[i] : chat_text("The script is over.");
+          }) {}
+    ~SlowModel() { allowed.store(SIZE_MAX); }
+    void answer(size_t count = 1) { allowed.fetch_add(count); }
+};
+
+// Sends a prompt and waits until the model has it, so that everything after it is for a later step.
+void begin(Keyboard& kb, const SlowModel& model, std::string_view prompt = "look around") {
+    kb.send(prompt);
+    EXPECT_TRUE(kb.wait_until([&] { return model.asked == 1; }));
 }
 
 TEST(composer_keeps_a_draft) {
@@ -192,19 +216,15 @@ TEST(leaving_takes_two_ctrl_c) {
 }
 
 TEST(unsent_prompts_come_back_before_the_draft) {
-    std::atomic<bool> go{false};
-    ScriptedServer server([&](const std::string&, const std::string&) {
-        while (!go.load()) usleep(10000);
-        return std::string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    });
-    AgentRig rig("proteus_unsent_prompts", server.url());
+    SlowModel model({"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
+    AgentRig rig("proteus_unsent_prompts", model.server.url());
     auto agent = rig.agent();
     Keyboard kb(context_of(rig, *agent));
-    kb.send("the turn that fails");
+    begin(kb, model, "the turn that fails");
     kb.send("second");
     kb.send("third");
     kb.type("a draft");
-    go.store(true);
+    model.answer();
     EXPECT_TRUE(kb.wait_until([&] { return kb.app->queued_count() == 0; }));
     EXPECT_EQ(kb.text(), std::string("second\n\nthird\n\na draft"));
     kb.type("!");  // the cursor is still behind the draft
@@ -591,6 +611,309 @@ TEST(keys_that_move_or_delete_by_word) {
     (void)kb.press(KeyCode::End);
     for (const uint8_t mods : {kModAlt, kModCtrl}) (void)kb.press(KeyCode::Backspace, mods);
     EXPECT_EQ(kb.text(), std::string("fix "));
+}
+
+std::string look_around() { return chat_tools({{"c1", "glob", R"({"pattern":"*"})"}}); }
+
+bool contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+// The transcript in one line, such as "you: go | glob | Done.".
+std::string transcript_of(const TuiApp& app) {
+    std::string out;
+    for (const TranscriptItem& it : app.items()) {
+        std::string item = it.kind == TranscriptItem::Kind::User       ? "you: " + it.text
+                           : it.kind == TranscriptItem::Kind::ToolCard ? it.tool_name
+                           : it.kind == TranscriptItem::Kind::Notice   ? "(" + it.text + ")"
+                                                                       : it.text;
+        if (!item.empty()) out += (out.empty() ? "" : " | ") + item;
+    }
+    return out;
+}
+
+std::string last_item(const Keyboard& kb) { return kb.app->items().empty() ? "" : kb.app->items().back().text; }
+
+TEST(a_message_during_a_turn_goes_with_the_next_step) {
+    SlowModel model({look_around(), chat_text("Bonjour."), chat_text("Adieu.")});
+    AgentRig rig("proteus_next_step", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    kb.send("answer in French");
+    kb.send("and be brief");
+    EXPECT_EQ(kb.app->queued_count(), size_t{2});
+    EXPECT_EQ(kb.text(), std::string());
+    EXPECT_TRUE(kb.shows("Waiting (2): answer in French"));
+    EXPECT_EQ(transcript_of(*kb.app), std::string("you: look around"));
+
+    model.answer();
+    const std::string joined = "answer in French\n\nand be brief";
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == joined; }));
+    EXPECT_EQ(transcript_of(*kb.app), "you: look around | glob | you: " + joined);
+    EXPECT_TRUE(!kb.shows("Waiting"));
+
+    // The last step is over with the answer. What comes after it starts the next turn.
+    kb.send("thanks");
+    EXPECT_TRUE(kb.shows("Waiting: thanks"));
+    model.answer(2);
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Adieu."; }));
+    EXPECT_EQ(transcript_of(*kb.app), "you: look around | glob | you: " + joined + " | Bonjour. | you: thanks | Adieu.");
+    EXPECT_TRUE(!contains(model.server.body(0), "French"));
+    EXPECT_TRUE(contains(model.server.body(1), "French") && !contains(model.server.body(1), "thanks"));
+    EXPECT_EQ(model.server.count(), size_t{3});
+
+    // It looks the same after a restart.
+    EXPECT_TRUE(kb.wait_until([&] { return kb.shows("Ask Proteus"); }));  // the turn is over, and saved
+    const std::string before = transcript_of(*kb.app);
+    kb.app->sync_from_session();
+    EXPECT_EQ(transcript_of(*kb.app), before);
+}
+
+TEST(esc_takes_waiting_messages_back) {
+    SlowModel model({look_around(), chat_text("Done.")});
+    AgentRig rig("proteus_take_back", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    kb.send("in French");
+    kb.send("and brief");
+    // Up takes only the newest, to change it.
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), std::string("and brief"));
+    EXPECT_EQ(kb.app->queued_count(), size_t{1});
+    (void)kb.press(KeyCode::Enter);
+    kb.type("a draft");
+    (void)kb.press(KeyCode::Escape);
+    EXPECT_EQ(kb.text(), std::string("in French\n\nand brief\n\na draft"));
+    EXPECT_EQ(kb.app->queued_count(), size_t{0});
+    EXPECT_TRUE(!kb.shows("Waiting"));
+    model.answer(2);
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+    EXPECT_EQ(transcript_of(*kb.app), std::string("you: look around | glob | Done."));
+    EXPECT_TRUE(!contains(model.server.body(1), "in French"));
+
+    // The next Esc stops the turn, and that needs no pause between the two.
+    SlowModel other({look_around()});
+    AgentRig other_rig("proteus_take_back", other.server.url());
+    auto other_agent = other_rig.agent();
+    Keyboard stop(context_of(other_rig, *other_agent));
+    begin(stop, other);
+    stop.send("in French");
+    EXPECT_TRUE(stop.shows("Waiting: in French"));
+    (void)stop.press(KeyCode::Escape);
+    EXPECT_TRUE(!stop.shows("Waiting"));
+    (void)stop.press(KeyCode::Escape);
+    EXPECT_TRUE(stop.wait_until([&] { return stop.shows("Turn cancelled."); }));
+    EXPECT_EQ(stop.text(), std::string("in French"));
+}
+
+TEST(an_esc_that_comes_too_late_stops_nothing) {
+    const struct {
+        const char* name;
+        int64_t later;  // the time between the frame without the message and Esc, or -1 if there is no such frame
+        int presses;
+        bool stops;
+    } cases[] = {
+        {"before the next frame", -1, 1, false},
+        {"soon after it", 300, 1, false},
+        {"twice", 300, 2, true},
+        {"much later", 2000, 1, true},
+    };
+    for (const auto& c : cases) {
+        SlowModel model({look_around(), chat_text("Done.")});
+        AgentRig rig("proteus_late_esc", model.server.url());
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        begin(kb, model);
+        kb.send("in French");
+        EXPECT_TRUE(kb.shows("Waiting: in French"));
+        model.answer();
+        EXPECT_TRUE(kb.wait_until([&] { return kb.app->queued_count() == 0 && model.asked == 2; }));
+        if (c.later >= 0) {
+            EXPECT_TRUE(!kb.shows("Waiting"));
+            kb.now += c.later;
+        }
+        for (int i = 0; i < c.presses; ++i) (void)kb.press(KeyCode::Escape);
+        CHECK_CASE(kb.shows("Esc again stops the turn") == !c.stops, std::string("the hint: ") + c.name);
+        model.answer();
+        const bool ended = kb.wait_until([&] { return kb.shows("Turn cancelled.") || last_item(kb) == "Done."; });
+        CHECK_CASE(ended && kb.shows("Turn cancelled.") == c.stops, std::string(c.name) + ": " + transcript_of(*kb.app));
+        CHECK_CASE(kb.text().empty(), std::string(c.name) + ": " + kb.text());
+    }
+}
+
+TEST(ctrl_s_interrupts_at_once) {
+    // For what is waiting, and for a draft.
+    for (const bool draft : {false, true}) {
+        SlowModel model({look_around(), chat_text("Done.")});
+        AgentRig rig("proteus_interrupt", model.server.url());
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        begin(kb, model);
+        if (draft) kb.type("stop that");
+        else kb.send("stop that");
+        (void)kb.ctrl('s');
+        EXPECT_EQ(kb.text(), std::string());
+        model.answer(2);
+        EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+        const std::string all = transcript_of(*kb.app);
+        CHECK_CASE(all.starts_with("you: look around | (") && all.ends_with(") | you: stop that | Done."), all);
+        EXPECT_TRUE(contains(model.server.body(1), "stop that"));
+    }
+    // Without a message there is nothing to interrupt for.
+    SlowModel model({chat_text("Done.")});
+    AgentRig rig("proteus_interrupt", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    (void)kb.ctrl('s');
+    model.answer();
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+}
+
+TEST(messages_during_a_pause_of_the_provider) {
+    const auto busy = [](int seconds) {
+        return "HTTP/1.1 529 Overloaded\r\nRetry-After: " + std::to_string(seconds) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    };
+    {   // Enter: it waits for the next step, not for the next try. Esc takes it back, and the pause goes on.
+        ScriptedServer server({busy(300), chat_text("Done.")});
+        AgentRig rig("proteus_pause", server.url());
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        kb.send("look around");
+        EXPECT_TRUE(kb.wait_until([&] { return kb.shows("Trying again in"); }));
+        kb.send("in French");
+        std::string screen = kb.screen(101);
+        EXPECT_TRUE(contains(screen, "Waiting: in French") && contains(screen, "Trying again in") && !contains(screen, "Esc cancels"));
+        (void)kb.press(KeyCode::Escape);
+        EXPECT_EQ(kb.text(), std::string("in French"));
+        kb.app->handle_waiting_events_for_test();
+        screen = kb.screen(102);  // another width, so that nothing comes from the cache of lines
+        EXPECT_TRUE(!contains(screen, "Waiting:") && contains(screen, "Trying again in") && contains(screen, "Esc cancels"));
+
+        // Ctrl+S doesn't wait for the end of the pause.
+        (void)kb.ctrl('s');
+        EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+        EXPECT_TRUE(!kb.shows("Trying again") && server.count() == 2 && contains(server.body(1), "in French"));
+    }
+    {   // The second Esc ends the pause, and the turn with it.
+        ScriptedServer server({busy(300)});
+        AgentRig rig("proteus_pause", server.url());
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        kb.send("look around");
+        EXPECT_TRUE(kb.wait_until([&] { return kb.shows("Trying again in"); }));
+        kb.send("in French");
+        (void)kb.press(KeyCode::Escape);
+        (void)kb.press(KeyCode::Escape);
+        EXPECT_TRUE(kb.wait_until([&] { return kb.shows("Turn cancelled."); }));
+        EXPECT_TRUE(!kb.shows("Trying again") && server.count() == 1);
+        EXPECT_EQ(kb.text(), std::string("in French"));
+    }
+    {   // After a pause that ends by itself, the same request goes out again. The message comes after it.
+        ScriptedServer server({busy(1), look_around(), chat_text("Fini.")});
+        AgentRig rig("proteus_pause", server.url());
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        kb.send("look around");
+        EXPECT_TRUE(kb.wait_until([&] { return kb.shows("Trying again"); }));
+        kb.send("in French");
+        EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Fini."; }));
+        EXPECT_EQ(transcript_of(*kb.app), std::string("you: look around | glob | you: in French | Fini."));
+        EXPECT_TRUE(server.body(0) == server.body(1) && contains(server.body(2), "in French"));
+    }
+}
+
+TEST(a_message_during_another_job_starts_a_turn) {
+    SlowModel model({chat_text("Fixed.")});
+    model.answer();
+    AgentRig rig("proteus_after_verify", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.send("/verify");
+    kb.send("fix the tests");
+    EXPECT_EQ(kb.app->queued_count(), size_t{1});
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Fixed."; }));
+    EXPECT_TRUE(transcript_of(*kb.app).ends_with(" | you: fix the tests | Fixed."));
+}
+
+TEST(a_message_after_esc_starts_the_next_turn) {
+    SlowModel model({look_around(), chat_text("Done.")});
+    AgentRig rig("proteus_after_esc", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    (void)kb.press(KeyCode::Escape);
+    kb.send("something else");
+    model.answer(2);
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
+    EXPECT_TRUE(transcript_of(*kb.app).ends_with(" | you: something else | Done."));
+    EXPECT_EQ(kb.text(), std::string());
+}
+
+TEST(a_message_that_goes_out_leaves_the_view_alone) {
+    SlowModel model({look_around(), chat_text("Done.")});
+    AgentRig rig("proteus_view", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    for (int i = 1; i <= 60; ++i) kb.app->add_notice("notice " + std::to_string(i));
+    begin(kb, model);
+    kb.send("in French");
+    (void)kb.screen();
+    for (int i = 0; i < 5; ++i) (void)kb.press(KeyCode::PageUp);
+    EXPECT_TRUE(kb.shows("notice 5 ") && !kb.shows("notice 60"));
+    model.answer();
+    EXPECT_TRUE(kb.wait_until([&] { return kb.app->queued_count() == 0 && model.asked == 2; }));
+    kb.app->handle_waiting_events_for_test();
+    EXPECT_EQ(last_item(kb), std::string("in French"));
+    EXPECT_TRUE(!kb.shows("notice 60") && !kb.shows("in French"));
+}
+
+TEST(waiting_messages_go_out_or_interrupt_but_not_both) {
+    proteus::tui::WaitingPrompts waiting;
+    std::atomic<bool> stop{false};
+    EXPECT_TRUE(!waiting.interrupt(stop) && !stop);
+    waiting.add({"one\ntwo", {}});
+    waiting.add({"three", {}});
+    EXPECT_EQ(waiting.preview(), std::string("one two"));
+    const auto handed = waiting.hand_over(stop);
+    EXPECT_EQ(handed ? handed->text : "", std::string("one\ntwo\n\nthree"));
+    EXPECT_TRUE(waiting.empty() && !waiting.hand_over(stop));
+
+    // The model has them, so nothing is left that the turn would have to stop for.
+    EXPECT_TRUE(!waiting.interrupt(stop) && !stop);
+    // A turn that stops gets nothing more. The next one does.
+    waiting.add({"four", {}});
+    EXPECT_TRUE(waiting.interrupt(stop) && stop);
+    EXPECT_TRUE(!waiting.hand_over(stop));
+    const auto next = waiting.take();
+    EXPECT_EQ(next ? next->text : "", std::string("four"));
+}
+
+// Copilot counts the requests that a user starts. A message is one, wherever it is in a turn.
+TEST(copilot_hears_who_wrote_a_message) {
+    std::vector<std::string> replies = {look_around(), look_around(), chat_text("Done.")};
+    std::vector<std::string> initiators;
+    size_t next = 0;
+    ScriptedServer server([&](const std::string& head, const std::string&) {
+        const std::string lower = proteus::to_lower(head);
+        if (lower.starts_with("get ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        const size_t at = lower.find("x-initiator: ");
+        initiators.push_back(at == std::string::npos ? "none" : lower.substr(at + 13, lower.find_first_of("\r\n", at) - at - 13));
+        return next < replies.size() ? replies[next++] : std::string();
+    });
+    AgentRig rig("proteus_copilot_message", server.url());
+    rig.cfg.auth_kind = proteus::ProviderAuthKind::GitHubCopilot;
+    rig.cfg.provider_name = "copilot";
+    rig.cfg.api_key = "tid=mock;proxy-ep=proxy.individual.githubcopilot.com";
+    auto agent = rig.agent();
+    proteus::AgentCallbacks cbs;
+    cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+        if (agent->messages().size() != 5) return std::nullopt;
+        return proteus::Prompt{"in French", {}};
+    };
+    const auto res = agent->run_turn("look around", cbs);
+    EXPECT_TRUE(res.ok());
+    EXPECT_TRUE((initiators == std::vector<std::string>{"user", "agent", "user"}));
 }
 
 }  // namespace

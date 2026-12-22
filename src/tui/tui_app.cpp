@@ -974,29 +974,49 @@ void TuiApp::join_models_worker() {
 }
 
 void TuiApp::launch_next_queued_turn() {
-    if (queued_messages_.empty() || !ctx_.agent) return;
-    std::string combined;
-    std::vector<ImageAttachment> combined_imgs;
-    while (!queued_messages_.empty()) {
-        auto q = std::move(queued_messages_.front());
-        queued_messages_.pop_front();
-        if (!q.text.empty()) {
-            if (!combined.empty()) combined += "\n\n";
-            combined += std::move(q.text);
-        }
-        for (auto& img : q.images) combined_imgs.push_back(std::move(img));
-    }
+    if (!ctx_.agent) return;
+    auto next = waiting_.take();
+    if (!next) return;
     steer_requested_ = false;
-    start_turn_worker(std::move(combined), std::move(combined_imgs));
+    waiting_on_screen_ = false;
+    start_turn_worker(std::move(next->text), std::move(next->images));
 }
 
 // Prompts that weren't sent go back into the input field, before a draft that is there, so that they
 // aren't lost.
-void TuiApp::restore_queued_prompts() {
-    while (!queued_messages_.empty()) {
-        composer_.put_back(std::move(queued_messages_.back()));
-        queued_messages_.pop_back();
+bool TuiApp::restore_queued_prompts() {
+    bool any = false;
+    while (auto prompt = waiting_.take_newest()) {
+        composer_.put_back(std::move(*prompt));
+        any = true;
     }
+    if (any) waiting_on_screen_ = false;
+    return any;
+}
+
+// Messages that came during a compaction or a verification start a turn, unless the user has stopped that.
+void TuiApp::go_on_after_job() {
+    if (cancel_requested_.load() && !steer_requested_) (void)restore_queued_prompts();
+    else launch_next_queued_turn();
+    steer_requested_ = false;
+}
+
+bool TuiApp::esc_was_for_waiting() {
+    const int64_t elapsed = now_ms() - waiting_left_ms_;
+    const bool late = waiting_on_screen_ || (waiting_left_ms_ > 0 && elapsed >= 0 && elapsed < kLateEscMs);
+    waiting_on_screen_ = false;
+    waiting_left_ms_ = 0;
+    return late;
+}
+
+static std::vector<std::string> tui_image_labels(const std::vector<ImageAttachment>& images) {
+    std::vector<std::string> labels;
+    for (const auto& img : images) {
+        std::string label = img.label.empty() ? "Image #" + std::to_string(labels.size() + 1) : img.label;
+        if (img.byte_size > 0) label += " · " + format_image_size(img.byte_size);
+        labels.push_back("[" + label + "]");
+    }
+    return labels;
 }
 
 void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> images,
@@ -1029,15 +1049,7 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
     }
     if (term_.active()) term_.set_program_status("working");
 
-    std::vector<std::string> img_labels;
-    img_labels.reserve(images.size());
-    for (size_t ii = 0; ii < images.size(); ++ii) {
-        const auto& img = images[ii];
-        std::string lbl = img.label.empty() ? ("Image #" + std::to_string(ii + 1)) : img.label;
-        if (img.byte_size > 0) lbl += " · " + format_image_size(img.byte_size);
-        img_labels.push_back("[" + lbl + "]");
-    }
-    add_user_item(prompt, std::move(img_labels), std::move(user_badge));
+    add_user_item(prompt, tui_image_labels(images), std::move(user_badge));
     TranscriptItem asst;
     asst.kind = TranscriptItem::Kind::Assistant;
     asst.running = true;
@@ -1047,6 +1059,17 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
                            watcher = active_auto_turn_watcher_id_]() mutable {
         AgentCallbacks cbs;
         cbs.should_cancel = [this]() { return cancel_requested_.load(); };
+        cbs.next_prompt = [this]() {
+            auto prompt = waiting_.hand_over(cancel_requested_);
+            if (prompt) {
+                UiEvent ev;
+                ev.kind = UiEvent::Kind::PromptHandedOver;
+                ev.text = prompt->text;
+                ev.image_labels = tui_image_labels(prompt->images);
+                push_ui_event(std::move(ev));
+            }
+            return prompt;
+        };
         cbs.on_text_delta = [this](std::string_view d) {
             UiEvent ev;
             ev.kind = UiEvent::Kind::TextDelta;
@@ -1340,6 +1363,17 @@ void TuiApp::drain_ui_events() {
         items_.push_back(std::move(it));
         return items_.back();
     };
+    // A reply that hasn't begun yet stays behind what is added.
+    auto before_next_reply = [&](const std::function<void()>& add) {
+        std::optional<TranscriptItem> next;
+        if (!items_.empty() && items_.back().kind == TranscriptItem::Kind::Assistant && items_.back().running &&
+            items_.back().text.empty() && items_.back().reasoning.empty()) {
+            next = std::move(items_.back());
+            items_.pop_back();
+        }
+        add();
+        if (next) items_.push_back(std::move(*next));
+    };
 
     for (auto& ev : batch) {
         switch (ev.kind) {
@@ -1481,6 +1515,7 @@ void TuiApp::drain_ui_events() {
                 total_tokens_cache_read_ += ev.tokens_cache_read;
                 busy_.store(false);
                 transient_status_.clear();
+                if (cancel_requested_.load() && !steer_requested_) (void)restore_queued_prompts();
                 steer_requested_ = false;
                 if (!steps_.empty()) {
                     bool all_done = true;
@@ -1503,7 +1538,7 @@ void TuiApp::drain_ui_events() {
                     }
                 }
                 active_auto_turn_watcher_id_.clear();
-                if (!queued_messages_.empty()) {
+                if (!waiting_.empty()) {
                     launch_next_queued_turn();
                 } else {
                     if (ctx_.agent && ctx_.agent->dry_run() &&
@@ -1521,9 +1556,9 @@ void TuiApp::drain_ui_events() {
                 busy_.store(false);
                 transient_status_.clear();
                 active_auto_turn_watcher_id_.clear();
-                if (steer_requested_ && !queued_messages_.empty()) {
+                if (steer_requested_ && !waiting_.empty()) {
                     steer_requested_ = false;
-                    add_notice("Interrupted — steering with queued prompt.");
+                    add_notice("Interrupted for your message.");
                     launch_next_queued_turn();
                 } else {
                     steer_requested_ = false;
@@ -1534,7 +1569,7 @@ void TuiApp::drain_ui_events() {
                         add_notice("Error: " + ev.text, true);
                         if (term_.active()) term_.set_program_status("error");
                     }
-                    restore_queued_prompts();
+                    (void)restore_queued_prompts();
                 }
                 break;
             case UiEvent::Kind::CompactDone: {
@@ -1548,9 +1583,7 @@ void TuiApp::drain_ui_events() {
                 const bool failed = ev.is_error && !cancelled;
                 add_notice(cancelled ? "Compaction cancelled. The conversation stays as it was." : ev.text, failed);
                 if (term_.active()) term_.set_program_status(failed ? "error" : "idle");
-                if (cancelled && !steer_requested_) restore_queued_prompts();
-                else launch_next_queued_turn();
-                steer_requested_ = false;
+                go_on_after_job();
                 break;
             }
             case UiEvent::Kind::VerifyDone:
@@ -1558,6 +1591,7 @@ void TuiApp::drain_ui_events() {
                 transient_status_.clear();
                 add_notice(ev.text, ev.is_error);
                 if (term_.active()) term_.set_program_status(ev.is_error ? "error" : "idle");
+                go_on_after_job();
                 break;
             case UiEvent::Kind::RequestPermission: {
                 std::lock_guard<std::mutex> lk(modal_bridge_mu_);
@@ -1697,18 +1731,20 @@ void TuiApp::drain_ui_events() {
                 }
                 break;
             }
-            case UiEvent::Kind::Notice: {
-                // A reply that hasn't begun yet comes after it.
-                std::optional<TranscriptItem> waiting;
-                if (!items_.empty() && items_.back().kind == TranscriptItem::Kind::Assistant && items_.back().running &&
-                    items_.back().text.empty() && items_.back().reasoning.empty()) {
-                    waiting = std::move(items_.back());
-                    items_.pop_back();
-                }
-                add_notice(std::move(ev.text), ev.is_error);
-                if (waiting) items_.push_back(std::move(*waiting));
+            case UiEvent::Kind::Notice:
+                before_next_reply([&] { add_notice(std::move(ev.text), ev.is_error); });
                 break;
-            }
+            case UiEvent::Kind::PromptHandedOver:
+                // It stands where the model reads it. Someone who has scrolled up goes on reading there.
+                before_next_reply([&] {
+                    if (!items_.empty()) items_.back().running = false;
+                    TranscriptItem it;
+                    it.kind = TranscriptItem::Kind::User;
+                    it.text = std::move(ev.text);
+                    it.image_labels = std::move(ev.image_labels);
+                    items_.push_back(std::move(it));
+                });
+                break;
             case UiEvent::Kind::Pause: {
                 // The pause shows itself in the place of "Thinking…".
                 auto is_empty_reply = [](const TranscriptItem& it) {
@@ -3143,7 +3179,7 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         (ev.mods & kModCtrl) && ev.text == "c") {
         return handle_ctrl_c();
     }
-    if (ev.kind != InputEvent::Kind::Mouse) leave_asked_ms_ = 0;  // the user goes on
+    if (ev.kind != InputEvent::Kind::Mouse) leave_asked_ms_ = late_esc_ms_ = 0;  // the user goes on
 
     // Global Ctrl+L force full repaint
     if (ev.kind == InputEvent::Kind::Key && ev.key == KeyCode::Char &&
@@ -3295,13 +3331,12 @@ bool TuiApp::handle_event(const InputEvent& ev) {
             }
             if (ev.text == "s" && busy_.load()) {
                 if (Prompt draft = composer_.take(); !draft.empty()) {
-                    queued_messages_.push_back(std::move(draft));
+                    waiting_.add(std::move(draft));
                     ac_open_ = false;
                 }
-                if (!queued_messages_.empty()) {
+                if (waiting_.interrupt(cancel_requested_)) {
                     steer_requested_ = true;
-                    cancel_requested_.store(true);
-                    transient_status_ = "Steering…";
+                    transient_status_ = "Interrupting…";
                 }
                 return true;
             }
@@ -3312,6 +3347,11 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 return true;
             }
             if (busy_.load()) {
+                if (restore_queued_prompts()) return true;
+                if (esc_was_for_waiting()) {
+                    late_esc_ms_ = now_ms();
+                    return true;
+                }
                 steer_requested_ = false;
                 cancel_requested_.store(true);
                 if (!active_auto_turn_watcher_id_.empty() || !pending_auto_turns_.empty() ||
@@ -3371,6 +3411,9 @@ bool TuiApp::asked_to_leave() const {
 }
 
 std::string TuiApp::composer_hint() const {
+    if (busy_.load() && late_esc_ms_ > 0 && now_ms() - late_esc_ms_ <= kLeaveAgainMs) {
+        return "The model has your message already  ·  Esc again stops the turn";
+    }
     if (!asked_to_leave()) {
         const bool mistyped = !composer_.text().empty() && composer_.text() == mistyped_command_;
         return mistyped ? mistyped_command_hint_ : "";
@@ -4031,10 +4074,12 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         return running_;
     }
 
-    if (ev.key == KeyCode::Up && composer_.text().empty() && !queued_messages_.empty()) {
-        composer_.put_back(std::move(queued_messages_.back()));  // to change it
-        queued_messages_.pop_back();
-        return true;
+    if (ev.key == KeyCode::Up && composer_.text().empty()) {
+        if (auto newest = waiting_.take_newest()) {  // to change it
+            composer_.put_back(std::move(*newest));
+            if (waiting_.empty()) waiting_on_screen_ = false;
+            return true;
+        }
     }
 
     const size_t images = composer_.images().size();
@@ -4077,15 +4122,12 @@ void TuiApp::submit_composer() {
     Prompt prompt = composer_.take();
     if (prompt.empty()) return;
     if (busy_.load()) {
-        queued_messages_.push_back(std::move(prompt));
+        waiting_.add(std::move(prompt));
+        if (cancel_requested_.load()) steer_requested_ = true;  // for the next turn, because this one stops
         return;
     }
     if (!ctx_.agent) {
-        std::vector<std::string> lbls;
-        for (const auto& img : prompt.images) {
-            lbls.push_back("[" + img.label + " · " + format_image_size(img.byte_size) + "]");
-        }
-        add_user_item(std::move(prompt.text), std::move(lbls));
+        add_user_item(std::move(prompt.text), tui_image_labels(prompt.images));
         return;
     }
     start_turn_worker(std::move(prompt.text), std::move(prompt.images));
@@ -4275,7 +4317,7 @@ void TuiApp::maybe_launch_bg_wakeup() {
     bool can_wake_now = !busy_.load() && !perm_dock_active_ && !dry_run_dock_active_ &&
                         picker_kind_ == PickerKind::None &&
                         modal_kind_ == ModalKind::None &&
-                        queued_messages_.empty() && composer_.text().empty();
+                        waiting_.empty() && composer_.text().empty();
 
     // Only drain passive background events when idle and able to wake immediately; otherwise
     // leave them in BackgroundTracker for AgentLoop::run_turn() to inject as <proteus-note>.
@@ -4314,7 +4356,7 @@ void TuiApp::maybe_launch_bg_wakeup() {
     if (auto_turns_paused_ || pending_auto_turns_.empty()) return;
     if (busy_.load() || perm_dock_active_ || dry_run_dock_active_ ||
         picker_kind_ != PickerKind::None ||
-        modal_kind_ != ModalKind::None || !queued_messages_.empty()) {
+        modal_kind_ != ModalKind::None || !waiting_.empty()) {
         return;
     }
     if (pending_auto_turns_.front().pause_on_user_input && !composer_.text().empty()) {
@@ -4545,11 +4587,14 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     int main_w = cols - sidebar_w;
 
     int max_dock_h = std::max(5, (rows - header_h - status_h) * 2 / 3);
+    const bool any_waiting = !waiting_.empty();
     int queue_h = (!perm_dock_active_ && !dry_run_dock_active_ &&
                    picker_kind_ == PickerKind::None &&
-                   !queued_messages_.empty())
+                   any_waiting)
                       ? 1
                       : 0;
+    if (waiting_on_screen_ && !any_waiting) waiting_left_ms_ = now_ms();
+    waiting_on_screen_ = queue_h > 0;
 
     int dock_h = 3;
     if (perm_dock_active_) {
@@ -4898,7 +4943,8 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
                 std::string(kSpinnerFrames[spin]) + " ",
                 make_style(theme_.accent, theme_.bg, kAttrBold)});
             const std::string pause = pause_text();
-            const std::string status = pause.empty() ? "Thinking…" : pause + " (Esc cancels) · " + pause_reason_;
+            const std::string status =
+                pause.empty() ? "Thinking…" : pause + (waiting_.empty() ? " (Esc cancels) · " : " · ") + pause_reason_;
             waiting.spans.push_back(StyledSpan{truncate_display(status, std::max(6, content_w - 2)),
                                                make_style(theme_.muted, theme_.bg, kAttrItalic)});
             out.push_back(std::move(waiting));
@@ -5311,7 +5357,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         }
         if (y < y_end) {
             buf.put_text(tx, y++, tw,
-                         truncate_display(indent + "Enter send/queue · Ctrl+J newline · ^S steer · ^P palette · ^B sidebar", tw),
+                         truncate_display(indent + "Enter send · Ctrl+J newline · Esc stop · ^P palette · ^B sidebar", tw),
                          make_style(theme_.muted, theme_.bg));
         }
         last_total_lines_ = 0;
@@ -5690,17 +5736,10 @@ void TuiApp::draw_steps_strip(CellBuffer& buf, Rect r) {
 
 void TuiApp::draw_queue_strip(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, make_style(theme_.fg, theme_.surface));
-    const auto& qf = queued_messages_.front();
-    std::string preview;
-    if (!qf.images.empty()) {
-        preview = "[" + std::to_string(qf.images.size()) + " image(s)] ";
-    }
-    preview += qf.text;
-    for (char& c : preview) {
-        if (c == '\n' || c == '\r') c = ' ';
-    }
-    std::string left = " ↳ Queued (" + std::to_string(queued_messages_.size()) + "): ";
-    std::string right = "  ^S steer now · ↑ edit ";
+    const size_t count = waiting_.size();
+    const std::string preview = waiting_.preview();
+    std::string left = " ↳ Waiting" + (count > 1 ? " (" + std::to_string(count) + ")" : "") + ": ";
+    std::string right = "  Esc take back · ^S send now ";
     int rw = display_width(right);
     int lw = buf.put_text(r.x, r.y, r.w, left, make_style(theme_.accent, theme_.surface, kAttrBold));
     int avail = std::max(4, r.w - lw - rw);
@@ -6005,7 +6044,7 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
 
     if (composer_.text().empty()) {
         std::string ph = busy_.load()
-                             ? "Queue follow-up message…  (Enter queue · ^S steer · Esc cancel)"
+                             ? "Add a message…  (Enter with the next step · ^S right now · Esc stop)"
                              : (images.empty()
                                     ? "Ask Proteus anything…  (/model · /mode · @file · ^V/Alt+V paste image)"
                                     : "Add a message for the attached image(s), or press Enter to send…");

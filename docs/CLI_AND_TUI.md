@@ -221,7 +221,7 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 - **Below-the-prompt background tray (`Ctrl+T`):** Surfaces active background shells, subagents, and reactive watchers; items that complete successfully auto-clear from the tray, status bar, and sidebar (remaining queryable via `bg_list` / `bg_inspect`), while failed, timed-out, or cancelled items stay visible until dismissed.
 - **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
 - **Long prompts:** Long lines wrap between words, and the composer grows to a third of the screen. After that it scrolls, and its borders say how many rows are above and below.
-- **Queue & steer while streaming:** Press `Enter` while a response streams to queue a follow-up, or `Ctrl+S` to interrupt and steer immediately.
+- **Messages during a turn:** `Enter` hands your message to the model with its next step, after the running tools have finished. Until then it waits above the composer, and `Esc` takes it back. `Ctrl+S` doesn't wait: it stops the turn and starts a new one with your message. What is still waiting when a turn, a compaction or a verification is done starts the next turn.
 - **Image pasting & drag-and-drop:** Press `Ctrl+V` or `Alt+V` to paste a screenshot/image directly from the OS clipboard (Windows, macOS, Wayland/X11), drag-and-drop or paste a local image path, or use `/image <path>`. Attached images show as `[Image #1]` chips in the composer (`Backspace` at the start of the text removes the last one) and encode natively for Anthropic, OpenAI Chat/Responses, Gemini, Bedrock, and Copilot.
 
 ### Trusting a Project
@@ -242,7 +242,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 
 | Key / Input | Action |
 |---|---|
-| `Enter` | Send prompt (or queue follow-up while streaming) |
+| `Enter` | Send the prompt. During a turn, the model gets it with its next step |
 | `Ctrl+J`, or `\` then `Enter` | New line, in every terminal |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` | New line, where the terminal tells them from `Enter` |
 | `Ctrl+V` / `Alt+V` | Paste image (or text) from OS clipboard (`Alt+V` recommended in Windows Terminal) |
@@ -252,8 +252,8 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `Ctrl+W`, or `Alt+Backspace` | Delete the word before the cursor |
 | `Ctrl+U` | Clear the line, or remove it if it is empty. In an empty composer: remove all images |
 | `Backspace` *(start of the text)* | Remove the last attached image |
-| `Ctrl+S` *(while streaming)* | Interrupt current turn and steer with queued/typed prompt |
-| `↑` *(empty composer, queue active)* | Recall last queued message back into composer |
+| `Ctrl+S` *(during a turn)* | Stop what is running, and send the draft and all waiting messages at once |
+| `↑` *(empty composer, waiting messages)* | Take only the newest one back, to change it |
 | `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
 | `@` | Workspace `@file` autocomplete |
 | `Ctrl+O` or click tool / group row | 2-state expand/collapse of grouped exploration runs (`▸ Explored ...`), tool outputs, diffs, Code Mode scripts, and thoughts (clicking a group row toggles just that group). A `code_exec` is part of a group only if everything the script did was a read |
@@ -267,8 +267,8 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `n` / `4` | Approval dialog: say no and tell Proteus what to do instead (`Enter` alone just says no) |
 | `Esc` | Approval dialog: say no |
 | `v` | Approval dialog: show everything that is being approved, with `↑↓`, `PgUp`/`PgDn` and `End` to scroll; `Esc` goes back |
-| `Esc` | Close a dock or dialog, or cancel the turn |
-| `Ctrl+C` | The same, and otherwise clear the composer: `↑` brings the text back. Press it twice within 2 seconds to leave |
+| `Esc` | Close a dock or dialog. During a turn: take the waiting messages back, or stop the turn if there are none |
+| `Ctrl+C` | Close a dock or dialog, or stop the turn. Otherwise clear the composer: `↑` brings the text back. Press it twice within 2 seconds to leave |
 
 In tmux and in the console built into Windows, `Shift+Enter` arrives as `Enter`. Use `Ctrl+J` there.
 

@@ -173,7 +173,7 @@ public:
     void set_clock_for_test(std::function<int64_t()> clock) { clock_ = std::move(clock); }
     bool has_dry_run_dock() const { return dry_run_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
-    size_t queued_count() const { return queued_messages_.size(); }
+    size_t queued_count() const { return waiting_.size(); }
     const std::string& composer_text() const { return composer_.text(); }
     const std::vector<TranscriptItem>& items() const { return items_; }
 
@@ -230,6 +230,7 @@ private:
             StepsUpdated,
             Notice,
             Pause,
+            PromptHandedOver,  // the model gets what was waiting
         };
         Kind kind = Kind::TextDelta;
         std::string text;
@@ -243,6 +244,7 @@ private:
         uint64_t fetch_gen = 0;
         std::vector<std::string> models;
         std::vector<PlanStep> steps;
+        std::vector<std::string> image_labels;
     };
 
     struct PendingPermission {
@@ -294,7 +296,7 @@ private:
     void start_turn_worker(std::string prompt, std::vector<ImageAttachment> images = {},
                            std::string user_badge = "");
     void start_compact_worker(std::string focus);
-    void restore_queued_prompts();
+    bool restore_queued_prompts();  // false if there were none
     void start_verify_worker(std::string script_override);
     void start_mcp_auth_worker(std::string server_name);
     void join_worker();
@@ -304,6 +306,7 @@ private:
     void drain_ui_events();
     std::string pause_text() const;  // the countdown to the next try of a request, or ""
     void launch_next_queued_turn();
+    void go_on_after_job();
     void maybe_launch_bg_wakeup();
     BackgroundTracker* tracker() const;
     std::vector<BgItemSnapshot> collect_bg_tray_items(bool apply_filter) const;
@@ -457,8 +460,15 @@ private:
     ModelFlags session_flags_;  // from the command line, for the list that --resume opens
 
     // Message queueing while streaming
-    std::deque<Prompt> queued_messages_;
-    bool steer_requested_ = false;
+    WaitingPrompts waiting_;
+    bool steer_requested_ = false;  // the turn stops for the sake of what is waiting
+    // Esc takes waiting messages back, and only then stops the turn. One that comes when the messages have just gone
+    // to the model was still meant for them.
+    static constexpr int64_t kLateEscMs = 700;
+    bool waiting_on_screen_ = false;
+    int64_t waiting_left_ms_ = 0;  // when they disappeared from the screen because the model got them
+    int64_t late_esc_ms_ = 0;
+    bool esc_was_for_waiting();
 
     // Reactive watcher-to-turn queue & kill-switch
     struct PendingAutoTurn {
