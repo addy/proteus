@@ -1002,7 +1002,8 @@ TEST(the_change_to_gash_is_announced_once) {
 
 TEST(windows_folders_are_listed_completely) {
     Workspace ws("proteus_listing");
-    const std::string deep = "deep/" + std::string(120, 'x') + "/" + std::string(120, 'y');  // longer than MAX_PATH
+    // Longer than MAX_PATH, and no folder on the way has 248 to 259 characters: mkdir() can't make those on Windows.
+    const std::string deep = "deep/" + std::string(240 - ws.path("deep/").size(), 'x') + "/" + std::string(120, 'y');
     for (const char* name : {"plain.txt", "\xC3\xBCml\xC3\xA4ut.txt", "\xF0\x9F\x98\x80.txt", ".hidden", "two words.txt", "folder/x"}) {
         ws.put(name, "x");
         ws.put(deep + "/" + name, "x");
