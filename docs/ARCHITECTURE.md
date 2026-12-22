@@ -128,6 +128,7 @@ proteus/
 │       ├── terminal.cpp/hpp    # Cell buffer, DEC 2026 diff renderer, Kitty keys, libgrapheme
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
 │       ├── composer.cpp/hpp    # The prompt being written: what keys do to it, earlier prompts
+│       ├── editor.cpp/hpp      # Opens a prompt in $VISUAL or $EDITOR, which has the terminal meanwhile
 │       ├── trust_prompt.cpp/hpp # The question whether to trust a project
 │       ├── session_list.cpp/hpp # The list of saved sessions, with its filter
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar

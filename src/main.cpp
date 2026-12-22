@@ -24,6 +24,7 @@
 #include "security/project_trust.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/editor.hpp"
 #include "tui/trust_prompt.hpp"
 #include "tui/tui_app.hpp"
 
@@ -2349,6 +2350,7 @@ int main(int argc, char** argv) {
         tctx.bg_tracker = &bg_tracker;
         tctx.mcp = no_mcp ? nullptr : &mcp;
         tctx.hooks = &hooks;
+        tctx.editor = proteus::tui::users_editor();
 
         proteus::tui::TuiApp app(tctx);
         if (!cli_image_paths.empty()) {

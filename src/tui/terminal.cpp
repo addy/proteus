@@ -1250,6 +1250,15 @@ std::string kitty_encode_delete(uint32_t image_id, uint32_t placement_id, bool f
 // TerminalSession (RAII alternate-screen driver)
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode. The second one undoes
+// all of it except the alt screen.
+constexpr std::string_view kTermOwnScreen = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u";
+constexpr std::string_view kTermPlainScreen = "\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h";
+
+}  // namespace
+
 TerminalSession::~TerminalSession() {
     leave();
 }
@@ -1287,17 +1296,7 @@ Status TerminalSession::enter(std::string_view title) {
         return Status::Err("tcgetattr failed");
     }
     saved_termios_ = orig;
-
-    termios raw = *orig;
-    raw.c_iflag &= ~static_cast<tcflag_t>(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
-    raw.c_oflag &= ~static_cast<tcflag_t>(OPOST);
-    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-    raw.c_cflag &= ~static_cast<tcflag_t>(CSIZE | PARENB);
-    raw.c_cflag |= CS8;
-    raw.c_cc[VMIN] = 0;
-    raw.c_cc[VTIME] = 0;
-
-    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+    if (!set_own_modes()) {
         delete orig;
         saved_termios_ = nullptr;
         return Status::Err("tcsetattr(raw) failed");
@@ -1318,37 +1317,70 @@ Status TerminalSession::enter(std::string_view title) {
     sa.sa_flags = 0;
     sigaction(SIGWINCH, &sa, nullptr);
 
-    // Enter alt screen, hide cursor, enable bracketed paste, SGR 1006 mouse, Kitty keyboard mode.
+    // Only push/set terminal title when caller requested one (lets multiplexers like Pleroma/Rex keep theirs).
+    title_pushed_ = !title.empty();
+    if (title_pushed_) write_all("\x1b[22;0t");
+    write_all(kTermOwnScreen);
+    if (title_pushed_) set_title(title);
+    active_ = true;
+    return Status::Ok();
+}
+
+// Raw input. The modes from before stay in saved_termios_ and saved_nt_*_mode_.
+bool TerminalSession::set_own_modes() {
+    termios raw = *static_cast<termios*>(saved_termios_);
+    raw.c_iflag &= ~static_cast<tcflag_t>(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.c_oflag &= ~static_cast<tcflag_t>(OPOST);
+    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    raw.c_cflag &= ~static_cast<tcflag_t>(CSIZE | PARENB);
+    raw.c_cflag |= CS8;
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) return false;
+
     // On Windows, clear ENABLE_QUICK_EDIT_MODE (which steals clicks for selection) and enable
     // ENABLE_VIRTUAL_TERMINAL_INPUT so Rex/ConPTY delivers SGR 1006 mouse, Kitty keys, and APC replies.
 #ifdef __COSMOPOLITAN__
     if (IsWindows()) {
-        int64_t hin = GetStdHandle(kNtStdInputHandle);
-        int64_t hout = GetStdHandle(kNtStdOutputHandle);
-        uint32_t in_mode = 0, out_mode = 0;
-        if (GetConsoleMode(hin, &in_mode) && GetConsoleMode(hout, &out_mode)) {
-            saved_nt_in_mode_ = in_mode;
-            saved_nt_out_mode_ = out_mode;
-            nt_console_active_ = true;
-            last_nt_mouse_buttons_ = 0;
-            key_text_.reset();
-            uint32_t raw_in = (kNtEnableVirtualTerminalInput | kNtEnableMouseInput |
-                               kNtEnableWindowInput | kNtEnableExtendedFlags);
-            SetConsoleMode(hin, raw_in);
-            SetConsoleMode(hout, out_mode | kNtEnableVirtualTerminalProcessing);
+        const int64_t hin = GetStdHandle(kNtStdInputHandle);
+        const int64_t hout = GetStdHandle(kNtStdOutputHandle);
+        if (!nt_console_active_) {
+            nt_console_active_ = GetConsoleMode(hin, &saved_nt_in_mode_) && GetConsoleMode(hout, &saved_nt_out_mode_);
+        }
+        if (nt_console_active_) {
+            SetConsoleMode(hin, kNtEnableVirtualTerminalInput | kNtEnableMouseInput | kNtEnableWindowInput |
+                                    kNtEnableExtendedFlags);
+            SetConsoleMode(hout, saved_nt_out_mode_ | kNtEnableVirtualTerminalProcessing);
         }
     }
 #endif
-    // Only push/set terminal title when caller requested one (lets multiplexers like Pleroma/Rex keep theirs).
-    title_pushed_ = !title.empty();
-    if (title_pushed_) {
-        write_all("\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u");
-        set_title(title);
-    } else {
-        write_all("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u");
+    last_nt_mouse_buttons_ = 0;
+    key_text_.reset();
+    return true;
+}
+
+void TerminalSession::restore_modes() {
+#ifdef __COSMOPOLITAN__
+    if (nt_console_active_) {
+        SetConsoleMode(GetStdHandle(kNtStdInputHandle), saved_nt_in_mode_);
+        SetConsoleMode(GetStdHandle(kNtStdOutputHandle), saved_nt_out_mode_);
     }
-    active_ = true;
-    return Status::Ok();
+#endif
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, static_cast<termios*>(saved_termios_));
+}
+
+void TerminalSession::lend(std::string_view text) {
+    if (!active_) return;
+    if (caps_.kitty_graphics) write_all("\x1b_Ga=d,d=A,q=2\x1b\\");
+    write_all(std::string(kTermPlainScreen) + "\x1b[2J\x1b[H" + std::string(text) + "\r\n");
+    restore_modes();
+}
+
+void TerminalSession::take_back() {
+    if (!active_) return;
+    (void)set_own_modes();
+    write_all(kTermOwnScreen);
+    discard_input();
 }
 
 void TerminalSession::leave() {
@@ -1364,33 +1396,13 @@ void TerminalSession::leave() {
         write_all("\x1b_Ga=d,d=A,q=2\x1b\\");
     }
 
-    // Pop Kitty keyboard mode, disable mouse, disable bracketed paste, reset SGR, show cursor,
-    // exit alt screen, and restore previous terminal title if we pushed one.
-    if (title_pushed_) {
-        write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b]0;\x07\x1b[23;0t");
-        title_pushed_ = false;
-    } else {
-        write_all("\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l");
-    }
-
-#ifdef __COSMOPOLITAN__
-    if (nt_console_active_ && IsWindows()) {
-        int64_t hin = GetStdHandle(kNtStdInputHandle);
-        int64_t hout = GetStdHandle(kNtStdOutputHandle);
-        SetConsoleMode(hin, saved_nt_in_mode_);
-        SetConsoleMode(hout, saved_nt_out_mode_);
-        nt_console_active_ = false;
-        key_text_.reset();
-        last_nt_mouse_buttons_ = 0;
-    }
-#endif
-
-    if (saved_termios_) {
-        auto* orig = static_cast<termios*>(saved_termios_);
-        (void)tcsetattr(STDIN_FILENO, TCSANOW, orig);
-        delete orig;
-        saved_termios_ = nullptr;
-    }
+    // Then exit alt screen, and restore previous terminal title if we pushed one.
+    write_all(std::string(kTermPlainScreen) + (title_pushed_ ? "\x1b[?1049l\x1b]0;\x07\x1b[23;0t" : "\x1b[?1049l"));
+    title_pushed_ = false;
+    restore_modes();
+    nt_console_active_ = false;
+    delete static_cast<termios*>(saved_termios_);
+    saved_termios_ = nullptr;
 
     for (int i = 0; i < 2; ++i) {
         if (wake_fds_[i] >= 0) {

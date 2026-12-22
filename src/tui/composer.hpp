@@ -64,6 +64,8 @@ public:
     void paste(std::string_view text);  // line ends can be of any kind
     // Replaces what is between start and the cursor.
     void replace(size_t start, std::string_view text);
+    // Replaces the whole text. If nothing is left, Up brings the old one back.
+    void rewrite(std::string_view text);
 
     void attach(ImageAttachment image) { shown_.images.push_back(std::move(image)); }
     std::vector<ImageAttachment> take_images();

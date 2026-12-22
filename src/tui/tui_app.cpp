@@ -4,6 +4,7 @@
 #include "core/saved_sessions.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
+#include "tui/editor.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -3206,6 +3207,7 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
+    if (ev.kind != InputEvent::Kind::Mouse) editor_hint_.clear();
     if (ev.kind == InputEvent::Kind::Key && ev.key == KeyCode::Char &&
         (ev.mods & kModCtrl) && ev.text == "c") {
         return handle_ctrl_c();
@@ -3360,6 +3362,10 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 open_history_picker();
                 return true;
             }
+            if (ev.text == "x") {
+                edit_in_editor();
+                return true;
+            }
             if (ev.text == "o") {
                 execute_slash_command("/expand");
                 return true;
@@ -3440,6 +3446,39 @@ bool TuiApp::handle_ctrl_c() {
     return true;
 }
 
+// Opens the prompt in the user's own editor, which has the screen until it ends. A turn goes on meanwhile.
+void TuiApp::edit_in_editor() {
+    ac_open_ = false;
+    if (ctx_.editor.empty()) {
+        add_notice("There is no editor to open. Set $VISUAL or $EDITOR to one, as in EDITOR=nano.", true);
+        return;
+    }
+    const std::string before = composer_.text();
+    const int64_t opened_ms = now_ms();
+    term_.lend("The prompt is open in " + sanitize_terminal_preview(ctx_.editor) +
+               ". Save it and close the editor to come back.");
+    const auto edited = edit_text(before, ctx_.editor, ctx_.agent ? ctx_.agent->config().workspace_dir : "");
+    if (term_.active()) {
+        term_.take_back();
+        kitty_logo_transmitted_ = kitty_logo_placed_ = false;
+        InputEvent resize;
+        resize.kind = InputEvent::Kind::Resize;
+        term_.query_size(resize.cols, resize.rows);
+        (void)handle_event(resize);
+    }
+    last_typed_ms_ = now_ms();  // the last keys can still be on their way
+
+    if (!edited.ok()) {
+        add_notice(edited.error->message, true);
+    } else if (*edited.value != before) {
+        composer_.rewrite(*edited.value);
+    } else {
+        editor_hint_ = "Nothing was saved in the editor";
+        const bool at_once = last_typed_ms_ - opened_ms < 3000;
+        if (at_once) editor_hint_ += "  ·  Still open? Make it wait: code --wait";
+    }
+}
+
 bool TuiApp::asked_to_leave() const {
     const int64_t elapsed = now_ms() - leave_asked_ms_;
     return leave_asked_ms_ > 0 && elapsed >= 0 && elapsed <= kLeaveAgainMs;
@@ -3450,6 +3489,7 @@ std::string TuiApp::composer_hint() const {
         return "The model has your message already  ·  Esc again stops the turn";
     }
     if (!asked_to_leave()) {
+        if (!editor_hint_.empty()) return editor_hint_;
         const bool mistyped = !composer_.text().empty() && composer_.text() == mistyped_command_;
         return mistyped ? mistyped_command_hint_ : "";
     }

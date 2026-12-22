@@ -15,6 +15,7 @@ import codecs
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -207,8 +208,12 @@ class UnixProgram:
 
         self.terminal, program_end = pty.openpty()
         fcntl.ioctl(program_end, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
-        self.process = subprocess.Popen(command, cwd=folder, env=env, stdin=program_end, stdout=program_end,
-                                        stderr=program_end, start_new_session=True)
+        # Ctrl+C only reaches a program that belongs to the terminal. It has to say so itself before it starts.
+        start = ("import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+                 "os.execvp(sys.argv[1], sys.argv[1:])")
+        self.process = subprocess.Popen([sys.executable, "-I", "-c", start, *command], cwd=folder, env=env,
+                                        stdin=program_end, stdout=program_end, stderr=program_end,
+                                        start_new_session=True)
         os.close(program_end)
 
     def read(self) -> bytes:
@@ -295,6 +300,8 @@ class WindowsProgram:
         startup.attributes = ctypes.addressof(attributes)
         variables = "".join(f"{name}={env[name]}\0" for name in sorted(env, key=str.upper)) + "\0"
         process = ProcessInfo()
+        # Programs inherit it if whatever has started us had turned Ctrl+C off. In a real terminal it is on.
+        kernel32.SetConsoleCtrlHandler(None, False)
         EXTENDED_STARTUPINFO, UNICODE_ENVIRONMENT = 0x80000, 0x400
         check(kernel32.CreateProcessW(None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)), None, None,
                                       False, EXTENDED_STARTUPINFO | UNICODE_ENVIRONMENT,

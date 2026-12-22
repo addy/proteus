@@ -38,6 +38,7 @@ struct TuiContext {
     BackgroundTracker* bg_tracker = nullptr;
     McpManager* mcp = nullptr;
     HookEngine* hooks = nullptr;
+    std::string editor;  // the command for Ctrl+X, "" if there is none. See users_editor()
 };
 
 struct TranscriptItem {
@@ -333,6 +334,7 @@ private:
     bool handle_bg_tray_event(const InputEvent& ev);
     bool handle_composer_event(const InputEvent& ev);
     bool handle_ctrl_c();
+    void edit_in_editor();
     bool paste_from_clipboard();
     void submit_composer();
     void resolve_permission(UserApproval choice, std::string feedback = "");
@@ -448,6 +450,7 @@ private:
     std::string composer_hint() const;  // shown on the rule below the composer
     std::string mistyped_command_;      // what Enter didn't send, and the hint that says why
     std::string mistyped_command_hint_;
+    std::string editor_hint_;  // until the next key
 
     // Inline @file / /cmd autocomplete popup
     bool ac_open_ = false;

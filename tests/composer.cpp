@@ -3,7 +3,10 @@
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "core/replay.hpp"
+#include "tui/editor.hpp"
 #include "tui/terminal.hpp"
 #include "tui/tui_app.hpp"
 
@@ -16,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1157,6 +1161,196 @@ TEST(searching_answers_no_question) {
     kb.type("y");
     (void)kb.press(KeyCode::Enter);
     EXPECT_TRUE(kb.app->has_permission_dock());
+}
+
+// An editor that saves a text, if it has one, and ends. It can tell what it was started with.
+struct FakeEditor {
+    std::string folder = make_temp_dir("editor") + "/with blanks";
+    TuiContext context;
+
+    explicit FakeEditor(const std::optional<std::string>& saves, int exit_code = 0) {
+        const bool windows = proteus::process_is_windows_host();
+        (void)mkdir(folder.c_str(), 0755);
+        if (saves) write_file_str(folder + "/saves.txt", *saves);
+        const std::string program = folder + (windows ? "/editor.cmd" : "/editor");
+        if (windows) {
+            write_file_str(program, "@cd /d \"%~dp0\"\r\n"
+                                    "@>option.txt echo %1\r\n"
+                                    "@>file.txt echo %~2\r\n"
+                                    "@copy /y %2 opened.txt >nul\r\n" +
+                                        std::string(saves ? "@copy /y saves.txt %2 >nul\r\n" : "") +
+                                        "@exit " + std::to_string(exit_code) + "\r\n");
+        } else {
+            write_file_str(program, "#!/bin/sh\n"
+                                    "cd \"${0%/*}\"\n"
+                                    "echo \"$1\" >option.txt\n"
+                                    "echo \"$2\" >file.txt\n"
+                                    "cp -p \"$2\" opened.txt\n" +
+                                        std::string(saves ? "cat saves.txt >\"$2\"\n" : "") +
+                                        "exit " + std::to_string(exit_code) + "\n");
+            (void)chmod(program.c_str(), 0755);
+        }
+        context.editor = "\"" + proteus::native_path(program) + "\" --wait";
+    }
+    std::string line_in(const std::string& name) const {
+        const std::string text = read_file_str(folder + "/" + name);
+        return text.substr(0, text.find_first_of("\r\n"));
+    }
+    std::string file() const { return line_in("file.txt"); }  // what it was to edit
+};
+
+TEST(ctrl_x_opens_the_prompt_in_an_editor) {
+    const FakeEditor editor("\xEF\xBB\xBF" "Better words\r\nin two lines\r\n");
+    Keyboard kb(editor.context);
+    kb.type("Some words");
+    proteus::ImageAttachment image;
+    image.mime_type = "image/png";
+    image.base64_data = "AAAA";
+    image.byte_size = 3;
+    kb.app->attach_image(image);
+    EXPECT_TRUE(kb.ctrl('x'));
+    EXPECT_EQ(read_file_str(editor.folder + "/opened.txt"), std::string("Some words\n"));
+    EXPECT_EQ(editor.line_in("option.txt"), std::string("--wait"));
+    EXPECT_EQ(kb.text(), std::string("Better words\nin two lines"));
+    EXPECT_EQ(kb.app->pending_image_count(), static_cast<size_t>(1));
+    kb.type("!");  // the cursor is at the end
+    EXPECT_EQ(kb.text(), std::string("Better words\nin two lines!"));
+
+    // The file was private, and is gone.
+    EXPECT_TRUE(!editor.file().empty());
+    EXPECT_TRUE(!file_exists(editor.file()));
+    if (!proteus::process_is_windows_host()) {
+        struct stat st {};
+        EXPECT_EQ(stat((editor.folder + "/opened.txt").c_str(), &st), 0);
+        EXPECT_EQ(static_cast<int>(st.st_mode & 0777), 0600);
+    }
+}
+
+TEST(the_prompt_stays_if_the_editor_fails) {
+    const FakeEditor failing("Half of it\n", 3);
+    Keyboard kb(failing.context);
+    kb.type("Some words");
+    (void)kb.ctrl('x');
+    EXPECT_EQ(kb.text(), std::string("Some words"));
+    // What was saved isn't lost.
+    EXPECT_TRUE(contains(last_item(kb), "exit code 3"));
+    EXPECT_TRUE(!failing.file().empty());
+    EXPECT_TRUE(contains(last_item(kb), failing.file()));
+    EXPECT_EQ(read_file_str(failing.file()), std::string("Half of it\n"));
+
+    const FakeEditor gives_up(std::nullopt, 1);
+    Keyboard second(gives_up.context);
+    second.type("Some words");
+    (void)second.ctrl('x');
+    EXPECT_EQ(second.text(), std::string("Some words"));
+    EXPECT_TRUE(contains(last_item(second), "exit code 1"));
+    EXPECT_TRUE(!gives_up.file().empty());
+    EXPECT_TRUE(!file_exists(gives_up.file()));
+
+    TuiContext missing;
+    missing.editor = "no-such-editor --wait";
+    Keyboard third(missing);
+    third.type("Some words");
+    (void)third.ctrl('x');
+    EXPECT_EQ(third.text(), std::string("Some words"));
+    EXPECT_TRUE(contains(last_item(third), "no-such-editor"));
+    EXPECT_TRUE(contains(last_item(third), "wasn't found"));
+
+    Keyboard without;
+    without.type("Some words");
+    (void)without.ctrl('x');
+    EXPECT_EQ(without.text(), std::string("Some words"));
+    EXPECT_TRUE(contains(last_item(without), "$EDITOR"));
+}
+
+TEST(an_editor_that_saves_nothing) {
+    const FakeEditor editor(std::nullopt);
+    Keyboard kb(editor.context);
+    kb.type("Some words");
+    (void)kb.ctrl('x');
+    EXPECT_TRUE(!editor.file().empty());
+    EXPECT_EQ(kb.text(), std::string("Some words"));
+    EXPECT_TRUE(kb.shows("Nothing was saved in the editor"));
+    // It has ended so soon that it may have opened a window and not waited for it.
+    EXPECT_TRUE(contains(kb.screen(80), "code --wait"));
+    kb.type("!");
+    EXPECT_TRUE(!kb.shows("Nothing was saved in the editor"));
+
+    // Somebody has looked at the text for a while.
+    const FakeEditor slow(std::nullopt);
+    Keyboard second(slow.context);
+    second.app->set_clock_for_test([&] { return slow.file().empty() ? 1000000 : 1009000; });
+    (void)second.ctrl('x');
+    EXPECT_TRUE(second.shows("Nothing was saved in the editor"));
+    EXPECT_TRUE(!second.shows("--wait"));
+}
+
+TEST(a_prompt_emptied_in_the_editor_comes_back) {
+    const FakeEditor editor("\n\n");
+    Keyboard kb(editor.context);
+    kb.type("A long thought");
+    (void)kb.ctrl('x');
+    EXPECT_EQ(kb.text(), std::string());
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), std::string("A long thought"));
+}
+
+TEST(keys_after_the_editor_answer_no_question) {
+    const FakeEditor editor("Better words\n");
+    Keyboard kb(editor.context);
+    // The user writes for a minute, and the question comes while the last keys are still on their way.
+    kb.app->set_clock_for_test([&] { return kb.now + (editor.file().empty() ? 0 : 60000); });
+    kb.type("Some words");
+    (void)kb.ctrl('x');
+    EXPECT_EQ(kb.text(), std::string("Better words"));
+    proteus::PermissionRequest question;
+    question.tool_name = "shell";
+    question.target = "rm notes.txt";
+    kb.app->open_permission_question(question);
+    kb.now += 500;
+    kb.type("y");
+    EXPECT_TRUE(kb.app->has_permission_dock());
+    EXPECT_EQ(kb.text(), std::string("Better wordsy"));
+}
+
+TEST(which_editor_is_started) {
+    using proteus::tui::choose_editor;
+    EXPECT_EQ(choose_editor("code --wait", "vim", false), std::string("code --wait"));
+    EXPECT_EQ(choose_editor("", "vim", true), std::string("vim"));
+    EXPECT_EQ(choose_editor(" ", "", true), std::string("notepad"));
+    EXPECT_EQ(choose_editor("", " ", false), std::string());
+
+    proteus::ProgramPlaces windows;
+    windows.windows = true;
+    windows.system = "C:\\Windows\\System32";
+    windows.path = "C:\\bin;" + windows.system;
+    windows.pathext = ".EXE;.CMD";
+    windows.folder = "C:\\work";
+    windows.look_at = [](const std::string& file) {
+        const bool there = file == "C:\\bin\\code.cmd" || file == "C:\\Program Files\\Vim\\vim.exe" ||
+                           file == "C:\\Windows\\System32\\notepad.exe";
+        return there ? proteus::ProgramFile::CanStart : proteus::ProgramFile::Missing;
+    };
+    using Words = std::vector<std::string>;
+    const auto start = [&](const std::string& command) {
+        return proteus::tui::editor_start(command, "C:\\a b.md", "\\\\server\\work", windows);
+    };
+    const auto words = [&](const std::string& command) { return start(command).argv; };
+    EXPECT_EQ(start("code --wait").cwd, std::string("\\\\server\\work"));
+    EXPECT_TRUE(words("code --wait") == Words({"code", "--wait", "C:\\a b.md"}));
+    EXPECT_TRUE(words(R"(C:\Program Files\Vim\vim.exe)") == Words({R"(C:\Program Files\Vim\vim.exe)", "C:\\a b.md"}));
+    EXPECT_TRUE(words("C:/Program Files/Vim/vim") == Words({"C:/Program Files/Vim/vim", "C:\\a b.md"}));
+    EXPECT_TRUE(words(R"("C:\Program Files\Vim\vim.exe" -c "set tw=0" -n)") ==
+                Words({R"(C:\Program Files\Vim\vim.exe)", "-c", "set tw=0", "-n", "C:\\a b.md"}));
+    EXPECT_TRUE(words(R"('C:/Program Files/Vim/vim.exe'  -n )") ==
+                Words({"C:/Program Files/Vim/vim.exe", "-n", "C:\\a b.md"}));
+
+    // Notepad through cmd.exe, which can't work in a network folder.
+    const proteus::ProgramStart notepad = start("notepad");
+    EXPECT_TRUE(notepad.argv == Words({"C:\\Windows\\System32\\cmd.exe"}));
+    EXPECT_EQ(notepad.raw_arguments,
+              std::string(R"(/e:ON /v:OFF /d /s /c ""C:\Windows\System32\notepad.exe" "C:\a b.md"")"));
+    EXPECT_EQ(notepad.cwd, windows.system);
 }
 
 }  // namespace
