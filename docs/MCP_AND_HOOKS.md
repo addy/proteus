@@ -142,7 +142,7 @@ Plugins can:
 External hooks receive event JSON on `stdin` and return JSON decisions on `stdout`. Exit code `2` blocks the action using `stderr` as the reason. That works in every shell, also for a program that the hook's command starts, such as `python check.py`.
 
 - Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
-- Supports `"timeoutMs"` (default `10000`) and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing). The time limit covers everything from the start of the hook to its end, so a hook that doesn't read its input can't hold up Proteus.
+- Supports `"timeoutMs"` (default `10000`) and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing). The time limit covers everything from the start of the hook to its end, so a hook that doesn't read its input can't hold up Proteus. On Linux and macOS, programs that the hook has started go on when its time is up.
 - **Shell-free direct execution:**
   - Provide `"args": [...]` or `"direct": true` (or `"shell": false`) to execute `"command"` directly without `/bin/sh -c` or `powershell.exe` (eliminates ~250 ms PowerShell startup overhead on Windows and avoids shell interpolation).
   - Even without `"args"` or `"direct"`, any `"command"` without shell metacharacters that resolves to a `/zip/...` path, an executable regular file (POSIX), or a native `.exe`/`.com`/PE executable (Windows) automatically uses direct execution; interpreter scripts (such as `.ps1`, `.bat`, `.cmd`, or non-executable files) stay on the shell path unless `"direct": true` or `"args"` is specified. Set `"shell": true` (or `"direct": false`) to force shell execution (cannot be combined with `"args"`).
