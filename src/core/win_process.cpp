@@ -383,7 +383,10 @@ void require_native_exit_codes() {
 #endif
 }
 
-void continue_inherited_files() {
+void take_over_std_files() {
+    for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+        if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) (void)open("/dev/null", O_RDWR);  // gets the lowest free number
+    }
 #if defined(__COSMOPOLITAN__) && defined(__x86_64__)
     if (!IsWindows()) return;
     const int64_t in = GetStdHandle(kNtStdInputHandle);
