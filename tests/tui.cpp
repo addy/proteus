@@ -165,6 +165,41 @@ TEST(tui_input_parser) {
     EXPECT_EQ(del, std::string("\x1b_Ga=d,d=i,i=77,p=1,q=2\x1b\\"));
 }
 
+// Windows delivers characters that aren't on the keyboard layout in a way of its own. These events are recorded.
+TEST(every_character_from_a_windows_console_arrives) {
+    constexpr uint16_t kAlt = 18, kNumber6 = 102;
+    proteus::WindowsKeyText keys;
+    std::string text;
+    auto press = [&](uint16_t key, uint16_t utf16) {
+        keys.add(true, key, utf16, text);
+        keys.add(false, key, utf16, text);
+    };
+    auto type_number = [&](uint16_t utf16) {
+        keys.add(true, kAlt, 0, text);
+        press(kNumber6, 0);
+        keys.add(false, kAlt, utf16, text);
+    };
+    press('A', 'a');
+    press(0, 0x00FC);       // a letter from another layout
+    type_number(0x20AC);
+    type_number(0x2013);
+    type_number(0xD83C);    // an emoji comes in two halves
+    type_number(0xDF52);
+    keys.add(true, kAlt, 0, text);  // Alt alone
+    keys.add(false, kAlt, 0, text);
+    keys.add(true, 0, 0xD83C, text);  // some terminals send the halves as normal keys
+    keys.add(true, 0, 0xDF52, text);
+    press('Z', 'z');
+    CHECK(text == "aü€–🍒🍒z");
+
+    // Half a character from before a reset doesn't change what comes next
+    text.clear();
+    type_number(0xD83C);
+    keys.reset();
+    press('B', 'b');
+    CHECK(text == "b");
+}
+
 // --- Milestone 4: Incremental Markdown, Syntax Lexer & Colored Unified Diff ---
 
 TEST(tui_markdown_and_highlighter) {
