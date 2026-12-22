@@ -1,6 +1,7 @@
 #include "tools/feedback.hpp"
 
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "core/utf8.hpp"
 
 #include "llm/provider.hpp"
@@ -20,7 +21,6 @@
 #include <poll.h>
 #include <set>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -100,38 +100,20 @@ Result<std::pair<int, std::string>> run_parse_checker_cmd(
     const std::vector<std::string>& argv_s,
     int timeout_ms) {
     int pipefd[2]{-1, -1};
-    if (pipe(pipefd) != 0) {
+    if (!open_pipe(pipefd)) {
         return Result<std::pair<int, std::string>>::Err("pipe() failed");
     }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
-
-    std::vector<char*> argv;
-    argv.reserve(argv_s.size() + 1);
-    for (const auto& s : argv_s) argv.push_back(const_cast<char*>(s.c_str()));
-    argv.push_back(nullptr);
-
-    auto env_storage = build_sanitized_env_storage();
-    std::vector<char*> envp;
-    envp.reserve(env_storage.size() + 1);
-    for (auto& s : env_storage) envp.push_back(s.data());
-    envp.push_back(nullptr);
-
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp.data());
-    posix_spawn_file_actions_destroy(&actions);
+    ProgramStart start;
+    start.argv = argv_s;
+    start.env = build_sanitized_env_storage();
+    start.out = start.err = pipefd[1];
+    auto started = start_program(start);
     close(pipefd[1]);
-
-    if (rc != 0) {
+    if (!started.ok()) {
         close(pipefd[0]);
-        return Result<std::pair<int, std::string>>::Err("spawn failed");
+        return Result<std::pair<int, std::string>>::Err(started.error->message);
     }
+    const pid_t pid = started.value->pid();
 
     fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
     std::string out;

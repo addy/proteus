@@ -96,9 +96,11 @@ CXX_FLAGS   := -mcosmo -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(T
 
 DEV_CFLAGS   := $(C_FLAGS) -g $(DEV_MAP) -ffunction-sections -fdata-sections
 DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g $(DEV_MAP) -ffunction-sections -fdata-sections -MMD -MP
-# --wrap: exit codes on Windows, see src/core/win_process.cpp, and closing files, see src/core/zip_file_close.cpp
-# (scripts/link_compact.py does the same)
-DEV_LDFLAGS  := -Wl,--gc-sections -Wl,--wrap=TerminateThisProcess -Wl,--wrap=__zipos_close -Wl,--wrap=__releasefd
+# --wrap: starting programs and exit codes on Windows, see src/core/win_process.cpp, and closing files, see
+# src/core/zip_file_close.cpp (scripts/link_compact.py does the same)
+WRAP_X86     := -Wl,--wrap=TerminateThisProcess -Wl,--wrap=ntspawn
+WRAP_CLOSE   := -Wl,--wrap=__zipos_close -Wl,--wrap=__releasefd
+DEV_LDFLAGS  := -Wl,--gc-sections $(WRAP_X86) $(WRAP_CLOSE)
 
 SIZE_BASE    := -mtiny -DNDEBUG -Oz -fno-ident \
                 -ffunction-sections -fdata-sections \
@@ -163,6 +165,7 @@ LIB_SRCS    := \
 	src/llm/model_facts.cpp \
 	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
+	src/core/program.cpp \
 	src/core/win_process.cpp \
 	src/core/zip_file_close.cpp \
 	src/core/bg_tracker.cpp \

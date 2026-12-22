@@ -379,6 +379,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mock-direct-hook") == 0) {
         return run_mock_direct_hook(argc, argv);
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
+        for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);
+        return 0;
+    }
 
     // As in Proteus, where creating the HTTP client does this. A test that has none would otherwise end here
     // when it writes to a program that has already exited.

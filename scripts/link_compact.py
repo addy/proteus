@@ -93,7 +93,8 @@ def main() -> int:
             f"-L{lib_tiny}", f"-L{lib_base}",
             f"-Wl,-T,{lds}",
             "-Wl,-z,common-page-size=4096", "-Wl,-z,max-page-size=16384",
-            "-Wl,--wrap=TerminateThisProcess",  # exit codes on Windows: src/core/win_process.cpp
+            # exit codes and starting programs on Windows: src/core/win_process.cpp
+            "-Wl,--wrap=TerminateThisProcess", "-Wl,--wrap=ntspawn",
             *WRAP_CLOSE,
             *args.inputs,
             "-lcxx", "-lcosmo",

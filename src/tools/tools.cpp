@@ -2,6 +2,7 @@
 
 #include "core/bg_tracker.hpp"
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "core/replay.hpp"
 #include "core/utf8.hpp"
 #include "libregexp.h"
@@ -22,7 +23,6 @@
 #include <poll.h>
 #include <set>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,8 +32,6 @@
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
 #endif
-
-extern char** environ;
 
 namespace proteus {
 
@@ -624,7 +622,6 @@ static bool is_linux_host() {
 #endif
 }
 
-static std::mutex g_spawn_chdir_mu;
 
 static std::string read_small_proc_file(const std::string& path) {
     int fd = open(path.c_str(), O_RDONLY);
@@ -792,237 +789,53 @@ static BoundedFileRead read_file_bounded(const std::string& path,
     return res;
 }
 
-static Result<pid_t> spawn_shell_process_to_file(const std::string& command,
-                                                 const std::string& cwd,
-                                                 bool use_sandbox,
-                                                 const std::string& out_path,
-                                                 const std::string& shell_spec = "",
-                                                 const std::string& temp_dir = "",
-                                                 std::string* temp_script_out = nullptr) {
-    int out_fd = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (out_fd < 0) {
-        return Result<pid_t>::Err("open(" + out_path + ") failed: " + std::strerror(errno));
-    }
-    (void)chmod(out_path.c_str(), 0600);
-
-    ResolvedShell rs = resolve_shell_spec(shell_spec);
-    std::string shell_prog = rs.program;
-    std::vector<std::string> argv_storage;
-    std::string script_path;
-    Status prep = prepare_shell_argv(rs, command, temp_dir, is_windows_host(), argv_storage, script_path);
-    if (!prep.ok()) {
-        close(out_fd);
-        return Result<pid_t>::Err(prep.error->message);
-    }
-    auto cleanup_script = [&]() {
-        if (!script_path.empty()) {
-            std::remove(script_path.c_str());
-            script_path.clear();
-        }
-    };
-
-    std::vector<char*> argv;
-    argv.reserve(argv_storage.size() + 1);
-    for (auto& s : argv_storage) argv.push_back(s.data());
-    argv.push_back(nullptr);
-
-    std::vector<std::string> env_storage = build_sanitized_env_storage();
-    std::vector<char*> envp;
-    envp.reserve(env_storage.size() + 1);
-    for (auto& s : env_storage) envp.push_back(s.data());
-    envp.push_back(nullptr);
-
-    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
-
-    if (use_sandbox && os_sandbox_supported()) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            if (devnull >= 0) close(devnull);
-            close(out_fd);
-            cleanup_script();
-            return Result<pid_t>::Err(std::string("fork() failed: ") + std::strerror(errno));
-        }
-        if (pid == 0) {
-            (void)setpgid(0, 0);
-            if (devnull >= 0) {
-                dup2(devnull, STDIN_FILENO);
-                close(devnull);
-            }
-            dup2(out_fd, STDOUT_FILENO);
-            dup2(out_fd, STDERR_FILENO);
-            close(out_fd);
-            if (!cwd.empty()) (void)chdir(cwd.c_str());
-            (void)apply_child_os_sandbox(cwd, false);
-            environ = envp.data();
-            execvp(argv[0], argv.data());
-            _exit(127);
-        }
-        (void)setpgid(pid, pid);
-        if (devnull >= 0) close(devnull);
-        close(out_fd);
-        if (temp_script_out) *temp_script_out = std::move(script_path);
-        return Result<pid_t>::Ok(pid);
-    }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    if (devnull >= 0) {
-        posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
-        posix_spawn_file_actions_addclose(&actions, devnull);
-    }
-    posix_spawn_file_actions_adddup2(&actions, out_fd, STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, out_fd, STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, out_fd);
-
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-    posix_spawnattr_setpgroup(&attr, 0);
-
-    pid_t pid = -1;
-    int rc = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_spawn_chdir_mu);
-        char old_cwd[4096]{};
-        bool changed = false;
-        if (!cwd.empty() && getcwd(old_cwd, sizeof(old_cwd)) != nullptr) {
-            if (chdir(cwd.c_str()) == 0) changed = true;
-        }
-        rc = posix_spawnp(&pid, argv[0], &actions, &attr, argv.data(), envp.data());
-        if (changed) (void)chdir(old_cwd);
-    }
-
-    posix_spawnattr_destroy(&attr);
-    posix_spawn_file_actions_destroy(&actions);
-    if (devnull >= 0) close(devnull);
-    close(out_fd);
-
-    if (rc != 0) {
-        cleanup_script();
-        return Result<pid_t>::Err("posix_spawnp(" + shell_prog + ") failed: " +
-                                   std::strerror(rc));
-    }
-    if (temp_script_out) *temp_script_out = std::move(script_path);
-    return Result<pid_t>::Ok(pid);
-}
-
-struct SpawnedProcess {
-    pid_t pid = -1;
-    int read_fd = -1;
-    std::string script_path;
+struct StartedShell {
+    StartedProgram program;
+    int read_fd = -1;         // both output streams, unless they go to a file
+    std::string script_path;  // temporary file with the command, to be deleted when it has run
 };
 
-static Result<SpawnedProcess> spawn_shell_process(const std::string& command,
-                                                  const std::string& cwd,
-                                                  bool use_sandbox,
-                                                  const std::string& shell_spec = "",
-                                                  const std::string& temp_dir = "") {
-    int pipefd[2]{-1, -1};
-    if (pipe(pipefd) != 0) {
-        return Result<SpawnedProcess>::Err(std::string("pipe() failed: ") + std::strerror(errno));
-    }
-
-    // Prepare OS-appropriate (or user-configured) shell argv.
-    ResolvedShell rs = resolve_shell_spec(shell_spec);
-    std::string shell_prog = rs.program;
-    std::vector<std::string> argv_storage;
-    std::string script_path;
-    Status prep = prepare_shell_argv(rs, command, temp_dir, is_windows_host(), argv_storage, script_path);
-    if (!prep.ok()) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return Result<SpawnedProcess>::Err(prep.error->message);
-    }
-    auto cleanup_script = [&]() {
-        if (!script_path.empty()) {
-            std::remove(script_path.c_str());
-            script_path.clear();
-        }
-    };
-
-    std::vector<char*> argv;
-    argv.reserve(argv_storage.size() + 1);
-    for (auto& s : argv_storage) argv.push_back(s.data());
-    argv.push_back(nullptr);
-
-    // Build sanitized environment (strips LLM API keys unless listed in PROTEUS_PASS_KEYS).
-    std::vector<std::string> env_storage = build_sanitized_env_storage();
-    std::vector<char*> envp;
-    envp.reserve(env_storage.size() + 1);
-    for (auto& s : env_storage) envp.push_back(s.data());
-    envp.push_back(nullptr);
-
-    // Always detach child stdin to /dev/null so interactive TUI console input is never stolen.
-    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
-
-    // If opt-in OS sandbox is active on Linux/OpenBSD, fork so we can call pledge/unveil in child.
+// Starts a shell command. Its output goes to `out_path`, or to a pipe if that is empty.
+static Result<StartedShell> start_shell(const std::string& command,
+                                        const std::string& cwd,
+                                        bool use_sandbox,
+                                        const std::string& out_path,
+                                        const std::string& shell_spec,
+                                        const std::string& temp_dir) {
+    using R = Result<StartedShell>;
+    StartedShell shell;
+    ProgramStart start;
+    Status prep = prepare_shell_argv(resolve_shell_spec(shell_spec), command, temp_dir, is_windows_host(),
+                                     start.argv, shell.script_path);
+    if (!prep.ok()) return R::Err(prep.error->message);
+    // Strips LLM API keys unless listed in PROTEUS_PASS_KEYS.
+    start.env = build_sanitized_env_storage();
+    start.cwd = cwd;
+    start.output_file = out_path;
+    start.own_group = !out_path.empty();
     if (use_sandbox && os_sandbox_supported()) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            if (devnull >= 0) close(devnull);
-            close(pipefd[0]);
-            close(pipefd[1]);
-            cleanup_script();
-            return Result<SpawnedProcess>::Err(std::string("fork() failed: ") +
-                                               std::strerror(errno));
-        }
-        if (pid == 0) {
-            close(pipefd[0]);
-            if (devnull >= 0) {
-                dup2(devnull, STDIN_FILENO);
-                close(devnull);
-            }
-            dup2(pipefd[1], STDOUT_FILENO);
-            dup2(pipefd[1], STDERR_FILENO);
-            close(pipefd[1]);
-            if (!cwd.empty()) (void)chdir(cwd.c_str());
-            (void)apply_child_os_sandbox(cwd, false);
-            environ = envp.data();
-            execvp(argv[0], argv.data());
-            _exit(127);
-        }
-        if (devnull >= 0) close(devnull);
-        close(pipefd[1]);
-        return Result<SpawnedProcess>::Ok(SpawnedProcess{pid, pipefd[0], std::move(script_path)});
+        start.before_exec = [&cwd] { (void)apply_child_os_sandbox(cwd, false); };
     }
-
-    // Standard portable path (works on Linux, macOS, Windows, BSDs via posix_spawn).
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    if (devnull >= 0) {
-        posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
-        posix_spawn_file_actions_addclose(&actions, devnull);
+    // Its input is always the null device, so that it never takes keys meant for the TUI.
+    int pipefd[2]{-1, -1};
+    std::string error;
+    if (out_path.empty()) {
+        if (!open_pipe(pipefd)) error = std::string("pipe() failed: ") + std::strerror(errno);
+        start.out = start.err = pipefd[1];
     }
-    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
-
-    // Temporarily chdir if requested (guarded by a mutex for thread safety).
-    pid_t pid = -1;
-    int rc = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_spawn_chdir_mu);
-        char old_cwd[4096]{};
-        bool changed = false;
-        if (!cwd.empty() && getcwd(old_cwd, sizeof(old_cwd)) != nullptr) {
-            if (chdir(cwd.c_str()) == 0) changed = true;
-        }
-        rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp.data());
-        if (changed) (void)chdir(old_cwd);
+    if (error.empty()) {
+        auto started = start_program(start);
+        if (started.ok()) shell.program = std::move(*started.value);
+        else error = started.error->message;
     }
-
-    posix_spawn_file_actions_destroy(&actions);
-    if (devnull >= 0) close(devnull);
-    close(pipefd[1]);
-
-    if (rc != 0) {
-        close(pipefd[0]);
-        cleanup_script();
-        return Result<SpawnedProcess>::Err("posix_spawnp(" + shell_prog + ") failed: " +
-                                           std::strerror(rc));
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    if (!error.empty()) {
+        if (pipefd[0] >= 0) close(pipefd[0]);
+        if (!shell.script_path.empty()) std::remove(shell.script_path.c_str());
+        return R::Err(std::move(error));
     }
-    return Result<SpawnedProcess>::Ok(SpawnedProcess{pid, pipefd[0], std::move(script_path)});
+    shell.read_fd = pipefd[0];
+    return R::Ok(std::move(shell));
 }
 
 static void append_capped(std::string& dst, std::string_view chunk, size_t max_bytes) {
@@ -1057,14 +870,14 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
                                                        const std::string& label,
                                                        bool notify_on_complete,
                                                        const std::string& shell) {
-    auto sp = spawn_shell_process(command, cwd, use_sandbox, shell);
+    auto sp = start_shell(command, cwd, use_sandbox, "", shell, "");
     if (!sp.ok()) return Result<std::string>::Err(sp.error->message);
 
     auto task = std::make_unique<BackgroundTask>();
     task->id = generate_id("bg");
     task->command = command;
     task->cwd = cwd;
-    task->pid = sp.value->pid;
+    task->pid = sp.value->program.pid();
     task->started_at_ms = unix_now_ms();
 
     std::string id = task->id;
@@ -2604,15 +2417,19 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     if (!is_windows_host()) {
         std::string out_path = make_shell_output_path(rt, generate_id("sh"));
         (void)ensure_parent_dirs(out_path);
-        std::string script_path;
-        auto sp = spawn_shell_process_to_file(command, cwd, use_sandbox, out_path, rt.shell,
-                                              rt.spill_dir, &script_path);
+        int out_fd = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (out_fd < 0) {
+            return {"Error: open(" + out_path + ") failed: " + std::strerror(errno), true, "", "allow"};
+        }
+        close(out_fd);
+        auto sp = start_shell(command, cwd, use_sandbox, out_path, rt.shell, rt.spill_dir);
         if (!sp.ok()) {
             std::remove(out_path.c_str());
             return {"Error: " + sp.error->message, true, "", "allow"};
         }
 
-        pid_t pid = *sp.value;
+        pid_t pid = sp.value->program.pid();
+        const std::string script_path = sp.value->script_path;
         int64_t t_start = unix_now_ms();
         int64_t deadline = t_start + timeout_ms;
         bool timed_out = false;
@@ -2658,10 +2475,10 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     }
 
     // Windows: pipe-based spawn path.
-    auto sp = spawn_shell_process(command, cwd, use_sandbox, rt.shell, rt.spill_dir);
+    auto sp = start_shell(command, cwd, use_sandbox, "", rt.shell, rt.spill_dir);
     if (!sp.ok()) return {"Error: " + sp.error->message, true, "", "allow"};
 
-    pid_t pid = sp.value->pid;
+    pid_t pid = sp.value->program.pid();
     int fd = sp.value->read_fd;
     std::string script_path = std::move(sp.value->script_path);
     auto cleanup_script = [&]() {

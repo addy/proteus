@@ -1,6 +1,11 @@
 #include "core/win_process.hpp"
 
+#include "core/utf8.hpp"
+
+#include <algorithm>
 #include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -8,9 +13,23 @@
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
+#include <libc/nt/createfile.h>
+#include <libc/nt/dll.h>
+#include <libc/nt/enum/creationdisposition.h>
+#include <libc/nt/enum/fileflagandattributes.h>
+#include <libc/nt/enum/filesharemode.h>
+#include <libc/nt/enum/formatmessageflags.h>
+#include <libc/nt/enum/fsctl.h>
 #include <libc/nt/enum/processaccess.h>
+#include <libc/nt/enum/processcreationflags.h>
+#include <libc/nt/files.h>
 #include <libc/nt/process.h>
 #include <libc/nt/runtime.h>
+#include <libc/nt/startupinfo.h>
+#include <libc/nt/struct/startupinfoex.h>
+#include <libc/nt/systeminfo.h>
+#include <libc/nt/thread.h>
+#include <libc/proc/ntspawn.h>
 // From libc/nt/synchronization.h, which C++ can't include: its C11 atomics macros break <atomic>.
 extern "C" uint32_t WaitForSingleObject(int64_t handle, uint32_t milliseconds);
 #endif
@@ -22,6 +41,132 @@ extern "C" uint32_t WaitForSingleObject(int64_t handle, uint32_t milliseconds);
 extern "C" [[noreturn]] void __real_TerminateThisProcess(uint32_t wait_status);
 extern "C" [[noreturn]] void __wrap_TerminateThisProcess(uint32_t wait_status) {
     __real_TerminateThisProcess(proteus::native_exit_code(wait_status));
+}
+
+// The same for the function that starts a process. See windows_spawn() in the header.
+extern "C" int __mkntpath2(const char* path, char16_t* out, int flags);
+extern "C" int __real_ntspawn(NtSpawnArgs* args);
+extern "C" int __wrap_ntspawn(NtSpawnArgs* args);
+
+namespace proteus {
+namespace {
+
+#define PROTEUS_MSABI __attribute__((__ms_abi__))
+
+thread_local WindowsStart* g_win_start = nullptr;  // what windows_spawn() is starting right now
+
+// The Windows form of a path, as Cosmopolitan's own file functions use it.
+std::u16string win_native_path(const std::string& path) {
+    std::u16string out(PATH_MAX, u'\0');
+    const int n = __mkntpath2(path.c_str(), out.data(), -1);
+    out.resize(n > 0 ? static_cast<size_t>(n) : 0);
+    return out;
+}
+
+void* win_kernel_function(const char* name) {
+    return GetProcAddress(GetModuleHandle("KERNEL32.DLL"), name);
+}
+
+std::string win_error_text(uint32_t code) {
+    char16_t buf[1024];
+    const uint32_t n = FormatMessage(kNtFormatMessageFromSystem | kNtFormatMessageIgnoreInserts, nullptr, code,
+                                     0, buf, 1024, nullptr);
+    std::string text = trim(utf16_to_utf8(std::u16string_view(buf, n)));
+    return text + (text.empty() ? "" : " ") + "(Windows error " + std::to_string(code) + ")";
+}
+
+int win_create_process(WindowsStart& start, NtSpawnArgs* args) {
+    const std::u16string program = win_native_path(start.program);
+    const std::u16string folder = start.folder.empty() ? u"" : win_native_path(start.folder);
+    std::u16string command = utf8_to_utf16(start.command_line);
+
+    // Cosmopolitan's own variables tell a program built with it about its descriptors.
+    std::vector<std::u16string> entries;
+    for (char* const* e = args->extravars; e && *e; ++e) entries.push_back(utf8_to_utf16(*e));
+    for (const std::string& e : start.environment) entries.push_back(utf8_to_utf16(e));
+    auto key = [](const std::u16string& entry) {
+        std::u16string k = entry.substr(0, entry.find(u'='));
+        for (char16_t& c : k) c = c >= u'a' && c <= u'z' ? static_cast<char16_t>(c - 32) : c;
+        return k;
+    };
+    std::stable_sort(entries.begin(), entries.end(), [&](auto& a, auto& b) { return key(a) < key(b); });
+    std::u16string environment;
+    for (const std::u16string& e : entries) (environment += e) += u'\0';
+    environment += u'\0';
+
+    // Only the handles that posix_spawn() has chosen are inherited.
+    size_t size = 0;
+    (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<uint64_t> memory(size / sizeof(uint64_t) + 1);
+    NtStartupInfoEx info{};
+    info.StartupInfo = *args->lpStartupInfo;
+    info.StartupInfo.cb = sizeof(info);
+    info.lpAttributeList = reinterpret_cast<NtProcThreadAttributeList*>(memory.data());
+    bool ok = InitializeProcThreadAttributeList(info.lpAttributeList, 1, 0, &size);
+    if (ok) {
+        ok = args->dwExplicitHandleCount == 0 ||
+             UpdateProcThreadAttribute(info.lpAttributeList, 0, kNtProcThreadAttributeHandleList,
+                                       args->opt_lpExplicitHandleList,
+                                       args->dwExplicitHandleCount * sizeof(int64_t), nullptr, nullptr);
+        ok = ok && CreateProcess(program.c_str(), command.data(), nullptr, nullptr, true,
+                                 args->dwCreationFlags | kNtCreateUnicodeEnvironment |
+                                     kNtExtendedStartupinfoPresent | kNtInheritParentAffinity |
+                                     GetPriorityClass(GetCurrentProcess()) |
+                                     (start.job != 0 ? kNtCreateSuspended : 0),
+                                 environment.data(), folder.empty() ? nullptr : folder.c_str(),
+                                 &info.StartupInfo, args->opt_out_lpProcessInformation);
+    }
+    if (!ok) start.error = GetLastError();
+    if (size > 0 && info.lpAttributeList) DeleteProcThreadAttributeList(info.lpAttributeList);
+    if (!ok) {
+        if (errno == 0) errno = ENOEXEC;
+        return -1;
+    }
+    if (start.job != 0) {
+        // It starts to run only now, so nothing that it starts can be missing from the job.
+        auto assign = reinterpret_cast<int(PROTEUS_MSABI*)(int64_t, int64_t)>(
+            win_kernel_function("AssignProcessToJobObject"));
+        start.in_job = assign && assign(start.job, args->opt_out_lpProcessInformation->hProcess) != 0;
+        (void)ResumeThread(args->opt_out_lpProcessInformation->hThread);
+    }
+    return 0;
+}
+
+void win_limit_job(int64_t job, bool ends_with_us) {
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    struct {
+        int64_t times[2];
+        uint32_t flags, unused;
+        uint64_t rest[15];
+    } limits{};
+    static_assert(sizeof(limits) == 144);
+    limits.flags = 0x800;                       // JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    if (ends_with_us) limits.flags |= 0x2000;  // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    auto set = reinterpret_cast<int(PROTEUS_MSABI*)(int64_t, int, const void*, uint32_t)>(
+        win_kernel_function("SetInformationJobObject"));
+    if (set) (void)set(job, 9, &limits, sizeof(limits));
+}
+
+// Windows puts a python.exe on PATH that only opens the Store. It is an alias, as those of installed
+// Store apps are, and its target tells them apart.
+bool win_only_opens_the_store(const std::u16string& file) {
+    const int64_t handle =
+        CreateFile(file.c_str(), 0, kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete, nullptr,
+                   kNtOpenExisting, kNtFileFlagOpenReparsePoint | kNtFileFlagBackupSemantics, 0);
+    if (handle == -1) return false;
+    alignas(8) char16_t data[8192];
+    uint32_t got = 0;
+    const bool ok = DeviceIoControl(handle, kNtFsctlGetReparsePoint, nullptr, 0, data, sizeof(data), &got, nullptr);
+    (void)CloseHandle(handle);
+    return ok && std::u16string_view(data, got / 2).find(u"AppInstallerPythonRedirector") != std::u16string_view::npos;
+}
+
+}  // namespace
+}  // namespace proteus
+
+extern "C" int __wrap_ntspawn(NtSpawnArgs* args) {
+    proteus::WindowsStart* start = proteus::g_win_start;
+    return start ? proteus::win_create_process(*start, args) : __real_ntspawn(args);
 }
 #endif
 
@@ -87,6 +232,93 @@ bool PidExitWatch::has_exited() {
     if (exited_) close_handle();
     return exited_;
 }
+
+#if defined(__COSMOPOLITAN__) && defined(__x86_64__)
+
+Status windows_spawn(pid_t* pid, WindowsStart& start, const posix_spawn_file_actions_t* actions) {
+    // Without -Wl,--wrap=ntspawn, this line doesn't link.
+    static int (*volatile keep)(NtSpawnArgs*) = __wrap_ntspawn;
+    (void)keep;
+    char* const argv[] = {const_cast<char*>("program"), nullptr};
+    char* const none[] = {nullptr};
+    g_win_start = &start;
+    const int rc = posix_spawn(pid, argv[0], actions, nullptr, argv, none);
+    g_win_start = nullptr;
+    if (rc == 0) return Status::Ok();
+    return Status::Err(start.error != 0 ? win_error_text(start.error) : std::strerror(rc));
+}
+
+int64_t windows_new_job(bool ends_with_us) {
+    auto create = reinterpret_cast<int64_t(PROTEUS_MSABI*)(const void*, const char16_t*)>(
+        win_kernel_function("CreateJobObjectW"));
+    const int64_t job = create ? create(nullptr, nullptr) : 0;
+    if (job != 0) win_limit_job(job, ends_with_us);
+    return job;
+}
+
+bool windows_end_job(int64_t job) {
+    auto end = reinterpret_cast<int(PROTEUS_MSABI*)(int64_t, uint32_t)>(win_kernel_function("TerminateJobObject"));
+    return end && end(job, 1) != 0;
+}
+
+bool windows_job_runs(int64_t job) {
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+    struct {
+        int64_t times[4];
+        uint32_t page_faults, processes, active, ended;
+    } info{};
+    auto query = reinterpret_cast<int(PROTEUS_MSABI*)(int64_t, int, void*, uint32_t, uint32_t*)>(
+        win_kernel_function("QueryInformationJobObject"));
+    return query && query(job, 1, &info, sizeof(info), nullptr) != 0 && info.active > 0;
+}
+
+void windows_release_job(int64_t job) {
+    win_limit_job(job, /*ends_with_us=*/false);
+    (void)CloseHandle(job);
+}
+
+ProgramFile windows_look_at_program(const std::string& file) {
+    const std::u16string path = win_native_path(file);
+    const uint32_t attributes = path.empty() ? -1u : GetFileAttributes(path.c_str());
+    if (attributes == -1u) return ProgramFile::Missing;
+    if (attributes & kNtFileAttributeDirectory) return ProgramFile::CantStart;
+    if ((attributes & kNtFileAttributeReparsePoint) && win_only_opens_the_store(path)) return ProgramFile::Missing;
+    const std::string low = to_lower(file);
+    for (const char* e : {".exe", ".com", ".bat", ".cmd"}) {
+        if (low.ends_with(e)) return ProgramFile::CanStart;
+    }
+    const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    char start[2]{};
+    const bool program = fd >= 0 && read(fd, start, 2) == 2 && start[0] == 'M' && start[1] == 'Z';
+    if (fd >= 0) close(fd);
+    return program ? ProgramFile::CanStart : ProgramFile::CantStart;
+}
+
+std::string windows_system_folder() {
+    char16_t buf[512];
+    const uint32_t n = GetSystemDirectory(buf, 512);
+    return n > 0 && n < 512 ? utf16_to_utf8(std::u16string_view(buf, n)) : "C:\\Windows\\System32";
+}
+
+std::string windows_environment_value(const std::string& name) {
+    const std::u16string wide = utf8_to_utf16(name);
+    std::u16string value(GetEnvironmentVariable(wide.c_str(), nullptr, 0), u'\0');
+    if (!value.empty()) value.resize(GetEnvironmentVariable(wide.c_str(), value.data(), value.size()));
+    return utf16_to_utf8(value);
+}
+
+#else
+
+Status windows_spawn(pid_t*, WindowsStart&, const posix_spawn_file_actions_t*) { return Status::Err("not on Windows"); }
+int64_t windows_new_job(bool) { return 0; }
+bool windows_end_job(int64_t) { return false; }
+bool windows_job_runs(int64_t) { return false; }
+void windows_release_job(int64_t) {}
+ProgramFile windows_look_at_program(const std::string&) { return ProgramFile::Missing; }
+std::string windows_system_folder() { return ""; }
+std::string windows_environment_value(const std::string&) { return ""; }
+
+#endif
 
 uint32_t native_exit_code(uint32_t wait_status) {
     const uint32_t signal_number = wait_status & 0x7Fu;

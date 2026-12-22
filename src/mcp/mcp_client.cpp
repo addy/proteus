@@ -16,11 +16,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern char** environ;
 
 namespace proteus {
 
@@ -418,60 +415,34 @@ McpClient::~McpClient() { disconnect(); }
 Status McpClient::connect_stdio() {
     int to_child[2]{-1, -1};
     int from_child[2]{-1, -1};
-    if (pipe(to_child) != 0 || pipe(from_child) != 0) {
+    if (!open_pipe(to_child) || !open_pipe(from_child)) {
         if (to_child[0] >= 0) { close(to_child[0]); close(to_child[1]); }
         if (from_child[0] >= 0) { close(from_child[0]); close(from_child[1]); }
         return Status::Err("pipe() failed for stdio MCP server " + cfg_.name);
     }
 
-    std::vector<std::string> argv_s;
-    argv_s.push_back(cfg_.command);
-    for (const auto& a : cfg_.args) argv_s.push_back(a);
-    std::vector<char*> argv;
-    for (auto& s : argv_s) argv.push_back(s.data());
-    argv.push_back(nullptr);
-
+    ProgramStart start;
+    start.argv = {cfg_.command};
+    start.argv.insert(start.argv.end(), cfg_.args.begin(), cfg_.args.end());
     // Always sanitize inherited environment (scrub LLM provider API keys) and merge server env.
-    std::vector<std::string> env_s = build_sanitized_env_storage(cfg_.env);
-    std::vector<char*> envp;
-    envp.reserve(env_s.size() + 1);
-    for (auto& s : env_s) envp.push_back(s.data());
-    envp.push_back(nullptr);
-    char** use_env = envp.data();
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addclose(&actions, to_child[1]);
-    posix_spawn_file_actions_addclose(&actions, from_child[0]);
-    posix_spawn_file_actions_adddup2(&actions, to_child[0], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, from_child[1], STDOUT_FILENO);
-    // Isolate stdio MCP server stderr so npx/node banners never corrupt the alternate-screen TUI.
-    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addclose(&actions, to_child[0]);
-    posix_spawn_file_actions_addclose(&actions, from_child[1]);
-
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-    posix_spawnattr_setpgroup(&attr, 0);
-
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, &attr, argv.data(), use_env);
-    posix_spawnattr_destroy(&attr);
-    posix_spawn_file_actions_destroy(&actions);
+    start.env = build_sanitized_env_storage(cfg_.env);
+    start.in = to_child[0];
+    start.out = from_child[1];
+    // Its error output goes to the null device, so npx/node banners never corrupt the TUI.
+    start.own_group = true;
+    start.ends_with_us = true;
+    auto started = start_program(start);
     close(to_child[0]);
     close(from_child[1]);
-
-    if (rc != 0) {
+    if (!started.ok()) {
         close(to_child[1]);
         close(from_child[0]);
-        return Status::Err("Failed to spawn MCP server '" + cfg_.name + "' (" + cfg_.command +
-                           "): " + std::strerror(rc));
+        return Status::Err("MCP server '" + cfg_.name + "' didn't start: " + started.error->message);
     }
 
     {
         std::lock_guard<std::mutex> dlk(disconnect_mu_);
-        child_pid_ = pid;
+        child_ = std::move(*started.value);
         child_stdin_ = to_child[1];
         child_stdout_ = from_child[0];
         connected_.store(true);
@@ -986,27 +957,22 @@ void McpClient::disconnect() {
             child_stdin_ = -1;
         }
     }
-    if (child_pid_ > 0) {
-        // Terminate the entire process group so npx + node grandchildren exit cleanly.
-        kill(-child_pid_, SIGTERM);
-        kill(child_pid_, SIGTERM);
+    if (const pid_t pid = child_.pid(); pid > 0) {
+        // The whole group, so that what npx has started ends too. Closing its input was the first sign.
+        child_.ask_to_stop();
         int st = 0;
         bool exited = false;
         for (int i = 0; i < 10; ++i) {
-            pid_t r = waitpid(child_pid_, &st, WNOHANG);
-            if (r == child_pid_ || r < 0) {
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid || r < 0) {
                 exited = true;
                 break;
             }
             usleep(15000);
         }
-        // Always SIGKILL the process group if child or any grandchild lingered.
-        kill(-child_pid_, SIGKILL);
-        if (!exited) {
-            kill(child_pid_, SIGKILL);
-            waitpid(child_pid_, &st, 0);
-        }
-        child_pid_ = -1;
+        child_.kill_all();
+        if (!exited) waitpid(pid, &st, 0);
+        child_ = StartedProgram();
     }
     if (reader_thread_.joinable() && reader_thread_.get_id() != std::this_thread::get_id()) {
         reader_thread_.join();

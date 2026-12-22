@@ -20,6 +20,10 @@ std::string clean_json_text(std::string json);
 // Whether `text` starts with a UTF-16 byte order mark.
 bool has_utf16_bom(std::string_view text);
 
+// Between valid UTF-8 and the UTF-16 of Windows. Half a character becomes U+FFFD.
+std::u16string utf8_to_utf16(std::string_view text);
+std::string utf16_to_utf8(std::u16string_view text);
+
 // The length of `text` without the character that is cut off at its end, if there is one.
 size_t utf8_complete_length(std::string_view text);
 // The number of bytes at the start of `text` that belong to a character cut off there.

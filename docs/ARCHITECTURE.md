@@ -67,7 +67,8 @@ proteus/
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
-│   │   ├── win_process.cpp/hpp # Windows: watching a PID with a process handle, plain exit codes
+│   │   ├── program.cpp/hpp     # Finds and starts every other program: shells, MCP servers, hooks, git
+│   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes
 │   │   ├── zip_file_close.cpp  # Corrects how Cosmopolitan closes files while another thread opens one in /zip
 │   │   └── result.hpp          # Result<T> / Status (no exceptions)
 │   ├── overlay/overlay.cpp/hpp # 3-layer VFS, SKILL.md YAML parser, hierarchical AGENTS.md discovery
@@ -120,6 +121,7 @@ proteus/
     ├── provider.cpp            # Provider protocols, sign-in, caching, retries, timeouts
     ├── mcp.cpp                 # MCP over stdio & HTTP, OAuth, serve-mcp
     ├── bg.cpp                  # Background tasks & watchers
+    ├── programs.cpp            # Finding & starting other programs
     ├── js.cpp                  # Type stripper, Code Mode, SQL views, promoted tools, verify.ts
     ├── tui.cpp                 # Drawing, input, Markdown, images
     ├── trust.cpp               # A project's .proteus folder, & what stays the user's own

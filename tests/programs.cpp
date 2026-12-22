@@ -1,0 +1,338 @@
+// Finding and starting other programs, and what becomes of them.
+#include "support.hpp"
+#include "mock_model.hpp"
+
+#include "core/process_util.hpp"
+#include "core/program.hpp"
+#include "core/result.hpp"
+#include "mcp/mcp_client.hpp"
+#include "tools/tools.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+bool has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
+
+// --- Finding a program ---
+
+// A made-up Windows machine with these files.
+proteus::ProgramPlaces windows_machine(const std::string& path, const std::vector<std::string>& files) {
+    proteus::ProgramPlaces places;
+    places.windows = true;
+    places.path = path;
+    places.pathext = ".COM;.EXE;.BAT;.CMD;.VBS;.JS";
+    places.system = "C:\\Windows\\System32";
+    places.folder = "/C/work";
+    places.look_at = [files](const std::string& file) {
+        for (const std::string& f : files) {
+            if (f != file) continue;
+            const std::string low = proteus::to_lower(file);
+            for (const char* e : {".com", ".exe", ".bat", ".cmd"}) {
+                if (low.ends_with(e)) return proteus::ProgramFile::CanStart;
+            }
+            return proteus::ProgramFile::CantStart;
+        }
+        return proteus::ProgramFile::Missing;
+    };
+    return places;
+}
+
+// The path of the program, or the error.
+std::string found(std::string_view name, const proteus::ProgramPlaces& places) {
+    auto r = proteus::find_program(name, places);
+    return r.ok() ? *r.value : r.error->message;
+}
+
+TEST(programs_are_found_whatever_else_is_on_path) {
+    const std::string git = "C:\\Program Files\\Git\\cmd\\git.exe";
+    for (const char* first : {"C", "", ".", ".\\node_modules\\.bin", "%NVM_HOME%", "\"C:\\Program Files\\Foo\"",
+                              "\\\\srv\\share\\bin", "D:", "C:", "\\tools", "/c/foo", "\"", "  "}) {
+        const std::string path = std::string(first) + ";C:\\Program Files\\Git\\cmd\\;C:\\Windows";
+        CHECK_CASE(found("git", windows_machine(path, {git})) == git, "PATH starts with " + std::string(first));
+    }
+
+    // Every way to write a folder, and the program in it.
+    struct Case { const char* entry; const char* program; };
+    for (const Case& c : {Case{"\"C:\\Program Files\\Git\\cmd\"", "C:\\Program Files\\Git\\cmd\\git.exe"},
+                          Case{"\"C:\\a;b\"", "C:\\a;b\\git.exe"},
+                          Case{"\"C:\\tools", "C:\\tools\\git.exe"},
+                          Case{" C:\\tools ", "C:\\tools\\git.exe"},
+                          Case{"c:/tools/", "c:\\tools\\git.exe"},
+                          Case{"/d/tools", "D:\\tools\\git.exe"},
+                          Case{"D:\\", "D:\\git.exe"},
+                          Case{"\\\\srv\\share\\bin", "\\\\srv\\share\\bin\\git.exe"}}) {
+        const std::string path = "C:\\Windows;" + std::string(c.entry);
+        CHECK_CASE(found("git", windows_machine(path, {c.program})) == c.program, c.entry);
+    }
+}
+
+TEST(programs_are_not_taken_from_the_current_folder) {
+    // These entries mean a different folder in every project.
+    const auto places = windows_machine(";.;D:;C:;bin;\\tools;C:\\Users\\me\\bin",
+                                        {"git.exe", ".\\git.exe", "D:git.exe", "D:\\git.exe", "C:git.exe",
+                                         "bin\\git.exe", "\\tools\\git.exe", "C:\\work\\git.exe"});
+    const std::string error = found("git", places);
+    EXPECT_TRUE(error.starts_with("git wasn't found. Proteus looked in: C:\\Users\\me\\bin; C:\\Windows\\System32"));
+    EXPECT_TRUE(error.ends_with("Left out, because they aren't full paths: .; D:; C:; bin; \\tools"));
+
+    if (!skip_on_windows("needs executable bits")) {
+        const std::string dir = make_temp_dir("proteus_path");
+        EXPECT_TRUE(mkdir((dir + "/bin").c_str(), 0755) == 0);
+        for (const char* f : {"/git", "/bin/git", "/bin/not-executable"}) write_file_str(dir + f, "#!/bin/sh\n");
+        chmod((dir + "/git").c_str(), 0755);
+        chmod((dir + "/bin/git").c_str(), 0755);
+        auto here = proteus::system_program_places();
+        here.folder = dir;
+        here.path = ":.:bin:";
+        EXPECT_TRUE(found("git", here).starts_with("git wasn't found. Proteus looked in: nothing"));
+        here.path = "bin:" + dir + "/bin";
+        EXPECT_EQ(found("git", here), dir + "/bin/git");
+        EXPECT_TRUE(found("not-executable", here).starts_with("not-executable wasn't found."));
+        // A name with a slash says where the program is.
+        EXPECT_EQ(found("./git", here), dir + "/git");
+        EXPECT_EQ(found("bin/git", here), dir + "/bin/git");
+        EXPECT_TRUE(has(found("bin/not-executable", here), "isn't an executable file"));
+        EXPECT_TRUE(has(found("bin/missing", here), "there is no such file"));
+    }
+}
+
+TEST(windows_names_get_their_extension) {
+    const auto places = windows_machine(
+        "C:\\nodejs;C:\\later;C:\\others",
+        {"C:\\nodejs\\npx", "C:\\nodejs\\npx.ps1", "C:\\nodejs\\npx.cmd", "C:\\later\\npx.exe",
+         "C:\\later\\python3.11.exe", "C:\\later\\tool.com", "C:\\later\\tool.exe", "C:\\later\\script.js",
+         "C:\\others\\cmd.exe", "C:\\others\\powershell.exe", "C:\\Windows\\System32\\cmd.exe",
+         "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "C:\\Python313\\python.exe",
+         "C:\\work\\tools\\run.bat", "D:\\work\\run.bat"});
+    struct Case { const char* name; const char* program; };
+    for (const Case& c : {Case{"npx", "C:\\nodejs\\npx.cmd"},      // not npx, which is a script for Git Bash
+                          Case{"npx.exe", "C:\\later\\npx.exe"},
+                          Case{"python3.11", "C:\\later\\python3.11.exe"},
+                          Case{"tool", "C:\\later\\tool.com"},
+                          Case{"script.js", "script.js wasn't found"},
+                          Case{"C:\\Python313\\python.exe", "C:\\Python313\\python.exe"},
+                          Case{"C:/Python313/python", "C:\\Python313\\python.exe"},
+                          Case{"/c/Python313/python", "C:\\Python313\\python.exe"},
+                          Case{"tools\\run", "C:\\work\\tools\\run.bat"},
+                          Case{".\\tools\\run.bat", "C:\\work\\tools\\run.bat"},
+                          Case{"\\work\\tools\\run", "C:\\work\\tools\\run.bat"},
+                          Case{"C:run.bat", "Can't start C:run.bat: there is no such file"},
+                          Case{"C:\\later\\script.js", "Can't start C:\\later\\script.js: Windows starts only"},
+                          // Windows's own programs come from Windows.
+                          Case{"cmd", "C:\\Windows\\System32\\cmd.exe"},
+                          Case{"powershell.exe", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"}}) {
+        const std::string result = found(c.name, places);
+        CHECK_CASE(result.starts_with(c.program), std::string(c.name) + " gives " + result);
+    }
+    // They are found without any PATH, too.
+    EXPECT_EQ(found("cmd", windows_machine("", {"C:\\Windows\\System32\\cmd.exe"})), "C:\\Windows\\System32\\cmd.exe");
+}
+
+// --- Arguments on Windows ---
+
+// How most Windows programs split their command line: the rules in Microsoft's C documentation.
+std::vector<std::string> split_like_microsoft(const std::string& line) {
+    std::vector<std::string> args;
+    bool quoted = false, inside = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (!quoted && (c == ' ' || c == '\t')) {
+            inside = false;
+            continue;
+        }
+        if (!inside) args.emplace_back();
+        inside = true;
+        size_t backslashes = 0;
+        while (i < line.size() && line[i] == '\\') ++backslashes, ++i;
+        if (i < line.size() && line[i] == '"') {
+            args.back().append(backslashes / 2, '\\');
+            if (backslashes % 2 == 1) {
+                args.back() += '"';
+            } else if (quoted && i + 1 < line.size() && line[i + 1] == '"') {
+                args.back() += '"';
+                ++i;
+            } else {
+                quoted = !quoted;
+            }
+        } else {
+            args.back().append(backslashes, '\\');
+            if (backslashes > 0) --i;
+            else args.back() += c;
+        }
+    }
+    return args;
+}
+
+TEST(windows_arguments_keep_every_character) {
+    using enum proteus::ArgumentRules;
+    // Every text of up to six of the characters that matter.
+    std::vector<std::string> texts = {""};
+    for (size_t i = 0; i < texts.size() && texts[i].size() < 6; ++i) {
+        for (char c : {'a', ' ', '\\', '"'}) texts.push_back(texts[i] + c);
+    }
+    int wrong = 0;
+    for (const std::string& text : texts) {
+        const auto args = split_like_microsoft("x " + proteus::quote_windows_argument(text, Microsoft) + " y");
+        if (args == std::vector<std::string>{"x", text, "y"}) continue;
+        if (++wrong <= 5) CHECK_CASE(false, "changed: [" + text + "]");
+    }
+    EXPECT_EQ(wrong, 0);
+
+    struct Case { const char* text; const char* microsoft; const char* msys; };
+    for (const Case& c : {Case{"plain", "plain", "\"plain\""},
+                          Case{"C:\\tmp\\", "C:\\tmp\\", "\"C:\\\\tmp\\\\\""},
+                          Case{"C:\\my files\\", "\"C:\\my files\\\\\"", "\"C:\\\\my files\\\\\""},
+                          Case{"say \"C:\\tmp\\\" b", "\"say \\\"C:\\tmp\\\\\\\" b\"",
+                               "\"say \\\"C:\\\\tmp\\\\\\\" b\""},
+                          Case{"", "\"\"", "\"\""},
+                          Case{"*.txt", "\"*.txt\"", "\"*.txt\""}}) {  // some programs expand wildcards
+        CHECK_CASE(proteus::quote_windows_argument(c.text, Microsoft) == c.microsoft, c.text);
+        CHECK_CASE(proteus::quote_windows_argument(c.text, Msys) == c.msys, c.text);
+    }
+}
+
+TEST(batch_files_get_exact_arguments_or_none) {
+    auto line = [](const std::vector<std::string>& args) {
+        auto r = proteus::batch_file_arguments("C:\\nodejs\\npx.cmd", args);
+        return r.ok() ? *r.value : "error: " + r.error->message;
+    };
+    const std::string start = "/e:ON /v:OFF /d /s /c \"\"C:\\nodejs\\npx.cmd\"";
+    EXPECT_EQ(line({}), start + "\"");
+    EXPECT_EQ(line({"-y", "@scope/server@1.2", "C:\\a"}), start + " -y @scope/server@1.2 C:\\a\"");
+    EXPECT_EQ(line({"a b", "x&y|z", ""}), start + " \"a b\" \"x&y|z\" \"\"\"");
+    EXPECT_EQ(line({"say \"hi\""}), start + " \"say \"\"hi\"\"\"\"");
+    EXPECT_EQ(line({"C:\\a b\\", "C:\\"}), start + " \"C:\\a b\\\\\" \"C:\\\\\"\"");
+    EXPECT_EQ(line({"100%PATH%"}), start + " \"100%%cd:~,%PATH%%cd:~,%\"\"");
+    EXPECT_EQ(line({"ü€"}), start + " ü€\"");
+    EXPECT_TRUE(line({"two\nlines"}).starts_with("error: "));
+    EXPECT_TRUE(line({"two\rlines"}).starts_with("error: "));
+}
+
+// --- Starting a program ---
+
+// This test program, started again with \`args\`.
+std::vector<std::string> self(const std::vector<std::string>& args) {
+    const auto cfg = mock_mcp_server_config();
+    std::vector<std::string> argv = {cfg.command};
+    argv.insert(argv.end(), cfg.args.begin(), cfg.args.end() - 1);
+    argv.insert(argv.end(), args.begin(), args.end());
+    return argv;
+}
+
+// Starts a program and returns what it printed, or why it didn't start.
+std::string output_of(const std::vector<std::string>& argv, const std::string& cwd = "") {
+    int fds[2]{-1, -1};
+    if (!proteus::open_pipe(fds)) return "no pipe";
+    proteus::ProgramStart start;
+    start.argv = argv;
+    start.cwd = cwd;
+    start.out = start.err = fds[1];
+    auto program = proteus::start_program(start);
+    close(fds[1]);
+    std::string out = program.ok() ? "" : program.error->message;
+    char buf[4096];
+    while (program.ok()) {
+        const ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n > 0) out.append(buf, static_cast<size_t>(n));
+        else if (n == 0 || errno != EINTR) break;
+    }
+    close(fds[0]);
+    if (program.ok()) while (waitpid(program.value->pid(), nullptr, 0) < 0 && errno == EINTR) {}
+    return out;
+}
+
+TEST(started_programs_get_exact_arguments) {
+    const std::vector<std::string> args = {"a b", "", "C:\\tmp\\", "\"C:\\tmp\\\" b", "it's", "/c/x/y", "a\\\\b",
+                                           "%PATH%", "x&y|z<1>2^3", "*", "ü€😀", "line\nbreak", "\ttab"};
+    std::string expected;
+    for (const std::string& a : args) (expected += a) += '\0';
+    std::vector<std::string> print = {"--print-args"};
+    print.insert(print.end(), args.begin(), args.end());
+    EXPECT_EQ(output_of(self(print)), expected);
+
+    EXPECT_TRUE(has(output_of(self({"--print-args", std::string("a\0b", 3)})), "NUL character"));
+
+    if (proteus::process_is_windows_host()) {  // through cmd.exe
+        const std::string dir = make_temp_dir("proteus batch & file");
+        write_file_str(dir + "/print.cmd", "@\"" + proteus::to_windows_shell_path(g_self_exe) + "\" --print-args %*\r\n");
+        print = args;
+        print[0] = dir + "/print";
+        print[3] = "say \"hi\"";  // Cosmopolitan reads \"" in its own way, so not with this program
+        print[11] = "one line";
+        expected.clear();
+        for (size_t i = 1; i < print.size(); ++i) (expected += print[i]) += '\0';
+        EXPECT_EQ(output_of(print), expected);
+        print.push_back("line\nbreak");
+        EXPECT_TRUE(has(output_of(print), "can't pass on an argument with a line break"));
+    }
+}
+
+TEST(commands_dont_run_in_a_missing_folder) {
+    AgentRig rig("proteus_missing_cwd", "");
+    write_file_str(rig.ws + "/file.txt", "x");
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = rig.ws;
+    rt.permissions = &rig.perms;
+    rt.shell_tasks = &rig.tasks;
+    rt.spill_dir = rig.ws + "/spill";
+    for (const char* background : {"false", "true"}) {
+        for (const char* cwd : {"missing", "file.txt"}) {
+            const std::string what = std::string("cwd ") + cwd + ", background " + background;
+            auto r = proteus::execute_builtin_tool(
+                rt, "shell", std::string(R"({"command":"echo x > made.txt","cwd":")") + cwd +
+                                 R"(","background":)" + background + "}");
+            CHECK_CASE(r.is_error, what);
+            CHECK_CASE(has(r.output, std::string(cwd) == "missing" ? "cwd doesn't exist: " : "cwd isn't a folder: "),
+                       what + ": " + r.output);
+        }
+    }
+    usleep(300 * 1000);
+    EXPECT_TRUE(!file_exists(rig.ws + "/made.txt"));
+    EXPECT_TRUE(!file_exists("made.txt"));
+}
+
+TEST(missing_mcp_server_says_where_proteus_looked) {
+    proteus::McpServerConfig cfg;
+    cfg.name = "notes";
+    cfg.command = "no-such-program-anywhere";
+    proteus::McpClient client(cfg, nullptr, nullptr);
+    auto st = client.connect();
+    EXPECT_TRUE(!st.ok());
+    EXPECT_TRUE(st.error->message.starts_with(
+        "MCP server 'notes' didn't start: no-such-program-anywhere wasn't found. Proteus looked in: "));
+}
+
+TEST(worktree_subagent_works_in_the_same_subfolder) {
+    const std::string repo = make_temp_dir("proteus_wt_sub");
+    EXPECT_TRUE(mkdir((repo + "/sub").c_str(), 0755) == 0);
+    write_file_str(repo + "/sub/hello.txt", "original\n");
+    for (const std::vector<std::string>& git :
+         {std::vector<std::string>{"git", "init"}, {"git", "add", "."},
+          {"git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"}}) {
+        const std::string out = output_of(git, repo);
+        CHECK_CASE(!has(out, "fatal") && !has(out, "wasn't found"), out);
+    }
+
+    ScriptedServer server({chat_tools({{"c1", "edit", R"({"path":"hello.txt","target":"original","replacement":"changed"})"}}),
+                           chat_text("child done")});
+    AgentRig rig("proteus_wt_rig", server.url());
+    rig.cfg.workspace_dir = repo + "/sub";
+    auto agent = rig.agent();
+    auto r = agent->dispatch_tool_governed("subagent", R"({"prompt":"change it","worktree":true})");
+    CHECK_CASE(!r.is_error && has(r.output, "child done"), r.output);
+    CHECK_CASE(has(r.output, "[Worktree Changes]") && has(r.output, "sub/hello.txt"), r.output);
+    EXPECT_EQ(read_file_str(repo + "/sub/hello.txt"), "original\n");
+    const std::string left = output_of({"git", "worktree", "list", "--porcelain"}, repo);
+    CHECK_CASE(left.find("worktree ") == left.rfind("worktree "), "left behind: " + left);
+}
+
+}  // namespace

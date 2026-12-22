@@ -32,7 +32,7 @@ If several of these files have an entry for the same server, the entries are mer
 
 | Field | Transport | Description |
 |---|---|---|
-| `command`, `args`, `env` | `stdio` | Child process JSON-RPC over newline-delimited stdin/stdout |
+| `command`, `args`, `env` | `stdio` | Child process JSON-RPC over newline-delimited stdin/stdout. `command` is a name on `PATH`, such as `npx` (on Windows, too), or a path. See [how programs are started](TOOLS_AND_SAFETY.md#how-programs-are-started) |
 | `url`, `headers` | `Streamable HTTP` | HTTP POST JSON-RPC with SSE response streaming and `Mcp-Session-Id` tracking |
 | `expose` | Both | `"codemode"` *(default)*, `"direct"`, or `"both"` |
 | `disabled` | Both | Set `true` in a higher overlay layer to disable a baked-in server |
@@ -130,7 +130,7 @@ External hooks receive event JSON on `stdin` and return JSON decisions on `stdou
 
 - Supports pipe-separated glob `"matcher"` (e.g. `"shell|mcp:github:*"`).
 - Supports `"timeoutMs"` and `"failClosed": true` (crashes, timeouts, or invalid JSON block instead of allowing).
-- **Shell-free direct execution (`posix_spawnp`):**
+- **Shell-free direct execution:**
   - Provide `"args": [...]` or `"direct": true` (or `"shell": false`) to execute `"command"` directly without `/bin/sh -c` or `powershell.exe` (eliminates ~250 ms PowerShell startup overhead on Windows and avoids shell interpolation).
   - Even without `"args"` or `"direct"`, any `"command"` without shell metacharacters that resolves to a `/zip/...` path, an executable regular file (POSIX), or a native `.exe`/`.com`/PE executable (Windows) automatically uses direct execution; interpreter scripts (such as `.ps1`, `.bat`, `.cmd`, or non-executable files) stay on the shell path unless `"direct": true` or `"args"` is specified. Set `"shell": true` (or `"direct": false`) to force shell execution (cannot be combined with `"args"`).
 - **Bundled `/zip/hooks/` binaries:** Pack standalone hook binaries (such as `zero-ape` `.com` hooks) with `proteus pack --add-hook my-hook.com --add-hook hooks.json -o out.com` and reference `"/zip/hooks/my-hook.com"` in `hooks.json`. Proteus materializes `/zip/` hook binaries once per `HookEngine` instance into a private, randomly named `0700` directory (`proteus_hooks_<id>` under `TMPDIR`/`TEMP`/`TMP`) as `<sha256-12>-<basename>` (with `.exe` suffix for APEs on Windows) and removes the files and directory on shutdown.
