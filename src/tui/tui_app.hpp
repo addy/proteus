@@ -591,6 +591,20 @@ private:
     McpElicitationRequest active_elicit_req_;
     std::vector<ElicitationField> elicit_fields_;
     int elicit_focus_ = 0;
+    // What of a form is on the screen. A block is a field with its name, its description and its value. The message is
+    // part of the first one.
+    struct FormView {
+        struct Block {
+            int from = 0, to = 0;  // its first line, and the one after its last
+            int value = 0;         // the first line of its value
+            int seen = 0;          // how many of its lines have been on the screen, from the first one on
+        };
+        std::vector<Block> blocks;
+        int top = 0;  // the first line on the screen
+        int height = 0, width = 0;
+        bool typed = false;  // the end of the value has to be on the screen
+    };
+    FormView form_view_;
     Forms forms_;
     Forms::Ptr shown_form_;
 
