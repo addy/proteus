@@ -566,6 +566,25 @@ TEST(the_result_says_whether_the_work_was_verified) {
     }
 }
 
+// A hook lets the model go on after the check. It writes again, and then the provider fails.
+TEST(what_is_written_after_the_check_is_not_verified) {
+    const std::string refused = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbad key";
+    const auto writes = [](const std::string& id) {
+        return chat_tools({{id, "write", R"({"path":")" + id + R"(.txt","content":"x\n"})"}});
+    };
+    ScriptedServer server({writes("c1"), chat_text("Fine."), writes("c2"), refused});
+    AgentRig rig("proteus_verified_before", server.url());
+    rig.cfg.verify_script_path = "check.ts";
+    write_file_str(rig.ws + "/check.ts", "export default () => ({pass: true});\n");
+    const char* hook = "export default (agent) => agent.on('TurnEnd', () => ({decision: 'deny', reason: 'Go on.'}));";
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("go on", hook, "<test>").ok());
+    auto agent = rig.agent();
+    const auto turn = agent->run_turn("Write.", {});
+    CHECK_CASE(!turn.ok() && server.count() == 4, std::to_string(server.count()) + " requests");
+    EXPECT_EQ(agent->last_turn().tool_calls_executed, 2);
+    EXPECT_TRUE(!agent->last_turn().verified);
+}
+
 // Node makes the pipes non-blocking that it shares with others. Then a write fails when the pipe is full.
 TEST(a_slow_reader_gets_all_of_the_output) {
     if (skip_on_windows("there are no such pipes")) return;
