@@ -68,6 +68,7 @@ proteus/
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
 │   │   ├── file_write.cpp/hpp  # Writes a whole file or leaves it as it was; follows symbolic links
+│   │   ├── glob_pattern.cpp/hpp # Patterns for paths in searches and .gitignore: *, **, ?, [a-z], {a,b}
 │   │   ├── file_walk.cpp/hpp   # Visits the files below a folder and reports what it left out
 │   │   ├── program.cpp/hpp     # Finds and starts every other program: shells, MCP servers, hooks, git
 │   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes

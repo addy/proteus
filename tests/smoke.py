@@ -29,11 +29,10 @@ SYSTEM = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" e
 WINDOWS = ("windows",)
 EVERYWHERE = ("linux", "macos", "windows")
 
-# Checks that fail today, the systems they fail on, and the branch that will fix them. A check that
-# passes although it is listed here fails the run, so the list can only get shorter.
-EXPECTED_FAILURES = {
-    "glob_braces": (EVERYWHERE, "files"),
-}
+# Checks that fail today, the systems they fail on, and the branch that will fix them, such as
+# "glob_braces": (EVERYWHERE, "files"). A check that passes although it is listed here fails the run,
+# so the list can only get shorter.
+EXPECTED_FAILURES = {}
 
 TIMEOUT = 60  # seconds, for every start of the program and every reply
 CHECKS = []

@@ -24,6 +24,10 @@ bool has_utf16_bom(std::string_view text);
 std::u16string utf8_to_utf16(std::string_view text);
 std::string utf16_to_utf8(std::u16string_view text);
 
+// Reads the character at `pos`, which has to be inside `text`, and moves `pos` past it. A byte that
+// isn't part of a character counts as U+FFFD.
+char32_t utf8_next(std::string_view text, size_t& pos);
+
 // The length of `text` without the character that is cut off at its end, if there is one.
 size_t utf8_complete_length(std::string_view text);
 // The number of bytes at the start of `text` that belong to a character cut off there.

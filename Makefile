@@ -140,6 +140,7 @@ LIB_SRCS    := \
 	src/core/json_compact.cpp \
 	src/core/utf8.cpp \
 	src/core/file_write.cpp \
+	src/core/glob_pattern.cpp \
 	src/core/file_walk.cpp \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \

@@ -1,6 +1,8 @@
 #include "tools/search.hpp"
 
 #include "core/file_walk.hpp"
+#include "core/glob_pattern.hpp"
+#include "core/process_util.hpp"
 #include "core/replay.hpp"
 #include "libregexp.h"
 #include "quickjs.h"
@@ -40,6 +42,16 @@ bool is_home_folder(const std::string& folder) {
         if (home && *home && same_path(home, folder)) return true;
     }
     return false;
+}
+
+// Turns an absolute pattern into one for paths below `folder`, if it leads there.
+std::string pattern_below(const std::string& folder, std::string pattern) {
+    if (process_is_windows_host()) {
+        std::replace(pattern.begin(), pattern.end(), '\\', '/');
+        const bool absolute = pattern.starts_with('/') || pattern.find(":/") == 1;
+        return absolute ? path_below(folder, pattern) : pattern;
+    }
+    return pattern.starts_with(folder + "/") ? pattern.substr(folder.size() + 1) : pattern;
 }
 
 // One search: where it looks, and what it leaves out.
@@ -86,6 +98,15 @@ public:
 
     const std::string& error() const { return error_; }
     bool is_file() const { return is_file_; }
+
+    // Turns an absolute pattern into one for paths below the folder. A pattern can't lead out of the
+    // folder, because the user approves a search by its 'path'.
+    Status fit(std::string& pattern) const {
+        pattern = pattern_below(base_, std::move(pattern));
+        const bool absolute = pattern.empty() || pattern.starts_with('/') || pattern.find(":/") == 1;
+        if (!absolute && ("/" + pattern + "/").find("/../") == std::string::npos) return Status::Ok();
+        return Status::Err("the pattern leads out of the folder. Name the folder to search as 'path'.");
+    }
 
     // Where a file is, and its name in the answer: relative to the workspace, or absolute outside of it.
     // `rel` is its path below the folder, or empty if the search is about a single file.
@@ -206,6 +227,28 @@ private:
     FileWalkReport walk_;
 };
 
+// The 'glob' argument of grep: a pattern for file names or, with a slash, for paths. With a ! in front
+// it stands for all other files.
+class FileFilter {
+public:
+    FileFilter(std::string pattern, const std::string& workspace) : active_(!pattern.empty()), others_(pattern.starts_with('!')) {
+        if (others_) pattern.erase(0, 1);
+        pattern_ = GlobPattern(pattern_below(workspace, std::move(pattern)), GlobStyle::Search, paths_ignore_case());
+    }
+
+    bool valid() const { return pattern_.valid(); }
+    bool fits(const std::string& rel, const std::string& shown) const {
+        if (!active_) return true;
+        const std::string name = rel.substr(rel.rfind('/') + 1);
+        return (pattern_.matches(name) || pattern_.matches(rel) || pattern_.matches(shown)) != others_;
+    }
+
+private:
+    bool active_;
+    bool others_;
+    GlobPattern pattern_{"", GlobStyle::Search, false};
+};
+
 // A regular expression that is applied to one line at a time.
 class LineRegex {
 public:
@@ -294,12 +337,30 @@ ToolExecutionResult glob_files(const ToolRuntime& rt, const GlobRequest& req) {
         return {"Error: '" + req.path + "' is a file. Name a folder as 'path', or leave it out.", true, "", "allow"};
     }
 
+    std::string wanted = req.pattern;
+    if (Status st = search.fit(wanted); !st.ok()) return {"Error: " + st.error->message, true, "", "allow"};
+    const GlobPattern pattern(wanted, GlobStyle::Search, paths_ignore_case());
+    if (!pattern.valid()) return {"Error: the pattern has too many alternatives in {}", true, "", "allow"};
+    // What the pattern may have been meant to find: files further down, or those in a folder.
+    std::string wider = wanted;
+    if (wanted.find("**") == std::string::npos) wider.insert(wanted.rfind('/') + 1, "**/");
+    const std::string inside = wanted + "/**";
+    const GlobPattern wider_pattern(wider, GlobStyle::Search, paths_ignore_case());
+    const GlobPattern inside_pattern(inside, GlobStyle::Search, paths_ignore_case());
+
     std::string out;
     size_t listed = 0;
+    bool any_wider = false;
+    bool any_inside = false;
     bool more = false;
     FileWalkOptions options;
     options.links_to_files = true;
-    options.relevant = [&](const std::string& rel) { return glob_match(req.pattern, rel); };
+    options.relevant = [&](const std::string& rel) {
+        if (pattern.matches(rel)) return true;
+        any_wider = any_wider || wider_pattern.matches(rel);
+        any_inside = any_inside || inside_pattern.matches(rel);
+        return false;
+    };
     search.each_file(options, [&](const std::string& rel) {
         more = listed == kMaxListedFiles;
         if (more) return false;
@@ -309,6 +370,8 @@ ToolExecutionResult glob_files(const ToolRuntime& rt, const GlobRequest& req) {
     });
     if (more) out += "(stopped after " + std::to_string(listed) + " matching files; there are more)\n";
     if (listed == 0) out = "(no matching files among " + std::to_string(search.files()) + ")\n";
+    if (any_wider) out += "(files further down match " + wider + ")\n";
+    else if (any_inside && listed == 0) out += "(it matches only folders. " + inside + " lists the files in them)\n";
     return {out + search.notes("not listed", listed > 0), false, "", "allow"};
 }
 
@@ -323,6 +386,9 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     Search search(rt, req.path, true);
     if (!search.error().empty()) return {"Error: " + search.error(), true, "", "allow"};
 
+    const FileFilter filter(req.glob, normalize_slashes(rt.workspace_dir));
+    if (!filter.valid()) return {"Error: the 'glob' filter has too many alternatives in {}", true, "", "allow"};
+
     const std::string lower = to_lower(req.pattern);
     std::string out;
     size_t matches = 0;
@@ -331,8 +397,7 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     bool more = false;
     FileWalkOptions options;
     options.relevant = [&](const std::string& rel) {
-        const bool fits = req.glob.empty() || glob_match(req.glob, rel) ||
-                          glob_match(req.glob, rel.substr(rel.rfind('/') + 1));
+        const bool fits = filter.fits(rel, search.shown(rel));
         any_file = any_file || fits;
         return fits;
     };
