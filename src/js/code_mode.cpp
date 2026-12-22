@@ -630,7 +630,7 @@ std::vector<ToolSpec> code_mode_tool_specs() {
         },
         {
             "code_exec",
-            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`. Independent calls inside `Promise.all(...)` execute concurrently. An image from an MCP server is a line with the path of its file. You see the image if the script's output has that line.",
+            "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`. Independent calls inside `Promise.all(...)` execute concurrently. The result of an MCP tool is an object if the server sends data or JSON, and otherwise text. An image from an MCP server is a line with the path of its file, in the text or in the field `_attachments` of the object. You see the image if the script's output has that line.",
             R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await, Promise.all concurrency, and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000). Waiting for a slow MCP server doesn't count"}},"required":["code"]})JSON",
         },
     };

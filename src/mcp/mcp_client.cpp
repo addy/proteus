@@ -1512,7 +1512,7 @@ static McpContent mcpc_read_result(const std::string& json, const char* key, con
     McpContent out;
     if (yyjson_doc* doc = yyjson_read(json.data(), json.size(), 0)) {
         yyjson_val* root = yyjson_doc_get_root(doc);
-        out = read_mcp_content(yyjson_obj_get(root, key), folder);
+        out = read_mcp_content(yyjson_obj_get(root, key), folder, yyjson_obj_get(root, "structuredContent"));
         if (is_error) *is_error = j_bool(root, "isError", false);
         yyjson_doc_free(doc);
     }
@@ -1524,6 +1524,13 @@ static McpContent mcpc_read_result(const std::string& json, const char* key, con
 // can't be shown as it is, doesn't fit there. Without the strange characters, it would be another one.
 static bool mcpc_is_tool_name(const std::string& name) {
     return !name.empty() && name == mcp_line(name, kMcpcMostToolName) && name.find_first_of("\"`<>\\") == std::string::npos;
+}
+
+// The JSON of a tool's schema, or nothing if there is none or it is larger than it could be of use.
+static std::string mcpc_tool_schema(yyjson_val* schema) {
+    std::string json = schema ? val_to_json(schema) : "";
+    if (json.size() > kMcpcMostToolSchema || mcpc_json_depth(json) > kMcpcMostToolSchemaDepth) json.clear();
+    return json;
 }
 
 Result<std::vector<McpToolInfo>> McpClient::list_tools(int timeout_ms) {
@@ -1557,11 +1564,10 @@ Result<std::vector<McpToolInfo>> McpClient::list_tools(int timeout_ms) {
             is_new = true;
             if (!mcpc_is_tool_name(t.name)) continue;
             t.description = mcpc_cut(j_str(item, "description"), kMcpcMostToolDescription);
-            yyjson_val* sch = yyjson_obj_get(item, "inputSchema");
-            t.input_schema_json = sch ? val_to_json(sch) : R"({"type":"object","properties":{}})";
-            if (t.input_schema_json.size() > kMcpcMostToolSchema || mcpc_json_depth(t.input_schema_json) > kMcpcMostToolSchemaDepth) {
-                t.input_schema_json = R"({"type":"object"})";
-            }
+            yyjson_val* parameters = yyjson_obj_get(item, "inputSchema");
+            t.input_schema_json = mcpc_tool_schema(parameters);
+            if (t.input_schema_json.empty()) t.input_schema_json = parameters ? R"({"type":"object"})" : R"({"type":"object","properties":{}})";
+            t.output_schema_json = mcpc_tool_schema(yyjson_obj_get(item, "outputSchema"));
             out.push_back(std::move(t));
             if (out.size() == kMcpcMostTools) break;
         }
@@ -2423,9 +2429,10 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
     t0 = unix_now_ms();
 
     auto call_res = call_tool(server_name, tool_name, args_json, should_cancel, folder);
+    const bool from_script = !parent_call_id.empty();
     ToolExecutionResult out =
         call_res.ok()
-            ? ToolExecutionResult{std::move(call_res.value->text), false, "", decision_label}
+            ? ToolExecutionResult{from_script ? call_res.value->for_scripts() : std::move(call_res.value->text), false, "", decision_label}
             : ToolExecutionResult{"Error: " + call_res.error->message, true, "", decision_label};
     if (call_res.ok()) out.images = std::move(call_res.value->images);
 

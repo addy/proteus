@@ -8,6 +8,7 @@
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <optional>
 #include <utility>
@@ -44,6 +45,14 @@ std::string_view mcc_extension(std::string_view type) {
     return ".bin";
 }
 
+std::string mcc_json(yyjson_val* value) {
+    size_t size = 0;
+    char* raw = yyjson_val_write(value, 0, &size);
+    std::string json(raw ? raw : "", size);
+    std::free(raw);
+    return json;
+}
+
 class MccReader {
 public:
     explicit MccReader(const std::string& folder) : folder_(folder) {}
@@ -51,6 +60,7 @@ public:
     void read(yyjson_val* part) {
         // The parts of a resource have no type of their own.
         const std::string type = yyjson_obj_get(part, "type") ? json_str(part, "type") : "contents";
+        const size_t start = out_.text.empty() ? 0 : out_.text.size() + 1;
         if (type == "text") add_line(json_str(part, "text"));
         else if (type == "image") read_file("Image", yyjson_obj_get(part, "data"), part, "");
         else if (type == "audio") read_file("Audio", yyjson_obj_get(part, "data"), part, "");
@@ -58,11 +68,50 @@ public:
         else if (type == "contents") read_resource(part, false);
         else if (type == "resource_link") read_link(part);
         else read_unknown(part);
+        (type == "text" ? texts_ : others_).push_back({start, out_.text.size() - std::min(start, out_.text.size())});
     }
 
-    McpContent take() { return std::move(out_); }
+    McpContent take(yyjson_val* data) {
+        if (yyjson_is_obj(data) || yyjson_is_arr(data)) {
+            if (!is_wrapped_text(data)) out_.data = with_attachments(data);
+            // The server should have sent a text with the same meaning. The model needs one.
+            if (std::all_of(texts_.begin(), texts_.end(), [](const Place& place) { return place.size == 0; })) {
+                out_.text = mcc_json(data) + (out_.text.empty() ? "" : "\n") + out_.text;
+            }
+        }
+        return std::move(out_);
+    }
 
 private:
+    struct Place {
+        size_t start, size;  // in the text
+    };
+
+    std::string_view at(const Place& place) const { return std::string_view(out_.text).substr(place.start, place.size); }
+
+    // Servers in Python wrap everything that isn't an object, as in {"result": "the text"}. For a simple value, that says
+    // no more than the text next to it.
+    bool is_wrapped_text(yyjson_val* data) const {
+        yyjson_val* value = yyjson_obj_get(data, "result");
+        if (yyjson_obj_size(data) != 1 || !value || yyjson_is_ctn(value) || texts_.size() != 1) return false;
+        const std::string_view text = at(texts_[0]);
+        return yyjson_is_str(value) ? yyjson_equals_strn(value, text.data(), text.size()) : mcc_json(value) == text;
+    }
+
+    std::string with_attachments(yyjson_val* data) const {
+        constexpr const char* kField = "_attachments";
+        if (others_.empty() || !yyjson_is_obj(data) || yyjson_obj_get(data, kField)) return mcc_json(data);
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* root = yyjson_val_mut_copy(doc, data);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_val* lines = yyjson_mut_arr(doc);
+        for (const Place& place : others_) yyjson_mut_arr_add_strn(doc, lines, at(place).data(), place.size);
+        yyjson_mut_obj_add_val(doc, root, kField, lines);
+        const std::string json = serialize_mut(doc);
+        yyjson_mut_doc_free(doc);
+        return json;
+    }
+
     void add_line(std::string_view text) {
         if (!out_.text.empty()) out_.text.push_back('\n');
         out_.text += text;
@@ -125,27 +174,25 @@ private:
     }
 
     void read_unknown(yyjson_val* part) {
-        size_t size = 0;
-        char* json = yyjson_val_write(part, 0, &size);
-        const std::string_view all = json ? std::string_view(json, size) : "";
-        add_line(utf8_prefix(all, kMccMostUnknownBytes));
-        if (size > kMccMostUnknownBytes) out_.text += "... (" + std::to_string(size) + " bytes)";
-        std::free(json);
+        const std::string json = mcc_json(part);
+        add_line(utf8_prefix(json, kMccMostUnknownBytes));
+        if (json.size() > kMccMostUnknownBytes) out_.text += "... (" + std::to_string(json.size()) + " bytes)";
     }
 
     const std::string folder_;
     McpContent out_;
+    std::vector<Place> texts_, others_;  // where the parts are
     size_t files_ = 0;
 };
 
 }  // namespace
 
-McpContent read_mcp_content(yyjson_val* parts, const std::string& folder) {
+McpContent read_mcp_content(yyjson_val* parts, const std::string& folder, yyjson_val* data) {
     MccReader reader(folder);
     size_t i = 0, max = 0;
     yyjson_val* part = nullptr;
     yyjson_arr_foreach(parts, i, max, part) reader.read(part);
-    return reader.take();
+    return reader.take(data);
 }
 
 std::string mcp_line(std::string_view text, size_t most_bytes) {
