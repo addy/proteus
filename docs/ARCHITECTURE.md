@@ -142,6 +142,7 @@ proteus/
 │       ├── composer.cpp/hpp    # The prompt being written: what keys do to it, earlier prompts
 │       ├── editor.cpp/hpp      # Opens a prompt in $VISUAL or $EDITOR, which has the terminal meanwhile
 │       ├── question_line.hpp   # Questions of other threads for the user, one at a time
+│       ├── clipboard.cpp/hpp   # Puts text into the clipboard
 │       ├── terminal_guard.cpp/hpp # Gives the terminal back when a signal or a crash ends Proteus
 │       ├── transcript.cpp/hpp  # Which lines are in view, what a tool row shows, the full view of a row
 │       ├── trust_prompt.cpp/hpp # The question whether to trust a project

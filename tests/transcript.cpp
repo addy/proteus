@@ -5,6 +5,7 @@
 #include "tui/transcript.hpp"
 #include "tui/tui_app.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 using namespace proteus;
 using namespace proteus::tui;
@@ -114,6 +116,25 @@ struct TestScreen {
         return "";
     }
 };
+
+// What a terminal copies when somebody selects these rows with the mouse. Cells that were only erased are left out.
+std::string selection(const CellBuffer& buf, int first, int last) {
+    const std::string written = DiffRenderer{}.render(buf);
+    std::vector<std::string> rows(static_cast<size_t>(buf.rows()));
+    size_t row = 0;
+    for (size_t i = 0; i < written.size();) {
+        if (written[i] != '\x1b') {
+            rows[row] += written[i++];
+            continue;
+        }
+        const size_t end = written.find_first_of("HKhlm", i);
+        if (written[end] == 'H') row = static_cast<size_t>(std::max(1, std::atoi(written.c_str() + i + 2)) - 1);
+        i = end + 1;
+    }
+    std::string out;
+    for (int y = first; y <= last; ++y) out += (y > first ? "\n" : "") + rows[static_cast<size_t>(y)];
+    return out;
+}
 
 ToolExecutionResult tool_result(std::string output, bool is_error = false) {
     ToolExecutionResult result;
@@ -409,6 +430,64 @@ TEST(rows_can_be_selected_with_the_keyboard) {
     EXPECT_TRUE(s.selected().empty() && s.app.composer_text() == "x");
     s.press(KeyCode::Enter);
     EXPECT_TRUE(!s.app.has_row_view() && s.app.composer_text().empty() && s.shows("❯ x"));
+}
+
+TEST(copying_takes_the_last_answer_or_one_of_its_code_blocks) {
+    std::vector<TranscriptItem> items;
+    const auto add = [&](TranscriptItem::Kind kind, std::string text) {
+        items.emplace_back();
+        items.back().kind = kind;
+        items.back().text = std::move(text);
+    };
+    const auto copied = [&](std::string_view code_block) {
+        const auto found = text_to_copy(items, code_block);
+        return found.ok() ? found.value->text + "|" + found.value->name : found.error->message;
+    };
+    add(TranscriptItem::Kind::User, "How?");
+    EXPECT_EQ(copied(""), "There is no answer to copy yet.");
+    add(TranscriptItem::Kind::Assistant, "\nLike this:\n\n```sh\nmake\n```\n");
+    EXPECT_EQ(copied(""), "Like this:\n\n```sh\nmake\n```|the last answer (5 lines)");
+    EXPECT_EQ(copied("1"), "make|code block 1 of the last answer (1 line)");
+    EXPECT_EQ(copied("2"), "There is only one code block in the last answer.");
+    EXPECT_EQ(copied("0"), "Type /copy for the last answer, or /copy 2 for its second code block.");
+    EXPECT_EQ(copied("1st"), copied("0"));
+
+    // What follows isn't an answer. A thought isn't one either.
+    add(TranscriptItem::Kind::ToolCard, "");
+    add(TranscriptItem::Kind::Notice, "a notice");
+    add(TranscriptItem::Kind::Assistant, "");
+    items.back().reasoning = "a thought";
+    EXPECT_EQ(copied("1"), "make|code block 1 of the last answer (1 line)");
+
+    // Code is copied as it was written: with its tabs, its own fences, and without the indentation of the list that it
+    // belongs to. Code that is written in a line of text doesn't count, and the last block may not be complete.
+    add(TranscriptItem::Kind::Assistant,
+        "```make\r\nall:\r\n\tcc a.c \\\r\n\t  b.c\r\n```\r\n"
+        "```not code```\n"
+        "~~~~ md title=x\n```\na\n```\n~~~\n~~~~\n"
+        "1. Then\n   ```\n   if a:\n\n     b()\n  c()\n   ````\n"
+        "```\n```\n"
+        "```js\nlast(");
+    items.back().running = true;
+    EXPECT_EQ(copied("1"), "all:\n\tcc a.c \\\n\t  b.c|code block 1 of the answer so far (3 lines)");
+    EXPECT_EQ(copied("2"), "```\na\n```\n~~~|code block 2 of the answer so far (4 lines)");
+    EXPECT_EQ(copied("3"), "if a:\n\n  b()\nc()|code block 3 of the answer so far (4 lines)");
+    EXPECT_EQ(copied("4"), "There is nothing in code block 4 of the answer so far.");
+    EXPECT_EQ(copied("5"), "last(|code block 5 of the answer so far (1 line)");
+    EXPECT_EQ(copied("6"), "There are only 5 code blocks in the answer so far.");
+}
+
+TEST(selecting_code_with_the_mouse_takes_nothing_else) {
+    TestScreen s;
+    for (int i = 0; i < 30; ++i) s.app.add_notice("so that there is something to scroll");
+    s.app.add_assistant_item(
+        "Like this:\n\n```sh\nif make \\\n    all; then\n\n  echo ok\nfi\n```\n\n1. Or like that:\n   ```py\n   if a:\n     b()\n   ```");
+    s.draw();
+    const int first = s.row_with("if make"), second = s.row_with("if a:");
+    EXPECT_TRUE(first > 0 && second > first);
+    EXPECT_EQ(selection(s.buf, first, first + 4), std::string("if make \\\n    all; then\n\n  echo ok\nfi"));
+    EXPECT_EQ(selection(s.buf, second, second + 1), std::string("if a:\n  b()"));
+    EXPECT_TRUE(s.row(first - 1).find("── sh ──") != std::string::npos);
 }
 
 TEST(the_diff_of_an_edit_is_complete) {

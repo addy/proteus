@@ -628,6 +628,16 @@ void CellBuffer::draw_box(Rect r,
 // DiffRenderer (DEC Mode 2026 Synchronized Output)
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Looks like a cell that nothing was written to.
+bool diff_is_empty(const Cell& c) {
+    return (c.text.empty() || c.text == " ") && !c.continuation && (!c.style.has_bg || c.style.bg.is_default()) &&
+           (c.style.attrs & (kAttrUnderline | kAttrReverse)) == 0;
+}
+
+}  // namespace
+
 std::string DiffRenderer::render(const CellBuffer& frame) {
     const int cols = frame.cols();
     const int rows = frame.rows();
@@ -644,12 +654,17 @@ std::string DiffRenderer::render(const CellBuffer& frame) {
     bool any_cell_change = false;
 
     for (int y = 0; y < rows; ++y) {
+        int used = -1;  // where the empty rest of the row begins
         for (int x = 0; x < cols; ++x) {
             const Cell& c = frame.at(x, y);
             if (c.continuation) continue;
 
             if (!full && c == prev_.at(x, y)) continue;
             any_cell_change = true;
+            if (used < 0) {
+                used = cols;
+                while (used > 0 && diff_is_empty(frame.at(used - 1, y))) --used;
+            }
 
             if (cur_y != y || cur_x != x) {
                 body += "\x1b[";
@@ -659,6 +674,13 @@ std::string DiffRenderer::render(const CellBuffer& frame) {
                 body.push_back('H');
                 cur_x = x;
                 cur_y = y;
+            }
+
+            if (x >= used) {
+                // Somebody who selects the row with the mouse would copy spaces, but not what was erased.
+                body += "\x1b[0m\x1b[K";
+                has_active_style = false;
+                break;
             }
 
             if (!has_active_style || c.style != active_style) {

@@ -1,6 +1,7 @@
 // The parts of the transcript that need no terminal: what is in view, what a row shows, and the view of a single row.
 #pragma once
 
+#include "core/result.hpp"
 #include "tui/markdown.hpp"
 #include "tui/terminal.hpp"
 
@@ -61,6 +62,13 @@ std::vector<RowPart> tool_row_parts(const TranscriptItem& item, int width, const
 
 // Leaves only what the transcript shows, with a line that says how many are missing. Returns where that line is, or -1.
 int cut_row_part(RowPart& part, const Theme& theme);
+
+// What /copy takes: the last answer, or with a number one of its code blocks.
+struct CopiedText {
+    std::string text;
+    std::string name;  // such as "code block 2 of the last answer (5 lines)"
+};
+Result<CopiedText> text_to_copy(const std::vector<TranscriptItem>& items, std::string_view code_block);
 
 // Everything that a row has to show, on the whole screen. A group shows the rows in it one after another.
 class RowView {

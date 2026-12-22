@@ -797,7 +797,8 @@ public:
 private:
     static constexpr size_t kColumns = 110, kLines = 40;
 
-    // Understands as much as Proteus uses: moving the cursor, clearing the screen, and lines that scroll.
+    // Understands as much as Proteus uses: moving the cursor, clearing the screen or the rest of a line, and lines that
+    // scroll.
     void draw(const std::string& bytes) {
         pending_ += bytes;
         size_t i = 0;
@@ -818,6 +819,8 @@ private:
                         x_ = std::min<size_t>(static_cast<size_t>(column), kColumns) - 1;
                     } else if (pending_[end] == 'J') {
                         cells_ = blank();
+                    } else if (pending_[end] == 'K') {
+                        std::fill(cells_[y_].begin() + static_cast<std::ptrdiff_t>(x_), cells_[y_].end(), " ");
                     }
                     ++end;
                 } else if (kind == ']' || kind == '_' || kind == 'P') {

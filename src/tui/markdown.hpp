@@ -17,6 +17,7 @@ struct StyledLine {
     std::vector<StyledSpan> spans;
     bool has_line_bg = false;
     Rgb line_bg{};
+    bool is_code = false;  // belongs to a code block, or is the line above or below it
 };
 
 // Multi-line state for incremental state-machine syntax highlighting.
@@ -45,10 +46,15 @@ std::vector<StyledLine> wrap_styled_line(const StyledLine& line,
 
 // Renders incremental/streaming Markdown (headings, lists, blockquotes, inline styles,
 // fenced syntax-highlighted code blocks, and fenced diffs) wrapped to `width` columns.
+// `code_width` is for code blocks, if they have more room.
 std::vector<StyledLine> render_markdown(std::string_view markdown,
                                         int width,
                                         const Theme& theme,
-                                        Rgb base_bg);
+                                        Rgb base_bg,
+                                        int code_width = 0);
+
+// The code in each code block, as the model wrote it.
+std::vector<std::string> code_blocks(std::string_view markdown);
 
 // Renders a unified diff (e.g., from edit/write tool diff_preview) with red/green highlights.
 std::vector<StyledLine> render_unified_diff(std::string_view diff_text,

@@ -297,6 +297,46 @@ std::string_view rtrim_sv(std::string_view s) {
     return s;
 }
 
+// Finds out which lines are code. A code block begins with a line of at least three backticks or tildes. It ends with one
+// that has at least as many, and nothing else.
+class MdFences {
+public:
+    enum class Line { Text, Begin, Code, End };
+
+    // Takes the indentation of the code block off a line of code.
+    Line read(std::string_view& line) {
+        const size_t start = std::min(line.find_first_not_of(" \t"), line.size());
+        const std::string_view rest = line.substr(start);
+        const char mark = rest.empty() ? '\0' : rest[0];
+        const size_t length = std::min(rest.find_first_not_of(mark), rest.size());
+        const std::string_view after = rtrim_sv(ltrim_sv(rest.substr(length)));
+        if (mark_ != '\0') {
+            if (mark == mark_ && length >= length_ && after.empty() && start <= indent_.size() + 3) {
+                mark_ = '\0';
+                return Line::End;
+            }
+            size_t same = 0;
+            while (same < std::min(start, indent_.size()) && line[same] == indent_[same]) ++same;
+            line.remove_prefix(same);
+            return Line::Code;
+        }
+        const bool begins = (mark == '`' && after.find('`') == std::string_view::npos) || mark == '~';
+        if (!begins || length < 3) return Line::Text;
+        mark_ = mark;
+        length_ = length;
+        indent_ = line.substr(0, start);
+        info_ = after;
+        return Line::Begin;
+    }
+
+    std::string_view info() const { return info_; }  // what follows the backticks, for example "ts"
+
+private:
+    char mark_ = '\0';  // of the code block that we are in
+    size_t length_ = 0;
+    std::string_view indent_, info_;
+};
+
 }  // namespace
 
 std::string SyntaxHighlighter::normalize_lang(std::string_view raw_lang) {
@@ -622,13 +662,35 @@ std::vector<StyledLine> wrap_styled_line(const StyledLine& line,
 std::vector<StyledLine> render_markdown(std::string_view markdown,
                                         int width,
                                         const Theme& theme,
-                                        Rgb base_bg) {
+                                        Rgb base_bg,
+                                        int code_width) {
     if (width < 4) width = 4;
+    if (code_width < width) code_width = width;
     std::vector<StyledLine> result;
 
-    bool in_code = false;
-    std::string code_lang;
+    MdFences fences;
+    std::string_view code_lang;
     SyntaxState syn_state{};
+
+    // A line above and one below the code. It has nothing at its sides, because that would be copied with it.
+    const auto add_code_border = [&](std::string_view label) {
+        StyledLine line;
+        line.has_line_bg = line.is_code = true;
+        line.line_bg = theme.code_bg;
+        const CellStyle style = make_style(theme.border, theme.code_bg);
+        int drawn = 0;
+        if (!label.empty()) {
+            const std::string text = truncate_display(label, code_width - 8);
+            push_span(line, "── ", style);
+            push_span(line, text, make_style(theme.accent, theme.code_bg, kAttrBold));
+            push_span(line, " ", style);
+            drawn = 4 + display_width(text);
+        }
+        std::string bar;
+        for (; drawn < code_width; ++drawn) bar += "─";
+        push_span(line, bar, style);
+        result.push_back(std::move(line));
+    };
 
     size_t pos = 0;
     while (pos <= markdown.size()) {
@@ -637,52 +699,24 @@ std::vector<StyledLine> render_markdown(std::string_view markdown,
             (nl == std::string_view::npos) ? markdown.substr(pos) : markdown.substr(pos, nl - pos);
         if (!raw_line.empty() && raw_line.back() == '\r') raw_line.remove_suffix(1);
 
+        const MdFences::Line kind = fences.read(raw_line);
         std::string_view trimmed = ltrim_sv(raw_line);
 
-        // Fenced code block toggle ```lang
-        if (trimmed.starts_with("```")) {
-            if (!in_code) {
-                in_code = true;
-                code_lang = std::string(rtrim_sv(ltrim_sv(trimmed.substr(3))));
-                syn_state = SyntaxState{};
-
-                StyledLine hdr;
-                hdr.has_line_bg = true;
-                hdr.line_bg = theme.code_bg;
-                std::string label = code_lang.empty() ? "code" : code_lang;
-                push_span(hdr, "╭─ ", make_style(theme.border, theme.code_bg));
-                push_span(hdr, label, make_style(theme.accent, theme.code_bg, kAttrBold));
-                push_span(hdr, " ", make_style(theme.border, theme.code_bg));
-                int remain = width - 4 - display_width(label);
-                if (remain > 0) {
-                    std::string bar;
-                    for (int k = 0; k < remain; ++k) bar += "─";
-                    push_span(hdr, bar, make_style(theme.border, theme.code_bg));
-                }
-                result.push_back(std::move(hdr));
-            } else {
-                in_code = false;
-                StyledLine ftr;
-                ftr.has_line_bg = true;
-                ftr.line_bg = theme.code_bg;
-                std::string bar = "╰";
-                for (int k = 1; k < width; ++k) bar += "─";
-                push_span(ftr, bar, make_style(theme.border, theme.code_bg));
-                result.push_back(std::move(ftr));
-            }
-        } else if (in_code) {
+        if (kind == MdFences::Line::Begin) {
+            const std::string_view info = fences.info();
+            code_lang = info.substr(0, info.find_first_of(" \t"));
+            syn_state = SyntaxState{};
+            add_code_border(info.empty() ? "code" : info);
+        } else if (kind == MdFences::Line::End) {
+            add_code_border("");
+        } else if (kind == MdFences::Line::Code) {
             StyledLine code_line =
                 SyntaxHighlighter::highlight_line(code_lang, raw_line, syn_state, theme, theme.code_bg);
-            // Prefix subtle left gutter
-            StyledLine prefixed;
-            prefixed.has_line_bg = true;
-            prefixed.line_bg = code_line.line_bg;
-            push_span(prefixed, "│ ", make_style(theme.border, code_line.line_bg));
-            for (auto& sp : code_line.spans) prefixed.spans.push_back(std::move(sp));
-
-            StyledSpan cont{"│ ", make_style(theme.border, code_line.line_bg)};
-            auto wrapped = wrap_styled_line(prefixed, width, &cont);
-            for (auto& w : wrapped) result.push_back(std::move(w));
+            code_line.has_line_bg = true;
+            for (auto& w : wrap_styled_line(code_line, code_width)) {
+                w.is_code = true;
+                result.push_back(std::move(w));
+            }
         } else if (trimmed.empty()) {
             StyledLine blank;
             blank.has_line_bg = true;
@@ -776,6 +810,27 @@ std::vector<StyledLine> render_markdown(std::string_view markdown,
     }
 
     return result;
+}
+
+std::vector<std::string> code_blocks(std::string_view markdown) {
+    std::vector<std::string> blocks;
+    MdFences fences;
+    bool first_line = false;
+    while (!markdown.empty()) {
+        const size_t end = std::min(markdown.find('\n'), markdown.size());
+        std::string_view line = markdown.substr(0, end);
+        markdown.remove_prefix(std::min(end + 1, markdown.size()));
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        const MdFences::Line kind = fences.read(line);
+        if (kind == MdFences::Line::Begin) {
+            blocks.emplace_back();
+        } else if (kind == MdFences::Line::Code) {
+            if (!first_line) blocks.back() += '\n';
+            blocks.back() += line;
+        }
+        first_line = kind == MdFences::Line::Begin;
+    }
+    return blocks;
 }
 
 std::vector<StyledLine> render_unified_diff(std::string_view diff_text,
