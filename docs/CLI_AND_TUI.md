@@ -35,7 +35,7 @@
 | `--model <id>` | Override the active model ID |
 | `--base-url <url>` | Override provider API base URL |
 | `--api-key <key>` | Provide an API key directly |
-| `--api-mode <mode>` | `auto`, `chat`, `responses`, or `anthropic` |
+| `--api-mode <mode>` | `auto` (default), `chat`, `responses`, or `anthropic`; see [Providers](CONFIGURATION.md#providers--authentication) |
 | `--effort <level>` | Reasoning/thinking effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max`; see [Models](CONFIGURATION.md#models) |
 | `--aws-profile <profile>` | AWS CLI/SSO profile for `bedrock-mantle` |
 | `--aws-region <region>` | AWS region for `bedrock-mantle` |

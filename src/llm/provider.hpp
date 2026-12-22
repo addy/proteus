@@ -25,8 +25,11 @@ enum class ProviderKind {
 Result<ProviderKind> parse_provider_kind(std::string_view name);
 const char* provider_kind_name(ProviderKind kind);
 
-// Infers wire protocol for GitHub Copilot based on model ID and optional api_mode override.
-ProviderKind infer_copilot_protocol(std::string_view model, std::string_view api_mode = "auto");
+// The API to use for a model. `api_mode` is what the user asked for ("chat", "responses" or "anthropic");
+// "" and "auto" leave the choice to Proteus. It decides for every provider but the built-in `anthropic` and
+// `gemini`, which have only their own API.
+ProviderKind choose_api(std::string_view provider, std::string_view api_mode,
+                        std::string_view base_url, std::string_view model);
 
 // Whether `base_url` is the provider's own address. An empty one is, because it stands for the default.
 bool is_official_address(ProviderKind api, std::string_view base_url);
@@ -113,6 +116,7 @@ struct CompletionRequest {
     bool anthropic_bearer_auth = false;  // Copilot Anthropic uses Authorization: Bearer
     bool add_copilot_headers = false;    // Adds VS Code Copilot headers + dynamic X-Initiator
     bool force_agent_initiator = false;  // Force X-Initiator: agent for internal/automated turns
+    bool omit_reasoning_summary = false; // Fallback if OpenAI refuses summaries to an unverified organization
     bool gemini_compat_mode = false;     // Fallback to legacy OpenAPI `parameters` / AUTO mode if a proxy rejects modern fields
     int max_tokens = 0;                  // 0: the model's default, see model_facts.hpp
     int max_retries = 3;

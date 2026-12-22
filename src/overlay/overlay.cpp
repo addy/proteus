@@ -692,7 +692,7 @@ static void merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
 
 Result<AppConfig> OverlayFS::load_config() const {
     AppConfig cfg;
-    // Sensible built-in fallbacks even if config.json is absent.
+    // The same as assets/config.json, for when that is absent. A test compares them.
     cfg.default_provider = "openai";
     {
         ProviderConfig p;
@@ -706,7 +706,6 @@ Result<AppConfig> OverlayFS::load_config() const {
         p.base_url = "https://api.openai.com";
         p.model = "gpt-4.1-mini";
         p.api_key_env = "OPENAI_API_KEY";
-        p.api_mode = "chat";
         cfg.providers["openai"] = std::move(p);
     }
     {
@@ -721,7 +720,6 @@ Result<AppConfig> OverlayFS::load_config() const {
         p.base_url = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
         p.model = "openai.gpt-6.3-astra";
         p.api_key_env = "AWS_BEARER_TOKEN_BEDROCK";
-        p.api_mode = "responses";
         p.auth_mode = "aws_sigv4";
         p.aws_region = "us-east-1";
         p.aws_service = "bedrock-mantle";
@@ -732,7 +730,6 @@ Result<AppConfig> OverlayFS::load_config() const {
         p.base_url = "";
         p.model = "gpt-6.1-sol";
         p.api_key_env = "COPILOT_GITHUB_TOKEN";
-        p.api_mode = "auto";
         p.auth_mode = "copilot";
         cfg.providers["copilot"] = std::move(p);
     }
