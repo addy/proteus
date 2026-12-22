@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,6 +58,9 @@ struct PermissionRequest {
     // Filled in before the user is asked: the rules that "always" and "for this session" would save.
     std::vector<ApprovalRule> remember{};
     std::string cannot_remember{};  // why there are none
+
+    // For questions that can end before the answer: true once nobody waits for it any more.
+    std::function<bool()> withdrawn{};
 };
 
 // Replaces the target of a file tool's request with the file it really leads to. Requests for other
@@ -101,6 +105,29 @@ bool glob_match(std::string_view pattern, std::string_view text);
 // Escapes terminal control chars (C0/C1/DEL, keeping \n/\t) and dangerous Unicode bidi/zero-width
 // overrides so untrusted approval previews cannot spoof UI text or inject ANSI sequences.
 std::string sanitize_terminal_preview(std::string_view text);
+
+// A question on the terminal, where there is no TUI. Only one at a time is open, the others wait in line.
+class TerminalQuestion {
+public:
+    // `withdrawn` as in PermissionRequest. Reads from the terminal, or from stdin if there is none.
+    explicit TerminalQuestion(std::function<bool()> withdrawn, int input = -1);
+    ~TerminalQuestion();
+    TerminalQuestion(const TerminalQuestion&) = delete;
+    TerminalQuestion& operator=(const TerminalQuestion&) = delete;
+
+    // False if nobody waited for the answer any more before it was this question's turn.
+    bool is_open() const { return turn_.owns_lock(); }
+    // What the user has typed, without the end of the line. Nothing once nobody waits for it, or at the end of the input.
+    std::optional<std::string> read_line();
+
+private:
+    std::function<bool()> withdrawn_;
+    std::unique_lock<std::mutex> turn_;
+    int own_input_ = -1;
+    int input_ = -1;
+    bool cleared_ = false;
+    std::string typed_;
+};
 
 // Best-effort OS sandbox utilities (pledge + unveil on Linux/OpenBSD; rules-only elsewhere).
 bool os_sandbox_supported();
@@ -208,7 +235,7 @@ public:
     // Default interactive terminal prompt handler.
     static ApprovalResult default_cli_prompt(const PermissionRequest& req);
     // Reads the line that the user types there.
-    static ApprovalResult read_cli_answer(FILE* in);
+    static ApprovalResult read_cli_answer(TerminalQuestion& terminal);
 
 private:
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;

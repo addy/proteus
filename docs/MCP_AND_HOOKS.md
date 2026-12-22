@@ -96,6 +96,7 @@ A login belongs to the server it was made for. Proteus stores it with the server
 - **Approvals:** Calling a tool is checked as `mcp:<server>:<tool>`, and reading a resource as `mcp:<server>:resource` with its URI as the target. Both are logged in `tool_audit` and skipped in a dry run.
 - **`sampling/createMessage`:** Gated by permissions and the `McpSampling` hook; shows server, prompt preview, requested model preferences, and token cap before dispatching to the active LLM provider.
 - **`elicitation/create`:** Renders a dynamic interactive form inside the TUI (string, number, boolean, enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook.
+- **One question at a time:** If servers ask several questions at once, the next one opens when you have answered the first. A question closes by itself when its call ends or the server takes it back. The transcript then says that the server doesn't wait for your answer any more.
 
 ## Running Proteus as an MCP Server
 

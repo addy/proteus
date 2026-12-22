@@ -1091,9 +1091,10 @@ TEST(the_comment_of_a_no_stays_as_it_was_typed) {
     const std::string path = make_temp_dir("proteus_answer") + "/typed";
     for (const Case& c : cases) {
         write_file_str(path, c.line);
-        FILE* in = std::fopen(path.c_str(), "rb");
-        const proteus::ApprovalResult answer = proteus::PermissionEngine::read_cli_answer(in);
-        std::fclose(in);
+        const int in = open(path.c_str(), O_RDONLY);
+        proteus::TerminalQuestion terminal(nullptr, in);
+        const proteus::ApprovalResult answer = proteus::PermissionEngine::read_cli_answer(terminal);
+        close(in);
         CHECK_CASE(answer.choice == c.choice && answer.feedback == c.comment, c.line + " -> " + answer.feedback);
     }
 }

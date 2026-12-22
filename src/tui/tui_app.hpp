@@ -13,11 +13,11 @@
 #include "tui/composer.hpp"
 #include "tui/help_view.hpp"
 #include "tui/markdown.hpp"
+#include "tui/question_line.hpp"
 #include "tui/session_list.hpp"
 #include "tui/terminal.hpp"
 
 #include <atomic>
-#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -173,6 +173,11 @@ public:
     // Opens the dialog the way a question from a running turn does.
     void open_permission_question(const PermissionRequest& req);
     void set_clock_for_test(std::function<int64_t()> clock) { clock_ = std::move(clock); }
+
+    // For other threads: these ask the user and wait for the answer.
+    ApprovalResult request_permission_blocking(const PermissionRequest& req);
+    McpElicitationResponse request_elicitation_blocking(const McpElicitationRequest& req);
+
     bool has_dry_run_dock() const { return dry_run_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
     size_t queued_count() const { return waiting_.size(); }
@@ -254,21 +259,8 @@ private:
         std::vector<std::string> image_labels;
     };
 
-    struct PendingPermission {
-        PermissionRequest req;
-        std::mutex mu;
-        std::condition_variable cv;
-        bool answered = false;
-        ApprovalResult result;
-    };
-
-    struct PendingElicitation {
-        McpElicitationRequest req;
-        std::mutex mu;
-        std::condition_variable cv;
-        bool answered = false;
-        McpElicitationResponse result;
-    };
+    using PermissionQuestions = QuestionLine<PermissionRequest, ApprovalResult>;
+    using Forms = QuestionLine<McpElicitationRequest, McpElicitationResponse>;
 
     struct CardHitbox {
         int screen_y = 0;
@@ -294,10 +286,6 @@ private:
         std::string display;
         std::string hint;
     };
-
-    // Thread-safe hooks called from background worker / MCP threads
-    ApprovalResult request_permission_blocking(const PermissionRequest& req);
-    McpElicitationResponse request_elicitation_blocking(const McpElicitationRequest& req);
 
     // Worker lifecycle
     void start_turn_worker(std::string prompt, std::vector<ImageAttachment> images = {},
@@ -346,8 +334,14 @@ private:
     bool paste_from_clipboard();
     void submit_composer();
     void explain_unsent(const SlashText& slash);
+    // These answer the question that is on the screen, and close it.
     void resolve_permission(UserApproval choice, std::string feedback = "");
     void resolve_elicitation(const std::string& action);
+    // Show the question that is open now, or none.
+    void show_open_permission_question();
+    void show_open_form();
+    void close_permission_dock();
+    void note_unneeded_answer(const std::string& server_name);
 
     // Rendering helpers
     void draw_header(CellBuffer& buf, Rect r);
@@ -385,7 +379,7 @@ private:
 
     int last_cols_ = 100;
     int last_rows_ = 30;
-    bool running_ = true;
+    std::atomic<bool> running_{true};
     bool show_sidebar_ = false;
     bool all_expanded_ = false;
     bool follow_tail_ = true;
@@ -533,8 +527,8 @@ private:
     int perm_selected_ = 0;  // 0=Once, 1=Session, 2=Always, 3=Deny
     bool perm_deny_typing_ = false;
     std::string perm_deny_feedback_;
-    std::shared_ptr<PendingPermission> pending_perm_;
-    std::mutex perm_question_mu_;  // one question at a time
+    PermissionQuestions permission_questions_;
+    PermissionQuestions::Ptr shown_permission_;
 
     // Someone who is typing when the dialog opens goes on typing into the draft. The dialog takes
     // answers once they pause.
@@ -589,7 +583,9 @@ private:
     McpElicitationRequest active_elicit_req_;
     std::vector<ElicitationField> elicit_fields_;
     int elicit_focus_ = 0;
-    std::shared_ptr<PendingElicitation> pending_elicit_;
+    int64_t form_opened_ms_ = 0;
+    Forms forms_;
+    Forms::Ptr shown_form_;
 
     // Background worker & event queue
     std::atomic<bool> busy_{false};
@@ -604,7 +600,6 @@ private:
     std::thread prewarm_worker_;
     std::mutex ev_mu_;
     std::deque<UiEvent> ev_queue_;
-    std::mutex modal_bridge_mu_;
 };
 
 }  // namespace proteus::tui
