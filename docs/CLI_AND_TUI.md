@@ -6,7 +6,7 @@
 |---|---|
 | `proteus [opts]` | Launch the interactive alternate-screen TUI (default on a TTY) |
 | `proteus --tui [opts]` | Explicitly launch the interactive TUI |
-| `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn. What is [piped in](#piped-input) is added to the prompt; with `-`, it is the prompt |
+| `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn. What is [piped in](#piped-input) is added to the prompt; with `-`, it is the prompt. `--print=<prompt>` takes any text. See [The Prompt](#the-prompt) |
 | `proteus --chat [opts]` | Lightweight line-mode REPL |
 | `proteus --info` | Print platform, `/zip/` overlay, whether the project is trusted and what was left out, certs, proxy, `AGENTS.md`, skills, hooks, MCPs, the shell and why it was picked, and providers |
 | `proteus --skills` | List merged skills across `/zip/`, user, and project layers |
@@ -63,7 +63,7 @@
 | `--replay-cassette <path>` | Replay a portable JSONL cassette against current hooks, `disabled_tools`, and permission rules |
 | `--export-cassette <session_id> -o <file.jsonl>` | Export a session's `tool_audit` log as a JSONL cassette (also accepts `--output`) |
 | `--fail-on-drift` | Exit `1` from `--replay` / `--replay-cassette` if any recorded decision changed. A rule that asked then and still asks [hasn't changed](TOOLS_AND_SAFETY.md#deterministic-policy-replay--dry-run-mode---replay----dry-run) |
-| `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt |
+| `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt. `--initial-prompt=<text>` takes any text. See [The Prompt](#the-prompt) |
 | `--image <path>` | Attach an image file (PNG/JPEG/WebP/GIF, up to 20 MB; repeatable) |
 | `-C, --cwd <dir>` | Change working directory before launching |
 | `--continue` | Go on with the session that was used last in this folder, also with `--print`. See [Saved Sessions](#saved-sessions) |
@@ -130,7 +130,7 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--literal` / `--ignore-case` | `false` | Match `--output` literally or case-insensitively |
 | `--pid <pid>` | none | Watch an existing OS PID until exit |
 | `--every <duration>` | none | Recurring timer interval (`250ms`, `30s`, `5m`, `1h`, `1d`) |
-| `--prompt <template>` | required | Prompt template (`{{event}}`, `{{target}}`, `{{summary}}`, `{{match}}`, `{{exit_code}}`, `{{count}}`) |
+| `--prompt <template>` | required | Prompt template (`{{event}}`, `{{target}}`, `{{summary}}`, `{{match}}`, `{{exit_code}}`, `{{count}}`). `--prompt=<template>` takes any text. See [The Prompt](#the-prompt) |
 | `--only-on-failure` | `false` | For exit watchers, fire only on non-zero exit or failure/timeout |
 | `--cooldown <duration>` | `5s` | Minimum spacing between auto-turns to coalesce bursts (min `250ms`) |
 | `--max-turns-auto <n>` | `5` | Hard cap on auto-turns (clamped `1..50`). After the last one, Proteus [stops what still runs in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers) |
@@ -138,6 +138,20 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--output-format <text\|jsonl>` | `text` | With `jsonl`, stdout has a line of JSON for everything that happens. See [Output for Scripts](#other-modes) |
 
 ## Pipes & Scripts
+
+### The Prompt
+
+The prompt is the word right after `--print`, so put it in double quotes. Other options come before `--print` or after the prompt:
+
+```sh
+proteus --print "Review this." --model claude-opus-5-6
+```
+
+If one of Proteus's options follows `--print` directly, or if words are left over because the quotes are missing, Proteus shows how to write it and exits with `2`. Nothing is sent to the model. `cmd` knows only double quotes: there, `'Review this.'` is two words.
+
+A script that gets its prompt from somewhere else can use `--print="$prompt"`: it takes any text, also one that looks like an option. Only `-` still stands for the input.
+
+All this also goes for `--initial-prompt` and for `--prompt` of `proteus watch`, except that `-` is a text like any other there.
 
 ### Piped Input
 

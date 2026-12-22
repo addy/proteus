@@ -1,4 +1,5 @@
 #include "core/agent_loop.hpp"
+#include "core/cli_args.hpp"
 #include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
@@ -119,6 +120,7 @@ void print_usage() {
         "  proteus.com --audit <session_id>             Show tool & Code Mode audit log for a session\n"
         "  proteus.com --probe-https <url>              Verify TLS (mbedTLS + /zip/certs/cacert.pem)\n"
         "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
+        "  proteus.com --print=<prompt> [opts]          The same, for a prompt that looks like an option\n"
         "  <command> | proteus.com --print <prompt>     The same, with the output of the command after the prompt\n"
         "  proteus.com --chat [opts]                    Lightweight line-mode REPL (/compact, /status, plugins)\n"
         "  proteus.com pack [pack-opts] -o <out.com>    Mint a customized standalone universal APE binary\n"
@@ -1581,10 +1583,33 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         if (i + 1 >= argc) std::exit(output.end(output.fail(2, std::string(flag) + " requires a value")));
         return argv[++i];
     };
+    // For an option whose value is a prompt. If another option follows, the prompt is somewhere else.
+    const auto need_prompt = [&](int& i, const char* flag) {
+        if (i + 1 < argc && proteus::is_own_option(argv[i + 1])) {
+            std::exit(output.end(output.fail(2, proteus::option_instead_of_prompt(flag, argv[i + 1]))));
+        }
+        return need_val(i, flag);
+    };
+    // The same in one word, such as --print=<prompt>. That can be any text.
+    const auto has_prompt = [](std::string_view arg, std::string_view start, std::string& prompt) {
+        if (!arg.starts_with(start)) return false;
+        prompt = arg.substr(start.size());
+        return true;
+    };
+
+    const auto unknown_option = [&](const char* option) {
+        (void)output.fail(2, std::string("Unknown argument: ") + option);
+        if (!output.jsonl()) print_usage();
+        return 2;
+    };
 
     for (int i = arg_start; i < argc; ++i) {
         std::string_view arg(argv[i]);
-        if (watch_mode && (arg == "-h" || arg == "--help")) { print_watch_help(); return 0; }
+        if (has_prompt(arg, "--print=", prompt)) { has_print = true; }
+        else if (has_prompt(arg, "--initial-prompt=", initial_prompt)) {}
+        else if (watch_mode && has_prompt(arg, "--prompt=", watch_prompt)) {}
+        else if (arg.starts_with('-') && !proteus::is_own_option(arg)) { return unknown_option(argv[i]); }
+        else if (watch_mode && (arg == "-h" || arg == "--help")) { print_watch_help(); return 0; }
         else if (watch_mode && arg == "--file") { watch_file = need_val(i, "--file"); }
         else if (watch_mode && arg == "--glob") { watch_glob = need_val(i, "--glob"); }
         else if (watch_mode && arg == "--cmd") { watch_cmd = need_val(i, "--cmd"); }
@@ -1594,7 +1619,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         else if (watch_mode && arg == "--ignore-case") { watch_ignore_case = true; }
         else if (watch_mode && arg == "--pid") { watch_pid = need_val(i, "--pid"); }
         else if (watch_mode && arg == "--every") { watch_every = need_val(i, "--every"); }
-        else if (watch_mode && arg == "--prompt") { watch_prompt = need_val(i, "--prompt"); }
+        else if (watch_mode && arg == "--prompt") { watch_prompt = need_prompt(i, "--prompt"); }
         else if (watch_mode && arg == "--only-on-failure") { watch_only_on_failure = true; }
         else if (watch_mode && arg == "--cooldown") { watch_cooldown = need_val(i, "--cooldown"); }
         else if (watch_mode && arg == "--max-turns-auto") {
@@ -1633,9 +1658,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             probe_url = need_val(i, "--probe-https");
         } else if (arg == "-p" || arg == "--print") {
             has_print = true;
-            prompt = need_val(i, "--print");
+            prompt = need_prompt(i, "--print");
         } else if (arg == "-i" || arg == "--initial-prompt") {
-            initial_prompt = need_val(i, "--initial-prompt");
+            initial_prompt = need_prompt(i, "--initial-prompt");
         } else if (arg == "--image") {
             cli_image_paths.push_back(need_val(i, "--image"));
         } else if (arg == "-C" || arg == "--cwd") {
@@ -1777,10 +1802,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         } else if (!arg.empty() && arg[0] != '-') {
             positional.emplace_back(arg);
         } else {
-            (void)output.fail(2, std::string("Unknown argument: ") + argv[i]);
-            if (!output.jsonl()) print_usage();
-            return 2;
+            return unknown_option(argv[i]);
         }
+    }
+    if (!positional.empty()) {
+        if (has_print) return output.fail(2, proteus::word_beside_prompt("--print", prompt, positional[0]));
+        if (!initial_prompt.empty()) return output.fail(2, proteus::word_beside_prompt("--initial-prompt", initial_prompt, positional[0]));
+        if (!watch_prompt.empty()) return output.fail(2, proteus::word_beside_prompt("--prompt", watch_prompt, positional[0]));
     }
 
     if (const bool named = !resume_session_id.empty() || !explicit_session_id.empty();
