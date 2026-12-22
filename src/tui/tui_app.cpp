@@ -4257,7 +4257,8 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
             break;
         case Composer::Did::Moved:
         case Composer::Did::Changed:
-            update_autocomplete();
+            if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) ac_open_ = false;  // they go on through the rows
+            else update_autocomplete();
             break;
         case Composer::Did::Recalled:
             ac_open_ = false;  // so that Up and Down go on through the history
