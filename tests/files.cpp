@@ -5,6 +5,7 @@
 #include "core/file_walk.hpp"
 #include "core/glob_pattern.hpp"
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "core/replay.hpp"
 #include "core/text_regex.hpp"
 #include "security/path_policy.hpp"
@@ -84,6 +85,15 @@ bool is_symlink(const std::string& path) {
     return lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
 }
 
+// Makes `link` a junction, a folder on Windows that is really another one. Everybody may do that.
+bool make_junction(const FileWorkspace& ws, const std::string& target, const std::string& link) {
+    proteus::ProgramStart start;
+    start.argv = {"cmd.exe", "/c", "mklink", "/J", link, target};
+    start.cwd = ws.dir;
+    const auto end = proteus::run_program(std::move(start), 60000, [](std::string_view) {});
+    return end.ok() && end.value->exit_code == 0;
+}
+
 int permission_bits(const std::string& path) {
     struct stat st {};
     return stat(path.c_str(), &st) == 0 ? static_cast<int>(st.st_mode & 07777) : -1;
@@ -159,20 +169,43 @@ TEST(edit_and_write_change_the_file_behind_a_symlink) {
                "dry run: the real file has the change and the link is still a link");
 }
 
-// Windows takes ".." out of a path before it looks at links.
-TEST(a_relative_link_counts_from_the_folder_it_is_in) {
+// Where ".." in a link leads depends on the system. Windows counts it from the target of a symbolic link
+// to a folder, but from the place of a junction.
+TEST(edit_and_write_follow_links_as_the_system_does) {
     FileWorkspace ws("proteus_link_up");
-    ws.put("a.txt", "mode = 1\n");
-    ws.put("real/a.txt", "mode = 1\n");
     ws.put("real/sub/b.txt", "");
     if (symlink("../a.txt", ws.path("real/sub/up.txt").c_str()) != 0 ||
-        symlink(ws.path("real/sub").c_str(), ws.path("other").c_str()) != 0) {
+        symlink(ws.path("real/sub").c_str(), ws.path("linked").c_str()) != 0) {
         EXPECT_TRUE(skip_on_windows("needs the right to create symbolic links"));
         return;
     }
-    const auto e = ws.run("edit", {{"path", "other/up.txt"}, {"target", "mode = 1"}, {"replacement", "mode = 2"}});
-    CHECK_CASE(!e.is_error && ws.get("real/a.txt") == "mode = 2\n", "the file behind the link has the change: " + e.output);
-    CHECK_CASE(ws.get("a.txt") == "mode = 1\n", "the one that is at other/../a.txt is still the same");
+    std::vector<std::string> folders = {"real/sub", "linked"};
+    if (proteus::process_is_windows_host()) {
+        EXPECT_TRUE(make_junction(ws, "real\\sub", "joined"));
+        folders.push_back("joined");
+    }
+    for (const std::string& folder : folders) {
+        const std::string link = folder + "/up.txt";
+        ws.put("a.txt", "upper = 1\n");
+        ws.put("real/a.txt", "lower = 1\n");
+        const std::string found = ws.get(link);
+        EXPECT_TRUE(found == "upper = 1\n" || found == "lower = 1\n");
+        const bool upper = found == "upper = 1\n";
+        const std::string behind = upper ? "a.txt" : "real/a.txt";
+        const std::string other = upper ? "real/a.txt" : "a.txt";
+
+        const auto e = ws.run("edit", {{"path", link}, {"target", "= 1"}, {"replacement", "= 2"}});
+        CHECK_CASE(!e.is_error && ws.get(link) == (upper ? "upper = 2\n" : "lower = 2\n"), link + " shows the change: " + e.output);
+        CHECK_CASE(ws.get(other) == (upper ? "lower = 1\n" : "upper = 1\n"), link + ": the other file is as it was: " + ws.get(other));
+        const std::string approved = proteus::real_path(ws.path(link)).path;
+        CHECK_CASE(proteus::same_path(approved, proteus::real_path(ws.path(behind)).path),
+                   link + ": an approval is for the file that is changed: " + approved);
+
+        EXPECT_TRUE(unlink(ws.path("a.txt").c_str()) == 0 && unlink(ws.path("real/a.txt").c_str()) == 0);
+        const auto w = ws.run("write", {{"path", link}, {"content", "new\n"}});
+        const bool nothing = !file_exists(ws.path("a.txt")) && !file_exists(ws.path("real/a.txt"));
+        CHECK_CASE(w.is_error ? nothing : ws.get(link) == "new\n", link + " leads to a new file, or there is an error: " + w.output);
+    }
 }
 
 TEST(a_file_that_cannot_be_written_completely_stays_as_it_was) {
