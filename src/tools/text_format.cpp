@@ -223,4 +223,6 @@ std::string keep_text_format(std::string_view previous, std::string content, std
     return content;
 }
 
+bool looks_binary(std::string_view data) { return data.substr(0, 4096).find('\0') != std::string_view::npos; }
+
 }  // namespace proteus

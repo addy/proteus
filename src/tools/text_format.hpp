@@ -41,4 +41,7 @@ private:
 // over, such as "CRLF line endings", and is empty if `content` is returned as it is.
 std::string keep_text_format(std::string_view previous, std::string content, std::string& kept);
 
+// True if there is a null byte near the start, as in images and programs.
+bool looks_binary(std::string_view data);
+
 }  // namespace proteus

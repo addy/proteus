@@ -140,6 +140,7 @@ LIB_SRCS    := \
 	src/core/json_compact.cpp \
 	src/core/utf8.cpp \
 	src/core/file_write.cpp \
+	src/core/file_walk.cpp \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \
 	src/store/store.cpp \
@@ -154,6 +155,7 @@ LIB_SRCS    := \
 	src/security/project_trust.cpp \
 	src/tools/feedback.cpp \
 	src/tools/text_format.cpp \
+	src/tools/search.cpp \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
 	src/mcp/mcp_client.cpp \

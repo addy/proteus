@@ -570,10 +570,10 @@ TEST(approvals_file_tools) {
                 std::string::npos);
     EXPECT_TRUE(all.output.find("ignored.pem") == std::string::npos);
     auto none = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK env"})");
-    EXPECT_TRUE(none.output.find("(no matches)") != std::string::npos);
+    EXPECT_TRUE(none.output.find("(no matches in ") != std::string::npos);
     EXPECT_TRUE(none.output.find(".env") != std::string::npos);
     auto cpp = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK","glob":"*.cpp"})");
-    EXPECT_TRUE(cpp.output.find("not searched") == std::string::npos);
+    EXPECT_TRUE(cpp.output.find("may hold secrets") == std::string::npos);
     auto named = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK","path":".env"})");
     EXPECT_TRUE(named.output.find("MARK env") != std::string::npos);
     auto folder = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK","path":"home/.aws"})");

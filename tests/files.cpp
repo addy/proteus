@@ -2,6 +2,7 @@
 #include "support.hpp"
 
 #include "core/replay.hpp"
+#include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
@@ -435,6 +436,166 @@ TEST(write_keeps_line_endings_and_byte_order_mark) {
 
     auto fresh = ws.run("write", {{"path", "fresh.txt"}, {"content", "a\nb\n"}});
     CHECK_CASE(!fresh.is_error && ws.get("fresh.txt") == "a\nb\n", "a new file is written as given");
+}
+
+// --- Searching ---
+
+bool has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
+
+TEST(searches_say_what_they_left_out) {
+    FileWorkspace ws("proteus_left_out");
+    ws.put(".gitignore", "*.log\n");
+    ws.put("src/a.txt", "needle one\n");
+    ws.put("src/b.txt", "nothing here\n");
+    ws.put("out.log", "needle\n");
+    ws.put("node_modules/x/index.js", "needle\n");
+    ws.put("node_modules/y/index.js", "needle\n");
+    ws.put("dist/bundle.js", "needle\n");
+    ws.put("data.bin", std::string("needle\0\0\0", 9));
+    ws.put("big.txt", std::string(5 * 1024 * 1024, 'x') + "\nneedle\n");
+
+    for (const char* pattern : {"needle", "no such text"}) {
+        const auto g = ws.run("grep", {{"pattern", pattern}});
+        const std::string what = std::string("grep ") + pattern + ": " + g.output;
+        CHECK_CASE(!g.is_error, what);
+        CHECK_CASE(has(g.output, "src/a.txt:1: needle one") == (pattern[2] == 'e'), what);
+        CHECK_CASE(has(g.output, "2 ignored folders (dist, node_modules)"), what);
+        CHECK_CASE(has(g.output, "1 ignored file"), what);
+        CHECK_CASE(has(g.output, "1 file over 4 MiB (big.txt)"), what);
+        CHECK_CASE(has(g.output, "1 binary file"), what);
+    }
+    const auto none = ws.run("grep", {{"pattern", "no such text"}});
+    CHECK_CASE(has(none.output, "no matches in 3 files"), "says how many files were searched: " + none.output);
+    const auto one = ws.run("grep", {{"pattern", "nothing"}, {"path", "src"}});
+    CHECK_CASE(one.output == "src/b.txt:1: nothing here\n", "nothing left out, nothing to say: " + one.output);
+    const auto filtered = ws.run("grep", {{"pattern", "needle"}, {"glob", "*.zzz"}});
+    CHECK_CASE(has(filtered.output, "no file matches") && has(filtered.output, "*.zzz"),
+               "a filter that fits no file: " + filtered.output);
+
+    const auto l = ws.run("glob", {{"pattern", "**/*"}});
+    CHECK_CASE(has(l.output, "src/a.txt\n") && has(l.output, "data.bin\n") && has(l.output, "big.txt\n"),
+               "glob lists the files: " + l.output);
+    CHECK_CASE(has(l.output, "2 ignored folders (dist, node_modules)") && has(l.output, "1 ignored file"),
+               "glob says what it left out: " + l.output);
+    const auto no_file = ws.run("glob", {{"pattern", "**/*.zzz"}});
+    CHECK_CASE(has(no_file.output, "no matching files") && has(no_file.output, "2 ignored folders"),
+               "glob without a match says it too: " + no_file.output);
+
+    if (make_symlink("src/a.txt", ws.path("link.txt")) && make_symlink("src", ws.path("linked"))) {
+        const auto g = ws.run("grep", {{"pattern", "needle"}});
+        CHECK_CASE(has(g.output, "2 symbolic links"), "grep says that it didn't follow links: " + g.output);
+        const auto f = ws.run("glob", {{"pattern", "*.txt"}});
+        CHECK_CASE(has(f.output, "link.txt\n") && has(f.output, "1 symbolic link"),
+                   "glob lists a link to a file, but doesn't enter one to a folder: " + f.output);
+    }
+}
+
+TEST(searches_say_when_they_stopped_early) {
+    FileWorkspace ws("proteus_stopped");
+    for (int i = 0; i < 6; ++i) ws.put("f" + std::to_string(i) + ".txt", "needle\nneedle\n");
+
+    ws.rt.search_limits.max_files = 4;
+    auto g = ws.run("grep", {{"pattern", "missing"}});
+    CHECK_CASE(has(g.output, "stopped after 4 files"), "grep, too many files: " + g.output);
+    auto l = ws.run("glob", {{"pattern", "*"}});
+    CHECK_CASE(has(l.output, "stopped after 4 files"), "glob, too many files: " + l.output);
+    ws.rt.search_limits.max_files = 6;
+    g = ws.run("grep", {{"pattern", "missing"}});
+    CHECK_CASE(!has(g.output, "stopped") && has(g.output, "no matches in 6 files"),
+               "grep, exactly as many files as allowed: " + g.output);
+
+    ws.rt.search_limits.max_ms = 0;
+    g = ws.run("grep", {{"pattern", "missing"}});
+    CHECK_CASE(has(g.output, "out of time"), "grep, out of time: " + g.output);
+    l = ws.run("glob", {{"pattern", "*"}});
+    CHECK_CASE(has(l.output, "out of time"), "glob, out of time: " + l.output);
+    ws.rt.search_limits = {};
+
+    ws.rt.should_cancel = [] { return true; };
+    g = ws.run("grep", {{"pattern", "missing"}});
+    CHECK_CASE(has(g.output, "interrupted"), "grep, interrupted: " + g.output);
+    ws.rt.should_cancel = nullptr;
+
+    g = ws.run("grep", {{"pattern", "needle"}}, "\"max_results\":5");
+    CHECK_CASE(has(g.output, "f2.txt:1: needle") && !has(g.output, "f2.txt:2") && has(g.output, "stopped after 5 matches"),
+               "grep, more matches than wanted: " + g.output);
+    g = ws.run("grep", {{"pattern", "needle"}}, "\"max_results\":12");
+    CHECK_CASE(has(g.output, "f5.txt:2: needle") && !has(g.output, "stopped"),
+               "grep, exactly as many matches as wanted: " + g.output);
+}
+
+TEST(paths_from_a_search_can_be_read) {
+    FileWorkspace ws("proteus_paths");
+    FileWorkspace other("proteus_other");
+    ws.put("sub/deep/a.txt", "needle\n");
+    other.put("b.txt", "needle\n");
+    ws.rt.read_ledger = nullptr;  // it hides what was read before
+
+    struct Case { std::string path; std::string shown; };
+    for (const Case& c : {Case{"", "sub/deep/a.txt"}, Case{"sub", "sub/deep/a.txt"}, Case{"./sub/", "sub/deep/a.txt"},
+                          Case{ws.path("sub/deep"), "sub/deep/a.txt"}, Case{"sub/deep/a.txt", "sub/deep/a.txt"},
+                          Case{other.dir, proteus::plain_path(other.path("b.txt"))}}) {
+        const auto g = ws.run("grep", {{"path", c.path}, {"pattern", "needle"}});
+        CHECK_CASE(g.output == c.shown + ":1: needle\n", "grep in '" + c.path + "': " + g.output);
+        if (!has(c.path, ".txt")) {
+            const auto l = ws.run("glob", {{"path", c.path}, {"pattern", "**/*.txt"}});
+            CHECK_CASE(l.output == c.shown + "\n", "glob in '" + c.path + "': " + l.output);
+        }
+        CHECK_CASE(has(ws.run("read", {{"path", c.shown}}).output, "1: needle"), "read " + c.shown);
+    }
+
+    for (const char* tool : {"grep", "glob"}) {
+        const auto r = ws.run(tool, {{"path", "sub/nowhere"}, {"pattern", "needle"}});
+        CHECK_CASE(r.is_error && has(r.output, "'sub/nowhere' doesn't exist. Paths are relative to " + proteus::plain_path(ws.dir) + "."),
+                   std::string(tool) + " in a folder that doesn't exist: " + r.output);
+    }
+    const auto f = ws.run("glob", {{"path", "sub/deep/a.txt"}, {"pattern", "*"}});
+    CHECK_CASE(f.is_error && has(f.output, "is a file"), "glob in a file: " + f.output);
+
+    if (proteus::shell_host_is_windows()) {
+        std::string folder = proteus::plain_path(ws.path("sub"));  // C:/...
+        for (const bool backslashes : {false, true}) {
+            if (backslashes) std::replace(folder.begin(), folder.end(), '/', '\\');
+            for (const char* drive : {"C", "c"}) {
+                if (folder[0] == 'C') folder[0] = drive[0];
+                const auto g = ws.run("grep", {{"path", folder}, {"pattern", "needle"}});
+                CHECK_CASE(g.output == "sub/deep/a.txt:1: needle\n", "grep in " + folder + ": " + g.output);
+            }
+        }
+    }
+    // Up from a link: the system goes up from where the link leads.
+    if (make_symlink("sub/deep", ws.path("link"))) {
+        ws.put("sub/c.txt", "needle\n");
+        const auto g = ws.run("grep", {{"path", "link/.."}, {"pattern", "needle"}});
+        CHECK_CASE(has(g.output, "sub/c.txt:1: needle\n") && has(g.output, "sub/deep/a.txt:1: needle\n"), "grep above a link: " + g.output);
+    }
+}
+
+TEST(a_search_names_the_files_that_may_hold_secrets) {
+    FileWorkspace ws("proteus_may_hold");
+    ws.put(".env", "needle\n");
+    ws.put("app/main.txt", "needle\n");
+    ws.put("app/.env", "needle\n");
+    ws.put("app/.aws/config", "needle\n");
+    ws.put("app/tls/server.key", "needle\n");
+
+    const auto app = ws.run("grep", {{"pattern", "needle"}, {"path", "app"}});
+    CHECK_CASE(app.output == "app/main.txt:1: needle\n"
+                             "(not searched, may hold secrets: app/.aws, app/.env, app/tls/server.key. Name one as 'path' to ask for it.)\n",
+               "the same paths as for matches: " + app.output);
+    for (const char* path : {"app/.env", "app/.aws", "app/tls/server.key"}) {
+        const auto named = ws.run("grep", {{"pattern", "needle"}, {"path", path}});
+        CHECK_CASE(named.output.starts_with(path) && has(named.output, ":1: needle\n") && !has(named.output, "secrets"),
+                   std::string("such a path can be searched: ") + named.output);
+    }
+    const auto keys = ws.run("grep", {{"pattern", "needle"}, {"glob", "*.key"}});
+    CHECK_CASE(has(keys.output, "secrets: app/tls/server.key. Name"), "only files that fit the filter: " + keys.output);
+    const auto listed = ws.run("glob", {{"pattern", "**/.env"}});
+    CHECK_CASE(listed.output == ".env\napp/.env\n", "glob lists their names: " + listed.output);
+
+    ws.rt.exclude_sensitive_files = true;
+    const auto hidden = ws.run("grep", {{"pattern", "needle"}});
+    CHECK_CASE(hidden.output == "app/main.txt:1: needle\n", "a server doesn't even name them: " + hidden.output);
 }
 
 }  // namespace
