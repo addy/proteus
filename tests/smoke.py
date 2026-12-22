@@ -680,6 +680,7 @@ def saved_sessions(box):
         terminal.wait_for("cherry")
         terminal.press("\r")
         terminal.wait_for("You said apricot and cherry.")
+        terminal.wait_for("Ask Proteus")  # the turn is over, so the reply is saved
     code, output = box.run("--continue", "--print", "damson", *model)
     assert code == 0 and "You said apricot and cherry and damson." in output, (code, output)
 
