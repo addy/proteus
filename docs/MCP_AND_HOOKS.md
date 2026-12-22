@@ -78,7 +78,9 @@ The model gets the text of a result as it is. Everything else becomes a line tha
 - **Images** are also shown to the model if it can see what tools return: Claude, OpenAI's models over the Responses API, and Gemini from version 3 on. One call can show 20 of them. If an image can't be shown, the result says why. Chat Completions and Copilot, for example, take only text from tools, and Claude takes PNG, JPEG, WebP and GIF with at most 8,000 pixels on a side and 10 MB in Base64 (5 MB at Bedrock).
 - **Resources** in a result are text with their address above it. A link to a resource shows its address, name and description.
 
-Scripts (`code_exec`) and plugins get the same text. The model sees an image of theirs if what they return contains its line. If a call has failed, its images are only named.
+Scripts (`code_exec`) and plugins get the same text, or an object if it is JSON. If the server also sends data (`structuredContent`), they get that instead of the text, and the lines about images and other files are in its field `_attachments`. Many servers wrap a simple value, as in `{"result": "the text"}`. Then scripts still get the text. If there is no text at all, the model gets the data as JSON.
+
+The model sees an image of a script or a plugin if what they return contains its line. If a call has failed, its images are only named.
 
 Images stay in the conversation until there are too many for one request: more than 100, more than 18 MB in Base64, or at Claude more than 20 if one of them has over 3,000 pixels on a side. Then the oldest ones from tools leave it until half of that is free. If a provider refuses images from tools, for example because it can't read a file, Proteus takes them out, tells you, and sends the request again. In both cases, the results say so to the model, and the files stay.
 
@@ -89,7 +91,7 @@ Images stay in the conversation until there are too many for one request: more t
 What a server sends has limits, so that it can't fill the memory or the conversation:
 
 - **Messages:** at most 16 MiB each. If an answer is larger, its call fails and says so. The server stays connected.
-- **Tools:** the first 2,000 of a server, with at most 16 KiB of description each. If the description of a tool's parameters has more than 256 KiB or 100 levels, the model doesn't see it. A tool is left out if its name has more than 200 bytes, line breaks, control characters, quotation marks, backticks, backslashes, `<` or `>`.
+- **Tools:** the first 2,000 of a server, with at most 16 KiB of description each. If the description of a tool's parameters or of its result has more than 256 KiB or 100 levels, the model doesn't see it. A tool is left out if its name has more than 200 bytes, line breaks, control characters, quotation marks, backticks, backslashes, `<` or `>`.
 - **Forms:** at most 50 fields and 64 KiB. The message above them is cut after 4,000 bytes.
 - **Requests to the model:** at most 256 KiB. The server gets an error for a larger request or form.
 - **Errors:** at most 8 KiB, and 500 bytes of an error page. A login server's answers can have 1 MiB.
@@ -187,7 +189,7 @@ export default function (agent) {
 
 Plugins can:
 
-- Intercept hooks and return decisions (`allow`, `ask`, `deny`) or mutate payloads (`updatedInput`, `updatedOutput`).
+- Intercept hooks and return decisions (`allow`, `ask`, `deny`) or mutate payloads (`updatedInput`, `updatedOutput`). The `output` that `PostToolUse` sees is what the caller gets: when a script calls an MCP tool, [the data](#what-a-server-returns) as JSON, if there is some.
 - `ask` opens the normal approval dialog, with the hook's reason and the real call in it. That one answer also settles the call's own permission check. Deny rules still come first, `yolo` mode answers yes, and without a terminal the call is refused. The answer can't be saved, because the hook asks every time.
 - Register custom tools (available to both LLM tool calls and Code Mode).
 - Register custom slash commands and status-bar/sidebar slots.

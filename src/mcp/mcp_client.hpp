@@ -104,6 +104,7 @@ struct McpToolInfo {
     std::string name;
     std::string description;
     std::string input_schema_json;
+    std::string output_schema_json{};  // of what scripts get. Empty if the server doesn't say
 
     bool operator==(const McpToolInfo&) const = default;
 };
@@ -441,7 +442,7 @@ public:
 
     // Executes an MCP tool with PermissionEngine ("mcp:<srv>:<tool>") + SQLite tool_audit. Like the two below, it
     // connects a server that isn't connected or has ended, and returns soon after `should_cancel` does. Images and other
-    // files of the result are saved in `folder`.
+    // files of the result are saved in `folder`. A script (`parent_call_id`) gets the data of a result instead of its text.
     ToolExecutionResult execute_tool(const std::string& server_name,
                                      const std::string& tool_name,
                                      const std::string& args_json,

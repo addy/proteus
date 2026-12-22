@@ -47,8 +47,9 @@ struct TsDetail {
 
 class TsTypeWriter {
 public:
-    TsTypeWriter(yyjson_val* root, const TsDetail& detail, size_t most_bytes)
-        : root_(root), detail_(detail), most_bytes_(most_bytes) {}
+    // `field` is what the properties of an object are.
+    TsTypeWriter(yyjson_val* root, const TsDetail& detail, size_t most_bytes, const char* field)
+        : root_(root), detail_(detail), most_bytes_(most_bytes), field_(field) {}
 
     std::string type(yyjson_val* schema, bool* is_union = nullptr) {
         std::vector<std::string> types;
@@ -59,6 +60,7 @@ public:
     }
 
     bool is_too_long() const { return used_ > most_bytes_; }
+    bool leaves_out_fields() const { return leaves_out_fields_; }
     bool leaves_out_words() const { return leaves_out_words_; }
 
 private:
@@ -204,7 +206,7 @@ private:
             return properties ? "{}" : "Record<string, any>";
         }
         if (depth_ == detail_.depth) {
-            leaves_out_words_ = true;
+            leaves_out_fields_ = true;
             return "object";
         }
         std::set<std::string_view> required;
@@ -232,7 +234,10 @@ private:
                 shown.push_back({std::move(text), comment(value)});
             }
         }
-        if (more > 0) shown.push_back({"/* " + std::to_string(more) + (more == 1 ? " more parameter */" : " more parameters */"), ""});
+        if (more > 0) {
+            leaves_out_fields_ = true;
+            shown.push_back({"/* " + std::to_string(more) + " more " + field_ + (more == 1 ? " */" : "s */"), ""});
+        }
         const std::string out = lay_out(shown);
         --depth_;
         return out;
@@ -297,29 +302,57 @@ private:
     yyjson_val* root_;
     const TsDetail detail_;
     const size_t most_bytes_;
+    const char* const field_;
     size_t used_ = 0;
     int level_ = 0, depth_ = 0;
-    bool leaves_out_words_ = false;
+    bool leaves_out_fields_ = false, leaves_out_words_ = false;
     std::vector<yyjson_val*> open_;  // the definitions that we are inside of
 };
 
-struct TsParameters {
-    std::string type = "Record<string, any>";
-    bool leaves_out_words = false;
+struct TsType {
+    std::string text;
+    bool leaves_something_out = false;  // that `verbose` would show
 };
 
-TsParameters ts_parameters(const std::string& schema_json, bool verbose) {
-    // If one is too long, the next one is tried.
+// If one of the details is too long, the next one is tried.
+TsType ts_type(yyjson_val* schema, std::span<const TsDetail> details, size_t most_bytes, const char* field, bool with_words) {
+    TsType out;
+    for (const TsDetail& detail : details) {
+        TsTypeWriter writer(schema, detail, most_bytes, field);
+        out.text = writer.type(schema);
+        out.leaves_something_out = writer.leaves_out_fields() || (with_words && writer.leaves_out_words());
+        if (!writer.is_too_long()) break;
+    }
+    return out;
+}
+
+constexpr size_t kTsMostInFull = 16000;  // bytes of a type
+
+TsType ts_parameters(std::string_view schema_json, bool verbose) {
     static constexpr TsDetail kBrief[] = {{80, 20, 8}, {40, 20, 8}, {0, 20, 8}, {0, 10, 2}, {0, 5, 1}};
     static constexpr TsDetail kFull[] = {{1000, 500, 20}, {200, 200, 20}, {80, 100, 8}, {0, 20, 2}};
-    TsParameters out;
     yyjson_doc* doc = yyjson_read(schema_json.data(), schema_json.size(), 0);
-    if (!doc) return out;
-    for (const TsDetail& detail : verbose ? std::span<const TsDetail>(kFull) : std::span<const TsDetail>(kBrief)) {
-        TsTypeWriter writer(yyjson_doc_get_root(doc), detail, verbose ? 16000 : 1600);
-        out.type = writer.type(yyjson_doc_get_root(doc));
-        out.leaves_out_words = writer.leaves_out_words();
-        if (!writer.is_too_long()) break;
+    if (!doc) return {"Record<string, any>"};
+    TsType out = verbose ? ts_type(yyjson_doc_get_root(doc), kFull, kTsMostInFull, "parameter", true)
+                         : ts_type(yyjson_doc_get_root(doc), kBrief, 1600, "parameter", true);
+    yyjson_doc_free(doc);
+    return out;
+}
+
+// What a script gets from a tool. Few tools say so.
+TsType ts_result(std::string_view schema_json, bool verbose) {
+    static constexpr TsDetail kBrief[] = {{0, 10, 4}, {0, 5, 2}, {0, 5, 1}};
+    static constexpr TsDetail kFull[] = {{200, 100, 10}, {80, 50, 6}, {0, 20, 3}};
+    yyjson_doc* doc = yyjson_read(schema_json.data(), schema_json.size(), 0);
+    if (!doc) return {"any"};
+    yyjson_val* properties = yyjson_obj_get(yyjson_doc_get_root(doc), "properties");
+    yyjson_val* wrapped = yyjson_obj_size(properties) == 1 ? yyjson_obj_get(properties, "result") : nullptr;
+    const std::string kind = json_str(wrapped, "type");
+    TsType out{"any"};
+    // A simple value in there arrives as its text. See read_mcp_content().
+    if (!wrapped || kind == "array" || kind == "object") {
+        out = verbose ? ts_type(yyjson_doc_get_root(doc), kFull, kTsMostInFull, "field", true)
+                      : ts_type(yyjson_doc_get_root(doc), kBrief, 400, "field", false);
     }
     yyjson_doc_free(doc);
     return out;
@@ -412,6 +445,7 @@ struct SearchTool {
     std::string accessor;
     std::string_view name, server, description, schema;
     std::string_view declaration = {};  // for one that is always the same
+    std::string_view output = {};       // the schema of what it returns
     int words = 0, weight = 0;          // how well it fits
 };
 
@@ -509,7 +543,7 @@ std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_an
     for (const auto& t : mcp_tools) {
         servers.insert(t.server_name);
         if (!server.empty() && to_lower(t.server_name) != server) continue;
-        tools.push_back({search_accessor(t.server_name, t.name), t.name, t.server_name, t.description, t.input_schema_json});
+        tools.push_back({search_accessor(t.server_name, t.name), t.name, t.server_name, t.description, t.input_schema_json, "", t.output_schema_json});
     }
     if (server.empty()) add_session_functions(tools);
     if (tools.empty() && !server.empty()) {
@@ -541,7 +575,7 @@ std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_an
             continue;
         }
         // It counts as new when its server has changed it.
-        const size_t digest = std::hash<std::string>{}(std::string(tool.description) + "\n" + std::string(tool.schema));
+        const size_t digest = std::hash<std::string>{}(std::string(tool.description) + "\n" + std::string(tool.schema) + "\n" + std::string(tool.output));
         const std::string key = tool.accessor + " " + std::to_string(digest);
         if (!verbose && seen_tools && seen_tools->count(key) > 0) {
             already.push_back(tool.accessor);
@@ -557,9 +591,9 @@ std::string search_tools_ts_declarations(const std::vector<ToolSpec>& builtin_an
             out += tool.declaration;
             continue;
         }
-        const TsParameters parameters = ts_parameters(std::string(tool.schema), verbose);
-        if (parameters.leaves_out_words) shortened.push_back(tool.accessor);
-        out += tool.accessor + "(args: " + parameters.type + "): Promise<any>; // ";
+        const TsType parameters = ts_parameters(tool.schema, verbose), result = ts_result(tool.output, verbose);
+        if (parameters.leaves_something_out || result.leaves_something_out) shortened.push_back(tool.accessor);
+        out += tool.accessor + "(args: " + parameters.text + "): Promise<" + result.text + ">; // ";
         if (!tool.server.empty()) out += "[" + std::string(tool.server) + "] ";
         out += ts_line(tool.description, verbose ? SIZE_MAX : 160) + "\n";
     }

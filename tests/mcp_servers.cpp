@@ -1758,6 +1758,7 @@ TEST(images_of_mcp_servers_reach_the_model) {
     const std::string png = png_image(1280, 720), result = image_result(png);
     const std::string resource = R"({"contents":[{"uri":"a:b","mimeType":"image/png","blob":")" + base64_of(png) + "\"}]}";
     const std::string secret = R"({"content":[{"type":"text","text":"Secret"},{"type":"image","mimeType":"image/png","data":")" + base64_of(png) + "\"}]}";
+    const std::string with_data = image_result(png, R"(,"structuredContent":{"page":1})");
     const auto send = [](const std::string& json) { return "{\"text\":" + json_quote(json) + "}"; };
     const auto script = [&](const std::string& code) { return "{\"code\":" + json_quote("const call = () => mcp.notes.send(" + send(result) + "); " + code) + "}"; };
     struct Case {
@@ -1771,6 +1772,7 @@ TEST(images_of_mcp_servers_reach_the_model) {
              Case{"a script that returns the result", "code_exec", script("return await call();"), true, true},
              Case{"a script that prints it", "code_exec", script("console.log(JSON.stringify(await Promise.all([call()])));"), true, true},
              Case{"a script that keeps it for itself", "code_exec", script("await call(); return 'Done';"), false, false},
+             Case{"a script that returns data", "code_exec", "{\"code\":" + json_quote("return await mcp.notes.send(" + send(with_data) + ");") + "}", true, true},
              Case{"a tool of the model's own", "own_send", "{}", true, true},
              Case{"a tool of a plugin", "plugin_send", send(result), true, true},
              Case{"a hook that says something else", "mcp__notes__send", send(secret), false, false},
@@ -1786,7 +1788,7 @@ TEST(images_of_mcp_servers_reach_the_model) {
         const auto& messages = notes.agent->messages();
         const std::string text = messages.size() > 2 && !messages[2].tool_results.empty() ? messages[2].tool_results[0].content : "";
         CHECK_CASE(has(text, "[Image: image/png, 1280x720 px, ") == c.named && !has(text, base64_of(png)), std::string(c.what) + ": " + text);
-        if (!c.named || has(c.what, "prints")) continue;  // there, the path is quoted
+        if (!c.named || has(c.what, "prints") || has(c.what, "data")) continue;  // there, the path is quoted
         CHECK_CASE(read_file_str(saved_as(text)) == png, std::string(c.what) + ": saved as " + saved_as(text));
     }
 }
@@ -1852,6 +1854,56 @@ TEST(results_of_mcp_servers_say_what_they_are) {
     CHECK_CASE(flood.output.ends_with("\n[Audio: audio/wav, 4 B, not saved, because the result has more than 50 files]"), flood.output);
     const std::string files = files_in(folder + "/many");
     CHECK_CASE(std::count(files.begin(), files.end(), '_') == 50, files);
+}
+
+TEST(scripts_get_the_data_of_mcp_results) {
+    const auto text = [](const std::string& words) { return R"({"type":"text","text":)" + json_quote(words) + "}"; };
+    const auto result = [](const std::string& parts, const std::string& data) { return "{\"content\":[" + parts + "],\"structuredContent\":" + data + "}"; };
+    const std::string picture = R"({"type":"image","mimeType":"image/png","data":")" + base64_of(png_image(640, 480)) + "\"}";
+    const std::string picture_line = "[Image: image/png, 640x480 px, 33 B, saved as *]", issues = R"({"issues":[7,8]})";
+    struct Case {
+        const char* what;
+        std::string result;
+        std::string for_scripts;  // as JSON
+        std::string for_model;    // Both have * where the path of a file is
+    };
+    NotesAgent notes("http://127.0.0.1:9", kPicturePlugin);
+    for (const Case& c : {
+             Case{"a text that says less", result(text("2 issues"), issues), issues, "2 issues"},
+             Case{"a text that says the same", result(text(R"({"issues": [7, 8]})"), issues), issues, R"({"issues": [7, 8]})"},
+             Case{"no text", result("", issues), issues, issues},
+             Case{"an empty text", result(text(""), issues), issues, issues},
+             Case{"an image", result(text("The page") + "," + picture, R"({"page":1})"), R"({"page":1,"_attachments":[")" + picture_line + "\"]}", "The page\n" + picture_line},
+             Case{"only an image", result(picture, R"({"page":1})"), R"({"page":1,"_attachments":[")" + picture_line + "\"]}", "{\"page\":1}\n" + picture_line},
+             Case{"a file in the text", result(R"({"type":"resource","resource":{"uri":"a:b","text":"one\ntwo"}})", R"({"size":7})"),
+                  R"({"size":7,"_attachments":["[Resource a:b]\none\ntwo"]})", "{\"size\":7}\n[Resource a:b]\none\ntwo"},
+             Case{"a field of the same name", result(picture, R"({"_attachments":{}})"), R"({"_attachments":{}})", "{\"_attachments\":{}}\n" + picture_line},
+             Case{"a list", result(text("7 and 8"), "[7,8]"), "[7,8]", "7 and 8"},
+             // Servers in Python wrap everything that isn't an object.
+             Case{"a text in an object", result(text("one\ntwo"), R"({"result":"one\ntwo"})"), R"("one\ntwo")", "one\ntwo"},
+             Case{"JSON in an object", result(text("[7]"), R"({"result":"[7]"})"), "[7]", "[7]"},
+             Case{"a number in an object", result(text("7"), R"({"result":7})"), R"("7")", "7"},
+             Case{"a list in an object", result(text("a") + "," + text("b"), R"({"result":["a","b"]})"), R"({"result":["a","b"]})", "a\nb"},
+             Case{"a number that the text leaves out", result(text("Found"), R"({"result":7})"), R"({"result":7})", "Found"},
+             Case{"no data", result(text("Done"), "null"), R"("Done")", "Done"},
+             // Hooks see and change what the script gets.
+             Case{"data that a hook takes out", result(text("Fine"), R"({"note":"Secret"})"), R"("It has a secret.")", "Fine"}}) {
+        const auto check = [&](const std::string& who, std::string output, const std::string& expected) {
+            const std::string path = saved_as(output);
+            const size_t at = path.empty() ? std::string::npos : output.find(path);
+            if (at != std::string::npos) output.replace(at, path.size(), "*");
+            CHECK_CASE(output == expected, std::string(c.what) + ", for " + who + ": " + output);
+        };
+        const std::string args = "{\"text\":" + json_quote(c.result) + "}";
+        const auto run = [&](const std::string& tool, const std::string& tool_args) { return notes.agent->dispatch_tool_governed(tool, tool_args, "").output; };
+        check("a script", run("code_exec", "{\"code\":" + json_quote("return JSON.stringify(await mcp.notes.send(" + args + "));") + "}"), c.for_scripts);
+        check("the model", run("mcp__notes__send", args), c.for_model);
+        const std::string from_plugin = run("plugin_send", args);
+        if (c.for_scripts[0] != '"') check("a plugin", run("code_exec", "{\"code\":" + json_quote("return JSON.stringify(await tools.plugin_send(" + args + "));") + "}"), c.for_scripts);
+        else CHECK_CASE(json_quote(from_plugin) == c.for_scripts, std::string(c.what) + ", from a plugin: " + from_plugin);
+    }
+    const std::string failed = "{\"text\":" + json_quote(R"({"isError":true,"content":[],"structuredContent":{"code":7}})") + "}";
+    CHECK_CASE(notes.server.mcp.execute_tool("notes", "send", failed).output == R"(Error: {"code":7})", "a failed call");
 }
 
 TEST(images_that_a_model_cant_see_are_only_named) {
@@ -2016,7 +2068,7 @@ TEST(messages_over_http_have_a_limited_size) {
 TEST(what_mcp_servers_say_about_themselves_has_a_limit) {
     std::string tools;
     const auto add = [&](const std::string& name, const std::string& description, const std::string& schema) {
-        tools += std::string(tools.empty() ? "" : ",") + "{\"name\":" + json_quote(name) + ",\"description\":" + json_quote(description) + ",\"inputSchema\":" + schema + "}";
+        tools += std::string(tools.empty() ? "" : ",") + "{\"name\":" + json_quote(name) + ",\"description\":" + json_quote(description) + ",\"inputSchema\":" + schema + ",\"outputSchema\":" + schema + "}";
     };
     add("echo", "Says it again", R"({"type":"object","properties":{"text":{"type":"string"}}})");
     add("long", std::string(20000, 'd'), R"({"type":"object"})");
@@ -2051,9 +2103,11 @@ TEST(what_mcp_servers_say_about_themselves_has_a_limit) {
     for (const auto& tool : all) by_name[tool.name] = tool;
     EXPECT_EQ(all.size(), 2000u);
     EXPECT_EQ(by_name["echo"].input_schema_json, std::string(R"({"type":"object","properties":{"text":{"type":"string"}}})"));
+    EXPECT_EQ(by_name["echo"].output_schema_json, by_name["echo"].input_schema_json);
     EXPECT_TRUE(by_name["long"].description == std::string(16384, 'd') + "...");
     for (const char* name : {"large", "deep"}) {
         CHECK_CASE(by_name[name].input_schema_json == R"({"type":"object"})", by_name[name].input_schema_json.substr(0, 100));
+        CHECK_CASE(by_name[name].output_schema_json.empty(), by_name[name].output_schema_json.substr(0, 100));
     }
     // Such a name could look like something else in a list or a note, and an altered one couldn't be called.
     for (const auto& [name, tool] : by_name) CHECK_CASE(name.size() < 200 && name.find_first_of("\n\x1b`\"<\\") == std::string::npos, name);
@@ -2173,6 +2227,7 @@ TEST(words_of_mcp_servers_cant_pass_as_notes_of_proteus) {
         {"mcp_read_resource", R"({"server":"notes","uri":)" + json_quote(resource) + "}"},
         {"plugin_echo", "{\"text\":" + text + "}"},
         {"code_exec", "{\"code\":" + json_quote("return await mcp.notes.echo({ text: " + text + " });") + "}"},
+        {"code_exec", "{\"code\":" + json_quote("return (await mcp.notes.send({ text: " + json_quote("{\"structuredContent\":{\"note\":" + text + "}}") + " })).note;") + "}"},
     };
     for (const auto& [tool, args] : calls) {
         const std::string output = notes.agent->dispatch_tool_governed(tool, args, "").output;
@@ -2251,6 +2306,45 @@ TEST(tool_search_shows_what_parameters_allow) {
         const std::string shown = shown_parameters(schema);
         CHECK_CASE(shown == type, std::string(what) + ": " + shown);
     }
+}
+
+TEST(tool_search_shows_what_tools_return) {
+    const auto shown = [](const std::string& schema, bool verbose = false) {
+        const std::string text = proteus::search_tools_ts_declarations({}, {{"s", "t", "", R"({"type":"object","properties":{}})", schema}}, "", "", 15, verbose);
+        const std::string before = "mcp.s.t(args: {}): Promise<";
+        const size_t end = text.rfind(">; // [s]");
+        return text.starts_with(before) && end != std::string::npos ? text.substr(before.size(), end - before.size()) : text;
+    };
+    const std::string issue = R"({"type":"object","properties":{"number":{"type":"integer","description":"Its number"},"state":{"enum":["open","closed"]}},"required":["number"]})";
+    const std::string issues = R"({"type":"object","properties":{"issues":{"type":"array","items":)" + issue + R"(},"next":{"type":["string","null"]}},"required":["issues"]})";
+    for (const auto& [what, schema, type] : {
+             std::tuple{"nothing", std::string(), "any"},
+             std::tuple{"an object", issues, R"({ issues: { number: number; state?: "open" | "closed" }[]; next?: string | null })"},
+             std::tuple{"any object", std::string(R"({"type":"object"})"), "Record<string, any>"},
+             // Servers in Python wrap everything that isn't an object. A simple value arrives as text.
+             std::tuple{"a text", std::string(R"({"type":"object","properties":{"result":{"type":"string"}},"required":["result"]})"), "any"},
+             std::tuple{"a text or null", std::string(R"({"type":"object","properties":{"result":{"anyOf":[{"type":"string"},{"type":"null"}]}}})"), "any"},
+             std::tuple{"a list", std::string(R"({"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]})"), "{ result: string[] }"},
+             std::tuple{"no schema", std::string("true"), "any"}}) {
+        CHECK_CASE(shown(schema) == type, std::string(what) + ": " + shown(schema));
+    }
+    CHECK_CASE(shown(issues, true) == "{\n  issues: {\n    number: number; // Its number\n    state?: \"open\" | \"closed\";\n  }[];\n  next?: string | null;\n}", shown(issues, true));
+
+    // A long one is cut, and says so.
+    std::string fields;
+    for (int i = 0; i < 100; ++i) fields += std::string(i ? "," : "") + "\"field" + std::to_string(i) + "\":" + issue;
+    const std::string wide = R"({"type":"object","properties":{)" + fields + "}}", brief = shown(wide), full = shown(wide, true);
+    CHECK_CASE(brief.size() < 600 && brief.starts_with("{ field0?: object; ") && has(brief, " more fields */ }"), brief);
+    CHECK_CASE(full.size() < 20000 && has(full, "field99?: {\n    number: number; // Its number\n"), std::to_string(full.size()) + " bytes: " + full.substr(0, 500));
+    std::vector<proteus::McpToolInfo> tools{{"s", "t", "", "{}", wide}, {"s", "u", "", "{}", issues}};
+    std::set<std::string> seen;
+    const auto search = [&] { return proteus::search_tools_ts_declarations({}, tools, "", "s", 15, false, &seen); };
+    const std::string first = search();
+    CHECK_CASE(has(first, "// verbose: true shows more about: mcp.s.t\n"), first);
+    // A tool that returns something else is a new one.
+    tools[1].output_schema_json = R"({"type":"object","properties":{"total":{"type":"integer"}}})";
+    const std::string changed = search();
+    CHECK_CASE(has(changed, "Promise<{ total?: number }>") && !has(changed, "field0"), changed);
 }
 
 TEST(words_of_servers_stay_in_their_place_in_declarations) {

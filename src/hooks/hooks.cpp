@@ -511,7 +511,8 @@ static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValu
     set_called_server("");
     if (res.ok()) {
         for (auto& img : res.value->images) impl->images.push_back(std::move(img));
-        return JS_NewStringLen(ctx, res.value->text.data(), res.value->text.size());
+        const std::string& result = res.value->for_scripts();
+        return JS_NewStringLen(ctx, result.data(), result.size());
     }
     JSValue err = JS_NewError(ctx);  // JS_ThrowInternalError() would cut the text
     JS_DefinePropertyValueStr(ctx, err, "message", JS_NewStringLen(ctx, res.error->message.data(), res.error->message.size()),
