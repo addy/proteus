@@ -14,6 +14,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iterator>
+#include <map>
+#include <set>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -326,6 +328,26 @@ Status run_sql(sqlite3* db, const std::string& sql, std::initializer_list<SqlVal
     return rc == SQLITE_DONE ? Status::Ok() : Status::Err(sqlite3_errmsg(db));
 }
 
+// How long the file is, or how long it gets when the contents of the write-ahead log move there
+int64_t store_file_size(sqlite3* db) {
+    const int64_t size = store_number(db, "PRAGMA page_count") * store_number(db, "PRAGMA page_size");
+    struct stat file {};
+    return stat(sqlite3_db_filename(db, "main"), &file) == 0 ? std::max<int64_t>(size, file.st_size) : size;
+}
+
+// The tables that have rows for each session: when a row was written, the texts in it, and whether a session that has one
+// counts as used. Pruning goes by this list, so a new table of this kind belongs here.
+struct SessionTable {
+    const char *name, *time, *texts;
+    bool used;
+};
+constexpr SessionTable kSessionTables[] = {
+    {"messages", "created_at", "octet_length(content_json)", true},
+    {"tool_audit", "created_at", "octet_length(args_json) + octet_length(result_summary)", true},
+    {"session_kv", "updated_at", "octet_length(value_json)", false},
+    {"session_prefix", "updated_at", "octet_length(state_json)", false},
+};
+
 // The arguments of the tool calls in a saved reply
 std::vector<std::string> saved_call_arguments(const std::string& content_json) {
     std::vector<std::string> arguments;
@@ -402,6 +424,9 @@ Status Store::open(const std::string& path) {
 
     // Set busy timeout BEFORE any pragma or DDL so concurrent sessions wait cleanly.
     sqlite3_busy_timeout(db_, 5000);
+    // What SQLite needs for a moment, to sort many rows or for VACUUM, stays in memory. On Windows it finds no folder for
+    // temporary files, and on a full disk they would take even more space.
+    (void)exec_sql_locked("PRAGMA temp_store = MEMORY");
 
     // Cosmopolitan builds SQLite with SQLITE_OS_UNIX even on Windows; POSIX WAL's
     // -shm fcntl(F_WRLCK -> F_RDLCK) downgrade & mmap truncation conflicts with Win32
@@ -525,15 +550,20 @@ Result<std::vector<SessionRecord>> Store::find_sessions(const std::string& condi
     if (!db_) return Found::Err("Store not open");
 
     StmtGuard sg;
-    // Times are in seconds, so the last message decides between two sessions of the same second.
-    const std::string sql = std::string("SELECT ") + kSessionColumns + " FROM sessions s WHERE " + condition +
-                            " ORDER BY updated_at DESC, "
+    // A server for other programs has only tool calls. Times are in seconds, so the last message decides between two sessions of
+    // the same second.
+    const std::string sql = std::string("SELECT ") + kSessionColumns +
+                            ", max(updated_at, ifnull((SELECT max(a.created_at) FROM tool_audit a WHERE a.session_id = s.id), 0)) AS last_used "
+                            "FROM sessions s WHERE " + condition + " ORDER BY last_used DESC, "
                             "(SELECT m.rowid FROM messages m WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1) DESC LIMIT ?";
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) return Found::Err(sqlite3_errmsg(db_));
     sqlite3_bind_int(sg.stmt, 1, limit);
     std::vector<SessionRecord> out;
     int rc = SQLITE_DONE;
-    while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) out.push_back(read_session_row(sg.stmt));
+    while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) {
+        out.push_back(read_session_row(sg.stmt));
+        out.back().updated_at = sqlite3_column_int64(sg.stmt, 9);
+    }
     if (rc != SQLITE_DONE) return Found::Err(sqlite3_errmsg(db_));
     for (auto& session : out) session.open_elsewhere = locks_->taken_elsewhere(session.id);
     return Found::Ok(std::move(out));
@@ -571,6 +601,142 @@ Status Store::save_session_settings(const SessionRecord& session) {
                    "AND (workspace_path <> ?2 OR title <> ?3 OR provider <> ?4 OR model <> ?5 OR effort IS NOT ?6)",
                    {session.id, session.workspace_path, session.title, session.provider, session.model,
                     session.effort ? SqlValue(*session.effort) : SqlValue(nullptr)});
+}
+
+Result<std::vector<SessionTree>> Store::unused_sessions_locked(int64_t before) {
+    using Trees = Result<std::vector<SessionTree>>;
+    if (!db_) return Trees::Err("Store not open");
+    if (store_number(db_, "PRAGMA user_version") > kSchemaVersion) {
+        return Trees::Err("A later version of Proteus has used this database, and only that one knows everything that belongs to a session. Use it to delete sessions.");
+    }
+    std::map<std::string, SessionTree> all;  // each one alone at first
+    Status st = run_sql(db_, std::string("SELECT ") + kSessionColumns + " FROM sessions", {}, [&](sqlite3_stmt* stmt) {
+        SessionRecord session = read_session_row(stmt);
+        const std::string id = session.id;
+        all[id].session = std::move(session);
+    });
+    for (const SessionTable& table : kSessionTables) {
+        if (!st.ok()) break;
+        // Besides its texts, a row takes about 150 bytes, most of them for IDs and indexes.
+        st = run_sql(db_, std::string("SELECT session_id, max(") + table.time + "), sum(" + table.texts + ") + 150 * count(*) FROM " +
+                              table.name + " GROUP BY session_id", {}, [&](sqlite3_stmt* stmt) {
+            const auto it = all.find(col_text(stmt, 0));
+            if (it == all.end()) return;  // such as the choices of the user, which belong to no session
+            it->second.session.updated_at = std::max(it->second.session.updated_at, int64_t{sqlite3_column_int64(stmt, 1)});
+            it->second.bytes += sqlite3_column_int64(stmt, 2);
+            if (table.used) it->second.empty = false;
+        });
+    }
+    if (!st.ok()) return Trees::Err(st.error->message);
+
+    std::map<std::string, SessionTree> trees;
+    for (const auto& [id, one] : all) {
+        const SessionRecord* first = &one.session;
+        for (size_t i = 0; i < all.size(); ++i) {  // an end, even if two sessions name each other
+            const auto parent = all.find(first->parent_session_id);
+            if (parent == all.end()) break;
+            first = &parent->second.session;
+        }
+        SessionTree& tree = trees[first->id];
+        const int64_t last_used = std::max(tree.session.updated_at, one.session.updated_at);
+        if (id == first->id) tree.session = one.session;
+        tree.session.updated_at = last_used;
+        tree.ids.push_back(id);
+        tree.empty = tree.empty && one.empty;
+        tree.bytes += one.bytes;
+    }
+    std::vector<SessionTree> unused;
+    for (auto& [_, tree] : trees) {
+        if (tree.session.updated_at > before) continue;
+        for (const auto& id : tree.ids) tree.session.open_elsewhere = tree.session.open_elsewhere || locks_->taken_elsewhere(id);
+        unused.push_back(std::move(tree));
+    }
+    std::stable_sort(unused.begin(), unused.end(),
+                     [](const SessionTree& a, const SessionTree& b) { return a.session.updated_at > b.session.updated_at; });
+    return Trees::Ok(std::move(unused));
+}
+
+Result<std::vector<SessionTree>> Store::unused_sessions(int64_t before) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return unused_sessions_locked(before);
+}
+
+Result<int64_t> Store::space_without(const std::vector<SessionTree>& sessions) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Result<int64_t>::Err("Store not open");
+
+    // Everything but the pages in use. The file can also be longer than the database in it: with a rollback journal, SQLite cuts
+    // it when all else is done, and a process may have been killed right before that.
+    const int64_t page_size = store_number(db_, "PRAGMA page_size"), free_pages = store_number(db_, "PRAGMA freelist_count");
+    int64_t bytes = store_file_size(db_) - (store_number(db_, "PRAGMA page_count") - free_pages) * page_size;
+    std::set<std::string> gone, texts;
+    for (const auto& tree : sessions) {
+        gone.insert(tree.ids.begin(), tree.ids.end());
+        bytes += tree.bytes;
+    }
+    Status st = run_sql(db_, "SELECT session_id, system_prompt_id, tools_id FROM session_prefix", {}, [&](sqlite3_stmt* stmt) {
+        if (gone.count(col_text(stmt, 0))) return;
+        texts.insert(col_text(stmt, 1));
+        texts.insert(col_text(stmt, 2));
+    });
+    if (st.ok()) {
+        st = run_sql(db_, "SELECT id, octet_length(text) FROM prefix_texts", {}, [&](sqlite3_stmt* stmt) {
+            if (!texts.count(col_text(stmt, 0))) bytes += sqlite3_column_int64(stmt, 1);
+        });
+    }
+    return st.ok() ? Result<int64_t>::Ok(bytes) : Result<int64_t>::Err(st.error->message);
+}
+
+Result<std::vector<SessionTree>> Store::delete_sessions(const std::vector<SessionTree>& sessions, int64_t before) {
+    using Trees = Result<std::vector<SessionTree>>;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Trees::Err("Store not open");
+
+    std::set<std::string> ours;  // from here on, no other Proteus can open them
+    for (const auto& tree : sessions) {
+        for (const auto& id : tree.ids) {
+            if (locks_->take(id)) ours.insert(id);
+        }
+    }
+    std::vector<SessionTree> gone;
+    const Status st = in_transaction_locked([&]() {
+        auto unused = unused_sessions_locked(before);  // now that nobody can use them
+        if (!unused.ok()) return Status::Err(unused.error->message);
+        for (auto& tree : *unused.value) {
+            if (!std::all_of(tree.ids.begin(), tree.ids.end(), [&](const std::string& id) { return ours.count(id) > 0; })) continue;
+            for (const auto& id : tree.ids) {
+                for (const SessionTable& table : kSessionTables) {
+                    const Status deleted = run_sql(db_, std::string("DELETE FROM ") + table.name + " WHERE session_id = ?", {id});
+                    if (!deleted.ok()) return deleted;
+                }
+                const Status deleted = run_sql(db_, "DELETE FROM sessions WHERE id = ?", {id});
+                if (!deleted.ok()) return deleted;
+            }
+            gone.push_back(std::move(tree));
+        }
+        return run_sql(db_, "DELETE FROM prefix_texts WHERE id NOT IN "
+                            "(SELECT system_prompt_id FROM session_prefix UNION SELECT tools_id FROM session_prefix)", {});
+    });
+    for (const auto& id : ours) locks_->release(id);
+    return st.ok() ? Trees::Ok(std::move(gone)) : Trees::Err(st.error->message);
+}
+
+Status Store::give_back_space() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    const Status st = exec_sql_locked("VACUUM");
+    // With a write-ahead log, the file only shrinks when the contents of the log move there. That is also how the log gets small
+    // again after a failure.
+    bool waiting = false;
+    const Status moved = run_sql(db_, "PRAGMA wal_checkpoint(TRUNCATE)", {}, [&](sqlite3_stmt* stmt) { waiting = sqlite3_column_int(stmt, 0) != 0; });
+    if (!st.ok() || !moved.ok()) return st.ok() ? moved : st;
+    return waiting ? Status::Err("another program is reading the database") : Status::Ok();
+}
+
+int64_t Store::size() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return db_ ? store_file_size(db_) : 0;
 }
 
 Result<MessageRecord> Store::append_message(const std::string& session_id,

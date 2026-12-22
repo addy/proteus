@@ -1,4 +1,4 @@
-// The saved sessions as lists show them.
+// The saved sessions as lists show them, and the command that lists and deletes them.
 #pragma once
 
 #include "store/store.hpp"
@@ -20,5 +20,11 @@ std::string title_text(const SessionRecord& session);
 
 // A line for each session: ID, age, folder, provider and model, title.
 std::string session_lines(const std::vector<SessionRecord>& sessions, int64_t now_sec);
+
+// proteus --sessions: prints them, those of `folder` first. Returns the exit code.
+int print_sessions(Store& store, const std::string& folder);
+
+// proteus sessions [prune]. `usual_db` is the database if the arguments don't name one. Returns the exit code.
+int run_sessions_command(const std::vector<std::string>& args, const std::string& usual_db, const std::string& folder);
 
 }  // namespace proteus

@@ -26,8 +26,16 @@ struct SessionRecord {
     std::string model;
     std::optional<std::string> effort;  // "": the model's own default. Unknown for sessions from Proteus 0.7.1
     int64_t created_at = 0;
-    int64_t updated_at = 0;  // the last message
+    int64_t updated_at = 0;  // the last message, in lists the last use
     bool open_elsewhere = false;  // in another running Proteus. Lists of sessions have this
+};
+
+// A session with those of its subagents. They are only deleted together.
+struct SessionTree {
+    SessionRecord session;         // `updated_at` is the last use of any of them, `open_elsewhere` whether one of them is open
+    std::vector<std::string> ids;  // of all of them
+    bool empty = true;             // without a message or a tool call. Proteus 0.7.1 left one behind at every start
+    int64_t bytes = 0;             // about what they take in the database
 };
 
 struct MessageRecord {
@@ -117,6 +125,18 @@ public:
     // Saves the folder, title, provider, model and effort of a session. Does nothing if it has no row yet.
     Status save_session_settings(const SessionRecord& session);
 
+    // Pruning. Nothing else deletes a session.
+    // The sessions that haven't been used since `before`, the last used first.
+    Result<std::vector<SessionTree>> unused_sessions(int64_t before);
+    // About how much smaller the database gets without them, with the space in it that is unused already.
+    Result<int64_t> space_without(const std::vector<SessionTree>& sessions);
+    // Deletes them with everything that belongs to them, except those that have been used or opened since they were listed.
+    // Returns those that are gone. If a part of it fails, all of them are still there.
+    Result<std::vector<SessionTree>> delete_sessions(const std::vector<SessionTree>& sessions, int64_t before);
+    // Gives space that is unused in the database back to the disk.
+    Status give_back_space();
+    int64_t size();  // of the database, in bytes
+
     // Messages. A session gets its row with the first one: `session` has what the row says besides ID and times.
     Result<MessageRecord> append_message(const std::string& session_id,
                                          const std::string& role,
@@ -177,6 +197,7 @@ private:
     Status in_transaction_locked(const std::function<Status()>& work);
     Status upgrade_schema_locked();
     Result<std::vector<SessionRecord>> find_sessions(const std::string& condition, int limit);
+    Result<std::vector<SessionTree>> unused_sessions_locked(int64_t before);
 
     sqlite3* db_ = nullptr;
     std::shared_ptr<SessionLocks> locks_;

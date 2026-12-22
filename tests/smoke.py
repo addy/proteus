@@ -12,6 +12,7 @@ none of the caller's environment variables, so it can't reach real settings or a
 from __future__ import annotations
 
 import argparse
+import contextlib
 import faulthandler
 import http.server
 import json
@@ -429,6 +430,40 @@ def session_open_elsewhere(box):
     # The program was killed. That must not leave the session locked.
     code, output = box.run("--resume", "shared", "--print", "cherry", *model)
     assert code == 0 and "You said apricot and cherry." in output, (code, output)
+
+
+@check
+def sessions_prune(box):
+    """Sessions that are no longer used can be deleted, the database gets smaller, and the others go on."""
+    try:
+        import sqlite3  # some systems have it in a package of its own
+    except ImportError:
+        raise Skip("this Python has no sqlite3") from None
+    model = start_mock_model(EchoModel)
+    db = box.path("sessions.db")
+    for name in ("old", "new"):
+        code, output = box.run("--db", db, "--session-id", name, "--print", f"{name} apricot", *model)
+        assert code == 0, (code, output)
+    with contextlib.closing(sqlite3.connect(db)) as data, data:
+        # More than SQLite's cache holds.
+        data.execute("INSERT INTO session_kv SELECT id, 'notes', hex(zeroblob(2500000)), updated_at FROM sessions")
+        for table, column in (("sessions", "updated_at"), ("messages", "created_at"), ("tool_audit", "created_at"),
+                              ("session_kv", "updated_at"), ("session_prefix", "updated_at")):
+            session = "id" if table == "sessions" else "session_id"
+            data.execute(f"UPDATE {table} SET {column} = {column} - 40 * 86400 WHERE {session} = 'old'")
+    before = os.path.getsize(db)
+    with Terminal(box.command("sessions", "prune", "--db", db), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Delete them? [y/N]")
+        assert re.search(r"^old +40 d ", terminal.text(), re.M) and not re.search(r"^new ", terminal.text(), re.M), terminal.text()
+        terminal.press("y\r")
+        terminal.wait_for("The database takes 5.")
+    files = sorted(name for name in os.listdir(box.workspace) if name != ".git")
+    assert files == ["sessions.db", "sessions.db-locks"] and os.path.getsize(db) < before * 0.6, (files, before, os.path.getsize(db))
+    with contextlib.closing(sqlite3.connect(db)) as data:
+        assert data.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert data.execute("SELECT id FROM sessions").fetchall() == [("new",)]
+    code, output = box.run("--db", db, "--resume", "new", "--print", "blueberry", *model)
+    assert code == 0 and "You said new apricot and blueberry." in output, (code, output)
 
 
 # --- Tools, through serve-mcp ---
