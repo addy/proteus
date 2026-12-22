@@ -176,6 +176,7 @@ LIB_SRCS    := \
 	src/js/promoted_tools.cpp \
 	src/hooks/hooks.cpp \
 	src/hooks/zero_ape.cpp \
+	src/js/tool_search.cpp \
 	src/js/code_mode.cpp \
 	src/pack/pack.cpp \
 	src/llm/model_facts.cpp \

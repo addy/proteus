@@ -881,11 +881,12 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
         std::string query = d ? json_str(yyjson_doc_get_root(d), "query") : "";
         std::string server = d ? json_str(yyjson_doc_get_root(d), "server") : "";
-        int max_res = d ? static_cast<int>(json_i64(yyjson_doc_get_root(d), "max_results", 25)) : 25;
+        int max_res = d ? static_cast<int>(json_i64(yyjson_doc_get_root(d), "max_results", 15)) : 15;
+        const bool verbose = d && json_bool(yyjson_doc_get_root(d), "verbose");
         if (d) yyjson_doc_free(d);
 
         std::string decls = search_tools_ts_declarations(
-            exposed_tool_specs(), {}, query, server, max_res);
+            exposed_tool_specs(), {}, query, server, max_res, verbose);
         ToolExecutionResult res{std::move(decls), false, "", "allow"};
         log_audit_entry(generate_id("tc"), "allow", res);
         return apply_post_hook(std::move(res));
