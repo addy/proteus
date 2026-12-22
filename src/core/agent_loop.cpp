@@ -669,6 +669,48 @@ static std::vector<PlanStep> deserialize_steps_json(const std::string& json) {
     return out;
 }
 
+// The names of ReplyPart::Kind in stored messages.
+constexpr const char* kPartNames[] = {"text", "thinking", "hidden", "reasoning", "call", "other"};
+
+static yyjson_mut_val* parts_to_json(yyjson_mut_doc* doc, const Message& msg) {
+    auto copy = [&](const std::string& json) {
+        yyjson_doc* src = yyjson_read(json.c_str(), json.size(), 0);
+        yyjson_mut_val* out = src ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(src)) : yyjson_mut_obj(doc);
+        if (src) yyjson_doc_free(src);
+        return out;
+    };
+    yyjson_mut_val* list = yyjson_mut_arr(doc);
+    for (const auto& part : msg.parts) {
+        const bool whole = part.kind == ReplyPart::Kind::Hidden || part.kind == ReplyPart::Kind::Other;
+        yyjson_mut_val* o = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_val(doc, o, kPartNames[static_cast<size_t>(part.kind)],
+                               whole ? copy(part.more) : yyjson_mut_uint(doc, part.size));
+        if (!whole && !part.more.empty()) yyjson_mut_obj_add_val(doc, o, "more", copy(part.more));
+        yyjson_mut_arr_append(list, o);
+    }
+    return list;
+}
+
+static void parts_from_json(yyjson_val* list, Message& msg) {
+    auto to_text = [](yyjson_val* v) {
+        size_t len = 0;
+        char* raw = yyjson_is_obj(v) ? yyjson_val_write(v, 0, &len) : nullptr;
+        std::string out = raw ? std::string(raw, len) : "";
+        std::free(raw);
+        return out;
+    };
+    size_t i = 0, max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(list, i, max, item) {
+        for (size_t k = 0; k < std::size(kPartNames); ++k) {
+            yyjson_val* v = yyjson_obj_get(item, kPartNames[k]);
+            if (!v) continue;
+            msg.parts.push_back({static_cast<ReplyPart::Kind>(k), static_cast<size_t>(yyjson_get_uint(v)),
+                                 to_text(yyjson_is_obj(v) ? v : yyjson_obj_get(item, "more"))});
+        }
+    }
+}
+
 std::string serialize_message_json(const Message& msg) {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
@@ -692,6 +734,11 @@ std::string serialize_message_json(const Message& msg) {
             yyjson_mut_arr_add_str(doc, ris, ri.c_str());
         }
         yyjson_mut_obj_add_val(doc, root, "reasoning_items_json", ris);
+    }
+    if (!msg.parts.empty()) {
+        yyjson_mut_obj_add_str(doc, root, "parts_api", msg.parts_api.c_str());
+        yyjson_mut_obj_add_str(doc, root, "parts_provider", msg.parts_provider.c_str());
+        yyjson_mut_obj_add_val(doc, root, "parts", parts_to_json(doc, msg));
     }
     if (!msg.tool_calls.empty()) {
         yyjson_mut_val* tcs = yyjson_mut_arr(doc);
@@ -758,6 +805,9 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
             if (yyjson_is_str(item)) msg.reasoning_items_json.emplace_back(yyjson_get_str(item));
         }
     }
+    msg.parts_api = j_str(root, "parts_api");
+    msg.parts_provider = j_str(root, "parts_provider");
+    parts_from_json(yyjson_obj_get(root, "parts"), msg);
 
     if (yyjson_val* tcs = yyjson_obj_get(root, "tool_calls"); yyjson_is_arr(tcs)) {
         size_t i = 0, max = 0;
@@ -3337,23 +3387,23 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
             if (cbs.should_cancel && cbs.should_cancel()) return false;
-            if (cbs.on_raw_event) cbs.on_raw_event(ev);
+            if (cbs.on_raw_event && ev.kind != StreamEventKind::PartEnd) cbs.on_raw_event(ev);
 
             switch (ev.kind) {
                 case StreamEventKind::TextDelta:
                     assistant_msg.text += ev.text;
                     if (cbs.on_text_delta) cbs.on_text_delta(ev.text);
                     break;
-                case StreamEventKind::ReasoningDelta:
-                    assistant_msg.thinking += ev.text;
-                    if (cbs.on_reasoning_delta) cbs.on_reasoning_delta(ev.text);
+                case StreamEventKind::ReasoningDelta: {
+                    const std::string_view added = append_thinking(assistant_msg, ev.text);
+                    if (cbs.on_reasoning_delta) cbs.on_reasoning_delta(added);
                     break;
-                case StreamEventKind::ThinkingSignatureDelta:
-                    if (cfg_.provider == ProviderKind::Gemini) {
-                        assistant_msg.thinking_signature = ev.text;
-                    } else {
-                        assistant_msg.thinking_signature += ev.text;
-                    }
+                }
+                case StreamEventKind::ThinkingSignatureDelta:  // elsewhere, the part has it
+                    if (cfg_.provider == ProviderKind::OpenAIChat) assistant_msg.thinking_signature += ev.text;
+                    break;
+                case StreamEventKind::PartEnd:
+                    end_reply_part(assistant_msg, ev.part, ev.text);
                     break;
                 case StreamEventKind::ReasoningItem:
                     if (!ev.text.empty()) assistant_msg.reasoning_items_json.push_back(ev.text);
@@ -3443,8 +3493,12 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
         }
         if (!assistant_msg.thinking.empty() || !assistant_msg.thinking_signature.empty() ||
-            !assistant_msg.reasoning_items_json.empty() || has_tool_thought_sig) {
+            !assistant_msg.reasoning_items_json.empty() || has_tool_thought_sig || !assistant_msg.parts.empty()) {
             assistant_msg.reasoning_model = cfg_.model;
+        }
+        if (!assistant_msg.parts.empty()) {
+            assistant_msg.parts_api = provider_kind_name(cfg_.provider);
+            assistant_msg.parts_provider = cfg_.provider_name;
         }
 
         summary.total_input_tokens += turn_in;

@@ -504,6 +504,83 @@ static std::optional<Effort> prov_chat_effort(const ModelFacts& facts, const Com
     return effort;
 }
 
+// The fields of `obj` that aren't in `known`, and one more if it has a value. As a JSON object, or "" without any.
+static std::string prov_other_fields(yyjson_val* obj, std::initializer_list<std::string_view> known,
+                                     const char* key = "", const std::string& value = "") {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* out = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, out);
+    if (yyjson_is_obj(obj)) {
+        size_t i = 0, n = 0;
+        yyjson_val *k = nullptr, *v = nullptr;
+        yyjson_obj_foreach(obj, i, n, k, v) {
+            if (std::find(known.begin(), known.end(), yyjson_get_str(k)) != known.end()) continue;
+            yyjson_mut_obj_add(out, yyjson_val_mut_copy(doc, k), yyjson_val_mut_copy(doc, v));
+        }
+    }
+    if (!value.empty()) yyjson_mut_obj_add_str(doc, out, key, value.c_str());
+    std::string json = yyjson_mut_obj_size(out) > 0 ? serialize_mut_doc(doc) : "";
+    yyjson_mut_doc_free(doc);
+    return json;
+}
+
+static void prov_add_fields(yyjson_mut_doc* doc, yyjson_mut_val* obj, const std::string& fields) {
+    yyjson_doc* src = fields.empty() ? nullptr : yyjson_read(fields.c_str(), fields.size(), 0);
+    if (!src) return;
+    size_t i = 0, n = 0;
+    yyjson_val *k = nullptr, *v = nullptr;
+    yyjson_obj_foreach(yyjson_doc_get_root(src), i, n, k, v) {
+        yyjson_mut_obj_add(obj, yyjson_val_mut_copy(doc, k), yyjson_val_mut_copy(doc, v));
+    }
+    yyjson_doc_free(src);
+}
+
+// Between two thinking blocks in Message::thinking.
+constexpr std::string_view kThinkingGap = "\n\n";
+
+struct ProvReplyBlock {
+    ReplyPart::Kind kind;
+    std::string_view words;  // Text, Thinking, and the item of Reasoning
+    const ToolCall* call;
+    const std::string& more;
+};
+
+// The blocks of a reply. The API that they came through gets them as they were. Any other API gets one text and
+// then the calls. Text that was added to a reply later follows its blocks.
+static std::vector<ProvReplyBlock> prov_reply_blocks(const Message& m, ProviderKind api) {
+    using Kind = ReplyPart::Kind;
+    static const std::string nothing;
+    std::vector<ProvReplyBlock> out;
+    size_t text_at = 0, thinking_at = 0, items = 0, calls = 0;
+    auto take = [](const std::string& from, size_t& at, size_t size) {
+        const std::string_view words = std::string_view(from).substr(std::min(at, from.size()), size);
+        at += size;
+        return words;
+    };
+    if (m.parts_api == provider_kind_name(api)) {
+        for (const ReplyPart& p : m.parts) {
+            if (p.kind == Kind::Text) {
+                out.push_back({p.kind, take(m.text, text_at, p.size), nullptr, p.more});
+            } else if (p.kind == Kind::Thinking) {
+                out.push_back({p.kind, take(m.thinking, thinking_at, p.size), nullptr, p.more});
+                if (p.size > 0) thinking_at += kThinkingGap.size();
+            } else if (p.kind == Kind::Reasoning) {
+                if (items < m.reasoning_items_json.size()) out.push_back({p.kind, m.reasoning_items_json[items++], nullptr, p.more});
+            } else if (p.kind == Kind::Call) {
+                if (calls < m.tool_calls.size()) out.push_back({p.kind, {}, &m.tool_calls[calls++], p.more});
+            } else {
+                out.push_back({p.kind, {}, nullptr, p.more});
+            }
+        }
+    }
+    while (items < m.reasoning_items_json.size()) out.push_back({Kind::Reasoning, m.reasoning_items_json[items++], nullptr, nothing});
+    if (text_at < m.text.size()) out.push_back({Kind::Text, take(m.text, text_at, m.text.size()), nullptr, nothing});
+    while (calls < m.tool_calls.size()) out.push_back({Kind::Call, {}, &m.tool_calls[calls++], nothing});
+    return out;
+}
+
+static bool prov_is_blank(std::string_view text) { return text.find_first_not_of(" \t\r\n") == std::string_view::npos; }
+
 static yyjson_mut_val* make_ephemeral_cache_control(yyjson_mut_doc* doc) {
     yyjson_mut_val* cc = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, cc, "type", "ephemeral");
@@ -567,6 +644,32 @@ static void set_or_replace_header(std::vector<std::pair<std::string, std::string
 }
 
 }  // namespace
+
+// Where the next block of this kind begins in the message's text or thinking.
+static size_t prov_next_part_at(const Message& reply, ReplyPart::Kind kind) {
+    size_t at = 0;
+    for (const auto& p : reply.parts) {
+        if (p.kind == kind && p.size > 0) at += p.size + (kind == ReplyPart::Kind::Thinking ? kThinkingGap.size() : 0);
+    }
+    return at;
+}
+
+std::string_view append_thinking(Message& reply, std::string_view text) {
+    const size_t before = reply.thinking.size();
+    if (before < prov_next_part_at(reply, ReplyPart::Kind::Thinking)) reply.thinking += kThinkingGap;
+    reply.thinking += text;
+    return std::string_view(reply.thinking).substr(before);
+}
+
+void end_reply_part(Message& reply, ReplyPart::Kind kind, std::string more) {
+    ReplyPart part{kind, 0, std::move(more)};
+    if (kind == ReplyPart::Kind::Text || kind == ReplyPart::Kind::Thinking) {
+        const size_t end = kind == ReplyPart::Kind::Text ? reply.text.size() : reply.thinking.size();
+        const size_t at = prov_next_part_at(reply, kind);
+        part.size = end > at ? end - at : 0;
+    }
+    reply.parts.push_back(std::move(part));
+}
 
 Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     if (req.model.empty()) {
@@ -640,106 +743,72 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 yyjson_mut_obj_add_val(doc, root, "tools", tools);
             }
 
+            // Every message keeps its form for good: a list of blocks, whether it is the last one or not. Claude
+            // compares each thinking block with what came before it, and refuses the request if that has changed
+            // (platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
             yyjson_mut_val* msgs = yyjson_mut_arr(doc);
-            for (size_t mi = 0; mi < req.messages.size(); ++mi) {
-                const auto& m = req.messages[mi];
-                bool mark_cache = req.enable_prompt_cache && (mi + 1 == req.messages.size());
-                yyjson_mut_val* obj = yyjson_mut_obj(doc);
-                if (m.role == Role::Tool) {
-                    yyjson_mut_obj_add_str(doc, obj, "role", "user");
-                    yyjson_mut_val* content = yyjson_mut_arr(doc);
-                    for (size_t tri = 0; tri < m.tool_results.size(); ++tri) {
-                        const auto& tr = m.tool_results[tri];
-                        yyjson_mut_val* b = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, b, "type", "tool_result");
-                        yyjson_mut_obj_add_str(doc, b, "tool_use_id", tr.tool_call_id.c_str());
-                        yyjson_mut_obj_add_str(doc, b, "content", tr.content.c_str());
-                        if (tr.is_error) yyjson_mut_obj_add_bool(doc, b, "is_error", true);
-                        if (mark_cache && tri + 1 == m.tool_results.size()) {
-                            yyjson_mut_obj_add_val(doc, b, "cache_control",
-                                                   make_ephemeral_cache_control(doc));
+            for (const auto& m : req.messages) {
+                yyjson_mut_val* content = yyjson_mut_arr(doc);
+                yyjson_mut_val* last = nullptr;  // the last block that may have a cache marker
+                auto add_block = [&](const char* type) {
+                    yyjson_mut_val* b = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_str(doc, b, "type", type);
+                    yyjson_mut_arr_append(content, b);
+                    return b;
+                };
+                for (const auto& tr : m.tool_results) {
+                    last = add_block("tool_result");
+                    yyjson_mut_obj_add_str(doc, last, "tool_use_id", tr.tool_call_id.c_str());
+                    yyjson_mut_obj_add_str(doc, last, "content", tr.content.c_str());
+                    if (tr.is_error) yyjson_mut_obj_add_bool(doc, last, "is_error", true);
+                }
+                if (m.role == Role::User) {
+                    for (const auto& img : m.images) {
+                        yyjson_mut_val* src = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, src, "type", "base64");
+                        yyjson_mut_obj_add_str(doc, src, "media_type", img.mime_type.c_str());
+                        yyjson_mut_obj_add_str(doc, src, "data", img.base64_data.c_str());
+                        yyjson_mut_obj_add_val(doc, add_block("image"), "source", src);
+                    }
+                    const bool only_images = m.text.empty() && !m.images.empty();
+                    last = add_block("text");
+                    yyjson_mut_obj_add_str(doc, last, "text", only_images ? "See attached image(s)." : m.text.c_str());
+                }
+                if (m.role == Role::Assistant) {
+                    // Claude itself leaves out the thinking that a model can't read, and reads it again when that
+                    // model is back. Other models get only their own.
+                    const bool own = m.parts_api == provider_kind_name(req.provider) &&
+                                     (facts.family == ModelFamily::Claude
+                                          ? model_family(m.reasoning_model) == ModelFamily::Claude
+                                          : m.reasoning_model == req.model && m.parts_provider == req.provider_name);
+                    for (const auto& part : prov_reply_blocks(m, req.provider)) {
+                        yyjson_mut_val* b = nullptr;
+                        if (part.kind == ReplyPart::Kind::Text) {
+                            if (own ? part.words.empty() : prov_is_blank(part.words)) continue;
+                            b = last = add_block("text");
+                            yyjson_mut_obj_add_strn(doc, b, "text", part.words.data(), part.words.size());
+                        } else if (part.kind == ReplyPart::Kind::Call) {
+                            b = last = add_block("tool_use");
+                            yyjson_mut_obj_add_str(doc, b, "id", part.call->id.c_str());
+                            yyjson_mut_obj_add_str(doc, b, "name", part.call->name.c_str());
+                            yyjson_mut_obj_add_val(doc, b, "input", parse_json_into_mut(doc, part.call->args_json));
+                        } else if (part.kind == ReplyPart::Kind::Thinking && own) {
+                            b = add_block("thinking");
+                            yyjson_mut_obj_add_strn(doc, b, "thinking", part.words.data(), part.words.size());
+                        } else if (part.kind != ReplyPart::Kind::Reasoning && own) {
+                            b = yyjson_mut_obj(doc);
+                            yyjson_mut_arr_append(content, b);
                         }
-                        yyjson_mut_arr_append(content, b);
-                    }
-                    yyjson_mut_obj_add_val(doc, obj, "content", content);
-                } else if (m.role == Role::Assistant &&
-                           (!m.tool_calls.empty() ||
-                            (!m.thinking.empty() && !m.thinking_signature.empty()))) {
-                    yyjson_mut_obj_add_str(doc, obj, "role", "assistant");
-                    yyjson_mut_val* content = yyjson_mut_arr(doc);
-                    bool keep_thinking = !m.thinking.empty() && !m.thinking_signature.empty() &&
-                                         (m.reasoning_model.empty() || m.reasoning_model == req.model);
-                    if (keep_thinking) {
-                        yyjson_mut_val* thb = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, thb, "type", "thinking");
-                        yyjson_mut_obj_add_str(doc, thb, "thinking", m.thinking.c_str());
-                        yyjson_mut_obj_add_str(doc, thb, "signature", m.thinking_signature.c_str());
-                        yyjson_mut_arr_append(content, thb);
-                    }
-                    yyjson_mut_val* last_non_think = nullptr;
-                    if (!m.text.empty()) {
-                        yyjson_mut_val* tb = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, tb, "type", "text");
-                        yyjson_mut_obj_add_str(doc, tb, "text", m.text.c_str());
-                        yyjson_mut_arr_append(content, tb);
-                        last_non_think = tb;
-                    }
-                    for (const auto& tc : m.tool_calls) {
-                        yyjson_mut_val* b = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, b, "type", "tool_use");
-                        yyjson_mut_obj_add_str(doc, b, "id", tc.id.c_str());
-                        yyjson_mut_obj_add_str(doc, b, "name", tc.name.c_str());
-                        yyjson_mut_obj_add_val(doc, b, "input",
-                                               parse_json_into_mut(doc, tc.args_json));
-                        yyjson_mut_arr_append(content, b);
-                        last_non_think = b;
-                    }
-                    if (mark_cache && last_non_think) {
-                        yyjson_mut_obj_add_val(doc, last_non_think, "cache_control",
-                                               make_ephemeral_cache_control(doc));
-                    }
-                    yyjson_mut_obj_add_val(doc, obj, "content", content);
-                } else {
-                    yyjson_mut_obj_add_str(doc, obj, "role",
-                                           m.role == Role::Assistant ? "assistant" : "user");
-                    if (m.role == Role::User && !m.images.empty()) {
-                        yyjson_mut_val* content = yyjson_mut_arr(doc);
-                        yyjson_mut_val* last_blk = nullptr;
-                        for (const auto& img : m.images) {
-                            yyjson_mut_val* ib = yyjson_mut_obj(doc);
-                            yyjson_mut_obj_add_str(doc, ib, "type", "image");
-                            yyjson_mut_val* src = yyjson_mut_obj(doc);
-                            yyjson_mut_obj_add_str(doc, src, "type", "base64");
-                            yyjson_mut_obj_add_str(doc, src, "media_type", img.mime_type.c_str());
-                            yyjson_mut_obj_add_str(doc, src, "data", img.base64_data.c_str());
-                            yyjson_mut_obj_add_val(doc, ib, "source", src);
-                            yyjson_mut_arr_append(content, ib);
-                            last_blk = ib;
-                        }
-                        const char* txt = m.text.empty() ? "See attached image(s)." : m.text.c_str();
-                        yyjson_mut_val* tb = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, tb, "type", "text");
-                        yyjson_mut_obj_add_str(doc, tb, "text", txt);
-                        yyjson_mut_arr_append(content, tb);
-                        last_blk = tb;
-                        if (mark_cache && last_blk) {
-                            yyjson_mut_obj_add_val(doc, last_blk, "cache_control",
-                                                   make_ephemeral_cache_control(doc));
-                        }
-                        yyjson_mut_obj_add_val(doc, obj, "content", content);
-                    } else if (mark_cache) {
-                        yyjson_mut_val* content = yyjson_mut_arr(doc);
-                        yyjson_mut_val* tb = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, tb, "type", "text");
-                        yyjson_mut_obj_add_str(doc, tb, "text", m.text.c_str());
-                        yyjson_mut_obj_add_val(doc, tb, "cache_control",
-                                               make_ephemeral_cache_control(doc));
-                        yyjson_mut_arr_append(content, tb);
-                        yyjson_mut_obj_add_val(doc, obj, "content", content);
-                    } else {
-                        yyjson_mut_obj_add_str(doc, obj, "content", m.text.c_str());
+                        if (b && own) prov_add_fields(doc, b, part.more);
                     }
                 }
+                if (yyjson_mut_arr_size(content) == 0) continue;
+                if (last && req.enable_prompt_cache && &m == &req.messages.back()) {
+                    yyjson_mut_obj_add_val(doc, last, "cache_control", make_ephemeral_cache_control(doc));
+                }
+                yyjson_mut_val* obj = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, obj, "role", m.role == Role::Assistant ? "assistant" : "user");
+                yyjson_mut_obj_add_val(doc, obj, "content", content);
                 yyjson_mut_arr_append(msgs, obj);
             }
             yyjson_mut_obj_add_val(doc, root, "messages", msgs);
@@ -943,19 +1012,33 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         yyjson_mut_obj_add_str(doc, item, "output", tr.content.c_str());
                         yyjson_mut_arr_append(input, item);
                     }
-                } else {
-                    if (m.role == Role::Assistant && !m.reasoning_items_json.empty() &&
-                        (m.reasoning_model.empty() || m.reasoning_model == req.model)) {
-                        for (const auto& rj : m.reasoning_items_json) {
-                            yyjson_doc* rdoc = yyjson_read(rj.c_str(), rj.size(), 0);
-                            if (rdoc) {
-                                yyjson_mut_val* cp = yyjson_val_mut_copy(doc, yyjson_doc_get_root(rdoc));
-                                yyjson_doc_free(rdoc);
-                                if (cp) yyjson_mut_arr_append(input, cp);
-                            }
+                } else if (m.role == Role::Assistant) {
+                    // OpenAI itself leaves out the reasoning that a model can't use. Other providers may refuse it.
+                    const bool same_provider = m.parts.empty() || m.parts_provider == req.provider_name;
+                    const bool same_model = m.reasoning_model.empty() || m.reasoning_model == req.model;
+                    const bool own = same_provider && (same_model || (!m.parts.empty() && !copilot && facts.family == ModelFamily::OpenAI &&
+                                                                      is_official_address(req.provider, req.base_url)));
+                    for (const auto& part : prov_reply_blocks(m, req.provider)) {
+                        yyjson_mut_val* item = yyjson_mut_obj(doc);
+                        if (part.kind == ReplyPart::Kind::Text) {
+                            if (prov_is_blank(part.words)) continue;
+                            yyjson_mut_obj_add_str(doc, item, "role", "assistant");
+                            yyjson_mut_obj_add_strn(doc, item, "content", part.words.data(), part.words.size());
+                            // Without its phase, a comment between tool calls would look like a final answer.
+                            if (same_provider) prov_add_fields(doc, item, part.more);
+                        } else if (part.kind == ReplyPart::Kind::Call) {
+                            yyjson_mut_obj_add_str(doc, item, "type", "function_call");
+                            yyjson_mut_obj_add_str(doc, item, "call_id", part.call->id.c_str());
+                            yyjson_mut_obj_add_str(doc, item, "name", part.call->name.c_str());
+                            yyjson_mut_obj_add_str(doc, item, "arguments",
+                                                   part.call->args_json.empty() ? "{}" : part.call->args_json.c_str());
+                        } else if (own) {
+                            prov_add_fields(doc, item, part.kind == ReplyPart::Kind::Reasoning ? std::string(part.words) : part.more);
                         }
+                        if (yyjson_mut_obj_size(item) > 0) yyjson_mut_arr_append(input, item);
                     }
-                    if (m.role == Role::User && !m.images.empty()) {
+                } else {
+                    if (!m.images.empty()) {
                         yyjson_mut_val* obj = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, obj, "role", "user");
                         yyjson_mut_val* content = yyjson_mut_arr(doc);
@@ -975,21 +1058,11 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         yyjson_mut_arr_append(content, tp);
                         yyjson_mut_obj_add_val(doc, obj, "content", content);
                         yyjson_mut_arr_append(input, obj);
-                    } else if (!m.text.empty() || m.tool_calls.empty()) {
+                    } else {
                         yyjson_mut_val* obj = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, obj, "role",
-                                               m.role == Role::Assistant ? "assistant" : "user");
+                        yyjson_mut_obj_add_str(doc, obj, "role", "user");
                         yyjson_mut_obj_add_str(doc, obj, "content", m.text.c_str());
                         yyjson_mut_arr_append(input, obj);
-                    }
-                    for (const auto& tc : m.tool_calls) {
-                        yyjson_mut_val* fc = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, fc, "type", "function_call");
-                        yyjson_mut_obj_add_str(doc, fc, "call_id", tc.id.c_str());
-                        yyjson_mut_obj_add_str(doc, fc, "name", tc.name.c_str());
-                        yyjson_mut_obj_add_str(doc, fc, "arguments",
-                                               tc.args_json.empty() ? "{}" : tc.args_json.c_str());
-                        yyjson_mut_arr_append(input, fc);
                     }
                 }
             }
@@ -1113,18 +1186,12 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                             yyjson_mut_arr_append(parts, ip);
                         }
                     }
-                    if (!m.text.empty() || m.tool_calls.empty()) {
+                    if (m.role == Role::User) {
                         yyjson_mut_val* p = yyjson_mut_obj(doc);
-                        const char* txt = (m.role == Role::User && !m.images.empty() && m.text.empty())
-                                              ? "See attached image(s)."
-                                              : m.text.c_str();
-                        yyjson_mut_obj_add_str(doc, p, "text", txt);
-                        if (m.role == Role::Assistant && m.tool_calls.empty() &&
-                            same_model && !m.thinking_signature.empty()) {
-                            yyjson_mut_obj_add_str(doc, p, "thoughtSignature",
-                                                   m.thinking_signature.c_str());
-                        }
+                        const bool only_images = m.text.empty() && !m.images.empty();
+                        yyjson_mut_obj_add_str(doc, p, "text", only_images ? "See attached image(s)." : m.text.c_str());
                         yyjson_mut_arr_append(parts, p);
+                        continue;
                     }
                     bool has_any_valid_sig = false;
                     if (same_model) {
@@ -1135,9 +1202,25 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                             }
                         }
                     }
-                    for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
-                        const auto& tc = m.tool_calls[ti];
+                    for (const auto& part : prov_reply_blocks(m, req.provider)) {
                         yyjson_mut_val* p = yyjson_mut_obj(doc);
+                        if (!part.call) {
+                            // A signature can be on a text, on a summary of thoughts, or on an empty text at the end.
+                            // Summaries without one don't have to go back.
+                            const bool thought = part.kind == ReplyPart::Kind::Thinking;
+                            if (!thought && part.kind != ReplyPart::Kind::Text) continue;
+                            const bool is_signed = same_model && !part.more.empty();
+                            if (!is_signed && (thought || prov_is_blank(part.words))) continue;
+                            if (thought) yyjson_mut_obj_add_bool(doc, p, "thought", true);
+                            yyjson_mut_obj_add_strn(doc, p, "text", part.words.data(), part.words.size());
+                            if (same_model) prov_add_fields(doc, p, part.more);
+                            if (same_model && m.parts.empty() && m.tool_calls.empty() && !m.thinking_signature.empty()) {
+                                yyjson_mut_obj_add_str(doc, p, "thoughtSignature", m.thinking_signature.c_str());
+                            }
+                            yyjson_mut_arr_append(parts, p);
+                            continue;
+                        }
+                        const ToolCall& tc = *part.call;
                         yyjson_mut_val* fc = yyjson_mut_obj(doc);
                         if (emit_call_ids && !tc.id.empty() && !tc.id.starts_with("gcall_")) {
                             yyjson_mut_obj_add_str(doc, fc, "id", tc.id.c_str());
@@ -1149,7 +1232,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         if (same_model && !tc.thought_signature.empty()) {
                             yyjson_mut_obj_add_str(doc, p, "thoughtSignature",
                                                    tc.thought_signature.c_str());
-                        } else if (!has_any_valid_sig && ti == 0 && modern_gemini) {
+                        } else if (!has_any_valid_sig && &tc == &m.tool_calls[0] && modern_gemini) {
                             // Allows seamless mid-session model switching without 400 validation failure.
                             yyjson_mut_obj_add_str(doc, p, "thoughtSignature",
                                                    "skip_thought_signature_validator");
@@ -1275,6 +1358,14 @@ bool ProviderStreamDecoder::emit(const StreamEvent& ev) {
     return cb_(ev);
 }
 
+bool ProviderStreamDecoder::end_part(ReplyPart::Kind kind, std::string more) {
+    StreamEvent e;
+    e.kind = StreamEventKind::PartEnd;
+    e.part = kind;
+    e.text = std::move(more);
+    return emit(e);
+}
+
 bool ProviderStreamDecoder::handle_sse(const SseEvent& ev) {
     if (!ev.data.empty()) saw_event_ = true;
     switch (kind_) {
@@ -1309,6 +1400,21 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
     } else if (type == "content_block_start") {
         yyjson_val* cb = yyjson_obj_get(root, "content_block");
         std::string cb_type = json_str_or(cb, "type");
+        in_part_ = true;
+        part_signature_ = cb_type == "thinking" ? json_str_or(cb, "signature") : "";
+        if (cb_type == "text") {
+            part_kind_ = ReplyPart::Kind::Text;
+            part_more_ = prov_other_fields(cb, {"type", "text"});
+        } else if (cb_type == "thinking") {
+            part_kind_ = ReplyPart::Kind::Thinking;
+            part_more_ = prov_other_fields(cb, {"type", "thinking", "signature"});
+        } else if (cb_type == "tool_use") {
+            part_kind_ = ReplyPart::Kind::Call;
+            part_more_ = prov_other_fields(cb, {"type", "id", "name", "input"});
+        } else {
+            part_kind_ = cb_type == "redacted_thinking" ? ReplyPart::Kind::Hidden : ReplyPart::Kind::Other;
+            part_more_ = prov_other_fields(cb, {});
+        }
         if (cb_type == "tool_use") {
             active_tool_ = true;
             active_tool_id_ = json_str_or(cb, "id");
@@ -1336,6 +1442,7 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
             StreamEvent d;
             d.kind = StreamEventKind::ThinkingSignatureDelta;
             d.text = json_str_or(delta, "signature");
+            part_signature_ += d.text;
             if (!d.text.empty()) cont = emit(d);
         } else if (dtype == "input_json_delta") {
             StreamEvent d;
@@ -1354,6 +1461,20 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
             active_tool_ = false;
             cont = emit(d);
         }
+        // A thinking block counts only with its signature, which comes last.
+        const bool complete = part_kind_ == ReplyPart::Kind::Thinking ? !part_signature_.empty()
+                              : part_kind_ == ReplyPart::Kind::Hidden || part_kind_ == ReplyPart::Kind::Other
+                                  ? !part_more_.empty()
+                                  : true;
+        if (cont && in_part_ && complete) {
+            if (!part_signature_.empty()) {
+                yyjson_doc* more = part_more_.empty() ? nullptr : yyjson_read(part_more_.c_str(), part_more_.size(), 0);
+                part_more_ = prov_other_fields(more ? yyjson_doc_get_root(more) : nullptr, {}, "signature", part_signature_);
+                if (more) yyjson_doc_free(more);
+            }
+            cont = end_part(part_kind_, std::move(part_more_));
+        }
+        in_part_ = false;
     } else if (type == "message_delta") {
         yyjson_val* usage = yyjson_obj_get(root, "usage");
         if (usage) {
@@ -1634,7 +1755,7 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
                 re.kind = StreamEventKind::ReasoningItem;
                 re.text.assign(raw, rlen);
                 std::free(raw);
-                cont = emit(re);
+                cont = emit(re) && end_part(ReplyPart::Kind::Reasoning);
             }
         } else if (itype == "message") {
             size_t pi = 0, pmax = 0;
@@ -1647,8 +1768,9 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
                 d.text = json_str_or(part, "refusal");
                 if (!d.text.empty()) cont = emit(d);
             }
-        } else if (active_tool_ && itype == "function_call") {
-            if (!active_tool_has_args_) {
+            if (cont) cont = end_part(ReplyPart::Kind::Text, prov_other_fields(nullptr, {}, "phase", json_str_or(item, "phase")));
+        } else if (itype == "function_call") {
+            if (active_tool_ && !active_tool_has_args_) {
                 std::string full_args = json_str_or(item, "arguments");
                 if (!full_args.empty()) {
                     StreamEvent ad;
@@ -1660,7 +1782,7 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
                     cont = emit(ad);
                 }
             }
-            if (cont) {
+            if (cont && active_tool_) {
                 StreamEvent d;
                 d.kind = StreamEventKind::ToolCallEnd;
                 d.tool_id = active_tool_id_;
@@ -1669,6 +1791,9 @@ bool ProviderStreamDecoder::handle_openai_responses(const SseEvent& ev) {
                 active_tool_has_args_ = false;
                 cont = emit(d);
             }
+            if (cont) cont = end_part(ReplyPart::Kind::Call);
+        } else if (yyjson_is_obj(item)) {
+            cont = end_part(ReplyPart::Kind::Other, prov_other_fields(item, {}));
         }
     } else if (type == "response.completed" || type == "response.incomplete") {
         yyjson_val* resp = yyjson_obj_get(root, "response");
@@ -1776,8 +1901,14 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                     std::string tsig = json_str_or(p, "thoughtSignature");
                     if (tsig.empty()) tsig = json_str_or(p, "thought_signature");
 
+                    // A signature belongs to its own part, so the text before that part ends here.
+                    if (open_text_ && (is_fc || (!is_thought && !tsig.empty()))) {
+                        open_text_ = false;
+                        cont = end_part(ReplyPart::Kind::Text);
+                    }
                     std::string text = json_str_or(p, "text");
-                    if (!text.empty()) {
+                    if (cont && !text.empty()) {
+                        if (!is_thought) open_text_ = true;
                         StreamEvent d;
                         d.kind = is_thought ? StreamEventKind::ReasoningDelta
                                             : StreamEventKind::TextDelta;
@@ -1788,8 +1919,10 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                     if (cont && !is_fc && !tsig.empty()) {
                         StreamEvent sig;
                         sig.kind = StreamEventKind::ThinkingSignatureDelta;
-                        sig.text = std::move(tsig);
-                        cont = emit(sig);
+                        sig.text = tsig;
+                        if (!is_thought) open_text_ = false;
+                        cont = emit(sig) && end_part(is_thought ? ReplyPart::Kind::Thinking : ReplyPart::Kind::Text,
+                                                     prov_other_fields(nullptr, {}, "thoughtSignature", tsig));
                     }
                     if (cont && is_fc) {
                         std::string fname = json_str_or(fc, "name");
@@ -1822,7 +1955,7 @@ bool ProviderStreamDecoder::handle_gemini(const SseEvent& ev) {
                             en.kind = StreamEventKind::ToolCallEnd;
                             en.tool_id = fid;
                             en.tool_name = fname;
-                            cont = emit(en);
+                            cont = emit(en) && end_part(ReplyPart::Kind::Call);
                         }
                     }
                 }
@@ -2183,6 +2316,7 @@ std::string format_stream_event_jsonl(const StreamEvent& ev) {
         case StreamEventKind::ToolCallStart:          type = "tool_call_start"; break;
         case StreamEventKind::ToolCallArgDelta:       type = "tool_call_arg_delta"; break;
         case StreamEventKind::ToolCallEnd:            type = "tool_call_end"; break;
+        case StreamEventKind::PartEnd:                type = "part_end"; break;
         case StreamEventKind::Usage:                  type = "usage"; break;
         case StreamEventKind::Done:                   type = "done"; break;
         case StreamEventKind::Error:                  type = "error"; break;
