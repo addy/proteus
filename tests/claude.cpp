@@ -79,6 +79,7 @@ struct Request {
     std::vector<std::string> items;  // the conversation: messages, items or parts, as the API has them
     std::string problem;             // why any provider would refuse it
     bool wants_summary = false;
+    bool takes_turns = true;  // on the chat API: user and assistant do, if one leaves out calls and results
 };
 
 Request read_request(ApiKind kind, const std::string& body) {
@@ -132,7 +133,7 @@ Request read_request(ApiKind kind, const std::string& body) {
             break;
         }
         case ApiKind::OpenAIChat: {
-            std::string last_role;
+            std::string last_role, last_speaker = "assistant";
             yyjson_arr_foreach(yyjson_obj_get(root, "messages"), i, n, msg) {
                 const std::string role = text_at(msg, "role");
                 if (role == "system") {
@@ -144,6 +145,10 @@ Request read_request(ApiKind kind, const std::string& body) {
                 last_role = role;
                 yyjson_val* calls = yyjson_obj_get(msg, "tool_calls");
                 yyjson_val* content = yyjson_obj_get(msg, "content");
+                if (role != "tool" && !calls) {
+                    if (role == last_speaker) r.takes_turns = false;
+                    last_speaker = role;
+                }
                 if (role == "tool") on_result(text_at(msg, "tool_call_id"), text_at(msg, "content"));
                 else if (!calls || yyjson_is_str(content)) on_text(role, yyjson_is_arr(content) ? "parts" : text_at(msg, "content"));
                 yyjson_arr_foreach(calls, j, m, part) open_calls.push_back(text_at(part, "id"));
@@ -236,6 +241,8 @@ public:
         return log_;
     }
     bool no_betas = false;  // Claude: refuses every beta header
+    std::string wants_turns;     // chat API: refuses a request that doesn't take turns, in these words
+    std::string turns_status = "400 Bad Request";
     size_t max_body = SIZE_MAX;  // longer requests don't fit into the context window
     int64_t counted = 0;         // the tokens in each prompt, if not guessed from its length
 
@@ -252,9 +259,9 @@ private:
         std::vector<std::string> before;
     };
 
-    static std::string error_http(const std::string& message) {
+    static std::string error_http(const std::string& message, const std::string& status = "400 Bad Request") {
         const std::string body = R"({"type":"error","error":{"type":"invalid_request_error","message":)" + json_quote(message) + "}}";
-        return "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+        return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
                "\r\nConnection: close\r\n\r\n" + body;
     }
 
@@ -265,6 +272,7 @@ private:
         x.body = body;
         x.request = read_request(kind_, body);
         x.refused = x.request.problem;
+        if (x.refused.empty() && !x.request.takes_turns) x.refused = wants_turns;
         if (x.refused.empty() && body.size() > max_body) {
             x.too_long = true;
             x.refused = too_long();
@@ -278,12 +286,13 @@ private:
             http = !instead.empty() && instead[0].kind == Piece::Fail ? error_http(instead[0].a) : reply(instead, x);
         } else if (x.refused.empty() && x.request.wants_summary) http = summary(x);
         else if (x.refused.empty() && next_ == script_.size()) x.refused = "the script is over";
+        else if (x.refused.empty() && script_[next_][0].kind == Piece::Fail) x.refused = script_[next_++][0].a;
         else if (x.refused.empty()) http = reply(script_[next_++], x);
         if (!x.refused.empty()) {
             const bool in_stream = kind_ == ApiKind::OpenAIResponses && x.too_long;
             http = in_stream ? sse_http(event(R"({"type":"response.failed","response":{"status":"failed","error":{"code":)"
                                               R"("context_length_exceeded","message":)" + json_quote(x.refused) + "}}}"))
-                             : error_http(x.refused);
+                             : error_http(x.refused, x.refused == wants_turns ? turns_status : "400 Bad Request");
         }
         log_.push_back(std::move(x));
         return http;
@@ -1957,6 +1966,112 @@ TEST(a_message_during_a_turn_joins_it) {
         const auto log = server.log();
         CHECK_CASE(log.size() == 4 && !has(log[0].body, "Answer in French") && has(log[1].body, "Answer in French"), api + "the request that has it");
         for (const auto& problem : session_problems(kind, log)) CHECK_CASE(false, api + problem);
+    }
+}
+
+// How servers refuse a prompt right behind the results of tools: the chat template of some models, and Mistral.
+constexpr const char* kWantsTurns[] = {
+    "After the optional system message, conversation roles must alternate user/assistant/user/assistant/...",
+    "Unexpected role 'user' after role 'tool'",
+};
+
+// A turn that calls a tool. Then the user has something to say: during the turn, or with the next prompt after Esc.
+proteus::Result<proteus::TurnSummary> speak_after_a_tool(proteus::AgentLoop& agent, bool after_esc) {
+    bool stop = false, waiting = false;
+    proteus::AgentCallbacks cbs;
+    cbs.on_tool_start = [&](const proteus::ToolCall&) { (after_esc ? stop : waiting) = true; };
+    cbs.should_cancel = [&] { return stop; };
+    cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+        if (!std::exchange(waiting, false)) return std::nullopt;
+        return proteus::Prompt{"Answer in French", {}};
+    };
+    auto res = agent.run_turn("Look around", cbs);
+    return after_esc ? agent.run_turn("Answer in French", {}) : std::move(res);
+}
+
+TEST(a_server_that_wants_turns_gets_a_reply_in_between) {
+    // Some servers say it with the status 500. That doesn't pass by itself either.
+    const std::pair<std::string, std::string> refusals[] = {
+        {kWantsTurns[0], "400 Bad Request"}, {kWantsTurns[0], "500 Internal Server Error"}, {kWantsTurns[1], "400 Bad Request"}};
+    for (const auto& [refusal, status] : refusals) {
+        for (const bool after_esc : {false, true}) {
+            const std::string what = status + ", " + refusal + (after_esc ? " After Esc: " : " During a turn: ");
+            StrictServer server(ApiKind::OpenAIChat, {{call("c1", "glob", R"({"pattern":"*"})")}, {say("Fini.")}, {say("Au revoir.")},
+                                                      {call("c2", "glob", R"({"pattern":"*"})")}, {say("Encore.")}});
+            server.wants_turns = refusal;
+            server.turns_status = status;
+            AgentRig rig("proteus_turns", server.url());
+            use_api(rig, ApiKind::OpenAIChat);
+            rig.cfg.retry.first_pause_ms = 1;
+            auto agent = rig.agent();
+            const auto res = speak_after_a_tool(*agent, after_esc);
+            CHECK_CASE(res.ok() && res.value->final_text == "Fini.", what + (res.ok() ? res.value->final_text : res.error->message));
+            const auto log = server.log();
+            CHECK_CASE(log.size() == 3 && log[1].refused == refusal && log[2].refused.empty(), what + std::to_string(log.size()) + " requests");
+            if (log.size() != 3) continue;
+            std::vector<std::string> sent = log[1].request.items;
+            sent.insert(sent.end() - 1, R"({"content":"OK.","role":"assistant"})");
+            CHECK_CASE(log[2].request.items == sent, what + "the same request with a reply in between");
+
+            // It is only in the requests. After a restart it is still there, so that nothing has to be refused again.
+            CHECK_CASE(!has(saved_form(agent->messages()), "OK."), what + saved_form(agent->messages()));
+            agent = rig.agent(agent->session_id());
+            CHECK_CASE(!has(saved_form(agent->messages()), "OK."), what + "saved as " + saved_form(agent->messages()));
+            CHECK_CASE(agent->run_turn("Bye", {}).ok(), what + "the next prompt");
+            const auto later = server.log();
+            CHECK_CASE(later.size() == 4 && later[3].request.items.size() > sent.size() &&
+                           std::equal(sent.begin(), sent.end(), later[3].request.items.begin()), what + "the beginning stays");
+
+            CHECK_CASE(agent->compact().ok() && speak_after_a_tool(*agent, after_esc).ok(), what + "after a compaction");
+            CHECK_CASE(server.log().size() == 7, what + std::to_string(server.log().size()) + " requests in all");
+        }
+    }
+}
+
+TEST(a_reply_in_between_is_tried_once) {
+    StrictServer server(ApiKind::OpenAIChat, {{call("c1", "glob", R"({"pattern":"*"})")}, {fail(kWantsTurns[0])}, {fail("messages[4]: no")}, {fail(kWantsTurns[0])}});
+    AgentRig rig("proteus_turns_once", server.url());
+    use_api(rig, ApiKind::OpenAIChat);
+    auto agent = rig.agent();
+    // The user gets the answer to the conversation that they know.
+    auto res = speak_after_a_tool(*agent, false);
+    CHECK_CASE(!res.ok() && has(res.error->message, kWantsTurns[0]) && server.log().size() == 3, res.ok() ? "" : res.error->message);
+    res = agent->run_turn("Again", {});
+    CHECK_CASE(!res.ok() && has(res.error->message, kWantsTurns[0]) && server.log().size() == 4, std::to_string(server.log().size()) + " requests");
+
+    // Something else went wrong the second time.
+    const auto http = [](const std::string& status, const std::string& words) {
+        return "HTTP/1.1 " + status + "\r\nContent-Length: " + std::to_string(words.size()) + "\r\nConnection: close\r\n\r\n" + words;
+    };
+    ScriptedServer other({chat_tools({{"c1", "glob", R"({"pattern":"*"})"}}), http("400 Bad Request", kWantsTurns[1]), http("401 Unauthorized", "The key has expired")});
+    rig.cfg.base_url = other.url();
+    agent = rig.agent();
+    res = speak_after_a_tool(*agent, false);
+    CHECK_CASE(!res.ok() && has(res.error->message, "The key has expired"), res.ok() ? "" : res.error->message);
+}
+
+// An error about something else leads to no second request. Neither does one that a reply in between can't help with, or one
+// of another API.
+TEST(other_errors_lead_to_no_second_request) {
+    const auto check = [](ApiKind kind, const std::string& error, bool at_once) {
+        std::vector<Reply> script = {{call("c1", "glob", R"({"pattern":"*"})")}, {fail(error)}, {say("Fini.")}};
+        if (at_once) script.erase(script.begin());
+        const std::string what = std::string(proteus::provider_kind_name(kind)) + ", " + error + ": ";
+        StrictServer server(kind, std::move(script));
+        AgentRig rig("proteus_turns_other", server.url());
+        use_api(rig, kind);
+        const auto res = speak_after_a_tool(*rig.agent(), false);
+        CHECK_CASE(!res.ok() && has(res.error->message, error), what + (res.ok() ? "" : res.error->message));
+        CHECK_CASE(server.log().size() == size_t(at_once ? 1 : 2), what + std::to_string(server.log().size()) + " requests");
+    };
+    for (const char* error : {"Invalid value for temperature", "Unexpected role 'assistant' after role 'tool'", "The roles must be user or assistant"}) {
+        check(ApiKind::OpenAIChat, error, false);
+    }
+    for (const char* error : kWantsTurns) {
+        check(ApiKind::OpenAIChat, error, true);
+        for (const ApiKind kind : kApis) {
+            if (kind != ApiKind::OpenAIChat) check(kind, error, false);
+        }
     }
 }
 

@@ -174,6 +174,8 @@ struct CompletionRequest {
     bool drop_unbound_thinking = false;
     // The model has refused such thinking, so it is a current Claude, whatever its name says.
     bool compares_thinking = false;
+    // Chat API: puts a short reply between the results of tools and the user's next message, see is_order_refused().
+    bool reply_after_results = false;
     std::string aws_profile;
     std::string aws_region;
     std::string aws_service;
@@ -242,6 +244,9 @@ constexpr const char* kDeclinedStop = "refusal";
 // Whether an error means that the conversation doesn't fit into the model's context window. The status is 0 if the error
 // came in the middle of a stream.
 bool is_prompt_too_long(int http_status, const std::string& message);
+
+// Whether a server with OpenAI's chat API has refused a message of the user right behind the results of tools.
+bool is_order_refused(const std::string& message);
 
 // One sentence that says what to change, for errors that a setting can fix: a model that is retired,
 // unknown or not allowed for the organization. Empty for all others. `today` is YYYY-MM-DD.

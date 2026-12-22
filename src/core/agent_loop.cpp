@@ -1688,6 +1688,7 @@ CompletionRequest AgentLoop::make_session_request() const {
     creq.no_tools = !cfg_.enable_tools;
     creq.drop_unbound_thinking = !prefix_.lenient_at.empty();
     creq.compares_thinking = prefix_.strict_at == model_here();
+    creq.reply_after_results = prefix_.reply_after_results;
     return creq;
 }
 
@@ -1933,6 +1934,7 @@ void AgentLoop::freeze_prefix() {
     FrozenPrefix fresh;
     fresh.set = true;
     fresh.strict_at = std::move(prefix_.strict_at);
+    fresh.reply_after_results = prefix_.reply_after_results;
     prefix_ = std::move(fresh);
     for (const auto& [name, text] : prompt_sections()) {
         prefix_.system_prompt += (prefix_.system_prompt.empty() ? "" : "\n\n") + text;
@@ -1981,6 +1983,7 @@ bool AgentLoop::restore_prefix(const SessionPrefix& saved) {
         prefix.outdated = j_bool(root, "outdated");
         prefix.lenient_at = j_str(root, "lenient_at");
         prefix.strict_at = j_str(root, "strict_at");
+        prefix.reply_after_results = j_bool(root, "reply_after_results");
         next_note_ = j_str(root, "next_note");
         for (char c : saved.system_prompt) {
             if (c == kStoredTag) prefix.system_prompt += tag;
@@ -2016,6 +2019,7 @@ std::string AgentLoop::session_state_json() const {
     if (prefix_.outdated) yyjson_mut_obj_add_bool(doc, root, "outdated", true);
     if (!prefix_.lenient_at.empty()) yyjson_mut_obj_add_str(doc, root, "lenient_at", prefix_.lenient_at.c_str());
     if (!prefix_.strict_at.empty()) yyjson_mut_obj_add_str(doc, root, "strict_at", prefix_.strict_at.c_str());
+    if (prefix_.reply_after_results) yyjson_mut_obj_add_bool(doc, root, "reply_after_results", true);
     if (!next_note_.empty()) yyjson_mut_obj_add_str(doc, root, "next_note", next_note_.c_str());
 
     // What it says about a tool is only stored if it differs from the list of tools; "" for one that is gone.
@@ -4084,6 +4088,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     bool did_auto_compact = false;
     bool was_too_long = false;
     bool told_to_report = false;
+    std::optional<Error> order_refused;  // what the server said before the reply after the results was there
     const std::string turn_limit = "The turn limit (" + std::to_string(cfg_.max_turns) + ") was reached";
     const auto compact_and_tell = [&](const std::string& why, bool too_long) {
         if (cbs.on_info) cbs.on_info(why + " Compacting it...");
@@ -4454,9 +4459,21 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 kErrRefused);
         }
         if (!st.ok() || !stream_err.empty()) {
+            Error error = st.ok() ? Error{"Provider error: " + stream_err, -1} : *st.error;
+            const auto after_results = [](const Message& before, const Message& m) { return before.role == Role::Tool && m.role == Role::User; };
+            if (cfg_.provider == ProviderKind::OpenAIChat && !prefix_.reply_after_results && is_order_refused(error.message) &&
+                std::adjacent_find(messages_.begin(), messages_.end(), after_results) != messages_.end()) {
+                prefix_.reply_after_results = true;  // stays, so this happens once per session
+                save_session_state();
+                order_refused = std::move(error);
+                --turn;  // the same request again
+                --summary.turns_executed;
+                continue;
+            }
+            // If that is refused as well, the first answer is the one about the conversation that the user knows.
+            if (order_refused && order_refused->code == error.code) error = *order_refused;
             keep_unfinished("This reply was cut off before it was complete.");
-            if (!st.ok()) return Result<TurnSummary>::Err(st.error->message, st.error->code);
-            return Result<TurnSummary>::Err("Provider error: " + stream_err);
+            return Result<TurnSummary>::Err(error.message, error.code);
         }
 
         from_user = false;
@@ -4467,6 +4484,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         session_output_tokens_ += turn_out;
         session_cache_read_tokens_ += turn_cache_read;
         was_too_long = false;
+        order_refused.reset();
         if (turn_in > 0) {
             summary.last_context_tokens = turn_in;
             if (turn_in >= 20000) {
