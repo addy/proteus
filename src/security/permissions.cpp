@@ -907,6 +907,31 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     return PermissionEffect::Ask;
 }
 
+// In the order of evaluate_with_meta().
+bool PermissionEngine::can_allow(const std::string& tool) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto any = [&](const std::vector<PermissionRule>& rules, PermissionEffect effect, const auto& also) {
+        return std::any_of(rules.begin(), rules.end(), [&](const PermissionRule& r) {
+            return r.effect == effect && (r.tool_pattern.empty() || glob_match(r.tool_pattern, tool)) && also(r);
+        });
+    };
+    const auto every_call = [](const PermissionRule& r) { return r.target_pattern.empty() || r.target_pattern == "**"; };
+    const auto some_calls = [](const PermissionRule&) { return true; };
+    const auto not_by_default = [](const PermissionRule& r) { return r.scope != "default"; };
+
+    if (perm_detail::is_disabled_tool_match(locked_disabled_tools_, tool)) return false;
+    if (read_only_ && (tool == "write" || tool == "edit")) return false;
+    if (any(locked_rules_, PermissionEffect::Deny, every_call) || any(rules_, PermissionEffect::Deny, every_call)) return false;
+    if (!non_interactive_ || ask_cb_) return true;
+    if (any(locked_rules_, PermissionEffect::Ask, every_call)) return false;
+    if (mode_ == ApprovalMode::Yolo) return true;
+    if (any(locked_rules_, PermissionEffect::Allow, some_calls) || any(rules_, PermissionEffect::Allow, not_by_default)) return true;
+    if (std::any_of(approvals_.begin(), approvals_.end(), [&](const ApprovalRule& r) { return r.tool == tool; })) return true;
+    if (any(rules_, PermissionEffect::Ask, every_call)) return false;
+    if (any(rules_, PermissionEffect::Allow, some_calls)) return true;
+    return tool == "read" || tool == "glob" || tool == "grep" || (tool == "shell" && mode_ == ApprovalMode::Auto);
+}
+
 // Waits for a lock, but not longer than somebody waits for us.
 static std::unique_lock<std::mutex> perm_lock_unless(std::mutex& mu, const std::function<bool()>& withdrawn) {
     std::unique_lock<std::mutex> lk(mu, std::defer_lock);

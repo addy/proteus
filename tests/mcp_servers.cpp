@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <dirent.h>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -2538,6 +2539,79 @@ TEST(serve_mcp_shows_tools_in_full_when_asked) {
 // What Proteus answers as an MCP server, as JSON.
 std::string ask_proteus(proteus::McpServer& server, const std::string& method, const std::string& params) {
     return server.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":)" + json_quote(method) + ",\"params\":" + params + "}");
+}
+
+TEST(serve_mcp_only_offers_tools_that_can_work) {
+    using proteus::ApprovalMode;
+    using proteus::PermissionEffect;
+    using Rules = std::vector<proteus::PermissionRule>;
+    const std::string looks = "read glob grep ", scripts = "tool_search code_exec ", changes = "write edit web_fetch ";
+    const std::string left_out = "write, edit, web_fetch";
+    struct Case {
+        const char* what;
+        ApprovalMode mode;
+        std::string offered;
+        std::string missing;  // what the notice names
+        Rules rules = {};
+        bool shell = false;
+        std::vector<std::string> only = {};
+        bool locked = false;    // the rules come from a policy
+        bool approved = false;  // the user has allowed edits once, for a while
+    };
+    const std::vector<Case> cases = {
+        {"by default", ApprovalMode::Auto, looks + scripts, left_out},
+        {"when asking is a must", ApprovalMode::Ask, looks + "tool_search ", left_out + ", code_exec"},
+        {"without questions", ApprovalMode::Yolo, looks + scripts + changes, ""},
+        {"a shell that nobody can allow", ApprovalMode::Auto, looks + scripts, left_out + ", shell", {}, true},
+        {"a shell", ApprovalMode::Yolo, looks + scripts + changes + "shell shell_status shell_output shell_kill ", "", {}, true},
+        {"some that the user has chosen", ApprovalMode::Auto, "read ", "edit", {}, false, {"read", "edit"}},
+        {"a rule that allows some calls", ApprovalMode::Auto, looks + scripts + "edit ", "write, web_fetch", {{PermissionEffect::Ask, "edit", "", "config"}, {PermissionEffect::Allow, "edit", "**/notes/**", "config"}}},
+        {"a policy that allows a tool", ApprovalMode::Ask, looks + "tool_search web_fetch ", "write, edit, code_exec", {{PermissionEffect::Allow, "web_*", "", ""}}, false, {}, true},
+        {"an answer from before", ApprovalMode::Auto, looks + scripts + "edit ", "write, web_fetch", {}, false, {}, false, true},
+        {"a rule against some calls", ApprovalMode::Yolo, looks + scripts + changes, "", {{PermissionEffect::Deny, "edit", "**/notes/**", "config"}}},
+        {"a rule against a tool", ApprovalMode::Yolo, looks + scripts + "write edit ", "", {{PermissionEffect::Deny, "web_fetch", "", "config"}}},
+        {"a policy that wants questions", ApprovalMode::Yolo, looks + scripts + "write web_fetch ", "", {{PermissionEffect::Ask, "edit", "", ""}}, false, {}, true},
+    };
+    const auto sorted = [](const std::string& names) {
+        std::istringstream words(names);
+        std::set<std::string> all{std::istream_iterator<std::string>(words), {}};
+        std::string out;
+        for (const auto& name : all) out += name + " ";
+        return out;
+    };
+    for (const Case& c : cases) {
+        AgentRig rig("serve_offers", "http://127.0.0.1:9");
+        rig.perms.set_mode(c.mode);
+        rig.perms.set_ask_callback([](const proteus::PermissionRequest&) { return proteus::ApprovalResult{proteus::UserApproval::AllowSession, ""}; });
+        if (c.approved) EXPECT_TRUE(rig.perms.check({"edit", rig.ws + "/a.txt", "Edit a file", ""}).allowed);
+        rig.perms.set_non_interactive(true);
+        rig.perms.set_ask_callback(nullptr);
+        for (const auto& rule : c.rules) c.locked ? rig.perms.add_locked_rule(rule) : rig.perms.add_rule(rule);
+        proteus::apply_mcp_server_baseline_rules(rig.perms, rig.ws, c.mode);
+        proteus::McpServerOptions options;
+        options.workspace_dir = rig.ws;
+        options.enable_shell = c.shell;
+        options.expose_tools = c.only;
+        proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store);
+        const std::string list = ask_proteus(server, "tools/list", "{}");
+        std::string offered;
+        yyjson_doc* doc = yyjson_read(list.data(), list.size(), 0);
+        yyjson_val* tools = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc), "result"), "tools");
+        size_t i = 0, n = 0;
+        yyjson_val* tool = nullptr;
+        yyjson_arr_foreach(tools, i, n, tool) offered += proteus::json_str(tool, "name") + " ";
+        yyjson_doc_free(doc);
+        CHECK_CASE(sorted(offered) == sorted(c.offered), std::string(c.what) + ": " + offered);
+        const std::string notice = server.start_notice();
+        CHECK_CASE(notice == (c.missing.empty() ? "" : "Not offered: " + c.missing + ". They need approval, and there is nobody to ask. --yolo allows them."), std::string(c.what) + ": " + notice);
+
+        // What isn't offered isn't declared for scripts either, and calls still say why they are refused.
+        if (!has(c.offered, "tool_search") || has(c.offered, "edit")) continue;
+        const std::string found = ask_proteus(server, "tools/call", R"({"name":"tool_search","arguments":{"query":"edit"}})");
+        CHECK_CASE(!has(found, "tools.edit("), std::string(c.what) + ": " + found);
+        const std::string refused = ask_proteus(server, "tools/call", R"({"name":"edit","arguments":{"path":"a.txt","old_string":"a","new_string":"b"}})");
+        CHECK_CASE(has(refused, "Tool requires interactive approval ("), std::string(c.what) + ": " + refused);
+    }
 }
 
 // --- Which protocol both sides speak ---

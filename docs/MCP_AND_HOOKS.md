@@ -137,21 +137,22 @@ Proteus renews a login by itself when it has expired. Many login servers end a l
 
 ## Running Proteus as an MCP Server
 
-Use `proteus serve-mcp` to expose Proteus's native pure-C++ tools (`read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, optional `shell`, and the QuickJS-NG `code_exec` / `tool_search` sandbox) plus overlay resources (`proteus://skill/<name>`, `proteus://instructions`, and redacted `proteus://config`) to any stdio MCP client — with **no LLM API key required**:
+Use `proteus serve-mcp` to offer Proteus's native pure-C++ tools (`read`, `glob`, `grep`, and the QuickJS-NG `code_exec` / `tool_search` sandbox, and with `--yolo` also `write`, `edit`, `web_fetch`, and optionally `shell`) plus overlay resources (`proteus://skill/<name>`, `proteus://instructions`, and redacted `proteus://config`) to any stdio MCP client — with **no LLM API key required**:
 
 ```json
 {
   "mcpServers": {
     "proteus-tools": {
       "command": "proteus",
-      "args": ["serve-mcp", "-C", "/path/to/repo", "--tools", "read,glob,grep,edit,code_exec"]
+      "args": ["serve-mcp", "-C", "/path/to/repo", "--yolo", "--tools", "read,glob,grep,edit,code_exec"]
     }
   }
 }
 ```
 
 - **Protocol:** Newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (CRLF-safe; all diagnostics strictly to `stderr`; 16 MiB line limit). `serve-mcp` speaks the MCP versions 2024-11-05, 2025-03-26, and 2025-06-18. It answers a client that asks for another one with the newest of them.
-- **Safe defaults:** `shell` is off unless `--allow-shell` is passed, `--read-only` blocks mutations both directly and through nested `code_exec` calls, and baseline deny rules protect `.env`, `.ssh`, `.aws`, and private keys even with `--yolo`.
+- **Only tools that can work:** `serve-mcp` can't ask you for approval, so it refuses calls that need one, and doesn't offer tools of which it would refuse every call. That is why the example has `--yolo`: without it, there is no `edit`. The approval is then up to the MCP client.
+- **Safe defaults:** `shell` is off unless `--allow-shell` and `--yolo` are passed, `--read-only` blocks mutations both directly and through nested `code_exec` calls, and baseline deny rules protect `.env`, `.ssh`, `.aws`, and private keys even with `--yolo`.
 - **Governance:** Every tool call (including nested `code_exec` calls) routes through `HookEngine`, `PermissionEngine`, and SQLite `tool_audit` (pass `--db <path>` to persist audit logs and `session.state`).
 - **Config redaction:** `proteus://config` uses a strict allowlist and redacts `api_key` and `headers`.
 

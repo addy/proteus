@@ -1037,15 +1037,16 @@ int cmd_serve_mcp(int argc, char** argv) {
             "No LLM API key or provider config is required.\n\n"
             "Options:\n"
             "  -C, --cwd <dir>            Workspace root (default: current directory)\n"
-            "  --read-only                Expose only read, glob, grep, web_fetch (+ read-only code_exec)\n"
-            "  --allow-shell              Opt in to exposing shell (and shell_status/output/kill)\n"
+            "  --read-only                Offer no tool that changes something, also not to scripts in code_exec\n"
+            "  --allow-shell              Offer shell (and shell_status/output/kill), too. Needs --yolo\n"
             "  --tools <csv>              Explicit tool allowlist (e.g. read,glob,grep,edit,code_exec)\n"
             "  --disable-tool <name>      Exclude a specific tool (repeatable)\n"
             "  --no-code-mode             Omit tool_search and code_exec\n"
             "  --no-resources             Disable resources/list and resources/read\n"
             "  --no-feedback              Disable ReadLedger, SyntaxChecker, and spill logs\n"
             "  --mode <auto|ask|yolo>     Non-interactive permission mode (default: auto)\n"
-            "  --yolo                     Allow writes/shell in workspace (explicit deny rules still block)\n"
+            "  --yolo                     Allow and offer tools that need approval, such as write, edit and web_fetch\n"
+            "                             (deny rules still block)\n"
             "  --sandbox                  Apply OS pledge/unveil sandbox to child shell processes when supported\n"
             "  --db <path>                Optional SQLite path for tool_audit + session_kv\n"
             "  --shell <name|path>        Override shell backend\n"
@@ -1265,6 +1266,9 @@ int cmd_serve_mcp(int argc, char** argv) {
 
     proteus::McpServer server(std::move(opts), &overlay, &http, &perms,
                               store.is_open() ? &store : nullptr, &hooks);
+    if (const std::string notice = server.start_notice(); !notice.empty()) {
+        std::fprintf(stderr, "proteus: %s\n", notice.c_str());
+    }
     auto st = server.serve_stdio(STDIN_FILENO, STDOUT_FILENO);
     if (!st.ok()) {
         std::fprintf(stderr, "serve-mcp error: %s\n", st.error->message.c_str());
