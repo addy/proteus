@@ -612,6 +612,7 @@ TEST(limits_that_a_provider_reports_are_used) {
     pcfg.api_key = "KEY";
 
     // Anthropic's model list has a path, a key header and a version header of its own.
+    const auto sonnet = proteus::model_facts("anthropic", "claude-sonnet-5-6");
     {
         ScriptedServer server({json_http("200 OK", R"({"data":[{"type":"model","id":"claude-next-7","max_input_tokens":2000000,"max_tokens":256000,)"
                                                    R"("capabilities":{"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},)"
@@ -619,11 +620,13 @@ TEST(limits_that_a_provider_reports_are_used) {
                                                    R"("types":{"adaptive":{"supported":true},"disabled":{"supported":true},"enabled":{"supported":false}}}}},)"
                                                    R"({"type":"model","id":"claude-haiku-5-5","max_input_tokens":1000000,"max_tokens":128000,"capabilities":{)"
                                                    R"("effort":{"low":{"supported":true}},"thinking":{"types":{"adaptive":{"supported":true}}}}},)"
+                                                   R"({"type":"model","id":"claude-sonnet-5-6","max_input_tokens":900000,"max_tokens":128000,"capabilities":{)"
+                                                   R"("thinking":{"types":{"adaptive":{"supported":true}}}}},)"
                                                    R"({"type":"model","id":"claude-old-1","max_input_tokens":null,"max_tokens":null}],"has_more":false})")});
         pcfg.base_url = server.url();
         const auto models = proteus::fetch_provider_models(http, nullptr, "anthropic", pcfg);
         const std::string head = proteus::to_lower(server.head(0));
-        CHECK_CASE(models.ok() && models.value->size() == 3, "Anthropic's model list");
+        CHECK_CASE(models.ok() && models.value->size() == 4, "Anthropic's model list");
         CHECK_CASE(head.starts_with("get /v1/models?limit=1000 ") && head.find("x-api-key: key") != std::string::npos &&
                        head.find("anthropic-version: 2023-06-01") != std::string::npos && head.find("authorization") == std::string::npos,
                    "request for Anthropic's model list: " + head);
@@ -636,6 +639,9 @@ TEST(limits_that_a_provider_reports_are_used) {
         const auto haiku = proteus::model_facts("anthropic", "claude-haiku-5-5");
         CHECK_CASE(haiku.accepts(Effort::Off) && haiku.accepts(Effort::Low) && !haiku.accepts(Effort::High),
                    "a list that doesn't say whether thinking can be turned off");
+        const auto silent = proteus::model_facts("anthropic", "claude-sonnet-5-6");
+        CHECK_CASE(silent.max_prompt == 900000 && silent.efforts == sonnet.efforts && silent.accepts(Effort::High),
+                   "a list that doesn't say anything about effort");
     }
     // Google
     {

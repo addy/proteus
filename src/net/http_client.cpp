@@ -1195,7 +1195,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             }
         }
         if (!conn) {
-            // The timeout is for a server that takes long to answer, not for one that can't be reached.
+            // A long timeout is meant for slow answers. A server that can't be reached should fail sooner.
             const int connect_ms = std::min(req.timeout_ms, req.connect_timeout_ms);
             auto sock_res = connect_tcp(u.host, u.port, connect_ms, cancel_ptr, cancelled);
             if (!sock_res.ok()) {
