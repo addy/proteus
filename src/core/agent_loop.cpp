@@ -1172,6 +1172,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     told_mended_ = false;
     told_unsaved_ = false;
     unsaved_notice_.clear();
+    refused_row_.clear();
     prefix_ = {};
     {
         std::lock_guard<std::mutex> ilk(inst_mu_);
@@ -1493,6 +1494,13 @@ void AgentLoop::save_message(Message& msg, int64_t tokens_in, int64_t tokens_out
 
 bool AgentLoop::save_what_is_missing() {
     if (!store_ || !store_->is_open()) return false;
+    if (!refused_row_.empty()) {  // takes out all rows from there on, so nothing may be written before that
+        if (const auto st = store_->refuse_messages_from(refused_row_); !st.ok()) {
+            note_unsaved(st.error->message);
+            return false;
+        }
+        refused_row_.clear();
+    }
     const bool all = std::all_of(messages_.begin(), messages_.end(), [&](Message& m) { return !m.unsaved || write_message(m); });
     if (prefix_.unsaved) save_prefix();  // names the rows of messages, so it comes after them
     return all;
@@ -3874,6 +3882,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         freeze_prefix();
     }
     add_message(user_msg);
+    const std::string begin_row = messages_[0].row_id;
     if (!user_msg.notes.empty()) save_session_state();
 
     if (store_ && store_->is_open() && messages_.size() == 1) {
@@ -4237,13 +4246,15 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                  "follows. Go on with another model, or start a new session.",
                     kErrRefusedLater);
             }
-            const Message prompt = messages_[end - 1];
+            refused_row_ = messages_[end - 1].row_id;
+            next_note_ = messages_[end - 1].notes;  // the model still has to get them
             messages_.resize(end - 1);
-            if (!prompt.row_id.empty()) (void)store_->refuse_messages_from(prompt.row_id);
-            if (!prompt.notes.empty()) {
-                next_note_ = prompt.notes;  // the model still has to get them
-                save_session_state();
+            if (!messages_.empty() && messages_[0].row_id != begin_row) {  // a summary from this turn stays
+                messages_[0].row_id.clear();
+                messages_[0].unsaved = true;
             }
+            prefix_.unsaved = true;
+            (void)save_what_is_missing();
             return Result<TurnSummary>::Err(
                 stream_err + " The prompt was taken out of the conversation. Rephrase it, or try another model.",
                 kErrRefused);
