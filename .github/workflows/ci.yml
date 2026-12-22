@@ -95,7 +95,7 @@ jobs:
           path: build
           merge-multiple: true
       - run: python tests/smoke.py build/proteus.com
-      - run: python tests/run_tests.py build/proteus-tests.com
+      - run: ./build/proteus-tests.com
         if: ${{ !cancelled() }}
       - run: python tests/test_tooling.py
         if: ${{ !cancelled() }}
