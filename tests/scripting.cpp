@@ -2,6 +2,7 @@
 #include "mock_model.hpp"
 #include "support.hpp"
 
+#include "core/cli_args.hpp"
 #include "core/piped_input.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <fcntl.h>
 #include <functional>
 #include <string>
@@ -493,6 +495,145 @@ TEST(print_names_each_refused_tool_and_the_reason) {
     CHECK_CASE(count_of(ran.err, refusal("verify_pipeline", rule)) == 1, ran.err);
 }
 
+// --- The prompt ---
+
+Lines run_watch(const Home& home, const Args& args, const std::function<void(proteus::StartedProgram&)>& meanwhile = {}) {
+    Home first = home;
+    first.model.insert(first.model.begin(), "watch");  // has to be the first argument
+    return Lines(run(first, as_jsonl(args), -1, meanwhile));
+}
+
+// Each option whose value is a prompt, and how to write it
+struct PromptOption {
+    Args args;
+    std::string name, command;
+};
+const std::vector<PromptOption> kPromptOptions = {
+    {{"--print"}, "--print", "proteus --print"},
+    {{"-p"}, "--print", "proteus --print"},
+    {{"-i"}, "--initial-prompt", "proteus --initial-prompt"},
+    {{"--every", "5s", "--prompt"}, "--prompt", "proteus watch --prompt"},
+};
+
+// The options of `watch` come after that word.
+Ran run_prompt(const Home& home, const PromptOption& option, const Args& more, const Args& before = {}) {
+    Home first = home;
+    if (option.name == "--prompt") first.model.insert(first.model.begin(), "watch");
+    Args args = before;
+    args.insert(args.end(), option.args.begin(), option.args.end());
+    args.insert(args.end(), more.begin(), more.end());
+    return run(first, args);
+}
+
+TEST(an_option_is_no_prompt) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::vector<std::pair<Args, std::string>> cases = {
+        {{"--model", "x", "hi"}, "--model"},
+        {{"--yolo", "hi"}, "--yolo"},
+        {{"-o", "x", "hi"}, "-o"},
+        {{"--every", "5s", "hi"}, "--every"},  // belongs to `watch`
+        {{"--api-key=secret", "hi"}, "--api-key"},
+        {{"--help"}, "--help"},
+    };
+    for (const PromptOption& prompt : kPromptOptions) {
+        for (const auto& [more, option] : cases) {
+            const std::string says = "The prompt has to come right after " + prompt.name + ", but " + option + " is an option.";
+            const std::string order = "\n  " + prompt.command + " \"<prompt>\" " + option + " ...\n";
+            const Ran ran = run_prompt(home, prompt, more);
+            CHECK_CASE(ran.code == 2 && ran.out.empty() && ran.err.starts_with("Error: " + says) && has(ran.err, order) &&
+                           has(ran.err, prompt.name + "=<prompt>") && !has(ran.err, "secret"),
+                       prompt.args.back() + " " + option + ": " + std::to_string(ran.code) + " " + ran.out + ran.err);
+        }
+    }
+    const Lines lines(run(home, as_jsonl({"--print", "--model", "x", "hi"})));
+    CHECK_CASE(lines.ran.code == 2 && field(lines.last(), "type") == "result" && has(field(lines.last(), "error"), "--model is an option"), lines.ran.out);
+    EXPECT_EQ(server.count(), 0u);
+}
+
+TEST(a_prompt_without_quotes_is_an_error) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::string longer = "Grüße " + std::string(100, 'x');
+    struct Case {
+        Args before, more;
+        std::string prompt, word;
+    };
+    const std::vector<Case> cases = {
+        {{}, {"fix", "the", "bug"}, "fix", "the"},
+        {{}, {"fix", "--model", "x", "the bug"}, "fix", "the bug"},
+        {{"fix"}, {"the bug"}, "the bug", "fix"},
+        {{}, {"--modle", "x", "hi"}, "--modle", "x"},  // a typo
+        {{}, {"'fix", "the", "bug'"}, "'fix", "the"},  // in cmd, these are no quotes
+        {{}, {"--", "the bug"}, "--", "the bug"},
+        {{}, {"one\ntwo", longer}, "one…", "Grüße " + std::string(32, 'x') + "…"},
+    };
+    for (const PromptOption& prompt : kPromptOptions) {
+        for (const Case& c : cases) {
+            const std::string says = "Proteus reads \"" + c.prompt + "\" as the prompt and doesn't know what \"" + c.word + "\" is. " +
+                                     "Put the whole prompt in double quotes:\n  " + prompt.command + " \"<prompt>\"\n";
+            const Ran ran = run_prompt(home, prompt, c.more, c.before);
+            CHECK_CASE(ran.code == 2 && ran.err.starts_with("Error: " + says), prompt.args.back() + " " + c.prompt + ": " + std::to_string(ran.code) + " " + ran.err);
+        }
+    }
+    const Ran ran = run(home, {"--print=fix", "the", "bug"});
+    CHECK_CASE(ran.code == 2 && has(ran.err, "reads \"fix\" as the prompt"), ran.err);
+    EXPECT_EQ(server.count(), 0u);
+}
+
+TEST(print_takes_any_other_text_as_the_prompt) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::vector<std::pair<Args, std::string>> cases = {
+        {{"--print", "- fix the bug"}, "- fix the bug"},
+        {{"--print", "-1"}, "-1"},
+        {{"--print", "--model has no effect"}, "--model has no effect"},
+        {{"--print", "--model=x has no effect"}, "--model=x has no effect"},
+        {{"--print=--model"}, "--model"},
+        {{"--print=- fix the bug"}, "- fix the bug"},
+        {{"--print=Grüße = \"5 €\""}, "Grüße = \"5 €\""},
+        {{"--print=-"}, "from the pipe"},
+    };
+    for (const auto& [args, prompt] : cases) {
+        const size_t before = server.count();
+        const Ran ran = run_with_text(home, args, prompt == "from the pipe" ? prompt : "");
+        CHECK_CASE(ran.code == 0 && ran.out == "Fine.\n", args.back() + ": " + std::to_string(ran.code) + " " + ran.err);
+        CHECK_CASE(server.count() == before + 1 && prompt_in(server.body(before)) == prompt, args.back() + ": " + prompt_in(server.body(before)));
+    }
+    const Ran empty = run(home, {"--print="});
+    CHECK_CASE(empty.code == 2 && has(empty.err, "prompt is empty"), empty.err);
+    const Lines lines(run(home, as_jsonl({"--print=hi"})));
+    CHECK_CASE(field(lines.last(), "text") == "Fine.", lines.ran.out);
+
+    // The same for `watch`. For --initial-prompt, that takes a terminal, but the option is known without one.
+    const size_t before = server.count();
+    const Lines watch = run_watch(home, {"--yolo", "--every", "250ms", "--max-turns-auto", "1", "--prompt=--model"});
+    CHECK_CASE(watch.ran.code == 0 && has(prompt_in(server.body(before)), "--model"), prompt_in(server.body(before)) + watch.ran.err);
+    const Ran tui = run(home, {"--initial-prompt=--model"});
+    CHECK_CASE(tui.code != 2 && !has(tui.err, "--initial-prompt"), std::to_string(tui.code) + " " + tui.err);
+}
+
+TEST(every_option_in_the_help_is_known) {
+    const Home home("http://127.0.0.1:9");
+    Home watch = home;
+    watch.model = {"watch"};
+    const std::string help = run(home, {"--help"}).out;
+    std::string text = help.substr(std::min(help.find("Agent options:"), help.size())) + run(watch, {"--help"}).out;
+    const std::string line = "\n  proteus.com ";  // of the list of commands
+    for (size_t at = 0; (at = help.find(line + "--", at)) != std::string::npos; ++at) {
+        const size_t option = at + line.size();
+        text += " " + help.substr(option, help.find_first_of(" =\n", option) - option);
+    }
+    int found = 0;
+    for (size_t at = 0, end = 0; at < text.size(); at = std::max(end, at + 1)) {
+        for (end = at; end < text.size() && (text[end] == '-' || std::isalnum(static_cast<unsigned char>(text[end]))); ++end) {}
+        if (text[at] != '-' || end - at < 2) continue;
+        ++found;
+        CHECK_CASE(proteus::is_own_option(text.substr(at, end - at)), "not in src/core/cli_args.cpp: " + text.substr(at, end - at));
+    }
+    CHECK_CASE(found > 80, std::to_string(found) + " options");
+}
+
 // --- Replay ---
 
 TEST(replay_finds_no_change_where_a_rule_still_asks) {
@@ -581,12 +722,6 @@ TEST(jsonl_has_a_last_line_after_a_signal) {
                    field(last, "exit_code") == "143" && has(field(last, "error"), "SIGTERM") &&
                    field(last, "session_id") == field(lines.first(), "session_id"),
                std::to_string(lines.ran.code) + " " + lines.ran.out);
-}
-
-Lines run_watch(const Home& home, const Args& args, const std::function<void(proteus::StartedProgram&)>& meanwhile = {}) {
-    Home first = home;
-    first.model.insert(first.model.begin(), "watch");  // has to be the first argument
-    return Lines(run(first, as_jsonl(args), -1, meanwhile));
 }
 
 TEST(watch_as_jsonl_has_a_result_for_each_turn) {

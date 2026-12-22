@@ -65,6 +65,7 @@ proteus/
 │   │   ├── agent_loop.cpp/hpp  # AgentLoop, parallel reads, update_steps, compaction, finish gate
 │   │   ├── sessions.cpp/hpp    # Opens a saved session, and decides which provider, model and effort a session gets
 │   │   ├── saved_sessions.cpp/hpp # Age, folder and title of saved sessions for lists, `proteus sessions`
+│   │   ├── cli_args.cpp/hpp    # The options of Proteus, so that none of them is taken for a prompt
 │   │   ├── piped_input.cpp/hpp # What is piped into --print: waits for it, reads it, adds it to the prompt
 │   │   ├── print_output.cpp/hpp # What --print, watch and --chat write: text, or the lines of --output-format jsonl
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
