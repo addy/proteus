@@ -1166,6 +1166,30 @@ static std::string prefix_tools_to_json(const std::vector<ToolSpec>& tools) {
 Status AgentLoop::init_session(const std::string& resume_session_id,
                                const std::string& parent_session_id,
                                bool create_if_missing) {
+    // What can fail comes first, so that the current session isn't lost if it does.
+    const bool stored = store_ && store_->is_open();
+    std::string id = resume_session_id;
+    bool found = false;
+    std::vector<MessageRecord> rows;
+    if (stored && !id.empty()) {
+        const auto saved = store_->get_session(id);
+        if (!saved.ok() && !create_if_missing) return Status::Err(saved.error->message);
+        if (saved.ok()) {
+            auto loaded = store_->load_messages(id);
+            if (!loaded.ok()) return Status::Err(loaded.error->message);
+            rows = std::move(*loaded.value);
+            found = true;
+        }
+    }
+    if (stored && !found) {
+        const auto created = store_->create_session(cfg_.workspace_dir, cfg_.provider_label(), cfg_.model, "",
+                                                    parent_session_id, id, cfg_.reasoning_effort);
+        if (!created.ok()) return Status::Err(created.error->message);
+        id = created.value->id;
+    }
+    if (session_started_) close_session();
+    session_id_ = id.empty() ? generate_id("ses") : id;
+
     messages_.clear();
     last_msg_id_.clear();
     session_extra_context_.clear();
@@ -1206,46 +1230,22 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     delete_spill_dir();
     session_tag_ = generate_session_tag();
 
-    if (!store_ || !store_->is_open()) {
-        session_id_ = resume_session_id.empty() ? generate_id("ses") : resume_session_id;
-    } else if (!resume_session_id.empty()) {
-        auto s = store_->get_session(resume_session_id);
-        if (!s.ok()) {
-            if (!create_if_missing) return Status::Err(s.error->message);
-            auto created = store_->create_session(cfg_.workspace_dir,
-                                                  cfg_.provider_label(),
-                                                  cfg_.model, "", parent_session_id,
-                                                  resume_session_id);
-            if (!created.ok()) return Status::Err(created.error->message);
-            session_id_ = created.value->id;
-        } else {
-            session_id_ = s.value->id;
-
-            auto rows = store_->load_messages(session_id_);
-            if (!rows.ok()) return Status::Err(rows.error->message);
-            messages_ = compaction_apply(compaction_read_rows(*rows.value));
-            if (!rows.value->empty()) last_msg_id_ = rows.value->back().id;
-            repair_history(messages_);
-            if (auto saved = store_->load_session_prefix(session_id_); saved.ok() && *saved.value) {
-                restore_prefix(**saved.value);
-            }
-            if (auto kv = store_->kv_get(session_id_, "_proteus_steps");
-                kv.ok() && kv.value->has_value()) {
-                auto loaded = deserialize_steps_json(**kv.value);
-                if (steps_all_completed(loaded)) {
-                    (void)store_->kv_del(session_id_, "_proteus_steps");
-                } else {
-                    std::lock_guard<std::mutex> slk(steps_mu_);
-                    steps_ = std::move(loaded);
-                }
+    if (found) {
+        messages_ = compaction_apply(compaction_read_rows(rows));
+        if (!rows.empty()) last_msg_id_ = rows.back().id;
+        repair_history(messages_);
+        if (auto saved = store_->load_session_prefix(session_id_); saved.ok() && *saved.value) {
+            restore_prefix(**saved.value);
+        }
+        if (auto kv = store_->kv_get(session_id_, "_proteus_steps"); kv.ok() && kv.value->has_value()) {
+            auto loaded = deserialize_steps_json(**kv.value);
+            if (steps_all_completed(loaded)) {
+                (void)store_->kv_del(session_id_, "_proteus_steps");
+            } else {
+                std::lock_guard<std::mutex> slk(steps_mu_);
+                steps_ = std::move(loaded);
             }
         }
-    } else {
-        auto created = store_->create_session(cfg_.workspace_dir,
-                                              cfg_.provider_label(),
-                                              cfg_.model, "", parent_session_id);
-        if (!created.ok()) return Status::Err(created.error->message);
-        session_id_ = created.value->id;
     }
 
     spill_dir_ = new_output_folder(session_id_);
@@ -1477,6 +1477,17 @@ void AgentLoop::set_reasoning_effort(std::string effort) {
 void AgentLoop::set_provider(const std::string& name, const ProviderConfig& settings) {
     use_provider(cfg_, name, settings);
     limits_asked_for_.clear();
+}
+
+void AgentLoop::save_settings() {
+    if (!store_ || !store_->is_open() || session_id_.empty()) return;
+    SessionRecord now;
+    now.id = session_id_;
+    now.workspace_path = cfg_.workspace_dir;
+    now.provider = cfg_.provider_label();
+    now.model = cfg_.model;
+    now.effort = cfg_.reasoning_effort;
+    (void)store_->save_session_settings(now);
 }
 
 // Adds a message to the end of the conversation and saves it.
@@ -3944,6 +3955,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     }
     add_message(user_msg);
     if (!user_msg.notes.empty()) save_session_state();
+    save_settings();
 
     if (store_ && store_->is_open() && messages_.size() == 1) {
         std::string title_src = effective_prompt;

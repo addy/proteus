@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/agent_loop.hpp"
+#include "core/sessions.hpp"
 #include "hooks/hooks.hpp"
 #include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
@@ -111,6 +112,9 @@ public:
         for (auto& img : imgs) attach_image(std::move(img));
     }
 
+    // Opens the list of sessions, for --resume without an ID. The one that is picked there gets the flags.
+    void choose_session(ModelFlags flags);
+
     // Headless-testable rendering & event dispatch API.
     void render_frame(CellBuffer& buf, int cols, int rows);
     bool handle_event(const InputEvent& ev);
@@ -133,6 +137,7 @@ public:
 
     void open_slash_palette();
     void open_session_switcher();
+    void resume_session(const std::string& id);
     void open_permission_preview(const PermissionRequest& req);
     void open_elicitation_preview(const McpElicitationRequest& req);
     void open_model_picker();
@@ -434,6 +439,7 @@ private:
     int palette_selected_ = 0;
     std::vector<SessionRecord> session_list_;
     int session_selected_ = 0;
+    ModelFlags session_flags_;  // from the command line, for the list that --resume opens
 
     // Message queueing while streaming
     struct QueuedPrompt {

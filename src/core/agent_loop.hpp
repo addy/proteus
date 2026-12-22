@@ -190,6 +190,8 @@ public:
 
     // Starts a fresh SQLite session (with optional parent_session_id) or resumes an existing one.
     // When create_if_missing is true and resume_session_id is provided, creates a session with that exact ID if absent.
+    // The session before that is closed. If it fails, that one goes on. A resumed session doesn't get its own
+    // model here, see open_session().
     Status init_session(const std::string& resume_session_id = "",
                         const std::string& parent_session_id = "",
                         bool create_if_missing = false);
@@ -226,6 +228,8 @@ public:
     void set_model(std::string model);
     void set_reasoning_effort(std::string effort);
     void set_provider(const std::string& name, const ProviderConfig& settings);
+    // Saves provider, model and effort for when the session is resumed. Every prompt does that too.
+    void save_settings();
 
     // Builds MCP handlers wired to this AgentLoop's LLM provider, PermissionEngine, and HookEngine.
     McpClient::SamplingHandler make_mcp_sampling_handler();

@@ -114,7 +114,7 @@ Every Familiar MUST respect these Proteus invariants:
    - Beware anonymous-namespace symbol collisions across `.cpp` files in the release Unity TU (`REL_UNITY_CPP` concatenates `UNITY_SRCS`). Give file-local helpers unique names or keep them in module-specific sub-namespaces.
    - Check `make release` size delta — current fat APE baseline is ~4.5 MB. Avoid pulling in heavy dependencies or flipping broad `SQLITE_OMIT_*` flags unless explicitly approved in the design doc.
 3. **Existing Third-Party Compile Flags (critical!):**
-   - **SQLite (`SQLITE_DEF` in `Makefile`):** Built with `SQLITE_OMIT_VIRTUALTABLE=1`, `SQLITE_OMIT_VIEW=1`, `SQLITE_OMIT_AUTHORIZATION=1`, `SQLITE_OMIT_JSON=1`, `SQLITE_OMIT_ATTACH=1`, `SQLITE_OMIT_VACUUM=1`, `SQLITE_OMIT_ALTERTABLE=1` (and matching stubs in `src/store/sqlite_stubs.c`). **Do not assume SQLite views, virtual tables, or `sqlite3_set_authorizer` exist.** See D08 for the exact design choice.
+   - **SQLite (`SQLITE_DEF` in `Makefile`):** Built with `SQLITE_OMIT_VIEW=1`, `SQLITE_OMIT_AUTHORIZATION=1`, `SQLITE_OMIT_JSON=1`, `SQLITE_OMIT_ATTACH=1`, `SQLITE_OMIT_VACUUM=1` (and matching stubs in `src/store/sqlite_stubs.c`). **Do not assume SQLite views or `sqlite3_set_authorizer` exist.** Virtual tables are there only because `ALTER TABLE` needs them. See D08 for the exact design choice.
    - **miniz (`MINIZ_DEF` in `Makefile`):** Built with `MINIZ_NO_ARCHIVE_WRITING_APIS`, `MINIZ_NO_ZLIB_APIS`, `MINIZ_NO_ZLIB_COMPATIBLE_NAMES`, `MINIZ_NO_TIME`. Use `tdefl_compress_mem_to_heap` (as in `src/pack/pack.cpp:120`) and `tinfl_decompress_mem_to_heap` (as in `src/net/http_client.cpp:877`).
    - **JSON:** Use `yyjson` and `src/core/json_compact.hpp` helpers.
 4. **Security & Anti-Spoofing:**

@@ -729,10 +729,10 @@ int TuiApp::run() {
                 }
             }
         }
-        if (has_enabled_mcp) {
+        if (has_enabled_mcp || modal_kind_ == ModalKind::SessionSwitcher) {
             initial_prompt_waiting_mcp_ = true;
             initial_prompt_wait_start_ms_ = unix_now_ms();
-            transient_status_ = "Connecting MCP…";
+            if (has_enabled_mcp) transient_status_ = "Connecting MCP…";
         } else {
             std::string p = std::move(initial_prompt_);
             initial_prompt_.clear();
@@ -764,7 +764,7 @@ int TuiApp::run() {
             dirty_frame_ = true;
         }
 
-        if (!initial_prompt_.empty() && initial_prompt_waiting_mcp_ && !busy_.load()) {
+        if (!initial_prompt_.empty() && initial_prompt_waiting_mcp_ && !busy_.load() && modal_kind_ != ModalKind::SessionSwitcher) {
             bool any_connecting = false;
             bool stdio_connecting = false;
             if (ctx_.mcp) {
@@ -1816,8 +1816,32 @@ void TuiApp::open_session_switcher() {
         }
     }
     session_selected_ = 0;
+    session_flags_ = {};
     modal_kind_ = ModalKind::SessionSwitcher;
     ac_open_ = false;
+}
+
+void TuiApp::choose_session(ModelFlags flags) {
+    open_session_switcher();
+    session_flags_ = std::move(flags);
+}
+
+void TuiApp::resume_session(const std::string& id) {
+    if (!ctx_.agent || !ctx_.store || id == ctx_.agent->session_id()) return;
+    const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
+    const auto opened = open_session(*ctx_.agent, *ctx_.store, loaded.ok() ? *loaded.value : AppConfig{}, {.id = id}, session_flags_);
+    if (!opened.ok()) {
+        add_notice("Can't open the session: " + opened.error->message, true);
+        return;
+    }
+    total_tokens_in_ = 0;
+    total_tokens_out_ = 0;
+    total_tokens_cache_read_ = 0;
+    sync_from_session();
+    const AgentConfig& now = ctx_.agent->config();
+    add_notice("Resumed session " + id + " with " + now.provider_label() + "/" + now.model +
+               (now.reasoning_effort.empty() ? "" : " (effort: " + now.reasoning_effort + ")"));
+    if (!opened.value->empty()) add_notice(*opened.value, true);
 }
 
 void TuiApp::open_permission_preview(const PermissionRequest& req) {
@@ -2335,6 +2359,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         }
         if (ctx_.agent) {
             ctx_.agent->set_model(arg);
+            ctx_.agent->save_settings();
             add_notice("Switched model to " + ctx_.agent->config().provider_label() + "/" +
                        ctx_.agent->config().model);
         }
@@ -2358,6 +2383,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                 return;
             }
             ctx_.agent->set_provider(*found.value, provider_settings(cfg, *found.value));
+            ctx_.agent->save_settings();
             add_notice("Switched provider to " + ctx_.agent->config().provider_label() + "/" +
                        ctx_.agent->config().model);
         }
@@ -2375,6 +2401,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         }
         if (ctx_.agent) {
             ctx_.agent->set_reasoning_effort(lo);
+            ctx_.agent->save_settings();
             std::string eff = ctx_.agent->config().reasoning_effort;
             std::string note = "Reasoning effort set to " + (eff.empty() ? std::string("default") : eff);
             const auto sent = effort_to_send(ctx_.agent->model(), eff);
@@ -2791,7 +2818,6 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (ctx_.agent) {
-            ctx_.agent->close_session();
             auto st = ctx_.agent->init_session();
             if (!st.ok()) {
                 add_notice("Failed to create new session: " + st.error->message, true);
@@ -3423,15 +3449,7 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
                     add_notice("Cannot switch sessions while a turn is running.", true);
                     return true;
                 }
-                const auto& rec = session_list_[static_cast<size_t>(session_selected_ - 1)];
-                ctx_.agent->close_session();
-                auto st = ctx_.agent->init_session(rec.id);
-                if (!st.ok()) {
-                    add_notice("Failed to resume session: " + st.error->message, true);
-                } else {
-                    sync_from_session();
-                    add_notice("Resumed session " + rec.id);
-                }
+                resume_session(session_list_[static_cast<size_t>(session_selected_ - 1)].id);
             }
             return true;
         }

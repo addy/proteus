@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -16,12 +17,13 @@ namespace proteus {
 struct SessionRecord {
     std::string id;
     std::string parent_session_id;
-    std::string workspace_path;
+    std::string workspace_path;  // where it was used last
     std::string title;
-    std::string provider;
+    std::string provider;  // these three as they were used last
     std::string model;
+    std::optional<std::string> effort;  // "": the model's own default. Unknown for sessions from Proteus 0.7.1
     int64_t created_at = 0;
-    int64_t updated_at = 0;
+    int64_t updated_at = 0;  // the last message
 };
 
 struct MessageRecord {
@@ -86,7 +88,7 @@ public:
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
 
-    // Opens (or creates) SQLite database at db_path, running schema migrations.
+    // Opens the database, creates it if there is none, and brings it up to date.
     Status open(const std::string& path);  // or ":memory:"
     void close();
     bool is_open() const { return db_ != nullptr; }
@@ -98,10 +100,15 @@ public:
                                          const std::string& model,
                                          const std::string& title = "",
                                          const std::string& parent_session_id = "",
-                                         const std::string& explicit_id = "");
+                                         const std::string& explicit_id = "",
+                                         const std::optional<std::string>& effort = std::nullopt);
     Result<SessionRecord> get_session(const std::string& session_id);
     Result<std::vector<SessionRecord>> list_sessions(int limit = 25);
+    // The conversations of the user, the last used first: sessions that have messages and weren't started by another one.
+    Result<std::vector<SessionRecord>> sessions_to_resume();
     Status update_session_title(const std::string& session_id, const std::string& title);
+    // Saves the folder, provider, model and effort of a session.
+    Status save_session_settings(const SessionRecord& session);
 
     // Messages
     Result<MessageRecord> append_message(const std::string& session_id,
@@ -158,6 +165,10 @@ public:
 
 private:
     Status exec_sql_locked(const char* sql);
+    // Does all of the work or, if a part of it fails, nothing.
+    Status in_transaction_locked(const std::function<Status()>& work);
+    Status upgrade_schema_locked();
+    Result<std::vector<SessionRecord>> find_sessions(const std::string& condition_and_order, int limit);
 
     sqlite3* db_ = nullptr;
     std::string db_path_;

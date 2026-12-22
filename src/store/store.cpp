@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <iterator>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -276,6 +277,42 @@ CREATE TABLE IF NOT EXISTS told_once (
 );
 )SQL";
 
+// What later versions have added to these tables. "PRAGMA user_version" is the version of a database: 0 if
+// Proteus 0.7.1 or an earlier one has made it. 0.7.1 can still use a newer database, because it names all
+// columns that it reads and writes. That is why a new column needs a default, and why no column or table may
+// get another name or go away.
+struct AddedColumn {
+    int version;
+    const char *table, *name, *type;
+};
+constexpr AddedColumn kAddedColumns[] = {
+    {1, "sessions", "effort", "TEXT"},
+};
+constexpr int64_t kSchemaVersion = std::end(kAddedColumns)[-1].version;
+
+int64_t store_number(sqlite3* db, const char* sql) {
+    StmtGuard sg;
+    if (sqlite3_prepare_v2(db, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) return 0;
+    return sqlite3_step(sg.stmt) == SQLITE_ROW ? sqlite3_column_int64(sg.stmt, 0) : 0;
+}
+
+constexpr const char* kSessionColumns =
+    "id, parent_session_id, workspace_path, title, provider, model, effort, created_at, updated_at";
+
+SessionRecord read_session_row(sqlite3_stmt* stmt) {
+    SessionRecord rec;
+    rec.id = col_text(stmt, 0);
+    rec.parent_session_id = col_text(stmt, 1);
+    rec.workspace_path = col_text(stmt, 2);
+    rec.title = col_text(stmt, 3);
+    rec.provider = col_text(stmt, 4);
+    rec.model = col_text(stmt, 5);
+    if (sqlite3_column_type(stmt, 6) != SQLITE_NULL) rec.effort = col_text(stmt, 6);
+    rec.created_at = sqlite3_column_int64(stmt, 7);
+    rec.updated_at = sqlite3_column_int64(stmt, 8);
+    return rec;
+}
+
 }  // namespace
 
 Store::~Store() { close(); }
@@ -331,6 +368,7 @@ Status Store::open(const std::string& path) {
     if (st.ok()) {
         st = exec_sql_locked(kSchemaSql);
     }
+    if (st.ok()) st = upgrade_schema_locked();
     if (!st.ok()) {
         sqlite3_close(db_);
         db_ = nullptr;
@@ -361,12 +399,41 @@ Status Store::exec_sql_locked(const char* sql) {
     return Status::Ok();
 }
 
+Status Store::in_transaction_locked(const std::function<Status()>& work) {
+    Status st = exec_sql_locked("BEGIN IMMEDIATE");
+    if (!st.ok()) return st;
+    st = work();
+    if (st.ok()) st = exec_sql_locked("COMMIT");
+    if (!st.ok()) (void)exec_sql_locked("ROLLBACK");  // after some errors, SQLite has already done it
+    return st;
+}
+
+Status Store::upgrade_schema_locked() {
+    if (store_number(db_, "PRAGMA user_version") >= kSchemaVersion) return Status::Ok();
+    return in_transaction_locked([&]() {
+        const int64_t version = store_number(db_, "PRAGMA user_version");  // another Proteus may have been faster
+        for (const auto& column : kAddedColumns) {
+            const std::string table = column.table, name = column.name;
+            StmtGuard there;  // a copy of a database may have lost its version
+            if (column.version <= version ||
+                sqlite3_prepare_v2(db_, ("SELECT " + name + " FROM " + table).c_str(), -1, &there.stmt, nullptr) == SQLITE_OK) {
+                continue;
+            }
+            const Status st = exec_sql_locked(("ALTER TABLE " + table + " ADD COLUMN " + name + " " + column.type).c_str());
+            if (!st.ok()) return st;
+        }
+        return version >= kSchemaVersion ? Status::Ok()
+                                         : exec_sql_locked(("PRAGMA user_version = " + std::to_string(kSchemaVersion)).c_str());
+    });
+}
+
 Result<SessionRecord> Store::create_session(const std::string& workspace_path,
                                             const std::string& provider,
                                             const std::string& model,
                                             const std::string& title,
                                             const std::string& parent_session_id,
-                                            const std::string& explicit_id) {
+                                            const std::string& explicit_id,
+                                            const std::optional<std::string>& effort) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Result<SessionRecord>::Err("Store not open");
 
@@ -377,13 +444,14 @@ Result<SessionRecord> Store::create_session(const std::string& workspace_path,
     rec.title = title;
     rec.provider = provider;
     rec.model = model;
+    rec.effort = effort;
     rec.created_at = unix_now_sec();
     rec.updated_at = rec.created_at;
 
     StmtGuard sg;
     const char* sql =
         "INSERT INTO sessions(id, parent_session_id, workspace_path, title, provider, model, "
-        "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)";
+        "created_at, updated_at, effort) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)";
     if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
         return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
     }
@@ -395,6 +463,7 @@ Result<SessionRecord> Store::create_session(const std::string& workspace_path,
     sqlite3_bind_text(sg.stmt, 6, rec.model.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(sg.stmt, 7, rec.created_at);
     sqlite3_bind_int64(sg.stmt, 8, rec.updated_at);
+    if (rec.effort) sqlite3_bind_text(sg.stmt, 9, rec.effort->c_str(), -1, SQLITE_TRANSIENT);
 
     if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
         return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
@@ -407,56 +476,61 @@ Result<SessionRecord> Store::get_session(const std::string& session_id) {
     if (!db_) return Result<SessionRecord>::Err("Store not open");
 
     StmtGuard sg;
-    const char* sql =
-        "SELECT id, parent_session_id, workspace_path, title, provider, model, "
-        "created_at, updated_at FROM sessions WHERE id = ?";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+    const std::string sql = std::string("SELECT ") + kSessionColumns + " FROM sessions WHERE id = ?";
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) {
         return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
     }
     sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(sg.stmt) != SQLITE_ROW) {
-        return Result<SessionRecord>::Err("Session not found: " + session_id);
-    }
+    const int rc = sqlite3_step(sg.stmt);
+    if (rc == SQLITE_DONE) return Result<SessionRecord>::Err("Session not found: " + session_id);
+    if (rc != SQLITE_ROW) return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
+    return Result<SessionRecord>::Ok(read_session_row(sg.stmt));
+}
 
-    SessionRecord rec;
-    rec.id = col_text(sg.stmt, 0);
-    rec.parent_session_id = col_text(sg.stmt, 1);
-    rec.workspace_path = col_text(sg.stmt, 2);
-    rec.title = col_text(sg.stmt, 3);
-    rec.provider = col_text(sg.stmt, 4);
-    rec.model = col_text(sg.stmt, 5);
-    rec.created_at = sqlite3_column_int64(sg.stmt, 6);
-    rec.updated_at = sqlite3_column_int64(sg.stmt, 7);
-    return Result<SessionRecord>::Ok(std::move(rec));
+Result<std::vector<SessionRecord>> Store::find_sessions(const std::string& condition_and_order, int limit) {
+    using Found = Result<std::vector<SessionRecord>>;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Found::Err("Store not open");
+
+    StmtGuard sg;
+    const std::string sql = std::string("SELECT ") + kSessionColumns + " FROM sessions s " + condition_and_order + " LIMIT ?";
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) return Found::Err(sqlite3_errmsg(db_));
+    sqlite3_bind_int(sg.stmt, 1, limit);
+    std::vector<SessionRecord> out;
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) out.push_back(read_session_row(sg.stmt));
+    if (rc != SQLITE_DONE) return Found::Err(sqlite3_errmsg(db_));
+    return Found::Ok(std::move(out));
 }
 
 Result<std::vector<SessionRecord>> Store::list_sessions(int limit) {
+    return find_sessions("ORDER BY updated_at DESC", limit);
+}
+
+Result<std::vector<SessionRecord>> Store::sessions_to_resume() {
+    // Times are in seconds, so the last message decides between two sessions of the same second.
+    return find_sessions(
+        "WHERE parent_session_id = '' AND EXISTS (SELECT 1 FROM messages WHERE session_id = s.id) ORDER BY updated_at DESC, "
+        "(SELECT m.rowid FROM messages m WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1) DESC",
+        -1);
+}
+
+Status Store::save_session_settings(const SessionRecord& session) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return Result<std::vector<SessionRecord>>::Err("Store not open");
+    if (!db_) return Status::Err("Store not open");
 
     StmtGuard sg;
     const char* sql =
-        "SELECT id, parent_session_id, workspace_path, title, provider, model, "
-        "created_at, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        return Result<std::vector<SessionRecord>>::Err(sqlite3_errmsg(db_));
-    }
-    sqlite3_bind_int(sg.stmt, 1, limit);
-
-    std::vector<SessionRecord> out;
-    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-        SessionRecord rec;
-        rec.id = col_text(sg.stmt, 0);
-        rec.parent_session_id = col_text(sg.stmt, 1);
-        rec.workspace_path = col_text(sg.stmt, 2);
-        rec.title = col_text(sg.stmt, 3);
-        rec.provider = col_text(sg.stmt, 4);
-        rec.model = col_text(sg.stmt, 5);
-        rec.created_at = sqlite3_column_int64(sg.stmt, 6);
-        rec.updated_at = sqlite3_column_int64(sg.stmt, 7);
-        out.push_back(std::move(rec));
-    }
-    return Result<std::vector<SessionRecord>>::Ok(std::move(out));
+        "UPDATE sessions SET workspace_path = ?2, provider = ?3, model = ?4, effort = ?5 WHERE id = ?1 "
+        "AND (workspace_path <> ?2 OR provider <> ?3 OR model <> ?4 OR effort IS NOT ?5)";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) return Status::Err(sqlite3_errmsg(db_));
+    sqlite3_bind_text(sg.stmt, 1, session.id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 2, session.workspace_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 3, session.provider.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sg.stmt, 4, session.model.c_str(), -1, SQLITE_TRANSIENT);
+    if (session.effort) sqlite3_bind_text(sg.stmt, 5, session.effort->c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
 }
 
 Status Store::update_session_title(const std::string& session_id, const std::string& title) {
@@ -592,7 +666,8 @@ Result<std::vector<MessageRecord>> Store::load_messages(const std::string& sessi
     sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
 
     std::vector<MessageRecord> out;
-    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) {
         MessageRecord rec;
         rec.id = col_text(sg.stmt, 0);
         rec.session_id = col_text(sg.stmt, 1);
@@ -606,6 +681,7 @@ Result<std::vector<MessageRecord>> Store::load_messages(const std::string& sessi
         rec.created_at = sqlite3_column_int64(sg.stmt, 8);
         out.push_back(std::move(rec));
     }
+    if (rc != SQLITE_DONE) return Result<std::vector<MessageRecord>>::Err(sqlite3_errmsg(db_));  // not only a part of it
     return Result<std::vector<MessageRecord>>::Ok(std::move(out));
 }
 

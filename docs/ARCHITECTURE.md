@@ -63,6 +63,7 @@ proteus/
 │   ├── main.cpp                # CLI entry point, subcommands (pack, auth, models, mcp), flags
 │   ├── core/
 │   │   ├── agent_loop.cpp/hpp  # AgentLoop, parallel reads, update_steps, compaction, finish gate
+│   │   ├── sessions.cpp/hpp    # Opens a saved session, with its own provider, model and effort
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
@@ -133,6 +134,7 @@ proteus/
     ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
     ├── approvals.cpp           # Commands that only read, saved rules, the approval dialog, refused deletes
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools
+    ├── sessions.cpp            # Resuming sessions, the list of them, and the database behind it
     ├── tools.cpp               # Built-in tools, shells, read ledger, output shortening
     ├── provider.cpp            # Provider protocols, sign-in, caching, retries, timeouts
     ├── network.cpp             # HTTPS on many threads, busy providers, addresses that don't answer, proxies
@@ -180,7 +182,8 @@ Every `code_exec` invocation creates a fresh `JSRuntime` (no `std`/`os`/FS/socke
 ### 4.4 SQLite Schema (`~/.proteus/state.db`)
 
 - **Journal & locking:** Uses `sqlite3_busy_timeout(5000)` before schema init, `PRAGMA journal_mode=WAL` on POSIX (Linux/macOS/BSD), and `PRAGMA journal_mode=DELETE` on Windows (avoids Cosmopolitan Unix-VFS `-shm` `fcntl`/`mmap` `SQLITE_PROTOCOL` conflicts across overlapping Windows sessions). Legacy Windows WAL databases are automatically checkpointed and migrated to `DELETE` via SQLite's `"unix-excl"` VFS after verifying no older WAL process holds `-shm` locks (`UNIX_SHM_BASE..UNIX_SHM_DMS`), removing stale `-wal`/`-shm` files cleanly. Failed `Store::open()` closes and clears its handle immediately so startup never stalls on a broken DB handle.
-- `sessions` — `id`, `parent_session_id`, `workspace_path`, `title`, `model`, `created_at`, `updated_at`
+- **Versions:** `PRAGMA user_version` is the version of the schema. A database from Proteus 0.7.1 or earlier has version 0. `Store::open()` creates missing tables and adds missing columns (`kAddedColumns`) in one transaction. It leaves a database from a later version as it is. Older versions can use a newer database too, because every statement names its columns. So a new column needs a default, and nothing is ever renamed or removed.
+- `sessions` — `id`, `parent_session_id`, `workspace_path`, `title`, `provider`, `model`, `effort`, `created_at`, `updated_at`. The folder, the provider, the model and the effort are those of the last prompt. `effort` is `NULL` for sessions from 0.7.1, which didn't save it. `open_session()` sets the agent up with them.
 - `messages` — `id`, `session_id`, `parent_msg_id`, `role`, `content_json`, `tokens_in`, `tokens_out`, `created_at`. The results of one reply's tool calls share a row, which is updated as the tools finish. `repair_history()` runs after loading and before each request: it gives each unanswered tool call an error result and leaves out results without a call and empty replies. It changes only the history in memory and always gives the same output for the same rows, so prompt caches stay valid.
 - `tool_audit` — `id`, `session_id`, `parent_call_id`, `tool_name`, `args_json`, `decision`, `duration_ms`, `result_summary`, `created_at`
 - `session_kv` — `session_id`, `key`, `value_json` (backs Code Mode `session.state`)

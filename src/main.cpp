@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
+#include "core/sessions.hpp"
 #include "core/utf8.hpp"
 #include "core/version.hpp"
 #include "core/win_process.hpp"
@@ -177,7 +178,8 @@ void print_usage() {
         "  -i, --initial-prompt <p>   Launch interactive TUI and auto-submit an initial prompt\n"
         "  --image <path>             Attach an image file (PNG/JPEG/WebP/GIF; repeatable)\n"
         "  -C, --cwd <dir>            Change working directory before launching\n"
-        "  --session <id>             Resume an existing SQLite session (alias: --resume)\n"
+        "  --continue                 Go on with the last session of this folder (also with --print)\n"
+        "  --resume [id]              Go on with a session; without an ID, choose it from a list (alias: --session <id>)\n"
         "  --session-id <id>          Start or resume a SQLite session with an explicit ID\n"
         "  --db <path>                Override SQLite DB path (default: ~/.proteus/state.db)\n"
         "  --mcp-config <path>        Load additional mcp.json file\n"
@@ -1597,6 +1599,8 @@ int main(int argc, char** argv) {
     std::string db_override;
     std::string mcp_cfg_path;
     std::string resume_session_id;
+    bool resume_from_list = false;
+    bool continue_newest = false;
     std::string explicit_session_id;
     std::string output_format = "text";
     std::string output_path_arg;
@@ -1768,8 +1772,13 @@ int main(int argc, char** argv) {
             mode_arg = need_val(i, "--mode");
         } else if (arg == "--shell") {
             shell_arg = need_val(i, "--shell");
-        } else if (arg == "--session" || arg == "--resume") {
+        } else if (arg == "--resume") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') resume_session_id = argv[++i];
+            resume_from_list = resume_session_id.empty();
+        } else if (arg == "--session") {
             resume_session_id = need_val(i, "--session");
+        } else if (arg == "--continue") {
+            continue_newest = true;
         } else if (arg == "--session-id") {
             explicit_session_id = need_val(i, "--session-id");
         } else if (arg == "--db") {
@@ -1813,6 +1822,12 @@ int main(int argc, char** argv) {
             print_usage();
             return 2;
         }
+    }
+
+    if (const bool named = !resume_session_id.empty() || !explicit_session_id.empty();
+        (continue_newest && (resume_from_list || named)) || (resume_from_list && named)) {
+        std::fprintf(stderr, "Error: Use only one of --continue, --resume and --session-id.\n");
+        return 2;
     }
 
     if (!cwd_arg.empty()) {
@@ -2166,10 +2181,15 @@ int main(int argc, char** argv) {
             }
         } else if (!initial_prompt.empty() || (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
             tui_mode = true;
-        } else {
+        } else if (!resume_from_list) {
             print_usage();
             return 0;
         }
+    }
+    if (resume_from_list && (!tui_mode || has_print || chat_mode || watch_mode)) {
+        std::fprintf(stderr, "Error: Without an ID, --resume opens a list, and that needs the TUI. --sessions prints the IDs, "
+                             "and --continue takes the last session of this folder.\n");
+        return 2;
     }
 
     // Resolve LLM provider configuration
@@ -2266,10 +2286,15 @@ int main(int argc, char** argv) {
     } end_background_work{bg_tracker, mcp};
     const auto earlier = store.list_sessions(1);
     const bool used_before = earlier.ok() && !earlier.value->empty();
-    const std::string target_session = !explicit_session_id.empty() ? explicit_session_id : resume_session_id;
-    const bool create_session_if_missing = !explicit_session_id.empty();
-    if (auto st = agent.init_session(target_session, "", create_session_if_missing); !st.ok()) {
-        std::fprintf(stderr, "Error initializing session: %s\n", st.error->message.c_str());
+    proteus::SessionRequest request;
+    request.id = !explicit_session_id.empty() ? explicit_session_id : resume_session_id;
+    request.create = !explicit_session_id.empty();
+    request.newest = continue_newest;
+    request.scripted = !tui_mode && !chat_mode;
+    const proteus::ModelFlags model_flags{provider_arg, provider_flags};
+    const auto opened = proteus::open_session(agent, store, cfg, request, model_flags);
+    if (!opened.ok()) {
+        std::fprintf(stderr, "Error: %s\n", opened.error->message.c_str());
         return 1;
     }
 
@@ -2344,6 +2369,8 @@ int main(int argc, char** argv) {
         if (!new_shell.empty()) app.add_notice(new_shell);
         for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
         for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
+        if (!opened.value->empty()) app.add_notice(*opened.value, true);
+        if (resume_from_list) app.choose_session(model_flags);
         return app.run();
     }
 
@@ -2629,15 +2656,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s %s (Proteus %s) interactive session %s (%s / %s)\n",
                      am.name.c_str(), am.version.c_str(),
                      kVersion, agent.session_id().c_str(),
-                     acfg.provider_label().c_str(), acfg.model.c_str());
+                     agent.config().provider_label().c_str(), agent.config().model.c_str());
         if (!am.banner.empty()) {
             std::fprintf(stderr, "%s\n", am.banner.c_str());
         }
     } else {
         std::fprintf(stderr, "Proteus %s interactive session %s (%s / %s)\n",
                      kVersion, agent.session_id().c_str(),
-                     acfg.provider_label().c_str(), acfg.model.c_str());
+                     agent.config().provider_label().c_str(), agent.config().model.c_str());
     }
+    if (!opened.value->empty()) std::fprintf(stderr, "%s\n", opened.value->c_str());
     std::fprintf(stderr, "Commands: /model, /effort, /mode, /permissions, /tasks, /compact, /status, /hooks, /exit");
     for (const auto& pc : hooks.plugin_commands()) {
         std::fprintf(stderr, ", /%s", pc.name.c_str());
@@ -2656,6 +2684,7 @@ int main(int argc, char** argv) {
             std::string m = proteus::trim(input.substr(7));
             if (!m.empty()) {
                 agent.set_model(m);
+                agent.save_settings();
                 std::fprintf(stderr, "Model: %s/%s\n",
                              agent.config().provider_label().c_str(), agent.config().model.c_str());
             }
@@ -2668,6 +2697,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             agent.set_reasoning_effort(level);
+            agent.save_settings();
             std::fprintf(stderr, "Effort: %s\n",
                          agent.config().reasoning_effort.empty() ? "default"
                                                                  : agent.config().reasoning_effort.c_str());
