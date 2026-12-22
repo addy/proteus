@@ -96,6 +96,11 @@ std::optional<std::string> shell_command_in(std::string_view text) {
     return trim(text.substr(1));
 }
 
+std::string as_prompt(std::string text) {
+    if (text.starts_with('/') || text.starts_with('!')) text.insert(0, " ");
+    return text;
+}
+
 SlashText read_slash_text(std::string_view text, const std::vector<std::string>& commands) {
     constexpr std::string_view kSpace = " \t\r\n";
     SlashText out;
@@ -321,8 +326,7 @@ void Composer::show(size_t place) {
 
 Prompt Composer::take() {
     std::string text = trim(shown_.text);
-    const bool like_command = text.starts_with('/') || text.starts_with('!');
-    if (like_command && !shown_.text.starts_with(text)) text.insert(0, " ");
+    if (!shown_.text.starts_with(text)) text = as_prompt(std::move(text));  // the blanks in front of it said so
     shown_.text = std::move(text);
     Prompt prompt = shown_;
     start_over(prompt);
