@@ -139,7 +139,7 @@ const char* os_sandbox_label(bool enabled);
 Status apply_child_os_sandbox(const std::string& workspace_dir, bool read_only);
 
 // While this exists, the questions of this thread are about something that `is_over` ends, and close then. One within
-// another changes nothing: a question from a script stays open when only the script's time is over.
+// another changes nothing. The question of a script closes when the script is over: see ScriptClock::Question.
 class QuestionScope {
 public:
     using IsOver = std::function<bool()>;

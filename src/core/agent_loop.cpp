@@ -424,8 +424,6 @@ static std::string vp_format_failure_note(const VerifyVerdict& v,
     return wrap_harness_note(session_tag, "verify", body);
 }
 
-static thread_local int64_t g_tl_verify_deadline_ms = 0;
-
 static std::string vp_build_ctx_json(const std::string& session_id,
                                      const std::string& workspace_dir,
                                      const std::vector<std::string>& rel_files,
@@ -3382,24 +3380,15 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
 
         CodeModeOptions opts;
         opts.timeout_ms = timeout_ms;
-        if (g_tl_verify_deadline_ms > 0) {
-            int64_t rem = g_tl_verify_deadline_ms - unix_now_ms();
-            if (rem <= 0) {
-                return logged({"Error: Code Mode timed out (outer verification deadline reached)", true,
-                               "", decision_label});
-            }
-            if (rem < opts.timeout_ms) opts.timeout_ms = static_cast<int>(rem);
-        }
         opts.should_cancel = should_cancel;
         std::atomic<bool> only_read{true};  // calls in Promise.all come from several threads
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, caller, &only_read, &images, over = QuestionScope::current()](const std::string& nested_tool,
-                                                                                 const std::string& nested_args,
-                                                                                 const std::string& parent_id,
-                                                                                 const std::function<bool()>& script_is_over) {
-                const QuestionScope questions(over);
+            [this, caller, &only_read, &images](const std::string& nested_tool,
+                                                const std::string& nested_args,
+                                                const std::string& parent_id,
+                                                const std::function<bool()>& script_is_over) {
                 ToolExecutionResult nested =
                     dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over, nullptr, caller);
                 images.take_from(nested);
@@ -3649,11 +3638,10 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, caller, &images, over = QuestionScope::current()](const std::string& nested_tool,
-                                                                     const std::string& nested_args,
-                                                                     const std::string& parent_id,
-                                                                     const std::function<bool()>& script_is_over) {
-                const QuestionScope questions(over);
+            [this, caller, &images](const std::string& nested_tool,
+                                    const std::string& nested_args,
+                                    const std::string& parent_id,
+                                    const std::function<bool()>& script_is_over) {
                 ToolExecutionResult nested = dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over, nullptr, caller);
                 images.take_from(nested);
                 return nested;
@@ -4148,42 +4136,17 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     opts.export_default_fn = true;
 
     int64_t t0 = unix_now_ms();
-    int64_t verify_deadline = t0 + opts.timeout_ms;
-    bool deadline_tripped = false;
-    struct VerifyDeadlineGuard {
-        int64_t prev;
-        explicit VerifyDeadlineGuard(int64_t dl) : prev(g_tl_verify_deadline_ms) {
-            g_tl_verify_deadline_ms = (prev > 0 && prev < dl) ? prev : dl;
-        }
-        ~VerifyDeadlineGuard() { g_tl_verify_deadline_ms = prev; }
-    } dl_guard(verify_deadline);
-    auto nested_cancel = [&cbs, verify_deadline, &deadline_tripped]() -> bool {
-        if (cbs.should_cancel && cbs.should_cancel()) return true;
-        if (unix_now_ms() >= verify_deadline) {
-            deadline_tripped = true;
-            return true;
-        }
-        return false;
-    };
-
     CodeModeEngine engine(
         store_, mcp_,
-        [this, &nested_cancel](const std::string& nested_tool,
-                               const std::string& nested_args,
-                               const std::string& parent_id,
-                               const std::function<bool()>& /*script_is_over*/) {
-            return dispatch_tool_governed(nested_tool, nested_args, parent_id, nested_cancel, nullptr, Caller::VerifyScript);
+        [this](const std::string& nested_tool,
+               const std::string& nested_args,
+               const std::string& parent_id,
+               const std::function<bool()>& script_is_over) {
+            return dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over, nullptr, Caller::VerifyScript);
         },
         cfg_.workspace_dir);
 
     CodeModeExecutionResult exec_res = engine.execute(disc.content, session_id_, vtc.id, opts);
-    if (deadline_tripped && !(cbs.should_cancel && cbs.should_cancel())) {
-        exec_res.is_error = true;
-        exec_res.cancelled = false;
-        exec_res.timed_out = true;
-        exec_res.output =
-            "Error: Code Mode timed out after " + std::to_string(opts.timeout_ms) + " ms";
-    }
     int64_t dur_ms = unix_now_ms() - t0;
 
     VerifyVerdict verdict =

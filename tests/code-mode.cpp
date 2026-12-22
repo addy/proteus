@@ -3,6 +3,7 @@
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/process_util.hpp"
 #include "core/replay.hpp"
 #include "core/text_regex.hpp"
 #include "hooks/hooks.hpp"
@@ -13,10 +14,13 @@
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -151,6 +155,122 @@ TEST(the_system_prompt_says_when_to_use_a_script) {
     rig.cfg.enable_tools = false;
     CHECK_CASE(!is_mentioned(), "without tools");
     CHECK_CASE(static_cast<int>(server.count()) == requests, "every prompt was sent");
+}
+
+// --- What a script reports ---
+
+// A user who needs so long for each answer, and then says yes. If nobody waits for the answer any more, the question closes.
+struct SlowUser {
+    int64_t answer_ms;
+    std::atomic<int> closed_questions{0};
+
+    void answer_for(proteus::PermissionEngine& perms) {
+        perms.set_ask_callback([this](const proteus::PermissionRequest& question) {
+            for (const int64_t asked = proteus::unix_now_ms(); proteus::unix_now_ms() - asked < answer_ms;) {
+                if (question.withdrawn && question.withdrawn()) {
+                    ++closed_questions;
+                    return proteus::ApprovalResult{proteus::UserApproval::Deny, "cancelled"};
+                }
+                usleep(10000);
+            }
+            return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
+        });
+    }
+};
+
+TEST(the_time_limit_waits_for_the_users_answers) {
+    // Each script may run for 2 seconds. The user needs longer, and so do MCP servers.
+    struct Case {
+        const char* what;
+        const char* code;
+        const char* output;
+        int64_t answer_ms = 2200;
+        int nested_depth = 0;
+        bool count_server_time = false;
+    };
+    const std::string over = "Error: Code Mode timed out after 2000 ms";
+    const Case cases[] = {
+        {"two questions, one after the other", "return await Promise.all([tools.write({}), tools.edit({})]);", "[\"done\",\"done\"]"},
+        {"in a tool of the model's own", "return await tools.write({});", "done", 2200, 1},
+        {"for a tool of a server that is slow, too", "return await mcp.notes.add({});", "done"},
+        {"the same in a tool of the model's own", "return await mcp.notes.add({});", "done", 2200, 1},
+        {"in verify.ts", "return await tools.write({});", "done", 2200, 0, true},
+        {"where the time of servers counts", "return await mcp.notes.add({});", over.c_str(), 2200, 0, true},
+        {"next to a call that takes long", "await Promise.all([tools.write({}), tools.slow({})]);", over.c_str(), 60000},
+    };
+    std::vector<std::thread> threads;
+    for (const Case& c : cases) {
+        threads.emplace_back([&c] {
+            proteus::PermissionEngine perms;
+            SlowUser user{c.answer_ms};
+            user.answer_for(perms);
+            std::atomic<int> refused{0};
+            proteus::CodeModeEngine engine(nullptr, nullptr, [&](const std::string& tool, const std::string&, const std::string&, const std::function<bool()>& script_is_over) {
+                if (tool == "slow") {
+                    for (int i = 0; i < 6000 && !script_is_over(); ++i) usleep(10000);
+                } else if (!perms.check({tool, "a.txt", "Write", "{}"}).allowed) {
+                    ++refused;
+                } else if (tool.starts_with("mcp__")) {
+                    usleep(2200000);
+                }
+                return proteus::ToolExecutionResult{"done", false, "", ""};
+            });
+            proteus::CodeModeOptions opts;
+            opts.timeout_ms = 2000;
+            opts.nested_depth = c.nested_depth;
+            opts.count_server_time = c.count_server_time;
+            const int64_t start = proteus::unix_now_ms();
+            const std::string output = engine.execute(c.code, "s", "c", opts).output;
+            CHECK_CASE(output == c.output, std::string(c.what) + ": " + output);
+            const bool closes = c.answer_ms > 10000;
+            CHECK_CASE(proteus::unix_now_ms() - start < 20000 && user.closed_questions == closes && refused == closes,
+                       std::string(c.what) + ": the question " + (closes ? "stayed open" : "closed"));
+        });
+    }
+    for (auto& t : threads) t.join();
+}
+
+TEST(the_time_limit_goes_on_after_an_answer) {
+    proteus::PermissionEngine perms;
+    SlowUser user{2200};
+    user.answer_for(perms);
+    proteus::CodeModeEngine engine(nullptr, nullptr, [&](const std::string& tool, const std::string&, const std::string&, const std::function<bool()>&) {
+        return proteus::ToolExecutionResult{perms.check({tool, "a.txt", "Write", "{}"}).allowed ? "written" : "refused", false, "", ""};
+    });
+    proteus::CodeModeOptions opts;
+    opts.timeout_ms = 2000;
+    // It computes for a second, asks, and computes until it is stopped.
+    const auto res = engine.execute(R"(
+        const compute = (name, ms) => {
+            const start = Date.now();
+            for (let next = 0; next <= ms;) {
+                if (Date.now() - start < next) continue;
+                console.log(name + next);
+                next += 100;
+            }
+        };
+        compute("before ", 1000);
+        console.log(await tools.write({}));
+        compute("after ", 60000);)", "s", "c", opts);
+    CHECK_CASE(res.timed_out && has(res.output, "before 1000\nwritten\nafter 0\n") && !has(res.output, "after 1100\n"), res.output);
+}
+
+TEST(a_script_can_write_after_a_late_answer) {
+    AgentRig rig("proteus_late_answer", kNoServer);
+    if (proteus::process_is_windows_host()) rig.cfg.shell = "powershell";
+    rig.perms.set_yolo(false);
+    for (const char* tool : {"code_exec", "shell"}) rig.perms.add_rule({proteus::PermissionEffect::Allow, tool, "", "test"});
+    SlowUser user{2200};
+    user.answer_for(rig.perms);
+    auto agent = rig.agent();
+    // Two questions: for the tool, and for the file.
+    const auto late = run_script(*agent, "await session.promoteTool({ name: 'say_hi', description: 'Says hi', scope: 'session', code: 'export default async () => \"hi\";' });\n"
+                                         "await tools.write({ path: 'late.txt', content: 'late' });\nreturn await tools.say_hi({});", 2000);
+    CHECK_CASE(!late.is_error && late.output == "hi" && read_file_str(rig.ws + "/late.txt") == "late", late.output);
+    // A command next to the question ends the script. A yes after that must not write anything.
+    user.answer_ms = 60000;
+    const auto over = run_script(*agent, "await Promise.all([tools.write({ path: 'never.txt', content: 'x' }), tools.shell({ command: 'sleep 30' })]);", 2000);
+    CHECK_CASE(over.output == "Error: Code Mode timed out after 2000 ms" && user.closed_questions == 1 && !file_exists(rig.ws + "/never.txt"), over.output);
 }
 
 // --- The audit log ---

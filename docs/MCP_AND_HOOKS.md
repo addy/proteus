@@ -49,7 +49,7 @@ When the time is up, the call fails, and Proteus tells the server to stop (`noti
 
 Connecting to a server has a limit of its own, 10 to 20 seconds, and then it has 30 seconds to list its tools. Whenever a start has to wait for servers, Proteus names them: `--print`, `--chat` and `proteus mcp` do so on stderr after a second. In the TUI, only the prompt from `--initial-prompt` waits, for 3.5 seconds at most, and the status bar shows the names.
 
-Scripts (`code_exec`) and plugins can wait for a server as long as a direct call can. Their own limits are for what they do themselves: while they only wait for a server, just the first second of each call counts. A project's [`verify.ts`](TOOLS_AND_SAFETY.md) has 60 seconds for everything.
+Scripts (`code_exec`) and plugins can wait for a server as long as a direct call can. Their own limits are for what they do themselves: while they only wait for a server, just the first second of each call counts. A project's [`verify.ts`](TOOLS_AND_SAFETY.md) has 60 seconds for everything except your answers to its questions.
 
 ### When a Server Doesn't Start
 

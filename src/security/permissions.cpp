@@ -3,6 +3,7 @@
 #include "core/json_compact.hpp"
 #include "core/lock_unless.hpp"
 #include "core/utf8.hpp"
+#include "js/script_clock.hpp"
 #include "security/delete_guard.hpp"
 #include "security/path_policy.hpp"
 #include "security/shell_scan.hpp"
@@ -1029,7 +1030,6 @@ ApprovalResult PermissionEngine::read_cli_answer(TerminalQuestion& terminal) {
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const std::string* hook_question) {
     PermissionRequest req = complete(asked);
-    if (!req.withdrawn && QuestionScope::current()) req.withdrawn = *QuestionScope::current();
     bool is_locked_ask = false;
     PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
     if (eff == PermissionEffect::Deny) {
@@ -1071,6 +1071,10 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
                                           : " (pass --yolo or add an allow rule)";
         return PermissionDecision{false, "deny", std::string(kNobodyToAsk) + why};
     }
+
+    const ScriptClock::Question question;
+    if (!req.withdrawn) req.withdrawn = question.withdrawn();
+    if (!req.withdrawn && QuestionScope::current()) req.withdrawn = *QuestionScope::current();
 
     // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
     // and re-evaluate rules after acquiring the lock so AllowSession/AllowAlways/Yolo answers apply immediately.
