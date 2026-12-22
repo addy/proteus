@@ -126,9 +126,6 @@ struct TurnSummary {
     int64_t last_context_tokens = 0;
 };
 
-// The error code if the turn limit was reached before the model gave an answer.
-constexpr int kErrTurnLimit = -7;
-
 // What went wrong in a turn. `kind` is "connection_lost", "output_limit" or "turn_limit" if the answer is
 // incomplete, "refused" if the provider or the model refused, and empty for other errors.
 // Both are empty after a complete answer.
