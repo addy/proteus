@@ -178,7 +178,8 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
     const bool wrong_key = retry_has_reason(error, "API_KEY_INVALID") || named({"invalid_api_key", "authentication_error"}) ||
                            says("security token") || says("request signature") ||  // AWS
                            (says("api key") && (says("invalid") || says("incorrect") || says("not valid") || says("expired") || says("leaked")));
-    const bool no_access = says("member of an organization") || says("ip address") || named({"permission"});
+    // For a key that was leaked, Google says PERMISSION_DENIED.
+    const bool no_access = says("member of an organization") || says("ip address") || (named({"permission"}) && !wrong_key);
     using Cause = RequestFailure::Cause;
     failure.cause = refused                              ? Cause::Other
                     : no_credit                          ? Cause::NoCredit
