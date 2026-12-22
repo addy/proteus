@@ -9,8 +9,8 @@ All file and search tools are implemented in pure C++ with zero external depende
 | `read` | Line-ranged reads (`offset`/`limit`), lexical declaration index (`outline: true`), declaration extraction (`symbol: "Name"`), and `/zip/` access |
 | `write` | Atomic create/overwrite via temp file + `rename()`, with parent directory creation |
 | `edit` | Exact-target replacement or atomic `edits[]` batch (supporting per-hunk `replace_all` and exact duplicate line-number diagnostics) returning a compact line-count summary to the LLM while preserving full unified diffs for the TUI |
-| `glob` | Recursive workspace walk honoring `.gitignore`, O(1) cache/build directory ignores, and a home-directory depth cap (skips `lstat()` when `d_type` is populated) |
-| `grep` | Literal (`memmem()` whole-file pre-filter) and regex (`libregexp`) search honoring `.gitignore`, skipping binary extensions and default cache/build directories |
+| `glob` | Recursive walk honoring `.gitignore`, O(1) cache/build directory ignores, and a home-directory depth cap (skips `lstat()` when `d_type` is populated) |
+| `grep` | Literal (`memmem()` whole-file pre-filter) and regex (`libregexp`) search honoring `.gitignore`, skipping binary extensions, default cache/build directories and [secret files](#safety-controls) |
 | `shell` | Non-interactive piped subprocess (`posix_spawn`) with configurable shell (`config.json` `"shell"` / `PROTEUS_SHELL` / `--shell`; defaults to `powershell.exe` on Windows, `/bin/bash` on POSIX — [`gash`](CONFIGURATION.md#recommended-on-windows-gash) recommended on Windows), timeouts, cancellation, and `background: true` handles (`shell_status`, `shell_output`, `shell_kill`) |
 | `web_fetch` | HTTPS GET via embedded `mbedTLS` with readable text extraction and byte cap |
 | `update_steps` | Updates the live step checklist strip displayed above the TUI prompt (`Ctrl+G`) |
@@ -71,7 +71,7 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
 
 | Mode | Behavior |
 |---|---|
-| `auto` *(default)* | Allows workspace reads (`read`, `glob`, `grep`) and verified read-only shell pipelines; prompts on edits/writes, mutating commands, `code_exec`, and MCP calls |
+| `auto` *(default)* | Allows `read`, `glob` and `grep` inside the workspace, except for secret files, and [shell commands that only read](#safety-controls); prompts on edits/writes, mutating commands, `code_exec`, and MCP calls |
 | `ask` | Prompts before every shell command, write/edit, `code_exec`, and MCP call |
 | `yolo` | Auto-approves `Ask` rules (explicit `Deny` rules like `rm -rf /*` and deny hooks still block) |
 
@@ -85,6 +85,10 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
   - On Windows, `--shell bash` and `--shell sh` ask for every command with double quotes or `\\`, because those don't reach the shell as written.
   - A command that names a secret file asks (`.env*`, `.ssh`, `.aws`, private keys and similar), and so does a wildcard that could stand for one. So does `git` in a folder that has a repository of its own.
   - The read-only Apparatus lock and `--dry-run` use the same check.
+- **File tools and paths:** `read`, `write`, `edit`, `glob` and `grep` follow links and `..` before any rule is checked, and ignore case on Windows and macOS. The prompt shows where a path really leads.
+  - Reading, listing and searching outside the workspace asks. Folders where Proteus saves long command output for the session don't.
+  - One list of secret files applies to all five tools: `.env*`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `id_*` keys, `*.key`, `*.pem` and other key stores, and Proteus's own `config.json`, `mcp.json`, `trust.json` and `state.db`. Naming such a file asks.
+  - `grep` over a folder passes over secret files and lists the ones it left out, in every mode.
 - **Sanitized inline approval docks:** Escapes C0/C1 control codes and Unicode bidi/zero-width overrides, shows colored unified diffs, and enforces a 250 ms accidental-Enter guard.
 - **Child environment scrubbing:** Shell commands and stdio MCP servers automatically strip LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, etc.). Set `PROTEUS_PASS_KEYS=VAR1,VAR2` to explicitly forward specific variables, or declare per-server `env` in `mcp.json`.
 - **Opt-in OS sandbox (`--sandbox`):** Invokes Cosmopolitan `pledge`/`unveil` on Linux (Landlock/seccomp) and OpenBSD. On Windows and macOS, Proteus enforces the permission engine + QuickJS sandbox and indicates rules-only mode.

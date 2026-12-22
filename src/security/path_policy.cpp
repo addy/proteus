@@ -3,12 +3,24 @@
 #include "core/result.hpp"
 
 #include <cctype>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
+#ifdef __x86_64__
+#include <libc/nt/createfile.h>
+#include <libc/nt/enum/creationdisposition.h>
+#include <libc/nt/enum/fileflagandattributes.h>
+#include <libc/nt/enum/filesharemode.h>
+#include <libc/nt/files.h>
+#include <libc/nt/runtime.h>
+#endif
 #endif
 
 namespace proteus {
@@ -138,7 +150,164 @@ static std::string collapse(std::string_view raw) {
     return out;
 }
 
+static std::string parent_of(const std::string& p) {
+    size_t root = root_length(p);
+    size_t slash = p.find_last_of('/');
+    if (slash == std::string::npos || p.size() <= root) return "";
+    return slash < root ? p.substr(0, root) : p.substr(0, slash);
+}
+
+#if defined(__COSMOPOLITAN__) && defined(__x86_64__)
+static std::u16string widen(std::string_view s) {
+    std::u16string out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (len == 0 || i + len > s.size()) return {};
+        uint32_t cp = len == 1 ? c : c & (0xFFu >> (len + 1));
+        for (size_t k = 1; k < len; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3Fu);
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            out.push_back(static_cast<char16_t>(cp));
+        }
+        i += len;
+    }
+    return out;
+}
+
+static std::string narrow(const char16_t* s, size_t n) {
+    std::string out;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t cp = s[i];
+        if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (s[++i] - 0xDC00u);
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+// The name the file system itself uses: real case, no 8.3 short names, junctions followed.
+static std::string system_name(const std::string& path) {
+    std::u16string wide = widen(path);
+    if (wide.empty()) return "";
+    for (char16_t& c : wide) {
+        if (c == u'/') c = u'\\';
+    }
+    if (wide.size() >= 240) wide.insert(0, u"\\\\?\\");
+    int64_t h = CreateFile(wide.c_str(), 0, kNtFileShareRead | kNtFileShareWrite | kNtFileShareDelete,
+                           nullptr, kNtOpenExisting, kNtFileFlagBackupSemantics, 0);
+    if (h == -1) return "";
+    std::u16string buf(4096, u'\0');
+    uint32_t n = GetFinalPathNameByHandle(h, buf.data(), static_cast<uint32_t>(buf.size()),
+                                          kNtFileNameNormalized | kNtVolumeNameDos);
+    CloseHandle(h);
+    if (n == 0 || n >= buf.size()) return "";
+    std::string out = normalize_slashes(narrow(buf.data(), n));
+    if (out.starts_with("//?/UNC/")) return "//" + out.substr(8);
+    if (out.starts_with("//?/")) out = out.substr(4);
+    return collapse(out);
+}
+
+static bool has_reparse_point(const std::string& path) {
+    std::u16string wide = widen(path);
+    if (wide.empty()) return false;
+    uint32_t attributes = GetFileAttributes(wide.c_str());
+    return attributes != 0xFFFFFFFFu && (attributes & kNtFileAttributeReparsePoint) != 0;
+}
+#else
+static std::string system_name(const std::string&) { return ""; }
+static bool has_reparse_point(const std::string&) { return false; }
+#endif
+
+static bool has_short_name(std::string_view p) {
+    for (size_t i = p.find('~'); i != std::string_view::npos; i = p.find('~', i + 1)) {
+        if (i + 1 < p.size() && std::isdigit(static_cast<unsigned char>(p[i + 1]))) return true;
+    }
+    return false;
+}
+
+static bool resolve_existing(const std::string& path, RealPath& out) {
+    char buf[4096]{};
+    if (!realpath(path.c_str(), buf)) return false;
+    out.path = collapse(buf);
+    if (!on_windows()) return true;
+    if (out.path.starts_with("//")) return true;
+    if (std::string name = system_name(out.path); !name.empty()) {
+        out.path = std::move(name);
+    } else {
+        out.path = collapse(windows_plain_name(out.path));
+        if (has_short_name(out.path)) out.certain = false;
+    }
+    return true;
+}
+
 }  // namespace pathpol
+
+RealPath real_path(std::string_view absolute) {
+    using namespace pathpol;
+    RealPath out;
+    if (absolute.empty()) return out;
+    std::string cur = with_drive(normalize_slashes(std::string(absolute)));
+    out.path = collapse(cur);
+    // Files packed into the program itself, and other computers.
+    if (out.path == "/zip" || out.path.starts_with("/zip/")) return out;
+    if (on_windows() && cur.starts_with("//")) return out;
+    if (on_windows()) cur = out.path;  // Windows drops ".." before it looks at links
+
+    for (int round = 0; round < 8; ++round) {
+        // Asking the system first matters: except on Windows it follows a link before it applies the
+        // ".." after it.
+        if (resolve_existing(cur, out)) return out;
+        std::string probe = cur;
+        std::vector<std::string> missing;
+        RealPath base;
+        bool found = false;
+        while (!found) {
+            struct stat st {};
+            if (lstat(probe.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+                out.path = collapse(cur);
+                out.certain = false;  // leads to something that doesn't exist (yet)
+                return out;
+            }
+            std::string up = parent_of(probe);
+            if (up.empty() || up == probe) break;
+            missing.push_back(probe.substr(probe.find_last_of('/') + 1));
+            probe = std::move(up);
+            found = resolve_existing(probe, base);
+        }
+        if (!found) break;
+        std::string next = base.path;
+        for (auto it = missing.rbegin(); it != missing.rend(); ++it) next = join_path(next, *it);
+        next = collapse(on_windows() ? windows_plain_name(next) : next);
+        out.certain = base.certain;
+        if (next == cur) {
+            out.path = std::move(next);
+            return out;
+        }
+        cur = std::move(next);  // the part after a ".." may exist after all
+        out.path = cur;
+    }
+    out.certain = false;
+    return out;
+}
 
 std::string path_key(std::string_view path) {
     std::string p = pathpol::collapse(path);
@@ -154,8 +323,38 @@ std::string path_key(std::string_view path) {
     return out;
 }
 
+bool is_junction(const std::string& folder) {
+    using namespace pathpol;
+    if (!on_windows()) return false;
+    std::string path = collapse(folder);
+    std::string up = parent_of(path);
+    if (up.empty() || !has_reparse_point(path)) return false;
+    // Folders kept in OneDrive carry the same mark without leading anywhere else.
+    std::string here = join_path(real_path(up).path, path.substr(path.find_last_of('/') + 1));
+    return !same_path(real_path(path).path, here);
+}
+
+bool paths_ignore_case() { return pathpol::ignores_case(); }
+
 std::string plain_path(std::string_view path) { return pathpol::collapse(path); }
 
 bool same_path(std::string_view a, std::string_view b) { return path_key(a) == path_key(b); }
+
+bool path_within(std::string_view folder, std::string_view path) {
+    if (folder.empty() || path.empty()) return false;
+    std::string f = path_key(folder);
+    std::string p = path_key(path);
+    if (p == f) return true;
+    if (!f.empty() && f.back() != '/') f.push_back('/');
+    return p.starts_with(f);
+}
+
+std::string path_below(std::string_view folder, std::string_view path) {
+    std::string p = pathpol::collapse(path);
+    if (!path_within(folder, path)) return p;
+    std::string f = pathpol::collapse(folder);
+    if (p.size() <= f.size()) return "";
+    return p.substr(f.size() + (f.back() == '/' ? 0 : 1));
+}
 
 }  // namespace proteus

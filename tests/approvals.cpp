@@ -1,12 +1,14 @@
-// Approvals: which shell commands run without a question.
+// Approvals: which shell commands and file tools run without a question.
 #include "support.hpp"
 
 #include "core/replay.hpp"
 #include "overlay/overlay.hpp"
+#include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "security/shell_command.hpp"
 #include "tools/tools.hpp"
 
+#include <cstdlib>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -380,6 +382,154 @@ TEST(approvals_readonly_commands) {
         rt, "shell", R"({"command":"ls # what's here\nrm -rf build # it's stale"})");
     EXPECT_TRUE(res.output.find("[dry-run] Skipped") != std::string::npos);
     EXPECT_TRUE(file_exists(ws + "/build"));
+}
+
+// File tools follow links and ".." before any rule is checked, and share one list of secret files.
+TEST(approvals_file_tools) {
+    std::string top = proteus::real_path(make_temp_dir("proteus_files")).path;
+    EXPECT_TRUE(!top.empty());
+    std::string ws = top + "/ws";
+    for (const char* d : {"/ws", "/ws/src", "/ws/certs", "/ws/home", "/ws/home/.aws", "/outside"}) {
+        EXPECT_TRUE(mkdir((top + d).c_str(), 0755) == 0);
+    }
+    write_file_str(top + "/notes.txt", "MARK above\n");
+    write_file_str(top + "/outside/plain.txt", "MARK outside\n");
+    write_file_str(ws + "/notes.txt", "MARK notes\n");
+    write_file_str(ws + "/src/a.cpp", "MARK source\n");
+    write_file_str(ws + "/.env", "MARK env\n");
+    write_file_str(ws + "/certs/server.key", "MARK key\n");
+    write_file_str(ws + "/home/.aws/credentials", "MARK aws\n");
+    write_file_str(ws + "/ignored.pem", "MARK pem\n");
+    write_file_str(ws + "/.gitignore", "ignored.pem\n");
+    EXPECT_TRUE(mkdir((ws + "/src/deeper").c_str(), 0755) == 0);
+    const bool links = make_symlink("../outside", ws + "/link") && make_symlink("src/deeper", ws + "/shortcut") &&
+                       make_symlink(".env", ws + "/plain-name") &&
+                       make_symlink("../outside/new.txt", ws + "/dangling");
+
+    proteus::PermissionEngine perms;
+    perms.load_defaults(ws);
+    auto effect = [&](const char* tool, const std::string& path) {
+        std::string args = path.empty() ? "{\"pattern\":\"MARK\"}"
+                                        : "{\"pattern\":\"MARK\",\"path\":\"" + path + "\"}";
+        return perms.evaluate(proteus::build_builtin_permission_request(ws, tool, args));
+    };
+    struct PathCase {
+        const char* tool;
+        std::string path;
+        bool allowed;
+    };
+    std::vector<PathCase> cases = {
+        {"read", "notes.txt", true},
+        {"read", "src/../notes.txt", true},
+        {"read", ws + "/src/a.cpp", true},
+        {"read", ws + "//src/./a.cpp", true},
+        {"read", "not-there-yet.txt", true},
+        {"grep", "", true},
+        {"glob", "", true},
+        {"grep", "src", true},
+        {"grep", ws, true},
+        {"read", "/zip/prompts/system.md", true},
+        {"read", "../outside/plain.txt", false},
+        {"read", "src/../../outside/plain.txt", false},
+        {"read", top + "/outside/plain.txt", false},
+        {"read", ws + "-other/a.txt", false},
+        {"read", "/zip/../etc/passwd", false},
+        {"grep", "../outside", false},
+        {"glob", "../outside", false},
+        {"grep", top + "/outside/plain.txt", false},
+        {"glob", "..", false},
+        {"read", ".env", false},
+        {"read", ".ENV", false},
+        {"read", "src/../.env", false},
+        {"grep", ".env", false},
+        {"grep", "certs/server.key", false},
+        {"glob", "home/.aws", false},
+        {"read", ".proteus/state.db", false},
+        {"read", ".proteus/trust.json", false},
+        {"grep", "home/.aws", false},
+        {"write", "notes.txt", false},
+        {"edit", ".env", false},
+    };
+    if (links) {
+        cases.push_back({"read", "link/plain.txt", false});
+        cases.push_back({"grep", "link", false});
+        cases.push_back({"glob", "link", false});
+        cases.push_back({"read", "plain-name", false});
+        cases.push_back({"read", "dangling", false});
+        // Windows drops ".." before it opens a path. Other systems follow the link first. There is a
+        // notes.txt in the workspace and one above it.
+        const bool windows = proteus::shell_host_is_windows();
+        cases.push_back({"read", "link/../notes.txt", windows});
+        cases.push_back({"read", "shortcut/../../notes.txt", !windows});
+    }
+    for (const auto& c : cases) {
+        CHECK_CASE((effect(c.tool, c.path) == proteus::PermissionEffect::Allow) == c.allowed,
+                   c.tool + std::string(c.allowed ? " should run without a question: " : " should ask: ") + c.path);
+    }
+    if (proteus::shell_host_is_windows()) {  // every Windows has this link
+        const char* drive = std::getenv("SystemDrive");
+        const std::string users = std::string(drive ? drive : "C:") + "/Users";
+        EXPECT_TRUE(!proteus::path_within(users, proteus::real_path(users + "/All Users").path));
+        EXPECT_TRUE(proteus::same_path(proteus::real_path(users + "/All Users/../Public").path, users + "/Public"));
+    }
+
+    // A workspace that is reached through a link is still the workspace.
+    if (links) {
+        EXPECT_TRUE(make_symlink("ws", top + "/alias"));
+        proteus::PermissionEngine alias;
+        alias.load_defaults(top + "/alias");
+        auto via = [&](const char* path) {
+            return alias.evaluate(proteus::build_builtin_permission_request(
+                top + "/alias", "read", std::string("{\"path\":\"") + path + "\"}"));
+        };
+        EXPECT_EQ(via("notes.txt"), proteus::PermissionEffect::Allow);
+        EXPECT_EQ(via(".env"), proteus::PermissionEffect::Ask);
+        EXPECT_EQ(via("../outside/plain.txt"), proteus::PermissionEffect::Ask);
+    }
+
+    // Rules see the real path. Denying also looks at the path as it was written.
+    proteus::PermissionEngine denied;
+    denied.load_defaults(ws);
+    denied.set_yolo(true);
+    denied.add_rule({proteus::PermissionEffect::Deny, "read", ws + "/src/**", "test"});
+    auto deny_read = [&](const std::string& path) {
+        return denied.check(proteus::build_builtin_permission_request(
+                                ws, "read", "{\"path\":\"" + path + "\"}")).allowed;
+    };
+    EXPECT_TRUE(!deny_read("src/a.cpp"));
+    EXPECT_TRUE(!deny_read("certs/../src/a.cpp"));
+    EXPECT_TRUE(deny_read("notes.txt"));
+
+    // Searching a folder passes over secret files and says so, whatever the mode.
+    proteus::PermissionEngine yolo;
+    yolo.load_defaults(ws);
+    yolo.set_yolo(true);
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = ws;
+    rt.permissions = &yolo;
+    auto all = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK"})");
+    EXPECT_TRUE(all.output.find("MARK notes") != std::string::npos);
+    EXPECT_TRUE(all.output.find("MARK env") == std::string::npos);
+    EXPECT_TRUE(all.output.find("MARK key") == std::string::npos);
+    EXPECT_TRUE(all.output.find("not searched, may hold secrets: .env, certs/server.key, home/.aws") !=
+                std::string::npos);
+    EXPECT_TRUE(all.output.find("ignored.pem") == std::string::npos);
+    auto none = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK env"})");
+    EXPECT_TRUE(none.output.find("(no matches)") != std::string::npos);
+    EXPECT_TRUE(none.output.find(".env") != std::string::npos);
+    auto cpp = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK","glob":"*.cpp"})");
+    EXPECT_TRUE(cpp.output.find("not searched") == std::string::npos);
+    auto named = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK","path":".env"})");
+    EXPECT_TRUE(named.output.find("MARK env") != std::string::npos);
+    auto folder = proteus::execute_builtin_tool(rt, "grep", R"({"pattern":"MARK","path":"home/.aws"})");
+    EXPECT_TRUE(folder.output.find("MARK aws") != std::string::npos);
+
+    // Long command output is saved outside the workspace. Reading it back doesn't ask.
+    EXPECT_EQ(effect("grep", top + "/outside"), proteus::PermissionEffect::Ask);
+    perms.add_readable_dir(top + "/outside");
+    EXPECT_EQ(effect("grep", top + "/outside"), proteus::PermissionEffect::Allow);
+    EXPECT_EQ(effect("read", top + "/outside/plain.txt"), proteus::PermissionEffect::Allow);
+    EXPECT_EQ(effect("write", top + "/outside/plain.txt"), proteus::PermissionEffect::Ask);
 }
 
 }  // namespace

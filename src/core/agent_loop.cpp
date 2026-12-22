@@ -1113,6 +1113,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     }
 
     spill_dir_ = get_temp_root() + "/proteus-spill-" + session_id_ + "-" + session_tag_;
+    if (permissions_) permissions_->add_readable_dir(spill_dir_);
 
     if (overlay_) {
         (void)promoted_tools_.reload(*overlay_, store_, session_id_, reserved_tool_names(),
@@ -3776,19 +3777,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (is_parallel_readonly_tool(tc.name)) {
                 if (tc.name == "tool_search") return true;
                 if (tc.name == "read") {
-                    std::string p = extract_path_from_args(tc.args_json);
-                    if (p.empty()) return false;
-                    std::string abs_p = resolve_workspace_path(cfg_.workspace_dir, p);
-                    if (permissions_) {
-                        bool locked_ask = false;
-                        PermissionRequest preq{"read", abs_p, "Read " + p, ""};
-                        PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);
-                        if (eff == PermissionEffect::Deny) return false;
-                        if (eff != PermissionEffect::Allow && (!permissions_->yolo() || locked_ask)) {
-                            return false;
-                        }
-                    }
-                    return true;
+                    if (extract_path_from_args(tc.args_json).empty()) return false;
                 }
                 if (permissions_) {
                     bool locked_ask = false;
