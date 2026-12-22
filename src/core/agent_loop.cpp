@@ -800,6 +800,7 @@ std::string serialize_message_json(const Message& msg) {
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
 
+    if (msg.refused) yyjson_mut_obj_add_bool(doc, root, "refused", true);  // first, see load_messages()
     if (!msg.text.empty()) {
         yyjson_mut_obj_add_str(doc, root, "text", msg.text.c_str());
     }
@@ -941,11 +942,15 @@ static bool is_json_object_text(const std::string& text) {
 
 TurnProblem turn_problem(const Result<TurnSummary>& res) {
     if (res.ok()) {
-        if (res.value->incomplete_reason.empty()) return {};
-        return {"output_limit", res.value->incomplete_reason};
+        if (!res.value->incomplete_reason.empty()) return {"output_limit", res.value->incomplete_reason};
+        if (res.value->declined) return {"refused", "The model declined the request."};
+        return {};
     }
     const int code = res.error->code;
-    return {code == kErrConnectionLost ? "connection_lost" : code == kErrOutputLimit ? "output_limit" : "",
+    return {code == kErrConnectionLost ? "connection_lost"
+            : code == kErrOutputLimit  ? "output_limit"
+            : code == kErrRefused      ? "refused"
+                                       : "",
             res.error->message};
 }
 
@@ -2243,6 +2248,8 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                 if (!tr.value->incomplete_reason.empty()) {
                     res.output += "\n\n[The subagent's answer was cut off at the output limit. "
                                   "Split the task, or ask for a shorter answer.]";
+                } else if (tr.value->declined) {
+                    res.output += "\n\n[The subagent's model declined the task.]";
                 }
             }
 
@@ -2909,7 +2916,10 @@ Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
             if (should_cancel && should_cancel()) return false;
             if (ev.kind == StreamEventKind::TextDelta) summary_text += ev.text;
             if (ev.kind == StreamEventKind::Error) failed = true;
-            if (ev.kind == StreamEventKind::Done) cut_off = is_output_limit_stop(ev.stop_reason);
+            if (ev.kind == StreamEventKind::Done) {
+                cut_off = is_output_limit_stop(ev.stop_reason);
+                failed = failed || ev.stop_reason == kDeclinedStop;
+            }
             return true;
         });
         if (!st.ok() || failed || (should_cancel && should_cancel())) summary_text.clear();
@@ -3272,7 +3282,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     user_msg.text = effective_prompt;
     user_msg.images = std::move(images);
     messages_.push_back(user_msg);
-    persist_message(user_msg);
+    const std::string prompt_row = persist_message(user_msg);
 
     if (store_ && store_->is_open() && messages_.size() == 1) {
         std::string title_src = effective_prompt;
@@ -3476,6 +3486,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         bool in_tc = false;
         int64_t turn_in = 0, turn_out = 0, turn_cache_read = 0;
         std::string stream_err;
+        bool refused = false;
         std::string last_stop_reason;
 
         auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
@@ -3528,6 +3539,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     break;
                 case StreamEventKind::Error:
                     stream_err = ev.text;
+                    refused = !ev.stop_reason.empty();
                     break;
                 case StreamEventKind::Done:
                     if (!ev.stop_reason.empty()) last_stop_reason = ev.stop_reason;
@@ -3543,6 +3555,23 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         if (cbs.should_cancel && cbs.should_cancel()) {
             return Result<TurnSummary>::Err("Cancelled by user");
+        }
+        // The provider stopped the reply because of its content. Nothing of it is kept, and none of its
+        // tool calls runs. A conversation that still holds the refused prompt would be refused again,
+        // whatever is asked next, so the prompt goes too, unless tools have already run for it.
+        if (refused) {
+            if (turn > 0) {
+                return Result<TurnSummary>::Err(
+                    stream_err + " The work done so far was kept, but this model may refuse everything that "
+                                 "follows. Go on with another model, or start a new session.",
+                    kErrRefused);
+            }
+            messages_.pop_back();
+            user_msg.refused = true;
+            if (!prompt_row.empty()) (void)store_->update_message(prompt_row, serialize_message_json(user_msg));
+            return Result<TurnSummary>::Err(
+                stream_err + " The prompt was taken out of the conversation. Rephrase it, or try another model.",
+                kErrRefused);
         }
         if (!st.ok() || !stream_err.empty()) {
             // Keep the text that was shown, so that the conversation can go on from there. Reasoning
@@ -3652,6 +3681,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 persist_message(nudge);
                 continue;
             }
+            if (is_malformed) {
+                return Result<TurnSummary>::Err("The model's tool call was invalid three times in a row (" +
+                                                last_stop_reason + "). Ask for smaller steps, or try another model.");
+            }
             if (cfg_.provider == ProviderKind::Gemini && assistant_msg.text.empty() &&
                 empty_turn_recoveries < 1 &&
                 (last_stop_reason == "STOP" || last_stop_reason == "MAX_TOKENS" ||
@@ -3747,6 +3780,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 }
             }
             summary.final_text = assistant_msg.text;
+            summary.declined = last_stop_reason == kDeclinedStop;
             summary.incomplete_reason.clear();
             if (last_stop_reason == "model_context_window_exceeded") {
                 summary.incomplete_reason =
@@ -4151,7 +4185,7 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
                 tres = agent.run_turn(ev.auto_turn_prompt, cbs);
             }
             ++summary.auto_turns_executed;
-            if (!tres.ok() || !tres.value->incomplete_reason.empty()) ++summary.errors;
+            if (!turn_problem(tres).message.empty()) ++summary.errors;
             if (opts.on_trigger_done) opts.on_trigger_done(ev, tres);
             if (opts.should_cancel && opts.should_cancel()) {
                 summary.cancelled = true;
