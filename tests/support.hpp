@@ -124,6 +124,11 @@ void send_sse_response(int c, const std::string& sse);
 int accept_client(int srv);
 ssize_t recv_some(int c, void* buf, size_t len);
 
+// Kills a program that runs in a terminal of its own, together with what it has started, and waits until it
+// has ended. `master` is this side of the terminal, opened with O_NONBLOCK. Its output is read meanwhile,
+// because on macOS a program only ends once nothing that it has written is left.
+void kill_in_terminal(pid_t pid, int master);
+
 // Starts this test program as an MCP server that has a few tools for tests.
 proteus::McpServerConfig mock_mcp_server_config();
 

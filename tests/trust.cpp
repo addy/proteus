@@ -405,12 +405,8 @@ public:
         return pid_ > 0 ? -1 : exit_code_;
     }
     void stop() {
-        if (pid_ > 0) {
-            kill(-pid_, SIGKILL);
-            int status = 0;
-            (void)waitpid(pid_, &status, 0);
-            pid_ = -1;
-        }
+        if (pid_ > 0) kill_in_terminal(pid_, master_);
+        pid_ = -1;
         if (slave_ >= 0) close(slave_);
         if (master_ >= 0) close(master_);
         slave_ = master_ = -1;

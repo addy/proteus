@@ -22,8 +22,10 @@
 #include <ftw.h>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -390,6 +392,16 @@ ssize_t recv_some(int c, void* buf, size_t len) {
         n = recv(c, buf, len, 0);
     } while (n < 0 && errno == EINTR);
     return n;
+}
+
+void kill_in_terminal(pid_t pid, int master) {
+    kill(-pid, SIGKILL);
+    char buf[4096];
+    while (waitpid(pid, nullptr, WNOHANG) == 0) {
+        struct pollfd output {master, POLLIN, 0};
+        (void)poll(&output, 1, 20);
+        while (read(master, buf, sizeof(buf)) > 0) {}
+    }
 }
 
 std::string recv_http_request(int c) {
