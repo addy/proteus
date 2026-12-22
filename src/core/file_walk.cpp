@@ -3,6 +3,7 @@
 #include "core/file_read.hpp"
 #include "core/git_files.hpp"
 #include "core/result.hpp"
+#include "core/win_files.hpp"
 #include "security/path_policy.hpp"
 #include "store/store.hpp"
 
@@ -33,6 +34,7 @@ bool is_folder_without_sources(std::string_view name) {
 struct Entry {
     std::string name;
     unsigned char type = DT_UNKNOWN;
+    bool may_be_junction = true;
 };
 
 std::string path_in(const std::string& folder, std::string_view name) {
@@ -44,7 +46,8 @@ std::string path_in(const std::string& folder, std::string_view name) {
 // Where the names below a folder start in a path.
 size_t start_below(const std::string& folder) { return folder.size() + (folder.ends_with('/') ? 0 : 1); }
 
-bool list_folder(const std::string& folder, std::vector<Entry>& entries) {
+bool read_folder(const std::string& folder, std::vector<Entry>& entries) {
+    entries.clear();
     DIR* dir = opendir(folder.c_str());
     if (!dir) return false;
     while (const dirent* ent = readdir(dir)) {
@@ -60,6 +63,15 @@ bool list_folder(const std::string& folder, std::vector<Entry>& entries) {
         entries.push_back({std::string(name), type});
     }
     closedir(dir);
+    return true;
+}
+
+bool list_folder(const std::string& folder, std::vector<Entry>& entries) {
+    const bool listed = windows_list_folder(folder, [&](WindowsEntry found) {
+        const unsigned char type = found.link ? DT_LNK : found.folder ? DT_DIR : DT_REG;
+        entries.push_back({std::move(found.name), type, found.marked});
+    });
+    if (!listed && !read_folder(folder, entries)) return false;
     std::sort(entries.begin(), entries.end(),
               [](const Entry& a, const Entry& b) { return a.name < b.name; });
     return true;
@@ -152,7 +164,7 @@ private:
             if (entry.name == ".git") continue;
             const std::string path = path_in(folder, entry.name);
             go_on = may_go_on();
-            if (go_on && entry.type == DT_DIR) go_on = enter(path, entry.name, depth, only_tracked);
+            if (go_on && entry.type == DT_DIR) go_on = enter(path, entry, depth, only_tracked);
             if (go_on && entry.type == DT_REG) go_on = look_at(path, false, only_tracked);
             if (go_on && entry.type == DT_LNK) go_on = look_at(path, true, only_tracked);
         }
@@ -161,13 +173,13 @@ private:
         return go_on;
     }
 
-    bool enter(const std::string& path, const std::string& name, int depth, bool only_tracked) {
+    bool enter(const std::string& path, const Entry& entry, int depth, bool only_tracked) {
         const bool ignored = only_tracked || is_ignored(path, true);
-        if ((ignored || (names_count_ && is_folder_without_sources(name))) && !is_tracked(path)) {
-            ++report_.ignored_folders[name];
+        if ((ignored || (names_count_ && is_folder_without_sources(entry.name))) && !is_tracked(path)) {
+            ++report_.ignored_folders[entry.name];
             return true;
         }
-        if (is_junction(path)) {
+        if (entry.may_be_junction && is_junction(path)) {
             ++report_.links;
             return true;
         }

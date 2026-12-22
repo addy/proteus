@@ -146,6 +146,7 @@ LIB_SRCS    := \
 	src/core/file_write.cpp \
 	src/core/glob_pattern.cpp \
 	src/core/git_files.cpp \
+	src/core/win_files.cpp \
 	src/core/file_walk.cpp \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \
