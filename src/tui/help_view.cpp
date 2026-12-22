@@ -34,7 +34,7 @@ const HelpKeys kHelpBasics = {
 
 const std::vector<HelpCommands> kHelpCommands = {
     {"Commands: model", {"/model", "/provider", "/effort"}},
-    {"Commands: conversation", {"/new", "/sessions", "/compact", "/clear", "/image", "/paste"}},
+    {"Commands: conversation", {"/new", "/sessions", "/compact", "/clear", "/copy", "/image", "/paste"}},
     {"Commands: permissions and checks", {"/mode", "/permissions", "/dry-run", "/verify"}},
     {"Commands: work in the background", {"/tasks", "/triggers", "/every", "/on-change", "/on-fail"}},
     {"Commands: extensions", {"/mcp", "/skills", "/hooks", "/promoted"}},
@@ -53,6 +53,9 @@ const std::vector<HelpKeys> kHelpKeys = {
       {"Ctrl+S", "Stop Proteus, and send the draft and all waiting messages at once"}}},
     {"Keys: looking around",
      {{"PgUp, PgDn", "Scroll, like the mouse wheel"},
+      {"End", "Go back to the newest line after that"},
+      {"Ctrl+F", "Show all of a row that leaves something out"},
+      {"Shift+↑, Shift+↓", "Select a row. Enter then shows all of it"},
       {"Ctrl+P", "Search all commands"},
       {"Ctrl+B", "Sidebar: session, instructions, MCP servers, skills, hooks"},
       {"Ctrl+T", "Work in the background"},
