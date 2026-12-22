@@ -226,7 +226,7 @@ These lines come only if there is a reason for them:
 ```
 
 - `info` and `warning`: what Proteus tells the user on stderr, too.
-- `tool_refused`: a call wasn't allowed, and `reason` says why. That is the only line about it if the call came from a `code_exec` script or a subagent.
+- `tool_refused`: a call wasn't allowed, or a verification script couldn't be read, and `reason` says why. That is the only line about it if the call came from a `code_exec` script or a subagent.
 - `error`: the provider broke off its reply with this error.
 - `incomplete`: the answer isn't complete. See [Incomplete Answers](#incomplete-answers).
 - `dry_run_summary`: what `--dry-run` has held back.
