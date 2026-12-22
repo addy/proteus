@@ -5,6 +5,7 @@
 | Command | Purpose |
 |---|---|
 | `proteus [opts]` | Launch the interactive alternate-screen TUI (default on a TTY) |
+| `proteus "<prompt>" [opts]` | Launch the TUI and send the prompt. See [A Prompt Without an Option](#a-prompt-without-an-option) |
 | `proteus --tui [opts]` | Explicitly launch the interactive TUI |
 | `proteus --print <prompt \| -> [opts]` | Run a one-shot agentic turn. What is [piped in](#piped-input) is added to the prompt; with `-`, it is the prompt. `--print=<prompt>` takes any text. See [The Prompt](#the-prompt) |
 | `proteus --chat [opts]` | Lightweight line-mode REPL |
@@ -25,6 +26,19 @@
 | `proteus pack [pack-opts] -o <out.com>` | Mint a customized standalone APE binary (see [Configuration](CONFIGURATION.md#custom-binaries-with-proteus-pack)) |
 
 > **macOS note:** When running the raw `.com` file directly under `zsh`, invoke `sh ./proteus.com --info` (or install the cached Mach-O loader via `make install`).
+
+### A Prompt Without an Option
+
+`proteus "fix the bug"` opens the TUI and sends the prompt. It also works with other options, such as `--continue`. Several words without quotes are one prompt, too, but your shell may change some characters in them.
+
+A mistake never reaches the model as a prompt. In these cases, Proteus says what to write instead and exits with `2`:
+
+- **Mistyped subcommands:** `proteus sesions`. If more words follow, as in `proteus model the data`, that can also be a prompt, so the message shows both ways to write it. In quotes, `proteus "model the data"` is always a prompt.
+- **Subcommands after an option:** `sessions`, `trust`, `watch`, `pack`, `hook` and `serve-mcp` have to come right after `proteus`.
+- **Options without dashes, and folders:** `proteus version`, `proteus login`, `proteus ./my-project`. Only `proteus help` works like `--help`.
+- **No terminal:** In a script or a pipe, use `--print`.
+
+To send a single word that isn't taken as a prompt, write `proteus -i sessions`.
 
 ## CLI Flags
 
@@ -291,7 +305,7 @@ With `--chat` and `proteus watch`, each turn has a `result` without an `exit_cod
 |---|---|
 | `0` | Success |
 | `1` | The command or turn failed, the answer is incomplete, or not all of it could be written, for example because the disk is full; the reason is on stderr |
-| `2` | Wrong usage, such as an unknown option, a missing value, or an empty prompt |
+| `2` | Wrong usage, such as an unknown option, a missing value, an empty prompt, or a mistyped subcommand |
 | `128 + N` | Ended by signal `N`, for example `130` after `Ctrl+C` |
 
 The codes are the same on every platform. On Windows, version 0.7.1 and earlier returned them times 256 (`1` arrived as `256`), and Git Bash read that as success.

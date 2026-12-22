@@ -1856,12 +1856,26 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     const std::string subcommand = positional.empty() ? "" : positional[0];
     const bool packed_print = overlay.apparatus_manifest().has_value() &&
                               overlay.apparatus_manifest()->default_print && !positional.empty();
-    const bool interactive =
-        isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && !has_print && !watch_mode && !show_info &&
+    const bool has_terminal = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    const bool converses =
+        !has_print && !watch_mode && !show_info &&
         !list_skills && show_skill_name.empty() && !list_sessions && audit_session_id.empty() &&
         probe_url.empty() && replay_session_id.empty() && replay_cassette_path.empty() &&
         export_cassette_path.empty() && subcommand != "mcp" && subcommand != "auth" &&
         subcommand != "models" && (chat_mode || tui_mode || !packed_print);
+    const bool interactive = has_terminal && converses;
+    if (converses && !positional.empty() && initial_prompt.empty()) {
+        using proteus::PromptGoes;
+        if (subcommand == "help" && positional.size() == 1) {
+            print_usage();
+            return 0;
+        }
+        auto words = proteus::read_command_words(positional, chat_mode                  ? PromptGoes::ToChat
+                                                             : has_terminal || tui_mode ? PromptGoes::ToTui
+                                                                                        : PromptGoes::Nowhere);
+        if (!words.problem.empty()) return output.fail(2, words.problem);
+        initial_prompt = std::move(words.prompt);
+    }
     proteus::ProjectTrustOptions trust_opts;
     trust_opts.trust_for_this_run = trust_project;
     if (interactive) {
@@ -2133,7 +2147,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             (!positional.empty() || !isatty(STDIN_FILENO))) {
             has_print = true;
             if (!positional.empty()) {
-                prompt = positional[0];
+                prompt = proteus::join_words(positional);
             } else {
                 prompt = "-";
             }

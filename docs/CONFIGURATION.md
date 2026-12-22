@@ -332,7 +332,7 @@ Or check in a declarative `apparatus-spec.json` and run `proteus pack --manifest
 | `--lock-mode` | Prevent downgrading approval mode below locked policy |
 | `--lock-overlay <none\|project\|all>` | Ignore `./.proteus/` (`project`) or both `./.proteus/` and `~/.proteus/` (`all`) |
 | `--default-mode <ask\|auto\|yolo>` | Set default runtime approval mode |
-| `--default-print` | Default to headless `--print` mode when given a positional prompt or piped stdin |
+| `--default-print` | Default to headless `--print` mode. All words that belong to no option are the prompt, also without quotes. If there are none, stdin is the prompt |
 | `--disable-tool <name>` | Disable a tool in locked Apparatus policy (repeatable) |
 | `--allow-secrets-unsafe` | Bypass the default literal-secret preflight check on packed JSON |
 | `--verify <file.com>` | Inspect Apparatus manifest, policy lock, CA bundle, and SHA-256 entry digests (alias: `--verify-pack`) |

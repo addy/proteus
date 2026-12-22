@@ -66,7 +66,7 @@ proteus/
 │   │   ├── sessions.cpp/hpp    # Opens a saved session, and decides which provider, model and effort a session gets
 │   │   ├── provider_choice.cpp/hpp # Takes the first provider with a key if nobody has named one
 │   │   ├── key_help.cpp/hpp    # The steps to a key for this system and shell, if there is none
-│   │   ├── command_words.cpp/hpp # The start of `proteus --help`
+│   │   ├── command_words.cpp/hpp # Words on the command line without an option: a prompt or a typo? Also the start of --help
 │   │   ├── saved_sessions.cpp/hpp # Age, folder and title of saved sessions for lists, `proteus sessions`
 │   │   ├── cli_args.cpp/hpp    # The options of Proteus, so that none of them is taken for a prompt
 │   │   ├── piped_input.cpp/hpp # What is piped into --print: waits for it, reads it, adds it to the prompt
@@ -75,7 +75,7 @@ proteus/
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
-│   │   ├── typos.cpp/hpp       # How many typos are between two words
+│   │   ├── typos.cpp/hpp       # How many typos are between two words, and which word was meant
 │   │   ├── text_regex.cpp/hpp  # Regexes for UTF-8 text, on QuickJS's regex engine
 │   │   ├── file_read.cpp/hpp   # Reads a regular file, all of it or part by part
 │   │   ├── file_write.cpp/hpp  # Writes a whole file or leaves it as it was; follows symbolic links
@@ -147,7 +147,7 @@ proteus/
     ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
     ├── claude.cpp              # The conversation as providers get it, checked by strict servers for all four APIs
     ├── composer.cpp            # What keys do to a prompt, driven through the whole interface
-    ├── first-run.cpp           # Which provider a new user gets, the steps to a key, errors of a provider, help
+    ├── first-run.cpp           # Which provider a new user gets, the steps to a key, errors of a provider, help, words on the command line
     ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
     ├── approvals.cpp           # Commands that only read, saved rules, the approval dialog, refused deletes
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools

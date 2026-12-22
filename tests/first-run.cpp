@@ -3,6 +3,7 @@
 #include "mock_model.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/command_words.hpp"
 #include "core/key_help.hpp"
 #include "core/provider_choice.hpp"
 #include "core/sessions.hpp"
@@ -10,6 +11,7 @@
 #include "llm/model_facts.hpp"
 #include "llm/provider_auth.hpp"
 #include "overlay/overlay.hpp"
+#include "pack/pack.hpp"
 #include "store/store.hpp"
 #include "tui/tui_app.hpp"
 
@@ -85,13 +87,14 @@ struct ProgramRun {
 // Runs the finished program like a user whose settings are `config` (for config.json) and `env`. Nothing can leave
 // this computer, because the proxy doesn't exist. Addresses on 127.0.0.1 don't use it.
 ProgramRun run_program(const std::string& config, const std::string& env, const std::string& args,
-                       const std::string& home = make_temp_dir("proteus_home"), const std::string& input = "") {
+                       const std::string& home = make_temp_dir("proteus_home"), const std::string& input = "",
+                       const std::string& program = program_to_test()) {
     proteus::ensure_dir_recursive(home + "/.proteus");
     proteus::ensure_dir_recursive(home + "/work/.git");
     if (!config.empty()) write_file_str(home + "/.proteus/config.json", config);
     write_file_str(home + "/in.txt", input);
     const std::string cmd = "env -i PATH=\"$PATH\" HOME='" + home + "' HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 " +
-                            env + " sh '" + program_to_test() + "' " + args + " -C '" + home + "/work' >'" + home + "/out.txt' 2>'" +
+                            env + " sh '" + program + "' " + args + " -C '" + home + "/work' >'" + home + "/out.txt' 2>'" +
                             home + "/err.txt' <'" + home + "/in.txt'";
     ProgramRun run;
     const int st = std::system(cmd.c_str());
@@ -1061,7 +1064,7 @@ TEST(usage_starts_with_what_people_do_most) {
     for (size_t at = start.find("\n  proteus "); at != std::string::npos; at = start.find("\n  proteus ", at + 1)) ++uses;
     EXPECT_EQ(uses, 5u);
     size_t last = 0;
-    for (const char* use : {"\n  proteus   ", "\n  proteus -i \"", "\n  proteus --continue ", "\n  proteus --print \"", "\n  proteus auth copilot ", "/help"}) {
+    for (const char* use : {"\n  proteus   ", "\n  proteus \"", "\n  proteus --continue ", "\n  proteus --print \"", "\n  proteus auth copilot ", "/help"}) {
         const size_t at = start.find(use);
         CHECK_CASE(at != std::string::npos && at > last, std::string("not there, or not in its place: ") + use + "\n" + start);
         last = at;
@@ -1074,6 +1077,115 @@ TEST(usage_starts_with_what_people_do_most) {
     size_t lists = 0;
     for (size_t at = chat.err.find("Commands: /"); at != std::string::npos; at = chat.err.find("Commands: /", at + 1)) ++lists;
     CHECK_CASE(chat.code == 0 && lists == 2 && server.count() == 0, chat.out + chat.err);
+}
+
+TEST(words_are_a_prompt_or_a_command) {
+    using Words = std::vector<std::string>;
+    using proteus::PromptGoes;
+    const std::string folder = make_temp_dir("proteus_words");
+    const auto problem_with = [](const Words& words, const std::vector<std::string>& parts, PromptGoes where = PromptGoes::ToTui) {
+        const auto read = proteus::read_command_words(words, where);
+        std::string what;
+        for (const auto& word : words) what += "[" + word + "] ";
+        CHECK_CASE(read.prompt.empty() && !read.problem.empty(), what + "is a prompt: " + read.prompt);
+        for (const auto& part : parts) CHECK_CASE(contains(read.problem, part), what + "without " + part + ": " + read.problem);
+    };
+
+    // With quotes and without them. An ordinary word can look like a command.
+    for (const Words& words : std::vector<Words>{{"fix the bug"}, {"fix", "the", "bug"}, {"fix"}, {"model the data"}, {"sessions are slow"}, {"look", "at", "the", "tests"},
+                                                 {"patch", "the", "parser"}, {"match", "the", "style"}, {"pick", "up", "the", "work"}, {"map", "the", "code"},
+                                                 {"auto", "format", "it"}, {"rust", "or", "go?"}, {"modules", "need", "tests"}, {"auth,", "then", "the", "rest"},
+                                                 {"continue", "with", "the", "tests"}, {"help", "me"}, {"README.md"}, {"/model"}, {"test"}}) {
+        std::string expected;
+        for (const auto& word : words) expected += (expected.empty() ? "" : " ") + word;
+        const auto read = proteus::read_command_words(words, PromptGoes::ToTui);
+        CHECK_CASE(read.prompt == expected && read.problem.empty(), expected + ": " + read.prompt + read.problem);
+    }
+    EXPECT_EQ(proteus::read_command_words({"  fix it\n"}, PromptGoes::ToTui).prompt, "fix it");
+    problem_with({" \n"}, {"The prompt is empty"});
+
+    // A single word that is almost a command
+    const std::pair<const char*, const char*> typos[] = {
+        {"sesions", "sessions"}, {"session", "sessions"}, {"Sessions", "sessions"}, {"sessoins", "sessions"}, {"model", "models"}, {"atuh", "auth"}, {"mpc", "mcp"},
+        {"serve", "serve-mcp"}, {"servemcp", "serve-mcp"}, {"wach", "watch"}, {"trsut", "trust"}, {"hok", "hook"}, {"pakc", "pack"},
+    };
+    for (const auto& [typed, meant] : typos) {
+        problem_with({typed}, {"There is no command \"" + std::string(typed) + "\". Did you mean `proteus " + meant + "`?", "proteus -i \"" + std::string(typed) + "\""});
+    }
+    // The first of several words
+    problem_with({"model", "the", "data"}, {"There is no command \"model\". Did you mean `proteus models`?", "proteus \"model the data\""});
+    problem_with({"sesions", "prune"}, {"`proteus sessions`", "proteus \"sesions prune\""});
+    problem_with({"mpc", "list"}, {"`proteus mcp`"});
+    problem_with({"model", "$HOME", "\"x\""}, {"`proteus models`", "proteus \"<prompt>\""});  // an example has to work in every shell
+
+    // Commands that only work in the first place
+    for (const char* command : {"sessions", "trust", "watch", "pack", "hook", "serve-mcp"}) {
+        problem_with({command}, {std::string(command) + " has to come right after `proteus`", "proteus -i \"" + std::string(command) + "\""});
+    }
+    problem_with({"watch", "the", "logs"}, {"watch has to come right after `proteus`", "proteus \"watch the logs\""});
+
+    // Options without dashes, and what other programs have as a command
+    const std::pair<const char*, const char*> options[] = {
+        {"version", "--version"}, {"continue", "--continue"}, {"resume", "--resume"}, {"info", "--info"}, {"skills", "--skills"}, {"chat", "--chat"}, {"login", "auth copilot"},
+        {"logout", "auth logout copilot"},
+    };
+    for (const auto& [typed, meant] : options) problem_with({typed}, {"There is no command \"" + std::string(typed) + "\". Did you mean `proteus " + meant + "`?"});
+
+    problem_with({folder}, {"is a folder", "proteus -C "});
+    problem_with({"."}, {"\".\" is a folder. To work there, write: proteus -C \".\""});
+
+    // Places that take no prompt
+    problem_with({"fix", "it"}, {"There is no terminal", "proteus --print \"fix it\""}, PromptGoes::Nowhere);
+    problem_with({"fix", "it"}, {"--chat", "proteus \"fix it\""}, PromptGoes::ToChat);
+    problem_with({"sesions"}, {"`proteus sessions`"}, PromptGoes::Nowhere);
+}
+
+TEST(program_says_what_to_write_instead) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("no"); });
+    const std::string options = " --no-mcp --base-url " + server.url() + "/v1";
+    const std::pair<const char*, const char*> cases[] = {
+        {"'fix the bug'", "proteus --print \"fix the bug\""}, {"fix the bug", "proteus --print \"fix the bug\""}, {"sesions", "`proteus sessions`"},
+        {"model the data", "proteus \"model the data\""}, {"--yolo trust", "right after `proteus`"}, {"version", "`proteus --version`"}, {"--chat fix it", "proteus \"fix it\""},
+    };
+    for (const auto& [words, part] : cases) {
+        const std::string home = make_temp_dir("proteus_words");
+        const auto run = run_program("", "OPENAI_API_KEY=SECRET", words + options, home);
+        CHECK_CASE(run.code == 2 && run.out.empty() && run.err.starts_with("Error: ") && contains(run.err, part) && !contains(run.err, "Usage:"),
+                   std::string(words) + ": " + std::to_string(run.code) + " " + run.out + run.err);
+        CHECK_CASE(access((home + "/.proteus/state.db").c_str(), F_OK) != 0, std::string(words) + ": nothing is opened for that");
+    }
+    for (const char* words : {"help", ""}) {
+        const auto run = run_program("", "OPENAI_API_KEY=SECRET", words + options);
+        CHECK_CASE(run.code == 0 && contains(run.out, "\nUsage:\n"), std::string(words) + ": " + std::to_string(run.code) + " " + run.err);
+    }
+    // Words beside an option that needs none, and the commands that work after options
+    CHECK_CASE(run_program("", "", "--info").code == 0 && run_program("", "", "sesions --info").code == 0, "--info");
+    EXPECT_EQ(server.count(), 0u);
+    const auto models = run_program("", "OPENAI_API_KEY=SECRET", "--no-mcp --base-url " + server.url() + "/v1 models");
+    CHECK_CASE(server.count() == 1 && !contains(models.err, "right after"), models.out + models.err);
+}
+
+// A program that was packed with --default-print has no option in front of its prompt.
+TEST(packed_program_takes_all_words) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    proteus::PackOptions options;
+    options.source_ape_path = program_to_test();
+    options.output_path = make_temp_dir("proteus_packed") + "/packed.com";
+    options.default_print = true;
+    const auto packed = proteus::pack_ape_binary(options);
+    CHECK_CASE(packed.ok(), packed.ok() ? "" : packed.error->message);
+
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Done."); });
+    for (const char* words : {"fix the bug", "model the data", "look 'at this'", "sesions"}) {
+        const size_t before = server.count();
+        const auto run = run_program("", "OPENAI_API_KEY=SECRET", std::string(words) + " --no-mcp --base-url " + server.url() + "/v1 --model m", make_temp_dir("proteus_home"), "",
+                                     options.output_path);
+        std::string prompt = words;
+        std::erase(prompt, '\'');
+        CHECK_CASE(run.code == 0 && contains(run.out, "Done.") && server.count() == before + 1 && contains(server.body(before), json_quote(prompt)),
+                   std::string(words) + ": " + std::to_string(run.code) + " " + run.out + run.err + server.body(before).substr(0, 300));
+    }
 }
 
 }  // namespace
