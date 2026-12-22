@@ -197,7 +197,8 @@ std::string tool_names(proteus::McpManager& mcp) {
 //     sleep        reads nothing until the test calls wake_up(), and answers then
 //     flood N HOW  answers with N MiB, and has the id "first" or "last". With "question", it sends such a request, and answers
 //     ask, form    asks the model or the user, and returns the answer. With "withdraw N M", it takes the question back
-//                  after N milliseconds, and answers M milliseconds later. See rpc_question() for others
+//                  after N milliseconds, and answers M milliseconds later. With "go on", it answers the call at once.
+//                  See rpc_question() for others
 //     learn NAME   has a tool of this name from now on, and says that its tools have changed. After "trouble", it can't
 //                  list them any more
 //
@@ -297,14 +298,16 @@ TEST_PROGRAM(mcp_server) {
         }
         if (m.tool == "ask" || m.tool == "form") {
             const std::string id = "\"q" + std::to_string(asked.size() + 1) + "\"";
-            asked[id] = m.id;
+            asked[id] = m.text == "go on" ? "null" : m.id;
             say(rpc_question(id, m.tool, m.text));
             int until_cancel_ms = 0, until_answer_ms = 0;
-            if (std::sscanf(m.text.c_str(), "withdraw %d %d", &until_cancel_ms, &until_answer_ms) != 2) continue;
-            usleep(static_cast<useconds_t>(until_cancel_ms) * 1000);
-            say(rpc_cancel(id));
-            asked[id] = "null";
-            usleep(static_cast<useconds_t>(until_answer_ms) * 1000);
+            if (std::sscanf(m.text.c_str(), "withdraw %d %d", &until_cancel_ms, &until_answer_ms) == 2) {
+                usleep(static_cast<useconds_t>(until_cancel_ms) * 1000);
+                say(rpc_cancel(id));
+                asked[id] = "null";
+                usleep(static_cast<useconds_t>(until_answer_ms) * 1000);
+            }
+            if (asked[id] != "null") continue;
         }
         say(rpc_result(m.id, m.tool == "send"     ? m.text
                              : m.tool == "look"   ? images_result(m.text)
@@ -1054,6 +1057,58 @@ TEST(slow_mcp_servers_over_http) {
     server.set_busy(false);
     const TimedCall next = call("echo", "hello");
     CHECK_CASE(next.output == "hello", next.what());
+}
+
+TEST(questions_end_when_their_call_has_an_answer) {
+    // These servers ask the user, and answer the call without waiting for that.
+    StdioServer stdio_server({}, 2000);
+    std::atomic<int> answers_over_http{0};
+    KeepAliveServer http_server([&](const RpcMessage& m, const KeepAliveServer::Connection& c) -> std::optional<std::string> {
+        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
+        if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
+        if (m.answer == "cancel") ++answers_over_http;
+        if (m.method != "tools/call") return http_answer("202 Accepted", "");
+        c.say(kStream);
+        c.say(sse(rpc_question("\"q1\"", "form")));
+        c.say(sse(rpc_result(m.id, text_result(m.text))));
+        return std::nullopt;
+    });
+    proteus::HttpClient http;
+    proteus::McpManager over_http(&http, nullptr, nullptr);
+    over_http.add_server_config(http_server_config(http_server.url()));
+
+    std::atomic<int> forms{0}, ended{0};
+    std::atomic<bool> answered{false};
+    for (proteus::McpManager* mcp : {&over_http, &stdio_server.mcp}) {
+        mcp->set_elicitation_handler([&](const proteus::McpElicitationRequest& form) {
+            ++forms;
+            (void)wait_until([&] { return form.cancelled() || answered.load(); });
+            if (form.cancelled()) ++ended;
+            return proteus::McpElicitationResponse{"cancel", "{}"};
+        });
+        forms = ended = 0;
+        EXPECT_TRUE(mcp->connect_server("notes", false).ok());
+        const std::string answer = mcp->execute_tool("notes", "form", R"({"text":"go on"})").output;
+        CHECK_CASE(answer == "go on", answer);
+        // The time of the next call counts.
+        const TimedCall next([&] { return mcp == &over_http ? said("didn't answer within 2 seconds") : stdio_server.call("wait"); });
+        CHECK_CASE(has(next.output, "didn't answer within 2 seconds") && next.ms < kAtOnceMs, next.what());
+        CHECK_CASE(wait_until([&] { return forms == 1 && ended == 1; }), std::to_string(forms) + " forms, " + std::to_string(ended) + " ended");
+        const auto heard = [&] { return mcp == &over_http ? answers_over_http.load() : stdio_server.count("answer cancel"); };
+        CHECK_CASE(wait_until([&] { return heard() == 1; }), std::to_string(heard()) + " answers");
+    }
+
+    // A server that waits for the user may do nothing else meanwhile. So a call that comes then has all its time afterwards.
+    std::string first;
+    std::thread asking([&] { first = stdio_server.call("form").output; });
+    (void)wait_until([&] { return forms == 2; });
+    const TimedCall second([&] { return stdio_server.call("wait"); }, [&] {
+        usleep(3000000);
+        answered.store(true);
+    });
+    asking.join();
+    CHECK_CASE(first == "cancel", first);
+    CHECK_CASE(has(second.output, "didn't answer within 2 seconds") && second.ms > 4500 && second.ms < kAtOnceMs, second.what());
 }
 
 TEST(old_http_servers_get_a_connection_for_each_request) {
