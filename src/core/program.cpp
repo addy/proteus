@@ -580,7 +580,12 @@ void StartedProgram::release() {
     job_ = 0;
 }
 
-bool open_pipe(int fds[2]) { return pipe2(fds, O_CLOEXEC) == 0; }
+bool open_pipe(int fds[2]) {
+    // Writing to a program that has ended should be an error, and not the end of Proteus.
+    static const auto before = signal(SIGPIPE, SIG_IGN);
+    (void)before;
+    return pipe2(fds, O_CLOEXEC) == 0;
+}
 
 std::string original_env_value(const std::string& name) {
     if (process_is_windows_host()) return windows_environment_value(name);
