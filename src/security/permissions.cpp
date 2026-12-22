@@ -943,17 +943,21 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
         (void)tcflush(fileno(in), TCIFLUSH);
     }
 
-    char line[256]{};
-    bool ok = (std::fgets(line, sizeof(line), in) != nullptr);
+    const ApprovalResult answer = read_cli_answer(in);
     if (close_in) std::fclose(in);
+    return answer;
+}
 
-    if (!ok) return ApprovalResult{UserApproval::Deny, "EOF on approval prompt"};
-    std::string ans = to_lower(trim(line));
+ApprovalResult PermissionEngine::read_cli_answer(FILE* in) {
+    char line[256]{};
+    if (!std::fgets(line, sizeof(line), in)) return ApprovalResult{UserApproval::Deny, "EOF on approval prompt"};
+    const std::string typed = trim(line);
+    const std::string ans = to_lower(typed);
     if (ans == "y" || ans == "yes") return ApprovalResult{UserApproval::AllowOnce, ""};
     if (ans == "s" || ans == "session") return ApprovalResult{UserApproval::AllowSession, ""};
     if (ans == "a" || ans == "always") return ApprovalResult{UserApproval::AllowAlways, ""};
     if (ans.size() > 2 && ans[0] == 'n' && ans[1] == ' ') {
-        return ApprovalResult{UserApproval::Deny, trim(std::string_view(ans).substr(2))};
+        return ApprovalResult{UserApproval::Deny, trim(std::string_view(typed).substr(2))};
     }
     return ApprovalResult{UserApproval::Deny, ""};
 }

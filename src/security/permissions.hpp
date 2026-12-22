@@ -207,6 +207,8 @@ public:
 
     // Default interactive terminal prompt handler.
     static ApprovalResult default_cli_prompt(const PermissionRequest& req);
+    // Reads the line that the user types there.
+    static ApprovalResult read_cli_answer(FILE* in);
 
 private:
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;
