@@ -3,6 +3,7 @@
 #include "support.hpp"
 
 #include "core/cli_args.hpp"
+#include "core/json_compact.hpp"
 #include "core/piped_input.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
@@ -493,6 +494,19 @@ TEST(print_names_each_refused_tool_and_the_reason) {
     write_file_str(home.ws + "/check.ts", "export default () => ({ok: true});\n");
     ran = run(home, {"--db", db, "--yolo", "--verify-script", "check.ts", "--print", "Write."});
     CHECK_CASE(count_of(ran.err, refusal("verify_pipeline", rule)) == 1, ran.err);
+}
+
+TEST(json_keeps_a_text_that_was_utf16) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    const std::string utf16("\xFF\xFEG\0r\0\xFC\0\xDF\0e\0", 12);
+    (void)yyjson_mut_obj_add_strncpy(doc, root, "UTF-16", utf16.data(), utf16.size());
+    (void)yyjson_mut_obj_add_str(doc, root, "Latin-1", "Gr\xFC\xDF" "e");
+    (void)yyjson_mut_obj_add_str(doc, root, "UTF-8", "Grüße");
+    const std::string json = proteus::serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    EXPECT_EQ(json, std::string(R"({"UTF-16":"Grüße","Latin-1":"Gr��e","UTF-8":"Grüße"})"));
 }
 
 // --- The prompt ---
