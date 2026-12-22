@@ -1,4 +1,4 @@
-// Approvals: what runs without a question, and what an answer saves.
+// Approvals: what runs without a question, what an answer saves, and what the dialog shows.
 #include "support.hpp"
 
 #include "core/replay.hpp"
@@ -969,6 +969,225 @@ TEST(approvals_policy_patterns) {
     EXPECT_TRUE(user.last.remember.empty());
     EXPECT_TRUE(!user.last.cannot_remember.empty());
     EXPECT_TRUE(perms.saved_rules().empty());
+}
+
+// The approval dialog: typing can't answer it, it names the rule, and it hides nothing.
+TEST(approvals_dialog) {
+    using namespace proteus::tui;
+    proteus::OverlayFS overlay("/zip", "", "");
+    proteus::PermissionEngine perms;
+    TuiContext ctx;
+    ctx.overlay = &overlay;
+    ctx.permissions = &perms;
+    TuiApp app(ctx);
+    int64_t now = 1000000;
+    app.set_clock_for_test([&] { return now; });
+    CellBuffer buf(110, 30);
+    auto shows = [&](const std::string& text) {
+        app.render_frame(buf, 110, 30);
+        return buffer_contains(buf, text);
+    };
+    auto key = [&](KeyCode code, const char* text = "") {
+        InputEvent ev;
+        ev.kind = InputEvent::Kind::Key;
+        ev.key = code;
+        ev.text = text;
+        (void)app.handle_event(ev);
+    };
+    auto type = [&](const std::string& text) {
+        for (char c : text) {
+            now += 60;
+            key(KeyCode::Char, std::string(1, c).c_str());
+        }
+    };
+    proteus::PermissionRequest question{"shell", "git add a.txt", "Run shell command", "git add a.txt",
+                                        shell_in("bash")};
+    question.remember = proteus::rules_for_request(question);
+
+    // 0. After a message is sent, nobody is typing any more.
+    type("go");
+    key(KeyCode::Enter);
+    now += 100;
+    app.open_permission_question(question);
+    now += 260;
+    EXPECT_TRUE(shows("Enter confirms"));
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // 1. Typing goes on into the draft, whatever the letters are, until a pause of 0.7 s.
+    type("while you are at it, look at the re");
+    app.open_permission_question(question);
+    EXPECT_TRUE(app.has_permission_dock());
+    type("adme and say yes or no: y, s, a, n, 1, 2, 3, 4");
+    key(KeyCode::Escape);
+    key(KeyCode::Enter);
+    EXPECT_TRUE(app.has_permission_dock());
+    EXPECT_EQ(app.composer_text(),
+              std::string("while you are at it, look at the readme and say yes or no: y, s, a, n, 1, 2, 3, 4"));
+    EXPECT_TRUE(shows("Your typing goes to the draft. Pause to answer."));
+    EXPECT_TRUE(buffer_contains(buf, "Draft: "));
+    now += 600;
+    type("!");
+    EXPECT_TRUE(app.has_permission_dock());
+    now += 700;
+    EXPECT_TRUE(shows("Enter confirms"));
+
+    // 2. `a` only selects the row that saves a rule. Enter confirms it.
+    key(KeyCode::Char, "a");
+    EXPECT_TRUE(app.has_permission_dock());
+    EXPECT_TRUE(shows("Enter saves this rule"));
+    key(KeyCode::Char, "3");
+    EXPECT_TRUE(app.has_permission_dock());
+    key(KeyCode::Enter);
+    EXPECT_TRUE(!app.has_permission_dock());
+    EXPECT_TRUE(app.composer_text().ends_with("4!"));
+
+    // 3. A key pressed at the moment the dialog appears was meant for the draft too.
+    now += 5000;
+    app.open_permission_question(question);
+    now += 100;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(app.has_permission_dock());
+    EXPECT_TRUE(app.composer_text().ends_with("4!y"));
+    now += 700;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(!app.has_permission_dock());
+    app.open_permission_question(question);
+    now += 5000;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // The filter of a picker is typing too.
+    now += 5000;
+    app.open_mode_picker();
+    type("au");
+    app.open_permission_question(question);
+    now += 300;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(app.has_permission_dock());
+    now += 700;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // So is the command palette, which stays open over the question.
+    now += 5000;
+    app.open_slash_palette();
+    type("mod");
+    app.open_permission_question(question);
+    type("el, then look at");
+    now += 400;
+    key(KeyCode::Escape);
+    EXPECT_TRUE(!app.has_modal());
+    now += 100;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(app.has_permission_dock());
+    now += 700;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // Also if the typing only starts when the question is already there.
+    now += 5000;
+    app.open_slash_palette();
+    app.open_permission_question(question);
+    now += 5000;
+    type("model");
+    key(KeyCode::Escape);
+    now += 100;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(app.has_permission_dock());
+    now += 700;
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // 4. The dialog names the rule it would save.
+    app.open_permission_question(question);
+    now += 5000;
+    EXPECT_TRUE(shows("1. Yes, allow once"));
+    EXPECT_TRUE(buffer_contains(buf, "2. Yes, for this session: git add …"));
+    EXPECT_TRUE(buffer_contains(buf, "3. Yes, always in this project: git add …"));
+
+    // 5. Row 4 asks what to do instead, by either key. Esc goes back, and there means no.
+    for (const char* k : {"n", "4"}) {
+        key(KeyCode::Char, k);
+        EXPECT_TRUE(app.has_permission_dock());
+        EXPECT_TRUE(shows("Tell Proteus what to do instead"));
+        key(KeyCode::Char, "x");
+        key(KeyCode::Escape);
+        EXPECT_TRUE(app.has_permission_dock());
+        EXPECT_TRUE(!shows("Tell Proteus what to do instead"));
+    }
+    key(KeyCode::Escape);
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // 6. What doesn't fit is counted, and `v` shows all of it.
+    std::string script;
+    for (int i = 1; i <= 39; ++i) script += "echo step-" + std::to_string(i) + "\n";
+    script += "rm -rf ./important-dir";
+    proteus::PermissionRequest longer{"shell", script, "Run shell command", script, shell_in("bash")};
+    longer.remember = proteus::rules_for_request(longer);
+    // The rule is about the one part that does more than read, so that is in view from the start.
+    app.open_permission_question(longer);
+    now += 5000;
+    EXPECT_TRUE(shows("always in this project: rm -rf ./important-dir"));
+    key(KeyCode::Escape);
+    script += "$SUFFIX";  // now only the whole text can be saved
+    longer.target = longer.details = script;
+    longer.remember = proteus::rules_for_request(longer);
+    app.open_permission_question(longer);
+    now += 5000;
+    EXPECT_TRUE(shows("more lines"));
+    int first_hidden = 0;
+    for (int i = 1; i <= 40 && first_hidden == 0; ++i) {
+        if (i == 40 || !buffer_contains(buf, "echo step-" + std::to_string(i) + " ")) first_hidden = i;
+    }
+    EXPECT_TRUE(first_hidden > 3);
+    EXPECT_TRUE(buffer_contains(buf, "… " + std::to_string(40 - first_hidden + 1) + " more lines"));
+    EXPECT_TRUE(!buffer_contains(buf, "important-dir"));
+    EXPECT_TRUE(buffer_contains(buf, "always in this project: exactly this command"));
+    key(KeyCode::Char, "v");
+    EXPECT_TRUE(shows(" of 40"));
+    EXPECT_TRUE(!buffer_contains(buf, "important-dir"));
+    key(KeyCode::End);
+    EXPECT_TRUE(shows("rm -rf ./important-dir"));
+    EXPECT_TRUE(buffer_contains(buf, "4. No, tell Proteus what to do"));
+    key(KeyCode::Escape);
+    EXPECT_TRUE(app.has_permission_dock());
+    EXPECT_TRUE(shows("more lines"));
+    key(KeyCode::Char, "y");
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // A target that is cut off in the header is part of the text below it.
+    std::string url = "https://example.com/?" + std::string(150, 'q') + "&end=visible";
+    app.open_permission_question({"web_fetch", url, "Fetch URL", ""});
+    now += 5000;
+    EXPECT_TRUE(shows("&end=visible"));
+    key(KeyCode::Escape);
+
+    // 7. Without a rule to save, those two answers are switched off and say why.
+    proteus::PermissionRequest every_time = question;
+    every_time.remember.clear();
+    every_time.cannot_remember = "the policy asks every time";
+    app.open_permission_question(every_time);
+    now += 5000;
+    EXPECT_TRUE(shows("2. Yes, for this session (not here: the policy asks every time)"));
+    for (const char* k : {"s", "2", "a", "3"}) key(KeyCode::Char, k);
+    EXPECT_TRUE(app.has_permission_dock());
+    key(KeyCode::Down);
+    key(KeyCode::Enter);
+    EXPECT_TRUE(shows("Tell Proteus what to do instead"));
+    key(KeyCode::Enter);
+    EXPECT_TRUE(!app.has_permission_dock());
+
+    // 8. A rule that is wider than the window wraps instead of being cut.
+    proteus::PermissionRequest chain{"shell", "npm install && npm run build && docker compose up", "", "",
+                                     shell_in("bash")};
+    chain.remember = proteus::rules_for_request(chain);
+    app.open_permission_question(chain);
+    now += 5000;
+    CellBuffer narrow(60, 30);
+    app.render_frame(narrow, 60, 30);
+    EXPECT_TRUE(buffer_contains(narrow, "npm install …"));
+    EXPECT_TRUE(buffer_contains(narrow, "docker compose up"));
 }
 
 }  // namespace

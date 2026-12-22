@@ -13,6 +13,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -150,6 +151,9 @@ public:
     const std::vector<PlanStep>& steps() const { return steps_; }
     bool has_modal() const { return modal_kind_ != ModalKind::None; }
     bool has_permission_dock() const { return perm_dock_active_; }
+    // Opens the dialog the way a question from a running turn does.
+    void open_permission_question(const PermissionRequest& req);
+    void set_clock_for_test(std::function<int64_t()> clock) { clock_ = std::move(clock); }
     bool has_dry_run_dock() const { return dry_run_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
     size_t queued_count() const { return queued_messages_.size(); }
@@ -459,6 +463,28 @@ private:
     bool perm_deny_typing_ = false;
     std::string perm_deny_feedback_;
     std::shared_ptr<PendingPermission> pending_perm_;
+    std::mutex perm_question_mu_;  // one question at a time
+
+    // Someone who is typing when the dialog opens goes on typing into the draft. The dialog takes
+    // answers once they pause.
+    static constexpr int64_t kTypingPauseMs = 700;
+    static constexpr int64_t kTypingRecentMs = 1000;
+    static constexpr int64_t kOpenGraceMs = 250;
+    std::function<int64_t()> clock_;
+    int64_t now_ms() const;
+    int64_t last_typed_ms_ = 0;
+    bool perm_was_typing_ = false;
+    bool drawn_waiting_for_pause_ = false;
+    bool waiting_for_typing_pause() const;
+    bool type_into_draft(const InputEvent& ev);
+
+    bool perm_full_view_ = false;  // the dialog fills the screen and shows everything
+    int perm_scroll_ = 0;
+    int perm_max_scroll_ = 0;
+    std::vector<StyledLine> permission_preview_lines(int w) const;
+    // The answers as they are shown, wrapped to the width: (answer, text).
+    std::vector<std::pair<int, std::string>> permission_answer_rows(int w) const;
+    void answer_permission(int row);
 
     void open_dry_run_dock();
 

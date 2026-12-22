@@ -780,6 +780,7 @@ int TuiApp::run() {
             dirty_frame_ = true;
         }
         maybe_launch_bg_wakeup();
+        if (perm_dock_active_ && drawn_waiting_for_pause_ && !waiting_for_typing_pause()) dirty_frame_ = true;
 
         // First fragment paints immediately; coalesce rapid streaming delta bursts up to 12 ms.
         int64_t since_render = now_ms - last_render_ms_;
@@ -839,7 +840,7 @@ int TuiApp::run() {
 
         std::vector<InputEvent> events;
         int wait_ms = dirty_frame_ ? std::max(1, static_cast<int>(12 - (unix_now_ms() - last_render_ms_)))
-                                   : (animating ? 80 : 250);
+                                   : (animating || perm_dock_active_ ? 80 : 250);
         (void)term_.poll_events(wait_ms, events);
         for (const auto& ev : events) {
             if (ev.kind == InputEvent::Kind::Resize) {
@@ -883,6 +884,10 @@ int TuiApp::run() {
 // ---------------------------------------------------------------------------
 
 ApprovalResult TuiApp::request_permission_blocking(const PermissionRequest& req) {
+    if (!running_ || cancel_requested_.load()) {
+        return ApprovalResult{UserApproval::Deny, "cancelled"};
+    }
+    std::lock_guard<std::mutex> one_at_a_time(perm_question_mu_);
     if (!running_ || cancel_requested_.load()) {
         return ApprovalResult{UserApproval::Deny, "cancelled"};
     }
@@ -939,6 +944,8 @@ void TuiApp::resolve_permission(UserApproval choice, std::string feedback) {
     perm_dock_opened_ms_ = 0;
     perm_deny_typing_ = false;
     perm_deny_feedback_.clear();
+    perm_was_typing_ = false;
+    perm_full_view_ = false;
     if (term_.active()) {
         term_.set_program_status(busy_.load() ? "working" : "idle");
     }
@@ -1561,8 +1568,7 @@ void TuiApp::drain_ui_events() {
             case UiEvent::Kind::RequestPermission: {
                 std::lock_guard<std::mutex> lk(modal_bridge_mu_);
                 if (pending_perm_) {
-                    open_permission_preview(pending_perm_->req);
-                    perm_dock_opened_ms_ = unix_now_ms();
+                    open_permission_question(pending_perm_->req);
                     if (term_.active()) term_.set_program_status("blocked", "permission");
                 }
                 break;
@@ -1734,9 +1740,47 @@ void TuiApp::open_permission_preview(const PermissionRequest& req) {
     perm_deny_typing_ = false;
     perm_deny_feedback_.clear();
     perm_dock_opened_ms_ = 0;
+    perm_was_typing_ = false;
+    perm_full_view_ = false;
+    perm_scroll_ = 0;
     perm_dock_active_ = true;
     picker_kind_ = PickerKind::None;
     ac_open_ = false;
+}
+
+void TuiApp::open_permission_question(const PermissionRequest& req) {
+    open_permission_preview(req);
+    perm_dock_opened_ms_ = now_ms();
+    perm_was_typing_ = last_typed_ms_ > 0 && perm_dock_opened_ms_ - last_typed_ms_ < kTypingRecentMs;
+}
+
+int64_t TuiApp::now_ms() const { return clock_ ? clock_() : unix_now_ms(); }
+
+bool TuiApp::waiting_for_typing_pause() const {
+    if (!perm_dock_active_ || perm_dock_opened_ms_ == 0) return false;
+    const int64_t now = now_ms();
+    // A key this soon after the dialog appeared was meant for something else.
+    if (now - perm_dock_opened_ms_ < kOpenGraceMs) return true;
+    return perm_was_typing_ && now - last_typed_ms_ < kTypingPauseMs;
+}
+
+bool TuiApp::type_into_draft(const InputEvent& ev) {
+    if (ev.kind == InputEvent::Kind::Key) {
+        // These answer or leave the dialog, or open something over it.
+        if (ev.key == KeyCode::Escape || ev.key == KeyCode::Tab || ev.key == KeyCode::BackTab) return true;
+        if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) return true;
+        // Sending a message is fine while a turn runs: it waits in the queue. Commands aren't.
+        if (ev.key == KeyCode::Enter && !(ev.mods & (kModShift | kModAlt)) &&
+            (!busy_.load() || composer_.starts_with('/'))) {
+            return true;
+        }
+    }
+    ac_open_ = false;
+    bool go_on = handle_composer_event(ev);
+    ac_open_ = false;
+    last_typed_ms_ = now_ms();
+    perm_was_typing_ = true;
+    return go_on;
 }
 
 void TuiApp::open_elicitation_preview(const McpElicitationRequest& req) {
@@ -3024,8 +3068,20 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
+    // Typing in the draft, a filter or a form. It must not answer a question that opens meanwhile.
+    if ((!perm_dock_active_ || modal_kind_ != ModalKind::None) &&
+        (ev.kind == InputEvent::Kind::Paste ||
+         (ev.kind == InputEvent::Kind::Key && (ev.key == KeyCode::Char || ev.key == KeyCode::Backspace)))) {
+        last_typed_ms_ = now_ms();
+        perm_was_typing_ = true;  // for a question that is already open; a new one looks at the time
+    }
+
     if (modal_kind_ != ModalKind::None) {
         return handle_modal_event(ev);
+    }
+
+    if (perm_dock_active_ && perm_full_view_) {
+        return handle_permission_dock_event(ev);
     }
 
     // Mouse scroll & card click inside transcript — works EVEN while inline approval/picker dock is open!
@@ -3525,10 +3581,32 @@ void TuiApp::draw_dry_run_dock(CellBuffer& buf, Rect r) {
     }
 }
 
+void TuiApp::answer_permission(int row) {
+    if (row == 3) {
+        perm_selected_ = 3;
+        perm_deny_typing_ = true;
+        perm_deny_feedback_.clear();
+        return;
+    }
+    // Nothing to save: only "once" and "no" are answers.
+    if (row != 0 && active_perm_req_.remember.empty()) return;
+    constexpr UserApproval kChoices[3] = {
+        UserApproval::AllowOnce,
+        UserApproval::AllowSession,
+        UserApproval::AllowAlways,
+    };
+    resolve_permission(kChoices[std::clamp(row, 0, 2)]);
+}
+
 bool TuiApp::handle_permission_dock_event(const InputEvent& ev) {
+    if (ev.kind == InputEvent::Kind::Mouse && perm_full_view_) {
+        if (ev.mouse_kind == MouseKind::WheelUp) perm_scroll_ = std::max(0, perm_scroll_ - 3);
+        if (ev.mouse_kind == MouseKind::WheelDown) perm_scroll_ = std::min(perm_max_scroll_, perm_scroll_ + 3);
+        return true;
+    }
     if (ev.kind != InputEvent::Kind::Key && ev.kind != InputEvent::Kind::Paste) return true;
 
-    // Optional deny-feedback typing mode ("No, tell Proteus what to do instead")
+    // "No, tell Proteus what to do"
     if (perm_deny_typing_) {
         if (ev.kind == InputEvent::Kind::Paste) {
             std::string clean = ev.text;
@@ -3559,49 +3637,52 @@ bool TuiApp::handle_permission_dock_event(const InputEvent& ev) {
         return true;
     }
 
+    if (waiting_for_typing_pause()) return type_into_draft(ev);
     if (ev.kind != InputEvent::Kind::Key) return true;
+
+    if (perm_full_view_) {
+        const int page = std::max(3, last_rows_ - 10);
+        int to = perm_scroll_;
+        if (ev.key == KeyCode::Up) to -= 1;
+        else if (ev.key == KeyCode::Down) to += 1;
+        else if (ev.key == KeyCode::PageUp) to -= page;
+        else if (ev.key == KeyCode::PageDown) to += page;
+        else if (ev.key == KeyCode::Home) to = 0;
+        else if (ev.key == KeyCode::End) to = perm_max_scroll_;
+        else if (ev.key == KeyCode::Escape) perm_full_view_ = false;
+        if (to != perm_scroll_ || ev.key == KeyCode::Escape || ev.key == KeyCode::Up ||
+            ev.key == KeyCode::Down || ev.key == KeyCode::PageUp || ev.key == KeyCode::PageDown) {
+            perm_scroll_ = std::clamp(to, 0, perm_max_scroll_);
+            return true;
+        }
+    }
 
     if (ev.key == KeyCode::Escape) {
         resolve_permission(UserApproval::Deny);
         return true;
     }
+    const bool can_save = !active_perm_req_.remember.empty();
     if (ev.key == KeyCode::Up || ev.key == KeyCode::Left || ev.key == KeyCode::BackTab) {
-        perm_selected_ = (perm_selected_ + 3) % 4;
+        perm_selected_ = can_save ? (perm_selected_ + 3) % 4 : (perm_selected_ == 0 ? 3 : 0);
         return true;
     }
     if (ev.key == KeyCode::Down || ev.key == KeyCode::Right || ev.key == KeyCode::Tab) {
-        perm_selected_ = (perm_selected_ + 1) % 4;
+        perm_selected_ = can_save ? (perm_selected_ + 1) % 4 : (perm_selected_ == 0 ? 3 : 0);
         return true;
     }
     if (ev.key == KeyCode::Enter) {
-        // Short guard against accidental buffered Enter immediately after dock appears.
-        if (perm_dock_opened_ms_ > 0 && (unix_now_ms() - perm_dock_opened_ms_) < 250) {
-            return true;
-        }
-        if (perm_selected_ == 3) {
-            perm_deny_typing_ = true;
-            perm_deny_feedback_.clear();
-            return true;
-        }
-        constexpr UserApproval kMap[4] = {
-            UserApproval::AllowOnce,
-            UserApproval::AllowSession,
-            UserApproval::AllowAlways,
-            UserApproval::Deny,
-        };
-        resolve_permission(kMap[std::clamp(perm_selected_, 0, 3)]);
+        answer_permission(perm_selected_);
         return true;
     }
     if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
         std::string lo = to_lower_copy(ev.text);
-        if (lo == "1" || lo == "y") resolve_permission(UserApproval::AllowOnce);
-        else if (lo == "2" || lo == "s") resolve_permission(UserApproval::AllowSession);
-        else if (lo == "3" || lo == "a") resolve_permission(UserApproval::AllowAlways);
-        else if (lo == "n") resolve_permission(UserApproval::Deny);
-        else if (lo == "4") {
-            perm_selected_ = 3;
-            perm_deny_typing_ = true;
-            perm_deny_feedback_.clear();
+        if (lo == "1" || lo == "y") answer_permission(0);
+        else if (lo == "2" || lo == "s") answer_permission(1);
+        else if ((lo == "3" || lo == "a") && can_save) perm_selected_ = 2;  // Enter confirms
+        else if (lo == "4" || lo == "n") answer_permission(3);
+        else if (lo == "v") {
+            perm_full_view_ = !perm_full_view_;
+            perm_scroll_ = 0;
         }
     }
     return true;
@@ -3974,6 +4055,7 @@ void TuiApp::submit_composer() {
     cursor_ = 0;
     ac_open_ = false;
     history_idx_ = -1;
+    last_typed_ms_ = 0;  // sent, so a question that opens now interrupts nobody
     if (text.empty() && pending_images_.empty()) return;
 
     if (!text.empty()) history_.push_back(text);
@@ -4004,25 +4086,81 @@ void TuiApp::submit_composer() {
 // Frame Layout & Painting
 // ---------------------------------------------------------------------------
 
+// Everything the user should be able to read before answering.
+std::vector<StyledLine> TuiApp::permission_preview_lines(int w) const {
+    const PermissionRequest& req = active_perm_req_;
+    const CellStyle plain = make_style(theme_.fg, theme_.code_bg);
+    const std::string target = sanitize_terminal_preview(req.target);
+    const std::string summary = sanitize_terminal_preview(req.summary);
+    const std::string details = sanitize_terminal_preview(req.details);
+    std::vector<StyledLine> out;
+    auto add = [&](std::vector<StyledLine> lines) {
+        for (auto& l : lines) out.push_back(std::move(l));
+    };
+    // The header and the line below it are cut at the edge, so repeat here what doesn't fit there.
+    const int header_room = w - display_width("⚠ Allow " + sanitize_terminal_preview(req.tool_name)) - 4;
+    if (display_width(summary) > w) add(render_plain_wrapped(summary, w, plain, true, theme_.code_bg));
+    if (req.details != req.target &&
+        (display_width(target) > header_room || target.find('\n') != std::string::npos)) {
+        add(render_plain_wrapped(target, w, plain, true, theme_.code_bg));
+    }
+    if (!details.empty()) {
+        const bool diff = details.find("@@") != std::string::npos || details.starts_with("---");
+        add(diff ? render_unified_diff(details, w, theme_)
+                 : render_plain_wrapped(details, w, plain, true, theme_.code_bg));
+    }
+    return out;
+}
+
+std::vector<std::pair<int, std::string>> TuiApp::permission_answer_rows(int w) const {
+    const auto& rules = active_perm_req_.remember;
+    std::string rule = sanitize_terminal_preview(describe_rules(rules));
+    for (char& c : rule) {
+        if (c == '\n' || c == '\t') c = ' ';
+    }
+    // A rule that is the command itself has already been read above.
+    if (rules.size() == 1 && (rules[0].kind == ApprovalRule::Kind::Text ||
+                              (rules[0].kind == ApprovalRule::Kind::Command && display_width(rule) > 40))) {
+        rule = "exactly this command";
+    }
+    std::string session = "2. Yes, for this session";
+    std::string always = "3. Yes, always in this project";
+    if (!rules.empty()) {
+        session += ": " + rule;
+        always += ": " + rule;
+    } else if (!active_perm_req_.cannot_remember.empty()) {
+        session += " (not here: " + active_perm_req_.cannot_remember + ")";
+        always += " (not here)";
+    }
+    const std::string texts[4] = {"1. Yes, allow once", session, always, "4. No, tell Proteus what to do"};
+    std::vector<std::pair<int, std::string>> rows;
+    for (int i = 0; i < 4; ++i) {
+        bool first = true;
+        for (const auto& line : render_plain_wrapped(texts[i], std::max(12, w), CellStyle{}, false, theme_.bg)) {
+            std::string text;
+            for (const auto& span : line.spans) text += span.text;
+            rows.emplace_back(i, (first ? "" : "   ") + text);
+            first = false;
+        }
+    }
+    return rows;
+}
+
 int TuiApp::compute_permission_dock_height(int width, int max_h) const {
     if (perm_deny_typing_) {
         // top rule + header + prompt + input + bottom rule
         return std::min(max_h, 6);
     }
-    int base = 7;  // top rule + header + 4 options + bottom rule
-    if (!active_perm_req_.summary.empty()) ++base;
-    int preview_lines = 0;
-    if (!active_perm_req_.details.empty()) {
-        std::string safe = sanitize_terminal_preview(active_perm_req_.details);
-        int inner_w = std::max(10, width - 4);
-        bool looks_diff = safe.find("@@") != std::string::npos || safe.starts_with("---");
-        auto dlines = looks_diff
-                          ? render_unified_diff(safe, inner_w, theme_)
-                          : render_plain_wrapped(safe, inner_w, make_style(theme_.fg, theme_.code_bg),
-                                                 true, theme_.code_bg);
-        preview_lines = std::min<int>(static_cast<int>(dlines.size()), 6);
-    }
-    return std::clamp(base + preview_lines, 7, std::max(7, max_h));
+    if (perm_full_view_) return max_h;
+    const int w = std::max(8, width - 4);
+    // Rules above and below, header, answers and the line with the keys.
+    int h = 4 + static_cast<int>(permission_answer_rows(w - 8).size());
+    if (!active_perm_req_.summary.empty()) ++h;
+    if (!composer_.empty()) ++h;
+    const int lines = static_cast<int>(permission_preview_lines(std::max(6, w - 2)).size());
+    const int room = std::min(10, std::max(1, max_h - h));
+    h += lines <= room ? lines : room;
+    return std::clamp(h, 7, std::max(7, max_h));
 }
 
 int TuiApp::compute_picker_dock_height(int max_h) const {
@@ -4406,7 +4544,8 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
 
     int dock_h = 3;
     if (perm_dock_active_) {
-        dock_h = compute_permission_dock_height(main_w, std::min(max_dock_h, 16));
+        dock_h = perm_full_view_ ? compute_permission_dock_height(main_w, std::max(7, rows - header_h - status_h - 1))
+                                 : compute_permission_dock_height(main_w, std::min(max_dock_h, 24));
     } else if (dry_run_dock_active_) {
         dock_h = compute_dry_run_dock_height(main_w, std::min(max_dock_h, 18));
     } else if (picker_kind_ != PickerKind::None) {
@@ -5582,56 +5721,90 @@ void TuiApp::draw_permission_dock(CellBuffer& buf, Rect r) {
         return;
     }
 
-    if (!safe_summary.empty() && y < y_end - 4) {
+    const bool waiting = waiting_for_typing_pause();
+    drawn_waiting_for_pause_ = waiting;
+    const auto answers = permission_answer_rows(w - 8);
+    const bool draft = !composer_.empty();
+    // Kept free at the bottom: the answers, the draft and the line with the keys.
+    const int below = static_cast<int>(answers.size()) + (draft ? 1 : 0) + 1;
+
+    if (!safe_summary.empty() && y < y_end - below) {
         buf.put_text(x, y++, w, truncate_display(safe_summary, w),
                      make_style(theme_.muted, theme_.panel_bg));
     }
 
-    // Inline sanitized preview or colored unified diff
-    if (!active_perm_req_.details.empty() && y < y_end - 4) {
-        std::string safe_details = sanitize_terminal_preview(active_perm_req_.details);
-        int avail_h = std::min(6, (y_end - 4) - y);
-        bool looks_diff = safe_details.find("@@") != std::string::npos ||
-                          safe_details.starts_with("---");
-        auto dlines = looks_diff
-                          ? render_unified_diff(safe_details, std::max(6, w - 2), theme_)
-                          : render_plain_wrapped(safe_details, std::max(6, w - 2),
-                                                 make_style(theme_.fg, theme_.code_bg), true, theme_.code_bg);
-        for (int k = 0; k < avail_h && k < static_cast<int>(dlines.size()); ++k) {
-            buf.put_text(x, y, 2, "│ ", make_style(theme_.border, dlines[static_cast<size_t>(k)].line_bg));
-            draw_styled_line(buf, x + 2, y, std::max(4, w - 2), dlines[static_cast<size_t>(k)],
-                             dlines[static_cast<size_t>(k)].line_bg);
-            ++y;
+    // The command, diff or script, and how much of it doesn't fit.
+    const auto lines = permission_preview_lines(std::max(6, w - 2));
+    const int total = static_cast<int>(lines.size());
+    int room = std::max(0, y_end - below - y);
+    perm_max_scroll_ = std::max(0, total - std::max(1, room - 1));
+    perm_scroll_ = perm_full_view_ ? std::clamp(perm_scroll_, 0, perm_max_scroll_) : 0;
+    const bool cut = total > room;
+    const int shown = cut ? std::max(0, room - 1) : total;
+    for (int k = 0; k < shown && perm_scroll_ + k < total; ++k) {
+        const StyledLine& line = lines[static_cast<size_t>(perm_scroll_ + k)];
+        buf.put_text(x, y, 2, "│ ", make_style(theme_.border, line.line_bg));
+        draw_styled_line(buf, x + 2, y, std::max(4, w - 2), line, line.line_bg);
+        ++y;
+    }
+    if (cut && y < y_end) {
+        std::string note;
+        if (perm_full_view_) {
+            note = "lines " + std::to_string(perm_scroll_ + 1) + "–" +
+                   std::to_string(std::min(total, perm_scroll_ + shown)) + " of " + std::to_string(total) +
+                   "  ·  ↑/↓ scroll";
+        } else {
+            const int hidden = total - shown;
+            note = "… " + std::to_string(hidden) + (hidden == 1 ? " more line" : " more lines") +
+                   "  ·  v shows all of it";
         }
+        buf.put_text(x, y++, w, truncate_display(note, w),
+                     make_style(theme_.warning, theme_.panel_bg, kAttrBold));
+    }
+    if (perm_full_view_) y = std::max(y, y_end - below);
+
+    const bool can_save = !active_perm_req_.remember.empty();
+    const char* keys[4] = {"[y]", "[s]", "[a]", "[n]"};
+    const Rgb colors[4] = {theme_.success, theme_.accent, theme_.warning, theme_.error};
+    int previous = -1;
+    for (const auto& [i, text] : answers) {
+        if (y >= y_end) break;
+        const bool available = !waiting && (can_save || i == 0 || i == 3);
+        const bool sel = i == perm_selected_ && available;
+        const bool use_rev = sel && theme_.selection_bg.is_default();
+        const Rgb rbg = sel ? theme_.selection_bg : theme_.panel_bg;
+        const Rgb ink = !available ? theme_.muted : sel ? colors[i] : theme_.fg;
+        const uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+        const uint8_t weight = available ? kAttrNone : kAttrDim;
+        buf.fill_rect(Rect{x - 1, y, w + 2, 1}, make_style(ink, rbg, rev));
+        const bool first = i != previous;
+        previous = i;
+        buf.put_text(x, y, 3, sel && first ? "❯ " : "  ", make_style(colors[i], rbg, kAttrBold | rev));
+        buf.put_text(x + 2, y, std::max(4, w - 8), text,
+                     make_style(ink, rbg, (sel ? kAttrBold : weight) | rev));
+        if (first) {
+            buf.put_text(r.x + r.w - 5, y, 3, keys[i],
+                         make_style(use_rev ? colors[i] : theme_.muted, rbg, weight | rev));
+        }
+        ++y;
     }
 
-    // Vertical numbered choices (Claude Code style)
-    std::string rule = sanitize_terminal_preview(describe_rules(active_perm_req_.remember));
-    for (char& c : rule) {
-        if (c == '\n' || c == '\t') c = ' ';
+    if (draft && y < y_end) {
+        std::string last = composer_.substr(composer_.rfind('\n') == std::string::npos ? 0 : composer_.rfind('\n') + 1);
+        last = sanitize_terminal_preview(last);
+        const int cap = std::max(4, w - 9);
+        while (display_width(last) > cap) last.erase(0, next_grapheme_offset(last, 0));
+        int lw = buf.put_text(x, y, 7, "Draft: ", make_style(theme_.muted, theme_.panel_bg));
+        int tw = buf.put_text(x + lw, y, cap, last, make_style(waiting ? theme_.fg : theme_.muted, theme_.panel_bg));
+        if (waiting) buf.set_cursor(std::min(x + w - 1, x + lw + tw), y, true);
+        ++y;
     }
-    struct Opt { std::string text; const char* key; Rgb col; };
-    const Opt opts[4] = {
-        {"1. Yes, allow once",                                 "[y]",       theme_.success},
-        {"2. Yes, for this session: " + rule,                  "[s]",       theme_.accent},
-        {"3. Yes, always in this project: " + rule,            "[a]",       theme_.warning},
-        {"4. No, tell Proteus what to do",                     "[n / Esc]", theme_.error},
-    };
-    for (int i = 0; i < 4 && y < y_end; ++i, ++y) {
-        bool sel = (i == perm_selected_);
-        bool use_rev = sel && theme_.selection_bg.is_default();
-        Rgb rbg = sel ? theme_.selection_bg : theme_.panel_bg;
-        uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
-        buf.fill_rect(Rect{x - 1, y, w + 2, 1}, make_style(sel ? opts[i].col : theme_.fg, rbg, rev));
-        buf.put_text(x, y, 3, sel ? "❯ " : "  ", make_style(opts[i].col, rbg, kAttrBold | rev));
-        int lw = buf.put_text(x + 2, y, std::max(4, w - 14), opts[i].text,
-                              make_style(sel ? opts[i].col : theme_.fg, rbg,
-                                         (sel ? kAttrBold : kAttrNone) | rev));
-        int kw = display_width(opts[i].key);
-        if (x + 2 + lw + 2 + kw < r.x + r.w - 1) {
-            buf.put_text(r.x + r.w - kw - 2, y, kw, opts[i].key,
-                         make_style(use_rev ? opts[i].col : theme_.muted, rbg, rev));
-        }
+    if (y < y_end) {
+        const char* hint = waiting           ? "Your typing goes to the draft. Pause to answer."
+                           : perm_full_view_ ? "Esc back  ·  y once  ·  s session  ·  a always  ·  n no, and say what to do"
+                           : perm_selected_ == 2 && can_save ? "Enter saves this rule  ·  Esc no"
+                                                             : "Enter confirms  ·  Esc no";
+        buf.put_text(x, y, w, truncate_display(hint, w), make_style(theme_.muted, theme_.panel_bg));
     }
 }
 
