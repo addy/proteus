@@ -48,6 +48,15 @@ int64_t guard_now_ms() {
     return static_cast<int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
 }
 
+// Whether the terminal belongs to a shell that has stopped Proteus.
+bool guard_in_background() {
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) return false;
+#endif
+    const pid_t group = tcgetpgrp(STDIN_FILENO);
+    return group > 0 && group != getpgrp();
+}
+
 bool guard_can_write() {
 #ifdef __COSMOPOLITAN__
     if (IsWindows()) return true;
@@ -64,6 +73,7 @@ bool guard_can_write() {
 void guard_give_back() {
     GuardState on = GuardState::On;
     if (!g_guard_state.compare_exchange_strong(on, GuardState::GivenBack)) return;
+    if (guard_in_background()) return;  // the shell has set the terminal up for itself
     const char* undo = g_guard_undo[g_guard_undo_used.load()];
     for (size_t left = std::strlen(undo); left > 0 && guard_can_write();) {
         const ssize_t n = write(STDOUT_FILENO, undo, left);
@@ -81,6 +91,8 @@ bool guard_start_to_end(int sig) {
     if (!g_guard_signal.compare_exchange_strong(none, sig)) return false;
     g_guard_signal_ms.store(guard_now_ms());
     end_soon();
+    // An editor that a shell has stopped can still reach for the terminal when it ends. That stops its whole group again.
+    for (const int stop : {SIGTSTP, SIGTTIN, SIGTTOU}) (void)signal(stop, SIG_IGN);
     return true;
 }
 

@@ -3,7 +3,8 @@
 #include <string_view>
 
 // Gives the terminal back when a signal ends Proteus while the TUI has it. TerminalSession takes care of this, so a
-// loop that waits for keys only has to end when ending_signal() says so.
+// loop that waits for keys only has to end when ending_signal() says so. If a shell has stopped Proteus, the terminal
+// belongs to that shell and stays as it is.
 
 namespace proteus::tui {
 
