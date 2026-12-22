@@ -50,7 +50,7 @@ struct HookOutcome {
     std::optional<std::string> updated_input;
     std::optional<std::string> updated_output;
     std::string extra_context;
-    bool cut_off = false;  // the plugins were stopped, so nobody knows what they would have done
+    bool cut_off = false;  // a hook was stopped, so nobody knows what it would have done
 };
 
 enum class HookExecMode {

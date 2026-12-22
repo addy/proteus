@@ -1862,7 +1862,7 @@ TEST(plugins_finish_with_an_output_after_esc) {
         const char* work;
         const char* output;
     };
-    const char* const not_shown = "[This call may have been carried out. Its output isn't shown, because a plugin was stopped before it was done with it]";
+    const char* const not_shown = "[This call may have been carried out. Its output isn't shown, because a hook was stopped before it was done with it]";
     for (const Case& c : {Case{"echo", "1 300", "checked"}, Case{"wait", "1 300", "checked"}, Case{"echo", "1 60000", not_shown}, Case{"wait", "1 60000", not_shown}}) {
         const std::string plugin = std::string(R"JS(
             export default (agent) => agent.on("PostToolUse", async () => {

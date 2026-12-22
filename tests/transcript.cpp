@@ -54,6 +54,35 @@ int run_in_terminal(const std::function<int()>& program, std::string& written) {
     return status;
 }
 
+// Runs `program` in a process of its own, because Proteus can only end once. Returns its exit code.
+int run_in_child(const std::function<int()>& program) {
+    const pid_t child = fork();
+    if (child == 0) _exit(program());
+    int status = -1;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+void add_hook(HookEngine& hooks, HookEvent event, const std::string& command, const std::string& matcher = "") {
+    ShellHookSpec hook;
+    hook.event = event;
+    hook.command = command;
+    hook.matcher = matcher;
+    hooks.add_shell_hook(std::move(hook));
+}
+
+// What a hook does so that Proteus learns of the signal while it runs, and the thread that sees to that. Both use files
+// in the current folder.
+const std::string until_the_end = "touch started; while [ ! -e ending ]; do sleep 0.01; done; ";
+std::thread end_once_a_hook_runs() {
+    return std::thread([] {
+        for (int i = 0; i < 5000 && access("started", F_OK) != 0; ++i) usleep(2000);
+        usleep(50000);
+        end_soon();
+        write_file_str("ending", "");
+    });
+}
+
 // Uses more and more of the stack, until nothing is left of it.
 int fill_stack(int depth) {
     static volatile bool endless = true;
@@ -260,8 +289,7 @@ TEST(a_full_stack_in_another_thread_gives_the_terminal_back) {
 
 TEST(plugins_have_little_time_when_proteus_ends_soon) {
     if (skip_on_windows("there are no such signals")) return;
-    const pid_t child = fork();  // because there is no way back
-    if (child == 0) {
+    const int result = run_in_child([] {
         HookEngine hooks;
         const Status loaded = hooks.load_js_plugin_source(
             "endless", "export default function(agent) { agent.on('SessionEnd', () => { while (true) {} }); }");
@@ -269,11 +297,102 @@ TEST(plugins_have_little_time_when_proteus_ends_soon) {
         const int64_t start = unix_now_ms();
         (void)hooks.fire(HookEvent::SessionEnd, "{}", "SessionEnd");
         const int64_t took = unix_now_ms() - start;
-        _exit(!loaded.ok() ? 2 : took < 1000 ? 3 : took > 8000 ? 4 : 0);  // without a signal, it has 10 seconds
+        return !loaded.ok() ? 2 : took < 1000 ? 3 : took > 8000 ? 4 : 0;  // without a signal, it has 10 seconds
+    });
+    EXPECT_EQ(result, 0);
+}
+
+TEST(nothing_goes_ahead_after_its_hook_once_proteus_ends_soon) {
+    if (skip_on_windows("there are no such signals")) return;
+    const auto script = [](const std::string& code) { return "{\"code\":" + json_quote(code) + "}"; };
+    const auto promote = [&script](const std::string& name) {
+        return script("await session.promoteTool({name: '" + name + "', description: 'x', scope: 'session', "
+                      "code: 'export default async () => 1', schema: {type: 'object'}})");
+    };
+    struct Case {
+        const char* name;
+        HookEvent event;
+        std::string matcher, tool, args;
+    };
+    for (const Case& c : {
+             Case{"a tool", HookEvent::PreToolUse, "write", "write", R"({"path":"made.txt","content":"hi"})"},
+             Case{"a new tool", HookEvent::PreToolUse, "tool:promote", "code_exec", promote("second")},
+             Case{"a deletion", HookEvent::PreToolUse, "tool:promote", "code_exec",
+                  script("await session.deletePromotedTool('first')")},
+             Case{"a subagent", HookEvent::SubagentStart, "", "subagent", R"({"prompt":"Work."})"},
+             Case{"a server's request", HookEvent::McpSampling, "", "", ""},
+             Case{"a prompt", HookEvent::PrePrompt, "", "", ""},
+         }) {
+        const int result = run_in_child([&] {
+            ScriptedServer server(std::vector<std::string>{});
+            AgentRig rig("hooks-at-the-end", server.url());
+            if (chdir(rig.ws.c_str()) != 0) return 2;
+            const auto agent = rig.agent();
+            (void)agent->dispatch_tool_governed("code_exec", promote("first"));
+            if (!agent->promoted_tools().has_tool("first")) return 3;
+            add_hook(rig.hooks, c.event, until_the_end + "exit 1", c.matcher);
+            AgentCallbacks go_on;
+            go_on.should_cancel = [] { return false; };  // whoever has started it hasn't heard of the signal yet
+            std::thread end = end_once_a_hook_runs();
+            std::string said = "Cancelled before";
+            if (!c.tool.empty()) said = agent->dispatch_tool_governed(c.tool, c.args, "", go_on.should_cancel).output;
+            else if (c.event == HookEvent::PrePrompt) (void)agent->run_turn("Work.", go_on);
+            else (void)agent->make_mcp_sampling_handler()(McpSamplingRequest{});
+            end.join();
+            return access("started", F_OK) != 0                         ? 4
+                   : access("made.txt", F_OK) == 0                      ? 5
+                   : agent->promoted_tools().has_tool("second")         ? 6
+                   : !agent->promoted_tools().has_tool("first")         ? 7
+                   : server.count() != 0 || !agent->messages().empty()  ? 8
+                   : said.find("Cancelled before") == std::string::npos ? 9
+                                                                        : 0;
+        });
+        CHECK_CASE(result == 0, std::string(c.name) + ": " + std::to_string(result));
     }
-    int status = -1;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    EXPECT_EQ(status, 0);
+}
+
+TEST(an_output_is_only_kept_once_its_hooks_are_done) {
+    if (skip_on_windows("there are no such signals")) return;
+    const std::string left_out =
+        "[This call may have been carried out. Its output isn't shown, because a hook was stopped before it was done with it]";
+    const std::string change = R"(echo '{"updatedOutput":"changed"}')";
+    struct Case {
+        const char* name;
+        std::vector<std::string> hooks;  // without any, an endless plugin
+        std::string output;
+        bool ends = true;
+    };
+    for (const Case& c : {
+             Case{"done in time", {until_the_end + change}, "changed"},
+             Case{"the same signal", {until_the_end + "kill -HUP $$"}, left_out},
+             Case{"gone before Proteus knows of the signal", {"touch started; kill -HUP $$"}, left_out},
+             Case{"a code of its own", {until_the_end + "exit 1"}, left_out},
+             Case{"it goes on", {"touch started; exec sleep 30"}, left_out},
+             Case{"after a change", {change, until_the_end + "exit 1"}, left_out},
+             Case{"a plugin", {}, left_out},
+             Case{"a signal of its own", {"touch started; kill -TERM $$"}, "a word", false},
+         }) {
+        const int result = run_in_child([&c] {
+            AgentRig rig("hooks-and-outputs", "");
+            if (chdir(rig.ws.c_str()) != 0) return 2;
+            write_file_str("word.txt", "a word");
+            const auto agent = rig.agent();
+            for (const std::string& hook : c.hooks) add_hook(rig.hooks, HookEvent::PostToolUse, hook);
+            if (c.hooks.empty()) {
+                (void)rig.hooks.load_js_plugin_source("endless", R"(export default function(agent) {
+                    agent.on('PostToolUse', () => { while (true) {} });
+                })");
+                write_file_str("started", "");
+            }
+            std::thread end = c.ends ? end_once_a_hook_runs() : std::thread([] {});
+            const auto res = agent->dispatch_tool_governed("read", R"({"path":"word.txt"})", "", [] { return false; });
+            end.join();
+            if (c.ends ? res.output == c.output : res.output.find(c.output) != std::string::npos) return 0;
+            std::fprintf(stderr, "%s: %s\n", c.name, res.output.c_str());
+            return 1;
+        });
+        CHECK_CASE(result == 0, c.name);
+    }
 }
 
 TEST(the_view_stays_where_the_user_scrolled) {

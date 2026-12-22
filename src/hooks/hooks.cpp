@@ -953,6 +953,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     const int64_t deadline = unix_now_ms() + (spec.timeout_ms > 0 ? spec.timeout_ms : 10000);
     const auto no_answer_in_time = [&spec] {
         HookOutcome none;
+        none.cut_off = ends_soon();
         if (spec.fail_closed) {
             none.action = HookAction::Deny;
             none.reason = "Fail-closed hook timed out (" + spec.command + ")";
@@ -1165,6 +1166,12 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     stdout_buf = clean_json_text(std::move(stdout_buf));
     stderr_buf = to_valid_utf8(without_exit_code_script(stderr_buf));
     int exit_code = decode_wait_status(status);
+    // A signal that ends Proteus often reaches its hooks, too. They may be gone a moment before Proteus knows of it, and
+    // some end with a code of their own.
+    const int number = exit_code - 128;
+    const bool asked_to_end = number == SIGHUP || number == SIGINT || number == SIGQUIT || number == SIGTERM;
+    for (int i = 0; i < 100 && asked_to_end && !timed_out && !ends_soon(); ++i) usleep(5000);
+    out.cut_off = ends_soon() && (timed_out || (exit_code != 0 && exit_code != 2));
 
     // Claude Code / Agy convention: exit code 2 blocks with stderr reason — honor it even
     // if a background child kept the pipes open until the drain deadline.
@@ -1257,13 +1264,14 @@ HookOutcome HookEngine::fire(HookEvent ev,
             apply_hook_decision_json(clean_json_text(std::move(*res.value)), combined);
             if (combined.action == HookAction::Deny) return combined;
         } else {
-            combined.cut_off = res.error->code == kHookCancelled;
+            combined.cut_off = ends_soon() || res.error->code == kHookCancelled;
         }
     }
 
     // 2. Run matching external shell JSON hooks
     for (const auto& spec : matching) {
         HookOutcome sh = run_shell_hook(spec, cur_payload);
+        combined.cut_off = combined.cut_off || sh.cut_off;
         if (sh.updated_input.has_value()) combined.updated_input = sh.updated_input;
         if (sh.updated_output.has_value()) combined.updated_output = sh.updated_output;
         if (!sh.extra_context.empty()) {
