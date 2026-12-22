@@ -4201,6 +4201,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
         ~TurnTrackGuard() {
             std::lock_guard<std::mutex> lock(self->mod_files_mu_);
+            // The model can go on after the check, if a hook wants that. What it wrote then hasn't passed.
+            if (*self->active_turn_verify_dirty_ && self->last_turn_.verified == true) self->last_turn_.verified.reset();
             self->active_turn_modified_files_ = nullptr;
             self->active_turn_verify_dirty_ = nullptr;
             self->active_turn_edited_since_verify_ = nullptr;
