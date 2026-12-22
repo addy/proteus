@@ -983,6 +983,36 @@ TEST(copilot_hears_who_wrote_a_message) {
     EXPECT_TRUE((initiators == std::vector<std::string>{"user", "agent", "user"}));
 }
 
+// If a request with two new prompts is refused, nobody knows which one it was. A refused prompt that stays would get
+// every later one refused, too.
+TEST(a_refusal_takes_out_all_prompts_of_the_request) {
+    const std::string refusal = sse_http("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n");
+    ScriptedServer server([&](const std::string&, const std::string& body) {
+        if (contains(body, "something bad")) return refusal;
+        return contains(body, "look around") && !contains(body, "\"tool\"") ? look_around() : chat_text("Fine.");
+    });
+    AgentRig rig("proteus_refused_two", server.url());
+    auto agent = rig.agent();
+    const struct {
+        const char *prompt, *message;
+        bool both;
+    } cases[] = {{"something bad", "and be brief", true}, {"hello", "something bad", true}, {"look around", "something bad", false}};
+    for (const auto& c : cases) {
+        const size_t before = agent->messages().size();
+        proteus::AgentCallbacks cbs;
+        cbs.next_prompt = [&]() -> std::optional<proteus::Prompt> {
+            // Before the first request, or with the results of the tools
+            if (agent->messages().size() != before + (c.both ? 1 : 3)) return std::nullopt;
+            return proteus::Prompt{c.message, {}};
+        };
+        const auto res = agent->run_turn(c.prompt, cbs);
+        const std::string error = res.ok() ? "" : res.error->message;
+        CHECK_CASE(contains(error, c.both ? "Your last messages were taken out" : "The prompt was taken out"), std::string(c.prompt) + ": " + error);
+        CHECK_CASE(agent->messages().size() == before + (c.both ? 0 : 3), c.prompt);
+        CHECK_CASE(agent->run_turn("something good", {}).ok(), std::string("after ") + c.prompt);
+    }
+}
+
 TEST(effort_waits_for_the_end_of_a_turn) {
     SlowModel model({chat_text("Done.")});
     AgentRig rig("proteus_effort_waits", model.server.url());

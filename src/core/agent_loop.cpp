@@ -4074,12 +4074,13 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
     TurnSummary summary;
     int stop_blocks = 0;
-    // The newest prompt, and how far the turn was when it came.
+    // The oldest prompt that the model hasn't replied to, and how far the turn was when it came.
     struct {
         PromptInTurn prompt;
         int tool_calls = 0, stop_blocks = 0;
-    } newest{{user_msg.text, ""}};
-    bool from_user = true;  // the next request is the first one with that prompt
+        bool alone = true;  // no other prompt has come since
+    } unanswered{{user_msg.text, ""}};
+    bool from_user = true;  // the next request is the first one with a prompt
     int cut_calls_in_a_row = 0;
     int malformed_tool_recoveries = 0;
     int empty_turn_recoveries = 0;
@@ -4288,7 +4289,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         // A turn that is about to end takes nothing more from the user. The next one gets it.
         if (!out_of_turns && !(cbs.should_cancel && cbs.should_cancel())) {
             if (auto added = add_prompt_in_turn(cbs)) {
-                newest = {std::move(*added), summary.tool_calls_executed, stop_blocks};
+                if (from_user) unanswered.alone = false;
+                else unanswered = {std::move(*added), summary.tool_calls_executed, stop_blocks};
                 from_user = true;
             }
         }
@@ -4437,9 +4439,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         // whatever is asked next, so the prompt goes too, and with it our requests to try again. It stays
         // if tools have already run for it, or if a hook has sent back a complete answer.
         if (refused) {
-            const bool answered = summary.tool_calls_executed > newest.tool_calls || stop_blocks > newest.stop_blocks;
+            const bool answered = summary.tool_calls_executed > unanswered.tool_calls || stop_blocks > unanswered.stop_blocks;
             size_t end = answered ? 0 : messages_.size();
-            while (end > 0 && !(messages_[end - 1].role == Role::User && messages_[end - 1].text == newest.prompt.text)) --end;
+            while (end > 0 && !(messages_[end - 1].role == Role::User && messages_[end - 1].text == unanswered.prompt.text)) --end;
             if (end == 0) {
                 return Result<TurnSummary>::Err(
                     stream_err + " The work done so far was kept, but this model may refuse everything that "
@@ -4448,14 +4450,15 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
             refused_row_ = messages_[end - 1].row_id;
             next_note_ = messages_[end - 1].notes;  // the model still has to get them, except the one about this prompt
-            if (const std::string& note = newest.prompt.note; !note.empty() && next_note_.starts_with(note)) {
+            if (const std::string& note = unanswered.prompt.note; !note.empty() && next_note_.starts_with(note)) {
                 next_note_ = trim(next_note_.substr(note.size()));
             }
             messages_.resize(end - 1);
             prefix_.unsaved = true;
             (void)save_what_is_missing();
             return Result<TurnSummary>::Err(
-                stream_err + " The prompt was taken out of the conversation. Rephrase it, or try another model.",
+                stream_err + (unanswered.alone ? " The prompt was taken out of the conversation. Rephrase it, or try another model."
+                                               : " Your last messages were taken out of the conversation. Rephrase them, or try another model."),
                 kErrRefused);
         }
         if (!st.ok() || !stream_err.empty()) {

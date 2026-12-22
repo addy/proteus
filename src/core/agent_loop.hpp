@@ -309,7 +309,7 @@ private:
     bool mend_conversation(const Error& refusal, const AgentCallbacks& cbs);
     void add_to_next_message(const std::string& note);
     Result<std::string> run_prompt_hooks(const std::string& typed);
-    // A prompt as the model got it, and what Proteus told the model about it.
+    // A prompt as the model gets it, and what Proteus tells the model about it.
     struct PromptInTurn {
         std::string text, note;
     };
