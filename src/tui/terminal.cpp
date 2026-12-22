@@ -1,6 +1,7 @@
 #include "tui/terminal.hpp"
 
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "mcp/oauth.hpp"
 
 extern "C" {
@@ -18,7 +19,6 @@ extern "C" {
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -26,8 +26,6 @@ extern "C" {
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
-
-extern char** environ;
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -1820,7 +1818,7 @@ bool clip_read_file_capped(const std::string& path, std::string& out, size_t cap
     return !out.empty();
 }
 
-// Runs a short-lived clipboard helper binary via posix_spawnp with bounded wait.
+// Runs a short-lived clipboard helper binary with bounded wait.
 // Returns child exit code (>= 0), or -1 if spawn failed / timed out / signalled.
 int clip_run_helper(const std::vector<std::string>& args,
                     int timeout_ms,
@@ -1830,41 +1828,20 @@ int clip_run_helper(const std::vector<std::string>& args,
 
     int pipefd[2] = {-1, -1};
     if (stdout_out) {
-        if (pipe(pipefd) != 0) return -1;
+        if (!open_pipe(pipefd)) return -1;
         int fl = fcntl(pipefd[0], F_GETFL, 0);
         if (fl >= 0) (void)fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
     }
-
-    int devnull = open("/dev/null", O_RDWR);
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    if (devnull >= 0) {
-        posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
-        posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO);
-        if (!stdout_out) posix_spawn_file_actions_adddup2(&actions, devnull, STDOUT_FILENO);
-        posix_spawn_file_actions_addclose(&actions, devnull);
-    }
-    if (stdout_out) {
-        posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-        posix_spawn_file_actions_addclose(&actions, pipefd[1]);
-    }
-
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (const auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
-    argv.push_back(nullptr);
-
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
-    if (devnull >= 0) close(devnull);
+    ProgramStart start;
+    start.argv = args;
+    start.out = pipefd[1];
+    auto started = start_program(start);
     if (stdout_out) close(pipefd[1]);
-
-    if (rc != 0 || pid <= 0) {
+    if (!started.ok()) {
         if (stdout_out) close(pipefd[0]);
         return -1;
     }
+    const pid_t pid = started.value->pid();
 
     auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(std::max(100, timeout_ms));
@@ -1897,7 +1874,7 @@ int clip_run_helper(const std::vector<std::string>& args,
             break;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
-            kill(pid, SIGKILL);
+            started.value->kill_all();
             waitpid(pid, &status, 0);
             break;
         }

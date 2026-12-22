@@ -1,6 +1,7 @@
 #include "llm/provider_auth.hpp"
 
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 
 #include "llm/model_facts.hpp"
 #include "llm/provider.hpp"
@@ -21,12 +22,9 @@
 #include <mutex>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern char** environ;
 
 namespace proteus {
 
@@ -179,39 +177,25 @@ std::string read_ini_value(const std::string& path,
 Result<std::string> run_helper_command(const std::vector<std::string>& argv_s, int timeout_ms) {
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    if (!open_pipe(out_pipe) || !open_pipe(err_pipe)) {
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
         return Result<std::string>::Err("pipe() failed spawning helper command");
     }
 
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
-    posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
-
-    std::vector<char*> argv;
-    argv.reserve(argv_s.size() + 1);
-    for (const auto& s : argv_s) argv.push_back(const_cast<char*>(s.c_str()));
-    argv.push_back(nullptr);
-
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
+    ProgramStart start;
+    start.argv = argv_s;
+    start.out = out_pipe[1];
+    start.err = err_pipe[1];
+    auto started = start_program(start);
     close(out_pipe[1]);
     close(err_pipe[1]);
-
-    if (rc != 0) {
+    if (!started.ok()) {
         close(out_pipe[0]);
         close(err_pipe[0]);
-        return Result<std::string>::Err(std::string("Failed to spawn '") + argv_s[0] + "': " +
-                                        std::strerror(rc));
+        return Result<std::string>::Err(started.error->message);
     }
+    const pid_t pid = started.value->pid();
 
     fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
@@ -225,7 +209,7 @@ Result<std::string> run_helper_command(const std::vector<std::string>& argv_s, i
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            kill(pid, SIGKILL);
+            started.value->kill_all();
             break;
         }
         struct pollfd pfds[2]{};

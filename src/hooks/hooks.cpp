@@ -1,6 +1,7 @@
 #include "hooks/hooks.hpp"
 
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "core/utf8.hpp"
 
 #include "js/ts_stripper.hpp"
@@ -20,7 +21,6 @@
 #include <poll.h>
 #include <set>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -28,8 +28,6 @@
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
 #endif
-
-extern char** environ;
 
 namespace proteus {
 
@@ -873,7 +871,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     int in_pipe[2]{-1, -1};
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    if (!open_pipe(in_pipe) || !open_pipe(out_pipe) || !open_pipe(err_pipe)) {
         if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
@@ -931,40 +929,28 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
             temp_script.clear();
         }
     };
-    std::vector<char*> argv;
-    for (auto& s : argv_s) argv.push_back(s.data());
-    argv.push_back(nullptr);
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addclose(&actions, in_pipe[1]);
-    posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
-    posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, in_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
-    posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
-
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
+    ProgramStart start;
+    start.argv = argv_s;
+    start.in = in_pipe[0];
+    start.out = out_pipe[1];
+    start.err = err_pipe[1];
+    auto started = start_program(start);
     close(in_pipe[0]);
     close(out_pipe[1]);
     close(err_pipe[1]);
 
-    if (rc != 0) {
+    if (!started.ok()) {
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(err_pipe[0]);
         cleanup_script();
         if (spec.fail_closed) {
             out.action = HookAction::Deny;
-            out.reason = "Fail-closed hook spawn failed: " + std::string(std::strerror(rc));
+            out.reason = "Fail-closed hook spawn failed: " + started.error->message;
         }
         return out;
     }
+    const pid_t pid = started.value->pid();
 
     // Write payload JSON to stdin and close stdin so the hook sees EOF.
     size_t sent = 0;

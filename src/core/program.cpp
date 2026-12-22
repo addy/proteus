@@ -1,0 +1,582 @@
+#include "core/program.hpp"
+
+#include "core/process_util.hpp"
+#include "core/utf8.hpp"
+#include "core/win_process.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <utility>
+
+extern char** environ;
+
+namespace proteus {
+
+namespace {
+
+// --- Finding a program ---
+
+constexpr size_t kProgFoldersShown = 20;
+constexpr const char* kProgWindowsExtensions[] = {".com", ".exe", ".bat", ".cmd"};
+
+bool prog_is_letter(char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; }
+bool prog_is_slash(char c) { return c == '/' || c == '\\'; }
+
+std::string prog_extension(std::string_view file) {
+    const size_t dot = file.find_last_of("./\\");
+    return dot == std::string_view::npos || file[dot] != '.' ? "" : to_lower(file.substr(dot));
+}
+
+bool prog_windows_can_start(std::string_view extension) {
+    return std::any_of(std::begin(kProgWindowsExtensions), std::end(kProgWindowsExtensions),
+                       [&](const char* e) { return extension == e; });
+}
+
+// The Windows form of a full path, or "" for a path that depends on the current folder or drive.
+std::string prog_windows_full_path(std::string_view p) {
+    std::string out;
+    if (p.size() >= 3 && prog_is_letter(p[0]) && p[1] == ':' && prog_is_slash(p[2])) {
+        out = p;
+    } else if (p.size() >= 2 && p[0] == '/' && prog_is_letter(p[1]) &&
+               (p.size() == 2 || p[2] == '/')) {  // /c/tools, as Git Bash writes it
+        out = std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(p[1])))) + ":" +
+              (p.size() == 2 ? "/" : std::string(p.substr(2)));
+    } else if (p.size() >= 3 && prog_is_slash(p[0]) && prog_is_slash(p[1]) && !prog_is_slash(p[2])) {
+        out = p;  // \\server\share
+    }
+    std::replace(out.begin(), out.end(), '/', '\\');
+    while (out.size() > 3 && out.back() == '\\') out.pop_back();
+    return out;
+}
+
+// The full path of `name`, which starts from `folder` if it is relative. "" if there is no such path.
+std::string prog_full_path(std::string_view name, bool windows, const std::string& folder) {
+    while (name.starts_with("./") || (windows && name.starts_with(".\\"))) name.remove_prefix(2);
+    if (!windows) return name.starts_with('/') ? std::string(name) : join_path(folder, name);
+    if (std::string full = prog_windows_full_path(name); !full.empty()) return full;
+    if (name.find(':') != std::string_view::npos) return "";  // C:tool, or a stream of a file
+    std::string base = prog_windows_full_path(folder);
+    if (base.empty()) return "";
+    const bool from_the_top = !name.empty() && prog_is_slash(name[0]);  // \tools, on the current drive
+    return prog_windows_full_path((from_the_top ? base.substr(0, 2) : base + "\\") + std::string(name));
+}
+
+// The files that a name can stand for. On Windows, npx is npx.cmd.
+std::vector<std::string> prog_file_names(const std::string& name, const ProgramPlaces& places) {
+    if (!places.windows || prog_windows_can_start(prog_extension(name))) return {name};
+    std::vector<std::string> extensions;
+    auto add = [&](std::string e) {
+        if (prog_windows_can_start(e) &&
+            std::find(extensions.begin(), extensions.end(), e) == extensions.end()) {
+            extensions.push_back(std::move(e));
+        }
+    };
+    std::string_view rest = places.pathext;
+    while (!rest.empty()) {
+        const size_t end = std::min(rest.find(';'), rest.size());
+        add(to_lower(trim(rest.substr(0, end))));
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+    }
+    for (const char* e : kProgWindowsExtensions) add(e);
+    std::vector<std::string> out;
+    for (const std::string& e : extensions) out.push_back(name + e);
+    out.push_back(name);  // a program without an extension, such as an APE binary
+    return out;
+}
+
+std::vector<std::string> prog_path_entries(std::string_view path, bool windows) {
+    std::vector<std::string> out(1);
+    // On Windows, an entry can be in quotes, also to have a ';' in it.
+    const bool pairs = std::count(path.begin(), path.end(), '"') % 2 == 0;
+    bool quoted = false;
+    for (char c : path) {
+        if (windows && c == '"') {
+            quoted = pairs && !quoted;
+        } else if (c == (windows ? ';' : ':') && !quoted) {
+            out.emplace_back();
+        } else {
+            out.back().push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string prog_join(const std::vector<std::string>& items) {
+    std::string out;
+    for (size_t i = 0; i < items.size() && i < kProgFoldersShown; ++i) {
+        if (i > 0) out += "; ";
+        out += items[i];
+    }
+    if (items.size() > kProgFoldersShown) {
+        out += "; and " + std::to_string(items.size() - kProgFoldersShown) + " more";
+    }
+    return out;
+}
+
+ProgramFile prog_look_at_posix(const std::string& file) {
+    struct stat st {};
+    if (stat(file.c_str(), &st) != 0) return ProgramFile::Missing;
+    return S_ISREG(st.st_mode) && access(file.c_str(), X_OK) == 0 ? ProgramFile::CanStart
+                                                                 : ProgramFile::CantStart;
+}
+
+// --- The Windows environment ---
+
+// The Windows form of "NAME=/C/a:/D/b", as Cosmopolitan shows paths in the environment.
+std::string prog_windows_env_entry(const std::string& entry) {
+    const size_t at = entry.find('=') + 1;
+    if (at == 0 || at + 2 >= entry.size() || entry[at] != '/' || !prog_is_letter(entry[at + 1]) ||
+        entry[at + 2] != '/') {
+        return entry;
+    }
+    std::string out = entry.substr(0, at);
+    for (const std::string& part : prog_path_entries(entry.substr(at), /*windows=*/false)) {
+        const std::string full = prog_windows_full_path(part);
+        if (out.size() > at) out += ';';
+        out += full.empty() ? part : full;
+    }
+    return out;
+}
+
+// --- Groups that end with Proteus ---
+
+// A group of its own doesn't get the signals that the terminal sends to Proteus, such as Ctrl+C or
+// the end of the session. So Proteus passes them on. Only async-signal-safe calls are allowed there,
+// hence the fixed list.
+std::atomic<pid_t> g_prog_groups[256];
+
+void prog_end_groups_and_die(int sig) {
+    bool any = false;
+    for (auto& group : g_prog_groups) {
+        if (const pid_t p = group.load(); p > 0 && kill(-p, SIGTERM) == 0) any = true;
+    }
+    if (any) {
+        struct timespec pause {0, 100 * 1000 * 1000};
+        (void)nanosleep(&pause, nullptr);
+        for (auto& group : g_prog_groups) {
+            if (const pid_t p = group.load(); p > 0) (void)kill(-p, SIGKILL);
+        }
+    }
+    struct sigaction dfl {};
+    dfl.sa_handler = SIG_DFL;
+    (void)sigaction(sig, &dfl, nullptr);
+    (void)raise(sig);  // delivered when this handler returns
+}
+
+void prog_watch_signals() {
+    static const bool installed = [] {
+        for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+            struct sigaction now {};
+            if (sigaction(sig, nullptr, &now) != 0 || now.sa_handler != SIG_DFL) continue;
+            struct sigaction ours {};
+            ours.sa_handler = prog_end_groups_and_die;
+            (void)sigfillset(&ours.sa_mask);
+            (void)sigaction(sig, &ours, nullptr);
+        }
+        return true;
+    }();
+    (void)installed;
+}
+
+void prog_remember_group(pid_t pid) {
+    prog_watch_signals();
+    for (auto& group : g_prog_groups) {
+        pid_t none = 0;
+        if (group.compare_exchange_strong(none, pid)) return;
+    }
+}
+
+void prog_forget_group(pid_t pid) {
+    for (auto& group : g_prog_groups) {
+        pid_t it = pid;
+        if (group.compare_exchange_strong(it, 0)) return;
+    }
+}
+
+// --- Starting a program ---
+
+Status prog_check_folder(const std::string& cwd) {
+    if (cwd.empty()) return Status::Ok();
+    struct stat st {};
+    if (stat(cwd.c_str(), &st) != 0) {
+        const int err = errno;
+        if (err == ENOENT || err == ENOTDIR) return Status::Err("cwd doesn't exist: " + native_path(cwd));
+        return Status::Err("cwd can't be used: " + native_path(cwd) + ": " + std::strerror(err));
+    }
+    if (!S_ISDIR(st.st_mode)) return Status::Err("cwd isn't a folder: " + native_path(cwd));
+    return Status::Ok();
+}
+
+Result<StartedProgram> prog_start_error(const std::string& program, const std::string& reason) {
+    return Result<StartedProgram>::Err("Can't start " + program + ": " + reason);
+}
+
+// The new process for the sandbox, which has to be set up between fork() and exec().
+int prog_fork(pid_t* pid, const ProgramStart& start, const char* program, char* const* argv,
+              char* const* envp) {
+    int report[2]{-1, -1};
+    if (!open_pipe(report)) return errno;
+    const pid_t child = fork();
+    if (child == 0) {
+        auto fail = [&] {
+            const int err = errno;
+            (void)!write(report[1], &err, sizeof(err));
+            _exit(127);
+        };
+        if (start.own_group) (void)setpgid(0, 0);
+        const int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        int out = start.out, err = start.err;
+        if (!start.output_file.empty()) {
+            out = err = open(start.output_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (out < 0) fail();
+        }
+        if (dup2(start.in >= 0 ? start.in : null_fd, STDIN_FILENO) < 0 ||
+            dup2(out >= 0 ? out : null_fd, STDOUT_FILENO) < 0 ||
+            dup2(err >= 0 ? err : null_fd, STDERR_FILENO) < 0) {
+            fail();
+        }
+        if (!start.cwd.empty() && chdir(start.cwd.c_str()) != 0) fail();
+        start.before_exec();
+        execve(program, argv, envp);
+        fail();
+    }
+    int rc = child < 0 ? errno : 0;
+    close(report[1]);
+    if (child > 0) {
+        if (start.own_group) (void)setpgid(child, child);
+        ssize_t n = 0;
+        while ((n = read(report[0], &rc, sizeof(rc))) < 0 && errno == EINTR) {}
+        if (n != static_cast<ssize_t>(sizeof(rc))) rc = 0;
+        if (rc != 0) {
+            while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+        }
+        *pid = child;
+    }
+    close(report[0]);
+    return rc;
+}
+
+ArgumentRules prog_argument_rules(const std::string& program) {
+    const size_t slash = program.find_last_of('\\');
+    const std::string folder = program.substr(0, slash == std::string::npos ? 0 : slash);
+    const std::string name = to_lower(program.substr(folder.size()));
+    auto exists = [](const std::string& file) { return access(file.c_str(), F_OK) == 0; };
+    if (exists(folder + "\\msys-2.0.dll") || exists(folder + "\\cygwin1.dll")) return ArgumentRules::Msys;
+    // Git's bin\bash.exe passes its command line on to usr\bin\bash.exe.
+    if ((name == "\\bash.exe" || name == "\\sh.exe") && exists(folder + "\\..\\usr\\bin\\msys-2.0.dll")) {
+        return ArgumentRules::Msys;
+    }
+    return ArgumentRules::Microsoft;
+}
+
+Result<StartedProgram> prog_start_windows(const ProgramStart& start, const std::string& program,
+                                          const ProgramPlaces& places,
+                                          const posix_spawn_file_actions_t* actions) {
+    WindowsStart win;
+    win.program = program;
+    win.folder = start.cwd;
+
+    std::vector<std::string> env = start.env;
+    if (env.empty()) {
+        for (char** e = environ; e && *e; ++e) env.emplace_back(*e);
+    }
+
+    const std::string extension = prog_extension(program);
+    const bool batch = extension == ".bat" || extension == ".cmd";
+    const bool cmd = batch || to_lower(program).ends_with("\\cmd.exe");
+    if (const std::string folder = prog_full_path(start.cwd, true, places.folder);
+        cmd && folder.starts_with("\\\\")) {
+        return prog_start_error(program, "cmd.exe can't work in the network folder " + folder +
+                                             ". It would run in the Windows folder instead");
+    }
+    if (batch) {
+        const std::vector<std::string> args(start.argv.begin() + 1, start.argv.end());
+        auto rest = batch_file_arguments(program, args);
+        if (!rest.ok()) return prog_start_error(program, rest.error->message);
+        win.program = places.system + "\\cmd.exe";
+        win.command_line = "cmd.exe " + *rest.value;
+        // Without this, cmd.exe looks in the current folder first when the file names a program.
+        env.push_back("NoDefaultCurrentDirectoryInExePath=1");
+    } else {
+        const ArgumentRules rules = prog_argument_rules(program);
+        const bool plain_name = start.argv[0].find_first_of("/\\") == std::string::npos;
+        win.command_line = quote_windows_argument(plain_name ? start.argv[0] : program, ArgumentRules::Microsoft);
+        for (size_t i = 1; i < start.argv.size(); ++i) {
+            win.command_line += " " + quote_windows_argument(start.argv[i], rules);
+        }
+        if (!start.raw_arguments.empty()) win.command_line += " " + start.raw_arguments;
+    }
+    for (const std::string& entry : env) win.environment.push_back(prog_windows_env_entry(entry));
+
+    if (to_valid_utf8(win.command_line) != win.command_line) {
+        return prog_start_error(program, "an argument isn't valid UTF-8, so it can't be passed on unchanged");
+    }
+    // The limit of cmd.exe is lower than that of Windows itself.
+    const size_t length = utf8_to_utf16(win.command_line).size(), limit = cmd ? 8191 : 32766;
+    if (length > limit) {
+        return prog_start_error(program, "the command line has " + std::to_string(length) +
+                                             " characters, and the limit is " + std::to_string(limit));
+    }
+
+    if (start.own_group) win.job = windows_new_job(start.ends_with_us);
+    pid_t pid = -1;
+    const Status spawned = windows_spawn(&pid, win, actions);
+    if (win.job != 0 && !win.in_job) {
+        windows_release_job(win.job);
+        win.job = 0;
+    }
+    if (!spawned.ok()) return prog_start_error(program, spawned.error->message);
+    return Result<StartedProgram>::Ok(StartedProgram(pid, start.own_group, win.job));
+}
+
+}  // namespace
+
+ProgramPlaces system_program_places() {
+    ProgramPlaces places;
+    places.windows = process_is_windows_host();
+    char folder[4096];
+    if (getcwd(folder, sizeof(folder)) != nullptr) places.folder = folder;
+    if (places.windows) {
+        places.path = windows_environment_value("PATH");
+        places.pathext = windows_environment_value("PATHEXT");
+        places.system = windows_system_folder();
+        places.look_at = windows_look_at_program;
+        return places;
+    }
+    const char* path = std::getenv("PATH");
+    places.path = path && *path ? path : "/usr/local/bin:/usr/bin:/bin";
+    places.look_at = prog_look_at_posix;
+    return places;
+}
+
+Result<std::string> find_program(std::string_view name) {
+    return find_program(name, system_program_places());
+}
+
+Result<std::string> find_program(std::string_view name, const ProgramPlaces& places) {
+    using R = Result<std::string>;
+    const std::string shown(name);
+    if (trim(name).empty()) return R::Err("The name of the program is empty");
+
+    if (name.find_first_of(places.windows ? "/\\:" : "/") != std::string_view::npos) {
+        const std::string full = prog_full_path(name, places.windows, places.folder);
+        bool there = false;
+        if (!full.empty()) {
+            for (const std::string& file : prog_file_names(full, places)) {
+                const ProgramFile state = places.look_at(file);
+                if (state == ProgramFile::CanStart) return R::Ok(file);
+                there = there || state == ProgramFile::CantStart;
+            }
+        }
+        if (!there) {
+            return R::Err("Can't start " + shown + ": there is no such file" +
+                          (full.empty() || full == shown ? "" : " (" + full + ")"));
+        }
+        return R::Err("Can't start " + full + ": " +
+                      (places.windows ? "Windows starts only .exe, .com, .bat and .cmd files. For a script, "
+                                        "name its interpreter as the program and the script as an argument"
+                                      : "it isn't an executable file"));
+    }
+
+    std::vector<std::string> folders, left_out;
+    auto add = [&](std::string f) {
+        if (std::find(folders.begin(), folders.end(), f) == folders.end()) folders.push_back(std::move(f));
+    };
+    auto add_system = [&] {
+        if (!places.windows || places.system.empty()) return;
+        add(places.system);
+        add(places.system + "\\WindowsPowerShell\\v1.0");
+    };
+    std::string base = to_lower(name);
+    if (base.ends_with(".exe")) base.resize(base.size() - 4);
+    if (base == "cmd" || base == "powershell" || base == "rundll32") add_system();  // these are Windows's own
+    for (const std::string& raw : prog_path_entries(places.path, places.windows)) {
+        const std::string entry = trim(raw);
+        std::string full = places.windows ? prog_windows_full_path(entry)
+                                          : (entry.starts_with('/') ? raw : std::string());
+        if (!full.empty()) add(std::move(full));
+        else if (!entry.empty()) left_out.push_back(entry);
+    }
+    add_system();
+
+    for (const std::string& dir : folders) {
+        const std::string file = places.windows ? dir + (dir.ends_with('\\') ? "" : "\\") + shown
+                                                : join_path(dir, name);
+        for (const std::string& candidate : prog_file_names(file, places)) {
+            if (places.look_at(candidate) == ProgramFile::CanStart) return R::Ok(candidate);
+        }
+    }
+    std::string message = shown + " wasn't found. Proteus looked in: " +
+                          (folders.empty() ? "nothing, as PATH has no folders" : prog_join(folders));
+    if (!left_out.empty()) {
+        message += ". Left out, because they aren't full paths: " + prog_join(left_out);
+    }
+    return R::Err(std::move(message));
+}
+
+std::string quote_windows_argument(std::string_view arg, ArgumentRules rules) {
+    const bool msys = rules == ArgumentRules::Msys;
+    if (!msys && !arg.empty() && arg.find_first_of(" \t\r\n\v\"'*?") == std::string_view::npos) {
+        return std::string(arg);
+    }
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            ++backslashes;
+        } else {
+            // Microsoft: backslashes only count in front of a quote.
+            out.append(msys || c == '"' ? 2 * backslashes : backslashes, '\\');
+            backslashes = 0;
+            if (c == '"') out += '\\';
+            out += c;
+        }
+    }
+    out.append(2 * backslashes, '\\');
+    return out + '"';
+}
+
+Result<std::string> batch_file_arguments(const std::string& file, const std::vector<std::string>& args) {
+    using R = Result<std::string>;
+    if (file.find('"') != std::string::npos) return R::Err("its name contains a double quote");
+    // Everything is inside one more pair of quotes, which cmd.exe removes.
+    std::string out = "/e:ON /v:OFF /d /s /c \"\"" + file + "\"";
+    for (const std::string& arg : args) {
+        if (arg.find_first_of("\r\n") != std::string::npos) {
+            return R::Err("cmd.exe can't pass on an argument with a line break");
+        }
+        const bool quote = arg.empty() || arg.back() == '\\' ||
+                           std::any_of(arg.begin(), arg.end(), [](unsigned char c) {
+                               return c < 0x80 && !std::isalnum(c) && !std::strchr("#$*+-./:?@\\_", c);
+                           });
+        out += quote ? " \"" : " ";
+        size_t backslashes = 0;
+        for (char c : arg) {
+            if (c == '\\') {
+                ++backslashes;
+            } else {
+                if (c == '"') out.append(backslashes, '\\') += '"';
+                if (c == '%') out += "%%cd:~,";  // so that %NAME% isn't replaced by a variable
+                backslashes = 0;
+            }
+            out += c;
+        }
+        if (quote) out.append(backslashes, '\\') += '"';
+    }
+    return R::Ok(out + '"');
+}
+
+StartedProgram::StartedProgram(pid_t pid, bool own_group, int64_t job)
+    : pid_(pid), own_group_(own_group), job_(job) {
+    if (own_group_ && !process_is_windows_host()) prog_remember_group(pid_);
+}
+
+StartedProgram& StartedProgram::operator=(StartedProgram&& other) noexcept {
+    std::swap(pid_, other.pid_);
+    std::swap(own_group_, other.own_group_);
+    std::swap(job_, other.job_);
+    return *this;
+}
+
+void StartedProgram::ask_to_stop() {
+    if (pid_ > 0 && !process_is_windows_host()) (void)kill(own_group_ ? -pid_ : pid_, SIGTERM);
+}
+
+void StartedProgram::kill_all() {
+    if (pid_ <= 0) return;
+    if (process_is_windows_host()) {
+        if (job_ == 0 || !windows_end_job(job_)) terminate_process_tree(pid_, true);
+    } else {
+        (void)kill(own_group_ ? -pid_ : pid_, SIGKILL);
+    }
+}
+
+bool StartedProgram::anything_runs() const {
+    if (pid_ <= 0) return false;
+    if (process_is_windows_host()) return job_ != 0 && windows_job_runs(job_);
+    return kill(own_group_ ? -pid_ : pid_, 0) == 0 || errno == EPERM;
+}
+
+void StartedProgram::release() {
+    if (pid_ > 0 && own_group_ && !process_is_windows_host()) prog_forget_group(pid_);
+    if (job_ != 0) windows_release_job(job_);
+    pid_ = -1;
+    job_ = 0;
+}
+
+bool open_pipe(int fds[2]) { return pipe2(fds, O_CLOEXEC) == 0; }
+
+Result<StartedProgram> start_program(const ProgramStart& start) {
+    using R = Result<StartedProgram>;
+    if (start.argv.empty()) return R::Err("No program was given");
+    for (const std::string& arg : start.argv) {
+        if (arg.find('\0') != std::string::npos) {
+            return prog_start_error(start.argv[0], "an argument contains a NUL character, which can't be passed on");
+        }
+    }
+    if (Status folder = prog_check_folder(start.cwd); !folder.ok()) return R::Err(folder.error->message);
+    const ProgramPlaces places = system_program_places();
+    auto program = find_program(start.argv[0], places);
+    if (!program.ok()) return R::Err(program.error->message);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    auto connect = [&](int fd, int target, int mode) {
+        if (fd >= 0) posix_spawn_file_actions_adddup2(&actions, fd, target);
+        else posix_spawn_file_actions_addopen(&actions, target, "/dev/null", mode, 0);
+    };
+    connect(start.in, STDIN_FILENO, O_RDONLY);
+    if (start.output_file.empty()) {
+        connect(start.out, STDOUT_FILENO, O_WRONLY);
+        connect(start.err, STDERR_FILENO, O_WRONLY);
+    } else {
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, start.output_file.c_str(),
+                                         O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    }
+
+    if (places.windows) {
+        auto started = prog_start_windows(start, *program.value, places, &actions);
+        posix_spawn_file_actions_destroy(&actions);
+        return started;
+    }
+
+    std::vector<char*> argv, envp;
+    for (const std::string& arg : start.argv) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
+    for (const std::string& entry : start.env) envp.push_back(const_cast<char*>(entry.c_str()));
+    envp.push_back(nullptr);
+    char* const* env = start.env.empty() ? environ : envp.data();
+
+    pid_t pid = -1;
+    int rc = 0;
+    if (start.before_exec) {
+        rc = prog_fork(&pid, start, program.value->c_str(), argv.data(), env);
+    } else {
+        if (!start.cwd.empty()) posix_spawn_file_actions_addchdir_np(&actions, start.cwd.c_str());
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        if (start.own_group) {
+            posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+            posix_spawnattr_setpgroup(&attr, 0);
+        }
+        rc = posix_spawn(&pid, program.value->c_str(), &actions, &attr, argv.data(), env);
+        posix_spawnattr_destroy(&attr);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) return prog_start_error(*program.value, std::strerror(rc));
+    return R::Ok(StartedProgram(pid, start.own_group, 0));
+}
+
+}  // namespace proteus

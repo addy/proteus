@@ -2,6 +2,7 @@
 
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "llm/provider_auth.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
@@ -12,12 +13,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern char** environ;
 
 namespace proteus {
 
@@ -121,39 +119,6 @@ int parse_action_code(std::string_view name) {
     return -1;
 }
 
-bool is_exec_file(const std::string& path) {
-    if (path.empty()) return false;
-    struct stat st {};
-    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    if (!process_is_windows_host()) {
-        return (st.st_mode & 0111) != 0;
-    }
-    return true;
-}
-
-std::string find_in_path(const std::string& name) {
-    const char* path_env = std::getenv("PATH");
-    if (!path_env || !*path_env) return "";
-    std::string_view p(path_env);
-    const char delim = process_is_windows_host() ? ';' : ':';
-    size_t pos = 0;
-    while (pos <= p.size()) {
-        size_t sep = p.find(delim, pos);
-        std::string_view dir = (sep == std::string_view::npos) ? p.substr(pos) : p.substr(pos, sep - pos);
-        if (!dir.empty()) {
-            std::string cand = join_path(std::string(dir), name);
-            if (is_exec_file(cand)) return cand;
-            if (process_is_windows_host() && !to_lower(name).ends_with(".exe")) {
-                std::string cand_exe = cand + ".exe";
-                if (is_exec_file(cand_exe)) return cand_exe;
-            }
-        }
-        if (sep == std::string_view::npos) break;
-        pos = sep + 1;
-    }
-    return "";
-}
-
 // Resolves the `zero` CLI binary.
 // - If `explicit_bin` is non-empty, returns an error if it does not resolve to an executable
 //   (never silently downgrades a typo in `--zero` to "not installed").
@@ -161,28 +126,19 @@ std::string find_in_path(const std::string& name) {
 //   when absent so callers can honor `require_zero`.
 Result<std::string> resolve_zero_cli(const std::string& explicit_bin) {
     if (!explicit_bin.empty()) {
-        bool has_sep = (explicit_bin.find('/') != std::string::npos) ||
-                       (explicit_bin.find('\\') != std::string::npos);
-        if (has_sep) {
-            if (is_exec_file(explicit_bin)) return Result<std::string>::Ok(explicit_bin);
-            return Result<std::string>::Err("Specified --zero executable not found or not executable: " +
-                                            explicit_bin);
-        }
-        if (is_exec_file(explicit_bin)) return Result<std::string>::Ok(explicit_bin);
-        std::string found = find_in_path(explicit_bin);
-        if (!found.empty()) return Result<std::string>::Ok(std::move(found));
-        return Result<std::string>::Err("Specified --zero executable not found in PATH: " + explicit_bin);
+        auto found = find_program(explicit_bin);
+        return found.ok() ? found : Result<std::string>::Err("--zero: " + found.error->message);
     }
-
-    if (const char* env = std::getenv("ZERO_BIN"); env && *env) {
-        if (is_exec_file(env)) return Result<std::string>::Ok(std::string(env));
-    }
+    std::vector<std::string> names;
+    if (const char* env = std::getenv("ZERO_BIN"); env && *env) names.push_back(env);
     if (const char* home = std::getenv("HOME"); home && *home) {
-        std::string cand = join_path(home, ".zerolang/bin/zero");
-        if (is_exec_file(cand)) return Result<std::string>::Ok(std::move(cand));
+        names.push_back(join_path(home, ".zerolang/bin/zero"));
     }
-    std::string found = find_in_path("zero");
-    return Result<std::string>::Ok(std::move(found));
+    names.push_back("zero");
+    for (const std::string& name : names) {
+        if (auto found = find_program(name); found.ok()) return found;
+    }
+    return Result<std::string>::Ok("");
 }
 
 bool waitpid_retry(pid_t pid, int* status_out, int options, pid_t* ret_out) {
@@ -213,43 +169,29 @@ Status run_zero_verify_leaf(const std::string& zero_bin,
                             const std::vector<uint8_t>& code) {
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    if (!open_pipe(out_pipe) || !open_pipe(err_pipe)) {
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
         return Status::Err("Failed to create pipes for zero verify-leaf");
     }
-    (void)fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
 
-    std::string hex = bytes_to_hex(code);
-    std::vector<std::string> argv_s = {zero_bin, "verify-leaf", "--hex", hex, "--json"};
+    ProgramStart start;
+    start.argv = {zero_bin, "verify-leaf", "--hex", bytes_to_hex(code), "--json"};
     if (target != "linux-x86_64") {
-        argv_s.push_back("--target");
-        argv_s.push_back(target);
+        start.argv.push_back("--target");
+        start.argv.push_back(target);
     }
-    std::vector<char*> argv;
-    for (auto& s : argv_s) argv.push_back(s.data());
-    argv.push_back(nullptr);
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
-    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
-    posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
-
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
+    start.out = out_pipe[1];
+    start.err = err_pipe[1];
+    auto started = start_program(start);
     close(out_pipe[1]);
     close(err_pipe[1]);
-    if (rc != 0) {
+    if (!started.ok()) {
         close(out_pipe[0]);
         close(err_pipe[0]);
-        return Status::Err("Failed to spawn zero CLI '" + zero_bin + "': " + std::strerror(rc));
+        return Status::Err(started.error->message);
     }
+    const pid_t pid = started.value->pid();
 
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL, 0) | O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL, 0) | O_NONBLOCK);

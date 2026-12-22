@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/program.hpp"
 #include "core/result.hpp"
 #include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
@@ -217,7 +218,7 @@ private:
 
     // stdio state
     std::mutex disconnect_mu_;
-    pid_t child_pid_ = -1;
+    StartedProgram child_;
     int child_stdin_ = -1;
     int child_stdout_ = -1;
     std::mutex write_mu_;

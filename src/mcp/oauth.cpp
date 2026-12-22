@@ -1,6 +1,7 @@
 #include "mcp/oauth.hpp"
 
 #include "mbedtls/sha256.h"
+#include "core/program.hpp"
 #include "core/json_compact.hpp"
 
 #include <algorithm>
@@ -12,7 +13,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -20,8 +20,6 @@
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
 #endif
-
-extern char** environ;
 
 namespace proteus {
 
@@ -201,23 +199,16 @@ void launch_browser_url(const std::string& url) {
 #elif defined(_WIN32)
     is_windows = true;
 #endif
-    std::vector<std::string> argv_s = build_browser_launch_argv(url, is_windows, is_macos);
-    if (argv_s.empty()) return;
-    std::vector<char*> argv;
-    argv.reserve(argv_s.size() + 1);
-    for (auto& s : argv_s) argv.push_back(s.data());
-    argv.push_back(nullptr);
-
-    // Redirect stdin/stdout/stderr to /dev/null so launcher output never corrupts the TUI.
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-
-    pid_t pid = -1;
-    (void)posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
+    ProgramStart start;
+    start.argv = build_browser_launch_argv(url, is_windows, is_macos);
+    if (start.argv.empty()) return;
+    if (is_windows) {
+        // rundll32 passes the rest of its command line on as it is, so there can't be quotes in it.
+        start.raw_arguments = start.argv[1] + " " + start.argv[2];
+        start.argv.resize(1);
+    }
+    // The launcher's output goes to the null device, so it never corrupts the TUI.
+    (void)start_program(start);
 }
 
 namespace {

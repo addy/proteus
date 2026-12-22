@@ -1,8 +1,14 @@
 #pragma once
 
+#include "core/program.hpp"
+#include "core/result.hpp"
+
 #include <cstdint>
 #include <functional>
+#include <spawn.h>
+#include <string>
 #include <sys/types.h>
+#include <vector>
 
 namespace proteus {
 
@@ -41,6 +47,36 @@ private:
     bool denied_ = false;  // the process exists, but Windows won't let us wait for it
     bool exited_ = false;
 };
+
+// --- Starting programs on Windows (used by core/program.cpp) ---
+//
+// Cosmopolitan's posix_spawn() prepares the standard streams and keeps track of the process. But the
+// function below it, ntspawn(), changes arguments and environment values on the way: it moves
+// backslashes behind the double quotes they belong to, and rewrites whatever looks like a path. It
+// also refuses .cmd files and Microsoft Store apps. So the linker's --wrap flag sends its calls to
+// our version, which passes on exactly what it is given.
+
+struct WindowsStart {
+    std::string program;                   // full path
+    std::string command_line;
+    std::vector<std::string> environment;  // "NAME=value"
+    std::string folder;                    // empty: the folder of this process
+    int64_t job = 0;                       // from windows_new_job(), or 0
+    bool in_job = false;                   // set by windows_spawn(): the program belongs to the job
+    uint32_t error = 0;                    // set by windows_spawn()
+};
+Status windows_spawn(pid_t* pid, WindowsStart& start, const posix_spawn_file_actions_t* actions);
+
+// A job holds a program and everything that it starts, except what explicitly breaks away.
+int64_t windows_new_job(bool ends_with_us);  // 0 if there can't be one
+bool windows_end_job(int64_t job);           // ends all its programs
+bool windows_job_runs(int64_t job);          // whether any of them still runs
+void windows_release_job(int64_t job);       // they run on, also when Proteus ends
+
+ProgramFile windows_look_at_program(const std::string& file);
+std::string windows_system_folder();
+// An environment variable as Windows has it, without Cosmopolitan's changes.
+std::string windows_environment_value(const std::string& name);
 
 // The exit code that other Windows programs should see for a Cosmopolitan wait status. exit(2) is
 // 2, where Cosmopolitan reports 512, and a death by signal N is 128 + N, as shells show it.

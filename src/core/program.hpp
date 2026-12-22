@@ -1,0 +1,102 @@
+#pragma once
+
+#include "core/result.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+#include <utility>
+#include <vector>
+
+// Everything that Proteus starts goes through start_program(): shells, MCP servers, hooks, git,
+// syntax checks and helpers. So a program is found, gets its arguments and runs in the right folder
+// by the same rules everywhere.
+
+namespace proteus {
+
+// --- Finding a program ---
+
+enum class ProgramFile { Missing, CantStart, CanStart };
+
+// Where find_program() looks. Tests fill it in themselves, so the Windows rules run on any host.
+struct ProgramPlaces {
+    bool windows = false;
+    std::string path;     // PATH, with ';' between the folders on Windows and ':' elsewhere
+    std::string pathext;  // PATHEXT, on Windows
+    std::string system;   // the System32 folder, on Windows
+    std::string folder;   // the current folder, where relative paths start
+    std::function<ProgramFile(const std::string& file)> look_at;
+};
+
+ProgramPlaces system_program_places();
+
+// Returns the full path of the program that `name` stands for.
+//
+// A plain name is searched for in the folders on PATH. Entries that aren't full paths are left out,
+// because they mean a different folder in every project. A name with a slash is a path and is used as
+// it is.
+Result<std::string> find_program(std::string_view name, const ProgramPlaces& places);
+Result<std::string> find_program(std::string_view name);
+
+// --- Windows command lines ---
+
+// Windows passes one string to a program, and the program splits it into arguments itself. Nearly
+// all do so by Microsoft's rules. The programs of Git Bash, MSYS2 and Cygwin read backslashes in
+// another way, and expand wildcards that aren't quoted.
+enum class ArgumentRules { Microsoft, Msys };
+std::string quote_windows_argument(std::string_view arg, ArgumentRules rules);
+
+// What follows "cmd.exe" to run a .bat or .cmd file. cmd.exe has rules of its own again; an argument
+// that it can't pass on unchanged is an error.
+Result<std::string> batch_file_arguments(const std::string& file, const std::vector<std::string>& args);
+
+// --- Starting a program ---
+
+// A program that was started, and everything it has started itself.
+class StartedProgram {
+public:
+    StartedProgram() = default;
+    StartedProgram(pid_t pid, bool own_group, int64_t job);
+    ~StartedProgram() { release(); }
+    StartedProgram(StartedProgram&& other) noexcept { *this = std::move(other); }
+    StartedProgram& operator=(StartedProgram&& other) noexcept;
+
+    pid_t pid() const { return pid_; }
+
+    // These reach the whole group if the program was started with `own_group`, else the program.
+    void ask_to_stop();  // SIGTERM. Windows has nothing like it, so nothing happens there
+    void kill_all();
+    bool anything_runs() const;
+
+    // From now on, whatever still runs is left alone, also when Proteus ends.
+    void release();
+
+private:
+    pid_t pid_ = -1;
+    bool own_group_ = false;
+    int64_t job_ = 0;  // Windows: the job object that holds the group
+};
+
+struct ProgramStart {
+    std::vector<std::string> argv;  // the program, as find_program() takes it, and its arguments
+    std::string raw_arguments;      // Windows: added to the command line as it is, for cmd.exe
+    std::vector<std::string> env;   // "NAME=value". Empty: the environment of this process
+    std::string cwd;                // Empty: the folder of this process
+    int in = -1;                    // descriptors for the program's input and outputs.
+    int out = -1;                   // -1 stands for the null device
+    int err = -1;
+    std::string output_file;        // instead of `out` and `err`: a file that gets both
+    bool own_group = false;         // can be stopped together with everything it starts
+    bool ends_with_us = false;      // Windows: the group ends when Proteus ends, however that happens
+    std::function<void()> before_exec;  // POSIX: called in the new process, for the sandbox
+};
+
+// Starts a program with exactly these arguments, in exactly this folder, or says why it can't.
+Result<StartedProgram> start_program(const ProgramStart& start);
+
+// A pipe whose ends other programs don't inherit, unless start_program() is given them.
+bool open_pipe(int fds[2]);
+
+}  // namespace proteus

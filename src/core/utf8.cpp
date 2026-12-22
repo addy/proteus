@@ -50,7 +50,7 @@ void utf8_append(std::string& out, uint32_t cp) {
 bool is_high_surrogate(uint32_t unit) { return unit >= 0xD800 && unit < 0xDC00; }
 bool is_low_surrogate(uint32_t unit) { return unit >= 0xDC00 && unit < 0xE000; }
 
-std::string utf16_to_utf8(std::string_view raw, bool big_endian, size_t& replaced) {
+std::string utf16_bytes_to_utf8(std::string_view raw, bool big_endian, size_t& replaced) {
     auto unit_at = [&](size_t i) -> uint32_t {
         uint32_t a = static_cast<unsigned char>(raw[i]);
         uint32_t b = static_cast<unsigned char>(raw[i + 1]);
@@ -92,7 +92,7 @@ bool parse_escape_unit(std::string_view json, size_t pos, uint32_t& unit) {
 std::string to_valid_utf8(std::string text, size_t* replaced) {
     size_t bad = 0;
     if (has_utf16_bom(text)) {
-        text = utf16_to_utf8(std::string_view(text).substr(2), text.starts_with('\xFE'), bad);
+        text = utf16_bytes_to_utf8(std::string_view(text).substr(2), text.starts_with('\xFE'), bad);
     }
 
     auto char_length = [&](size_t at) { return text[at] == '\0' ? 0 : utf8_char_length(text, at); };
@@ -138,6 +138,36 @@ std::string clean_json_text(std::string json) {
         pos = json.find('\\', pos);
     }
     return json;
+}
+
+std::u16string utf8_to_utf16(std::string_view text) {
+    std::u16string out;
+    out.reserve(text.size());
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t len = utf8_char_length(text, pos);
+        uint32_t cp = len == 0 ? 0xFFFD : static_cast<unsigned char>(text[pos]);
+        if (len > 1) cp &= 0x7Fu >> len;
+        for (size_t i = 1; i < len; ++i) cp = cp << 6 | (static_cast<unsigned char>(text[pos + i]) & 0x3Fu);
+        if (cp >= 0x10000) {
+            out += static_cast<char16_t>(0xD800 + ((cp - 0x10000) >> 10));
+            out += static_cast<char16_t>(0xDC00 + ((cp - 0x10000) & 0x3FF));
+        } else {
+            out += static_cast<char16_t>(cp);
+        }
+        pos += len == 0 ? 1 : len;
+    }
+    return out;
+}
+
+std::string utf16_to_utf8(std::u16string_view text) {
+    std::string bytes;
+    bytes.reserve(text.size() * 2);
+    for (char16_t unit : text) {
+        bytes += static_cast<char>(unit & 0xFF);
+        bytes += static_cast<char>(unit >> 8);
+    }
+    size_t replaced = 0;
+    return utf16_bytes_to_utf8(bytes, /*big_endian=*/false, replaced);
 }
 
 bool has_utf16_bom(std::string_view text) {

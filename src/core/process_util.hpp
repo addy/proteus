@@ -91,6 +91,11 @@ inline std::string to_windows_shell_path(std::string_view p) {
     return out;
 }
 
+// A path in the form that other programs and people know: C:/a, where Proteus itself has /C/a.
+inline std::string native_path(const std::string& path) {
+    return process_is_windows_host() ? to_windows_shell_path(path) : path;
+}
+
 // Resolves the absolute System32 path to taskkill.exe on Windows so PATH hijacking
 // (e.g. a planted workspace taskkill.exe) cannot intercept process cleanup.
 inline std::string resolve_windows_taskkill_path() {

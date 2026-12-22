@@ -33,9 +33,7 @@ EVERYWHERE = ("linux", "macos", "windows")
 # passes although it is listed here fails the run, so the list can only get shorter.
 EXPECTED_FAILURES = {
     "absolute_db_path": (WINDOWS, "programs"),
-    "odd_path_entry": (WINDOWS, "programs"),
     "saved_output": (EVERYWHERE, "programs"),
-    "shell_missing_folder": (EVERYWHERE, "programs"),
     "glob_braces": (EVERYWHERE, "files"),
 }
 

@@ -1,6 +1,7 @@
 #include "core/agent_loop.hpp"
 
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 
@@ -18,7 +19,6 @@
 #include <map>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
@@ -568,17 +568,6 @@ static std::string get_temp_root() {
     return tmp_root;
 }
 
-static std::string relative_subpath_if_inside(const std::string& root, const std::string& path) {
-    std::string r = normalize_slashes(root);
-    std::string p = normalize_slashes(path);
-    if (r.empty() || p.empty() || p == r) return "";
-    std::string prefix = (r == "/") ? "/" : (r + "/");
-    if (p.size() > prefix.size() && p.starts_with(prefix)) {
-        return p.substr(prefix.size());
-    }
-    return "";
-}
-
 // Tools that never change anything, whatever their arguments. A shell command says so in its result.
 static bool tool_only_reads(const std::string& name) {
     return name == "read" || name == "glob" || name == "grep" || name == "web_fetch" ||
@@ -591,45 +580,28 @@ static bool is_parallel_readonly_tool(const std::string& name) {
            name == "tool_search";
 }
 
+// Runs git in `folder`. Returns its exit code and output.
 static Result<std::pair<int, std::string>> run_git_capture(
-    const std::vector<std::string>& argv_s,
+    const std::string& folder,
+    const std::vector<std::string>& args,
     int timeout_ms = 30000) {
-    if (argv_s.empty()) {
-        return Result<std::pair<int, std::string>>::Err("empty argv");
-    }
     int pipefd[2]{-1, -1};
-    if (pipe(pipefd) != 0) {
+    if (!open_pipe(pipefd)) {
         return Result<std::pair<int, std::string>>::Err("pipe() failed");
     }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
-
-    std::vector<char*> argv;
-    argv.reserve(argv_s.size() + 1);
-    for (const auto& s : argv_s) argv.push_back(const_cast<char*>(s.c_str()));
-    argv.push_back(nullptr);
-
-    auto env_storage = build_sanitized_env_storage();
-    std::vector<char*> envp;
-    envp.reserve(env_storage.size() + 1);
-    for (auto& s : env_storage) envp.push_back(s.data());
-    envp.push_back(nullptr);
-
-    pid_t pid = -1;
-    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), envp.data());
-    posix_spawn_file_actions_destroy(&actions);
+    ProgramStart start;
+    start.argv = {"git"};
+    start.argv.insert(start.argv.end(), args.begin(), args.end());
+    start.env = build_sanitized_env_storage();
+    start.cwd = folder;
+    start.out = start.err = pipefd[1];
+    auto started = start_program(start);
     close(pipefd[1]);
-
-    if (rc != 0) {
+    if (!started.ok()) {
         close(pipefd[0]);
-        return Result<std::pair<int, std::string>>::Err("git spawn failed");
+        return Result<std::pair<int, std::string>>::Err(started.error->message);
     }
+    const pid_t pid = started.value->pid();
 
     fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
     constexpr size_t kMaxCapture = 262144;
@@ -714,7 +686,7 @@ struct WorktreeGuard {
         if (active && !keep) {
             std::lock_guard<std::mutex> lock(g_worktree_mu);
             (void)run_git_capture(
-                {"git", "-C", repo_root, "worktree", "remove", "--force", wt_path}, 15000);
+                repo_root, {"worktree", "remove", "--force", native_path(wt_path)}, 15000);
         }
     }
 };
@@ -2041,14 +2013,15 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     std::string wt_repo_root;
     std::string wt_path;
     if (use_worktree) {
-        auto top = run_git_capture({"git", "-C", cfg_.workspace_dir, "rev-parse", "--show-toplevel"}, 15000);
-        if (!top.ok() || top.value->first != 0) {
+        // Two lines: the repository's folder, and the workspace inside it (empty if they are the same).
+        auto top = run_git_capture(cfg_.workspace_dir, {"rev-parse", "--show-toplevel", "--show-prefix"}, 15000);
+        if (!top.ok()) return {"Error: worktree=true needs git. " + top.error->message, true, "", "allow"};
+        const size_t line_end = top.value->second.find('\n');
+        wt_repo_root = trim(top.value->second.substr(0, line_end));
+        if (top.value->first != 0 || wt_repo_root.empty() || line_end == std::string::npos) {
             return {"Error: worktree=true requires workspace to be inside a git repository", true, "", "allow"};
         }
-        wt_repo_root = normalize_slashes(trim(top.value->second));
-        if (wt_repo_root.empty()) {
-            return {"Error: worktree=true requires workspace to be inside a git repository", true, "", "allow"};
-        }
+        const std::string workspace_in_repo = trim(top.value->second.substr(line_end));
 
         static std::atomic<uint64_t> wt_seq{0};
         uint64_t seq = ++wt_seq;
@@ -2060,15 +2033,15 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
         {
             std::lock_guard<std::mutex> lock(g_worktree_mu);
             add_res = run_git_capture(
-                {"git", "-C", wt_repo_root, "worktree", "add", "--detach", wt_path, "HEAD"}, 30000);
+                wt_repo_root, {"worktree", "add", "--detach", native_path(wt_path), "HEAD"}, 30000);
         }
         if (!add_res.ok() || add_res.value->first != 0) {
             std::string detail = add_res.ok() ? trim(add_res.value->second) : add_res.error->message;
             return {"Error creating temporary git worktree: " + detail, true, "", "allow"};
         }
 
-        std::string rel_sub = relative_subpath_if_inside(wt_repo_root, cfg_.workspace_dir);
-        child_cfg.workspace_dir = rel_sub.empty() ? wt_path : join_path(wt_path, rel_sub);
+        child_cfg.workspace_dir = workspace_in_repo.empty() ? wt_path : join_path(wt_path, workspace_in_repo);
+        while (child_cfg.workspace_dir.back() == '/') child_cfg.workspace_dir.pop_back();
     }
 
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
@@ -2079,7 +2052,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                                    /*notify_on_complete=*/background && notify,
                                    [cancel_flag]() { cancel_flag->store(true); });
         if (use_worktree && keep_worktree) {
-            tracker->set_worktree_path(sub_id, wt_path);
+            tracker->set_worktree_path(sub_id, native_path(wt_path));
         }
     }
 
@@ -2193,8 +2166,8 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
             }
 
             if (wt_guard.active) {
-                auto st_res = run_git_capture({"git", "-C", wt_guard.wt_path, "status", "--short"}, 15000);
-                auto diff_res = run_git_capture({"git", "-C", wt_guard.wt_path, "diff"}, 30000);
+                auto st_res = run_git_capture(wt_guard.wt_path, {"status", "--short"}, 15000);
+                auto diff_res = run_git_capture(wt_guard.wt_path, {"diff"}, 30000);
                 std::string status_txt =
                     (st_res.ok() && st_res.value->first == 0) ? trim(st_res.value->second) : "";
                 std::string diff_txt =
@@ -2211,7 +2184,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                     }
                     if (keep_worktree) {
                         if (!section.empty()) section += "\n";
-                        section += "Worktree kept at: " + wt_guard.wt_path + "\n";
+                        section += "Worktree kept at: " + native_path(wt_guard.wt_path) + "\n";
                     }
                     if (!res.output.empty()) res.output += "\n\n";
                     res.output += "[Worktree Changes]\n" + trim(section);
@@ -2969,8 +2942,7 @@ std::vector<std::string> AgentLoop::git_modified_files() const {
     std::vector<std::string> files;
     if (cfg_.workspace_dir.empty()) return files;
     auto res = run_git_capture(
-        {"git", "-C", cfg_.workspace_dir, "status", "--porcelain=v1", "-z", "--untracked-files=all"},
-        5000);
+        cfg_.workspace_dir, {"status", "--porcelain=v1", "-z", "--untracked-files=all"}, 5000);
     if (!res.ok() || res.value->first != 0) return files;
     const std::string& out = res.value->second;
     size_t pos = 0;

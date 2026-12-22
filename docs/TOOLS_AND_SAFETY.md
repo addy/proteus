@@ -11,7 +11,7 @@ All file and search tools are implemented in pure C++ with zero external depende
 | `edit` | Exact-target replacement or atomic `edits[]` batch (supporting per-hunk `replace_all` and exact duplicate line-number diagnostics) returning a compact line-count summary to the LLM while preserving full unified diffs for the TUI |
 | `glob` | Recursive walk honoring `.gitignore`, O(1) cache/build directory ignores, and a home-directory depth cap (skips `lstat()` when `d_type` is populated) |
 | `grep` | Literal (`memmem()` whole-file pre-filter) and regex (`libregexp`) search honoring `.gitignore`, skipping binary extensions, default cache/build directories and [secret files](#safety-controls) |
-| `shell` | Non-interactive piped subprocess (`posix_spawn`) with configurable shell (`config.json` `"shell"` / `PROTEUS_SHELL` / `--shell`; defaults to `powershell.exe` on Windows, `/bin/bash` on POSIX — [`gash`](CONFIGURATION.md#recommended-on-windows-gash) recommended on Windows), timeouts, cancellation, and `background: true` handles (`shell_status`, `shell_output`, `shell_kill`) |
+| `shell` | Runs a non-interactive command with a configurable shell (`config.json` `"shell"` / `PROTEUS_SHELL` / `--shell`; defaults to `powershell.exe` on Windows, `/bin/bash` on POSIX — [`gash`](CONFIGURATION.md#recommended-on-windows-gash) recommended on Windows), timeouts, cancellation, and `background: true` handles (`shell_status`, `shell_output`, `shell_kill`) |
 | `web_fetch` | HTTPS GET via embedded `mbedTLS` with readable text extraction and byte cap |
 | `update_steps` | Updates the live step checklist strip displayed above the TUI prompt (`Ctrl+G`) |
 | `subagent` | Spawns an isolated in-process child agent loop (supports `background: true` and optional git `worktree: true`) |
@@ -19,6 +19,15 @@ All file and search tools are implemented in pure C++ with zero external depende
 | `bg_list`, `bg_inspect`, `bg_wait`, `bg_cancel` | Inspect, synchronize on, or cancel background shells, async subagents, and watchers |
 | `tool_search` | Searches built-in, plugin, and MCP tools and returns compact TypeScript declarations |
 | `code_exec` | Runs JavaScript/TypeScript inside an ephemeral QuickJS-NG sandbox |
+
+## How Programs Are Started
+
+Shells, MCP servers, hooks, git, and syntax checks are all started by the same rules:
+
+- **Finding a program:** A plain name such as `node` is searched for in the folders on `PATH`. Only full paths count there. Entries such as `.` or `node_modules\.bin` are left out, because they mean a different folder in every project. A name with a slash is a path and is used as it is. If nothing is found, the error lists the folders that were searched.
+- **On Windows**, `npx` also finds `npx.cmd`: the extensions `.com`, `.exe`, `.bat`, and `.cmd` are tried in the order of `PATHEXT`. `cmd` and `powershell` always come from the Windows folder.
+- **Arguments** arrive exactly as given, on every system. `.bat` and `.cmd` files run through `cmd.exe`, which can't take an argument with a line break, so that is an error.
+- **Folder:** If the `cwd` of a command doesn't exist, the command doesn't run.
 
 ## Edit Integrity & Harness Feedback
 
