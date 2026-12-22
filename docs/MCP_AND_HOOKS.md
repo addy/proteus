@@ -106,7 +106,9 @@ A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKE
 - `"direct"`: Injects the server's tool schemas directly into the LLM request.
 - `"both"`: Exposes tools both directly and inside Code Mode.
 
-The list of tools stays the same for a whole session, because Claude refuses a conversation whose beginning has changed. If a server connects after the first prompt, the model is told about its tools and calls them in Code Mode, whatever `expose` says. After a compaction, `"direct"` tools are in the list too.
+If a server says how to use it (`instructions`), the first 300 characters stand in the system prompt, in quotes and marked as the server's own words.
+
+The list of tools stays the same for a whole session, because Claude refuses a conversation whose beginning has changed. If a server connects after the first prompt, the model is told about its tools and calls them in Code Mode, whatever `expose` says. When a tool in the list changes, the model is told its new description, in quotes, and its new parameters. After a compaction, `"direct"` tools are in the list too.
 
 A server can change its tools while you work, and say so (`notifications/tools/list_changed`). Proteus then reads its list again, and the model hears of the changes with the next request. If a call has changed the tools, the new ones are usually there together with its result. If the new list can't be read, the old one stays. A server that says so all the time is asked less and less often, at least once a minute.
 
