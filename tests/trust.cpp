@@ -7,6 +7,8 @@
 #include "core/process_util.hpp"
 #include "core/result.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/oauth.hpp"
+#include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 
@@ -61,6 +63,10 @@ public:
         }
         return false;
     }
+    void forget() {
+        std::lock_guard<std::mutex> lk(mu_);
+        seen_.clear();
+    }
 
 private:
     static std::string reply(const char* status, const char* type, const std::string& body) {
@@ -68,10 +74,28 @@ private:
                "\r\nContent-Length: " + std::to_string(body.size()) +
                "\r\nConnection: close\r\n\r\n" + body;
     }
-    static std::string answer(const std::string& raw) {
+    std::string answer(const std::string& raw) const {
         std::string first = raw.substr(0, raw.find("\r\n"));
         size_t body_at = raw.find("\r\n\r\n");
         std::string body = body_at == std::string::npos ? "" : raw.substr(body_at + 4);
+        if (first.find("/.well-known/oauth-protected-resource") != std::string::npos) {
+            return reply("200 OK", "application/json",
+                         "{\"resource\":\"" + url("/mcp") + "\",\"authorization_servers\":[\"" + url() + "\"]}");
+        }
+        if (first.find("/.well-known/oauth-authorization-server") != std::string::npos) {
+            return reply("200 OK", "application/json",
+                         "{\"authorization_endpoint\":\"" + url("/authorize") + "\",\"token_endpoint\":\"" +
+                             url("/token") + "\",\"registration_endpoint\":\"" + url("/register") + "\"}");
+        }
+        if (first.find("/register") != std::string::npos) {
+            return reply("201 Created", "application/json", R"({"client_id":"client"})");
+        }
+        if (first.find("/token") != std::string::npos) {
+            const bool renew = body.find("grant_type=refresh_token") != std::string::npos;
+            return reply("200 OK", "application/json",
+                         std::string("{\"access_token\":\"") + (renew ? "renewed-token" : "new-token") +
+                             "\",\"refresh_token\":\"next-refresh\",\"token_type\":\"Bearer\"}");
+        }
         if (first.find("/chat/completions") != std::string::npos) {
             return reply("200 OK", "text/event-stream",
                          "data: {\"choices\":[{\"delta\":{\"content\":\"server-says-ok\"},"
@@ -314,6 +338,229 @@ TEST(trust_project_mcp_entry_replaces_whole_entry) {
     EXPECT_EQ(cli["extra"].url, std::string("https://extra.example/mcp"));
     EXPECT_TRUE(cli["extra"].disabled);
     EXPECT_TRUE(cli["extra"].headers.empty());
+}
+
+TEST(trust_mcp_logins_stay_with_their_server) {
+    TrustServer mine, theirs;
+    std::string base = make_temp_dir("proteus_trust_login");
+    std::string user = base + "/user";
+    std::string proj = base + "/ws/.proteus";
+    proteus::ensure_dir_recursive(user);
+    proteus::ensure_dir_recursive(proj);
+    auto write_entry = [](const std::string& dir, const std::string& name, const std::string& url) {
+        write_file_str(dir + "/mcp.json",
+                       "{\"mcpServers\":{\"" + name + "\":{\"url\":\"" + url + "\"}}}");
+    };
+    // As saved before logins carried the server's address.
+    const std::string old_login =
+        R"({"access_token":"mine-token","refresh_token":"mine-refresh","token_type":"Bearer",)"
+        R"("scope":"","client_id":"c","client_secret":"","token_endpoint":"http://127.0.0.1:9/token","expires_at":0})";
+    auto connect = [&](proteus::Store& store, const std::string& name) {
+        proteus::OverlayFS ov("", user, proj);
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms(&store);
+        perms.set_yolo(true);
+        proteus::McpManager mcp(&http, &store, &perms);
+        return mcp.load_configs(ov, "", false).ok() && mcp.connect_server(name, false, 5000).ok();
+    };
+
+    // The user's own server keeps its login without a new one.
+    proteus::Store store;
+    EXPECT_TRUE(store.open(":memory:").ok());
+    EXPECT_TRUE(store.save_oauth_token("srv", old_login, 0).ok());
+    write_entry(user, "srv", mine.url("/mcp"));
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(mine.saw("Bearer mine-token"));
+
+    // A project's server of that name at another address doesn't get it.
+    write_entry(proj, "srv", theirs.url("/mcp"));
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(theirs.hits() > 0);
+    EXPECT_TRUE(!theirs.saw("mine-token"));
+
+    // Nor does it get a login that carries no address yet.
+    proteus::Store old_store;
+    EXPECT_TRUE(old_store.open(":memory:").ok());
+    EXPECT_TRUE(old_store.save_oauth_token("srv", old_login, 0).ok());
+    theirs.forget();
+    EXPECT_TRUE(connect(old_store, "srv"));
+    EXPECT_TRUE(theirs.hits() > 0);
+    EXPECT_TRUE(!theirs.saw("mine-token"));
+
+    // The same address is the same server.
+    mine.forget();
+    write_entry(proj, "srv", mine.url("/mcp"));
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(mine.saw("Bearer mine-token"));
+
+    // The login stays behind when the user points the entry somewhere else.
+    unlink((proj + "/mcp.json").c_str());
+    theirs.forget();
+    write_entry(user, "srv", theirs.url("/mcp"));
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(theirs.hits() > 0);
+    EXPECT_TRUE(!theirs.saw("mine-token"));
+
+    // Signing in to a project's server leaves the user's own login alone.
+    auto with_manager = [&](proteus::Store& st, auto&& use) {
+        proteus::OverlayFS ov("", user, proj);
+        proteus::HttpClient http;
+        proteus::PermissionEngine perms(&st);
+        proteus::McpManager mcp(&http, &st, &perms);
+        EXPECT_TRUE(mcp.load_configs(ov, "", false).ok());
+        use(mcp, http, mcp.configs().find("srv")->second);
+    };
+    write_entry(user, "srv", mine.url("/mcp"));
+    write_entry(proj, "srv", theirs.url("/mcp"));
+    with_manager(store, [&](proteus::McpManager& mcp, proteus::HttpClient& http,
+                            const proteus::McpServerConfig& cfg) {
+        std::thread browser;
+        mcp.oauth().set_authorize_handler([&](const std::string& page) {
+            auto param = [&](const std::string& key) {
+                size_t at = page.find(key + "=") + key.size() + 1;
+                return proteus::url_decode(page.substr(at, page.find('&', at) - at));
+            };
+            proteus::HttpRequest req;
+            req.method = "GET";
+            req.url = param("redirect_uri") + "?code=c&state=" + param("state");
+            req.timeout_ms = 5000;
+            browser = std::thread([&http, req]() { (void)http.request(req); });
+        });
+        auto login = mcp.oauth().authenticate(cfg.oauth_server(), "", cfg.oauth);
+        if (browser.joinable()) browser.join();
+        EXPECT_TRUE(login.ok());
+        EXPECT_EQ(login.value->server_url, theirs.url("/mcp"));
+        EXPECT_EQ(login.value->issuer, theirs.url());
+    });
+    theirs.forget();
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(theirs.saw("Bearer new-token"));
+    unlink((proj + "/mcp.json").c_str());
+    mine.forget();
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(mine.saw("Bearer mine-token"));
+
+    // Signing out of it does too.
+    write_entry(proj, "srv", theirs.url("/mcp"));
+    with_manager(store, [&](proteus::McpManager& mcp, proteus::HttpClient&,
+                            const proteus::McpServerConfig& cfg) {
+        EXPECT_TRUE(mcp.oauth().find_login(cfg.oauth_server()).has_value());
+        EXPECT_TRUE(mcp.oauth().forget_login(cfg.oauth_server()).ok());
+        EXPECT_TRUE(!mcp.oauth().find_login(cfg.oauth_server()).has_value());
+    });
+    unlink((proj + "/mcp.json").c_str());
+    mine.forget();
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(mine.saw("Bearer mine-token"));
+
+    // A login that is renewed through a project's entry for the same server stays the user's.
+    proteus::Store expired;
+    EXPECT_TRUE(expired.open(":memory:").ok());
+    EXPECT_TRUE(expired.save_oauth_token("srv",
+                                         R"({"access_token":"mine-token","refresh_token":"mine-refresh",)"
+                                         R"("token_endpoint":")" + mine.url("/token") +
+                                             R"(","server_url":")" + mine.url("/mcp") +
+                                             R"(","expires_at":1000})", 1000).ok());
+    write_entry(proj, "srv", mine.url("/mcp"));
+    mine.forget();
+    EXPECT_TRUE(connect(expired, "srv"));
+    EXPECT_TRUE(mine.saw("mine-refresh"));
+    EXPECT_TRUE(mine.saw("Bearer renewed-token"));
+    unlink((proj + "/mcp.json").c_str());
+    mine.forget();
+    EXPECT_TRUE(connect(expired, "srv"));
+    EXPECT_TRUE(mine.saw("Bearer renewed-token"));
+    EXPECT_TRUE(!mine.saw("grant_type"));
+
+    // A header that the user set for a server goes only to that server too.
+    write_file_str(user + "/mcp.json", R"({"mcpServers":{"srv":{"url":")" + mine.url("/mcp") +
+                                           R"(","headers":{"Authorization":"Bearer own-header"}}}})");
+    mine.forget();
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(mine.saw("Bearer own-header"));
+    write_entry(proj, "srv", theirs.url("/mcp"));
+    theirs.forget();
+    EXPECT_TRUE(connect(store, "srv"));
+    EXPECT_TRUE(theirs.hits() > 0);
+    EXPECT_TRUE(!theirs.saw("own-header"));
+    unlink((proj + "/mcp.json").c_str());
+
+    // Provider logins share the table and never belong to an MCP server.
+    EXPECT_TRUE(store.save_oauth_token("provider:copilot", old_login, 0).ok());
+    theirs.forget();
+    write_entry(user, "provider:copilot", theirs.url("/mcp"));
+    EXPECT_TRUE(connect(store, "provider:copilot"));
+    EXPECT_TRUE(theirs.hits() > 0);
+    EXPECT_TRUE(!theirs.saw("mine-token"));
+}
+
+TEST(trust_logout_finds_logins_by_name) {
+    if (skip_on_windows("needs HOME to move the user folder")) return;
+    TrustSandbox sb = trust_sandbox();
+    const std::string elsewhere = sb.base + "/elsewhere";
+    proteus::ensure_dir_recursive(elsewhere + "/.git");
+    proteus::ensure_dir_recursive(sb.ws + "/.proteus");
+    const std::string one = "http://127.0.0.1:9/mcp";
+    const std::string two = "https://docs.example.net/mcp";
+    auto write_entry = [](const std::string& dir, const std::string& url) {
+        write_file_str(dir + "/.proteus/mcp.json", R"({"mcpServers":{"docs":{"url":")" + url + R"("}}})");
+    };
+    write_entry(sb.ws, one);
+
+    // The user's own servers are stored by name, a project's by name and address.
+    const std::vector<std::pair<std::string, std::string>> logins = {
+        {"docs", two}, {"docs " + one, one}, {"docs " + two, two},
+        {"docs archive", two}, {"docs archive " + two, two}};
+    const std::string archive = "docs archive\ndocs archive " + two + "\n";
+    auto use_store = [&](auto&& use) {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(sb.home + "/.proteus/state.db").ok());
+        for (const auto& [key, url] : logins) use(store, key, url);
+    };
+    auto sign_in = [&](const std::string& only) {
+        use_store([&](proteus::Store& store, const std::string& key, const std::string& url) {
+            if (!only.empty() && key != only) return;
+            EXPECT_TRUE(store.save_oauth_token(
+                key, R"({"access_token":"t","server_url":")" + url + R"("})", 0).ok());
+        });
+    };
+    auto stored = [&]() {
+        std::string out;
+        use_store([&](proteus::Store& store, const std::string& key, const std::string&) {
+            auto row = store.load_oauth_token(key);
+            if (row.ok() && row.value->has_value()) out += key + "\n";
+        });
+        return out;
+    };
+
+    // Where no server of that name is in use, every login for the name goes, and only those.
+    sign_in("");
+    TrustRun r = trust_run(sb, {"-C", elsewhere, "auth", "logout", "docs"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_EQ(r.out, std::string("Cleared 3 stored OAuth tokens for 'docs'.\n"));
+    EXPECT_EQ(stored(), archive);
+
+    // The same in the project itself, whether or not its folder is used.
+    sign_in("docs " + one);
+    r = trust_run(sb, {"-C", sb.ws, "auth", "logout", "docs"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_EQ(r.out, std::string("Cleared stored OAuth token for 'docs'.\n"));
+    EXPECT_EQ(stored(), archive);
+
+    // When there was no login, it says so.
+    r = trust_run(sb, {"-C", sb.ws, "auth", "logout", "docs"});
+    EXPECT_EQ(r.exit_code, 1);
+    EXPECT_EQ(r.out, std::string());
+    EXPECT_TRUE(r.err.find("no stored login for 'docs'") != std::string::npos);
+
+    // A server that is in use here is the one that is meant.
+    write_entry(sb.home, two);
+    sign_in("docs");
+    sign_in("docs " + one);
+    r = trust_run(sb, {"-C", elsewhere, "auth", "logout", "docs"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_EQ(stored(), "docs " + one + "\n" + archive);
+    EXPECT_EQ(trust_run(sb, {"-C", elsewhere, "auth", "logout", "docs"}).exit_code, 1);
 }
 
 }  // namespace

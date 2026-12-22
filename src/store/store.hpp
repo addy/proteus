@@ -125,7 +125,8 @@ public:
                             const std::string& token_json,
                             int64_t expires_at);
     Result<std::optional<OAuthTokenRecord>> load_oauth_token(const std::string& server_id);
-    Status delete_oauth_token(const std::string& server_id);
+    Result<std::vector<std::string>> list_oauth_server_ids();
+    Result<int> delete_oauth_token(const std::string& server_id);  // how many there were
 
     // Permission rules
     Status add_permission_rule(const std::string& scope,

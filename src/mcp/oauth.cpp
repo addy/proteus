@@ -418,11 +418,18 @@ struct LoopbackServer {
     }
 };
 
+// The user's own servers are stored by name. Everything else has a row per address, which also keeps
+// it apart from the provider logins in the same table.
+std::string oauth_store_key(const OAuthServer& server) {
+    const bool by_name = !server.from_project && !server.name.starts_with("provider:");
+    return by_name ? server.name : server.name + " " + server.url;
+}
+
 }  // namespace
 
 OAuthManager::OAuthManager(const HttpClient& http, Store* store) : http_(http), store_(store) {}
 
-void OAuthManager::save_token(const std::string& server_id, const OAuthTokenSet& tok) const {
+void OAuthManager::save_token(const OAuthTokenSet& tok) const {
     if (!store_ || !store_->is_open()) return;
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
@@ -439,14 +446,16 @@ void OAuthManager::save_token(const std::string& server_id, const OAuthTokenSet&
         yyjson_mut_obj_add_str(doc, root, "token_endpoint_auth_method",
                                tok.token_endpoint_auth_method.c_str());
     }
+    yyjson_mut_obj_add_str(doc, root, "server_url", tok.server_url.c_str());
+    yyjson_mut_obj_add_str(doc, root, "issuer", tok.issuer.c_str());
     std::string json = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
-    (void)store_->save_oauth_token(server_id, json, tok.expires_at);
+    (void)store_->save_oauth_token(tok.store_key, json, tok.expires_at);
 }
 
-std::optional<OAuthTokenSet> OAuthManager::load_token(const std::string& server_id) const {
+std::optional<OAuthTokenSet> OAuthManager::load_token(const std::string& store_key) const {
     if (!store_ || !store_->is_open()) return std::nullopt;
-    auto rec = store_->load_oauth_token(server_id);
+    auto rec = store_->load_oauth_token(store_key);
     if (!rec.ok() || !rec.value->has_value()) return std::nullopt;
     const std::string& raw = (*rec.value)->token_json;
     yyjson_doc* doc = yyjson_read(raw.c_str(), raw.size(), 0);
@@ -463,9 +472,56 @@ std::optional<OAuthTokenSet> OAuthManager::load_token(const std::string& server_
     tok.token_endpoint = json_str(root, "token_endpoint");
     tok.expires_at = json_i64(root, "expires_at");
     tok.token_endpoint_auth_method = json_str(root, "token_endpoint_auth_method");
+    tok.server_url = json_str(root, "server_url");
+    tok.issuer = json_str(root, "issuer");
+    tok.store_key = store_key;
     yyjson_doc_free(doc);
     if (tok.access_token.empty()) return std::nullopt;
     return tok;
+}
+
+std::optional<OAuthTokenSet> OAuthManager::find_login(const OAuthServer& server) const {
+    auto login = load_token(oauth_store_key(server));
+    if (login && login->server_url.empty()) {
+        // From an older version, which stored only the name. The user's own config has the address.
+        login->server_url = server.url;
+        save_token(*login);
+    }
+    if (login && login->server_url == server.url) return login;
+    if (server.from_project && !server.insecure_skip_verify) {
+        // The user may be signed in to this very server through their own config.
+        login = load_token(server.name);
+        if (login && login->server_url == server.url) return login;
+    }
+    return std::nullopt;
+}
+
+Result<int> OAuthManager::forget_login(const OAuthServer& server) const {
+    if (!store_ || !store_->is_open()) return Result<int>::Ok(0);
+    auto removed = store_->delete_oauth_token(oauth_store_key(server));
+    if (auto shared = find_login(server); removed.ok() && shared) {
+        auto more = store_->delete_oauth_token(shared->store_key);
+        if (!more.ok()) return more;
+        *removed.value += *more.value;
+    }
+    return removed;
+}
+
+Result<int> OAuthManager::forget_logins(const std::string& name) const {
+    if (!store_ || !store_->is_open()) return Result<int>::Ok(0);
+    auto keys = store_->list_oauth_server_ids();
+    if (!keys.ok()) return Result<int>::Err(keys.error->message);
+    int removed = 0;
+    for (const auto& key : *keys.value) {
+        // The login's own address tells a project's server "docs" from a server called "docs archive".
+        const auto login = load_token(key);
+        const bool from_project = login && key == oauth_store_key({name, login->server_url, true});
+        if (key != name && !from_project) continue;
+        auto one = store_->delete_oauth_token(key);
+        if (!one.ok()) return one;
+        removed += *one.value;
+    }
+    return Result<int>::Ok(removed);
 }
 
 Result<OAuthTokenSet> OAuthManager::parse_token_response(const std::string& body,
@@ -521,8 +577,7 @@ Result<OAuthTokenSet> OAuthManager::parse_token_response(const std::string& body
     return Result<OAuthTokenSet>::Ok(std::move(tok));
 }
 
-Result<OAuthTokenSet> OAuthManager::refresh_token(const std::string& server_id,
-                                                  const OAuthTokenSet& existing,
+Result<OAuthTokenSet> OAuthManager::refresh_token(const OAuthTokenSet& existing,
                                                   bool insecure_skip_verify) const {
     if (existing.refresh_token.empty() || existing.token_endpoint.empty()) {
         return Result<OAuthTokenSet>::Err("No refresh_token or token_endpoint available");
@@ -563,14 +618,17 @@ Result<OAuthTokenSet> OAuthManager::refresh_token(const std::string& server_id,
     auto parsed = parse_token_response(resp.value->body, existing.client_id, existing.client_secret,
                                        existing.token_endpoint, existing.refresh_token,
                                        existing.token_endpoint_auth_method);
-    if (parsed.ok()) save_token(server_id, *parsed.value);
+    if (parsed.ok()) {
+        parsed.value->server_url = existing.server_url;
+        parsed.value->issuer = existing.issuer;
+        parsed.value->store_key = existing.store_key;
+        save_token(*parsed.value);
+    }
     return parsed;
 }
 
-Result<std::optional<OAuthTokenSet>> OAuthManager::get_valid_token(
-    const std::string& server_id,
-    bool insecure_skip_verify) const {
-    auto tok = load_token(server_id);
+Result<std::optional<OAuthTokenSet>> OAuthManager::get_valid_token(const OAuthServer& server) const {
+    auto tok = find_login(server);
     if (!tok.has_value()) {
         return Result<std::optional<OAuthTokenSet>>::Ok(std::nullopt);
     }
@@ -578,7 +636,7 @@ Result<std::optional<OAuthTokenSet>> OAuthManager::get_valid_token(
         return Result<std::optional<OAuthTokenSet>>::Ok(*tok);
     }
     if (!tok->refresh_token.empty() && !tok->token_endpoint.empty()) {
-        auto refreshed = refresh_token(server_id, *tok, insecure_skip_verify);
+        auto refreshed = refresh_token(*tok, server.insecure_skip_verify);
         if (refreshed.ok()) {
             return Result<std::optional<OAuthTokenSet>>::Ok(*refreshed.value);
         }
@@ -587,13 +645,12 @@ Result<std::optional<OAuthTokenSet>> OAuthManager::get_valid_token(
 }
 
 Result<std::optional<OAuthTokenSet>> OAuthManager::try_refresh_stored_token(
-    const std::string& server_id,
-    bool insecure_skip_verify) const {
-    auto tok = load_token(server_id);
+    const OAuthServer& server) const {
+    auto tok = find_login(server);
     if (!tok.has_value() || tok->refresh_token.empty() || tok->token_endpoint.empty()) {
         return Result<std::optional<OAuthTokenSet>>::Ok(std::nullopt);
     }
-    auto refreshed = refresh_token(server_id, *tok, insecure_skip_verify);
+    auto refreshed = refresh_token(*tok, server.insecure_skip_verify);
     if (!refreshed.ok()) {
         return Result<std::optional<OAuthTokenSet>>::Err(refreshed.error->message);
     }
@@ -769,11 +826,10 @@ Result<OAuthDiscovery> OAuthManager::discover(
         disc.auth_server_url);
 }
 
-Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
-                                                 const std::string& mcp_endpoint_url,
+Result<OAuthTokenSet> OAuthManager::authenticate(const OAuthServer& server,
                                                  const std::string& www_authenticate_header,
                                                  const OAuthConfig& cfg) const {
-    auto disc_res = discover(mcp_endpoint_url, www_authenticate_header, cfg.insecure_skip_verify,
+    auto disc_res = discover(server.url, www_authenticate_header, cfg.insecure_skip_verify,
                              cfg.extra_headers);
     if (!disc_res.ok()) return Result<OAuthTokenSet>::Err(disc_res.error->message);
     const OAuthDiscovery& disc = *disc_res.value;
@@ -903,7 +959,7 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
         auth_handler_(auth_url);
     } else {
         std::fprintf(stderr, "\n[MCP OAuth] Authorize '%s' in your browser:\n  %s\n",
-                     server_id.c_str(), auth_url.c_str());
+                     server.name.c_str(), auth_url.c_str());
         std::fflush(stderr);
         launch_browser_url(auth_url);
     }
@@ -968,7 +1024,12 @@ Result<OAuthTokenSet> OAuthManager::authenticate(const std::string& server_id,
 
     auto parsed = parse_token_response(tok_resp.value->body, client_id, client_secret,
                                        disc.token_endpoint, "", token_auth_method);
-    if (parsed.ok()) save_token(server_id, *parsed.value);
+    if (parsed.ok()) {
+        parsed.value->server_url = server.url;
+        parsed.value->issuer = disc.auth_server_url;
+        parsed.value->store_key = oauth_store_key(server);
+        save_token(*parsed.value);
+    }
     return parsed;
 }
 

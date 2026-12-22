@@ -29,6 +29,14 @@ struct OAuthConfig {
     const std::atomic<bool>* cancel_flag = nullptr;    // optional cancellation flag for TUI exit
 };
 
+// The server a login is for. A login is used only at the address it was made for.
+struct OAuthServer {
+    std::string name;
+    std::string url;
+    bool from_project = false;  // defined by a project's mcp.json, not by the user
+    bool insecure_skip_verify = false;
+};
+
 struct OAuthTokenSet {
     std::string access_token;
     std::string refresh_token;
@@ -39,6 +47,9 @@ struct OAuthTokenSet {
     std::string token_endpoint;
     int64_t expires_at = 0;  // unix seconds (0 = unknown/no expiry)
     std::string token_endpoint_auth_method;  // "none", "client_secret_post", "client_secret_basic"
+    std::string server_url;  // the server it is for; empty when saved by an older version
+    std::string issuer;      // the authorization server it is from
+    std::string store_key;   // where it is stored
 };
 
 struct OAuthDiscovery {
@@ -86,24 +97,28 @@ public:
 
     void set_authorize_handler(AuthorizeUrlHandler fn) { auth_handler_ = std::move(fn); }
 
+    // The stored login that counts for this server, expired or not.
+    std::optional<OAuthTokenSet> find_login(const OAuthServer& server) const;
+
+    // Signs out of this server. Returns how many logins that removed.
+    Result<int> forget_login(const OAuthServer& server) const;
+
+    // Removes every login stored for a server of this name, whichever project defined the server.
+    Result<int> forget_logins(const std::string& name) const;
+
     // Checks stored token; refreshes automatically if expired and refresh_token is available.
-    Result<std::optional<OAuthTokenSet>> get_valid_token(const std::string& server_id,
-                                                         bool insecure_skip_verify = false) const;
+    Result<std::optional<OAuthTokenSet>> get_valid_token(const OAuthServer& server) const;
 
     // Attempts to refresh a stored token even if expires_at has not yet elapsed (e.g. after 401).
-    Result<std::optional<OAuthTokenSet>> try_refresh_stored_token(
-        const std::string& server_id,
-        bool insecure_skip_verify = false) const;
+    Result<std::optional<OAuthTokenSet>> try_refresh_stored_token(const OAuthServer& server) const;
 
     // Runs full RFC 9728 + RFC 8414 discovery, DCR/CIMD (if needed), PKCE S256 loopback auth, and token exchange.
-    Result<OAuthTokenSet> authenticate(const std::string& server_id,
-                                       const std::string& mcp_endpoint_url,
+    Result<OAuthTokenSet> authenticate(const OAuthServer& server,
                                        const std::string& www_authenticate_header,
                                        const OAuthConfig& cfg) const;
 
-    // Explicit refresh helper.
-    Result<OAuthTokenSet> refresh_token(const std::string& server_id,
-                                        const OAuthTokenSet& existing,
+    // Explicit refresh helper. Asks only the token endpoint that the login came from.
+    Result<OAuthTokenSet> refresh_token(const OAuthTokenSet& existing,
                                         bool insecure_skip_verify = false) const;
 
     // Discovery helper (exposed for testing).
@@ -120,8 +135,8 @@ private:
                                                const std::string& token_endpoint,
                                                const std::string& fallback_refresh,
                                                const std::string& auth_method = "") const;
-    void save_token(const std::string& server_id, const OAuthTokenSet& tok) const;
-    std::optional<OAuthTokenSet> load_token(const std::string& server_id) const;
+    void save_token(const OAuthTokenSet& tok) const;
+    std::optional<OAuthTokenSet> load_token(const std::string& store_key) const;
 
     const HttpClient& http_;
     Store* store_ = nullptr;
