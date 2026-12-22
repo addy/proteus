@@ -1436,10 +1436,15 @@ TEST(pruning_deletes_unused_sessions_and_nothing_else) {
     }
     // A server for other programs has only calls, and they count as use.
     rows += "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, created_at) VALUES('aud_1', 'ses_server', 'read', '{}', 'allow', " + days_ago(1) + ");";
+    // Written in sessions that were never saved. In the second one, a tool ran yesterday.
+    rows += "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES('ses_draft', '/work', 8, 'not sent', " + days_ago(100) + "), "
+            "('ses_newer', '/work', 7, 'neither', " + days_ago(100) + ");"
+            "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, created_at) VALUES('aud_3', 'ses_draft', 'shell', '{}', 'allow', " + days_ago(100) + "), "
+            "('aud_4', 'ses_newer', 'shell', '{}', 'allow', " + days_ago(1) + ");";
     // These belong to no session, or to one that has no row.
     rows += "INSERT INTO session_kv VALUES('', 'last_choice', '{}', 1), ('ses_unknown', 'x', '1', 1);"
             "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, created_at) VALUES('aud_2', 'ses_unknown', 'read', '{}', 'allow', 1);"
-            "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES('ses_unknown', '/work', 8, 'not sent', 1);"
+            "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES('', '/work', 9, 'somewhere', 1);"
             "INSERT INTO oauth_tokens VALUES('server', '{}', 1, 1); INSERT INTO told_once VALUES('something', 1);"
             "INSERT INTO permission_rules(scope, effect, tool_pattern, created_at) VALUES('project:/work', 'allow', 'read', 1);"
             "INSERT INTO prefix_texts VALUES('prompt from before', 'nobody uses it any more');";
@@ -1450,7 +1455,7 @@ TEST(pruning_deletes_unused_sessions_and_nothing_else) {
     EXPECT_TRUE(found.ok());
     std::string names;
     for (const auto& tree : *found.value) names += tree.session.id + "(" + std::to_string(tree.ids.size()) + (tree.empty ? ", empty) " : ") ");
-    EXPECT_EQ(names, std::string("ses_again(1) ses_first(2) ses_blank(1, empty) ses_lost(1) ses_loop_a(1) ses_loop_b(1) "));
+    EXPECT_EQ(names, std::string("ses_again(1) ses_first(2) ses_blank(1, empty) ses_lost(1) ses_loop_a(1) ses_loop_b(1) ses_draft(1, empty) "));
 
     const auto listed = store.list_sessions();
     EXPECT_TRUE(listed.ok() && listed.value->size() == 10 && listed.value->front().id == "ses_server");
@@ -1463,8 +1468,8 @@ TEST(pruning_deletes_unused_sessions_and_nothing_else) {
     const auto space = store.space_without(*found.value);
     const int64_t size = store.size();
     const auto gone = store.delete_sessions(*found.value, before);
-    EXPECT_TRUE(gone.ok() && gone.value->size() == 5);
-    const std::string left = without_lines(all, {"ses_first", "ses_helper", "ses_lost", "ses_loop", "ses_blank", "tools first", "prompt helper", "prompt from before"});
+    EXPECT_TRUE(gone.ok() && gone.value->size() == 6);
+    const std::string left = without_lines(all, {"ses_first", "ses_helper", "ses_lost", "ses_loop", "ses_blank", "ses_draft", "tools first", "prompt helper", "prompt from before"});
     CHECK_CASE(has(left, "prompt shared") && has(left, "tools shared") && !has(left, "ses_nobody"), "what this test expects");
     CHECK_CASE(all_rows(db) == left, "exactly their rows are gone");
     EXPECT_TRUE(store.give_back_space().ok());

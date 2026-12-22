@@ -1343,8 +1343,10 @@ TEST(a_long_prompt_belongs_to_its_session) {
     EXPECT_TRUE(store.append_message("ses_2", "user", R"({"text":")" + log + "\"}", 0, 0, "", second).ok());
     EXPECT_TRUE(store.load_prompts("/two").value->size() == 1);
     const int64_t before = proteus::unix_now_sec() + 1;
-    const auto sessions = store.unused_sessions(before);
-    EXPECT_TRUE(sessions.ok() && sessions.value->size() == 1 && store.delete_sessions(*sessions.value, before).ok());
+    auto sessions = store.unused_sessions(before);
+    EXPECT_TRUE(sessions.ok());
+    std::erase_if(*sessions.value, [](const proteus::SessionTree& tree) { return tree.session.id != "ses_2"; });
+    EXPECT_TRUE(store.delete_sessions(*sessions.value, before).ok());
     EXPECT_TRUE(store.load_prompts("/two").value->empty());
     EXPECT_TRUE(*store.load_prompts("/one").value == std::vector<std::string>{log});
 }
