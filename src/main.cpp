@@ -1482,6 +1482,7 @@ int cmd_hook(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     proteus::require_native_exit_codes();
+    proteus::continue_redirected_output();
 
     // Dedicated fast path for `proteus.com pack ...` (has its own flags like -o / --add-skill).
     if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) {

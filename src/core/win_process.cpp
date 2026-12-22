@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 #ifdef __COSMOPOLITAN__
@@ -95,6 +97,20 @@ void require_native_exit_codes() {
 #if defined(__COSMOPOLITAN__) && defined(__x86_64__)
     static void (*volatile keep)(uint32_t) = __wrap_TerminateThisProcess;
     (void)keep;
+#endif
+}
+
+void continue_redirected_output() {
+#ifdef __COSMOPOLITAN__
+    if (!IsWindows()) return;
+    struct stat out {};
+    struct stat err {};
+    const bool out_is_file = fstat(STDOUT_FILENO, &out) == 0 && S_ISREG(out.st_mode);
+    const bool err_is_file = fstat(STDERR_FILENO, &err) == 0 && S_ISREG(err.st_mode);
+    if (out_is_file) (void)lseek(STDOUT_FILENO, 0, SEEK_END);
+    if (err_is_file) (void)lseek(STDERR_FILENO, 0, SEEK_END);
+    const bool same_file = out_is_file && err_is_file && out.st_dev == err.st_dev && out.st_ino == err.st_ino;
+    if (same_file) (void)dup2(STDOUT_FILENO, STDERR_FILENO);  // then they share one position
 #endif
 }
 
