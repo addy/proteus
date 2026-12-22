@@ -1129,7 +1129,7 @@ std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) 
     return lead +
            " A command that isn't done after 120s goes on as a background task, and you get its ID and its output so far. "
            "Set another limit with 'timeout' (seconds) or 'timeout_ms' (milliseconds), at most 3600s. "
-           "It is stopped instead if a script runs it, or if you don't have shell_output and shell_kill. "
+           "It is stopped instead if a script runs it, or if you can't use shell_output, shell_kill, and bg_wait or shell_status. "
            "What it leaves running in the background doesn't hold up the result. "
            "Set background=true to spawn a tracked background task and return its task handle immediately (auto-notifies on completion).";
 }
@@ -1966,11 +1966,19 @@ static std::string seconds_text(int64_t ms) {
     return std::to_string(ms / 1000) + tenths + " s";
 }
 
+// Whether the model has a tool for its background tasks, and no rule always refuses it.
+static bool can_use(const ToolRuntime& rt, const char* tool) {
+    if (rt.has_tool && !rt.has_tool(tool)) return false;
+    PermissionRequest request;
+    request.tool_name = tool;
+    return !rt.permissions || rt.permissions->evaluate(request) != PermissionEffect::Deny;
+}
+
 // What the model can do with a background task, and what else it has to know about it.
 static std::string about_task(const ToolRuntime& rt) {
     std::string out;
     const auto add = [&](const char* tool, const char* what) {
-        if (rt.has_tool && !rt.has_tool(tool)) return false;
+        if (!can_use(rt, tool)) return false;
         out.append(out.empty() ? "\n" : ", ").append(tool).append(what);
         return true;
     };
@@ -2018,7 +2026,6 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     const bool use_sandbox = rt.permissions && rt.permissions->sandbox_enabled();
     const std::string label = json_get_str(args, "label");
     const bool notify = json_get_bool(args, "notify", true);
-    const auto has_tool = [&](const char* tool) { return !rt.has_tool || rt.has_tool(tool); };
 
     if (background) {
         if (!rt.shell_tasks) {
@@ -2027,7 +2034,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         auto id = rt.shell_tasks->start_background(command, cwd, use_sandbox, label, notify, rt.shell, rt.spill_dir);
         if (!id.ok()) return {"Error: " + id.error->message, true, "", "allow"};
         // Usually it knows all that, and is told when the task has ended.
-        const bool usual = rt.shell_tasks->note().empty() && has_tool("bg_wait");
+        const bool usual = rt.shell_tasks->note().empty() && can_use(rt, "bg_wait");
         return {"Started background shell task: " + *id.value + (usual ? "" : about_task(rt)), false, "", "allow",
                 /*only_read=*/false, /*in_background=*/true};
     }
@@ -2040,8 +2047,10 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     std::string task_id, shown;
     std::function<void(StartedProgram, PipeReader)> go_on;
     // A script would leave tasks behind that nobody looks after. Its commands are stopped, and so are those
-    // of a model that couldn't do anything with a task.
-    if (rt.shell_tasks && !for_script && !rt.workspace_is_temporary && has_tool("shell_output") && has_tool("shell_kill")) {
+    // of a model that couldn't see what became of a task, or couldn't stop it.
+    const bool can_look_after_it = can_use(rt, "shell_output") && can_use(rt, "shell_kill") &&
+                                   (can_use(rt, "bg_wait") || can_use(rt, "shell_status"));
+    if (rt.shell_tasks && !for_script && !rt.workspace_is_temporary && can_look_after_it) {
         go_on = [&](StartedProgram program, PipeReader pipe) {
             shown = output->shown(kShownOutputBytes);
             task_id = rt.shell_tasks->take_over(
