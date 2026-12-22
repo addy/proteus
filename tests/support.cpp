@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <ftw.h>
 #include <mutex>
 #include <netinet/in.h>
@@ -56,9 +57,25 @@ std::string g_skip_reasons;  // of the running test
 int g_passed = 0;
 int g_failed = 0;
 int g_skipped = 0;
+const char* g_running_test = "";
+int g_failed_checks_before = 0;  // when the running test started
+std::terminate_handler g_default_terminate = nullptr;
+
+// A failed check returns from its test. If that destroys a std::thread that hasn't been joined, C++ ends
+// the whole program. Say at least which test it was.
+[[noreturn]] void end_after_failed_check() {
+    const bool other_reason = g_failed_checks == g_failed_checks_before || std::current_exception();
+    if (other_reason) g_default_terminate();
+    std::fprintf(stderr,
+                 "  FAIL %s\n\n"
+                 "Stopped here, because this test left a thread running. The tests after it didn't run.\n",
+                 g_running_test);
+    std::_Exit(1);
+}
 
 void run_test(const TestCase& t) {
-    int before = g_failed_checks;
+    int before = g_failed_checks_before = g_failed_checks;
+    g_running_test = t.name.data();
     g_skip_reasons.clear();
     t.fn();
     if (g_failed_checks != before) {
@@ -397,6 +414,7 @@ int main(int argc, char** argv) {
 
     std::printf("Running %zu of %zu tests on %s/%s...\n", selected.size(), tests.size(),
                 plat.os_name.c_str(), plat.arch_name.c_str());
+    g_default_terminate = std::set_terminate(end_after_failed_check);
     for (const auto& t : selected) run_test(t);
 
     std::printf("\nSummary: %d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
