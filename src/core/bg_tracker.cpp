@@ -302,8 +302,9 @@ struct BackgroundTracker::TrackedItem {
     uint64_t baseline = 0;  // counts pauses and new baselines. A look from before one of them doesn't count
     bool paused_for_turn = false;
 
-    // After a look at the files: when the next one is due, and what there is to know about them.
-    void rest_from(int64_t now) {
+    // After a look at the files: when the next one is due, and what there is to know about them. Returns
+    // whether the line about this watcher has changed.
+    bool rest_from(int64_t now) {
         const int64_t rest_ms = std::max(interval_ms, kRestPerLook * look_ms);
         next_fire_ms = now + rest_ms;
         notes = files.notes();
@@ -311,6 +312,9 @@ struct BackgroundTracker::TrackedItem {
             notes += (notes.empty() ? "" : "\n") + ("(there are so many that it looks at them only every " +
                                                     format_duration_ms(rest_ms + look_ms) + ")");
         }
+        if (state != BgItemState::Running || trigger_count > 0) return false;  // it says something else then
+        const std::string before = std::exchange(detail, files.status());
+        return detail != before;
     }
     bool deferred_reach_max = false;
     size_t in_flight_hooks = 0;
@@ -831,13 +835,12 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
         if (item->files.cancelled()) return Result<std::string>::Err("interrupted");
         item->file_watch = watch;
         item->interval_ms = std::clamp<int64_t>(req.interval_ms > 0 ? req.interval_ms : 500, 100, 60000);
-        item->rest_from(unix_now_ms());
+        (void)item->rest_from(unix_now_ms());
         item->title = req.label.empty()
                           ? ("file " + one_line_trim(req.target, 32) +
                              (req.pattern.empty() ? "" : (" (" + req.pattern + ")")))
                           : req.label;
         item->command_or_prompt = "file:" + watch->path() + (req.pattern.empty() ? "" : (" glob=" + req.pattern));
-        item->detail = item->files.status();
         push_tail_line(item->tail_lines, item->detail + " (" + watch->path() + ")");
     } else if (req.kind == WatcherKind::Timer) {
         int64_t delay = req.delay_ms > 0 ? req.delay_ms : req.interval_ms;
@@ -982,7 +985,9 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id,
         auto& w = *it->second;
         bool had_reached_max = w.pending_reached_max_triggers ||
                                (w.trigger_count >= w.max_triggers && w.in_flight_hooks == 0);
-        (void)w.files.update(std::move(fresh));
+        // Not update(): if the look ran out of time, the files that it didn't reach would keep what was known
+        // before the turn, and what Proteus has changed there would be reported.
+        w.files = std::move(fresh);
         w.look_ms = ms_since(start);
         w.paused_for_turn = false;
         w.cooldown_pending = false;
@@ -1001,7 +1006,7 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id,
             w.next_fire_ms = INT64_MAX;
             completed_now = true;
         } else {
-            w.rest_from(now);
+            (void)w.rest_from(now);
         }
         w.updated_at_ms = now;
         monitor_cv_.notify_all();
@@ -1023,7 +1028,7 @@ bool BackgroundTracker::set_watcher_paused(const std::string& watcher_id, bool p
     ++it->second->baseline;
     it->second->updated_at_ms = unix_now_ms();
     if (!paused) {
-        it->second->rest_from(it->second->updated_at_ms);
+        (void)it->second->rest_from(it->second->updated_at_ms);
         monitor_cv_.notify_all();
     }
     return true;
@@ -1635,7 +1640,7 @@ void BackgroundTracker::monitor_loop() {
                         }
                         const FileChanges changes = cur.files.update(std::move(fresh));
                         cur.look_ms = ms_since(start);
-                        cur.rest_from(now);
+                        ui_dirty = cur.rest_from(now) || ui_dirty;
 
                         if (changes.count() > 0) {
                             ++cur.trigger_count;
