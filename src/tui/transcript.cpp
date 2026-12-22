@@ -240,6 +240,7 @@ std::vector<StyledLine> all_row_lines(const std::vector<TranscriptItem>& items, 
                 const std::string_view shown = without_last_empty_lines(*text);
                 if (!shown.empty()) add(render_markdown(shown, width, theme, theme.bg));
             }
+            if (!item.details.empty()) add(render_plain_wrapped(item.details, width, make_style(theme.muted, theme.bg), true, theme.bg));
             continue;
         }
         if (end - first > 1) {

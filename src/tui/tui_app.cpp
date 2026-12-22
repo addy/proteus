@@ -6016,7 +6016,7 @@ void TuiApp::draw_row_view(CellBuffer& buf, Rect r) {
     if (at < 0) return;
     const CardHitbox& row = rows[static_cast<size_t>(at)];
     const TranscriptItem& it = items_[row.item_index];
-    std::string title = "Thoughts";
+    std::string title = it.kind == TranscriptItem::Kind::Notice ? "The provider's answer" : "Thoughts";
     if (row.is_group) {
         title = "Explored  " + format_exploration_group_summary(items_, row.item_index, row.group_end);
     } else if (it.kind == TranscriptItem::Kind::ToolCard) {
