@@ -281,6 +281,14 @@ static std::string path_only_of(const ParsedUrl& u) {
     return p;
 }
 
+// Whether `resource` is the address of this server or the beginning of it (RFC 9728, 3.3).
+static bool oauth_covers(const std::string& resource, const ParsedUrl& server) {
+    const auto named = parse_url(resource);
+    if (!named.ok() || to_lower(origin_of(*named.value)) != to_lower(origin_of(server))) return false;
+    const std::string path = path_only_of(*named.value);
+    return (path_only_of(server) + "/").starts_with(path.ends_with('/') ? path : path + "/");
+}
+
 static void push_unique(std::vector<std::string>& vec, const std::string& val) {
     if (val.empty()) return;
     if (std::find(vec.begin(), vec.end(), val) == vec.end()) vec.push_back(val);
@@ -914,6 +922,10 @@ Result<OAuthDiscovery> OAuthManager::discover(
             if (doc) {
                 yyjson_val* root = yyjson_doc_get_root(doc);
                 std::string res_id = json_str(root, "resource");
+                if (!res_id.empty() && !oauth_covers(res_id, *u_res.value)) {
+                    yyjson_doc_free(doc);
+                    return Result<OAuthDiscovery>::Err(mcp_endpoint_url + " says that its login is for another server: " + mcp_line(res_id));
+                }
                 if (!res_id.empty()) disc.resource_url = res_id;
                 yyjson_val* auths = yyjson_obj_get(root, "authorization_servers");
                 if (yyjson_is_arr(auths) && yyjson_arr_size(auths) > 0) {

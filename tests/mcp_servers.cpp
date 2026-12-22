@@ -1319,6 +1319,36 @@ TEST(logins_wait_for_the_right_answer_of_the_browser) {
     }
 }
 
+// A server's metadata name the address that they are about (`resource`). A login is only good there.
+TEST(logins_check_which_server_they_are_for) {
+    struct Case {
+        std::string resource;  // URL stands for the address of the server, without the /mcp at its end
+        bool is_right;
+    };
+    for (const Case& c : {Case{"URL/mcp", true}, Case{"URL/mcp/", true}, Case{"URL", true}, Case{"URL/", true}, Case{"URL/mcp?a=b", true}, Case{"", true},
+                          Case{"URL/mc", false}, Case{"URL/mcp/notes", false}, Case{"URL/other", false}, Case{"URL0/mcp", false},
+                          Case{"https://other.example/mcp", false}, Case{"notes", false}}) {
+        LoginServer server;
+        const std::string url = server.server.url();
+        std::string resource = c.resource;
+        if (resource.starts_with("URL")) resource.replace(0, 3, url);
+        server.instead = [&](const std::string& head) {
+            if (!has(head, "/.well-known/oauth-protected-resource")) return std::string();
+            return http_answer("200 OK", R"({"resource":")" + resource + R"(","authorization_servers":[")" + url + R"("]})", "Connection: close\r\n");
+        };
+        proteus::HttpClient http;
+        proteus::Store store;
+        EXPECT_TRUE(store.open(":memory:").ok());
+        proteus::McpManager mcp(&http, &store, nullptr);
+        mcp.add_server_config(http_server_config(url));
+        const auto login = sign_in(mcp, http);
+        CHECK_CASE(login.ok() == c.is_right, resource + ": " + (login.ok() ? "signed in" : login.error->message));
+        if (c.is_right || login.ok()) continue;
+        CHECK_CASE(has(login.error->message, url + "/mcp ") && has(login.error->message, resource), login.error->message);
+        CHECK_CASE(server.registration.empty() && server.exchange.empty(), resource + ": " + server.registration + server.exchange);
+    }
+}
+
 TEST(logins_check_who_has_answered) {
     const std::string names_itself = R"("issuer":"URL","authorization_response_iss_parameter_supported":true)";
     const std::string another = "&iss=https%3A%2F%2Flogin.example";
