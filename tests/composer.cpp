@@ -601,6 +601,28 @@ TEST(up_and_down_move_by_row) {
     EXPECT_EQ(rows.text(), std::string("0123456789!\nab\n0123456789"));
 }
 
+// Up and Down go through the rows of a draft. Suggestions for a word on the way would take the next keys, and Enter.
+TEST(up_and_down_open_no_suggestions) {
+    AgentRig rig("proteus_rows_suggestions", "http://127.0.0.1:9");
+    write_file_str(rig.ws + "/plan.txt", "1.");
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    kb.type("older");
+    (void)kb.ctrl('c');
+    kb.paste("look at @plan\nmore of it");
+    (void)kb.press(KeyCode::Up);  // into the "@plan"
+    EXPECT_TRUE(!kb.shows("plan.txt"));
+    (void)kb.press(KeyCode::Up);
+    EXPECT_EQ(kb.text(), std::string("older"));
+    // Other keys still open them.
+    (void)kb.press(KeyCode::Down);
+    (void)kb.press(KeyCode::Up);
+    (void)kb.press(KeyCode::Down);
+    kb.type(" @pl");
+    (void)kb.press(KeyCode::Tab);
+    EXPECT_EQ(kb.text(), std::string("look at @plan\nmore of it @plan.txt "));
+}
+
 TEST(keys_that_move_or_delete_by_word) {
     EXPECT_EQ(keys_of("\x1b[1;5D\x1b[1;5C"), std::string("ctrl+left ctrl+right"));
     EXPECT_EQ(keys_of("\x1b" "b\x1b" "f"), std::string("alt+b alt+f"));  // Option and an arrow on a Mac
