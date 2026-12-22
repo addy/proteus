@@ -67,7 +67,7 @@ int prune_sessions(Store& store, int64_t days, bool yes) {
     std::string open;
     for (const auto& tree : *found.value) {
         if (tree.session.open_elsewhere) {
-            open += (open.empty() ? "" : ", ") + tree.session.id;
+            open += (open.empty() ? "" : ", ") + sanitize_terminal_preview(tree.session.id);
             continue;
         }
         unused.push_back(tree);
