@@ -81,11 +81,12 @@ std::string get_cwd_str() {
     return ".";
 }
 
+// The database holds permission rules and logins, so it never comes from a project's folder.
 std::string default_db_path(const proteus::OverlayFS& overlay) {
     if (!overlay.raw_user_root().empty()) {
         return proteus::join_path(overlay.raw_user_root(), "state.db");
     }
-    return ".proteus/state.db";
+    return ":memory:";
 }
 
 void print_usage() {
@@ -1838,6 +1839,10 @@ int main(int argc, char** argv) {
     }
 
     std::string db_path = db_override.empty() ? default_db_path(overlay) : db_override;
+    if (db_override.empty() && overlay.raw_user_root().empty()) {
+        std::fprintf(stderr, "proteus: There is no home folder, so nothing is saved after this run. "
+                             "Use --db <path> to save it.\n");
+    }
     std::string workspace = get_cwd_str();
 
     proteus::HttpClient http;

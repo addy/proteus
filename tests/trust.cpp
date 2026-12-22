@@ -1625,4 +1625,31 @@ TEST(trust_github_tokens_are_held_back_visibly) {
     EXPECT_TRUE(r.err.find(host) != std::string::npos);
 }
 
+TEST(database_never_comes_from_the_project) {
+    if (skip_on_windows("needs HOME to move the user folder")) return;
+    TrustSandbox sb = trust_sandbox();
+    std::erase_if(sb.env, [](const std::string& v) { return v.starts_with("HOME="); });
+
+    // Without a home folder, nothing is written into the project, and Proteus says what that means.
+    TrustRun r = trust_run(sb, {"-C", sb.ws, "--sessions"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_TRUE(!file_exists(sb.ws + "/.proteus"));
+    EXPECT_TRUE(r.err.find("--db") != std::string::npos);
+
+    // A database that is already there isn't used, unless the user names it.
+    const std::string db = sb.ws + "/.proteus/state.db";
+    EXPECT_TRUE(proteus::ensure_dir_recursive(sb.ws + "/.proteus").ok());
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(db).ok());
+        EXPECT_TRUE(store.create_session(sb.ws, "openai", "m", "project-session").ok());
+    }
+    r = trust_run(sb, {"-C", sb.ws, "--sessions"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_TRUE(r.out.find("project-session") == std::string::npos);
+    r = trust_run(sb, {"-C", sb.ws, "--sessions", "--db", db});
+    EXPECT_TRUE(r.out.find("project-session") != std::string::npos);
+    EXPECT_TRUE(r.err.find("--db") == std::string::npos);
+}
+
 }  // namespace

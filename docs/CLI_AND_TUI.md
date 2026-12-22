@@ -67,7 +67,7 @@
 | `-C, --cwd <dir>` | Change working directory before launching |
 | `--session <id>` / `--resume <id>` | Resume an existing SQLite session |
 | `--session-id <id>` | Start or resume a session with an explicit ID |
-| `--db <path>` | Override SQLite database path (default: `~/.proteus/state.db`) |
+| `--db <path>` | Override SQLite database path (default: `~/.proteus/state.db`; without a home folder, nothing is saved) |
 
 ### Tools, Safety, Output & TLS
 
