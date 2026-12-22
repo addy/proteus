@@ -159,6 +159,15 @@ static std::string find_user_config_dir() {
     return "";
 }
 
+static std::string find_home_config_dir() {
+    const char* var = "HOME";
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) var = "USERPROFILE";
+#endif
+    const char* home = std::getenv(var);
+    return home && *home ? join_path(normalize_slashes(home), ".proteus") : "";
+}
+
 static std::string find_project_config_dir(std::string_view start_cwd) {
     std::string cur = start_cwd.empty() ? get_cwd_str() : normalize_slashes(std::string(start_cwd));
     for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
@@ -316,7 +325,9 @@ OverlayFS OverlayFS::create_default(std::string_view cwd_override) {
     // Outside a repository the search can end at the home folder. Where that is also the user
     // folder, it loads once.
     if (overlay_same_dir(project, user)) project.clear();
-    return OverlayFS("/zip", std::move(user), std::move(project));
+    OverlayFS overlay("/zip", std::move(user), std::move(project));
+    overlay.project_is_home_ = overlay_same_dir(overlay.project_root_, find_home_config_dir());
+    return overlay;
 }
 
 OverlayFS::OverlayFS(std::string zip_root, std::string user_root, std::string project_root)

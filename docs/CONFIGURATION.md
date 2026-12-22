@@ -13,7 +13,7 @@ Outside a git repository, the upward search can end at your own `~/.proteus/`. W
 Assets resolved through the overlay:
 
 - `config.json` (deep-merged across layers)
-- `mcp.json` (merged by server name; `"disabled": true` turns off a lower-layer server)
+- `mcp.json` (merged by server name, but a project's entry [replaces yours](MCP_AND_HOOKS.md#mcp-configuration-mcpjson); `"disabled": true` turns off a lower-layer server)
 - `prompts/system.md`
 - `themes/default.json`
 - `skills/<name>/SKILL.md` (merged by skill `name`; companion files stay accessible)

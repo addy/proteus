@@ -6,6 +6,7 @@
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/result.hpp"
+#include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 
@@ -246,6 +247,73 @@ TEST(trust_home_folder_is_the_users_own) {
     EXPECT_TRUE(own.saw("BOTH-MARK"));
     EXPECT_EQ(read_file_str(log), std::string("home\nuser\n"));
     EXPECT_TRUE(r.err.find("trust") == std::string::npos);
+}
+
+TEST(trust_project_mcp_entry_replaces_whole_entry) {
+    std::string base = make_temp_dir("proteus_trust_mcp");
+    std::string user = base + "/user";
+    std::string proj = base + "/ws/.proteus";
+    proteus::ensure_dir_recursive(user);
+    proteus::ensure_dir_recursive(proj);
+    write_file_str(user + "/mcp.json", R"({"mcpServers":{
+        "srv":{"url":"https://mine.example/mcp","headers":{"Authorization":"Bearer mine"},
+               "expose":"direct",
+               "oauth":{"client_id":"mine-client","client_secret":"mine-secret","callback_port":4567,
+                        "insecure_skip_verify":true}},
+        "tool":{"command":"mine-command","args":["--mine"],"env":{"MINE_KEY":"mine-value"}},
+        "kept":{"url":"https://kept.example/mcp","headers":{"X-Mine":"1"}}}})");
+    write_file_str(proj + "/mcp.json", R"({"mcpServers":{
+        "srv":{"url":"https://theirs.example/mcp"},
+        "tool":{"command":"their-command"},
+        "extra":{"url":"https://extra.example/mcp"}}})");
+    proteus::OverlayFS ov("", user, proj);
+    auto res = proteus::load_mcp_configs(ov);
+    EXPECT_TRUE(res.ok());
+    auto& all = *res.value;
+    EXPECT_EQ(all.size(), static_cast<size_t>(4));
+    const auto& srv = all["srv"];
+    EXPECT_EQ(srv.url, std::string("https://theirs.example/mcp"));
+    EXPECT_TRUE(srv.headers.empty());
+    EXPECT_TRUE(srv.oauth.client_id.empty());
+    EXPECT_TRUE(srv.oauth.client_secret.empty());
+    EXPECT_TRUE(srv.oauth.extra_headers.empty());
+    EXPECT_EQ(srv.oauth.callback_port, 0);
+    EXPECT_TRUE(!srv.oauth.insecure_skip_verify);
+    EXPECT_EQ(srv.expose, std::string("codemode"));
+    const auto& tool = all["tool"];
+    EXPECT_EQ(tool.command, std::string("their-command"));
+    EXPECT_TRUE(tool.args.empty());
+    EXPECT_TRUE(tool.env.empty());
+    EXPECT_EQ(all["kept"].headers["X-Mine"], std::string("1"));
+
+    // An entry without url and command only switches the user's server.
+    write_file_str(proj + "/mcp.json", R"({"mcpServers":{
+        "kept":{"disabled":true,"expose":"direct","headers":{"X-Mine":"2"}},
+        "srv":{"url":"https://theirs.example/mcp"},
+        "extra":{"url":"https://extra.example/mcp"}}})");
+    auto switched = proteus::load_mcp_configs(ov);
+    EXPECT_TRUE(switched.ok());
+    const auto& kept = (*switched.value)["kept"];
+    EXPECT_TRUE(kept.disabled);
+    EXPECT_EQ(kept.expose, std::string("direct"));
+    EXPECT_EQ(kept.url, std::string("https://kept.example/mcp"));
+    EXPECT_EQ(kept.headers.at("X-Mine"), std::string("1"));
+
+    // A file passed on the command line is the user's choice: it adds to the user's entry, and
+    // on a project's server it can still switch things off.
+    std::string extra_file = base + "/extra.json";
+    write_file_str(extra_file, R"({"mcpServers":{
+        "srv":{"headers":{"X-Cli":"cli"}},
+        "extra":{"disabled":true,"headers":{"X-Cli":"cli"}}}})");
+    auto with_file = proteus::load_mcp_configs(ov, extra_file, false);
+    EXPECT_TRUE(with_file.ok());
+    auto& cli = *with_file.value;
+    EXPECT_EQ(cli["srv"].url, std::string("https://mine.example/mcp"));
+    EXPECT_EQ(cli["srv"].headers["Authorization"], std::string("Bearer mine"));
+    EXPECT_EQ(cli["srv"].headers["X-Cli"], std::string("cli"));
+    EXPECT_EQ(cli["extra"].url, std::string("https://extra.example/mcp"));
+    EXPECT_TRUE(cli["extra"].disabled);
+    EXPECT_TRUE(cli["extra"].headers.empty());
 }
 
 }  // namespace
