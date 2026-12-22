@@ -33,7 +33,6 @@ EVERYWHERE = ("linux", "macos", "windows")
 # passes although it is listed here fails the run, so the list can only get shorter.
 EXPECTED_FAILURES = {
     "absolute_db_path": (WINDOWS, "programs"),
-    "saved_output": (EVERYWHERE, "programs"),
     "glob_braces": (EVERYWHERE, "files"),
 }
 
@@ -408,7 +407,7 @@ def odd_path_entry(box):
 
 @check
 def saved_output(box):
-    """Long output is saved in full, in the file that the answer names."""
+    """Long output is saved in full, in the file that the answer names, and read opens it."""
     box.write("long.py", b"for i in range(4000): print('line', i, 'x' * 90)\n")
     with box.serve() as mcp:
         call_operator = "& " if SYSTEM == "windows" else ""
@@ -419,6 +418,8 @@ def saved_output(box):
         with open(saved[1], encoding="utf-8") as f:
             content = f.read()
         assert "line 0 " in content and "line 3999 " in content, f"{len(content)} characters saved"
+        answer = mcp.call("read", path=saved[1], offset=2000, limit=1)
+        assert "line 1999 " in answer[0] and not answer[1], answer
 
 
 @check

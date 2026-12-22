@@ -84,6 +84,8 @@ bool skip_on_windows(const char* reason);
 bool make_symlink(const std::string& target, const std::string& link);
 
 std::string make_temp_dir(const char* prefix);
+// What the test program prints with --print-log: numbered lines, and some that answers leave out.
+std::string long_log(int lines);
 void write_file_str(const std::string& path, const std::string& content);
 std::string read_file_str(const std::string& path);  // empty if it can't be read
 bool file_exists(const std::string& path);

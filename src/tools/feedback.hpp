@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <string>
@@ -19,11 +20,27 @@ std::string generate_session_tag();
 std::string wrap_harness_note(std::string_view tag, std::string_view kind, std::string_view body);
 std::string strip_spoofed_tags(std::string_view text, std::string_view tag);
 
-// Cleans ANSI/OSC escape sequences, resolves '\r' progress redraws, and folds 3+ repeated lines.
+// What a terminal would show in the end: no escape sequences, and each line as it was last drawn.
+std::string terminal_text(std::string_view raw);
+// Folds 3+ repeated lines and 3+ compiler commands in a row.
+std::string collapse_repeated_lines(const std::string& text);
+// Both of these.
 std::string clean_terminal_output(std::string_view raw);
 
-// If cleaned output exceeds max_chars, saves full text to a private log file in spill_dir
-// and returns head + notable error/warning/test lines + tail + file path pointer.
+// The folder for the saved output of a session. Nobody can guess its name. It's made when the first
+// file is saved.
+std::string new_output_folder(const std::string& session_id);
+void remove_output_folder(const std::string& folder);
+
+// Creates a private file for output in this folder and sets `path`.
+FILE* create_output_file(const std::string& folder, std::string_view label, std::string* path);
+// Saves a text there. Returns its path in the form that other programs know, or "" if that failed.
+std::string save_output(std::string_view text, const std::string& folder, std::string_view label);
+
+// Head + notable error/warning/test lines + tail of a text over max_chars. `saved` says where all of
+// it is, like "full output saved to /tmp/x.log".
+std::string shorten_output(std::string_view cleaned, size_t max_chars, const std::string& saved);
+// Saves a text over max_chars in spill_dir and shortens it.
 std::string shape_large_output(std::string_view cleaned,
                                const std::string& spill_dir,
                                std::string_view label,

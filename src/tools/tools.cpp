@@ -20,9 +20,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <initializer_list>
-#include <poll.h>
 #include <set>
-#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -612,233 +610,96 @@ static bool is_windows_host() {
 #endif
 }
 
-static bool is_linux_host() {
-#ifdef __COSMOPOLITAN__
-    return IsLinux();
-#elif defined(__linux__)
-    return true;
-#else
-    return false;
-#endif
-}
-
-
-static std::string read_small_proc_file(const std::string& path) {
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) return {};
-    std::string out;
-    char buf[4096];
-    while (out.size() < 65536) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n > 0) out.append(buf, static_cast<size_t>(n));
-        else if (n < 0 && errno == EINTR) continue;
-        else break;
+// What a command prints. Up to 16 MB stay in memory. More goes to a file as it is, while only its
+// beginning and its end stay here.
+class ShellOutput {
+public:
+    explicit ShellOutput(std::string folder) : folder_(std::move(folder)) {}
+    ~ShellOutput() {
+        if (file_) std::fclose(file_);
     }
-    close(fd);
-    return out;
-}
+    ShellOutput(const ShellOutput&) = delete;
+    ShellOutput& operator=(const ShellOutput&) = delete;
 
-static int stop_foreground_pgid(pid_t pid, int grace_ms = 1500) {
-    int status = 0;
-    if (pid <= 0) return status;
-
-    // 1. Send SIGINT to the foreground process group.
-    (void)kill(-pid, SIGINT);
-
-    // 2. Poll waitpid for up to grace_ms grace period.
-    int64_t grace_deadline = unix_now_ms() + (grace_ms > 0 ? grace_ms : 0);
-    while (true) {
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) return status;
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return status;
+    void add(std::string_view text) {
+        size_ += text.size();
+        if (size_ <= kInMemory) {
+            start_ += text;
+            return;
         }
-        int64_t rem = grace_deadline - unix_now_ms();
-        if (rem <= 0) break;
-        usleep(static_cast<unsigned int>((rem > 25 ? 25 : rem) * 1000));
-    }
-
-    // 3. Escalate to SIGKILL. On Linux, preserve pgid members ignoring SIGINT (background/nohup).
-    if (is_linux_host()) {
-        DIR* proc_dir = opendir("/proc");
-        if (proc_dir) {
-            while (struct dirent* ent = readdir(proc_dir)) {
-                const char* name = ent->d_name;
-                if (!name || !std::isdigit(static_cast<unsigned char>(name[0]))) continue;
-                char* end = nullptr;
-                long parsed = std::strtol(name, &end, 10);
-                if (!end || *end != '\0' || parsed <= 0) continue;
-                pid_t p = static_cast<pid_t>(parsed);
-                if (p == pid) continue;
-
-                std::string base = std::string("/proc/") + name;
-                std::string stat_txt = read_small_proc_file(base + "/stat");
-                size_t rparen = stat_txt.rfind(')');
-                if (rparen == std::string::npos || rparen + 2 >= stat_txt.size()) continue;
-                const char* sp = stat_txt.c_str() + rparen + 2;
-                while (*sp == ' ') ++sp;
-                while (*sp && *sp != ' ') ++sp;  // skip state char
-                while (*sp == ' ') ++sp;
-                char* ep1 = nullptr;
-                (void)std::strtol(sp, &ep1, 10);  // skip ppid
-                if (!ep1 || ep1 == sp) continue;
-                while (*ep1 == ' ') ++ep1;
-                char* ep2 = nullptr;
-                long pgrp_l = std::strtol(ep1, &ep2, 10);
-                if (!ep2 || ep2 == ep1) continue;
-                int pgrp = static_cast<int>(pgrp_l);
-                if (pgrp != pid) continue;
-
-                std::string status_txt = read_small_proc_file(base + "/status");
-                bool ignores_sigint = false;
-                size_t pos = status_txt.find("\nSigIgn:");
-                if (pos == std::string::npos && status_txt.starts_with("SigIgn:")) {
-                    pos = 0;
-                } else if (pos != std::string::npos) {
-                    ++pos;
-                }
-                if (pos != std::string::npos) {
-                    const char* hex = status_txt.c_str() + pos + 7;
-                    while (*hex == ' ' || *hex == '\t') ++hex;
-                    unsigned long long mask = std::strtoull(hex, nullptr, 16);
-                    if ((mask & 0x2ULL) != 0) ignores_sigint = true;
-                }
-                if (!ignores_sigint) {
-                    (void)kill(p, SIGKILL);
-                }
-            }
-            closedir(proc_dir);
-            (void)kill(pid, SIGKILL);
-        } else {
-            (void)kill(-pid, SIGKILL);
+        if (end_.empty()) {
+            file_ = create_output_file(folder_, "sh", &path_);
+            save(start_);
+            end_ = start_.substr(start_.size() - kPart);
+            start_.resize(kPart);
         }
-    } else {
-        (void)kill(-pid, SIGKILL);
+        save(text);
+        end_ += text;
+        if (end_.size() > 2 * kPart) end_.erase(0, end_.size() - kPart);
     }
 
-    // 4. Reap the shell leader.
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return status;
-}
-
-static std::string shell_temp_dir() {
-    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
-        if (const char* v = std::getenv(var); v && *v) return normalize_slashes(v);
+    // The output as the model gets it: readable, and if it's long, shortened and with the path of a
+    // file that has all of it.
+    std::string shown(size_t max_chars) {
+        if (end_.empty()) {
+            const std::string text = terminal_text(without_exit_code_script(start_));
+            const std::string folded = collapse_repeated_lines(text);
+            if (folded.size() <= max_chars) return folded;
+            const std::string path = save_output(text, folder_, "sh");
+            return shorten_output(folded, max_chars, path.empty() ? "" : "full output saved to " + path);
+        }
+        start_.resize(utf8_complete_length(start_));
+        end_.erase(0, utf8_broken_start(end_));
+        const std::string missing = std::to_string(size_ - start_.size() - end_.size());
+        const std::string text = clean_terminal_output(start_ + "\n... [" + missing + " bytes left out] ...\n" + end_);
+        if (file_ && std::fclose(std::exchange(file_, nullptr)) != 0) broken_ = true;
+        std::string saved;
+        if (broken_) std::remove(path_.c_str());
+        else if (!path_.empty()) saved = (saved_ < size_ ? "first GB of the output" : "full output") +
+                                         (" saved to " + native_path(path_));
+        return shorten_output(text, max_chars, saved);
     }
-    return "/tmp";
-}
 
-static std::string make_shell_output_path(const ToolRuntime& rt, const std::string& id) {
-    if (!rt.spill_dir.empty()) {
-        return join_path(rt.spill_dir, id + ".log");
+private:
+    static constexpr size_t kInMemory = 16 << 20, kPart = 256 << 10;
+    static constexpr uint64_t kMaxSaved = 1 << 30;
+
+    void save(std::string_view text) {
+        if (!file_ || saved_ + text.size() > kMaxSaved) return;
+        saved_ += text.size();
+        if (std::fwrite(text.data(), 1, text.size(), file_) != text.size()) broken_ = true;
     }
-    return join_path(shell_temp_dir(), "proteus_" + id + ".log");
-}
 
-struct BoundedFileRead {
-    std::string content;
-    uint64_t file_size = 0;
-    bool truncated = false;
+    std::string folder_, path_, start_, end_;
+    uint64_t size_ = 0, saved_ = 0;
+    FILE* file_ = nullptr;
+    bool broken_ = false;
 };
 
-static BoundedFileRead read_file_bounded(const std::string& path,
-                                         size_t max_full_bytes = 524288,
-                                         size_t head_bytes = 262144,
-                                         size_t tail_bytes = 262144) {
-    BoundedFileRead res;
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) return res;
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || st.st_size < 0) {
-        close(fd);
-        return res;
-    }
-    res.file_size = static_cast<uint64_t>(st.st_size);
-    auto read_exact_up_to = [&](std::string& dst, size_t count) {
-        size_t start_sz = dst.size();
-        dst.resize(start_sz + count);
-        size_t got = 0;
-        while (got < count) {
-            ssize_t n = read(fd, dst.data() + start_sz + got, count - got);
-            if (n > 0) {
-                got += static_cast<size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                break;
-            }
-        }
-        dst.resize(start_sz + got);
-    };
-
-    if (res.file_size <= max_full_bytes) {
-        read_exact_up_to(res.content, static_cast<size_t>(res.file_size));
-    } else {
-        res.truncated = true;
-        read_exact_up_to(res.content, head_bytes);
-        res.content.resize(utf8_complete_length(res.content));
-        uint64_t omitted = res.file_size - head_bytes - tail_bytes;
-        res.content += "\n...(omitted " + std::to_string(omitted) +
-                       " bytes; full output saved to " + path + ")...\n";
-        if (lseek(fd, static_cast<off_t>(res.file_size - tail_bytes), SEEK_SET) >= 0) {
-            std::string tail;
-            read_exact_up_to(tail, tail_bytes);
-            res.content.append(tail, utf8_broken_start(tail));
-        }
-    }
-    close(fd);
-    return res;
-}
-
-struct StartedShell {
-    StartedProgram program;
-    int read_fd = -1;         // both output streams, unless they go to a file
+struct PreparedShell {
+    ProgramStart start;
     std::string script_path;  // temporary file with the command, to be deleted when it has run
 };
 
-// Starts a shell command. Its output goes to `out_path`, or to a pipe if that is empty.
-static Result<StartedShell> start_shell(const std::string& command,
-                                        const std::string& cwd,
-                                        bool use_sandbox,
-                                        const std::string& out_path,
-                                        const std::string& shell_spec,
-                                        const std::string& temp_dir) {
-    using R = Result<StartedShell>;
+static Result<PreparedShell> prepare_shell(const std::string& command,
+                                           const std::string& cwd,
+                                           bool use_sandbox,
+                                           const std::string& shell_spec,
+                                           const std::string& temp_dir) {
+    using R = Result<PreparedShell>;
     auto call = prepare_shell_call(resolve_shell_spec(shell_spec), command, temp_dir, is_windows_host());
     if (!call.ok()) return R::Err(call.error->message);
-    StartedShell shell;
+    PreparedShell shell;
     shell.script_path = std::move(call.value->script_path);
-    ProgramStart start;
-    start.argv = std::move(call.value->argv);
-    start.raw_arguments = std::move(call.value->raw_arguments);
-    // Strips LLM API keys unless listed in PROTEUS_PASS_KEYS.
-    start.env = build_sanitized_env_storage();
-    start.cwd = cwd;
-    start.output_file = out_path;
-    start.own_group = !out_path.empty();
-    if (use_sandbox && os_sandbox_supported()) {
-        start.before_exec = [&cwd] { (void)apply_child_os_sandbox(cwd, false); };
-    }
     // Its input is always the null device, so that it never takes keys meant for the TUI.
-    int pipefd[2]{-1, -1};
-    std::string error;
-    if (out_path.empty()) {
-        if (!open_pipe(pipefd)) error = std::string("pipe() failed: ") + std::strerror(errno);
-        start.out = start.err = pipefd[1];
+    shell.start.argv = std::move(call.value->argv);
+    shell.start.raw_arguments = std::move(call.value->raw_arguments);
+    // Strips LLM API keys unless listed in PROTEUS_PASS_KEYS.
+    shell.start.env = build_sanitized_env_storage();
+    shell.start.cwd = cwd;
+    if (use_sandbox && os_sandbox_supported()) {
+        shell.start.before_exec = [cwd] { (void)apply_child_os_sandbox(cwd, false); };
     }
-    if (error.empty()) {
-        auto started = start_program(start);
-        if (started.ok()) shell.program = std::move(*started.value);
-        else error = started.error->message;
-    }
-    if (pipefd[1] >= 0) close(pipefd[1]);
-    if (!error.empty()) {
-        if (pipefd[0] >= 0) close(pipefd[0]);
-        if (!shell.script_path.empty()) std::remove(shell.script_path.c_str());
-        return R::Err(std::move(error));
-    }
-    shell.read_fd = pipefd[0];
     return R::Ok(std::move(shell));
 }
 
@@ -874,14 +735,25 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
                                                        const std::string& label,
                                                        bool notify_on_complete,
                                                        const std::string& shell) {
-    auto sp = start_shell(command, cwd, use_sandbox, "", shell, "");
-    if (!sp.ok()) return Result<std::string>::Err(sp.error->message);
+    auto prepared = prepare_shell(command, cwd, use_sandbox, shell, "");
+    if (!prepared.ok()) return Result<std::string>::Err(prepared.error->message);
+    std::string script_path = std::move(prepared.value->script_path);
+    int fds[2]{-1, -1};
+    std::string error = open_pipe(fds) ? "" : std::string("pipe() failed: ") + std::strerror(errno);
+    prepared.value->start.out = prepared.value->start.err = fds[1];
+    auto program = error.empty() ? start_program(prepared.value->start) : Result<StartedProgram>::Err(error);
+    if (fds[1] >= 0) close(fds[1]);
+    if (!program.ok()) {
+        if (fds[0] >= 0) close(fds[0]);
+        if (!script_path.empty()) std::remove(script_path.c_str());
+        return Result<std::string>::Err(program.error->message);
+    }
 
     auto task = std::make_unique<BackgroundTask>();
     task->id = generate_id("bg");
     task->command = command;
     task->cwd = cwd;
-    task->pid = sp.value->program.pid();
+    task->pid = program.value->pid();
     task->started_at_ms = unix_now_ms();
 
     std::string id = task->id;
@@ -891,8 +763,7 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
                                 [this, id]() { (void)kill_task(id); });
     }
 
-    int read_fd = sp.value->read_fd;
-    std::string script_path = std::move(sp.value->script_path);
+    int read_fd = fds[0];
     BackgroundTask* raw = task.get();
     task->reader_thread = std::thread([raw, read_fd, script_path = std::move(script_path), tracker, id]() {
         char buf[4096];
@@ -1127,7 +998,7 @@ ResolvedShell resolve_shell_spec(std::string_view spec) {
 // Writes the command to a new file in `dir` and returns the full path of the file.
 static Result<std::string> write_shell_script(const std::string& command, std::string dir) {
     using R = Result<std::string>;
-    if (dir.empty()) dir = shell_temp_dir();
+    if (dir.empty()) dir = temp_folder();
     std::string path = join_path(normalize_slashes(dir), "proteus_" + generate_id("sh") + ".sh");
     (void)ensure_parent_dirs(path);
     char full[4096]{};
@@ -1247,7 +1118,7 @@ std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) 
     }
     return lead +
            " Default timeout is 120s (max 3600s); pass 'timeout' (seconds) or 'timeout_ms' (milliseconds). "
-           "On POSIX, foreground stdout/stderr are file-backed so detached background subshells do not block completion. "
+           "What it leaves running in the background doesn't hold up the result. "
            "Set background=true to spawn a tracked background task and return its task handle immediately (auto-notifies on completion).";
 }
 
@@ -2407,202 +2278,25 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
         return {"Started background shell task: " + *id.value, false, "", "allow"};
     }
 
-    auto format_shell_result = [&](int code,
-                                   bool was_timeout,
-                                   int64_t elapsed_ms,
-                                   const std::string& raw_output,
-                                   const std::string& raw_log_path,
-                                   uint64_t raw_file_size,
-                                   bool raw_truncated) -> ToolExecutionResult {
-        std::string cleaned = clean_terminal_output(without_exit_code_script(raw_output));
-        std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 14336);
-        if (raw_truncated && !raw_log_path.empty() &&
-            shaped.find(raw_log_path) == std::string::npos) {
-            shaped += "\n(full raw output: " + raw_log_path + ", " +
-                      std::to_string(raw_file_size) + " bytes)";
-        }
-        std::string elapsed_note = format_elapsed_suffix(elapsed_ms);
-        if (was_timeout) {
-            return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms" +
-                        elapsed_note +
-                        "\nIf the command needs longer, re-run with a larger timeout (seconds) or timeout_ms, or set background=true.\n" +
-                        shaped,
-                    true, "", "allow"};
-        }
-        return {"exit_code: " + std::to_string(code) + elapsed_note + "\n" + shaped,
-                code != 0, "", "allow"};
-    };
-
-    // POSIX: file-backed stdout/stderr + dedicated process group + graceful timeout escalation.
-    if (!is_windows_host()) {
-        std::string out_path = make_shell_output_path(rt, generate_id("sh"));
-        (void)ensure_parent_dirs(out_path);
-        int out_fd = open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (out_fd < 0) {
-            return {"Error: open(" + out_path + ") failed: " + std::strerror(errno), true, "", "allow"};
-        }
-        close(out_fd);
-        auto sp = start_shell(command, cwd, use_sandbox, out_path, rt.shell, rt.spill_dir);
-        if (!sp.ok()) {
-            std::remove(out_path.c_str());
-            return {"Error: " + sp.error->message, true, "", "allow"};
-        }
-
-        pid_t pid = sp.value->program.pid();
-        const std::string script_path = sp.value->script_path;
-        int64_t t_start = unix_now_ms();
-        int64_t deadline = t_start + timeout_ms;
-        bool timed_out = false;
-        bool cancelled = false;
-        int status = 0;
-
-        while (true) {
-            if (rt.should_cancel && rt.should_cancel()) {
-                cancelled = true;
-                status = stop_foreground_pgid(pid, 200);
-                break;
-            }
-            pid_t w = waitpid(pid, &status, WNOHANG);
-            if (w == pid) break;
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            int64_t rem = deadline - unix_now_ms();
-            if (rem <= 0) {
-                timed_out = true;
-                status = stop_foreground_pgid(pid);
-                break;
-            }
-            int sleep_ms = static_cast<int>(rem > 35 ? 35 : rem);
-            usleep(static_cast<unsigned int>(sleep_ms * 1000));
-        }
-
-        if (!script_path.empty()) std::remove(script_path.c_str());
-        int64_t elapsed_ms = unix_now_ms() - t_start;
-        int code = decode_wait_status(status, false);
-
-        BoundedFileRead bfr = read_file_bounded(out_path, 524288, 262144, 262144);
-        if (!bfr.truncated) {
-            std::remove(out_path.c_str());
-        }
-        if (cancelled) {
-            return {"Error: command cancelled by user" + format_elapsed_suffix(elapsed_ms),
-                    true, "", "allow"};
-        }
-        return format_shell_result(code, timed_out, elapsed_ms, bfr.content, out_path,
-                                   bfr.file_size, bfr.truncated);
-    }
-
-    // Windows: pipe-based spawn path.
-    auto sp = start_shell(command, cwd, use_sandbox, "", rt.shell, rt.spill_dir);
-    if (!sp.ok()) return {"Error: " + sp.error->message, true, "", "allow"};
-
-    pid_t pid = sp.value->program.pid();
-    int fd = sp.value->read_fd;
-    std::string script_path = std::move(sp.value->script_path);
-    auto cleanup_script = [&]() {
-        if (!script_path.empty()) {
-            std::remove(script_path.c_str());
-            script_path.clear();
-        }
-    };
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    int64_t t_start = unix_now_ms();
-    int64_t deadline = t_start + timeout_ms;
-    bool timed_out = false;
-    bool cancelled = false;
-    std::string output;
-    char buf[4096];
-
-    while (true) {
-        if (rt.should_cancel && rt.should_cancel()) {
-            cancelled = true;
-            terminate_process_tree(pid, true);
-            break;
-        }
-        int64_t rem = deadline - unix_now_ms();
-        if (rem <= 0) {
-            timed_out = true;
-            terminate_process_tree(pid, true);
-            break;
-        }
-        struct pollfd pfd {};
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        int wait_ms = static_cast<int>(rem > 40 ? 40 : rem);
-        int prc = poll(&pfd, 1, wait_ms);
-        if (prc > 0) {
-            ssize_t n = read(fd, buf, sizeof(buf));
-            if (n > 0) {
-                append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 262144);
-            } else if (n == 0) {
-                break;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                break;
-            } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-                break;
-            }
-        } else if (prc == 0) {
-            int status = 0;
-            if (waitpid(pid, &status, WNOHANG) == pid) {
-                while (true) {
-                    ssize_t n = read(fd, buf, sizeof(buf));
-                    if (n > 0) {
-                        append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 262144);
-                    } else {
-                        break;
-                    }
-                }
-                close(fd);
-                cleanup_script();
-                int64_t elapsed_ms = unix_now_ms() - t_start;
-                int code = decode_wait_status(status, true);
-                return format_shell_result(code, false, elapsed_ms, output, "", 0, false);
-            }
-        } else {
-            if (errno == EINTR) continue;
-            // Fallback if poll() fails on a Windows anonymous pipe: non-blocking drain + waitpid.
-            ssize_t n = read(fd, buf, sizeof(buf));
-            if (n > 0) {
-                append_capped(output, std::string_view(buf, static_cast<size_t>(n)), 262144);
-            } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                break;
-            }
-            int status = 0;
-            if (waitpid(pid, &status, WNOHANG) == pid) {
-                while (true) {
-                    ssize_t dn = read(fd, buf, sizeof(buf));
-                    if (dn > 0) {
-                        append_capped(output, std::string_view(buf, static_cast<size_t>(dn)), 262144);
-                    } else {
-                        break;
-                    }
-                }
-                close(fd);
-                cleanup_script();
-                int64_t elapsed_ms = unix_now_ms() - t_start;
-                int code = decode_wait_status(status, true);
-                return format_shell_result(code, false, elapsed_ms, output, "", 0, false);
-            }
-            usleep(10000);
-        }
-    }
-
-    close(fd);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    cleanup_script();
-    int64_t elapsed_ms = unix_now_ms() - t_start;
-    int code = decode_wait_status(status, true);
-
-    if (cancelled) {
-        return {"Error: command cancelled by user" + format_elapsed_suffix(elapsed_ms),
+    auto prepared = prepare_shell(command, cwd, use_sandbox, rt.shell, rt.spill_dir);
+    if (!prepared.ok()) return {"Error: " + prepared.error->message, true, "", "allow"};
+    ShellOutput output(rt.spill_dir);
+    const int64_t started = unix_now_ms();
+    auto end = run_program(std::move(prepared.value->start), timeout_ms,
+                           [&](std::string_view text) { output.add(text); }, rt.should_cancel);
+    const std::string elapsed = format_elapsed_suffix(unix_now_ms() - started);
+    if (!prepared.value->script_path.empty()) std::remove(prepared.value->script_path.c_str());
+    if (!end.ok()) return {"Error: " + end.error->message, true, "", "allow"};
+    if (end.value->cancelled) return {"Error: command cancelled by user" + elapsed, true, "", "allow"};
+    const std::string shown = output.shown(14336);
+    if (end.value->timed_out) {
+        return {"Error: command timed out after " + std::to_string(timeout_ms) + " ms" + elapsed +
+                    "\nIf the command needs longer, re-run with a larger timeout (seconds) or timeout_ms, or set background=true.\n" +
+                    shown,
                 true, "", "allow"};
     }
-    return format_shell_result(code, timed_out, elapsed_ms, output, "", 0, false);
+    const int code = end.value->exit_code;
+    return {"exit_code: " + std::to_string(code) + elapsed + "\n" + shown, code != 0, "", "allow"};
 }
 
 ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,

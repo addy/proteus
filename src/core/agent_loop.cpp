@@ -14,13 +14,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <dirent.h>
-#include <fcntl.h>
 #include <map>
-#include <poll.h>
-#include <signal.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -528,21 +523,6 @@ static std::string canonical_hook_tool_name(const std::string& tool_name) {
     return tool_name;
 }
 
-static void remove_spill_dir(const std::string& dir) {
-    if (dir.empty()) return;
-    DIR* d = opendir(dir.c_str());
-    if (!d) return;
-    std::vector<std::string> files;
-    while (struct dirent* ent = readdir(d)) {
-        std::string n(ent->d_name);
-        if (n == "." || n == "..") continue;
-        files.push_back(join_path(dir, n));
-    }
-    closedir(d);
-    for (const auto& f : files) (void)unlink(f.c_str());
-    (void)rmdir(dir.c_str());
-}
-
 static std::string extract_path_from_args(const std::string& args_json) {
     yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
     if (!d) return "";
@@ -554,18 +534,6 @@ static std::string extract_path_from_args(const std::string& args_json) {
 static int64_t estimate_context_tokens(const std::string& sys_prompt,
                                        const std::vector<Message>& messages) {
     return static_cast<int64_t>(sys_prompt.size() / 4) + estimate_messages_tokens(messages);
-}
-
-static std::string get_temp_root() {
-    std::string tmp_root = "/tmp";
-    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
-        if (const char* v = std::getenv(var); v && *v) {
-            tmp_root = normalize_slashes(v);
-            while (tmp_root.size() > 1 && tmp_root.back() == '/') tmp_root.pop_back();
-            break;
-        }
-    }
-    return tmp_root;
 }
 
 // Tools that never change anything, whatever their arguments. A shell command says so in its result.
@@ -580,98 +548,25 @@ static bool is_parallel_readonly_tool(const std::string& name) {
            name == "tool_search";
 }
 
-// Runs git in `folder`. Returns its exit code and output.
+// Runs git in `folder`. Returns its exit code and the first `max_output` bytes of its output.
 static Result<std::pair<int, std::string>> run_git_capture(
     const std::string& folder,
     const std::vector<std::string>& args,
-    int timeout_ms = 30000) {
-    int pipefd[2]{-1, -1};
-    if (!open_pipe(pipefd)) {
-        return Result<std::pair<int, std::string>>::Err("pipe() failed");
-    }
+    int timeout_ms = 30000,
+    size_t max_output = 262144) {
+    using R = Result<std::pair<int, std::string>>;
     ProgramStart start;
     start.argv = {"git"};
     start.argv.insert(start.argv.end(), args.begin(), args.end());
     start.env = build_sanitized_env_storage();
     start.cwd = folder;
-    start.out = start.err = pipefd[1];
-    auto started = start_program(start);
-    close(pipefd[1]);
-    if (!started.ok()) {
-        close(pipefd[0]);
-        return Result<std::pair<int, std::string>>::Err(started.error->message);
-    }
-    const pid_t pid = started.value->pid();
-
-    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
-    constexpr size_t kMaxCapture = 262144;
     std::string out;
-    int64_t deadline = unix_now_ms() + timeout_ms;
-    bool timed_out = false;
-    char buf[4096];
-    while (true) {
-        int64_t rem = deadline - unix_now_ms();
-        if (rem <= 0) {
-            timed_out = true;
-            terminate_process_tree(pid);
-            break;
-        }
-        struct pollfd pfd {};
-        pfd.fd = pipefd[0];
-        pfd.events = POLLIN;
-        int pr = poll(&pfd, 1, static_cast<int>(rem > 150 ? 150 : rem));
-        if (pr > 0) {
-            ssize_t n = read(pipefd[0], buf, sizeof(buf));
-            if (n > 0) {
-                if (out.size() < kMaxCapture) {
-                    size_t take = std::min<size_t>(static_cast<size_t>(n), kMaxCapture - out.size());
-                    out.append(buf, take);
-                }
-            } else if (n == 0) {
-                break;
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                break;
-            } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-                break;
-            }
-        } else if (pr == 0 || (pr < 0 && errno != EINTR)) {
-            if (pr < 0) {
-                ssize_t n = read(pipefd[0], buf, sizeof(buf));
-                if (n > 0) {
-                    if (out.size() < kMaxCapture) {
-                        size_t take = std::min<size_t>(static_cast<size_t>(n), kMaxCapture - out.size());
-                        out.append(buf, take);
-                    }
-                } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    break;
-                }
-            }
-            int st = 0;
-            if (waitpid(pid, &st, WNOHANG) == pid) {
-                while (true) {
-                    ssize_t n = read(pipefd[0], buf, sizeof(buf));
-                    if (n > 0) {
-                        if (out.size() < kMaxCapture) {
-                            size_t take = std::min<size_t>(static_cast<size_t>(n), kMaxCapture - out.size());
-                            out.append(buf, take);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                close(pipefd[0]);
-                int code = decode_wait_status(st);
-                return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
-            }
-            if (pr < 0) usleep(10000);
-        }
-    }
-    close(pipefd[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
-    if (timed_out) return Result<std::pair<int, std::string>>::Err("git command timed out");
-    int code = decode_wait_status(st);
-    return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
+    auto end = run_program(std::move(start), timeout_ms, [&](std::string_view text) {
+        out += text.substr(0, max_output - std::min(out.size(), max_output));
+    });
+    if (!end.ok()) return R::Err(end.error->message);
+    if (end.value->timed_out) return R::Err("git command timed out");
+    return R::Ok({end.value->exit_code, std::move(out)});
 }
 
 static std::mutex g_worktree_mu;
@@ -1042,7 +937,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     last_turn_cache_miss_ = false;
 
     if (!spill_dir_.empty()) {
-        remove_spill_dir(spill_dir_);
+        remove_output_folder(spill_dir_);
         spill_dir_.clear();
     }
     session_tag_ = generate_session_tag();
@@ -1091,7 +986,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         session_id_ = created.value->id;
     }
 
-    spill_dir_ = get_temp_root() + "/proteus-spill-" + session_id_ + "-" + session_tag_;
+    spill_dir_ = new_output_folder(session_id_);
     if (permissions_) permissions_->add_readable_dir(spill_dir_);
 
     if (overlay_) {
@@ -1185,7 +1080,7 @@ void AgentLoop::close_session() {
         seen_tool_search_decls_.clear();
     }
     if (!spill_dir_.empty()) {
-        remove_spill_dir(spill_dir_);
+        remove_output_folder(spill_dir_);
         spill_dir_.clear();
     }
 }
@@ -2025,7 +1920,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
 
         static std::atomic<uint64_t> wt_seq{0};
         uint64_t seq = ++wt_seq;
-        wt_path = get_temp_root() + "/proteus_wt_" +
+        wt_path = temp_folder() + "/proteus_wt_" +
                   std::to_string(static_cast<unsigned long long>(getpid())) + "_" +
                   std::to_string(static_cast<unsigned long long>(unix_now_ms())) + "_" +
                   std::to_string(static_cast<unsigned long long>(seq));
@@ -2167,7 +2062,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
 
             if (wt_guard.active) {
                 auto st_res = run_git_capture(wt_guard.wt_path, {"status", "--short"}, 15000);
-                auto diff_res = run_git_capture(wt_guard.wt_path, {"diff"}, 30000);
+                auto diff_res = run_git_capture(wt_guard.wt_path, {"diff"}, 30000, 64 << 20);
                 std::string status_txt =
                     (st_res.ok() && st_res.value->first == 0) ? trim(st_res.value->second) : "";
                 std::string diff_txt =

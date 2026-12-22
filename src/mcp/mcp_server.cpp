@@ -1,6 +1,7 @@
 #include "mcp/mcp_server.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/process_util.hpp"
 #include "core/utf8.hpp"
 #include "js/code_mode.hpp"
 
@@ -10,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -109,32 +109,6 @@ static bool mcpsrv_vec_contains(const std::vector<std::string>& v, std::string_v
         if (s == target) return true;
     }
     return false;
-}
-
-static std::string mcpsrv_temp_root() {
-    std::string tmp_root = "/tmp";
-    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
-        if (const char* v = std::getenv(var); v && *v) {
-            tmp_root = normalize_slashes(v);
-            break;
-        }
-    }
-    return tmp_root;
-}
-
-static void mcpsrv_remove_spill_dir(const std::string& dir) {
-    if (dir.empty()) return;
-    DIR* d = opendir(dir.c_str());
-    if (!d) return;
-    std::vector<std::string> files;
-    while (struct dirent* ent = readdir(d)) {
-        std::string n(ent->d_name);
-        if (n == "." || n == "..") continue;
-        files.push_back(join_path(dir, n));
-    }
-    closedir(d);
-    for (const auto& f : files) (void)unlink(f.c_str());
-    (void)rmdir(dir.c_str());
 }
 
 static std::string mcpsrv_make_hook_payload(const std::string& session_id,
@@ -431,7 +405,18 @@ static bool mcpsrv_resolve_real_with_ancestors(const std::string& raw_abs,
     return false;
 }
 
+// Whether a path leads to the saved output of this session. Those files lie outside the workspace, but
+// the client has got their paths in earlier answers.
+static bool mcpsrv_is_saved_output(std::string_view path, const std::string& output_folder) {
+    const std::string norm = normalize_slashes(std::string(path));
+    char real[4096]{}, folder[4096]{};
+    return !output_folder.empty() && mcpsrv_is_abs(norm) && realpath(norm.c_str(), real) &&
+           realpath(output_folder.c_str(), folder) &&
+           mcpsrv_is_within_root(mcpsrv_collapse_lexical(real), mcpsrv_collapse_lexical(folder));
+}
+
 static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
+                                        const std::string& output_folder,
                                         const std::string& tool_name,
                                         std::string_view raw_path,
                                         std::string& err_out) {
@@ -439,6 +424,10 @@ static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
     if (raw_path.find('\0') != std::string_view::npos) {
         err_out = "Access denied: path contains NUL byte";
         return false;
+    }
+    if ((tool_name == "read" || tool_name == "grep" || tool_name == "glob") &&
+        mcpsrv_is_saved_output(raw_path, output_folder)) {
+        return true;
     }
     if (mcpsrv_is_windows() && raw_path.size() > 2 &&
         std::isalpha(static_cast<unsigned char>(raw_path[0])) && raw_path[1] == ':' &&
@@ -510,6 +499,7 @@ static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
 }
 
 static bool mcpsrv_validate_tool_args(const std::string& workspace_dir,
+                                      const std::string& output_folder,
                                       const std::string& tool_name,
                                       const std::string& args_json,
                                       std::string& err_out) {
@@ -537,7 +527,7 @@ static bool mcpsrv_validate_tool_args(const std::string& workspace_dir,
             if (!v || !yyjson_is_str(v)) continue;
             const char* s = yyjson_get_str(v);
             size_t len = yyjson_get_len(v);
-            if (!mcpsrv_validate_single_path(workspace_dir, tool_name,
+            if (!mcpsrv_validate_single_path(workspace_dir, output_folder, tool_name,
                                              std::string_view(s ? s : "", len), err_out)) {
                 ok = false;
                 break;
@@ -548,7 +538,7 @@ static bool mcpsrv_validate_tool_args(const std::string& workspace_dir,
         if (v && yyjson_is_str(v)) {
             const char* s = yyjson_get_str(v);
             size_t len = yyjson_get_len(v);
-            ok = mcpsrv_validate_single_path(workspace_dir, tool_name,
+            ok = mcpsrv_validate_single_path(workspace_dir, output_folder, tool_name,
                                              std::string_view(s ? s : "", len), err_out);
         }
     }
@@ -729,14 +719,14 @@ McpServer::McpServer(McpServerOptions opts,
         session_id_ = generate_id("mcp");
     }
     if (opts_.enable_feedback) {
-        spill_dir_ = mcpsrv::mcpsrv_temp_root() + "/proteus-mcp-spill-" +
-                     session_id_ + "-" + session_tag_;
+        spill_dir_ = new_output_folder(session_id_);
+        if (permissions_) permissions_->add_readable_dir(spill_dir_);
     }
 }
 
 McpServer::~McpServer() {
     if (!spill_dir_.empty()) {
-        mcpsrv::mcpsrv_remove_spill_dir(spill_dir_);
+        remove_output_folder(spill_dir_);
         spill_dir_.clear();
     }
 }
@@ -975,7 +965,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     // AFTER PreToolUse updatedInput rewriting (applies across all modes including --yolo).
     {
         std::string path_err;
-        if (!mcpsrv::mcpsrv_validate_tool_args(opts_.workspace_dir, name, effective_args, path_err)) {
+        if (!mcpsrv::mcpsrv_validate_tool_args(opts_.workspace_dir, spill_dir_, name, effective_args, path_err)) {
             ToolExecutionResult denied{std::move(path_err), true, "", "deny"};
             log_audit_entry(generate_id("tc"), "deny", denied);
             return denied;

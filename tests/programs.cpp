@@ -2,10 +2,12 @@
 #include "support.hpp"
 #include "mock_model.hpp"
 
+#include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/result.hpp"
 #include "mcp/mcp_client.hpp"
+#include "mcp/mcp_server.hpp"
 #include "tools/tools.hpp"
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <tuple>
 #include <unistd.h>
 #include <vector>
@@ -506,6 +509,125 @@ TEST(hooks_have_to_end_within_their_time_limit) {
         CHECK_CASE(r.action == c.action && has(r.reason, c.reason), what);
         CHECK_CASE(took < (c.limit_ms < 1000 ? 5000 : c.limit_ms), what);
     }
+}
+
+// --- What programs print ---
+
+// The file that has the whole output, according to a tool's answer.
+std::string saved_file(const std::string& answer) {
+    const size_t at = answer.find("saved to "), end = answer.find(".log", at);
+    return end == std::string::npos ? "" : answer.substr(at + 9, end + 4 - at - 9);
+}
+
+// Calls a tool of `proteus serve-mcp` and returns the text of the answer.
+std::string call_server(proteus::McpServer& server, const std::string& tool, const std::string& args) {
+    const std::string reply = server.handle_message_json(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" + tool +
+        "\",\"arguments\":" + args + "}}");
+    yyjson_doc* doc = yyjson_read(reply.data(), reply.size(), 0);
+    yyjson_val* content = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc), "result"), "content");
+    const std::string text = proteus::json_str(yyjson_arr_get_first(content), "text");
+    yyjson_doc_free(doc);
+    return text.empty() ? reply : text;
+}
+
+TEST(saved_output_is_whole_and_can_be_opened) {
+    AgentRig rig("proteus saved output", "http://127.0.0.1:1");
+    rig.cfg.shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
+    auto agent = rig.agent();
+    proteus::McpServerOptions opts;
+    opts.workspace_dir = rig.ws;
+    opts.shell = rig.cfg.shell;
+    opts.enable_shell = true;
+    proteus::McpServer server(opts, &rig.overlay, &rig.http, &rig.perms, &rig.store);
+    int questions = 0;
+    rig.perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+        ++questions;
+        return proteus::ApprovalResult{};
+    });
+
+    const std::string command = shell_command(rig.cfg.shell, {"--print-log", "12000"});
+    for (const bool served : {false, true}) {
+        auto call = [&](const char* tool, const std::string& args) {
+            return served ? call_server(server, tool, args) : agent->dispatch_tool_governed(tool, args).output;
+        };
+        rig.perms.set_yolo(true);
+        const std::string answer = call("shell", "{\"command\":" + json_quote(command) + "}");
+        rig.perms.set_yolo(false);
+        const std::string path = saved_file(answer), start = "{\"path\":" + json_quote(path);
+        CHECK_CASE(read_file_str(path) == long_log(12000), path + "\n" + answer.substr(answer.size() / 3, 500));
+        EXPECT_TRUE(answer.size() < 20000 && has(answer, "line 1 ") && has(answer, "error: the end"));
+        std::string r = call("read", start + ",\"offset\":6000,\"limit\":1}");
+        CHECK_CASE(has(r, "line 6000 "), r);
+        r = call("grep", start + ",\"pattern\":\"line 7000 \"}");
+        CHECK_CASE(has(r, "line 7000 0"), r);
+    }
+    EXPECT_EQ(questions, 0);
+    EXPECT_TRUE(!has(call_server(server, "read", "{\"path\":\"/etc/hosts\"}"), "localhost"));
+}
+
+// Runs a command with the shell tool and saves long output in a folder of the test.
+std::string run_in_shell(const std::string& shell, const std::string& folder, const std::string& command) {
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = folder;
+    rt.shell = shell;
+    rt.spill_dir = folder + "/saved";
+    return proteus::execute_builtin_tool(rt, "shell", "{\"command\":" + json_quote(command) + "}").output;
+}
+
+TEST(very_long_output_is_saved_as_a_whole) {
+    const std::string folder = make_temp_dir("proteus_long_output");
+    const std::string shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
+    const std::string answer = run_in_shell(shell, folder, shell_command(shell, {"--print-log", "300000"}));
+    const std::string saved = read_file_str(saved_file(answer));
+    CHECK_CASE(proteus::terminal_text(saved) == long_log(300000), std::to_string(saved.size()) + " bytes saved");
+    CHECK_CASE(answer.size() < 20000 && has(answer, "line 1 ") && has(answer, "error: the end"), answer.substr(0, 300));
+}
+
+TEST(programs_on_windows_dont_wait_for_us_to_read) {
+    if (!proteus::process_is_windows_host()) return;
+    int fds[2];
+    EXPECT_TRUE(proteus::open_pipe(fds));
+    const std::string text(500000, 'x');
+    std::atomic<bool> written{false};
+    std::thread writer([&] { written = write(fds[1], text.data(), text.size()) == static_cast<ssize_t>(text.size()); });
+    for (int i = 0; i < 500 && !written; ++i) usleep(10000);
+    CHECK_CASE(written, "500 KB don't fit in a pipe");
+    char buf[65536];
+    for (size_t got = 0; got < text.size();) {
+        const ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    writer.join();
+    close(fds[0]);
+    close(fds[1]);
+}
+
+TEST(output_to_dev_stderr_keeps_what_came_before) {
+    if (skip_on_windows("needs /dev/stderr")) return;
+    const std::string answer = run_in_shell("/bin/sh", make_temp_dir("proteus_dev_stderr"),
+                                            "echo first; echo second | tee /dev/stderr; echo last");
+    CHECK_CASE(has(answer, "first\nsecond\nsecond\nlast"), answer);
+}
+
+TEST(programs_that_a_command_leaves_running_go_on) {
+    if (!has_shell("bash")) return (void)skip_on_windows("needs bash");
+    const std::string folder = make_temp_dir("proteus_left_running");
+    auto appears = [&](const char* file) {
+        for (int i = 0; i < 500 && !file_exists(folder + "/" + file); ++i) usleep(20000);
+        return file_exists(folder + "/" + file);
+    };
+    const int64_t start = proteus::unix_now_ms();
+    const std::string answer = run_in_shell("bash", folder, "(sleep 3; echo late; echo x > one.txt) & echo up");
+    CHECK_CASE(has(answer, "up") && !has(answer, "late"), answer);
+    EXPECT_TRUE(proteus::unix_now_ms() - start < 2500);
+    // Also when Proteus has ended before they print something.
+    const std::string printed = output_of(self({"--shell", "bash", folder,
+                                                R"({"command":"(sleep 3; echo late; echo x > two.txt) & echo up"})"}));
+    CHECK_CASE(has(printed, "up") && !has(printed, "late"), printed);
+    EXPECT_TRUE(proteus::unix_now_ms() - start < 5000);
+    EXPECT_TRUE(appears("one.txt") && appears("two.txt"));
 }
 
 // --- Syntax checks ---
