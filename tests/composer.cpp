@@ -1584,6 +1584,29 @@ TEST(an_editor_that_saves_nothing) {
     EXPECT_TRUE(!second.shows("--wait"));
 }
 
+TEST(a_ctrl_c_from_the_last_moment_of_an_editor_does_nothing) {
+    if (skip_on_windows("Ctrl+C is no signal that a thread can put off")) return;
+    static std::atomic<int> came{0};
+    struct sigaction count {}, before {};
+    count.sa_handler = [](int) { ++came; };
+    EXPECT_EQ(sigaction(SIGINT, &count, &before), 0);
+    sigset_t interrupt, mask;
+    sigemptyset(&interrupt);
+    sigaddset(&interrupt, SIGINT);
+    {
+        const proteus::tui::EditorSignals signals;
+        (void)pthread_sigmask(SIG_BLOCK, &interrupt, &mask);  // as if no thread had the time for it
+        (void)raise(SIGINT);
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+    const int late = came;
+    (void)raise(SIGINT);
+    const int after = came;
+    (void)sigaction(SIGINT, &before, nullptr);
+    EXPECT_EQ(late, 0);
+    EXPECT_EQ(after, 1);  // from then on, it does what it did before
+}
+
 TEST(a_prompt_emptied_in_the_editor_comes_back) {
     const FakeEditor editor("\n\n");
     Keyboard kb(editor.context);
