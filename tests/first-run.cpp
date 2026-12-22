@@ -285,6 +285,49 @@ TEST(last_choice_says_if_it_names_a_provider) {
     EXPECT_TRUE(!named(flags));
 }
 
+TEST(the_last_effort_is_for_the_provider_that_is_used) {
+    const NoKeys none;
+    const WithEnv key("ANTHROPIC_API_KEY", "k");
+    const Setup setup;
+    AgentRig rig("proteus_last_effort", "");
+    const proteus::AppConfig usual = *setup.overlay.load_config().value;
+    const std::string model = proteus::provider_entry(usual, "anthropic").model;
+    EXPECT_TRUE(proteus::remember_choice(rig.store, setup.overlay, {.effort = "high"}));
+
+    const auto start = [&](const ModelFlags& flags, bool has_user = true) {
+        proteus::AppConfig cfg = usual;
+        const auto choice = proteus::choose_defaults(cfg, setup.overlay, flags, rig.store, has_user);
+        const auto settings = proteus::provider_settings(cfg, cfg.default_provider, flags.settings);
+        return (choice.provider.empty() ? "" : "chosen: ") + cfg.default_provider + "/" + settings.model + " " + settings.effort;
+    };
+    EXPECT_EQ(start({}), "chosen: anthropic/" + model + " high");
+    ModelFlags other_model, other_effort;
+    other_model.settings.model = "mock";
+    other_effort.settings.effort = "low";
+    EXPECT_EQ(start(other_model), "chosen: anthropic/mock high");
+    EXPECT_EQ(start(other_effort), "chosen: anthropic/" + model + " low");
+    EXPECT_EQ(start({}, false), "chosen: anthropic/" + model + " ");  // a script
+
+    // A session of 0.8.0 gets it, too. That version saved no effort.
+    EXPECT_TRUE(rig.store.create_session(rig.ws, "anthropic", "mock", "Old", "", "ses_old").ok());
+    EXPECT_TRUE(rig.store.append_message("ses_old", "user", R"({"text":"Hi"})").ok());
+    proteus::use_provider(rig.cfg, "anthropic", proteus::provider_settings(usual, "anthropic"), &rig.store);
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &rig.store;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+    screen.app.resume_session("ses_old");
+    EXPECT_EQ(agent->session_id(), "ses_old");
+    EXPECT_EQ(agent->config().reasoning_effort, "high");
+
+    // A provider that somebody has picked stays the one.
+    EXPECT_TRUE(proteus::remember_choice(rig.store, setup.overlay, {.provider = "gemini"}));
+    EXPECT_EQ(start({}), "gemini/" + proteus::provider_entry(usual, "gemini").model + " high");
+}
+
 TEST(banner_says_where_the_key_comes_from) {
     const NoKeys none;
     const WithEnv key("ANTHROPIC_API_KEY", "SECRET");

@@ -54,6 +54,13 @@ ProviderChoice choose_provider(AppConfig& cfg, const OverlayFS& overlay, const M
     return {.provider = cfg.default_provider, .why = why + ", and " + usual + " has no key"};
 }
 
+ProviderChoice choose_defaults(AppConfig& cfg, const OverlayFS& overlay, const ModelFlags& flags, Store& store, bool has_user) {
+    const ProviderChoice choice = choose_provider(cfg, overlay, flags, &store);
+    // What was picked counts more, so it comes second. Only then is it clear which provider gets the effort.
+    const bool picked = has_user && use_last_choice(store, overlay, cfg, flags);
+    return picked ? ProviderChoice{} : choice;
+}
+
 std::string choice_notice(const ProviderChoice& choice) { return "Using " + choice.provider + ", because " + choice.why + "."; }
 
 std::string provider_note(const ProviderChoice& choice, const AgentConfig& agent) {

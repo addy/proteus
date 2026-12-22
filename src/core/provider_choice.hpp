@@ -24,6 +24,11 @@ struct ProviderChoice {
 // Only for the start: a session never changes its provider by itself.
 ProviderChoice choose_provider(AppConfig& cfg, const OverlayFS& overlay, const ModelFlags& flags, Store* store);
 
+// Settles the defaults in `cfg`: what was picked last, and if that names no provider, the one that choose_provider()
+// takes. The effort that was picked last goes to whichever of them is used. Without a user, as in a script, nothing that
+// was picked counts.
+ProviderChoice choose_defaults(AppConfig& cfg, const OverlayFS& overlay, const ModelFlags& flags, Store& store, bool has_user);
+
 // The choice as a sentence: "Using anthropic, because ANTHROPIC_API_KEY is set, and openai has no key."
 std::string choice_notice(const ProviderChoice& choice);
 
