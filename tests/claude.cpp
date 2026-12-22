@@ -7,6 +7,7 @@
 #include "store/store.hpp"
 #include "tui/tui_app.hpp"
 
+#include "sqlite3.h"
 #include "yyjson.h"
 
 #include <algorithm>
@@ -1548,6 +1549,95 @@ TEST(compacting_in_the_tui) {
     std::string order;
     for (const auto& it : app->items()) order += it.text.substr(0, 9) + "|";
     EXPECT_EQ(order, std::string("PROMPT 1|ANSWER 1|PROMPT 2|ANSWER 2|PROMPT 3|ANSWER 3|Compacted|PROMPT 4|ANSWER 4|"));
+}
+
+TEST(the_user_hears_once_that_a_session_is_not_saved) {
+    const std::string notice = "This session could not be saved (disk is full).";
+    const auto script = []() {
+        std::vector<Reply> replies;
+        for (int i = 1; i <= 9; ++i) replies.push_back({think("Hm."), say("Answer " + std::to_string(i))});
+        return replies;
+    };
+    // Lets the database refuse one kind of change until `broken` is dropped.
+    const auto sql = [](const AgentRig& rig, const std::string& text) {
+        sqlite3* db = nullptr;
+        CHECK_CASE(sqlite3_open((rig.ws + "/state.db").c_str(), &db) == SQLITE_OK &&
+                       sqlite3_exec(db, text.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK,
+                   text + ": " + sqlite3_errmsg(db));
+        sqlite3_close(db);
+    };
+    const auto refuse = [&](const AgentRig& rig, const std::string& change) {
+        sql(rig, "CREATE TRIGGER broken BEFORE " + change + " BEGIN SELECT RAISE(FAIL, 'disk is full'); END");
+    };
+    std::unique_ptr<proteus::AgentLoop> agent;
+    std::string told, what;
+    proteus::AgentCallbacks cbs;
+    cbs.on_notice = [&](const std::string& text) { told += text + "\n"; };
+    const auto ask = [&](const char* prompt) {
+        told.clear();
+        CHECK_CASE(agent->run_turn(prompt, cbs).ok(), what + prompt);
+    };
+    // The database works again: nothing is missing after a restart, and Claude accepts the conversation.
+    const auto check_restart = [&](AgentRig& rig, StrictServer& server) {
+        sql(rig, "DROP TRIGGER broken");
+        ask("Works again?");
+        const std::string before = saved_form(agent->messages());
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(saved_form(agent->messages()) == before, what + "after a restart: " + saved_form(agent->messages()) + "\nBefore: " + before);
+        ask("Bye");
+        for (const auto& problem : session_problems(ApiKind::Anthropic, server.log())) CHECK_CASE(false, what + problem);
+    };
+
+    const struct { const char *what, *change; int max_turns; } cases[] = {
+        {"new messages: ", "INSERT ON messages", 0},
+        {"a note for the last turn: ", "UPDATE ON messages", 1},
+        {"the beginning: ", "INSERT ON session_prefix", 0},
+        {"what the model was told: ", "UPDATE ON session_prefix", 0},
+    };
+    for (const auto& c : cases) {
+        what = c.what;
+        StrictServer server(ApiKind::Anthropic, script());
+        AgentRig rig("proteus_unsaved", server.url());
+        use_api(rig, ApiKind::Anthropic);
+        rig.cfg.max_turns = c.max_turns;
+        write_file_str(rig.ws + "/AGENTS.md", "Be brief.");
+        agent = rig.agent();
+        if (what != "the beginning: ") ask("Hello?");
+        CHECK_CASE(told.empty(), what + "told too early: " + told);
+        refuse(rig, c.change);
+        write_file_str(rig.ws + "/AGENTS.md", "Be thorough.");
+        ask("One?");
+        CHECK_CASE(has(told, notice) && told.find('\n') + 1 == told.size(), what + "told: " + told);
+        ask("Two?");
+        CHECK_CASE(told.empty(), what + "told again: " + told);
+        check_restart(rig, server);
+    }
+
+    what = "a summary: ";
+    StrictServer server(ApiKind::Anthropic, script());
+    AgentRig rig("proteus_unsaved_summary", server.url());
+    use_api(rig, ApiKind::Anthropic);
+    agent = rig.agent();
+    for (const char* prompt : {"One?", "Two?", "Three?"}) ask(prompt);
+    refuse(rig, "INSERT ON messages");
+    const auto done = agent->compact();
+    CHECK_CASE(done.ok() && has(describe_compaction(*done.value), "Compacted the conversation") && has(describe_compaction(*done.value), notice),
+               what + (done.ok() ? describe_compaction(*done.value) : done.error->message));
+    ask("Four?");
+    CHECK_CASE(told.empty(), what + "told again: " + told);
+    check_restart(rig, server);
+
+    // What is missing is saved before a summary takes its place.
+    refuse(rig, "INSERT ON messages");
+    for (const char* prompt : {"Five?", "Six?", "Seven?"}) ask(prompt);
+    sql(rig, "DROP TRIGGER broken");
+    CHECK_CASE(agent->compact().ok(), what + "compaction again");
+    const std::string before = saved_form(agent->messages());
+    agent = rig.agent(agent->session_id());
+    CHECK_CASE(saved_form(agent->messages()) == before, what + "after another restart: " + saved_form(agent->messages()) + "\nBefore: " + before);
+    size_t shown = 0;
+    for (const auto& m : agent->transcript()) shown += m.text == "Five?" || m.text == "Six?" || m.text == "Seven?";
+    CHECK_CASE(shown == 3, what + "the user still sees all messages");
 }
 
 TEST(an_interrupted_answer_stays_in_the_conversation) {
