@@ -396,7 +396,13 @@ def prompt_on_the_command_line(box):
         with Terminal(box.command(*words, *options), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
             terminal.wait_for(f"Answer {n}.")
             terminal.wait_for("Ask Proteus")
-    assert prompts == ["fix the bug"] * 2, prompts
+    # Nobody has named a provider here, so Proteus says which one it takes, and why.
+    config = {"providers": {"local": {"base_url": options[options.index("--base-url") + 1], "model": "mock"}}}
+    box.write(".proteus/config.json", json.dumps(config).encode())
+    with Terminal(box.command("fix the bug", "--trust-project"), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Using local, because")
+        terminal.wait_for("Answer 3.")
+    assert prompts == ["fix the bug"] * 3, prompts
     for words, instead in ((["fix the bug"], 'proteus --print "fix the bug"'), (["sesions"], "`proteus sessions`")):
         code, output = box.run(*words, *options)
         assert code == 2 and instead in output and "Usage:" not in output, (code, output)

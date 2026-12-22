@@ -137,6 +137,7 @@ public:
     void add_assistant_item(std::string text, std::string reasoning = "");
     void add_tool_item(std::string id, std::string name, std::string args, ToolExecutionResult res);
     void handle_waiting_events_for_test() { drain_ui_events(); }  // what run() does all the time
+    void send_initial_prompt_for_test() { send_initial_prompt(); }  // what run() does at the start
     void notify_tool_start_for_test(const ToolCall& tc);
     void notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionResult& res);
     void notify_tool_output_for_test(const ToolCall& tc, const std::string& lines);
@@ -463,6 +464,7 @@ private:
 
     KeyHelp key_help_;  // the steps to a key while the provider has none
     void check_key();
+    void push_choice();
     void push_key_help();
     bool lacks_key();
     void send_initial_prompt();
