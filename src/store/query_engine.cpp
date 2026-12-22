@@ -631,7 +631,8 @@ std::string QueryEngine::schema_description_json() {
     yyjson_mut_obj_add_val(doc, root, "tables", tables);
     yyjson_mut_obj_add_str(
         doc, root, "notes",
-        "Read-only ephemeral :memory: SQLite. Single SELECT/WITH statement with ? params.");
+        "Read-only ephemeral :memory: SQLite. Single SELECT/WITH statement with ? params. Times are in seconds: "
+        "datetime(created_at, 'unixepoch', 'localtime'). There are no JSON functions, so use JSON.parse() in the script.");
     return serialize_mut(doc);
 }
 
@@ -1081,7 +1082,11 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
     int prep_rc = sqlite3_prepare_v2(dbg.db, sql.data(), static_cast<int>(sql.size()),
                                      &sg.stmt, &tail_ptr);
     if (prep_rc != SQLITE_OK) {
-        return Result<std::string>::Err(sqlite3_errmsg(dbg.db), prep_rc);
+        std::string error = sqlite3_errmsg(dbg.db);
+        if (error.starts_with("no such function: json") || error.starts_with("no such function: ->") || error == "no such table: json_each") {
+            error += ". Select the whole column instead, and use JSON.parse() in the script.";
+        }
+        return Result<std::string>::Err(error, prep_rc);
     }
     if (!sg.stmt) {
         return Result<std::string>::Err("SQL query produced no executable statement");

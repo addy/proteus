@@ -593,6 +593,31 @@ TEST(session_query_sorts_more_than_fits_in_its_memory) {
     }
 }
 
+TEST(session_query_has_date_functions) {
+    proteus::QueryEngine queries(nullptr, "s", "");
+    const auto query = [&](const std::string& what) {
+        const auto res = queries.execute_json("SELECT " + what);
+        return res.ok() ? *res.value : res.error->message;
+    };
+    WithEnv zone("TZ", "EST5");
+    tzset();
+    const Snippet dates[] = {
+        {"datetime(1700000000, 'unixepoch') AS x", "2023-11-14 22:13:20"},
+        {"datetime(1700000000, 'unixepoch', 'localtime') AS x", "2023-11-14 17:13:20"},
+        {"strftime('%Y-%m', 1700000000, 'unixepoch') AS x", "2023-11"},
+        {"date('2024-02-28', '+2 days') AS x", "2024-03-01"},
+        {"julianday('2024-03-01') - julianday('2024-02-28') = 2.0 AS x", "1"},
+    };
+    for (const Snippet& s : dates) {
+        const std::string found = query(s.code), expected = std::string("\"x\":") + (*s.result == '1' ? "1" : "\"" + std::string(s.result) + "\"") + "}";
+        CHECK_CASE(has(found, expected), std::string(s.code) + " -> " + found);
+    }
+    // JSON is what scripts are good at.
+    for (const char* json : {"json_extract('{\"a\":1}', '$.a')", "'{\"a\":1}' ->> 'a'", "value FROM json_each('[1]')"}) {
+        CHECK_CASE(has(query(json), "JSON.parse()"), std::string(json) + " -> " + query(json));
+    }
+}
+
 TEST(session_query_leaves_out_the_secret_files_that_grep_does) {
     const std::string ws = make_temp_dir("proteus_query_secrets");
     // Proteus keeps the user's settings in this workspace, too.
