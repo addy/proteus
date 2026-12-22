@@ -66,6 +66,8 @@ The model sees the error only if it calls a tool of that server, and never the r
 
 ### When a Server Ends While You Work
 
+If a `stdio` server ends while you work, `/mcp` shows that at once, with its exit code and its error. Its tools stay known.
+
 Proteus connects it again when the next call needs it, and that call works as if nothing had happened. This covers a `stdio` server that has ended, and a `Streamable HTTP` server that has forgotten the session (it answers with 404, or with 400 and a text about the session). It is tried once for each call, with the same configuration and the stored login. No browser opens.
 
 A call that was under way when the server ended or closed the connection fails. It isn't repeated, because the server may have carried it out. The error tells the model so.

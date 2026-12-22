@@ -196,6 +196,7 @@ std::string tool_names(proteus::McpManager& mcp) {
 // It has a resource "a:b", and never answers a request for "a:wait". A URI that is JSON gets that as the whole result.
 // With "one start", it doesn't start again. With "slow start", it says hello only after wake_up(). With "late tool", it
 // learns another one while it lists its tools for the first time, and with "restless", it always says that they changed.
+// With "short life", it ends when it has listed them.
 // Each time that it lists them, it writes down "list". See has_to_say() for what it says about itself and its tools. With
 // "offers NAME...", it lists tools with these names. They do what "echo" does.
 TEST_PROGRAM(mcp_server) {
@@ -249,6 +250,7 @@ TEST_PROGRAM(mcp_server) {
             if (option == "late tool" && tools.size() == 1) tools.push_back("late");
             if (option == "late tool" || option == "restless") say(kToolsChanged);
             say(tools.back() == "trouble" ? rpc_error(m.id, -32603, "Out of order") : rpc_result(m.id, result));
+            if (option == "short life") return 0;
         }
         else if (m.method == "resources/read" && m.text == "a:wait") note("waiting " + m.id);
         else if (m.method == "resources/read" && m.text.starts_with("{")) say(rpc_result(m.id, m.text));
@@ -1675,6 +1677,7 @@ struct Screen {
         proteus::tui::InputEvent ev;
         ev.key = text == "Esc"     ? proteus::tui::KeyCode::Escape
                  : text == "Enter" ? proteus::tui::KeyCode::Enter
+                 : text == "Down"  ? proteus::tui::KeyCode::Down
                                    : proteus::tui::KeyCode::Char;
         ev.mods = mods;
         ev.text = text;
@@ -3001,6 +3004,77 @@ TEST(models_and_users_see_new_mcp_tools) {
     const std::string found = notes.agent->dispatch_tool_governed("tool_search", R"({"query":"sing"})", "").output;
     CHECK_CASE(has(found, "mcp.notes.sing("), found);
     CHECK_CASE(wait_until([&] { return screen.shows("2 tools"); }), "the view of /mcp");
+}
+
+// What Proteus shows about the server, such as "connected" or "error: ...".
+std::string state_of(const proteus::McpManager& mcp) {
+    using State = proteus::McpServerState;
+    const proteus::McpServerStatus status = mcp.server_status("notes");
+    return (status.state == State::Connected      ? "connected"
+            : status.state == State::Error        ? "error"
+            : status.state == State::Disconnected ? "disconnected"
+                                                  : "something else") +
+           (status.error.empty() ? "" : ": " + status.error);
+}
+
+TEST(mcp_servers_that_end_later_dont_look_connected) {
+    StdioServer server;
+    server.has_to_say("Ask for notes.", "");
+    std::atomic<int> updates{0};
+    server.mcp.set_update_handler([&](const std::string& name) { updates += name == "notes" ? 1 : 100; });
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    EXPECT_EQ(state_of(server.mcp), std::string("connected"));
+
+    // Whoever hears of it from a call sees it everywhere.
+    (void)server.call("crash");
+    CHECK_CASE(state_of(server.mcp) == "error: The server ended with exit code 9: MemoryError: too many notes", state_of(server.mcp));
+    CHECK_CASE(updates == 1, std::to_string(updates) + " updates");
+    // What it can do is still known, because the next call starts it again.
+    const auto known = server.mcp.summaries()["notes"];
+    CHECK_CASE(tool_names(server.mcp) == "echo" && known.tools == 1 && known.instructions == "Ask for notes.", tool_names(server.mcp) + ", " + known.instructions);
+    EXPECT_EQ(server.call("echo", "hello").output, std::string("hello"));
+    CHECK_CASE(state_of(server.mcp) == "connected", state_of(server.mcp));
+    CHECK_CASE(wait_until([&] { return updates == 2; }), std::to_string(updates) + " updates");
+
+    // It can end by itself, too. If Proteus ends it, nothing is wrong.
+    EXPECT_TRUE(server.leave());
+    CHECK_CASE(wait_until([&] { return state_of(server.mcp) == "error: The server ended with exit code 0"; }), state_of(server.mcp));
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    server.mcp.disconnect_server("notes");
+    CHECK_CASE(state_of(server.mcp) == "disconnected", state_of(server.mcp));
+
+    // Some end while Proteus still connects them, or reads their long list of tools.
+    for (int i = 0; i < 20; ++i) {
+        StdioServer brief({"short life"});
+        if (i % 5 == 0) brief.has_to_say("", std::string(12 * kMiB, 'x'));
+        const auto connected = brief.mcp.connect_server("notes");
+        CHECK_CASE(wait_until([&] { return state_of(brief.mcp) == "error: The server ended with exit code 0"; }),
+                   state_of(brief.mcp) + (connected.ok() ? "" : ", not connected: " + connected.error->message));
+    }
+}
+
+TEST(the_views_of_mcp_follow_a_server_that_ends) {
+    StdioServer server;
+    Screen screen(nullptr, &server.mcp);
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    screen.type("/mcp");
+    screen.press("Enter");
+    CHECK_CASE(screen.shows("(1/1 connected)") && screen.shows("1 tools · connected"), "connected");
+    (void)server.call("crash");
+    CHECK_CASE(wait_until([&] { return screen.shows("(0/1 connected)") && screen.shows("error · The server ended with exit code 9"); }), "ended");
+    EXPECT_EQ(server.call("echo", "hello").output, std::string("hello"));
+    CHECK_CASE(wait_until([&] { return screen.shows("(1/1 connected)"); }), "connected again");
+
+    // In the list of what can be done with it, the user stays where they are.
+    screen.press("Enter");
+    screen.press("Down");
+    CHECK_CASE(screen.shows("1 tools connected") && !screen.shows("Show error"), "the server's own view");
+    (void)server.call("crash");
+    CHECK_CASE(wait_until([&] { return screen.shows("Show error"); }), "ended, in the server's own view");
+    screen.press("Enter");
+    CHECK_CASE(screen.shows("(0/1 connected)") && screen.shows("Reconnect all"), "not back in the list of servers");
+    usleep(300000);
+    CHECK_CASE(state_of(server.mcp).starts_with("error"), "something else was selected: " + state_of(server.mcp));
 }
 
 // --- What servers over HTTP say outside of a call ---

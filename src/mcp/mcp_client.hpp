@@ -212,6 +212,9 @@ public:
     // whenever it says so, on a thread that reads its messages.
     bool tools_are_outdated() const { return tools_outdated_.load(); }
     void set_tools_changed_handler(std::function<void()> h) { tools_changed_cb_ = std::move(h); }
+    // Why a stdio server has ended by itself. Empty if it hasn't. The handler runs once that is known, on such a thread, too.
+    std::string end_reason() const;
+    void set_ended_handler(std::function<void()> h) { ended_cb_ = std::move(h); }
 
     // Core MCP operations. Those with `should_cancel` return soon after it does, and tell the server. In `folder`, images
     // and other files of a result are saved.
@@ -327,6 +330,7 @@ private:
     SamplingHandler sampling_cb_;
     ElicitationHandler elicitation_cb_;
     std::function<void()> tools_changed_cb_;
+    std::function<void()> ended_cb_;
 
     std::atomic<bool> connected_{false};
     std::atomic<bool> stopped_{false};  // by disconnect(), and for good
@@ -348,7 +352,7 @@ private:
     std::mutex disconnect_mu_;
     std::mutex child_mu_;  // for how the program has ended, which it tells only once
     std::optional<int> exit_code_;
-    std::mutex end_mu_;
+    mutable std::mutex end_mu_;
     std::string end_reason_;  // once the server has ended by itself
     StartedProgram child_;
     int child_stdin_ = -1;
@@ -516,6 +520,8 @@ private:
 
     // `from` says that its server has other tools now. If it is still in use, they are read in the background.
     void tools_have_changed(const std::string& name, const McpClient* from);
+    void server_has_ended(const std::string& name, const McpClient* client);
+    void tell_of_update(const std::string& name);  // the update handler
     void renew_tools(const std::string& name);
     // A call may have changed the server's tools. Waits a moment for the new ones, so that they come with its result.
     void wait_for_new_tools(const std::string& name, const std::function<bool()>& should_cancel);

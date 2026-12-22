@@ -2440,6 +2440,11 @@ void TuiApp::open_mcp_action_picker(const std::string& server_name) {
     bool is_http = (cfg.transport == McpTransportKind::StreamableHttp);
     bool has_tok = is_http && ctx_.mcp->oauth().find_login(cfg.oauth_server()).has_value();
 
+    // If it is open already, it only shows what is new.
+    const bool is_open = picker_kind_ == PickerKind::McpAction && mcp_picker_server_ == server_name;
+    const size_t at = static_cast<size_t>(std::max(picker_selected_, 0));
+    const std::string selected = is_open && at < picker_options_.size() ? picker_options_[at].id : "";
+
     picker_kind_ = PickerKind::McpAction;
     mcp_picker_server_ = server_name;
     picker_title_ = "MCP · " + server_name;
@@ -2480,6 +2485,9 @@ void TuiApp::open_mcp_action_picker(const std::string& server_name) {
     }
     picker_options_.push_back(PickerOption{
         "back", "Back to MCP servers", "Return to server list", false, "← ", 0});
+    for (size_t i = 0; i < picker_options_.size(); ++i) {
+        if (picker_options_[i].id == selected) picker_selected_ = static_cast<int>(i);
+    }
 
     std::string state_lbl = (ms.state == McpServerState::Connected)
                                 ? (std::to_string(ms.tool_count) + " tools connected")
