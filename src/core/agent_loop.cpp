@@ -1829,6 +1829,7 @@ int64_t AgentLoop::context_tokens() const {
 }
 
 void AgentLoop::measure_context() {
+    message_count_.store(messages_.size());
     // Before the first message, the prompt and the tools aren't put together yet. That would only cost time.
     context_size_.store(messages_.empty() ? 0 : context_tokens());
 }

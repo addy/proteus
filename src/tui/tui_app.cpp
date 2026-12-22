@@ -6000,7 +6000,7 @@ void TuiApp::draw_sidebar(CellBuffer& buf, Rect r) {
                      make_style(theme_.muted, theme_.panel_bg));
     }
     if (y < y_end) {
-        size_t msgs = ctx_.agent ? ctx_.agent->messages().size() : 0;
+        const size_t msgs = ctx_.agent ? ctx_.agent->message_count() : 0;
         buf.put_text(x, y++, w, "msgs: " + std::to_string(msgs) +
                                     "  tok: " + format_tokens(total_tokens_in_ + total_tokens_out_),
                      make_style(theme_.muted, theme_.panel_bg));
