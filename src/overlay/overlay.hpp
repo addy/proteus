@@ -113,6 +113,13 @@ struct AppConfig {
     std::vector<std::string> notices;  // for the user: settings of the project that don't take effect
 };
 
+// `settings` with everything that `changes` has.
+ProviderConfig with_changes(ProviderConfig settings, const ProviderConfig& changes);
+
+// The settings of a provider. A name without an entry, such as "openai-responses", has those of the
+// built-in provider behind it.
+ProviderConfig provider_entry(const AppConfig& cfg, const std::string& name);
+
 PlatformInfo get_platform_info();
 
 // Out-of-line string-vector sort helper to avoid duplicating libc++ introsort across TUs.
@@ -194,6 +201,7 @@ public:
     std::vector<Skill> list_skills() const;
 
     // Loads & deep-merges config.json across Zip -> User -> Project.
+    // Every provider entry in it is complete: the settings that a request will use.
     Result<AppConfig> load_config() const;
 
     // Discovers hierarchical AGENTS.md / CLAUDE.md files:

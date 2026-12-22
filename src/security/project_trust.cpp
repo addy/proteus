@@ -602,10 +602,12 @@ private:
         auto flag = [](bool v) { return std::string(v ? "on" : "off"); };
         auto number = [](int64_t v) { return std::to_string(v); };
         auto turns = [](int v) { return v > 0 ? std::to_string(v) : std::string("unlimited"); };
+        auto limit = [](int64_t v) { return v > 0 ? std::to_string(v) : std::string("what suits the model"); };
         changed("default_provider", a.default_provider, b.default_provider);
         changed("default_effort", a.default_effort, b.default_effort);
         changed("max_turns", turns(a.max_turns), turns(b.max_turns));
-        changed("context_window", number(a.context_window), number(b.context_window));
+        changed("context_window", limit(a.context_window), limit(b.context_window));
+        changed("max_tokens", limit(a.max_tokens), limit(b.max_tokens));
         changed("auto_compact_percent", number(a.auto_compact_percent), number(b.auto_compact_percent));
         changed("shell_timeout_ms", number(a.shell_timeout_ms), number(b.shell_timeout_ms));
         changed("enable_meter", flag(a.enable_meter), flag(b.enable_meter));
@@ -621,10 +623,7 @@ private:
             add(kTrustRuns, "All shell commands through " + (a.shell.empty() ? "the default shell" : a.shell));
         }
 
-        for (const auto& [name, p] : a.providers) {
-            auto it = b.providers.find(name);
-            describe_provider(name, p, it == b.providers.end() ? ProviderConfig{} : it->second);
-        }
+        for (const auto& [name, p] : a.providers) describe_provider(name, p, provider_entry(b, name));
     }
 
     void describe_provider(const std::string& name, const ProviderConfig& p,
@@ -640,8 +639,9 @@ private:
         field("aws_region", p.aws_region, own.aws_region);
         field("aws_service", p.aws_service, own.aws_service);
         field("enterprise_domain", p.enterprise_domain, own.enterprise_domain);
-        auto window = [](int64_t v) { return v > 0 ? std::to_string(v) : std::string(); };
-        field("context_window", window(p.context_window), window(own.context_window));
+        auto limit = [](int64_t v) { return v > 0 ? std::to_string(v) : std::string(); };
+        field("context_window", limit(p.context_window), limit(own.context_window));
+        field("max_tokens", limit(p.max_tokens), limit(own.max_tokens));
         if (p.api_key != own.api_key) {
             add(kTrustChanges, name + " api_key: " + (p.api_key.empty() ? "(empty) instead of yours"
                                                                          : "a key from the project"));

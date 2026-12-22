@@ -20,7 +20,8 @@ bool is_same_server(std::string_view url, std::string_view other);
 bool is_github_token_variable(const std::string& name);
 
 // Undoes what a project's config.json changed for a provider where such a token would go elsewhere.
-// own is the config without the project's, from own_file. Adds a line to cfg.notices for each case.
+// own is the config without the project's, from own_file. In both, the provider entries are complete.
+// Adds a line to cfg.notices for each case.
 void keep_github_tokens_home(AppConfig& cfg, const AppConfig& own, const std::string& own_file);
 
 }  // namespace proteus

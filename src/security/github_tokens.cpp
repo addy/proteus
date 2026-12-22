@@ -61,8 +61,7 @@ bool is_github_token_variable(const std::string& name) {
 
 void keep_github_tokens_home(AppConfig& cfg, const AppConfig& own, const std::string& own_file) {
     for (auto& [name, p] : cfg.providers) {
-        const auto it = own.providers.find(name);
-        const ProviderConfig mine = it == own.providers.end() ? ProviderConfig{} : it->second;
+        const ProviderConfig mine = provider_entry(own, name);
         auto notice = [&, provider = name](const std::string& token, const std::string& url,
                                            const std::string& settings) {
             cfg.notices.push_back(printable_line(

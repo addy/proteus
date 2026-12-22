@@ -74,8 +74,6 @@ struct AgentConfig {
 Result<std::string> find_provider(const AppConfig& cfg, const std::string& name);
 
 // The settings of a provider, with `flags` from the command line in place of those in config.json.
-// `openai-responses` uses the settings of `openai`, except for the API chosen there. So does an entry whose
-// name is another name for a built-in provider, unless it has an address of its own.
 ProviderConfig provider_settings(const AppConfig& cfg, const std::string& name, const ProviderConfig& flags = {});
 
 // Points an agent at a provider: address, API, model, key and limits. `name` comes from find_provider().
