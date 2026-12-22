@@ -9,10 +9,13 @@
 #include "core/version.hpp"
 #include "llm/provider.hpp"
 #include "llm/retry.hpp"
+#include "mcp/mcp_client.hpp"
+#include "mcp/mcp_server.hpp"
 #include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "net/proxy.hpp"
 #include "overlay/overlay.hpp"
+#include "pack/pack.hpp"
 #include "tui/tui_app.hpp"
 
 #include <atomic>
@@ -1328,6 +1331,37 @@ TEST(servers_hear_the_version_of_the_program) {
     close(listener);
     const std::string version = proteus::kVersion;
     CHECK_CASE(answer.text == "hi" && got.find("\r\nUser-Agent: proteus/" + version + "\r\n") != std::string::npos, got);
+
+    // MCP servers hear it when Proteus connects, and when it asks where to log in.
+    const std::string about_us = R"("clientInfo":{"name":"proteus","version":")" + version + R"("})";
+    const proteus::HttpClient http;
+    for (const bool login : {false, true}) {
+        ScriptedServer mcp(std::vector<std::string>{});
+        proteus::McpServerConfig config;
+        config.transport = proteus::McpTransportKind::StreamableHttp;
+        config.url = mcp.url() + "/mcp";
+        if (login) {
+            (void)proteus::OAuthManager(http).discover(config.url, "");
+        } else {
+            (void)proteus::McpClient(config, &http, nullptr).connect(false);
+        }
+        CHECK_CASE(mcp.body(0).find(about_us) != std::string::npos, (login ? "login: " : "connect: ") + mcp.body(0));
+    }
+    // MCP clients hear it from serve-mcp.
+    const proteus::OverlayFS overlay("/zip", "", "");
+    proteus::PermissionEngine permissions;
+    const std::string hello = proteus::McpServer({}, &overlay, &http, &permissions, nullptr)
+                                  .handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+    CHECK_CASE(hello.find(R"("serverInfo":{"name":"proteus","version":")" + version + R"("})") != std::string::npos, "serve-mcp: " + hello);
+    // Packed programs name the one they were made with.
+    proteus::PackOptions pack;
+    pack.source_ape_path = program_to_test();
+    pack.output_path = make_temp_dir("proteus_version") + "/packed.com";
+    pack.apparatus_name = "packed";
+    (void)proteus::pack_ape_binary(pack);
+    const auto packed = proteus::inspect_ape_binary(pack.output_path);
+    CHECK_CASE(packed.ok() && packed.value->apparatus.base_proteus_version == version,
+               "pack: " + (packed.ok() ? packed.value->apparatus.base_proteus_version : packed.error->message));
 
     if (skip_on_windows("needs a POSIX shell to start the program")) return;
     const auto run = run_program("", "--version");

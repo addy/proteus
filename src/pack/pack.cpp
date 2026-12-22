@@ -1,6 +1,7 @@
 #include "pack/pack.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/version.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
 #include "miniz.h"
@@ -217,8 +218,6 @@ bool write_zip_central_directory(FILE* out,
 
 namespace pack_detail {
 
-static constexpr const char* kBaseProteusVersion = "0.7.1";
-
 static std::string dirname_of(std::string_view p) {
     std::string s = normalize_slashes(std::string(p));
     size_t sl = s.find_last_of('/');
@@ -380,7 +379,7 @@ static std::string build_apparatus_manifest_json(
     if (!opts.apparatus_banner.empty()) {
         yyjson_mut_obj_add_strcpy(doc, root, "banner", opts.apparatus_banner.c_str());
     }
-    yyjson_mut_obj_add_str(doc, root, "base_proteus_version", kBaseProteusVersion);
+    yyjson_mut_obj_add_str(doc, root, "base_proteus_version", kVersion);
     std::string built = utc_now_iso8601();
     yyjson_mut_obj_add_strcpy(doc, root, "built_at", built.c_str());
     yyjson_mut_obj_add_bool(doc, root, "read_only", eff_read_only);
