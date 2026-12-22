@@ -3225,11 +3225,16 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
                                                     res.output, res.is_error, parent_call_id, hook_cwd);
-            // After Esc, plugins still hear how the call has ended, but they have to be quick.
-            const int64_t esc_ms = should_cancel && should_cancel() ? unix_now_ms() : 0;
-            const auto stop = [&] { return esc_ms ? unix_now_ms() - esc_ms > 2000 : should_cancel && should_cancel(); };
+            // Plugins may want to take something out of the output, so after Esc they still have a moment for that.
+            int64_t esc_ms = 0;
+            const auto stop = [&] {
+                if (esc_ms == 0 && should_cancel && should_cancel()) esc_ms = unix_now_ms();
+                return esc_ms > 0 && unix_now_ms() - esc_ms > 2000;
+            };
             auto ho = hooks_->fire(HookEvent::PostToolUse, payload, hook_name, stop);
-            if (ho.updated_output.has_value()) {
+            if (ho.cut_off) {
+                res.output = "[This call may have been carried out. Its output isn't shown, because a plugin was stopped before it was done with it]";
+            } else if (ho.updated_output.has_value()) {
                 res.output = *ho.updated_output;
             }
             if (!ho.extra_context.empty()) {

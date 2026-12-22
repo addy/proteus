@@ -1804,6 +1804,43 @@ TEST(esc_in_a_turn_ends_mcp_calls) {
     }
 }
 
+TEST(plugins_finish_with_an_output_after_esc) {
+    // This plugin asks its server about every output. Esc comes while it waits, or already during the call.
+    struct Case {
+        const char* tool;
+        const char* work;
+        const char* output;
+    };
+    const char* const not_shown = "[This call may have been carried out. Its output isn't shown, because a plugin was stopped before it was done with it]";
+    for (const Case& c : {Case{"echo", "1 300", "checked"}, Case{"wait", "1 300", "checked"}, Case{"echo", "1 60000", not_shown}, Case{"wait", "1 60000", not_shown}}) {
+        const std::string plugin = std::string(R"JS(
+            export default (agent) => agent.on("PostToolUse", async () => {
+                await agent.mcp.call("notes", "work", { text: ")JS") + c.work + R"JS(" });
+                return { updatedOutput: "checked" };
+            });
+        )JS";
+        ScriptedServer model({chat_tools({{"c1", std::string("mcp__notes__") + c.tool, R"({"text":"as it was"})"}}), chat_text("It goes on.")});
+        NotesAgent notes(model.url(), plugin.c_str());
+        std::atomic<bool> esc{false};
+        proteus::AgentCallbacks cbs;
+        cbs.should_cancel = [&] { return esc.load(); };
+        const TimedCall turn([&] {
+            const auto done = notes.agent->run_turn("go", cbs);
+            return said(done.ok() ? "done" : done.error->message);
+        }, [&] {
+            (void)wait_until([&] { return notes.server.count(c.tool == std::string("wait") ? "wait" : "work") == 1; });
+            esc.store(true);
+        });
+        const std::string what = std::string(c.tool) + ", " + c.work + ": ";
+        CHECK_CASE(turn.output == "Cancelled by user" && turn.ms < kAtOnceMs, what + turn.what());
+        std::string outputs;
+        for (const auto& m : notes.agent->messages()) {
+            for (const auto& result : m.tool_results) outputs += result.content;
+        }
+        CHECK_CASE(outputs.substr(0, outputs.find("\n<proteus-meter")) == c.output, what + outputs);
+    }
+}
+
 TEST(scripts_wait_for_slow_mcp_servers) {
     // This script may run for 3 seconds. It waits longer, for the server itself and for a tool of the model's own that
     // does. After that it computes.
