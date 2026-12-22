@@ -36,6 +36,20 @@ public:
     size_t cursor() const { return cursor_; }
     bool empty() const { return shown_.empty(); }
 
+    // The text as rows of the screen. A long line goes on in the next row, between words where possible.
+    struct Row {
+        size_t start = 0;
+        size_t end = 0;        // without the line end
+        bool goes_on = false;  // the next row belongs to the same line
+    };
+    void set_columns(int columns) { columns_ = columns; }
+    const std::vector<Row>& rows() const;
+    struct Place {
+        size_t row = 0;
+        int column = 0;  // behind a full row it is the number of columns
+    };
+    Place cursor_place() const;
+
     // What a key has done. Recalled: another prompt is there now.
     enum class Did { Nothing, Moved, Changed, Recalled };
     Did key(const InputEvent& ev);
@@ -60,6 +74,7 @@ public:
 
 private:
     void insert(std::string_view text);
+    Did up_or_down(bool up);
     void show(size_t place);
     void start_over(Prompt newest);
     void remember(Prompt prompt);
@@ -70,6 +85,15 @@ private:
     std::vector<Prompt> history_;  // oldest first
     size_t place_ = 0;             // the one that is shown. history_.size() is the draft
     std::map<size_t, Prompt> changed_;  // the draft, and prompts of the history that the user has changed
+
+    // What Up and Down go on with, until something else is done.
+    bool browsing_ = false;  // the history, however many rows a prompt has
+    int goal_column_ = -1;   // the column they started from, or -1
+
+    int columns_ = 0;  // 0: unknown, so rows are as long as the lines
+    mutable std::vector<Row> rows_;  // of rows_text_ in rows_columns_
+    mutable std::string rows_text_;
+    mutable int rows_columns_ = 0;
 };
 
 }  // namespace proteus::tui

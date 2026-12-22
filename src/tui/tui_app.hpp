@@ -428,6 +428,7 @@ private:
     std::string kitty_logo_png_;
 
     Composer composer_;
+    size_t composer_top_ = 0;  // the first row of it that is shown
     size_t next_image_seq_ = 1;
     std::vector<std::string> workspace_files_;
     bool workspace_files_loaded_ = false;

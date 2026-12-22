@@ -220,6 +220,7 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 - **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work; collapses to a single line once all steps finish and auto-clears when the turn completes (while incomplete or failed plans stay pinned until resolved, cleared, or replaced by a new turn).
 - **Below-the-prompt background tray (`Ctrl+T`):** Surfaces active background shells, subagents, and reactive watchers; items that complete successfully auto-clear from the tray, status bar, and sidebar (remaining queryable via `bg_list` / `bg_inspect`), while failed, timed-out, or cancelled items stay visible until dismissed.
 - **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
+- **Long prompts:** Long lines wrap between words, and the composer grows to a third of the screen. After that it scrolls, and its borders say how many rows are above and below.
 - **Queue & steer while streaming:** Press `Enter` while a response streams to queue a follow-up, or `Ctrl+S` to interrupt and steer immediately.
 - **Image pasting & drag-and-drop:** Press `Ctrl+V` or `Alt+V` to paste a screenshot/image directly from the OS clipboard (Windows, macOS, Wayland/X11), drag-and-drop or paste a local image path, or use `/image <path>`. Attached images show as `[Image #1]` chips in the composer (`Backspace` at the start of the text removes the last one) and encode natively for Anthropic, OpenAI Chat/Responses, Gemini, Bedrock, and Copilot.
 
@@ -245,7 +246,10 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `Ctrl+J`, or `\` then `Enter` | New line, in every terminal |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` | New line, where the terminal tells them from `Enter` |
 | `Ctrl+V` / `Alt+V` | Paste image (or text) from OS clipboard (`Alt+V` recommended in Windows Terminal) |
-| `↑` / `↓` *(first / last line)* | Go through earlier prompts. What you were writing is kept, and `↓` brings it back |
+| `↑` / `↓` *(first / last row)* | Go through earlier prompts. What you were writing is kept, and `↓` brings it back |
+| `Ctrl+←` / `Ctrl+→` | Move by word. So do `Alt+←` / `Alt+→` and `Alt+B` / `Alt+F` |
+| `Home` / `End`, or `Ctrl+A` / `Ctrl+E` | Start / end of the line |
+| `Ctrl+W`, or `Alt+Backspace` | Delete the word before the cursor |
 | `Ctrl+U` | Clear the line, or remove it if it is empty. In an empty composer: remove all images |
 | `Backspace` *(start of the text)* | Remove the last attached image |
 | `Ctrl+S` *(while streaming)* | Interrupt current turn and steer with queued/typed prompt |

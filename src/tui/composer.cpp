@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <iterator>
 #include <unistd.h>
 #include <utility>
@@ -23,17 +24,67 @@ bool composer_same_prompt(const Prompt& a, const Prompt& b) {
                       [](const ImageAttachment& x, const ImageAttachment& y) { return x.label == y.label; });
 }
 
-// The byte offset in line of the character at column col, or the end of a shorter line.
-size_t composer_offset_at_column(std::string_view line, int col) {
-    size_t off = 0;
-    int width = 0;
-    while (off < line.size()) {
-        const size_t next = next_grapheme_offset(line, off);
-        width += display_width(line.substr(off, next - off));
-        if (width > col) break;
-        off = next;
+// A character: how many columns CellBuffer::put_text() gives it, and where the next one begins.
+struct ComposerCharacter {
+    int columns = 1;
+    size_t next = 0;
+};
+
+ComposerCharacter composer_character_at(std::string_view text, size_t pos) {
+    const auto byte = [&](size_t i) { return static_cast<unsigned char>(text[i]); };
+    if (text[pos] == '\t') return {2, pos + 1};
+    if (byte(pos) >= 0x20 && byte(pos) < 0x7f && (pos + 1 == text.size() || byte(pos + 1) < 0x80)) return {1, pos + 1};
+    const size_t next = next_grapheme_offset(text, pos);
+    return {display_width(text.substr(pos, next - pos)), next};
+}
+
+// Adds the rows of the line that begins at start and ends with the text.
+void composer_wrap_line(std::string_view text, size_t start, int columns, std::vector<Composer::Row>& rows) {
+    size_t gap = start;  // the last place between two words, or the start of the row
+    int used = 0;
+    int used_before_gap = 0;
+    for (size_t pos = start; pos < text.size();) {
+        const ComposerCharacter c = composer_character_at(text, pos);
+        const bool blank = text[pos] == ' ' || text[pos] == '\t';
+        const bool wide = c.columns > 1 && !blank;  // Chinese, Japanese or an emoji: both sides are a gap
+        if (wide) {
+            gap = pos;
+            used_before_gap = used;
+        }
+        if (!blank && used + c.columns > columns && pos > start) {  // blanks may stand over the edge
+            const size_t end = gap > start ? gap : pos;
+            used = gap > start ? used - used_before_gap : 0;
+            rows.push_back({start, end, true});
+            start = gap = end;
+            used_before_gap = 0;
+        }
+        used += c.columns;
+        pos = c.next;
+        if (blank || wide) {
+            gap = pos;
+            used_before_gap = used;
+        }
     }
-    return off;
+    rows.push_back({start, text.size(), false});
+}
+
+// The character of the row at that column, or the last place in a shorter row.
+size_t composer_offset_at_column(std::string_view text, const Composer::Row& row, int column) {
+    text = text.substr(0, row.end);
+    size_t pos = row.start;
+    size_t last = row.start;
+    for (int used = 0; pos < row.end;) {
+        const ComposerCharacter c = composer_character_at(text, pos);
+        used += c.columns;
+        if (used > column) return pos;
+        last = pos;
+        pos = c.next;
+    }
+    return row.goes_on ? last : pos;  // the end of a row that goes on is the start of the next one
+}
+
+bool composer_in_word(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80;
 }
 
 // How many letters to add, leave out, change, or swap with their neighbour to get from one word to the other.
@@ -96,10 +147,37 @@ SlashText read_slash_text(std::string_view text, const std::vector<std::string>&
     return out;
 }
 
-void Composer::insert(std::string_view text) {
-    shown_.text.insert(cursor_, text);
-    cursor_ += text.size();
+const std::vector<Composer::Row>& Composer::rows() const {
+    if (!rows_.empty() && rows_columns_ == columns_ && rows_text_ == shown_.text) return rows_;
+    rows_.clear();
+    rows_columns_ = columns_;
+    rows_text_ = shown_.text;
+    const std::string_view text = rows_text_;
+    size_t start = 0;
+    size_t end = 0;
+    do {
+        end = std::min(text.find('\n', start), text.size());
+        composer_wrap_line(text.substr(0, end), start, columns_ > 0 ? columns_ : INT_MAX, rows_);
+        start = end + 1;
+    } while (end < text.size());
+    return rows_;
 }
+
+Composer::Place Composer::cursor_place() const {
+    Place at;
+    at.row = rows().size() - 1;
+    while (rows_[at.row].start > cursor_) --at.row;
+    const std::string_view before = std::string_view(shown_.text).substr(0, cursor_);
+    for (size_t pos = rows_[at.row].start; pos < cursor_;) {
+        const ComposerCharacter c = composer_character_at(before, pos);
+        at.column += c.columns;
+        pos = c.next;
+    }
+    if (columns_ > 0) at.column = std::min(at.column, columns_);
+    return at;
+}
+
+void Composer::insert(std::string_view text) { replace(cursor_, text); }
 
 void Composer::paste(std::string_view text) {
     std::string clean;
@@ -119,6 +197,8 @@ void Composer::replace(size_t start, std::string_view text) {
     start = std::min(start, cursor_);
     shown_.text.replace(start, cursor_ - start, text);
     cursor_ = start + text.size();
+    browsing_ = false;
+    goal_column_ = -1;
 }
 
 std::vector<ImageAttachment> Composer::take_images() { return std::exchange(shown_.images, {}); }
@@ -133,8 +213,25 @@ bool Composer::is_new_line(const InputEvent& ev) const {
     return backslashes % 2 == 1;
 }
 
+Composer::Did Composer::up_or_down(bool up) {
+    const std::vector<Row>& all = rows();
+    const Place at = cursor_place();
+    if (browsing_ || (up ? at.row == 0 : at.row + 1 == all.size())) {
+        if (up ? place_ == 0 : place_ == history_.size()) return Did::Nothing;
+        show(up ? place_ - 1 : place_ + 1);
+        browsing_ = place_ < history_.size();
+        return Did::Recalled;
+    }
+    if (goal_column_ < 0) goal_column_ = at.column;
+    cursor_ = composer_offset_at_column(shown_.text, all[up ? at.row - 1 : at.row + 1], goal_column_);
+    return Did::Moved;
+}
+
 Composer::Did Composer::key(const InputEvent& ev) {
     if (ev.kind != InputEvent::Kind::Key) return Did::Nothing;
+    if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) return up_or_down(ev.key == KeyCode::Up);
+    browsing_ = false;
+    goal_column_ = -1;
     std::string& text = shown_.text;
     const auto ctrl = [&](char c) {
         return ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text.size() == 1 && ev.text[0] == c;
@@ -147,6 +244,17 @@ Composer::Did Composer::key(const InputEvent& ev) {
     if (is_new_line(ev)) {
         const bool replaces_backslash = ev.key == KeyCode::Enter && !(ev.mods & kComposerModifiers);
         replace(cursor_ - (replaces_backslash ? 1 : 0), "\n");
+        return Did::Changed;
+    }
+    const bool by_word = ev.mods & (kModCtrl | kModAlt);
+    if (ctrl('w') || (ev.key == KeyCode::Backspace && by_word)) {
+        if (cursor_ == 0) return Did::Nothing;
+        size_t to = cursor_;
+        while (to > start && text[to - 1] == ' ') --to;
+        while (to > start && text[to - 1] != ' ') --to;
+        if (to == cursor_) --to;  // the end of the line before
+        text.erase(to, cursor_ - to);
+        cursor_ = to;
         return Did::Changed;
     }
     if (ev.key == KeyCode::Backspace) {
@@ -179,15 +287,18 @@ Composer::Did Composer::key(const InputEvent& ev) {
         }
         return Did::Changed;
     }
-    if (ctrl('w')) {
-        if (cursor_ == 0) return Did::Nothing;
-        size_t to = cursor_;
-        while (to > start && text[to - 1] == ' ') --to;
-        while (to > start && text[to - 1] != ' ') --to;
-        if (to == cursor_) --to;  // the end of the line before
-        text.erase(to, cursor_ - to);
-        cursor_ = to;
-        return Did::Changed;
+    const auto alt = [&](char c) {
+        return ev.key == KeyCode::Char && ev.mods == kModAlt && ev.text.size() == 1 && ev.text[0] == c;
+    };
+    if ((ev.key == KeyCode::Left && by_word) || alt('b')) {
+        while (cursor_ > 0 && !composer_in_word(text[cursor_ - 1])) --cursor_;
+        while (cursor_ > 0 && composer_in_word(text[cursor_ - 1])) --cursor_;
+        return Did::Moved;
+    }
+    if ((ev.key == KeyCode::Right && by_word) || alt('f')) {
+        while (cursor_ < text.size() && !composer_in_word(text[cursor_])) ++cursor_;
+        while (cursor_ < text.size() && composer_in_word(text[cursor_])) ++cursor_;
+        return Did::Moved;
     }
     if (ev.key == KeyCode::Left) {
         if (cursor_ > 0) cursor_ = cursor_ == start ? start - 1 : start + prev_grapheme_offset(line, cursor_ - start);
@@ -203,19 +314,6 @@ Composer::Did Composer::key(const InputEvent& ev) {
     }
     if (ev.key == KeyCode::End || ctrl('e')) {
         cursor_ = end;
-        return Did::Moved;
-    }
-    if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) {
-        const bool up = ev.key == KeyCode::Up;
-        if (up ? start == 0 : end == text.size()) {
-            if (up ? place_ == 0 : place_ == history_.size()) return Did::Nothing;
-            show(up ? place_ - 1 : place_ + 1);
-            return Did::Recalled;
-        }
-        const int col = display_width(line.substr(0, cursor_ - start));
-        const size_t to = !up ? end + 1 : start == 1 ? 0 : text.rfind('\n', start - 2) + 1;
-        const size_t to_end = std::min(text.find('\n', to), text.size());
-        cursor_ = to + composer_offset_at_column(std::string_view(text).substr(to, to_end - to), col);
         return Did::Moved;
     }
     if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
@@ -236,6 +334,7 @@ void Composer::show(size_t place) {
     const auto changed = changed_.find(place);
     shown_ = changed != changed_.end() ? changed->second : place < history_.size() ? history_[place] : Prompt{};
     cursor_ = shown_.text.size();
+    goal_column_ = -1;
 }
 
 Prompt Composer::take() {
@@ -268,6 +367,8 @@ void Composer::start_over(Prompt newest) {
     place_ = history_.size();
     shown_ = {};
     cursor_ = 0;
+    browsing_ = false;
+    goal_column_ = -1;
 }
 
 void Composer::remember(Prompt prompt) {
@@ -284,6 +385,8 @@ void Composer::remember(Prompt prompt) {
 
 void Composer::put_back(Prompt prompt) {
     if (place_ != history_.size()) show(history_.size());
+    browsing_ = false;
+    goal_column_ = -1;
     if (!prompt.text.empty() && !shown_.text.empty()) prompt.text += "\n\n";
     shown_.text.insert(0, prompt.text);
     cursor_ += prompt.text.size();

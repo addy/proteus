@@ -974,6 +974,17 @@ void InputParser::feed(std::string_view bytes, std::vector<InputEvent>& out) {
                 continue;
             }
 
+            // ESC + Backspace (Alt+Backspace)
+            if (b1 == 0x7F || b1 == 0x08) {
+                buf_.erase(0, 2);
+                InputEvent ev;
+                ev.kind = InputEvent::Kind::Key;
+                ev.key = KeyCode::Backspace;
+                ev.mods = kModAlt;
+                out.push_back(std::move(ev));
+                continue;
+            }
+
             // Alt + printable ASCII
             if (static_cast<unsigned char>(b1) >= 0x20 && static_cast<unsigned char>(b1) < 0x7F) {
                 buf_.erase(0, 2);
