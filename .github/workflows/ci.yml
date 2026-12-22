@@ -113,7 +113,7 @@ jobs:
       - run: |
           "TEMP=$env:RUNNER_TEMP", "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - run: python tests/smoke.py build/proteus.com
-      - run: ./build/proteus-tests.com
+      - run: python tests/run_tests.py build/proteus-tests.com
         if: ${{ !cancelled() }}
       - run: python tests/test_tooling.py
         if: ${{ !cancelled() }}
