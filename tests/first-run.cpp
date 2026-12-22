@@ -398,7 +398,7 @@ TEST(steps_to_a_key_fit_the_system_and_shell) {
 
 TEST(without_a_key_every_way_to_one_is_named) {
     const NoKeys none;
-    const std::string pages[] = {"https://platform.claude.com/keys/api-keys", "https://aistudio.google.com/apikey", "https://platform.openai.com/api-keys"};
+    const std::string pages[] = {"https://platform.claude.com/keys/api-keys", "https://aistudio.google.com/api-keys", "https://platform.openai.com/api-keys"};
     const KeyPlace tui{"linux", "bash", true};
     const std::string proxied = R"({"providers":{"work":{"base_url":"https://api.openai.com/v1","api_key_env":"WORK_KEY"},)"
                                 R"("bare":{"base_url":"https://api.openai.com/v1"},"mine":{"base_url":"http://127.0.0.1:1"},)"
@@ -619,7 +619,7 @@ TEST(errors_say_what_is_wrong_and_what_to_do) {
         {"Google says it with another status", gemini, 400,
          R"({"error":{"code":400,"message":"Please pass another one.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}})",
          "The provider \"gemini\" doesn't accept the key from GEMINI_API_KEY; check it, or create a new one at "
-         "https://aistudio.google.com/apikey, and start Proteus again."},
+         "https://aistudio.google.com/api-keys, and start Proteus again."},
         {"others do that only in words", far, 400, R"({"code":"invalid argument","error":"Incorrect API key provided."})",
          "The provider \"far\" doesn't accept the key from FAR_KEY; check it, and start Proteus again."},
         {"a key from nowhere", unnamed, 401, "{}",
