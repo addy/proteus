@@ -1038,6 +1038,7 @@ TEST(windows_folders_are_listed_completely) {
                std::to_string(size) + " bytes, " + std::to_string(mtime_ns));
     CHECK_CASE(!proteus::windows_file_state(ws.dir, size, mtime_ns), "a folder isn't a file");
     CHECK_CASE(!proteus::windows_file_state(ws.path("missing"), size, mtime_ns), "a file that doesn't exist");
+    EXPECT_TRUE(!proteus::process_is_windows_host() || ws.run_in_cmd("attrib -s .hidden"));  // so that it can be deleted
 }
 
 }  // namespace
