@@ -173,8 +173,8 @@ TEST(model_facts_are_found_by_every_name) {
                        a.efforts == b.efforts && a.room == b.room,
                    std::string("the same model: ") + other);
     }
-    for (const char* other : {"claude-opus-5", "claude-opus-5-60", "gpt-5.4-mega", "gpt-6.2", "claude", "mock", ""}) {
-        CHECK_CASE(!model_facts("x", other).known || std::string(other) == "claude-opus-5", std::string("not in the table: ") + other);
+    for (const char* other : {"claude-opus-5-60", "gpt-5.4-mega", "gpt-6.2", "claude", "mock", ""}) {
+        CHECK_CASE(!model_facts("x", other).known, std::string("not in the table: ") + other);
     }
     CHECK_CASE(model_facts("x", "claude-opus-5").prices.input == 5 && model_facts("x", "claude-opus-5-6").prices.input == 4,
                "similar names stay apart");
@@ -205,6 +205,19 @@ TEST(model_facts_are_found_by_every_name) {
                    std::string("limits of ") + c.model + ": " + std::to_string(f.max_prompt) + ", " +
                        std::to_string(f.room) + ", " + std::to_string(f.max_output));
     }
+
+    // Copilot's list can leave a limit out. Then the cautious one stays.
+    proteus::ReportedModel report;
+    for (const int64_t prompt : {int64_t{0}, int64_t{264000}}) {
+        report.max_prompt = prompt;
+        proteus::remember_reported_model("copilot", "claude-opus-5-6", report);
+        const auto f = model_facts("copilot", "claude-opus-5-6");
+        CHECK_CASE(f.max_prompt == (prompt > 0 ? prompt : 128000) && f.default_output == 32768 && f.max_output == 0 &&
+                       !f.accepts(proteus::Effort::Max),
+                   "Copilot's list with a prompt limit of " + std::to_string(prompt) + ": " + std::to_string(f.max_prompt) + ", " +
+                       std::to_string(f.default_output));
+    }
+    proteus::forget_reported_models();
 
     // Prices: long prompts cost more, for the whole request, and so does OpenAI on Bedrock.
     const auto near = [](double a, double b) { return a - b < 1e-9 && b - a < 1e-9; };

@@ -340,10 +340,9 @@ ModelFacts model_facts(std::string_view provider, std::string_view model) {
         }
     }
 
-    const bool copilot = provider == "copilot";
     const auto report = reported_model(provider, model);
-    if (copilot && !report) {
-        // Copilot's limits are lower than the model's own.
+    if (provider == "copilot") {
+        // Copilot's limits are lower than the model's own. These hold unless its model list gives others.
         f.context_window = f.max_prompt = std::min<int64_t>(f.max_prompt, 128000);
         f.default_output = f.known && f.efforts != 0 ? 32768 : 16384;
         f.max_output = 0;
