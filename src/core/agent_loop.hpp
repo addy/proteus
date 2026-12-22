@@ -302,6 +302,8 @@ public:
                                           const std::function<void(const std::string&)>& on_output = {});
     // Why no such command runs at all, or "".
     std::string why_no_commands() const;
+    // The names of all tools but those of MCP servers, whether or not this session offers them.
+    std::set<std::string> tool_names() const;
     // What the user has to know if the last command couldn't be saved, or "". A turn tells it through its callbacks.
     std::string take_unsaved_notice();
 

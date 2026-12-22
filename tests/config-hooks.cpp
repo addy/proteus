@@ -587,10 +587,14 @@ TEST(pack_says_what_the_program_wont_use) {
     options.add_hooks = {dir + "/hooks.json"};
     write_file_str(options.set_config_json, R"({"max_turn": 5})");
     write_file_str(options.add_hooks[0], R"({"hooks": {"PreToolUsse": []}})");
+    options.disable_tools = {"shel", "edit", "mcp__github__delete_repo"};
     const auto packed = proteus::pack_ape_binary(options);
-    CHECK_CASE(packed.ok() && packed.value->warnings.size() == 2, packed.ok() ? "" : packed.error->message);
-    CHECK_CASE(has(packed.value->warnings[0] + packed.value->warnings[1], "\"max_turns\"") &&
-                   has(packed.value->warnings[0] + packed.value->warnings[1], "\"PreToolUse\""), packed.value->warnings[0]);
+    CHECK_CASE(packed.ok() && packed.value->warnings.size() == 3, packed.ok() ? "" : packed.error->message);
+    std::string warnings;
+    for (const auto& warning : packed.value->warnings) warnings += warning + "\n";
+    for (const char* meant : {"\"max_turns\"", "\"PreToolUse\"", "no tool \"shel\". Did you mean \"shell\"?"}) {
+        CHECK_CASE(has(warnings, meant), warnings);
+    }
     write_file_str(options.add_hooks[0], R"({"hooks": {"PreToolUse": [{"matcher": "shell"}]}})");
     const auto lacks_hook = proteus::pack_ape_binary(options);
     CHECK_CASE(!lacks_hook.ok() && has(lacks_hook.error->message, "\"command\""), lacks_hook.ok() ? "packed" : lacks_hook.error->message);
@@ -613,6 +617,91 @@ TEST(misspelled_names_dont_stop_proteus) {
     }
     const Ran served = home.start({"serve-mcp"});
     CHECK_CASE(served.code == 0 && has(served.err, "\"max_turns\"") && has(served.err, "\"PreToolUse\""), "serve-mcp: " + served.err);
+}
+
+// --- Options ---
+
+TEST(options_name_the_values_that_work) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    struct Case {
+        Args args;
+        std::string says;
+    };
+    const std::vector<Case> cases = {
+        {{"--output-format", "jsnol"}, "--output-format can be text or jsonl, not \"jsnol\". Did you mean \"jsonl\"?"},
+        {{"--output-format", "json"}, "--output-format can be text or jsonl"},
+        {{"--max-turns", "abc"}, "--max-turns has to be a whole number, at least 0, not \"abc\"."},
+        {{"--max-turns", "5x"}, "--max-turns"},
+        {{"--max-turns", ""}, "--max-turns has to be a whole number, at least 0."},
+        {{"--max-turns", "-1"}, "--max-turns"},
+        {{"--max-tokens", "0"}, "--max-tokens has to be a whole number, at least 1, not \"0\"."},
+        {{"--max-tokens", "99999999999"}, "--max-tokens has to be a whole number from 1 to 2147483647"},
+        {{"--context-window", "200k"}, "--context-window has to be a whole number, at least 1, not \"200k\"."},
+        {{"--context-window", "99999999999999999999"}, "--context-window"},
+        {{"--auto-compact-percent", "101"}, "--auto-compact-percent has to be a whole number from 0 to 100, not \"101\"."},
+        {{"--verify-retries", "6"}, "--verify-retries has to be a whole number from 0 to 5"},
+        {{"--effort", "hihg"}, "--effort can be off, minimal, low, medium, high, xhigh, max, default or none, not \"hihg\". Did you mean \"high\"?"},
+        {{"--api-mode", "response"}, "--api-mode can be auto, chat, responses or anthropic, not \"response\". Did you mean \"responses\"?"},
+        {{"--mode", "yol"}, "--mode can be ask, auto or yolo, not \"yol\". Did you mean \"yolo\"?"},
+        {{"--shell", "nosuchshell"}, "--shell can be auto, gash, bash, sh, powershell, pwsh, nu, cmd or the path of a shell. There is no \"nosuchshell\"."},
+        {{"--disable-tool", "shel"}, "--disable-tool: There is no tool \"shel\". Did you mean \"shell\"?"},
+    };
+    for (const Case& c : cases) {
+        Args args = {"--print", "hi"};
+        args.insert(args.end(), c.args.begin(), c.args.end());
+        const Ran ran = home.run(args);
+        CHECK_CASE(ran.code == 2 && has(ran.err, c.says), c.args[0] + " " + c.args[1] + ": " + std::to_string(ran.code) + " " + ran.err);
+    }
+    const std::vector<Case> other_commands = {
+        {{"watch", "--every", "1m", "--prompt", "hi", "--max-turns-auto", "0"}, "--max-turns-auto has to be a whole number, at least 1, not \"0\"."},
+        {{"watch", "--every", "1m", "--prompt", "hi", "--max-triggers", "x"}, "--max-triggers has to be a whole number, at least 1, not \"x\"."},
+        {{"watch", "--pid", "x", "--prompt", "hi"}, "--pid has to be a whole number, at least 1"},
+        {{"watch", "--every", "soon", "--prompt", "hi"}, "--every"},
+        {{"serve-mcp", "--mode", "yol"}, "--mode can be ask, auto or yolo"},
+        {{"serve-mcp", "--shell", "nosuchshell"}, "--shell can be auto"},
+        {{"serve-mcp", "--disable-tool", "shel"}, "Did you mean \"shell\"?"},
+        {{"serve-mcp", "--tools", "read,gerp"}, "Did you mean \"grep\"?"},
+        {{"pack", "--lock-overlay", "projcet", "-o", "x.com"}, "--lock-overlay can be none, project or all, not \"projcet\". Did you mean \"project\"?"},
+        {{"pack", "--default-mode", "yol", "-o", "x.com"}, "--default-mode can be ask, auto or yolo"},
+        {{"sessions", "prune", "--older-than", "x"}, "--older-than"},
+    };
+    for (const Case& c : other_commands) {
+        const Ran ran = home.start(c.args);
+        CHECK_CASE(ran.code == 2 && has(ran.err, c.says), c.args[0] + " " + c.args[1] + ": " + std::to_string(ran.code) + " " + ran.err);
+    }
+    EXPECT_EQ(server.count(), size_t{0});
+
+    // The same with what works, in upper case, too.
+    const Ran ran = home.run({"--print", "hi", "--output-format", "JSONL", "--max-turns", "5", "--max-tokens", "100", "--context-window", "200000",
+                              "--auto-compact-percent", "0", "--verify-retries", "5", "--effort", "High", "--api-mode", "Chat", "--mode", "Auto",
+                              "--shell", "auto", "--disable-tool", "subagent", "--disable-tool", "watch:auto_turn", "--disable-tool", "mcp__files__write"});
+    CHECK_CASE(ran.code == 0 && has(ran.out, "Fine.") && has(ran.out, "\"type\":\"") && server.count() == 1, std::to_string(ran.code) + " " + ran.err + ran.out);
+}
+
+TEST(tools_of_plugins_can_be_disabled) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    (void)proteus::ensure_dir_recursive(home.user + "/hooks");
+    write_file_str(home.user + "/hooks/greet.js",
+                   "export default (agent) => agent.registerTool({name: 'shelf', description: 'x', parameters: {type: 'object'}, execute: () => 'x'});");
+    const Ran ran = home.run({"--print", "hi", "--disable-tool", "shelf"});
+    CHECK_CASE(ran.code == 0, std::to_string(ran.code) + " " + ran.err);
+}
+
+TEST(variables_name_the_values_that_work) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const Args hi = {"--print", "hi"};
+    Ran ran = home.run(hi, {"PROTEUS_SHELL_TIMEOUT_MS=5s"});
+    CHECK_CASE(ran.code == 0 && has(ran.err, "PROTEUS_SHELL_TIMEOUT_MS has to be a whole number, at least 1, not \"5s\"."), ran.err);
+    ran = home.run(hi, {"PROTEUS_SHELL=nosuchshell"});
+    CHECK_CASE(ran.code == 0 && has(ran.err, "PROTEUS_SHELL can be auto, gash") && has(ran.err, "There is no \"nosuchshell\"."), ran.err);
+    write_file_str(home.user + "/config.json", R"({"shell": "nosuchshell"})");
+    ran = home.run(hi);
+    CHECK_CASE(ran.code == 0 && has(ran.err, "\"shell\" in config.json can be auto, gash"), ran.err);
+    ran = home.run(hi, {"PROTEUS_SHELL_TIMEOUT_MS=5000", "PROTEUS_SHELL=auto"});
+    CHECK_CASE(ran.code == 0 && !has(ran.err, "has to be") && !has(ran.err, "can be"), ran.err);
 }
 
 }  // namespace

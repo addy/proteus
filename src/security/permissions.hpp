@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "core/typos.hpp"
 #include "security/approval_rules.hpp"
 #include "security/shell_command.hpp"
 #include "store/store.hpp"
@@ -30,6 +31,7 @@ const char* permission_effect_name(PermissionEffect effect);
 Result<PermissionEffect> parse_permission_effect(std::string_view sv);
 const char* approval_mode_name(ApprovalMode mode);
 Result<ApprovalMode> parse_approval_mode(std::string_view sv);
+const Choices& approval_mode_choices();
 
 struct PermissionRule {
     PermissionEffect effect = PermissionEffect::Ask;

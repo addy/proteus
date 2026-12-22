@@ -44,6 +44,8 @@ To send a single word that isn't taken as a prompt, write `proteus -i sessions`.
 
 ## CLI Flags
 
+If the value of an option can't be right, such as `--max-turns abc` or `--output-format jsnol`, Proteus says what is valid and exits with `2`. The same goes for a shell that isn't on this computer, and for a tool that doesn't exist: a misspelled `--disable-tool` would leave the tool on. Tools of MCP servers aren't checked, because Proteus knows them only once their server runs.
+
 ### Provider, Model & Reasoning
 
 | Flag | Description |
@@ -99,7 +101,7 @@ To send a single word that isn't taken as a prompt, write `proteus -i sessions`.
 | `--strict-mcp-config` | Load only `--mcp-config` (ignore `/zip/`, user, and project `mcp.json`) |
 | `--hooks-config <path>` | Load an explicit `hooks.json` file (repeatable) |
 | `--trust-project` | Use the project's `.proteus/` folder for this run, whatever you answered before. Saves nothing |
-| `--disable-tool <name>` | Disable a built-in tool such as `subagent` (repeatable) |
+| `--disable-tool <name>` | Disable a tool: a built-in one such as `subagent`, one of a plugin or an MCP server, or a saved one (repeatable) |
 | `--no-tools` / `--no-mcp` | Disable all tools or skip MCP connections. A resumed session keeps its list of tools, but none of them runs. With `--no-tools`, neither do [your own commands](#interactive-tui) |
 | `--no-feedback` | Disable post-edit syntax checks, read ledger & folding (overwrite guard stays on) |
 | `--no-instructions` | Disable `AGENTS.md` / `CLAUDE.md` discovery |
@@ -307,7 +309,7 @@ With `--chat` and `proteus watch`, each turn has a `result` without an `exit_cod
 |---|---|
 | `0` | Success |
 | `1` | The command or turn failed, the answer is incomplete, or not all of it could be written, for example because the disk is full; the reason is on stderr |
-| `2` | Wrong usage, such as an unknown option, a missing value, an empty prompt, or a mistyped subcommand |
+| `2` | Wrong usage, such as an unknown option, a missing or invalid value, an empty prompt, or a mistyped subcommand |
 | `128 + N` | Ended by signal `N`, for example `130` after `Ctrl+C` |
 
 The codes are the same on every platform. On Windows, version 0.7.1 and earlier returned them times 256 (`1` arrived as `256`), and Git Bash read that as success.

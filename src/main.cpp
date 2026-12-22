@@ -211,6 +211,16 @@ void print_usage() {
         kVersion, proteus::common_uses().c_str());
 }
 
+// For the commands without PrintOutput: the value of an option, or the end of the program if it isn't valid.
+template <typename T>
+T valid_or_exit(const proteus::Result<T>& value) {
+    if (!value.ok()) {
+        std::fprintf(stderr, "Error: %s\n", value.error->message.c_str());
+        std::exit(2);
+    }
+    return *value.value;
+}
+
 int cmd_pack(int argc, char** argv) {
     proteus::PackOptions cli_opts;
     std::string manifest_path;
@@ -239,8 +249,11 @@ int cmd_pack(int argc, char** argv) {
         else if (a == "--apparatus-banner") cli_opts.apparatus_banner = need(i, "--apparatus-banner");
         else if (a == "--lock-policy") cli_opts.lock_policy_json = need(i, "--lock-policy");
         else if (a == "--embed-mcp-cache") cli_opts.embed_mcp_cache_json = need(i, "--embed-mcp-cache");
-        else if (a == "--lock-overlay") cli_opts.lock_overlay = need(i, "--lock-overlay");
-        else if (a == "--default-mode") cli_opts.default_mode = need(i, "--default-mode");
+        else if (a == "--lock-overlay") {
+            cli_opts.lock_overlay = valid_or_exit(proteus::read_choice(a, need(i, "--lock-overlay"), proteus::Choices{{"none", "project", "all"}}));
+        } else if (a == "--default-mode") {
+            cli_opts.default_mode = valid_or_exit(proteus::read_choice(a, need(i, "--default-mode"), proteus::approval_mode_choices()));
+        }
         else if (a == "--default-print") cli_opts.default_print = true;
         else if (a == "--disable-tool") cli_opts.disable_tools.push_back(need(i, "--disable-tool"));
         else if (a == "--read-only") cli_opts.read_only = true;
@@ -402,6 +415,12 @@ ShellSetting shell_setting(const std::string& arg, const proteus::Result<proteus
     return {cfg.ok() ? cfg.value->shell : std::string(), "config.json"};
 }
 
+// An error if there is no such shell on this computer.
+proteus::Status check_shell(const ShellSetting& setting) {
+    const std::string from = setting.from;
+    return proteus::check_shell(from == "config.json" ? "\"shell\" in config.json" : from, setting.spec);
+}
+
 int cmd_info(const proteus::OverlayFS& overlay,
              const proteus::HookEngine& hooks,
              proteus::Store* store,
@@ -518,12 +537,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      s.description.c_str());
     }
 
-    std::set<std::string> reserved_ptools;
-    for (const auto& bs : proteus::builtin_tool_specs("")) reserved_ptools.insert(bs.name);
-    for (const auto& cs : proteus::code_mode_tool_specs()) reserved_ptools.insert(cs.name);
-    reserved_ptools.insert("update_steps");
-    reserved_ptools.insert("subagent");
-    reserved_ptools.insert("mcp_read_resource");
+    std::set<std::string> reserved_ptools = proteus::own_tool_names();
     for (const auto& ps : hooks.plugin_tool_specs()) reserved_ptools.insert(ps.name);
     proteus::PromotedToolRegistry ptools;
     (void)ptools.reload(overlay, store, "", reserved_ptools, get_cwd_str());
@@ -1094,7 +1108,7 @@ int cmd_serve_mcp(int argc, char** argv) {
         } else if (a == "--no-feedback") {
             opts.enable_feedback = false;
         } else if (a == "--mode") {
-            mode_arg = need(i, "--mode");
+            mode_arg = valid_or_exit(proteus::read_choice(a, need(i, "--mode"), proteus::approval_mode_choices()));
         } else if (a == "--yolo") {
             yolo = true;
         } else if (a == "--sandbox") {
@@ -1139,7 +1153,13 @@ int cmd_serve_mcp(int argc, char** argv) {
     if (cfg.ok()) {
         for (const auto& line : cfg.value->mistakes) std::fprintf(stderr, "proteus: %s\n", line.c_str());
     }
-    const std::string shell = shell_setting(opts.shell, cfg).spec;
+    const ShellSetting shell_from = shell_setting(opts.shell, cfg);
+    const std::string shell = shell_from.spec;
+    if (const auto found = check_shell(shell_from); !found.ok()) {
+        std::fprintf(stderr, opts.shell.empty() ? "proteus: %s\n" : "Error: %s\n", found.error->message.c_str());
+        if (!opts.shell.empty()) return 2;
+    }
+    const std::vector<std::string> named_tools = opts.expose_tools, named_to_disable = opts.disable_tools;
     opts.shell = proteus::pick_tool_shell(shell).spec;
 
     proteus::HttpClient http;
@@ -1274,6 +1294,14 @@ int cmd_serve_mcp(int argc, char** argv) {
     if (!hooks_loaded.ok()) {
         std::fprintf(stderr, "Error: %s\n", hooks_loaded.error->message.c_str());
         return 1;
+    }
+    std::set<std::string> known_tools = proteus::own_tool_names();
+    for (const auto& tool : hooks.plugin_tool_specs()) known_tools.insert(tool.name);
+    for (const auto& known : {proteus::check_tool_names("--tools", named_tools, known_tools),
+                              proteus::check_tool_names("--disable-tool", named_to_disable, known_tools)}) {
+        if (known.ok()) continue;
+        std::fprintf(stderr, "Error: %s\n", known.error->message.c_str());
+        return 2;
     }
 
     proteus::McpServer server(std::move(opts), &overlay, &http, &perms,
@@ -1632,6 +1660,17 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         if (i + 1 >= argc) std::exit(output.end(output.fail(2, std::string(flag) + " requires a value")));
         return argv[++i];
     };
+    // For options that take a number or one of a few words. Anything else ends the program.
+    const auto need_valid = [&](const auto& value) {
+        if (!value.ok()) std::exit(output.end(output.fail(2, value.error->message)));
+        return *value.value;
+    };
+    const auto need_number = [&](int& i, const char* flag, int64_t least, int64_t most) {
+        return need_valid(proteus::read_number(flag, need_val(i, flag), least, most));
+    };
+    const auto need_choice = [&](int& i, const char* flag, const proteus::Choices& choices) {
+        return need_valid(proteus::read_choice(flag, need_val(i, flag), choices));
+    };
     // For an option whose value is a prompt. If another option follows, the prompt is somewhere else.
     const auto need_prompt = [&](int& i, const char* flag) {
         if (i + 1 < argc && proteus::is_own_option(argv[i + 1])) {
@@ -1666,28 +1705,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         else if (watch_mode && arg == "--literal") { watch_literal = true; }
         else if (watch_mode && arg == "--regex") { watch_literal = false; }
         else if (watch_mode && arg == "--ignore-case") { watch_ignore_case = true; }
-        else if (watch_mode && arg == "--pid") { watch_pid = need_val(i, "--pid"); }
+        else if (watch_mode && arg == "--pid") { watch_pid = std::to_string(need_number(i, "--pid", 1, INT32_MAX)); }
         else if (watch_mode && arg == "--every") { watch_every = need_val(i, "--every"); }
         else if (watch_mode && arg == "--prompt") { watch_prompt = need_prompt(i, "--prompt"); }
         else if (watch_mode && arg == "--only-on-failure") { watch_only_on_failure = true; }
         else if (watch_mode && arg == "--cooldown") { watch_cooldown = need_val(i, "--cooldown"); }
-        else if (watch_mode && arg == "--max-turns-auto") {
-            const char* raw = need_val(i, "--max-turns-auto");
-            char* end = nullptr;
-            long v = std::strtol(raw, &end, 10);
-            if (!end || end == raw || *end != '\0' || v <= 0 || v > 10000) {
-                return output.fail(2, std::string("invalid --max-turns-auto '") + raw + "' (expected positive integer)");
-            }
-            watch_max_turns_auto = static_cast<int>(v);
-        } else if (watch_mode && arg == "--max-triggers") {
-            const char* raw = need_val(i, "--max-triggers");
-            char* end = nullptr;
-            long v = std::strtol(raw, &end, 10);
-            if (!end || end == raw || *end != '\0' || v <= 0 || v > 10000) {
-                return output.fail(2, std::string("invalid --max-triggers '") + raw + "' (expected positive integer)");
-            }
-            watch_max_triggers = static_cast<int>(v);
-        }
+        else if (watch_mode && arg == "--max-turns-auto") { watch_max_turns_auto = static_cast<int>(need_number(i, "--max-turns-auto", 1, INT32_MAX)); }
+        else if (watch_mode && arg == "--max-triggers") { watch_max_triggers = static_cast<int>(need_number(i, "--max-triggers", 1, INT32_MAX)); }
         else if (arg == "-h" || arg == "--help") {
             print_usage();
             return 0;
@@ -1727,7 +1751,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         } else if (arg == "--api-key") {
             provider_flags.api_key = need_val(i, "--api-key");
         } else if (arg == "--api-mode") {
-            provider_flags.api_mode = need_val(i, "--api-mode");
+            provider_flags.api_mode = need_choice(i, "--api-mode", proteus::api_mode_choices());
         } else if (arg == "--aws-profile") {
             provider_flags.aws_profile = need_val(i, "--aws-profile");
         } else if (arg == "--aws-region") {
@@ -1747,31 +1771,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         } else if (arg == "--append-system-prompt-file") {
             append_system_files.emplace_back(need_val(i, "--append-system-prompt-file"));
         } else if (arg == "--max-tokens") {
-            const char* s = need_val(i, "--max-tokens");
-            char* end = nullptr;
-            long long v = std::strtoll(s, &end, 10);
-            if (!*s || !end || *end != '\0' || v <= 0 || v > INT32_MAX) {
-                return output.fail(2, "--max-tokens requires a positive integer");
-            }
-            provider_flags.max_tokens = static_cast<int>(v);
+            provider_flags.max_tokens = static_cast<int>(need_number(i, "--max-tokens", 1, INT32_MAX));
         } else if (arg == "--max-turns") {
-            max_turns = std::atoi(need_val(i, "--max-turns"));
+            max_turns = static_cast<int>(need_number(i, "--max-turns", 0, INT32_MAX));
         } else if (arg == "--context-window") {
-            const char* s = need_val(i, "--context-window");
-            char* end = nullptr;
-            long long v = std::strtoll(s, &end, 10);
-            if (!*s || !end || *end != '\0' || v <= 0) {
-                return output.fail(2, "--context-window requires a positive integer");
-            }
-            provider_flags.context_window = static_cast<int64_t>(v);
+            provider_flags.context_window = need_number(i, "--context-window", 1, INT64_MAX);
         } else if (arg == "--auto-compact-percent") {
-            const char* s = need_val(i, "--auto-compact-percent");
-            char* end = nullptr;
-            long long v = std::strtoll(s, &end, 10);
-            if (!*s || !end || *end != '\0' || v < 0 || v > 100) {
-                return output.fail(2, "--auto-compact-percent requires an integer between 0 and 100");
-            }
-            auto_compact_percent_cli = static_cast<int>(v);
+            auto_compact_percent_cli = static_cast<int>(need_number(i, "--auto-compact-percent", 0, 100));
         } else if (arg == "--no-meter") {
             no_meter = true;
         } else if (arg == "--verify" || arg == "--finish-gate") {
@@ -1780,13 +1786,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             verify_script_cli = need_val(i, "--verify-script");
             finish_gate_cli = true;
         } else if (arg == "--verify-retries") {
-            const char* s = need_val(i, "--verify-retries");
-            char* end = nullptr;
-            long long v = std::strtoll(s, &end, 10);
-            if (!*s || !end || *end != '\0' || v < 0 || v > 5) {
-                return output.fail(2, "--verify-retries requires an integer between 0 and 5");
-            }
-            verify_retries_cli = static_cast<int>(v);
+            verify_retries_cli = static_cast<int>(need_number(i, "--verify-retries", 0, 5));
         } else if (arg == "--verify-fail-closed") {
             verify_fail_closed_cli = true;
         } else if (arg == "--dry-run") {
@@ -1800,9 +1800,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         } else if (arg == "--export-cassette") {
             export_cassette_path = need_val(i, "--export-cassette");
         } else if (arg == "--effort") {
-            provider_flags.effort = need_val(i, "--effort");
+            provider_flags.effort = need_choice(i, "--effort", proteus::effort_choices());
         } else if (arg == "--mode") {
-            mode_arg = need_val(i, "--mode");
+            mode_arg = need_choice(i, "--mode", proteus::approval_mode_choices());
         } else if (arg == "--shell") {
             shell_arg = need_val(i, "--shell");
         } else if (arg == "--resume") {
@@ -1829,7 +1829,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         } else if (arg == "--ca-bundle") {
             ca_override = need_val(i, "--ca-bundle");
         } else if (arg == "--output-format") {
-            output_format = need_val(i, "--output-format");
+            output_format = need_choice(i, "--output-format", proteus::Choices{{"text", "jsonl"}});
         } else if (arg == "-o" || arg == "--output") {
             output_path_arg = need_val(i, "--output");
         } else if (arg == "--no-tools") {
@@ -1854,6 +1854,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             return unknown_option(argv[i]);
         }
     }
+    const std::vector<std::string> named_to_disable = disabled_tools;  // a policy may add more
     if (!positional.empty()) {
         if (has_print) return output.fail(2, proteus::word_beside_prompt("--print", prompt, positional[0]));
         if (!initial_prompt.empty()) return output.fail(2, proteus::word_beside_prompt("--initial-prompt", initial_prompt, positional[0]));
@@ -1920,10 +1921,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     if (trust.quit) return 0;
     const bool notice_in_tui = interactive && !chat_mode;
     if (!trust.notice.empty() && !show_info && !notice_in_tui) output.say("warning", "proteus: ", trust.notice);
-    std::vector<std::string> mistakes;
-    if (const auto cfg = overlay.load_config(); cfg.ok()) mistakes = cfg.value->mistakes;
-    if (!notice_in_tui) {
-        for (const auto& line : mistakes) output.say("warning", "proteus: ", line);
+    std::vector<std::string> mistakes;  // for the TUI, which can't show them yet
+    const auto report = [&](const std::string& mistake) {
+        if (notice_in_tui) mistakes.push_back(mistake);
+        else output.say("warning", "proteus: ", mistake);
+    };
+    if (const auto cfg = overlay.load_config(); cfg.ok()) {
+        for (const auto& mistake : cfg.value->mistakes) report(mistake);
     }
 
     // Proteus doesn't start if it can't read something that may be there to block something. What only shows something
@@ -2064,7 +2068,12 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
     perms.set_sandbox_enabled(sandbox);
     perms.set_non_interactive(watch_mode || !isatty(STDIN_FILENO));
-    const std::string shell = shell_setting(shell_arg, overlay.load_config()).spec;
+    const ShellSetting shell_from = shell_setting(shell_arg, overlay.load_config());
+    const std::string shell = shell_from.spec;
+    if (const auto found = check_shell(shell_from); !found.ok()) {
+        if (!shell_arg.empty()) return output.fail(2, found.error->message);
+        report(found.error->message);
+    }
     const proteus::ToolShell tool_shell = proteus::pick_tool_shell(shell);
     perms.set_default_shell(proteus::resolve_shell_spec(tool_shell.spec).kind);
 
@@ -2247,11 +2256,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
                                                                 : cfg.auto_compact_percent;
     int64_t eff_shell_timeout = (cfg.shell_timeout_ms > 0) ? cfg.shell_timeout_ms : 120000;
     if (const char* env_to = std::getenv("PROTEUS_SHELL_TIMEOUT_MS"); env_to && *env_to) {
-        char* end = nullptr;
-        long long v = std::strtoll(env_to, &end, 10);
-        if (end && end != env_to && *end == '\0' && v > 0) {
-            eff_shell_timeout = static_cast<int64_t>(v);
-        }
+        const auto given = proteus::read_number("PROTEUS_SHELL_TIMEOUT_MS", env_to, 1);
+        if (given.ok()) eff_shell_timeout = *given.value;
+        else report(given.error->message);
     }
     acfg.default_shell_timeout_ms = eff_shell_timeout;
     acfg.shell = tool_shell.spec;
@@ -2316,6 +2323,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     request.scripted = !tui_mode && !chat_mode;
     const auto opened = proteus::open_session(agent, store, cfg, request, model_flags);
     if (!opened.ok()) return output.fail(1, opened.error->message);
+    if (const auto known = proteus::check_tool_names("--disable-tool", named_to_disable, agent.tool_names()); !known.ok()) {
+        return output.fail(2, known.error->message);
+    }
     if (!tui_mode) output.session(agent);
     if (request.scripted && !opened.value->empty()) output.say("warning", "proteus: ", *opened.value);
     if (!agent.messages().empty()) choice = {};  // a saved session goes on with its own provider

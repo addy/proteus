@@ -98,6 +98,9 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
 // Returns ToolSpecs for `tool_search` and `code_exec`.
 std::vector<ToolSpec> code_mode_tool_specs();
 
+// The names of all tools that Proteus has itself, also of those that not every session has.
+std::set<std::string> own_tool_names();
+
 class CodeModeEngine {
 public:
     CodeModeEngine(Store* store,

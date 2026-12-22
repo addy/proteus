@@ -179,7 +179,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `max_tokens` | what suits the [model](#models) | Output limit per reply in tokens, including the model's thinking |
 | `auto_compact_percent` | `85` | Compact the conversation when this percentage of `context_window` is used (`0`: never by itself, not even if the provider says that the conversation is too long. Use `/compact` then) |
 | `shell` | `"auto"` | Shell for the model's commands and for shell hooks (`auto`, `gash`, `bash`, `sh`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path). On Windows, `auto` means [`gash`](#recommended-on-windows-gash) for the model if it's installed, but PowerShell for hooks |
-| `shell_timeout_ms` | `120000` | After how many milliseconds a `shell` command [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers) |
+| `shell_timeout_ms` | `120000` | After how many milliseconds a `shell` command [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers). `PROTEUS_SHELL_TIMEOUT_MS` in the environment wins over it |
 | `enable_meter` | `true` | Tell the model after each round of tools how full the conversation is. The number is what the provider counted, including tokens from the prompt cache, and an estimate for what came after that |
 | `finish_gate` | `false` | Require finish-gate verification (`verify.ts` pipeline or prose nudge) before completing a turn |
 | `verify_script` | `""` | Explicit `verify.ts`/`verify.js` path (empty = overlay discovery) |
@@ -229,7 +229,7 @@ Which shell runs the model's commands and your hooks is decided in this order:
 3. `"shell"` in `config.json` (Project → User → Zip)
 4. `"auto"` default: on Windows [`gash`](#recommended-on-windows-gash) if it's on `PATH`, otherwise `powershell.exe`; on POSIX `/bin/bash` with `/bin/sh` fallback
 
-With `auto` on Windows, only the model's commands run in `gash`. [Hooks](MCP_AND_HOOKS.md#2-external-json-hooks-hooksjson) and the command of `proteus watch --cmd` stay with PowerShell, because you wrote them for it. A shell that you name yourself is used for all of them.
+With `auto` on Windows, only the model's commands run in `gash`. [Hooks](MCP_AND_HOOKS.md#2-external-json-hooks-hooksjson) and the command of `proteus watch --cmd` stay with PowerShell, because you wrote them for it. A shell that you name yourself is used for all of them. If it isn't on this computer, Proteus says so when it starts, and with `--shell` it doesn't start.
 
 Proteus automatically tailors the `shell` tool description sent to the model so the LLM emits syntax matching the active shell. `proteus --info` shows which shell is used, and why.
 
@@ -372,7 +372,7 @@ Or check in a declarative `apparatus-spec.json` and run `proteus pack --manifest
 | `--lock-overlay <none\|project\|all>` | Ignore `./.proteus/` (`project`) or both `./.proteus/` and `~/.proteus/` (`all`) |
 | `--default-mode <ask\|auto\|yolo>` | Set default runtime approval mode |
 | `--default-print` | Default to headless `--print` mode. All words that belong to no option are the prompt, also without quotes, unless the first one is a subcommand such as `models`. If there are none, stdin is the prompt |
-| `--disable-tool <name>` | Disable a tool in locked Apparatus policy (repeatable) |
+| `--disable-tool <name>` | Disable a tool in locked Apparatus policy (repeatable). A name that Proteus doesn't know gets a warning, because it can be a tool of a plugin or an MCP server |
 | `--allow-secrets-unsafe` | Bypass the default literal-secret preflight check on packed JSON |
 | `--verify <file.com>` | Inspect Apparatus manifest, policy lock, CA bundle, and SHA-256 entry digests (alias: `--verify-pack`) |
 | `-o, --output <out.com>` | Output path for the new standalone APE binary |

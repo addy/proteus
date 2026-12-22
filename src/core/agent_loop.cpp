@@ -2465,15 +2465,16 @@ std::string AgentLoop::own_tool_name(const std::string& name) const {
 }
 
 std::set<std::string> AgentLoop::reserved_tool_names() const {
-    std::set<std::string> out;
-    for (const auto& s : builtin_tool_specs(cfg_.shell)) out.insert(s.name);
-    for (const auto& s : code_mode_tool_specs()) out.insert(s.name);
-    out.insert("update_steps");
-    out.insert("subagent");
-    out.insert("mcp_read_resource");
+    std::set<std::string> out = own_tool_names();
     if (hooks_) {
         for (const auto& s : hooks_->plugin_tool_specs()) out.insert(s.name);
     }
+    return out;
+}
+
+std::set<std::string> AgentLoop::tool_names() const {
+    std::set<std::string> out = reserved_tool_names();
+    for (const auto& s : promoted_tools_.tool_specs(/*include_codemode_only=*/true)) out.insert(s.name);
     return out;
 }
 

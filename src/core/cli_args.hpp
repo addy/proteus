@@ -1,7 +1,13 @@
 #pragma once
 
+#include "core/result.hpp"
+#include "core/typos.hpp"
+
+#include <cstdint>
+#include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace proteus {
 
@@ -17,5 +23,14 @@ std::string word_beside_prompt(std::string_view flag, std::string_view prompt, s
 
 // For an option that Proteus doesn't know. Its value isn't shown, because it can be a key.
 std::string unknown_argument(std::string_view word);
+
+// The value of an option or a variable that has to be a whole number, or one of a few words. The error says what is valid:
+// '--max-turns has to be a whole number, at least 0, not "abc".'
+Result<int64_t> read_number(std::string_view option, std::string_view value, int64_t least, int64_t most = INT64_MAX);
+Result<std::string> read_choice(std::string_view option, std::string_view value, const Choices& choices);
+
+// The names of tools that somebody wants to have or not to have. The error names the closest of `tools`. Tools of MCP
+// servers begin with "mcp" and are known only once their server runs, so they always pass.
+Status check_tool_names(std::string_view option, const std::vector<std::string>& names, const std::set<std::string>& tools);
 
 }  // namespace proteus
