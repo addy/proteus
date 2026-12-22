@@ -1103,7 +1103,7 @@ def typing_when_a_form_opens(box):
             time.sleep(0.05)
         terminal.press("yes\r")  # goes into the queue
         terminal.wait_until(lambda: "Which note?" in terminal.text() and hint not in terminal.text(), "the pause")
-        terminal.press("plum\r")
+        terminal.press("plum\r\r")
         terminal.wait_for('"title": "plum"')
         terminal.wait_for("x" * min(typed, 40) + "yes")
 
