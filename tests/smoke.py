@@ -509,7 +509,8 @@ def slow_command(box):
 
     code, output = box.run("--print", "Run slow.py.", "--yolo", "--disable-tool", "shell_kill", *start_mock_model(Told))
     assert code == 0 and "timed out after 1000 ms" in output and warning not in output, (code, output)
-    for tools, expected in (("shell", "timed out after 1000 ms"), ("shell,shell_output,shell_kill", "goes on in the background")):
+    for tools, expected in (("shell,shell_output,shell_kill", "timed out after 1000 ms"),
+                            ("shell,shell_status,shell_output,shell_kill", "goes on in the background")):
         with box.serve("--tools", tools) as mcp:
             answer = mcp.call("shell", command=run_python("slow.py"), timeout=1)
             assert expected in answer[0], (tools, answer)

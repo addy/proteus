@@ -685,14 +685,17 @@ TEST(output_that_gets_short_names_the_file_with_all_of_it) {
 }
 
 TEST(a_command_ends_at_its_limit_if_nobody_can_look_after_it) {
-    for (const std::string missing : {"", "shell_output", "shell_kill"}) {  // the first one is run by a script
+    struct Case { const char* missing; const char* refused; const char* caller; };
+    for (const Case& c : {Case{"", "", "tc_script"}, Case{"shell_output", "", ""}, Case{"shell_kill", "", ""},
+                          Case{"bg_wait shell_status", "", ""}, Case{"", "shell_kill", ""}, Case{"bg_wait", "shell_status", ""}}) {
+        const std::string what = std::string("without ") + c.missing + ", refused " + c.refused + ", called by " + c.caller + ": ";
         Workspace ws("proteus_hard_limit");
-        ws.rt.has_tool = [&](std::string_view tool) { return tool != missing; };
+        ws.rt.has_tool = [&](std::string_view tool) { return !has(c.missing, tool); };
+        if (*c.refused) ws.perms.add_rule({proteus::PermissionEffect::Deny, c.refused, "", "test"});
         const std::string then = ws.rt.shell == "cmd" ? " & " : "; ";
-        const auto res = ws.run_past_limit("echo line 1" + then + shell_command(ws.rt.shell, {"--beat", ws.path("beat")}),
-                                           missing.empty() ? "tc_script" : "");
-        CHECK_CASE(res.is_error && has(res.output, "timed out after ") && has(res.output, "line 1"), missing + ": " + res.output);
-        CHECK_CASE(ws.tasks.list_ids().empty() && !ws.beats("beat"), missing + ": nothing goes on");
+        const auto res = ws.run_past_limit("echo line 1" + then + shell_command(ws.rt.shell, {"--beat", ws.path("beat")}), c.caller);
+        CHECK_CASE(res.is_error && has(res.output, "timed out after ") && has(res.output, "line 1"), what + res.output);
+        CHECK_CASE(ws.tasks.list_ids().empty() && !ws.beats("beat"), what + "nothing goes on");
     }
 }
 
