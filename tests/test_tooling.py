@@ -497,6 +497,20 @@ class CheckDocs(ScratchTest):
         self.assertEqual([line for line in check_docs.problems(ROOT, 0, 0) if "check_docs.py" in line], [])
 
 
+class Headers(unittest.TestCase):
+    """Some headers of C++ bring its streams and their languages into the program, about 300 KB."""
+
+    HEAVY = re.compile(r"^\s*#\s*include\s*<(sstream|iostream|fstream|iomanip|regex|locale|format)>", re.MULTILINE)
+
+    def test_the_program_uses_no_streams(self):
+        found = []
+        for folder, _, names in os.walk(os.path.join(ROOT, "src")):
+            for name in names:
+                if name.endswith((".cpp", ".hpp")) and self.HEAVY.search(read(os.path.join(folder, name))):
+                    found.append(name)
+        self.assertEqual(found, [])
+
+
 class DefaultModels(unittest.TestCase):
     @unittest.skipUnless(os.path.isdir(os.path.join(ROOT, "docs")), "needs the docs")
     def test_docs_name_the_models_of_the_bundled_config(self):

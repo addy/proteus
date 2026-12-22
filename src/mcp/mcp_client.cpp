@@ -19,7 +19,6 @@
 #include <poll.h>
 #include <set>
 #include <signal.h>
-#include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1781,8 +1780,12 @@ McpElicitationResponse default_cli_elicitation_prompt(const McpElicitationReques
     if (!terminal.is_open()) return McpElicitationResponse{"cancel", "{}"};
     std::fprintf(stderr, "\n[MCP Elicitation from '%s']\n", mcp_line(req.server_name).c_str());
     // The bar tells the server's lines from ours.
-    std::istringstream message(sanitize_terminal_preview(req.message));
-    for (std::string text; std::getline(message, text);) std::fprintf(stderr, "  | %s\n", text.c_str());
+    const std::string message = sanitize_terminal_preview(req.message);
+    for (size_t at = 0; at < message.size();) {
+        const size_t end = std::min(message.find('\n', at), message.size());
+        std::fprintf(stderr, "  | %s\n", message.substr(at, end - at).c_str());
+        at = end + 1;
+    }
     std::fprintf(stderr, "  Respond? [a]ccept / [d]ecline / [c]ancel: ");
 
     auto line = terminal.read_line();
