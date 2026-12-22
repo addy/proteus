@@ -1201,8 +1201,9 @@ struct LoginServer {
     std::string hello = kHello;
     std::string about = R"("issuer":"URL")";  // more about the login server. URL stands for its address
     std::string registration, exchange;       // what Proteus has sent to register itself, and for the first tokens
-    std::atomic<int> streams{0};    // that somebody has opened for messages outside of a call
-    std::atomic<bool> cut{false};  // ends them
+    std::atomic<int> lists{0};    // of its tools, that it has sent
+    std::atomic<int> streams{0};  // that somebody has opened for messages outside of a call
+    std::atomic<int> cuts{0};     // each one ends those that are open
     KeepAliveServer server{[this](const RpcMessage& m, const KeepAliveServer::Connection& c) { return answer(m, c); }};
 
     void expire() {
@@ -1264,12 +1265,14 @@ private:
             }
         }
         if (c.head.starts_with("GET ")) {
+            const int before = cuts;
             c.say(kStreamHead);
             ++streams;
-            while (!cut.load() && !c.is_closed()) usleep(5000);
+            while (cuts == before && !c.is_closed()) usleep(5000);
             return std::nullopt;
         }
         if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, hello));
+        if (m.method == "tools/list") ++lists;
         if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
         if (m.method != "tools/call") return http_answer("202 Accepted", "");
         return http_answer("200 OK", rpc_result(m.id, text_result(m.text)));
@@ -3875,16 +3878,16 @@ TEST(streams_of_http_servers_use_the_same_login) {
     SignedIn proteus(server, make_temp_dir("stream_login") + "/state.db");
     EXPECT_TRUE(wait_until([&] { return server.streams == 1; }));
     server.expire();
-    server.cut.store(true);
+    ++server.cuts;
     // The stream and the calls need a new login at the same time. It is renewed once.
     EXPECT_TRUE(wait_until([&] { return server.refusals > 0; }));
-    server.cut.store(false);
     EXPECT_EQ(proteus.call(), "hello");
-    CHECK_CASE(wait_until([&] { return server.streams >= 2; }) && server.renewals == 1, server.what());
+    // With the new stream, Proteus also asks for the tools again.
+    CHECK_CASE(wait_until([&] { return server.streams == 2 && server.lists == 2; }) && server.renewals == 1, server.what());
     // Once the login is over, only the user can help, so nobody asks for the stream any more.
     const int before = server.refusals;
     server.end_login();
-    server.cut.store(true);
+    ++server.cuts;
     EXPECT_TRUE(wait_until([&] { return server.refusals > before && server.renewals == 2; }));
     usleep(4500000);
     CHECK_CASE(server.refusals == before + 1 && server.renewals == 2, server.what());
