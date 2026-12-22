@@ -1001,6 +1001,54 @@ TEST(waiting_messages_go_out_or_interrupt_but_not_both) {
     EXPECT_EQ(next ? next->text : "", std::string("four"));
 }
 
+// A message can come before the first request of a turn, and so before the reply that is already on the screen.
+TEST(a_message_stands_before_the_reply_that_reads_it) {
+    // Copilot is asked for its models first, and that takes a while.
+    SlowModel model({"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", chat_text("Bonjour.")});
+    AgentRig rig("proteus_message_first", model.server.url());
+    rig.cfg.auth_kind = proteus::ProviderAuthKind::GitHubCopilot;
+    rig.cfg.provider_name = "copilot";
+    rig.cfg.api_key = "tid=mock;proxy-ep=proxy.individual.githubcopilot.com";
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    kb.send("in French");
+    model.answer();
+    EXPECT_TRUE(kb.wait_until([&] { return kb.app->queued_count() == 0 && model.asked == 2; }));
+    kb.app->handle_waiting_events_for_test();
+    const std::string screen = kb.screen();
+    const size_t reply = screen.find("Thinking…");
+    EXPECT_TRUE(reply != std::string::npos && screen.find("in French") < reply);
+    model.answer();
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Bonjour."; }));
+    EXPECT_EQ(transcript_of(*kb.app), std::string("you: look around | you: in French | Bonjour."));
+    EXPECT_TRUE(contains(model.server.body(1), "look around") && contains(model.server.body(1), "in French"));
+}
+
+TEST(images_of_waiting_messages_go_out_together) {
+    SlowModel model({look_around(), chat_text("Two pictures.")});
+    AgentRig rig("proteus_waiting_images", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    for (const char* data : {"AAAA", "BBBB"}) {
+        proteus::ImageAttachment image;
+        image.mime_type = "image/png";
+        image.base64_data = data;
+        kb.app->attach_image(image);
+        kb.send(std::string("what is ") + data);
+    }
+    EXPECT_EQ(kb.app->queued_count(), size_t{2});
+    model.answer(2);
+    EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Two pictures."; }));
+    const TranscriptItem& sent = kb.app->items()[kb.app->items().size() - 2];
+    EXPECT_EQ(sent.text, std::string("what is AAAA\n\nwhat is BBBB"));
+    EXPECT_TRUE(sent.image_labels.size() == 2 && contains(sent.image_labels[0], "Image #1") && contains(sent.image_labels[1], "Image #2"));
+    const std::string body = model.server.body(1);
+    const size_t first = body.find("base64,AAAA"), second = body.find("base64,BBBB");
+    EXPECT_TRUE(first < second && second != std::string::npos);
+}
+
 // Copilot counts the requests that a user starts. A message is one, wherever it is in a turn.
 TEST(copilot_hears_who_wrote_a_message) {
     std::vector<std::string> replies = {look_around(), look_around(), chat_text("Done.")};
