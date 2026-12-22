@@ -406,6 +406,7 @@ static bool is_windows_host() {
 struct PreparedShell {
     ProgramStart start;
     std::string script_path;  // temporary file with the command, to be deleted when it has run
+    std::string kind;         // see ResolvedShell
 };
 
 static Result<PreparedShell> prepare_shell(const std::string& command,
@@ -414,9 +415,11 @@ static Result<PreparedShell> prepare_shell(const std::string& command,
                                            const std::string& shell_spec,
                                            const std::string& temp_dir) {
     using R = Result<PreparedShell>;
-    auto call = prepare_shell_call(resolve_shell_spec(shell_spec), command, temp_dir, is_windows_host());
+    const ResolvedShell resolved = resolve_shell_spec(shell_spec);
+    auto call = prepare_shell_call(resolved, command, temp_dir, is_windows_host());
     if (!call.ok()) return R::Err(call.error->message);
     PreparedShell shell;
+    shell.kind = resolved.kind;
     shell.script_path = std::move(call.value->script_path);
     // Its input is always the null device, so that it never takes keys meant for the TUI.
     shell.start.argv = std::move(call.value->argv);
@@ -436,7 +439,10 @@ static Result<PreparedShell> prepare_shell(const std::string& command,
 // beginning and its end stay here.
 class ShellOutput {
 public:
-    explicit ShellOutput(std::string folder) : folder_(std::move(folder)) {}
+    ShellOutput(std::string folder, const PreparedShell& shell)
+        : folder_(std::move(folder)),
+          shell_(shell.kind),
+          script_(shell.script_path.empty() ? "" : shell.start.argv.back()) {}
     ~ShellOutput() {
         if (file_) std::fclose(file_);
     }
@@ -466,6 +472,16 @@ public:
     // The end of the output, as the command has printed it.
     std::string_view last(size_t max_bytes) const { return utf8_suffix(end_.empty() ? start_ : end_, max_bytes); }
 
+    // Output without what comes from the way that the command was started. An error message of bash begins
+    // with the path of our temporary file. With `bash -c`, the name of the shell stands there.
+    std::string plain(std::string_view printed) const {
+        std::string out = without_exit_code_script(printed);
+        for (size_t at = 0; !script_.empty() && (at = out.find(script_, at)) != std::string::npos; at += shell_.size()) {
+            out.replace(at, script_.size(), shell_);
+        }
+        return out;
+    }
+
     // The last lines that aren't empty, for the user to look at.
     std::string last_lines(size_t count) const {
         std::string_view end = last(4096);
@@ -473,7 +489,7 @@ public:
             const size_t next = end.find_first_of("\r\n") + 1;
             if (next < end.size()) end.remove_prefix(next);  // the rest of a line
         }
-        std::string text = sanitize_terminal_preview(to_valid_utf8(terminal_text(end)));
+        std::string text = sanitize_terminal_preview(to_valid_utf8(terminal_text(plain(end))));
         std::replace(text.begin(), text.end(), '\t', ' ');
         std::string lines;
         for (std::string_view rest = text; !rest.empty() && count > 0;) {
@@ -520,7 +536,7 @@ private:
 
     Readable readable(size_t max_chars) {
         if (end_.empty()) {
-            const std::string text = terminal_text(without_exit_code_script(start_));
+            const std::string text = terminal_text(plain(start_));
             std::string folded = collapse_repeated_lines(text);
             const bool fits = folded.size() <= max_chars;
             return {std::move(folded), fits ? "" : save_so_far(text)};
@@ -528,7 +544,7 @@ private:
         const std::string start = start_.substr(0, utf8_complete_length(start_));
         const std::string end = end_.substr(utf8_broken_start(end_));
         const std::string missing = std::to_string(size_ - start.size() - end.size());
-        Readable out{clean_terminal_output(start + "\n... [" + missing + " bytes left out] ...\n" + end), ""};
+        Readable out{clean_terminal_output(plain(start + "\n... [" + missing + " bytes left out] ...\n" + end)), ""};
         if (file_ && std::fflush(file_) != 0) broken_ = true;
         if (broken_) std::remove(path_.c_str());
         else if (!path_.empty() && access(path_.c_str(), R_OK) == 0) {
@@ -560,6 +576,7 @@ private:
     }
 
     std::string folder_, path_, start_, end_;
+    std::string shell_, script_;  // the path that the shell got, if it got a temporary file
     uint64_t size_ = 0, saved_ = 0;
     FILE* file_ = nullptr;
     bool broken_ = false;
@@ -669,7 +686,7 @@ void BackgroundTask::look_after(StartedProgram program, PipeReader pipe, const s
         left_running = left;
         exit_code = code;
         finished_at_ms = unix_now_ms();
-        tail = output->last(4096);
+        tail = output->plain(output->last(4096));
         report = tracker && !leaving;
     }
     if (report) {
@@ -677,7 +694,7 @@ void BackgroundTask::look_after(StartedProgram program, PipeReader pipe, const s
                                   : code == 0 ? BgItemState::Completed
                                               : BgItemState::Failed;
         tracker->finish_item(id, state, code, asked ? "killed" : "exit " + std::to_string(code),
-                             clean_terminal_output(without_exit_code_script(tail)));
+                             clean_terminal_output(tail));
     }
 
     asked = false;
@@ -723,7 +740,7 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
     using R = Result<std::string>;
     auto prepared = prepare_shell(command, cwd, use_sandbox, shell, "");
     if (!prepared.ok()) return R::Err(prepared.error->message);
-    std::string script_path = std::move(prepared.value->script_path);
+    const std::string script_path = prepared.value->script_path;
     int fds[2]{-1, -1};
     if (!open_pipe(fds)) return R::Err(std::string("pipe() failed: ") + std::strerror(errno));
     ProgramStart& start = prepared.value->start;
@@ -736,8 +753,8 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
         if (!script_path.empty()) std::remove(script_path.c_str());
         return R::Err(program.error->message);
     }
-    return R::Ok(take_over({command, std::move(script_path), unix_now_ms(), std::move(*program.value), std::move(pipe),
-                            std::make_unique<ShellOutput>(output_folder)},
+    return R::Ok(take_over({command, script_path, unix_now_ms(), std::move(*program.value), std::move(pipe),
+                            std::make_unique<ShellOutput>(output_folder, *prepared.value)},
                            label, notify_on_complete));
 }
 
@@ -2002,7 +2019,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
     auto prepared = prepare_shell(command, cwd, use_sandbox, rt.shell, rt.spill_dir);
     if (!prepared.ok()) return {"Error: " + prepared.error->message, true, "", "allow"};
     const std::string script_path = prepared.value->script_path;
-    auto output = std::make_unique<ShellOutput>(rt.spill_dir);
+    auto output = std::make_unique<ShellOutput>(rt.spill_dir, *prepared.value);
     const int64_t started = unix_now_ms();
     std::string task_id, shown;
     std::function<void(StartedProgram, PipeReader)> go_on;
