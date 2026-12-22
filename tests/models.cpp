@@ -1124,6 +1124,7 @@ TEST(print_works_with_only_a_key) {
     // Settings that can't work are named before anything is sent.
     CHECK_CASE(run_program("", "", "--print hi --effort hihg").code == 2, "a mistyped effort");
     CHECK_CASE(run_program("", "", "--print hi --max-tokens 10k").code == 2, "a mistyped output limit");
+    CHECK_CASE(run_program("", "", "--print ' '").code == 2, "a prompt of white space");
     const auto chat = run_program("", "", "--chat", "/effort hihg\n/effort high\n/exit\n");
     CHECK_CASE(chat.err.find("Unknown effort 'hihg'") != std::string::npos && chat.err.find("Effort: hihg") == std::string::npos &&
                    chat.err.find("Effort: high") != std::string::npos,

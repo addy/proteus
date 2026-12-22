@@ -710,6 +710,8 @@ TEST(white_space_does_no_harm) {
         });
         AgentRig rig("proteus_white_space", server.url());
         use_api(rig, kind);
+        (void)rig.hooks.load_js_plugin_source(
+            "stop", "export default function(agent) { agent.on('TurnEnd', () => ({ decision: 'deny', reason: ' \\n' })); }");
         auto agent = rig.agent();
         for (const char* prompt : {"Look twice", "Bye", "Still there?"}) {
             const auto res = agent->run_turn(prompt, {});
@@ -1281,6 +1283,7 @@ TEST(claude_summarizes_on_demand) {
     // Claude gets the messages again as they were, and a request to summarize them.
     auto done = agent->compact();
     CHECK_CASE(done.ok() && done.value->remark.empty() && done.value->messages_after == 5, "compaction");
+    CHECK_CASE(done.ok() && done.value->input_tokens == 900 && done.value->output_tokens == 100, "what the summary took");
     Exchange asked = server.log().back();
     CHECK_CASE(has(asked.body, R"("compaction":{"type":"summarize"})") && has(asked.body, R"("max_tokens":20480)"), shortened(asked.body));
     CHECK_CASE(asked.request.items.size() == 4, "the messages to summarize");

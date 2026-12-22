@@ -2520,7 +2520,7 @@ int main(int argc, char** argv) {
             }
             cli_images.push_back(std::move(*img.value));
         }
-        if (prompt.empty() && cli_images.empty()) {
+        if (proteus::trim(prompt).empty() && cli_images.empty()) {
             std::fprintf(stderr, "Error: prompt is empty\n");
             return 2;
         }
