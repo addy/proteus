@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/agent_loop.hpp"
+#include "core/key_help.hpp"
 #include "core/provider_choice.hpp"
 #include "core/sessions.hpp"
 #include "hooks/hooks.hpp"
@@ -458,6 +459,13 @@ private:
     std::string unsent_hint_;
     std::string brief_hint_;  // until the next key
     std::string shell_name_;  // that runs the commands of the user
+
+    KeyHelp key_help_;  // the steps to a key while the provider has none
+    void check_key();
+    void push_key_help();
+    bool lacks_key();
+    void send_initial_prompt();
+    void push_notice(std::string text, bool is_error);
 
     // What the user has written, until the history has it.
     struct UnsavedPrompt {

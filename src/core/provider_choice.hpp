@@ -13,6 +13,7 @@ namespace proteus {
 struct ProviderChoice {
     std::string provider = "";  // empty: there was nothing to choose, so the default one stays
     std::string why = "";       // "ANTHROPIC_API_KEY is set, and openai has no key"
+    bool no_key = false;        // nobody has named a provider, and none has a key
 };
 
 // If the default provider has no key, takes the first one that has, and makes it the default in `cfg`. What the user

@@ -52,7 +52,7 @@ proteus
 proteus --provider bedrock-mantle --aws-profile my-profile --aws-region us-east-1
 ```
 
-Proteus takes the provider that has a key, and the welcome screen says which one it is. If there are several, `/provider` or `--provider <name>` chooses. See [Providers & Authentication](docs/CONFIGURATION.md#providers--authentication).
+Proteus takes the provider that has a key, and the welcome screen says which one it is. If there are several, `/provider` or `--provider <name>` chooses. If none has one, the welcome screen shows how to get and save a key, with the commands for your system and shell. See [Providers & Authentication](docs/CONFIGURATION.md#providers--authentication).
 
 ## Common commands
 

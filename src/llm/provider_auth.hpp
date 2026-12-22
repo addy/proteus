@@ -130,6 +130,10 @@ struct KeySource {
 };
 KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store);
 
+// What a missing key means: "openai has no key: OPENAI_API_KEY isn't set." And the error of a request that needs it.
+std::string describe_missing_key(const std::string& name, const KeySource& source);
+std::string missing_key_error(const std::string& name, const KeySource& source);
+
 // Lists the models that a provider offers. Anthropic, Google and Copilot also report the limits of each
 // model, which model_facts() uses from then on.
 Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,

@@ -87,6 +87,12 @@ Your last choice ends when you change the default provider, model or effort in `
 - **A packed program** with a name or other defaults never takes another provider by itself.
 - **With `--base-url`, `--api-key` or `--api-mode`,** the default provider stays, because these are meant for it.
 
+### Without a Key
+
+If a provider needs a key and there is none, Proteus sends it nothing. The welcome screen shows the steps to a key, with the commands for your system and shell, and your prompt stays in the composer. Without the TUI, the steps are on stderr, and Proteus exits with `1`. If nobody has named a provider, all ways are there: `proteus auth copilot`, and the pages where Anthropic, Google and OpenAI make keys. Otherwise the steps are for the provider that you have named, and the ones that have a key come first, because switching is quicker.
+
+Only the provider itself can tell if a key is missing at an address of your own (`base_url` or `--base-url`), and for Amazon Bedrock your AWS credentials can be in many places. So Proteus asks for nothing there.
+
 ## Proxies & Certificates
 
 Proteus uses the HTTP proxy that the environment names, for providers, MCP servers and `web_fetch`:

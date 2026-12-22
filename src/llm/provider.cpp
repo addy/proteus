@@ -2177,6 +2177,9 @@ static std::string prov_utc_today() {
 Status stream_completion(const HttpClient& http,
                          const CompletionRequest& req,
                          const StreamEventCallback& cb) {
+    if (req.key_source.kind == KeySource::Kind::Missing && req.auth_kind != ProviderAuthKind::GitHubCopilot) {
+        return Status::Err(missing_key_error(req.provider_name, req.key_source), kErrLasting);
+    }
     CompletionRequest effective = req;
     // Nothing may arrive for minutes while a model thinks. OpenAI's own client waits for five.
     const int patience_ms = effective.provider == ProviderKind::OpenAIResponses ? 300000

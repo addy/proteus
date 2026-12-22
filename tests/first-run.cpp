@@ -3,6 +3,7 @@
 #include "mock_model.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/key_help.hpp"
 #include "core/provider_choice.hpp"
 #include "core/sessions.hpp"
 #include "llm/provider_auth.hpp"
@@ -14,11 +15,13 @@
 #include <memory>
 #include <string>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace {
 
+using proteus::KeyPlace;
 using proteus::KeySource;
 using proteus::ModelFlags;
 
@@ -47,6 +50,15 @@ struct Setup {
     void log_in_to_copilot() {
         (void)store.save_oauth_token(proteus::kCopilotOAuthStoreKey, R"({"access_token":"a","refresh_token":"SECRET"})", 0);
     }
+    // What the user reads if the provider has no key. Without a name, nobody has named one.
+    proteus::KeyHelp key_help(const std::string& named, const KeyPlace& place = {"linux", "bash"}) {
+        proteus::AppConfig cfg = *overlay.load_config().value;
+        const auto choice = proteus::choose_provider(cfg, overlay, {named, {}}, &store);
+        const std::string provider = named.empty() ? cfg.default_provider : *proteus::find_provider(cfg, named).value;
+        proteus::AgentConfig agent;
+        proteus::use_provider(agent, provider, proteus::provider_settings(cfg, provider), &store);
+        return proteus::key_help(agent, choice, cfg, &store, place);
+    }
     // The provider that a new session gets, and why: "anthropic: ANTHROPIC_API_KEY is set, and openai has no key".
     std::string choice(const ModelFlags& flags = {}) {
         proteus::AppConfig cfg = *overlay.load_config().value;
@@ -70,7 +82,7 @@ ProgramRun run_program(const std::string& config, const std::string& env, const 
     proteus::ensure_dir_recursive(home + "/work/.git");
     if (!config.empty()) write_file_str(home + "/.proteus/config.json", config);
     const std::string cmd = "env -i PATH=\"$PATH\" HOME='" + home + "' HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 " +
-                            env + " sh '" + program_to_test() + "' -C '" + home + "/work' " + args + " >'" + home + "/out.txt' 2>'" +
+                            env + " sh '" + program_to_test() + "' " + args + " -C '" + home + "/work' >'" + home + "/out.txt' 2>'" +
                             home + "/err.txt' </dev/null";
     ProgramRun run;
     const int st = std::system(cmd.c_str());
@@ -91,6 +103,50 @@ std::string gemini_text(const std::string& text) {
     return sse_http(R"(data: {"candidates":[{"content":{"parts":[{"text":)" + json_quote(text) + R"(}]},"finishReason":"STOP"}]})" +
                     "\n\n");
 }
+
+// An interface without a terminal: it gets a text and keys, and its screen is read as text.
+struct Screen {
+    proteus::tui::TuiApp app;
+
+    explicit Screen(const proteus::tui::TuiContext& ctx) : app(ctx) {}
+    void press(proteus::tui::KeyCode key, const std::string& text = "", uint8_t mods = 0) {
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Key;
+        ev.key = key;
+        ev.text = text;
+        ev.mods = mods;
+        (void)app.handle_event(ev);
+    }
+    void send(const std::string& text) {
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Paste;
+        ev.text = text;
+        (void)app.handle_event(ev);
+        press(proteus::tui::KeyCode::Enter);
+    }
+    std::string text(int columns = 100, int rows = 34) {
+        proteus::tui::CellBuffer buf(columns, rows);
+        app.render_frame(buf, columns, rows);
+        std::string out;
+        for (int y = 0; y < rows; ++y) out += buffer_row_text(buf, y) + "\n";
+        return out;
+    }
+    size_t notices(const std::string& part) const {
+        size_t n = 0;
+        for (const auto& item : app.items()) n += contains(item.text, part);
+        return n;
+    }
+    // Waits up to 30 seconds for something that happens in the background.
+    template <typename Done>
+    bool wait_until(Done done) {
+        for (int i = 0; i < 1500; ++i) {
+            app.handle_waiting_events_for_test();
+            if (done()) return true;
+            usleep(20000);
+        }
+        return false;
+    }
+};
 
 TEST(first_provider_with_a_key) {
     const NoKeys none;
@@ -279,6 +335,214 @@ TEST(program_takes_the_provider_with_a_key) {
     for (const auto* run : {&print, &usual, &models, &info, &first, &second}) {
         CHECK_CASE(!contains(run->out + run->err, "SECRET"), "shows a key: " + run->out + run->err);
     }
+}
+
+TEST(steps_to_a_key_fit_the_system_and_shell) {
+    const NoKeys none;
+    Setup setup;
+    const struct {
+        KeyPlace place;
+        std::string command;
+    } cases[] = {
+        {{"windows", ""}, R"(setx ANTHROPIC_API_KEY "your key")"},
+        {{"windows", "bash"}, R"(setx ANTHROPIC_API_KEY "your key")"},  // Git Bash
+        {{"macos", "zsh"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.zshrc)"},
+        {{"macos", "bash"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.bash_profile)"},
+        {{"linux", "bash"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.bashrc)"},
+        {{"linux", "zsh"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.zshrc)"},
+        {{"linux", "fish"}, R"(set -Ux ANTHROPIC_API_KEY "your key")"},
+        {{"linux", "dash"}, R"(export ANTHROPIC_API_KEY="your key")"},
+        {{"freebsd", ""}, R"(export ANTHROPIC_API_KEY="your key")"},
+    };
+    for (const auto& c : cases) {
+        const auto help = setup.key_help("", c.place);
+        CHECK_CASE(contains(steps_text(help), "     " + c.command + "\n"), c.place.system + ", " + c.place.shell + ": " + steps_text(help));
+        // What is to be copied is marked, and nothing else.
+        for (const auto& line : help.steps) CHECK_CASE(line.to_copy == line.text.starts_with("     "), line.text);
+    }
+    const WithEnv shell("SHELL", "/usr/local/bin/fish");
+    EXPECT_EQ(proteus::this_key_place(true).shell, "fish");
+    EXPECT_EQ(proteus::this_key_place(true).system, proteus::get_platform_info().os_name);
+}
+
+TEST(without_a_key_every_way_to_one_is_named) {
+    const NoKeys none;
+    const std::string pages[] = {"https://platform.claude.com/keys/api-keys", "https://aistudio.google.com/apikey", "https://platform.openai.com/api-keys"};
+    const KeyPlace tui{"linux", "bash", true};
+    const std::string proxied = R"({"providers":{"work":{"base_url":"https://api.openai.com/v1","api_key_env":"WORK_KEY"},)"
+                                R"("bare":{"base_url":"https://api.openai.com/v1"},"mine":{"base_url":"http://127.0.0.1:1"},)"
+                                R"("far":{"base_url":"https://far.test/v1","api_key_env":"FAR_KEY"}}})";
+    {
+        // Nobody has named a provider: all ways, and the shortest one first.
+        Setup setup;
+        for (const bool in_tui : {false, true}) {
+            const auto help = setup.key_help("", {"linux", "bash", in_tui});
+            const std::string steps = steps_text(help);
+            EXPECT_EQ(help.missing, "No provider has a key yet.");
+            for (const auto& page : pages) CHECK_CASE(contains(steps, page), page);
+            for (const char* part : {"     proteus auth copilot", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "Open a new terminal"}) {
+                CHECK_CASE(contains(steps, part), part);
+            }
+            EXPECT_EQ(contains(steps, "Ctrl+C"), in_tui);
+            EXPECT_TRUE(!contains(steps, "provider copilot"));
+        }
+        proteus::ensure_dir_recursive(none.home + "/.config/github-copilot");
+        write_file_str(none.home + "/.config/github-copilot/apps.json", R"({"github.com:x":{"oauth_token":"SECRET"}})");
+        for (const bool in_tui : {false, true}) {
+            const auto help = setup.key_help("", {"linux", "bash", in_tui});
+            CHECK_CASE(help.steps.size() > 2 && contains(help.steps[0].text, "Another program") &&
+                           help.steps[1].text == (in_tui ? "     /provider copilot" : "     --provider copilot"),
+                       steps_text(help));
+            EXPECT_TRUE(contains(steps_text(help), "     proteus auth copilot") && !contains(steps_text(help), "SECRET"));
+        }
+        std::remove((none.home + "/.config/github-copilot/apps.json").c_str());
+    }
+    {
+        // Somebody has named one: only its own steps, and the providers that have a key.
+        const WithEnv key("ANTHROPIC_API_KEY", "SECRET");
+        Setup setup(proxied);
+        setup.log_in_to_copilot();
+        const struct {
+            const char* provider;
+            const char* missing;
+            const char* variable;
+            const std::string& page;
+        } cases[] = {
+            {"openai", "openai has no key: OPENAI_API_KEY isn't set.", "OPENAI_API_KEY", pages[2]},
+            {"gemini", "gemini has no key: GEMINI_API_KEY isn't set.", "GEMINI_API_KEY", pages[1]},
+            {"work", "work has no key: WORK_KEY isn't set.", "WORK_KEY", pages[2]},
+            {"bare", "bare has no key, and config.json names no variable for it.", "OPENAI_API_KEY", pages[2]},
+        };
+        for (const auto& c : cases) {
+            const auto help = setup.key_help(c.provider, tui);
+            const std::string steps = steps_text(help);
+            CHECK_CASE(help.missing == c.missing, help.missing);
+            CHECK_CASE(contains(steps, std::string("export ") + c.variable + "="), std::string(c.provider) + ": " + steps);
+            for (const auto& page : pages) CHECK_CASE(contains(steps, page) == (page == c.page), std::string(c.provider) + ": " + page);
+            CHECK_CASE(contains(steps, "     /provider anthropic\n     /provider copilot\n"), std::string(c.provider) + ": " + steps);
+            CHECK_CASE(contains(steps, "\"api_key_env\": \"OPENAI_API_KEY\"") == (c.provider == std::string("bare")), steps);
+            CHECK_CASE(!contains(steps, "SECRET"), "shows a key");
+        }
+        // Nothing is missing, or only a request can tell.
+        for (const char* provider : {"anthropic", "copilot", "bedrock-mantle", "mine", "far"}) {
+            CHECK_CASE(setup.key_help(provider).missing.empty() && setup.key_help(provider).steps.empty(), provider);
+        }
+    }
+    {
+        Setup setup;
+        const auto help = setup.key_help("copilot", tui);
+        EXPECT_EQ(help.missing, "copilot has no login.");
+        EXPECT_TRUE(contains(steps_text(help), "     proteus auth copilot") && contains(steps_text(help), "COPILOT_GITHUB_TOKEN"));
+
+        // The login comes from another terminal while Proteus runs. The agent doesn't know that yet.
+        proteus::AppConfig cfg = *setup.overlay.load_config().value;
+        const auto choice = proteus::choose_provider(cfg, setup.overlay, {}, &setup.store);
+        proteus::AgentConfig copilot, openai;
+        proteus::use_provider(copilot, "copilot", proteus::provider_settings(cfg, "copilot"), &setup.store);
+        proteus::use_provider(openai, "openai", proteus::provider_settings(cfg, "openai"), &setup.store);
+        setup.log_in_to_copilot();
+        EXPECT_TRUE(proteus::key_help(copilot, choice, cfg, &setup.store, tui).missing.empty());
+        const auto now = proteus::key_help(openai, choice, cfg, &setup.store, tui);
+        EXPECT_EQ(now.missing, "openai has no key: OPENAI_API_KEY isn't set.");
+        CHECK_CASE(now.steps.size() > 1 && now.steps[1].text == "     /provider copilot", steps_text(now));
+    }
+}
+
+TEST(welcome_screen_shows_the_steps_to_a_key) {
+    const NoKeys none;
+    const WithEnv shell("SHELL", "/bin/zsh");
+    ScriptedServer server({chat_text("It works.")});
+    Setup setup(R"({"providers":{"local":{"base_url":")" + server.url() + R"(","model":"mock"}}})");
+    proteus::AppConfig cfg = *setup.overlay.load_config().value;
+    AgentRig rig("proteus_no_key", "");
+    rig.cfg.api_key.clear();
+    proteus::use_provider(rig.cfg, "openai", proteus::provider_settings(cfg, "openai"), &setup.store);
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &setup.store;
+    ctx.permissions = &rig.perms;
+    ctx.choice.no_key = true;
+    Screen screen(ctx);
+
+    const auto help = proteus::key_help(rig.cfg, ctx.choice, cfg, &setup.store, proteus::this_key_place(true));
+    EXPECT_TRUE(!help.missing.empty());
+    for (const auto& [columns, rows] : {std::pair{110, 34}, {80, 24}}) {
+        const std::string shown = screen.text(columns, rows);
+        CHECK_CASE(contains(shown, help.missing) && contains(shown, "Ask Proteus"), shown);
+        for (const auto& line : help.steps) CHECK_CASE(contains(shown, line.text), std::to_string(columns) + " columns, no \"" + line.text + "\":\n" + shown);
+    }
+    // Where the steps have no room, the screen says so.
+    const std::string small = screen.text(60, 14);
+    CHECK_CASE(contains(small, help.missing) && contains(small, "larger window"), small);
+
+    // A prompt stays in the composer, and nothing is sent.
+    screen.send("THE PROMPT");
+    CHECK_CASE(screen.app.composer_text() == "THE PROMPT" && screen.app.items().empty() && contains(screen.text(), "Not sent"), screen.text());
+
+    // Without the welcome screen, the steps are a part of the conversation, but not again and again.
+    screen.app.add_notice("Something else.");
+    EXPECT_EQ(screen.app.items().size(), 3u);
+    EXPECT_EQ(screen.notices(help.missing), 1u);
+    for (int i = 0; i < 2; ++i) screen.press(proteus::tui::KeyCode::Enter);
+    EXPECT_EQ(screen.notices(help.missing), 2u);
+    EXPECT_EQ(screen.app.items().back().text, steps_text(help));
+
+    // The next provider has steps of its own, and one that needs no key gets the prompt.
+    for (int i = 0; i < 10; ++i) screen.press(proteus::tui::KeyCode::Backspace);
+    screen.send("/provider gemini");
+    EXPECT_EQ(screen.notices("gemini has no key: GEMINI_API_KEY isn't set."), 1u);
+    EXPECT_EQ(screen.notices(help.missing), 2u);
+    screen.send("/provider local");
+    screen.send("THE PROMPT");
+    EXPECT_TRUE(screen.app.composer_text().empty());
+    EXPECT_TRUE(screen.wait_until([&] { return screen.notices("It works.") == 1; }));
+    EXPECT_EQ(screen.notices("has no key"), 1u);
+}
+
+TEST(nothing_is_sent_without_a_key) {
+    // Every request to a provider has to pass this proxy.
+    ScriptedServer proxy([](const std::string&, const std::string&) -> std::string { return "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; });
+    {
+        const NoKeys none;
+        const WithEnv through("HTTPS_PROXY", proxy.url().c_str());
+        Setup setup;
+        const proteus::HttpClient http;
+        const auto models = proteus::fetch_provider_models(http, &setup.store, "anthropic", proteus::provider_entry(*setup.overlay.load_config().value, "anthropic"), false);
+        EXPECT_TRUE(!models.ok() && contains(models.error->message, "anthropic has no key: ANTHROPIC_API_KEY isn't set."));
+
+        ScriptedServer server({chat_text("sent")});
+        AgentRig rig("proteus_refused", server.url());
+        rig.cfg.api_key.clear();
+        rig.cfg.provider_name = "openai";
+        rig.cfg.key_source = {KeySource::Kind::Missing, "OPENAI_API_KEY"};
+        const auto res = rig.agent()->run_turn("hi", {});
+        EXPECT_TRUE(!res.ok() && contains(res.error->message, "openai has no key: OPENAI_API_KEY isn't set."));
+        EXPECT_EQ(server.count(), 0u);
+        EXPECT_EQ(proxy.count(), 0u);
+    }
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    const std::string env = "SHELL=/bin/zsh HTTPS_PROXY=" + proxy.url() + " HTTP_PROXY=" + proxy.url();
+    for (const char* args : {"--print hi", "--output-format jsonl --print hi", "--chat", "watch --every 1s --prompt hi", "models"}) {
+        const auto run = run_program("", env, args);
+        CHECK_CASE(run.code == 1 && run.out.empty(), std::string(args) + ": " + std::to_string(run.code) + " " + run.out);
+        for (const char* part : {"proteus: No provider has a key yet.\n", "\n     proteus auth copilot\n", ">> ~/.zshrc\n"}) {
+            CHECK_CASE(contains(run.err, part), std::string(args) + ", no \"" + part + "\": " + run.err);
+        }
+    }
+    for (const char* args : {"--provider gemini --print hi", "models gemini"}) {
+        const auto run = run_program("", env + " ANTHROPIC_API_KEY=SECRET", args);
+        CHECK_CASE(run.code == 1 && run.out.empty() && run.err.starts_with("proteus: gemini has no key: GEMINI_API_KEY isn't set.\n") &&
+                       contains(run.err, "\n     --provider anthropic\n") && !contains(run.err, "SECRET"),
+                   std::string(args) + ": " + run.err);
+    }
+    EXPECT_EQ(proxy.count(), 0u);
+
+    // A server that may need no key starts without a word.
+    ScriptedServer local([](const std::string&, const std::string&) { return chat_text("from here"); });
+    const auto run = run_program("", env, "--no-mcp --base-url " + local.url() + "/v1 --model m --print hi");
+    CHECK_CASE(run.code == 0 && run.out == "from here\n" && run.err.empty(), "own server: " + run.out + run.err);
 }
 
 }  // namespace

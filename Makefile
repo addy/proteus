@@ -189,6 +189,7 @@ LIB_SRCS    := \
 	src/core/agent_loop.cpp \
 	src/core/sessions.cpp \
 	src/core/provider_choice.cpp \
+	src/core/key_help.cpp \
 	src/core/saved_sessions.cpp \
 	src/core/cli_args.cpp \
 	src/core/piped_input.cpp \
@@ -199,6 +200,7 @@ LIB_SRCS    := \
 	src/tui/editor.cpp \
 	src/tui/trust_prompt.cpp \
 	src/tui/session_list.cpp \
+	src/tui/key_help_view.cpp \
 	src/tui/tui_app.cpp
 
 MAIN_SRC    := src/main.cpp

@@ -382,6 +382,20 @@ def terminal_interface(box):
 
 
 @check
+def start_without_a_key(box):
+    """Without a key, Proteus sends nothing and shows the steps to one for this system."""
+    step = 'setx ANTHROPIC_API_KEY "your key"' if SYSTEM == "windows" else 'export ANTHROPIC_API_KEY="your key"'
+    code, output = box.run("--print", "hi")
+    assert code == 1 and "Error" not in output, (code, output)
+    for part in ("No provider has a key yet.", "proteus auth copilot", step):
+        assert part in output, (part, output)
+    with Terminal(box.command("--tui", "-i", "fix the bug"), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        for part in ("No provider has a key yet.", "proteus auth copilot", step, "Not sent"):
+            terminal.wait_for(part)
+        assert "fix the bug" in terminal.text(), terminal.text()  # it waits in the composer
+
+
+@check
 def running_command(box):
     """The terminal interface shows the last lines of a command while it runs."""
     box.write("slow.py", b"import os, time\nfor i in range(1, 6): print(f'Step {i} of 5', flush=True)\n"
