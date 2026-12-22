@@ -3043,7 +3043,9 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                 total_tokens_out_ = 0;
                 total_tokens_cache_read_ = 0;
                 sync_from_session();
+                key_help_ = {};
                 add_notice("Started new session " + ctx_.agent->session_id() + " with " + model_in_use());
+                check_key();
             }
         }
         return;

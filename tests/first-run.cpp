@@ -1442,4 +1442,45 @@ TEST(typing_before_the_models_are_there_selects_the_first_match) {
     EXPECT_EQ(agent->config().model, "beta-one");
 }
 
+TEST(a_new_session_looks_for_the_key_of_its_provider) {
+    const NoKeys none;
+    Setup setup;
+    const std::string local = R"("local":{"base_url":"http://127.0.0.1:9/v1","model":"mock"})";
+    const auto save = [&](const std::string& openai) { write_file_str(setup.root + "/user/config.json", "{\"providers\":{" + local + openai + "}}"); };
+    save("");
+    const proteus::AppConfig cfg = *setup.overlay.load_config().value;
+    AgentRig rig("proteus_new_session_key", "");
+    proteus::use_provider(rig.cfg, "local", proteus::provider_settings(cfg, "local"), &setup.store);
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &setup.store;
+    ctx.permissions = &rig.perms;
+    {
+        // The first session needs no key. The new one gets openai, which has none.
+        ctx.new_sessions = {"openai", proteus::provider_settings(cfg, "openai")};
+        Screen screen(ctx);
+        CHECK_CASE(!contains(screen.text(), "has no key"), screen.text());
+        screen.send("/new");
+        EXPECT_EQ(agent->config().provider_label(), "openai");
+        EXPECT_EQ(screen.notices("openai has no key: OPENAI_API_KEY isn't set."), 1u);
+
+        // A key that was found while Proteus runs is still there after /new.
+        save(R"(,"openai":{"api_key":"SECRET"})");
+        screen.send("/provider");
+        screen.press(proteus::tui::KeyCode::Enter);
+        EXPECT_EQ(agent->config().api_key, "SECRET");
+        screen.send("/new");
+        CHECK_CASE(agent->config().api_key == "SECRET" && screen.notices("has no key") == 0, screen.text());
+    }
+    // The steps for one session don't stay for the next.
+    ctx.new_sessions = {"local", proteus::provider_settings(cfg, "local")};
+    agent->set_provider("gemini", proteus::provider_settings(cfg, "gemini"));
+    Screen screen(ctx);
+    CHECK_CASE(contains(screen.text(), "gemini has no key"), screen.text());
+    screen.send("/new");
+    CHECK_CASE(agent->config().provider_label() == "local" && !contains(screen.text(), "has no key"), screen.text());
+}
+
 }  // namespace
