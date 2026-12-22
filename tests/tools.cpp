@@ -314,24 +314,24 @@ TEST(http_keepalive_and_grep_fast_path) {
 
         proteus::HttpClient http;
         std::string url = "http://127.0.0.1:" + std::to_string(port) + "/ping";
-        auto r0 = http.request({"GET", url, {}, "", 5000, false, {}});
+        auto r0 = http.request({"GET", url, {}, "", 5000, 5000, false, {}});
         EXPECT_TRUE(r0.ok());
         EXPECT_EQ(r0.value->body, std::string("resp_0"));
         EXPECT_EQ(http.pooled_connection_count(), static_cast<size_t>(1));
 
-        auto r1 = http.request({"GET", url, {}, "", 5000, false, {}});
+        auto r1 = http.request({"GET", url, {}, "", 5000, 5000, false, {}});
         EXPECT_TRUE(r1.ok());
         EXPECT_EQ(r1.value->body, std::string("hello world"));
         EXPECT_EQ(http.pooled_connection_count(), static_cast<size_t>(1));
 
-        auto r2 = http.request({"GET", url, {}, "", 5000, false, {}});
+        auto r2 = http.request({"GET", url, {}, "", 5000, 5000, false, {}});
         EXPECT_TRUE(r2.ok());
         EXPECT_EQ(r2.value->body, std::string("resp_2"));
         EXPECT_EQ(accepts.load(), 1);  // All 3 requests reused 1 single TCP connection!
 
         // Give server a moment to close socket c so request 4 tests transparent stale-socket retry.
         usleep(20000);
-        auto r3 = http.request({"GET", url, {}, "", 5000, false, {}});
+        auto r3 = http.request({"GET", url, {}, "", 5000, 5000, false, {}});
         srv_thr.join();
         EXPECT_TRUE(r3.ok());
         EXPECT_EQ(r3.value->body, std::string("recovered"));
