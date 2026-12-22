@@ -58,8 +58,8 @@ struct Ran {
 using Args = std::vector<std::string>;
 
 // Runs the finished program without a shell, so this works on Windows, too. It reads from "in", or from the null device if
-// that is -1. "meanwhile" is called once it runs.
-Ran run(const Home& home, const Args& args, int in = -1, const std::function<void(proteus::StartedProgram&)>& meanwhile = {}) {
+// that is -1. "meanwhile" is called once it runs. It writes to "to", or to a file that becomes Ran::out.
+Ran run(const Home& home, const Args& args, int in = -1, const std::function<void(proteus::StartedProgram&)>& meanwhile = {}, int to = -1) {
     static std::atomic<int> runs{0};
     const std::string number = std::to_string(++runs);
     proteus::ProgramStart start;
@@ -72,7 +72,7 @@ Ran run(const Home& home, const Args& args, int in = -1, const std::function<voi
     start.own_group = start.ends_with_us = true;
     const std::string out = home.base + "/out" + number, err = home.base + "/err" + number;
     start.in = in;
-    start.out = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    start.out = to >= 0 ? to : open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     start.err = open(err.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     const int64_t before = proteus::unix_now_ms();
     auto program = proteus::start_program(start);
@@ -453,6 +453,25 @@ size_t count_of(std::string_view text, std::string_view part) {
     size_t n = 0;
     for (size_t at = text.find(part); at != std::string_view::npos; at = text.find(part, at + part.size())) ++n;
     return n;
+}
+
+TEST(output_that_gets_lost_is_an_error) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::string file = home.base + "/file";
+    write_file_str(file, "");
+    for (const Args& args : {Args{"--print", "Hi."}, as_jsonl({"--print", "Hi."})}) {
+        // Nobody can write to this one, just like on a full disk.
+        const Ran ran = run(home, args, -1, {}, open(file.c_str(), O_RDONLY | O_CLOEXEC));
+        CHECK_CASE(ran.code == 1 && has(ran.err, "Error: Can't write all of the output: "), std::to_string(ran.code) + " " + ran.err);
+    }
+
+    // A reader that has seen enough, such as `head`, isn't an error.
+    int fds[2]{-1, -1};
+    EXPECT_TRUE(proteus::open_pipe(fds));
+    close(fds[0]);
+    const Ran ran = run(home, {"--print", "Hi."}, -1, {}, fds[1]);
+    CHECK_CASE(ran.code == 0 && ran.err.empty(), std::to_string(ran.code) + " " + ran.err);
 }
 
 TEST(print_names_each_refused_tool_and_the_reason) {
