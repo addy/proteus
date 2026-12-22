@@ -14,6 +14,7 @@
 #include "core/bg_tracker.hpp"
 #include "hooks/hooks.hpp"
 #include "llm/provider.hpp"
+#include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
 #include "security/permissions.hpp"
@@ -131,6 +132,24 @@ inline bool is_valid_json(const std::string& s) {
 inline std::string sse_http(const std::string& events, size_t missing_bytes = 0) {
     return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
            std::to_string(events.size() + missing_bytes) + "\r\nConnection: close\r\n\r\n" + events;
+}
+
+// A PNG of this size, as far as its header says.
+inline std::string png_image(int width, int height) {
+    const auto number = [](int n) {
+        return std::string{static_cast<char>(n >> 24), static_cast<char>(n >> 16), static_cast<char>(n >> 8), static_cast<char>(n)};
+    };
+    return "\x89PNG\r\n\x1a\n" + std::string("\0\0\0\rIHDR", 8) + number(width) + number(height) + "and so on";
+}
+
+inline std::string base64_of(const std::string& raw) {
+    return proteus::base64_encode(reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
+}
+
+// What an MCP server returns for a picture of a page.
+inline std::string image_result(const std::string& image, const std::string& more = "") {
+    return R"({"content":[{"type":"text","text":"The page"},{"type":"image","mimeType":"image/png","data":")" + base64_of(image) +
+           "\"}]" + more + "}";
 }
 
 // Complete OpenAI Chat replies: a text, or one tool call per {id, name, arguments}.

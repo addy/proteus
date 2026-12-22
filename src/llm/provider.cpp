@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <sys/stat.h>
+#include <tuple>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -133,6 +134,33 @@ std::string detect_image_mime(std::string_view raw_bytes) {
     return "";
 }
 
+std::pair<int, int> image_dimensions(std::string_view raw) {
+    const auto at = [&](size_t i) { return i < raw.size() ? static_cast<int>(static_cast<unsigned char>(raw[i])) : 0; };
+    const auto big = [&](size_t i) { return at(i) << 8 | at(i + 1); };
+    const auto little = [&](size_t i) { return at(i) | at(i + 1) << 8; };
+    const std::string mime = detect_image_mime(raw);
+    if (mime == "image/png") {
+        const auto number = [&](size_t i) { return big(i) < 0x8000 ? big(i) << 16 | big(i + 2) : 0; };
+        return {number(16), number(20)};
+    }
+    if (mime == "image/gif") return {little(6), little(8)};
+    if (mime == "image/webp") {
+        const std::string_view kind = raw.substr(12, 4);
+        if (kind == "VP8X") return {(little(24) | at(26) << 16) + 1, (little(27) | at(29) << 16) + 1};
+        if (kind == "VP8L") return {(little(21) & 0x3FFF) + 1, (little(22) >> 6 | (at(24) & 0x0F) << 10) + 1};
+        if (kind == "VP8 ") return {little(26) & 0x3FFF, little(28) & 0x3FFF};
+    }
+    if (mime == "image/jpeg") {
+        for (size_t i = 2; i + 8 < raw.size() && at(i) == 0xFF;) {
+            const int marker = at(i + 1);
+            const bool starts_frame = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+            if (starts_frame) return {big(i + 7), big(i + 5)};
+            i += marker == 0xFF ? 1 : 2 + static_cast<size_t>(big(i + 2));  // a marker can have fill bytes before it
+        }
+    }
+    return {0, 0};
+}
+
 std::string format_image_size(size_t bytes) {
     char buf[32];
     if (bytes >= 1024u * 1024u) {
@@ -166,6 +194,7 @@ Result<ImageAttachment> make_image_attachment_from_bytes(std::string_view raw_by
         reinterpret_cast<const unsigned char*>(raw_bytes.data()), raw_bytes.size());
     out.label = std::string(label);
     out.byte_size = raw_bytes.size();
+    std::tie(out.width, out.height) = image_dimensions(raw_bytes);
     return Result<ImageAttachment>::Ok(std::move(out));
 }
 
@@ -448,6 +477,31 @@ static std::string prov_bedrock_claude_base(std::string base) {
     return base.ends_with("/anthropic") ? base : base + "/anthropic";
 }
 
+// The last model from before Gemini 3 has neither validated calls nor required signatures, and takes no images from tools.
+static bool prov_is_modern_gemini(const CompletionRequest& req) {
+    return !to_lower(trim(req.model)).starts_with("gemini-2.5-flash-lite");
+}
+
+// The images of a tool's result that the model sees. Claude takes only text from a call that has failed.
+static std::vector<const ImageAttachment*> prov_tool_images(const CompletionRequest& req, const ToolResultMessage& tr) {
+    std::vector<const ImageAttachment*> out;
+    for (const auto& img : tr.images) {
+        if (!tr.is_error && tool_image_problem(req, img).empty()) out.push_back(&img);
+    }
+    return out;
+}
+
+static yyjson_mut_val* prov_claude_image(yyjson_mut_doc* doc, const ImageAttachment& img) {
+    yyjson_mut_val* src = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, src, "type", "base64");
+    yyjson_mut_obj_add_str(doc, src, "media_type", img.mime_type.c_str());
+    yyjson_mut_obj_add_str(doc, src, "data", img.base64_data.c_str());
+    yyjson_mut_val* block = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, block, "type", "image");
+    yyjson_mut_obj_add_val(doc, block, "source", src);
+    return block;
+}
+
 // How many tokens a model may think, if it takes a number and no level.
 static int prov_thinking_budget(Effort effort) {
     return effort <= Effort::Low ? 2048 : effort == Effort::Medium ? 6144 : effort == Effort::High ? 12288 : 24576;
@@ -707,6 +761,29 @@ bool read_compaction_block(const std::string& json, std::string& summary, std::s
     return found;
 }
 
+// Read on 2026-12-22: platform.claude.com/docs/en/build-with-claude/vision (limits) and .../tool-use/handle-tool-calls,
+// OpenAI's openapi.yaml ("For tool messages, only type `text` is supported" in Chat Completions), and the discovery
+// document of the Gemini API (FunctionResponseBlob).
+std::string tool_image_problem(const CompletionRequest& req, const ImageAttachment& img) {
+    constexpr size_t kMiB = 1024 * 1024;
+    constexpr int kMostPixels = 8000;  // on a side
+    const ModelFamily family = prov_model_facts(req).family;
+    const bool takes_images = (req.provider == ProviderKind::Anthropic && family == ModelFamily::Claude) ||
+                              (req.provider == ProviderKind::OpenAIResponses && family == ModelFamily::OpenAI) ||
+                              (req.provider == ProviderKind::Gemini && prov_is_modern_gemini(req) && !req.gemini_compat_mode);
+    // Another model could refuse the image, and with it the conversation. Copilot wants a header for images.
+    if (!takes_images || prov_is_copilot(req)) return "this API takes only text from tools";
+    const bool is_gif = img.mime_type == "image/gif";
+    if (img.mime_type != "image/png" && img.mime_type != "image/jpeg" && img.mime_type != "image/webp" && !is_gif) {
+        return "models only see PNG, JPEG, WebP and GIF";
+    }
+    if (is_gif && req.provider == ProviderKind::Gemini) return "this API takes no GIF from tools";
+    const size_t most = prov_is_bedrock(req) ? 5 : 10;
+    if (img.base64_data.size() > most * kMiB) return "this API takes at most " + std::to_string(most) + " MB for an image, in Base64";
+    if (img.width > kMostPixels || img.height > kMostPixels) return "no side may have more than 8000 pixels";
+    return "";
+}
+
 Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     if (req.model.empty()) {
         return Result<HttpRequest>::Err("Model name must not be empty");
@@ -812,7 +889,15 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 for (const auto& tr : m.tool_results) {
                     last = add_block("tool_result");
                     yyjson_mut_obj_add_str(doc, last, "tool_use_id", tr.tool_call_id.c_str());
-                    yyjson_mut_obj_add_str(doc, last, "content", tr.content.c_str());
+                    if (const auto images = prov_tool_images(req, tr); images.empty()) {
+                        yyjson_mut_obj_add_str(doc, last, "content", tr.content.c_str());
+                    } else {
+                        yyjson_mut_val* parts = yyjson_mut_obj_add_arr(doc, last, "content");
+                        yyjson_mut_val* text = yyjson_mut_arr_add_obj(doc, parts);
+                        yyjson_mut_obj_add_str(doc, text, "type", "text");
+                        yyjson_mut_obj_add_str(doc, text, "text", tr.content.c_str());
+                        for (const ImageAttachment* img : images) yyjson_mut_arr_append(parts, prov_claude_image(doc, *img));
+                    }
                     if (tr.is_error) yyjson_mut_obj_add_bool(doc, last, "is_error", true);
                 }
                 if (is_block) {
@@ -823,13 +908,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_obj_add_strn(doc, b, "content", summary.data(), summary.size());
                     yyjson_mut_arr_append(content, b);
                 } else if (m.role == Role::User) {
-                    for (const auto& img : m.images) {
-                        yyjson_mut_val* src = yyjson_mut_obj(doc);
-                        yyjson_mut_obj_add_str(doc, src, "type", "base64");
-                        yyjson_mut_obj_add_str(doc, src, "media_type", img.mime_type.c_str());
-                        yyjson_mut_obj_add_str(doc, src, "data", img.base64_data.c_str());
-                        yyjson_mut_obj_add_val(doc, add_block("image"), "source", src);
-                    }
+                    for (const auto& img : m.images) yyjson_mut_arr_append(content, prov_claude_image(doc, img));
                     if (!m.notes.empty()) yyjson_mut_obj_add_str(doc, add_block("text"), "text", m.notes.c_str());
                     const bool only_images = m.text.empty() && !m.images.empty();
                     last = add_block("text");
@@ -1086,7 +1165,20 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         yyjson_mut_val* item = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, item, "type", "function_call_output");
                         yyjson_mut_obj_add_str(doc, item, "call_id", tr.tool_call_id.c_str());
-                        yyjson_mut_obj_add_str(doc, item, "output", tr.content.c_str());
+                        if (const auto images = prov_tool_images(req, tr); images.empty()) {
+                            yyjson_mut_obj_add_str(doc, item, "output", tr.content.c_str());
+                        } else {
+                            yyjson_mut_val* parts = yyjson_mut_obj_add_arr(doc, item, "output");
+                            yyjson_mut_val* text = yyjson_mut_arr_add_obj(doc, parts);
+                            yyjson_mut_obj_add_str(doc, text, "type", "input_text");
+                            yyjson_mut_obj_add_str(doc, text, "text", tr.content.c_str());
+                            for (const ImageAttachment* img : images) {
+                                yyjson_mut_val* part = yyjson_mut_arr_add_obj(doc, parts);
+                                yyjson_mut_obj_add_str(doc, part, "type", "input_image");
+                                yyjson_mut_obj_add_strcpy(doc, part, "image_url", ("data:" + img->mime_type + ";base64," + img->base64_data).c_str());
+                                yyjson_mut_obj_add_str(doc, part, "detail", "high");  // the default costs up to four times as much
+                            }
+                        }
                         yyjson_mut_arr_append(input, item);
                     }
                 } else if (m.role == Role::Assistant) {
@@ -1153,8 +1245,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 http.headers.emplace_back("x-goog-api-key", req.api_key);
             }
 
-            // The last model from before Gemini 3 has neither validated calls nor required signatures.
-            const bool modern_gemini = !to_lower(trim(req.model)).starts_with("gemini-2.5-flash-lite");
+            const bool modern_gemini = prov_is_modern_gemini(req);
             const bool emit_call_ids = !req.gemini_compat_mode;
 
             if (!req.system_prompt.empty()) {
@@ -1245,6 +1336,15 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                             yyjson_mut_obj_add_str(doc, resp, "output", tr.content.c_str());
                         }
                         yyjson_mut_obj_add_val(doc, fr, "response", resp);
+                        if (const auto images = prov_tool_images(req, tr); !images.empty()) {
+                            yyjson_mut_val* blobs = yyjson_mut_obj_add_arr(doc, fr, "parts");
+                            for (const ImageAttachment* img : images) {
+                                yyjson_mut_val* blob = yyjson_mut_obj_add_obj(doc, yyjson_mut_arr_add_obj(doc, blobs), "inlineData");
+                                yyjson_mut_obj_add_str(doc, blob, "mimeType", img->mime_type.c_str());
+                                yyjson_mut_obj_add_str(doc, blob, "data", img->base64_data.c_str());
+                                yyjson_mut_obj_add_str(doc, blob, "displayName", img->label.c_str());
+                            }
+                        }
                         yyjson_mut_obj_add_val(doc, p, "functionResponse", fr);
                         yyjson_mut_arr_append(parts, p);
                     }

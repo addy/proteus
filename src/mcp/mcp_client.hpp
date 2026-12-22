@@ -3,6 +3,7 @@
 #include "core/background_work.hpp"
 #include "core/program.hpp"
 #include "core/result.hpp"
+#include "mcp/mcp_content.hpp"
 #include "mcp/oauth.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
@@ -199,14 +200,18 @@ public:
     // The last 4 KB that a stdio server has printed, apart from its messages to us.
     std::string printed() const;
 
-    // Core MCP operations. Those with `should_cancel` return soon after it does, and tell the server.
+    // Core MCP operations. Those with `should_cancel` return soon after it does, and tell the server. In `folder`, images
+    // and other files of a result are saved.
     Result<std::vector<McpToolInfo>> list_tools();
-    Result<std::string> call_tool(const std::string& tool_name,
-                                  const std::string& args_json,
-                                  const std::function<bool()>& should_cancel = nullptr);
+    Result<McpContent> call_tool(const std::string& tool_name,
+                                 const std::string& args_json,
+                                 const std::function<bool()>& should_cancel = nullptr,
+                                 const std::string& folder = "");
 
     Result<std::vector<McpResourceInfo>> list_resources();
-    Result<std::string> read_resource(const std::string& uri, const std::function<bool()>& should_cancel = nullptr);
+    Result<McpContent> read_resource(const std::string& uri,
+                                     const std::function<bool()>& should_cancel = nullptr,
+                                     const std::string& folder = "");
 
     Result<std::vector<McpPromptInfo>> list_prompts();
     Result<std::string> get_prompt(const std::string& prompt_name,
@@ -410,22 +415,26 @@ public:
     std::vector<McpToolInfo> all_tools();
 
     // Executes an MCP tool with PermissionEngine ("mcp:<srv>:<tool>") + SQLite tool_audit. Like the two below, it
-    // connects a server that isn't connected or has ended, and returns soon after `should_cancel` does.
+    // connects a server that isn't connected or has ended, and returns soon after `should_cancel` does. Images and other
+    // files of the result are saved in `folder`.
     ToolExecutionResult execute_tool(const std::string& server_name,
                                      const std::string& tool_name,
                                      const std::string& args_json,
                                      const std::string& session_id = "",
                                      const std::string& parent_call_id = "",
                                      const std::string* hook_question = nullptr,
-                                     const std::function<bool()>& should_cancel = nullptr);
+                                     const std::function<bool()>& should_cancel = nullptr,
+                                     const std::string& folder = "");
     // These don't ask PermissionEngine and write no audit.
-    Result<std::string> call_tool(const std::string& server_name,
-                                  const std::string& tool_name,
-                                  const std::string& args_json,
-                                  const std::function<bool()>& should_cancel = nullptr);
-    Result<std::string> read_resource(const std::string& server_name,
-                                      const std::string& uri,
-                                      const std::function<bool()>& should_cancel = nullptr);
+    Result<McpContent> call_tool(const std::string& server_name,
+                                 const std::string& tool_name,
+                                 const std::string& args_json,
+                                 const std::function<bool()>& should_cancel = nullptr,
+                                 const std::string& folder = "");
+    Result<McpContent> read_resource(const std::string& server_name,
+                                     const std::string& uri,
+                                     const std::function<bool()>& should_cancel = nullptr,
+                                     const std::string& folder = "");
 
     // Parses "mcp__<server>__<tool>" naming convention used for direct LLM tool dispatch.
     static bool parse_qualified_tool_name(std::string_view full_name,

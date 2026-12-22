@@ -98,6 +98,7 @@ struct RegisteredHooks {
     std::vector<ShellHookSpec> shell_hooks;
     std::vector<LoadedPluginInfo> plugins;
     std::string called_server;        // the MCP server that a plugin waits for right now
+    std::string output_folder;        // for images and other files from MCP servers
 };
 
 class HookEngine {
@@ -129,6 +130,11 @@ public:
     void set_time_limits(int event_ms, int tool_ms) {
         event_limit_ms_ = event_ms;
         tool_limit_ms_ = tool_ms;
+    }
+
+    void set_output_folder(const std::string& folder) {
+        std::lock_guard<std::mutex> lk(registered_.mu);
+        registered_.output_folder = folder;
     }
 
     // Fires a lifecycle event across all matching JS plugins and shell hooks.

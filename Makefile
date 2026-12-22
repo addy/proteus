@@ -169,6 +169,7 @@ LIB_SRCS    := \
 	src/tools/search.cpp \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
+	src/mcp/mcp_content.cpp \
 	src/mcp/mcp_client.cpp \
 	src/mcp/mcp_server.cpp \
 	src/js/ts_stripper.cpp \

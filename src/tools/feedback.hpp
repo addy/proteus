@@ -35,9 +35,10 @@ std::string new_output_folder(const std::string& session_id);
 void remove_output_folder(const std::string& folder);
 
 // Creates a private file for output in this folder and sets `path`.
-FILE* create_output_file(const std::string& folder, std::string_view label, std::string* path);
-// Saves a text there. Returns its path in the form that other programs know, or "" if that failed.
-std::string save_output(std::string_view text, const std::string& folder, std::string_view label);
+FILE* create_output_file(const std::string& folder, std::string_view label, std::string* path, std::string_view extension = ".log");
+// Saves a text there, or the content of any other file. Returns its path in the form that other programs know, or "" if
+// that failed.
+std::string save_output(std::string_view text, const std::string& folder, std::string_view label, std::string_view extension = ".log");
 
 // Head + notable error/warning/test lines + tail of a text over max_chars. `saved` says where all of
 // it is, like "full output saved to /tmp/x.log".

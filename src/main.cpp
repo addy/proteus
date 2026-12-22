@@ -801,12 +801,12 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         }
         auto targets = connect_targets(pos[2]);
         if (targets.empty()) return 1;
-        auto res = mcp.get_client(pos[2])->read_resource(pos[3]);
+        auto res = mcp.get_client(pos[2])->read_resource(pos[3], nullptr, proteus::new_output_folder("mcp"));
         if (!res.ok()) {
             std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
             return 1;
         }
-        std::fprintf(stdout, "%s\n", res.value->c_str());
+        std::fprintf(stdout, "%s\n", res.value->text.c_str());
         return 0;
     }
 
@@ -836,7 +836,7 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
         auto targets = connect_targets(pos[2]);
         if (targets.empty()) return 1;
         std::string args = pos.size() >= 5 ? pos[4] : "{}";
-        auto res = mcp.execute_tool(pos[2], pos[3], args);
+        auto res = mcp.execute_tool(pos[2], pos[3], args, "", "", nullptr, nullptr, proteus::new_output_folder("mcp"));
         std::fprintf(res.is_error ? stderr : stdout, "%s\n", res.output.c_str());
         return res.is_error ? 1 : 0;
     }

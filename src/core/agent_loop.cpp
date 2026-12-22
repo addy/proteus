@@ -18,6 +18,7 @@
 #include <map>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 
 #ifdef __COSMOPOLITAN__
@@ -687,6 +688,35 @@ static yyjson_mut_val* parts_to_json(yyjson_mut_doc* doc, const Message& msg) {
     return list;
 }
 
+static void images_to_json(yyjson_mut_doc* doc, yyjson_mut_val* owner, const std::vector<ImageAttachment>& images) {
+    if (images.empty()) return;
+    yyjson_mut_val* list = yyjson_mut_obj_add_arr(doc, owner, "images");
+    for (const auto& img : images) {
+        yyjson_mut_val* o = yyjson_mut_arr_add_obj(doc, list);
+        yyjson_mut_obj_add_str(doc, o, "mime_type", img.mime_type.c_str());
+        yyjson_mut_obj_add_str(doc, o, "base64_data", img.base64_data.c_str());
+        if (!img.label.empty()) yyjson_mut_obj_add_str(doc, o, "label", img.label.c_str());
+        yyjson_mut_obj_add_uint(doc, o, "byte_size", static_cast<uint64_t>(img.byte_size));
+    }
+}
+
+static std::vector<ImageAttachment> images_from_json(yyjson_val* owner) {
+    std::vector<ImageAttachment> out;
+    size_t i = 0, max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(yyjson_obj_get(owner, "images"), i, max, item) {
+        ImageAttachment img;
+        img.mime_type = j_str(item, "mime_type");
+        img.base64_data = j_str(item, "base64_data");
+        img.label = j_str(item, "label");
+        img.byte_size = static_cast<size_t>(j_i64(item, "byte_size", 0));
+        if (img.mime_type.empty() || img.base64_data.empty()) continue;
+        std::tie(img.width, img.height) = image_dimensions(base64_decode(img.base64_data).value_or(""));
+        out.push_back(std::move(img));
+    }
+    return out;
+}
+
 static void parts_from_json(yyjson_val* list, Message& msg) {
     auto to_text = [](yyjson_val* v) {
         size_t len = 0;
@@ -776,22 +806,12 @@ std::string serialize_message_json(const Message& msg) {
             yyjson_mut_obj_add_str(doc, o, "tool_name", tr.tool_name.c_str());
             yyjson_mut_obj_add_str(doc, o, "content", (tr.unfolded.empty() ? tr.content : tr.unfolded).c_str());
             yyjson_mut_obj_add_bool(doc, o, "is_error", tr.is_error);
+            images_to_json(doc, o, tr.images);
             yyjson_mut_arr_append(trs, o);
         }
         yyjson_mut_obj_add_val(doc, root, "tool_results", trs);
     }
-    if (!msg.images.empty()) {
-        yyjson_mut_val* imgs = yyjson_mut_arr(doc);
-        for (const auto& img : msg.images) {
-            yyjson_mut_val* o = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_str(doc, o, "mime_type", img.mime_type.c_str());
-            yyjson_mut_obj_add_str(doc, o, "base64_data", img.base64_data.c_str());
-            if (!img.label.empty()) yyjson_mut_obj_add_str(doc, o, "label", img.label.c_str());
-            yyjson_mut_obj_add_uint(doc, o, "byte_size", static_cast<uint64_t>(img.byte_size));
-            yyjson_mut_arr_append(imgs, o);
-        }
-        yyjson_mut_obj_add_val(doc, root, "images", imgs);
-    }
+    images_to_json(doc, root, msg.images);
 
     std::string out = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
@@ -851,23 +871,11 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
             tr.tool_name = j_str(item, "tool_name");
             tr.content = j_str(item, "content");
             tr.is_error = j_bool(item, "is_error");
+            tr.images = images_from_json(item);
             msg.tool_results.push_back(std::move(tr));
         }
     }
-    if (yyjson_val* imgs = yyjson_obj_get(root, "images"); yyjson_is_arr(imgs)) {
-        size_t i = 0, max = 0;
-        yyjson_val* item = nullptr;
-        yyjson_arr_foreach(imgs, i, max, item) {
-            ImageAttachment img;
-            img.mime_type = j_str(item, "mime_type");
-            img.base64_data = j_str(item, "base64_data");
-            img.label = j_str(item, "label");
-            img.byte_size = static_cast<size_t>(j_i64(item, "byte_size", 0));
-            if (!img.mime_type.empty() && !img.base64_data.empty()) {
-                msg.images.push_back(std::move(img));
-            }
-        }
-    }
+    msg.images = images_from_json(root);
 
     yyjson_doc_free(doc);
     return Result<Message>::Ok(std::move(msg));
@@ -1266,6 +1274,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
 
     spill_dir_ = new_output_folder(session_id_);
     if (permissions_) permissions_->add_readable_dir(spill_dir_);
+    if (hooks_ && cfg_.subagent_depth == 0) hooks_->set_output_folder(spill_dir_);
 
     if (overlay_) {
         (void)promoted_tools_.reload(*overlay_, store_, session_id_, reserved_tool_names(),
@@ -3004,6 +3013,49 @@ void AgentLoop::tell_refusal(const std::string& tool_name, std::string_view outp
     on_refusal_(tool_name, std::string(output));
 }
 
+namespace {
+
+// The images that the calls of a script return, several of them at the same time. See keep_shown_images().
+class ScriptImages {
+public:
+    void take_from(ToolExecutionResult& nested) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& img : std::exchange(nested.images, {})) {
+            if (bytes_ + img.base64_data.size() > kMostBytes) return;
+            bytes_ += img.base64_data.size();
+            images_.push_back(std::move(img));
+        }
+    }
+    std::vector<ImageAttachment> take_all() { return std::move(images_); }
+
+private:
+    static constexpr size_t kMostBytes = 64 * 1024 * 1024;  // a loop can make any number of them
+    std::mutex mu_;
+    std::vector<ImageAttachment> images_;
+    size_t bytes_ = 0;
+};
+
+}  // namespace
+
+// Leaves a result the images that the model will see: those whose file the text names, because a script can also have
+// looked at one just for itself. If the model can't see an image, the text says why.
+void AgentLoop::keep_shown_images(ToolExecutionResult& res) const {
+    constexpr size_t kMostImages = 20;
+    if (res.is_error) res.images.clear();  // Claude takes only text from a call that has failed
+    std::erase_if(res.images, [&](const ImageAttachment& img) { return res.output.find(img.label) == std::string::npos; });
+    const CompletionRequest here = request_with_settings(cfg_);
+    std::set<std::string> problems;
+    std::erase_if(res.images, [&](const ImageAttachment& img) {
+        std::string problem = tool_image_problem(here, img);
+        return !problem.empty() && (problems.insert(std::move(problem)), true);
+    });
+    for (const auto& problem : problems) res.output += "\n[Not shown, because " + problem + "]";
+    if (res.images.size() > kMostImages) {
+        res.images.resize(kMostImages);
+        res.output += "\n[Only the first " + std::to_string(kMostImages) + " images are shown]";
+    }
+}
+
 ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_name,
                                                       const std::string& args_json,
                                                       const std::string& parent_call_id,
@@ -3176,14 +3228,16 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         }
         opts.should_cancel = should_cancel;
         std::atomic<bool> only_read{true};  // calls in Promise.all come from several threads
+        ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, &only_read](const std::string& nested_tool,
-                               const std::string& nested_args,
-                               const std::string& parent_id,
-                               const std::function<bool()>& script_is_over) {
+            [this, &only_read, &images](const std::string& nested_tool,
+                                        const std::string& nested_args,
+                                        const std::string& parent_id,
+                                        const std::function<bool()>& script_is_over) {
                 ToolExecutionResult nested =
                     dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
+                images.take_from(nested);
                 if (!nested.only_read && !tool_only_reads(nested_tool)) only_read.store(false);
                 return nested;
             },
@@ -3206,6 +3260,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         auto cm = engine.execute(code, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
         res.only_read = only_read.load();
+        res.images = images.take_all();
 
         if (store_ && store_->is_open() && !session_id_.empty()) {
             ToolAuditRecord aud;
@@ -3336,7 +3391,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         std::string srv, tool;
         if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
             return apply_post_hook(mcp_->execute_tool(srv, tool, effective_args, session_id_, parent_call_id,
-                                                      hook_question, should_cancel));
+                                                      hook_question, should_cancel, spill_dir_));
         }
         if (!resource.tool_name.empty()) {
             PermissionDecision dec{true, "allow", ""};
@@ -3344,10 +3399,11 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             t0 = unix_now_ms();  // leaves out the time the question was open
             ToolExecutionResult res{"Permission denied: " + dec.reason, true, "", dec.decision_label};
             if (dec.allowed) {
-                auto content = mcp_->read_resource(resource_server, resource.target, should_cancel);
+                auto content = mcp_->read_resource(resource_server, resource.target, should_cancel, spill_dir_);
                 res = content.ok()
-                          ? ToolExecutionResult{std::move(*content.value), false, "", dec.decision_label}
+                          ? ToolExecutionResult{std::move(content.value->text), false, "", dec.decision_label}
                           : ToolExecutionResult{"Error: " + content.error->message, true, "", dec.decision_label};
+                if (content.ok()) res.images = std::move(content.value->images);
             }
             if (store_ && store_->is_open() && !session_id_.empty()) {
                 ToolAuditRecord aud;
@@ -3440,13 +3496,16 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         opts.nested_depth = tl_promoted_depth;
         opts.max_nested_depth = kMaxPromotedNestedDepth;
         opts.should_cancel = should_cancel;
+        ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this](const std::string& nested_tool,
-                   const std::string& nested_args,
-                   const std::string& parent_id,
-                   const std::function<bool()>& script_is_over) {
-                return dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
+            [this, &images](const std::string& nested_tool,
+                            const std::string& nested_args,
+                            const std::string& parent_id,
+                            const std::function<bool()>& script_is_over) {
+                ToolExecutionResult nested = dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
+                images.take_from(nested);
+                return nested;
             },
             cfg_.workspace_dir);
         engine.set_promoted_tools(
@@ -3464,6 +3523,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             });
         auto cm = engine.execute_promoted(*pdef.value, effective_args, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
+        res.images = images.take_all();
 
         if (store_ && store_->is_open() && !session_id_.empty()) {
             ToolAuditRecord aud;
@@ -4850,6 +4910,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (cbs.on_tool_end) cbs.on_tool_end(tc, res);
             ++summary.tool_calls_executed;
             ToolResultMessage tr_msg{tc.id, tc.name, to_valid_utf8(std::move(res.output)), res.is_error};
+            tr_msg.images = std::move(res.images);
             record_tool_outcome(tc, tr_msg);
             tool_msg.tool_results.push_back(std::move(tr_msg));
         };
@@ -4860,6 +4921,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             std::function<void(const std::string&)> on_output;
             if (cbs.on_tool_output) on_output = [&](const std::string& lines) { cbs.on_tool_output(tc, lines); };
             ToolExecutionResult res = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel, on_output);
+            keep_shown_images(res);
             if (tc.name != "web_fetch") {  // has a limit of its own, max_bytes
                 res.output = shape_large_output(res.output, spill_dir_, "tool", kMaxToolResultBytes);
             }
@@ -4900,7 +4962,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 for (size_t k = 0; k < count; ++k) {
                     if (!finished[k]) continue;
                     so_far.tool_results.push_back(ToolResultMessage{
-                        calls[k].id, calls[k].name, results[k].output, results[k].is_error});
+                        calls[k].id, calls[k].name, results[k].output, results[k].is_error, "", results[k].images});
                 }
                 lk.unlock();
                 save_results(so_far);

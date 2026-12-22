@@ -5,6 +5,7 @@
 #include "core/agent_loop.hpp"
 #include "core/process_util.hpp"
 #include "llm/provider.hpp"
+#include "mcp/mcp_client.hpp"
 #include "store/store.hpp"
 #include "tui/tui_app.hpp"
 
@@ -73,6 +74,27 @@ std::string canon(const std::string& json) {
     return out;
 }
 
+// What a tool returned: a text, or a list of a text and images. `problem` says why a provider would refuse it.
+std::string read_result(yyjson_val* v, std::string& problem) {
+    if (!yyjson_is_arr(v)) return yyjson_is_str(v) ? yyjson_get_str(v) : "";
+    std::string text;
+    size_t i = 0, n = 0;
+    yyjson_val* part = nullptr;
+    yyjson_arr_foreach(v, i, n, part) {
+        const std::string type = text_at(part, "type");
+        if (type == "text" || type == "input_text") {
+            text += text_at(part, "text");
+            continue;
+        }
+        yyjson_val* source = yyjson_obj_get(part, "source");
+        std::string url = text_at(part, "image_url");  // OpenAI's form
+        if (type == "image") url = "data:" + text_at(source, "media_type") + ";" + text_at(source, "type") + "," + text_at(source, "data");
+        if (type != "image" && type != "input_image") problem = "a result can't have a part of the type " + type;
+        else if (!has(url, "data:image/png;base64,iVBORw0KGgo")) problem = "Could not process image";
+    }
+    return text;
+}
+
 // The parts of a request that every later request has to repeat.
 struct Request {
     std::string system, tools;
@@ -124,7 +146,7 @@ Request read_request(ApiKind kind, const std::string& body) {
                     last_type = text_at(part, "type");
                     if (last_type == "text") on_text(role, text_at(part, "text"));
                     else if (last_type == "tool_use") open_calls.push_back(text_at(part, "id"));
-                    else if (last_type == "tool_result") on_result(text_at(part, "tool_use_id"), text_at(part, "content"));
+                    else if (last_type == "tool_result") on_result(text_at(part, "tool_use_id"), read_result(yyjson_obj_get(part, "content"), r.problem));
                     else if (role != "assistant") fail(last_type + " in a user message");
                 }
                 if (has(last_type, "thinking")) fail("a message ends with a thinking block");
@@ -168,7 +190,7 @@ Request read_request(ApiKind kind, const std::string& body) {
                     continue;
                 }
                 if (type == "function_call") open_calls.push_back(text_at(msg, "call_id"));
-                else if (type == "function_call_output") on_result(text_at(msg, "call_id"), text_at(msg, "output"));
+                else if (type == "function_call_output") on_result(text_at(msg, "call_id"), read_result(yyjson_obj_get(msg, "output"), r.problem));
                 else if (type != "reasoning") on_text(role, text_at(msg, "content"));
                 r.items.push_back(canon(msg));
             }
@@ -2324,6 +2346,47 @@ TEST(a_prompt_names_the_session_and_not_a_command) {
     (void)agent->run_users_command("echo three");
     EXPECT_TRUE(agent->run_turn("Bye", {}).ok());
     EXPECT_EQ(title(), std::string("Fix the tests"));
+}
+
+// Each API has a form of its own for an image from a tool. OpenAI's older one has none.
+TEST(images_from_tools_stay_in_the_conversation) {
+    const std::string data = base64_of(png_image(640, 480));
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            {say("Two pages."), call("c1", "mcp__notes__send", R"({"text":)" + json_quote(image_result(png_image(640, 480))) + "}"),
+             call("c2", "mcp__notes__send", R"({"text":)" + json_quote(image_result(png_image(320, 200))) + "}")},
+            {say("I see them.")},
+            {say("They are still there.")},
+        });
+        AgentRig rig("proteus_images", server.url());
+        use_api(rig, kind);
+        proteus::McpServerConfig notes = mock_mcp_server_config();  // see tests/mcp_servers.cpp
+        notes.name = "notes";
+        notes.args.back() = "--mcp_server";
+        notes.args.push_back(rig.ws + "/diary");
+        proteus::McpManager mcp(nullptr, nullptr, nullptr);
+        mcp.add_server_config(notes);
+        CHECK_CASE(mcp.connect_server("notes").ok(), api + "the MCP server");
+        rig.mcp = &mcp;
+        auto agent = rig.agent();
+        for (const char* prompt : {"Look at the pages", "And now?"}) {
+            const auto res = agent->run_turn(prompt, {});
+            CHECK_CASE(res.ok(), api + prompt + ": " + (res.ok() ? "" : res.error->message));
+            const std::string body = server.log().back().body;
+            const std::map<ApiKind, std::string> forms = {
+                {ApiKind::Anthropic, R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" + data + "\"}}"},
+                {ApiKind::OpenAIResponses, R"({"type":"input_image","image_url":"data:image/png;base64,)" + data + R"(","detail":"high"})"},
+                {ApiKind::Gemini, R"("parts":[{"inlineData":{"mimeType":"image/png","data":")" + data + "\""},
+                {ApiKind::OpenAIChat, "[Not shown, because this API takes only text from tools]"}};
+            CHECK_CASE(has(body, forms.at(kind)), api + prompt + ": the first image");
+            const std::string text = agent->messages().size() > 2 ? agent->messages()[2].tool_results[0].content : "";
+            CHECK_CASE(has(text, "[Image: image/png, 640x480 px, ") && !has(text, data), api + prompt + ": " + text);
+            CHECK_CASE(has(body, "[Image: image/png, 320x200 px, "), api + prompt + ": the second image has a line, too");
+            agent = rig.agent(agent->session_id());
+        }
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
 }
 
 std::vector<std::string> conformance_problems(ApiKind kind) {
