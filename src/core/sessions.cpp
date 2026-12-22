@@ -82,9 +82,12 @@ Result<std::string> open_session(AgentLoop& agent, Store& store, const AppConfig
 
 namespace {
 
-// The choice is in the KV table, in rows that belong to no session.
+// The choice is in the KV table, in rows that belong to no session. While a config.json isn't valid JSON, nobody can say
+// which row it is and whether it still counts. Then this is empty.
 std::string choice_key(const OverlayFS& overlay) {
-    const AppConfig project = overlay.written_config({Layer::Project});
+    const auto loaded = overlay.written_config({Layer::Project});
+    if (!loaded.ok() || !overlay.written_config({Layer::User}).ok()) return "";
+    const AppConfig& project = *loaded.value;
     const bool has_own = !project.default_provider.empty() || !project.default_effort.empty() || !project.providers.empty();
     return "last_choice|" + overlay.packed_defaults() + "|" + (has_own ? overlay.project_root() : "");
 }
@@ -92,19 +95,20 @@ std::string choice_key(const OverlayFS& overlay) {
 // What config.json of the user and of the project say about the default, and about the provider that was picked.
 std::string choice_defaults(const OverlayFS& overlay, const std::string& picked) {
     const auto all = overlay.load_config();
-    const AppConfig written = overlay.written_config({Layer::User, Layer::Project});
+    const AppConfig written = overlay.written_config({Layer::User, Layer::Project}).value.value_or(AppConfig{});
     std::string text = written.default_provider + "\n" + written.default_effort;
     for (const auto& name : {all.ok() ? all.value->default_provider : std::string(), picked}) {
         const ProviderConfig entry = provider_entry(written, name);
-        text += "\n" + entry.model + "\n" + entry.effort;
+        text += "\n" + entry.model + "\n" + entry.effort + "\n" + entry.base_url;
     }
     return text;
 }
 
 }  // namespace
 
-ModelChoice last_choice(Store& store, const OverlayFS& overlay) {
+ModelChoice last_choice(Store& store, const OverlayFS& overlay, bool* ended) {
     const std::string key = choice_key(overlay);
+    if (key.empty()) return {};
     const auto saved = store.kv_get("", key);
     if (!saved.ok() || !*saved.value) return {};
     yyjson_doc* doc = yyjson_read((**saved.value).c_str(), (**saved.value).size(), 0);
@@ -112,12 +116,13 @@ ModelChoice last_choice(Store& store, const OverlayFS& overlay) {
     ModelChoice last{json_str(root, "provider"), json_str(root, "model"), json_str(root, "effort")};
     const bool counts = json_str(root, "defaults") == choice_defaults(overlay, last.provider);
     yyjson_doc_free(doc);
-    if (counts) return last;
-    (void)store.kv_del("", key);  // or it would come back if config.json is changed back
-    return {};
+    if (ended) *ended = !counts;
+    return counts ? last : ModelChoice{};
 }
 
 bool remember_choice(Store& store, const OverlayFS& overlay, const ModelChoice& picked) {
+    const std::string key = choice_key(overlay);
+    if (key.empty()) return false;
     ModelChoice now = last_choice(store, overlay);
     if (!picked.provider.empty()) {
         now.provider = picked.provider;
@@ -133,11 +138,13 @@ bool remember_choice(Store& store, const OverlayFS& overlay, const ModelChoice& 
     yyjson_mut_obj_add_strcpy(doc, root, "defaults", choice_defaults(overlay, now.provider).c_str());
     const std::string json = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
-    return store.kv_set("", choice_key(overlay), json).ok();
+    return store.kv_set("", key, json).ok();
 }
 
 void use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, const ModelFlags& flags) {
-    const ModelChoice last = last_choice(store, overlay);
+    bool ended = false;
+    const ModelChoice last = last_choice(store, overlay, &ended);
+    if (ended) (void)store.kv_del("", choice_key(overlay));  // or it would come back if config.json is changed back
     const auto change = [&](const std::string& provider, const std::string& model, const std::string& effort) {
         ProviderConfig entry = provider_entry(cfg, provider);
         if (!model.empty()) entry.model = model;

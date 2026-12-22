@@ -44,13 +44,14 @@ struct ModelChoice {
     std::string model = "";     // empty: the one that config.json has for the provider
     std::string effort = "";    // empty: none was picked; "default": the model's own
 };
-ModelChoice last_choice(Store& store, const OverlayFS& overlay);
+// Empty if there is none, if it doesn't count any more (then `ended` is set), or while a config.json isn't valid JSON.
+ModelChoice last_choice(Store& store, const OverlayFS& overlay, bool* ended = nullptr);
 
 // Saves the parts of a choice that aren't empty. Returns false if it can't be saved.
 bool remember_choice(Store& store, const OverlayFS& overlay, const ModelChoice& picked);
 
-// Changes the defaults in `cfg` to the last choice. If the flags say anything about the provider or the model,
-// only its effort counts.
+// Changes the defaults in `cfg` to the last choice, and forgets it if it doesn't count any more. If the flags say
+// anything about the provider or the model, only its effort counts.
 void use_last_choice(Store& store, const OverlayFS& overlay, AppConfig& cfg, const ModelFlags& flags);
 
 }  // namespace proteus

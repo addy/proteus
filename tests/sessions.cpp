@@ -1086,6 +1086,7 @@ TEST(new_sessions_start_with_the_last_choice) {
         {with(config, "first-model", "new-model"), "first/new-model medium"},
         {with(config, R"("model":"first-model")", R"("model":"first-model","effort":"low")"), "first/first-model low"},
         {with(config, "second-model", "new-model"), "first/first-model medium"},
+        {with(config, "http://127.0.0.1:2", "http://127.0.0.1:4"), "first/first-model medium"},
         {with(config, R"("second":)", R"("third":)"), "first/first-model medium"},
         {"{}", "openai/" + at.overlay("project").load_config().value->providers["openai"].model},
     };
@@ -1098,6 +1099,22 @@ TEST(new_sessions_start_with_the_last_choice) {
         at.set("user", config);
         CHECK_CASE(at.start() == "first/first-model medium", "changed back from " + changed + ": " + at.start());
     }
+    // A broken config.json ends nothing. Somebody may be in the middle of writing it.
+    for (const std::string layer : {"user", "project"}) {
+        at.set("user", config);
+        at.pick(choice);
+        at.set(layer, config.substr(0, config.size() / 2));
+        CHECK_CASE(!has(at.start(), "large") && !proteus::remember_choice(at.store, at.overlay("project"), {.effort = "low"}), "broken: " + layer);
+        at.set(layer, layer == "user" ? config : "{}");
+        CHECK_CASE(at.start() == "second/large high", "whole again: " + layer + ", " + at.start());
+    }
+    // --info only looks at it.
+    at.set("user", with(config, "first-model", "new-model"));
+    bool ended = false;
+    EXPECT_TRUE(proteus::last_choice(at.store, at.overlay("project"), &ended).model.empty() && ended);
+    at.set("user", config);
+    EXPECT_EQ(at.start(), std::string("second/large high"));
+
     // Other changes don't matter.
     at.pick(choice);
     at.set("user", with(config, R"({"default_provider")", R"({"max_turns":5,"default_provider")"));
