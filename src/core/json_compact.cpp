@@ -19,9 +19,9 @@ void clean_json_strings(yyjson_mut_doc* doc) {
         yyjson_mut_val* val = todo.back();
         todo.pop_back();
         if (yyjson_mut_is_str(val)) {
-            size_t replaced = 0;
-            std::string text = to_valid_utf8({yyjson_mut_get_str(val), yyjson_mut_get_len(val)}, &replaced);
-            yyjson_mut_val* copy = replaced ? yyjson_mut_strncpy(doc, text.data(), text.size()) : nullptr;
+            const std::string_view raw{yyjson_mut_get_str(val), yyjson_mut_get_len(val)};
+            const std::string text = to_valid_utf8(std::string(raw));
+            yyjson_mut_val* copy = text == raw ? nullptr : yyjson_mut_strncpy(doc, text.data(), text.size());
             if (copy) (void)yyjson_mut_set_strn(val, yyjson_mut_get_str(copy), text.size());
         } else if (yyjson_mut_is_arr(val)) {
             yyjson_mut_arr_iter it;
