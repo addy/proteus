@@ -756,11 +756,11 @@ TEST(a_session_can_change_its_model_in_every_direction) {
             }
             for (const auto& problem : session_problems(from, first.log())) CHECK_CASE(false, way + "first: " + problem);
             for (const auto& problem : session_problems(to, second.log())) CHECK_CASE(false, way + "second: " + problem);
-            // What only the first provider can read stays there.
-            for (const auto& x : second.log()) {
-                CHECK_CASE(!has(x.body, "sig_") && !has(x.body, "enc_") && !has(x.body, "phase"), way + "no foreign fields");
-                break;  // later requests have the second one's own
-            }
+            // What only the first provider can read stays there. The first request shows it, and session_problems()
+            // makes sure that the later ones only add to it, with the second one's own fields.
+            const auto log = second.log();
+            const std::string body = log.empty() ? "sig_" : log[0].body;
+            CHECK_CASE(!has(body, "sig_") && !has(body, "enc_") && !has(body, "phase"), way + "no foreign fields");
         }
     }
 }
