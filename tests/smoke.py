@@ -627,7 +627,7 @@ def command_of_the_user(box):
 
     class Model(MockModel):
         def answer(self, messages):
-            requests.append([m["content"] for m in messages if m["role"] == "user"])
+            requests.append([m["content"] for m in messages if m["role"] == "user"])  # those in a row are one message
             return {"content": "It is a plum."}
 
     with Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
@@ -639,8 +639,8 @@ def command_of_the_user(box):
         assert os.path.exists(box.path("made.txt")) and not requests, terminal.text()
         terminal.press("what is it?\r")
         terminal.wait_for("It is a plum.")
-        assert len(requests) == 1 and len(requests[0]) == 2, requests
-        assert requests[0][0].endswith("\n!echo plum | tee made.txt") and "\nplum\n" in requests[0][0], requests
+        assert len(requests) == 1 and len(requests[0]) == 1, requests
+        assert requests[0][0].endswith("\n!echo plum | tee made.txt\n\nwhat is it?") and "\nplum\n" in requests[0][0], requests
 
 
 # --- Tools, through serve-mcp ---
