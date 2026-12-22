@@ -996,8 +996,8 @@ void InputParser::feed(std::string_view bytes, std::vector<InputEvent>& out) {
         }
 
         // Control keys
-        if (b0 == '\r' || b0 == '\n') {
-            buf_.erase(0, 1);
+        if (b0 == '\r') {
+            buf_.erase(0, buf_.size() > 1 && buf_[1] == '\n' ? 2 : 1);  // some send both for Enter
             InputEvent ev;
             ev.kind = InputEvent::Kind::Key;
             ev.key = KeyCode::Enter;

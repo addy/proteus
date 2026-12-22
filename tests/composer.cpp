@@ -19,6 +19,7 @@ namespace {
 
 using proteus::tui::CellBuffer;
 using proteus::tui::InputEvent;
+using proteus::tui::InputParser;
 using proteus::tui::KeyCode;
 using proteus::tui::TuiApp;
 using proteus::tui::TuiContext;
@@ -250,6 +251,74 @@ TEST(ctrl_u_clears_one_line) {
     EXPECT_EQ(kb.text(), std::string("one\n\nthree"));
     kb.type("2");
     EXPECT_EQ(kb.text(), std::string("one\n2\nthree"));
+}
+
+// What the parser makes of the bytes of a terminal, one word per key.
+std::string keys_of(std::string_view bytes) {
+    InputParser parser;
+    std::vector<InputEvent> events;
+    parser.feed(bytes, events);
+    std::string out;
+    for (const auto& ev : events) {
+        if (!out.empty()) out += ' ';
+        if (ev.kind == InputEvent::Kind::Paste) {
+            out += "paste:" + ev.text;
+            continue;
+        }
+        if (ev.mods & proteus::tui::kModCtrl) out += "ctrl+";
+        if (ev.mods & proteus::tui::kModAlt) out += "alt+";
+        if (ev.mods & proteus::tui::kModShift) out += "shift+";
+        out += ev.key == KeyCode::Enter ? "enter" : ev.key == KeyCode::Char ? ev.text : "other";
+    }
+    return out;
+}
+
+TEST(ctrl_j_is_not_enter) {
+    // Most terminals send a line feed for Ctrl+J, and some for Ctrl+Enter.
+    EXPECT_EQ(keys_of("a\rb"), std::string("a enter b"));
+    EXPECT_EQ(keys_of("a\nb"), std::string("a ctrl+j b"));
+    // As a terminal with Kitty's protocol sends them.
+    EXPECT_EQ(keys_of("\x1b[106;5u"), std::string("ctrl+j"));
+    EXPECT_EQ(keys_of("\x1b[13;2u\x1b[13;5u"), std::string("shift+enter ctrl+enter"));
+    EXPECT_EQ(keys_of("\x1b\r"), std::string("alt+enter"));
+    EXPECT_EQ(keys_of("\x1b\n"), std::string("alt+enter"));
+    // A terminal that ends lines with both sends one Enter.
+    EXPECT_EQ(keys_of("a\r\nb"), std::string("a enter b"));
+    EXPECT_EQ(keys_of("\x1b[200~a\nb\x1b[201~"), std::string("paste:a\nb"));
+}
+
+TEST(new_lines_in_every_terminal) {
+    Keyboard kb;
+    kb.type("one");
+    (void)kb.ctrl('j');
+    kb.type("two\\");
+    (void)kb.press(KeyCode::Enter);
+    kb.type("three");
+    EXPECT_EQ(kb.text(), std::string("one\ntwo\nthree"));
+
+    // It works in the middle of the text too, and only for the character before the cursor.
+    kb.type("\\x");
+    (void)kb.press(KeyCode::Left);
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_EQ(kb.text(), std::string("one\ntwo\nthree\nx"));
+
+    // Two of them are a backslash that belongs to the text.
+    (void)kb.press(KeyCode::End);
+    kb.type(" C:\\\\");
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_EQ(kb.text(), std::string());
+    EXPECT_EQ(kb.app->items().back().text, std::string("one\ntwo\nthree\nx C:\\\\"));
+
+    for (const uint8_t mods : {proteus::tui::kModShift, proteus::tui::kModAlt, proteus::tui::kModCtrl}) {
+        Keyboard other;
+        other.type("a");
+        (void)other.press(KeyCode::Enter, mods);
+        other.type("b");
+        EXPECT_EQ(other.text(), std::string("a\nb"));
+    }
+
+    Keyboard fresh;
+    EXPECT_TRUE(fresh.shows("Ctrl+J newline"));
 }
 
 }  // namespace

@@ -1867,7 +1867,7 @@ bool TuiApp::type_into_draft(const InputEvent& ev) {
         if (ev.key == KeyCode::Escape || ev.key == KeyCode::Tab || ev.key == KeyCode::BackTab) return true;
         if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) return true;
         // Sending a message is fine while a turn runs: it waits in the queue. Commands aren't.
-        if (ev.key == KeyCode::Enter && !(ev.mods & (kModShift | kModAlt)) &&
+        if (ev.key == KeyCode::Enter && !composer_.is_new_line(ev) &&
             (!busy_.load() || composer_.text().starts_with('/'))) {
             return true;
         }
@@ -4033,7 +4033,7 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
     }
 
     // Plain Enter -> accept autocomplete if exact slash prefix wasn't complete, else submit
-    if (ev.key == KeyCode::Enter && !(ev.mods & (kModShift | kModAlt))) {
+    if (ev.key == KeyCode::Enter && !composer_.is_new_line(ev)) {
         if (ac_open_ && !ac_items_.empty()) {
             const auto& chosen = ac_items_[static_cast<size_t>(std::clamp(ac_selected_, 0, static_cast<int>(ac_items_.size()) - 1))];
             if (chosen.display.starts_with("@") || trim(composer_.text()) != chosen.display) {
@@ -5320,7 +5320,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         }
         if (y < y_end) {
             buf.put_text(tx, y++, tw,
-                         truncate_display(indent + "Enter send/queue · Shift+Enter newline · ^S steer · ^P palette · ^B sidebar", tw),
+                         truncate_display(indent + "Enter send/queue · Ctrl+J newline · ^S steer · ^P palette · ^B sidebar", tw),
                          make_style(theme_.muted, theme_.bg));
         }
         last_total_lines_ = 0;

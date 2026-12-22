@@ -13,6 +13,8 @@ namespace {
 // Images are large, so only the newest prompts of the history keep theirs.
 constexpr size_t kComposerMaxImageBytes = 64 * 1024 * 1024;
 
+constexpr uint8_t kComposerModifiers = kModShift | kModAlt | kModCtrl;
+
 bool composer_same_prompt(const Prompt& a, const Prompt& b) {
     return a.text == b.text &&
            std::equal(a.images.begin(), a.images.end(), b.images.begin(), b.images.end(),
@@ -61,6 +63,16 @@ void Composer::replace(size_t start, std::string_view text) {
 
 std::vector<ImageAttachment> Composer::take_images() { return std::exchange(shown_.images, {}); }
 
+bool Composer::is_new_line(const InputEvent& ev) const {
+    if (ev.kind != InputEvent::Kind::Key) return false;
+    if (ev.key == KeyCode::Char) return (ev.mods & kModCtrl) && ev.text == "j";
+    if (ev.key != KeyCode::Enter) return false;
+    if (ev.mods & kComposerModifiers) return true;
+    size_t backslashes = 0;  // two of them stand for one that is meant
+    while (backslashes < cursor_ && shown_.text[cursor_ - 1 - backslashes] == '\\') ++backslashes;
+    return backslashes % 2 == 1;
+}
+
 Composer::Did Composer::key(const InputEvent& ev) {
     if (ev.kind != InputEvent::Kind::Key) return Did::Nothing;
     std::string& text = shown_.text;
@@ -72,8 +84,9 @@ Composer::Did Composer::key(const InputEvent& ev) {
     const size_t end = std::min(text.find('\n', cursor_), text.size());
     const std::string_view line = std::string_view(text).substr(start, end - start);
 
-    if ((ev.key == KeyCode::Enter && (ev.mods & (kModShift | kModAlt))) || ctrl('j')) {
-        insert("\n");
+    if (is_new_line(ev)) {
+        const bool replaces_backslash = ev.key == KeyCode::Enter && !(ev.mods & kComposerModifiers);
+        replace(cursor_ - (replaces_backslash ? 1 : 0), "\n");
         return Did::Changed;
     }
     if (ev.key == KeyCode::Backspace) {
