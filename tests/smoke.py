@@ -440,7 +440,8 @@ def terminal_is_given_back(box):
 
     class Model(MockModel):
         def answer(self, messages):
-            return call_tool("shell", command=run_python("work.py"))
+            work = run_python("work.py")
+            return call_tool("shell", command=f"nohup {work} > out.txt 2>&1 & wait" if "nohup" in messages[-1]["content"] else work)
 
     def crash(terminal: Terminal) -> None:
         text = "This long text is in the memory of the program."
@@ -450,9 +451,9 @@ def terminal_is_given_back(box):
         with contextlib.suppress(OSError):  # it may have ended by now
             terminal.press("!")
 
-    def run_command(terminal: Terminal) -> None:
-        terminal.press("Run work.py.")
-        terminal.wait_for("Run work.py.")
+    def run_command(terminal: Terminal, prompt: str) -> None:
+        terminal.press(prompt)
+        terminal.wait_for(prompt)
         terminal.press("\r")
         terminal.wait_until(lambda: os.path.exists(box.path("log")), "the command")
 
@@ -479,10 +480,12 @@ def terminal_is_given_back(box):
 
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         ends(send(number), 128 + number)
-    ends(send(signal.SIGTERM), 128 + signal.SIGTERM, first=run_command)
-    written = len(box.read("log"))
-    time.sleep(0.5)
-    assert len(box.read("log")) == written, "the command still runs"
+    for prompt in ("Run work.py.", "Run work.py with nohup."):
+        ends(send(signal.SIGTERM), 128 + signal.SIGTERM, first=lambda terminal: run_command(terminal, prompt))
+        written = len(box.read("log"))
+        time.sleep(0.5)
+        assert len(box.read("log")) == written, f"the command still runs: {prompt}"
+        os.remove(box.path("log"))
     # So does the question whether to trust a project. Nothing else has started by then, so the signal ends Proteus itself.
     box.write(".proteus/hooks.json", b'{"hooks": {"SessionStart": [{"command": "echo hi"}]}}')
     ends(send(signal.SIGTERM), -signal.SIGTERM, says="Continue without it")
