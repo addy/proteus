@@ -58,8 +58,7 @@ static std::string expand_env_vars(std::string_view in) {
         if (in[i] == '$' && i + 2 < in.size() && in[i + 1] == '{') {
             size_t close = in.find('}', i + 2);
             if (close != std::string_view::npos) {
-                std::string name(in.substr(i + 2, close - i - 2));
-                if (const char* v = std::getenv(name.c_str())) out += v;
+                out += original_env_value(std::string(in.substr(i + 2, close - i - 2)));
                 i = close;
                 continue;
             }

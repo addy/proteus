@@ -27,6 +27,7 @@ Shells, MCP servers, hooks, git, and syntax checks are all started by the same r
 - **Finding a program:** A plain name such as `node` is searched for in the folders on `PATH`. Only full paths count there. Entries such as `.` or `node_modules\.bin` are left out, because they mean a different folder in every project. A name with a slash is a path and is used as it is. If nothing is found, the error lists the folders that were searched.
 - **On Windows**, `npx` also finds `npx.cmd`: the extensions `.com`, `.exe`, `.bat`, and `.cmd` are tried in the order of `PATHEXT`. `cmd` and `powershell` always come from the Windows folder.
 - **Arguments** arrive exactly as given, on every system. `.bat` and `.cmd` files run through `cmd.exe`, which can't take an argument with a line break, so that is an error.
+- **Environment:** Programs get the variables that Proteus was started with, unchanged, but without [API keys](#approvals-permissions--safety). `${NAME}` in `mcp.json` stands for the unchanged value, too.
 - **Folder:** If the `cwd` of a command doesn't exist, the command doesn't run.
 
 ## Edit Integrity & Harness Feedback

@@ -90,6 +90,8 @@ int win_create_process(WindowsStart& start, NtSpawnArgs* args) {
         return k;
     };
     std::stable_sort(entries.begin(), entries.end(), [&](auto& a, auto& b) { return key(a) < key(b); });
+    entries.erase(std::unique(entries.begin(), entries.end(), [&](auto& a, auto& b) { return key(a) == key(b); }),
+                  entries.end());
     std::u16string environment;
     for (const std::u16string& e : entries) (environment += e) += u'\0';
     environment += u'\0';
@@ -307,6 +309,18 @@ std::string windows_environment_value(const std::string& name) {
     return utf16_to_utf8(value);
 }
 
+std::vector<std::string> windows_environment_entries() {
+    std::vector<std::string> out;
+    char16_t* block = GetEnvironmentStrings();
+    for (const char16_t* e = block; e && *e;) {
+        const std::u16string_view entry(e);
+        out.push_back(utf16_to_utf8(entry));
+        e += entry.size() + 1;
+    }
+    if (block) (void)FreeEnvironmentStrings(block);
+    return out;
+}
+
 #else
 
 Status windows_spawn(pid_t*, WindowsStart&, const posix_spawn_file_actions_t*) { return Status::Err("not on Windows"); }
@@ -317,6 +331,7 @@ void windows_release_job(int64_t) {}
 ProgramFile windows_look_at_program(const std::string&) { return ProgramFile::Missing; }
 std::string windows_system_folder() { return ""; }
 std::string windows_environment_value(const std::string&) { return ""; }
+std::vector<std::string> windows_environment_entries() { return {}; }
 
 #endif
 

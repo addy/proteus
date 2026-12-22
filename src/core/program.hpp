@@ -52,6 +52,17 @@ std::string quote_windows_argument(std::string_view arg, ArgumentRules rules);
 // that it can't pass on unchanged is an error.
 Result<std::string> batch_file_arguments(const std::string& file, const std::vector<std::string>& args);
 
+// The environment for a program on Windows: `env`, with "NAME=value" entries. Cosmopolitan changes the
+// inherited ones (C:\a becomes /C/a) and adds some, such as a TZ that sets other programs' clocks
+// wrong. So whatever is in `inherited` is replaced by what is in `original`, or left out.
+std::vector<std::string> windows_environment(const std::vector<std::string>& env,
+                                             const std::vector<std::string>& inherited,
+                                             const std::vector<std::string>& original);
+
+// An environment variable of this process in its original form, for use in the arguments and the
+// environment of other programs. "" if it isn't set.
+std::string original_env_value(const std::string& name);
+
 // --- Starting a program ---
 
 // A program that was started, and everything it has started itself.

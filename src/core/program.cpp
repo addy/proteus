@@ -12,6 +12,8 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <map>
+#include <set>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -133,20 +135,19 @@ ProgramFile prog_look_at_posix(const std::string& file) {
 
 // --- The Windows environment ---
 
-// The Windows form of "NAME=/C/a:/D/b", as Cosmopolitan shows paths in the environment.
-std::string prog_windows_env_entry(const std::string& entry) {
-    const size_t at = entry.find('=') + 1;
-    if (at == 0 || at + 2 >= entry.size() || entry[at] != '/' || !prog_is_letter(entry[at + 1]) ||
-        entry[at + 2] != '/') {
-        return entry;
-    }
-    std::string out = entry.substr(0, at);
-    for (const std::string& part : prog_path_entries(entry.substr(at), /*windows=*/false)) {
-        const std::string full = prog_windows_full_path(part);
-        if (out.size() > at) out += ';';
-        out += full.empty() ? part : full;
-    }
+std::vector<std::string> prog_environment() {
+    std::vector<std::string> out;
+    for (char** e = environ; e && *e; ++e) out.emplace_back(*e);
     return out;
+}
+
+// As Cosmopolitan has prepared it, before anything else in Proteus can change it.
+const std::vector<std::string> g_prog_environment_at_start = prog_environment();
+
+std::string prog_env_key(std::string_view entry) {
+    std::string key(entry.substr(0, entry.find('=')));
+    for (char& c : key) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return key;
 }
 
 // --- Groups that end with Proteus ---
@@ -287,10 +288,7 @@ Result<StartedProgram> prog_start_windows(const ProgramStart& start, const std::
     win.program = program;
     win.folder = start.cwd;
 
-    std::vector<std::string> env = start.env;
-    if (env.empty()) {
-        for (char** e = environ; e && *e; ++e) env.emplace_back(*e);
-    }
+    std::vector<std::string> env = start.env.empty() ? prog_environment() : start.env;
 
     const std::string extension = prog_extension(program);
     const bool batch = extension == ".bat" || extension == ".cmd";
@@ -317,7 +315,7 @@ Result<StartedProgram> prog_start_windows(const ProgramStart& start, const std::
         }
         if (!start.raw_arguments.empty()) win.command_line += " " + start.raw_arguments;
     }
-    for (const std::string& entry : env) win.environment.push_back(prog_windows_env_entry(entry));
+    win.environment = windows_environment(env, g_prog_environment_at_start, windows_environment_entries());
 
     if (to_valid_utf8(win.command_line) != win.command_line) {
         return prog_start_error(program, "an argument isn't valid UTF-8, so it can't be passed on unchanged");
@@ -477,6 +475,29 @@ Result<std::string> batch_file_arguments(const std::string& file, const std::vec
     return R::Ok(out + '"');
 }
 
+std::vector<std::string> windows_environment(const std::vector<std::string>& env,
+                                             const std::vector<std::string>& inherited,
+                                             const std::vector<std::string>& original) {
+    std::map<std::string, std::string> from_windows, out;  // by the name in upper case
+    for (const std::string& entry : original) from_windows[prog_env_key(entry)] = entry;
+    const std::set<std::string_view> ours(inherited.begin(), inherited.end());
+    for (const std::string& entry : env) {
+        const size_t eq = entry.find('=');
+        if (eq == std::string::npos || eq == 0) continue;  // cmd.exe keeps notes in names that start with =
+        const std::string key = prog_env_key(entry);
+        if (ours.count(entry) == 0) {
+            out[key] = entry;
+        } else if (const auto o = from_windows.find(key); o != from_windows.end()) {
+            out[key] = o->second;
+        }
+    }
+    // Many programs don't start without this one, PowerShell among them.
+    if (const auto o = from_windows.find("SYSTEMROOT"); o != from_windows.end()) out.insert(*o);
+    std::vector<std::string> entries;
+    for (auto& [_, entry] : out) entries.push_back(std::move(entry));
+    return entries;
+}
+
 StartedProgram::StartedProgram(pid_t pid, bool own_group, int64_t job)
     : pid_(pid), own_group_(own_group), job_(job) {
     if (own_group_ && !process_is_windows_host()) prog_remember_group(pid_);
@@ -516,6 +537,12 @@ void StartedProgram::release() {
 }
 
 bool open_pipe(int fds[2]) { return pipe2(fds, O_CLOEXEC) == 0; }
+
+std::string original_env_value(const std::string& name) {
+    if (process_is_windows_host()) return windows_environment_value(name);
+    const char* value = std::getenv(name.c_str());
+    return value ? value : "";
+}
 
 Result<StartedProgram> start_program(const ProgramStart& start) {
     using R = Result<StartedProgram>;
