@@ -540,19 +540,35 @@ void TuiApp::add_error(std::string text, std::string details) {
     items_.back().details = std::move(details);
 }
 
+// Shows what is wrong in config.json. What was wrong when the file was last read isn't shown again.
+void TuiApp::show_mistakes(std::vector<std::string> mistakes) {
+    for (const std::string& line : mistakes) {
+        if (std::find(mistakes_.begin(), mistakes_.end(), line) == mistakes_.end()) add_notice(line, true);
+    }
+    mistakes_ = std::move(mistakes);
+}
+
+// config.json as it is now. The user may have changed it since Proteus started.
+AppConfig TuiApp::read_config() {
+    const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
+    AppConfig cfg = loaded.ok() ? *loaded.value : AppConfig{};
+    show_mistakes(cfg.mistakes);
+    return cfg;
+}
+
 // Finds out if the provider lacks a key. This reads files, so it isn't for every frame. A key that was missing may be in
 // config.json by now. The welcome screen shows the steps to one itself. Without it, they become a part of the
 // conversation.
 void TuiApp::check_key() {
     key_help_ = {};
     if (!ctx_.agent || ctx_.agent->config().key_source.kind != KeySource::Kind::Missing) return;
-    const auto cfg = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
-    if (cfg.ok() && ctx_.agent->find_missing_key(*cfg.value)) {
+    const AppConfig cfg = read_config();
+    if (ctx_.overlay && ctx_.agent->find_missing_key(cfg)) {
         const std::string name = ctx_.agent->config().provider_label();
-        add_notice(name + " is ready: " + key_note(name, provider_settings(*cfg.value, name), ctx_.agent->config().key_source));
+        add_notice(name + " is ready: " + key_note(name, provider_settings(cfg, name), ctx_.agent->config().key_source));
         return;
     }
-    key_help_ = key_help(ctx_.agent->config(), ctx_.choice, cfg.ok() ? *cfg.value : AppConfig{}, ctx_.store, this_key_place(true));
+    key_help_ = key_help(ctx_.agent->config(), ctx_.choice, cfg, ctx_.store, this_key_place(true));
     if (!items_.empty()) push_key_help();
 }
 
@@ -2073,9 +2089,8 @@ std::string TuiApp::save_choice(const ModelChoice& picked) {
     ctx_.agent->save_settings();
     SessionModel& next = ctx_.new_sessions;
     if (!picked.provider.empty() && (picked.model.empty() || picked.provider != next.provider)) {
-        const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
         const std::string effort = next.settings.effort;
-        next = {picked.provider, provider_settings(loaded.ok() ? *loaded.value : AppConfig{}, picked.provider)};
+        next = {picked.provider, provider_settings(read_config(), picked.provider)};
         next.settings.effort = effort;
     }
     if (!picked.model.empty()) next.settings.model = picked.model;
@@ -2107,6 +2122,7 @@ void TuiApp::resume_session(const std::string& id) {
     key_help_ = {};
     add_notice("Resumed session " + id + " with " + model_in_use());
     if (!opened.value->empty()) add_notice(*opened.value, true);
+    show_mistakes(cfg.mistakes);
     check_key();
 }
 
@@ -2213,8 +2229,7 @@ void TuiApp::open_model_picker() {
         uint64_t gen = models_fetch_gen_.fetch_add(1) + 1;
         auto acfg = ctx_.agent->config();
         std::string pname = acfg.provider_label();
-        ProviderConfig pcfg;
-        if (auto cfg = ctx_.overlay->load_config(); cfg.ok()) pcfg = provider_settings(*cfg.value, pname);
+        ProviderConfig pcfg = provider_settings(read_config(), pname);
         if (!acfg.base_url.empty()) pcfg.base_url = acfg.base_url;
         if (!acfg.api_mode.empty()) pcfg.api_mode = acfg.api_mode;
         if (!acfg.api_key.empty()) pcfg.api_key = acfg.api_key;
@@ -2252,20 +2267,19 @@ void TuiApp::open_provider_picker() {
 
     std::string cur_prov = ctx_.agent ? ctx_.agent->config().provider_label() : "";
     if (ctx_.overlay) {
-        if (auto cfg = ctx_.overlay->load_config(); cfg.ok()) {
-            for (const auto& [name, p] : cfg.value->providers) {
-                bool active = name == cur_prov;
-                if (active) picker_selected_ = static_cast<int>(picker_options_.size());
-                const ProviderConfig settings = provider_settings(*cfg.value, name);
-                KeySource key = find_key_source(name, settings, ctx_.store);
-                if (active) {
-                    // The key of this session can be from the command line. If it has none, Enter takes a new one.
-                    const AgentConfig& now = ctx_.agent->config();
-                    if (now.key_source.kind != KeySource::Kind::Missing || now.base_url != settings.base_url) key = now.key_source;
-                }
-                picker_options_.push_back(PickerOption{
-                    name, name, p.model.empty() ? p.base_url : p.model, active, "", 0, key_note(name, settings, key)});
+        const AppConfig cfg = read_config();
+        for (const auto& [name, p] : cfg.providers) {
+            bool active = name == cur_prov;
+            if (active) picker_selected_ = static_cast<int>(picker_options_.size());
+            const ProviderConfig settings = provider_settings(cfg, name);
+            KeySource key = find_key_source(name, settings, ctx_.store);
+            if (active) {
+                // The key of this session can be from the command line. If it has none, Enter takes a new one.
+                const AgentConfig& now = ctx_.agent->config();
+                if (now.key_source.kind != KeySource::Kind::Missing || now.base_url != settings.base_url) key = now.key_source;
             }
+            picker_options_.push_back(PickerOption{
+                name, name, p.model.empty() ? p.base_url : p.model, active, "", 0, key_note(name, settings, key)});
         }
     }
 }
@@ -2730,8 +2744,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (ctx_.agent && ctx_.overlay) {
-            auto loaded = ctx_.overlay->load_config();
-            const AppConfig cfg = loaded.ok() ? *loaded.value : AppConfig{};
+            const AppConfig cfg = read_config();
             const auto found = find_provider(cfg, arg);
             if (!found.ok()) {
                 add_notice(found.error->message, true);

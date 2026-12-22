@@ -1,6 +1,7 @@
 #include "security/project_trust.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/json_file.hpp"
 #include "core/utf8.hpp"
 #include "hooks/hooks.hpp"
 #include "js/promoted_tools.hpp"
@@ -220,7 +221,8 @@ private:
         std::string text = content;
         if (to_lower(rel).ends_with(".json")) {
             // The way a program reads it: without the escapes that JSON allows but doesn't need.
-            yyjson_doc* doc = yyjson_read(content.data(), content.size(), 0);
+            text = json_file_text(content);
+            yyjson_doc* doc = yyjson_read(text.data(), text.size(), 0);
             char* plain = doc ? yyjson_val_write(yyjson_doc_get_root(doc), 0, nullptr) : nullptr;
             if (plain) text = plain;
             std::free(plain);
@@ -581,7 +583,9 @@ private:
 
     void describe_programs() {
         if (auto raw = file("hooks.json"); raw.ok()) {
-            for (const auto& h : parse_hooks_json(*raw.value, "hooks.json", Layer::Project)) {
+            const auto hooks = parse_hooks_json(*raw.value, "hooks.json", Layer::Project);
+            if (!hooks.ok()) add(kTrustRuns, "Proteus won't start: " + hooks.error->message);
+            for (const auto& h : hooks.value.value_or(std::vector<ShellHookSpec>{})) {
                 add(kTrustRuns, std::string("On ") + hook_event_name(h.event) +
                                     (h.matcher.empty() ? "" : " (" + h.matcher + ")") + ": " +
                                     trust_command_line(h.command, h.args));
@@ -813,6 +817,15 @@ std::vector<std::string> trust_changes(const TrustAnswer& last, const ProjectFol
     return out;
 }
 
+// The files that count but couldn't be read, or are too big to keep.
+std::set<std::string> trust_unread(const ProjectFolder& folder) {
+    std::set<std::string> out;
+    for (const auto& [rel, _] : folder.hashes) {
+        if (!folder.contents.count(rel)) out.insert(rel);
+    }
+    return out;
+}
+
 constexpr const char* kTrustTooBig = "it is too big to check in full";
 constexpr const char* kTrustLeftOut = "you chose to leave it out";
 
@@ -902,7 +915,7 @@ ProjectTrustResult apply_project_trust(OverlayFS& overlay, const ProjectTrustOpt
     const bool nothing_to_ask = folder.hashes.empty() && folder.complete;
     if (nothing_to_ask && !answer) answer = last;
     if (options.trust_for_this_run || (answer && answer->trusted)) {
-        overlay.use_project_snapshot(folder.contents);
+        overlay.use_project_snapshot(folder.contents, /*trusted=*/true, trust_unread(folder));
         out.status = answer && answer->trusted ? "trusted" : "trusted for this run";
         return out;
     }
@@ -948,7 +961,7 @@ ProjectTrustResult apply_project_trust(OverlayFS& overlay, const ProjectTrustOpt
             if (!st.ok()) save_problem = "Your answer isn't saved: " + st.error->message + ".";
         }
         if (choice == ProjectAnswer::Trust) {
-            overlay.use_project_snapshot(folder.contents);
+            overlay.use_project_snapshot(folder.contents, /*trusted=*/true, trust_unread(folder));
             out.status = folder.complete ? "trusted" : "trusted for this run";
             out.notice = save_problem;
             return out;

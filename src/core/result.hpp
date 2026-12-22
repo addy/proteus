@@ -28,6 +28,7 @@ constexpr int kErrLasting = -8;         // it would fail again: the proxy refuse
 constexpr int kErrNotRunning = -9;      // nobody listens at an address of this computer
 constexpr int kErrNoSession = -10;      // there is no session with this ID
 constexpr int kErrOpenElsewhere = -11;  // another running Proteus has the session open
+constexpr int kErrNoFile = -12;         // there is no such file
 
 template <typename T>
 struct Result {

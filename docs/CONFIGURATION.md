@@ -191,6 +191,27 @@ Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, 
 
 In a `base_url` and in the `url` of an MCP server, `localhost` and names that end with `.localhost` stand for this computer: `127.0.0.1`, or `::1` if nothing answers there. They need no DNS lookup.
 
+### Mistakes in Your Files
+
+If Proteus can't read one of its files, for example because of a comma too many, it says where the mistake is, and why:
+
+```
+proteus: C:\Users\me\AppData\Roaming\proteus\config.json, line 4, column 23: trailing comma is not allowed. Proteus uses nothing from this file.
+```
+
+The TUI shows this as a notice, and everything else writes it to stderr. With `--output-format jsonl`, there is a `warning` line, too. The message never quotes the file, because there can be keys in it.
+
+| File | If it can't be read |
+|---|---|
+| `config.json` | Proteus goes on without it. If you change the file while the TUI runs, a new mistake is shown as soon as Proteus reads it again |
+| `hooks.json`, or a file that you name with `--hooks-config` | Proteus doesn't start, because one of the hooks may be there to block something |
+| The database with your [saved approvals](TOOLS_AND_SAFETY.md#safety-controls) and other permission rules | If it can't be opened at all, Proteus goes on, and nothing is saved. If only the rules in it can't be read, it doesn't start, for the same reason as above |
+| `policy.json` in a [packed program](#custom-binaries-with-proteus-pack) | The program doesn't start. `proteus pack` refuses such a file |
+
+`--info`, `--skills`, `--sessions`, `--audit` and `proteus models` run no tools, so they work even then, and show the message.
+
+Both `config.json` and `hooks.json` can start with a byte order mark or be UTF-16, as some Windows programs save them. There are no comments in JSON.
+
 ## Shell Configuration (Windows & POSIX)
 
 Which shell runs the model's commands and your hooks is decided in this order:

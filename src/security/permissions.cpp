@@ -1,12 +1,14 @@
 #include "security/permissions.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/json_file.hpp"
 #include "core/lock_unless.hpp"
 #include "core/utf8.hpp"
 #include "js/script_clock.hpp"
 #include "security/delete_guard.hpp"
 #include "security/file_rules.hpp"
 #include "security/path_policy.hpp"
+#include "security/project_trust.hpp"
 #include "security/rule_order.hpp"
 #include "security/shell_scan.hpp"
 
@@ -359,16 +361,19 @@ void PermissionEngine::add_locked_rule(PermissionRule rule) {
 
 Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
                                                std::vector<std::string>* disabled_tools_out) {
-    yyjson_doc* doc = yyjson_read(json_str_in.data(), json_str_in.size(), 0);
-    if (!doc) {
-        return Status::Err("Invalid JSON in policy.json");
-    }
-    yyjson_val* root = yyjson_doc_get_root(doc);
-    if (!yyjson_is_obj(root)) {
-        yyjson_doc_free(doc);
-        return Status::Err("policy.json root must be a JSON object");
-    }
+    const JsonFile file("policy.json", json_str_in);
+    yyjson_val* root = file.root();
+    if (!root) return Status::Err(file.problem());
 
+    // A setting of the wrong type would count as one that isn't there.
+    if (yyjson_val* v = yyjson_obj_get(root, "mode"); v && !yyjson_is_str(v)) {
+        return Status::Err("policy.json: \"mode\" has to be a text");
+    }
+    for (const char* key : {"lock_yolo", "lock_mode", "read_only"}) {
+        if (yyjson_val* v = yyjson_obj_get(root, key); v && !yyjson_is_bool(v)) {
+            return Status::Err(std::string("policy.json: \"") + key + "\" has to be true or false");
+        }
+    }
     std::string mode_s = json_str(root, "mode");
     bool has_lock_yolo = json_bool(root, "lock_yolo", false);
     bool has_lock_mode = json_bool(root, "lock_mode", false);
@@ -378,10 +383,7 @@ Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
     bool mode_set = false;
     if (!mode_s.empty()) {
         auto pm = parse_approval_mode(mode_s);
-        if (!pm.ok()) {
-            yyjson_doc_free(doc);
-            return Status::Err("policy.json: " + pm.error->message);
-        }
+        if (!pm.ok()) return Status::Err("policy.json: " + pm.error->message);
         parsed_mode = *pm.value;
         mode_set = true;
     }
@@ -396,10 +398,23 @@ Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
         size_t i = 0, n = 0;
         yyjson_val* v = nullptr;
         yyjson_arr_foreach(arr, i, n, v) {
-            if (!yyjson_is_obj(v)) continue;
+            // A rule that is left out, or that counts for more than it should, is worse than an error.
+            const auto wrong = [&](const std::string& why) {
+                return Status::Err("policy.json: rule " + std::to_string(i + 1) + " of \"" + key + "\" " + why);
+            };
+            if (!yyjson_is_obj(v)) return wrong("isn't an object with a \"tool\"");
+            size_t j = 0, m = 0;
+            yyjson_val* name = nullptr;
+            yyjson_val* value = nullptr;
+            yyjson_obj_foreach(v, j, m, name, value) {
+                if (!yyjson_equals_str(name, "tool") && !yyjson_equals_str(name, "target")) {
+                    return wrong(std::string("can only have \"tool\" and \"target\", not \"") + yyjson_get_str(name) + "\"");
+                }
+                if (!yyjson_is_str(value)) return wrong(std::string("needs a text for \"") + yyjson_get_str(name) + "\"");
+            }
             std::string tool = json_str(v, "tool");
             std::string target = json_str(v, "target");
-            if (tool.empty()) continue;
+            if (tool.empty()) return wrong("has no \"tool\"");
             out.push_back(PermissionRule{eff, std::move(tool), std::move(target), "locked"});
         }
         return Status::Ok();
@@ -409,20 +424,19 @@ Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
     Status st = read_rules("deny", PermissionEffect::Deny, new_rules);
     if (st.ok()) st = read_rules("ask", PermissionEffect::Ask, new_rules);
     if (st.ok()) st = read_rules("allow", PermissionEffect::Allow, new_rules);
-    if (!st.ok()) {
-        yyjson_doc_free(doc);
-        return st;
-    }
+    if (!st.ok()) return st;
 
     std::vector<std::string> new_disabled;
-    if (yyjson_val* dt = yyjson_obj_get(root, "disabled_tools"); yyjson_is_arr(dt)) {
+    if (yyjson_val* dt = yyjson_obj_get(root, "disabled_tools")) {
+        bool all_names = yyjson_is_arr(dt);
         size_t i = 0, n = 0;
         yyjson_val* v = nullptr;
         yyjson_arr_foreach(dt, i, n, v) {
-            if (yyjson_is_str(v)) new_disabled.emplace_back(yyjson_get_str(v));
+            all_names = all_names && yyjson_is_str(v);
+            if (all_names) new_disabled.emplace_back(yyjson_get_str(v));
         }
+        if (!all_names) return Status::Err("policy.json: \"disabled_tools\" has to be a list of names");
     }
-    yyjson_doc_free(doc);
 
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& r : new_rules) locked_rules_.push_back(std::move(r));
@@ -497,7 +511,11 @@ void PermissionEngine::load_defaults(const std::string& workspace_dir) {
 Status PermissionEngine::load_from_store() {
     if (!store_ || !store_->is_open()) return Status::Ok();
     auto res = store_->load_permission_rules();
-    if (!res.ok()) return Status::Err(res.error->message);
+    if (!res.ok()) {
+        return Status::Err("Can't read the permission rules in " + printable_path(store_->path()) + ": " + res.error->message +
+                           ". Proteus doesn't start without them, because one of them may be there to block something. "
+                           "To use another database, start it with --db <path>.");
+    }
 
     std::string workspace;
     {

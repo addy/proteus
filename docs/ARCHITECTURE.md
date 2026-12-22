@@ -76,6 +76,7 @@ proteus/
 │   │   ├── lock_unless.hpp    # Waits for a lock only as long as somebody waits for the result
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
+│   │   ├── json_file.cpp/hpp   # A JSON file that people write by hand: where a mistake in it is, and why it is one
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
 │   │   ├── typos.cpp/hpp       # How many typos are between two words, and which word was meant
 │   │   ├── text_regex.cpp/hpp  # Regexes for UTF-8 text, on QuickJS's regex engine

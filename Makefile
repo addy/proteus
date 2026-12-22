@@ -139,6 +139,7 @@ TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(GRAPHEME_SR
 # Proteus C++ sources (library vs entrypoints)
 LIB_SRCS    := \
 	src/core/json_compact.cpp \
+	src/core/json_file.cpp \
 	src/core/utf8.cpp \
 	src/core/typos.cpp \
 	src/core/text_regex.cpp \

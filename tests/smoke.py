@@ -79,6 +79,12 @@ class Sandbox:
         with open(self.path(name), "rb") as f:
             return f.read()
 
+    def write_settings(self, name: str, content: bytes) -> None:
+        """Writes a file of the user, such as config.json. The check gets a home folder of its own for that."""
+        self.home = self.path("home")
+        self.app_data = self.path("home/AppData/Roaming")
+        self.write("home/AppData/Roaming/proteus/" + name if SYSTEM == "windows" else "home/.proteus/" + name, content)
+
     def environment(self, first_path_entry: str = "") -> dict[str, str]:
         if SYSTEM == "windows":
             # The last one says where PowerShell's list of modules is. Without it, a start takes 16 s on GitHub's machines.
@@ -432,6 +438,46 @@ def start_without_a_key(box):
         for part in ("No provider has a key yet.", "proteus auth copilot", step, again, "Not sent"):
             terminal.wait_for(part)
         assert "fix the bug" in terminal.text(), terminal.text()  # it waits in the composer
+
+
+def shows(terminal, text: str) -> bool:
+    """Whether the screen has this text, also if it goes over several lines."""
+    return "".join(text.split()) in "".join(terminal.text().split())
+
+
+@check
+def broken_config_file(box):
+    """A mistake in config.json is reported with its place, and Proteus goes on without that file."""
+    box.write("note.txt", b"plum\n")
+    box.write_settings("config.json", b'{\r\n  "max_turns": 5,\r\n}\r\n')
+    mistake = "line 2, column 17: trailing comma is not allowed"
+    code, output = box.run("--print", "What does the note say?", *start_mock_model())
+    assert code == 0 and f"config.json, {mistake}" in output and "The note says PLUM." in output, (code, output)
+    with Terminal(box.command("--tui", *start_mock_model()), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_until(lambda: shows(terminal, mistake), "the mistake")
+        terminal.wait_for("Ask Proteus")
+
+
+@check
+def broken_hooks_file(box):
+    """Proteus doesn't start if it can't read hooks.json, and says where the mistake is."""
+    prompts = []
+
+    class Listener(MockModel):
+        def answer(self, messages):
+            prompts.append(messages)
+            return {"content": "Fine."}
+
+    box.write_settings("hooks.json", b'{"hooks": {"PreToolUse": [\n  {"command": "exit 2"},\n]}}\n')
+    options = start_mock_model(Listener)
+    mistake = "line 2, column 24: trailing comma is not allowed"
+    for command in (["--print", "hi", *options], ["--chat", *options], ["serve-mcp"]):
+        code, output = box.run(*command)
+        assert code == 1 and f"hooks.json, {mistake}" in output, (command[0], code, output)
+    with Terminal(box.command("--tui", "-i", "hi", *options), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        code = terminal.wait_for_exit()
+        assert code == 1 and shows(terminal, mistake), (code, terminal.text())
+    assert not prompts, prompts
 
 
 @check

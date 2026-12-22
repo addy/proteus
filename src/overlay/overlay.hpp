@@ -113,7 +113,8 @@ struct AppConfig {
     bool verify_fail_closed = false;
     bool notifications = true;        // of the terminal interface
     std::map<std::string, ProviderConfig> providers;
-    std::vector<std::string> notices;  // for the user: settings of the project that don't take effect
+    std::vector<std::string> notices;   // for the user: settings of the project that don't take effect
+    std::vector<std::string> mistakes;  // for the user: what is wrong in a config.json, and where
 };
 
 // `settings` with everything that `changes` has.
@@ -171,7 +172,9 @@ public:
     }
     // Uses this copy of the project's files (path below .proteus -> content) instead of the disk.
     // Without trust there is nothing in it, and the project's skills still replace no others.
-    void use_project_snapshot(const std::map<std::string, std::string>& files, bool trusted = true);
+    // `unread` has the files that are there, too, but couldn't be read.
+    void use_project_snapshot(const std::map<std::string, std::string>& files, bool trusted = true,
+                              const std::set<std::string>& unread = {});
     // Keeps the copy in step with a file that Proteus itself saved, or removed (no content).
     void update_project_snapshot(const std::string& rel_path,
                                  std::optional<std::string> content) const;
@@ -183,13 +186,14 @@ public:
     const std::optional<ApparatusManifest>& apparatus_manifest() const { return apparatus_; }
     bool has_apparatus() const { return apparatus_.has_value() && !apparatus_->name.empty(); }
 
-    // Reads a file directly from disk or /zip/...
+    // Reads a file directly from disk or /zip/... The error is kErrNoFile if there is none.
     static Result<std::string> read_raw_file(const std::string& path);
 
     // Reads a file strictly from the /zip/ layer (ignores user and project overrides).
     Result<std::string> read_zip_file(std::string_view rel_path) const;
 
-    // Reads one file, or lists the names in one folder (sorted), of a single layer.
+    // Reads one file, or lists the names in one folder (sorted), of a single layer. If the layer doesn't have the file,
+    // the error is kErrNoFile. A link that leads nowhere is a file that can't be read.
     Result<std::string> read_layer_file(Layer layer, std::string_view rel_path) const;
     std::vector<std::string> list_layer_files(Layer layer, std::string_view rel_dir) const;
 
@@ -241,6 +245,7 @@ private:
         };
         std::mutex mu;
         std::map<std::string, File> files;  // keyed by overlay_file_key(path)
+        std::map<std::string, std::string> unread;  // the same keys -> path
     };
     ProjectSource project_source_ = ProjectSource::Disk;
     bool project_trusted_ = true;

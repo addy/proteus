@@ -1,12 +1,15 @@
 #include "pack/pack.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/json_file.hpp"
 #include "core/version.hpp"
+#include "hooks/hooks.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
 #include "miniz.h"
 #include "overlay/overlay.hpp"
 #include "security/permissions.hpp"
+#include "security/project_trust.hpp"
 #include "store/store.hpp"
 
 #include <algorithm>
@@ -694,8 +697,14 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
         auto raw = OverlayFS::read_raw_file(hook_path);
         if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
         std::string bn = basename_of(hook_path);
-        if (bn == "hooks.json") additions["hooks.json"] = std::move(*raw.value);
-        else additions["hooks/" + bn] = std::move(*raw.value);
+        if (bn != "hooks.json") {
+            additions["hooks/" + bn] = std::move(*raw.value);
+            continue;
+        }
+        // The packed program wouldn't start.
+        const auto hooks = parse_hooks_json(*raw.value, hook_path, Layer::Zip);
+        if (!hooks.ok()) return Result<PackResult>::Err(hooks.error->message);
+        additions["hooks.json"] = std::move(*raw.value);
     }
 
     if (!opts.add_mcp_json.empty()) {
@@ -711,6 +720,8 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
     if (!opts.set_config_json.empty()) {
         auto raw = OverlayFS::read_raw_file(opts.set_config_json);
         if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
+        const JsonFile file(printable_path(opts.set_config_json), *raw.value);
+        if (!file.root()) return Result<PackResult>::Err(file.problem());
         additions["config.json"] = std::move(*raw.value);
     }
     if (!opts.lock_policy_json.empty()) {

@@ -1298,7 +1298,8 @@ Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {
         return Result<std::vector<StoredPermissionRule>>::Err(sqlite3_errmsg(db_));
     }
     std::vector<StoredPermissionRule> out;
-    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+    int step = SQLITE_ROW;
+    while ((step = sqlite3_step(sg.stmt)) == SQLITE_ROW) {
         StoredPermissionRule r;
         r.id = sqlite3_column_int64(sg.stmt, 0);
         r.scope = col_text(sg.stmt, 1);
@@ -1308,6 +1309,7 @@ Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {
         r.created_at = sqlite3_column_int64(sg.stmt, 5);
         out.push_back(std::move(r));
     }
+    if (step != SQLITE_DONE) return Result<std::vector<StoredPermissionRule>>::Err(sqlite3_errmsg(db_));  // some are missing
     return Result<std::vector<StoredPermissionRule>>::Ok(std::move(out));
 }
 
