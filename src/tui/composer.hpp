@@ -21,6 +21,14 @@ struct Prompt {
     bool empty() const { return text.empty() && images.empty(); }
 };
 
+// What Enter does with a text that begins with a slash.
+struct SlashText {
+    enum class Kind { Prompt, Command, Typo } kind = Kind::Prompt;
+    std::string word;     // the first one
+    std::string closest;  // for a typo: the command that was probably meant, or ""
+};
+SlashText read_slash_text(std::string_view text, const std::vector<std::string>& commands);
+
 class Composer {
 public:
     const std::string& text() const { return shown_.text; }
@@ -45,6 +53,8 @@ public:
     // Both empty the composer, and Up brings the prompt back. clear() returns whether there was one.
     Prompt take();
     bool clear();
+    // Like take(), but the images stay for the next prompt.
+    std::string take_command();
     // For a prompt that couldn't be sent. It comes before the draft.
     void put_back(Prompt prompt);
 

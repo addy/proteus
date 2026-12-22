@@ -3,7 +3,9 @@
 #include "core/result.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <iterator>
+#include <unistd.h>
 #include <utility>
 
 namespace proteus::tui {
@@ -34,7 +36,65 @@ size_t composer_offset_at_column(std::string_view line, int col) {
     return off;
 }
 
+// How many letters to add, leave out, change, or swap with their neighbour to get from one word to the other.
+size_t composer_count_typos(std::string_view a, std::string_view b) {
+    std::vector<size_t> before, last(b.size() + 1), row(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) last[j] = j;
+    for (size_t i = 1; i <= a.size(); ++i) {
+        row[0] = i;
+        for (size_t j = 1; j <= b.size(); ++j) {
+            row[j] = std::min({last[j] + 1, row[j - 1] + 1, last[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                row[j] = std::min(row[j], before[j - 2] + 1);
+            }
+        }
+        before = last;
+        last = row;
+    }
+    return last.back();
+}
+
+// The command that was probably meant, or "". Short names allow one typo, longer ones two.
+std::string composer_closest_command(std::string_view word, const std::vector<std::string>& commands) {
+    const std::string typed = to_lower(word);
+    std::string closest;
+    size_t limit = typed.size() / 3 + 1;
+    for (const std::string& command : commands) {
+        const std::string name = to_lower(command);
+        const bool begun = typed.size() > 3 && name.starts_with(typed);
+        const size_t typos = begun ? 1 : composer_count_typos(typed, name);
+        if (typos < limit) {
+            closest = command;
+            limit = typos;
+        }
+    }
+    return closest;
+}
+
 }  // namespace
+
+SlashText read_slash_text(std::string_view text, const std::vector<std::string>& commands) {
+    constexpr std::string_view kSpace = " \t\r\n";
+    SlashText out;
+    const size_t start = std::min(text.find_first_not_of(kSpace), text.size());
+    const size_t end = std::min(text.find_first_of(kSpace, start), text.size());
+    out.word = std::string(text.substr(start, end - start));
+    if (!out.word.starts_with('/')) return out;
+    if (std::find(commands.begin(), commands.end(), out.word) != commands.end()) {
+        out.kind = SlashText::Kind::Command;
+        return out;
+    }
+    // A space in front says that it is meant as text. A path or a comment can't be a command.
+    const bool name = std::all_of(out.word.begin() + 1, out.word.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+    });
+    if (start > 0 || !name || (out.word.size() > 1 && access(out.word.c_str(), F_OK) == 0)) return out;
+
+    out.closest = composer_closest_command(out.word, commands);
+    const bool alone = text.find_first_not_of(kSpace, end) == std::string_view::npos;
+    if (alone || !out.closest.empty()) out.kind = SlashText::Kind::Typo;
+    return out;
+}
 
 void Composer::insert(std::string_view text) {
     shown_.text.insert(cursor_, text);
@@ -183,6 +243,13 @@ Prompt Composer::take() {
     prompt.text = trim(prompt.text);
     start_over(prompt);
     return prompt;
+}
+
+std::string Composer::take_command() {
+    auto images = take_images();
+    Prompt command = take();
+    shown_.images = std::move(images);
+    return std::move(command.text);
 }
 
 bool Composer::clear() {

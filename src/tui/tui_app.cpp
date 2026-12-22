@@ -47,6 +47,12 @@ bool fuzzy_contains(std::string_view haystack, std::string_view needle) {
     return false;
 }
 
+// How well a suggestion fits what was typed: 0 is the same text, 1 begins with it, and 3 doesn't fit.
+int suggestion_rank(std::string_view name, std::string_view typed) {
+    if (name.starts_with(typed)) return name.size() == typed.size() ? 0 : 1;
+    return fuzzy_contains(name, typed) ? 2 : 3;
+}
+
 std::string basename_of(std::string_view p) {
     while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
     size_t pos = p.find_last_of("/\\");
@@ -1868,7 +1874,8 @@ bool TuiApp::type_into_draft(const InputEvent& ev) {
         if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) return true;
         // Sending a message is fine while a turn runs: it waits in the queue. Commands aren't.
         if (ev.key == KeyCode::Enter && !composer_.is_new_line(ev) &&
-            (!busy_.load() || composer_.text().starts_with('/'))) {
+            (!busy_.load() ||
+             read_slash_text(composer_.text(), command_names()).kind != SlashText::Kind::Prompt)) {
             return true;
         }
     }
@@ -2324,10 +2331,18 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
     return out;
 }
 
+// Every word that Enter takes for a command.
+std::vector<std::string> TuiApp::command_names() const {
+    std::vector<std::string> names;
+    for (auto& entry : collect_palette_entries()) names.push_back(std::move(entry.command));
+    names.insert(names.end(), {"/quit", "/img", "/bg"});  // other names of /exit, /image and /tasks
+    return names;
+}
+
 void TuiApp::execute_slash_command(const std::string& raw_cmd) {
     std::string cmd = trim(raw_cmd);
     if (cmd.empty()) return;
-    size_t sp = cmd.find(' ');
+    size_t sp = cmd.find_first_of(" \t\n");
     std::string name = (sp == std::string::npos) ? cmd : cmd.substr(0, sp);
     std::string arg = (sp == std::string::npos) ? "" : trim(cmd.substr(sp + 1));
 
@@ -2792,6 +2807,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         expanded_group_starts_.clear();
         scroll_offset_ = 0;
         follow_tail_ = true;
+        add_notice("View cleared. The conversation goes on; /new starts a fresh one.");
         return;
     }
     if (name == "/sessions") {
@@ -3019,28 +3035,30 @@ void TuiApp::update_autocomplete() {
     if (tok >= cursor) return;
     std::string_view token(text.data() + tok, cursor - tok);
 
+    // The best ones come first.
     if (tok == 0 && token[0] == '/') {
-        for (const auto& pe : collect_palette_entries()) {
-            if (fuzzy_contains(pe.command, token)) {
+        const auto entries = collect_palette_entries();
+        for (int rank = 0; rank < 3; ++rank) {
+            for (const auto& pe : entries) {
+                if (suggestion_rank(pe.command, token) != rank) continue;
                 ac_items_.push_back(AutocompleteItem{pe.command + " ", pe.command, pe.description});
             }
         }
     } else if (token[0] == '@') {
         refresh_workspace_files();
-        std::string_view q = token.substr(1);
-        for (const auto& f : workspace_files_) {
-            if (fuzzy_contains(f, q)) {
-                ac_items_.push_back(AutocompleteItem{"@" + f + " ", "@" + f, "file"});
+        for (int rank = 0; rank < 3; ++rank) {
+            for (const auto& f : workspace_files_) {
                 if (ac_items_.size() >= 12) break;
+                if (suggestion_rank(f, token.substr(1)) != rank) continue;
+                ac_items_.push_back(AutocompleteItem{"@" + f + " ", "@" + f, "file"});
             }
         }
     }
 
-    if (!ac_items_.empty()) {
-        ac_open_ = true;
-        ac_token_start_ = tok;
-        if (ac_selected_ >= static_cast<int>(ac_items_.size())) ac_selected_ = 0;
-    }
+    ac_open_ = !ac_items_.empty();
+    ac_token_start_ = tok;
+    ac_selected_ = 0;
+    ac_chosen_ = false;
 }
 
 bool TuiApp::accept_autocomplete() {
@@ -3389,7 +3407,10 @@ bool TuiApp::asked_to_leave() const {
 }
 
 std::string TuiApp::composer_hint() const {
-    if (!asked_to_leave()) return "";
+    if (!asked_to_leave()) {
+        const bool mistyped = !composer_.text().empty() && composer_.text() == mistyped_command_;
+        return mistyped ? mistyped_command_hint_ : "";
+    }
     std::string hint = "Ctrl+C again to leave";
     const size_t staged = ctx_.agent ? ctx_.agent->dry_run_overlay().staged_file_count() : 0;
     if (staged > 0) {
@@ -4017,13 +4038,10 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
 
     // Autocomplete navigation when popup is visible
     if (ac_open_ && !ac_items_.empty()) {
-        if (ev.key == KeyCode::Up) {
-            ac_selected_ = (ac_selected_ + static_cast<int>(ac_items_.size()) - 1) %
-                           static_cast<int>(ac_items_.size());
-            return true;
-        }
-        if (ev.key == KeyCode::Down) {
-            ac_selected_ = (ac_selected_ + 1) % static_cast<int>(ac_items_.size());
+        if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) {
+            const int count = static_cast<int>(ac_items_.size());
+            ac_selected_ = (ac_selected_ + (ev.key == KeyCode::Up ? count - 1 : 1)) % count;
+            ac_chosen_ = true;
             return true;
         }
         if (ev.key == KeyCode::Tab) {
@@ -4032,15 +4050,18 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
         }
     }
 
-    // Plain Enter -> accept autocomplete if exact slash prefix wasn't complete, else submit
+    // Enter takes the suggestion, unless what was typed is already complete.
     if (ev.key == KeyCode::Enter && !composer_.is_new_line(ev)) {
         if (ac_open_ && !ac_items_.empty()) {
-            const auto& chosen = ac_items_[static_cast<size_t>(std::clamp(ac_selected_, 0, static_cast<int>(ac_items_.size()) - 1))];
-            if (chosen.display.starts_with("@") || trim(composer_.text()) != chosen.display) {
+            const std::string& first = ac_items_[0].display;
+            const bool complete =
+                first.starts_with('/')
+                    ? read_slash_text(composer_.text(), command_names()).kind == SlashText::Kind::Command
+                    : composer_.text().compare(ac_token_start_, composer_.cursor() - ac_token_start_, first) == 0;
+            if (ac_chosen_ || !complete) {
                 (void)accept_autocomplete();
                 return true;
             }
-            ac_open_ = false;
         }
         submit_composer();
         return running_;
@@ -4074,16 +4095,23 @@ bool TuiApp::handle_composer_event(const InputEvent& ev) {
 }
 
 void TuiApp::submit_composer() {
-    Prompt prompt = composer_.take();
     ac_open_ = false;
-    last_typed_ms_ = 0;  // sent, so a question that opens now interrupts nobody
-    if (prompt.empty()) return;
-
-    if (prompt.text.starts_with('/') && prompt.text.find('\n') == std::string::npos &&
-        prompt.images.empty()) {
-        execute_slash_command(prompt.text);
+    const SlashText slash = read_slash_text(composer_.text(), command_names());
+    if (slash.kind == SlashText::Kind::Typo) {
+        mistyped_command_ = composer_.text();
+        mistyped_command_hint_ = "No command " + slash.word + ". " +
+                                 (slash.closest.empty() ? "Ctrl+P lists them all"
+                                                        : "Did you mean " + slash.closest + "?") +
+                                 "  ·  Start with a space to send it";
         return;
     }
+    last_typed_ms_ = 0;  // sent, so a question that opens now interrupts nobody
+    if (slash.kind == SlashText::Kind::Command) {
+        execute_slash_command(composer_.take_command());
+        return;
+    }
+    Prompt prompt = composer_.take();
+    if (prompt.empty()) return;
     if (busy_.load()) {
         queued_messages_.push_back(std::move(prompt));
         return;
@@ -6366,31 +6394,32 @@ void TuiApp::draw_bg_tray_expanded(CellBuffer& buf, Rect r) {
 }
 
 void TuiApp::draw_autocomplete_popup(CellBuffer& buf, Rect composer_rect) {
-    if (ac_items_.empty()) return;
-    int max_show = std::min<int>(static_cast<int>(ac_items_.size()), 7);
+    int max_show = std::min({static_cast<int>(ac_items_.size()), 7, composer_rect.y - 3});
     int ph = max_show + 2;
     int pw = std::min(composer_rect.w - 2, 62);
-    if (pw < 16 || composer_rect.y - ph < 1) return;
+    if (pw < 16 || max_show < 1) return;
+    const int top = std::max(0, ac_selected_ - max_show + 1);  // so that the selected one is visible
 
     Rect pop{composer_rect.x + 1, composer_rect.y - ph, pw, ph};
     buf.draw_box(pop, make_style(theme_.accent, theme_.panel_bg),
                  make_style(theme_.fg, theme_.panel_bg), true, "Complete (Tab / Enter)");
 
     for (int i = 0; i < max_show; ++i) {
-        bool sel = (i == ac_selected_);
+        const AutocompleteItem& item = ac_items_[static_cast<size_t>(top + i)];
+        bool sel = (top + i == ac_selected_);
         bool use_rev = sel && theme_.selection_bg.is_default();
         Rgb row_bg = sel ? theme_.selection_bg : theme_.panel_bg;
         uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
         buf.fill_rect(Rect{pop.x + 1, pop.y + 1 + i, pop.w - 2, 1},
                       make_style(sel ? theme_.accent : theme_.fg, row_bg, rev));
         int dw = buf.put_text(pop.x + 2, pop.y + 1 + i, pop.w / 2,
-                              ac_items_[static_cast<size_t>(i)].display,
+                              item.display,
                               make_style(sel ? theme_.accent : theme_.fg, row_bg,
                                          (sel ? kAttrBold : kAttrNone) | rev));
         int rem = pop.w - 4 - dw - 2;
         if (rem > 4) {
             buf.put_text(pop.x + 2 + dw + 2, pop.y + 1 + i, rem,
-                         truncate_display(ac_items_[static_cast<size_t>(i)].hint, rem),
+                         truncate_display(item.hint, rem),
                          make_style(use_rev ? theme_.accent : theme_.muted, row_bg, rev));
         }
     }
