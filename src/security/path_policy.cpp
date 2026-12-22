@@ -26,10 +26,16 @@
 
 namespace proteus {
 
+// state.db comes with other files, such as state.db-wal.
+static bool is_own_secret_name(std::string_view low) {
+    return low == "config.json" || low == "mcp.json" || low == "trust.json" || low.starts_with("state.db");
+}
+
 bool is_sensitive_secret_path(std::string_view path) {
     if (path.empty()) return false;
     std::string low = to_lower(normalize_slashes(std::string(path)));
     std::string_view prev_seg;
+    std::string_view seg_before;  // the one before prev_seg
     size_t i = 0;
     while (i < low.size()) {
         while (i < low.size() && low[i] == '/') ++i;
@@ -47,11 +53,11 @@ bool is_sensitive_secret_path(std::string_view path) {
             seg.ends_with(".jks") || seg.ends_with(".keystore")) {
             return true;
         }
-        if (prev_seg == ".proteus" &&
-            (seg == "config.json" || seg == "mcp.json" || seg == "trust.json" ||
-             seg == "state.db" || seg == "state.db-wal" || seg == "state.db-shm")) {
-            return true;
-        }
+        // In a project or at home, on Windows, and with XDG_CONFIG_HOME.
+        const bool own_folder = prev_seg == ".proteus" ||
+                                (prev_seg == "proteus" && (seg_before == "roaming" || seg_before == ".config"));
+        if (own_folder && is_own_secret_name(seg)) return true;
+        seg_before = prev_seg;
         prev_seg = seg;
         i = j;
     }
@@ -308,6 +314,32 @@ RealPath real_path(std::string_view absolute) {
     }
     out.certain = false;
     return out;
+}
+
+std::string user_config_dir() {
+#ifdef __COSMOPOLITAN__
+    if (IsWindows()) {
+        if (const char* appdata = std::getenv("APPDATA"); appdata && *appdata) {
+            return join_path(normalize_slashes(appdata), "proteus");
+        }
+        if (const char* home = std::getenv("USERPROFILE"); home && *home) {
+            return join_path(normalize_slashes(home), ".proteus");
+        }
+    }
+#endif
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        return join_path(normalize_slashes(xdg), "proteus");
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return join_path(normalize_slashes(home), ".proteus");
+    }
+    return "";
+}
+
+bool is_own_secret_file(std::string_view own_folder, std::string_view real) {
+    // The name comes first, because a search asks this about every file.
+    if (own_folder.empty() || !is_own_secret_name(to_lower(real.substr(real.find_last_of('/') + 1)))) return false;
+    return path_within(own_folder, real) && path_below(own_folder, real).find('/') == std::string::npos;
 }
 
 std::string path_key(std::string_view path) {

@@ -7,8 +7,16 @@ namespace proteus {
 
 // Returns true if any path segment matches sensitive secret files/directories
 // (.env*, .ssh, .aws, id_rsa*, id_ed25519*, id_ecdsa*, id_dsa*, *.key, *.pem,
-// *.p12, *.pfx, .netrc, .git-credentials), case-insensitively.
+// *.p12, *.pfx, .netrc, .git-credentials), case-insensitively. So do the files in Proteus' own folders
+// that hold keys, logins or conversations.
 bool is_sensitive_secret_path(std::string_view path);
+
+// Proteus' own folder for this user, "" without a home folder.
+std::string user_config_dir();
+
+// Whether `real` is a file with keys, logins or conversations in that folder. Both are real paths, so this
+// also finds the files if the folder has been moved to a place that is_sensitive_secret_path() doesn't know.
+bool is_own_secret_file(std::string_view own_folder, std::string_view real);
 
 // The same path without ".", ".." and doubled slashes, worked out without looking at the disk.
 std::string plain_path(std::string_view path);

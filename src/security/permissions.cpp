@@ -290,7 +290,8 @@ void resolve_file_request(PermissionRequest& req, const std::string& workspace_d
     std::string asked = path_below(workspace_dir, plain_path(req.target));
     if (shell_host_is_windows()) asked = windows_plain_name(asked);
     req.file.secret = is_sensitive_secret_path(path_below(req.file.workspace, target.path)) ||
-                      is_sensitive_secret_path(asked);
+                      is_sensitive_secret_path(asked) ||
+                      is_own_secret_file(real_path(user_config_dir()).path, target.path);
     req.target = std::move(target.path);
 }
 

@@ -491,7 +491,8 @@ static bool mcpsrv_validate_single_path(const std::string& workspace_dir,
     std::string rel_lex = mcpsrv_rel_under_root(joined_collapsed, ws_collapsed);
     if (is_sensitive_secret_path(rel_real) ||
         (!rel_lex.empty() && is_sensitive_secret_path(rel_lex)) ||
-        (!mcpsrv_is_abs(raw_norm) && is_sensitive_secret_path(raw_norm))) {
+        (!mcpsrv_is_abs(raw_norm) && is_sensitive_secret_path(raw_norm)) ||
+        is_own_secret_file(real_path(user_config_dir()).path, real_path(resolved_real).path)) {
         err_out = "Access denied: sensitive path is blocked (" + std::string(raw_path) + ")";
         return false;
     }
