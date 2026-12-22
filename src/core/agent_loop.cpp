@@ -800,7 +800,6 @@ std::string serialize_message_json(const Message& msg) {
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
 
-    if (msg.refused) yyjson_mut_obj_add_bool(doc, root, "refused", true);  // first, see load_messages()
     if (!msg.text.empty()) {
         yyjson_mut_obj_add_str(doc, root, "text", msg.text.c_str());
     }
@@ -949,7 +948,7 @@ TurnProblem turn_problem(const Result<TurnSummary>& res) {
     const int code = res.error->code;
     return {code == kErrConnectionLost ? "connection_lost"
             : code == kErrOutputLimit  ? "output_limit"
-            : code == kErrRefused      ? "refused"
+            : code == kErrRefused || code == kErrRefusedLater ? "refused"
                                        : "",
             res.error->message};
 }
@@ -3523,17 +3522,19 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         }
         // The provider stopped the reply because of its content. Nothing of it is kept, and none of its
         // tool calls runs. A conversation that still holds the refused prompt would be refused again,
-        // whatever is asked next, so the prompt goes too, unless tools have already run for it.
+        // whatever is asked next, so the prompt goes too, and with it our requests to try again. It stays
+        // if tools have already run for it, or if a hook has sent back a complete answer.
         if (refused) {
-            if (turn > 0) {
+            size_t end = summary.tool_calls_executed > 0 || stop_blocks > 0 ? 0 : messages_.size();
+            while (end > 0 && !(messages_[end - 1].role == Role::User && messages_[end - 1].text == user_msg.text)) --end;
+            if (end == 0) {
                 return Result<TurnSummary>::Err(
                     stream_err + " The work done so far was kept, but this model may refuse everything that "
                                  "follows. Go on with another model, or start a new session.",
-                    kErrRefused);
+                    kErrRefusedLater);
             }
-            messages_.pop_back();
-            user_msg.refused = true;
-            if (!prompt_row.empty()) (void)store_->update_message(prompt_row, serialize_message_json(user_msg));
+            messages_.resize(end - 1);
+            if (!prompt_row.empty()) (void)store_->refuse_messages_from(prompt_row);
             return Result<TurnSummary>::Err(
                 stream_err + " The prompt was taken out of the conversation. Rephrase it, or try another model.",
                 kErrRefused);

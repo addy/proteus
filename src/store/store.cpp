@@ -533,6 +533,24 @@ Status Store::update_message(const std::string& message_id, const std::string& c
     return Status::Ok();
 }
 
+Status Store::refuse_messages_from(const std::string& message_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    StmtGuard sg;
+    const char* sql =
+        "UPDATE messages SET content_json = "
+        "'{\"refused\":true' || iif(content_json = '{}', '}', ',' || substr(content_json, 2)) "
+        "WHERE session_id = (SELECT session_id FROM messages WHERE id = ?1) "
+        "AND seq >= (SELECT seq FROM messages WHERE id = ?1)";
+    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        return Status::Err(sqlite3_errmsg(db_));
+    }
+    sqlite3_bind_text(sg.stmt, 1, message_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
+    return Status::Ok();
+}
+
 Result<std::vector<MessageRecord>> Store::load_messages(const std::string& session_id) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Result<std::vector<MessageRecord>>::Err("Store not open");
@@ -555,7 +573,7 @@ Result<std::vector<MessageRecord>> Store::load_messages(const std::string& sessi
         rec.seq = sqlite3_column_int64(sg.stmt, 3);
         rec.role = col_text(sg.stmt, 4);
         rec.content_json = col_text(sg.stmt, 5);
-        if (rec.content_json.starts_with("{\"refused\":true")) continue;  // from serialize_message_json()
+        if (rec.content_json.starts_with("{\"refused\":true")) continue;  // from refuse_messages_from()
         rec.tokens_in = sqlite3_column_int64(sg.stmt, 6);
         rec.tokens_out = sqlite3_column_int64(sg.stmt, 7);
         rec.created_at = sqlite3_column_int64(sg.stmt, 8);

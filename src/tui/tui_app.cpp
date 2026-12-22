@@ -1111,6 +1111,8 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             ev.text = res.error->message;
             if (res.error->code == kErrRefused) {
                 ev.text += " (Up: edit the prompt, /model: change the model, /new: start a new session)";
+            } else if (res.error->code == kErrRefusedLater) {
+                ev.text += " (/model: change the model, /new: start a new session)";
             }
             push_ui_event(std::move(ev));
         }
