@@ -44,7 +44,7 @@ Give Proteus one way to reach a model, and start it:
 proteus auth copilot
 
 # Or an API key: ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY
-export ANTHROPIC_API_KEY="sk-ant-..."
+export ANTHROPIC_API_KEY="sk-ant-..."    # Windows: setx ANTHROPIC_API_KEY "sk-ant-...", then open a new terminal
 
 proteus
 
