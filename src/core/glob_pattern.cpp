@@ -2,9 +2,9 @@
 
 #include "core/result.hpp"
 #include "core/utf8.hpp"
+#include "security/path_policy.hpp"
 
 #include <algorithm>
-#include <cctype>
 
 namespace proteus {
 namespace glob_pattern_detail {
@@ -44,8 +44,7 @@ bool expand_braces(const std::string& pattern, std::vector<std::string>& out) {
 
 }  // namespace glob_pattern_detail
 
-GlobPattern::GlobPattern(std::string_view pattern, GlobStyle style, bool ignore_case)
-    : ignore_case_(ignore_case) {
+GlobPattern::GlobPattern(std::string_view pattern, GlobStyle style) {
     std::vector<std::string> patterns{std::string(pattern)};
     if (style == GlobStyle::Search) {
         while (pattern.starts_with("./")) pattern.remove_prefix(2);
@@ -55,16 +54,15 @@ GlobPattern::GlobPattern(std::string_view pattern, GlobStyle style, bool ignore_
                  glob_pattern_detail::expand_braces(std::string(pattern) + (pattern.ends_with('/') ? "**" : ""), patterns);
         if (!valid_) return;
     }
-    for (const std::string& p : patterns) alternatives_.push_back(parse(p, style, ignore_case));
+    for (const std::string& p : patterns) alternatives_.push_back(parse(p, style));
 }
 
-GlobPattern::Parts GlobPattern::parse(std::string_view pattern, GlobStyle style, bool ignore_case) {
+GlobPattern::Parts GlobPattern::parse(std::string_view pattern, GlobStyle style) {
     using Kind = Part::Kind;
     Parts parts;
-    auto in_case = [&](std::string_view text) { return ignore_case ? to_lower(text) : std::string(text); };
     auto add_text = [&](std::string_view text) {
         if (parts.empty() || parts.back().kind != Kind::Text) parts.push_back({Kind::Text, "", {}, false});
-        parts.back().text += in_case(text);
+        parts.back().text += text;
     };
     // Reads a set that starts at `open`. Returns the position after it, or 0 if it isn't one.
     auto add_set = [&](size_t open) -> size_t {
@@ -87,7 +85,7 @@ GlobPattern::Parts GlobPattern::parse(std::string_view pattern, GlobStyle style,
         }
         if (i >= pattern.size()) return 0;
         ++i;
-        if (style == GlobStyle::Search) set.text = in_case(pattern.substr(open, i - open));
+        if (style == GlobStyle::Search) set.text = pattern.substr(open, i - open);
         parts.push_back(std::move(set));
         return i;
     };
@@ -121,21 +119,20 @@ GlobPattern::Parts GlobPattern::parse(std::string_view pattern, GlobStyle style,
 }
 
 bool GlobPattern::matches(std::string_view path) const {
-    const std::string lower = ignore_case_ ? to_lower(path) : "";
-    if (ignore_case_) path = lower;
-    return std::any_of(alternatives_.begin(), alternatives_.end(),
-                       [&](const Parts& parts) { return matches(parts, path); });
+    return std::any_of(alternatives_.begin(), alternatives_.end(), [&](const Parts& parts) {
+        // Most paths lack some text of the pattern. A walk asks this very often, so that comes first.
+        return std::all_of(parts.begin(), parts.end(), [&](const Part& part) {
+            return part.kind != Part::Kind::Text || path.find(part.text) != std::string_view::npos;
+        }) && matches(parts, path);
+    });
 }
 
-bool GlobPattern::matches(const Parts& parts, std::string_view path) const {
+bool GlobPattern::matches(const Parts& parts, std::string_view path) {
     using Kind = Part::Kind;
-    auto in_set = [&](const Part& set, char32_t c) {
-        auto listed = [&](char32_t x) {
-            return std::any_of(set.ranges.begin(), set.ranges.end(),
-                               [&](const auto& range) { return range.first <= x && x <= range.second; });
-        };
-        const bool found = listed(c) || (ignore_case_ && c < 128 && listed(static_cast<char32_t>(std::toupper(static_cast<int>(c)))));
-        return found != set.negated;
+    auto in_set = [](const Part& set, char32_t c) {
+        return set.negated != std::any_of(set.ranges.begin(), set.ranges.end(), [&](const auto& range) {
+            return range.first <= c && c <= range.second;
+        });
     };
     // here[i] says whether the parts so far can stand for the first i bytes of the path. Going through
     // the parts once like this takes the same time for every pattern, however many stars it has.
@@ -176,5 +173,7 @@ bool GlobPattern::matches(const Parts& parts, std::string_view path) const {
     }
     return here[path.size()] != 0;
 }
+
+std::string fold_case(std::string_view text) { return paths_ignore_case() ? to_lower(text) : std::string(text); }
 
 }  // namespace proteus

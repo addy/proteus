@@ -1,15 +1,19 @@
 #include "core/file_walk.hpp"
 
+#include "core/file_read.hpp"
+#include "core/git_files.hpp"
 #include "core/result.hpp"
-#include "overlay/overlay.hpp"
 #include "security/path_policy.hpp"
-#include "security/permissions.hpp"
 #include "store/store.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <dirent.h>
+#include <optional>
 #include <sys/stat.h>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace proteus {
@@ -26,39 +30,29 @@ bool is_folder_without_sources(std::string_view name) {
     return kNames.contains(name);
 }
 
-std::vector<std::string> load_ignore_patterns(const std::string& folder) {
-    std::vector<std::string> patterns;
-    auto raw = OverlayFS::read_raw_file(join_path(folder, ".gitignore"));
-    if (!raw.ok()) return patterns;
-    std::string_view rest = *raw.value;
-    while (!rest.empty()) {
-        const size_t nl = rest.find('\n');
-        std::string line = trim(rest.substr(0, nl));
-        rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
-        if (line.empty() || line[0] == '#' || line[0] == '!') continue;
-        while (line.size() > 1 && line.back() == '/') line.pop_back();
-        if (line.starts_with("./")) line = line.substr(2);
-        if (line.starts_with("/")) line = line.substr(1);
-        patterns.push_back(line);
-        patterns.push_back("**/" + line);
-    }
-    return patterns;
-}
-
 struct Entry {
     std::string name;
     unsigned char type = DT_UNKNOWN;
 };
 
-bool list_folder(const std::string& path, std::vector<Entry>& entries) {
-    DIR* dir = opendir(path.c_str());
+std::string path_in(const std::string& folder, std::string_view name) {
+    std::string path = folder;
+    if (!path.ends_with('/')) path += '/';
+    return path.append(name);
+}
+
+// Where the names below a folder start in a path.
+size_t start_below(const std::string& folder) { return folder.size() + (folder.ends_with('/') ? 0 : 1); }
+
+bool list_folder(const std::string& folder, std::vector<Entry>& entries) {
+    DIR* dir = opendir(folder.c_str());
     if (!dir) return false;
     while (const dirent* ent = readdir(dir)) {
         const std::string_view name = ent->d_name;
         if (name == "." || name == "..") continue;
         unsigned char type = ent->d_type;
         struct stat st {};
-        if (type == DT_UNKNOWN && lstat(join_path(path, name).c_str(), &st) == 0) {
+        if (type == DT_UNKNOWN && lstat(path_in(folder, name).c_str(), &st) == 0) {
             if (S_ISREG(st.st_mode)) type = DT_REG;
             if (S_ISDIR(st.st_mode)) type = DT_DIR;
             if (S_ISLNK(st.st_mode)) type = DT_LNK;
@@ -71,23 +65,56 @@ bool list_folder(const std::string& path, std::vector<Entry>& entries) {
     return true;
 }
 
+// The folder whose .gitignore is the first that counts: the top of the repository, or else the workspace.
+std::string top_folder(const std::string& folder, const std::string& workspace) {
+    struct stat st {};
+    for (std::string at = folder; !at.empty(); at.resize(at.rfind('/'))) {
+        if (stat(path_in(at, ".git").c_str(), &st) == 0) return at;
+        if (at.find('/') == std::string::npos) break;
+    }
+    return !workspace.empty() && folder.starts_with(path_in(workspace, "")) ? workspace : folder;
+}
+
 class Walk {
 public:
     Walk(const std::string& folder, const FileWalkOptions& options,
          const std::function<bool(const std::string&)>& visit)
-        : folder_(folder), options_(options), visit_(visit), patterns_(load_ignore_patterns(folder)) {}
+        : folder_(folder), options_(options), visit_(visit) {}
 
     FileWalkReport run() {
-        (void)walk_folder("", 0);
+        look_above();
+        (void)walk_folder(folder_, 0, false);
         return report_;
     }
 
 private:
     using End = FileWalkReport::End;
 
+    struct Repository {
+        std::string top;
+        size_t first_rules = 0;               // in rules_; those before belong to another repository
+        std::optional<TrackedFiles> tracked;  // read when it's needed
+    };
+
     bool end(End reason) {
         report_.end = reason;
         return false;
+    }
+
+    // Reads the rules from further up. They don't count if they ignore the folder itself, because then
+    // it was asked for by its name.
+    void look_above() {
+        repository_.top = top_folder(folder_, options_.workspace);
+        bool ignored = false;
+        for (size_t at = repository_.top.size(); at < folder_.size();) {
+            (void)add_rules(folder_.substr(0, at));
+            const size_t name = folder_.find_first_not_of('/', at);
+            at = std::min(folder_.find('/', name), folder_.size());
+            const std::string path = folder_.substr(0, at);
+            ignored = ignored || is_ignored(path, true) || path.substr(name) == ".git";
+            if (ignored || is_folder_without_sources(path.substr(name))) names_count_ = false;
+        }
+        if (ignored) rules_.clear();
     }
 
     // These return false when the walk has ended.
@@ -97,48 +124,69 @@ private:
         return true;
     }
 
-    bool walk_folder(const std::string& rel, int depth) {
+    // `only_tracked` is for a folder that is ignored, but has files in it that git tracks.
+    bool walk_folder(const std::string& folder, int depth, bool only_tracked) {
         if (!may_go_on()) return false;
         std::vector<Entry> entries;
-        if (!list_folder(rel.empty() ? folder_ : join_path(folder_, rel), entries)) {
+        if (!list_folder(folder, entries)) {
             ++report_.unreadable_folders;
             return true;
         }
-        for (const Entry& entry : entries) {
-            if (!may_go_on()) return false;
-            const std::string below = rel.empty() ? entry.name : rel + "/" + entry.name;
-            if (entry.type == DT_DIR && !enter(entry.name, below, depth)) return false;
-            if (entry.type == DT_REG && !look_at(below, false)) return false;
-            if (entry.type == DT_LNK && !look_at(below, true)) return false;
+        auto contains = [&](std::string_view name) {
+            return std::any_of(entries.begin(), entries.end(), [&](const Entry& entry) { return entry.name == name; });
+        };
+        const size_t rules_above = rules_.size();
+        std::optional<Repository> outer;
+        if (folder != repository_.top && contains(".git")) {
+            outer = std::exchange(repository_, Repository{folder, rules_above, std::nullopt});
+            only_tracked = false;
         }
-        return true;
+        if (contains(".gitignore") && !add_rules(folder)) {
+            ++report_.unreadable_rules;
+            if (options_.require_rules) entries.clear();
+        }
+
+        bool go_on = true;
+        for (size_t i = 0; go_on && i < entries.size(); ++i) {
+            const Entry& entry = entries[i];
+            if (entry.name == ".git") continue;
+            const std::string path = path_in(folder, entry.name);
+            go_on = may_go_on();
+            if (go_on && entry.type == DT_DIR) go_on = enter(path, entry.name, depth, only_tracked);
+            if (go_on && entry.type == DT_REG) go_on = look_at(path, false, only_tracked);
+            if (go_on && entry.type == DT_LNK) go_on = look_at(path, true, only_tracked);
+        }
+        rules_.erase(rules_.begin() + static_cast<std::ptrdiff_t>(rules_above), rules_.end());
+        if (outer) repository_ = std::move(*outer);
+        return go_on;
     }
 
-    bool enter(const std::string& name, const std::string& rel, int depth) {
-        if (name == ".git") return true;
-        if (is_folder_without_sources(name) || is_ignored(rel)) {
+    bool enter(const std::string& path, const std::string& name, int depth, bool only_tracked) {
+        const bool ignored = only_tracked || is_ignored(path, true);
+        if ((ignored || (names_count_ && is_folder_without_sources(name))) && !is_tracked(path)) {
             ++report_.ignored_folders[name];
             return true;
         }
-        if (is_junction(join_path(folder_, rel))) {
+        if (is_junction(path)) {
             ++report_.links;
             return true;
         }
-        if (options_.skip && options_.skip(rel, true)) return true;
-        if (depth < options_.max_depth) return walk_folder(rel, depth + 1);
+        if (options_.skip && options_.skip(path.substr(start_below(folder_)), true)) return true;
+        if (depth < options_.max_depth) return walk_folder(path, depth + 1, ignored);
         ++report_.too_deep;
         return true;
     }
 
-    bool look_at(const std::string& rel, bool link) {
+    bool look_at(const std::string& path, bool link, bool only_tracked) {
+        const std::string rel = path.substr(start_below(folder_));
         struct stat st {};
-        const bool file = !link || (stat(join_path(folder_, rel).c_str(), &st) == 0 && S_ISREG(st.st_mode));
+        const bool file = !link || (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
         if (file) {
             if (report_.files == options_.max_files) return end(End::TooManyFiles);
             ++report_.files;
             if (options_.relevant && !options_.relevant(rel)) return true;
         }
-        if (is_ignored(rel)) {
+        if ((only_tracked || is_ignored(path, false)) && !is_tracked(path)) {
             ++report_.ignored_files;
             return true;
         }
@@ -150,15 +198,36 @@ private:
         return visit_(rel) || end(End::Stopped);
     }
 
-    bool is_ignored(const std::string& rel) const {
-        return std::any_of(patterns_.begin(), patterns_.end(),
-                           [&](const std::string& pattern) { return glob_match(pattern, rel); });
+    // Returns false if there is a .gitignore that can't be read.
+    bool add_rules(const std::string& folder) {
+        const auto text = read_regular_file(path_in(folder, ".gitignore"), 256 * 1024, false);
+        if (!text.ok()) return text.error->code == ENOENT;
+        rules_.emplace_back(start_below(folder), IgnoreRules(*text.value));
+        return true;
+    }
+
+    // The deepest folder with a rule for the path decides.
+    bool is_ignored(const std::string& path, bool is_folder) const {
+        if (rules_.size() == repository_.first_rules) return false;
+        const std::string folded = fold_case(path);
+        for (size_t i = rules_.size(); i > repository_.first_rules; --i) {
+            const auto& [start, rules] = rules_[i - 1];
+            if (const auto ignore = rules.ignore(std::string_view(folded).substr(start), is_folder)) return *ignore;
+        }
+        return false;
+    }
+
+    bool is_tracked(const std::string& path) {
+        if (!repository_.tracked) repository_.tracked.emplace(repository_.top);
+        return repository_.tracked->has(fold_case(path.substr(start_below(repository_.top))));
     }
 
     const std::string& folder_;
     const FileWalkOptions& options_;
     const std::function<bool(const std::string&)>& visit_;
-    const std::vector<std::string> patterns_;
+    Repository repository_;
+    std::vector<std::pair<size_t, IgnoreRules>> rules_;  // each with where the names below its folder start
+    bool names_count_ = true;                            // whether is_folder_without_sources() counts
     FileWalkReport report_;
 };
 

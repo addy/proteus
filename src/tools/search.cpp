@@ -120,6 +120,7 @@ public:
             (void)visit("");
             return;
         }
+        options.workspace = normalize_slashes(rt_.workspace_dir);
         options.max_files = rt_.search_limits.max_files;
         if (is_home_folder(base_)) {
             options.max_files = std::min<size_t>(options.max_files, 2000);
@@ -233,20 +234,21 @@ class FileFilter {
 public:
     FileFilter(std::string pattern, const std::string& workspace) : active_(!pattern.empty()), others_(pattern.starts_with('!')) {
         if (others_) pattern.erase(0, 1);
-        pattern_ = GlobPattern(pattern_below(workspace, std::move(pattern)), GlobStyle::Search, paths_ignore_case());
+        pattern_ = GlobPattern(fold_case(pattern_below(workspace, std::move(pattern))), GlobStyle::Search);
     }
 
     bool valid() const { return pattern_.valid(); }
     bool fits(const std::string& rel, const std::string& shown) const {
         if (!active_) return true;
-        const std::string name = rel.substr(rel.rfind('/') + 1);
-        return (pattern_.matches(name) || pattern_.matches(rel) || pattern_.matches(shown)) != others_;
+        const std::string path = fold_case(rel);
+        return (pattern_.matches(path.substr(path.rfind('/') + 1)) || pattern_.matches(path) ||
+                pattern_.matches(fold_case(shown))) != others_;
     }
 
 private:
     bool active_;
     bool others_;
-    GlobPattern pattern_{"", GlobStyle::Search, false};
+    GlobPattern pattern_{"", GlobStyle::Search};
 };
 
 // A regular expression that is applied to one line at a time.
@@ -339,14 +341,14 @@ ToolExecutionResult glob_files(const ToolRuntime& rt, const GlobRequest& req) {
 
     std::string wanted = req.pattern;
     if (Status st = search.fit(wanted); !st.ok()) return {"Error: " + st.error->message, true, "", "allow"};
-    const GlobPattern pattern(wanted, GlobStyle::Search, paths_ignore_case());
+    const GlobPattern pattern(fold_case(wanted), GlobStyle::Search);
     if (!pattern.valid()) return {"Error: the pattern has too many alternatives in {}", true, "", "allow"};
     // What the pattern may have been meant to find: files further down, or those in a folder.
     std::string wider = wanted;
     if (wanted.find("**") == std::string::npos) wider.insert(wanted.rfind('/') + 1, "**/");
     const std::string inside = wanted + "/**";
-    const GlobPattern wider_pattern(wider, GlobStyle::Search, paths_ignore_case());
-    const GlobPattern inside_pattern(inside, GlobStyle::Search, paths_ignore_case());
+    const GlobPattern wider_pattern(fold_case(wider), GlobStyle::Search);
+    const GlobPattern inside_pattern(fold_case(inside), GlobStyle::Search);
 
     std::string out;
     size_t listed = 0;
@@ -356,9 +358,10 @@ ToolExecutionResult glob_files(const ToolRuntime& rt, const GlobRequest& req) {
     FileWalkOptions options;
     options.links_to_files = true;
     options.relevant = [&](const std::string& rel) {
-        if (pattern.matches(rel)) return true;
-        any_wider = any_wider || wider_pattern.matches(rel);
-        any_inside = any_inside || inside_pattern.matches(rel);
+        const std::string path = fold_case(rel);
+        if (pattern.matches(path)) return true;
+        any_wider = any_wider || wider_pattern.matches(path);
+        any_inside = any_inside || inside_pattern.matches(path);
         return false;
     };
     search.each_file(options, [&](const std::string& rel) {

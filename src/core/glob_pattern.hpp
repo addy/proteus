@@ -26,7 +26,7 @@ enum class GlobStyle {
 // Permission rules have a matcher of their own, glob_match(), so that a saved rule keeps its meaning.
 class GlobPattern {
 public:
-    GlobPattern(std::string_view pattern, GlobStyle style, bool ignore_case);
+    GlobPattern(std::string_view pattern, GlobStyle style);
 
     // False if there are more than 100 { or if they stand for more than 1,000 patterns. Such a pattern
     // matches nothing.
@@ -43,12 +43,15 @@ private:
     };
     using Parts = std::vector<Part>;
 
-    static Parts parse(std::string_view pattern, GlobStyle style, bool ignore_case);
-    bool matches(const Parts& parts, std::string_view path) const;
+    static Parts parse(std::string_view pattern, GlobStyle style);
+    static bool matches(const Parts& parts, std::string_view path);
 
     bool valid_ = true;
-    bool ignore_case_;
     std::vector<Parts> alternatives_;
 };
+
+// A pattern compares exactly. On Windows and macOS, where A.TS and a.ts are the same file, this gives
+// both the same form. It is for the pattern as well as for the paths.
+std::string fold_case(std::string_view text);
 
 }  // namespace proteus
