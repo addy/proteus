@@ -22,7 +22,9 @@
 
 #include "yyjson.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -74,13 +76,6 @@ public:
             if (r.find(needle) != std::string::npos) return true;
         }
         return false;
-    }
-    bool wait_for(const std::string& needle, int timeout_ms) const {
-        for (int waited = 0; waited < timeout_ms; waited += 50) {
-            if (saw(needle)) return true;
-            usleep(50 * 1000);
-        }
-        return saw(needle);
     }
     void forget() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -382,6 +377,17 @@ public:
         }
         return text().find(needle) != std::string::npos;
     }
+    // Waits until the server has received `needle`, and reads the screen meanwhile: the terminal holds
+    // only a few kilobytes, and once it is full, the program can't go on.
+    bool wait_request(const TrustServer& server, const std::string& needle, int timeout_ms) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (!server.saw(needle) && std::chrono::steady_clock::now() < end) pump(20);
+        if (server.saw(needle)) return true;
+        const std::string shown = text();
+        std::fprintf(stderr, "    no request with %s; the end of the screen:\n%s\n", needle.c_str(),
+                     shown.substr(shown.size() - std::min<size_t>(shown.size(), 1500)).c_str());
+        return false;
+    }
     void pause(int ms) {
         for (int waited = 0; waited < ms; waited += 20) {
             pump(0);
@@ -638,11 +644,11 @@ TEST(trust_question_in_tui_and_chat) {
         EXPECT_TRUE(term.wait_text(question, 20000));
         trust_answer(term, "");
         send_prompt(term, "SECOND-MARK");
-        EXPECT_TRUE(own.wait_for("SECOND-MARK", 20000));
+        EXPECT_TRUE(term.wait_request(own, "SECOND-MARK", 20000));
         term.stop();
         EXPECT_TRUE(term.start(sb, args("THIRD-MARK")));
         send_prompt(term, "THIRD-MARK");
-        EXPECT_TRUE(own.wait_for("THIRD-MARK", 20000));
+        EXPECT_TRUE(term.wait_request(own, "THIRD-MARK", 20000));
         EXPECT_TRUE(term.text().find(question) == std::string::npos);
         if (!chat) {
             EXPECT_TRUE(term.wait_text("server-says-ok", 10000));
@@ -661,7 +667,7 @@ TEST(trust_question_in_tui_and_chat) {
         EXPECT_TRUE(term.text().find("changed") != std::string::npos);
         trust_answer(term, kTrustUp);
         send_prompt(term, "FOURTH-MARK");
-        EXPECT_TRUE(theirs.wait_for("FOURTH-MARK", 30000));
+        EXPECT_TRUE(term.wait_request(theirs, "FOURTH-MARK", 30000));
         EXPECT_TRUE(theirs.saw("PROJECT-PROMPT-MARK two"));
         EXPECT_TRUE(file_exists(sb.base + "/ran_start_hook"));
         term.stop();
