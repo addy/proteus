@@ -26,6 +26,8 @@ constexpr const char* kSpinnerFrames[] = {
 };
 constexpr size_t kSpinnerCount = sizeof(kSpinnerFrames) / sizeof(kSpinnerFrames[0]);
 
+constexpr const char* kTypingHint = "Your typing goes to the draft. Pause to answer.";
+
 std::string to_lower_copy(std::string_view sv) {
     std::string out(sv.size(), '\0');
     for (size_t i = 0; i < sv.size(); ++i) {
@@ -865,7 +867,7 @@ int TuiApp::run() {
             dirty_frame_ = true;
         }
         maybe_launch_bg_wakeup();
-        if (perm_dock_active_ && drawn_waiting_for_pause_ && !waiting_for_typing_pause()) dirty_frame_ = true;
+        if (drawn_waiting_for_pause_ && !waiting_for_typing_pause()) dirty_frame_ = true;
         if (leave_asked_ms_ > 0 && !asked_to_leave()) {
             leave_asked_ms_ = 0;  // the hint about the second Ctrl+C goes away
             dirty_frame_ = true;
@@ -1010,13 +1012,15 @@ void TuiApp::show_open_permission_question() {
 }
 
 void TuiApp::show_open_form() {
-    const auto open = forms_.open();
+    auto open = forms_.open();
+    // The approval dialog goes first. Somebody may be typing a reason into it.
+    if (perm_dock_active_ && open != shown_form_) open = nullptr;
     if (open == shown_form_) return;
     if (shown_form_) note_unneeded_answer(shown_form_->request.server_name);
     shown_form_ = open;
     if (!open) return resolve_elicitation("cancel");
     open_elicitation_preview(open->request);
-    form_opened_ms_ = now_ms();
+    form_opened_ = opens_now();
     if (term_.active()) term_.set_program_status("blocked", "question");
 }
 
@@ -1029,20 +1033,21 @@ void TuiApp::resolve_permission(UserApproval choice, std::string feedback) {
     if (const auto shown = std::exchange(shown_permission_, nullptr)) {
         const std::string server = shown->request.target;
         if (!permission_questions_.answer(shown, {choice, std::move(feedback)})) note_unneeded_answer(server);
+        last_typed_ms_ = 0;  // done, so the next question interrupts nobody
     }
     close_permission_dock();
 }
 
 void TuiApp::close_permission_dock() {
     perm_dock_active_ = false;
-    perm_dock_opened_ms_ = 0;
     perm_deny_typing_ = false;
     perm_deny_feedback_.clear();
-    perm_was_typing_ = false;
+    perm_opened_ = {};
     perm_full_view_ = false;
     if (term_.active()) {
         term_.set_program_status(busy_.load() ? "working" : "idle");
     }
+    show_open_form();  // one may have waited for this
 }
 
 void TuiApp::resolve_elicitation(const std::string& action) {
@@ -1051,6 +1056,7 @@ void TuiApp::resolve_elicitation(const std::string& action) {
     resp.content_json = (action == "accept") ? serialize_elicitation_fields(elicit_fields_) : "{}";
     if (const auto shown = std::exchange(shown_form_, nullptr)) {
         if (!forms_.answer(shown, std::move(resp))) note_unneeded_answer(shown->request.server_name);
+        last_typed_ms_ = 0;
     }
     if (modal_kind_ == ModalKind::Elicitation) modal_kind_ = ModalKind::None;
     if (term_.active()) {
@@ -2020,8 +2026,7 @@ void TuiApp::open_permission_preview(const PermissionRequest& req) {
     perm_selected_ = 0;
     perm_deny_typing_ = false;
     perm_deny_feedback_.clear();
-    perm_dock_opened_ms_ = 0;
-    perm_was_typing_ = false;
+    perm_opened_ = {};
     perm_full_view_ = false;
     perm_scroll_ = 0;
     perm_dock_active_ = true;
@@ -2032,23 +2037,30 @@ void TuiApp::open_permission_preview(const PermissionRequest& req) {
 void TuiApp::open_permission_question(const PermissionRequest& req) {
     if (modal_kind_ == ModalKind::Help) modal_kind_ = ModalKind::None;  // it would cover the question
     open_permission_preview(req);
-    perm_dock_opened_ms_ = now_ms();
-    perm_was_typing_ = last_typed_ms_ > 0 && perm_dock_opened_ms_ - last_typed_ms_ < kTypingRecentMs;
+    perm_opened_ = opens_now();
 }
 
 int64_t TuiApp::now_ms() const { return clock_ ? clock_() : unix_now_ms(); }
 
-bool TuiApp::waiting_for_typing_pause() const {
-    if (!perm_dock_active_ || perm_dock_opened_ms_ == 0) return false;
+TuiApp::Opened TuiApp::opens_now() const {
     const int64_t now = now_ms();
-    // A key this soon after the dialog appeared was meant for something else.
-    if (now - perm_dock_opened_ms_ < kOpenGraceMs) return true;
-    return perm_was_typing_ && now - last_typed_ms_ < kTypingPauseMs;
+    return {now, last_typed_ms_ > 0 && now - last_typed_ms_ < kTypingRecentMs};
+}
+
+bool TuiApp::waiting_for_typing_pause() const {
+    const bool form = modal_kind_ == ModalKind::Elicitation;
+    if (!form && !perm_dock_active_) return false;
+    const Opened& opened = form ? form_opened_ : perm_opened_;
+    if (opened.at_ms == 0) return false;
+    const int64_t now = now_ms();
+    // A key this soon after it has appeared was meant for something else.
+    if (now - opened.at_ms < kOpenGraceMs) return true;
+    return opened.while_typing && now - last_typed_ms_ < kTypingPauseMs;
 }
 
 bool TuiApp::type_into_draft(const InputEvent& ev) {
     if (ev.kind == InputEvent::Kind::Key) {
-        // These answer or leave the dialog, or open something over it.
+        // These answer or leave the dialog or form, or open something over it.
         if (ev.key == KeyCode::Escape || ev.key == KeyCode::Tab || ev.key == KeyCode::BackTab) return true;
         if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) return true;
         // Sending a message is fine while a turn runs: it waits in the queue. Commands aren't.
@@ -2062,7 +2074,7 @@ bool TuiApp::type_into_draft(const InputEvent& ev) {
     bool go_on = handle_composer_event(ev);
     ac_open_ = false;
     last_typed_ms_ = now_ms();
-    perm_was_typing_ = true;
+    perm_opened_.while_typing = form_opened_.while_typing = true;
     return go_on;
 }
 
@@ -2070,6 +2082,7 @@ void TuiApp::open_elicitation_preview(const McpElicitationRequest& req) {
     active_elicit_req_ = req;
     elicit_fields_ = parse_elicitation_schema(req.requested_schema_json);
     elicit_focus_ = 0;
+    form_opened_ = {};
     modal_kind_ = ModalKind::Elicitation;
     ac_open_ = false;
 }
@@ -3417,11 +3430,17 @@ bool TuiApp::handle_event(const InputEvent& ev) {
         return true;
     }
 
-    // Someone who writes or moves in the draft, a filter or a form must not answer a question that
-    // opens meanwhile, so every key counts.
-    if ((!perm_dock_active_ || modal_kind_ != ModalKind::None) && ev.kind != InputEvent::Kind::Mouse) {
+    if (modal_kind_ == ModalKind::Elicitation && (ev.kind == InputEvent::Kind::Key || ev.kind == InputEvent::Kind::Paste)) {
+        if (waiting_for_typing_pause()) return type_into_draft(ev);
+        form_opened_ = {};  // from now on, the form gets everything
+    }
+
+    // Someone who writes or moves in the draft, a filter, a form or a reason must not answer a question
+    // that opens meanwhile, so every key counts.
+    if ((!perm_dock_active_ || perm_deny_typing_ || modal_kind_ != ModalKind::None) && ev.kind != InputEvent::Kind::Mouse) {
         last_typed_ms_ = now_ms();
-        perm_was_typing_ = true;  // for a question that is already open; a new one looks at the time
+        // For a question that is already open, unless this is its reason. A new one looks at the time.
+        perm_opened_.while_typing = !perm_deny_typing_;
     }
 
     if (modal_kind_ != ModalKind::None) {
@@ -3779,8 +3798,6 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
     }
 
     if (modal_kind_ == ModalKind::Elicitation) {
-        // A key this soon after the form appeared was meant for something else, such as the form before it.
-        if (shown_form_ && now_ms() - form_opened_ms_ < kOpenGraceMs) return true;
         if (ev.key == KeyCode::Escape) {
             resolve_elicitation("cancel");
             return true;
@@ -4903,6 +4920,7 @@ void TuiApp::render_frame(CellBuffer& buf, int cols, int rows) {
     last_cols_ = cols;
     last_rows_ = rows;
     kitty_want_logo_ = false;
+    drawn_waiting_for_pause_ = false;
     last_bg_tray_rect_ = Rect{};
     bg_tray_hitboxes_.clear();
     buf.resize(cols, rows);
@@ -6115,6 +6133,16 @@ void TuiApp::draw_queue_strip(CellBuffer& buf, Rect r) {
     }
 }
 
+// The end of the draft, in a dialog or a form. While that waits for a pause, the cursor is there.
+void TuiApp::draw_draft(CellBuffer& buf, int x, int y, int w, bool waiting) const {
+    std::string last = sanitize_terminal_preview(composer_.text().substr(composer_.text().rfind('\n') + 1));
+    const int cap = std::max(4, w - 9);
+    while (display_width(last) > cap) last.erase(0, next_grapheme_offset(last, 0));
+    const int lw = buf.put_text(x, y, 7, "Draft: ", make_style(theme_.muted, theme_.panel_bg));
+    const int tw = buf.put_text(x + lw, y, cap, last, make_style(waiting ? theme_.fg : theme_.muted, theme_.panel_bg));
+    if (waiting) buf.set_cursor(std::min(x + w - 1, x + lw + tw), y, true);
+}
+
 void TuiApp::draw_permission_dock(CellBuffer& buf, Rect r) {
     buf.fill_rect(r, make_style(theme_.fg, theme_.panel_bg));
     buf.draw_hline(r.x, r.y, r.w, make_style(theme_.warning, theme_.panel_bg));
@@ -6224,17 +6252,9 @@ void TuiApp::draw_permission_dock(CellBuffer& buf, Rect r) {
         ++y;
     }
 
-    if (draft && y < y_end) {
-        std::string last = sanitize_terminal_preview(composer_.text().substr(composer_.text().rfind('\n') + 1));
-        const int cap = std::max(4, w - 9);
-        while (display_width(last) > cap) last.erase(0, next_grapheme_offset(last, 0));
-        int lw = buf.put_text(x, y, 7, "Draft: ", make_style(theme_.muted, theme_.panel_bg));
-        int tw = buf.put_text(x + lw, y, cap, last, make_style(waiting ? theme_.fg : theme_.muted, theme_.panel_bg));
-        if (waiting) buf.set_cursor(std::min(x + w - 1, x + lw + tw), y, true);
-        ++y;
-    }
+    if (draft && y < y_end) draw_draft(buf, x, y++, w, waiting);
     if (y < y_end) {
-        const char* hint = waiting           ? "Your typing goes to the draft. Pause to answer."
+        const char* hint = waiting           ? kTypingHint
                            : perm_full_view_ ? "Esc back  ·  y once  ·  s session  ·  a always  ·  n no, and say what to do"
                            : perm_selected_ == 2 && can_save ? "Enter saves this rule  ·  Esc no"
                                                              : "Enter confirms  ·  Esc no";
@@ -6968,17 +6988,22 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
         }
         ++y;
 
-        for (size_t fi = 0; fi < elicit_fields_.size() && y + 1 < mr.y + mh - 2; ++fi) {
+        const bool waiting = waiting_for_typing_pause();
+        drawn_waiting_for_pause_ = waiting;
+        const uint8_t weight = waiting ? kAttrDim : kAttrNone;
+        const bool draft = !composer_.text().empty();
+        const int y_end = mr.y + mh - 2 - (draft ? 1 : 0);
+        for (size_t fi = 0; fi < elicit_fields_.size() && y + 1 < y_end; ++fi) {
             const auto& f = elicit_fields_[fi];
-            bool focused = (static_cast<int>(fi) == elicit_focus_);
+            bool focused = !waiting && (static_cast<int>(fi) == elicit_focus_);
             std::string lbl = f.label + (f.required ? "*" : "") + " (" + f.type + "):";
             buf.put_text(x, y++, w, truncate_display(lbl, w),
                          make_style(focused ? theme_.accent : theme_.muted, theme_.panel_bg,
-                                    focused ? kAttrBold : kAttrNone));
+                                    focused ? kAttrBold : weight));
 
             bool use_rev = focused && theme_.selection_bg.is_default();
             Rgb fbg = focused ? theme_.selection_bg : theme_.code_bg;
-            uint8_t rev = use_rev ? kAttrReverse : kAttrNone;
+            uint8_t rev = use_rev ? kAttrReverse : weight;
             buf.fill_rect(Rect{x, y, w, 1}, make_style(focused ? theme_.accent : theme_.fg, fbg, rev));
             if (f.type == "boolean") {
                 buf.put_text(x + 1, y, w - 2, f.bool_val ? "[x] true  (Space toggle)" : "[ ] false (Space toggle)",
@@ -6986,7 +7011,7 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
             } else if (f.type == "enum" && !f.enum_values.empty()) {
                 std::string cur = f.enum_values[std::min(f.enum_idx, f.enum_values.size() - 1)];
                 buf.put_text(x + 1, y, w - 2, "◂ " + cur + " ▸  (Space/Arrows)",
-                             make_style(theme_.accent, fbg, kAttrBold | rev));
+                             make_style(waiting ? theme_.muted : theme_.accent, fbg, waiting ? weight : kAttrBold | rev));
             } else {
                 buf.put_text(x + 1, y, w - 2, truncate_display(f.value, w - 2),
                              make_style(use_rev ? theme_.accent : theme_.fg, fbg, rev));
@@ -6998,8 +7023,9 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
             ++y;
         }
 
+        if (draft) draw_draft(buf, x, mr.y + mh - 3, w, waiting);
         buf.put_text(x, mr.y + mh - 2, w,
-                     "Tab next field  •  Enter/Ctrl+S Accept  •  Ctrl+D Decline  •  Esc Cancel",
+                     waiting ? kTypingHint : "Tab next field • Enter/Ctrl+S Accept • Ctrl+D Decline • Esc Cancel",
                      make_style(theme_.muted, theme_.panel_bg));
     }
 }

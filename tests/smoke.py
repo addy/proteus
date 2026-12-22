@@ -972,23 +972,31 @@ def mcp_server_that_fails(box):
     assert f"notes: {error}notes has printed:\n  Loading.\n  Error: TOKEN" in output, (code, output)
 
 
-# It writes down which messages it gets. Its tool "wait" never answers.
+# It writes down which messages it gets. Its tool "wait" never answers, and "ask" returns what the user writes into a form.
 MCP_SERVER = b"""
 import json, sys, time
 
-def answer(message, result):
-    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+def say(**message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
 
 for line in sys.stdin:
     message = json.loads(line)
+    method, params = message.get("method", "answer"), message.get("params", {})
     with open("messages.txt", "a") as log:
-        log.write(message.get("method", "answer") + "\\n")
-    if message.get("method") == "initialize":
+        log.write(method + "\\n")
+    if method == "initialize":
         time.sleep(float(sys.argv[1]))
-        answer(message, {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                         "serverInfo": {"name": "notes", "version": "1"}})
-    elif message.get("method") == "tools/list":
-        answer(message, {"tools": [{"name": "wait", "description": "Waits", "inputSchema": {"type": "object"}}]})
+        say(id=message["id"], result={"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                                      "serverInfo": {"name": "notes", "version": "1"}})
+    elif method == "tools/list":
+        tools = [{"name": name, "description": "A test", "inputSchema": {"type": "object"}} for name in ("wait", "ask")]
+        say(id=message["id"], result={"tools": tools})
+    elif method == "tools/call" and params["name"] == "ask":
+        call = message["id"]
+        form = {"type": "object", "properties": {"title": {"type": "string"}}}
+        say(id="form", method="elicitation/create", params={"message": "Which note?", "requestedSchema": form})
+    elif message.get("id") == "form":
+        say(id=call, result={"content": [{"type": "text", "text": json.dumps(message["result"])}]})
 """
 
 
@@ -1038,6 +1046,32 @@ def esc_ends_an_mcp_call(box):
         terminal.wait_for("Turn cancelled.")
         assert time.monotonic() - pressed < TIMEOUT / 4, "Esc took too long"
         terminal.wait_until(lambda: server_got(b"notifications/cancelled"), "the message to the server")
+
+
+@check
+def typing_when_a_form_opens(box):
+    """Whoever is typing when an MCP server shows a form goes on typing into the draft."""
+    class Model(MockModel):
+        def answer(self, messages):
+            results = [m["content"] for m in messages if m["role"] == "tool"]
+            return {"content": "The answer: " + results[0]} if results else call_tool("mcp__notes__ask")
+
+    command = box.command("--tui", "--yolo", *add_mcp_server(box), *start_mock_model(Model))
+    with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("Ask me.\r")
+        typed = 0
+        hint = "Your typing goes to the draft. Pause to answer."
+        while hint not in terminal.text():
+            assert typed < TIMEOUT * 20, f"no form. The screen:\n{terminal.text()}"
+            terminal.press("x")
+            typed += 1
+            time.sleep(0.05)
+        terminal.press("yes\r")  # goes into the queue
+        terminal.wait_until(lambda: "Which note?" in terminal.text() and hint not in terminal.text(), "the pause")
+        terminal.press("plum\r")
+        terminal.wait_for('"title": "plum"')
+        terminal.wait_for("x" * min(typed, 40) + "yes")
 
 
 @check

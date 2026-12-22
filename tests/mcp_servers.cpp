@@ -1072,6 +1072,34 @@ struct Screen {
         ev.text = text;
         (void)app->handle_event(ev);
     }
+    // One letter after the other, as somebody types it.
+    void type(const std::string& text) {
+        for (const char letter : text) {
+            now += 60;
+            press(std::string(1, letter));
+        }
+    }
+};
+
+// A form with one field, which an MCP server shows to the user.
+struct AskedForm {
+    std::atomic<bool> withdrawn{false};
+    std::string answer;
+    std::thread server;
+
+    AskedForm(Screen& screen, const std::string& name) : server([this, &screen, name] {
+        const std::string schema = R"({"type":"object","properties":{"note":{"type":"string"}}})";
+        const auto res = screen.app->request_elicitation_blocking({name, "Which note?", schema, [this] { return withdrawn.load(); }});
+        answer = res.action + " " + res.content_json;
+    }) {}
+    ~AskedForm() {
+        withdrawn.store(true);
+        if (server.joinable()) server.join();
+    }
+    std::string final_answer() {
+        server.join();
+        return answer;
+    }
 };
 
 TEST(plugins_that_wait_dont_hold_up_the_screen) {
@@ -1174,34 +1202,85 @@ TEST(esc_and_the_messages_of_a_turn) {
 
 TEST(forms_of_mcp_servers_wait_in_line) {
     Screen screen;
-    std::atomic<bool> nobody_waits{false};
-    std::string alpha, beta;
-    const auto ask = [&](const std::string& server, const std::function<bool()>& cancelled, std::string& answer) {
-        const std::string schema = R"({"type":"object","properties":{"note":{"type":"string"}}})";
-        const auto res = screen.app->request_elicitation_blocking({server, "Which note?", schema, cancelled});
-        answer = res.action + " " + res.content_json;
-    };
-    std::thread first([&] { ask("alpha", [&] { return nobody_waits.load(); }, alpha); });
+    AskedForm alpha(screen, "alpha");
     CHECK_CASE(wait_until([&] { return screen.shows("(alpha)"); }), "the first form");
-    std::thread second([&] { ask("beta", nullptr, beta); });
+    AskedForm beta(screen, "beta");
     usleep(200000);
     CHECK_CASE(screen.shows("(alpha)") && !screen.shows("(beta)"), "the second form has to wait");
 
     // The first one closes because its server doesn't need the answer any more, and says so.
-    screen.press("7");
-    nobody_waits.store(true);
+    screen.now += 300;
+    screen.type("fo");
+    alpha.withdrawn.store(true);
     CHECK_CASE(wait_until([&] { return screen.shows("(beta)"); }), "the second form");
     CHECK_CASE(screen.shows("The MCP server alpha doesn't wait for your answer any more."), "why the first form has closed");
-    // A key that comes right now was meant for the first one.
+    // What is still typed for the first one doesn't get into the second.
+    screen.now += 300;
+    screen.type("ur");
     screen.press("s", proteus::tui::kModCtrl);
     CHECK_CASE(screen.shows("(beta)"), "the second form got a key of the first one");
+    screen.now += 800;
+    AskedForm gamma(screen, "gamma");
+    usleep(200000);
+    screen.type("8");
+    screen.press("Enter");
+    EXPECT_EQ(beta.final_answer(), R"(accept {"note":"8"})");
+    EXPECT_EQ(alpha.final_answer(), "cancel {}");
+
+    // After an answer nobody is typing any more. Only a key that comes right now was meant for the form before.
+    CHECK_CASE(wait_until([&] { return screen.shows("(gamma)"); }), "the third form");
+    screen.press("Enter");
     screen.now += 300;
-    screen.press("8");
-    screen.press("s", proteus::tui::kModCtrl);
-    first.join();
-    second.join();
-    CHECK_CASE(alpha == "cancel {}" && beta == R"(accept {"note":"8"})", alpha + ", " + beta);
-    CHECK_CASE(!screen.shows("(beta)") && !screen.app->has_modal(), "the form is still open");
+    screen.press("9");
+    screen.press("Enter");
+    EXPECT_EQ(gamma.final_answer(), R"(accept {"note":"9"})");
+    CHECK_CASE(!screen.shows("(gamma)") && !screen.app->has_modal(), "the form is still open");
+}
+
+TEST(forms_wait_until_the_user_stops_typing) {
+    const std::string hint = "Your typing goes to the draft. Pause to answer.";
+    Screen screen;
+    screen.type("fix the lo");
+    AskedForm form(screen, "alpha");
+    CHECK_CASE(wait_until([&] { return screen.shows("(alpha)"); }), "the form");
+    screen.type("gin page");
+    screen.press("Enter");
+    screen.press("Esc");
+    screen.type(", please");
+    CHECK_CASE(screen.shows("(alpha)") && screen.shows(hint) && screen.shows("Draft: fix the login page, please"), "the form while the user types");
+    EXPECT_EQ(screen.app->composer_text(), "fix the login page, please");
+
+    screen.now += 700;
+    CHECK_CASE(screen.shows("Ctrl+D Decline • Esc Cancel") && !screen.shows(hint), "the form after a pause");
+    screen.type("7, not");
+    screen.now += 100;
+    screen.type(" 8");
+    screen.press("Enter");
+    EXPECT_EQ(form.final_answer(), R"(accept {"note":"7, not 8"})");
+    CHECK_CASE(!screen.app->has_modal() && screen.shows("fix the login page, please"), "the draft after the answer");
+}
+
+TEST(forms_wait_for_the_approval_dialog) {
+    Screen screen;
+    proteus::PermissionRequest install{"shell", "make install", "Run shell command", "make install"};
+    std::atomic<bool> over{false};
+    install.withdrawn = [&] { return over.load(); };
+    proteus::ApprovalResult answer;
+    std::thread question([&] { answer = screen.app->request_permission_blocking(install); });
+    CHECK_CASE(wait_until([&] { return screen.shows("make install"); }), "the approval dialog");
+    screen.now += 300;
+    screen.type("nonly in a te");  // "n" opens the field for a reason
+    AskedForm form(screen, "alpha");
+    usleep(200000);
+    CHECK_CASE(!screen.shows("(alpha)"), "the form covers the approval dialog");
+    screen.now += 300;
+    screen.type("st folder");
+    screen.press("Enter");
+    (void)wait_until([&] { return !screen.app->has_permission_dock(); });
+    over.store(true);
+    question.join();
+    CHECK_CASE(answer.choice == proteus::UserApproval::Deny && answer.feedback == "only in a test folder", answer.feedback);
+    CHECK_CASE(screen.shows("(alpha)"), "the form after the approval dialog");
 }
 
 TEST(answers_only_count_for_the_question_on_the_screen) {

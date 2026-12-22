@@ -523,7 +523,6 @@ private:
 
     // Inline approval dock state (replaces centered permission modal)
     bool perm_dock_active_ = false;
-    int64_t perm_dock_opened_ms_ = 0;
     PermissionRequest active_perm_req_;
     int perm_selected_ = 0;  // 0=Once, 1=Session, 2=Always, 3=Deny
     bool perm_deny_typing_ = false;
@@ -531,18 +530,25 @@ private:
     PermissionQuestions permission_questions_;
     PermissionQuestions::Ptr shown_permission_;
 
-    // Someone who is typing when the dialog opens goes on typing into the draft. The dialog takes
+    // Someone who is typing when this dialog or a form opens goes on typing into the draft. It takes
     // answers once they pause.
+    struct Opened {
+        int64_t at_ms = 0;  // 0 if it takes them at once
+        bool while_typing = false;
+    };
     static constexpr int64_t kTypingPauseMs = 700;
     static constexpr int64_t kTypingRecentMs = 1000;
     static constexpr int64_t kOpenGraceMs = 250;
     std::function<int64_t()> clock_;
     int64_t now_ms() const;
     int64_t last_typed_ms_ = 0;
-    bool perm_was_typing_ = false;
+    Opened perm_opened_;
+    Opened form_opened_;
     bool drawn_waiting_for_pause_ = false;
-    bool waiting_for_typing_pause() const;
+    Opened opens_now() const;
+    bool waiting_for_typing_pause() const;  // of the two, the one in front
     bool type_into_draft(const InputEvent& ev);
+    void draw_draft(CellBuffer& buf, int x, int y, int w, bool waiting) const;
 
     bool perm_full_view_ = false;  // the dialog fills the screen and shows everything
     int perm_scroll_ = 0;
@@ -584,7 +590,6 @@ private:
     McpElicitationRequest active_elicit_req_;
     std::vector<ElicitationField> elicit_fields_;
     int elicit_focus_ = 0;
-    int64_t form_opened_ms_ = 0;
     Forms forms_;
     Forms::Ptr shown_form_;
 
