@@ -250,7 +250,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` | New line, where the terminal tells them from `Enter` |
 | `Ctrl+V` / `Alt+V` | Paste image (or text) from OS clipboard (`Alt+V` recommended in Windows Terminal) |
 | `↑` / `↓` *(first / last row)* | Go through earlier prompts. What you were writing is kept, and `↓` brings it back |
-| `Ctrl+R` | Search earlier prompts. Every word that you type has to occur. `↑`/`↓` or `Ctrl+R` choose, `Enter` puts the prompt in the composer, and `Esc` goes back to your draft. After `Enter`, `↑` brings the draft back |
+| `Ctrl+R` | Search earlier prompts. Every word that you type or paste has to occur. `↑`/`↓` or `Ctrl+R` choose, `Enter` puts the prompt in the composer, and `Esc` goes back to your draft. After `Enter`, `↑` brings the draft back |
 | `Ctrl+X` | Write the prompt in your own editor (`$VISUAL` or `$EDITOR`) |
 | `Ctrl+←` / `Ctrl+→` | Move by word. So do `Alt+←` / `Alt+→` and `Alt+B` / `Alt+F` |
 | `Home` / `End`, or `Ctrl+A` / `Ctrl+E` | Start / end of the line |
