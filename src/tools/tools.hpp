@@ -20,6 +20,7 @@ namespace proteus {
 
 class BackgroundTracker;
 class DryRunOverlay;
+struct ProgramPlaces;
 
 struct ToolSpec {
     std::string name;
@@ -130,8 +131,23 @@ struct ResolvedShell {
 };
 
 // Resolves a shell spec ("", "auto", "gash", "bash", "powershell", "pwsh", "nu", "cmd", or path).
+// "" and "auto" stand for a shell that every system has: Windows PowerShell, or bash or sh.
 ResolvedShell resolve_shell_spec(std::string_view spec, bool windows_host);
 ResolvedShell resolve_shell_spec(std::string_view spec);
+
+// The shell for the model's commands, for the setting `shell`. With "auto", Windows uses gash if PATH
+// has it. Commands that a user has written, such as hooks, get the setting itself: they were written
+// for PowerShell, and stay with it.
+struct ToolShell {
+    std::string spec;  // for resolve_shell_spec()
+    std::string why;   // why "auto" stands for it; "" if the setting names a shell
+};
+ToolShell pick_tool_shell(const std::string& setting, const ProgramPlaces& places);
+ToolShell pick_tool_shell(const std::string& setting);
+
+// A message for someone whose commands ran in PowerShell so far, the first time that "auto" stands for
+// gash; "" otherwise. `used_before`: there are earlier sessions.
+std::string new_shell_notice(Store& store, const ToolShell& shell, bool used_before);
 
 // How to start a shell so that it runs exactly the text of a command.
 struct ShellCall {

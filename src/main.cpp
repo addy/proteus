@@ -387,11 +387,16 @@ int cmd_pack(int argc, char** argv) {
     return 0;
 }
 
-// --shell wins over PROTEUS_SHELL, which wins over config.json.
-std::string configured_shell(const std::string& arg, const std::string& from_config) {
-    if (!arg.empty()) return arg;
-    if (const char* env = std::getenv("PROTEUS_SHELL"); env && *env) return env;
-    return from_config;
+// The setting `shell`, and where it comes from. --shell wins over PROTEUS_SHELL, which wins over config.json.
+struct ShellSetting {
+    std::string spec;
+    const char* from;
+};
+
+ShellSetting shell_setting(const std::string& arg, const proteus::Result<proteus::AppConfig>& cfg) {
+    if (!arg.empty()) return {arg, "--shell"};
+    if (const char* env = std::getenv("PROTEUS_SHELL"); env && *env) return {env, "PROTEUS_SHELL"};
+    return {cfg.ok() ? cfg.value->shell : std::string(), "config.json"};
 }
 
 int cmd_info(const proteus::OverlayFS& overlay,
@@ -565,12 +570,15 @@ int cmd_info(const proteus::OverlayFS& overlay,
 
     auto cfg = overlay.load_config();
     {
-        std::string eff_shell =
-            configured_shell(shell_override, cfg.ok() ? cfg.value->shell : std::string());
-        auto rs = proteus::resolve_shell_spec(eff_shell);
-        std::fprintf(stdout, "  Shell:        %s%s\n",
-                     rs.display_label.c_str(),
-                     eff_shell.empty() ? " (default)" : (" (configured: " + proteus::native_path(eff_shell) + ")").c_str());
+        const ShellSetting setting = shell_setting(shell_override, cfg);
+        const proteus::ToolShell shell = proteus::pick_tool_shell(setting.spec);
+        std::fprintf(stdout, "  Shell:        %s [%s]\n",
+                     proteus::resolve_shell_spec(shell.spec).display_label.c_str(),
+                     shell.why.empty() ? setting.from : shell.why.c_str());
+        if (shell.spec != setting.spec) {
+            std::fprintf(stdout, "  Hook Shell:   %s\n",
+                         proteus::resolve_shell_spec(setting.spec).display_label.c_str());
+        }
     }
     if (cfg.ok()) {
         if (!cfg.value->default_effort.empty()) {
@@ -1091,13 +1099,8 @@ int cmd_serve_mcp(int argc, char** argv) {
     std::string workspace = get_cwd_str();
     opts.workspace_dir = workspace;
 
-    if (opts.shell.empty()) {
-        if (const char* env_sh = std::getenv("PROTEUS_SHELL"); env_sh && *env_sh) {
-            opts.shell = env_sh;
-        } else if (auto cfg = overlay.load_config(); cfg.ok()) {
-            opts.shell = cfg.value->shell;
-        }
-    }
+    const std::string shell = shell_setting(opts.shell, overlay.load_config()).spec;
+    opts.shell = proteus::pick_tool_shell(shell).spec;
 
     proteus::HttpClient http;
     opts.insecure_skip_verify = insecure;
@@ -1208,7 +1211,7 @@ int cmd_serve_mcp(int argc, char** argv) {
     proteus::apply_mcp_server_baseline_rules(perms, workspace, opts.approval_mode);
 
     proteus::HookEngine hooks;
-    hooks.set_shell(opts.shell);
+    hooks.set_shell(shell);
     for (const auto& hpath : hooks_config_paths) {
         if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
             std::fprintf(stderr, "Error loading hooks config (%s): %s\n",
@@ -1996,13 +1999,9 @@ int main(int argc, char** argv) {
     }
     perms.set_sandbox_enabled(sandbox);
     perms.set_non_interactive(watch_mode || !isatty(STDIN_FILENO));
-    {
-        auto shell_cfg = overlay.load_config();
-        perms.set_default_shell(
-            proteus::resolve_shell_spec(
-                configured_shell(shell_arg, shell_cfg.ok() ? shell_cfg.value->shell : std::string()))
-                .kind);
-    }
+    const std::string shell = shell_setting(shell_arg, overlay.load_config()).spec;
+    const proteus::ToolShell tool_shell = proteus::pick_tool_shell(shell);
+    perms.set_default_shell(proteus::resolve_shell_spec(tool_shell.spec).kind);
 
     proteus::McpManager mcp(&http, &store, &perms);
     if (auto st = mcp.load_configs(overlay, mcp_cfg_path, strict_mcp); !st.ok()) {
@@ -2201,9 +2200,8 @@ int main(int argc, char** argv) {
         }
     }
     acfg.default_shell_timeout_ms = eff_shell_timeout;
-    std::string eff_shell = configured_shell(shell_arg, cfg.shell);
-    acfg.shell = eff_shell;
-    hooks.set_shell(eff_shell);
+    acfg.shell = tool_shell.spec;
+    hooks.set_shell(shell);
     acfg.enable_meter = no_meter ? false : cfg.enable_meter;
     acfg.finish_gate = finish_gate_cli ? true : cfg.finish_gate;
     acfg.verify_script_path = !verify_script_cli.empty() ? verify_script_cli : cfg.verify_script_path;
@@ -2254,6 +2252,8 @@ int main(int argc, char** argv) {
             tracker.shutdown();
         }
     } end_background_work{bg_tracker, mcp};
+    const auto earlier = store.list_sessions(1);
+    const bool used_before = earlier.ok() && !earlier.value->empty();
     const std::string target_session = !explicit_session_id.empty() ? explicit_session_id : resume_session_id;
     const bool create_session_if_missing = !explicit_session_id.empty();
     if (auto st = agent.init_session(target_session, "", create_session_if_missing); !st.ok()) {
@@ -2289,7 +2289,10 @@ int main(int argc, char** argv) {
     }
 
     const std::string old_rules = perms.old_rules_notice();
-    if (!old_rules.empty() && !tui_mode) std::fprintf(stderr, "%s\n", old_rules.c_str());
+    const std::string new_shell = proteus::new_shell_notice(store, tool_shell, used_before);
+    for (const std::string& notice : {old_rules, new_shell}) {
+        if (!notice.empty() && !tui_mode) std::fprintf(stderr, "%s\n", notice.c_str());
+    }
 
     if (tui_mode) {
         proteus::tui::TuiContext tctx;
@@ -2326,6 +2329,7 @@ int main(int argc, char** argv) {
         if (!ca_notice.empty()) app.add_notice(ca_notice, true);
         for (const auto& line : held_back) app.add_notice(line, false);
         if (!old_rules.empty()) app.add_notice(old_rules);
+        if (!new_shell.empty()) app.add_notice(new_shell);
         for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
         for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
         return app.run();
@@ -2426,7 +2430,7 @@ int main(int argc, char** argv) {
 
         proteus::WatchLoopOptions wopts;
         wopts.shell_cmd = watch_cmd;
-        wopts.shell_preset = eff_shell;
+        wopts.shell_preset = shell.empty() ? "auto" : shell;  // a command of the user's own, as in hooks
         wopts.use_sandbox = sandbox;
         wopts.max_auto_turns = std::clamp(watch_max_turns_auto > 0 ? watch_max_turns_auto : 5, 1, 50);
         wopts.watch_req.workspace_dir = workspace;

@@ -143,7 +143,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `context_window` | what suits the [model](#models) | How many tokens a conversation can have |
 | `max_tokens` | what suits the [model](#models) | Output limit per reply in tokens, including the model's thinking |
 | `auto_compact_percent` | `85` | Compact the conversation when this percentage of `context_window` is used (`0`: never by itself, not even if the provider says that the conversation is too long. Use `/compact` then) |
-| `shell` | `"auto"` | Shell used by the `shell` tool and shell hooks (`auto`, `gash`, `bash`, `sh`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path) |
+| `shell` | `"auto"` | Shell for the model's commands and for shell hooks (`auto`, `gash`, `bash`, `sh`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path). On Windows, `auto` means [`gash`](#recommended-on-windows-gash) for the model if it's installed, but PowerShell for hooks |
 | `shell_timeout_ms` | `120000` | After how many milliseconds a `shell` command [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers) |
 | `enable_meter` | `true` | Tell the model after each round of tools how full the conversation is. The number is what the provider counted, including tokens from the prompt cache, and an estimate for what came after that |
 | `finish_gate` | `false` | Require finish-gate verification (`verify.ts` pipeline or prose nudge) before completing a turn |
@@ -157,20 +157,22 @@ In a `base_url` and in the `url` of an MCP server, `localhost` and names that en
 
 ## Shell Configuration (Windows & POSIX)
 
-Proteus resolves the shell used for the `shell` tool and external shell hooks in this precedence order:
+Which shell runs the model's commands and your hooks is decided in this order:
 
 1. `--shell <name|path>` CLI flag
 2. `PROTEUS_SHELL` environment variable
 3. `"shell"` in `config.json` (Project → User → Zip)
-4. `"auto"` default (`powershell.exe` on Windows; `/bin/bash` with `/bin/sh` fallback on POSIX)
+4. `"auto"` default: on Windows [`gash`](#recommended-on-windows-gash) if it's on `PATH`, otherwise `powershell.exe`; on POSIX `/bin/bash` with `/bin/sh` fallback
 
-Proteus automatically tailors the `shell` tool description sent to the model so the LLM emits syntax matching the active shell. Run `proteus --info` to confirm which shell is active.
+With `auto` on Windows, only the model's commands run in `gash`. [Hooks](MCP_AND_HOOKS.md#2-external-json-hooks-hooksjson) and the command of `proteus watch --cmd` stay with PowerShell, because you wrote them for it. A shell that you name yourself is used for all of them.
+
+Proteus automatically tailors the `shell` tool description sent to the model so the LLM emits syntax matching the active shell. `proteus --info` shows which shell is used, and why.
 
 ### Supported Values
 
 | Value | Executable & Flags | Notes |
 |---|---|---|
-| `"auto"` *(default)* | Windows: `powershell.exe -NoProfile -NonInteractive -Command`<br>POSIX: `/bin/bash -c` (or `/bin/sh -c`) | Zero-setup default on every OS |
+| `"auto"` *(default)* | Windows: `gash.exe <file>` if it's on `PATH`, otherwise `powershell.exe -NoProfile -NonInteractive -Command`<br>POSIX: `/bin/bash -c` (or `/bin/sh -c`) | Zero-setup default on every OS |
 | `"gash"` | `gash.exe <file>` | **Recommended on Windows** — native Rust bash-compatible shell (see below) |
 | `"bash"`, `"sh"` | Windows: Git Bash, `bash.exe <file>`<br>POSIX: `/bin/bash -c`, `sh -c` | On Windows, Proteus finds Git's bash next to `git.exe` or in Git's usual folders, then any other on `PATH`. `"bash"` stands for the bash of WSL only if there is no other |
 | `"powershell"` | `powershell.exe -NoProfile -NonInteractive -Command` | Windows PowerShell 5.1 |
@@ -183,19 +185,21 @@ On Windows, each of these shells runs exactly the text of the command, with all 
 
 ### Recommended on Windows: [`gash`](https://github.com/hex2f/gash)
 
-Windows PowerShell 5.1 (`powershell.exe`) works out of the box everywhere, so Proteus keeps it as the Windows default — **however, every tool call pays ~150–270 ms of .NET startup overhead**, and LLMs frequently stumble on PowerShell 5.1 quirks (no `&&`, alias traps, quoting).
+Windows PowerShell 5.1 is on every Windows machine, so Proteus uses it if there is nothing better. But every command takes 150–270 ms there, most of it to start .NET, and models often stumble over its quirks (no `&&`, aliases, quoting). In `gash` a command takes about 30 ms.
 
-For dramatically faster and more reliable Windows sessions, we recommend **[`gash`](https://github.com/hex2f/gash)** — a single-file, zero-dependency, native Rust bash-compatible shell for Windows that uses Git for Windows' Unix tools (`grep`, `sed`, `awk`, `head`, `tail`, `wc`) without Cygwin's slow `fork()` emulation:
+**[`gash`](https://github.com/hex2f/gash)** is a single-file, zero-dependency, native Rust bash-compatible shell for Windows that uses Git for Windows' Unix tools (`grep`, `sed`, `awk`, `head`, `tail`, `wc`) without Cygwin's slow `fork()` emulation. Install it, and then start Proteus in a new terminal:
 
 ```powershell
 winget install hex2f.gash
 ```
 
-Then set `"shell": "gash"` in `%APPDATA%\proteus\config.json` (or test it per-session with `--shell gash` / `PROTEUS_SHELL=gash`):
+That's all: with `"shell": "auto"`, the model's commands now run in `gash`. Proteus tells you so once, because rules and saved approvals for PowerShell commands may not match there. For example, a `deny` rule for `Remove-Item*` doesn't cover `rm`. The same goes for hooks that look for PowerShell commands. Scripts that call `tools.shell`, such as `verify.ts`, run their commands in the same shell as the model.
+
+To stay with PowerShell, or to run your hooks in `gash` too, name the shell in `%APPDATA%\proteus\config.json` (or for one session with `--shell` / `PROTEUS_SHELL`):
 
 ```json
 {
-  "shell": "gash"
+  "shell": "powershell"
 }
 ```
 

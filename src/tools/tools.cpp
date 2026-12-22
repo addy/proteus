@@ -947,6 +947,28 @@ ResolvedShell resolve_shell_spec(std::string_view spec) {
     return resolve_shell_spec(spec, is_windows_host());
 }
 
+ToolShell pick_tool_shell(const std::string& setting, const ProgramPlaces& places) {
+    const std::string name = to_lower(trim(setting));
+    if (!name.empty() && name != "auto") return {setting, ""};
+    if (!places.windows) return {setting, "auto"};
+    auto gash = find_program("gash.exe", places);
+    if (!gash.ok()) return {setting, "auto: gash isn't on PATH"};
+    return {std::move(*gash.value), "auto: gash is on PATH"};
+}
+
+ToolShell pick_tool_shell(const std::string& setting) {
+    return pick_tool_shell(setting, system_program_places());
+}
+
+std::string new_shell_notice(Store& store, const ToolShell& shell, bool used_before) {
+    // Whoever has named gash in the settings knows it already, also when the setting is removed later.
+    if (resolve_shell_spec(shell.spec).kind != "gash" || !store.first_time("commands-run-in-gash")) return "";
+    if (shell.why.empty() || !used_before) return "";
+    return "Commands now run in gash, because it is on PATH. It starts much faster than PowerShell, but rules and "
+           "approvals for PowerShell commands may not match there. To go back, set \"shell\": \"powershell\" in "
+           "config.json.";
+}
+
 // Writes the command to a new file in `dir` and returns the full path of the file.
 static Result<std::string> write_shell_script(const std::string& command, std::string dir) {
     using R = Result<std::string>;

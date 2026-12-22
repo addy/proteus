@@ -28,6 +28,7 @@
 
 namespace proteus {
 struct McpServerConfig;
+struct ProgramPlaces;
 }
 namespace proteus::tui {
 class CellBuffer;
@@ -139,6 +140,9 @@ std::vector<std::string> self(const std::vector<std::string>& args);
 std::string shell_command(const std::string& shell, const std::vector<std::string>& args);
 // Whether the shell can be tested here. Those that Windows machines often lack are reported there.
 bool has_shell(const std::string& name);
+
+// A made-up Windows machine with these files.
+proteus::ProgramPlaces windows_machine(const std::string& path, const std::vector<std::string>& files);
 
 std::string buffer_row_text(const proteus::tui::CellBuffer& buf, int y);
 bool buffer_contains(const proteus::tui::CellBuffer& buf, std::string_view needle);
