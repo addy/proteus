@@ -208,6 +208,7 @@ private:
         bool active = false;
         std::string icon;
         uint8_t icon_tone = 0;  // 0=muted, 1=success, 2=warning, 3=error
+        std::string note = "";  // stands before the detail, but a search doesn't look at it
     };
 
     struct UiEvent {

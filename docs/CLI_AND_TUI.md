@@ -457,7 +457,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | Command | Action |
 |---|---|
 | `/model [id]` | Switch active LLM model (fetches provider `/models`), also for [new sessions](CONFIGURATION.md#which-model-a-session-gets) |
-| `/provider [name]` | Switch LLM provider, also to one from `config.json`, and also for new sessions |
+| `/provider [name]` | Switch LLM provider, also to one from `config.json`, and also for new sessions. Without a name, a picker shows for each one where its key comes from, or that it has none |
 | `/effort [level]` | Set reasoning effort (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has. Also for new sessions |
 | `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
 | `/permissions [remove <number>\|old\|all]` | List saved approvals and remove them |

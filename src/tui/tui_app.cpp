@@ -2127,8 +2127,11 @@ void TuiApp::open_provider_picker() {
             for (const auto& [name, p] : cfg.value->providers) {
                 bool active = name == cur_prov;
                 if (active) picker_selected_ = static_cast<int>(picker_options_.size());
+                const ProviderConfig settings = provider_settings(*cfg.value, name);
+                // The key of this session can be from the command line.
+                const KeySource key = active ? ctx_.agent->config().key_source : find_key_source(name, settings, ctx_.store);
                 picker_options_.push_back(PickerOption{
-                    name, name, p.model.empty() ? p.base_url : p.model, active, ""});
+                    name, name, p.model.empty() ? p.base_url : p.model, active, "", 0, key_note(name, settings, key)});
             }
         }
     }
@@ -2465,7 +2468,7 @@ void TuiApp::close_modal() {
 std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
     std::vector<PaletteEntry> out = {
         {"/model",    "built-in", "Switch active LLM model (fetches provider /models)"},
-        {"/provider", "built-in", "Switch LLM provider (copilot, bedrock-mantle, anthropic, openai, gemini)"},
+        {"/provider", "built-in", "Switch the provider, and see which ones have a key"},
         {"/effort",   "built-in", "Set reasoning effort (default, off, minimal, low, medium, high, xhigh, max)"},
         {"/mode",     "built-in", "Switch approval mode (auto, ask, yolo)"},
         {"/permissions", "built-in", "List and remove saved approvals"},
@@ -6298,8 +6301,9 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
                                   make_style(sel ? theme_.accent : theme_.fg, rbg,
                                              (sel ? kAttrBold : kAttrNone) | rev));
             int rem = w - 4 - lw - 2;
-            if (rem > 4 && !opt.detail.empty()) {
-                buf.put_text(x + 4 + lw + 2, y, rem, truncate_display(opt.detail, rem),
+            const std::string detail = opt.note + (opt.note.empty() || opt.detail.empty() ? "" : " · ") + opt.detail;
+            if (rem > 4 && !detail.empty()) {
+                buf.put_text(x + 4 + lw + 2, y, rem, truncate_display(detail, rem),
                              make_style(use_rev ? theme_.accent : theme_.muted, rbg, rev));
             }
         }

@@ -1188,4 +1188,68 @@ TEST(packed_program_takes_all_words) {
     }
 }
 
+TEST(provider_list_says_which_ones_have_a_key) {
+    const NoKeys none;
+    const WithEnv key("ANTHROPIC_API_KEY", "SECRET-1"), other_key("OTHER_KEY", "SECRET-2");
+    Setup setup(R"({"providers":{
+        "inline": {"base_url":"https://inline.example/v1","model":"m1","api_key":"SECRET-3"},
+        "named": {"base_url":"https://named.example/v1","model":"m2","api_key_env":"OTHER_KEY"},
+        "server": {"base_url":"http://127.0.0.1:9/v1","model":"m3"},
+        "unset": {"base_url":"https://unset.example/v1","model":"m4","api_key_env":"UNSET_KEY"},
+        "work": {"base_url":"https://work.example/v1","model":"m5","auth_mode":"aws_sigv4","aws_profile":"my-profile"}}})");
+    const proteus::AppConfig cfg = *setup.overlay.load_config().value;
+    AgentRig rig("proteus_provider_list", "");
+    ModelFlags flags;
+    flags.settings.api_key = "SECRET-4";
+    proteus::use_provider(rig.cfg, "openai", proteus::provider_settings(cfg, "openai", flags.settings), &setup.store);
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &setup.store;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+
+    // The rows of the list, such as "● openai  key from --api-key · gpt-6.2-sol"
+    const auto row = [&](const std::string& provider, int columns = 110) {
+        const std::string shown = screen.text(columns, 34);
+        CHECK_CASE(!contains(shown, "SECRET"), shown);
+        const size_t list = shown.find("Select Provider");
+        const size_t at = list == std::string::npos ? list : shown.find(" " + provider + "  ", list);
+        return at == std::string::npos ? "" : proteus::trim(shown.substr(at, shown.find('\n', at) - at));
+    };
+    const auto type = [&](const std::string& text) {
+        for (const char c : text) screen.press(proteus::tui::KeyCode::Char, std::string(1, c));
+    };
+    const auto open_again = [&] {
+        screen.press(proteus::tui::KeyCode::Escape);
+        screen.send("/provider");
+    };
+
+    screen.send("/provider");
+    const std::pair<const char*, const char*> expected[] = {
+        {"anthropic", "key from ANTHROPIC_API_KEY · claude-"}, {"bedrock-mantle", "needs AWS credentials · "}, {"copilot", "not logged in · "},
+        {"gemini", "no key: GEMINI_API_KEY isn't set · gemini-"}, {"inline", "key from config.json · m1"}, {"named", "key from OTHER_KEY · m2"},
+        {"openai", "key from --api-key · gpt-"}, {"server", "m3"}, {"unset", "UNSET_KEY isn't set · m4"}, {"work", "AWS profile my-profile · m5"},
+    };
+    for (const auto& [provider, note] : expected) CHECK_CASE(row(provider).starts_with(std::string(provider) + "  " + note), std::string(provider) + ": " + row(provider));
+    CHECK_CASE(contains(row("gemini", 60), "no key: GEMINI_API_KEY isn't set"), "a small window: " + row("gemini", 60));
+
+    // What you type finds names and models. The notes have so many letters that they would fit nearly everything.
+    type("openai");
+    CHECK_CASE(!row("openai").empty() && row("anthropic").empty() && row("unset").empty(), screen.text());
+    open_again();
+    type("opus");
+    CHECK_CASE(!row("anthropic").empty() && row("openai").empty(), screen.text());
+
+    // The two logins for Copilot
+    proteus::ensure_dir_recursive(none.home + "/.config/github-copilot");
+    write_file_str(none.home + "/.config/github-copilot/apps.json", R"({"github.com:x":{"oauth_token":"SECRET"}})");
+    open_again();
+    CHECK_CASE(row("copilot").starts_with("copilot  another program's login · "), row("copilot"));
+    setup.log_in_to_copilot();
+    open_again();
+    CHECK_CASE(row("copilot").starts_with("copilot  logged in · "), row("copilot"));
+}
+
 }  // namespace
