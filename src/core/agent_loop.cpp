@@ -1735,6 +1735,7 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         creq.hold_events = true;
         // The server gives up its own request after a while, usually after a minute.
         creq.retry.busy_ms = std::min<int64_t>(creq.retry.busy_ms, 30000);
+        creq.on_pause = nullptr;  // nobody is told to press Esc, which doesn't reach this request
 
         std::string text;
         std::string stop = "endTurn";

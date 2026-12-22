@@ -585,6 +585,21 @@ TEST(waits_are_shown) {
         CHECK_CASE(activity.find("The provider is busy (HTTP 529: Overloaded). Trying again in 1 s.") != std::string::npos,
                    "its activity: " + activity);
     }
+    // Esc doesn't end the request of an MCP server, so nobody is told to press it.
+    {
+        ScriptedServer server({busy, chat_text("sampled")});
+        AgentRig rig("proteus_wait_sampling", server.url());
+        rig.cfg.retry = short_pauses();
+        auto agent = rig.agent();
+        size_t reports = 0;
+        agent->set_pause_callback([&reports](const proteus::RetryPause&) { ++reports; });
+        proteus::McpSamplingRequest request;
+        request.server_name = "s";
+        request.user_prompt_preview = "hi";
+        const auto res = agent->make_mcp_sampling_handler()(request);
+        CHECK_CASE(res.ok() && res.value->text == "sampled" && server.count() == 2 && reports == 0,
+                   "sampling: " + std::to_string(server.count()) + " requests, " + std::to_string(reports) + " reports");
+    }
     // --print writes a line to stderr.
     if (!skip_on_windows("needs a POSIX shell to start the program")) {
         ScriptedServer server({busy, ok_reply(ApiKind::Anthropic)});
