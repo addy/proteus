@@ -150,6 +150,8 @@ struct ResolvedShell {
 // "" and "auto" stand for a shell that every system has: Windows PowerShell, or bash or sh.
 ResolvedShell resolve_shell_spec(std::string_view spec, bool windows_host);
 ResolvedShell resolve_shell_spec(std::string_view spec);
+// An error if the shell that somebody has named isn't on this computer. `option` is where: "--shell", for example.
+Status check_shell(std::string_view option, const std::string& spec);
 
 // The shell for the model's commands, for the setting `shell`. With "auto", Windows uses gash if PATH
 // has it. Commands that a user has written, such as hooks, get the setting itself: they were written

@@ -4,6 +4,8 @@
 #include "security/permissions.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 
 namespace proteus {
 namespace {
@@ -40,6 +42,9 @@ std::string cli_args_quote(std::string_view text) {
     return "\"" + sanitize_terminal_preview(start) + (start.size() < text.size() ? "…" : "") + "\"";
 }
 
+// What stands in the place of a valid value
+std::string cli_args_not(std::string_view value) { return value.empty() ? "." : ", not " + cli_args_quote(value) + "."; }
+
 }  // namespace
 
 bool is_own_option(std::string_view word) {
@@ -62,6 +67,37 @@ std::string word_beside_prompt(std::string_view flag, std::string_view prompt, s
 std::string unknown_argument(std::string_view word) {
     const std::string_view name = cli_args_name(word);
     return "Unknown argument: " + std::string(name) + (name.size() < word.size() ? "=..." : "");
+}
+
+Result<int64_t> read_number(std::string_view option, std::string_view value, int64_t least, int64_t most) {
+    const std::string text = trim(value);
+    char* end = nullptr;
+    errno = 0;
+    const long long number = std::strtoll(text.c_str(), &end, 10);
+    const bool is_number = !text.empty() && *end == '\0';
+    const bool too_high = is_number && (errno == ERANGE ? number > 0 : number > most);
+    if (is_number && errno == 0 && number >= least && !too_high) return Result<int64_t>::Ok(number);
+    return Result<int64_t>::Err(std::string(option) + " has to be a whole number" +
+                                (most < INT32_MAX || too_high ? " from " + std::to_string(least) + " to " + std::to_string(most)
+                                                              : ", at least " + std::to_string(least)) +
+                                cli_args_not(value));
+}
+
+Result<std::string> read_choice(std::string_view option, std::string_view value, const Choices& choices) {
+    if (std::string word = choices.find(value); !word.empty()) return Result<std::string>::Ok(std::move(word));
+    return Result<std::string>::Err(std::string(option) + " can be " + list_words(choices.words) + cli_args_not(value) +
+                                    did_you_mean(trim(value), choices.words));
+}
+
+Status check_tool_names(std::string_view option, const std::vector<std::string>& names, const std::set<std::string>& tools) {
+    const std::vector<std::string> known(tools.begin(), tools.end());
+    for (const std::string& name : names) {
+        if (tools.contains(name) || name.starts_with("mcp") || name.starts_with("promoted:") || name == "watch:auto_turn") continue;
+        const std::string meant = did_you_mean(name, known);
+        return Status::Err(std::string(option) + ": There is no tool " + cli_args_quote(name) + "." +
+                           (meant.empty() ? " It can be " + list_words(known) + "." : meant));
+    }
+    return Status::Ok();
 }
 
 }  // namespace proteus

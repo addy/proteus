@@ -804,6 +804,14 @@ std::vector<ToolSpec> code_mode_tool_specs() {
     };
 }
 
+std::set<std::string> own_tool_names() {
+    std::set<std::string> out = {"update_steps", "subagent", "mcp_read_resource"};
+    for (const auto& specs : {builtin_tool_specs(""), code_mode_tool_specs()}) {
+        for (const ToolSpec& spec : specs) out.insert(spec.name);
+    }
+    return out;
+}
+
 CodeModeEngine::CodeModeEngine(Store* store,
                                McpManager* mcp,
                                CodeModeToolDispatcher dispatcher,

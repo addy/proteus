@@ -56,6 +56,11 @@ const char* approval_mode_name(ApprovalMode mode) {
     return "auto";
 }
 
+const Choices& approval_mode_choices() {
+    static const Choices choices{{"ask", "auto", "yolo"}, {{"rules", "ask"}}};
+    return choices;
+}
+
 Result<ApprovalMode> parse_approval_mode(std::string_view sv) {
     std::string s = to_lower(trim(sv));
     if (s == "ask" || s == "rules") return Result<ApprovalMode>::Ok(ApprovalMode::Ask);

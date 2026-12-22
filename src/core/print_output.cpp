@@ -164,7 +164,7 @@ PrintOutput::PrintOutput(const std::vector<std::string>& args) {
     bool prints = !args.empty() && args[0] == "watch";
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "-p" || args[i] == "--print" || args[i].starts_with("--print=") || args[i] == "--chat") prints = true;
-        if (args[i] == "--output-format" && i + 1 < args.size()) jsonl_ = args[i + 1] == "jsonl";
+        if (args[i] == "--output-format" && i + 1 < args.size()) jsonl_ = to_lower(trim(args[i + 1])) == "jsonl";
     }
     if (jsonl_ && !prints) {
         const auto packed = OverlayFS("/zip", "", "").apparatus_manifest();

@@ -335,12 +335,13 @@ def project_folder_needs_trust(box):
 def which_shell(box):
     """--info says which shell runs commands and why. With "auto", Windows uses gash if PATH has it."""
     windows = SYSTEM == "windows"
-    default = "powershell.exe (Windows PowerShell 5.1) [auto: gash isn't on PATH]" if windows else "[auto]"
+    default = re.escape("powershell.exe (Windows PowerShell 5.1) [auto: gash isn't on PATH]" if windows else "[auto]")
+    other = "cmd" if windows else "sh"
     box.write("config/.proteus/config.json", b'{"shell": "nu"}')
-    for options, expected in (([], default), (["--shell", "auto"], default), (["--shell", "cmd"], "cmd.exe [--shell]"),
-                              (["-C", "config", "--trust-project"], "(Nushell) [config.json]")):
+    for options, expected in (([], default), (["--shell", "auto"], default), (["--shell", other], rf"{other}(\.exe)? \[--shell\]"),
+                              (["-C", "config", "--trust-project"], r"\(Nushell\) \[config\.json\]")):
         code, output = box.run("--info", *options)
-        assert code == 0 and re.search(rf"  Shell: .*{re.escape(expected)}\n", output), (options, output)
+        assert code == 0 and re.search(rf"  Shell: .*{expected}\n", output), (options, output)
     if not windows:
         return
 

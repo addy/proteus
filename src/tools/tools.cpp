@@ -981,6 +981,17 @@ ResolvedShell resolve_shell_spec(std::string_view spec) {
     return resolve_shell_spec(spec, is_windows_host());
 }
 
+Status check_shell(std::string_view option, const std::string& spec) {
+    static const Choices choices{{"auto", "gash", "bash", "sh", "powershell", "pwsh", "nu", "cmd"}};
+    const std::string name = trim(spec);
+    if (name.empty() || find_program(resolve_shell_spec(name).program).ok()) return Status::Ok();
+    if (!choices.find(name).empty()) return Status::Err(std::string(option) + ": There is no " + to_lower(name) + " on this computer.");
+    std::vector<std::string> words = choices.words;
+    words.push_back("the path of a shell");
+    return Status::Err(std::string(option) + " can be " + list_words(words) + ". There is no \"" + sanitize_terminal_preview(name) + "\"." +
+                       did_you_mean(name, choices.words));
+}
+
 ToolShell pick_tool_shell(const std::string& setting, const ProgramPlaces& places) {
     const std::string name = to_lower(trim(setting));
     if (!name.empty() && name != "auto") return {setting, ""};

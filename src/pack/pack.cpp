@@ -1,9 +1,11 @@
 #include "pack/pack.hpp"
 
+#include "core/cli_args.hpp"
 #include "core/json_compact.hpp"
 #include "core/json_file.hpp"
 #include "core/version.hpp"
 #include "hooks/hooks.hpp"
+#include "js/code_mode.hpp"
 #include "llm/provider_auth.hpp"
 #include "mcp/mcp_client.hpp"
 #include "miniz.h"
@@ -910,6 +912,12 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
                     pack_detail::dedup_push_str(eff_disabled, dt);
                 }
             }
+        }
+
+        // A packed plugin or an MCP server may have a tool that isn't known here.
+        for (const auto& name : eff_disabled) {
+            const auto known = check_tool_names("Disabled tools", {name}, own_tool_names());
+            if (!known.ok()) warnings.push_back(known.error->message);
         }
 
         // Remove stale apparatus.json from preserved_files since we emit a fresh manifest below.
