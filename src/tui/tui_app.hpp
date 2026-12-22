@@ -30,7 +30,8 @@ struct TuiContext {
     const HttpClient* http = nullptr;
     const OverlayFS* overlay = nullptr;
     Store* store = nullptr;
-    bool remembers_choices = false;  // what is picked with /provider, /model and /effort is also for new sessions
+    bool remembers_choices = false;  // what is picked with /provider, /model and /effort is also for later starts
+    SessionModel new_sessions;       // what they get until then. Picking something changes it
     PermissionEngine* permissions = nullptr;
     ShellTaskManager* shell_tasks = nullptr;
     BackgroundTracker* bg_tracker = nullptr;
@@ -142,6 +143,7 @@ public:
     void resume_session(const std::string& id);
     // Saves what was picked, for this session and for new ones. Returns the words that say so, or "".
     std::string save_choice(const ModelChoice& picked);
+    std::string model_in_use() const;
     void open_permission_preview(const PermissionRequest& req);
     void open_elicitation_preview(const McpElicitationRequest& req);
     void open_model_picker();

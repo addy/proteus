@@ -74,7 +74,7 @@ A session takes its provider, model and effort from the first of these that name
 3. What you picked last with `/provider`, `/model` or `/effort`, in the TUI or in `--chat` at a terminal. `--print`, `watch` and a `--chat` that reads from a pipe leave this out, so a script never changes its model because of something you did in the TUI.
 4. `config.json`.
 
-Your last choice ends when you change the default provider, model or effort in `config.json`, or what it says about the provider that you picked. `proteus --info` shows the choice.
+Your last choice ends when you change the default provider, model or effort in `config.json`, or the model, effort or `base_url` of the provider that you picked. `proteus --info` shows the choice. `/new` starts with it too, also after you have resumed a session with another model.
 
 - **With `--provider`, `--model`, `--base-url`, `--api-key` or `--api-mode`,** only the effort of your last choice counts.
 - **With `--base-url`,** nothing that you pick is remembered, because another server may have other models.

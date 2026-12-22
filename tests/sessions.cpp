@@ -1165,6 +1165,44 @@ TEST(only_people_get_the_last_choice) {
     CHECK_CASE(has(ran.out, "mock/chat-model, effort: low"), ran.out);
 }
 
+TEST(a_new_session_does_not_get_the_model_of_the_one_before) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    const Home home(server.url());
+    EXPECT_EQ(run(home, "--session-id ses_old --provider other --model old-model --effort low --print 'The old one'").code, 0);
+    const auto open_old = [](Terminal& term, const std::string& model) {
+        term.type("/sessions\r");
+        const bool listed = term.wait("The old one");
+        term.type("The old one\r");
+        return listed && term.wait("Resumed session ses_old with other/" + model);
+    };
+    {
+        Terminal term(home, "");
+        EXPECT_TRUE(term.wait("mock/mock-model"));
+        term.type("/effort high\r");
+        EXPECT_TRUE(term.wait("set to high, also for new sessions"));
+        EXPECT_TRUE(open_old(term, "old-model (effort: low)"));
+        term.type("/new\r");
+        EXPECT_TRUE(term.wait("with mock/mock-model (effort: high)"));
+        term.type("Hello?\r");
+        EXPECT_TRUE(term.wait("Fine."));
+        CHECK_CASE(has(server.body(1), "\"mock-model\"") && has(server.body(1), "\"high\""), server.body(1).substr(0, 300));
+
+        // What is picked in an old session is for new ones, too.
+        EXPECT_TRUE(open_old(term, "old-model"));
+        term.type("/model picked-model\r");
+        EXPECT_TRUE(term.wait("Switched model to other/picked-model, also for new sessions"));
+        term.type("/new\r");
+        EXPECT_TRUE(term.wait("with other/picked-model (effort: high)"));
+    }
+    // Flags are for the whole run.
+    Terminal term(home, "--provider mock --model flag-model --effort off");
+    EXPECT_TRUE(term.wait("mock/flag-model"));
+    EXPECT_TRUE(open_old(term, "picked-model"));
+    term.type("/new\r");
+    EXPECT_TRUE(term.wait("with mock/flag-model (effort: off)"));
+}
+
 // What a model sends to write a file that has this letter so many times
 std::string write_args(const std::string& path, char letter, size_t size) {
     return R"({"path":")" + path + R"(","content":")" + std::string(size, letter) + R"("})";

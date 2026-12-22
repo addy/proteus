@@ -16,6 +16,13 @@ struct ModelFlags {
     ProviderConfig settings;  // --model, --effort, --base-url and so on
 };
 
+// What new sessions get in this run: a provider with its settings, the model and the effort among them. A session
+// that is resumed has its own.
+struct SessionModel {
+    std::string provider = "";
+    ProviderConfig settings = {};
+};
+
 struct SessionRequest {
     std::string id = "";    // empty: a new session
     bool create = false;    // starts it if there is none with this ID
