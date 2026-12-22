@@ -19,7 +19,7 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 | `make -j8 dev` | `build/proteus-dev.com` | Fast single-arch host dev build with debug symbols |
 | `make test` | `build/proteus-tests.com` | Build and run the full unit & integration suite (**196 tests**) |
 | `make -j8 release` | `build/proteus.com` | Compact fat `x86_64` + `aarch64` universal APE (~6.00 MiB / 6.29 MB) |
-| `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.7–3.0 MB) |
+| `make -j8 release-host` | `build/proteus-host.com` | Compact single-arch host release APE (~2.7–3.0 MB). With `DEV_ARCH=aarch64` or `DEV_ARCH=x86_64`, the one for that architecture |
 | `make install` | `~/.local/bin/proteus` | Install launcher (on macOS arm64, caches the Mach-O APE loader) |
 | `make bench` | stdout | Benchmark Proteus against other installed CLI harnesses |
 | `make compile-commands` | `compile_commands.json` | Generate `clangd` compilation database |
@@ -43,7 +43,7 @@ If `ccache` is installed, `make dev` and `make test` use it without any setup. A
 1. Compiles all C++ sources (except `src/core/json_compact.cpp`) as a single Unity translation unit (`build/release/unity_release.cpp`) with Clang `-Oz`, `-mtiny`, `-DNDEBUG`, `-fno-exceptions`, `-fno-rtti`, `-fno-unwind-tables`, and `-mllvm -enable-machine-outliner -mllvm -machine-outliner-reruns=3`.
 2. Compiles `src/core/json_compact.cpp` separately for out-of-line `yyjson` builders.
 3. Compiles vendored C libraries with Clang `-Oz` (and GCC `-mtiny -Oz` for `sqlite3.c`).
-4. Links through `scripts/link_compact.py` (strips dead `.eh_frame`/demangler code, runs `fixupobj`, `apelink -s`, and `pecheck`).
+4. Links through `scripts/link_compact.py` (strips dead `.eh_frame`/demangler code, runs `fixupobj`, `apelink -s`, and `pecheck`, which checks the Windows header and so is left out for `aarch64` alone).
 5. Packs runtime assets from `assets/` into `/zip/` via `scripts/pack_zip.py` (level-9 deflate, PEM comment stripping, excluding repo-only `assets/brand/` and `assets/oauth-client.json`).
 
 ## Platform Notes

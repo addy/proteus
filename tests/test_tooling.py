@@ -322,6 +322,36 @@ class FetchDeps(ScratchTest):
             self.assertIn("second", read(self.path(name)), name)
 
 
+@unittest.skipIf(WINDOWS, "releases are linked on Linux and macOS")
+class LinkCompact(ScratchTest):
+    """scripts/link_compact.py with stand-ins for the tools of cosmocc. A program is a list of its architectures."""
+
+    TOOLS = {
+        "x86_64-linux-cosmo-g++": 'echo x86_64 > "$2"',
+        "aarch64-linux-cosmo-g++": 'echo aarch64 > "$2"',
+        "fixupobj": "true",
+        "apelink": 'while [ "$1" != -o ]; do shift; done; out=$2; shift 2; cat "$@" > "$out"',
+        # Like the real one, it fails for a file without a Windows header.
+        "pecheck": '[ "$1" = --help ] || { grep -q x86_64 "$1" && touch "$CHECKED"; }',
+    }
+
+    def test_checks_the_windows_header_where_there_is_one(self):
+        tools = self.path("cosmocc", "bin")
+        for name, script in self.TOOLS.items():
+            write(os.path.join(tools, name), "#!/bin/sh\n" + script + "\n", executable=True)
+        for name in ("x86_64-linux-cosmo/lib/tiny/ape.lds", "aarch64-linux-cosmo/lib/tiny/aarch64.lds"):
+            write(self.path("cosmocc", name), "SECTIONS\n{\n}\n")
+        for mode, parts in (("x86_64", "x86_64\n"), ("aarch64", "aarch64\n"), ("fat", "x86_64\naarch64\n")):
+            with self.subTest(mode):
+                program, checked = self.path(mode, "proteus.com"), self.path(mode, "checked")
+                code, output = self.run_script(
+                    [sys.executable, os.path.join(ROOT, "scripts", "link_compact.py"), "--cosmo-bin", tools, "--mode", mode,
+                     "--work-dir", self.path(mode, "work"), "-o", program, "main.o"], {"CHECKED": checked})
+                self.assertEqual(code, 0, output)
+                self.assertEqual(read(program), parts)
+                self.assertEqual(os.path.exists(checked), mode != "aarch64")
+
+
 class CheckDocs(ScratchTest):
     """scripts/check_docs.py, which compares the numbers in the docs with the real ones."""
 

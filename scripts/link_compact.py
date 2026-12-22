@@ -158,7 +158,8 @@ def main() -> int:
         "-o", args.output,
         *elfs,
     ])
-    subprocess.check_call([*run_prefix, os.path.join(cosmo_bin, "pecheck"), args.output])
+    if args.mode != "aarch64":  # a program for arm64 alone has no Windows header
+        subprocess.check_call([*run_prefix, os.path.join(cosmo_bin, "pecheck"), args.output])
     return 0
 
 
