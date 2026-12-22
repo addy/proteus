@@ -897,6 +897,9 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
         }
     }
 
+    // Each call in a script is checked on its own.
+    if (req.tool_name == "code_exec" && mode_ == ApprovalMode::Auto) return PermissionEffect::Allow;
+
     // Looking around in the workspace, and in what is packed into the program, needs no question.
     if (req.tool_name == "read" || req.tool_name == "glob" || req.tool_name == "grep") {
         if (path_within(req.file.workspace, req.target) || path_within("/zip", req.target)) {
@@ -938,7 +941,8 @@ bool PermissionEngine::can_allow(const std::string& tool, std::optional<Approval
     if (std::any_of(approvals_.begin(), approvals_.end(), [&](const ApprovalRule& r) { return r.tool == tool; })) return true;
     if (any(rules_, PermissionEffect::Ask, every_call)) return false;
     if (any(rules_, PermissionEffect::Allow, some_calls)) return true;
-    return tool == "read" || tool == "glob" || tool == "grep" || (tool == "shell" && mode == ApprovalMode::Auto);
+    return tool == "read" || tool == "glob" || tool == "grep" ||
+           ((tool == "shell" || tool == "code_exec") && mode == ApprovalMode::Auto);
 }
 
 TerminalQuestion::TerminalQuestion(std::function<bool()> withdrawn, int input) : withdrawn_(std::move(withdrawn)) {

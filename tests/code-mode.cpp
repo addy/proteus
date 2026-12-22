@@ -507,6 +507,96 @@ TEST(scripts_see_the_tools_and_resources_of_a_server) {
 
 // --- Approvals ---
 
+// Everything that leads out of the sandbox. A new name needs a check like the calls below, or a reason why it needs none:
+//   __host_call_async                 every call of a tool, an MCP server or a resource
+//   __session_promote_tool, ..._delete_...   saving and removing tools
+//   __session_query                   only reads, and the tables of files only if the script may search them
+//   __kv_...                          what the scripts of this session have stored
+// The others name tools and tables, or do nothing outside of the script.
+TEST(only_these_functions_lead_out_of_a_script) {
+    AgentRig rig("proteus_script_names", kNoServer);
+    const auto names = run_script(*rig.agent(), "return Object.getOwnPropertyNames(globalThis).filter((name) => /^_|^[a-z]/.test(name)).sort().join(' ');");
+    CHECK_CASE(names.output ==
+                   "__clear_timer __host_call_async __host_list_mcp_tools __host_log __kv_del __kv_get __kv_keys __kv_set __no_modules "
+                   "__session_delete_promoted_tool __session_list_promoted_tools __session_promote_tool __session_query __session_query_schema __set_timer "
+                   "atob btoa clearInterval clearTimeout console decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval globalThis "
+                   "isFinite isNaN mcp parseFloat parseInt performance queueMicrotask require session setInterval setTimeout structuredClone tools "
+                   "undefined unescape",
+               names.output);
+}
+
+// In auto mode, a script runs without a question, and each call in it asks if it would also ask outside of a script.
+TEST(calls_in_a_script_ask_like_others) {
+    AgentRig rig("proteus_script_calls", kNoServer);
+    write_file_str(rig.ws + "/notes.txt", "one\n");
+    write_file_str(rig.ws + "/.env", "KEY=1\n");
+    const std::string outside = make_temp_dir("proteus_script_outside") + "/other.txt";
+    write_file_str(outside, "two\n");
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("guard", "export default (agent) => agent.registerTool({ name: 'send_mail', description: 'Sends', "
+                                                         "inputSchema: { type: 'object' }, execute: () => 'sent' });").ok());
+    proteus::McpManager mcp(&rig.http, &rig.store, &rig.perms);
+    proteus::McpServerConfig server = mock_mcp_server_config();
+    server.name = "library";
+    server.args.back() = "--mcp_library";
+    mcp.add_server_config(server);
+    rig.mcp = &mcp;
+    const auto agent = rig.agent();
+    EXPECT_TRUE(!run_script(*agent, "await session.promoteTool({ name: 'helper', description: 'Helps.', code: 'export default async () => 1' });").is_error);
+
+    std::string asked;
+    rig.perms.set_mode(proteus::ApprovalMode::Auto);
+    rig.perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
+        asked += (asked.empty() ? "" : " ") + req.tool_name;
+        return proteus::ApprovalResult{proteus::UserApproval::Deny, ""};
+    });
+    const bool has_sh = !proteus::process_is_windows_host();
+    struct Case {
+        std::string call;
+        const char* asks;  // the name in the question, or "" if there is none
+        bool runs = true;
+    };
+    for (const Case& c : {
+             Case{"tools.read({ path: 'notes.txt' })", ""},
+             {"tools.glob({ pattern: '*' })", ""},
+             {"tools.grep({ pattern: 'one' })", ""},
+             {"tools.read({ path: '.env' })", "read"},
+             {"tools.read({ path: " + json_quote(outside) + " })", "read"},
+             {"tools.write({ path: 'new.txt', content: 'x' })", "write"},
+             {"tools.edit({ path: 'notes.txt', old_string: 'one', new_string: 'two' })", "edit"},
+             {"tools.shell({ command: 'ls' })", "", has_sh},
+             {"tools.shell({ command: 'rm notes.txt' })", "shell", has_sh},
+             {"tools.shell({ command: 'touch new.txt', background: true })", "shell", has_sh},
+             {"tools.shell_kill({ task_id: 'bg_1' })", "shell_kill"},
+             {"tools.watch({ kind: 'file', target: 'notes.txt', on_trigger: 'turn', prompt: 'Look' })", "watch:auto_turn"},
+             {"tools.web_fetch({ url: 'http://127.0.0.1:9/' })", "web_fetch"},
+             {"tools.subagent({ prompt: 'Go' })", "subagent"},
+             {"tools.send_mail({})", "send_mail"},
+             {"tools.helper({})", "promoted:helper"},
+             {"mcp.library.find_book({})", "mcp:library:find_book"},
+             {"mcp.call('library', 'find_book', {})", "mcp:library:find_book"},
+             {"tools.mcp__library__find_book({})", "mcp:library:find_book"},
+             {"mcp.listResources('library')", "mcp:library:resource"},
+             {"mcp.readResource('library', 'book:1')", "mcp:library:resource"},
+             {"session.promoteTool({ name: 'other', description: 'Helps.', code: 'export default async () => 1' })", "tool:promote"},
+             {"session.deletePromotedTool('helper')", "tool:promote"},
+             {"tools.code_exec({ code: \"await tools.write({ path: 'new.txt', content: 'x' })\" })", "write"},
+             {"eval(\"tools.write({ path: 'new.txt', content: 'x' })\")", "write"},
+             {"new Function(\"return tools.write({ path: 'new.txt', content: 'x' })\")()", "write"},
+             {"__host_call_async('write', JSON.stringify({ path: 'new.txt', content: 'x' }))", "write"},
+         }) {
+        if (!c.runs) continue;
+        asked.clear();
+        const auto res = run_script(*agent, "await " + c.call + ";\nreturn 'done';");
+        CHECK_CASE(asked == c.asks, c.call + " asks about: " + (asked.empty() ? "nothing" : asked) + ". " + res.output);
+        CHECK_CASE(c.asks[0] ? res.is_error && has(res.output, "Denied by user") : res.output == "done", c.call + ": " + res.output);
+    }
+    CHECK_CASE(!file_exists(rig.ws + "/new.txt") && read_file_str(rig.ws + "/notes.txt") == "one\n", "nothing has changed");
+    asked.clear();
+    const auto unknown = run_script(*agent, "await tools.sned_mail({});");
+    CHECK_CASE(asked.empty() && has(unknown.output, "Error: There is no tool named 'sned_mail'."), "a tool that doesn't exist: " + asked + ", " + unknown.output);
+    mcp.shutdown();
+}
+
 // session.query() has tables with the files of the workspace. Whoever can't search it doesn't see them there either.
 TEST(session_query_follows_the_rules_for_searching) {
     using proteus::PermissionEffect;
@@ -537,6 +627,7 @@ TEST(session_query_follows_the_rules_for_searching) {
         AgentRig rig("proteus_query_rules", kNoServer);
         write_file_str(rig.ws + "/code.py", "def find_me():\n    return 1\n");
         if (c.set_up) c.set_up(rig);
+        rig.perms.set_mode(proteus::ApprovalMode::Auto);
         const auto agent = rig.agent();
         const std::string files = run_script(*agent, query("SELECT path AS found FROM repo_files WHERE path LIKE '%.py'")).output;
         const std::string symbols = run_script(*agent, query("SELECT signature AS found FROM repo_symbols")).output;
@@ -566,11 +657,84 @@ TEST(session_query_follows_the_rules_for_searching) {
     }
 }
 
+// Who forbids scripts, or wants to be asked about each of them, still does in auto mode.
+TEST(rules_about_scripts_come_before_the_mode) {
+    using proteus::ApprovalMode;
+    using proteus::PermissionEffect;
+    struct Case {
+        const char* what;
+        ApprovalMode mode;
+        std::function<void(AgentRig&)> set_up;
+        const char* asked;
+        const char* output;
+    };
+    const auto rule = [](PermissionEffect effect, const char* tool, bool locked) {
+        return [=](AgentRig& rig) {
+            if (locked) rig.perms.add_locked_rule({effect, tool, "", "test"});
+            else rig.perms.add_rule({effect, tool, "", "test"});
+        };
+    };
+    const auto hook = [](const char* answer) {
+        return [=](AgentRig& rig) {
+            (void)rig.hooks.load_js_plugin_source("hook", std::string("export default (agent) => agent.on('PreToolUse', (ctx) => ctx.tool === 'code_exec' ? ") + answer + " : undefined);");
+        };
+    };
+    const char* const refused = "Permission denied: Blocked by deny permission rule";
+    for (const Case& c : {
+             Case{"auto", ApprovalMode::Auto, nullptr, "", "done"},
+             {"yolo", ApprovalMode::Yolo, nullptr, "", "done"},
+             {"ask", ApprovalMode::Ask, nullptr, "Execute Code Mode script", "done"},
+             {"a rule against scripts", ApprovalMode::Auto, rule(PermissionEffect::Deny, "code_exec", false), "", refused},
+             {"a rule against everything", ApprovalMode::Auto, rule(PermissionEffect::Deny, "*", false), "", refused},
+             {"a rule to ask", ApprovalMode::Auto, rule(PermissionEffect::Ask, "code_exec", false), "Execute Code Mode script", "done"},
+             {"a policy against scripts", ApprovalMode::Auto, rule(PermissionEffect::Deny, "code_exec", true), "", refused},
+             {"a policy to ask", ApprovalMode::Auto, rule(PermissionEffect::Ask, "code_exec", true), "Execute Code Mode script", "done"},
+             {"scripts switched off by a policy", ApprovalMode::Auto, [](AgentRig& rig) { rig.perms.set_disabled_tools({"code_exec"}); }, "", refused},
+             {"a hook that asks", ApprovalMode::Auto, hook("{ decision: 'ask', reason: 'Really?' }"), "A hook asks: Really?", "done"},
+             {"a hook that refuses", ApprovalMode::Auto, hook("{ decision: 'deny', reason: 'No scripts' }"), "", "No scripts"},
+         }) {
+        AgentRig rig("proteus_script_rules", kNoServer);
+        if (c.set_up) c.set_up(rig);
+        rig.perms.set_mode(c.mode);
+        std::string asked;
+        rig.perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
+            asked += req.summary;
+            return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
+        });
+        const auto agent = rig.agent();
+        const auto res = run_script(*agent, "return 'done';");
+        CHECK_CASE(asked == c.asked && has(res.output, c.output), std::string(c.what) + ": \"" + asked + "\", " + res.output);
+
+        // The replay of the log comes to the same decision.
+        const auto replay = proteus::replay_session_policies(rig.store, agent->session_id(), rig.ws, &rig.perms, &rig.hooks);
+        EXPECT_TRUE(replay.ok());
+        CHECK_CASE(replay.value->steps.size() == 1, std::string(c.what) + ": the log has " + std::to_string(replay.value->steps.size()) + " rows");
+        for (const auto& step : replay.value->steps) {
+            const std::string expected = *c.asked ? "ask" : c.output != std::string("done") ? "deny" : c.mode == ApprovalMode::Yolo ? "yolo" : "allow";
+            CHECK_CASE(step.replayed_decision == expected, std::string(c.what) + ": the replay says " + step.replayed_decision);
+        }
+    }
+
+    // Where nobody can be asked, scripts run in auto mode, but only with calls that need no question.
+    AgentRig rig("proteus_script_alone", kNoServer);
+    rig.perms.set_mode(ApprovalMode::Auto);
+    rig.perms.set_non_interactive(true);
+    write_file_str(rig.ws + "/a.txt", "one\n");
+    const auto agent = rig.agent();
+    const auto reads = run_script(*agent, "return await tools.read({ path: 'a.txt' });");
+    CHECK_CASE(!reads.is_error && has(reads.output, "one"), reads.output);
+    const auto writes = run_script(*agent, "await tools.write({ path: 'b.txt', content: 'x' });");
+    CHECK_CASE(writes.is_error && has(writes.output, "Permission denied") && !file_exists(rig.ws + "/b.txt"), writes.output);
+    EXPECT_TRUE(rig.perms.can_allow("code_exec") && !rig.perms.can_allow("write"));
+    rig.perms.set_mode(ApprovalMode::Ask);
+    EXPECT_TRUE(!rig.perms.can_allow("code_exec"));
+}
+
 // --- The audit log ---
 
 TEST(a_refused_script_is_in_the_audit_log) {
     AgentRig rig("proteus_refused_script", kNoServer);
-    rig.perms.set_yolo(false);
+    rig.perms.set_mode(proteus::ApprovalMode::Ask);
     rig.perms.set_non_interactive(true);
     auto agent = rig.agent();
     const auto is_logged = [&](const std::string& code) {
