@@ -454,8 +454,8 @@ private:
     std::string composer_hint() const;  // shown on the rule below the composer
     std::string unsent_text_;           // what Enter or Ctrl+S didn't send, and the hint that says why
     std::string unsent_hint_;
-    std::string editor_hint_;  // until the next key
-    mutable std::string shell_name_;  // for the hint about a command of the user
+    std::string brief_hint_;  // until the next key
+    std::string shell_name_;  // that runs the commands of the user
 
     // What the user has written, until the history has it.
     struct UnsavedPrompt {

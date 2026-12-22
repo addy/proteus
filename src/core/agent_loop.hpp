@@ -271,6 +271,8 @@ public:
     // prompt.
     ToolExecutionResult run_users_command(const std::string& command, const std::function<bool()>& should_cancel = {},
                                           const std::function<void(const std::string&)>& on_output = {});
+    // Why no such command runs at all, or "".
+    std::string why_no_commands() const;
 
     // Runs the discovered verify.ts/verify.js verification pipeline in QuickJS-NG.
     // Returns ran=false when no script is found (and no explicit script failed).
@@ -340,6 +342,7 @@ private:
     void add_message(Message msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     void save_message(Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     SessionRecord session_record() const;
+    void save_session_row();
     bool write_message(Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     bool save_what_is_missing();
     void save_prefix();
@@ -406,8 +409,9 @@ private:
     std::string limits_asked_for_;  // the model whose limits the provider was last asked for
 };
 
-// The result of a command that the user ran, or nothing if the message is something else.
-std::optional<std::string> users_command_output(const Message& message);
+// The result of a command that the user ran, or nothing if the message is something else. It is between marks with the
+// tag of the session.
+std::optional<std::string> users_command_output(const Message& message, std::string* session_tag = nullptr);
 
 struct WatchLoopOptions {
     WatchRequest watch_req;

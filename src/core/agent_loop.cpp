@@ -1250,6 +1250,8 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         if (auto saved = store_->load_session_prefix(session_id_); saved.ok() && *saved.value) {
             restore_prefix(**saved.value);
         }
+        // Before the first prompt, only the output of the user's commands has the tag.
+        if (!prefix_.set && !messages_.empty()) (void)users_command_output(messages_[0], &session_tag_);
         if (auto kv = store_->kv_get(session_id_, "_proteus_steps"); kv.ok() && kv.value->has_value()) {
             auto loaded = deserialize_steps_json(**kv.value);
             if (steps_all_completed(loaded)) {
@@ -1505,6 +1507,13 @@ SessionRecord AgentLoop::session_record() const {
     return rec;
 }
 
+// A session gets its row with the first message. Tool calls that are logged before that need it, too.
+void AgentLoop::save_session_row() {
+    if (!store_ || !store_->is_open() || !last_msg_id_.empty()) return;
+    const SessionRecord own = session_record();
+    (void)store_->create_session(own.workspace_path, own.provider, own.model, own.title, own.parent_session_id, own.id, own.effort);
+}
+
 void AgentLoop::save_settings() {
     if (!store_ || !store_->is_open() || session_id_.empty()) return;
     (void)store_->save_session_settings(session_record());
@@ -1729,11 +1738,19 @@ void AgentLoop::add_to_next_message(const std::string& note) {
     save_message(last);
 }
 
+std::string AgentLoop::why_no_commands() const {
+    if (!cfg_.enable_tools) return "No command runs with --no-tools";
+    const auto& off = cfg_.disabled_tools;
+    return std::find(off.begin(), off.end(), "shell") != off.end() ? "The shell tool is disabled" : "";
+}
+
 ToolExecutionResult AgentLoop::run_users_command(const std::string& command, const std::function<bool()>& should_cancel,
                                                  const std::function<void(const std::string&)>& on_output) {
+    if (const std::string why = why_no_commands(); !why.empty()) return {why + ".", true, "", "deny"};
     if (session_id_.empty()) {
         if (const auto st = init_session(); !st.ok()) return {st.error->message, true, "", "deny"};
     }
+    save_session_row();
     Message msg;
     msg.role = Role::User;
     msg.text = "!" + to_valid_utf8(command);
@@ -1756,18 +1773,20 @@ ToolExecutionResult AgentLoop::run_users_command(const std::string& command, con
                 "\n</command-output " + session_tag_ + ">";
     if (messages_.empty()) session_title_ = utf8_prefix(msg.text, 72);
     add_message(std::move(msg));
+    save_settings();
     return res;
 }
 
-std::optional<std::string> users_command_output(const Message& message) {
+std::optional<std::string> users_command_output(const Message& message, std::string* session_tag) {
     constexpr std::string_view kBegin = "\n\n<command-output ";
     const std::string_view notes = message.notes;
     const size_t begin = message.role == Role::User && message.text.starts_with('!') ? notes.find(kBegin) : std::string_view::npos;
     const size_t output = begin == std::string_view::npos ? begin : notes.find(">\n", begin);
     if (output == std::string_view::npos) return std::nullopt;
-    const std::string_view tag = notes.substr(begin + kBegin.size(), output - begin - kBegin.size());
-    const size_t end = notes.find("\n</command-output " + std::string(tag) + ">", output + 1);
+    const std::string tag(notes.substr(begin + kBegin.size(), output - begin - kBegin.size()));
+    const size_t end = notes.find("\n</command-output " + tag + ">", output + 1);
     if (end == std::string_view::npos) return std::nullopt;
+    if (session_tag) *session_tag = tag;
     return std::string(notes.substr(output + 2, end - output - 2));
 }
 
@@ -3725,10 +3744,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
                                              int max_attempts,
                                              const AgentCallbacks& cbs,
                                              const std::string& script_override) {
-    if (store_ && store_->is_open() && last_msg_id_.empty()) {  // before the first message, there is no session to log it for
-        const SessionRecord own = session_record();
-        (void)store_->create_session(own.workspace_path, own.provider, own.model, own.title, own.parent_session_id, own.id, own.effort);
-    }
+    save_session_row();
     const std::string& effective_script =
         !script_override.empty() ? script_override : cfg_.verify_script_path;
     VpDiscoveredScript disc =
