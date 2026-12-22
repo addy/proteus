@@ -163,16 +163,17 @@ proteus --print "Why did this build fail?" < build.log
 ```
 
 - **Input that never comes:** Many programs start others with an open stdin and never send anything. If nothing arrives within 3 seconds, Proteus goes on without it and says so on stderr. To skip the wait, close stdin, for example with `< /dev/null` (`< NUL` in `cmd`). Once something has arrived, Proteus reads to the end, however long that takes. If a program needs more than 3 seconds for its first line, save its output to a file first.
-- **Loops:** A loop that reads a list passes that list on to the programs in it. Proteus would read the rest of it in the first round, unless it gets another input:
+- **Loops and scripts:** The programs in a loop or a script have the same stdin as the shell. If that is a file from which something has been read already, Proteus leaves the rest to the shell and says so on stderr. So this works:
 
   ```sh
   while read -r name; do
-    proteus --print "Explain $name." < /dev/null
+    proteus --print "Explain $name."
   done < names.txt
   ```
 
+  To add the rest of such a file to the prompt, write `cat | proteus --print "..."`. With a pipe, Proteus can't see who else reads from it. Give it another input there, or it takes the rest of the list, or of the script, in the first round: `cat names.txt | while read -r name; do proteus --print "Explain $name." < /dev/null; done`. A script that comes through a pipe itself, as in `ssh host bash -s < deploy.sh`, needs that, too.
 - **Size:** Input that is too large for the model is an error that names its size. Nothing is cut. Some local servers cut a long prompt themselves, without an error. Set [`context_window`](CONFIGURATION.md#top-level-fields) to the size that yours was started with, and Proteus refuses what doesn't fit.
-- **Encoding on Windows:** Proteus expects UTF-8. It reads other text in the code page of console programs, or if it comes from a file, in the one of Windows, and names it on stderr. If only a few bytes of a text aren't UTF-8, for example because a character was cut in two, the model gets `�` for those. Windows PowerShell 5.1 replaces all letters outside of ASCII by `?` before it passes them on. This line stops that, and PowerShell 7 doesn't need it:
+- **Encoding on Windows:** Proteus expects UTF-8. It reads other text in the code page of console programs, or if it comes from a file, in the one of Windows, and names it on stderr. If only a few bytes of a text aren't UTF-8, for example because a character was cut in two, the model gets `�` for those. PowerShell has two settings for this. `$OutputEncoding` is for what it passes on: Windows PowerShell 5.1 replaces all letters outside of ASCII by `?` there, PowerShell 7 doesn't. `[Console]::OutputEncoding` is for what it reads, so an answer with such letters arrives garbled in both, unless you use [`jsonl`](#output-for-scripts). This line sets both to UTF-8:
 
   ```powershell
   $OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8

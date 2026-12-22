@@ -176,6 +176,13 @@ Result<PrintPrompt> read_print_prompt(const std::string& prompt, const PipedLimi
     const bool is_prompt = prompt == "-";
     if (!is_prompt) {
         if (isatty(STDIN_FILENO) || piped_from_git_bash_window()) return R::Ok({prompt, ""});
+        // A shell reads a script or a list line by line, so its position is past the start. The rest of it is no input for us.
+        struct stat st {};
+        const off_t position = fstat(STDIN_FILENO, &st) == 0 && S_ISREG(st.st_mode) ? lseek(STDIN_FILENO, 0, SEEK_CUR) : 0;
+        if (position > 0) {
+            return R::Ok({prompt, position >= st.st_size ? "" : "Another program has already read from the file on stdin, so Proteus leaves "
+                                                                "the rest alone. To add it to the prompt, use: cat | proteus ..."});
+        }
         if (!piped_wait()) {
             return R::Ok({prompt, "Nothing arrived on stdin within " + std::to_string(kPipedWaitSeconds) +
                                       " seconds, so Proteus goes on without it. Close stdin to skip this wait."});

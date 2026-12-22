@@ -239,6 +239,36 @@ TEST(an_open_but_silent_input_holds_nothing_up) {
     CHECK_CASE(ran.ms >= 3000 && has(ran.err, "within 3 seconds"), std::to_string(ran.ms) + " ms: " + ran.err);
 }
 
+// A shell reads a script or a list from a file line by line, and the programs that it starts have the same position in it.
+TEST(a_file_that_a_shell_still_reads_is_left_alone) {
+    if (skip_on_windows("the files that this program opens don't share their position; the smoke test has this for Windows")) return;
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::string list = home.base + "/list.txt";
+    write_file_str(list, "one\ntwo\nthree\n");
+    struct Case {
+        off_t before, after;
+        std::string prompt, sent;
+        bool remark;
+    };
+    const std::vector<Case> cases = {
+        {4, 4, "Explain it.", "Explain it.", true},
+        {14, 14, "Explain it.", "Explain it.", false},  // nothing is left
+        {0, 14, "Explain it.", "Explain it.\n\n<piped-input>\none\ntwo\nthree\n</piped-input>", false},
+        {4, 14, "-", "two\nthree", false},
+    };
+    for (const Case& c : cases) {
+        const int fd = open(list.c_str(), O_RDONLY | O_CLOEXEC), ours = dup(fd);
+        (void)lseek(fd, c.before, SEEK_SET);
+        const Ran ran = run(home, {"--print", c.prompt}, fd);
+        const std::string sent = prompt_in(server.body(server.count() - 1)), what = c.prompt + " at " + std::to_string(c.before) + ": ";
+        CHECK_CASE(ran.code == 0 && sent == c.sent, what + sent);
+        CHECK_CASE(lseek(ours, 0, SEEK_CUR) == c.after, what + "then at " + std::to_string(lseek(ours, 0, SEEK_CUR)));
+        CHECK_CASE(has(ran.err, "Another program has already read from the file on stdin") == c.remark && ran.ms < 2500, what + ran.err);
+        close(ours);
+    }
+}
+
 TEST(slow_input_is_read_to_its_end) {
     ScriptedServer server(says_fine);
     const Home home(server.url());
