@@ -884,6 +884,7 @@ TEST(what_changes_during_a_session_is_told_at_its_end) {
                    api + "what is gone after a restart: " + resumed.request.items.back());
         CHECK_CASE(!has(ask("Six?").request.items.back(), "proteus-update"), api + "each change is told once");
         for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+        agent.reset();  // before its rig goes away
     }
 }
 
@@ -1303,6 +1304,7 @@ TEST(a_compacted_session_goes_on_after_a_restart) {
         CHECK_CASE(has(ask("Five?").request.items.back(), "Paint the fence"), api + "the open steps");
         CHECK_CASE(!has(ask("Six?").request.items.back(), "Paint the fence"), api + "the open steps come again");
         for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+        agent.reset();  // before its rig goes away
     }
 
     // Proteus 0.7 wrote its summary behind the messages, without saying which of them it replaces.
@@ -1382,6 +1384,7 @@ TEST(claude_summarizes_on_demand) {
     CHECK_CASE(has(last.request.system, "Be thorough."), "a new beginning");
     (void)ask("Eight?");
     for (const auto& problem : session_problems(ApiKind::Anthropic, server.log())) CHECK_CASE(false, problem);
+    agent.reset();  // before its rig goes away
 }
 
 TEST(claude_without_compaction_gets_our_summary) {
@@ -1474,6 +1477,7 @@ TEST(claudes_summary_goes_only_where_it_is_known) {
     for (auto* server : {&first, &proxy}) {
         for (const auto& x : server->log()) CHECK_CASE(x.refused.empty(), x.refused);
     }
+    agent.reset();  // before its rig goes away
 }
 
 TEST(a_conversation_that_claude_refuses_is_mended) {
@@ -1518,6 +1522,7 @@ TEST(a_conversation_that_claude_refuses_is_mended) {
         // That is remembered, and new thinking is used again.
         agent = rig.agent(agent->session_id());
         CHECK_CASE(ask(what, server) == 1 && told.empty() && has(server.log().back().body, "A3?"), what + "after a restart");
+        agent.reset();  // before its rig goes away
     }
 
     // Another account doesn't know the blocks of the first one.
@@ -1534,6 +1539,7 @@ TEST(a_conversation_that_claude_refuses_is_mended) {
         const std::string body = second.log().back().body;
         CHECK_CASE(!has(body, "sig_") && !has(body, "sum_") && has(body, "\"A4\"") && has(body, "SUMMARY") == compacted, what + "what is sent");
         CHECK_CASE(ask(what, second) == 1 && told.empty(), what + "the next prompt");
+        agent.reset();  // before its rig goes away
     }
 
     // Behind a summary from Proteus, the thinking in the last messages doesn't fit any more. That is also true for a
@@ -1554,6 +1560,7 @@ TEST(a_conversation_that_claude_refuses_is_mended) {
         CHECK_CASE(agent->compact().ok(), what + "compaction again");
         agent = rig.agent(agent->session_id());
         CHECK_CASE(ask(what, server) == 1 && told.empty(), what + "after a restart: " + told);
+        agent.reset();  // before its rig goes away
     }
 
     // Earlier models don't compare their thinking with what comes before it, but need it before their last calls.
@@ -1777,6 +1784,7 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         ask("Two?");
         CHECK_CASE(told.empty(), what + "told again: " + told);
         check_restart(rig, server);
+        agent.reset();  // before its rig goes away
     }
 
     {
@@ -1793,6 +1801,7 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         ask("One?");
         check_restart(rig, server);
         CHECK_CASE(!has(saved_form(agent->messages()), "Something bad"), what + "it came back");
+        agent.reset();  // before its rig goes away
     }
     {
         // Gemini gets a second request when it has only thought. By then the database works again.
@@ -1809,6 +1818,7 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         const std::string before = saved_form(agent->messages());
         agent = rig.agent(agent->session_id());
         CHECK_CASE(saved_form(agent->messages()) == before, what + "after a restart: " + saved_form(agent->messages()) + "\nBefore: " + before);
+        agent.reset();  // before its rig goes away
     }
 
     what = "a summary: ";
@@ -1836,6 +1846,7 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
     size_t shown = 0;
     for (const auto& m : agent->transcript()) shown += m.text == "Five?" || m.text == "Six?" || m.text == "Seven?";
     CHECK_CASE(shown == 3, what + "the user still sees all messages");
+    agent.reset();  // before its rig goes away
 }
 
 // They are in the result of the first tool that touches the folder, and that is gone after a compaction.
