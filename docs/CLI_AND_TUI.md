@@ -247,6 +247,6 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/expand` | 2-state toggle (`Ctrl+O`) between compact grouped exploration view and fully expanded tool/reasoning rows |
 | `/skills` | List discovered skills across `/zip/`, user, and project |
 | `/hooks` | List active JS/TS plugins and shell hooks |
-| `/mcp` | Manage MCP servers (`/mcp`, `/mcp auth <name>`, `/mcp reconnect`) |
+| `/mcp` | Manage MCP servers and see why one doesn't start (`/mcp`, `/mcp status`, `/mcp auth <name>`, `/mcp reconnect`) |
 | `/clear` | Clear visible transcript view |
 | `/exit` | Exit Proteus cleanly |

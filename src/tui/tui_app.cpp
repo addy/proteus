@@ -1979,9 +1979,7 @@ void TuiApp::refresh_mcp_picker_options() {
                 case McpServerState::Error: {
                     opt.icon = "✕ ";
                     opt.icon_tone = 3;
-                    std::string err = ms.error.empty() ? "connection error" : ms.error;
-                    if (err.size() > 48) err = std::string(utf8_prefix(err, 45)) + "…";
-                    opt.detail = "error · " + err;
+                    opt.detail = "error · " + (ms.error.empty() ? "connection error" : ms.error);
                     break;
                 }
                 case McpServerState::Disabled:
@@ -2147,6 +2145,12 @@ void TuiApp::open_mcp_action_picker(const std::string& server_name) {
     } else {
         picker_options_.push_back(PickerOption{
             "reconnect", "Reconnect & refresh tools", "Restart stdio server (" + cfg.command + ")", false, "↻ ", 1});
+    }
+    if (ms.state == McpServerState::Error) {
+        picker_options_.push_back(PickerOption{"output", "Show error", ms.error, false, "✕ ", 3});
+    } else if (!ctx_.mcp->server_output(server_name).empty()) {
+        picker_options_.push_back(PickerOption{
+            "output", "Show messages", "What the server has printed", false, "≡ ", 0});
     }
     picker_options_.push_back(PickerOption{
         "back", "Back to MCP servers", "Return to server list", false, "← ", 0});
@@ -2820,6 +2824,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         if (arg == "status" || arg == "list") {
             auto snaps = ctx_.mcp->status_snapshot();
             std::string msg = "Configured MCP servers (" + std::to_string(ctx_.mcp->configs().size()) + "):";
+            std::string printed;
             for (const auto& [srv, cfg] : ctx_.mcp->configs()) {
                 McpServerStatus ms;
                 if (auto it = snaps.find(srv); it != snaps.end()) ms = it->second;
@@ -2845,13 +2850,16 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                     case McpServerState::Error:
                         icon = "✕ ";
                         detail = ms.error.empty() ? "error" : ms.error;
+                        if (const auto report = ctx_.mcp->server_output_report(srv); !report.empty()) {
+                            printed += "\n" + report;
+                        }
                         break;
                     case McpServerState::Disconnected:
                         break;
                 }
                 msg += "\n  " + std::string(icon) + srv + " — " + detail;
             }
-            add_notice(std::move(msg));
+            add_notice(msg + printed);
             return;
         }
         // Treat `/mcp <server>` as a shortcut directly into that server's action submenu.
@@ -3804,6 +3812,16 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
                 }
                 if (chosen == "auth") {
                     start_mcp_auth_worker(srv);
+                    return true;
+                }
+                if (chosen == "output") {
+                    const McpServerStatus ms = ctx_.mcp->server_status(srv);
+                    const bool failed = ms.state == McpServerState::Error;
+                    const std::string report = ctx_.mcp->server_output_report(srv);
+                    std::string msg = failed ? srv + ": " + ms.error : "";
+                    if (!report.empty()) msg += (failed ? "\n" : "") + report;
+                    add_notice(msg.empty() ? srv + " has printed nothing." : std::move(msg), failed);
+                    picker_kind_ = PickerKind::None;
                     return true;
                 }
                 if (chosen == "reconnect") {

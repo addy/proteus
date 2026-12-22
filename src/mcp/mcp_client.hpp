@@ -15,8 +15,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -38,10 +40,14 @@ enum class McpServerState {
 
 struct McpServerStatus {
     McpServerState state = McpServerState::Disconnected;
-    std::string error;
+    std::string error;  // one line
     std::string server_info;
     size_t tool_count = 0;
+    std::string output;  // what a server that failed has printed last. See McpManager::server_output()
 };
+
+// The line that says best what went wrong, from the error output of a program.
+std::string main_error_line(std::string_view output);
 
 struct McpServerConfig {
     std::string name;
@@ -158,6 +164,8 @@ public:
     bool is_connected() const { return connected_.load(); }
     const McpServerConfig& config() const { return cfg_; }
     const std::string& server_info() const { return server_info_; }
+    // The last 4 KB that a stdio server has printed, apart from its messages to us.
+    std::string printed() const;
 
     // Core MCP operations
     Result<std::vector<McpToolInfo>> list_tools();
@@ -182,13 +190,20 @@ private:
         std::condition_variable cv;
         bool done = false;
         bool is_error = false;
+        bool server_ended = false;
         std::string payload;
     };
 
     // stdio transport helpers
     Status connect_stdio();
     void stdio_reader_loop();
+    void read_errors(PipeReader pipe);
     Status stdio_send_line(const std::string& json_line);
+    void remember_printed(std::string_view text);
+    // Whether the server has ended, and how. If so, what it has left running ends too.
+    bool has_ended(int* exit_code);
+    // Why the server doesn't answer any more. Waits a moment for its end, and for its last words.
+    std::string why_it_ended();
 
     // Streamable HTTP transport helpers
     Result<std::string> http_post_jsonrpc(const std::string& json_body,
@@ -197,7 +212,8 @@ private:
     Status send_server_reply(const std::string& reply_json);
 
     // Incoming JSON-RPC dispatch (responses + server-initiated sampling/elicitation/ping)
-    void handle_incoming_message(const std::string& json_msg,
+    // Returns false if this isn't a message.
+    bool handle_incoming_message(const std::string& json_msg,
                                  std::string* inline_response_out = nullptr,
                                  bool* inline_is_error_out = nullptr,
                                  int64_t expected_id = -1);
@@ -212,17 +228,24 @@ private:
     ElicitationHandler elicitation_cb_;
 
     std::atomic<bool> connected_{false};
+    std::atomic<bool> stopped_{false};  // by disconnect()
     std::atomic<bool> allow_interactive_oauth_{true};
     std::atomic<int64_t> next_id_{1};
     std::string server_info_;
 
     // stdio state
     std::mutex disconnect_mu_;
+    std::mutex child_mu_;  // for how the program has ended, which it tells only once
+    std::optional<int> exit_code_;
     StartedProgram child_;
     int child_stdin_ = -1;
     int child_stdout_ = -1;
     std::mutex write_mu_;
     std::thread reader_thread_;
+    std::thread errors_thread_;
+    std::atomic<bool> read_errors_{false};
+    mutable std::mutex printed_mu_;
+    std::string printed_;
     std::mutex pending_mu_;
     std::map<int64_t, std::shared_ptr<PendingRpc>> pending_;
 
@@ -284,6 +307,11 @@ public:
 
     // Disconnects all active clients and joins any background connect threads.
     void shutdown();
+
+    // What a stdio server has printed last, apart from its messages. Empty if that is nothing.
+    std::string server_output(const std::string& name) const;
+    // The same as an indented text with a heading, to show below the error. Empty if the error says it all.
+    std::string server_output_report(const std::string& name) const;
 
     McpClient* get_client(const std::string& name);
     std::shared_ptr<McpClient> get_client_shared(const std::string& name);

@@ -23,6 +23,10 @@ namespace proteus {
 
 namespace {
 
+// Error codes of rpc_request().
+constexpr int kMcpcServerEnded = -1001;
+constexpr int kMcpcNoAnswer = -1002;
+
 #define j_str  proteus::json_str
 #define j_i64  proteus::json_i64
 #define j_bool proteus::json_bool
@@ -411,12 +415,71 @@ McpClient::McpClient(McpServerConfig cfg, const HttpClient* http, OAuthManager* 
 
 McpClient::~McpClient() { disconnect(); }
 
+// A server's text as part of an error, which has only one line.
+static std::string mcpc_one_line(std::string_view text) {
+    std::string line;
+    for (const char c : clean_terminal_output(text)) {
+        const bool space = c == ' ' || c == '\n' || c == '\t' || c == '\r';
+        if (!space) line += c;
+        else if (!line.empty() && line.back() != ' ') line += ' ';
+    }
+    return trim(line);
+}
+
+std::string main_error_line(std::string_view output) {
+    auto starts_with_any = [](std::string_view line, std::initializer_list<std::string_view> starts) {
+        return std::any_of(starts.begin(), starts.end(), [&](std::string_view s) { return line.starts_with(s); });
+    };
+    auto contains_any = [](std::string_view line, std::initializer_list<std::string_view> words) {
+        return std::any_of(words.begin(), words.end(),
+                           [&](std::string_view w) { return line.find(w) != std::string_view::npos; });
+    };
+    std::string any, last, error, typed;
+    for (size_t at = 0; at < output.size();) {
+        const size_t end = std::min(output.find('\n', at), output.size());
+        const std::string_view raw = output.substr(at, end - at);
+        at = end + 1;
+        const std::string line = trim(raw);
+        if (line.empty()) continue;
+        any = line;
+        if (raw.starts_with("  ") || raw[0] == '\t') continue;  // source code, or a place in it
+        std::string lower = to_lower(line);
+        if (lower.starts_with("node.js v")) continue;
+        for (const char* npm : {"npm error ", "npm err! "}) {
+            if (lower.starts_with(npm)) lower.erase(0, std::strlen(npm));
+        }
+        if (lower != to_lower(line) &&
+            starts_with_any(lower, {"code ", "syscall ", "path ", "errno ", "dest ", "a complete log "})) {
+            continue;
+        }
+        last = line;
+        // Such as "ValueError: ..." and "Error [ERR_MODULE_NOT_FOUND]: ...".
+        const std::string name = lower.substr(0, std::min(lower.find(": "), lower.find(" [")));
+        if (name != lower && name.find(' ') == std::string::npos &&
+            (name.ends_with("error") || name.ends_with("exception") || name == "fatal" || name == "panic")) {
+            typed = line;
+        }
+        if (error.empty() &&
+            contains_any(lower, {"error", "exception", "fatal", "panic", "fail", "can't", "cannot", "could not",
+                                 "not found", "not recognized", "denied", "missing", "invalid", "required"})) {
+            error = line;
+        }
+    }
+    for (const std::string* line : {&typed, &error, &last, &any}) {
+        if (line->empty()) continue;
+        return line->size() <= 300 ? *line : std::string(utf8_prefix(*line, 300)) + "…";
+    }
+    return "";
+}
+
 Status McpClient::connect_stdio() {
     int to_child[2]{-1, -1};
     int from_child[2]{-1, -1};
-    if (!open_pipe(to_child) || !open_pipe(from_child)) {
-        if (to_child[0] >= 0) { close(to_child[0]); close(to_child[1]); }
-        if (from_child[0] >= 0) { close(from_child[0]); close(from_child[1]); }
+    int errors[2]{-1, -1};
+    if (!open_pipe(to_child) || !open_pipe(from_child) || !open_pipe(errors)) {
+        for (const int fd : {to_child[0], to_child[1], from_child[0], from_child[1], errors[0], errors[1]}) {
+            if (fd >= 0) close(fd);
+        }
         return Status::Err("pipe() failed for stdio MCP server " + cfg_.name);
     }
 
@@ -427,27 +490,89 @@ Status McpClient::connect_stdio() {
     start.env = build_sanitized_env_storage(cfg_.env);
     start.in = to_child[0];
     start.out = from_child[1];
-    // Its error output goes to the null device, so npx/node banners never corrupt the TUI.
+    start.err = errors[1];  // not our own, so that banners of npx or node never corrupt the TUI
     start.own_group = true;
     start.ends_with_us = true;
     auto started = start_program(start);
     close(to_child[0]);
     close(from_child[1]);
+    close(errors[1]);
+    PipeReader error_pipe(errors[0]);
     if (!started.ok()) {
         close(to_child[1]);
         close(from_child[0]);
-        return Status::Err("MCP server '" + cfg_.name + "' didn't start: " + started.error->message);
+        return Status::Err("The server didn't start: " + started.error->message);
     }
 
     {
         std::lock_guard<std::mutex> dlk(disconnect_mu_);
-        child_ = std::move(*started.value);
+        {
+            std::lock_guard<std::mutex> clk(child_mu_);
+            child_ = std::move(*started.value);
+            exit_code_.reset();
+        }
         child_stdin_ = to_child[1];
         child_stdout_ = from_child[0];
+        stopped_.store(false);
         connected_.store(true);
+        read_errors_.store(true);
+        errors_thread_ = std::thread([this, pipe = std::move(error_pipe)]() mutable { read_errors(std::move(pipe)); });
         reader_thread_ = std::thread(&McpClient::stdio_reader_loop, this);
     }
     return Status::Ok();
+}
+
+// Reads the error output until it ends or disconnect() has seen enough. The server never has to wait.
+void McpClient::read_errors(PipeReader pipe) {
+    while (pipe.is_open() && read_errors_.load()) {
+        pipe.read_for(100, [this](std::string_view text) { remember_printed(text); });
+    }
+    read_errors_.store(false);
+}
+
+void McpClient::remember_printed(std::string_view text) {
+    std::lock_guard<std::mutex> lk(printed_mu_);
+    printed_.append(text);
+    if (printed_.size() > 65536) printed_.erase(0, printed_.size() - 32768);
+}
+
+std::string McpClient::printed() const {
+    std::string raw;
+    {
+        std::lock_guard<std::mutex> lk(printed_mu_);
+        raw = printed_;
+    }
+    const std::string text = trim(to_valid_utf8(clean_terminal_output(raw)));
+    if (text.size() <= 4096) return text;
+    const std::string_view end = utf8_suffix(text, 4096);
+    const size_t line = end.find('\n');
+    return std::string(line < 1024 ? end.substr(line + 1) : end);
+}
+
+bool McpClient::has_ended(int* exit_code) {
+    std::lock_guard<std::mutex> lk(child_mu_);
+    int code = 0;
+    if (!exit_code_ && child_.pid() > 0 && child_.has_ended(&code)) {
+        exit_code_ = code;
+        child_.kill_all();  // what it has left running
+        child_ = StartedProgram();
+    }
+    if (exit_code_) *exit_code = *exit_code_;
+    return exit_code_.has_value();
+}
+
+std::string McpClient::why_it_ended() {
+    int code = 0;
+    bool ended = has_ended(&code);
+    for (int i = 0; i < 50 && !ended && !stopped_.load(); ++i) {
+        usleep(10000);
+        ended = has_ended(&code);
+    }
+    for (int i = 0; i < 20 && read_errors_.load() && !stopped_.load(); ++i) usleep(10000);
+    if (stopped_.load()) return "The server was stopped";
+    const std::string line = main_error_line(printed());
+    return (ended ? "The server ended with exit code " + std::to_string(code) : "The server closed the connection") +
+           (line.empty() ? "" : ": " + line);
 }
 
 void McpClient::stdio_reader_loop() {
@@ -471,7 +596,7 @@ void McpClient::stdio_reader_loop() {
                 if (c == '\n') {
                     if (!line_buf.empty() && line_buf.back() == '\r') line_buf.pop_back();
                     if (!line_buf.empty()) {
-                        handle_incoming_message(line_buf);
+                        if (!handle_incoming_message(line_buf)) remember_printed(line_buf + "\n");
                         line_buf.clear();
                     }
                 } else {
@@ -485,14 +610,16 @@ void McpClient::stdio_reader_loop() {
         }
     }
 
-    // Wake any waiting callers with EOF error.
+    // Nobody will answer those who still wait.
     connected_.store(false);
+    const std::string reason = why_it_ended();
     std::lock_guard<std::mutex> lk(pending_mu_);
     for (auto& [_, p] : pending_) {
         std::lock_guard<std::mutex> plk(p->mu);
         p->done = true;
         p->is_error = true;
-        p->payload = "MCP stdio server closed stdout";
+        p->server_ended = true;
+        p->payload = reason;
         p->cv.notify_all();
     }
     pending_.clear();
@@ -610,17 +737,17 @@ void McpClient::handle_server_request(const std::string& id_json,
     (void)send_server_reply(build_jsonrpc_error(id_json, -32601, "Unsupported client method: " + method));
 }
 
-void McpClient::handle_incoming_message(const std::string& json_msg,
+bool McpClient::handle_incoming_message(const std::string& json_msg,
                                         std::string* inline_response_out,
                                         bool* inline_is_error_out,
                                         int64_t expected_id) {
     const std::string clean = clean_json_text(json_msg);
     yyjson_doc* doc = yyjson_read(clean.c_str(), clean.size(), 0);
-    if (!doc) return;
+    if (!doc) return false;
     yyjson_val* root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) {
         yyjson_doc_free(doc);
-        return;
+        return false;
     }
 
     yyjson_val* method_v = yyjson_obj_get(root, "method");
@@ -633,13 +760,13 @@ void McpClient::handle_incoming_message(const std::string& json_msg,
         std::string params_json = val_to_json(yyjson_obj_get(root, "params"));
         yyjson_doc_free(doc);
         handle_server_request(id_json, method, params_json);
-        return;
+        return true;
     }
 
     // Server notification (method without id)
     if (yyjson_is_str(method_v)) {
         yyjson_doc_free(doc);
-        return;
+        return true;
     }
 
     // Response to our RPC request
@@ -661,7 +788,7 @@ void McpClient::handle_incoming_message(const std::string& json_msg,
         if (inline_response_out && id == expected_id) {
             *inline_response_out = std::move(payload);
             if (inline_is_error_out) *inline_is_error_out = is_err;
-            return;
+            return true;
         }
 
         std::shared_ptr<PendingRpc> waiter;
@@ -679,10 +806,11 @@ void McpClient::handle_incoming_message(const std::string& json_msg,
             waiter->payload = std::move(payload);
             waiter->cv.notify_all();
         }
-        return;
+        return true;
     }
 
     yyjson_doc_free(doc);
+    return true;
 }
 
 Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
@@ -878,22 +1006,28 @@ Result<std::string> McpClient::rpc_request(const std::string& method,
         pending_[id] = waiter;
     }
 
-    auto send_st = stdio_send_line(req_json);
-    if (!send_st.ok()) {
+    auto stop_waiting = [&] {
         std::lock_guard<std::mutex> lk(pending_mu_);
         pending_.erase(id);
-        return Result<std::string>::Err(send_st.error->message);
-    }
-
+    };
+    const bool sent = stdio_send_line(req_json).ok();
     std::unique_lock<std::mutex> plk(waiter->mu);
+    if (!waiter->done && (!sent || !connected_.load())) {
+        plk.unlock();
+        stop_waiting();
+        return Result<std::string>::Err(why_it_ended(), kMcpcServerEnded);
+    }
     bool ready = waiter->cv.wait_for(plk, std::chrono::milliseconds(timeout_ms),
                                      [&]() { return waiter->done; });
     if (!ready) {
-        std::lock_guard<std::mutex> lk(pending_mu_);
-        pending_.erase(id);
-        return Result<std::string>::Err("MCP RPC timeout (" + method + ") on server '" +
-                                        cfg_.name + "'");
+        plk.unlock();  // the reader takes these locks in the opposite order
+        stop_waiting();
+        const std::string limit = timeout_ms < 1000 ? std::to_string(timeout_ms) + " ms"
+                                  : timeout_ms < 2000 ? "1 second"
+                                                      : std::to_string(timeout_ms / 1000) + " seconds";
+        return Result<std::string>::Err("The server didn't answer within " + limit, kMcpcNoAnswer);
     }
+    if (waiter->server_ended) return Result<std::string>::Err(waiter->payload, kMcpcServerEnded);
     if (waiter->is_error) {
         return Result<std::string>::Err("MCP error (" + method + "): " + waiter->payload);
     }
@@ -926,11 +1060,12 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     if (!init_res.ok()) {
         int err_code = init_res.error->code;
         std::string err_msg = init_res.error->message;
-        disconnect();
-        if (err_code == 401) {
-            return Status::Err(err_msg, 401);
+        if (err_code == kMcpcNoAnswer) {
+            const std::string output = printed();
+            if (!output.empty()) err_msg += ". It last printed: " + trim(output.substr(output.rfind('\n') + 1));
         }
-        return Status::Err("MCP initialize failed for '" + cfg_.name + "': " + err_msg, err_code);
+        disconnect();
+        return Status::Err(mcpc_one_line(err_msg), err_code);
     }
 
     if (yyjson_doc* d = yyjson_read(init_res.value->c_str(), init_res.value->size(), 0)) {
@@ -949,6 +1084,7 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
 
 void McpClient::disconnect() {
     std::lock_guard<std::mutex> dlk(disconnect_mu_);
+    stopped_.store(true);
     connected_.store(false);
     {
         std::lock_guard<std::mutex> wlk(write_mu_);
@@ -957,23 +1093,21 @@ void McpClient::disconnect() {
             child_stdin_ = -1;
         }
     }
-    if (const pid_t pid = child_.pid(); pid > 0) {
-        // The whole group, so that what npx has started ends too. Closing its input was the first sign.
-        child_.ask_to_stop();
-        int st = 0;
-        bool exited = false;
-        for (int i = 0; i < 10; ++i) {
-            pid_t r = waitpid(pid, &st, WNOHANG);
-            if (r == pid || r < 0) {
-                exited = true;
-                break;
-            }
-            usleep(15000);
-        }
-        child_.kill_all();
-        if (!exited) waitpid(pid, &st, 0);
-        child_ = StartedProgram();
+    auto with_child = [this](auto&& what) {
+        std::lock_guard<std::mutex> clk(child_mu_);
+        what(child_);
+        return child_.pid() > 0;
+    };
+    // The whole group, so that what npx has started ends too. Closing its input was the first sign.
+    if (with_child([](StartedProgram& child) { child.ask_to_stop(); })) {
+        int code = 0;
+        for (int i = 0; i < 10 && !has_ended(&code); ++i) usleep(15000);
+        with_child([](StartedProgram& child) { child.kill_all(); });
+        for (int i = 0; i < 200 && !has_ended(&code); ++i) usleep(10000);
+        with_child([](StartedProgram& child) { child = StartedProgram(); });
     }
+    read_errors_.store(false);
+    if (errors_thread_.joinable()) errors_thread_.join();
     if (reader_thread_.joinable() && reader_thread_.get_id() != std::this_thread::get_id()) {
         reader_thread_.join();
     }
@@ -985,7 +1119,7 @@ void McpClient::disconnect() {
 
 Result<std::vector<McpToolInfo>> McpClient::list_tools() {
     auto res = rpc_request("tools/list", "{}");
-    if (!res.ok()) return Result<std::vector<McpToolInfo>>::Err(res.error->message);
+    if (!res.ok()) return Result<std::vector<McpToolInfo>>::Err(res.error->message, res.error->code);
 
     std::vector<McpToolInfo> out;
     yyjson_doc* doc = yyjson_read(res.value->c_str(), res.value->size(), 0);
@@ -1348,7 +1482,7 @@ Status McpManager::connect_server_impl(const std::string& name,
                 in_flight_connects_.erase(name);
                 connect_cv_.notify_all();
             }
-            statuses_[name] = McpServerStatus{McpServerState::Disabled, "", "", 0};
+            statuses_[name] = McpServerStatus{McpServerState::Disabled, "", "", 0, ""};
             return Status::Err("MCP server is disabled: " + name);
         }
         cfg = it->second;
@@ -1361,6 +1495,7 @@ Status McpManager::connect_server_impl(const std::string& name,
         in_flight_connects_.insert(name);
         statuses_[name].state = McpServerState::Connecting;
         statuses_[name].error.clear();
+        statuses_[name].output.clear();
     }
 
     struct InFlightGuard {
@@ -1388,6 +1523,16 @@ Status McpManager::connect_server_impl(const std::string& name,
     }
 
     auto st = client->connect(allow_interactive_oauth, init_timeout_ms);
+    std::vector<McpToolInfo> tools_vec;
+    if (st.ok()) {
+        auto tools = client->list_tools();
+        if (tools.ok()) {
+            tools_vec = std::move(*tools.value);
+        } else if (tools.error->code == kMcpcServerEnded) {  // right after its first answer
+            client->disconnect();
+            st = Status::Err(tools.error->message);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1402,14 +1547,10 @@ Status McpManager::connect_server_impl(const std::string& name,
         McpServerStatus ms;
         ms.state = (st.error->code == 401) ? McpServerState::AuthRequired : McpServerState::Error;
         ms.error = st.error->message;
+        ms.output = client->printed();
         statuses_[name] = std::move(ms);
         cached_tools_.erase(name);
         return st;
-    }
-
-    std::vector<McpToolInfo> tools_vec;
-    if (auto tools = client->list_tools(); tools.ok()) {
-        tools_vec = std::move(*tools.value);
     }
 
     {
@@ -1477,6 +1618,7 @@ std::vector<std::string> McpManager::connect_all(std::vector<std::string>* error
         if (t.joinable()) t.join();
     }
     if (errors_out) {
+        std::sort(errs.begin(), errs.end());
         for (auto& e : errs) errors_out->push_back(std::move(e));
     }
     return connected;
@@ -1500,6 +1642,7 @@ void McpManager::connect_all_async(std::function<void(const std::string& name)> 
             targets.push_back(name);
             statuses_[name].state = McpServerState::Connecting;
             statuses_[name].error.clear();
+            statuses_[name].output.clear();
         }
     }
     if (targets.empty()) return;
@@ -1558,7 +1701,7 @@ void McpManager::disconnect_server(const std::string& name, McpServerState new_s
         }
         cached_tools_.erase(name);
         if (configs_.count(name)) {
-            statuses_[name] = McpServerStatus{new_state, "", "", 0};
+            statuses_[name] = McpServerStatus{new_state, "", "", 0, ""};
         }
     }
     if (client) client->disconnect();
@@ -1586,6 +1729,28 @@ void McpManager::shutdown() {
         clients_.clear();
         connecting_clients_.clear();
     }
+}
+
+std::string McpManager::server_output(const std::string& name) const {
+    std::shared_ptr<McpClient> client;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = clients_.find(name); it != clients_.end()) client = it->second;
+        else if (auto st = statuses_.find(name); st != statuses_.end()) return st->second.output;
+    }
+    return client ? client->printed() : "";
+}
+
+std::string McpManager::server_output_report(const std::string& name) const {
+    const std::string output = server_output(name);
+    if (output.empty() || server_status(name).error.find(output) != std::string::npos) return "";
+    std::string report = name + " has printed:";
+    for (size_t at = 0; at < output.size();) {
+        const size_t end = std::min(output.find('\n', at), output.size());
+        report += "\n  " + output.substr(at, end - at);
+        at = end + 1;
+    }
+    return report;
 }
 
 McpClient* McpManager::get_client(const std::string& name) {
