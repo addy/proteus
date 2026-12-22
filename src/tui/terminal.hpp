@@ -334,7 +334,9 @@ public:
 
     // Gives the terminal to another program, in the modes that Proteus found. Until the program shows something itself,
     // the screen has only `text`. Nothing may read or draw before take_back(), which drops what was typed meanwhile.
-    void lend(std::string_view text);
+    // With `only_screen`, the modes of the keys stay ours, for a program that has a window of its own. Otherwise Ctrl+C
+    // would reach everything that Proteus has started on Windows.
+    void lend(std::string_view text, bool only_screen = false);
     void take_back();
 
     // Polls stdin + wake pipe + SIGWINCH for up to timeout_ms, appending decoded events to `out`.

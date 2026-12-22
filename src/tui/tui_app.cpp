@@ -3522,9 +3522,12 @@ void TuiApp::edit_in_editor() {
     }
     const std::string before = composer_.text();
     const int64_t opened_ms = now_ms();
+    const bool has_window = editor_has_window(ctx_.editor, system_program_places());
     term_.lend("The prompt is open in " + sanitize_terminal_preview(ctx_.editor) +
-               ". Save it and close the editor to come back.");
-    const auto edited = edit_text(before, ctx_.editor, ctx_.agent ? ctx_.agent->config().workspace_dir : "");
+                   ". Save it and close the editor to come back.",
+               has_window);
+    const std::string folder = ctx_.agent ? ctx_.agent->config().workspace_dir : "";
+    const auto edited = edit_text(before, ctx_.editor, folder, has_window);
     if (term_.active()) {
         term_.take_back();
         kitty_logo_transmitted_ = kitty_logo_placed_ = false;
