@@ -49,7 +49,7 @@
 | `--system <text>` | Override the system prompt |
 | `--append-system-prompt-file <path>` | Append file contents to the system prompt (repeatable) |
 | `--max-tokens <n>` | Output limit per reply, including the model's thinking (default: what suits the model) |
-| `--max-turns <n>` | Cap agent loop turns (`0` = unlimited) |
+| `--max-turns <n>` | How many requests a prompt may take (`0` = unlimited). The last one is for the answer, without tools |
 | `--context-window <n>` | How many tokens a conversation can have (default: what suits the model) |
 | `--auto-compact-percent <n>` | Auto-compaction threshold (`0–100`; `0` disables) |
 | `--no-meter` | Don't tell the model how full the conversation is |
@@ -148,16 +148,17 @@ The codes are the same on every platform. On Windows, version 0.7.1 and earlier 
 
 ### Incomplete Answers
 
-An answer is incomplete if the connection was lost before the provider ended it, or if the model reached its output limit. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, the last line says so:
+An answer is incomplete if the connection was lost before the provider ended it, or if the model reached its output limit or the turn limit. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, the last line says so:
 
 ```json
 {"type":"incomplete","reason":"output_limit","message":"The answer was cut off at the output limit. Ask to continue, or raise the limit with --max-tokens."}
 ```
 
-`reason` is `connection_lost`, `output_limit` or `refused` (see below). `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
+`reason` is `connection_lost`, `output_limit`, `turn_limit` or `refused` (see below). `proteus watch` counts such a turn as an error (`"status":"incomplete"` in jsonl output), and the TUI shows a notice.
 
 - **Lost connection:** Proteus tries again as long as nothing was shown yet. After that it keeps the partial text in the session, marked as cut off, so you can ask to continue. Tool calls in such a reply don't run.
 - **Output limit:** You can ask to continue, or raise the limit with `--max-tokens`. If the limit cut off a tool call, the call doesn't run. Proteus warns you and tells the model to split the work, and ends the turn with an error after three such replies in a row.
+- **Turn limit (`--max-turns`):** In its last turn, the model can't use tools. It is told to give its final answer, with what it has done and what is still open. That answer always counts as incomplete, because Proteus can't know if the model would have gone on. Ask to continue: the next prompt has all of its turns again. A subagent has at most 100 turns, and its answer is marked in the same way for the agent that started it.
 
 ### Refusals
 
