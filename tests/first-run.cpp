@@ -1401,4 +1401,39 @@ TEST(a_new_key_is_found_when_a_prompt_is_sent) {
     EXPECT_TRUE(screen.wait_until([&] { return screen.notices("The proxy 127.0.0.1:9") == 1; }));
 }
 
+TEST(typing_before_the_models_are_there_selects_the_first_match) {
+    std::atomic<bool> answer{false};
+    ScriptedServer server([&](const std::string&, const std::string&) -> std::string {
+        for (int i = 0; i < 3000 && !answer; ++i) usleep(10000);
+        const std::string body = R"({"data":[{"id":"alpha"},{"id":"beta-one"},{"id":"beta-two"},{"id":"beta-three"},{"id":"my-model"},{"id":"zeta"}]})";
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    });
+    Setup setup(R"({"providers":{"local":{"base_url":")" + server.url() + R"(/v1","model":"my-model"}}})");
+    const proteus::AppConfig cfg = *setup.overlay.load_config().value;
+    AgentRig rig("proteus_models_late", "");
+    proteus::use_provider(rig.cfg, "local", proteus::provider_settings(cfg, "local"), &setup.store);
+    auto agent = rig.agent();
+    const proteus::HttpClient http;
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &setup.overlay;
+    ctx.store = &setup.store;
+    ctx.permissions = &rig.perms;
+    ctx.http = &http;
+    Screen screen(ctx);
+    const auto open_and_type = [&](const std::string& typed, const std::string& wait_for) {
+        answer = false;
+        screen.send("/model");
+        for (const char c : typed) screen.press(proteus::tui::KeyCode::Char, std::string(1, c));
+        answer = true;
+        CHECK_CASE(screen.wait_until([&] { return contains(screen.text(), wait_for); }), screen.text());
+    };
+    open_and_type("", "zeta");
+    CHECK_CASE(contains(screen.text(), "❯ ● my-model"), "nothing typed: the current model is selected\n" + screen.text());
+    screen.press(proteus::tui::KeyCode::Escape);
+    open_and_type("beta", "beta-two");
+    screen.press(proteus::tui::KeyCode::Enter);
+    EXPECT_EQ(agent->config().model, "beta-one");
+}
+
 }  // namespace
