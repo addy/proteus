@@ -12,9 +12,9 @@ namespace proteus {
 // Puts the sessions of `folder` before the others.
 std::vector<SessionRecord> folder_first(std::vector<SessionRecord> sessions, const std::string& folder);
 
-// When a session was used last ("now", "5 min", "3 h", "12 d", "2 y"), its folder ("~/projects/x"), and its title on
-// one line.
-std::string age_text(int64_t seconds);
+// When a session was used last ("now", "5 min", "3 h", "12 d", "2 y", or "open" in another Proteus), its folder
+// ("~/projects/x"), and its title on one line.
+std::string last_used_text(const SessionRecord& session, int64_t now_sec);
 std::string folder_text(const std::string& folder);
 std::string title_text(const SessionRecord& session);
 

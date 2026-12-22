@@ -191,7 +191,9 @@ A resumed session uses the provider, model and effort that it used last. `--prov
 | When you resume, and ... | The TUI and `--chat` | `--print` and `watch` |
 |---|---|---|
 | the session's provider isn't in `config.json` any more | Go on with the provider of a new session and say so | Stop with an error, so that nothing goes to another provider unseen. `--provider <name>` chooses one |
-| there is no session for `--continue` in this folder | Start a new one and say so | Stop with an error |
+| there is no session for `--continue` in this folder, or none that is free | Start a new one and say so | Stop with an error |
+
+A session is open in one Proteus at a time, so two of them never mix their messages. While another one has it open, `--resume <id>` and `--session-id <id>` stop with an error, the lists show `open` instead of its age, and `--continue` takes the last session that is free and says so. As soon as the other Proteus ends, the session is free again, also after a crash. Versions up to 0.7.1 don't know about this and open every session.
 
 A session is saved from its first message on, and each message as soon as it is complete, so you can resume a session even after a crash. If that fails, for example because the disk is full, Proteus tells you once per session (`--print` on stderr). It tries again with every message and then also saves what is missing. What isn't saved by the time Proteus ends is lost.
 

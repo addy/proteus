@@ -20,7 +20,7 @@ struct SessionRequest {
     std::string id = "";    // empty: a new session
     bool create = false;    // starts it if there is none with this ID
     bool newest = false;    // instead of an ID: the one that was used last in this folder
-    bool scripted = false;  // nobody is there to read a remark, so what it would say is an error
+    bool scripted = false;  // nobody sees that it's another provider or a new session, so that is an error
 };
 
 // Opens a session. A saved one goes on with the provider, model and effort that it used last, unless the flags

@@ -416,6 +416,21 @@ def saved_sessions(box):
     assert code == 0 and "You said apricot and cherry and damson." in output, (code, output)
 
 
+@check
+def session_open_elsewhere(box):
+    """Two programs can't open the same session. Once the first one is gone, the second can."""
+    model = start_mock_model(EchoModel)
+    code, output = box.run("--session-id", "shared", "--print", "apricot", *model)
+    assert code == 0, (code, output)
+    with Terminal(box.command("--resume", "shared", *model), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("You said apricot.")
+        code, output = box.run("--resume", "shared", "--print", "blueberry", *model)
+        assert code == 1 and "open in another Proteus" in output, (code, output)
+    # The program was killed. That must not leave the session locked.
+    code, output = box.run("--resume", "shared", "--print", "cherry", *model)
+    assert code == 0 and "You said apricot and cherry." in output, (code, output)
+
+
 # --- Tools, through serve-mcp ---
 
 @check

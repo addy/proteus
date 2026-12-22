@@ -1170,6 +1170,12 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     SessionRecord session;  // a new one gets its row with the first message
     session.id = resume_session_id.empty() ? generate_id("ses") : resume_session_id;
     session.parent_session_id = parent_session_id;
+    std::shared_ptr<void> lock;
+    if (store_) {
+        auto taken = store_->lock_session(session.id);  // before it is read, or another Proteus could still add to it
+        if (!taken.ok()) return Status::Err(taken.error->message, taken.error->code);
+        lock = std::move(*taken.value);
+    }
     bool found = false;
     std::vector<MessageRecord> rows;
     if (store_ && store_->is_open() && !resume_session_id.empty()) {
@@ -1185,6 +1191,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     }
     if (session_started_) close_session();
     session_id_ = session.id;
+    session_lock_ = std::move(lock);
     parent_session_id_ = session.parent_session_id;
     session_title_ = session.title;
 

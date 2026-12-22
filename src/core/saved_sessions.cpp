@@ -15,7 +15,9 @@ std::vector<SessionRecord> folder_first(std::vector<SessionRecord> sessions, con
     return sessions;
 }
 
-std::string age_text(int64_t seconds) {
+std::string last_used_text(const SessionRecord& session, int64_t now_sec) {
+    if (session.open_elsewhere) return "open";
+    const int64_t seconds = now_sec - session.updated_at;
     if (seconds < 60) return "now";
     if (seconds < 3600) return std::to_string(seconds / 60) + " min";
     if (seconds < 86400) return std::to_string(seconds / 3600) + " h";
@@ -49,7 +51,7 @@ std::string session_lines(const std::vector<SessionRecord>& sessions, int64_t no
     std::vector<std::vector<std::string>> lines;
     std::vector<size_t> widths(4);
     for (const auto& s : sessions) {
-        const std::string age = age_text(now_sec - s.updated_at);
+        const std::string age = last_used_text(s, now_sec);
         lines.push_back({s.id, std::string(age.size() < 6 ? 6 - age.size() : 0, ' ') + age, folder_text(s.workspace_path),
                          s.provider + "/" + s.model, title_text(s)});
         // A single long path doesn't push the titles of all other lines out of the window.

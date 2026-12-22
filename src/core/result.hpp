@@ -23,6 +23,7 @@ constexpr int kErrTurnLimit = -7;       // the turn limit was reached before the
 constexpr int kErrLasting = -8;         // it would fail again: the proxy refuses it, or the certificate isn't valid
 constexpr int kErrNotRunning = -9;      // nobody listens at an address of this computer
 constexpr int kErrNoSession = -10;      // there is no session with this ID
+constexpr int kErrOpenElsewhere = -11;  // another running Proteus has the session open
 
 template <typename T>
 struct Result {

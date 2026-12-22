@@ -749,7 +749,8 @@ TEST(trust_counts_the_files_that_matter) {
     // Text that Proteus never runs, and files that change by themselves.
     const Names texts = {"NOTES.md", "docs/plan.md", "docs/pl\xC3\xA4ne.md", "skills/s/SKILL.md",
                          "skills/s/run.sh", "skills/s/lib/a.sh", "skills/shared/lib.sh",
-                         "skills/gr\xC3\xBCn/run.sh", ".DS_Store", "state.db", "state.db-wal", ".git/config"};
+                         "skills/gr\xC3\xBCn/run.sh", ".DS_Store", "state.db", "state.db-wal", "state.db-locks",
+                         ".git/config"};
     for (const Names& group : {always, texts}) {
         for (const auto& rel : group) put(rel, "x");
     }
