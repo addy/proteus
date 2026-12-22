@@ -1570,6 +1570,15 @@ TEST(trust_logout_finds_logins_by_name) {
     EXPECT_EQ(r.exit_code, 0);
     EXPECT_EQ(stored(), "docs " + one + "\n" + archive);
     EXPECT_EQ(trust_run(sb, {"-C", elsewhere, "auth", "logout", "docs"}).exit_code, 1);
+
+    // An older version stored no address. In a trusted project, its server is meant, and such a login may be for it.
+    use_store([&](proteus::Store& store, const std::string& key, const std::string&) {
+        if (key == "docs") EXPECT_TRUE(store.save_oauth_token(key, R"({"access_token":"t"})", 0).ok());
+    });
+    r = trust_run(sb, {"-C", sb.ws, "--trust-project", "auth", "logout", "docs"});
+    EXPECT_EQ(r.exit_code, 0);
+    EXPECT_EQ(r.out, std::string("Cleared 2 stored OAuth tokens for 'docs'.\n"));
+    EXPECT_EQ(stored(), archive);
 }
 
 TEST(trust_github_tokens_stay_with_github) {
