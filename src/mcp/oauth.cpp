@@ -856,13 +856,11 @@ Result<OAuthDiscovery> OAuthManager::discover(
         probe.insecure_skip_verify = insecure_skip_verify;
         probe.headers.emplace_back("Content-Type", "application/json");
         probe.headers.emplace_back("Accept", "application/json, text/event-stream");
-        probe.headers.emplace_back("MCP-Protocol-Version", "2025-06-18");
         for (const auto& [k, v] : extra_headers) {
             if (to_lower(k) != "authorization") probe.headers.emplace_back(k, v);
         }
-        probe.body =
-            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":")" +
-            std::string(kVersion) + R"("}}})";
+        probe.body = std::string(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":")") + kMcpProtocolVersion +
+                     R"(","capabilities":{},"clientInfo":{"name":"proteus","version":")" + kVersion + R"("}}})";
         (void)http_.request_stream(
             probe,
             [&](const HttpResponseMeta& meta) {

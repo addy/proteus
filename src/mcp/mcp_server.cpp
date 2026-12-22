@@ -32,7 +32,8 @@ static bool mcpsrv_is_windows() {
     return false;
 #endif
 }
-constexpr const char* kDefaultProtocolVersion = "2025-03-26";
+// The newest one first.
+constexpr const char* kProtocolVersions[] = {kMcpProtocolVersion, "2025-03-26", "2024-11-05"};
 
 static std::string mcpsrv_val_to_json(yyjson_val* v) {
     if (!v) return "null";
@@ -80,10 +81,8 @@ static std::string mcpsrv_jsonrpc_result(std::string_view id_json, std::string_v
 }
 
 static std::string mcpsrv_negotiate_protocol(std::string_view client_ver) {
-    if (client_ver == "2025-06-18" || client_ver == "2025-03-26" || client_ver == "2024-11-05") {
-        return std::string(client_ver);
-    }
-    return kDefaultProtocolVersion;
+    const auto* known = std::find(std::begin(kProtocolVersions), std::end(kProtocolVersions), client_ver);
+    return known == std::end(kProtocolVersions) ? kProtocolVersions[0] : *known;
 }
 
 static bool mcpsrv_is_shell_tool(std::string_view name) {

@@ -32,6 +32,7 @@
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -2532,6 +2533,61 @@ TEST(serve_mcp_shows_tools_in_full_when_asked) {
     const std::string brief = search(R"({"query":"code_exec"})"), full = search(R"({"query":"code_exec","verbose":true})");
     const std::string cut = R"(...\n)";
     CHECK_CASE(has(brief, cut) && has(full, "tools.code_exec(") && !has(full, cut), brief + "\n" + full);
+}
+
+// What Proteus answers as an MCP server, as JSON.
+std::string ask_proteus(proteus::McpServer& server, const std::string& method, const std::string& params) {
+    return server.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":)" + json_quote(method) + ",\"params\":" + params + "}");
+}
+
+// --- Which protocol both sides speak ---
+
+TEST(serve_mcp_answers_with_the_newest_version_it_knows) {
+    AgentRig rig("serve_version", "http://127.0.0.1:9");
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store);
+    const std::string newest = "2025-06-18";
+    for (const auto& [asked, answer] : std::vector<std::pair<std::string, std::string>>{
+             {"2024-11-05", "2024-11-05"}, {"2025-03-26", "2025-03-26"}, {newest, newest}, {"2025-11-25", newest}, {"2026-07-28", newest}, {"soon", newest}}) {
+        const std::string hello = ask_proteus(server, "initialize", R"({"protocolVersion":")" + asked + R"(","capabilities":{},"clientInfo":{"name":"t","version":"1"}})");
+        CHECK_CASE(has(hello, R"("protocolVersion":")" + answer + "\""), asked + ": " + hello);
+    }
+    CHECK_CASE(has(ask_proteus(server, "initialize", "{}"), newest), "no version");
+}
+
+TEST(mcp_servers_get_the_version_they_agreed_to) {
+    struct Case {
+        const char* what;
+        std::string said, sent;
+    };
+    for (const Case& c : {Case{"an older one", "2025-03-26", "2025-03-26"}, Case{"a newer one", "2025-11-25", "2025-11-25"},
+                          Case{"none", "", "2025-06-18"}, Case{"something else", "1\r\nX-Other: 1", "2025-06-18"}}) {
+        ScriptedServer server([&](const std::string&, const std::string& body) {
+            const RpcMessage m = read_rpc(body);
+            const std::string session = "Connection: close\r\nMcp-Session-Id: s1\r\n";
+            if (m.method == "initialize") {
+                return http_answer("200 OK", rpc_result(m.id, R"({"protocolVersion":)" + json_quote(c.said) + R"(,"capabilities":{"tools":{}}})"), session);
+            }
+            if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools), session);
+            return http_answer("202 Accepted", "", session);
+        });
+        {
+            proteus::HttpClient http;
+            proteus::McpManager mcp(&http, nullptr, nullptr);
+            mcp.add_server_config(http_server_config(server.url()));
+            EXPECT_TRUE(mcp.connect_server("notes", false).ok());
+            (void)mcp.execute_tool("notes", "echo", "{}");
+        }
+        const std::string name = "MCP-Protocol-Version: ";
+        CHECK_CASE(has(server.body(0), R"("protocolVersion":"2025-06-18")") && !has(server.head(0), name), c.what + (": " + server.head(0)));
+        // The rest of the greeting, the list of tools, and a call.
+        for (int i = 1; i <= 3; ++i) {
+            const std::string head = server.head(i);
+            const size_t at = head.find(name + c.sent + "\r\n");
+            CHECK_CASE(at != std::string::npos && head.find(name) == at && head.find(name, at + 1) == std::string::npos && !has(head, "X-Other"), std::string(c.what) + ": " + head);
+        }
+    }
 }
 
 // --- Servers with many tools, and with other tools than before ---

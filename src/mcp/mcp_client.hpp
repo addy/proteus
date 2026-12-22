@@ -367,6 +367,7 @@ private:
     // Streamable HTTP state
     std::mutex http_mu_;
     std::string session_id_;
+    std::string protocol_;  // the version that the server and we have agreed on
     std::thread listener_thread_;
     std::atomic<int64_t> last_words_until_ms_{0};
 };

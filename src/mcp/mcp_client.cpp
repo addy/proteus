@@ -1133,10 +1133,10 @@ HttpRequest McpClient::http_request(const char* method, const std::string& token
     req.method = method;
     req.url = cfg_.url;
     req.insecure_skip_verify = cfg_.oauth.insecure_skip_verify;
-    req.headers.emplace_back("MCP-Protocol-Version", "2025-06-18");
     for (const auto& [k, v] : cfg_.headers) req.headers.emplace_back(k, v);
     if (!token.empty()) req.headers.emplace_back("Authorization", "Bearer " + token);
     std::lock_guard<std::mutex> lk(http_mu_);
+    if (!protocol_.empty()) req.headers.emplace_back("MCP-Protocol-Version", protocol_);
     if (!session_id_.empty()) req.headers.emplace_back("Mcp-Session-Id", session_id_);
     if (in_session) *in_session = !session_id_.empty();
     return req;
@@ -1397,6 +1397,15 @@ Status McpClient::rpc_notify(const std::string& method, const std::string& param
     return res.ok() ? Status::Ok() : Status::Err(res.error->message);
 }
 
+// The versions of the protocol are dates.
+static bool mcpc_is_version(const std::string& text) {
+    if (text.size() != 10) return false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (i == 4 || i == 7 ? text[i] != '-' : !std::isdigit(static_cast<unsigned char>(text[i]))) return false;
+    }
+    return true;
+}
+
 Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
     if (connected_.load()) return Status::Ok();
     if (stopped_.load()) return Status::Err(kMcpcStoppedText, kMcpcStopped);
@@ -1413,9 +1422,8 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
         return Status::Err(kMcpcStoppedText, kMcpcStopped);
     }
 
-    const std::string init_params =
-        R"({"protocolVersion":"2025-06-18","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":")" +
-        std::string(kVersion) + R"("}})";
+    const std::string init_params = std::string(R"({"protocolVersion":")") + kMcpProtocolVersion +
+        R"(","capabilities":{"sampling":{},"elicitation":{}},"clientInfo":{"name":"proteus","version":")" + kVersion + R"("}})";
     auto init_res = rpc_request("initialize", init_params, init_timeout_ms);
     if (!init_res.ok()) {
         int err_code = init_res.error->code;
@@ -1428,7 +1436,9 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
         return Status::Err(mcp_line(mcpc_one_line(err_msg), kMcpcMostErrorLine), err_code);
     }
 
+    std::string agreed;
     if (yyjson_doc* d = yyjson_read(init_res.value->c_str(), init_res.value->size(), 0)) {
+        agreed = j_str(yyjson_doc_get_root(d), "protocolVersion");
         yyjson_val* tools = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(d), "capabilities"), "tools");
         says_it_has_tools_ = tools != nullptr;
         says_when_they_change_ = j_bool(tools, "listChanged", false);
@@ -1440,6 +1450,10 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
         }
         instructions_ = mcp_line(j_str(yyjson_doc_get_root(d), "instructions"), kMcpcMostInstructions);
         yyjson_doc_free(d);
+    }
+    {
+        std::lock_guard<std::mutex> lk(http_mu_);
+        protocol_ = mcpc_is_version(agreed) ? agreed : kMcpProtocolVersion;
     }
 
     (void)rpc_notify("notifications/initialized", "");
