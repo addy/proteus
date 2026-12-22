@@ -17,7 +17,7 @@
 | **MCP** | Stdio + Streamable HTTP (SSE), OAuth 2.1 DCR (RFC 7591) + PKCE S256, resources/prompts, and server-initiated `sampling/createMessage` & `elicitation/create`. |
 | **Code Mode** | Hybrid surfacing: core tools + `tool_search` + `code_exec` direct; MCP catalogs default to on-demand discovery inside an ephemeral QuickJS-NG sandbox with TS type stripping, `session.state`, and full permission/hook governance. |
 | **Hooks & Plugins** | Dual engine: in-process QuickJS-NG JS/TS plugins (`hooks/*.js`, `hooks/*.ts`) plus external shell-command JSON hooks (`hooks.json`, `failClosed` support). |
-| **Overlay & Packing** | 3-layer VFS (`/zip/` → `~/.proteus/` → `./.proteus/`), `SKILL.md` discovery, hierarchical `AGENTS.md`/`CLAUDE.md` loading, and `proteus pack` self-packing APE rewriter. |
+| **Overlay & Packing** | 3-layer VFS (`/zip/` → `~/.proteus/` → `./.proteus/` in projects the user trusts), `SKILL.md` discovery, hierarchical `AGENTS.md`/`CLAUDE.md` loading, and `proteus pack` self-packing APE rewriter. |
 | **TUI & Headless** | Alternate-screen cell-diff TUI (DEC 2026, Kitty keys, `libgrapheme`, inline docks, step checklist, background tray, toggleable sidebar) + `--print` / JSONL / `--chat` modes consuming the same core loop. |
 | **Persistence** | Embedded SQLite3 (`~/.proteus/state.db`) for sessions, messages, `tool_audit` (linked via `parent_call_id`), `session_kv`, OAuth tokens (`0600`), and persistent permission rules. |
 
@@ -79,7 +79,9 @@ proteus/
 │   ├── tools/
 │   │   ├── tools.cpp/hpp       # read, write, edit, glob, grep, web_fetch, piped/bg shell
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker
-│   ├── security/permissions.cpp/hpp # Rule engine, auto/ask/yolo, read-only shell analyzer, env scrub, sandbox
+│   ├── security/
+│   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, read-only shell analyzer, env scrub, sandbox
+│   │   └── project_trust.cpp/hpp # What a project's .proteus folder would do, saved answers (trust.json)
 │   ├── mcp/
 │   │   ├── mcp_client.cpp/hpp  # stdio + Streamable HTTP transports, sampling & elicitation
 │   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback
@@ -98,6 +100,7 @@ proteus/
 │   └── tui/
 │       ├── terminal.cpp/hpp    # Cell buffer, DEC 2026 diff renderer, Kitty keys, libgrapheme
 │       ├── markdown.cpp/hpp    # Incremental Markdown, syntax highlighter, unified diff engine
+│       ├── trust_prompt.cpp/hpp # The question whether to trust a project
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
@@ -123,9 +126,11 @@ proteus/
 
 Cosmopolitan mounts the ZIP appended to the running executable at `/zip/`. Resolution order (highest wins):
 
-1. Project local: `./.proteus/` (walked upward to git root)
+1. Project local: `./.proteus/` (walked upward to git root), in projects the user trusts
 2. User global: `$XDG_CONFIG_HOME/proteus/` (or `%APPDATA%/proteus/` on Windows; fallback `~/.proteus/`)
 3. Baked-in APE: `/zip/`
+
+`OverlayFS::create_default()` starts without a project's folder, except for its skills. Before anything else reads the overlay, `apply_project_trust()` hashes the folder's files, compares them with the answers in `trust.json`, and asks the user if there is a terminal. After a yes, the project layer comes from the copy that was hashed, not from disk, so it is exactly what the user agreed to.
 
 `proteus pack` copies the running (or `--source`) APE binary prefix byte-for-byte up to its ZIP boundary, merges/replaces requested entries, rebuilds the ZIP central directory relative to the APE prefix, and writes atomically to `-o <out.com>` — never modifying the running binary in place.
 

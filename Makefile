@@ -122,6 +122,7 @@ LIB_SRCS    := \
 	src/store/store.cpp \
 	src/store/query_engine.cpp \
 	src/security/permissions.cpp \
+	src/security/project_trust.cpp \
 	src/tools/feedback.cpp \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
@@ -141,6 +142,7 @@ LIB_SRCS    := \
 	src/core/agent_loop.cpp \
 	src/tui/terminal.cpp \
 	src/tui/markdown.cpp \
+	src/tui/trust_prompt.cpp \
 	src/tui/tui_app.cpp
 
 MAIN_SRC    := src/main.cpp

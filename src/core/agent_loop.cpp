@@ -119,6 +119,21 @@ static VpFileCheck vp_check_safe_regular_file(const std::string& path,
     return VpFileCheck::SafeFile;
 }
 
+// The project's own files run only as they were when Proteus checked them at startup. rel_path is
+// below .proteus.
+static bool vp_is_checked_version(const OverlayFS& overlay,
+                                  const std::string& rel_path,
+                                  const std::string& content) {
+    if (overlay.project_source() != ProjectSource::Snapshot) return true;
+    auto checked = overlay.read_layer_file(Layer::Project, rel_path);
+    return checked.ok() && *checked.value == content;
+}
+
+static std::string vp_unchecked_message(const std::string& path) {
+    return "Not running " + path + ": it is new or changed since Proteus started. "
+           "Restart Proteus to review it.";
+}
+
 static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
                                                     const std::string& workspace_dir,
                                                     const std::string& explicit_path) {
@@ -200,6 +215,17 @@ static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
             out.error = "Explicit --verify-script not found or unreadable: " + canon;
             return out;
         }
+        if (overlay && !overlay->project_root().empty()) {
+            char root_buf[4096]{};
+            if (realpath(overlay->project_root().c_str(), root_buf) &&
+                vp_path_eq_or_under(canon, root_buf) &&
+                !vp_is_checked_version(*overlay, vp_rel_workspace_path(root_buf, canon), *raw.value)) {
+                out.explicit_missing = true;
+                out.error = vp_unchecked_message(canon);
+                out.path = std::move(canon);
+                return out;
+            }
+        }
         out.found = true;
         out.path = std::move(canon);
         out.content = std::move(*raw.value);
@@ -246,6 +272,12 @@ static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
                 out.explicit_missing = true;
                 out.path = std::move(resolved);
                 out.error = "Failed to read verify script: " + raw.error->message;
+                return true;
+            }
+            if (layer == Layer::Project && !vp_is_checked_version(*overlay, fname, *raw.value)) {
+                out.explicit_missing = true;
+                out.error = vp_unchecked_message(resolved);
+                out.path = std::move(resolved);
                 return true;
             }
             out.found = true;

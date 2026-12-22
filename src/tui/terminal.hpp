@@ -318,6 +318,9 @@ public:
     // Thread-safe wakeup for poll_events() when background agent threads emit UI updates.
     void wake() const;
 
+    // Drops everything typed so far.
+    void discard_input();
+
     // Polls stdin + wake pipe + SIGWINCH for up to timeout_ms, appending decoded events to `out`.
     // Returns true if woken by input, resize, or wake().
     bool poll_events(int timeout_ms, std::vector<InputEvent>& out);

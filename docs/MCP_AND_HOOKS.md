@@ -2,7 +2,7 @@
 
 ## MCP Configuration (`mcp.json`)
 
-Configure MCP servers in `~/.proteus/mcp.json`, `./.proteus/mcp.json`, `/zip/mcp.json`, or via `--mcp-config <path>` (use `--strict-mcp-config` to ignore all other layers):
+Configure MCP servers in `~/.proteus/mcp.json`, `./.proteus/mcp.json`, `/zip/mcp.json`, or via `--mcp-config <path>` (use `--strict-mcp-config` to ignore all other layers). A project's `mcp.json` is used only after you [trust the project](TOOLS_AND_SAFETY.md#project-trust):
 
 ```json
 {
@@ -84,7 +84,7 @@ Use `proteus serve-mcp` to expose Proteus's native pure-C++ tools (`read`, `writ
 
 ## Lifecycle Hooks & Plugins
 
-Proteus supports two hook engines executed across project → user → `/zip/` layers.
+Proteus supports two hook engines executed across project → user → `/zip/` layers. A project's hooks and plugins run only after you [trust the project](TOOLS_AND_SAFETY.md#project-trust). Proteus uses them as they were when it started, so restart it after you change them.
 
 ### Supported Hook Events
 
@@ -128,7 +128,7 @@ External hooks receive event JSON on `stdin` and return JSON decisions on `stdou
   - Provide `"args": [...]` or `"direct": true` (or `"shell": false`) to execute `"command"` directly without `/bin/sh -c` or `powershell.exe` (eliminates ~250 ms PowerShell startup overhead on Windows and avoids shell interpolation).
   - Even without `"args"` or `"direct"`, any `"command"` without shell metacharacters that resolves to a `/zip/...` path, an executable regular file (POSIX), or a native `.exe`/`.com`/PE executable (Windows) automatically uses direct execution; interpreter scripts (such as `.ps1`, `.bat`, `.cmd`, or non-executable files) stay on the shell path unless `"direct": true` or `"args"` is specified. Set `"shell": true` (or `"direct": false`) to force shell execution (cannot be combined with `"args"`).
 - **Bundled `/zip/hooks/` binaries:** Pack standalone hook binaries (such as `zero-ape` `.com` hooks) with `proteus pack --add-hook my-hook.com --add-hook hooks.json -o out.com` and reference `"/zip/hooks/my-hook.com"` in `hooks.json`. Proteus materializes `/zip/` hook binaries once per `HookEngine` instance into a private, randomly named `0700` directory (`proteus_hooks_<id>` under `TMPDIR`/`TEMP`/`TMP`) as `<sha256-12>-<basename>` (with `.exe` suffix for APEs on Windows) and removes the files and directory on shutdown.
-- Load extra files explicitly with `--hooks-config <path>` (repeatable).
+- Load extra files explicitly with `--hooks-config <path>` (repeatable). They are your own choice, so they run in projects you don't trust too.
 
 ### 3. Native `zero-ape` Hook Tooling (`proteus hook`)
 
@@ -147,7 +147,7 @@ proteus hook patch   --base ./template.com --x86 ./leaf_x86.hex --arm ./leaf_arm
 
 ## Skills (`SKILL.md`)
 
-Place skills at `skills/<name>/SKILL.md` in any overlay layer (`./.proteus/`, `~/.proteus/`, or `/zip/`). Skills use YAML frontmatter followed by a Markdown body:
+Place skills at `skills/<name>/SKILL.md` in any overlay layer (`./.proteus/`, `~/.proteus/`, or `/zip/`). Skills are text, so a project's skills load even if you don't trust the project. Skills use YAML frontmatter followed by a Markdown body:
 
 ```markdown
 ---

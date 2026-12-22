@@ -16,8 +16,10 @@
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
 #include "security/permissions.hpp"
+#include "security/project_trust.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/trust_prompt.hpp"
 #include "tui/tui_app.hpp"
 
 #include <algorithm>
@@ -107,6 +109,7 @@ void print_usage() {
         "  proteus.com mcp <list|tools|resources|read-resource|prompts|call|dump-schemas> ...\n"
         "  proteus.com serve-mcp [serve-opts]           Run stdio MCP server exposing native tools\n"
         "  proteus.com watch [watch-opts] [opts]        Run daemonless foreground reactive loop\n"
+        "  proteus.com trust [path] | --list | --remove [path]  Allow a project's .proteus folder\n"
         "  proteus.com auth <copilot|server> | auth logout <copilot|server>\n\n"
         "Pack options:\n"
         "  --source <ape>             Source APE binary (defaults to running proteus.com)\n"
@@ -165,6 +168,7 @@ void print_usage() {
         "  --mcp-config <path>        Load additional mcp.json file\n"
         "  --strict-mcp-config        Load only --mcp-config (ignore user/project/zip mcp.json)\n"
         "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
+        "  --trust-project            Use this project's .proteus folder for this run (see: proteus trust)\n"
         "  --disable-tool <name>      Disable a built-in tool such as subagent (repeatable)\n"
         "  --no-tools / --no-mcp      Disable tools or skip MCP connection\n"
         "  --no-feedback              Disable post-edit syntax checks, read ledger & result folding\n"
@@ -376,7 +380,8 @@ int cmd_info(const proteus::OverlayFS& overlay,
              const std::string& mcp_cfg_path,
              bool strict_mcp,
              bool sandbox_enabled,
-             const std::string& shell_override) {
+             const std::string& shell_override,
+             const proteus::ProjectTrustResult& trust) {
     auto plat = proteus::get_platform_info();
     if (isatty(STDOUT_FILENO)) {
         std::fprintf(stdout,
@@ -414,8 +419,14 @@ int cmd_info(const proteus::OverlayFS& overlay,
         std::fprintf(stdout, "    [proj]      (locked/ignored by lock_overlay=%s)\n",
                      proteus::overlay_lock_name(overlay.lock_mode()));
     } else {
-        std::fprintf(stdout, "    [proj]      %s\n",
-                     overlay.project_root().empty() ? "(none)" : overlay.project_root().c_str());
+        std::fprintf(stdout, "    [proj]      %s%s\n",
+                     overlay.raw_project_root().empty() ? "(none)" : overlay.raw_project_root().c_str(),
+                     trust.status.empty() ? "" : (" (" + trust.status + ")").c_str());
+        if (!trust.skipped.empty()) {
+            std::fprintf(stdout, "                Left out:");
+            for (const auto& rel : trust.skipped) std::fprintf(stdout, " %s", rel.c_str());
+            std::fprintf(stdout, "\n                Run 'proteus trust' to allow it, or pass --trust-project.\n");
+        }
     }
     if (overlay.apparatus_manifest().has_value()) {
         const auto& am = *overlay.apparatus_manifest();
@@ -957,6 +968,7 @@ int cmd_serve_mcp(int argc, char** argv) {
     std::string ca_override;
     bool yolo = false;
     bool insecure = false;
+    proteus::ProjectTrustOptions trust_opts;
     std::vector<std::string> hooks_config_paths;
 
     auto print_serve_usage = []() {
@@ -980,6 +992,7 @@ int cmd_serve_mcp(int argc, char** argv) {
             "  --db <path>                Optional SQLite path for tool_audit + session_kv\n"
             "  --shell <name|path>        Override shell backend\n"
             "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
+            "  --trust-project            Use this project's .proteus folder for this run (see: proteus trust)\n"
             "  --ca-bundle <path>         Override CA bundle (default: /zip/certs/cacert.pem)\n"
             "  --insecure                 Skip TLS cert verification (local dev only)\n"
             "  -h, --help                 Show this help message\n");
@@ -1032,6 +1045,8 @@ int cmd_serve_mcp(int argc, char** argv) {
             opts.shell = need(i, "--shell");
         } else if (a == "--hooks-config") {
             hooks_config_paths.push_back(need(i, "--hooks-config"));
+        } else if (a == "--trust-project") {
+            trust_opts.trust_for_this_run = true;
         } else if (a == "--ca-bundle") {
             ca_override = need(i, "--ca-bundle");
         } else if (a == "--insecure") {
@@ -1054,6 +1069,9 @@ int cmd_serve_mcp(int argc, char** argv) {
     }
 
     auto overlay = proteus::OverlayFS::create_default();
+    if (auto trust = proteus::apply_project_trust(overlay, trust_opts); !trust.notice.empty()) {
+        std::fprintf(stderr, "proteus: %s\n", trust.notice.c_str());
+    }
     std::string workspace = get_cwd_str();
     opts.workspace_dir = workspace;
 
@@ -1476,6 +1494,9 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "hook") == 0) {
         return cmd_hook(argc, argv);
     }
+    if (argc >= 2 && std::strcmp(argv[1], "trust") == 0) {
+        return proteus::run_trust_command(std::vector<std::string>(argv + 2, argv + argc));
+    }
 
     bool show_info = false;
     bool list_skills = false;
@@ -1514,6 +1535,7 @@ int main(int argc, char** argv) {
     bool no_feedback = false;
     bool no_instructions = false;
     bool strict_mcp = false;
+    bool trust_project = false;
     bool yolo = false;
     bool sandbox = false;
     bool finish_gate_cli = false;
@@ -1733,6 +1755,8 @@ int main(int argc, char** argv) {
             strict_mcp = true;
         } else if (arg == "--hooks-config") {
             hooks_config_paths.emplace_back(need_val(i, "--hooks-config"));
+        } else if (arg == "--trust-project") {
+            trust_project = true;
         } else if (arg == "--disable-tool") {
             disabled_tools.emplace_back(need_val(i, "--disable-tool"));
         } else if (arg == "--ca-bundle") {
@@ -1787,6 +1811,32 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+
+    // Before anything reads from the overlay: may this project's .proteus folder be used?
+    // Only the TUI and --chat can ask. Everything else continues without the folder.
+    const std::string subcommand = positional.empty() ? "" : positional[0];
+    const bool packed_print = overlay.apparatus_manifest().has_value() &&
+                              overlay.apparatus_manifest()->default_print && !positional.empty();
+    const bool interactive =
+        isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && !has_print && !watch_mode && !show_info &&
+        !list_skills && show_skill_name.empty() && !list_sessions && audit_session_id.empty() &&
+        probe_url.empty() && replay_session_id.empty() && replay_cassette_path.empty() &&
+        export_cassette_path.empty() && subcommand != "mcp" && subcommand != "auth" &&
+        subcommand != "models" && (chat_mode || tui_mode || !packed_print);
+    proteus::ProjectTrustOptions trust_opts;
+    trust_opts.trust_for_this_run = trust_project;
+    if (interactive) {
+        trust_opts.ask = [&](const proteus::ProjectQuestion& q) {
+            return proteus::tui::ask_project_trust(q, overlay);
+        };
+    }
+    const auto trust = proteus::apply_project_trust(overlay, trust_opts);
+    if (trust.quit) return 0;
+    const bool notice_in_tui = interactive && !chat_mode;
+    if (!trust.notice.empty() && !show_info && !notice_in_tui) {
+        std::fprintf(stderr, "proteus: %s\n", trust.notice.c_str());
+    }
+
     std::string db_path = db_override.empty() ? default_db_path(overlay) : db_override;
     std::string workspace = get_cwd_str();
 
@@ -1949,7 +1999,7 @@ int main(int argc, char** argv) {
 
     if (show_info) {
         return cmd_info(overlay, hooks, store.is_open() ? &store : nullptr,
-                        ca_override, db_path, mcp_cfg_path, strict_mcp, sandbox, shell_arg);
+                        ca_override, db_path, mcp_cfg_path, strict_mcp, sandbox, shell_arg, trust);
     }
     if (list_skills || !show_skill_name.empty()) {
         return cmd_skills(overlay, show_skill_name);
@@ -2296,6 +2346,7 @@ int main(int argc, char** argv) {
         if (!initial_prompt.empty()) {
             app.set_initial_prompt(std::move(initial_prompt));
         }
+        if (!trust.notice.empty()) app.add_notice(trust.notice, false);
         for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
         for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
         return app.run();

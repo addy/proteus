@@ -108,6 +108,12 @@ struct McpElicitationResponse {
     std::string content_json = "{}";
 };
 
+// Reads the servers of one mcp.json. With expand_env, ${VAR} in its values becomes the variable's value.
+std::map<std::string, McpServerConfig> parse_mcp_servers(const std::string& json, bool expand_env);
+
+// The environment variables that an entry refers to, before they are expanded.
+std::set<std::string> mcp_server_variables(const McpServerConfig& unexpanded);
+
 // Loads & merges mcp.json across /zip/ -> user -> project -> optional explicit path.
 // /zip/, user and explicit entries of one name are merged. A project entry replaces the user's entry
 // as a whole. Without url and command it only switches the user's server ("disabled", "expose"), and

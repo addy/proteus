@@ -67,6 +67,12 @@ struct ShellHookSpec {
     Layer layer = Layer::Project;
 };
 
+// Reads the hooks of a hooks.json file. path only labels the warnings.
+std::vector<ShellHookSpec> parse_hooks_json(const std::string& json,
+                                            const std::string& path,
+                                            Layer layer,
+                                            std::vector<std::string>* warnings_out = nullptr);
+
 struct PluginCommandInfo {
     std::string name;
     std::string description;
@@ -130,8 +136,6 @@ private:
     Status ensure_js_runtime_locked();
     Result<std::string> materialize_zip_hook(const std::string& zip_path) const;
     HookOutcome run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const;
-    void load_hooks_json_file(const std::string& path, Layer layer,
-                              std::vector<std::string>* warnings_out = nullptr);
 
     McpManager* mcp_ = nullptr;
     mutable std::mutex mu_;

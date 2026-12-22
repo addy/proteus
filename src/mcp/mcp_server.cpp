@@ -602,8 +602,8 @@ bool mcpsrv_is_safe_overlay_resource(const OverlayFS* overlay,
 
     std::vector<std::string> allowed_roots;
     if (layer == Layer::Project) {
-        if (overlay && !overlay->project_root().empty()) {
-            std::string r = mcpsrv_realpath_clean(overlay->project_root());
+        if (overlay && !overlay->project_skills_root().empty()) {
+            std::string r = mcpsrv_realpath_clean(overlay->project_skills_root());
             if (!r.empty()) allowed_roots.push_back(std::move(r));
         }
         if (!workspace_dir.empty()) {
@@ -686,6 +686,7 @@ void apply_mcp_server_baseline_rules(PermissionEngine& perms,
         "**/.git-credentials",
         "**/.proteus/config.json",
         "**/.proteus/mcp.json",
+        "**/.proteus/trust.json",
         "**/.proteus/state.db*",
     };
     static const char* kFileTools[] = {"read", "write", "edit", "glob", "grep"};

@@ -187,6 +187,15 @@ std::string effective_layer_root(ToolPromoteScope scope,
     return "";
 }
 
+bool scope_withheld(ToolPromoteScope scope, const OverlayFS& overlay) {
+    return scope == ToolPromoteScope::Project &&
+           overlay.project_source() == ProjectSource::Withheld;
+}
+
+constexpr const char* kScopeWithheld =
+    "This project's .proteus folder isn't trusted, so its tools can't be used or changed. "
+    "Run 'proteus trust' to allow it, or use scope 'user' or 'session'.";
+
 Status ensure_dir_no_symlink(const std::string& layer_root, const std::string& target_dir) {
     std::string r = norm_clean_path(layer_root);
     std::string t = norm_clean_path(target_dir);
@@ -348,7 +357,8 @@ Result<std::string> read_bounded_tool_file(const std::string& path, bool check_f
     return Result<std::string>::Ok(std::move(data));
 }
 
-void scan_tools_layer(const std::string& layer_root,
+void scan_tools_layer(const OverlayFS& overlay,
+                      const std::string& layer_root,
                       Layer layer,
                       const std::set<std::string>& reserved_names,
                       std::map<std::string, PromotedToolDef>& out) {
@@ -363,28 +373,17 @@ void scan_tools_layer(const std::string& layer_root,
         }
     }
 
-    DIR* dir = opendir(tools_dir.c_str());
-    if (!dir) return;
-
     std::string real_root = check_fs_links ? realpath_str(norm_root) : "";
     std::string real_tools = check_fs_links ? realpath_str(tools_dir) : "";
     if (check_fs_links && (real_root.empty() || real_tools.empty() ||
                            !is_within_dir(real_tools, real_root))) {
-        closedir(dir);
         return;
     }
 
-    std::vector<std::string> entries;
-    while (struct dirent* ent = readdir(dir)) {
-        std::string fname = ent->d_name;
-        if (fname.empty() || fname[0] == '.') continue;
-        if (fname.size() <= 3 || !fname.ends_with(".ts")) continue;
-        entries.push_back(std::move(fname));
-    }
-    closedir(dir);
-    sort_strings(entries);
-
-    for (const auto& fname : entries) {
+    const bool from_snapshot =
+        layer == Layer::Project && overlay.project_source() == ProjectSource::Snapshot;
+    for (const auto& fname : overlay.list_layer_files(layer, "tools")) {
+        if (fname[0] == '.' || fname.size() <= 3 || !fname.ends_with(".ts")) continue;
         std::string full = join_path(tools_dir, fname);
         if (check_fs_links) {
             struct stat st {};
@@ -394,8 +393,9 @@ void scan_tools_layer(const std::string& layer_root,
             if (real_full.empty() || !is_within_dir(real_full, real_tools)) continue;
         }
 
-        auto raw = read_bounded_tool_file(full, check_fs_links);
-        if (!raw.ok()) continue;
+        auto raw = from_snapshot ? overlay.read_layer_file(layer, join_path("tools", fname))
+                                 : read_bounded_tool_file(full, check_fs_links);
+        if (!raw.ok() || raw.value->size() > kMaxPromotedToolFileBytes) continue;
 
         auto parsed = PromotedToolRegistry::parse_tool_file(*raw.value, full, layer);
         if (!parsed.ok()) continue;
@@ -740,6 +740,9 @@ Result<std::string> PromotedToolRegistry::resolve_target(const std::string& name
             std::string("Scope '") + tool_promote_scope_name(scope) +
             "' is locked by Apparatus lock_overlay=" + overlay_lock_name(overlay.lock_mode()));
     }
+    if (ptools::scope_withheld(scope, overlay)) {
+        return Result<std::string>::Err(ptools::kScopeWithheld);
+    }
     std::string root = ptools::effective_layer_root(scope, overlay, workspace_dir);
     if (root.empty()) {
         return Result<std::string>::Err(
@@ -758,18 +761,19 @@ Status PromotedToolRegistry::reload(const OverlayFS& overlay,
     std::map<std::string, PromotedToolDef> loaded;
 
     // 1. /zip/tools/ (always allowed; read-only bundled Apparatus layer)
-    ptools::scan_tools_layer(overlay.zip_root(), Layer::Zip, reserved_names, loaded);
+    ptools::scan_tools_layer(overlay, overlay.zip_root(), Layer::Zip, reserved_names, loaded);
 
     // 2. ~/.proteus/tools/ (user_root() automatically returns empty when lock_overlay=all)
     if (!is_scope_locked(overlay, ToolPromoteScope::User)) {
-        ptools::scan_tools_layer(overlay.user_root(), Layer::User, reserved_names, loaded);
+        ptools::scan_tools_layer(overlay, overlay.user_root(), Layer::User, reserved_names, loaded);
     }
 
     // 3. ./.proteus/tools/ (fall back to <workspace_dir>/.proteus when .proteus did not exist at startup)
-    if (!is_scope_locked(overlay, ToolPromoteScope::Project)) {
+    if (!is_scope_locked(overlay, ToolPromoteScope::Project) &&
+        !ptools::scope_withheld(ToolPromoteScope::Project, overlay)) {
         std::string proj_root =
             ptools::effective_layer_root(ToolPromoteScope::Project, overlay, workspace_dir);
-        ptools::scan_tools_layer(proj_root, Layer::Project, reserved_names, loaded);
+        ptools::scan_tools_layer(overlay, proj_root, Layer::Project, reserved_names, loaded);
     }
 
     // 4. SQLite session_kv under "__promoted_tool:<name>"
@@ -834,6 +838,9 @@ Result<PromotedToolDef> PromotedToolRegistry::save_tool(const PromotedToolDef& i
                 std::string("Refusing to save promoted tool: scope '") +
                 tool_promote_scope_name(scope) + "' is locked by Apparatus lock_overlay=" +
                 overlay_lock_name(overlay.lock_mode()));
+        }
+        if (ptools::scope_withheld(scope, overlay)) {
+            return Result<PromotedToolDef>::Err(ptools::kScopeWithheld);
         }
     }
 
@@ -920,6 +927,9 @@ Result<PromotedToolDef> PromotedToolRegistry::save_tool(const PromotedToolDef& i
         }
         Status wst = ptools::atomic_write_no_symlink(layer_root, file_path, serialized);
         if (!wst.ok()) return Result<PromotedToolDef>::Err(wst.error->message);
+        if (scope == ToolPromoteScope::Project) {
+            overlay.update_project_snapshot("tools/" + out.name + ".ts", std::move(serialized));
+        }
         if (resolved_target_out) *resolved_target_out = file_path;
     }
 
@@ -960,6 +970,7 @@ Status PromotedToolRegistry::remove_tool(const std::string& name,
                 tool_promote_scope_name(scope) + "' is locked by Apparatus lock_overlay=" +
                 overlay_lock_name(overlay.lock_mode()));
         }
+        if (ptools::scope_withheld(scope, overlay)) return Status::Err(ptools::kScopeWithheld);
         std::string layer_root = ptools::effective_layer_root(scope, overlay, workspace_dir);
         if (layer_root.empty()) {
             return Status::Err(std::string("No directory configured for scope '") +
@@ -984,6 +995,9 @@ Status PromotedToolRegistry::remove_tool(const std::string& name,
         }
         if (unlink(file_path.c_str()) != 0) {
             return Status::Err("Failed to delete " + file_path + ": " + std::strerror(errno));
+        }
+        if (scope == ToolPromoteScope::Project) {
+            overlay.update_project_snapshot("tools/" + name + ".ts", std::nullopt);
         }
     }
 

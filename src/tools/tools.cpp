@@ -1443,8 +1443,8 @@ bool is_sensitive_secret_path(std::string_view path) {
             return true;
         }
         if (prev_seg == ".proteus" &&
-            (seg == "config.json" || seg == "mcp.json" || seg == "state.db" ||
-             seg == "state.db-wal" || seg == "state.db-shm")) {
+            (seg == "config.json" || seg == "mcp.json" || seg == "trust.json" ||
+             seg == "state.db" || seg == "state.db-wal" || seg == "state.db-shm")) {
             return true;
         }
         prev_seg = seg;

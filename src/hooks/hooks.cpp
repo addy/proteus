@@ -745,19 +745,21 @@ Status HookEngine::load_hooks_json_explicit(const std::string& path) {
     if (!check) return Status::Err("Invalid hooks JSON: " + path);
     yyjson_doc_free(check);
     std::vector<std::string> warnings;
-    load_hooks_json_file(path, Layer::Explicit, &warnings);
+    auto specs = parse_hooks_json(*raw.value, path, Layer::Explicit, &warnings);
+    for (auto& spec : specs) add_shell_hook(std::move(spec));
     if (!warnings.empty()) {
         return Status::Err(warnings.front());
     }
     return Status::Ok();
 }
 
-void HookEngine::load_hooks_json_file(const std::string& path, Layer layer,
-                                      std::vector<std::string>* warnings_out) {
-    auto raw = OverlayFS::read_raw_file(path);
-    if (!raw.ok()) return;
-    yyjson_doc* doc = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
-    if (!doc) return;
+std::vector<ShellHookSpec> parse_hooks_json(const std::string& json,
+                                            const std::string& path,
+                                            Layer layer,
+                                            std::vector<std::string>* warnings_out) {
+    std::vector<ShellHookSpec> out;
+    yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
+    if (!doc) return out;
     yyjson_val* root = yyjson_doc_get_root(doc);
     yyjson_val* hooks_obj = yyjson_obj_get(root, "hooks");
     if (!yyjson_is_obj(hooks_obj)) hooks_obj = root;
@@ -829,52 +831,34 @@ void HookEngine::load_hooks_json_file(const std::string& path, Layer layer,
                 if (yyjson_val* fc = yyjson_obj_get(entry, "failClosed"); yyjson_is_bool(fc))
                     spec.fail_closed = yyjson_get_bool(fc);
                 spec.layer = layer;
-                add_shell_hook(std::move(spec));
+                out.push_back(std::move(spec));
             }
         }
     }
     yyjson_doc_free(doc);
+    return out;
 }
 
 Status HookEngine::load_from_overlay(const OverlayFS& overlay,
                                      std::vector<std::string>* warnings_out) {
-    struct LayerRoot {
-        const std::string* root;
-        Layer layer;
-    };
     // Project -> User -> Zip execution order!
-    const LayerRoot layers[] = {
-        {&overlay.project_root(), Layer::Project},
-        {&overlay.user_root(),    Layer::User},
-        {&overlay.zip_root(),     Layer::Zip},
-    };
-
-    for (const auto& lr : layers) {
-        if (lr.root->empty()) continue;
+    for (Layer layer : {Layer::Project, Layer::User, Layer::Zip}) {
+        const std::string& root = overlay.layer_root(layer);
 
         // 1. Load external hooks.json if present
-        load_hooks_json_file(join_path(*lr.root, "hooks.json"), lr.layer, warnings_out);
+        if (auto raw = overlay.read_layer_file(layer, "hooks.json"); raw.ok()) {
+            auto specs = parse_hooks_json(*raw.value, join_path(root, "hooks.json"), layer, warnings_out);
+            for (auto& spec : specs) add_shell_hook(std::move(spec));
+        }
 
         // 2. Scan hooks/*.js and hooks/*.ts
-        std::string hdir = join_path(*lr.root, "hooks");
-        DIR* dir = opendir(hdir.c_str());
-        if (!dir) continue;
-        std::vector<std::string> files;
-        while (struct dirent* ent = readdir(dir)) {
-            std::string fn(ent->d_name);
-            if (fn.ends_with(".js") || fn.ends_with(".ts")) {
-                files.push_back(std::move(fn));
-            }
-        }
-        closedir(dir);
-        sort_strings(files);
-
-        for (const auto& fn : files) {
-            std::string full = join_path(hdir, fn);
-            auto raw = OverlayFS::read_raw_file(full);
+        for (const auto& fn : overlay.list_layer_files(layer, "hooks")) {
+            if (!fn.ends_with(".js") && !fn.ends_with(".ts")) continue;
+            std::string rel = join_path("hooks", fn);
+            auto raw = overlay.read_layer_file(layer, rel);
             if (!raw.ok()) continue;
             std::string pname = fn.substr(0, fn.rfind('.'));
-            auto st = load_js_plugin_source(pname, *raw.value, full, lr.layer);
+            auto st = load_js_plugin_source(pname, *raw.value, join_path(root, rel), layer);
             if (!st.ok() && warnings_out) {
                 warnings_out->push_back(st.error->message);
             }
