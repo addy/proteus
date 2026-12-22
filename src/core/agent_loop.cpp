@@ -1835,9 +1835,11 @@ std::string AgentLoop::system_prompt() const {
            "- Ground every claim about files, symbols, or command output in actual tool results.\n";
 }
 
-std::vector<OverlayFile> AgentLoop::loaded_instructions() const {
+std::vector<std::string> AgentLoop::instruction_paths() const {
     std::lock_guard<std::mutex> lock(inst_mu_);
-    return loaded_instructions_;
+    std::vector<std::string> paths;
+    for (const auto& file : loaded_instructions_) paths.push_back(file.resolved_path);
+    return paths;
 }
 
 void AgentLoop::load_instructions() {
