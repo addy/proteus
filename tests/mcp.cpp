@@ -756,9 +756,9 @@ TEST(mcp_server_stdio) {
             if (rn > 0) collected.append(rbuf, static_cast<size_t>(rn));
             else break;
         }
+        server_thread.join();
         close(from_srv[0]);
         close(to_srv[0]);
-        server_thread.join();
 
         EXPECT_TRUE(serve_st.ok());
         std::vector<std::string> lines;

@@ -954,9 +954,6 @@ void McpClient::handle_server_request(const std::string& id_json,
     if (!sampling && method != "elicitation/create") {
         return reply_to_server(build_jsonrpc_error(id_json, -32601, "Unsupported client method: " + mcp_line(method)));
     }
-    if (sampling && !sampling_cb_) {
-        return reply_to_server(build_jsonrpc_error(id_json, -32601, "Sampling handler not configured"));
-    }
 
     // Each on a thread of its own, because an answer can take minutes, and other messages come meanwhile.
     auto question = std::make_shared<Question>();
@@ -992,10 +989,13 @@ std::string McpClient::answer_sampling(const QuestionPtr& question, const std::s
     McpSamplingRequest sreq;
     sreq.server_name = cfg_.name;
     sreq.cancelled = [question] { return question->over.load(); };
+    SamplingHandler ask;
     {
         std::lock_guard<std::mutex> lk(calls_mu_);
         sreq.during_call = question->for_call != 0 || !calls_.empty();
+        ask = sampling_cb_;
     }
+    if (!ask) return build_jsonrpc_error(question->id, -32601, "Sampling handler not configured");
     if (yyjson_doc* pdoc = yyjson_read(params_json.c_str(), params_json.size(), 0)) {
         yyjson_val* root = yyjson_doc_get_root(pdoc);
         sreq.system_prompt = j_str(root, "systemPrompt");
@@ -1016,7 +1016,7 @@ std::string McpClient::answer_sampling(const QuestionPtr& question, const std::s
         yyjson_doc_free(pdoc);
     }
 
-    auto sres = sampling_cb_(sreq);
+    auto sres = ask(sreq);
     if (!sres.ok()) return build_jsonrpc_error(question->id, -32000, sres.error->message);
 
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
@@ -1050,7 +1050,12 @@ std::string McpClient::answer_elicitation(const QuestionPtr& question, const std
         return build_jsonrpc_error(question->id, -32602, "The form is too large. It can have 50 fields and 64 KiB");
     }
 
-    const McpElicitationResponse eres = elicitation_cb_ ? elicitation_cb_(ereq) : default_cli_elicitation_prompt(ereq);
+    ElicitationHandler ask;
+    {
+        std::lock_guard<std::mutex> lk(calls_mu_);
+        ask = elicitation_cb_;
+    }
+    const McpElicitationResponse eres = ask ? ask(ereq) : default_cli_elicitation_prompt(ereq);
     std::string res_json = "{\"action\":\"" + eres.action + "\"";
     if (eres.action == "accept" && !eres.content_json.empty()) res_json += ",\"content\":" + eres.content_json;
     return build_jsonrpc_result(question->id, res_json + "}");
