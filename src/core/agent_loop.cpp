@@ -915,7 +915,7 @@ std::string format_incomplete_jsonl(const TurnProblem& problem) {
 static int64_t compaction_size_with(const Message& reply, int64_t tokens_in, int64_t tokens_out) {
     if (tokens_in <= 0) return 0;
     const bool all_comes_back = reply.parts_api == "anthropic" || reply.parts_api == "openai-responses";
-    return tokens_in + (all_comes_back ? tokens_out : estimate_messages_tokens({&reply, 1}));
+    return tokens_in + std::max(estimate_messages_tokens({&reply, 1}), all_comes_back ? tokens_out : 0);
 }
 
 // Puts a summary in the place of the first `count` messages.
@@ -3736,8 +3736,10 @@ static constexpr const char* kTurnLimitAdvice =
 // to, and providers refuse that.
 static void reply_drop_calls(Message& reply, size_t first) {
     if (first < reply.tool_calls.size()) reply.tool_calls.resize(first);
-    size_t calls = 0;
+    size_t calls = 0, words = 0;
     std::erase_if(reply.parts, [&](const ReplyPart& p) { return p.kind == ReplyPart::Kind::Call && calls++ >= first; });
+    for (const auto& p : reply.parts) words += p.kind == ReplyPart::Kind::Text ? p.size : 0;
+    if (words < reply.text.size()) return;  // more text follows the last part
     while (!reply.parts.empty()) {
         const auto kind = reply.parts.back().kind;
         if (kind != ReplyPart::Kind::Thinking && kind != ReplyPart::Kind::Hidden && kind != ReplyPart::Kind::Reasoning) break;
@@ -4118,7 +4120,33 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             return true;
         });
 
+        bool has_tool_thought_sig = false;
+        for (const auto& tc : assistant_msg.tool_calls) {
+            if (!tc.thought_signature.empty()) {
+                has_tool_thought_sig = true;
+                break;
+            }
+        }
+        if (!assistant_msg.thinking.empty() || !assistant_msg.thinking_signature.empty() ||
+            !assistant_msg.reasoning_items_json.empty() || has_tool_thought_sig || !assistant_msg.parts.empty()) {
+            assistant_msg.reasoning_model = cfg_.model;
+        }
+        if (!assistant_msg.parts.empty()) {
+            assistant_msg.parts_api = provider_kind_name(cfg_.provider);
+            assistant_msg.parts_provider = cfg_.provider_name;
+        }
+        // Keeps the text of a reply that has no end, because the user has already seen it and the conversation can go on
+        // from there. Its calls don't run. Thinking is a part of the reply only once it is complete.
+        const auto keep_unfinished = [&](const char* why) {
+            if (is_blank_text(assistant_msg.text)) return;
+            assistant_msg.text += std::string("\n\n[") + why + "]";
+            assistant_msg.thinking_signature.clear();
+            reply_drop_calls(assistant_msg, 0);
+            add_message(assistant_msg, turn_in, turn_out);
+        };
+
         if (cbs.should_cancel && cbs.should_cancel()) {
+            if (!refused) keep_unfinished("The user interrupted this reply.");
             return Result<TurnSummary>::Err("Cancelled by user");
         }
         if (!st.ok() && mend_conversation(*st.error, cbs)) {
@@ -4172,32 +4200,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 kErrRefused);
         }
         if (!st.ok() || !stream_err.empty()) {
-            // Keep the text that was shown, so that the conversation can go on from there. Reasoning
-            // and tool calls are left out, because they may be incomplete.
-            if (!is_blank_text(assistant_msg.text)) {
-                Message partial;
-                partial.role = Role::Assistant;
-                partial.text = assistant_msg.text + "\n\n[This reply was cut off before it was complete.]";
-                add_message(partial, turn_in, turn_out);
-            }
+            keep_unfinished("This reply was cut off before it was complete.");
             if (!st.ok()) return Result<TurnSummary>::Err(st.error->message, st.error->code);
             return Result<TurnSummary>::Err("Provider error: " + stream_err);
-        }
-
-        bool has_tool_thought_sig = false;
-        for (const auto& tc : assistant_msg.tool_calls) {
-            if (!tc.thought_signature.empty()) {
-                has_tool_thought_sig = true;
-                break;
-            }
-        }
-        if (!assistant_msg.thinking.empty() || !assistant_msg.thinking_signature.empty() ||
-            !assistant_msg.reasoning_items_json.empty() || has_tool_thought_sig || !assistant_msg.parts.empty()) {
-            assistant_msg.reasoning_model = cfg_.model;
-        }
-        if (!assistant_msg.parts.empty()) {
-            assistant_msg.parts_api = provider_kind_name(cfg_.provider);
-            assistant_msg.parts_provider = cfg_.provider_name;
         }
 
         summary.total_input_tokens += turn_in;

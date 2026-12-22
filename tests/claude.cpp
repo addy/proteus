@@ -1550,4 +1550,129 @@ TEST(compacting_in_the_tui) {
     EXPECT_EQ(order, std::string("PROMPT 1|ANSWER 1|PROMPT 2|ANSWER 2|PROMPT 3|ANSWER 3|Compacted|PROMPT 4|ANSWER 4|"));
 }
 
+TEST(an_interrupted_answer_stays_in_the_conversation) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            {think("Easy."), say("The first part."), call("call_unfinished", "write", R"({"path":"x.txt","content":"x"})"), stall()},
+            {say("Go on then.")},
+            {think("Only a thought."), stall()},
+            {say("Right.")},
+        });
+        AgentRig rig("proteus_interrupted", server.url());
+        use_api(rig, kind);
+        auto agent = rig.agent();
+        bool cancelled = false;
+        proteus::StreamEventKind stop_at = proteus::StreamEventKind::ToolCallStart;
+        proteus::AgentCallbacks cbs;
+        cbs.should_cancel = [&]() { return cancelled; };
+        cbs.on_raw_event = [&](const proteus::StreamEvent& ev) { cancelled = cancelled || ev.kind == stop_at; };
+        auto res = agent->run_turn("Explain it", cbs);
+        CHECK_CASE(!res.ok() && res.error->message == "Cancelled by user", api + "Esc");
+        CHECK_CASE(agent->messages().size() == 2 && agent->messages()[1].text == "The first part.\n\n[The user interrupted this reply.]" &&
+                       agent->messages()[1].tool_calls.empty(),
+                   api + "what is kept: " + saved_form(agent->messages()));
+        const std::string before = saved_form(agent->messages());
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(saved_form(agent->messages()) == before, api + "after a restart: " + saved_form(agent->messages()));
+        CHECK_CASE(agent->run_turn("Shorter", {}).ok(), api + "the next prompt");
+        const std::string body = server.log().back().body;
+        CHECK_CASE(has(body, "The user interrupted this reply.") && !has(body, "call_unfinished"), api + body.substr(body.size() - std::min<size_t>(body.size(), 600)));
+        if (kind == ApiKind::Anthropic) CHECK_CASE(has(body, R"("thinking":"Easy.")"), "Claude gets its thinking back");
+
+        // Without any words there is nothing to keep.
+        cancelled = false;
+        stop_at = proteus::StreamEventKind::ReasoningDelta;
+        CHECK_CASE(!agent->run_turn("And now?", cbs).ok() && agent->messages().size() == 5, api + "only a thought");
+        CHECK_CASE(agent->run_turn("Well?", {}).ok(), api + "after a thought");
+        CHECK_CASE(!file_exists(rig.ws + "/x.txt"), api + "the call ran");
+        for (const auto& x : server.log()) CHECK_CASE(x.refused.empty(), api + x.refused);
+    }
+}
+
+std::vector<std::string> conformance_problems(ApiKind kind) {
+    std::vector<std::string> failed;
+    auto check = [&](bool ok, const std::string& what) {
+        if (!ok) failed.push_back(std::string(proteus::provider_kind_name(kind)) + ": " + what);
+    };
+    StrictServer server(kind, {
+        {think("Two files."), say("I'll read both."), call("c1", "read", R"({"path":"a.txt"})"), call("c2", "read", R"({"path":"b.txt"})")},
+        {think(""), hidden(), call("c3", "read", R"({"path":"missing.txt"})")},
+        {think("One is missing."), say("They differ.")},
+        {think("This takes a while."), say("Waiting."), call("c4", "code_exec", R"({"code":"while (true) {}"})")},
+        {say("Fine.")},
+        {think("I shouldn't."), decline()},
+        {think("A long answer."), say("The first half of the answer"), stall()},
+        {think("Another file."), say("Reading."), call("c5", "read", R"({"path":"b.txt"})")},
+        {think("It is short."), say("It says two.")},
+        {think("Once more."), say("Reading again."), call("c6", "read", R"({"path":"a.txt"})")},
+        {think("It was killed."), say("Nothing is lost.")},
+        {say("Bye.")},
+    });
+    AgentRig rig("proteus_conformance", server.url());
+    use_api(rig, kind);
+    write_file_str(rig.ws + "/a.txt", "one\n");
+    write_file_str(rig.ws + "/b.txt", "two\n");
+    write_file_str(rig.ws + "/AGENTS.md", "Be brief.");
+
+    auto agent = rig.agent();
+    std::unique_ptr<AgentRig> second;
+    std::string stop_at;  // press Esc when this call starts
+    bool cancelled = false, kill = false;
+    proteus::AgentCallbacks cbs;
+    cbs.should_cancel = [&]() { return cancelled; };
+    cbs.on_tool_start = [&](const proteus::ToolCall& tc) {
+        if (tc.id != stop_at) return;
+        if (kill) second = after_a_kill(rig, server.url());
+        cancelled = true;
+    };
+    auto prompt = [&](const std::string& text) {
+        cancelled = false;
+        return agent->run_turn(text, cbs);
+    };
+
+    auto res = prompt("Compare a.txt and b.txt");
+    check(res.ok() && res.value->final_text == "They differ.", "parallel tools and one that fails: " + (res.ok() ? res.value->final_text : res.error->message));
+    stop_at = "c4";
+    check(!prompt("Wait for it").ok(), "Esc in a tool");
+    stop_at.clear();
+    write_file_str(rig.ws + "/AGENTS.md", "Be thorough.");
+    check(prompt("Go on").ok(), "the prompt after Esc");
+    check(!server.log().empty() && has(server.log().back().body, "Be thorough."), "the new instructions");
+    check(!prompt("Something bad").ok(), "a declined prompt");
+    cbs.on_text_delta = [&](std::string_view) { cancelled = true; };
+    check(!prompt("Explain it").ok(), "Esc in an answer");
+    cbs.on_text_delta = nullptr;
+    check(prompt("And b.txt?").ok(), "the prompt after Esc in an answer");
+    const size_t before = server.log().size();
+    check(before > 0 && has(server.log().back().body, "The first half"), "the text that the user saw stays in the conversation");
+
+    const auto compacted = agent->compact();
+    check(compacted.ok() && compacted.value->messages_after < compacted.value->messages_before && server.log().size() == before + 1,
+          "compaction");
+    stop_at = "c6";
+    kill = true;
+    check(!prompt("Read a.txt again").ok() && second, "killed in a tool");
+    if (!second) return failed;
+    auto resumed = second->agent(agent->session_id());
+    res = resumed->run_turn("What happened?", {});
+    check(res.ok() && res.value->final_text == "Nothing is lost.", "resumed: " + (res.ok() ? res.value->final_text : res.error->message));
+    check(resumed->run_turn("Bye", {}).ok(), "the prompt after the resume");
+
+    for (const auto& problem : session_problems(kind, server.log())) check(false, problem);
+    return failed;
+}
+
+TEST(a_session_only_adds_to_what_was_sent) {
+    std::vector<std::string> failed[std::size(kApis)];
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < std::size(kApis); ++i) {
+        threads.emplace_back([&failed, i]() { failed[i] = conformance_problems(kApis[i]); });
+    }
+    for (auto& t : threads) t.join();
+    for (const auto& list : failed) {
+        for (const auto& what : list) CHECK_CASE(false, what);
+    }
+}
+
 }  // namespace
