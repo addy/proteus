@@ -218,6 +218,9 @@ public:
     // Whether a shell request is a command that only reads (see shell_command.hpp).
     bool only_reads(const PermissionRequest& req) const;
 
+    // Whether any call of this tool can go ahead. If nobody can be asked, a rule or the mode has to allow it.
+    bool can_allow(const std::string& tool) const;
+
     // Pure rule evaluation (without prompting user): Deny > Allow > Ask.
     PermissionEffect evaluate(const PermissionRequest& req) const;
     PermissionEffect evaluate_with_meta(const PermissionRequest& req,

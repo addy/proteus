@@ -59,6 +59,9 @@ public:
     // Single-message dispatcher (directly unit-testable without pipes).
     std::string handle_message_json(std::string_view json_line);
 
+    // What to tell whoever starts the server, or "".
+    std::string start_notice() const;
+
     const std::string& session_id() const { return session_id_; }
     const McpServerOptions& options() const { return opts_; }
 
@@ -70,8 +73,10 @@ private:
     std::string handle_resources_read(std::string_view id_json, yyjson_val* params);
     std::string handle_ping(std::string_view id_json);
 
-    std::vector<ToolSpec> exposed_tool_specs() const;
+    // The tools to offer. `also_useless`: also those of which every call would be refused.
+    std::vector<ToolSpec> exposed_tool_specs(bool also_useless = false) const;
     bool is_tool_exposed(std::string_view name) const;
+    bool can_work(const std::string& name) const;
     ToolExecutionResult dispatch_tool(const std::string& name,
                                       const std::string& args_json,
                                       const std::string& parent_call_id);

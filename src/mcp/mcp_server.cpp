@@ -741,7 +741,22 @@ bool McpServer::is_tool_exposed(std::string_view name) const {
            (opts_.enable_shell && mcpsrv::mcpsrv_is_shell_tool(name));
 }
 
-std::vector<ToolSpec> McpServer::exposed_tool_specs() const {
+// Nobody can be asked here, and a shell needs more than a rule: see dispatch_tool().
+bool McpServer::can_work(const std::string& name) const {
+    if (mcpsrv::mcpsrv_is_shell_tool(name) && !(permissions_ && permissions_->yolo())) return false;
+    return !permissions_ || permissions_->can_allow(name);
+}
+
+std::string McpServer::start_notice() const {
+    if (permissions_ && permissions_->yolo()) return "";
+    std::string names;
+    for (const auto& spec : exposed_tool_specs(/*also_useless=*/true)) {
+        if (!can_work(spec.name) && !spec.name.starts_with("shell_")) names += (names.empty() ? "" : ", ") + spec.name;
+    }
+    return names.empty() ? "" : "Not offered: " + names + ". They need approval, and there is nobody to ask. --yolo allows them.";
+}
+
+std::vector<ToolSpec> McpServer::exposed_tool_specs(bool also_useless) const {
     std::vector<ToolSpec> candidates = builtin_tool_specs(opts_.shell);
     if (opts_.enable_code_exec) {
         for (auto& cm : code_mode_tool_specs()) {
@@ -756,7 +771,7 @@ std::vector<ToolSpec> McpServer::exposed_tool_specs() const {
 
     std::vector<ToolSpec> out;
     for (auto& spec : candidates) {
-        if (is_tool_exposed(spec.name)) {
+        if (is_tool_exposed(spec.name) && (also_useless || can_work(spec.name))) {
             out.push_back(std::move(spec));
         }
     }
