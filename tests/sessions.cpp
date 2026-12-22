@@ -763,10 +763,7 @@ public:
         posix_spawn_file_actions_destroy(&files);
     }
     ~Terminal() {
-        if (pid_ > 0) {
-            kill(-pid_, SIGKILL);
-            (void)waitpid(pid_, nullptr, 0);
-        }
+        if (pid_ > 0) kill_in_terminal(pid_, master_);
         if (slave_ >= 0) close(slave_);
         if (master_ >= 0) close(master_);
     }
