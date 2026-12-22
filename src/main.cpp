@@ -1866,7 +1866,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     const bool interactive = has_terminal && converses;
     if (converses && !positional.empty() && initial_prompt.empty()) {
         using proteus::PromptGoes;
-        if (subcommand == "help" && positional.size() == 1) {
+        if (proteus::asks_for_usage(positional)) {
             print_usage();
             return 0;
         }
@@ -2504,6 +2504,17 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         if (input == "/exit" || input == "/quit") break;
         if (input == "/help") {
             list_commands();
+            continue;
+        }
+        // An error can name these. They aren't prompts either.
+        if (input == "/provider" || input.starts_with("/provider ")) {
+            std::fprintf(stderr, "Only the TUI can change the provider. Here, start again with --provider <name>.\n");
+            continue;
+        }
+        if (input == "/model" || input == "/effort") {
+            std::fprintf(stderr, "Model: %s/%s, effort: %s. To change it, write: %s <name>\n", agent.config().provider_label().c_str(),
+                         agent.config().model.c_str(), agent.config().reasoning_effort.empty() ? "default" : agent.config().reasoning_effort.c_str(),
+                         input.c_str());
             continue;
         }
         if (input.starts_with("/model ")) {

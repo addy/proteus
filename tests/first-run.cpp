@@ -1382,10 +1382,13 @@ TEST(usage_starts_with_what_people_do_most) {
 
     // In the chat without the TUI, /help isn't a prompt either.
     ScriptedServer server([](const std::string&, const std::string&) { return chat_text("no"); });
-    const auto chat = run_program("", "OPENAI_API_KEY=SECRET", "--no-mcp --base-url " + server.url() + "/v1 --chat", make_temp_dir("proteus_home"), "/help\n/exit\n");
+    const auto chat = run_program("", "OPENAI_API_KEY=SECRET", "--no-mcp --base-url " + server.url() + "/v1 --model mock --chat", make_temp_dir("proteus_home"),
+                                  "/help\n/provider gemini\n/model\n/effort\n/exit\n");
     size_t lists = 0;
     for (size_t at = chat.err.find("Commands: /"); at != std::string::npos; at = chat.err.find("Commands: /", at + 1)) ++lists;
     CHECK_CASE(chat.code == 0 && lists == 2 && server.count() == 0, chat.out + chat.err);
+    CHECK_CASE(contains(chat.err, "start again with --provider <name>.\n") && contains(chat.err, "Model: openai/mock, effort: default. To change it, write: /model <name>\n") &&
+                   contains(chat.err, "write: /effort <name>\n"), chat.err);
 }
 
 TEST(words_are_a_prompt_or_a_command) {
@@ -1404,7 +1407,8 @@ TEST(words_are_a_prompt_or_a_command) {
     for (const Words& words : std::vector<Words>{{"fix the bug"}, {"fix", "the", "bug"}, {"fix"}, {"model the data"}, {"sessions are slow"}, {"look", "at", "the", "tests"},
                                                  {"patch", "the", "parser"}, {"match", "the", "style"}, {"pick", "up", "the", "work"}, {"map", "the", "code"},
                                                  {"auto", "format", "it"}, {"rust", "or", "go?"}, {"modules", "need", "tests"}, {"auth,", "then", "the", "rest"},
-                                                 {"continue", "with", "the", "tests"}, {"help", "me"}, {"README.md"}, {"/model"}, {"test"}}) {
+                                                 {"continue", "with", "the", "tests"}, {"help", "me"}, {"README.md"}, {"/model"}, {"test"}, {"resume", "work"},
+                                                 {"login", "page"}, {"update", "the", "docs"}, {"config", "2"}, {"\u2013", "fix", "it"}, {"\u2013print the list"}}) {
         std::string expected;
         for (const auto& word : words) expected += (expected.empty() ? "" : " ") + word;
         const auto read = proteus::read_command_words(words, PromptGoes::ToTui);
@@ -1439,6 +1443,21 @@ TEST(words_are_a_prompt_or_a_command) {
         {"logout", "auth logout copilot"},
     };
     for (const auto& [typed, meant] : options) problem_with({typed}, {"There is no command \"" + std::string(typed) + "\". Did you mean `proteus " + meant + "`?"});
+    problem_with({"skill"}, {"`proteus --skills`"});
+    problem_with({"config"}, {"`proteus --info`"});
+    problem_with({"login", "copilot"}, {"`proteus auth copilot`", "proteus \"login copilot\""});
+    problem_with({"resume", "0198aabb"}, {"`proteus --resume 0198aabb`"});
+    problem_with({"continue", "ses_12"}, {"`proteus --resume ses_12`"});
+    problem_with({"update"}, {"There is no command \"update\".\nIf it is a prompt, write: proteus -i \"update\""});
+    // Web pages make one long dash out of two short ones.
+    problem_with({"\u2013print", "hello"}, {"\"\u2013print\" begins with a long dash. Options have short ones: --print\n", "proteus \"\u2013print hello\""});
+    problem_with({"\u2014p", "hello"}, {"Options have short ones: -p\n"});
+    for (const Words& words : std::vector<Words>{{"help"}, {"/help"}, {"/?"}, {"?"}, {"/h"}, {"Help"}, {"help", "models"}}) {
+        CHECK_CASE(proteus::asks_for_usage(words), words[0]);
+    }
+    for (const Words& words : std::vector<Words>{{}, {"help", "me"}, {"help", "models", "x"}, {"models", "help"}, {"/helper"}}) {
+        CHECK_CASE(!proteus::asks_for_usage(words), words.empty() ? "nothing" : words[0]);
+    }
 
     problem_with({folder}, {"is a folder", "proteus -C "});
     problem_with({"."}, {"\".\" is a folder. To work there, write: proteus -C \".\""});
@@ -1465,7 +1484,7 @@ TEST(program_says_what_to_write_instead) {
                    std::string(words) + ": " + std::to_string(run.code) + " " + run.out + run.err);
         CHECK_CASE(access((home + "/.proteus/state.db").c_str(), F_OK) != 0, std::string(words) + ": nothing is opened for that");
     }
-    for (const char* words : {"help", ""}) {
+    for (const char* words : {"help", "", "'/?'", "help models"}) {
         const auto run = run_program("", "OPENAI_API_KEY=SECRET", words + options);
         CHECK_CASE(run.code == 0 && contains(run.out, "\nUsage:\n"), std::string(words) + ": " + std::to_string(run.code) + " " + run.err);
     }

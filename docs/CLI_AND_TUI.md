@@ -31,11 +31,13 @@
 
 `proteus "fix the bug"` opens the TUI and sends the prompt. It also works with other options, such as `--continue`. Several words without quotes are one prompt, too, but your shell may change some characters in them. The text always goes to the model, also if it begins with `!` or `/`.
 
-A mistake never reaches the model as a prompt. In these cases, Proteus says what to write instead and exits with `2`:
+Some mistakes look like a prompt. Proteus doesn't send these to the model. It says what to write instead and exits with `2`:
 
 - **Mistyped subcommands:** `proteus sesions`. If more words follow, as in `proteus model the data`, that can also be a prompt, so the message shows both ways to write it. In quotes, `proteus "model the data"` is always a prompt.
 - **Subcommands after an option:** `sessions`, `trust`, `watch`, `pack`, `hook` and `serve-mcp` have to come right after `proteus`.
-- **Options without dashes, and folders:** `proteus version`, `proteus login`, `proteus ./my-project`. Only `proteus help` works like `--help`.
+- **Options without dashes, and folders:** `proteus version`, `proteus resume 0198aabb`, `proteus login`, `proteus ./my-project`. Only `proteus help` and `proteus /?` work like `--help`.
+- **Options with a long dash,** as some web pages show them: `proteus –print hello`.
+- **Commands of other programs:** `proteus update`, `install`, `init`, `config`, `status` and `doctor`, if nothing follows.
 - **No terminal:** In a script or a pipe, use `--print`.
 
 To send a single word that isn't taken as a prompt, write `proteus -i sessions`.
