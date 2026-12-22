@@ -1076,6 +1076,7 @@ Result<std::string> QueryEngine::execute_json(std::string_view sql,
     sqlite3_limit(dbg.db, SQLITE_LIMIT_LENGTH, static_cast<int>(qe_detail::kMaxSourceBindBytes));
     sqlite3_limit(dbg.db, SQLITE_LIMIT_SQL_LENGTH, static_cast<int>(qe_detail::kMaxSqlBytes));
     sqlite3_limit(dbg.db, SQLITE_LIMIT_EXPR_DEPTH, 100);
+    sqlite3_limit(dbg.db, SQLITE_LIMIT_ATTACHED, 0);  // no other database, whatever the checks above let through
 
     // 4. Prepare single statement and enforce read-only semantics.
     qe_detail::StmtGuard sg;

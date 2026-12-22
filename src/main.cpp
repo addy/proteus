@@ -116,6 +116,7 @@ void print_usage() {
         "  proteus.com --skills                         List merged skills across /zip/, user, and project\n"
         "  proteus.com --show-skill <name>              Print a skill's full content and metadata\n"
         "  proteus.com --sessions                       List saved sessions, those of this folder first\n"
+        "  proteus.com sessions prune [--older-than <days>] [--yes]  Delete sessions that are no longer used (30 days)\n"
         "  proteus.com --audit <session_id>             Show tool & Code Mode audit log for a session\n"
         "  proteus.com --probe-https <url>              Verify TLS (mbedTLS + /zip/certs/cacert.pem)\n"
         "  proteus.com --print <prompt | -> [opts]      Run agentic turn (tools + Code Mode + hooks + MCPs)\n"
@@ -1535,6 +1536,11 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "trust") == 0) {
         return proteus::run_trust_command(std::vector<std::string>(argv + 2, argv + argc));
     }
+    if (argc >= 2 && std::strcmp(argv[1], "sessions") == 0) {
+        const std::string folder = get_cwd_str();
+        return proteus::run_sessions_command(std::vector<std::string>(argv + 2, argv + argc),
+                                             default_db_path(proteus::OverlayFS::create_default(folder)), folder);
+    }
 
     bool show_info = false;
     bool list_skills = false;
@@ -2074,24 +2080,7 @@ int main(int argc, char** argv) {
         return cmd_skills(overlay, show_skill_name);
     }
 
-    if (list_sessions) {
-        auto res = store.list_sessions();
-        if (!res.ok()) {
-            std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
-            return 1;
-        }
-        auto sessions = proteus::folder_first(std::move(*res.value), workspace);
-        if (sessions.empty()) {
-            std::fprintf(stdout, "No saved sessions.\n");
-            return 0;
-        }
-        // In a terminal, more of them would push the newest off the screen.
-        const size_t all = sessions.size(), shown = isatty(STDOUT_FILENO) ? std::min<size_t>(all, 30) : all;
-        sessions.resize(shown);
-        std::fputs(proteus::session_lines(sessions, proteus::unix_now_sec()).c_str(), stdout);
-        if (shown < all) std::fprintf(stdout, "%zu more. See them all with: proteus --sessions | more\n", all - shown);
-        return 0;
-    }
+    if (list_sessions) return proteus::print_sessions(store, workspace);
 
     if (!audit_session_id.empty()) {
         auto res = store.list_tool_audit(audit_session_id, 200);

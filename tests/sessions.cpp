@@ -9,6 +9,8 @@
 #include "core/sessions.hpp"
 #include "mcp/mcp_server.hpp"
 #include "overlay/overlay.hpp"
+#include "security/path_policy.hpp"
+#include "store/query_engine.hpp"
 #include "store/store.hpp"
 #include "tui/session_list.hpp"
 #include "tui/terminal.hpp"
@@ -16,14 +18,16 @@
 
 #include "sqlite3.h"
 
+#include <algorithm>
+#include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
 #include <functional>
 #include <poll.h>
-#include <signal.h>
 #include <spawn.h>
 #include <string>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -38,6 +42,8 @@ using proteus::tui::InputEvent;
 using proteus::tui::KeyCode;
 
 bool has(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
+
+bool has_file(const std::string& path) { return access(path.c_str(), F_OK) == 0; }
 
 // Runs SQL in the database, past the program. Returns the rows, with | between the columns.
 std::string sql(const std::string& db_path, const std::string& text) {
@@ -1246,6 +1252,332 @@ TEST(replay_works_for_old_and_new_audit_rows) {
     }
 }
 
+TEST(a_very_long_list_of_sessions_is_no_problem) {
+    // More than SQLite's cache holds while it sorts them
+    const std::string db = make_temp_dir("proteus_many") + "/state.db";
+    proteus::Store store;
+    EXPECT_TRUE(store.open(db).ok());
+    EXPECT_EQ(sql(db, "BEGIN; INSERT INTO sessions(id, title, created_at, updated_at) WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 20000) "
+                      "SELECT 'ses_' || n, hex(zeroblob(100)), n, n FROM c;"
+                      "INSERT INTO messages(id, session_id, seq, role, content_json, created_at) SELECT 'msg_' || id, id, 1, 'user', '{}', 1 FROM sessions; COMMIT"),
+              std::string());
+    const auto listed = store.list_sessions();
+    CHECK_CASE(listed.ok(), listed.ok() ? "" : listed.error->message);
+    EXPECT_TRUE(listed.ok() && listed.value->size() == 20000 && listed.value->front().id == "ses_20000");
+}
+
+// --- Pruning ---
+
+// A session as it is in the database, with rows in all tables
+struct SavedSession {
+    std::string id;
+    int days = 0;  // since it was used
+    std::string parent, prompt = "shared", tools = "shared";
+    bool used = true;  // or it has only the row of the session
+    size_t size = 3000;
+};
+
+std::string days_ago(int days) { return std::to_string(proteus::unix_now_sec() - days * 86400 - 60); }
+
+std::string rows_of(const SavedSession& s) {
+    const std::string at = days_ago(s.days), id = "'" + s.id + "'", text(s.size, 'x');
+    std::string rows = "INSERT INTO sessions(id, parent_session_id, workspace_path, title, provider, model, created_at, updated_at) VALUES(" + id +
+                       ", '" + s.parent + "', '/work', 'About " + s.id + "', 'mock', 'mock-model', " + at + ", " + at + ");";
+    if (!s.used) return rows;
+    rows += "INSERT INTO messages(id, session_id, seq, role, content_json, created_at) VALUES('msg_1_" + s.id + "', " + id +
+            ", 1, 'user', '{\"text\":\"" + text + "\"}', " + at + "), ('msg_2_" + s.id + "', " + id + ", 2, 'assistant', '{\"text\":\"Done.\"}', " + at + ");";
+    rows += "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, result_summary, created_at) VALUES('aud_" + s.id + "', " + id +
+            ", 'shell', '{}', 'allow', '" + text + "', " + at + ");";
+    rows += "INSERT INTO session_kv VALUES(" + id + ", 'notes', '\"" + s.id + "\"', " + at + ");";
+    rows += "INSERT INTO session_prefix VALUES(" + id + ", 'prompt " + s.prompt + "', 'tools " + s.tools + "', '{}', " + at + ");";
+    for (const std::string& name : {"prompt " + s.prompt, "tools " + s.tools}) rows += "INSERT OR IGNORE INTO prefix_texts VALUES('" + name + "', '" + text + "');";
+    return rows;
+}
+
+// Every row of every table, in the order in which they were written
+std::string all_rows(const std::string& db) {
+    std::string rows, table;
+    for (const char c : sql(db, "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")) {
+        if (c != '\n') table += c;
+        else rows += sql(db, "SELECT '" + table + "', * FROM " + table + " ORDER BY rowid"), table.clear();
+    }
+    return rows;
+}
+
+std::string without_lines(const std::string& rows, const std::vector<std::string>& words) {
+    std::string left;
+    for (size_t at = 0, end = 0; at < rows.size(); at = end + 1) {
+        end = rows.find('\n', at);
+        const std::string line = rows.substr(at, end - at + 1);
+        if (std::none_of(words.begin(), words.end(), [&](const std::string& word) { return has(line, word); })) left += line;
+    }
+    return left;
+}
+
+TEST(pruning_deletes_unused_sessions_and_nothing_else) {
+    const std::string db = make_temp_dir("proteus_prune") + "/state.db";
+    proteus::Store store;
+    EXPECT_TRUE(store.open(db).ok());
+    // A new table with rows of sessions belongs to the list in store.cpp, to rows_of(), and here.
+    EXPECT_EQ(sql(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND sql LIKE '%session_id%' ORDER BY name"),
+              std::string("messages\nsession_kv\nsession_prefix\nsessions\ntool_audit\n"));
+
+    std::string rows;
+    for (const SavedSession& s : std::vector<SavedSession>{
+             {"ses_first", 60, "", "shared", "first", true, 30000},
+             {"ses_recent", 5, "", "shared", "recent"},
+             {"ses_helper", 50, "ses_first", "helper", "first"},                   // goes with the session that started it
+             {"ses_boss", 90}, {"ses_worker", 5, "ses_boss", "worker", "worker"},  // stays because of its subagent
+             {"ses_lost", 70, "ses_nobody"},                                       // the one that started it is gone
+             {"ses_loop_a", 80, "ses_loop_b"}, {"ses_loop_b", 80, "ses_loop_a"},
+             {"ses_blank", 65, "", "", "", false}, {"ses_started", 0, "", "", "", false},
+             {"ses_again", 40}, {"ses_server", 60, "", "", "", false}}) {
+        rows += rows_of(s);
+    }
+    // A server for other programs has only calls, and they count as use.
+    rows += "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, created_at) VALUES('aud_1', 'ses_server', 'read', '{}', 'allow', " + days_ago(1) + ");";
+    // These belong to no session, or to one that has no row.
+    rows += "INSERT INTO session_kv VALUES('', 'last_choice', '{}', 1), ('ses_unknown', 'x', '1', 1);"
+            "INSERT INTO tool_audit(id, session_id, tool_name, args_json, decision, created_at) VALUES('aud_2', 'ses_unknown', 'read', '{}', 'allow', 1);"
+            "INSERT INTO oauth_tokens VALUES('server', '{}', 1, 1); INSERT INTO told_once VALUES('something', 1);"
+            "INSERT INTO permission_rules(scope, effect, tool_pattern, created_at) VALUES('project:/work', 'allow', 'read', 1);"
+            "INSERT INTO prefix_texts VALUES('prompt from before', 'nobody uses it any more');";
+    EXPECT_EQ(sql(db, rows), std::string());
+
+    const int64_t before = proteus::unix_now_sec() - 30 * 86400;
+    const auto found = store.unused_sessions(before);
+    EXPECT_TRUE(found.ok());
+    std::string names;
+    for (const auto& tree : *found.value) names += tree.session.id + "(" + std::to_string(tree.ids.size()) + (tree.empty ? ", empty) " : ") ");
+    EXPECT_EQ(names, std::string("ses_again(1) ses_first(2) ses_blank(1, empty) ses_lost(1) ses_loop_a(1) ses_loop_b(1) "));
+
+    const auto listed = store.list_sessions();
+    EXPECT_TRUE(listed.ok() && listed.value->size() == 10 && listed.value->front().id == "ses_server");
+    EXPECT_EQ(proteus::last_used_text(listed.value->front(), proteus::unix_now_sec()), std::string("1 d"));
+
+    // One is used after the list was made.
+    EXPECT_EQ(sql(db, "UPDATE sessions SET updated_at = " + days_ago(0) + " WHERE id = 'ses_again'"), std::string());
+    const std::string schema = "SELECT type, name, sql FROM sqlite_schema ORDER BY name; PRAGMA user_version";
+    const std::string all = all_rows(db), tables = sql(db, schema);
+    const auto space = store.space_without(*found.value);
+    const int64_t size = store.size();
+    const auto gone = store.delete_sessions(*found.value, before);
+    EXPECT_TRUE(gone.ok() && gone.value->size() == 5);
+    const std::string left = without_lines(all, {"ses_first", "ses_helper", "ses_lost", "ses_loop", "ses_blank", "tools first", "prompt helper", "prompt from before"});
+    CHECK_CASE(has(left, "prompt shared") && has(left, "tools shared") && !has(left, "ses_nobody"), "what this test expects");
+    CHECK_CASE(all_rows(db) == left, "exactly their rows are gone");
+    EXPECT_TRUE(store.give_back_space().ok());
+    CHECK_CASE(all_rows(db) == left && sql(db, schema) == tables, "the smaller database has the same rows in the same order");
+    struct stat file {};
+    EXPECT_TRUE(stat(db.c_str(), &file) == 0 && file.st_size == store.size());
+    const int64_t freed = size - file.st_size;
+    CHECK_CASE(space.ok() && freed > 60000 && std::abs(freed - *space.value) < freed / 4, "announced " + std::to_string(*space.value) + ", freed " + std::to_string(freed));
+
+    // A later version may have tables that this one doesn't know.
+    EXPECT_EQ(sql(db, "PRAGMA user_version = 1000"), std::string());
+    const auto later = store.unused_sessions(before);
+    EXPECT_TRUE(!later.ok() && has(later.error->message, "A later version of Proteus"));
+}
+
+TEST(a_file_that_is_longer_than_its_database_is_cut) {
+    // As a process leaves it that is killed at the very end of VACUUM
+    const std::string db = make_temp_dir("proteus_prune_rest") + "/state.db";
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(db).ok());
+        EXPECT_EQ(sql(db, rows_of({"ses_recent", 5})), std::string());
+        EXPECT_TRUE(store.give_back_space().ok());
+    }
+    const std::string all = all_rows(db), file = read_file_str(db);
+    write_file_str(db, file + std::string(3000000, 'x'));
+    proteus::Store store;
+    EXPECT_TRUE(store.open(db).ok());
+    const auto space = store.space_without({});
+    CHECK_CASE(space.ok() && *space.value >= 3000000 && *space.value < 3100000 && store.size() > 3000000, std::to_string(*space.value));
+    EXPECT_TRUE(store.give_back_space().ok());
+    struct stat now {};
+    EXPECT_TRUE(stat(db.c_str(), &now) == 0 && now.st_size == store.size());
+    CHECK_CASE(now.st_size <= static_cast<int64_t>(file.size()) && all_rows(db) == all, std::to_string(file.size()) + " -> " + std::to_string(now.st_size));
+}
+
+// Does this in a child process that can't write past "bytes" in any file. There the write fails, as on a full disk, or the
+// process dies at once. Returns whether it got to its end.
+bool with_little_space(size_t bytes, bool dies, const std::function<void()>& work) {
+    const pid_t child = fork();
+    if (child == 0) {
+        struct rlimit limit {};
+        getrlimit(RLIMIT_FSIZE, &limit);
+        limit.rlim_cur = bytes;
+        setrlimit(RLIMIT_FSIZE, &limit);
+        const struct rlimit no_core {};
+        setrlimit(RLIMIT_CORE, &no_core);
+        std::signal(SIGXFSZ, dies ? SIG_DFL : SIG_IGN);
+        work();
+        _exit(0);
+    }
+    int status = 0;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// Prunes 12 sessions, of which 4 have been used, with one limit after the other until everything fits.
+void prune_with_limits(size_t size_of_texts, size_t step) {
+    const std::string dir = make_temp_dir("proteus_prune_limits"), db = dir + "/state.db", copy = dir + "/copy/state.db";
+    EXPECT_TRUE(proteus::ensure_parent_dirs(copy).ok());
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(db).ok());
+    }
+    std::string rows;
+    std::vector<std::string> unused = {"ses_unused"};
+    for (int i = 0; i < 12; ++i) {
+        const std::string n = std::to_string(i);
+        const bool used = i % 3 == 0;
+        if (!used) unused.push_back("prompt " + n + "|");
+        rows += rows_of({"ses_" + std::string(used ? "recent_" : "unused_") + n, used ? 5 : 60, "", used ? "shared" : n, "shared", true, size_of_texts});
+    }
+    EXPECT_EQ(sql(db, rows), std::string());
+    const std::string all = all_rows(db), left = without_lines(all, unused);
+    const int64_t before = proteus::unix_now_sec() - 30 * 86400;
+    const auto prune = [&]() {
+        proteus::Store store;
+        if (!store.open(copy).ok()) return;
+        const auto found = store.unused_sessions(before);
+        if (found.ok() && store.delete_sessions(*found.value, before).ok()) (void)store.give_back_space();
+    };
+    const auto size_of = [&]() {
+        struct stat st {};
+        return stat(copy.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_size) : -1;
+    };
+    const auto start = [&]() {
+        for (const char* ending : {"", "-wal", "-shm", "-journal"}) (void)unlink((copy + ending).c_str());
+        write_file_str(copy, read_file_str(db));
+    };
+    const std::string others = "ls -A '" + dir + "/copy' | grep -v '^state.db'";  // such as what VACUUM writes first
+    start();
+    prune();
+    const int64_t full = static_cast<int64_t>(read_file_str(db).size()), small = size_of();
+    CHECK_CASE(all_rows(copy) == left && small < full * 2 / 3, "without a limit: " + std::to_string(full) + " -> " + std::to_string(small));
+
+    for (const bool dies : {false, true}) {
+        int nothing = 0, deleted = 0, done = 0;
+        for (size_t limit = 0; done < 3 && limit < static_cast<size_t>(full) * 2; limit += step) {
+            const std::string what = std::string(dies ? "killed" : "full") + " at " + std::to_string(limit) + ": ";
+            start();
+            const bool ended = with_little_space(limit, dies, prune);
+            CHECK_CASE(ended || dies, what + "it goes on");
+            // Every session is complete or gone, and only unused ones are gone.
+            const std::string now = all_rows(copy);
+            CHECK_CASE(now == all || now == left, what + "the rows");
+            ++(now == all ? nothing : size_of() > small ? deleted : done);
+            CHECK_CASE(std::system(others.c_str()) != 0, what + "another file is left");
+            // The next time, the rest is done.
+            prune();
+            CHECK_CASE(all_rows(copy) == left && size_of() == small, what + "the second time: " + std::to_string(size_of()));
+        }
+        CHECK_CASE(nothing > 0 && deleted > 0 && done > 0, "all of it has happened: " + std::to_string(nothing) + ", " + std::to_string(deleted) + ", " + std::to_string(done));
+    }
+}
+
+TEST(no_session_is_lost_when_the_disk_is_full_or_pruning_is_killed) {
+    if (skip_on_windows("a process can't be kept from writing there")) return;
+    prune_with_limits(3000, 4096);
+    prune_with_limits(300000, 700000);  // more than SQLite's cache holds
+}
+
+TEST(sessions_prune_shows_what_it_deletes_and_asks) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    Home home("http://127.0.0.1:9");
+    EXPECT_EQ(run(home, "sessions prune").out, std::string("No saved sessions.\n"));
+    EXPECT_TRUE(!has_file(home.db));
+    {
+        proteus::Store store;
+        EXPECT_TRUE(store.open(home.db).ok());
+    }
+    std::string rows;
+    for (const SavedSession& s : std::vector<SavedSession>{{"ses_early", 60}, {"ses_helper", 60, "ses_early"}, {"ses_blank", 60, "", "", "", false},
+                                                           {"ses_middle", 40}, {"ses_late", 5}, {"ses_today", 0}}) {
+        rows += rows_of(s);
+    }
+    EXPECT_EQ(sql(home.db, rows), std::string());
+    const auto left = [&]() { return sql(home.db, "SELECT id FROM sessions ORDER BY rowid"); };
+    const std::string all = left();
+
+    EXPECT_EQ(run(home, "sessions").out, run(home, "--sessions").out);
+    EXPECT_TRUE(has(run(home, "sessions").out, "About ses_late"));
+    const std::vector<std::pair<const char*, const char*>> mistakes = {
+        {"sessions prune --older-than soon", "--older-than needs a number of days"}, {"sessions prune --older-than", "--older-than needs a number of days"},
+        {"sessions prune --older-than -1", "--older-than needs a number of days"}, {"sessions prune --all", "Unknown argument for proteus sessions: --all"},
+        {"sessions --yes", "Unknown argument for proteus sessions: --yes"}};
+    for (const auto& [args, problem] : mistakes) {
+        const Ran ran = run(home, args);
+        CHECK_CASE(ran.code == 2 && has(ran.err, problem), std::string(args) + ": " + ran.err);
+    }
+    const Ran missing = run(home, "sessions prune --yes --db '" + home.base + "/other.db'");
+    EXPECT_TRUE(missing.code == 1 && has(missing.err, "There is no database") && !has_file(home.base + "/other.db"));
+
+    // Without a terminal it shows them, but there is nobody to ask.
+    const Ran shown = run(home, "sessions prune");
+    CHECK_CASE(shown.code == 0 && has(shown.out, "Last used more than 30 days ago:") && has(shown.out, "Deleting 2 sessions, 1 of their subagents and 1 empty one frees about ") &&
+                   has(shown.out, "Nothing has been deleted. To delete them, add --yes."), shown.out);
+    CHECK_CASE(has(line_with(shown.out, "ses_middle"), "40 d") && has(shown.out, "ses_early") && !has(shown.out, "ses_late") && !has(shown.out, "ses_today"), shown.out);
+    EXPECT_EQ(left(), all);
+
+    // In one, everything but "y" means no.
+    for (const char* answer : {"n\r", "\r"}) {
+        Terminal terminal(home, "sessions prune");
+        EXPECT_TRUE(terminal.wait("Delete them? [y/N]"));
+        EXPECT_EQ(left(), all);
+        terminal.type(answer);
+        EXPECT_TRUE(terminal.wait("Nothing has been deleted."));
+        EXPECT_EQ(left(), all);
+    }
+
+    // What another Proteus has open stays, also if it is opened or used while the question waits.
+    EXPECT_EQ(sql(home.db, rows_of({"ses_open", 45}) + rows_of({"ses_chosen", 45}) + rows_of({"ses_used", 45})), std::string());
+    {
+        Terminal first(home, "--resume ses_open");
+        EXPECT_TRUE(first.wait("Ask Proteus"));
+        Terminal terminal(home, "sessions prune --older-than 35");
+        EXPECT_TRUE(terminal.wait("Delete them? [y/N]"));
+        const std::string screen = terminal.screen();
+        CHECK_CASE(has(screen, "Last used more than 35 days ago:") && has(screen, "Open in another Proteus, so not deleted: ses_open") && !has(screen, "About ses_open"), screen);
+        Terminal second(home, "--resume ses_chosen");
+        EXPECT_TRUE(second.wait("Ask Proteus"));
+        EXPECT_EQ(sql(home.db, "UPDATE sessions SET updated_at = " + days_ago(0) + " WHERE id = 'ses_used'"), std::string());
+        terminal.type("y\r");
+        EXPECT_TRUE(terminal.wait("2 of them have been used or opened in the meantime, so not deleted."));
+        EXPECT_TRUE(terminal.wait("Deleted 2 sessions, 1 of their subagents and 1 empty one."));
+        EXPECT_TRUE(terminal.wait("The database takes "));
+    }
+    EXPECT_EQ(left(), std::string("ses_late\nses_today\nses_open\nses_chosen\nses_used\n"));
+
+    // --yes doesn't ask.
+    const Ran quiet = run(home, "sessions prune --older-than 4 --yes");
+    CHECK_CASE(quiet.code == 0 && has(quiet.out, "Deleted 3 sessions.") && has(quiet.out, "The database takes "), quiet.out + quiet.err);
+    EXPECT_EQ(left(), std::string("ses_today\nses_used\n"));
+    const Ran nothing = run(home, "sessions prune --yes");
+    CHECK_CASE(nothing.code == 0 && nothing.out == "There is no session to delete that was last used more than 30 days ago.\n", nothing.out + nothing.err);
+}
+
+TEST(all_files_with_conversations_are_secret) {
+    // SQLite keeps the old contents in the journal while it writes, on Windows, and all of them while it makes the file smaller.
+    for (const std::string name : {"state.db", "state.db-wal", "state.db-shm", "state.db-journal"}) {
+        CHECK_CASE(proteus::is_sensitive_secret_path("/home/me/.proteus/" + name), name);
+    }
+}
+
+TEST(queries_of_scripts_stay_in_their_own_database) {
+    const std::string ws = make_temp_dir("proteus_query_files");
+    proteus::Store store;
+    EXPECT_TRUE(store.open(ws + "/state.db").ok());
+    proteus::QueryEngine engine(&store, "ses_a", ws);
+    for (const std::string text : {"ATTACH '" + ws + "/state.db' AS other", "/* */ attach database '" + ws + "/new.db' AS other", "VACUUM INTO '" + ws + "/new.db'",
+                                   std::string("VACUUM"), std::string("DETACH main"), "SELECT 1; ATTACH '" + ws + "/new.db' AS other"}) {
+        CHECK_CASE(!engine.execute_json(text).ok(), text);
+    }
+    EXPECT_TRUE(engine.execute_json("SELECT 1 AS one").ok() && !has_file(ws + "/new.db"));
+}
+
 // The tables as Proteus 0.7.1 creates them, without those that have nothing to do with sessions.
 constexpr const char* kOldTables = R"SQL(
 CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL DEFAULT '', workspace_path TEXT NOT NULL DEFAULT '',
@@ -1271,6 +1603,38 @@ INSERT INTO messages(id, session_id, parent_msg_id, seq, role, content_json, tok
 INSERT INTO tool_audit(id, session_id, parent_call_id, tool_name, args_json, decision, duration_ms, result_summary, is_error, created_at)
     VALUES('aud_1', 'ses_old', '', 'read', '{"path":"a.txt"}', 'allow', 3, 'ok', 0, 1700000050);
 )SQL";
+
+TEST(upgrading_a_database_loses_nothing_when_the_disk_is_full) {
+    if (skip_on_windows("a process can't be kept from writing there")) return;
+    const std::string dir = make_temp_dir("proteus_upgrade_limits"), db = dir + "/old.db", copy = dir + "/state.db";
+    EXPECT_EQ(sql(db, std::string(kOldTables) + kOldRows), std::string());
+    const std::string old = all_rows(db);
+    const auto start = [&]() {
+        for (const char* ending : {"", "-wal", "-shm", "-journal"}) (void)unlink((copy + ending).c_str());
+        write_file_str(copy, read_file_str(db));
+    };
+    const auto open_it = [&]() {
+        proteus::Store store;
+        return store.open(copy).ok();
+    };
+    start();
+    EXPECT_TRUE(open_it());
+    const std::string upgraded = all_rows(copy);
+    EXPECT_TRUE(upgraded != old);
+    for (const bool dies : {false, true}) {
+        int before = 0, after = 0;
+        for (size_t limit = 0; after < 3 && limit < 1000000; limit += 4096) {
+            const std::string what = std::string(dies ? "killed" : "full") + " at " + std::to_string(limit) + ": ";
+            start();
+            (void)with_little_space(limit, dies, open_it);
+            const std::string now = all_rows(copy);
+            CHECK_CASE(now == old || now == upgraded, what + now);
+            ++(now == old ? before : after);
+            CHECK_CASE(open_it() && all_rows(copy) == upgraded, what + "the next start");
+        }
+        CHECK_CASE(before > 0 && after == 3, std::to_string(before) + " before, " + std::to_string(after) + " after");
+    }
+}
 
 TEST(databases_of_older_versions_go_on) {
     const std::string dir = make_temp_dir("proteus_schema");
