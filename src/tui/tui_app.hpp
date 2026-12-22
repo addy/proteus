@@ -320,6 +320,7 @@ private:
 
     // Slash commands & completions
     std::vector<PaletteEntry> collect_palette_entries() const;
+    std::vector<PaletteEntry> palette_matches() const;  // those that fit what was typed, the best ones first
     std::vector<std::string> command_names() const;
     void execute_slash_command(const std::string& raw_cmd);
     void refresh_mcp_picker_options();

@@ -2507,6 +2507,19 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
     return out;
 }
 
+// The names decide by the same rule as for the suggestions in the composer. The "/" can be left out here.
+std::vector<PaletteEntry> TuiApp::palette_matches() const {
+    const std::string typed = (palette_query_.starts_with('/') ? "" : "/") + palette_query_;
+    std::vector<PaletteEntry> matches;
+    for (auto& entry : collect_palette_entries()) {
+        if (fuzzy_contains(entry.command + " " + entry.description, palette_query_)) matches.push_back(std::move(entry));
+    }
+    std::stable_sort(matches.begin(), matches.end(), [&](const PaletteEntry& a, const PaletteEntry& b) {
+        return suggestion_rank(a.command, typed) < suggestion_rank(b.command, typed);
+    });
+    return matches;
+}
+
 // Every word that Enter takes for a command.
 std::vector<std::string> TuiApp::command_names() const {
     std::vector<std::string> names;
@@ -3699,13 +3712,7 @@ bool TuiApp::handle_modal_event(const InputEvent& ev) {
     if (ev.kind != InputEvent::Kind::Key && ev.kind != InputEvent::Kind::Paste) return true;
 
     if (modal_kind_ == ModalKind::SlashPalette) {
-        std::vector<PaletteEntry> all = collect_palette_entries();
-        std::vector<PaletteEntry> filtered;
-        for (const auto& e : all) {
-            if (fuzzy_contains(e.command + " " + e.description, palette_query_)) {
-                filtered.push_back(e);
-            }
-        }
+        const std::vector<PaletteEntry> filtered = palette_matches();
         if (ev.key == KeyCode::Escape) {
             modal_kind_ = ModalKind::None;
             return true;
@@ -6864,10 +6871,7 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
         buf.set_cursor(std::min(mr.x + mw - 2, mr.x + 4 + display_width(palette_query_)), mr.y + 1, true);
         buf.draw_hline(mr.x + 1, mr.y + 2, mw - 2, make_style(theme_.border, theme_.panel_bg));
 
-        std::vector<PaletteEntry> filtered;
-        for (const auto& e : collect_palette_entries()) {
-            if (fuzzy_contains(e.command + " " + e.description, palette_query_)) filtered.push_back(e);
-        }
+        const std::vector<PaletteEntry> filtered = palette_matches();
         int list_h = std::max(1, mh - 4);
         int sel_idx = filtered.empty() ? 0 : std::clamp(palette_selected_, 0, static_cast<int>(filtered.size()) - 1);
         int start = (sel_idx >= list_h) ? (sel_idx - list_h + 1) : 0;
