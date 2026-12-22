@@ -303,7 +303,7 @@ def shared_input(box):
 @check
 def project_folder_needs_trust(box):
     """A project's .proteus folder is used once the user has trusted it, and not before."""
-    hook = {"command": f"echo ran > '{box.path('ran.txt')}'"}
+    hook = {"command": f"echo ran > '{box.path('ran.txt')}'", "timeoutMs": 60000}  # the first PowerShell can take its time
     box.write(".proteus/hooks.json", json.dumps({"hooks": {"SessionStart": [hook]}}).encode())
     prompt = ("--print", "hi", *start_mock_model())
     code, output = box.run(*prompt)
