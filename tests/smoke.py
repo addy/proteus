@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -993,6 +994,35 @@ time.sleep(60)
         terminal.wait_for("Ask Proteus")
         terminal.press("\x1b[A")  # Up
         terminal.wait_for("a draft")
+
+
+@check
+def shell_ends_a_stopped_editor(box):
+    """Ctrl+Z in an editor stops Proteus, too. If the shell ends them then, the terminal stays as the shell has set it."""
+    if SYSTEM == "windows":
+        raise Skip("Windows has no such signals")
+    box.write("editor.py", b"""import os, signal, termios, time
+
+def end(*_):  # vim uses the terminal then, too, and the system stops the whole group for that
+    termios.tcsetattr(0, termios.TCSANOW, termios.tcgetattr(0))
+    os._exit(1)
+
+signal.signal(signal.SIGTERM, end)
+print("\x1b[?1049h\x1b[?1049l", end="", flush=True)  # it leaves its screen when it is stopped
+os.kill(0, signal.SIGTSTP)
+time.sleep(60)
+""")
+    env = box.environment() | {"VISUAL": f'"{sys.executable}" "{box.path("editor.py")}"', "PS1": "shell> "}
+    with Terminal(["/bin/bash", "--norc", "--noprofile", "-i"], box.workspace, env, timeout=TIMEOUT / 2) as terminal:
+        terminal.wait_for("shell>")
+        terminal.press(shlex.join(box.command("--tui", *start_mock_model())) + "\r")
+        terminal.wait_for("Ask Proteus")
+        terminal.press("\x18")  # Ctrl+X
+        terminal.wait_for("Stopped")
+        terminal.press("stty intr ^G; pid=$(jobs -p %1); kill %1; while kill -0 $pid 2> kill.txt; do sleep 0.1; done; echo 'the end'; stty -a\r")
+        terminal.wait_for("\nthe end")
+        terminal.wait_for("intr = ^G")
+        assert terminal.changed_modes() <= {"2004", "1034"}, terminal.changed_modes()  # these belong to the shell
 
 
 @check
