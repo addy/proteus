@@ -4488,7 +4488,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                                         false, "", cfg_.workspace_dir,
                                                         stop_blocks > 0);
                 auto ho = hooks_->fire(HookEvent::TurnEnd, payload, "TurnEnd");
-                if (ho.action == HookAction::Deny && !ho.reason.empty() && stop_blocks < 2) {
+                if (ho.action == HookAction::Deny && !is_blank_text(ho.reason) && stop_blocks < 2) {
                     ++stop_blocks;
                     Message cont;
                     cont.role = Role::User;
