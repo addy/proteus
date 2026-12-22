@@ -443,7 +443,9 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
 
         bool hook_denied = false;
         bool hook_ask = false;
-        if (is_disabled(e.tool_name) || is_disabled(hook_name)) {
+        if (e.tool_name == "verify_pipeline") {
+            // A verification script isn't a tool, so no hook sees it, and it can't be switched off.
+        } else if (is_disabled(e.tool_name) || is_disabled(hook_name)) {
             hook_denied = true;
             step.hook_reason = "disabled by policy";
             step.replayed_decision = "deny";
