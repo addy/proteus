@@ -1,11 +1,13 @@
 #include "store/store.hpp"
 
+#include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "llm/provider_auth.hpp"
 #include "store/session_locks.hpp"
 
 #include "sqlite3.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -289,6 +291,8 @@ struct AddedColumn {
 };
 constexpr AddedColumn kAddedColumns[] = {
     {1, "sessions", "effort", "TEXT"},
+    {2, "tool_audit", "args_message_id", "TEXT NOT NULL DEFAULT ''"},
+    {2, "tool_audit", "args_call", "INTEGER NOT NULL DEFAULT 0"},
 };
 constexpr int64_t kSchemaVersion = std::end(kAddedColumns)[-1].version;
 
@@ -320,6 +324,19 @@ Status run_sql(sqlite3* db, const std::string& sql, std::initializer_list<SqlVal
         if (read_row) read_row(sg.stmt);
     }
     return rc == SQLITE_DONE ? Status::Ok() : Status::Err(sqlite3_errmsg(db));
+}
+
+// The arguments of the tool calls in a saved reply
+std::vector<std::string> saved_call_arguments(const std::string& content_json) {
+    std::vector<std::string> arguments;
+    yyjson_doc* doc = yyjson_read(content_json.c_str(), content_json.size(), 0);
+    size_t i = 0, count = 0;
+    yyjson_val* call = nullptr;
+    yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(doc), "tool_calls"), i, count, call) {
+        arguments.push_back(json_str(call, "args_json"));
+    }
+    yyjson_doc_free(doc);
+    return arguments;
 }
 
 constexpr const char* kSessionColumns =
@@ -669,31 +686,25 @@ Status Store::log_tool_audit(const ToolAuditRecord& rec) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Status::Err("Store not open");
 
-    std::string id = rec.id.empty() ? generate_id("aud") : rec.id;
-    int64_t ts = rec.created_at ? rec.created_at : unix_now_sec();
-
-    StmtGuard sg;
-    const char* sql =
-        "INSERT INTO tool_audit(id, session_id, parent_call_id, tool_name, args_json, decision, "
-        "duration_ms, result_summary, is_error, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        return Status::Err(sqlite3_errmsg(db_));
+    // The model's reply is saved before its tools run, and has the same arguments, unless a hook changed them or a script made
+    // the call. So a long text, such as that of a whole file, stays there, and the row says where it is.
+    std::string message_id;
+    int64_t message_call = 0;
+    if (rec.args_json.size() > 256) {
+        (void)run_sql(db_, "SELECT id, content_json FROM messages WHERE session_id = ? AND role = 'assistant' ORDER BY seq DESC LIMIT 1",
+                      {rec.session_id}, [&](sqlite3_stmt* stmt) {
+            const auto calls = saved_call_arguments(col_text(stmt, 1));
+            const auto same = std::find(calls.begin(), calls.end(), rec.args_json);
+            if (same == calls.end()) return;
+            message_id = col_text(stmt, 0);
+            message_call = same - calls.begin();
+        });
     }
-    sqlite3_bind_text(sg.stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 2, rec.session_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 3, rec.parent_call_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 4, rec.tool_name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 5, rec.args_json.c_str(),
-                      static_cast<int>(rec.args_json.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 6, rec.decision.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(sg.stmt, 7, rec.duration_ms);
-    sqlite3_bind_text(sg.stmt, 8, rec.result_summary.c_str(),
-                      static_cast<int>(rec.result_summary.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_int(sg.stmt, 9, rec.is_error ? 1 : 0);
-    sqlite3_bind_int64(sg.stmt, 10, ts);
-
-    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
-    return Status::Ok();
+    return run_sql(db_, "INSERT INTO tool_audit(id, session_id, parent_call_id, tool_name, args_json, args_message_id, args_call, decision, "
+                        "duration_ms, result_summary, is_error, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   {rec.id.empty() ? generate_id("aud") : rec.id, rec.session_id, rec.parent_call_id, rec.tool_name,
+                    message_id.empty() ? rec.args_json : std::string(), message_id, message_call, rec.decision, rec.duration_ms,
+                    rec.result_summary, int64_t{rec.is_error}, rec.created_at ? rec.created_at : unix_now_sec()});
 }
 
 Result<std::vector<ToolAuditRecord>> Store::list_tool_audit(const std::string& session_id,
@@ -701,33 +712,31 @@ Result<std::vector<ToolAuditRecord>> Store::list_tool_audit(const std::string& s
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Result<std::vector<ToolAuditRecord>>::Err("Store not open");
 
-    StmtGuard sg;
-    const char* sql =
-        "SELECT id, session_id, parent_call_id, tool_name, args_json, decision, duration_ms, "
-        "result_summary, is_error, created_at FROM tool_audit WHERE session_id = ? "
-        "ORDER BY created_at ASC, rowid ASC LIMIT ?";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        return Result<std::vector<ToolAuditRecord>>::Err(sqlite3_errmsg(db_));
-    }
-    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(sg.stmt, 2, limit);
-
     std::vector<ToolAuditRecord> out;
-    while (sqlite3_step(sg.stmt) == SQLITE_ROW) {
+    const Status st = run_sql(db_, "SELECT a.id, a.session_id, a.parent_call_id, a.tool_name, a.args_json, a.decision, a.duration_ms, "
+                                   "a.result_summary, a.is_error, a.created_at, a.args_call, m.content_json "
+                                   "FROM tool_audit a LEFT JOIN messages m ON m.id = a.args_message_id WHERE a.session_id = ? "
+                                   "ORDER BY a.created_at ASC, a.rowid ASC LIMIT ?",
+                              {session_id, int64_t{limit}}, [&](sqlite3_stmt* stmt) {
         ToolAuditRecord rec;
-        rec.id = col_text(sg.stmt, 0);
-        rec.session_id = col_text(sg.stmt, 1);
-        rec.parent_call_id = col_text(sg.stmt, 2);
-        rec.tool_name = col_text(sg.stmt, 3);
-        rec.args_json = col_text(sg.stmt, 4);
-        rec.decision = col_text(sg.stmt, 5);
-        rec.duration_ms = sqlite3_column_int64(sg.stmt, 6);
-        rec.result_summary = col_text(sg.stmt, 7);
-        rec.is_error = sqlite3_column_int(sg.stmt, 8) != 0;
-        rec.created_at = sqlite3_column_int64(sg.stmt, 9);
+        rec.id = col_text(stmt, 0);
+        rec.session_id = col_text(stmt, 1);
+        rec.parent_call_id = col_text(stmt, 2);
+        rec.tool_name = col_text(stmt, 3);
+        rec.args_json = col_text(stmt, 4);
+        rec.decision = col_text(stmt, 5);
+        rec.duration_ms = sqlite3_column_int64(stmt, 6);
+        rec.result_summary = col_text(stmt, 7);
+        rec.is_error = sqlite3_column_int(stmt, 8) != 0;
+        rec.created_at = sqlite3_column_int64(stmt, 9);
+        if (sqlite3_column_type(stmt, 11) != SQLITE_NULL) {
+            auto calls = saved_call_arguments(col_text(stmt, 11));
+            const size_t call = static_cast<size_t>(sqlite3_column_int64(stmt, 10));
+            if (call < calls.size()) rec.args_json = std::move(calls[call]);
+        }
         out.push_back(std::move(rec));
-    }
-    return Result<std::vector<ToolAuditRecord>>::Ok(std::move(out));
+    });
+    return st.ok() ? Result<std::vector<ToolAuditRecord>>::Ok(std::move(out)) : Result<std::vector<ToolAuditRecord>>::Err(st.error->message);
 }
 
 Status Store::save_session_prefix(const std::string& session_id, const SessionPrefix& prefix) {
