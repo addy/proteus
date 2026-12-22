@@ -74,7 +74,7 @@ proteus/
 │   │   ├── git_files.cpp/hpp   # What git ignores (.gitignore) and what it tracks (.git/index)
 │   │   ├── file_walk.cpp/hpp   # Visits the files below a folder as git sees them, and reports what it left out
 │   │   ├── program.cpp/hpp     # Finds and starts every other program: shells, MCP servers, hooks, git
-│   │   ├── version.hpp         # The version, for --version and for servers
+│   │   ├── version.hpp         # The version, for --version, servers and packed programs
 │   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes
 │   │   ├── zip_file_close.cpp  # Corrects how Cosmopolitan closes files while another thread opens one in /zip
 │   │   ├── sched_yield.cpp     # Corrects how Cosmopolitan's threads wait on Intel Macs

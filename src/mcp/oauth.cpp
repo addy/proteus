@@ -3,6 +3,7 @@
 #include "mbedtls/sha256.h"
 #include "core/program.hpp"
 #include "core/json_compact.hpp"
+#include "core/version.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -675,7 +676,8 @@ Result<OAuthDiscovery> OAuthManager::discover(
             if (to_lower(k) != "authorization") probe.headers.emplace_back(k, v);
         }
         probe.body =
-            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":"0.5.1"}}})";
+            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proteus","version":")" +
+            std::string(kVersion) + R"("}}})";
         auto presp = http_.request(probe);
         if (presp.ok() && presp.value->meta.status_code == 401) {
             effective_www_auth = presp.value->meta.get_header("www-authenticate");
