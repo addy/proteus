@@ -441,6 +441,9 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
         step.tool_name = e.tool_name;
         step.recorded_decision = e.decision.empty() ? "allow" : e.decision;
 
+        // A verification script that couldn't be read was refused without a decision, so none can have changed.
+        const bool undecided = e.tool_name == "verify_pipeline" && replay_detail::is_deny_decision(e.decision) &&
+                               !e.output.starts_with("Permission denied");
         bool hook_denied = false;
         bool hook_ask = false;
         if (e.tool_name == "verify_pipeline") {
@@ -467,7 +470,9 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
             }
         }
 
-        if (!hook_denied) {
+        if (undecided) {
+            step.replayed_decision = step.recorded_decision;
+        } else if (!hook_denied) {
             std::string perm_dec = replay_detail::evaluate_replay_permission(
                 workspace_dir, e.tool_name, effective_args, permissions, step.recorded_decision);
             if (hook_ask && perm_dec != "deny" &&
@@ -523,6 +528,9 @@ Result<ReplayReport> replay_session_policies(Store& store,
 
     auto audit_res = store.list_tool_audit(session_id, 100000);
     if (!audit_res.ok()) return Result<ReplayReport>::Err(audit_res.error->message);
+    if (audit_res.value->empty()) {
+        if (const auto session = store.get_session(session_id); !session.ok()) return Result<ReplayReport>::Err(session.error->message);
+    }
 
     std::vector<CassetteEntry> entries;
     entries.reserve(audit_res.value->size());
