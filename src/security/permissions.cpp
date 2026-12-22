@@ -243,6 +243,9 @@ static bool is_disabled_tool_match(const std::vector<std::string>& disabled,
     return false;
 }
 
+// A script, or a saved tool, which is one. Each call in it is checked on its own.
+static bool runs_script(std::string_view tool) { return tool == "code_exec" || tool.starts_with("promoted:"); }
+
 static bool is_file_tool(std::string_view tool) {
     return tool == "read" || tool == "write" || tool == "edit" || tool == "glob" || tool == "grep";
 }
@@ -897,8 +900,7 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
         }
     }
 
-    // Each call in a script is checked on its own.
-    if (req.tool_name == "code_exec" && mode_ == ApprovalMode::Auto) return PermissionEffect::Allow;
+    if (mode_ == ApprovalMode::Auto && perm_detail::runs_script(req.tool_name)) return PermissionEffect::Allow;
 
     // Looking around in the workspace, and in what is packed into the program, needs no question.
     if (req.tool_name == "read" || req.tool_name == "glob" || req.tool_name == "grep") {
@@ -942,7 +944,7 @@ bool PermissionEngine::can_allow(const std::string& tool, std::optional<Approval
     if (any(rules_, PermissionEffect::Ask, every_call)) return false;
     if (any(rules_, PermissionEffect::Allow, some_calls)) return true;
     return tool == "read" || tool == "glob" || tool == "grep" ||
-           ((tool == "shell" || tool == "code_exec") && mode == ApprovalMode::Auto);
+           (mode == ApprovalMode::Auto && (tool == "shell" || perm_detail::runs_script(tool)));
 }
 
 TerminalQuestion::TerminalQuestion(std::function<bool()> withdrawn, int input) : withdrawn_(std::move(withdrawn)) {
