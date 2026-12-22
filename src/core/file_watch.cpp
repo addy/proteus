@@ -72,7 +72,10 @@ std::string WatchedFiles::status() const {
 std::string WatchedFiles::notes() const {
     using End = FileWalkReport::End;
     std::string out;
-    if (until_) {
+    if (until_ && until_->empty()) {
+        out += "(watches nothing yet, because it found no file within " + std::to_string(limits_.max_ms / 1000) +
+               " s. Name a smaller folder.)\n";
+    } else if (until_) {
         const std::string limit = walk_.end == End::OutOfTime
                                       ? "it can look at in " + std::to_string(limits_.max_ms / 1000) + " s"
                                       : std::to_string(limits_.max_files);
