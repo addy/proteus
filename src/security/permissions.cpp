@@ -909,6 +909,12 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     return PermissionEffect::Ask;
 }
 
+bool PermissionEngine::allows_at_once(const PermissionRequest& req) const {
+    bool always_asks = false;
+    const PermissionEffect effect = evaluate_with_meta(req, &always_asks);
+    return effect == PermissionEffect::Allow || (effect == PermissionEffect::Ask && !always_asks && yolo());
+}
+
 // In the order of evaluate_with_meta().
 bool PermissionEngine::can_allow(const std::string& tool, std::optional<ApprovalMode> in_mode) const {
     std::lock_guard<std::mutex> lock(mu_);

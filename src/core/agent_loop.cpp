@@ -3215,6 +3215,11 @@ std::string AgentLoop::why_unavailable(const std::string& tool_name, const std::
     return "Tool '" + tool_name + "' isn't available to this subagent. It has " + prefix_tool_names(allowed) + ".";
 }
 
+std::string AgentLoop::why_no_files(const std::string& tool, Caller caller) const {
+    std::string why = why_unavailable(tool, tool, caller);
+    return why.empty() ? why_no_search(permissions_, cfg_.workspace_dir, tool) : why;
+}
+
 ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                   const std::string& args_json,
                                                   const std::string& parent_call_id,
@@ -3397,6 +3402,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         CodeModeOptions opts;
         opts.timeout_ms = timeout_ms;
         opts.should_cancel = should_cancel;
+        opts.why_no_files = [this, caller](const std::string& tool) { return why_no_files(tool, caller); };
         std::atomic<bool> only_read{true};  // calls in Promise.all come from several threads
         ScriptImages images;
         CodeModeEngine engine(
@@ -3657,6 +3663,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         opts.nested_depth = tl_promoted_depth;
         opts.max_nested_depth = kMaxPromotedNestedDepth;
         opts.should_cancel = should_cancel;
+        opts.why_no_files = [this, caller](const std::string& tool) { return why_no_files(tool, caller); };
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
@@ -4152,6 +4159,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     opts.timeout_ms = 60000;
     opts.count_server_time = true;
     opts.should_cancel = cbs.should_cancel;
+    opts.why_no_files = [this](const std::string& tool) { return why_no_files(tool, Caller::VerifyScript); };
     opts.ctx_json =
         vp_build_ctx_json(session_id_, cfg_.workspace_dir, rel_files, final_text, attempt, max_attempts);
     opts.capture_return_json = true;

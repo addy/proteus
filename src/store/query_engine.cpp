@@ -1027,6 +1027,12 @@ bool QueryEngine::ensure_tables_needed(sqlite3* mem_db,
         err = populate_session_kv(mem_db, source_truncated);
         if (!err.ok()) return false;
     }
+    for (const auto& [table, tool] : {std::pair<const char*, const char*>{"repo_files", "glob"}, {"repo_symbols", "grep"}}) {
+        const std::string why = tokens.count(table) && why_no_files_ ? why_no_files_(tool) : "";
+        if (why.empty()) continue;
+        err = Status::Err(std::string(table) + " isn't available. " + why);
+        return false;
+    }
     if (tokens.count("repo_files")) {
         err = populate_repo_files(mem_db, limits, deadline_ms, source_truncated);
         if (!err.ok()) return false;

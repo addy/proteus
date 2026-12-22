@@ -25,6 +25,8 @@ struct CodeModeOptions {
     std::function<bool()> should_cancel;           // optional cooperative cancel callback
     bool count_server_time = false;                // timeout_ms also covers the time that the script only waits for MCP servers
     std::string script_name = "<code_exec>";       // in the errors of the script
+    // Why the script can't search the workspace with `glob` or `grep`, or "". Its SQL shows the same files.
+    std::function<std::string(const std::string& tool)> why_no_files;
     std::string ctx_json;                          // optional JSON injected as globalThis.ctx metadata
     bool capture_return_json = false;              // populate return_json with JSON-serialized return value
     bool export_default_fn = false;                // rewrite `export default` and invoke with `ctx`

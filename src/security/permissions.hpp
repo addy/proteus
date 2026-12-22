@@ -251,6 +251,9 @@ public:
                                         bool* locked_ask_out,
                                         bool* explicit_ask_out = nullptr) const;
 
+    // Whether check() would allow it without asking anybody.
+    bool allows_at_once(const PermissionRequest& req) const;
+
     // Full check including yolo, interactive prompt (if Ask), and persistent/session rule recording.
     // `hook_question` is set when a hook wants a confirmation: then the user is asked even if a rule
     // allows the call, and that one answer settles both. Deny rules still come first.
