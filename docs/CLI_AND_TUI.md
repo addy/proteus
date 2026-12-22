@@ -382,7 +382,7 @@ A session goes together with those of its subagents, once none of them has been 
 
 ## Interactive TUI
 
-Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. By default it inherits your terminal's background and foreground with the Pelagic Seafoam Truecolor palette, customizable via `themes/default.json`.
+Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchronized frames, Kitty keyboard protocol support, SGR mouse scrolling, and `libgrapheme` width handling. Control characters in what it shows, such as a reply, the output of a tool or a file name, are left out. By default it inherits your terminal's background and foreground with the Pelagic Seafoam Truecolor palette, customizable via `themes/default.json`.
 
 - **Inline thinking summaries:** Reasoning/thinking summaries render directly inline in the transcript as clean markdown bullets tagged with `· summary` (capped to 4 lines for long chains of thought; click or press `Ctrl+O` to expand). Between read-only steps they are part of the `Explored` row.
 - **Running commands:** Once a `shell` command has run for a second, its row shows the last four lines of its output until it ends. If it takes longer than its limit, it [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers): the row then says `→ background`, and the tray shows the task.

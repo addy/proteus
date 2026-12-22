@@ -2,6 +2,7 @@
 
 #include "core/process_util.hpp"
 #include "core/program.hpp"
+#include "core/utf8.hpp"
 #include "mcp/oauth.hpp"
 #include "tui/terminal_guard.hpp"
 
@@ -336,6 +337,7 @@ uint8_t grapheme_cell_width(std::string_view grapheme) {
     }
 
     if (!has_first) return 0;
+    if (first_cp < 0x20 || (first_cp >= 0x7F && first_cp <= 0x9F)) return 0;  // control characters
     if (has_zwj || has_keycap) return 2;
     if (has_fe0e) return 1;
     if (has_fe0f && (first_cp >= 0x2000 || first_cp == 0x00A9 || first_cp == 0x00AE)) return 2;
@@ -510,6 +512,7 @@ void CellBuffer::set_cell(int x, int y, std::string_view grapheme, uint8_t width
         c.text = " ";
     } else {
         c.text.assign(grapheme.data(), grapheme.size());
+        if (static_cast<unsigned char>(grapheme[0]) >= 0x80) c.text = to_valid_utf8(std::move(c.text));
     }
     c.style = style;
     c.width = width;
@@ -1278,14 +1281,17 @@ TerminalSession::~TerminalSession() {
     leave();
 }
 
-void TerminalSession::set_title(std::string_view title) const {
+std::string terminal_title(std::string_view title) {
     std::string seq = "\x1b]0;";
-    for (char c : title) {
-        if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7F) seq.push_back(c);
+    for (size_t pos = 0; pos < title.size();) {
+        const size_t start = pos;
+        const char32_t c = utf8_next(title, pos);
+        if (c >= 0x20 && (c < 0x7F || c > 0x9F)) seq += to_valid_utf8(std::string(title.substr(start, pos - start)));
     }
-    seq.push_back('\x07');
-    write_all(seq);
+    return seq + '\x07';
 }
+
+void TerminalSession::set_title(std::string_view title) const { write_all(terminal_title(title)); }
 
 static std::string term_status(std::string_view state, std::string_view kind) {
     std::string seq = "\x1b]7501;state=";

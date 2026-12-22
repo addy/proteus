@@ -304,6 +304,9 @@ private:
     uint16_t high_ = 0;  // the first half of a character that takes two events
 };
 
+// The sequence that sets the title of the window. Control characters in the title are left out.
+std::string terminal_title(std::string_view title);
+
 // RAII alternate-screen TTY session with raw mode, SIGWINCH, and wakeable poll loop. If a signal ends Proteus, the
 // terminal is given back, too (see terminal_guard.hpp).
 class TerminalSession {
