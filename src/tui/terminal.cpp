@@ -350,13 +350,23 @@ uint8_t grapheme_cell_width(std::string_view grapheme) {
     return static_cast<uint8_t>(w);
 }
 
+namespace {
+
+// How many bytes belong to the grapheme at `pos`. In ASCII, which most text is, every character is one.
+size_t grapheme_length(std::string_view utf8, size_t pos) {
+    const auto is_ascii = [&](size_t i) { return i >= utf8.size() || static_cast<unsigned char>(utf8[i]) < 0x80; };
+    if (is_ascii(pos) && is_ascii(pos + 1) && utf8[pos] >= ' ') return 1;
+    const size_t step = grapheme_next_character_break_utf8(utf8.data() + pos, utf8.size() - pos);
+    return std::clamp<size_t>(step, 1, utf8.size() - pos);
+}
+
+}  // namespace
+
 std::vector<GraphemeSlice> split_graphemes(std::string_view utf8) {
     std::vector<GraphemeSlice> out;
     size_t pos = 0;
     while (pos < utf8.size()) {
-        size_t step = grapheme_next_character_break_utf8(utf8.data() + pos, utf8.size() - pos);
-        if (step == 0) step = 1;
-        if (pos + step > utf8.size()) step = utf8.size() - pos;
+        const size_t step = grapheme_length(utf8, pos);
         std::string_view g = utf8.substr(pos, step);
         out.push_back(GraphemeSlice{g, grapheme_cell_width(g)});
         pos += step;
@@ -368,9 +378,7 @@ int display_width(std::string_view utf8) {
     int total = 0;
     size_t pos = 0;
     while (pos < utf8.size()) {
-        size_t step = grapheme_next_character_break_utf8(utf8.data() + pos, utf8.size() - pos);
-        if (step == 0) step = 1;
-        if (pos + step > utf8.size()) step = utf8.size() - pos;
+        const size_t step = grapheme_length(utf8, pos);
         total += grapheme_cell_width(utf8.substr(pos, step));
         pos += step;
     }

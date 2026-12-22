@@ -452,6 +452,12 @@ TEST(copying_takes_the_last_answer_or_one_of_its_code_blocks) {
     EXPECT_EQ(copied("0"), "Type /copy for the last answer, or /copy 2 for its second code block.");
     EXPECT_EQ(copied("1st"), copied("0"));
 
+    // A table is copied as it was written, however it is shown.
+    add(TranscriptItem::Kind::Assistant, "|a|b|\n|-|-|\n|*x*|y|");
+    EXPECT_EQ(copied(""), "|a|b|\n|-|-|\n|*x*|y||the last answer (3 lines)");
+    EXPECT_EQ(copied("1"), "There is no code block in the last answer.");
+    items.pop_back();
+
     // What follows isn't an answer. A thought isn't one either.
     add(TranscriptItem::Kind::ToolCard, "");
     add(TranscriptItem::Kind::Notice, "a notice");
@@ -485,9 +491,141 @@ TEST(selecting_code_with_the_mouse_takes_nothing_else) {
     s.draw();
     const int first = s.row_with("if make"), second = s.row_with("if a:");
     EXPECT_TRUE(first > 0 && second > first);
-    EXPECT_EQ(selection(s.buf, first, first + 4), std::string("if make \\\n    all; then\n\n  echo ok\nfi"));
-    EXPECT_EQ(selection(s.buf, second, second + 1), std::string("if a:\n  b()"));
+    const std::string shell_code = selection(s.buf, first, first + 4), python_code = selection(s.buf, second, second + 1);
+    EXPECT_EQ(shell_code, "if make \\\n    all; then\n\n  echo ok\nfi");
+    EXPECT_EQ(python_code, "if a:\n  b()");
     EXPECT_TRUE(s.row(first - 1).find("── sh ──") != std::string::npos);
+}
+
+TEST(asterisks_in_plain_text_stay) {
+    // Bold text in <b>, italics in <i>, code in backticks
+    const Theme theme;
+    const auto shown = [&](std::string_view markdown) {
+        std::string out;
+        for (const StyledLine& line : render_markdown(markdown, 200, theme, theme.bg)) {
+            for (const StyledSpan& span : line.spans) {
+                std::string text = span.text;
+                if (span.style.fg == theme.accent) text = "`" + text + "`";
+                if (span.style.attrs & kAttrItalic) text = "<i>" + text + "</i>";
+                if (span.style.attrs & kAttrBold) text = "<b>" + text + "</b>";
+                out += text;
+            }
+        }
+        return out;
+    };
+    for (const std::string text :
+         {"plain int *a, *b", "int *a,*b;", "char **argv, char **envp", "f(*args, **kwargs)", "x = *p; y = *q;",
+          "2 * 3 * 4", "a*b*c", "2**3**4", "*p and a*b", "*unfinished", "**unfinished", ".*foo.*",
+          "src/*.cpp, tests/*.cpp", "*.cpp,*.hpp", "*.a/*.b", "**/*.ts and src/**/*.ts, tests/**/*.ts",
+          "/* one */ and /* two */", "COUNT(*) and SUM(*)", "my__long__name", "__init__ and __main__",
+          "C:\\temp\\*.log and C:\\*.tmp"}) {
+        CHECK_CASE(shown(text) == text, text + " -> " + shown(text));
+    }
+    const std::vector<std::pair<std::string, std::string>> formatted = {
+        {"a *b c* d", "a <i>b c</i> d"},
+        {"(*see below*), *really*.", "(<i>see below</i>), <i>really</i>."},
+        {"**First,** then **this**:", "<b>First,</b> then <b>this</b>:"},
+        {"**N**etwork **A**ddress", "<b>N</b>etwork <b>A</b>ddress"},
+        {"这是**重点**吗", "这是<b>重点</b>吗"},
+        {"***both*** **a *b* c** *a **b***", "<b><i>both</i></b> <b>a </b><b><i>b</i></b><b> c</b> <i>a </i><b><i>b</i></b>"},
+        {"**src/** and **.env** and **/etc/hosts**", "<b>src/</b> and <b>.env</b> and <b>/etc/hosts</b>"},
+        {"**GET**/**POST**, **a*b**", "<b>GET</b>/<b>POST</b>, <b>a*b</b>"},
+        {"__two words__", "<b>two words</b>"},
+        {"snake\\_case, 5 \\* 3, \\*not this\\*", "snake_case, 5 * 3, *not this*"},
+        {"`a*b*c` and ``a `b` c``", "`a*b*c` and `a `b` c`"},
+        {"**`make *.o`**", "<b>`make *.o`</b>"},
+    };
+    for (const auto& [markdown, expected] : formatted) CHECK_CASE(shown(markdown) == expected, markdown + " -> " + shown(markdown));
+}
+
+TEST(tables_are_laid_out) {
+    const Theme theme;
+    const auto shown = [&](std::string_view markdown, int width) {
+        std::string out;
+        for (const StyledLine& line : render_markdown(markdown, width, theme, theme.bg)) {
+            std::string text;
+            for (const StyledSpan& span : line.spans) text += span.text;
+            CHECK_CASE(display_width(text) <= width, text);
+            out += text + "\n";
+        }
+        return out;
+    };
+    const std::string table =
+        "Files:\n"
+        "| Name | Size | Note |\n"
+        "|:-----|-----:|------|\n"
+        "| `src/a.cpp` | 12 | The **first** file, 5 €, with \\| and `a|b` in a long note |\n"
+        "| 目录 | 3 |\n"
+        "\n"
+        "That | is all.";
+    const auto top = [](int last_column) {
+        std::string out = "Files:\nName      │ Size │ Note\n──────────┼──────┼─";
+        for (int i = 0; i < last_column; ++i) out += "─";
+        return out + "\n";
+    };
+    EXPECT_EQ(shown(table, 110), top(50) +
+              "src/a.cpp │   12 │ The first file, 5 €, with | and a|b in a long note\n"
+              "目录      │    3 │\n"
+              "\n"
+              "That | is all.\n");
+    // Long cells get more lines.
+    EXPECT_EQ(shown(table, 40), top(21) +
+              "src/a.cpp │   12 │ The first file, 5 €,\n"
+              "          │      │ with | and a|b in a\n"
+              "          │      │ long note\n"
+              "目录      │    3 │\n"
+              "\n"
+              "That | is all.\n");
+    // Where that would be too narrow, each row is a list.
+    EXPECT_EQ(shown(table, 20),
+              "Files:\n"
+              "Name: src/a.cpp\n"
+              "Size: 12\n"
+              "Note: The first\n"
+              "  file, 5 €, with |\n"
+              "  and a|b in a long\n"
+              "  note\n"
+              "\n"
+              "Name: 目录\n"
+              "Size: 3\n"
+              "\n"
+              "That | is all.\n");
+    // While it is being written, and next to other things
+    EXPECT_EQ(shown("| a | b |\n|--", 40), "| a | b |\n|--\n");
+    EXPECT_EQ(shown("| a | b |\n|---|:-:|", 40), "a │ b\n──┼──\n");
+    EXPECT_EQ(shown("a | b\n:-: | -:\nlong cell | 1\n- item", 40), "    a     │ b\n──────────┼──\nlong cell │ 1\n• item\n");
+    EXPECT_EQ(shown("one\n---", 10), "one\n──────────\n");
+    EXPECT_EQ(shown("| one | two | three | four | five |\n|-|-|-|-|-|", 12), "one\ntwo\nthree\nfour\nfive\n");
+
+    // What counts is the width on the screen, also of what isn't ASCII and of links.
+    const std::string gap(19, ' ');
+    const std::string wide = shown("|a|b|\n|-|-|\n|✅ 完了|x|\n|[docs](https://example.com)|y|", 60);
+    EXPECT_TRUE(wide.starts_with("a      " + gap + " │ b\n"));
+    EXPECT_TRUE(wide.ends_with("\n✅ 完了" + gap + " │ x\ndocs (https://example.com) │ y\n"));
+
+    // In a window that changes its size
+    TestScreen s;
+    s.app.add_assistant_item(table);
+    s.draw();
+    const int row = s.row_with("src/a.cpp");
+    const std::string before = s.row(row);
+    EXPECT_TRUE(before.find("in a long note") != std::string::npos);
+    s.cols = 45;
+    s.draw();
+    EXPECT_TRUE(s.row(row).find("5 €, ") != std::string::npos && s.row(row + 2).find("│ long note") != std::string::npos);
+    s.cols = 80;
+    s.draw();
+    EXPECT_EQ(s.row(row), before);
+}
+
+TEST(code_blocks_can_have_tildes) {
+    const Theme theme;
+    std::string out;
+    for (const StyledLine& line : render_markdown("~~~py\nx = 1\n```\n~~~\nafter", 14, theme, theme.bg)) {
+        for (const StyledSpan& span : line.spans) out += span.text;
+        out += "\n";
+    }
+    EXPECT_EQ(out, "── py ────────\nx = 1\n```\n──────────────\nafter\n");
 }
 
 TEST(the_diff_of_an_edit_is_complete) {
