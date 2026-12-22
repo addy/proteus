@@ -51,4 +51,9 @@ uint32_t native_exit_code(uint32_t wait_status);
 // codes again.
 void require_native_exit_codes();
 
+// Call at the start of main(). On Windows, Cosmopolitan gives stdout and stderr a position of their own
+// and starts both at 0, so with "> file 2>&1" they would overwrite each other, and with ">> file" what
+// was there before.
+void continue_redirected_output();
+
 }  // namespace proteus

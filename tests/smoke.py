@@ -242,6 +242,22 @@ def prompt_with_a_tool_call(box):
 
 
 @check
+def redirected_output(box):
+    """Output and messages in one file leave each other alone, and what the file held before."""
+    box.write("note.txt", b"plum\n")
+    command = box.command("--print", "hi", *start_mock_model())
+    with open(box.path("log.txt"), "wb") as log:
+        log.write(b"An earlier line.\n")
+        log.flush()
+        code = subprocess.run(command, cwd=box.workspace, env=box.environment(), stdin=subprocess.DEVNULL,
+                              stdout=log, stderr=subprocess.STDOUT, timeout=TIMEOUT).returncode
+    text = box.read("log.txt").decode("utf-8", "replace")
+    assert code == 0, (code, text)
+    for part in ("An earlier line.", "[tool -> read]", "The note says PLUM."):
+        assert part in text, (part, text)
+
+
+@check
 def project_folder_needs_trust(box):
     """A project's .proteus folder is used once the user has trusted it, and not before."""
     # The default limit of 10 seconds is too short on GitHub's Windows machines: PowerShell starts slowly there.
