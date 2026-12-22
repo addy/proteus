@@ -691,6 +691,26 @@ TEST(a_message_during_a_turn_goes_with_the_next_step) {
     EXPECT_EQ(transcript_of(*kb.app), before);
 }
 
+// The suggestions belong to the draft, and that has moved.
+TEST(suggestions_leave_a_message_that_comes_back_alone) {
+    const std::pair<std::string, std::string> cases[] = {{"/mod", "second\n\n/mod"},
+                                                         {"look at @pl", "second\n\nlook at @plan.txt "}};
+    for (const auto& [draft, after_tab] : cases) {
+        SlowModel model({"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
+        AgentRig rig("proteus_moved_suggestions", model.server.url());
+        write_file_str(rig.ws + "/plan.txt", "1.");
+        auto agent = rig.agent();
+        Keyboard kb(context_of(rig, *agent));
+        begin(kb, model, "the turn that fails");
+        kb.send("second");
+        kb.type(draft);
+        model.answer();
+        EXPECT_TRUE(kb.wait_until([&] { return kb.app->queued_count() == 0; }));
+        (void)kb.press(KeyCode::Tab);
+        CHECK_CASE(kb.text() == after_tab, kb.text());
+    }
+}
+
 TEST(esc_takes_waiting_messages_back) {
     SlowModel model({look_around(), chat_text("Done.")});
     AgentRig rig("proteus_take_back", model.server.url());
