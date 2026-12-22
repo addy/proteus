@@ -187,6 +187,7 @@ std::string tool_names(proteus::McpManager& mcp) {
 //
 //     echo         says its text again
 //     send         returns its text as the whole result, which has to be JSON
+//     repeat       returns the whole message that has asked for it, as text. So do prompts, as JSON
 //     look         returns images of these sizes, such as "640x480 3840x2160+20000", which is 20,000 bytes larger
 //     leave        answers and ends
 //     crash        ends without an answer
@@ -262,6 +263,7 @@ TEST_PROGRAM(mcp_server) {
         else if (m.method == "resources/read" && m.text == "a:wait") note("waiting " + m.id);
         else if (m.method == "resources/read" && m.text.starts_with("{")) say(rpc_result(m.id, m.text));
         else if (m.method == "resources/read") say(rpc_result(m.id, R"({"contents":[{"uri":"a:b","text":"healthy"}]})"));
+        else if (m.method == "prompts/get") say(rpc_result(m.id, proteus::trim(line)));
         if (m.method != "tools/call") continue;
         note(m.tool);
         if (m.tool == "crash") {
@@ -304,7 +306,10 @@ TEST_PROGRAM(mcp_server) {
             asked[id] = "null";
             usleep(static_cast<useconds_t>(until_answer_ms) * 1000);
         }
-        say(rpc_result(m.id, m.tool == "send" ? m.text : m.tool == "look" ? images_result(m.text) : text_result(m.tool == "leave" ? "bye" : m.text)));
+        say(rpc_result(m.id, m.tool == "send"     ? m.text
+                             : m.tool == "look"   ? images_result(m.text)
+                             : m.tool == "repeat" ? text_result(line)
+                                                  : text_result(m.tool == "leave" ? "bye" : m.text)));
         if (m.tool == "leave") return 0;
     }
     return 0;
@@ -614,6 +619,55 @@ TEST(calls_over_http_are_sent_only_once) {
         const auto next = mcp.execute_tool("notes", "echo", R"({"text":"hello"})");
         CHECK_CASE(next.output == "hello" && calls == i, next.output);
         if (i == 2) usleep(1600000);
+    }
+}
+
+// The model, a script, a plugin or the command line has written them.
+TEST(arguments_of_mcp_tools_are_one_json_object) {
+    std::atomic<int> calls_over_http{0}, questions{0};
+    KeepAliveServer http_server([&](const RpcMessage& m, const KeepAliveServer::Connection& c) -> std::optional<std::string> {
+        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
+        if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
+        if (m.method == "prompts/get") return http_answer("200 OK", rpc_result(m.id, c.body));
+        if (m.method != "tools/call") return http_answer("202 Accepted", "");
+        ++calls_over_http;
+        return http_answer("200 OK", rpc_result(m.id, text_result(c.body)));
+    });
+    StdioServer stdio_server;
+    proteus::HttpClient http;
+    proteus::PermissionEngine perms;
+    perms.set_ask_callback([&](const proteus::PermissionRequest&) {
+        ++questions;
+        return proteus::ApprovalResult{proteus::UserApproval::AllowOnce};
+    });
+    for (const bool over_http : {false, true}) {
+        questions = 0;
+        proteus::McpServerConfig cfg = over_http ? http_server_config(http_server.url()) : stdio_server.mcp.configs().at("notes");
+        cfg.timeout_ms = 3000;
+        proteus::McpManager mcp(&http, nullptr, &perms);
+        mcp.add_server_config(cfg);
+        EXPECT_TRUE(mcp.connect_server("notes", false).ok());
+        const auto call = [&](const std::string& args) { return mcp.execute_tool("notes", "repeat", args).output; };
+        const auto calls = [&] { return over_http ? calls_over_http.load() : stdio_server.count("repeat"); };
+
+        // The server doesn't hear of a call that can't be made, and the user isn't asked about it.
+        for (const std::string args : {R"("hello")", R"({"text":"one"} {"text":"two"})", R"({"text":"one"}, 2)", "[1]", "{text:hello}", "null"}) {
+            const std::string answer = call(args), expected = "The arguments have to be one JSON object. These aren't: " + args;
+            CHECK_CASE(answer == "Error: " + expected, answer);
+            const auto prompt = mcp.get_client_shared("notes")->get_prompt("greeting", args);
+            CHECK_CASE(!prompt.ok() && prompt.error->message == expected, args + ": " + (prompt.ok() ? *prompt.value : prompt.error->message));
+        }
+        CHECK_CASE(calls() == 0 && questions == 0, std::to_string(calls()) + " calls, " + std::to_string(questions) + " questions");
+
+        // Whatever else the text looks like, the message has one line, and the values stay as they are.
+        const std::string answer = call("{\n  \"text\": \"a\\n\\u0000b\",\r\n\t\"n\": [12345678901234567890123, 1.50, -0, 1E+2]\n}\n");
+        CHECK_CASE(has(answer, R"(,"params":{"name":"repeat","arguments":{"text":"a\n\u0000b","n":[12345678901234567890123,1.50,-0,1E+2]},)"), answer);
+        CHECK_CASE(calls() == 1 && questions == 1, std::to_string(calls()) + " calls, " + std::to_string(questions) + " questions");
+        for (const std::string none : {"", " \n"}) CHECK_CASE(has(call(none), R"("arguments":{},)"), call(none));
+        const auto prompt = mcp.get_client_shared("notes")->get_prompt("greeting", "{\n\"n\": 1.0}");
+        CHECK_CASE(prompt.ok() && has(*prompt.value, R"("params":{"name":"greeting","arguments":{"n":1.0}})"), prompt.ok() ? *prompt.value : prompt.error->message);
+        // A script can cut a character in half.
+        CHECK_CASE(has(call(R"({"text":"cut \ud83d"})"), "\"text\":\"cut \xEF\xBF\xBD\""), call(R"({"text":"cut \ud83d"})"));
     }
 }
 

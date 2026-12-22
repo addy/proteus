@@ -108,6 +108,8 @@ A project's `Streamable HTTP` server gets a GitHub token, such as `${GITHUB_TOKE
 - `"direct"`: Injects the server's tool schemas directly into the LLM request, under names such as `mcp__docs__search`. Providers take only letters, digits, `_` and `-` there, and at most 64 of them. If a name doesn't fit, `_` stands for each other character, the rest is cut, and a short code follows that belongs to this name: `admin.reset` becomes `mcp__docs__admin_reset_a99794e2`. Only the model sees that. Hooks, permission rules and lists of tools have the server's own name.
 - `"both"`: Exposes tools both directly and inside Code Mode.
 
+The arguments of a call are one JSON object. The server gets the same values, on one line, however they were written. If they are something else, the call fails at once and shows them: the server gets nothing, and you aren't asked for approval. For `proteus mcp call` in Windows PowerShell 5.1, write `'{\"text\":\"hello\"}'`, because it takes plain quotation marks out of the arguments of programs.
+
 If a server says how to use it (`instructions`), the first 300 characters stand in the system prompt, in quotes and marked as the server's own words.
 
 The list of tools stays the same for a whole session, because Claude refuses a conversation whose beginning has changed. If a server connects after the first prompt, the model is told about its tools and calls them in Code Mode, whatever `expose` says. When a tool in the list changes, the model is told its new description, in quotes, and its new parameters. After a compaction, `"direct"` tools are in the list too.
