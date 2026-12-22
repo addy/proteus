@@ -36,6 +36,8 @@ std::string provider_tool_name(const std::string& name);
 // `gemini`, which have only their own API.
 ProviderKind choose_api(std::string_view provider, std::string_view api_mode,
                         std::string_view base_url, std::string_view model);
+// What a user can write for `api_mode`.
+const Choices& api_mode_choices();
 
 // Whether `base_url` is the provider's own address. An empty one is, because it stands for the default.
 bool is_official_address(ProviderKind api, std::string_view base_url);

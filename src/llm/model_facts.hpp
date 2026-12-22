@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/typos.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -18,6 +20,8 @@ enum class Effort : uint8_t { Off, Minimal, Low, Medium, High, XHigh, Max };
 
 std::optional<Effort> parse_effort(std::string_view name);
 const char* effort_name(Effort effort);
+// What a user can choose: these levels, and "default" or "none" for the model's own.
+const Choices& effort_choices();
 
 constexpr uint8_t effort_bit(Effort effort) { return static_cast<uint8_t>(1u << static_cast<unsigned>(effort)); }
 

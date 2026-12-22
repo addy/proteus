@@ -3,7 +3,12 @@
 #include "core/json_compact.hpp"
 #include "core/result.hpp"
 #include "core/utf8.hpp"
+#include "core/version.hpp"
+#include "security/project_trust.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <set>
 #include <utility>
 
 namespace proteus {
@@ -21,6 +26,12 @@ std::string json_file_reason(const yyjson_read_err& err, std::string_view text) 
         return "JSON has no comments";
     }
     return err.msg;
+}
+
+// A name from a file, in quotes. It can come from a project, and a long one may be a key in the wrong place.
+std::string json_file_name(yyjson_val* name) {
+    const std::string text = yyjson_get_str(name);
+    return text.size() > 30 ? "this name" : "\"" + printable_line(text) + "\"";
 }
 
 }  // namespace
@@ -58,10 +69,126 @@ std::string JsonFile::place(yyjson_val* string) const {
     return here ? place_at(static_cast<size_t>(start - buffer_.data()) - 1) : name_;
 }
 
+std::string JsonFile::unknown(yyjson_val* name, const char* kind, const std::vector<std::string>& names) const {
+    const std::string typed = json_file_name(name);
+    return place(name) + ": Proteus " + kVersion + " has no " + kind + " " + (typed[0] == '"' ? typed : "with " + typed) + "." +
+           did_you_mean(yyjson_get_str(name), names);
+}
+
 std::string JsonFile::place_at(size_t at) const {
     size_t line = 1, column = 1;
     (void)yyjson_locate_pos(text_.data(), text_.size(), at, &line, &column, nullptr);
     return name_ + ", line " + std::to_string(line) + ", column " + std::to_string(column);
+}
+
+bool is_note(yyjson_val* name) {
+    const char* text = yyjson_get_str(name);
+    return !text || !std::isalpha(static_cast<unsigned char>(*text));
+}
+
+yyjson_val* JsonSettings::any(const char* name) {
+    names_.push_back(name);
+    size_t i = 0, n = 0;
+    yyjson_val* key = nullptr;
+    yyjson_val* value = nullptr;
+    yyjson_obj_foreach(object_, i, n, key, value) {
+        if (!yyjson_equals_str(key, name) || (null_is_unset_ && yyjson_is_null(value))) continue;
+        key_ = key;
+        return value;
+    }
+    return nullptr;
+}
+
+void JsonSettings::wrong(const std::string& what) {
+    mistakes_.push_back(file_.place(key_) + ": " + json_file_name(key_) + " " + what);
+}
+
+bool JsonSettings::text(const char* name, std::string& value) {
+    yyjson_val* found = any(name);
+    if (yyjson_is_str(found)) value = yyjson_get_str(found);
+    else if (found) wrong("has to be a text in quotes.");
+    return yyjson_is_str(found);
+}
+
+bool JsonSettings::flag(const char* name, bool& value) {
+    yyjson_val* found = any(name);
+    if (yyjson_is_bool(found)) value = yyjson_get_bool(found);
+    else if (found) wrong(std::string("has to be true or false") + (yyjson_is_str(found) ? ", without quotes." : "."));
+    return yyjson_is_bool(found);
+}
+
+bool JsonSettings::choice(const char* name, std::string& value, const Choices& choices) {
+    std::string typed;
+    if (!text(name, typed)) return false;
+    const std::string word = choices.find(typed);
+    if (word.empty() && !trim(typed).empty()) {
+        wrong("can be " + list_words(choices.words) + "." + did_you_mean(trim(typed), choices.words));
+        return false;
+    }
+    value = word;
+    return true;
+}
+
+std::optional<int64_t> JsonSettings::number(const char* name, int64_t least, int64_t most) {
+    yyjson_val* found = any(name);
+    if (!found) return std::nullopt;
+    const bool too_high = yyjson_is_uint(found) && yyjson_get_uint(found) > static_cast<uint64_t>(most);
+    if (yyjson_is_int(found) && !too_high && yyjson_get_sint(found) >= least) return yyjson_get_sint(found);
+    wrong("has to be a whole number" + (most < INT32_MAX || too_high ? " from " + std::to_string(least) + " to " + std::to_string(most)
+                                                                     : ", at least " + std::to_string(least)) +
+          (yyjson_is_str(found) ? ", without quotes." : "."));
+    return std::nullopt;
+}
+
+std::optional<std::vector<std::string>> JsonSettings::texts(const char* name) {
+    yyjson_val* found = any(name);
+    if (!found) return std::nullopt;
+    std::vector<std::string> out;
+    size_t i = 0, n = 0;
+    yyjson_val* value = nullptr;
+    yyjson_arr_foreach(found, i, n, value) {
+        if (yyjson_is_str(value)) out.emplace_back(yyjson_get_str(value));
+    }
+    if (yyjson_is_arr(found) && out.size() == yyjson_arr_size(found)) return out;
+    wrong("has to be a list of texts, from [ to ].");
+    return std::nullopt;
+}
+
+void JsonSettings::named_texts(const char* name, std::map<std::string, std::string>& values) {
+    JsonSettings inside(file_, object(name), mistakes_);
+    size_t i = 0, n = 0;
+    yyjson_val* key = nullptr;
+    yyjson_val* value = nullptr;
+    yyjson_obj_foreach(inside.object_, i, n, key, value) {
+        std::string text;
+        if (inside.text(yyjson_get_str(key), text)) values[yyjson_get_str(key)] = std::move(text);
+    }
+    inside.check_names();
+}
+
+yyjson_val* JsonSettings::object(const char* name) {
+    yyjson_val* found = any(name);
+    if (found && !yyjson_is_obj(found)) wrong("has to be an object, from { to }.");
+    return yyjson_is_obj(found) ? found : nullptr;
+}
+
+void JsonSettings::check_names(const std::map<std::string, std::string>& hints) {
+    std::set<std::string> seen;
+    size_t i = 0, n = 0;
+    yyjson_val* key = nullptr;
+    yyjson_val* value = nullptr;
+    yyjson_obj_foreach(object_, i, n, key, value) {
+        const std::string name = yyjson_get_str(key);
+        key_ = key;
+        if (std::find(names_.begin(), names_.end(), name) != names_.end()) {
+            const bool counts = !null_is_unset_ || !yyjson_is_null(value);
+            if (counts && !seen.insert(name).second) wrong("is here twice, and only the first one counts.");
+        } else if (const auto hint = hints.find(name); hint != hints.end()) {
+            wrong(hint->second);
+        } else if (!is_note(key)) {
+            mistakes_.push_back(file_.unknown(key, "setting", names_));
+        }
+    }
 }
 
 }  // namespace proteus

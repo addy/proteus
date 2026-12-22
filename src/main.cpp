@@ -380,6 +380,7 @@ int cmd_pack(int argc, char** argv) {
                  res.value->preserved_entries,
                  res.value->added_entries,
                  res.value->total_output_bytes);
+    for (const auto& warning : res.value->warnings) std::fprintf(stderr, "Warning: %s\n", warning.c_str());
     if (res.value->wrote_apparatus_manifest) {
         std::fprintf(stdout, "  Apparatus:    /zip/apparatus.json written\n");
         if (!res.value->policy_sha256.empty()) {
@@ -1261,17 +1262,15 @@ int cmd_serve_mcp(int argc, char** argv) {
 
     proteus::HookEngine hooks;
     hooks.set_shell(shell);
+    std::vector<std::string> hook_warns;
     for (const auto& hpath : hooks_config_paths) {
-        if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
+        if (auto st = hooks.load_hooks_json_explicit(hpath, &hook_warns); !st.ok()) {
             std::fprintf(stderr, "Error loading hooks config: %s\n", st.error->message.c_str());
             return 1;
         }
     }
-    std::vector<std::string> hook_warns;
     const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns);
-    for (const auto& w : hook_warns) {
-        std::fprintf(stderr, "[hook warn] %s\n", w.c_str());
-    }
+    for (const auto& w : hook_warns) std::fprintf(stderr, "proteus: %s\n", w.c_str());
     if (!hooks_loaded.ok()) {
         std::fprintf(stderr, "Error: %s\n", hooks_loaded.error->message.c_str());
         return 1;
@@ -2075,14 +2074,16 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
 
     proteus::HookEngine hooks(&mcp);
+    std::vector<std::string> hook_warns;
     for (const auto& hpath : hooks_config_paths) {
-        if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
+        if (auto st = hooks.load_hooks_json_explicit(hpath, &hook_warns); !st.ok()) {
             return output.fail(1, "Error loading hooks config: " + st.error->message);
         }
     }
-    std::vector<std::string> hook_warns;
     const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns);
-    for (const auto& w : hook_warns) output.say("warning", "[hook warn] ", w);
+    if (!notice_in_tui) {
+        for (const auto& w : hook_warns) output.say("warning", "proteus: ", w);
+    }
     if (!can_go_on(hooks_loaded)) return output.fail(1, hooks_loaded.error->message);
 
     // Tokens that stay here although the project's files ask for them, and settings that aren't used. Without a
@@ -2401,7 +2402,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         for (const auto& line : held_back) app.add_notice(line, false);
         if (!old_rules.empty()) app.add_notice(old_rules);
         if (!new_shell.empty()) app.add_notice(new_shell);
-        for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
+        for (const auto& w : hook_warns) app.add_notice(w, true);
         for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
         if (!opened.value->empty()) app.add_notice(*opened.value, true);
         if (resume_from_list) app.choose_session(model_flags);

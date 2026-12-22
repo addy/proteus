@@ -117,6 +117,9 @@ struct AppConfig {
     std::vector<std::string> mistakes;  // for the user: what is wrong in a config.json, and where
 };
 
+// What is wrong in this config.json, as in AppConfig::mistakes. path is what messages call the file.
+std::vector<std::string> config_mistakes(const std::string& path, const std::string& json);
+
 // `settings` with everything that `changes` has.
 ProviderConfig with_changes(ProviderConfig settings, const ProviderConfig& changes);
 

@@ -33,9 +33,11 @@ enum class HookEvent {
     SubagentEnd,
     BackgroundEvent,
 };
+constexpr HookEvent kLastHookEvent = HookEvent::BackgroundEvent;
 
 const char* hook_event_name(HookEvent ev);
 Result<HookEvent> parse_hook_event(std::string_view name);
+std::vector<std::string> hook_event_names();
 
 enum class HookAction {
     Continue,
@@ -70,11 +72,15 @@ struct ShellHookSpec {
     Layer layer = Layer::Project;
 };
 
-// Reads the hooks of a hooks.json file, or says where and why it can't be read. path is what messages call the file.
-Result<std::vector<ShellHookSpec>> parse_hooks_json(const std::string& json,
-                                                    const std::string& path,
-                                                    Layer layer,
-                                                    std::vector<std::string>* warnings_out = nullptr);
+// What a hooks.json file has. The messages are for the user, with the place in the file.
+struct HooksFile {
+    std::vector<ShellHookSpec> hooks;
+    std::vector<std::string> mistakes;  // names and values that Proteus doesn't know. It goes on without them
+    std::vector<std::string> unusable;  // hooks that can't run
+};
+
+// Reads a hooks.json file, or says where and why it can't be read. path is what messages call the file.
+Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& path, Layer layer);
 
 struct PluginCommandInfo {
     std::string name;
@@ -125,7 +131,8 @@ public:
                                  const std::string& display_path = "<inline>",
                                  Layer layer = Layer::Explicit);
     void add_shell_hook(ShellHookSpec spec);
-    Status load_hooks_json_explicit(const std::string& path);
+    // For --hooks-config. A hook that can't run is an error here, and then none of the file's hooks is added.
+    Status load_hooks_json_explicit(const std::string& path, std::vector<std::string>* warnings_out = nullptr);
 
     // How long plugins may compute: 10 seconds for an event, 30 for a tool or a command. The time in which they only
     // wait for MCP servers doesn't count. `should_cancel` ends them early, also while they wait for another one.
