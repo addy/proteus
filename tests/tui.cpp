@@ -532,6 +532,48 @@ TEST(tui_bg_tray_below_prompt) {
     esc.key = proteus::tui::KeyCode::Escape;
     EXPECT_TRUE(app.handle_event(esc));
     EXPECT_TRUE(!app.bg_tray_expanded());
+
+    // Successfully completed background shells & subagents auto-clear from the UI tray and status bar,
+    // while remaining queryable via bg_list (include_dismissed=true) and get_snapshot().
+    tracker.finish_item("bg_test1", proteus::BgItemState::Completed, 0, "exit 0", "all passed");
+    tracker.finish_item("sa_test1", proteus::BgItemState::Completed, 0, "done", "layout ok");
+    EXPECT_EQ(tracker.visible_count(), static_cast<size_t>(1));  // only running timer watcher remains
+    EXPECT_EQ(tracker.list_snapshots(/*include_dismissed=*/true).size(), static_cast<size_t>(3));
+    auto sa_snap = tracker.get_snapshot("sa_test1");
+    EXPECT_TRUE(sa_snap.ok() && sa_snap.value->state == proteus::BgItemState::Completed);
+
+    app.render_frame(buf, 110, 30);
+    std::string after_done_dump;
+    for (int y = 0; y < buf.rows() - 1; ++y) after_done_dump += row_text(y) + "\n";
+    EXPECT_TRUE(after_done_dump.find("Codebase Researcher") == std::string::npos);
+    EXPECT_TRUE(after_done_dump.find("$make -j8 test") == std::string::npos);
+    EXPECT_TRUE(after_done_dump.find("deploy-check") != std::string::npos);
+    EXPECT_TRUE(row_text(buf.rows() - 1).find("1 task(s)") != std::string::npos);
+
+    // Completing a short one-shot watcher also auto-clears it; cancelling the long timer + dismissing clears all.
+    EXPECT_TRUE(tracker.cancel_item(*wid.value).ok());
+    EXPECT_EQ(tracker.dismiss_finished(), static_cast<size_t>(1));
+    proteus::WatchRequest tw_fast;
+    tw_fast.kind = proteus::WatcherKind::Timer;
+    tw_fast.delay_ms = 20;
+    tw_fast.label = "quick-timer";
+    auto wid_fast = tracker.add_watcher(tw_fast);
+    EXPECT_TRUE(wid_fast.ok());
+    auto wres = tracker.wait_for({*wid_fast.value}, true, 2000);
+    EXPECT_TRUE(wres.satisfied);
+    EXPECT_EQ(tracker.visible_count(), static_cast<size_t>(0));
+    app.render_frame(buf, 110, 30);
+    EXPECT_TRUE(row_text(buf.rows() - 1).find("task(s)") == std::string::npos);
+
+    // Failed tasks stay visible in the UI until explicitly dismissed so errors are not silently hidden.
+    tracker.register_shell("bg_fail_ui", "make fail", "failing-build", true, nullptr);
+    tracker.finish_item("bg_fail_ui", proteus::BgItemState::Failed, 1, "exit 1", "compile error");
+    EXPECT_EQ(tracker.visible_count(), static_cast<size_t>(1));
+    app.render_frame(buf, 110, 30);
+    std::string fail_dump;
+    for (int y = 0; y < buf.rows(); ++y) fail_dump += row_text(y) + "\n";
+    EXPECT_TRUE(fail_dump.find("$make fail") != std::string::npos);
+    EXPECT_TRUE(fail_dump.find("exit 1") != std::string::npos);
 }
 
 TEST(image_attachments_and_paste) {

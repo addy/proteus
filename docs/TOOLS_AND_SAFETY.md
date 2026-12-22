@@ -34,7 +34,7 @@ All file and search tools are implemented in pure C++ with zero external depende
 
 ## Background Work & Reactive Watchers
 
-Proteus unifies background shells, async subagents, and watchers under a single tracker (`BgTracker`), surfaced in the TUI tray below the prompt (`Ctrl+T` / `/tasks`):
+Proteus unifies background shells, async subagents, and watchers under a single tracker (`BgTracker`), surfaced in the TUI tray below the prompt (`Ctrl+T` / `/tasks`). Successfully completed items auto-clear from the tray, status bar, and sidebar while remaining queryable via `bg_list` / `bg_inspect`; failed, timed-out, or cancelled items stay visible until dismissed:
 
 - **Background shells:** `shell(background=true)` returns a task handle immediately and pushes a completion notification automatically.
 - **Async subagents:** `subagent(background=true)` runs a child `AgentLoop` on a worker thread with its own child `session_id` in SQLite. Pass `worktree: true` to isolate edits inside a temporary git worktree (removed after completion unless `keep_worktree: true`).
