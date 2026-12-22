@@ -3522,6 +3522,7 @@ void TuiApp::edit_in_editor() {
     }
     const std::string before = composer_.text();
     const int64_t opened_ms = now_ms();
+    const EditorSignals signals;
     const bool has_window = editor_has_window(ctx_.editor, system_program_places());
     term_.lend("The prompt is open in " + sanitize_terminal_preview(ctx_.editor) +
                    ". Save it and close the editor to come back.",

@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -20,28 +19,6 @@ namespace proteus::tui {
 namespace {
 
 constexpr size_t kEditorMaxBytes = 16u << 20;
-
-// Ctrl+C is for the editor while that has the terminal, but the system tells every program there. The handler does
-// nothing. With SIG_IGN, the editor would ignore the signal too.
-class EditorSignals {
-public:
-    EditorSignals() {
-        struct sigaction nothing {};
-        nothing.sa_handler = [](int) {};
-        nothing.sa_flags = SA_RESTART;
-        (void)sigaction(SIGINT, &nothing, &interrupt_);
-        (void)sigaction(SIGQUIT, &nothing, &quit_);
-    }
-    ~EditorSignals() {
-        (void)sigaction(SIGINT, &interrupt_, nullptr);
-        (void)sigaction(SIGQUIT, &quit_, nullptr);
-    }
-    EditorSignals(const EditorSignals&) = delete;
-    EditorSignals& operator=(const EditorSignals&) = delete;
-
-private:
-    struct sigaction interrupt_ {}, quit_ {};
-};
 
 // The words of a command on Windows. All of it can also be the path of one program.
 std::vector<std::string> editor_words(const std::string& command, const ProgramPlaces& places) {
@@ -68,6 +45,19 @@ Status editor_write_file(const std::string& path, std::string_view content) {
 }
 
 }  // namespace
+
+EditorSignals::EditorSignals() {
+    struct sigaction nothing {};
+    nothing.sa_handler = [](int) {};  // with SIG_IGN, the editor would ignore the signal too
+    nothing.sa_flags = SA_RESTART;
+    (void)sigaction(SIGINT, &nothing, &interrupt_);
+    (void)sigaction(SIGQUIT, &nothing, &quit_);
+}
+
+EditorSignals::~EditorSignals() {
+    (void)sigaction(SIGINT, &interrupt_, nullptr);
+    (void)sigaction(SIGQUIT, &quit_, nullptr);
+}
 
 std::string users_editor() {
     return choose_editor(original_env_value("VISUAL"), original_env_value("EDITOR"), process_is_windows_host());
@@ -162,16 +152,13 @@ Result<std::string> edit_text(const std::string& text, const std::string& comman
         start.out = STDOUT_FILENO;
         start.err = STDERR_FILENO;
     }
-    int exit_code = 0;
-    {
-        const EditorSignals signals;
-        auto editor = start_program(start);
-        if (!editor.ok()) {
-            (void)std::remove(path.c_str());
-            return R::Err("Can't open the editor. " + editor.error->message);
-        }
-        while (!editor.value->has_ended(&exit_code)) usleep(10000);
+    auto editor = start_program(start);
+    if (!editor.ok()) {
+        (void)std::remove(path.c_str());
+        return R::Err("Can't open the editor. " + editor.error->message);
     }
+    int exit_code = 0;
+    while (!editor.value->has_ended(&exit_code)) usleep(10000);
 
     auto content = read_regular_file(path, kEditorMaxBytes);
     std::string problem;

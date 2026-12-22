@@ -48,6 +48,7 @@ class Screen:
         self.row = self.column = 0
         self.top, self.bottom = 0, rows - 1  # the lines that scroll
         self.saved = (0, 0)
+        self.modes: set[str] = set()  # the numbers of those that are on
         self.unfinished = ""  # the beginning of a sequence whose rest hasn't arrived
         self.unknown: set[str] = set()
 
@@ -145,9 +146,11 @@ class Screen:
 
     def _control(self, kind: str, numbers: str, letter: str) -> None:
         if kind:
-            if kind == "?" and letter in "hl" and "1049" in numbers.split(";"):
-                self._show_alternate(letter == "h")
-            return  # modes and questions change no text
+            if kind == "?" and letter in "hl":
+                (self.modes.update if letter == "h" else self.modes.difference_update)(numbers.split(";"))
+                if "1049" in numbers.split(";"):
+                    self._show_alternate(letter == "h")
+            return  # the others and questions change no text
         values = [int(number or 0) for number in re.split("[;:]", numbers)]
         count = max(1, values[0])  # most sequences take 0 for 1
         line, column = self.lines[self.row], min(self.column, self.columns - 1)
@@ -384,6 +387,11 @@ class Terminal:
     def shows_alternate_screen(self) -> bool:
         with self.lock:
             return self.screen.normal is not None
+
+    def modes(self) -> set[str]:
+        """The numbers of the modes that are on, without those that change with each frame."""
+        with self.lock:
+            return self.screen.modes - {"25", "2026"}
 
     def wait_until(self, condition, what: str) -> None:
         end = time.monotonic() + self.timeout
