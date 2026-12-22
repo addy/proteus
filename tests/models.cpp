@@ -217,12 +217,13 @@ TEST(default_models_get_a_complete_request) {
     };
     const Case cases[] = {
         {"anthropic", "https://api.anthropic.com/v1/messages", "x-api-key", "KEY",
-         R"({"model":"claude-sonnet-4-20250514","max_tokens":16384,"stream":true,)"
+         R"({"model":"claude-opus-5-6","thinking":{"type":"adaptive","display":"summarized"},"max_tokens":128000,"stream":true,)"
          R"("system":[{"type":"text","text":"SYSTEM","cache_control":{"type":"ephemeral"}}],)"
          R"("tools":[{"name":"read","description":"Read a file","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],)"
          R"("messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]})"},
         {"openai", "https://api.openai.com/v1/responses", "authorization", "Bearer KEY",
-         R"({"model":"gpt-4.1-mini","stream":true,"store":false,"prompt_cache_key":"ses_1","parallel_tool_calls":true,)"
+         R"({"model":"gpt-6.2-sol","stream":true,"store":false,"prompt_cache_key":"ses_1",)"
+         R"("include":["reasoning.encrypted_content"],"parallel_tool_calls":true,)"
          R"("tools":[{"type":"function","name":"read","description":"Read a file","parameters":{"type":"object"},"strict":false}],)"
          R"("input":[{"role":"developer","content":"SYSTEM"},{"role":"user","content":"hi"}]})"},
         {"gemini", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
@@ -647,6 +648,88 @@ TEST(limits_that_a_provider_reports_are_used) {
         CHECK_CASE(server.head(2).starts_with(c.path), std::string(c.model) + " on Copilot: the list is fetched once");
     }
     proteus::forget_reported_models();
+}
+
+struct ProgramRun {
+    int code = -1;
+    std::string out, err;
+};
+
+// Runs the dev binary like a user whose settings are `config` (for config.json) and `env`, and who types `input`.
+ProgramRun run_program(const std::string& config, const std::string& env, const std::string& args, const std::string& input = "") {
+    const std::string exe = g_self_exe.substr(0, g_self_exe.find_last_of('/') + 1) + "proteus-dev.com";
+    const std::string home = make_temp_dir("proteus_home");
+    proteus::ensure_dir_recursive(home + "/.proteus");
+    proteus::ensure_dir_recursive(home + "/work/.git");
+    if (!config.empty()) write_file_str(home + "/.proteus/config.json", config);
+    write_file_str(home + "/in.txt", input);
+    const std::string cmd = "env -i PATH=\"$PATH\" HOME='" + home + "' " + env + " sh '" + exe + "' -C '" + home + "/work' --no-mcp " +
+                            args + " >'" + home + "/out.txt' 2>'" + home + "/err.txt' <'" + home + "/in.txt'";
+    ProgramRun run;
+    const int st = std::system(cmd.c_str());
+    if (WIFEXITED(st)) run.code = WEXITSTATUS(st);
+    run.out = proteus::OverlayFS::read_raw_file(home + "/out.txt").value.value_or("");
+    run.err = proteus::OverlayFS::read_raw_file(home + "/err.txt").value.value_or("");
+    return run;
+}
+
+TEST(print_works_with_only_a_key) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    const std::string copilot_list = json_http(
+        "200 OK", R"({"data":[{"id":"gpt-6.1-sol","supported_endpoints":["/responses"],"capabilities":{"limits":{"max_prompt_tokens":264000,"max_output_tokens":64000}}}]})");
+    struct Case {
+        std::string provider, env, address;
+        ApiKind kind;
+        std::string first_line, key_header;
+        std::vector<std::pair<const char*, const char*>> body;  // path and value
+        ProgramRun run;
+        std::string problems;
+    };
+    std::vector<Case> cases = {
+        {"anthropic", "ANTHROPIC_API_KEY=KEY", "", ApiKind::Anthropic, "POST /v1/messages ", "x-api-key: KEY",
+         {{"model", R"("claude-opus-5-6")"}, {"max_tokens", "128000"}, {"thinking.type", R"("adaptive")"}}, {}, ""},
+        {"openai", "OPENAI_API_KEY=KEY", "", ApiKind::OpenAIChat, "POST /v1/chat/completions ", "authorization: Bearer KEY",
+         {{"model", R"("gpt-6.2-sol")"}, {"messages.0.role", R"("system")"}, {"max_tokens", ""}}, {}, ""},
+        {"openai-responses", "OPENAI_API_KEY=KEY", "", ApiKind::OpenAIResponses, "POST /v1/responses ", "authorization: Bearer KEY",
+         {{"model", R"("gpt-6.2-sol")"}, {"input.0.role", R"("developer")"}, {"instructions", ""}, {"tools.0.strict", "false"}}, {}, ""},
+        {"gemini", "GEMINI_API_KEY=KEY", "", ApiKind::Gemini, "POST /v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse ", "x-goog-api-key: KEY",
+         {{"generationConfig.maxOutputTokens", "65536"}}, {}, ""},
+        {"bedrock-mantle", "AWS_BEARER_TOKEN_BEDROCK=KEY", "/openai/v1", ApiKind::OpenAIResponses, "POST /openai/v1/responses ", "authorization: Bearer KEY",
+         {{"model", R"("openai.gpt-6.3-astra")"}, {"input.0.role", R"("developer")"}, {"max_output_tokens", "32768"}}, {}, ""},
+        {"copilot", "COPILOT_GITHUB_TOKEN='tid=mock;proxy-ep=x'", "", ApiKind::OpenAIResponses, "POST /responses ", "authorization: Bearer tid=mock;proxy-ep=x",
+         {{"model", R"("gpt-6.1-sol")"}, {"input.0.role", R"("system")"}, {"max_output_tokens", "64000"}}, {}, ""},
+    };
+    std::vector<std::thread> threads;
+    for (Case& c : cases) {
+        threads.emplace_back([&c, &copilot_list]() {
+            const bool copilot = c.provider == "copilot";
+            std::vector<std::string> replies = {wire_answer(c.kind, "hello")};
+            if (copilot) replies.insert(replies.begin(), copilot_list);
+            ScriptedServer server(replies);
+            c.run = run_program("", c.env, "--print hi --provider " + c.provider + " --base-url " + server.url() + c.address);
+            const size_t i = copilot ? 1 : 0;
+            const std::string head = server.head(i), body = server.body(i);
+            if (!head.starts_with(c.first_line)) c.problems += " first line: " + head.substr(0, 60);
+            if (proteus::to_lower(head).find(proteus::to_lower(c.key_header)) == std::string::npos) c.problems += " no " + c.key_header;
+            for (const auto& [path, value] : c.body) {
+                if (json_at(body, path) != value) c.problems += std::string(" ") + path + "=" + json_at(body, path).substr(0, 60);
+            }
+            if (json_at(body, c.kind == ApiKind::Gemini ? "tools.0.function_declarations.0.name" : "tools.0").empty()) c.problems += " no tools";
+        });
+    }
+    for (auto& t : threads) t.join();
+    for (const Case& c : cases) {
+        CHECK_CASE(c.run.code == 0 && c.run.out == "hello\n", c.provider + ": " + std::to_string(c.run.code) + " " + c.run.out + c.run.err);
+        CHECK_CASE(c.problems.empty(), c.provider + ":" + c.problems);
+    }
+
+    // Settings that can't work are named before anything is sent.
+    CHECK_CASE(run_program("", "", "--print hi --effort hihg").code == 2, "a mistyped effort");
+    CHECK_CASE(run_program("", "", "--print hi --max-tokens 10k").code == 2, "a mistyped output limit");
+    const auto chat = run_program("", "", "--chat", "/effort hihg\n/effort high\n/exit\n");
+    CHECK_CASE(chat.err.find("Unknown effort 'hihg'") != std::string::npos && chat.err.find("Effort: hihg") == std::string::npos &&
+                   chat.err.find("Effort: high") != std::string::npos,
+               "/effort in --chat: " + chat.err);
 }
 
 }  // namespace
