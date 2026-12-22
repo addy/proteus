@@ -105,8 +105,10 @@ Result<std::pair<int, std::string>> run_parse_checker_cmd(
     }
     ProgramStart start;
     start.argv = argv_s;
-    start.env = build_sanitized_env_storage();
+    // Without this, the Python install manager for Windows downloads a Python if there is none.
+    start.env = build_sanitized_env_storage({{"PYTHON_MANAGER_AUTOMATIC_INSTALL", "false"}});
     start.out = start.err = pipefd[1];
+    start.own_group = true;
     auto started = start_program(start);
     close(pipefd[1]);
     if (!started.ok()) {
@@ -124,7 +126,7 @@ Result<std::pair<int, std::string>> run_parse_checker_cmd(
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            terminate_process_tree(pid);
+            started.value->kill_all();
             break;
         }
         struct pollfd pfd {};
@@ -174,6 +176,12 @@ Result<std::pair<int, std::string>> run_parse_checker_cmd(
     if (timed_out) return Result<std::pair<int, std::string>>::Err("timeout");
     int code = decode_wait_status(st);
     return Result<std::pair<int, std::string>>::Ok({code, std::move(out)});
+}
+
+// The same for every way to write the path of a file.
+std::string checked_path_key(const std::string& path) {
+    const std::string key = native_path(normalize_slashes(path));
+    return process_is_windows_host() ? to_lower(key) : key;
 }
 
 bool is_allowed_cxx_flag(std::string_view f) {
@@ -1754,7 +1762,7 @@ std::vector<std::string> SyntaxChecker::lookup_compile_flags(const std::string& 
                 yyjson_arr_foreach(yyjson_doc_get_root(doc), i, m, item) {
                     yyjson_val* fv = yyjson_obj_get(item, "file");
                     if (!yyjson_is_str(fv)) continue;
-                    std::string fpath = normalize_slashes(yyjson_get_str(fv));
+                    std::string fpath = checked_path_key(yyjson_get_str(fv));
                     std::vector<std::string> flags;
                     if (yyjson_val* args = yyjson_obj_get(item, "arguments"); yyjson_is_arr(args)) {
                         size_t ai = 0, am = 0;
@@ -1781,7 +1789,7 @@ std::vector<std::string> SyntaxChecker::lookup_compile_flags(const std::string& 
         }
     }
 
-    std::string norm = normalize_slashes(abs_path);
+    std::string norm = checked_path_key(abs_path);
     auto it = cached_cdb_flags_.find(norm);
     if (it != cached_cdb_flags_.end()) return it->second;
     // Borrow flags from a neighbor in the same directory for headers/new files.
@@ -1801,9 +1809,8 @@ SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
     if (abs_path.starts_with("/zip") || is_sensitive_or_excluded_path(abs_path)) {
         return out;
     }
-    std::string ws = normalize_slashes(workspace_dir);
-    std::string norm = normalize_slashes(abs_path);
-    if (!ws.empty() && !norm.starts_with(ws)) {
+    const std::string norm = native_path(normalize_slashes(abs_path));
+    if (!workspace_dir.empty() && !checked_path_key(norm).starts_with(checked_path_key(workspace_dir))) {
         return out;  // Never auto-check files outside workspace
     }
 
@@ -1827,26 +1834,35 @@ SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
         return out;
     }
 
-    std::vector<std::string> cmd;
+    std::vector<std::vector<std::string>> cmds;  // the first one that works is used
+    const bool windows = process_is_windows_host();
     if (ext == ".sh" || ext == ".bash") {
         out.checker = "bash -n";
-        cmd = {"bash", "-n", "--", abs_path};
+        // The bash of WSL doesn't know this path.
+        const std::string bash = windows ? find_windows_bash("bash") : "bash";
+        if (bash.empty()) return out;
+        cmds = {{bash, "-n", "--", norm}};
     } else if (ext == ".py") {
         out.checker = "python3 ast";
+        cmds = {{"python3"}};
+        // On Windows it is mostly called python, and python3 can be just a hint to the Microsoft Store.
+        if (windows) cmds = {{"python3"}, {"python"}, {"py", "-3"}};
         // -I is isolated mode: only Python's own modules.
-        cmd = {"python3", "-I", "-c",
-               "import ast,sys; ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])",
-               abs_path};
+        for (auto& cmd : cmds) {
+            cmd.insert(cmd.end(), {"-I", "-c",
+                                   "import ast,sys; ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])",
+                                   norm});
+        }
     } else if (ext == ".js" || ext == ".mjs" || ext == ".cjs") {
         out.checker = "node --check";
-        cmd = {"node", "--check", abs_path};
+        cmds = {{"node", "--check", norm}};
     } else if (ext == ".go") {
         out.checker = "gofmt -e";
-        cmd = {"gofmt", "-e", abs_path};
+        cmds = {{"gofmt", "-e", norm}};
     } else if (ext == ".c" || ext == ".cc" || ext == ".cpp" || ext == ".cxx") {
         bool is_c = (ext == ".c");
         out.checker = is_c ? "clang -fsyntax-only" : "clang++ -fsyntax-only";
-        cmd = {is_c ? "clang" : "clang++", "-fsyntax-only", "-fno-color-diagnostics"};
+        std::vector<std::string> cmd = {is_c ? "clang" : "clang++", "-fsyntax-only", "-fno-color-diagnostics"};
         bool has_std = false;
         auto flags = lookup_compile_flags(workspace_dir, abs_path);
         for (const auto& f : flags) {
@@ -1855,13 +1871,22 @@ SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
         }
         if (!has_std && !is_c) cmd.push_back("-std=c++20");
         cmd.push_back("--");
-        cmd.push_back(abs_path);
+        cmd.push_back(norm);
+        cmds = {cmd};
     } else {
         return out;
     }
 
-    auto res = run_parse_checker_cmd(cmd, 4000);
-    if (!res.ok()) return out;  // Tool missing or timeout -> silent skip
+    // 1 and 2 stand for a syntax error, other codes for a tool that doesn't work.
+    auto works = [](const Result<std::pair<int, std::string>>& r) {
+        return r.ok() && r.value->first >= 0 && r.value->first <= 2;
+    };
+    const int64_t deadline = unix_now_ms() + 4000;
+    auto res = run_parse_checker_cmd(cmds[0], 4000);
+    for (size_t i = 1; i < cmds.size() && !works(res) && unix_now_ms() < deadline; ++i) {
+        res = run_parse_checker_cmd(cmds[i], static_cast<int>(deadline - unix_now_ms()));
+    }
+    if (!works(res)) return out;  // Tool missing or timeout -> silent skip
     out.ran = true;
     out.passed = (res.value->first == 0);
     if (!out.passed) {
