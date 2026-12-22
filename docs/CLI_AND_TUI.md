@@ -65,7 +65,8 @@
 | `-i, --initial-prompt <text>` | Launch interactive TUI and auto-submit an initial prompt |
 | `--image <path>` | Attach an image file (PNG/JPEG/WebP/GIF, up to 20 MB; repeatable) |
 | `-C, --cwd <dir>` | Change working directory before launching |
-| `--session <id>` / `--resume <id>` | Resume an existing SQLite session |
+| `--continue` | Go on with the session that was used last in this folder, also with `--print`. See [Saved Sessions](#saved-sessions) |
+| `--resume [id]` / `--session <id>` | Resume a session. Without an ID, `--resume` opens the list of sessions in the TUI |
 | `--session-id <id>` | Start or resume a session with an explicit ID |
 | `--db <path>` | Override SQLite database path (default: `~/.proteus/state.db`; without a home folder, nothing is saved). If it can't be opened, that is an error |
 
@@ -180,6 +181,15 @@ A provider can stop a reply because of its content, for example with a content f
 If the model itself declines, its answer is kept and you can reply to it. `--print` still exits with `1`.
 
 ### Saved Sessions
+
+Go on with the last session of a folder with `proteus --continue`, or choose one with `proteus --resume`. A session belongs to the folder where it was used last. `--sessions` lists all sessions with their IDs, for `--resume <id>`.
+
+A resumed session uses the provider, model and effort that it used last. `--provider`, `--model` and `--effort` win over that. The address and the key always come from `config.json` and the command line. So if a session was started with `--base-url`, pass that again.
+
+| When you resume, and ... | The TUI and `--chat` | `--print` and `watch` |
+|---|---|---|
+| the session's provider isn't in `config.json` any more | Go on with the provider of a new session and say so | Stop with an error, so that nothing goes to another provider unseen. `--provider <name>` chooses one |
+| there is no session for `--continue` in this folder | Start a new one and say so | Stop with an error |
 
 Each message is saved as soon as it is complete, so you can resume a session even after a crash. If that fails, for example because the disk is full, Proteus tells you once per session (`--print` on stderr). It tries again with every message and then also saves what is missing. What isn't saved by the time Proteus ends is lost.
 

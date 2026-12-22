@@ -81,7 +81,6 @@ SQLITE_DEF  := -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 \
                -DSQLITE_OMIT_OR_OPTIMIZATION=1 -DSQLITE_OMIT_LIKE_OPTIMIZATION=1 \
                -DSQLITE_OMIT_VACUUM=1 -DSQLITE_OMIT_ATTACH=1 \
                -DSQLITE_OMIT_REINDEX=1 -DSQLITE_OMIT_ANALYZE=1 \
-               -DSQLITE_OMIT_VIRTUALTABLE=1 -DSQLITE_OMIT_ALTERTABLE=1 \
                -DSQLITE_OMIT_VIEW=1
 YYJSON_DEF  := -DYYJSON_DISABLE_NON_STANDARD=1 -DYYJSON_DISABLE_UTILS=1 \
                -DYYJSON_DISABLE_INCR_READER=1 -DYYJSON_DISABLE_FILE=1 \
@@ -187,6 +186,7 @@ LIB_SRCS    := \
 	src/core/bg_tracker.cpp \
 	src/core/replay.cpp \
 	src/core/agent_loop.cpp \
+	src/core/sessions.cpp \
 	src/tui/terminal.cpp \
 	src/tui/markdown.cpp \
 	src/tui/trust_prompt.cpp \
@@ -231,6 +231,13 @@ $(DEV_DIR)/obj/third_party/mbedtls/%.o: third_party/mbedtls/%.c src/net/proteus_
 	@mkdir -p $(dir $@)
 	$(DEV_CC) $(DEV_CFLAGS) -c $< -o $@
 
+# The options that SQLite is built with. When they change, it is compiled again.
+$(DEV_DIR)/sqlite-options $(REL_DIR)/sqlite-options: FORCE
+	@mkdir -p $(dir $@)
+	@echo "$(SQLITE_DEF)" | cmp -s - $@ || echo "$(SQLITE_DEF)" > $@
+
+$(DEV_DIR)/obj/third_party/sqlite/sqlite3.o $(DEV_DIR)/obj/src/store/sqlite_stubs.o: $(DEV_DIR)/sqlite-options
+
 $(DEV_DIR)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(DEV_CC) $(DEV_CFLAGS) -c $< -o $@
@@ -258,7 +265,7 @@ endif
 release: $(BUILD_DIR)/proteus.com
 
 # SQLite uses switch(errno) which requires GCC's -fportcosmo; all other C/C++ uses Clang -Oz + outliner.
-$(REL_DIR)/obj/third_party/sqlite/sqlite3.o: third_party/sqlite/sqlite3.c
+$(REL_DIR)/obj/third_party/sqlite/sqlite3.o: third_party/sqlite/sqlite3.c $(REL_DIR)/sqlite-options
 	@mkdir -p $(dir $@)
 	$(COSMOCC) $(REL_SQLITE_CFLAGS) -c $< -o $@
 
@@ -269,6 +276,8 @@ $(REL_DIR)/obj/third_party/yyjson/src/yyjson.o: third_party/yyjson/src/yyjson.c
 $(REL_DIR)/obj/third_party/mbedtls/%.o: third_party/mbedtls/%.c src/net/proteus_mbedtls_user_config.h
 	@mkdir -p $(dir $@)
 	$(COSMOCC) $(REL_CFLAGS) -c $< -o $@
+
+$(REL_DIR)/obj/src/store/sqlite_stubs.o: $(REL_DIR)/sqlite-options
 
 $(REL_DIR)/obj/%.o: %.c
 	@mkdir -p $(dir $@)

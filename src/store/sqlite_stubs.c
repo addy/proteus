@@ -1,8 +1,7 @@
 /*
  * Stubs for unreachable SQLite Lemon-parser action callbacks when building the
  * upstream sqlite3.c amalgamation with SQLITE_OMIT_VACUUM, SQLITE_OMIT_ATTACH,
- * SQLITE_OMIT_REINDEX, SQLITE_OMIT_ANALYZE, SQLITE_OMIT_VIRTUALTABLE,
- * SQLITE_OMIT_ALTERTABLE, and SQLITE_OMIT_VIEW.
+ * SQLITE_OMIT_REINDEX, SQLITE_OMIT_ANALYZE, and SQLITE_OMIT_VIEW.
  *
  * Proteus only runs fixed schema & CRUD SQL in src/store/store.cpp (no user SQL).
  */
@@ -25,15 +24,3 @@ void sqlite3Analyze(void* pParse, void* pName1, void* pName2) { (void)pParse; (v
 void sqlite3CreateView(void* a, void* b, void* c, void* d, void* e, void* f, int g, int h) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
 }
-void sqlite3AlterRenameTable(void* a, void* b, void* c) { (void)a; (void)b; (void)c; }
-void sqlite3AlterFinishAddColumn(void* a, void* b) { (void)a; (void)b; }
-void sqlite3AlterBeginAddColumn(void* a, void* b) { (void)a; (void)b; }
-void sqlite3AlterDropColumn(void* a, void* b, const void* c) { (void)a; (void)b; (void)c; }
-void sqlite3AlterRenameColumn(void* a, void* b, void* c, void* d) { (void)a; (void)b; (void)c; (void)d; }
-void sqlite3AlterDropConstraint(void* a, void* b, void* c) { (void)a; (void)b; (void)c; }
-void sqlite3AlterSetNotNull(void* a, void* b, void* c, int d) { (void)a; (void)b; (void)c; (void)d; }
-void sqlite3AlterAddConstraint(void* a, void* b, void* c, void* d) { (void)a; (void)b; (void)c; (void)d; }
-void sqlite3VtabFinishParse(void* a, void* b) { (void)a; (void)b; }
-void sqlite3VtabBeginParse(void* a, void* b, void* c, void* d, int e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
-void sqlite3VtabArgInit(void* a) { (void)a; }
-void sqlite3VtabArgExtend(void* a, void* b) { (void)a; (void)b; }
