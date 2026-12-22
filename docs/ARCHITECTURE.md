@@ -208,7 +208,7 @@ Claude signs its thinking together with everything before it, and refuses a requ
 
 ### Runtime Optimizations
 
-- **Warm HTTPS keep-alive pool:** `HttpClient` pools up to 6 `Connection: keep-alive` TCP/TLS sockets (`TCP_NODELAY`, 16 KB TLS read buffers; a request is sent again only if a reused socket turns out to be closed, never after a timeout) and lazily parses the bundled Mozilla CA store once per process.
+- **Warm HTTPS keep-alive pool:** `HttpClient` pools up to 16 `Connection: keep-alive` TCP/TLS sockets (`TCP_NODELAY`, 16 KB TLS read buffers; a request is sent again only if a reused socket turns out to be closed, never after a timeout) and lazily parses the bundled Mozilla CA store once per process.
 - **O(1) streaming TUI:** Each transcript item caches its rendered `StyledLine`s (invalidated only on width/state/content change) with 12 ms streaming delta coalescing.
 - **Fast `grep` & `glob`:** Literal `grep` pre-filters whole files with `memmem()` before touching line boundaries, regex `grep` reuses QuickJS-NG's `libregexp` on line slices, and workspace walks skip `lstat()` whenever `dirent.d_type` is populated.
 - **Compact release pipeline:** Combines Cosmopolitan `-mtiny`, Clang `-Oz` with `-mllvm -machine-outliner-reruns=3`, a release-only Unity C++ TU, out-of-line `yyjson` builders (`json_compact.cpp`), dead `.eh_frame`/demangler stripping (`scripts/link_compact.py`), and level-9 `/zip/` asset packing (`scripts/pack_zip.py`).
