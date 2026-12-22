@@ -862,30 +862,6 @@ static std::string plain_punctuation(std::string_view s) {
     return out;
 }
 
-// Another way to read a command, for shells that may not receive it as it is written: see
-// arrives_unchanged(). Backslashes in front of a double quote end up behind it, and Git Bash makes one
-// of two.
-static std::string as_it_arrives(std::string_view s, const ShellContext& ctx) {
-    if (arrives_unchanged(s, ctx)) return std::string(s);
-    std::string out;
-    size_t slashes = 0;
-    auto put_slashes = [&] {
-        out.append(lang_of(ctx) == Lang::Posix ? (slashes + 1) / 2 : slashes, '\\');
-        slashes = 0;
-    };
-    for (char c : s) {
-        if (c == '\\') {
-            ++slashes;
-            continue;
-        }
-        if (c == '"') out.push_back(c);
-        put_slashes();
-        if (c != '"') out.push_back(c);
-    }
-    put_slashes();
-    return out;
-}
-
 // * stands for anything here, also across slashes.
 static bool wide_match(std::string_view p, std::string_view t) {
     size_t pi = 0, ti = 0, star = kNone, mark = 0;
@@ -911,20 +887,16 @@ static bool wide_match(std::string_view p, std::string_view t) {
 
 std::vector<ScannedCommand> scan_shell_commands(std::string_view cmd, const ShellContext& ctx, bool fill_in) {
     std::vector<ScannedCommand> out;
-    std::vector<std::string> texts{std::string(cmd), shscan::as_it_arrives(cmd, ctx)};
-    if (texts[1] == texts[0]) texts.pop_back();
+    std::string text(cmd);
+    if (shscan::lang_of(ctx) == shscan::Lang::PowerShell) text = shscan::plain_punctuation(text);
     int ids = 0;
-    for (std::string& text : texts) {
-        if (shscan::lang_of(ctx) == shscan::Lang::PowerShell) text = shscan::plain_punctuation(text);
-        shscan::Scan scan{text, out, ids, ctx.windows, fill_in};
-        const ScannedGroup whole{.id = ids++, .own_shell = true};
-        (void)shscan::Scanner{scan, ctx, 0, {whole}}.run(text, 0, false);
-    }
+    shscan::Scan scan{text, out, ids, ctx.windows, fill_in};
+    const ScannedGroup whole{.id = ids++, .own_shell = true};
+    (void)shscan::Scanner{scan, ctx, 0, {whole}}.run(text, 0, false);
     return out;
 }
 
 bool splits_plainly(std::string_view cmd, const ShellContext& ctx) {
-    if (!arrives_unchanged(cmd, ctx)) return false;
     for (const char* odd : {"`", "$(", "${", "$'", "<(", ">(", "=(", "<<", "<#", "--%", "@'", "@\"", "\xC2", "\xE2"}) {
         if (cmd.find(odd) != std::string_view::npos) return false;
     }

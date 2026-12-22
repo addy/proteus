@@ -41,11 +41,6 @@ struct ShellScript {
     std::vector<ShellPart> parts;
 };
 
-// False if the shell could receive the command in another form than it was written in. On Windows that
-// depends on how backslashes and double quotes are passed on. Such a command isn't judged here: it
-// asks.
-bool arrives_unchanged(std::string_view cmd, const ShellContext& ctx);
-
 // Splits a command the way its shell does. Implements plain words, quotes, ; | || && and
 // redirections to the null device. Variables, substitutions, comments, blocks and redirections to
 // files are not understood.
