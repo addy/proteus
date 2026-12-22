@@ -340,7 +340,7 @@ def which_shell(box):
 
 @check
 def terminal_interface(box):
-    """The terminal interface sends a prompt, shows the answer and ends on Ctrl+C."""
+    """The terminal interface sends a prompt, shows the answer and ends on the second Ctrl+C."""
     box.write("note.txt", b"plum\n")
     command = box.command("--tui", *start_mock_model())
     with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
@@ -351,6 +351,8 @@ def terminal_interface(box):
         terminal.press("\r")
         terminal.wait_for("The note says PLUM.")
         terminal.wait_for("Ask Proteus")  # until then, Ctrl+C would only end the turn
+        terminal.press("\x03")
+        terminal.wait_for("Ctrl+C again to leave")
         terminal.press("\x03")
         code = terminal.wait_for_exit()
         assert code == 0 and not terminal.shows_alternate_screen(), f"exit code {code}. The screen:\n{terminal.text()}"
@@ -384,7 +386,7 @@ def running_command(box):
         terminal.wait_for("It is done.")
         terminal.wait_until(lambda: not steps(), "the end of these lines")
         terminal.wait_for("Ask Proteus")
-        terminal.press("\x03")
+        terminal.press("\x03\x03")  # the second one leaves
         code = terminal.wait_for_exit()
         assert code == 0, f"exit code {code}. The screen:\n{terminal.text()}"
 
@@ -465,6 +467,69 @@ def sessions_prune(box):
         assert data.execute("SELECT id FROM sessions").fetchall() == [("new",)]
     code, output = box.run("--db", db, "--resume", "new", "--print", "blueberry", *model)
     assert code == 0 and "You said new apricot and blueberry." in output, (code, output)
+
+
+@check
+def composer_keys(box):
+    """New lines, moving by word, drafts and earlier prompts work with what a terminal sends for their keys."""
+    prompts = []
+
+    class Model(MockModel):
+        def answer(self, messages):
+            prompts.append(messages[-1]["content"])
+            return {"content": f"Answer {len(prompts)}."}
+
+    with Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("one\ntwo\\\rthree four")  # Ctrl+J, and a backslash before Enter
+        terminal.wait_for("three four")
+        terminal.press("\x1b[1;5Dand ")  # Ctrl+Left
+        terminal.wait_for("three and four")
+        terminal.press("\r")
+        terminal.wait_for("Answer 1.")
+        assert prompts == ["one\ntwo\nthree and four"], prompts
+
+        terminal.wait_for("Ask Proteus")
+        terminal.press("a draft")
+        terminal.wait_for("a draft")
+        terminal.press("\x03")
+        terminal.wait_for("Ctrl+C again to leave")
+        terminal.press("\x1b[A!")  # Up
+        terminal.wait_for("a draft!")
+        terminal.press("\x12")  # Ctrl+R
+        terminal.wait_for("Earlier Prompts")
+        terminal.press("four")
+        terminal.wait_until(lambda: "a draft" not in terminal.text(), "the one prompt that has the word")
+        terminal.press("\r")
+        terminal.wait_until(lambda: "Earlier Prompts" not in terminal.text(), "the prompt in the composer")
+        terminal.press(" five\r")
+        terminal.wait_for("Answer 2.")
+        assert prompts[1:] == ["one\ntwo\nthree and four five"], prompts
+
+
+@check
+def message_during_a_turn(box):
+    """A message that is sent while the model works reaches it with the next request."""
+    box.write("note.txt", b"plum\n")
+    asked, go_on = threading.Event(), threading.Event()
+
+    class Model(MockModel):
+        def answer(self, messages):
+            asked.set()
+            go_on.wait(TIMEOUT)
+            shout = messages[-1]["role"] == "user" and "and shout" in messages[-1]["content"]
+            return {"content": "PLUM!!!"} if shout else super().answer(messages)
+
+    with Terminal(box.command("--tui", *start_mock_model(Model)), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("read the note\r")
+        assert asked.wait(TIMEOUT), terminal.text()  # a message that comes before the first request joins it
+        terminal.wait_for("Add a message")
+        terminal.press("and shout\r")
+        terminal.wait_for("Waiting: and shout")
+        go_on.set()
+        terminal.wait_for("PLUM!!!")
+        assert "Waiting:" not in terminal.text(), terminal.text()
 
 
 # --- Tools, through serve-mcp ---
