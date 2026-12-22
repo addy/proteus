@@ -379,29 +379,29 @@ TEST(pack_subcommand_roundtrip) {
 
 TEST(security_readonly_shell_env_and_agents_md) {
     // 1. Quote-aware read-only shell command analyzer
-    EXPECT_TRUE(proteus::is_readonly_shell_command("ls -la | head -n 5"));
-    EXPECT_TRUE(proteus::is_readonly_shell_command("git status && git diff --stat"));
-    EXPECT_TRUE(proteus::is_readonly_shell_command("rg 'foo|bar' src/ 2>/dev/null | wc -l"));
-    EXPECT_TRUE(proteus::is_readonly_shell_command("find src -name '*.cpp'"));
-    EXPECT_TRUE(proteus::is_readonly_shell_command("sed -n '1,20p' README.md"));
-    EXPECT_TRUE(proteus::is_readonly_shell_command("git log -n 5 --oneline 2>&1"));
+    EXPECT_TRUE(proteus::is_readonly_shell_command("ls -la | head -n 5", {"bash"}));
+    EXPECT_TRUE(proteus::is_readonly_shell_command("git status && git diff --stat", {"bash"}));
+    EXPECT_TRUE(proteus::is_readonly_shell_command("rg 'foo|bar' src/ 2>/dev/null | wc -l", {"bash"}));
+    EXPECT_TRUE(proteus::is_readonly_shell_command("find src -name '*.cpp'", {"bash"}));
+    EXPECT_TRUE(proteus::is_readonly_shell_command("sed -n '1,20p' README.md", {"bash"}));
+    EXPECT_TRUE(proteus::is_readonly_shell_command("git log -n 5 --oneline 2>&1", {"bash"}));
 
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("rm -rf build"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("echo hi > out.txt"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("cat .env"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("cat ~/.ssh/id_ed25519"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("git checkout -b evil"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("git -c core.pager=sh log"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("find . -delete"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("find . -exec sh {} \\;"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("sort -o out.txt in.txt"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("rg --pre sh pattern"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("echo $(whoami)"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("echo `id`"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("ls &"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("FOO=1 ls"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("./run.sh"));
-    EXPECT_TRUE(!proteus::is_readonly_shell_command("sed -i 's/a/b/' file.txt"));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("rm -rf build", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("echo hi > out.txt", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("cat .env", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("cat ~/.ssh/id_ed25519", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("git checkout -b evil", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("git -c core.pager=sh log", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("find . -delete", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("find . -exec sh {} \\;", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("sort -o out.txt in.txt", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("rg --pre sh pattern", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("echo $(whoami)", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("echo `id`", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("ls &", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("FOO=1 ls", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("./run.sh", {"bash"}));
+    EXPECT_TRUE(!proteus::is_readonly_shell_command("sed -i 's/a/b/' file.txt", {"bash"}));
 
     // 2. ApprovalMode::Auto vs Ask behavior
     proteus::PermissionEngine perms;
@@ -2124,15 +2124,15 @@ TEST(replay_and_dry_run) {
         }
 
         // Dry-run shell read-only guard rejects mutating fd -x/-Hx, tree -o/-Co/-RH, and 2-arg uniq
-        EXPECT_TRUE(!proteus::is_readonly_shell_command("fd . -x rm -f foo"));
-        EXPECT_TRUE(!proteus::is_readonly_shell_command("fd -Hx rm -f {}"));
-        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -o out.txt"));
-        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -Co out.txt"));
-        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -R -H http://x"));
-        EXPECT_TRUE(!proteus::is_readonly_shell_command("uniq in.txt out.txt"));
-        EXPECT_TRUE(proteus::is_readonly_shell_command("fd . src"));
-        EXPECT_TRUE(proteus::is_readonly_shell_command("tree src"));
-        EXPECT_TRUE(proteus::is_readonly_shell_command("uniq -c in.txt"));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("fd . -x rm -f foo", {"bash"}));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("fd -Hx rm -f {}", {"bash"}));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -o out.txt", {"bash"}));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -Co out.txt", {"bash"}));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("tree -R -H http://x", {"bash"}));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("uniq in.txt out.txt", {"bash"}));
+        EXPECT_TRUE(proteus::is_readonly_shell_command("fd . src", {"bash"}));
+        EXPECT_TRUE(proteus::is_readonly_shell_command("tree src", {"bash"}));
+        EXPECT_TRUE(proteus::is_readonly_shell_command("uniq -c in.txt", {"bash"}));
 
         // /dry-run discard clears staged overlay
         send_cmd("/dry-run discard");

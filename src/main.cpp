@@ -373,6 +373,13 @@ int cmd_pack(int argc, char** argv) {
     return 0;
 }
 
+// --shell wins over PROTEUS_SHELL, which wins over config.json.
+std::string configured_shell(const std::string& arg, const std::string& from_config) {
+    if (!arg.empty()) return arg;
+    if (const char* env = std::getenv("PROTEUS_SHELL"); env && *env) return env;
+    return from_config;
+}
+
 int cmd_info(const proteus::OverlayFS& overlay,
              const proteus::HookEngine& hooks,
              proteus::Store* store,
@@ -536,14 +543,8 @@ int cmd_info(const proteus::OverlayFS& overlay,
 
     auto cfg = overlay.load_config();
     {
-        std::string eff_shell = shell_override;
-        if (eff_shell.empty()) {
-            if (const char* env_sh = std::getenv("PROTEUS_SHELL"); env_sh && *env_sh) {
-                eff_shell = env_sh;
-            } else if (cfg.ok()) {
-                eff_shell = cfg.value->shell;
-            }
-        }
+        std::string eff_shell =
+            configured_shell(shell_override, cfg.ok() ? cfg.value->shell : std::string());
         auto rs = proteus::resolve_shell_spec(eff_shell);
         std::fprintf(stdout, "  Shell:        %s%s\n",
                      rs.display_label.c_str(),
@@ -1962,6 +1963,13 @@ int main(int argc, char** argv) {
     }
     perms.set_sandbox_enabled(sandbox);
     perms.set_non_interactive(watch_mode || !isatty(STDIN_FILENO));
+    {
+        auto shell_cfg = overlay.load_config();
+        perms.set_default_shell(
+            proteus::resolve_shell_spec(
+                configured_shell(shell_arg, shell_cfg.ok() ? shell_cfg.value->shell : std::string()))
+                .kind);
+    }
 
     proteus::McpManager mcp(&http, &store, &perms);
     if (auto st = mcp.load_configs(overlay, mcp_cfg_path, strict_mcp); !st.ok()) {
@@ -2160,14 +2168,7 @@ int main(int argc, char** argv) {
         }
     }
     acfg.default_shell_timeout_ms = eff_shell_timeout;
-    std::string eff_shell = shell_arg;
-    if (eff_shell.empty()) {
-        if (const char* env_sh = std::getenv("PROTEUS_SHELL"); env_sh && *env_sh) {
-            eff_shell = env_sh;
-        } else {
-            eff_shell = cfg.shell;
-        }
-    }
+    std::string eff_shell = configured_shell(shell_arg, cfg.shell);
     acfg.shell = eff_shell;
     hooks.set_shell(eff_shell);
     acfg.enable_meter = no_meter ? false : cfg.enable_meter;

@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <set>
 #include <termios.h>
 #include <unistd.h>
 
@@ -97,433 +96,6 @@ static bool glob_match_impl(std::string_view p, std::string_view t) {
 
 bool glob_match(std::string_view pattern, std::string_view text) {
     return glob_match_impl(pattern, text);
-}
-
-namespace {
-
-static bool arg_touches_sensitive_path(const std::string& arg) {
-    std::string low = to_lower(arg);
-    const char* patterns[] = {
-        ".env", ".ssh", ".aws", "/etc/shadow", "id_rsa", "id_ed25519",
-        ".netrc", ".git-credentials", "credentials.json", "secrets.json",
-    };
-    for (const char* p : patterns) {
-        if (low.find(p) != std::string::npos) return true;
-    }
-    return false;
-}
-
-static bool is_safe_redirection_token(std::string_view tok) {
-    return tok == "2>&1" || tok == "1>&2" || tok == ">/dev/null" ||
-           tok == "1>/dev/null" || tok == "2>/dev/null" || tok == "&>/dev/null";
-}
-
-static bool is_safe_git_segment(const std::vector<std::string>& args) {
-    // Parse read-only global options before the subcommand.
-    size_t i = 1;
-    while (i < args.size() && !args[i].empty() && args[i][0] == '-') {
-        const std::string& flag = args[i];
-        // Reject options that can execute hooks/binaries or override config.
-        if (flag == "-c" || flag.starts_with("-c") || flag == "--config-env" ||
-            flag.starts_with("--config-env=") || flag == "--exec-path" ||
-            flag.starts_with("--exec-path=") || flag == "--upload-pack" ||
-            flag.starts_with("--upload-pack=")) {
-            return false;
-        }
-        if (flag == "-C" || flag == "--git-dir" || flag == "--work-tree") {
-            if (i + 1 >= args.size()) return false;
-            i += 2;
-            continue;
-        }
-        if (flag == "--no-pager" || flag == "-P" || flag == "--no-optional-locks" ||
-            flag == "--literal-pathspecs" || flag == "--version" || flag == "-v" ||
-            flag == "--help" || flag == "-h" ||
-            flag.starts_with("--git-dir=") || flag.starts_with("--work-tree=")) {
-            ++i;
-            continue;
-        }
-        return false;
-    }
-    if (i >= args.size()) {
-        // e.g. `git --version`
-        return args.size() == 2 && (args[1] == "--version" || args[1] == "-v");
-    }
-
-    const std::string& sub = args[i];
-    static const std::set<std::string> kPureReadGit = {
-        "status", "diff", "log", "show", "blame", "annotate", "grep",
-        "ls-files", "ls-tree", "rev-parse", "rev-list", "describe",
-        "shortlog", "whatchanged", "cat-file", "merge-base", "name-rev",
-        "check-ignore", "count-objects", "fsck", "verify-commit", "verify-tag",
-        "version", "help", "diff-index", "diff-files", "diff-tree", "for-each-ref",
-    };
-    if (kPureReadGit.count(sub)) {
-        // Reject `--output=` on diff/log/show just in case.
-        for (size_t j = i + 1; j < args.size(); ++j) {
-            if (args[j] == "--output" || args[j].starts_with("--output=") ||
-                args[j] == "--ext-diff") {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (sub == "branch") {
-        // Read-only only if no mutating flags AND either --show-current or flags-only/--list.
-        bool saw_list = false;
-        for (size_t j = i + 1; j < args.size(); ++j) {
-            const std::string& a = args[j];
-            if (a == "-d" || a == "-D" || a == "-m" || a == "-M" || a == "-c" || a == "-C" ||
-                a == "--delete" || a == "--move" || a == "--copy" || a == "-f" || a == "--force" ||
-                a == "--set-upstream-to" || a.starts_with("--set-upstream-to=") ||
-                a == "--unset-upstream" || a == "--edit-description") {
-                return false;
-            }
-            if (a == "--list" || a == "-l" || a == "--show-current") saw_list = true;
-            if (!a.empty() && a[0] != '-' && !saw_list) return false;
-        }
-        return true;
-    }
-    if (sub == "tag") {
-        if (i + 1 == args.size()) return true;
-        for (size_t j = i + 1; j < args.size(); ++j) {
-            const std::string& a = args[j];
-            if (a == "-d" || a == "--delete" || a == "-a" || a == "-s" || a == "-f" ||
-                a == "--force" || a == "-m") {
-                return false;
-            }
-            if (a == "-l" || a == "--list" || a == "-v" || a == "--verify" || a == "-n") {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (sub == "remote") {
-        if (i + 1 == args.size()) return true;
-        const std::string& rsub = args[i + 1];
-        return rsub == "-v" || rsub == "--verbose" || rsub == "show" || rsub == "get-url";
-    }
-    if (sub == "stash") {
-        if (i + 1 >= args.size()) return false;
-        return args[i + 1] == "list" || args[i + 1] == "show";
-    }
-    if (sub == "reflog") {
-        return (i + 1 == args.size()) || args[i + 1] == "show";
-    }
-    return false;
-}
-
-static bool is_safe_segment(const std::vector<std::string>& args) {
-    if (args.empty()) return false;
-
-    // Reject env assignments (FOO=bar cmd) and paths containing '/'.
-    const std::string& bin = args[0];
-    if (bin.empty() || bin.find('/') != std::string::npos || bin.find('=') != std::string::npos) {
-        return false;
-    }
-
-    for (const auto& a : args) {
-        if (arg_touches_sensitive_path(a)) return false;
-    }
-
-    static const std::set<std::string> kSimpleReadOnly = {
-        "ls", "ll", "pwd", "echo", "printf", "cat", "head", "tail", "wc",
-        "cut", "tr", "rev", "nl", "tac", "basename", "dirname",
-        "realpath", "readlink", "stat", "file", "which", "type", "uname",
-        "whoami", "id", "hostname", "date", "uptime", "df", "du", "free",
-        "ps", "true", "false", "test", "[", "diff", "cmp", "comm", "join",
-        "paste", "fold", "fmt", "column", "hexdump", "xxd", "od", "strings",
-        "shasum", "sha256sum", "md5", "md5sum", "cksum", "jq",
-        "bat", "ag", "grep", "egrep", "fgrep", "nproc",
-    };
-
-    if (kSimpleReadOnly.count(bin)) {
-        return true;
-    }
-    if (bin == "fd") {
-        for (size_t i = 1; i < args.size(); ++i) {
-            const std::string& a = args[i];
-            if (a == "--") break;
-            if (a == "--exec" || a.starts_with("--exec=") ||
-                a == "--exec-batch" || a.starts_with("--exec-batch=")) {
-                return false;
-            }
-            // Reject -x/-X both standalone and inside clustered short flags (e.g. -Hx / -HX).
-            if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
-                if (a.find('x', 1) != std::string::npos || a.find('X', 1) != std::string::npos) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-    if (bin == "tree") {
-        bool has_H = false;
-        bool has_R = false;
-        for (size_t i = 1; i < args.size(); ++i) {
-            const std::string& a = args[i];
-            if (a == "--") break;
-            if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
-                // Reject -o (output to file) anywhere in short clusters (e.g. -Co out.txt),
-                // and reject -R combined with -H (writes 00Tree.html into subdirectories).
-                if (a.find('o', 1) != std::string::npos) return false;
-                if (a.find('H', 1) != std::string::npos) has_H = true;
-                if (a.find('R', 1) != std::string::npos) has_R = true;
-            }
-        }
-        if (has_H && has_R) return false;
-        return true;
-    }
-    if (bin == "uniq") {
-        // `uniq [opts] [input [output]]` writes to its 2nd positional operand.
-        int positional = 0;
-        bool end_opts = false;
-        for (size_t i = 1; i < args.size(); ++i) {
-            const std::string& a = args[i];
-            if (!end_opts && a == "--") {
-                end_opts = true;
-                continue;
-            }
-            if (!end_opts && a.size() > 1 && a[0] == '-') {
-                if (a == "-f" || a == "-s" || a == "-w" ||
-                    a == "--skip-fields" || a == "--skip-chars" || a == "--check-chars") {
-                    ++i;  // skip option argument
-                }
-                continue;
-            }
-            ++positional;
-            if (positional >= 2) return false;
-        }
-        return true;
-    }
-    if (bin == "git") {
-        return is_safe_git_segment(args);
-    }
-    if (bin == "rg") {
-        for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--pre" || args[i].starts_with("--pre=") ||
-                args[i] == "--pre-glob" || args[i].starts_with("--pre-glob=")) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (bin == "sort") {
-        for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "-o" || args[i].starts_with("-o") ||
-                args[i] == "--output" || args[i].starts_with("--output=")) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (bin == "find") {
-        for (size_t i = 1; i < args.size(); ++i) {
-            const std::string& a = args[i];
-            if (a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" ||
-                a == "-delete" || a == "-fls" || a == "-fprint" || a == "-fprint0" ||
-                a == "-fprintf") {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (bin == "sed") {
-        // Allow only read-only sed (-n / print / filter) without in-place, script files, or w/e.
-        for (size_t i = 1; i < args.size(); ++i) {
-            const std::string& a = args[i];
-            if (a == "-i" || a.starts_with("-i") || a == "--in-place" ||
-                a.starts_with("--in-place=") || a == "-f" || a == "--file" ||
-                a.starts_with("--file=")) {
-                return false;
-            }
-        }
-        // Only allow simple line-printing sed invocations like `sed -n '1,20p' file`.
-        bool has_n = false;
-        for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "-n") {
-                has_n = true;
-                break;
-            }
-        }
-        if (!has_n) return false;
-        for (size_t i = 1; i < args.size(); ++i) {
-            const std::string& a = args[i];
-            if (a == "-e") continue;
-            // Reject GNU sed write/execute commands inside expressions.
-            if (a.find('e') != std::string::npos || a.find('w') != std::string::npos ||
-                a.find('W') != std::string::npos) {
-                // Allow filenames (usually contain '/' or '.') after the expression,
-                // only inspect the script arg right after -n or -e.
-                if (i >= 2 && (args[i - 1] == "-n" || args[i - 1] == "-e")) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
-}  // namespace
-
-bool is_readonly_shell_command(std::string_view cmd) {
-    if (cmd.empty()) return false;
-    for (char c : cmd) {
-        if (c == '\0' || c == '\r') return false;
-    }
-
-    // Quote-aware tokenizer that splits on unquoted |, ||, &&, ;, \n
-    // and rejects expansions, subshells, and unsafe redirections.
-    std::vector<std::vector<std::string>> segments;
-    std::vector<std::string> cur_seg;
-    std::string cur_tok;
-    bool in_tok = false;
-    bool in_sq = false;
-    bool in_dq = false;
-
-    auto flush_tok = [&]() {
-        if (in_tok) {
-            cur_seg.push_back(std::move(cur_tok));
-            cur_tok.clear();
-            in_tok = false;
-        }
-    };
-    auto flush_seg = [&]() -> bool {
-        flush_tok();
-        if (cur_seg.empty()) return false;
-        segments.push_back(std::move(cur_seg));
-        cur_seg.clear();
-        return true;
-    };
-
-    for (size_t i = 0; i < cmd.size(); ++i) {
-        char c = cmd[i];
-        if (in_sq) {
-            if (c == '\'') {
-                in_sq = false;
-            } else {
-                cur_tok.push_back(c);
-                in_tok = true;
-            }
-            continue;
-        }
-        if (in_dq) {
-            if (c == '"') {
-                in_dq = false;
-            } else if (c == '\\') {
-                if (i + 1 >= cmd.size()) return false;
-                cur_tok.push_back(cmd[++i]);
-                in_tok = true;
-            } else if (c == '$' || c == '`') {
-                return false;  // variable or command expansion inside double quotes
-            } else {
-                cur_tok.push_back(c);
-                in_tok = true;
-            }
-            continue;
-        }
-
-        // Unquoted context
-        if (c == '\'') {
-            in_sq = true;
-            in_tok = true;
-            continue;
-        }
-        if (c == '"') {
-            in_dq = true;
-            in_tok = true;
-            continue;
-        }
-        if (c == '\\') {
-            if (i + 1 >= cmd.size()) return false;
-            if (cmd[i + 1] == '\n') {
-                ++i;
-                continue;
-            }
-            cur_tok.push_back(cmd[++i]);
-            in_tok = true;
-            continue;
-        }
-        if (c == '$' || c == '`' || c == '(' || c == ')' || c == '{' || c == '}' || c == '<') {
-            return false;
-        }
-        if (c == ' ' || c == '\t') {
-            flush_tok();
-            continue;
-        }
-        if (c == ';' || c == '\n') {
-            if (!cur_seg.empty() || in_tok) {
-                if (!flush_seg()) return false;
-            }
-            continue;
-        }
-        if (c == '|') {
-            if (!flush_seg()) return false;
-            if (i + 1 < cmd.size() && cmd[i + 1] == '|') ++i;
-            continue;
-        }
-        if (c == '&') {
-            if (i + 1 < cmd.size() && cmd[i + 1] == '&') {
-                if (!flush_seg()) return false;
-                ++i;
-                continue;
-            }
-            // Check safe &>/dev/null
-            if (cmd.substr(i).starts_with("&>/dev/null")) {
-                flush_tok();
-                i += 10;
-                continue;
-            }
-            return false;  // background execution
-        }
-        if (c == '>') {
-            // Only allow safe fd/null redirections like 2>&1, 1>&2, >/dev/null, 2>/dev/null.
-            std::string cand = cur_tok;
-            size_t j = i;
-            while (j < cmd.size() && cmd[j] != ' ' && cmd[j] != '\t' &&
-                   cmd[j] != '|' && cmd[j] != ';' && cmd[j] != '\n') {
-                cand.push_back(cmd[j]);
-                ++j;
-            }
-            if (is_safe_redirection_token(cand)) {
-                cur_tok.clear();
-                in_tok = false;
-                i = j - 1;
-                continue;
-            }
-            // Also allow `2> /dev/null` or `> /dev/null` with a space before /dev/null.
-            if (cand == ">" || cand == "1>" || cand == "2>") {
-                size_t sp = j;
-                while (sp < cmd.size() && (cmd[sp] == ' ' || cmd[sp] == '\t')) ++sp;
-                if (cmd.substr(sp).starts_with("/dev/null")) {
-                    size_t end_null = sp + 9;
-                    if (end_null == cmd.size() || cmd[end_null] == ' ' || cmd[end_null] == '\t' ||
-                        cmd[end_null] == '|' || cmd[end_null] == ';' || cmd[end_null] == '&' ||
-                        cmd[end_null] == '\n') {
-                        cur_tok.clear();
-                        in_tok = false;
-                        i = end_null - 1;
-                        continue;
-                    }
-                }
-            }
-            return false;
-        }
-
-        cur_tok.push_back(c);
-        in_tok = true;
-    }
-
-    if (in_sq || in_dq) return false;
-    if (!cur_seg.empty() || in_tok) {
-        if (!flush_seg()) return false;
-    }
-    if (segments.empty()) return false;
-
-    for (const auto& seg : segments) {
-        if (!is_safe_segment(seg)) return false;
-    }
-    return true;
 }
 
 std::string sanitize_terminal_preview(std::string_view text) {
@@ -940,6 +512,12 @@ bool PermissionEngine::rule_matches(const PermissionRule& rule,
     return true;
 }
 
+bool PermissionEngine::only_reads(const PermissionRequest& req) const {
+    ShellContext ctx = req.shell;
+    if (ctx.kind.empty()) ctx.kind = default_shell_;
+    return is_readonly_shell_command(req.target, ctx);
+}
+
 PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const {
     return evaluate_with_meta(req, nullptr);
 }
@@ -967,7 +545,7 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
         if (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) {
             return PermissionEffect::Deny;
         }
-        if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
+        if (req.tool_name == "shell" && !only_reads(req)) {
             return PermissionEffect::Deny;
         }
     }
@@ -1097,7 +675,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
                 return PermissionDecision{false, "deny",
                                           "Blocked disk micro-tool promotion in read-only Apparatus"};
             }
-            if (req.tool_name == "shell" && !is_readonly_shell_command(req.target)) {
+            if (req.tool_name == "shell" && !only_reads(req)) {
                 return PermissionDecision{false, "deny",
                                           "Blocked non-readonly shell command in read-only Apparatus"};
             }
@@ -1112,8 +690,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
         if (cur_mode == ApprovalMode::Yolo) {
             return PermissionDecision{true, "yolo", ""};
         }
-        if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" &&
-            is_readonly_shell_command(req.target)) {
+        if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" && only_reads(req)) {
             return PermissionDecision{true, "allow_auto_ro", ""};
         }
     }
@@ -1143,8 +720,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& req) {
             if (re_mode == ApprovalMode::Yolo) {
                 return PermissionDecision{true, "yolo", ""};
             }
-            if (re_mode == ApprovalMode::Auto && req.tool_name == "shell" &&
-                is_readonly_shell_command(req.target)) {
+            if (re_mode == ApprovalMode::Auto && req.tool_name == "shell" && only_reads(req)) {
                 return PermissionDecision{true, "allow_auto_ro", ""};
             }
         }

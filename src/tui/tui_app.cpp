@@ -4798,7 +4798,7 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
 
 namespace {
 
-bool is_exploration_item_kind(const TranscriptItem& it) {
+bool is_exploration_item_kind(const TranscriptItem& it, const ShellContext& shell) {
     if (it.running || it.is_error) return false;
     if (it.kind == TranscriptItem::Kind::Assistant) {
         return it.text.empty() && !it.reasoning.empty();
@@ -4816,7 +4816,7 @@ bool is_exploration_item_kind(const TranscriptItem& it) {
                 if (yyjson_is_str(cv)) cmd = yyjson_get_str(cv);
                 yyjson_doc_free(d);
             }
-            return !cmd.empty() && is_readonly_shell_command(cmd);
+            return !cmd.empty() && is_readonly_shell_command(cmd, shell);
         }
     }
     return false;
@@ -4864,6 +4864,8 @@ void TuiApp::build_transcript_lines(int content_w,
                                     std::vector<const StyledLine*>& out,
                                     std::vector<CardHitbox>& card_hits_out) const {
     group_header_lines_.clear();
+    const ShellContext shell =
+        ctx_.agent ? shell_context_for("", ctx_.agent->config().shell) : ShellContext{};
 
     auto emit_single = [&](size_t idx, bool next_is_tool) {
         const auto& it = items_[idx];
@@ -4878,11 +4880,11 @@ void TuiApp::build_transcript_lines(int content_w,
     };
 
     for (size_t idx = 0; idx < items_.size();) {
-        if (!all_expanded_ && is_exploration_item_kind(items_[idx])) {
+        if (!all_expanded_ && is_exploration_item_kind(items_[idx], shell)) {
             size_t run_end = idx;
             int tool_count = 0;
             bool any_child_expanded = false;
-            while (run_end < items_.size() && is_exploration_item_kind(items_[run_end])) {
+            while (run_end < items_.size() && is_exploration_item_kind(items_[run_end], shell)) {
                 if (items_[run_end].kind == TranscriptItem::Kind::ToolCard) ++tool_count;
                 if (items_[run_end].expanded) any_child_expanded = true;
                 ++run_end;
@@ -4935,7 +4937,7 @@ void TuiApp::build_transcript_lines(int content_w,
 
         bool next_is_tool = (idx + 1 < items_.size() &&
                              items_[idx + 1].kind == TranscriptItem::Kind::ToolCard &&
-                             (all_expanded_ || !is_exploration_item_kind(items_[idx + 1])));
+                             (all_expanded_ || !is_exploration_item_kind(items_[idx + 1], shell)));
         emit_single(idx, next_is_tool);
         ++idx;
     }

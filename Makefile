@@ -141,6 +141,8 @@ LIB_SRCS    := \
 	src/net/http_client.cpp \
 	src/store/store.cpp \
 	src/store/query_engine.cpp \
+	src/security/path_policy.cpp \
+	src/security/shell_command.cpp \
 	src/security/permissions.cpp \
 	src/security/github_tokens.cpp \
 	src/security/project_trust.cpp \
