@@ -1,5 +1,6 @@
 #include "core/utf8.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -46,6 +47,8 @@ void utf8_append(std::string& out, uint32_t cp) {
         out += static_cast<char>(0x80 | (cp & 0x3F));
     }
 }
+
+bool starts_utf8_character(char c) { return (static_cast<unsigned char>(c) & 0xC0u) != 0x80u; }
 
 bool is_high_surrogate(uint32_t unit) { return unit >= 0xD800 && unit < 0xDC00; }
 bool is_low_surrogate(uint32_t unit) { return unit >= 0xDC00 && unit < 0xE000; }
@@ -181,6 +184,24 @@ char32_t utf8_next(std::string_view text, size_t& pos) {
     for (size_t i = 1; i < length; ++i) character = character << 6 | (byte(i) & 0x3Fu);
     pos += length;
     return character;
+}
+
+size_t utf8_count(std::string_view text) {
+    return static_cast<size_t>(std::count_if(text.begin(), text.end(), starts_utf8_character));
+}
+
+size_t utf8_forward(std::string_view text, size_t pos, size_t characters) {
+    for (; pos < text.size(); ++pos) {
+        if (starts_utf8_character(text[pos]) && characters-- == 0) break;
+    }
+    return pos;
+}
+
+size_t utf8_back(std::string_view text, size_t pos, size_t characters) {
+    while (pos > 0 && characters > 0) {
+        if (starts_utf8_character(text[--pos])) --characters;
+    }
+    return pos;
 }
 
 size_t utf8_complete_length(std::string_view text) {

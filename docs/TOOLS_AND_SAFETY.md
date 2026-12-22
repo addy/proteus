@@ -20,6 +20,12 @@ All file and search tools are implemented in pure C++ with zero external depende
 | `tool_search` | Searches built-in, plugin, and MCP tools and returns compact TypeScript declarations |
 | `code_exec` | Runs JavaScript/TypeScript inside an ephemeral QuickJS-NG sandbox |
 
+## Reading
+
+- **Long lines:** `read` shows the first 2,000 characters of a line and says how many are missing. If a line has more than 500 characters, `grep` shows 300 of them, those around the match, and says how long the line is.
+- **Large files:** one `read` shows up to 400 lines (with `limit` up to 2,000) and at most 48 KiB. It loads a file over 8 MiB part by part and stops after the lines it was asked for, so it can't tell how many lines there are. If it hasn't come to these lines after 10 seconds, it gives up and says so. `outline` and `symbol` need the whole file and work up to 64 MiB.
+- **Regular files only:** `read`, `edit` and `write` refuse folders, named pipes and devices.
+
 ## Searching
 
 `glob` and `grep` print paths relative to the workspace, or absolute ones outside of it, so that the next call can use them. A `path` that doesn't exist is an error. The last lines of the answer say what was left out, and why.
@@ -28,10 +34,10 @@ All file and search tools are implemented in pure C++ with zero external depende
 - **Around a match** (`grep`): a match is shown as `src/a.cpp:12: text`. With `context`, up to 20 lines before and after it are shown as `src/a.cpp-13- text`, with `--` between groups. `files_only` gives only the names of the files.
 - **Patterns:** `*` and `?` stay inside one folder, `**` goes through all folders below. `{ts,tsx}` means one or the other, and `[tj]s` one of these characters; `[slug]` also stands for a folder with that name. If more files further down would fit, or only folders do, `glob` says so and names a pattern that finds them. The `glob` filter of `grep` fits file names or, if it has a slash, paths; a `!` in front leaves those files out. On Windows and macOS, patterns ignore case. [Permission rules](#approvals-permissions--safety) know only `**`, `*` and `?`.
 - **Ignored:** what git ignores, and folders that rarely hold sources, such as `node_modules` and `dist`. All `.gitignore` files count, from the top of the repository down to the file, also with `!` rules. Without a repository, they count from the workspace down. What git tracks is never left out. The answer has the number of ignored files and folders, and the most common names. An ignored folder is searched if it is named as `path`. `.git` is left out without a word.
-- **Large and binary files** (`grep`): files over 4 MiB, files with a null byte in the first 4 KiB, and names such as `photo.png`.
+- **Large and binary files** (`grep`): files over 4 MiB, files with a null byte in the first 4 KiB, and names such as `photo.png`. A file that is named as `path` can have any size.
 - **Symbolic links:** `grep` doesn't follow them. `glob` lists links to files, but doesn't enter links to folders. Junctions on Windows count as links.
 - **Secret files** (`grep`): see [Safety controls](#safety-controls).
-- **Stopped early:** one search looks at up to 200,000 files and takes up to 10 seconds. In the home folder it is 2,000 files and three levels of folders. `glob` lists up to 500 files, `grep` shows up to `max_results` matches or file names (100 by default, at most 500). `Esc` ends a search with the matches found so far.
+- **Stopped early:** one search looks at up to 200,000 files and takes up to 10 seconds. In the home folder it is 2,000 files and three levels of folders. `glob` lists up to 500 files, `grep` shows up to `max_results` matches or file names (100 by default, at most 500) and about 48 KiB. `Esc` ends a search with the matches found so far.
 
 ## How Programs Are Started
 
@@ -51,7 +57,7 @@ Shells, MCP servers, hooks, git, and syntax checks are all started by the same r
 - **Interrupted tools:** Each result is saved as soon as its tool ends. If you press `Esc`, or Proteus is stopped while tools run, the finished results are kept, and the model is told which calls didn't run or may have run only partly. The session can go on from there.
 - **Complete writes:** `write`, `edit` and applying a dry run put the new content into a temporary file in the same folder, which then takes the file's place. If the content can't be written completely, for example because the disk is full, the tool returns an error and the file is as it was before. If only the last step isn't possible, because the folder isn't writable or another program has the file open, the file is overwritten in place, and its old content is put back if that fails. A symbolic link stays a link: the file behind it is changed.
 - **Line endings:** `edit` changes only the lines it is asked to change, also in files that mix LF and CRLF. New lines get the file's most common ending. `write` gives an existing file its old line endings and UTF-8 byte order mark back and says so, unless the new content contains CRLF itself.
-- **Write-before-read guard:** `write` refuses to overwrite a non-empty existing file unless the model has read its current contents (and requires re-reading after `/compact` or external modifications). An edit doesn't count as reading.
+- **Write-before-read guard:** `write` refuses to overwrite a non-empty existing file unless the model has read its current contents (and requires re-reading after `/compact` or external modifications). An edit doesn't count as reading, and neither does a line that `read` shortened.
 - **Repeated-read dedup & stale-read diff notes:** Re-reading an unchanged line range returns a concise dedup notice (requesting twice in a row returns full content). After an edit, `read` shows the file again. `ReadLedger` stores in-memory `miniz`-compressed rolling snapshots for fully read text files (up to 512 KiB/file, 4 MiB total compressed with LRU eviction, cleared on `/compact`). External changes inject a compact, anti-spoofing-sanitized unified diff via shared `build_unified_diff()` (falling back to a strict re-read-before-edit warning for truncated, oversized, binary, deleted, line-ending-only, or evicted/partial-read files).
 - **Parse-only post-edit syntax checks:** After `edit` or `write`, Proteus checks JSON (built in), Python (`ast.parse` in Python's isolated mode), shell (`bash -n`), JavaScript (`node --check`), Go (`gofmt -e`), and C/C++ (`clang -fsyntax-only` with the flags from `compile_commands.json`). Notes are emitted **only on failure or when clearing a prior failure**. A check is skipped if its program isn't installed, doesn't work, or needs more than 4 seconds. On Windows, Python is the first of `python3`, `python`, and `py -3` that works, and `bash` is the one of Git for Windows.
 - **Output cleaning:** Shell output strips ANSI/CSI/OSC sequences, resolves `\r` redraws, and collapses 3+ identical lines and runs of 3+ verbose compiler command echo lines.

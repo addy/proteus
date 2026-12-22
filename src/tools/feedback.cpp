@@ -9,6 +9,7 @@
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 #include "core/json_compact.hpp"
+#include "tools/line_search.hpp"
 #include "miniz.h"
 
 #include <algorithm>
@@ -1061,12 +1062,9 @@ Result<std::string> extract_file_symbol(std::string_view path,
     }
 
     std::string out;
-    char lnum[32];
+    bool shortened = false;
     for (size_t i = start; i < end; ++i) {
-        std::snprintf(lnum, sizeof(lnum), "%zu: ", i + 1);
-        out += lnum;
-        out += lines[i];
-        out.push_back('\n');
+        out += std::to_string(i + 1) + ": " + line_start(lines[i], shortened) + "\n";
     }
     out += "[Symbol '" + std::string(symbol) + "' lines " + std::to_string(start + 1) + "-" +
            std::to_string(end) + " of " + std::to_string(lines.size()) + "]";
@@ -1442,14 +1440,15 @@ Status ReadLedger::check_write_allowed(const std::string& abs_path) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = entries_.find(abs_path);
     if (it == entries_.end() || !it->second.full_read) {
-        return Status::Err("Refusing to overwrite existing non-empty file '" + abs_path +
-                           "' before reading its full current contents. Call `read` first (or use `edit`).");
+        return Status::Err("Refusing to overwrite existing non-empty file '" + native_path(abs_path) +
+                           "' before reading its full current contents. Call `read` first (or use `edit`). "
+                           "A line that `read` shortened counts as unread.");
     }
     if (it->second.stamp != cur) {
         // Verify by content SHA-256 in case only mtime touched without content change.
         auto raw = OverlayFS::read_raw_file(abs_path);
         if (!raw.ok() || sha256_hex(*raw.value) != it->second.sha256) {
-            return Status::Err("File '" + abs_path +
+            return Status::Err("File '" + native_path(abs_path) +
                                "' changed on disk since it was last read. Call `read` again before overwriting.");
         }
     }

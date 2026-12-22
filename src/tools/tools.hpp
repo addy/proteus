@@ -70,7 +70,8 @@ private:
     BackgroundTracker* tracker_ = nullptr;
 };
 
-// How far one search with glob or grep goes. Its answer says when it stopped early.
+// How far one search with glob or grep goes, and how long `read` looks for a line in a large file. The
+// answer says when it stopped early.
 struct SearchLimits {
     size_t max_files = 200000;
     int64_t max_ms = 10000;

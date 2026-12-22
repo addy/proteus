@@ -28,6 +28,12 @@ std::string utf16_to_utf8(std::u16string_view text);
 // isn't part of a character counts as U+FFFD.
 char32_t utf8_next(std::string_view text, size_t& pos);
 
+// How many characters `text` has, and the position `characters` after or before `pos`, or the end of
+// `text` if there aren't as many.
+size_t utf8_count(std::string_view text);
+size_t utf8_forward(std::string_view text, size_t pos, size_t characters);
+size_t utf8_back(std::string_view text, size_t pos, size_t characters);
+
 // The length of `text` without the character that is cut off at its end, if there is one.
 size_t utf8_complete_length(std::string_view text);
 // The number of bytes at the start of `text` that belong to a character cut off there.
