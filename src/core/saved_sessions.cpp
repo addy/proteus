@@ -165,8 +165,8 @@ std::string session_lines(const std::vector<SessionRecord>& sessions, int64_t no
     std::vector<size_t> widths(4);
     for (const auto& s : sessions) {
         const std::string age = last_used_text(s, now_sec);
-        lines.push_back({s.id, std::string(age.size() < 6 ? 6 - age.size() : 0, ' ') + age, folder_text(s.workspace_path),
-                         s.provider + "/" + s.model, title_text(s)});
+        lines.push_back({sanitize_terminal_preview(s.id), std::string(age.size() < 6 ? 6 - age.size() : 0, ' ') + age, folder_text(s.workspace_path),
+                         sanitize_terminal_preview(s.provider + "/" + s.model), title_text(s)});
         // A single long path doesn't push the titles of all other lines out of the window.
         for (size_t i = 0; i < widths.size(); ++i) widths[i] = std::max(widths[i], std::min<size_t>(letters(lines.back()[i]), 40));
     }

@@ -185,7 +185,7 @@ If the model itself declines, its answer is kept and you can reply to it. `--pri
 
 Go on with the last session of a folder with `proteus --continue`, or choose one with `proteus --resume`. A session belongs to the folder where it was used last, so after you moved a project, resume it once by its ID, and `--continue` finds it there from then on.
 
-The list, which `/sessions` opens too, shows when each session was used last. Those of this folder come first, then the others with their folder. Type to filter it: every word has to be in the title, the folder or the model. A pasted ID works, too. `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` and the mouse wheel select a session, `Enter` opens it, and `Esc` closes the list. `proteus --sessions` prints all sessions with their IDs, for `--resume <id>` and `--audit <id>`, also those of subagents. Neither list has sessions in which nothing was said or done.
+The list, which `/sessions` opens too, shows when each session was used last. Those of this folder come first, then the others with their folder. Type to filter it: every word has to be in the title, the folder or the model. A pasted ID works, too. `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` and the mouse wheel select a session, `Enter` opens it, and `Esc` closes the list. `proteus --sessions` prints them with their IDs, for `--resume <id>` and `--audit <id>`, also those of subagents: the newest 30 in a terminal, all of them in a pipe. Neither list has sessions in which nothing was said or done.
 
 A resumed session uses the provider, model and effort that it used last. `--provider`, `--model` and `--effort` win over that. The address and the key always come from `config.json` and the command line. So if a session was started with `--base-url`, pass that again.
 
@@ -208,7 +208,7 @@ Proteus never deletes a session on its own. `proteus sessions prune` shows the s
 | `--yes` | Don't ask. Without a terminal, for example in a script, nothing is deleted unless you pass this |
 | `--db <path>` | Use another database |
 
-A session goes together with those of its subagents, once none of them has been used for that long. One that another Proteus has open stays (older versions don't show that they have it open). If something goes wrong on the way, for example because the disk is full, all of the sessions are still there. The last step, making the file smaller, needs about as much free space on the disk as the smaller file takes. If it fails, the sessions are deleted, new ones use their space, and the next `proteus sessions prune` tries it again.
+A session goes together with those of its subagents, once none of them has been used for that long. One that another Proteus has open stays (older versions don't show that they have it open). If something goes wrong on the way, for example because the disk is full, all of the sessions are still there. The last step, making the file smaller, needs about as much free space on the disk as the smaller file takes. Another Proteus that wants to save meanwhile waits for up to 5 seconds, then says so and saves with its next message. If the step fails, the sessions are deleted, new ones use their space, and the next `proteus sessions prune` tries it again.
 
 ## Interactive TUI
 

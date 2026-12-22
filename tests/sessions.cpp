@@ -593,6 +593,11 @@ TEST(sessions_are_printed_in_columns) {
     CHECK_CASE(text == "ses_1    1 min  ~" + slash + "Gr\xc3\xb6\xc3\x9f" "e" + std::string(35, ' ') + "mock/big-model  One two\n" +
                            "ses_22     now  ~" + slash + std::string(60, 'x') + "  mock/big-model  (no title)\n" +
                            "ses_3    1 min  ~" + slash + "w" + std::string(39, ' ') + "mock/big-model  (subagent) Three\n", text);
+
+    // Whatever the names are, they can't control the terminal.
+    auto odd = saved("ses_\x1b[2J", "/home/me/w\x1b[2J", "Four\x1b[2J", 0);
+    odd.provider = "mock\x1b[2J", odd.model = "big\x1b[2J";
+    CHECK_CASE(!has(proteus::session_lines({odd}, 90), "\x1b"), proteus::session_lines({odd}, 90));
 }
 
 TEST(typing_filters_the_list_of_sessions) {
@@ -1561,7 +1566,8 @@ TEST(sessions_prune_shows_what_it_deletes_and_asks) {
 
 TEST(all_files_with_conversations_are_secret) {
     // SQLite keeps the old contents in the journal while it writes, on Windows, and all of them while it makes the file smaller.
-    for (const std::string name : {"state.db", "state.db-wal", "state.db-shm", "state.db-journal"}) {
+    // A search that opened state.db-locks would let go of the locks on macOS.
+    for (const std::string name : {"state.db", "state.db-wal", "state.db-shm", "state.db-journal", "state.db-locks"}) {
         CHECK_CASE(proteus::is_sensitive_secret_path("/home/me/.proteus/" + name), name);
     }
 }
