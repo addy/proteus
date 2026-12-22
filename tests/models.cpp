@@ -107,6 +107,18 @@ std::string wire_end(ApiKind kind) {
     return "";
 }
 
+// The end of a reply that the output limit cut off.
+std::string wire_cut(ApiKind kind) {
+    switch (kind) {
+        case ApiKind::Anthropic: return sse_event(R"({"type":"message_delta","delta":{"stop_reason":"max_tokens"}})");
+        case ApiKind::OpenAIChat: return sse_event(R"({"choices":[{"delta":{},"finish_reason":"length"}]})");
+        case ApiKind::OpenAIResponses:
+            return sse_event(R"({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}})");
+        case ApiKind::Gemini: return sse_event(R"({"candidates":[{"finishReason":"MAX_TOKENS"}]})");
+    }
+    return "";
+}
+
 std::string wire_answer(ApiKind kind, const std::string& text) {
     return sse_http(wire_text(kind, json_quote(text)) + wire_end(kind));
 }
@@ -823,6 +835,25 @@ TEST(a_refusal_is_not_an_answer) {
                            server.body(2).find("REFUSED PROMPT") == std::string::npos && server.body(2).find("PARTIAL") == std::string::npos,
                        name + ": the next prompt");
         }
+        // The same if the model had to try again, because its first reply was cut off in a tool call.
+        {
+            const std::string cut = sse_http(wire_text(c.kind, R"("HALF")") + wire_call(c.kind, "write", "{}") + wire_cut(c.kind));
+            ScriptedServer server({wire_answer(c.kind, "hello"), cut, refusal, wire_answer(c.kind, "fine")});
+            AgentRig rig("proteus_refused_retry", server.url());
+            rig.cfg.provider = c.kind;
+            auto agent = rig.agent();
+            (void)agent->run_turn("EARLIER", {});
+            const auto res = agent->run_turn("REFUSED PROMPT", {});
+            CHECK_CASE(!res.ok() && res.error->code == proteus::kErrRefused && server.body(2).find("reached the output limit") != std::string::npos,
+                       name + ", at the second try: " + (res.ok() ? "taken for an answer" : res.error->message));
+            CHECK_CASE(agent->messages().size() == 2 && rig.agent(agent->session_id())->messages().size() == 2,
+                       name + ", at the second try: the conversation is as before");
+            const bool next_ok = agent->run_turn("something else", {}).ok();
+            const std::string next = server.body(3);
+            CHECK_CASE(next_ok && next.find("EARLIER") != std::string::npos && next.find("REFUSED PROMPT") == std::string::npos &&
+                           next.find("HALF") == std::string::npos && next.find("reached the output limit") == std::string::npos,
+                       name + ", at the second try: the next prompt");
+        }
         // Tools have already run: what they did stays in the conversation.
         {
             ScriptedServer server({sse_http(wire_call(c.kind, "write", write_args) + wire_end(c.kind)), refusal, wire_answer(c.kind, "fine")});
@@ -839,6 +870,20 @@ TEST(a_refusal_is_not_an_answer) {
                            server.body(2).find("PARTIAL") == std::string::npos,
                        name + ", after a tool: the next prompt");
         }
+    }
+
+    // A hook has sent back a complete answer: that stays too.
+    {
+        ScriptedServer server({wire_answer(ApiKind::Anthropic, "DONE"), sse_http(claude_refusal)});
+        AgentRig rig("proteus_refused_hook", server.url());
+        rig.cfg.provider = ApiKind::Anthropic;
+        (void)rig.hooks.load_js_plugin_source(
+            "stop", "export default function(agent) { agent.on('TurnEnd', () => ({ decision: 'deny', reason: 'CHECK IT' })); }");
+        auto agent = rig.agent();
+        const auto res = agent->run_turn("THE PROMPT", {});
+        CHECK_CASE(!res.ok() && res.error->code == proteus::kErrRefusedLater && agent->messages().size() == 3 &&
+                       agent->messages()[1].text == "DONE",
+                   "after a hook: " + (res.ok() ? "taken for an answer" : res.error->message));
     }
 
     // A model that declines in its own words has answered: the user can reply to it.
@@ -897,9 +942,11 @@ TEST(a_refusal_is_not_an_answer) {
         CHECK_CASE(rig.agent()->run_turn("go", {}).ok() && server.body(2).find("content filter stopped the answer") != std::string::npos, "subagent");
     }
 
-    // The TUI names the keys that help, and Up brings the prompt back.
-    {
-        ScriptedServer server({sse_http(claude_refusal)});
+    // The TUI names what helps: Up brings a prompt back that was taken out.
+    for (const bool after_tool : {false, true}) {
+        std::vector<std::string> replies = {sse_http(claude_refusal)};
+        if (after_tool) replies.insert(replies.begin(), sse_http(wire_call(ApiKind::Anthropic, "write", write_args) + wire_end(ApiKind::Anthropic)));
+        ScriptedServer server(replies);
         AgentRig rig("proteus_refused_tui", server.url());
         rig.cfg.provider = ApiKind::Anthropic;
         auto agent = rig.agent();
@@ -919,16 +966,19 @@ TEST(a_refusal_is_not_an_answer) {
         paste.text = "REFUSED PROMPT";
         (void)app.handle_event(paste);
         press(proteus::tui::KeyCode::Enter);
-        bool shown = false;
-        for (int i = 0; i < 200 && !shown; ++i) {
+        std::string shown;
+        for (int i = 0; i < 200 && shown.empty(); ++i) {
             usleep(20000);
             app.notify_tool_start_for_test({"t", "read", "{}", ""});  // also handles the waiting events
             for (const auto& it : app.items()) {
-                shown = shown || (it.text.find("could enable cyber harm") != std::string::npos && it.text.find("Up: edit the prompt") != std::string::npos);
+                if (it.text.find("could enable cyber harm") != std::string::npos) shown = it.text;
             }
         }
+        const std::string hint = after_tool ? " (/model: change the model, /new: start a new session)"
+                                            : " (Up: edit the prompt, /model: change the model, /new: start a new session)";
         press(proteus::tui::KeyCode::Up);
-        CHECK_CASE(shown && app.composer_text() == "REFUSED PROMPT", "TUI: " + app.composer_text());
+        CHECK_CASE(shown.find(hint) != std::string::npos && app.composer_text() == "REFUSED PROMPT",
+                   "TUI: " + shown + " | " + app.composer_text());
     }
 }
 

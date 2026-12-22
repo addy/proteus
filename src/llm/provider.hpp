@@ -90,7 +90,6 @@ struct Message {
     std::vector<std::string> reasoning_items_json;  // OpenAI Responses opaque reasoning items
     std::string reasoning_model;                    // Model that generated thinking/reasoning
     std::vector<ImageAttachment> images;            // Multimodal user image attachments
-    bool refused = false;  // a prompt that the provider refused: saved, but not part of the conversation
 };
 
 struct CompletionRequest {
@@ -165,6 +164,7 @@ bool is_output_limit_stop(std::string_view stop_reason);
 // refusals and content filters. Its Error event has the provider's reason in `stop_reason`.
 // A model that declines in its own words is different: that is an answer, with kDeclinedStop.
 constexpr int kErrRefused = -5;
+constexpr int kErrRefusedLater = -6;  // the same, but the prompt stays in the conversation
 constexpr const char* kDeclinedStop = "refusal";
 
 // One sentence that says what to change, for errors that a setting can fix: a model that is retired,

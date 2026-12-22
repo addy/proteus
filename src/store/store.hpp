@@ -106,6 +106,8 @@ public:
     Status update_message(const std::string& message_id, const std::string& content_json);
     // The conversation. A prompt that the provider refused isn't part of it, but keeps its row.
     Result<std::vector<MessageRecord>> load_messages(const std::string& session_id);
+    // Takes a message and everything after it out of the conversation.
+    Status refuse_messages_from(const std::string& message_id);
 
     // Tool audit log
     Status log_tool_audit(const ToolAuditRecord& rec);
