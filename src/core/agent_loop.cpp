@@ -1630,7 +1630,12 @@ bool AgentLoop::mend_conversation(const Error& refusal, const AgentCallbacks& cb
         save_session_state();
     } else if (bound || says("invalid `signature` in `thinking`") ||
                (lenient && (says("block_binding") || says("beta") || !is_official_address(cfg_.provider, cfg_.base_url)))) {
-        if (std::all_of(messages_.begin(), messages_.end(), [](const Message& m) { return m.thinking_out; })) return false;
+        // Without a name that says Claude, the marks have had no effect yet.
+        const bool by_another_name = model().family != ModelFamily::Claude && prefix_.strict_at != model_here();
+        if (!by_another_name && std::all_of(messages_.begin(), messages_.end(), [](const Message& m) { return m.thinking_out; })) {
+            return false;
+        }
+        if (by_another_name) prefix_.strict_at = model_here();
         leave_out_thinking();
     } else {
         return false;
@@ -1649,6 +1654,7 @@ CompletionRequest AgentLoop::make_session_request() const {
     creq.tools = prefix_.tools;
     creq.no_tools = !cfg_.enable_tools;
     creq.drop_unbound_thinking = !prefix_.lenient_at.empty();
+    creq.compares_thinking = prefix_.strict_at == model_here();
     return creq;
 }
 
@@ -1844,8 +1850,10 @@ void AgentLoop::load_instructions() {
 // Decides what the requests begin with from now on. Thinking only goes with the beginning that it was made
 // with, so the earlier messages go without theirs.
 void AgentLoop::freeze_prefix() {
-    prefix_ = {};
-    prefix_.set = true;
+    FrozenPrefix fresh;
+    fresh.set = true;
+    fresh.strict_at = std::move(prefix_.strict_at);
+    prefix_ = std::move(fresh);
     for (const auto& [name, text] : prompt_sections()) {
         prefix_.system_prompt += (prefix_.system_prompt.empty() ? "" : "\n\n") + text;
         prefix_.told[name] = prefix_digest(text);
@@ -1892,6 +1900,7 @@ bool AgentLoop::restore_prefix(const SessionPrefix& saved) {
         }
         prefix.outdated = j_bool(root, "outdated");
         prefix.lenient_at = j_str(root, "lenient_at");
+        prefix.strict_at = j_str(root, "strict_at");
         next_note_ = j_str(root, "next_note");
         for (char c : saved.system_prompt) {
             if (c == kStoredTag) prefix.system_prompt += tag;
@@ -1926,6 +1935,7 @@ std::string AgentLoop::session_state_json() const {
     yyjson_mut_obj_add_str(doc, root, "tag", session_tag_.c_str());
     if (prefix_.outdated) yyjson_mut_obj_add_bool(doc, root, "outdated", true);
     if (!prefix_.lenient_at.empty()) yyjson_mut_obj_add_str(doc, root, "lenient_at", prefix_.lenient_at.c_str());
+    if (!prefix_.strict_at.empty()) yyjson_mut_obj_add_str(doc, root, "strict_at", prefix_.strict_at.c_str());
     if (!next_note_.empty()) yyjson_mut_obj_add_str(doc, root, "next_note", next_note_.c_str());
 
     // What it says about a tool is only stored if it differs from the list of tools; "" for one that is gone.

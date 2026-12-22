@@ -866,7 +866,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                                      (facts.family == ModelFamily::Claude
                                           ? model_family(m.reasoning_model) == ModelFamily::Claude
                                           : m.reasoning_model == req.model && m.parts_provider == req.provider_name);
-                    const bool compares = facts.thinking == ThinkingControl::Adaptive;
+                    const bool compares = facts.thinking == ThinkingControl::Adaptive || req.compares_thinking;
                     for (const auto& part : prov_blocks_for_claude(m, compares)) {
                         yyjson_mut_val* b = nullptr;
                         if (part.kind == ReplyPart::Kind::Text) {
