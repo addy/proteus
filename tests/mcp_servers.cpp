@@ -2542,6 +2542,30 @@ TEST(long_drafts_dont_hold_up_a_form) {
     CHECK_CASE(buffer_contains(screen.buf, "Draft: xxx") && buffer_contains(screen.buf, "xxx in the last line"), "the end of the draft");
 }
 
+TEST(forms_wait_for_somebody_who_reads_a_row_in_full) {
+    Screen screen;
+    proteus::ToolExecutionResult result;
+    result.output = numbered_lines("Output", 100);
+    screen.app->add_tool_item("1", "shell", R"({"command":"make"})", result);
+    (void)screen.shows("");
+    screen.press("f", proteus::tui::kModCtrl);
+    CHECK_CASE(screen.app->has_row_view() && screen.shows("command: make"), "the row in full");
+
+    AskedForm form(screen, "alpha");
+    CHECK_CASE(wait_until([&] { return screen.shows("(alpha)"); }), "the form");
+    screen.now += 200;
+    screen.press("Down");
+    screen.now += 600;  // it still scrolls
+    screen.press("Down");
+    screen.type("7");
+    screen.now += 700;
+    screen.type("8");
+    screen.press("Enter");
+    EXPECT_EQ(form.final_answer(), R"(accept {"note":"8"})");
+    EXPECT_EQ(screen.app->composer_text(), "");
+    CHECK_CASE(screen.app->has_row_view() && screen.shows("Output 1.") && !screen.shows("command: make"), "the row after the answer, further down");
+}
+
 TEST(forms_wait_for_the_approval_dialog) {
     Screen screen;
     proteus::PermissionRequest install{"shell", "make install", "Run shell command", "make install"};
