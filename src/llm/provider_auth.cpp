@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 
 #include "llm/model_facts.hpp"
+#include "llm/provider.hpp"
 #include "mcp/oauth.hpp"
 #include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
@@ -1239,7 +1240,8 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
                                                        const ProviderConfig& pcfg,
                                                        bool insecure_skip_verify,
                                                        std::function<bool()> should_cancel) {
-    std::string pname = to_lower(trim(provider_name));
+    const std::string builtin = canonical_provider_name(provider_name);
+    const ProviderKind api = choose_api(provider_name, pcfg.api_mode, pcfg.base_url, pcfg.model);
     HttpRequest req;
     req.method = "GET";
     req.timeout_ms = 20000;
@@ -1262,12 +1264,11 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
     AwsCredentials bedrock_creds;
     bool use_bedrock_sigv4 = false;
 
-    bool is_gemini = (pname == "gemini" || pname == "google");
-    bool is_anthropic = (pname == "anthropic" || pname == "claude");
-    bool is_copilot = (pname == "copilot" || pname == "github-copilot" ||
-                       pname == "github_copilot" || pcfg.auth_mode == "copilot");
-    if (pname == "bedrock-mantle" || pname == "bedrock" || pname == "mantle" ||
-        pname == "amazon-bedrock" || pcfg.auth_mode == "aws_sigv4") {
+    const bool is_copilot = builtin == "copilot" || pcfg.auth_mode == "copilot";
+    const bool is_bedrock = builtin == "bedrock-mantle" || pcfg.auth_mode == "aws_sigv4";
+    const bool is_gemini = !is_copilot && !is_bedrock && api == ProviderKind::Gemini;
+    const bool is_anthropic = !is_copilot && !is_bedrock && api == ProviderKind::Anthropic;
+    if (is_bedrock) {
         bedrock_region = resolve_aws_region(pcfg.aws_region, pcfg.aws_profile);
         bedrock_service = pcfg.aws_service.empty() ? "bedrock-mantle" : pcfg.aws_service;
         std::string base = strip_trailing_slash(pcfg.base_url);
@@ -1393,8 +1394,8 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
             }
             if (!id.empty()) {
                 if (is_copilot) remember_reported_model("copilot", id, auth_read_copilot_model(item));
-                if (is_anthropic) remember_reported_model("anthropic", id, auth_read_anthropic_model(item));
-                if (is_gemini) remember_reported_model("gemini", id, auth_read_gemini_model(item));
+                if (is_anthropic) remember_reported_model(provider_name, id, auth_read_anthropic_model(item));
+                if (is_gemini) remember_reported_model(provider_name, id, auth_read_gemini_model(item));
                 models.push_back(std::move(id));
             }
         }

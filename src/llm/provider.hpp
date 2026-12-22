@@ -22,7 +22,6 @@ enum class ProviderKind {
     Gemini,
 };
 
-Result<ProviderKind> parse_provider_kind(std::string_view name);
 const char* provider_kind_name(ProviderKind kind);
 
 // The API to use for a model. `api_mode` is what the user asked for ("chat", "responses" or "anthropic");

@@ -31,7 +31,7 @@
 
 | Flag | Description |
 |---|---|
-| `--provider <name>` | `anthropic`, `openai`, `openai-responses`, `gemini`, `bedrock-mantle`, or `copilot` |
+| `--provider <name>` | `anthropic`, `openai`, `openai-responses`, `gemini`, `bedrock-mantle`, `copilot`, or a name from `config.json` |
 | `--model <id>` | Override the active model ID |
 | `--base-url <url>` | Override provider API base URL |
 | `--api-key <key>` | Provide an API key directly |
@@ -213,7 +213,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | Command | Action |
 |---|---|
 | `/model [id]` | Switch active LLM model (fetches provider `/models`) |
-| `/provider [name]` | Switch LLM provider |
+| `/provider [name]` | Switch LLM provider, also to one from `config.json` |
 | `/effort [level]` | Set reasoning effort (`default`, `off`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has |
 | `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
 | `/paste` | Paste an image (or text) from the OS clipboard |

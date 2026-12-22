@@ -264,7 +264,7 @@ std::string canonical_provider_name(std::string_view name) {
     std::string n = to_lower(trim(name));
     if (n == "claude") return "anthropic";
     if (n == "google") return "gemini";
-    if (n == "openai-chat" || n == "chat") return "openai";
+    if (n == "chat") return "openai-chat";
     if (n == "responses") return "openai-responses";
     if (n == "bedrock" || n == "mantle" || n == "amazon-bedrock" || n == "bedrock_mantle") {
         return "bedrock-mantle";
@@ -324,23 +324,13 @@ ProviderKind choose_api(std::string_view provider, std::string_view api_mode,
     if (builtin == "bedrock-mantle") {
         return model_family(model) == ModelFamily::Claude ? ProviderKind::Anthropic : ProviderKind::OpenAIResponses;
     }
+    if (builtin == "openai-chat") return ProviderKind::OpenAIChat;
     // OpenAI's current models can use tools only through the Responses API. Most other servers offer
     // only Chat Completions.
     if (builtin == "openai-responses" || is_official_address(ProviderKind::OpenAIResponses, base_url)) {
         return ProviderKind::OpenAIResponses;
     }
     return ProviderKind::OpenAIChat;
-}
-
-Result<ProviderKind> parse_provider_kind(std::string_view name) {
-    std::string n = canonical_provider_name(name);
-    if (n == "anthropic") return Result<ProviderKind>::Ok(ProviderKind::Anthropic);
-    if (n == "openai") return Result<ProviderKind>::Ok(ProviderKind::OpenAIChat);
-    if (n == "openai-responses" || n == "bedrock-mantle")
-        return Result<ProviderKind>::Ok(ProviderKind::OpenAIResponses);
-    if (n == "copilot") return Result<ProviderKind>::Ok(ProviderKind::OpenAIResponses);
-    if (n == "gemini") return Result<ProviderKind>::Ok(ProviderKind::Gemini);
-    return Result<ProviderKind>::Err("Unknown provider: " + std::string(name));
 }
 
 const char* provider_kind_name(ProviderKind kind) {

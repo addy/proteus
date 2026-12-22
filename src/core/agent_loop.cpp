@@ -1206,42 +1206,68 @@ void AgentLoop::close_session() {
     }
 }
 
-ProviderConfig provider_settings(const AppConfig& cfg, const std::string& provider_name,
-                                 const ProviderConfig& flags) {
-    const std::string canon = canonical_provider_name(provider_name);
-    ProviderConfig settings;
-    if (auto it = cfg.providers.find(canon); it != cfg.providers.end()) {
-        settings = it->second;
-    } else if (auto raw = cfg.providers.find(provider_name); raw != cfg.providers.end()) {
-        settings = raw->second;
-    } else if (auto openai = cfg.providers.find("openai");
-               canon == "openai-responses" && openai != cfg.providers.end()) {
-        settings = openai->second;
-        settings.api_mode.clear();
+Result<std::string> find_provider(const AppConfig& cfg, const std::string& name) {
+    if (cfg.providers.count(name)) return Result<std::string>::Ok(name);
+    for (const auto& [entry, settings] : cfg.providers) {
+        if (to_lower(entry) == to_lower(trim(name))) return Result<std::string>::Ok(entry);
+    }
+    const std::string builtin = canonical_provider_name(name);
+    const bool shares_openai = builtin == "openai-responses" || builtin == "openai-chat";
+    if (shares_openai || cfg.providers.count(builtin)) return Result<std::string>::Ok(builtin);
+
+    std::set<std::string> names = {"openai-responses"};
+    for (const auto& [entry, settings] : cfg.providers) names.insert(entry);
+    std::string list;
+    for (const auto& known : names) list += (list.empty() ? "" : ", ") + known;
+    return Result<std::string>::Err("Unknown provider: " + name + ". Choose one of these, or add it to config.json: " + list);
+}
+
+// `settings` with everything that `changes` has.
+static ProviderConfig with_changes(ProviderConfig settings, const ProviderConfig& changes) {
+    auto take = [](std::string& setting, const std::string& change) {
+        if (!change.empty()) setting = change;
+    };
+    if (!changes.api_key_env.empty()) settings.api_key.clear();  // or the key would win over the variable
+    take(settings.base_url, changes.base_url);
+    take(settings.model, changes.model);
+    take(settings.effort, changes.effort);
+    take(settings.api_key_env, changes.api_key_env);
+    take(settings.api_key, changes.api_key);
+    take(settings.api_mode, changes.api_mode);
+    take(settings.auth_mode, changes.auth_mode);
+    take(settings.aws_profile, changes.aws_profile);
+    take(settings.aws_region, changes.aws_region);
+    take(settings.aws_service, changes.aws_service);
+    take(settings.enterprise_domain, changes.enterprise_domain);
+    if (changes.context_window > 0) settings.context_window = changes.context_window;
+    if (changes.max_tokens > 0) settings.max_tokens = changes.max_tokens;
+    for (const auto& [header, value] : changes.headers) settings.headers[header] = value;
+    return settings;
+}
+
+ProviderConfig provider_settings(const AppConfig& cfg, const std::string& name, const ProviderConfig& flags) {
+    auto entry = [&](const std::string& key) {
+        auto it = cfg.providers.find(key);
+        return it != cfg.providers.end() ? it->second : ProviderConfig{};
+    };
+    ProviderConfig settings = entry(name);
+    const std::string builtin = canonical_provider_name(name);
+    const bool shares_openai = builtin == "openai-responses" || builtin == "openai-chat";
+    const std::string base = shares_openai ? "openai" : builtin;
+    if (name != base && settings.base_url.empty()) {
+        ProviderConfig defaults = entry(base);
+        if (shares_openai) defaults.api_mode.clear();  // the name says which API
+        settings = with_changes(std::move(defaults), settings);
     }
     if (settings.effort.empty()) settings.effort = cfg.default_effort;
     if (settings.context_window <= 0) settings.context_window = cfg.context_window;
     if (settings.max_tokens <= 0) settings.max_tokens = cfg.max_tokens;
 
-    const bool bedrock = canon == "bedrock-mantle" || settings.auth_mode == "aws_sigv4";
+    const bool bedrock = builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4";
     if (bedrock && !flags.aws_region.empty()) {
         settings.base_url = "https://bedrock-mantle." + flags.aws_region + ".api.aws/openai/v1";
     }
-    auto take = [](std::string& setting, const std::string& flag) {
-        if (!flag.empty()) setting = flag;
-    };
-    take(settings.model, flags.model);
-    take(settings.base_url, flags.base_url);
-    take(settings.api_key, flags.api_key);
-    take(settings.api_mode, flags.api_mode);
-    take(settings.effort, flags.effort);
-    take(settings.aws_profile, flags.aws_profile);
-    take(settings.aws_region, flags.aws_region);
-    take(settings.enterprise_domain, flags.enterprise_domain);
-    if (flags.context_window > 0) settings.context_window = flags.context_window;
-    if (flags.max_tokens > 0) settings.max_tokens = flags.max_tokens;
-    for (const auto& [name, value] : flags.headers) settings.headers[name] = value;
-    return settings;
+    return with_changes(std::move(settings), flags);
 }
 
 // The name that decides about the API and the limits, whatever the provider is called in config.json.
@@ -1251,13 +1277,12 @@ static std::string provider_for_model(const AgentConfig& cfg) {
     return cfg.provider_label();
 }
 
-void use_provider(AgentConfig& agent, const std::string& provider_name, const ProviderConfig& settings) {
-    agent.provider_name = canonical_provider_name(provider_name);
-    agent.auth_kind = agent.provider_name == "bedrock-mantle" || settings.auth_mode == "aws_sigv4"
-                          ? ProviderAuthKind::AwsSigV4
-                      : agent.provider_name == "copilot" || settings.auth_mode == "copilot"
-                          ? ProviderAuthKind::GitHubCopilot
-                          : ProviderAuthKind::ApiKey;
+void use_provider(AgentConfig& agent, const std::string& name, const ProviderConfig& settings) {
+    agent.provider_name = name;
+    const std::string builtin = canonical_provider_name(name);
+    agent.auth_kind = builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4" ? ProviderAuthKind::AwsSigV4
+                      : builtin == "copilot" || settings.auth_mode == "copilot"        ? ProviderAuthKind::GitHubCopilot
+                                                                                       : ProviderAuthKind::ApiKey;
     agent.api_mode = settings.api_mode;
     agent.base_url = settings.base_url;
     agent.model = settings.model;
@@ -1276,7 +1301,8 @@ void use_provider(AgentConfig& agent, const std::string& provider_name, const Pr
         if (value) agent.api_key = value;
     };
     take_key(settings.api_key_env.c_str());
-    if (agent.provider == ProviderKind::Gemini) {
+    if (agent.provider == ProviderKind::Gemini &&
+        (name == "gemini" || is_official_address(agent.provider, agent.base_url))) {
         take_key("GEMINI_API_KEY");
         take_key("GOOGLE_API_KEY");
     }
@@ -1304,6 +1330,8 @@ void AgentLoop::ask_for_model_limits(const std::function<bool()>& should_cancel)
         ProviderConfig settings;
         settings.base_url = cfg_.base_url;
         settings.api_key = cfg_.api_key;
+        settings.api_mode = cfg_.api_mode;
+        settings.model = cfg_.model;
         settings.enterprise_domain = cfg_.enterprise_domain;
         settings.headers = cfg_.extra_headers;
         (void)fetch_provider_models(*http_, store_, provider, settings, cfg_.insecure_skip_verify, should_cancel);

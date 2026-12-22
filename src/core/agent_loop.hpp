@@ -68,13 +68,18 @@ struct AgentConfig {
     }
 };
 
-// The settings of a provider from config.json, with `flags` from the command line in place of those that
-// are given there. `openai-responses` uses the settings of `openai`, except for the API chosen there.
-ProviderConfig provider_settings(const AppConfig& cfg, const std::string& provider_name,
-                                 const ProviderConfig& flags = {});
+// The name of a provider as config.json has it: an entry with this name, or else one that differs only in
+// case, or else the built-in provider that it is another name for, like "claude" for "anthropic".
+// The error for any other name lists those that work.
+Result<std::string> find_provider(const AppConfig& cfg, const std::string& name);
 
-// Points an agent at a provider: address, API, model, key and limits.
-void use_provider(AgentConfig& agent, const std::string& provider_name, const ProviderConfig& settings);
+// The settings of a provider, with `flags` from the command line in place of those in config.json.
+// `openai-responses` uses the settings of `openai`, except for the API chosen there. So does an entry whose
+// name is another name for a built-in provider, unless it has an address of its own.
+ProviderConfig provider_settings(const AppConfig& cfg, const std::string& name, const ProviderConfig& flags = {});
+
+// Points an agent at a provider: address, API, model, key and limits. `name` comes from find_provider().
+void use_provider(AgentConfig& agent, const std::string& name, const ProviderConfig& settings);
 
 // A request with everything that the configuration decides, but without prompt, messages and tools.
 CompletionRequest request_with_settings(const AgentConfig& cfg);

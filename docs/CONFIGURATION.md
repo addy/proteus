@@ -30,6 +30,7 @@ Assets resolved through the overlay:
 | `openai` | `OPENAI_API_KEY` | OpenAI Responses (`/v1/responses`); with another `base_url`, Chat Completions (`/v1/chat/completions`) |
 | `openai-responses` | `OPENAI_API_KEY` | OpenAI Responses at every address, with the other settings of `openai` |
 | `gemini` | `GEMINI_API_KEY` | Google Gemini (`streamGenerateContent`) |
+| any name from `config.json` | `api_key` or `api_key_env` | OpenAI Chat Completions, for example for a local model server |
 
 `--api-mode`, or `api_mode` in `config.json`, chooses the protocol instead: `chat`, `responses` or `anthropic`. The built-in `anthropic` and `gemini` have only their own. OpenAI's current models can use tools only with `responses`.
 
@@ -117,7 +118,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `max_verify_retries` | `2` | Maximum verification pipeline retries (clamped `0`–`5`) |
 | `verify_fail_closed` | `false` | Treat `verify.ts` runtime exceptions/timeouts as failure |
 
-Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, `context_window`, and `max_tokens`. They win over the top-level fields.
+Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, `api_key_env`, `api_key`, `api_mode`, `auth_mode`, `aws_profile`, `aws_region`, `aws_service`, `enterprise_domain`, `headers`, `context_window`, and `max_tokens`. They win over the top-level fields. A provider can have any name; `--provider`, `default_provider`, `/provider` and `proteus models` take it as it is written here, in upper or lower case. If the name is another one for a built-in provider, such as `claude` for `anthropic` or `google` for `gemini`, the entry starts from that provider's settings, unless it has a `base_url` of its own.
 
 ## Shell Configuration (Windows & POSIX)
 

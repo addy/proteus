@@ -1763,11 +1763,9 @@ void TuiApp::open_model_picker() {
         auto acfg = ctx_.agent->config();
         std::string pname = acfg.provider_label();
         ProviderConfig pcfg;
-        if (auto cfg = ctx_.overlay->load_config(); cfg.ok()) {
-            auto it = cfg.value->providers.find(canonical_provider_name(pname));
-            if (it != cfg.value->providers.end()) pcfg = it->second;
-        }
+        if (auto cfg = ctx_.overlay->load_config(); cfg.ok()) pcfg = provider_settings(*cfg.value, pname);
         if (!acfg.base_url.empty()) pcfg.base_url = acfg.base_url;
+        if (!acfg.api_mode.empty()) pcfg.api_mode = acfg.api_mode;
         if (!acfg.api_key.empty()) pcfg.api_key = acfg.api_key;
         if (!acfg.aws_profile.empty()) pcfg.aws_profile = acfg.aws_profile;
         if (!acfg.aws_region.empty()) pcfg.aws_region = acfg.aws_region;
@@ -1802,7 +1800,7 @@ void TuiApp::open_provider_picker() {
     if (ctx_.overlay) {
         if (auto cfg = ctx_.overlay->load_config(); cfg.ok()) {
             for (const auto& [name, p] : cfg.value->providers) {
-                bool active = (canonical_provider_name(name) == canonical_provider_name(cur_prov));
+                bool active = name == cur_prov;
                 if (active) picker_selected_ = static_cast<int>(picker_options_.size());
                 picker_options_.push_back(PickerOption{
                     name, name, p.model.empty() ? p.base_url : p.model, active, ""});
@@ -2154,7 +2152,12 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         if (ctx_.agent && ctx_.overlay) {
             auto loaded = ctx_.overlay->load_config();
             const AppConfig cfg = loaded.ok() ? *loaded.value : AppConfig{};
-            ctx_.agent->set_provider(arg, provider_settings(cfg, arg));
+            const auto found = find_provider(cfg, arg);
+            if (!found.ok()) {
+                add_notice(found.error->message, true);
+                return;
+            }
+            ctx_.agent->set_provider(*found.value, provider_settings(cfg, *found.value));
             add_notice("Switched provider to " + ctx_.agent->config().provider_label() + "/" +
                        ctx_.agent->config().model);
         }
