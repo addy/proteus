@@ -4879,7 +4879,7 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
         }
         auto started = shell_tasks->start_background(
             opts.shell_cmd, agent.config().workspace_dir, opts.use_sandbox,
-            "watch-cmd", /*notify=*/false, opts.shell_preset);
+            "watch-cmd", /*notify=*/false, opts.shell_preset, agent.output_folder());
         if (!started.ok()) {
             return Result<WatchLoopSummary>::Err("Failed to start watched command: " + started.error->message);
         }

@@ -536,9 +536,15 @@ TEST(an_output_watcher_sees_a_question_without_a_line_end) {
     CHECK_CASE(has(line, "Continue? [y/N] y"), "the finished line is looked at as a whole: " + line);
     CHECK_CASE(ws.look_up(question).trigger_count == 1, "one line, one report");
 
-    ws.tracker.append_output("bg_ask", "Continue? Goodbye");
+    // An answer that comes from the terminal isn't part of the output. So the next question follows on the same line.
+    for (const int nth : {2, 3}) {
+        ws.tracker.append_output("bg_ask", "Continue? [y/N] ");
+        CHECK_CASE(soon([&] { return ws.look_up(question).trigger_count == nth; }), "it is a question of its own: " + std::to_string(nth));
+    }
+
+    ws.tracker.append_output("bg_ask", "\nContinue? Goodbye");
     ws.tracker.finish_item("bg_ask", proteus::BgItemState::Completed, 0, "", "");
-    CHECK_CASE(ws.look_up(question).trigger_count == 2, "the last line counts even if the command ends right after it");
+    CHECK_CASE(ws.look_up(question).trigger_count == 4, "the last line counts even if the command ends right after it");
     CHECK_CASE(ws.look_up(never).trigger_count == 0 && ws.look_up(whole).trigger_count == 1, "nothing else matched");
 }
 
@@ -671,6 +677,22 @@ TEST(a_folder_with_output_stays_while_a_task_may_need_it) {
     CHECK_CASE(!file_exists(ws.path("saved")), "it goes when Proteus ends");
 }
 
+TEST(all_output_of_a_watched_command_can_be_read) {
+    ScriptedServer model({chat_text("Noted.")});
+    AgentRig rig("proteus_watch_cmd_output", model.url());
+    const auto agent = rig.agent();
+    proteus::WatchLoopOptions opts;
+    opts.shell_preset = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
+    opts.shell_cmd = shell_command(opts.shell_preset, {"--print-log", "300000"});
+    opts.watch_req.kind = proteus::WatcherKind::ProcessExit;
+    opts.watch_req.trigger.prompt_template = "Look at it.";
+    opts.max_auto_turns = 1;
+    const auto res = proteus::run_reactive_watch_loop(*agent, rig.tracker, &rig.tasks, opts, {});
+    CHECK_CASE(res.ok() && res.value->auto_turns_executed == 1, res.ok() ? "no turn" : res.error->message);
+    const std::string output = *rig.tasks.get_output(res.value->spawned_task_id, 100, agent->output_folder()).value;
+    CHECK_CASE(proteus::terminal_text(read_file_str(saved_in(output))) == long_log(300000), "not all is in " + saved_in(output));
+}
+
 TEST(output_that_gets_short_names_the_file_with_all_of_it) {
     Workspace ws("proteus_task_same_lines");
     std::string lines;
@@ -685,13 +707,14 @@ TEST(output_that_gets_short_names_the_file_with_all_of_it) {
 }
 
 TEST(a_command_ends_at_its_limit_if_nobody_can_look_after_it) {
-    struct Case { const char* missing; const char* refused; const char* caller; };
+    struct Case { const char* missing; const char* refused; const char* caller; const char* pattern = ""; };
     for (const Case& c : {Case{"", "", "tc_script"}, Case{"shell_output", "", ""}, Case{"shell_kill", "", ""},
-                          Case{"bg_wait shell_status", "", ""}, Case{"", "shell_kill", ""}, Case{"bg_wait", "shell_status", ""}}) {
+                          Case{"bg_wait shell_status", "", ""}, Case{"", "shell_kill", ""}, Case{"bg_wait", "shell_status", ""},
+                          Case{"", "shell_output", "", "bg_*"}}) {
         const std::string what = std::string("without ") + c.missing + ", refused " + c.refused + ", called by " + c.caller + ": ";
         Workspace ws("proteus_hard_limit");
         ws.rt.has_tool = [&](std::string_view tool) { return !has(c.missing, tool); };
-        if (*c.refused) ws.perms.add_rule({proteus::PermissionEffect::Deny, c.refused, "", "test"});
+        if (*c.refused) ws.perms.add_rule({proteus::PermissionEffect::Deny, c.refused, c.pattern, "test"});
         const std::string then = ws.rt.shell == "cmd" ? " & " : "; ";
         const auto res = ws.run_past_limit("echo line 1" + then + shell_command(ws.rt.shell, {"--beat", ws.path("beat")}), c.caller);
         CHECK_CASE(res.is_error && has(res.output, "timed out after ") && has(res.output, "line 1"), what + res.output);
