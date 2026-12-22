@@ -196,7 +196,8 @@ std::string tool_names(proteus::McpManager& mcp) {
 // It has a resource "a:b", and never answers a request for "a:wait". A URI that is JSON gets that as the whole result.
 // With "one start", it doesn't start again. With "slow start", it says hello only after wake_up(). With "late tool", it
 // learns another one while it lists its tools for the first time, and with "restless", it always says that they changed.
-// Each time that it lists them, it writes down "list". See has_to_say() for what it says about itself and its tools.
+// Each time that it lists them, it writes down "list". See has_to_say() for what it says about itself and its tools. With
+// "offers NAME...", it lists tools with these names. They do what "echo" does.
 TEST_PROGRAM(mcp_server) {
     const auto note = [&](const std::string& line) {
         if (FILE* f = std::fopen(args[0].c_str(), "ab")) {
@@ -216,6 +217,10 @@ TEST_PROGRAM(mcp_server) {
     const std::string option = args.size() > 1 ? args[1] : "";
     std::map<std::string, std::string> asked;  // ids of its questions, and of the calls that they are for
     std::vector<std::string> tools = {"echo"};
+    if (option.starts_with("offers ")) {
+        std::istringstream names(option.substr(7));
+        tools = {std::istream_iterator<std::string>(names), {}};
+    }
     const bool started_before = file_exists(args[0]);
     note("start");
     if (started_before && option == "one start") {
@@ -368,6 +373,20 @@ struct TimedCall {
 
 const std::string kMoreTime = " A longer \"timeout\" in mcp.json gives it more time.";
 const std::string kMayHaveRun = "\nThe server was told to stop, but may have carried out the call.";
+
+// A provider refuses a list with two tools of the same name. The first one is the one that a call finds.
+TEST(two_servers_cant_have_tools_of_the_same_name) {
+    StdioServer server({"offers b__c other"}, 60000, "direct");
+    proteus::McpServerConfig second = server.mcp.configs().at("notes");
+    second.name = "notes__b";
+    second.args.back() = "offers c";
+    server.mcp.add_server_config(second);
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    EXPECT_TRUE(server.mcp.connect_server("notes__b").ok());
+    std::string names;
+    for (const auto& tool : server.mcp.direct_tool_specs()) names += tool.name + " ";
+    EXPECT_EQ(names, std::string("mcp__notes__b__c mcp__notes__other "));
+}
 
 TEST(mcp_servers_that_have_ended_start_again) {
     StdioServer server;

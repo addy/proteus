@@ -27,6 +27,10 @@ enum class ProviderKind {
 
 const char* provider_kind_name(ProviderKind kind);
 
+// The name of a tool in requests. All APIs take ^[a-zA-Z0-9_-]{1,64}$. A name that doesn't fit changes, and gets a part
+// that depends on all of it, and on nothing else. So it stays the same, whatever other tools there are.
+std::string provider_tool_name(const std::string& name);
+
 // The API to use for a model. `api_mode` is what the user asked for ("chat", "responses" or "anthropic");
 // "" and "auto" leave the choice to Proteus. It decides for every provider but the built-in `anthropic` and
 // `gemini`, which have only their own API.

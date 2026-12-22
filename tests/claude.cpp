@@ -14,11 +14,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -121,6 +123,21 @@ Request read_request(ApiKind kind, const std::string& body) {
     auto fail = [&](const std::string& what) {
         if (r.problem.empty()) r.problem = what;
     };
+    // No API takes other names.
+    const auto check_name = [&](const std::string& name) {
+        if (!name.empty() && name.size() <= 64 && std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-'; })) return;
+        fail("a tool can't be called " + (name.empty() ? "nothing" : name));
+    };
+    std::set<std::string> offered;
+    const auto on_tool = [&](yyjson_val* tool) {
+        const std::string name = text_at(tool, "name");
+        check_name(name);
+        if (!offered.insert(name).second) fail("two tools are called " + name);
+    };
+    const auto on_call = [&](yyjson_val* call, const char* id) {
+        check_name(text_at(call, "name"));
+        open_calls.push_back(text_at(call, id));
+    };
     auto on_result = [&](const std::string& id, const std::string& content) {
         auto it = std::find(open_calls.begin(), open_calls.end(), id);
         if (it == open_calls.end()) fail("a result without a call: " + id);
@@ -136,6 +153,12 @@ Request read_request(ApiKind kind, const std::string& body) {
     yyjson_val *msg = nullptr, *part = nullptr;
     size_t i = 0, n = 0, j = 0, m = 0;
     r.tools = canon(yyjson_obj_get(root, "tools"));
+    yyjson_arr_foreach(yyjson_obj_get(root, "tools"), i, n, msg) {
+        yyjson_val* list = yyjson_obj_get(msg, "function_declarations");  // Gemini's form
+        yyjson_val* inner = yyjson_obj_get(msg, "function");              // OpenAI's older one
+        if (!list) on_tool(inner ? inner : msg);
+        yyjson_arr_foreach(list, j, m, part) on_tool(part);
+    }
     r.wants_summary = has(body, "Conversation to compact:");
     switch (kind) {
         case ApiKind::Anthropic: {
@@ -150,7 +173,7 @@ Request read_request(ApiKind kind, const std::string& body) {
                 yyjson_arr_foreach(content, j, m, part) {
                     last_type = text_at(part, "type");
                     if (last_type == "text") on_text(role, text_at(part, "text"));
-                    else if (last_type == "tool_use") open_calls.push_back(text_at(part, "id"));
+                    else if (last_type == "tool_use") on_call(part, "id");
                     else if (last_type == "tool_result") on_result(text_at(part, "tool_use_id"), read_result(yyjson_obj_get(part, "content"), r));
                     else if (role != "assistant") fail(last_type + " in a user message");
                 }
@@ -178,7 +201,10 @@ Request read_request(ApiKind kind, const std::string& body) {
                 }
                 if (role == "tool") on_result(text_at(msg, "tool_call_id"), text_at(msg, "content"));
                 else if (!calls || yyjson_is_str(content)) on_text(role, yyjson_is_arr(content) ? "parts" : text_at(msg, "content"));
-                yyjson_arr_foreach(calls, j, m, part) open_calls.push_back(text_at(part, "id"));
+                yyjson_arr_foreach(calls, j, m, part) {
+                    check_name(text_at(yyjson_obj_get(part, "function"), "name"));
+                    open_calls.push_back(text_at(part, "id"));
+                }
                 r.items.push_back(canon(msg));
             }
             break;
@@ -194,7 +220,7 @@ Request read_request(ApiKind kind, const std::string& body) {
                     r.system += canon(msg);
                     continue;
                 }
-                if (type == "function_call") open_calls.push_back(text_at(msg, "call_id"));
+                if (type == "function_call") on_call(msg, "call_id");
                 else if (type == "function_call_output") on_result(text_at(msg, "call_id"), read_result(yyjson_obj_get(msg, "output"), r));
                 else if (type != "reasoning") on_text(role, text_at(msg, "content"));
                 r.items.push_back(canon(msg));
@@ -209,8 +235,9 @@ Request read_request(ApiKind kind, const std::string& body) {
                 const std::string role = text_at(msg, "role");
                 yyjson_arr_foreach(yyjson_obj_get(msg, "parts"), j, m, part) {
                     if (yyjson_val* call = yyjson_obj_get(part, "functionCall")) {
-                        open_calls.push_back(text_at(call, "id"));
+                        on_call(call, "id");
                     } else if (yyjson_val* res = yyjson_obj_get(part, "functionResponse")) {
+                        check_name(text_at(res, "name"));
                         yyjson_val* out = yyjson_obj_get(res, "response");
                         (void)read_result(yyjson_obj_get(res, "parts"), r);
                         on_result(text_at(res, "id"), text_at(out, "output") + text_at(out, "error"));
@@ -2381,12 +2408,16 @@ TEST(a_prompt_names_the_session_and_not_a_command) {
     EXPECT_EQ(title(), std::string("Fix the tests"));
 }
 
-// Gives an agent the MCP server from tests/mcp_servers.cpp.
-void add_notes_server(AgentRig& rig, proteus::McpManager& mcp) {
+// Gives an agent the MCP server from tests/mcp_servers.cpp. The model can call the tools with these names directly.
+void add_notes_server(AgentRig& rig, proteus::McpManager& mcp, const std::string& names = "") {
     proteus::McpServerConfig notes = mock_mcp_server_config();
     notes.name = "notes";
     notes.args.back() = "--mcp_server";
     notes.args.push_back(rig.ws + "/diary");
+    if (!names.empty()) {
+        notes.args.push_back("offers " + names);
+        notes.expose = "direct";
+    }
     mcp.add_server_config(notes);
     CHECK_CASE(mcp.connect_server("notes").ok(), "the MCP server");
     rig.mcp = &mcp;
@@ -2428,6 +2459,76 @@ TEST(images_from_tools_stay_in_the_conversation) {
             agent = rig.agent(agent->session_id());
         }
         for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
+}
+
+// Servers can name their tools as they like, but no provider takes every name. A name that has to change always becomes the
+// same one, whatever other tools there are, and the calls still find the tool.
+TEST(tools_can_have_names_that_no_provider_takes) {
+    const std::string many = std::string(38, 'x');
+    const std::vector<std::pair<std::string, std::string>> names = {
+        {"admin_reset", "mcp__notes__admin_reset"},
+        {"admin.reset", "mcp__notes__admin_reset_9c01d703"},
+        {"admin/reset", "mcp__notes__admin_reset_b0326663"},
+        {"list_" + many + std::string(22, 'x') + "_a", "mcp__notes__list_" + many + "_8d3b1ae9"},
+        {"list_" + many + std::string(22, 'x') + "_b", "mcp__notes__list_" + many + "_0ee30a71"},
+        {"größe", "mcp__notes__gr__e_2b5a011a"},
+    };
+    const std::string hi = R"({"text":"hi"})";
+    std::string offers, called;
+    Reply all;
+    for (const auto& [name, sent] : names) {
+        const std::string id = "c" + std::to_string(all.size() + 1);
+        offers += (offers.empty() ? "" : " ") + name;
+        if (name != "admin/reset") called += name + "\n";
+        all.push_back(call(id, sent, hi));
+        CHECK_CASE(proteus::provider_tool_name(sent) == sent, sent + " changes again");
+    }
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            all,
+            {call("c7", "code_exec", R"JSON({"code":"return await tools['mcp__notes__admin_reset_9c01d703']({text: 'hi'})"})JSON")},
+            {say("Done.")},
+            {call("c8", "code_exec", R"JSON({"code":"return await tools['mcp__notes__late_tool_8fe7de59']({text: 'hi'})"})JSON"), call("c9", names[1].second, hi)},
+            {say("Again.")},
+        });
+        AgentRig rig("proteus_tool_names", server.url());
+        use_api(rig, kind);
+        rig.perms.add_rule({proteus::PermissionEffect::Deny, "mcp:notes:admin/reset", "", "test"});  // rules have the server's names
+        proteus::McpManager mcp(nullptr, nullptr, &rig.perms), later(nullptr, nullptr, &rig.perms);
+        add_notes_server(rig, mcp, offers);
+        auto agent = rig.agent();
+        auto res = agent->run_turn("Reset it", {});
+        CHECK_CASE(res.ok() && res.value->final_text == "Done.", api + (res.ok() ? res.value->final_text : res.error->message));
+        const auto log = server.log();
+        for (const auto& [name, sent] : names) CHECK_CASE(!log.empty() && has(log[0].request.tools, "\"" + sent + "\""), api + "no tool is called " + sent);
+        const Message calls = agent->messages().size() > 1 ? agent->messages()[1] : Message{};
+        for (size_t i = 0; i < calls.tool_calls.size(); ++i) CHECK_CASE(calls.tool_calls[i].name == "mcp__notes__" + names[i].first, api + "called " + calls.tool_calls[i].name);
+
+        add_notes_server(rig, later, offers + " late.tool");
+        agent = rig.agent(agent->session_id());
+        res = agent->run_turn("Once more", {});
+        CHECK_CASE(res.ok() && res.value->final_text == "Again.", api + "after a restart: " + (res.ok() ? res.value->final_text : res.error->message));
+        const std::string diary = read_file_str(rig.ws + "/diary");
+        CHECK_CASE(diary == "start\nlist\n" + called + "admin.reset\nstart\nlist\nlate.tool\nadmin.reset\n", api + "the server heard: " + diary);
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+
+        // Models also make up names.
+        proteus::CompletionRequest made_up;
+        made_up.provider = kind;
+        made_up.model = rig.cfg.model;
+        for (const Role role : {Role::User, Role::Assistant, Role::Tool}) {
+            Message message;
+            message.role = role;
+            if (role == Role::User) message.text = "Look it up";
+            if (role == Role::Assistant) message.tool_calls = {{"c1", "look it up!", "{}", ""}};
+            if (role == Role::Tool) message.tool_results = {{"c1", "look it up!", "Unknown tool", true}};
+            made_up.messages.push_back(message);
+        }
+        const auto http = proteus::build_provider_http_request(made_up);
+        const std::string problem = http.ok() ? read_request(kind, http.value->body).problem : http.error->message;
+        CHECK_CASE(problem.empty() && http.ok() && has(http.value->body, "look_it_up_"), api + problem);
     }
 }
 

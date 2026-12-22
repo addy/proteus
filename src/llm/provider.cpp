@@ -24,6 +24,8 @@ namespace proteus {
 namespace {
 
 constexpr size_t kMaxImageAttachmentBytes = 20u * 1024u * 1024u;
+constexpr size_t kProvMostToolName = 64;
+constexpr size_t kProvToolNameHash = 8;
 
 bool prov_is_windows_host() {
 #ifdef __COSMOPOLITAN__
@@ -353,6 +355,16 @@ ProviderKind choose_api(std::string_view provider, std::string_view api_mode,
     return ProviderKind::OpenAIChat;
 }
 
+std::string provider_tool_name(const std::string& name) {
+    std::string sent;
+    for (const char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') sent += c;
+        else if ((c & 0xC0) != 0x80) sent += '_';  // one for each character
+    }
+    if (sent == name && !name.empty() && name.size() <= kProvMostToolName) return name;
+    return sent.substr(0, kProvMostToolName - kProvToolNameHash - 1) + "_" + sha256_hex(name).substr(0, kProvToolNameHash);
+}
+
 const char* provider_kind_name(ProviderKind kind) {
     switch (kind) {
         case ProviderKind::Anthropic:       return "anthropic";
@@ -600,6 +612,10 @@ static std::string prov_other_fields(yyjson_val* obj, std::initializer_list<std:
     return json;
 }
 
+static void prov_add_tool_name(yyjson_mut_doc* doc, yyjson_mut_val* obj, const std::string& name) {
+    yyjson_mut_obj_add_strcpy(doc, obj, "name", provider_tool_name(name).c_str());
+}
+
 static void prov_add_fields(yyjson_mut_doc* doc, yyjson_mut_val* obj, const std::string& fields) {
     yyjson_doc* src = fields.empty() ? nullptr : yyjson_read(fields.c_str(), fields.size(), 0);
     if (!src) return;
@@ -843,7 +859,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 for (size_t ti = 0; ti < req.tools.size(); ++ti) {
                     const auto& t = req.tools[ti];
                     yyjson_mut_val* to = yyjson_mut_obj(doc);
-                    yyjson_mut_obj_add_str(doc, to, "name", t.name.c_str());
+                    prov_add_tool_name(doc, to, t.name);
                     yyjson_mut_obj_add_str(doc, to, "description", t.description.c_str());
                     yyjson_mut_obj_add_val(doc, to, "input_schema",
                                            parse_json_into_mut(doc, t.input_schema_json));
@@ -930,7 +946,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         } else if (part.kind == ReplyPart::Kind::Call) {
                             b = last = add_block("tool_use");
                             yyjson_mut_obj_add_str(doc, b, "id", part.call->id.c_str());
-                            yyjson_mut_obj_add_str(doc, b, "name", part.call->name.c_str());
+                            prov_add_tool_name(doc, b, part.call->name);
                             yyjson_mut_obj_add_val(doc, b, "input", parse_json_into_mut(doc, part.call->args_json));
                         } else if (part.kind == ReplyPart::Kind::Thinking && own) {
                             b = add_block("thinking");
@@ -990,7 +1006,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_val* to = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_str(doc, to, "type", "function");
                     yyjson_mut_val* fn = yyjson_mut_obj(doc);
-                    yyjson_mut_obj_add_str(doc, fn, "name", t.name.c_str());
+                    prov_add_tool_name(doc, fn, t.name);
                     yyjson_mut_obj_add_str(doc, fn, "description", t.description.c_str());
                     yyjson_mut_obj_add_val(doc, fn, "parameters",
                                            parse_json_into_mut(doc, t.input_schema_json));
@@ -1075,7 +1091,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                             yyjson_mut_obj_add_str(doc, tco, "id", tc.id.c_str());
                             yyjson_mut_obj_add_str(doc, tco, "type", "function");
                             yyjson_mut_val* fn = yyjson_mut_obj(doc);
-                            yyjson_mut_obj_add_str(doc, fn, "name", tc.name.c_str());
+                            prov_add_tool_name(doc, fn, tc.name);
                             yyjson_mut_obj_add_str(doc, fn, "arguments",
                                                    tc.args_json.empty() ? "{}" : tc.args_json.c_str());
                             yyjson_mut_obj_add_val(doc, tco, "function", fn);
@@ -1140,7 +1156,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 for (const auto& t : req.tools) {
                     yyjson_mut_val* to = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_str(doc, to, "type", "function");
-                    yyjson_mut_obj_add_str(doc, to, "name", t.name.c_str());
+                    prov_add_tool_name(doc, to, t.name);
                     yyjson_mut_obj_add_str(doc, to, "description", t.description.c_str());
                     yyjson_mut_obj_add_val(doc, to, "parameters",
                                            parse_json_into_mut(doc, t.input_schema_json));
@@ -1199,7 +1215,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         } else if (part.kind == ReplyPart::Kind::Call) {
                             yyjson_mut_obj_add_str(doc, item, "type", "function_call");
                             yyjson_mut_obj_add_str(doc, item, "call_id", part.call->id.c_str());
-                            yyjson_mut_obj_add_str(doc, item, "name", part.call->name.c_str());
+                            prov_add_tool_name(doc, item, part.call->name);
                             yyjson_mut_obj_add_str(doc, item, "arguments",
                                                    part.call->args_json.empty() ? "{}" : part.call->args_json.c_str());
                         } else if (own) {
@@ -1265,7 +1281,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 const char* schema_key = req.gemini_compat_mode ? "parameters" : "parametersJsonSchema";
                 for (const auto& t : req.tools) {
                     yyjson_mut_val* fd = yyjson_mut_obj(doc);
-                    yyjson_mut_obj_add_str(doc, fd, "name", t.name.c_str());
+                    prov_add_tool_name(doc, fd, t.name);
                     yyjson_mut_obj_add_str(doc, fd, "description", t.description.c_str());
                     yyjson_mut_obj_add_val(
                         doc, fd, schema_key,
@@ -1328,7 +1344,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                             !tr.tool_call_id.starts_with("gcall_")) {
                             yyjson_mut_obj_add_str(doc, fr, "id", tr.tool_call_id.c_str());
                         }
-                        yyjson_mut_obj_add_str(doc, fr, "name", tr.tool_name.c_str());
+                        prov_add_tool_name(doc, fr, tr.tool_name);
                         yyjson_mut_val* resp = yyjson_mut_obj(doc);
                         if (tr.is_error) {
                             yyjson_mut_obj_add_str(doc, resp, "error", tr.content.c_str());
@@ -1400,7 +1416,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         if (emit_call_ids && !tc.id.empty() && !tc.id.starts_with("gcall_")) {
                             yyjson_mut_obj_add_str(doc, fc, "id", tc.id.c_str());
                         }
-                        yyjson_mut_obj_add_str(doc, fc, "name", tc.name.c_str());
+                        prov_add_tool_name(doc, fc, tc.name);
                         yyjson_mut_obj_add_val(doc, fc, "args",
                                                parse_json_into_mut(doc, tc.args_json));
                         yyjson_mut_obj_add_val(doc, p, "functionCall", fc);
@@ -2335,6 +2351,10 @@ Status stream_completion(const HttpClient& http,
     if (!http_req.ok()) {
         return Status::Err(http_req.error->message);
     }
+    std::map<std::string, std::string> own_names;  // of the tools that the API knows by another one
+    for (const auto& tool : req.tools) {
+        if (const std::string sent = provider_tool_name(tool.name); sent != tool.name) own_names.try_emplace(sent, tool.name);
+    }
 
     const auto refused = [&]() {
         RefusedRequest request;
@@ -2380,7 +2400,10 @@ Status stream_completion(const HttpClient& http,
         bool shown = false;
         bool user_cancelled = false;
         auto deliver = [&](const StreamEvent& ev) {
-            bool cont = cb ? cb(ev) : true;
+            const auto tool = own_names.find(ev.tool_name);
+            StreamEvent named = tool == own_names.end() ? StreamEvent{} : ev;
+            if (tool != own_names.end()) named.tool_name = tool->second;
+            bool cont = cb ? cb(tool == own_names.end() ? ev : named) : true;
             if (!cont) user_cancelled = true;
             return cont;
         };
