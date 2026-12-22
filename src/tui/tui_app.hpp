@@ -66,6 +66,7 @@ struct TranscriptItem {
     bool only_read = false;  // see ToolExecutionResult; unknown (false) in resumed sessions
     bool in_background = false;  // the same
     std::string live_output;  // the last lines of a running command
+    bool typed = false;      // a command that the user ran with !
 
     // Per-item render cache (invalidated only when width, state, or content changes).
     mutable int cached_width = -1;
@@ -221,6 +222,7 @@ private:
             TurnError,
             CompactDone,
             VerifyDone,
+            CommandDone,  // a command that the user ran
             RequestPermission,
             RequestElicitation,
             ModelsLoaded,
@@ -300,6 +302,7 @@ private:
     void start_compact_worker(std::string focus);
     bool restore_queued_prompts();  // false if there were none
     void start_verify_worker(std::string script_override);
+    void start_command_worker(std::string command);
     void start_mcp_auth_worker(std::string server_name);
     void join_worker();
     void join_models_worker();
@@ -451,6 +454,7 @@ private:
     std::string mistyped_command_;      // what Enter didn't send, and the hint that says why
     std::string mistyped_command_hint_;
     std::string editor_hint_;  // until the next key
+    mutable std::string shell_name_;  // for the hint about a command of the user
 
     // Inline @file / /cmd autocomplete popup
     bool ac_open_ = false;

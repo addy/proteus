@@ -125,6 +125,11 @@ std::string composer_closest_command(std::string_view word, const std::vector<st
 
 }  // namespace
 
+std::optional<std::string> shell_command_in(std::string_view text) {
+    if (!text.starts_with('!')) return std::nullopt;
+    return trim(text.substr(1));
+}
+
 SlashText read_slash_text(std::string_view text, const std::vector<std::string>& commands) {
     constexpr std::string_view kSpace = " \t\r\n";
     SlashText out;
@@ -345,10 +350,17 @@ void Composer::show(size_t place) {
     goal_column_ = -1;
 }
 
+// A prompt that begins with an exclamation mark was sent with a space in front. It mustn't come back as a command.
+static void composer_keep_as_text(std::string& prompt) {
+    if (prompt.starts_with('!')) prompt.insert(0, " ");
+}
+
 Prompt Composer::take() {
     Prompt prompt = shown_;
     prompt.text = trim(prompt.text);
-    start_over(prompt);
+    Prompt kept = prompt;
+    if (!shell_command_in(shown_.text)) composer_keep_as_text(kept.text);
+    start_over(std::move(kept));
     return prompt;
 }
 
@@ -395,6 +407,7 @@ void Composer::remember(Prompt prompt) {
 }
 
 void Composer::put_back(Prompt prompt) {
+    composer_keep_as_text(prompt.text);
     if (place_ != history_.size()) show(history_.size());
     browsing_ = false;
     goal_column_ = -1;

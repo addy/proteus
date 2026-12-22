@@ -358,6 +358,16 @@ TuiApp::~TuiApp() {
     if (prewarm_worker_.joinable()) prewarm_worker_.join();
 }
 
+// The row below a command that the user ran. It is open, because they want to read the output.
+static TranscriptItem tui_command_row() {
+    TranscriptItem row;
+    row.kind = TranscriptItem::Kind::ToolCard;
+    row.tool_name = "shell";
+    row.typed = true;
+    row.expanded = true;
+    return row;
+}
+
 void TuiApp::sync_from_session() {
     items_.clear();
     expanded_group_starts_.clear();
@@ -405,6 +415,13 @@ void TuiApp::sync_from_session() {
                 it.image_labels.push_back("[" + lbl + "]");
             }
             items_.push_back(std::move(it));
+            if (auto output = users_command_output(msg)) {
+                TranscriptItem row = tui_command_row();
+                row.is_error = output->starts_with("Error: ") ||
+                               (output->starts_with("exit_code: ") && !output->starts_with("exit_code: 0"));
+                row.tool_output = std::move(*output);
+                items_.push_back(std::move(row));
+            }
         } else if (msg.role == Role::Assistant) {
             if (!msg.text.empty() || !msg.thinking.empty()) {
                 TranscriptItem it;
@@ -1184,6 +1201,33 @@ void TuiApp::start_compact_worker(std::string focus) {
     });
 }
 
+// Runs a command of the user. The model isn't asked, but it gets the output with the next prompt.
+void TuiApp::start_command_worker(std::string command) {
+    if (busy_.load() || !ctx_.agent) return;
+    join_worker();
+    cancel_requested_.store(false);
+    busy_.store(true);
+    transient_status_ = "Running your command…";
+    if (term_.active()) term_.set_program_status("working");
+    add_user_item("!" + command);
+    items_.push_back(tui_command_row());
+    items_.back().running = true;
+
+    worker_ = std::thread([this, command = std::move(command)]() {
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::CommandDone;
+        ev.tool_result = ctx_.agent->run_users_command(
+            command, [this]() { return cancel_requested_.load(); },
+            [this](const std::string& lines) {
+                UiEvent output;
+                output.kind = UiEvent::Kind::ToolOutput;  // of the running row without an ID
+                output.text = lines;
+                push_ui_event(std::move(output));
+            });
+        push_ui_event(std::move(ev));
+    });
+}
+
 void TuiApp::start_verify_worker(std::string script_override) {
     if (busy_.load() || !ctx_.agent) return;
     join_worker();
@@ -1603,6 +1647,20 @@ void TuiApp::drain_ui_events() {
                 transient_status_.clear();
                 add_notice(ev.text, ev.is_error);
                 if (term_.active()) term_.set_program_status(ev.is_error ? "error" : "idle");
+                go_on_after_job();
+                break;
+            case UiEvent::Kind::CommandDone:
+                busy_.store(false);
+                transient_status_.clear();
+                for (auto& it : items_) {
+                    if (!it.typed || !it.running) continue;
+                    it.running = false;
+                    it.tool_output = std::move(ev.tool_result.output);
+                    it.decision_label = std::move(ev.tool_result.decision_label);
+                    it.is_error = ev.tool_result.is_error;
+                    it.in_background = ev.tool_result.in_background;
+                }
+                if (term_.active()) term_.set_program_status("idle");
                 go_on_after_job();
                 break;
             case UiEvent::Kind::RequestPermission: {
@@ -3056,6 +3114,7 @@ void TuiApp::refresh_workspace_files() {
 void TuiApp::update_autocomplete() {
     ac_open_ = false;
     ac_items_.clear();
+    if (shell_command_in(composer_.text())) return;  // the shell knows neither @files nor /commands
 
     // Find start of token before cursor
     const std::string& text = composer_.text();
@@ -3371,7 +3430,9 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 return true;
             }
             if (ev.text == "s" && busy_.load()) {
-                if (Prompt draft = composer_.take(); !draft.empty()) {
+                if (shell_command_in(composer_.text())) {
+                    // It is no message, so it stays until this is done.
+                } else if (Prompt draft = composer_.take(); !draft.empty()) {
                     waiting_.add(std::move(draft));
                     ac_open_ = false;
                 }
@@ -3490,6 +3551,12 @@ std::string TuiApp::composer_hint() const {
     }
     if (!asked_to_leave()) {
         if (!editor_hint_.empty()) return editor_hint_;
+        if (const auto command = shell_command_in(composer_.text()); command && ctx_.agent) {
+            if (busy_.load()) return "A command can run when this is done  ·  Esc stops it";
+            if (shell_name_.empty()) shell_name_ = resolve_shell_spec(ctx_.agent->config().shell).kind;
+            return (command->empty() ? "Type a command. It runs in " : "Runs in ") +
+                   (shell_name_ == "custom" ? "your shell" : shell_name_) + ", and the model sees the output";
+        }
         const bool mistyped = !composer_.text().empty() && composer_.text() == mistyped_command_;
         return mistyped ? mistyped_command_hint_ : "";
     }
@@ -4199,6 +4266,13 @@ void TuiApp::submit_composer() {
                                  (slash.closest.empty() ? "Ctrl+P lists them all"
                                                         : "Did you mean " + slash.closest + "?") +
                                  "  ·  Start with a space to send it";
+        return;
+    }
+    if (const auto command = shell_command_in(composer_.text()); command && ctx_.agent) {
+        if (command->empty() || busy_.load()) return;  // the hint says why
+        last_typed_ms_ = 0;
+        (void)composer_.take_command();
+        start_command_worker(*command);
         return;
     }
     last_typed_ms_ = 0;  // sent, so a question that opens now interrupts nobody
@@ -5076,6 +5150,10 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
             hdr.spans.push_back(StyledSpan{it.is_error ? "  ✖" : "  ✓",
                                            make_style(it.is_error ? theme_.error : theme_.success, theme_.bg)});
         }
+        if (it.typed) {
+            const char* state = it.running ? "  Esc stops it" : it.decision_label == "deny" ? "  not run" : "  added to the conversation";
+            hdr.spans.push_back(StyledSpan{state, make_style(theme_.muted, theme_.bg)});
+        }
         hdr.spans.push_back(StyledSpan{it.expanded ? " ▾" : " ▸",
                                        make_style(theme_.border, theme_.bg)});
         out.push_back(std::move(hdr));
@@ -5133,8 +5211,11 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
 
             if (!it.tool_output.empty()) {
                 CellStyle ost = make_style(it.is_error ? theme_.error : theme_.fg, theme_.code_bg);
-                auto olines = render_plain_wrapped(it.tool_output, inner_w, ost, true, theme_.code_bg);
-                size_t cap = std::min<size_t>(olines.size(), 16);
+                std::string_view shown = it.tool_output;
+                while (it.typed && shown.ends_with('\n')) shown.remove_suffix(1);
+                auto olines = render_plain_wrapped(shown, inner_w, ost, true, theme_.code_bg);
+                // Whoever ran a command wants to read all that it printed.
+                size_t cap = it.typed ? olines.size() : std::min<size_t>(olines.size(), 16);
                 for (size_t k = 0; k < cap; ++k) {
                     StyledLine row;
                     row.has_line_bg = true;
@@ -5196,6 +5277,7 @@ bool is_exploration_item_kind(const TranscriptItem& it, const ShellContext& shel
     if (it.kind == TranscriptItem::Kind::Assistant) {
         return it.text.empty() && !it.reasoning.empty();
     }
+    if (it.typed) return false;
     if (it.kind == TranscriptItem::Kind::ToolCard) {
         if (it.tool_name == "read" || it.tool_name == "grep" || it.tool_name == "glob" ||
             it.tool_name == "tool_search" || it.tool_name == "web_fetch") {
@@ -6139,7 +6221,7 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
         std::string ph = busy_.load()
                              ? "Add a message…  (Enter with the next step · ^S right now · Esc stop)"
                              : (images.empty()
-                                    ? "Ask Proteus anything…  (/model · /mode · @file · ^V/Alt+V paste image)"
+                                    ? "Ask Proteus anything…  (/model · /mode · @file · !command · ^V/Alt+V paste image)"
                                     : "Add a message for the attached image(s), or press Enter to send…");
         buf.put_text(ix, iy, iw, truncate_display(ph, iw), make_style(theme_.muted, theme_.bg));
         if (modal_kind_ == ModalKind::None && !bg_tray_expanded_) {
