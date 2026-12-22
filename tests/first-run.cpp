@@ -294,10 +294,14 @@ TEST(banner_says_where_the_key_comes_from) {
 
     ModelFlags flags;
     flags.settings.api_key = "SECRET";
-    proteus::AgentConfig from_flag, from_variable;
+    ModelFlags with_header;
+    with_header.settings.headers = {{"Authorization", "Bearer SECRET"}};
+    proteus::AgentConfig from_flag, from_header, from_variable;
     proteus::use_provider(from_flag, "openai", proteus::provider_settings(cfg, "openai", flags.settings));
+    proteus::use_provider(from_header, "openai", proteus::provider_settings(cfg, "openai", with_header.settings));
     proteus::use_provider(from_variable, "anthropic", proteus::provider_settings(cfg, "anthropic"));
     EXPECT_EQ(proteus::provider_note({}, from_flag), "Key from --api-key");
+    EXPECT_EQ(proteus::provider_note({}, from_header), "Key from --header");
     EXPECT_EQ(proteus::provider_note({}, from_variable), "Key from ANTHROPIC_API_KEY");
     EXPECT_EQ(proteus::provider_note(choice, from_variable), "Chosen because ANTHROPIC_API_KEY is set, and openai has no key");
     EXPECT_EQ(proteus::provider_note(choice, from_flag), "Key from --api-key");  // the user has changed the provider
@@ -717,7 +721,8 @@ TEST(login_errors_for_copilot_say_what_to_do) {
 
 TEST(no_part_of_a_key_is_shown) {
     proteus::HttpRequest request;
-    request.headers = {{"Authorization", "Bearer sk-proj-SECRETab12cd34Xy7Q"}, {"X-Amz-Security-Token", "FwoGtoken/with+signs=="}, {"User-Agent", "proteus"}};
+    request.headers = {{"Authorization", "Bearer sk-proj-SECRETab12cd34Xy7Q"}, {"X-Amz-Security-Token", "FwoGtoken/with+signs=="}, {"User-Agent", "proteus"},
+                       {"Api-Key", "gw-4f9c2b7e11aa"}};  // for a gateway, with --header
     const struct {
         std::string text, expected;
     } cases[] = {
@@ -730,6 +735,7 @@ TEST(no_part_of_a_key_is_shown) {
         {"the key that starts with sk-proj-SECR", "the key that starts with [hidden]"},
         {R"({"key":"sk-proj-SECRETab12cd34Xy7Q","n":1})", R"({"key":"[hidden]","n":1})"},
         {"token:FwoGtoken/with+signs==\\n", "token:[hidden]\\n"},
+        {"Unknown key gw-4f9c2b7e11aa for this gateway", "Unknown key [hidden] for this gateway"},
         {"proteus has no key like *** or sk, see https://a.test/api-keys...", "proteus has no key like *** or sk, see https://a.test/api-keys..."},
         {"", ""},
     };

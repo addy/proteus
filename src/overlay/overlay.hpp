@@ -84,7 +84,7 @@ struct ProviderConfig {
     std::string effort;             // Optional default reasoning effort for this provider
     std::string api_key_env;
     std::string api_key;
-    std::string api_key_from;       // where `api_key` comes from, if not from config.json: "--api-key"
+    std::string api_key_from;       // where the key comes from, if not from config.json: "--api-key" or "--header"
     std::string api_mode;           // "chat", "responses" or "anthropic"; "" and "auto": see choose_api()
     std::string auth_mode;          // "api_key", "aws_sigv4", "copilot" (optional override)
     std::string aws_profile;        // AWS CLI profile for bedrock-mantle

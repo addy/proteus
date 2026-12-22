@@ -1252,9 +1252,18 @@ std::string find_api_key(const std::string& name, const ProviderConfig& settings
     return key;
 }
 
+bool has_key_header(const std::map<std::string, std::string>& headers) {
+    for (const auto& [name, value] : headers) {
+        const std::string header = to_lower(name);
+        if (header == "authorization" || header == "x-api-key" || header == "x-goog-api-key") return true;
+    }
+    return false;
+}
+
 KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store) {
     using Kind = KeySource::Kind;
-    if (!settings.api_key.empty()) return {Kind::Settings, settings.api_key_from.empty() ? "config.json" : settings.api_key_from};
+    const std::string given = settings.api_key_from.empty() ? "config.json" : settings.api_key_from;
+    if (!settings.api_key.empty()) return {Kind::Settings, given};
     const auto variables = api_key_variables(name, settings);
     for (const auto& variable : variables) {
         if (!env_str(variable.c_str()).empty()) return {Kind::Environment, variable};
@@ -1271,10 +1280,7 @@ KeySource find_key_source(const std::string& name, const ProviderConfig& setting
         if (load_local_copilot_fallback()) return {Kind::OtherProgram, missing};
         return {Kind::Missing, missing};
     }
-    for (const auto& [name_of_header, value] : settings.headers) {
-        const std::string header = to_lower(name_of_header);
-        if (header == "authorization" || header == "x-api-key" || header == "x-goog-api-key") return {Kind::Settings, "config.json"};
-    }
+    if (has_key_header(settings.headers)) return {Kind::Settings, given};
     // Only the providers' own servers are sure to want a key.
     const ProviderKind api = choose_api(name, settings.api_mode, settings.base_url, settings.model);
     return {is_official_address(api, settings.base_url) ? Kind::Missing : Kind::Unknown, missing};

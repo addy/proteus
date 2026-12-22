@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -126,10 +127,13 @@ struct KeySource {
         OtherProgram,  // another program's login for Copilot
     };
     Kind kind = Kind::Unknown;
-    // The variable, the profile, "config.json" or "--api-key". Without a key: the variable that could hold it, if any.
+    // The variable, the profile, "config.json", "--api-key" or "--header". Without a key: the variable that could hold it.
     std::string from = "";
 };
 KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store);
+
+// Whether one of these headers is where a provider looks for its key.
+bool has_key_header(const std::map<std::string, std::string>& headers);
 
 // What a missing key means: "openai has no key: OPENAI_API_KEY isn't set." And the error of a request that needs it.
 std::string describe_missing_key(const std::string& name, const KeySource& source);
