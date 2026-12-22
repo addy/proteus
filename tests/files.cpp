@@ -1,7 +1,9 @@
 // The file tools: read, write, edit, glob and grep.
 #include "support.hpp"
 
+#include "core/file_walk.hpp"
 #include "core/glob_pattern.hpp"
+#include "core/process_util.hpp"
 #include "core/replay.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
@@ -17,8 +19,10 @@
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <spawn.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -519,26 +523,23 @@ TEST(glob_patterns) {
              {"*.{py}", "a.py", true}, {"{x}", "{x}", true}, {"a{b", "a{b", true}, {"a}b", "a}b", true},
              {"\\{a,b\\}", "{a,b}", true}, {"\\{a,b\\}", "a", false}, {"\\*", "*", true}, {"\\*", "a", false},
          }) {
-        const proteus::GlobPattern pattern(c.pattern, proteus::GlobStyle::Search, false);
+        const proteus::GlobPattern pattern(c.pattern, proteus::GlobStyle::Search);
         CHECK_CASE(pattern.valid() && pattern.matches(c.path) == c.matches,
                    std::string(c.pattern) + (c.matches ? " matches " : " doesn't match ") + c.path);
     }
 
     using proteus::GlobPattern;
     using proteus::GlobStyle;
-    CHECK_CASE(GlobPattern("*.TS", GlobStyle::Search, true).matches("A.ts"), "ignores case if it should");
-    CHECK_CASE(GlobPattern("[a-c]X", GlobStyle::Search, true).matches("Bx"), "ignores case in sets, too");
-    CHECK_CASE(!GlobPattern("*.TS", GlobStyle::Search, false).matches("A.ts"), "minds case otherwise");
-    CHECK_CASE(!GlobPattern("{a,b}", GlobStyle::Git, false).matches("a"), "git has no alternatives");
-    CHECK_CASE(!GlobPattern("[id]", GlobStyle::Git, false).matches("[id]"), "a set in git is only a set");
+    CHECK_CASE(!GlobPattern("{a,b}", GlobStyle::Git).matches("a"), "git has no alternatives");
+    CHECK_CASE(!GlobPattern("[id]", GlobStyle::Git).matches("[id]"), "a set in git is only a set");
 
     std::string many;
     for (int i = 0; i < 40; ++i) many += "{a,b}";
-    CHECK_CASE(!GlobPattern(many, GlobStyle::Search, false).valid(), "too many alternatives");
+    CHECK_CASE(!GlobPattern(many, GlobStyle::Search).valid(), "too many alternatives");
     std::string stars;
     for (int i = 0; i < 40; ++i) stars += "*a";
     const std::string long_name(4000, 'a');
-    CHECK_CASE(!GlobPattern("**/" + stars + "b", GlobStyle::Search, false).matches(long_name), "many stars are no problem");
+    CHECK_CASE(!GlobPattern("**/" + stars + "b", GlobStyle::Search).matches(long_name), "many stars are no problem");
 
     // Through the tools.
     FileWorkspace ws("proteus_globs");
@@ -552,6 +553,10 @@ TEST(glob_patterns) {
     };
     CHECK_CASE(glob("**/*.{ts,tsx}").output == "src/a.test.ts\nsrc/a.ts\nsrc/b.tsx\ntop.ts\n", "glob with alternatives");
     CHECK_CASE(glob(ws.path("src/*.js")).output == "src/c.js\n", "glob with an absolute pattern");
+    const bool ignores_case = file_exists(ws.path("TOP.TS"));
+    CHECK_CASE(has(glob("[T]OP.*").output, "top.ts\n") == ignores_case, "glob minds case like the file system does");
+    CHECK_CASE(has(ws.run("grep", {{"pattern", "needle"}, {"glob", "TOP.*"}}).output, "top.ts:1") == ignores_case,
+               "the filter of grep minds case like the file system does");
     CHECK_CASE(glob(ws.path("src/*.js"), "src").output == "src/c.js\n", "glob with an absolute pattern and a path");
     std::string native = proteus::plain_path(ws.path("src/*.js"));  // on Windows, C:\...
     if (proteus::shell_host_is_windows()) std::replace(native.begin(), native.end(), '/', '\\');
@@ -581,6 +586,194 @@ TEST(glob_patterns) {
     CHECK_CASE(grep(ws.path("src/*.js")) == "src/c.js:1: needle\n", "grep filter: an absolute path");
     CHECK_CASE(grep(native) == "src/c.js:1: needle\n", "grep filter: " + native);
     CHECK_CASE(!has(grep("!*.test.ts"), "test") && has(grep("!*.test.ts"), "src/a.ts:1"), "grep filter: all others");
+}
+
+// --- The file walker ---
+
+// The files that a walk visits, one per line.
+std::string walked(const std::string& folder, const proteus::FileWalkOptions& options = {},
+                   proteus::FileWalkReport* report = nullptr) {
+    std::string files;
+    const auto result = proteus::walk_files(folder, options, [&](const std::string& rel) {
+        files += rel + "\n";
+        return true;
+    });
+    if (report) *report = result;
+    return files;
+}
+
+bool lists(const std::string& files, const std::string& file) {
+    return has("\n" + files, "\n" + file + "\n");
+}
+
+// Runs git in a folder. Returns false if that didn't work.
+bool run_git(const std::string& folder, std::vector<std::string> args) {
+    const bool windows = proteus::process_is_windows_host();
+    std::string program = windows ? "git.exe" : "git";
+    args.insert(args.begin(), {program, "-C", windows ? proteus::to_windows_shell_path(folder) : folder, "-c", "core.longpaths=true"});
+    std::vector<char*> argv;
+    for (std::string& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    int status = 0;
+    return posix_spawnp(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ) == 0 &&
+           waitpid(pid, &status, 0) == pid && proteus::decode_wait_status(status) == 0;
+}
+
+TEST(a_walk_leaves_out_what_git_ignores) {
+    FileWorkspace ws("proteus_walk");
+    ws.put(".git/HEAD", "ref: refs/heads/main\n");
+    ws.put(".gitignore",
+           "\xEF\xBB\xBF*.log\r\n"  // with a byte order mark, and with Windows line endings
+           "# x.txt\n"
+           "!keep.log\n"
+           "/top.txt\n"
+           "docs/*.tmp\n"
+           "cache/\n"
+           "**/generated\n"
+           "a/**/z.txt\n"
+           "blank.txt  \n"
+           "\\#hash.txt\n"
+           "{x,y}.md\n"
+           "*.[oa]\n"
+           "only/*\n"
+           "!only/this.txt\n");
+    ws.put("sub/.gitignore", "!again.log\nlocal.txt\n/anchored.txt\n");
+    struct Case { const char* path; bool visited; };
+    const Case cases[] = {
+        {"a.log", false}, {"sub/a.log", false}, {"keep.log", true}, {"sub/deep/keep.log", true}, {"x.txt", true},
+        {"top.txt", false}, {"sub/top.txt", true}, {"docs/a.tmp", false}, {"docs/deep/a.tmp", true},
+        {"sub/docs/a.tmp", true}, {"cache/a.txt", false}, {"sub/cache/a.txt", false}, {"other/cache", true},
+        {"generated/a.txt", false}, {"src/generated/a.txt", false}, {"a/z.txt", false}, {"a/b/c/z.txt", false},
+        {"z.txt", true}, {"blank.txt", false}, {"#hash.txt", false}, {"{x,y}.md", false}, {"x.md", true},
+        {"lib.o", false}, {"lib.c", true}, {"only/that.txt", false}, {"only/this.txt", true},
+        // The rules of a deeper folder come first, and count only there.
+        {"sub/again.log", true}, {"sub/deep/again.log", true}, {"again.log", false}, {"sub/local.txt", false},
+        {"sub/deep/local.txt", false}, {"local.txt", true}, {"sub/anchored.txt", false}, {"sub/deep/anchored.txt", true},
+        // Names of folders that rarely hold sources.
+        {"node_modules/pkg/dist/index.js", false}, {"src/build/out.txt", false},
+    };
+    for (const Case& c : cases) ws.put(c.path, "");
+    // Another repository, for which the rules above don't count.
+    ws.put("vendor/lib/.git/HEAD", "ref: refs/heads/main\n");
+    ws.put("vendor/lib/.gitignore", "*.txt\n");
+    ws.put("vendor/lib/a.log", "");
+    ws.put("vendor/lib/a.txt", "");
+    ws.put("vendor/z.log", "");
+
+    proteus::FileWalkReport report;
+    const std::string all = walked(ws.dir, {}, &report);
+    const std::string sub = walked(ws.path("sub"));
+    for (const Case& c : cases) {
+        const std::string path = c.path;
+        CHECK_CASE(lists(all, path) == c.visited, path + (c.visited ? " is visited" : " is ignored"));
+        if (path.starts_with("sub/")) {
+            CHECK_CASE(lists(sub, path.substr(4)) == c.visited, path + ": the same if the walk starts in sub");
+        }
+    }
+    CHECK_CASE(lists(all, "vendor/lib/a.log") && !lists(all, "vendor/lib/a.txt") && !lists(all, "vendor/z.log"),
+               "another repository has its own rules: " + all);
+    CHECK_CASE(!has(all, ".git/") && lists(all, ".gitignore"), "only .git itself is left out without a word");
+    CHECK_CASE(report.ignored_folders["cache"] == 2 && report.ignored_folders["generated"] == 2 &&
+                   report.ignored_folders["node_modules"] == 1 && report.ignored_folders["build"] == 1,
+               "reports the ignored folders");
+    CHECK_CASE(report.ignored_files == 17, "reports the ignored files: " + std::to_string(report.ignored_files));
+
+    // Whoever names an ignored folder wants to see what is in it.
+    CHECK_CASE(walked(ws.path("cache")) == "a.txt\n", "an ignored folder that is named");
+    CHECK_CASE(walked(ws.path("node_modules")) == "pkg/dist/index.js\n", "a folder without sources that is named");
+    CHECK_CASE(walked(ws.path("node_modules/pkg")) == "dist/index.js\n", "a folder in it that is named");
+    CHECK_CASE(walked(ws.path(".git")) == "HEAD\n", ".git, if it is named");
+
+    // Without a repository, the rules count from the workspace down.
+    FileWorkspace plain("proteus_walk_plain");
+    plain.put(".gitignore", "*.log\n");
+    plain.put("sub/a.log", "");
+    plain.put("sub/a.txt", "");
+    proteus::FileWalkOptions options;
+    options.workspace = plain.dir;
+    CHECK_CASE(walked(plain.path("sub"), options) == "a.txt\n", "the rules of the workspace");
+    CHECK_CASE(plain.run("glob", {{"pattern", "*"}, {"path", "sub"}}).output == "sub/a.txt\n(not listed: 1 ignored file)\n",
+               "glob uses the rules of the workspace, too");
+
+    // A .gitignore that can't be read.
+    plain.put("odd/.gitignore", std::string(300 * 1024, '#'));
+    plain.put("odd/b.txt", "");
+    CHECK_CASE(lists(walked(plain.dir, options, &report), "odd/b.txt") && report.unreadable_rules == 1, "goes on without the rules");
+    options.require_rules = true;
+    CHECK_CASE(walked(plain.dir, options, &report) == ".gitignore\nsub/a.txt\n" && report.unreadable_rules == 1,
+               "leaves out the folder if it has to");
+    if (unlink(plain.path("odd/.gitignore").c_str()) == 0 && make_symlink("../.gitignore", plain.path("odd/.gitignore"))) {
+        CHECK_CASE(walked(plain.dir, options, &report) == ".gitignore\nsub/a.txt\n" && report.unreadable_rules == 1,
+                   "doesn't follow a .gitignore that is a link, like git");
+    }
+}
+
+TEST(a_walk_shows_what_git_tracks) {
+    FileWorkspace ws("proteus_tracked");
+    if (!run_git(ws.dir, {"init", "-q"})) {
+        CHECK_CASE(skip_on_windows("needs git"), "needs git");
+        return;
+    }
+    ws.put(".gitignore", "out/\n*.gen\n");
+    const std::vector<std::string> tracked = {
+        "build/tool.py", "build/deep/er/x.py", "src/a.gen", "out/kept.txt", "out/deep/kept.txt", "out-side.txt",
+        "long/" + std::string(200, 'n') + "/file.gen",  "long/" + std::string(200, 'n') + "/file2.gen",
+    };
+    const std::vector<std::string> ignored = {
+        "build/x.gen", "build/node_modules/x.js", "out/new.txt", "out/other/new.txt", "src/b.gen", "dist/x.js",
+    };
+    std::vector<std::string> add = {"add", "-f", "--"};
+    for (const std::string& path : tracked) {
+        ws.put(path, "");
+        add.push_back(path);
+    }
+    for (const std::string& path : ignored) ws.put(path, "");
+    ws.put("build/new.py", "");
+
+    auto check = [&](const std::string& dir, const std::string& what) {
+        const std::string files = walked(dir);
+        for (const std::string& path : tracked) CHECK_CASE(lists(files, path), what + ": tracked: " + path);
+        for (const std::string& path : ignored) CHECK_CASE(!lists(files, path), what + ": not tracked: " + path);
+        CHECK_CASE(lists(files, "build/new.py"), what + ": a new file in a folder that git tracks");
+    };
+    CHECK_CASE(!lists(walked(ws.dir), "build/tool.py") && !lists(walked(ws.dir), "src/a.gen"), "nothing is tracked yet");
+    EXPECT_TRUE(run_git(ws.dir, add));
+    check(ws.dir, "index version 2");
+    CHECK_CASE(walked(ws.path("src")) == "a.gen\n", "tracked files if the walk starts further down");
+    EXPECT_TRUE(run_git(ws.dir, {"update-index", "--index-version", "4"}));
+    check(ws.dir, "index version 4");
+
+    // In a worktree or a submodule, .git is a file that says where the rest is.
+    const std::string index = ws.get(".git/index");
+    ws.put("elsewhere/index", index);
+    for (const std::string& folder : {std::string("elsewhere"), ws.path("elsewhere"),
+                                      proteus::to_windows_shell_path(ws.path("elsewhere"))}) {
+        EXPECT_EQ(rename(ws.path(".git").c_str(), ws.path("old_git").c_str()), 0);
+        ws.put(".git", "gitdir: " + folder + "\n");
+        check(ws.dir, "gitdir: " + folder);
+        EXPECT_EQ(unlink(ws.path(".git").c_str()), 0);
+        EXPECT_EQ(rename(ws.path("old_git").c_str(), ws.path(".git").c_str()), 0);
+    }
+
+    // An index that isn't complete, or something else.
+    for (size_t size = 0; size < index.size(); size += 1 + size / 16) {
+        ws.put(".git/index", index.substr(0, size));
+        CHECK_CASE(!lists(walked(ws.dir), "src/a.gen"), "the first " + std::to_string(size) + " bytes of an index");
+    }
+    std::string noise = index.substr(0, 12);
+    for (int i = 0; i < 5000; ++i) noise += static_cast<char>((i * 7919) >> 3);
+    ws.put(".git/index", noise);
+    CHECK_CASE(!lists(walked(ws.dir), "src/a.gen"), "an index with nonsense in it");
+
+    // A repository with longer ids.
+    if (run_git(ws.dir, {"init", "-q", "--object-format=sha256", "longer"})) {
+        ws.put("longer/.gitignore", "*.gen\n");
+        ws.put("longer/a.gen", "");
+        ws.put("longer/b.gen", "");
+        EXPECT_TRUE(run_git(ws.path("longer"), {"add", "-f", "a.gen"}));
+        CHECK_CASE(walked(ws.path("longer")) == ".gitignore\na.gen\n", "ids of SHA-256: " + walked(ws.path("longer")));
+    }
 }
 
 TEST(searches_say_when_they_stopped_early) {

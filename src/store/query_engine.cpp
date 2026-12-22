@@ -1,9 +1,9 @@
 #include "store/query_engine.hpp"
 
+#include "core/file_walk.hpp"
 #include "core/json_compact.hpp"
 #include "core/utf8.hpp"
 #include "overlay/overlay.hpp"
-#include "security/permissions.hpp"
 #include "sqlite3.h"
 
 #include <algorithm>
@@ -13,13 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <fcntl.h>
 #include <set>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
-#include <unordered_set>
 
 namespace proteus {
 namespace qe_detail {
@@ -296,32 +294,6 @@ bool is_sensitive_name(std::string_view name) {
     return false;
 }
 
-bool is_ignored_dir_name(std::string_view name) {
-    if (is_sensitive_name(name)) return true;
-    static const std::unordered_set<std::string_view> kSkip = {
-        ".git", "node_modules", ".cache", ".bun", ".cargo", ".rustup", ".npm",
-        ".pnpm-store", ".yarn", ".venv", "venv", "__pycache__", ".mypy_cache",
-        ".pytest_cache", "target", "dist", "build", ".next", ".nuxt", ".turbo",
-        ".parcel-cache", ".gradle", ".idea", ".vscode", "AppData", "Library",
-        ".local", ".agents", ".Trash", "$RECYCLE.BIN",
-    };
-    return kSkip.find(name) != kSkip.end();
-}
-
-bool is_likely_binary_filename(std::string_view name) {
-    std::string ext = file_ext_lower(name);
-    if (ext.empty()) return false;
-    static const std::unordered_set<std::string> kBinExts = {
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
-        ".pdf", ".zip", ".gz", ".bz2", ".xz", ".zst", ".tar", ".7z", ".rar",
-        ".exe", ".dll", ".so", ".dylib", ".com", ".o", ".a", ".obj", ".lib",
-        ".pdb", ".wasm", ".ttf", ".otf", ".woff", ".woff2", ".eot",
-        ".db", ".sqlite", ".sqlite3", ".pyc", ".pyo", ".class", ".jar",
-        ".mp3", ".mp4", ".wav", ".ogg", ".mov", ".avi", ".mkv", ".webm",
-    };
-    return kBinExts.find(ext) != kBinExts.end();
-}
-
 std::vector<std::string> split_lines_qe(std::string_view text) {
     std::vector<std::string> lines;
     size_t pos = 0;
@@ -406,7 +378,6 @@ int open_regular_within_root_nofollow(const std::string& root_abs,
 }
 
 constexpr size_t kMaxSourceBindBytes = 256 * 1024;
-constexpr size_t kMaxGitignoreBytes = 256 * 1024;
 
 // Helper that binds UTF-8 text bounded to kMaxSourceBindBytes (setting source_truncated on cut)
 // and verifies the sqlite3_bind_text return code so oversized values never silently become NULL.
@@ -424,72 +395,6 @@ Status bind_bounded_text(sqlite3_stmt* stmt,
         return Status::Err("Failed to bind source text column", rc);
     }
     return Status::Ok();
-}
-
-// Returns false if a .gitignore exists in this directory but cannot be safely loaded
-// (e.g. symlink, unreadable, or > 256 KiB); caller must fail-closed by skipping this directory.
-bool append_gitignore_patterns_for_dir(const std::string& root_abs,
-                                       const std::string& rel_prefix,
-                                       std::vector<std::string>& pats) {
-    std::string gi_rel = rel_prefix.empty() ? ".gitignore" : (rel_prefix + "/.gitignore");
-    std::string gi_abs = join_path(root_abs, gi_rel);
-    struct stat lst {};
-    if (lstat(gi_abs.c_str(), &lst) != 0) {
-        return true;  // No .gitignore present in this directory
-    }
-    struct stat st {};
-    int fd = open_regular_within_root_nofollow(root_abs, gi_rel, &st);
-    if (fd < 0) return false;  // Present but symlink/unreadable -> fail closed
-    if (st.st_size < 0 || static_cast<size_t>(st.st_size) > kMaxGitignoreBytes) {
-        ::close(fd);
-        return false;  // Oversized .gitignore -> fail closed rather than exposing ignored files
-    }
-    if (st.st_size == 0) {
-        ::close(fd);
-        return true;
-    }
-    std::string content;
-    content.reserve(static_cast<size_t>(st.st_size));
-    char buf[4096];
-    while (content.size() <= kMaxGitignoreBytes) {
-        ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n < 0) {
-            ::close(fd);
-            return false;
-        }
-        if (n == 0) break;
-        content.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-    if (content.size() > kMaxGitignoreBytes) return false;
-
-    std::string pfx = rel_prefix.empty() ? "" : (rel_prefix + "/");
-    for (const auto& line_raw : split_lines_qe(content)) {
-        std::string line = trim(line_raw);
-        if (line.empty() || line[0] == '#' || line[0] == '!') continue;
-        while (line.size() > 1 && line.back() == '/') line.pop_back();
-        if (line.starts_with("./")) line = line.substr(2);
-        bool anchored = false;
-        if (line.starts_with("/")) {
-            anchored = true;
-            line = line.substr(1);
-        }
-        if (line.empty()) continue;
-        pats.push_back(pfx + line);
-        pats.push_back(pfx + line + "/**");
-        if (!anchored) {
-            pats.push_back(pfx + "**/" + line);
-            pats.push_back(pfx + "**/" + line + "/**");
-        }
-    }
-    return true;
-}
-
-bool is_ignored_rel_qe(const std::string& rel, const std::vector<std::string>& pats) {
-    for (const auto& p : pats) {
-        if (glob_match(p, rel)) return true;
-    }
-    return false;
 }
 
 bool probe_binary_and_count_lines(const std::string& root_abs,
@@ -558,114 +463,6 @@ bool probe_binary_and_count_lines(const std::string& root_abs,
     }
     out_lines = newlines;
     return false;
-}
-
-void walk_repo_files_recursive(const std::string& root_abs,
-                               const std::string& rel_prefix,
-                               const std::vector<std::string>& parent_ignore_pats,
-                               std::vector<RepoFileRow>& out_rows,
-                               size_t max_files,
-                               int64_t deadline_ms,
-                               int64_t& total_scan_bytes,
-                               bool& timed_out,
-                               bool& hit_cap,
-                               bool& stop_walk,
-                               int depth = 0,
-                               int max_depth = 64) {
-    if (timed_out || stop_walk) return;
-    if (depth > max_depth) {
-        hit_cap = true;
-        return;
-    }
-    if (unix_now_ms() > deadline_ms) {
-        timed_out = true;
-        return;
-    }
-    std::string cur_dir = rel_prefix.empty() ? root_abs : join_path(root_abs, rel_prefix);
-    DIR* dir = opendir(cur_dir.c_str());
-    if (!dir) return;
-
-    // Load nested .gitignore rules relative to this directory (fail-closed if unreadable/oversized).
-    std::vector<std::string> local_pats = parent_ignore_pats;
-    if (!append_gitignore_patterns_for_dir(root_abs, rel_prefix, local_pats)) {
-        closedir(dir);
-        hit_cap = true;
-        return;
-    }
-
-    struct QeDirEnt {
-        std::string name;
-        unsigned char d_type = DT_UNKNOWN;
-    };
-    std::vector<QeDirEnt> entries;
-    while (struct dirent* ent = readdir(dir)) {
-        const char* dn = ent->d_name;
-        if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
-        entries.push_back(QeDirEnt{dn, ent->d_type});
-    }
-    closedir(dir);
-    std::sort(entries.begin(), entries.end(),
-              [](const QeDirEnt& a, const QeDirEnt& b) { return a.name < b.name; });
-
-    for (const auto& entry : entries) {
-        if (timed_out || stop_walk) break;
-        if (unix_now_ms() > deadline_ms) {
-            timed_out = true;
-            break;
-        }
-        if (entry.d_type == DT_LNK) continue;
-        if (is_sensitive_name(entry.name)) continue;
-        if (entry.d_type == DT_DIR && is_ignored_dir_name(entry.name)) continue;
-
-        std::string rel = rel_prefix.empty() ? entry.name : (rel_prefix + "/" + entry.name);
-        if (!local_pats.empty() && is_ignored_rel_qe(rel, local_pats)) continue;
-
-        std::string abs = join_path(root_abs, rel);
-        if (entry.d_type == DT_DIR) {
-            if (depth < max_depth) {
-                walk_repo_files_recursive(root_abs, rel, local_pats, out_rows, max_files,
-                                          deadline_ms, total_scan_bytes, timed_out, hit_cap,
-                                          stop_walk, depth + 1, max_depth);
-            } else {
-                hit_cap = true;
-            }
-            continue;
-        }
-
-        struct stat st {};
-        if (lstat(abs.c_str(), &st) != 0) continue;
-        if (S_ISLNK(st.st_mode)) continue;
-        if (S_ISDIR(st.st_mode)) {
-            if (is_ignored_dir_name(entry.name)) continue;
-            if (depth < max_depth) {
-                walk_repo_files_recursive(root_abs, rel, local_pats, out_rows, max_files,
-                                          deadline_ms, total_scan_bytes, timed_out, hit_cap,
-                                          stop_walk, depth + 1, max_depth);
-            } else {
-                hit_cap = true;
-            }
-            continue;
-        }
-        if (!S_ISREG(st.st_mode)) continue;
-
-        if (out_rows.size() >= max_files) {
-            hit_cap = true;
-            stop_walk = true;
-            break;
-        }
-
-        RepoFileRow row;
-        row.path = rel;
-        row.ext = file_ext_lower(row.path);
-        row.size_bytes = static_cast<int64_t>(st.st_size);
-        row.mtime_sec = static_cast<int64_t>(st.st_mtime);
-        bool name_bin = is_likely_binary_filename(entry.name);
-        row.is_binary = probe_binary_and_count_lines(root_abs, rel, row.size_bytes, name_bin,
-                                                      deadline_ms, total_scan_bytes, timed_out,
-                                                      hit_cap, row.line_count);
-        if (timed_out) break;
-        out_rows.push_back(std::move(row));
-    }
 }
 
 std::vector<RepoSymbolRow> parse_outline_symbols(std::string_view outline) {
@@ -1001,20 +798,38 @@ Result<std::vector<RepoFileRow>> QueryEngine::get_or_scan_repo_files(const Query
         }
     }
 
-    std::vector<std::string> root_pats;
     std::vector<RepoFileRow> scanned;
     int64_t total_scan_bytes = 0;
     bool timed_out = false;
     bool hit_cap = false;
-    bool stop_walk = false;
-    qe_detail::walk_repo_files_recursive(workspace_dir_, "", root_pats, scanned,
-                                         limits.max_repo_files, deadline_ms,
-                                         total_scan_bytes, timed_out, hit_cap, stop_walk);
-    if (timed_out) {
+    FileWalkOptions options;
+    options.workspace = workspace_dir_;
+    options.deadline_ms = deadline_ms;
+    options.require_rules = true;
+    options.skip = [](const std::string& rel, bool) {
+        return qe_detail::is_sensitive_name(std::string_view(rel).substr(rel.rfind('/') + 1));
+    };
+    const FileWalkReport walk = walk_files(workspace_dir_, options, [&](const std::string& rel) {
+        if (scanned.size() >= limits.max_repo_files) return false;
+        struct stat st {};
+        if (lstat(join_path(workspace_dir_, rel).c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return true;
+        RepoFileRow row;
+        row.path = rel;
+        row.ext = qe_detail::file_ext_lower(rel);
+        row.size_bytes = static_cast<int64_t>(st.st_size);
+        row.mtime_sec = static_cast<int64_t>(st.st_mtime);
+        row.is_binary = qe_detail::probe_binary_and_count_lines(
+            workspace_dir_, rel, row.size_bytes, has_binary_extension(rel), deadline_ms,
+            total_scan_bytes, timed_out, hit_cap, row.line_count);
+        if (!timed_out) scanned.push_back(std::move(row));
+        return !timed_out;
+    });
+    if (timed_out || walk.end == FileWalkReport::End::OutOfTime) {
         return Result<std::vector<RepoFileRow>>::Err(
             "SQL query timed out during workspace file scan");
     }
 
+    hit_cap = hit_cap || walk.end != FileWalkReport::End::Complete || walk.too_deep > 0 || walk.unreadable_rules > 0;
     out_truncated = hit_cap;
     {
         std::lock_guard<std::mutex> lock(cache_mu_);
