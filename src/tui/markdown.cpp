@@ -180,99 +180,187 @@ void push_span(StyledLine& out, std::string_view text, const CellStyle& st) {
     }
 }
 
+// A part of a line: text in one style, or a run of "*" or "_".
+struct MdPiece {
+    std::string_view text;
+    CellStyle style;
+    char marker = '\0';  // of a run
+    size_t run = 0;      // its length at first. The part that has found its counterpart is taken off `text`
+    bool opens = false, closes = false;
+    bool in_word = false;  // a letter or a digit follows
+};
+
+// Where a run of asterisks or underscores can begin or end something. This is stricter than CommonMark, because models
+// also write pointers, products and file patterns without backticks: "int *a", "2*x*y", "src/*.cpp".
+void md_set_sides(MdPiece& piece, std::string_view text, size_t at) {
+    const auto look = [&](size_t i) { return i < text.size() ? text[i] : ' '; };
+    const auto is_space = [](char c) { return c == ' ' || c == '\t'; };
+    const auto is_word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; };
+    const auto is_one_of = [](char c, std::string_view list) { return list.find(c) != std::string_view::npos; };
+    const char before = at > 0 ? text[at - 1] : ' ';
+    const char after = look(at + piece.run), next = look(at + piece.run + 1);
+    const bool in_path = after == '/' || (after == '.' && is_word(next));
+
+    piece.in_word = is_word(after);
+    piece.opens = !is_space(after) && !is_word(before) && !is_one_of(before, "\\.)]}") && !is_one_of(after, ")]},;") &&
+                  !(before == '/' && !is_word(after)) && !(in_path && (piece.run == 1 || !is_word(next)));
+    const bool after_word = is_word(before) || static_cast<unsigned char>(before) >= 0x80;
+    piece.closes = !is_space(before) && !is_one_of(before, "([{") && !(before == ',' && !is_space(after)) &&
+                   (after_word ? !(piece.marker == '_' && piece.in_word) : !piece.in_word && !in_path);
+}
+
+// Finds the runs that belong together, and makes what is between them bold or italic.
+void md_match_runs(std::vector<MdPiece>& pieces) {
+    for (size_t last = 0; last < pieces.size(); ++last) {
+        MdPiece& closer = pieces[last];
+        if (!closer.closes) continue;
+        bool has_space = false;
+        for (size_t first = last; first-- > 0 && last - first < 500 && !closer.text.empty();) {
+            MdPiece& opener = pieces[first];
+            has_space = has_space || opener.text.find(' ') != std::string_view::npos;
+            if (!opener.opens || opener.marker != closer.marker) continue;
+            // CommonMark's rule for "**a*b**", where the one in the middle belongs to neither of the others
+            if ((opener.run + closer.run) % 3 == 0 && opener.run % 3 != 0) continue;
+            if (closer.in_word && has_space) break;  // "*p and a*b"
+            const size_t count = std::min({opener.text.size(), closer.text.size(), size_t{2}});
+            if (closer.marker == '_') {
+                const std::string_view name = pieces[first + 1].text;
+                const bool is_name = first + 2 == last && std::all_of(name.begin(), name.end(), is_ident_char);
+                if (count < 2 || is_name) {  // "__init__"
+                    opener.opens = false;
+                    break;
+                }
+            }
+            for (size_t i = first + 1; i < last; ++i) {
+                pieces[i].style.attrs |= count == 2 ? kAttrBold : kAttrItalic;
+                pieces[i].opens = pieces[i].closes = false;
+            }
+            opener.text.remove_suffix(count);
+            closer.text.remove_prefix(count);
+            if (opener.text.empty()) {
+                opener.opens = false;
+            } else {
+                ++first;  // there may be more to close, as in "***a***"
+            }
+        }
+    }
+}
+
+// Whether a backslash only says that the character after it means nothing, as in "snake\_case". In a path like
+// C:\temp\*.log it belongs to the text.
+bool md_is_escape(std::string_view text, size_t at) {
+    if (at + 1 >= text.size() || std::string_view("*_`").find(text[at + 1]) == std::string_view::npos) return false;
+    const size_t start = text.find_last_of(" \t(\"'", at) + 1;
+    const std::string_view word = text.substr(start, at - start);
+    if (word == "." || word == ".." || (word.size() > 1 && word[1] == ':')) return false;
+    for (size_t i = 0; i + 1 < word.size(); ++i) {
+        if (word[i] == '\\' && std::isalnum(static_cast<unsigned char>(word[i + 1]))) return false;
+    }
+    return true;
+}
+
+size_t md_run_length(std::string_view text, size_t at) {
+    return std::min(text.find_first_not_of(text[at], at), text.size()) - at;
+}
+
+// The next run of exactly this many backticks
+size_t md_find_backticks(std::string_view text, size_t from, size_t count) {
+    for (size_t at = text.find('`', from); at != std::string_view::npos;) {
+        const size_t length = md_run_length(text, at);
+        if (length == count) return at;
+        at = text.find('`', at + length);
+    }
+    return std::string_view::npos;
+}
+
 void parse_inline_markdown(std::string_view text,
                            const CellStyle& base,
                            const Theme& theme,
                            StyledLine& out) {
-    size_t i = 0;
-    while (i < text.size()) {
-        // Inline code: `...`
-        if (text[i] == '`') {
-            size_t end = text.find('`', i + 1);
-            if (end != std::string_view::npos && end > i + 1) {
-                CellStyle cs = make_style(theme.accent, theme.code_bg, base.attrs);
-                if (!theme.code_bg.is_default()) push_span(out, " ", cs);
-                push_span(out, text.substr(i + 1, end - i - 1), cs);
-                if (!theme.code_bg.is_default()) push_span(out, " ", cs);
-                i = end + 1;
-                continue;
-            }
+    std::vector<MdPiece> pieces;
+    size_t plain = 0;  // where the text begins that isn't in `pieces` yet
+    const auto add = [&](std::string_view part, const CellStyle& style) {
+        if (!part.empty()) pieces.push_back({part, style});
+    };
+    const auto add_plain = [&](size_t end, size_t next) {
+        add(text.substr(plain, end - plain), base);
+        plain = next;
+    };
+
+    for (size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        if (c == '\\' && md_is_escape(text, i)) {
+            add_plain(i, i + 1);
+            i += 2;
+            continue;
         }
 
-        // Bold: **...**
-        if (i + 1 < text.size() && text[i] == '*' && text[i + 1] == '*') {
-            size_t end = text.find("**", i + 2);
-            if (end != std::string_view::npos && end > i + 2) {
-                CellStyle bs = base;
-                bs.attrs |= kAttrBold;
-                parse_inline_markdown(text.substr(i + 2, end - i - 2), bs, theme, out);
-                i = end + 2;
+        // Inline code: `...`, or with more backticks if there are some in it
+        if (c == '`') {
+            const size_t count = md_run_length(text, i);
+            const size_t end = md_find_backticks(text, i + count, count);
+            if (end == std::string_view::npos) {
+                i += count;
                 continue;
             }
+            std::string_view code = text.substr(i + count, end - i - count);
+            if (code.size() > 2 && code.front() == ' ' && code.back() == ' ') code = code.substr(1, code.size() - 2);
+            const CellStyle style = make_style(theme.accent, theme.code_bg, base.attrs);
+            const std::string_view pad = theme.code_bg.is_default() ? "" : " ";
+            add_plain(i, end + count);
+            add(pad, style);
+            add(code, style);
+            add(pad, style);
+            i = end + count;
+            continue;
         }
 
-        // Bold: __...__
-        if (i + 1 < text.size() && text[i] == '_' && text[i + 1] == '_') {
-            size_t end = text.find("__", i + 2);
-            if (end != std::string_view::npos && end > i + 2) {
-                CellStyle bs = base;
-                bs.attrs |= kAttrBold;
-                parse_inline_markdown(text.substr(i + 2, end - i - 2), bs, theme, out);
-                i = end + 2;
-                continue;
+        // Bold: **...** and __...__, italic: *...*
+        if (c == '*' || c == '_') {
+            const size_t count = md_run_length(text, i);
+            if (c == '*' || count > 1) {
+                add_plain(i, i + count);
+                MdPiece piece{text.substr(i, count), base, c, count};
+                md_set_sides(piece, text, i);
+                pieces.push_back(piece);
             }
-        }
-
-        // Italic: *...*
-        if (text[i] == '*' && (i + 1 < text.size() && text[i + 1] != ' ')) {
-            size_t end = text.find('*', i + 1);
-            if (end != std::string_view::npos && end > i + 1) {
-                CellStyle is = base;
-                is.attrs |= kAttrItalic;
-                push_span(out, text.substr(i + 1, end - i - 1), is);
-                i = end + 1;
-                continue;
-            }
+            i += count;
+            continue;
         }
 
         // Link: [label](url)
-        if (text[i] == '[') {
-            size_t close_br = text.find(']', i + 1);
-            if (close_br != std::string_view::npos &&
-                close_br + 1 < text.size() && text[close_br + 1] == '(') {
-                size_t close_par = text.find(')', close_br + 2);
-                if (close_par != std::string_view::npos) {
-                    std::string_view label = text.substr(i + 1, close_br - i - 1);
-                    std::string_view url = text.substr(close_br + 2, close_par - close_br - 2);
-                    CellStyle ls = base;
-                    ls.fg = theme.accent;
-                    ls.has_fg = true;
-                    ls.attrs |= kAttrUnderline;
-                    push_span(out, label, ls);
-                    if (!url.empty() && url != label) {
-                        CellStyle us = base;
-                        us.fg = theme.muted;
-                        us.has_fg = true;
-                        push_span(out, " (", us);
-                        push_span(out, url, us);
-                        push_span(out, ")", us);
-                    }
-                    i = close_par + 1;
-                    continue;
+        if (c == '[') {
+            const size_t close_br = text.find(']', i + 1);
+            const size_t close_par = close_br != std::string_view::npos && text.substr(close_br + 1).starts_with('(')
+                                         ? text.find(')', close_br + 2)
+                                         : std::string_view::npos;
+            if (close_par != std::string_view::npos) {
+                const std::string_view label = text.substr(i + 1, close_br - i - 1);
+                const std::string_view url = text.substr(close_br + 2, close_par - close_br - 2);
+                CellStyle ls = base;
+                ls.fg = theme.accent;
+                ls.has_fg = true;
+                ls.attrs |= kAttrUnderline;
+                add_plain(i, close_par + 1);
+                add(label, ls);
+                if (!url.empty() && url != label) {
+                    CellStyle us = base;
+                    us.fg = theme.muted;
+                    us.has_fg = true;
+                    add(" (", us);
+                    add(url, us);
+                    add(")", us);
                 }
+                i = close_par + 1;
+                continue;
             }
         }
-
-        // Consume one normal UTF-8 grapheme or char until next special marker
-        size_t next = i + 1;
-        while (next < text.size()) {
-            char c = text[next];
-            if (c == '`' || c == '*' || c == '_' || c == '[') break;
-            ++next;
-        }
-        push_span(out, text.substr(i, next - i), base);
-        i = next;
+        ++i;
     }
+    add_plain(text.size(), text.size());
+
+    md_match_runs(pieces);
+    for (const MdPiece& piece : pieces) push_span(out, piece.text, piece.style);
 }
 
 bool is_horizontal_rule(std::string_view trimmed) {
@@ -295,6 +383,15 @@ std::string_view ltrim_sv(std::string_view s) {
 std::string_view rtrim_sv(std::string_view s) {
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
     return s;
+}
+
+// Takes the first line off `rest`, without its line end.
+std::string_view md_take_line(std::string_view& rest) {
+    const size_t end = std::min(rest.find('\n'), rest.size());
+    std::string_view line = rest.substr(0, end);
+    rest.remove_prefix(std::min(end + 1, rest.size()));
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    return line;
 }
 
 // Finds out which lines are code. A code block begins with a line of at least three backticks or tildes. It ends with one
@@ -336,6 +433,140 @@ private:
     size_t length_ = 0;
     std::string_view indent_, info_;
 };
+
+enum class MdAlign { Left, Center, Right };
+
+// The cells of a row in a table. "\|" and a "|" in code belong to their cell. What is too much stays in the last one.
+std::vector<std::string> md_table_cells(std::string_view row, size_t most) {
+    row = rtrim_sv(ltrim_sv(row));
+    if (row.starts_with('|')) row.remove_prefix(1);
+    if (row.ends_with('|') && !row.ends_with("\\|")) row.remove_suffix(1);
+    std::vector<std::string> cells(1);
+    size_t code_end = 0;
+    for (size_t i = 0; i < row.size(); ++i) {
+        if (row[i] == '`' && i >= code_end) {
+            const size_t count = md_run_length(row, i), end = md_find_backticks(row, i + count, count);
+            code_end = (end == std::string_view::npos ? i : end) + count;
+        }
+        if (row[i] == '\\' && i + 1 < row.size() && row[i + 1] == '|') {
+            cells.back() += row[++i];
+        } else if (row[i] == '|' && i >= code_end && cells.size() < most) {
+            cells.emplace_back();
+        } else {
+            cells.back() += row[i] == '\t' ? ' ' : row[i];
+        }
+    }
+    for (std::string& cell : cells) cell = std::string(rtrim_sv(ltrim_sv(cell)));
+    return cells;
+}
+
+// How the columns are aligned, if this is the line below the header of a table, such as "|---|:-:|".
+std::vector<MdAlign> md_table_columns(std::string_view line) {
+    if (line.find('-') == std::string_view::npos || line.find_first_not_of("|:- \t") != std::string_view::npos) return {};
+    std::vector<MdAlign> columns;
+    for (std::string_view cell : md_table_cells(line, std::string::npos)) {
+        const bool left = cell.starts_with(':'), right = cell.size() > 1 && cell.ends_with(':');
+        cell = cell.substr(left, cell.size() - left - right);
+        if (cell.empty() || cell.find_first_not_of('-') != std::string_view::npos) return {};
+        columns.push_back(!right ? MdAlign::Left : left ? MdAlign::Center : MdAlign::Right);
+    }
+    return columns;
+}
+
+int md_width(const StyledLine& line) {
+    int width = 0;
+    for (const StyledSpan& span : line.spans) width += display_width(span.text);
+    return width;
+}
+
+// The first row is the header. Every row has at most as many cells as there are columns.
+void md_add_table(const std::vector<std::vector<std::string>>& rows, const std::vector<MdAlign>& columns, int width,
+                  const Theme& theme, Rgb bg, std::vector<StyledLine>& out) {
+    const size_t count = columns.size();
+    const CellStyle plain = make_style(theme.fg, bg), border = make_style(theme.border, bg);
+    const auto add_line = [&](StyledLine line) {
+        line.has_line_bg = true;
+        line.line_bg = bg;
+        out.push_back(std::move(line));
+    };
+
+    std::vector<StyledLine> cells(rows.size() * count);
+    std::vector<int> widths(count, 1);
+    for (size_t i = 0; i < cells.size(); ++i) {
+        const std::vector<std::string>& row = rows[i / count];
+        if (i % count >= row.size()) continue;
+        parse_inline_markdown(row[i % count], make_style(theme.fg, bg, i < count ? kAttrBold : kAttrNone), theme, cells[i]);
+        widths[i % count] = std::max(widths[i % count], md_width(cells[i]));
+    }
+
+    // If there isn't enough room, narrow columns still get what they need, and the wide ones share the rest.
+    std::vector<size_t> narrow_first(count);
+    for (size_t c = 0; c < count; ++c) narrow_first[c] = c;
+    std::stable_sort(narrow_first.begin(), narrow_first.end(), [&](size_t a, size_t b) { return widths[a] < widths[b]; });
+    int room = width - 3 * (static_cast<int>(count) - 1);
+    bool fits = true;
+    for (size_t i = 0; i < count; ++i) {
+        int& column = widths[narrow_first[i]];
+        const int share = room / static_cast<int>(count - i);
+        fits = fits && (column <= share || share >= 8);
+        column = std::max(1, std::min(column, share));
+        room -= column;
+    }
+
+    if (!fits) {  // then each row is a list: "Name: a.cpp", "Size: 12"
+        const StyledSpan indent{"  ", plain};
+        const bool only_header = rows.size() == 1;
+        for (size_t i = only_header ? 0 : count; i < cells.size(); ++i) {
+            if (i > count && i % count == 0) add_line({});
+            if (cells[i].spans.empty()) continue;
+            StyledLine line = cells[i % count];
+            if (!only_header) {
+                push_span(line, line.spans.empty() ? "" : ": ", plain);
+                for (const StyledSpan& span : cells[i].spans) push_span(line, span.text, span.style);
+            }
+            for (StyledLine& part : wrap_styled_line(line, width, &indent)) add_line(std::move(part));
+        }
+        return;
+    }
+
+    for (size_t r = 0; r < rows.size(); ++r) {
+        std::vector<std::vector<StyledLine>> parts;
+        size_t height = 1;
+        for (size_t c = 0; c < count; ++c) {
+            parts.push_back(wrap_styled_line(cells[r * count + c], widths[c]));
+            height = std::max(height, parts.back().size());
+        }
+        for (size_t k = 0; k < height; ++k) {
+            StyledLine line;
+            int missing = 0;  // spaces that are only written if something follows
+            for (size_t c = 0; c < count; ++c) {
+                if (c > 0) {
+                    push_span(line, std::string(static_cast<size_t>(missing), ' ') + " │", border);
+                    missing = 1;
+                }
+                if (k >= parts[c].size() || parts[c][k].spans.empty()) {
+                    missing += widths[c];
+                    continue;
+                }
+                const int free = std::max(0, widths[c] - md_width(parts[c][k]));
+                const int left = columns[c] == MdAlign::Left ? 0 : columns[c] == MdAlign::Right ? free : free / 2;
+                push_span(line, std::string(static_cast<size_t>(missing + left), ' '), plain);
+                for (const StyledSpan& span : parts[c][k].spans) push_span(line, span.text, span.style);
+                missing = free - left;
+            }
+            add_line(std::move(line));
+        }
+        if (r > 0) continue;
+        std::string rule;
+        for (size_t c = 0; c < count; ++c) {
+            if (c > 0) rule += "─┼─";
+            for (int i = 0; i < widths[c]; ++i) rule += "─";
+        }
+        StyledLine line;
+        push_span(line, rule, border);
+        add_line(std::move(line));
+    }
+}
 
 }  // namespace
 
@@ -702,6 +933,24 @@ std::vector<StyledLine> render_markdown(std::string_view markdown,
         const MdFences::Line kind = fences.read(raw_line);
         std::string_view trimmed = ltrim_sv(raw_line);
 
+        if (kind == MdFences::Line::Text && nl != std::string_view::npos && trimmed.find('|') != std::string_view::npos) {
+            std::string_view rest = markdown.substr(nl + 1);
+            const std::vector<MdAlign> columns = md_table_columns(md_take_line(rest));
+            std::vector<std::vector<std::string>> rows;
+            if (!columns.empty()) rows.push_back(md_table_cells(raw_line, std::string::npos));
+            if (!rows.empty() && rows[0].size() == columns.size()) {
+                for (std::string_view next = rest; !next.empty(); rest = next) {
+                    const std::string_view row = md_take_line(next);
+                    if (row.find('|') == std::string_view::npos) break;
+                    rows.push_back(md_table_cells(row, columns.size()));
+                }
+                md_add_table(rows, columns, width, theme, base_bg, result);
+                if (rest.empty() && !markdown.ends_with('\n')) break;
+                pos = markdown.size() - rest.size();
+                continue;
+            }
+        }
+
         if (kind == MdFences::Line::Begin) {
             const std::string_view info = fences.info();
             code_lang = info.substr(0, info.find_first_of(" \t"));
@@ -817,10 +1066,7 @@ std::vector<std::string> code_blocks(std::string_view markdown) {
     MdFences fences;
     bool first_line = false;
     while (!markdown.empty()) {
-        const size_t end = std::min(markdown.find('\n'), markdown.size());
-        std::string_view line = markdown.substr(0, end);
-        markdown.remove_prefix(std::min(end + 1, markdown.size()));
-        if (line.ends_with('\r')) line.remove_suffix(1);
+        std::string_view line = md_take_line(markdown);
         const MdFences::Line kind = fences.read(line);
         if (kind == MdFences::Line::Begin) {
             blocks.emplace_back();
