@@ -465,7 +465,8 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      proteus::overlay_lock_name(am.lock_overlay));
     }
 
-    auto ca = overlay.load_ca_bundle(ca_override);
+    std::string ca_notice;
+    auto ca = overlay.load_ca_bundle(ca_override, &ca_notice);
     if (ca.ok()) {
         std::fprintf(stdout, "  CA Bundle:    [%s] %s (%zu bytes)\n",
                      proteus::layer_name(ca.value->layer),
@@ -474,6 +475,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
     } else {
         std::fprintf(stdout, "  CA Bundle:    MISSING (%s)\n", ca.error->message.c_str());
     }
+    if (!ca_notice.empty()) std::fprintf(stdout, "                %s\n", ca_notice.c_str());
 
     std::string proxies;
     for (const auto& line : proteus::ProxySettings::from_environment().describe()) {
@@ -1099,9 +1101,11 @@ int cmd_serve_mcp(int argc, char** argv) {
     proteus::HttpClient http;
     opts.insecure_skip_verify = insecure;
     if (!insecure) {
-        if (auto ca = overlay.load_ca_bundle(ca_override); ca.ok()) {
+        std::string ca_notice;
+        if (auto ca = overlay.load_ca_bundle(ca_override, &ca_notice); ca.ok()) {
             http.set_ca_bundle_pem(std::move(ca.value->content));
         }
+        if (!ca_notice.empty()) std::fprintf(stderr, "proteus: %s\n", ca_notice.c_str());
     }
 
     proteus::Store store;
@@ -1853,10 +1857,14 @@ int main(int argc, char** argv) {
     std::string workspace = get_cwd_str();
 
     proteus::HttpClient http;
+    std::string ca_notice;
     if (!insecure) {
-        if (auto ca = overlay.load_ca_bundle(ca_override); ca.ok()) {
+        if (auto ca = overlay.load_ca_bundle(ca_override, &ca_notice); ca.ok()) {
             http.set_ca_bundle_pem(std::move(ca.value->content));
         }
+    }
+    if (!ca_notice.empty() && !show_info && !notice_in_tui) {
+        std::fprintf(stderr, "proteus: %s\n", ca_notice.c_str());
     }
 
     if (!probe_url.empty()) {
@@ -2310,6 +2318,7 @@ int main(int argc, char** argv) {
         }
         if (!store_problem.empty()) app.add_notice(store_problem, true);
         if (!trust.notice.empty()) app.add_notice(trust.notice, false);
+        if (!ca_notice.empty()) app.add_notice(ca_notice, true);
         for (const auto& line : held_back) app.add_notice(line, false);
         if (!old_rules.empty()) app.add_notice(old_rules);
         for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);

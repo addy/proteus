@@ -93,7 +93,7 @@ Some proxies, mostly in companies, replace the certificates of the servers with 
 export SSL_CERT_FILE=/home/me/company.pem
 ```
 
-This file takes the place of the built-in list, so it needs every certificate that counts. If the proxy leaves some servers alone, append its certificate to a copy of [the usual list](https://curl.se/ca/cacert.pem) and name that. `--ca-bundle <path>` does the same for one run. `proteus --info` shows the list in use: if the file can't be read, that is still the built-in one.
+This file takes the place of the built-in list, so it needs every certificate that counts. If the proxy leaves some servers alone, append its certificate to a copy of [the usual list](https://curl.se/ca/cacert.pem) and name that. `--ca-bundle <path>` does the same for one run. If the file in `SSL_CERT_FILE` can't be read, Proteus says so when it starts and uses the built-in list. `proteus --info` shows the list in use.
 
 ## `config.json` Reference
 

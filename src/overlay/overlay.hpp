@@ -193,8 +193,9 @@ public:
     // Resolves rel_path with precedence: Project -> User -> Zip.
     Result<OverlayFile> read_overlay_file(std::string_view rel_path) const;
 
-    // Resolves CA bundle: explicit override -> SSL_CERT_FILE env -> overlay certs/cacert.pem.
-    Result<OverlayFile> load_ca_bundle(std::string_view explicit_path = "") const;
+    // Resolves CA bundle: explicit override -> SSL_CERT_FILE env -> overlay certs/cacert.pem. If the file in
+    // SSL_CERT_FILE can't be read, `notice` gets a sentence about it for the user.
+    Result<OverlayFile> load_ca_bundle(std::string_view explicit_path = "", std::string* notice = nullptr) const;
 
     // Discovers & merges skills across Zip -> User -> Project (higher layer overrides by name, except
     // that a project's skills override nothing until the project is trusted).
