@@ -273,6 +273,8 @@ public:
                                           const std::function<void(const std::string&)>& on_output = {});
     // Why no such command runs at all, or "".
     std::string why_no_commands() const;
+    // What the user has to know if the last command couldn't be saved, or "". A turn tells it through its callbacks.
+    std::string take_unsaved_notice();
 
     // Runs the discovered verify.ts/verify.js verification pipeline in QuickJS-NG.
     // Returns ran=false when no script is found (and no explicit script failed).

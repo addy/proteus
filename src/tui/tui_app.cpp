@@ -1681,6 +1681,7 @@ void TuiApp::drain_ui_events() {
                     it.is_error = ev.tool_result.is_error;
                     it.in_background = ev.tool_result.in_background;
                 }
+                if (std::string notice = ctx_.agent->take_unsaved_notice(); !notice.empty()) add_notice(std::move(notice), true);
                 if (term_.active()) term_.set_program_status("idle");
                 go_on_after_job();
                 break;
