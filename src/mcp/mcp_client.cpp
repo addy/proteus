@@ -964,6 +964,7 @@ void McpClient::handle_server_request(const std::string& id_json,
     question->for_call = for_call;
     {
         std::lock_guard<std::mutex> lk(calls_mu_);
+        if (stopped_.load()) return;  // disconnect() has ended the others, and would wait for this one
         questions_.push_back(question);
     }
     const bool started = answering_.start([this, question, sampling, params_json] {

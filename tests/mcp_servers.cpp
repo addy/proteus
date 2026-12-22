@@ -3810,4 +3810,36 @@ TEST(questions_can_come_on_the_stream_of_an_http_server) {
     CHECK_CASE(has(cancelled, "Cancelled by user") && wait_until([&] { return closed.load(); }), cancelled);
 }
 
+TEST(questions_end_when_proteus_leaves_the_server) {
+    // The server goes on asking, so some of its questions come at the very moment.
+    for (int round = 1; round <= 8; ++round) {
+        StreamServer server;
+        std::atomic<bool> left{false}, answered{false};
+        std::atomic<int> forms{0};
+        server.mcp.set_elicitation_handler([&](const proteus::McpElicitationRequest& form) {
+            ++forms;
+            while (!form.cancelled() && !answered.load()) usleep(1000);
+            return proteus::McpElicitationResponse{"cancel", "{}"};
+        });
+        EXPECT_TRUE(server.connect() >= 0 && wait_until([&] { return server.open == 1; }));
+        std::thread asking([&] {
+            for (int i = 0; !left.load(); ++i) {
+                server.say(rpc_question("\"q" + std::to_string(i) + "\"", "form"));
+                usleep(2000);
+            }
+        });
+        std::thread user([&] {  // answers at last, so that this test ends
+            for (int i = 0; i < 500 && !left.load(); ++i) usleep(10000);
+            if (!left.load()) answered.store(true);
+        });
+        EXPECT_TRUE(wait_until([&] { return forms > 3; }));
+        server.mcp.disconnect_server("notes");
+        left.store(true);
+        asking.join();
+        user.join();
+        CHECK_CASE(!answered.load(), "round " + std::to_string(round) + ": it waited for the answer to a question");
+        if (answered.load()) break;
+    }
+}
+
 }  // namespace
