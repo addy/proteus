@@ -11,6 +11,10 @@ namespace proteus {
 struct Error {
     std::string message;
     int code = 0;
+    std::string details{};  // all that a provider has said, if the message is a sentence about it
+
+    // Where to look for the provider's own words.
+    const std::string& words() const { return details.empty() ? message : details; }
 };
 
 // Codes for errors of requests and turns that some callers treat in their own way. Other errors have -1, and -2
@@ -39,9 +43,10 @@ struct Result {
         return r;
     }
 
-    static Result<T> Err(std::string msg, int code = -1) {
+    static Result<T> Err(std::string msg, int code = -1) { return Err(Error{std::move(msg), code}); }
+    static Result<T> Err(Error error) {
         Result<T> r;
-        r.error = Error{std::move(msg), code};
+        r.error = std::move(error);
         return r;
     }
 };
@@ -53,9 +58,10 @@ struct Status {
     explicit operator bool() const { return ok(); }
 
     static Status Ok() { return Status{}; }
-    static Status Err(std::string msg, int code = -1) {
+    static Status Err(std::string msg, int code = -1) { return Err(Error{std::move(msg), code}); }
+    static Status Err(Error error) {
         Status s;
-        s.error = Error{std::move(msg), code};
+        s.error = std::move(error);
         return s;
     }
 };

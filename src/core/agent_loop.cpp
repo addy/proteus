@@ -1668,7 +1668,7 @@ void AgentLoop::keep_summary_as_text() {
 // platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
 bool AgentLoop::mend_conversation(const Error& refusal, const AgentCallbacks& cbs) {
     if (cfg_.provider != ProviderKind::Anthropic || refusal.code != 400 || messages_.empty()) return false;
-    const std::string why = to_lower(refusal.message);
+    const std::string why = to_lower(refusal.words());
     const auto says = [&](const char* words) { return why.find(words) != std::string::npos; };
     const bool bound = says("bound to a different conversation");
     const bool lenient = !prefix_.lenient_at.empty();
@@ -3581,23 +3581,22 @@ Result<AgentLoop::Summary> AgentLoop::write_summary(size_t count, const std::str
         creq.messages.assign(1, std::move(request));
 
         Summary out;
-        std::string problem;
+        Error problem;  // without a message, there is none
         bool cut_off = false;
         const Status st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
             if (should_cancel && should_cancel()) return false;
             compaction_count_usage(ev, out.input_tokens, out.output_tokens, out.cache_read_tokens);
             if (ev.kind == StreamEventKind::TextDelta) out.text += ev.text;
-            if (ev.kind == StreamEventKind::Error) problem = ev.text;
+            if (ev.kind == StreamEventKind::Error) problem = {ev.text};
             if (ev.kind == StreamEventKind::Done) {
                 cut_off = is_output_limit_stop(ev.stop_reason);
-                if (ev.stop_reason == kDeclinedStop) problem = "The model declined to write a summary.";
+                if (ev.stop_reason == kDeclinedStop) problem = {"The model declined to write a summary."};
             }
             return true;
         });
-        const int code = st.ok() ? 0 : st.error->code;
-        if (!st.ok()) problem = st.error->message;
-        if (!problem.empty() && tries_left > 0 && is_prompt_too_long(code, problem)) continue;
-        if (!problem.empty()) return Res::Err(problem, code);
+        if (!st.ok()) problem = *st.error;
+        if (!problem.message.empty() && tries_left > 0 && is_prompt_too_long(problem.code, problem.words())) continue;
+        if (!problem.message.empty()) return Res::Err(std::move(problem));
         if (is_blank_text(out.text)) return Res::Err("The model wrote no summary.");
         if (cut_off) out.text += "\n\n[This summary was cut off at the output limit.]";
         return Res::Ok(std::move(out));
@@ -3646,14 +3645,14 @@ Result<AgentLoop::Summary> AgentLoop::get_claudes_summary(size_t count, const st
     });
     bool not_there = other_reply;
     if (!st.ok()) {
-        const std::string message = to_lower(st.error->message);
+        const std::string message = to_lower(st.error->words());
         const int status = st.error->code;
         const bool official = is_official_address(cfg_.provider, cfg_.base_url);
         const bool about_it = message.find("compact") != std::string::npos;
         const bool too_long = is_prompt_too_long(status, message);
         not_there = (status >= 400 && status < 500 && about_it) ||
                     (!official && !too_long && (status == 400 || status == 404 || status == 422));
-        if (!not_there && !too_long && status != 400) return Res::Err(st.error->message, status);
+        if (!not_there && !too_long && status != 400) return Res::Err(*st.error);
     } else if (!problem.empty()) {
         return Res::Err(problem);
     }
@@ -3704,8 +3703,9 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
     }
     if (cancelled()) return Res::Err("Cancelled by user");
     if (!summary.ok()) {
-        return Res::Err("The conversation could not be compacted and stays as it was. " + summary.error->message,
-                        summary.error->code);
+        Error error = std::move(*summary.error);
+        error.message = "The conversation could not be compacted and stays as it was. " + error.message;
+        return Res::Err(std::move(error));
     }
     out.summary_text = std::move(summary.value->text);
     out.block = std::move(summary.value->block);
@@ -4458,7 +4458,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             --turn;  // the same request again
             continue;
         }
-        const std::string& failure = st.ok() ? stream_err : st.error->message;
+        const std::string& failure = st.ok() ? stream_err : st.error->words();
         if (!failure.empty() && !refused && is_prompt_too_long(st.ok() ? 0 : st.error->code, failure)) {
             std::string advice = "Shorten it with /compact, or start a new session.";
             if (cfg_.auto_compact_percent > 0) {
@@ -4477,7 +4477,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
             if (user_msg.text.size() > 10000) advice += " The prompt alone has " + format_image_size(user_msg.text.size()) + ".";
             return Result<TurnSummary>::Err(
-                "The conversation is too long for the model. " + advice + " (" + failure + ")", st.ok() ? 0 : st.error->code);
+                Error{"The conversation is too long for the model. " + advice, st.ok() ? 0 : st.error->code, failure});
         }
         // The provider stopped the reply because of its content. Nothing of it is kept, and none of its
         // tool calls runs. A conversation that still holds the refused prompt would be refused again,
@@ -4515,7 +4515,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (!st.ok() || !stream_err.empty()) {
             Error error = st.ok() ? Error{"Provider error: " + stream_err, -1} : *st.error;
             const auto after_results = [](const Message& before, const Message& m) { return before.role == Role::Tool && m.role == Role::User; };
-            if (cfg_.provider == ProviderKind::OpenAIChat && !prefix_.reply_after_results && is_order_refused(error.message) &&
+            if (cfg_.provider == ProviderKind::OpenAIChat && !prefix_.reply_after_results && is_order_refused(error.words()) &&
                 std::adjacent_find(messages_.begin(), messages_.end(), after_results) != messages_.end()) {
                 prefix_.reply_after_results = true;  // stays, so this happens once per session
                 save_session_state();
@@ -4526,7 +4526,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             // If that is refused as well, the first answer is the one about the conversation that the user knows.
             if (order_refused && order_refused->code == error.code) error = *order_refused;
             keep_unfinished("This reply was cut off before it was complete.");
-            return Result<TurnSummary>::Err(error.message, error.code);
+            return Result<TurnSummary>::Err(std::move(error));
         }
 
         from_user = false;

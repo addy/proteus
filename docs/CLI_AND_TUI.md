@@ -295,6 +295,12 @@ With `--chat` and `proteus watch`, each turn has a `result` without an `exit_cod
 
 The codes are the same on every platform. On Windows, version 0.7.1 and earlier returned them times 256 (`1` arrived as `256`), and Git Bash read that as success.
 
+### Errors of the Provider
+
+If a provider refuses a request, Proteus says in one sentence what is wrong and what you can do about it: check the key, with the place that it came from, look at your account, try again later, or choose another model. If the provider doesn't know the model, the message names up to three with a similar name, as far as Proteus knows them without asking.
+
+The provider's own answer is one key press away: `Ctrl+O`, or a click on the row below the message. Without the TUI, it is on stderr, below the sentence. If the answer repeats your key, or a part of it, `[hidden]` stands there instead.
+
 ### Busy Providers
 
 If a provider is overloaded or your rate limit is reached (HTTP `429`, `503` or `529`, or the same error at the start of a reply), Proteus waits and sends the request again, for up to 10 minutes. The pauses grow from a second to a minute, and are never shorter than the provider asks for.
@@ -409,7 +415,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
 | `@` | Workspace `@file` autocomplete |
 | `!` *(start of the text)* | Run the text in the shell. The model sees the command and its output |
-| `Ctrl+O` or click tool / group row | 2-state expand/collapse of grouped exploration runs (`▸ Explored ...`), tool outputs, diffs, Code Mode scripts, and thoughts (clicking a group row toggles just that group). A `code_exec` is part of a group only if everything the script did was a read |
+| `Ctrl+O` or click tool / group row | 2-state expand/collapse of grouped exploration runs (`▸ Explored ...`), tool outputs, diffs, Code Mode scripts, thoughts, and what a provider answered to a request that failed (clicking a group row toggles just that group). A `code_exec` is part of a group only if everything the script did was a read |
 | `Ctrl+B` | Toggle right context sidebar |
 | `Ctrl+T` or click task row | Expand / collapse below-the-prompt background task tray (`/tasks`) |
 | `Ctrl+G` | Toggle / expand above-the-prompt live step checklist (`/steps`) |
@@ -452,7 +458,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/sessions` | Choose a [saved session](#saved-sessions) to go on with |
 | `/new` | Start a new session |
 | `/sidebar` | Toggle right context sidebar |
-| `/expand` | 2-state toggle (`Ctrl+O`) between compact grouped exploration view and fully expanded tool/reasoning rows |
+| `/expand` | 2-state toggle (`Ctrl+O`) between compact grouped exploration view and fully expanded tool/reasoning/error rows |
 | `/skills` | List discovered skills across `/zip/`, user, and project |
 | `/hooks` | List active JS/TS plugins and shell hooks |
 | `/mcp` | Manage MCP servers and see why one doesn't start (`/mcp`, `/mcp status`, `/mcp auth <name>`, `/mcp reconnect`) |

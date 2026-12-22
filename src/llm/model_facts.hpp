@@ -112,4 +112,9 @@ struct RetiredModel {
 // Null if the model isn't on the list, or if its date is later than `today` (YYYY-MM-DD).
 const RetiredModel* retired_model(std::string_view model, std::string_view today);
 
+// Up to three models with a name like `model`, the most similar one first. They come from the provider's own list if
+// that was read, or else from the table, which has the models of `family`. With ModelFamily::Other, only the list counts.
+std::vector<std::string> similar_models(std::string_view provider, ModelFamily family, std::string_view model,
+                                        std::string_view today);
+
 }  // namespace proteus

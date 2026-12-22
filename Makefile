@@ -140,6 +140,7 @@ TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(GRAPHEME_SR
 LIB_SRCS    := \
 	src/core/json_compact.cpp \
 	src/core/utf8.cpp \
+	src/core/typos.cpp \
 	src/core/text_regex.cpp \
 	src/core/file_read.cpp \
 	src/core/file_write.cpp \
@@ -180,6 +181,7 @@ LIB_SRCS    := \
 	src/llm/retry.cpp \
 	src/llm/provider_auth.cpp \
 	src/llm/provider.cpp \
+	src/llm/error_text.cpp \
 	src/core/program.cpp \
 	src/core/win_process.cpp \
 	src/core/zip_file_close.cpp \

@@ -77,6 +77,16 @@ int64_t retry_wait_ms(const std::map<std::string, std::string>& headers, yyjson_
     return 0;
 }
 
+// Whether Google names this reason: {"error":{"details":[{"reason":"API_KEY_INVALID"}]}}
+bool retry_has_reason(yyjson_val* error, const char* reason) {
+    size_t i = 0, max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(yyjson_obj_get(error, "details"), i, max, item) {
+        if (retry_text(item, "reason") == reason) return true;
+    }
+    return false;
+}
+
 // Whether Google says that a quota for the whole day is used up.
 bool retry_daily_quota(yyjson_val* error) {
     size_t i = 0, max = 0, k = 0, count = 0;
@@ -90,9 +100,11 @@ bool retry_daily_quota(yyjson_val* error) {
     return false;
 }
 
-// The provider's own words, on one line and not too long.
+// The provider's own words, on one line and not too long. They become a part of a sentence, so they have no full stop.
 std::string retry_message(std::string_view body, yyjson_val* root, yyjson_val* error) {
-    std::string text = retry_text(error, "message");
+    // GitHub has one text for people, and another one in the usual place.
+    std::string text = retry_text(yyjson_obj_get(root, "error_details"), "message");
+    if (text.empty()) text = retry_text(error, "message");
     if (text.empty()) text = retry_text(root, "error");
     if (text.empty() && root == nullptr && !trim(body).starts_with("<")) text = std::string(body);
     std::string line;
@@ -102,6 +114,7 @@ std::string retry_message(std::string_view body, yyjson_val* root, yyjson_val* e
         else if (!line.empty() && line.back() != ' ') line.push_back(' ');
     }
     if (line.size() > 200) line = std::string(utf8_prefix(line, 200)) + "…";
+    if (line.ends_with('.') && !line.ends_with("..")) line.pop_back();
     return sanitize_terminal_preview(line);
 }
 
@@ -133,9 +146,9 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
     const std::string message = to_lower(failure.detail);
     // OpenAI also uses 429 for a single request that is larger than the limit.
     const auto says = [&message](const char* words) { return message.find(words) != std::string::npos; };
-    const bool hopeless = named({"quota", "billing", "credit", "spend_limit", "usage_limit"}) ||
-                          says("credit balance is too low") || says("insufficient balance") || says("request too large") ||
-                          is_order_refused(std::string(body));  // some servers use 500 for it
+    const bool no_credit = status == 402 || named({"quota", "billing", "credit", "spend_limit", "usage_limit"}) ||
+                           says("credit balance is too low") || says("insufficient balance");
+    const bool refused = says("request too large") || is_order_refused(std::string(body));  // some servers use 500 for it
     const bool rate_limit = status == 429 || named({"rate_limit", "resource_exhausted", "slow_down", "too_many_requests"});
     const bool busy = status == 503 || status == 529 || named({"overloaded", "unavailable"});
     // Also what Cloudflare adds, 520 to 524. After 501 and 505, the same request would fail again.
@@ -147,8 +160,9 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
     const auto advice = headers.find("x-should-retry");
     const std::string should_retry = advice == headers.end() ? "" : to_lower(trim(advice->second));
     // Google also names a short wait when the quota of the day is used up.
-    const bool wait_for_tomorrow = retry_daily_quota(error) && failure.wait_ms < 3600 * 1000;
-    if (hopeless || wait_for_tomorrow || should_retry == "false") {
+    const bool daily_quota = retry_daily_quota(error);
+    const bool wait_for_tomorrow = daily_quota && failure.wait_ms < 3600 * 1000;
+    if (no_credit || refused || wait_for_tomorrow || should_retry == "false") {
         failure.kind = RetryKind::Lasting;
     } else if (client_error) {
         failure.kind = should_retry == "true" ? RetryKind::Error : RetryKind::Lasting;
@@ -159,6 +173,23 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
     } else if (server_error || should_retry == "true") {
         failure.kind = RetryKind::Error;
     }
+
+    // Google and others don't use 401 for a wrong key, and OpenAI also uses it for other reasons.
+    const bool wrong_key = retry_has_reason(error, "API_KEY_INVALID") || named({"invalid_api_key", "authentication_error"}) ||
+                           says("security token") || says("request signature") ||  // AWS
+                           (says("api key") && (says("invalid") || says("incorrect") || says("not valid") || says("expired") || says("leaked")));
+    const bool no_access = says("member of an organization") || says("ip address") || named({"permission"});
+    using Cause = RequestFailure::Cause;
+    failure.cause = refused                              ? Cause::Other
+                    : no_credit                          ? Cause::NoCredit
+                    : daily_quota                        ? Cause::NoQuotaToday
+                    : rate_limit || says("rate limit")   ? Cause::RateLimit
+                    : no_access                          ? Cause::NoAccess
+                    : status == 401 || wrong_key         ? Cause::WrongKey
+                    : status == 403                      ? Cause::NoAccess
+                    : busy                               ? Cause::Busy
+                    : server_error                       ? Cause::Error
+                                                         : Cause::Other;
     if (doc) yyjson_doc_free(doc);
     return failure;
 }
@@ -198,7 +229,9 @@ RequestFailure read_connection_failure(const Error& error) {
     const RetryKind kind = error.code == kErrLasting      ? RetryKind::Lasting
                            : error.code == kErrNotRunning ? RetryKind::NotRunning
                                                           : RetryKind::Lost;
-    return {kind, 0, error.message};
+    // GitHub's answer to a login for Copilot. What to do then is a second sentence, for the time after the last try.
+    const size_t end = error.details.empty() ? std::string::npos : error.message.find(". ");
+    return {kind, 0, error.message.substr(0, end)};
 }
 
 RequestFailure read_http_failure(int status, const std::map<std::string, std::string>& headers,

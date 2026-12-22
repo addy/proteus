@@ -54,6 +54,7 @@ struct TranscriptItem {
 
     Kind kind = Kind::Notice;
     std::string text;
+    std::string details;  // of an error: the provider's own words, which show when the row is open
     std::string reasoning;
     std::vector<std::string> image_labels;
     std::string tool_id;
@@ -241,6 +242,7 @@ private:
         };
         Kind kind = Kind::TextDelta;
         std::string text;
+        std::string details;  // of an error, as in TranscriptItem
         bool is_error = false;
         ToolCall tool_call;
         ToolExecutionResult tool_result;
@@ -466,6 +468,7 @@ private:
     bool lacks_key();
     void send_initial_prompt();
     void push_notice(std::string text, bool is_error);
+    void add_error(std::string text, std::string details);
 
     // What the user has written, until the history has it.
     struct UnsavedPrompt {

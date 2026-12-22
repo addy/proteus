@@ -4,6 +4,7 @@
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/utf8.hpp"
+#include "llm/error_text.hpp"
 #include "llm/provider.hpp"
 #include "overlay/overlay.hpp"
 #include "security/permissions.hpp"
@@ -245,6 +246,7 @@ AgentCallbacks PrintOutput::callbacks(bool show_reasoning) {
 
 void PrintOutput::keep(const Result<TurnSummary>& res) {
     problem_ = turn_problem(res);
+    if (!res.ok()) problem_.message = error_report(*res.error);
     summary_ = res.ok() ? *res.value : agent_ ? agent_->last_turn() : TurnSummary{};
     if (!res.ok()) summary_->final_text.clear();
     turn_without_result_ = true;

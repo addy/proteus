@@ -1,30 +1,13 @@
 #include "core/key_help.hpp"
 
+#include "llm/error_text.hpp"
+
 #include <cstdlib>
 #include <utility>
 
 namespace proteus {
 
 namespace {
-
-// The variable that everybody uses for a provider's key, and the page where the provider makes one.
-struct KeyPage {
-    ProviderKind api;
-    const char* variable;
-    const char* page;
-};
-constexpr KeyPage kKeyPages[] = {
-    {ProviderKind::Anthropic, "ANTHROPIC_API_KEY", "https://platform.claude.com/keys/api-keys"},
-    {ProviderKind::Gemini, "GEMINI_API_KEY", "https://aistudio.google.com/apikey"},
-    {ProviderKind::OpenAIChat, "OPENAI_API_KEY", "https://platform.openai.com/api-keys"},
-};
-
-const KeyPage& key_page(ProviderKind api) {
-    for (const KeyPage& page : kKeyPages) {
-        if (page.api == api) return page;
-    }
-    return kKeyPages[2];  // the Responses API is OpenAI's, too
-}
 
 // The command that keeps a key for good.
 std::string key_command(const std::string& variable, const KeyPlace& place) {
@@ -89,18 +72,21 @@ KeyHelp key_help(const AgentConfig& agent, const ProviderChoice& choice, const A
         say("");
     }
 
-    const KeyPage& page = key_page(agent.provider);
-    const std::string variable = any ? kKeyPages[0].variable : source.from.empty() ? page.variable : source.from;
+    const ProviderPages& pages = provider_pages(agent.provider);
+    const std::string variable = any ? provider_pages(ProviderKind::Anthropic).variable : source.from.empty() ? pages.variable : source.from;
     int step = 0;
     const auto next = [&](const std::string& text) { say("  " + std::to_string(++step) + ". " + text); };
     say(any ? "To use an API key:" : "To give " + name + " a key:");
     if (any) {
         next("Create one at one of these pages:");
-        for (const KeyPage& p : kKeyPages) copy(std::string(p.variable) + std::string(19 - std::string(p.variable).size(), ' ') + p.page);
+        for (const ProviderKind api : {ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::OpenAIChat}) {
+            const std::string name_of_variable = provider_pages(api).variable;
+            copy(name_of_variable + std::string(19 - name_of_variable.size(), ' ') + provider_pages(api).keys);
+        }
         next("Save it under the name in front of the page:");
     } else {
         next("Create one:");
-        copy(page.page);
+        copy(pages.keys);
         if (source.from.empty()) {
             next("Name a variable for it in config.json, in the entry of " + name + ":");
             copy("\"api_key_env\": \"" + variable + "\"");

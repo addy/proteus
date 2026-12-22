@@ -82,7 +82,8 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
                                                const std::string& github_token,
                                                const std::string& enterprise_domain = "",
                                                bool insecure_skip_verify = false,
-                                               std::function<bool()> should_cancel = nullptr);
+                                               std::function<bool()> should_cancel = nullptr,
+                                               bool given = false);  // the user has set the token, see copilot_login_error()
 
 // Interactive GitHub OAuth Device Code flow (`proteus auth copilot`).
 Result<CopilotTokenSet> copilot_login_device_flow(
