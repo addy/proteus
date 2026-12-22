@@ -71,6 +71,29 @@ static bool known_variable(std::string_view name, const ShellContext& ctx, std::
     return !value.empty();
 }
 
+// What an escape in $'...' stands for. `i` is at the character after the backslash, and ends up at the
+// last one that belongs to it.
+static std::string unescape(std::string_view s, size_t& i) {
+    constexpr std::string_view names = "abeEfnrtv", values = "\a\b\x1b\x1b\f\n\r\t\v";
+    const char c = s[i];
+    if (const size_t k = names.find(c); k != kNone) return std::string(1, values[k]);
+    const bool octal = c >= '0' && c <= '7';
+    const size_t most = octal ? 3 : c == 'x' ? 2 : c == 'u' ? 4 : c == 'U' ? 8 : 0;
+    const uint32_t base = octal ? 8 : 16;
+    const size_t from = octal ? i : i + 1;
+    uint32_t code = 0;
+    size_t n = 0;
+    for (; n < most && from + n < s.size(); ++n) {
+        const char h = static_cast<char>(std::tolower(static_cast<unsigned char>(s[from + n])));
+        const uint32_t digit = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : base;
+        if (digit >= base) break;
+        code = code * base + digit;
+    }
+    if (n == 0) return std::string(1, c);
+    i = from + n - 1;
+    return std::string(1, code > 0x7F && std::strchr("uU", c) != nullptr ? '?' : static_cast<char>(code));
+}
+
 // What a text does with the name of a variable, apart from reading its value.
 enum class Use : uint8_t { Read, Named, Set };
 
@@ -206,6 +229,13 @@ struct Scanner {
         Scanner in = inside(ctx, posix());
         in.message = reader_of(cur.words) == Reader::Message;
         return in.run(s, i, true);
+    }
+
+    // What a substitution leaves in its word: the current folder for $(pwd), like $PWD, and otherwise a
+    // mark for text that isn't known.
+    static const char* result_of(std::string_view command) {
+        if (command.ends_with(')')) command.remove_suffix(1);
+        return in_list("pwd get-location gl", to_lower(trim(command))) ? "." : "$()";
     }
 
     void open(char by, ScannedGroup group) {
@@ -437,8 +467,9 @@ struct Scanner {
             }
             if (c == '$' && lang != Lang::Cmd) {
                 if (i + 1 < s.size() && s[i + 1] == '(' && !too_deep()) {
-                    word += "$()";
-                    i = substitution(s, i + 2);
+                    const size_t from = i + 2;
+                    i = substitution(s, from);
+                    word += result_of(s.substr(from, i - from));
                     continue;
                 }
                 i = variable(s, i, lang, word);
@@ -452,7 +483,7 @@ struct Scanner {
                 size_t e = s.find('`', i + 1);
                 if (e == kNone) e = s.size();
                 nested(s.substr(i + 1, e - i - 1), ctx, true);
-                word += "$()";
+                word += result_of(s.substr(i + 1, e - i - 1));
                 i = e + 1;
                 continue;
             }
@@ -543,8 +574,8 @@ struct Scanner {
             } else if (lang == Lang::Posix && c == '$' && n == '\'') {
                 in_word = quoted = true;  // $'...', where \' doesn't end the string
                 for (i += 2; i < s.size() && s[i] != '\''; ++i) {
-                    if (s[i] == '\\' && i + 1 < s.size()) ++i;
-                    word.push_back(s[i]);
+                    if (s[i] == '\\' && i + 1 < s.size()) word += unescape(s, ++i);
+                    else word.push_back(s[i]);
                 }
                 ++i;
             } else if (lang == Lang::PowerShell && c == '@' && (n == '\'' || n == '"') &&
@@ -586,14 +617,15 @@ struct Scanner {
                     word += s.substr(i + 1, e - i - 1);
                 } else {
                     nested(s.substr(i + 1, e - i - 1), ctx, true);
-                    word += "$()";
+                    word += result_of(s.substr(i + 1, e - i - 1));
                 }
                 i = e + 1;
             } else if (!too_deep() && ((c == '$' && n == '(' && lang != Lang::Cmd) ||
                                        (c == '(' && lang != Lang::Cmd && lang != Lang::Posix))) {
                 in_word = true;
-                word += "$()";
-                i = substitution(s, i + (c == '$' ? 2 : 1));
+                const size_t inside_from = i + (c == '$' ? 2 : 1);
+                i = substitution(s, inside_from);
+                word += result_of(s.substr(inside_from, i - inside_from));
             } else if ((c == '$' && lang != Lang::Cmd && n != '(') || (c == '%' && lang == Lang::Cmd)) {
                 in_word = true;
                 i = variable(s, i, lang, word);

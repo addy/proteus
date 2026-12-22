@@ -1855,13 +1855,17 @@ static bool part_is_readonly(const ShellPart& part, Check& c) {
     return p != nullptr && run_program(*p, w, 1, c);
 }
 
-// Whether what comes after this part may run in another folder.
-static bool is_cd(const ShellPart& part, const Check& c) {
+// The program that a part runs: git for `X=1 command git push`. "" if there is none.
+static std::string program_in(const ShellPart& part) {
     std::vector<std::string> words;
     for (const ShellWord& w : part.words) words.push_back(w.text);
-    words = without_wrappers(std::move(words));  // builtin cd, X=1 cd
-    if (words.empty()) return false;
-    const std::string name = c.ctx.windows || c.ps ? to_lower(words[0]) : words[0];
+    words = without_wrappers(std::move(words));
+    return words.empty() ? "" : words[0];
+}
+
+// Whether what comes after this part may run in another folder.
+static bool is_cd(const ShellPart& part, const Check& c) {
+    const std::string name = c.ctx.windows || c.ps ? to_lower(program_in(part)) : program_in(part);
     if (listed("cd chdir pushd popd eval", name)) return true;
     return c.ps && listed("set-location sl push-location pop-location invoke-expression iex cd.. cd\\ cd~", name);
 }
@@ -2035,8 +2039,9 @@ ShellSteps shell_command_steps(std::string_view cmd, const ShellContext& ctx) {
             step.at_home = same_path(ws, cwd);
             step.in_project = path_within(ws, cwd);
             // A folder in the project may hold a repository with settings of its own.
-            const std::string name = to_lower(part.words[0].text);
-            if (name == "git" || name == "git.exe") {
+            const std::string name = to_lower(shcmd::program_in(part));
+            if (const std::string_view file = std::string_view(name).substr(name.find_last_of("/\\") + 1);
+                file == "git" || file == "git.exe") {
                 step.in_project = step.in_project && same_git_repository(ws, cwd);
             }
         }

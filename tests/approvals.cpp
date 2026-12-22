@@ -490,6 +490,15 @@ TEST(approvals_file_tools) {
         EXPECT_TRUE(proteus::same_path(proteus::real_path(users + "/All Users/../Public").path, users + "/Public"));
     }
 
+    // Where case doesn't count, a name can be a letter shorter than its other spelling.
+    EXPECT_EQ(proteus::path_below("/a/ws", "/a/ws/x/.env"), "x/.env");
+    EXPECT_EQ(proteus::path_below("/", "/.env"), ".env");
+    EXPECT_EQ(proteus::path_below("/a/ws", "/a/ws"), "");
+    if (proteus::paths_ignore_case()) {
+        EXPECT_EQ(proteus::path_below("/a/\xE2\x84\xAA", "/a/k/.env"), ".env");
+        EXPECT_EQ(proteus::path_below("/a/k", "/a/\xE2\x84\xAA/.env"), ".env");
+    }
+
     // A workspace that is reached through a link is still the workspace.
     if (links) {
         EXPECT_TRUE(make_symlink("ws", top + "/alias"));
@@ -748,6 +757,7 @@ TEST(approvals_saved_rules) {
         EXPECT_TRUE(!covers("./build.sh", "cd src; false && cd ..; ./build.sh"));
         EXPECT_TRUE(!covers("npm test > out.txt", "npm test > other.txt"));
         EXPECT_TRUE(!covers("git add x", "cd vendor && git add x"));
+        EXPECT_TRUE(!covers("command git add x", "cd vendor && command git add x"));
         EXPECT_TRUE(!covers("git add x", "git add x", ws + "/vendor"));
         EXPECT_TRUE(!covers("pushd vendor && npm install && popd", "pushd vendor && git status && popd"));
         EXPECT_TRUE(covers("npm test", "cd vendor && npm test"));
@@ -960,6 +970,8 @@ TEST(approvals_policy_patterns) {
         {"bash", "\"git\" push", deny},
         {"bash", "2>/dev/null git push", deny},
         {"bash", "/usr/bin/git push", deny},
+        {"bash", "$'\\x67it' $'pu\\163\\u0068'", deny},
+        {"bash", "echo $'it\\'s\\n'; git push", deny},
         {"bash", "echo ${X:-$(git push)}", deny},
         {"bash", "echo $'\\''; git push; echo $'\\''", deny},
         {"bash", "echo git push", ask},
@@ -1516,6 +1528,9 @@ TEST(approvals_delete_guard) {
         {"bash", true, "rm -rf *"},
         {"bash", true, "rm -rf ./*"},
         {"bash", true, "rm -rf \"$PWD\""},
+        {"bash", true, "rm -rf \"$(pwd)\"/*"},
+        {"bash", true, "rm -rf `pwd`"},
+        {"bash", true, "$'\\x72m' -rf $'\\x2f'"},
         {"bash", true, "rm -rf .."},
         {"bash", true, "rm -rf ../ws"},
         {"bash", true, "rm -rf '" + ws + "/'"},
@@ -1555,6 +1570,9 @@ TEST(approvals_delete_guard) {
         {"bash", false, "rm -rf ./build/"},
         {"bash", false, "rm -rf build/*"},
         {"bash", false, "cd build && rm -rf *"},
+        {"bash", false, "cd build && rm -rf \"$(pwd)\"/*"},
+        {"bash", false, "rm -rf \"$(pwd)/build\""},
+        {"bash", false, "rm -rf \"$(git rev-parse --show-toplevel)/build\""},
         {"bash", false, "rm -f *"},
         {"bash", false, "rm -rf *.o"},
         {"bash", false, "rm -rf ../other"},
@@ -1593,6 +1611,8 @@ TEST(approvals_delete_guard) {
         {"powershell", true, "Remove-Item -Recurse \"$env:USERPROFILE\\*\""},
         {"powershell", true, "Remove-Item -Path '.' -Recurse"},
         {"powershell", true, "Remove-Item * -Recurse -Force"},
+        {"powershell", true, "Remove-Item \"$(Get-Location)\\*\" -Recurse"},
+        {"powershell", true, "Remove-Item (pwd) -Recurse"},
         {"powershell", true, "Remove-Item build, ~ -Recurse"},
         {"powershell", true, "Remove-Item -LiteralPath 'C:\\Users\\me\\code' -Recurse"},
         {"powershell", true, "remove-item c:\\USERS\\me\\code\\ws -recurse"},
@@ -1640,6 +1660,7 @@ TEST(approvals_delete_guard) {
     // Where a delete runs, if a `cd` before it worked, failed or was skipped. `build` exists.
     const std::vector<Case> folder_cases = {
         {"bash", true, "cd missing; rm -rf *"},
+        {"bash", true, "cd missing; rm -rf \"$(pwd)\"/*"},
         {"bash", true, "cd missing\nrm -rf *"},
         {"bash", true, "cd missing && make; rm -rf *"},
         {"bash", true, "cd missing/..; rm -rf *"},
