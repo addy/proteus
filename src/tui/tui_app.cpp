@@ -2217,7 +2217,8 @@ void TuiApp::open_model_picker() {
         for (const auto& [k, v] : acfg.extra_headers) pcfg.headers[k] = v;
 
         models_worker_ = std::thread([this, gen, pname, pcfg, insecure = acfg.insecure_skip_verify]() {
-            auto res = fetch_provider_models(*ctx_.http, ctx_.store, pname, pcfg, insecure);
+            auto res = fetch_provider_models(*ctx_.http, ctx_.store, pname, pcfg, insecure,
+                                             [this] { return leaving_.load(); });
             UiEvent ev;
             ev.kind = UiEvent::Kind::ModelsLoaded;
             ev.fetch_gen = gen;
