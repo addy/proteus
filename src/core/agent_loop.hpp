@@ -90,6 +90,13 @@ void use_provider(AgentConfig& agent, const std::string& name, const ProviderCon
 // A request with everything that the configuration decides, but without prompt, messages and tools.
 CompletionRequest request_with_settings(const AgentConfig& cfg);
 
+// Who wants a tool call. Scripts and promoted tools call for the one who started them.
+enum class Caller {
+    Model,
+    User,          // a command typed after "!", so there is no question about it
+    VerifyScript,  // the project's own check, so a list of tools that a subagent got isn't for it
+};
+
 struct AgentCallbacks {
     std::function<void(std::string_view)> on_text_delta;
     std::function<void(std::string_view)> on_reasoning_delta;
@@ -285,7 +292,7 @@ public:
                                                const std::string& parent_call_id = "",
                                                const std::function<bool()>& should_cancel = nullptr,
                                                const std::function<void(const std::string&)>& on_output = nullptr,
-                                               bool typed_by_user = false);
+                                               Caller caller = Caller::Model);
 
     // Runs a command that the user has typed. It has the rules and limits of the shell tool, but nobody asks whether it
     // may run. Unless it is denied, it joins the conversation with its output, and the model gets both with the next
@@ -370,7 +377,9 @@ private:
                                            const std::string& parent_call_id,
                                            const std::function<bool()>& should_cancel,
                                            const std::function<void(const std::string&)>& on_output,
-                                           bool typed_by_user);
+                                           Caller caller);
+    // `hook_name` is the one that hooks and permission rules know, such as "mcp:docs:search".
+    std::string why_unavailable(const std::string& tool_name, const std::string& hook_name, Caller caller) const;
     void tell_refusal(const std::string& tool_name, std::string_view output) const;
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);

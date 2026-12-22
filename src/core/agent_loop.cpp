@@ -1879,7 +1879,7 @@ ToolExecutionResult AgentLoop::run_users_command(const std::string& command, con
     yyjson_mut_obj_add_int(doc, args, "timeout_ms", 3600000);  // the most there is, because the user can stop it
     const std::string args_json = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
-    ToolExecutionResult res = dispatch_tool_governed("shell", args_json, "", should_cancel, on_output, /*typed_by_user=*/true);
+    ToolExecutionResult res = dispatch_tool_governed("shell", args_json, "", should_cancel, on_output, Caller::User);
     if (res.decision_label == "deny") return res;
 
     std::string what = "The user ran the command at the end of this message in the shell. ";
@@ -2831,6 +2831,17 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     if (background && !bg_tracker_) {
         return {"Error: background subagents require BackgroundTracker", true, "", "allow"};
     }
+    if (!allowed.empty() && !cfg_.allowed_tools.empty()) {
+        const std::string wanted = prefix_tool_names(allowed);
+        std::erase_if(allowed, [&](const std::string& name) {
+            return std::find(cfg_.allowed_tools.begin(), cfg_.allowed_tools.end(), name) == cfg_.allowed_tools.end();
+        });
+        // An empty list would mean all tools.
+        if (allowed.empty()) {
+            return {"Error: A subagent can only get tools that you have yourself. You asked for " + wanted + ", and you have " +
+                    prefix_tool_names(cfg_.allowed_tools) + ".", true, "", "allow"};
+        }
+    }
 
     if (hooks_) {
         std::string payload = make_hook_payload(session_id_, "subagent", args_json);
@@ -3164,11 +3175,23 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& called_
                                                       const std::string& parent_call_id,
                                                       const std::function<bool()>& should_cancel,
                                                       const std::function<void(const std::string&)>& on_output,
-                                                      bool typed_by_user) {
+                                                      Caller caller) {
     const std::string tool_name = own_tool_name(called_name);
-    ToolExecutionResult res = check_and_run_tool(tool_name, args_json, parent_call_id, should_cancel, on_output, typed_by_user);
+    ToolExecutionResult res = check_and_run_tool(tool_name, args_json, parent_call_id, should_cancel, on_output, caller);
     if (res.decision_label == "deny") tell_refusal(tool_name, res.output);
     return res;
+}
+
+// Why this agent can't use a tool at all, or "".
+std::string AgentLoop::why_unavailable(const std::string& tool_name, const std::string& hook_name, Caller caller) const {
+    const auto is_in = [&](const std::vector<std::string>& list) {
+        return std::find(list.begin(), list.end(), tool_name) != list.end() ||
+               std::find(list.begin(), list.end(), hook_name) != list.end();
+    };
+    if (is_in(cfg_.disabled_tools)) return "Tool '" + tool_name + "' is disabled.";
+    const auto& allowed = cfg_.allowed_tools;
+    if (caller != Caller::Model || allowed.empty() || is_in(allowed)) return "";
+    return "Tool '" + tool_name + "' isn't available to this subagent. It has " + prefix_tool_names(allowed) + ".";
 }
 
 ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
@@ -3176,7 +3199,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                   const std::string& parent_call_id,
                                                   const std::function<bool()>& should_cancel,
                                                   const std::function<void(const std::string&)>& on_output,
-                                                  bool typed_by_user) {
+                                                  Caller caller) {
     int64_t t0 = unix_now_ms();
     const QuestionScope questions(&should_cancel);
     std::string effective_args = args_json.empty() ? "{}" : args_json;
@@ -3188,13 +3211,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         hook_name = "promoted:" + tool_name;
     }
 
-    if (!cfg_.disabled_tools.empty() &&
-        (std::find(cfg_.disabled_tools.begin(), cfg_.disabled_tools.end(), tool_name) !=
-             cfg_.disabled_tools.end() ||
-         std::find(cfg_.disabled_tools.begin(), cfg_.disabled_tools.end(), hook_name) !=
-             cfg_.disabled_tools.end())) {
-        return {"Tool '" + tool_name + "' is disabled.", true, "", "deny"};
-    }
+    if (std::string why = why_unavailable(tool_name, hook_name, caller); !why.empty()) return {std::move(why), true, "", "deny"};
 
     // Resolve effective cwd for shell tool so PreToolUse / PostToolUse hooks inspect the real execution dir.
     std::string hook_cwd = cfg_.workspace_dir;
@@ -3304,6 +3321,13 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             non_mcp.push_back(std::move(pt));
         }
         std::vector<McpToolInfo> mcp_tools = mcp_ ? mcp_->all_tools() : std::vector<McpToolInfo>{};
+        std::erase_if(non_mcp, [&](const ToolSpec& t) {
+            return !why_unavailable(t.name, (promoted_tools_.has_tool(t.name) ? "promoted:" : "") + t.name, caller).empty();
+        });
+        std::erase_if(mcp_tools, [&](const McpToolInfo& t) {
+            const std::string name = t.server_name + "__" + t.name;
+            return !why_unavailable("mcp__" + name, "mcp:" + t.server_name + ":" + t.name, caller).empty();
+        });
         std::string decls;
         {
             std::lock_guard<std::mutex> tlk(tool_search_mu_);
@@ -3350,13 +3374,13 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, &only_read, &images, over = QuestionScope::current()](const std::string& nested_tool,
-                                                                         const std::string& nested_args,
-                                                                         const std::string& parent_id,
-                                                                         const std::function<bool()>& script_is_over) {
+            [this, caller, &only_read, &images, over = QuestionScope::current()](const std::string& nested_tool,
+                                                                                 const std::string& nested_args,
+                                                                                 const std::string& parent_id,
+                                                                                 const std::function<bool()>& script_is_over) {
                 const QuestionScope questions(over);
                 ToolExecutionResult nested =
-                    dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
+                    dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over, nullptr, caller);
                 images.take_from(nested);
                 if (!nested.only_read && !tool_only_reads(nested_tool)) only_read.store(false);
                 return nested;
@@ -3618,12 +3642,12 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, &images, over = QuestionScope::current()](const std::string& nested_tool,
-                                                             const std::string& nested_args,
-                                                             const std::string& parent_id,
-                                                             const std::function<bool()>& script_is_over) {
+            [this, caller, &images, over = QuestionScope::current()](const std::string& nested_tool,
+                                                                     const std::string& nested_args,
+                                                                     const std::string& parent_id,
+                                                                     const std::function<bool()>& script_is_over) {
                 const QuestionScope questions(over);
-                ToolExecutionResult nested = dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
+                ToolExecutionResult nested = dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over, nullptr, caller);
                 images.take_from(nested);
                 return nested;
             },
@@ -3690,7 +3714,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         return std::find(off.begin(), off.end(), name) == off.end() &&
                (on.empty() || std::find(on.begin(), on.end(), name) != on.end());
     };
-    rt.typed_by_user = typed_by_user;
+    rt.typed_by_user = caller == Caller::User;
     ToolExecutionResult res = execute_builtin_tool(rt, tool_name, effective_args, parent_call_id);
 
     // Prevent untrusted file/command outputs from spoofing session harness tags
@@ -4141,7 +4165,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
                                const std::string& nested_args,
                                const std::string& parent_id,
                                const std::function<bool()>& /*script_is_over*/) {
-            return dispatch_tool_governed(nested_tool, nested_args, parent_id, nested_cancel);
+            return dispatch_tool_governed(nested_tool, nested_args, parent_id, nested_cancel, nullptr, Caller::VerifyScript);
         },
         cfg_.workspace_dir);
 
