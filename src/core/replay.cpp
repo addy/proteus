@@ -859,7 +859,8 @@ Status DryRunOverlay::apply_to_disk(ReadLedger* read_ledger) {
             return Status::Err(std::move(msg));
         }
         if (read_ledger) {
-            read_ledger->record_harness_write(vf.abs_path, vf.new_content);
+            read_ledger->record_harness_write(vf.abs_path, vf.new_content,
+                                              vf.existed_originally ? &vf.original_content : nullptr);
         }
         applied_paths.push_back(vf.abs_path);
         {

@@ -234,6 +234,61 @@ TEST(an_edited_file_keeps_its_name) {
     CHECK_CASE(std::count(names.begin(), names.end(), "Case.txt") == 1, "the file is still called Case.txt");
 }
 
+TEST(the_ledger_counts_only_what_the_model_has_seen) {
+    FileWorkspace ws("proteus_ledger");
+    const std::string text = "alpha\nbeta\ngamma\ndelta\n";
+    auto edit = [&](const char* name) {
+        auto e = ws.run("edit", {{"path", name}, {"target", "beta"}, {"replacement", "BETA"}});
+        CHECK_CASE(!e.is_error, std::string("edit of ") + name + ": " + e.output);
+    };
+    auto shown = [&](const char* name, const std::string& more = "") {
+        return ws.run("read", {{"path", name}}, more).output;
+    };
+    auto may_overwrite = [&](const char* name) {
+        return !ws.run("write", {{"path", name}, {"content", "new\n"}}).is_error;
+    };
+    for (const char* name : {"never_a", "never_b", "partly_a", "partly_b", "fully_a", "fully_b", "outside", "dry"}) {
+        ws.put(name, text);
+    }
+
+    edit("never_a");
+    CHECK_CASE(shown("never_a").find("4: delta") != std::string::npos, "a file that was never read is shown");
+    edit("never_b");
+    CHECK_CASE(!may_overwrite("never_b"), "a file that was never read can't be overwritten");
+
+    (void)shown("partly_a", "\"limit\":2");
+    edit("partly_a");
+    CHECK_CASE(shown("partly_a", "\"offset\":3").find("4: delta") != std::string::npos,
+               "lines that were never read are shown");
+    (void)shown("partly_b", "\"limit\":2");
+    edit("partly_b");
+    CHECK_CASE(!may_overwrite("partly_b"), "a file that was read in part can't be overwritten");
+
+    (void)shown("fully_a");
+    edit("fully_a");
+    CHECK_CASE(shown("fully_a").find("2: BETA") != std::string::npos, "an edited file is shown as it is now");
+    (void)shown("fully_b");
+    edit("fully_b");
+    CHECK_CASE(may_overwrite("fully_b"), "a file that was read before the edit can be overwritten");
+
+    (void)shown("outside");
+    ws.put("outside", text + "from another program\n");
+    edit("outside");
+    CHECK_CASE(!may_overwrite("outside"), "a file that another program changed can't be overwritten");
+
+    CHECK_CASE(may_overwrite("made_here") && may_overwrite("made_here"),
+               "a file that the model wrote can be overwritten");
+
+    proteus::DryRunOverlay staged;
+    ws.rt.dry_run_overlay = &staged;
+    edit("dry");
+    (void)ws.run("write", {{"path", "dry_new"}, {"content", text}});
+    CHECK_CASE(staged.apply_to_disk(&ws.ledger).ok(), "the dry run is applied");
+    ws.rt.dry_run_overlay = nullptr;
+    CHECK_CASE(!may_overwrite("dry"), "a dry run doesn't count as reading either");
+    CHECK_CASE(may_overwrite("dry_new"), "a file that a dry run created can be overwritten");
+}
+
 // --- Line endings ---
 
 TEST(edit_changes_only_the_edited_lines) {

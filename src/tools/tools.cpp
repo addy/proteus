@@ -1860,7 +1860,7 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
     if (!written.ok()) return {"Error: " + written.error->message, true, "", "allow"};
 
     if (rt.read_ledger) {
-        rt.read_ledger->record_harness_write(path, updated);
+        rt.read_ledger->record_harness_write(path, updated, &orig);
     }
 
     std::string diff = make_tool_diff_preview(raw_path, orig, updated);
