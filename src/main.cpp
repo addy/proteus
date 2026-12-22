@@ -1,5 +1,6 @@
 #include "core/agent_loop.hpp"
 #include "core/cli_args.hpp"
+#include "core/command_words.hpp"
 #include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
@@ -112,6 +113,7 @@ void print_usage() {
     std::fprintf(
         stdout,
         "Proteus %s — Universal APE Agent Harness\n\n"
+        "%s\n"
         "Usage:\n"
         "  proteus.com [opts]                           Launch interactive TUI (default on TTY)\n"
         "  proteus.com --tui [opts]                     Explicitly launch alternate-screen TUI\n"
@@ -204,7 +206,7 @@ void print_usage() {
         "  --output-format <text|jsonl>\n"
         "  --show-reasoning           Print reasoning/thinking deltas to stderr\n"
         "  --version                  Print version and exit\n",
-        kVersion);
+        kVersion, proteus::common_uses().c_str());
 }
 
 int cmd_pack(int argc, char** argv) {
@@ -2469,11 +2471,12 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
                      agent.config().provider_label().c_str(), agent.config().model.c_str());
     }
     if (!opened.value->empty()) std::fprintf(stderr, "%s\n", opened.value->c_str());
-    std::fprintf(stderr, "Commands: /model, /effort, /mode, /permissions, /tasks, /compact, /status, /hooks, /exit");
-    for (const auto& pc : hooks.plugin_commands()) {
-        std::fprintf(stderr, ", /%s", pc.name.c_str());
-    }
-    std::fprintf(stderr, "\n");
+    const auto list_commands = [&hooks] {
+        std::fprintf(stderr, "Commands: /help, /model, /effort, /mode, /permissions, /tasks, /compact, /status, /hooks, /exit");
+        for (const auto& pc : hooks.plugin_commands()) std::fprintf(stderr, ", /%s", pc.name.c_str());
+        std::fprintf(stderr, "\n");
+    };
+    list_commands();
 
     while (true) {
         std::fprintf(stderr, "\nproteus> ");
@@ -2485,6 +2488,10 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         std::string input = proteus::trim(line);
         if (input.empty()) continue;
         if (input == "/exit" || input == "/quit") break;
+        if (input == "/help") {
+            list_commands();
+            continue;
+        }
         if (input.starts_with("/model ")) {
             std::string m = proteus::trim(input.substr(7));
             if (!m.empty()) {
