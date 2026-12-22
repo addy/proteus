@@ -1763,9 +1763,14 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
             while (read(wake_fds_[0], drain, sizeof(drain)) > 0) {}
             woken = true;
         }
-        if (fds[0].revents & POLLIN) {
+        const short gone = POLLHUP | POLLERR | POLLNVAL;
+        if (fds[0].revents & (POLLIN | gone)) {
             char buf[512];
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n < 0 ? errno != EINTR && errno != EAGAIN : n == 0 && (fds[0].revents & gone)) {
+                end_without_terminal();
+                return true;
+            }
             if (n > 0) {
                 parser_.feed(std::string_view(buf, static_cast<size_t>(n)), out);
                 got_stdin = true;

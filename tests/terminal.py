@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import os
+import select
 import re
 import signal
 import subprocess
@@ -232,12 +233,17 @@ class UnixProgram:
                                         stdin=program_end, stdout=program_end, stderr=program_end,
                                         start_new_session=True)
         os.close(program_end)
+        self.hung_up = False
 
     def read(self) -> bytes:
-        try:
-            return os.read(self.terminal, 65536)
-        except OSError:  # this is how Linux reports that the program has closed the terminal
-            return b""
+        while not self.hung_up:
+            if select.select([self.terminal], [], [], 0.05)[0]:
+                try:
+                    return os.read(self.terminal, 65536)
+                except OSError:  # this is how Linux reports that the program has closed the terminal
+                    return b""
+        self.close()  # here, because it would stay open while another thread reads from it
+        return b""
 
     def write(self, data: bytes) -> None:
         os.write(self.terminal, data)
@@ -261,8 +267,14 @@ class UnixProgram:
             self.process.kill()
             self.process.wait()
 
+    def hang_up(self) -> None:
+        """Takes the terminal away. The program goes on until it notices."""
+        self.hung_up = True
+
     def close(self) -> None:
-        os.close(self.terminal)
+        if self.terminal >= 0:
+            os.close(self.terminal)
+        self.terminal = -1
 
 
 class WindowsProgram:

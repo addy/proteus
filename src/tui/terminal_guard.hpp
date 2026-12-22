@@ -22,6 +22,9 @@ void release_terminal();
 // Only sets the modes from before, for a program that gets the terminal for a while. False if there is no terminal.
 bool restore_terminal_modes();
 
+// For a terminal that has disappeared: Proteus ends as if SIGHUP had said so.
+void end_without_terminal();
+
 // Whether a signal has given the terminal back. Then nothing may be written to it any more.
 bool terminal_is_given_back();
 
