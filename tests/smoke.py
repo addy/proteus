@@ -465,7 +465,7 @@ def terminal_is_given_back(box):
 
     ends(crash, 139 if SYSTEM == "windows" else -signal.SIGSEGV)
     if SYSTEM == "windows":
-        ends(press_ctrl_break, 128 + signal.SIGINT.value + 1)
+        ends(press_ctrl_break, 131)  # SIGQUIT, which Python doesn't know on Windows
         return
 
     def send(number: signal.Signals):
@@ -480,6 +480,39 @@ def terminal_is_given_back(box):
     # So does the question whether to trust a project. Nothing else has started by then, so the signal ends Proteus itself.
     box.write(".proteus/hooks.json", b'{"hooks": {"SessionStart": [{"command": "echo hi"}]}}')
     ends(send(signal.SIGTERM), -signal.SIGTERM, says="Continue without it")
+
+
+@check
+def terminal_that_is_gone(box):
+    """Without its terminal, the terminal interface ends in order, even if no signal has told it."""
+    if SYSTEM == "windows":
+        raise Skip("Windows ends the programs of a console that closes")
+    box.write("work.py", b"import time\nwhile True:\n    open('log', 'a').write('x')\n    time.sleep(0.05)\n")
+
+    class Model(MockModel):
+        def answer(self, messages):
+            if messages[-1]["role"] == "tool":
+                return call_tool("shell", command="echo hi > allowed.txt")
+            return call_tool("shell", command=run_python("work.py"), background=True)
+
+    command = ["/bin/sh", "-c", "trap '' HUP; exec \"$@\"", "sh", *box.command("--tui", *start_mock_model(Model))]
+    with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("Work.\r")
+        terminal.wait_for("Enter confirms")
+        terminal.press("y")
+        terminal.wait_until(lambda: os.path.exists(box.path("log")), "the task in the background")
+        terminal.wait_for("allowed.txt")  # a question that nobody will answer
+        terminal.program.hang_up()
+        start = time.monotonic()
+        code = terminal.wait_for_exit()
+        assert code == 128 + signal.SIGHUP and time.monotonic() - start < 10, (code, time.monotonic() - start)
+    written = len(box.read("log"))
+    time.sleep(0.5)
+    assert len(box.read("log")) == written, "the task still runs"
+    assert not os.path.exists(box.path("allowed.txt")), "no answer has counted as a yes"
+    code, output = box.run("--sessions")
+    assert code == 0 and "Work." in output, (code, output)
 
 
 @check

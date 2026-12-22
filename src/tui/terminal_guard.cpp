@@ -167,6 +167,12 @@ void release_terminal() {
     if (ending_signal() == 0) g_guard_state.store(GuardState::Off);
 }
 
+void end_without_terminal() {
+    int none = 0;
+    if (g_guard_signal.compare_exchange_strong(none, SIGHUP)) g_guard_signal_ms.store(guard_now_ms());
+    guard_give_back();
+}
+
 bool terminal_is_given_back() { return g_guard_state.load() == GuardState::GivenBack; }
 
 int ending_signal() { return g_guard_signal.load(); }
