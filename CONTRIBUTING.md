@@ -15,7 +15,7 @@ Thank you for contributing to **Proteus**! Please keep changes lean, portable ac
 ```sh
 make fetch            # Once: download cosmocc + vendored C libraries + cacert.pem
 make -j8 dev          # Fast single-arch dev build -> build/proteus-dev.com
-make test             # Run unit & integration test suite (366 tests)
+make test             # Run unit & integration test suite (368 tests)
 make -j8 release      # Verify fat x86_64 + aarch64 release build if touching build/linking/size
 ```
 
