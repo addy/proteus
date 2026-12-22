@@ -939,6 +939,8 @@ TEST(the_last_turn_gives_an_answer) {
         const auto one = agent->run_turn("Hello?", {});
         CHECK_CASE(one.ok() && one.value->final_text == "Hello." && proteus::turn_problem(one).message.empty(), api + "one turn");
         CHECK_CASE(tools_off(server.log().back()), api + "one turn: the tools are off");
+        const std::string asked = server.log().back().request.items.back();
+        CHECK_CASE(has(asked, "You can't use tools for this prompt.") && !has(asked, "The turn limit is reached"), api + "one turn: " + asked);
         for (const auto& x : server.log()) CHECK_CASE(x.refused.empty(), api + x.refused);
     }
 

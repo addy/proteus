@@ -4121,8 +4121,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         // The last turn is for the answer. The tools stay in the request, because the conversation has to begin as before.
         const bool last_turn = cfg_.max_turns > 0 && turn + 1 >= cfg_.max_turns;
         if (last_turn && cfg_.enable_tools && !std::exchange(told_last_turn, true)) {
-            add_to_next_message("The turn limit is reached. This is your last reply to this prompt, and you can't use tools "
-                                "in it. Give your final answer now: what you have done and found, and what is still open.");
+            add_to_next_message(turn == 0 ? "You can't use tools for this prompt."
+                                          : "The turn limit is reached. This is your last reply to this prompt, and you can't use "
+                                            "tools in it. Give your final answer now: what you have done and found, and what is "
+                                            "still open.");
         }
 
         ++total_requests_;
