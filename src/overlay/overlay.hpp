@@ -110,6 +110,7 @@ struct AppConfig {
     std::string verify_script_path;
     int max_verify_retries = 2;       // clamped 0..5
     bool verify_fail_closed = false;
+    bool notifications = true;        // of the terminal interface
     std::map<std::string, ProviderConfig> providers;
     std::vector<std::string> notices;  // for the user: settings of the project that don't take effect
 };

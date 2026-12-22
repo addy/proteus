@@ -626,6 +626,9 @@ static bool merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
         if (yyjson_val* vfc = yyjson_obj_get(root, "verify_fail_closed"); yyjson_is_bool(vfc)) {
             cfg.verify_fail_closed = yyjson_get_bool(vfc);
         }
+        if (yyjson_val* n = yyjson_obj_get(root, "notifications"); yyjson_is_bool(n)) {
+            cfg.notifications = yyjson_get_bool(n);
+        }
         if (yyjson_val* providers = yyjson_obj_get(root, "providers"); yyjson_is_obj(providers)) {
             size_t idx = 0, max = 0;
             yyjson_val* key = nullptr;

@@ -1,5 +1,7 @@
 #include "mock_model.hpp"
 
+#include "core/process_util.hpp"
+#include "tui/attention.hpp"
 #include "tui/terminal.hpp"
 #include "tui/terminal_guard.hpp"
 #include "tui/transcript.hpp"
@@ -71,6 +73,13 @@ InputEvent wheel(MouseKind kind) {
     InputEvent ev;
     ev.kind = InputEvent::Kind::Mouse;
     ev.mouse_kind = kind;
+    return ev;
+}
+
+InputEvent focus(bool here) {
+    InputEvent ev;
+    ev.kind = InputEvent::Kind::Focus;
+    ev.focused = here;
     return ev;
 }
 
@@ -769,7 +778,7 @@ TEST(texts_with_something_between_them_stand_apart) {
         s.press(KeyCode::Enter);
         for (int i = 0; i < 1500 && shown(s) != expected; ++i) {  // until the last row has stopped moving
             usleep(10000);
-            s.app.handle_ui_events_for_test();
+            s.app.handle_waiting_events_for_test();
             s.draw();
         }
         CHECK_CASE(shown(s) == expected, shown(s));
@@ -785,4 +794,198 @@ TEST(texts_with_something_between_them_stand_apart) {
     later.app.sync_from_session();
     later.draw();
     CHECK_CASE(shown(later) == expected, shown(later));
+}
+
+TEST(a_question_is_announced_unless_the_user_looks) {
+    // A terminal that reports its focus. Everything is announced once.
+    Attention a;
+    a.focus_changed(false);
+    a.user_was_there(1000);
+    EXPECT_TRUE(!a.question_is_due(1000));
+    a.question_opens();
+    EXPECT_TRUE(a.question_is_due(1000) && !a.question_is_due(100'000));
+    a.question_closes();
+    a.question_opens();
+    EXPECT_TRUE(a.question_is_due(1000));
+    a.question_opens();
+    a.question_closes();
+    EXPECT_TRUE(!a.question_is_due(1000));
+    // Who has seen a question and leaves knows about it.
+    a.focus_changed(true);
+    a.question_opens();
+    EXPECT_TRUE(!a.question_is_due(100'000));
+    a.focus_changed(false);
+    EXPECT_TRUE(!a.question_is_due(200'000));
+
+    // Some terminals report only changes. At the start, the user is there.
+    Attention b;
+    b.expect_focus_reports();
+    b.question_opens();
+    EXPECT_TRUE(!b.question_is_due(100'000));
+    Attention c;
+    c.focus_changed(false);
+    c.expect_focus_reports();
+    c.question_opens();
+    EXPECT_TRUE(c.question_is_due(1000));
+
+    // Others report nothing. A key from less than five seconds ago says that the user is there.
+    Attention d;
+    d.user_was_there(10'000);
+    d.question_opens();
+    EXPECT_TRUE(!d.question_is_due(14'999));
+    d.user_was_there(14'999);
+    EXPECT_TRUE(!d.question_is_due(19'998) && d.question_is_due(19'999) && !d.question_is_due(50'000));
+}
+
+TEST(the_end_of_long_work_is_announced) {
+    std::atomic<int64_t> now{1'000'000};
+    std::atomic<int> asked{0}, replies{0};  // requests that the server has got, and replies that it may send
+    std::atomic<bool> fails{false};
+    ScriptedServer server([&](const std::string&, const std::string&) {
+        ++asked;
+        for (int i = 0; i < 3000 && replies.load() == 0; ++i) usleep(5000);
+        --replies;
+        return fails.load() ? "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" : chat_text("Done.");
+    });
+    AgentRig rig("proteus_long_work", server.url());
+    auto agent = rig.agent();
+    TuiContext ctx;
+    ctx.agent = agent.get();
+    const std::string settings = make_temp_dir("proteus_quiet");
+    write_file_str(settings + "/config.json", R"({"notifications":false})");
+    const OverlayFS quiet("", settings, "");
+
+    const std::string folder = " · " + rig.ws.substr(rig.ws.rfind('/') + 1);
+    const auto wait_for = [](TestScreen& s, const std::function<bool()>& done) {
+        for (int i = 0; i < 3000 && !done(); ++i) {
+            usleep(5000);
+            s.app.handle_waiting_events_for_test();
+            s.draw();
+        }
+        return done();
+    };
+    // The status that the terminal has got, and the notification
+    const auto told = [](TestScreen& s) {
+        const std::string text = s.app.take_notification_for_test();
+        return s.app.status_for_test() + (text.empty() ? "" : ": " + text);
+    };
+    // Sends a prompt and waits until the model has it.
+    const auto send = [&](TestScreen& s, const char* prompt) {
+        const int earlier = asked;
+        s.press(typed(prompt));
+        s.press(KeyCode::Enter);
+        return wait_for(s, [&] { return asked > earlier; });
+    };
+    // Sends a prompt that takes that long. Returns what the user was told at the end.
+    const auto work = [&](TestScreen& s, int64_t ms, bool cancel = false) {
+        CHECK_CASE(send(s, "Go.") && !s.shows("Ask Proteus"), std::to_string(ms));
+        now += ms;
+        if (cancel) s.press(KeyCode::Escape);
+        ++replies;
+        CHECK_CASE(wait_for(s, [&] { return s.shows("Ask Proteus"); }), std::to_string(ms));
+        return told(s);
+    };
+    {
+        TestScreen s(ctx);
+        s.app.set_clock_for_test([&] { return now.load(); });
+        s.draw();
+        s.press(focus(false));
+        EXPECT_EQ(work(s, 30'000), "idle");
+        EXPECT_EQ(work(s, 30'001), "done: Proteus has finished" + folder);
+        fails = true;
+        EXPECT_EQ(work(s, 1'000), "error");
+        EXPECT_EQ(work(s, 60'000), "error: Proteus has stopped with an error" + folder);
+        fails = false;
+        EXPECT_EQ(work(s, 60'000, /*cancel=*/true), "idle");
+        s.press(focus(true));
+        EXPECT_EQ(work(s, 60'000), "idle");
+
+        // A message that waits for the end of a turn belongs to the same work.
+        s.press(focus(false));
+        EXPECT_TRUE(send(s, "One."));
+        s.press(typed("Two."));
+        s.press(KeyCode::Enter);
+        EXPECT_EQ(s.app.queued_count(), size_t(1));
+        now += 20'000;
+        ++replies;
+        EXPECT_TRUE(wait_for(s, [&] { return s.app.queued_count() == 0; }));
+        EXPECT_EQ(told(s), "working");
+        now += 20'000;
+        ++replies;
+        EXPECT_TRUE(wait_for(s, [&] { return s.shows("Ask Proteus"); }));
+        EXPECT_EQ(told(s), "done: Proteus has finished" + folder);
+    }
+    {
+        // This terminal reports no focus. The work ends while the prompt is open in an editor, and whoever has just
+        // closed that is there.
+        std::string opened = make_temp_dir("proteus_long_edit") + "/opened";
+        ctx.editor = "mkdir '" + opened + "' #";  // the file with the prompt is only a comment
+        if (process_is_windows_host()) {
+            opened = native_path(opened);
+            std::replace(opened.begin(), opened.end(), '/', '\\');
+            ctx.editor = "cmd /c mkdir \"" + opened + "\" &rem";
+        }
+        TestScreen s(ctx);
+        s.app.set_clock_for_test([&] { return now.load() + (file_exists(opened) ? 60'000 : 0); });
+        s.draw();
+        EXPECT_TRUE(send(s, "Go."));
+        ++replies;
+        s.press(ctrl("x"));
+        EXPECT_TRUE(file_exists(opened));
+        EXPECT_TRUE(wait_for(s, [&] { return s.shows("Ask Proteus"); }));
+        EXPECT_EQ(told(s), "idle");
+        ctx.editor.clear();
+    }
+    ctx.overlay = &quiet;
+    TestScreen s(ctx);
+    s.app.set_clock_for_test([&] { return now.load(); });
+    s.draw();
+    s.press(focus(false));
+    EXPECT_EQ(work(s, 60'000), "done");
+}
+
+TEST(terminals_are_told_in_a_way_that_they_know) {
+    const std::string message = "\x1b]9;Proteus has finished\x1b\\";
+    struct Case {
+        TerminalNames names;
+        bool follows_status;
+        std::string expected;
+    };
+    const std::vector<Case> cases = {
+        {{"xterm-256color", "", false}, false, "\a"},
+        {{"xterm-256color", "Apple_Terminal", false}, false, "\a"},
+        {{"xterm-256color", "vscode", false}, false, "\a"},
+        {{"xterm-256color", "iTerm.app", false}, false, message},
+        {{"xterm-256color", "WezTerm", false}, false, message},
+        {{"xterm-ghostty", "ghostty", false}, false, message},
+        {{"xterm-ghostty", "", false}, false, message},  // over SSH
+        {{"xterm-kitty", "", false}, false, message},
+        {{"foot", "", false}, false, message},
+        {{"xterm-256color", "rex", false}, false, ""},  // it tells the user itself
+        {{"xterm-256color", "", false}, true, ""},
+        {{"tmux-256color", "WezTerm", true}, false, "\a"},  // the only thing that tmux passes on
+        {{"screen", "rex", true}, true, "\a"},
+    };
+    for (const auto& [names, follows_status, expected] : cases) {
+        CHECK_CASE(notification(notify_by(names, follows_status), "Proteus has finished") == expected, names.term + " " + names.program);
+    }
+    EXPECT_EQ(notification(NotifyBy::Message, "a\x1b\\b\x07\xC2\x9C" "c\xFF"), "\x1b]9;a\\bc\xEF\xBF\xBD\x1b\\");
+
+    // What they say about themselves: whether the mode for focus reports is on, and whether they know OSC 7501
+    const auto probed = [](std::string_view reply) {
+        TerminalCapabilities caps;
+        parse_terminal_probe_response(reply, caps);
+        return std::string(caps.reports_focus ? "focus " : "") + (caps.follows_status ? "status" : "");
+    };
+    EXPECT_EQ(probed("\x1b[?1004;1$y\x1b]7501;?:states=idle,working\x1b\\\x1b[?62;22c"), "focus status");
+    EXPECT_EQ(probed("\x1b]7501;?\x07\x1b[?62c"), "status");
+    for (const char* no : {"\x1b[?1004;0$y\x1b[?62c", "\x1b[?1004;2$y", "\x1b[?1004;4$y", "\x1b[?62c"}) EXPECT_EQ(probed(no), "");
+
+    std::vector<InputEvent> events;
+    InputParser{}.feed("a\x1b[Ib\x1b[O\x1b[1;2A", events);
+    std::string got;
+    for (const auto& ev : events) {
+        got += ev.kind == InputEvent::Kind::Focus ? (ev.focused ? "(here)" : "(elsewhere)") : ev.key == KeyCode::Up ? "(up)" : ev.text;
+    }
+    EXPECT_EQ(got, "a(here)b(elsewhere)(up)");
 }

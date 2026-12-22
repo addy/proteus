@@ -10,6 +10,7 @@
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/attention.hpp"
 #include "tui/composer.hpp"
 #include "tui/help_view.hpp"
 #include "tui/markdown.hpp"
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace proteus::tui {
@@ -143,7 +145,6 @@ public:
     void notify_tool_start_for_test(const ToolCall& tc);
     void notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionResult& res);
     void notify_tool_output_for_test(const ToolCall& tc, const std::string& lines);
-    void handle_ui_events_for_test() { drain_ui_events(); }  // what a turn has reported so far
 
     void open_slash_palette();
     void open_session_switcher();
@@ -181,6 +182,8 @@ public:
     ApprovalResult request_permission_blocking(const PermissionRequest& req);
     McpElicitationResponse request_elicitation_blocking(const McpElicitationRequest& req);
 
+    std::string take_notification_for_test() { return std::exchange(last_notification_, ""); }
+    const std::string& status_for_test() const { return last_status_; }
     bool has_dry_run_dock() const { return dry_run_dock_active_; }
     bool has_picker_dock() const { return picker_kind_ != PickerKind::None; }
     bool has_dock() const { return perm_dock_active_ || dry_run_dock_active_ || has_picker_dock(); }
@@ -319,9 +322,19 @@ private:
     void drain_ui_events();
     std::string pause_text() const;  // the countdown to the next try of a request, or ""
     void launch_next_queued_turn();
-    void go_on_after_job();
-    void forget_stop();
+    bool go_on_after_job();  // returns whether the user has stopped the job
+    bool forget_stop();      // the same
     void maybe_launch_bg_wakeup();
+
+    // What Proteus is doing, for terminals that show it, and what the user is told while they look elsewhere
+    void report_status(std::string_view state, std::string_view kind = "");
+    void begin_work();
+    void end_work(bool stopped, bool failed = false);  // does nothing if something from the queue has started
+    void question_opens(std::string_view kind);
+    void question_closes();
+    void tell_about_question();  // as soon as that makes sense, and only once
+    void tell_user(std::string what);
+
     BackgroundTracker* tracker() const;
     std::vector<BgItemSnapshot> collect_bg_tray_items(bool apply_filter) const;
 
@@ -422,6 +435,12 @@ private:
     int64_t last_spinner_ms_ = 0;
     int64_t last_render_ms_ = 0;
     bool dirty_frame_ = true;
+
+    Attention attention_;
+    NotifyBy notify_by_ = NotifyBy::Bell;
+    bool notifications_ = true;  // the setting
+    std::string last_notification_;
+    std::string last_status_;
 
     int64_t total_tokens_in_ = 0;
     int64_t total_tokens_out_ = 0;

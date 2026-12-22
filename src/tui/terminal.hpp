@@ -246,7 +246,7 @@ enum class MouseKind {
 };
 
 struct InputEvent {
-    enum class Kind { Key, Paste, Mouse, Resize };
+    enum class Kind { Key, Paste, Mouse, Resize, Focus };
 
     Kind kind = Kind::Key;
     KeyCode key = KeyCode::None;
@@ -260,9 +260,11 @@ struct InputEvent {
 
     int cols = 0;
     int rows = 0;
+
+    bool focused = false;  // Kind::Focus: whether the terminal has got the focus or lost it
 };
 
-// Pure byte-stream parser supporting UTF-8, VT CSI/SS3, Kitty CSI u, bracketed paste, and SGR 1006 mouse.
+// Pure byte-stream parser supporting UTF-8, VT CSI/SS3, Kitty CSI u, bracketed paste, SGR 1006 mouse, and focus.
 class InputParser {
 public:
     void feed(std::string_view bytes, std::vector<InputEvent>& out);
@@ -279,6 +281,8 @@ private:
 // Terminal capability probe results (Kitty Graphics Protocol + OSC 11 background polarity).
 struct TerminalCapabilities {
     bool kitty_graphics = false;
+    bool reports_focus = false;   // each change of it. Many also say at the start whether they have it
+    bool follows_status = false;  // understands OSC 7501, see set_program_status()
     bool bg_known = false;
     bool light_bg = false;
     int cell_px_w = 0;  // 0 if TIOCGWINSZ does not report pixel dimensions
@@ -304,7 +308,14 @@ private:
     uint16_t high_ = 0;  // the first half of a character that takes two events
 };
 
-// The sequence that sets the title of the window. Control characters in the title are left out.
+// Whether tmux, screen or Zellij is between Proteus and the terminal. They answer questions themselves, and pass on only
+// what they know.
+bool in_multiplexer();
+
+// `text` for a message to the terminal: valid UTF-8 without control characters.
+std::string message_text(std::string_view text);
+
+// The sequence that sets the title of the window.
 std::string terminal_title(std::string_view title);
 
 // RAII alternate-screen TTY session with raw mode, SIGWINCH, and wakeable poll loop. If a signal ends Proteus, the
