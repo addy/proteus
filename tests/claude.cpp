@@ -74,8 +74,18 @@ std::string canon(const std::string& json) {
     return out;
 }
 
-// What a tool returned: a text, or a list of a text and images. `problem` says why a provider would refuse it.
-std::string read_result(yyjson_val* v, std::string& problem) {
+// The parts of a request that every later request has to repeat.
+struct Request {
+    std::string system, tools;
+    std::vector<std::string> items;  // the conversation: messages, items or parts, as the API has them
+    std::string problem;             // why any provider would refuse it
+    bool wants_summary = false;
+    bool takes_turns = true;                  // on the chat API: user and assistant do, if one leaves out calls and results
+    std::vector<std::pair<int, int>> images;  // the width and height of each image from a tool
+};
+
+// What a tool returned: a text, or a list of a text and images.
+std::string read_result(yyjson_val* v, Request& r) {
     if (!yyjson_is_arr(v)) return yyjson_is_str(v) ? yyjson_get_str(v) : "";
     std::string text;
     size_t i = 0, n = 0;
@@ -87,22 +97,17 @@ std::string read_result(yyjson_val* v, std::string& problem) {
             continue;
         }
         yyjson_val* source = yyjson_obj_get(part, "source");
+        yyjson_val* blob = yyjson_obj_get(part, "inlineData");
         std::string url = text_at(part, "image_url");  // OpenAI's form
         if (type == "image") url = "data:" + text_at(source, "media_type") + ";" + text_at(source, "type") + "," + text_at(source, "data");
-        if (type != "image" && type != "input_image") problem = "a result can't have a part of the type " + type;
-        else if (!has(url, "data:image/png;base64,iVBORw0KGgo")) problem = "Could not process image";
+        if (blob) url = "data:" + text_at(blob, "mimeType") + ";base64," + text_at(blob, "data");
+        const std::string start = "data:image/png;base64,";
+        if (type != "image" && type != "input_image" && !blob) r.problem = "a result can't have a part of the type " + type;
+        else if (!url.starts_with(start)) r.problem = "not a data URL: " + url;
+        else r.images.push_back(proteus::image_dimensions(proteus::base64_decode(url.substr(start.size())).value_or("")));
     }
     return text;
 }
-
-// The parts of a request that every later request has to repeat.
-struct Request {
-    std::string system, tools;
-    std::vector<std::string> items;  // the conversation: messages, items or parts, as the API has them
-    std::string problem;             // why any provider would refuse it
-    bool wants_summary = false;
-    bool takes_turns = true;  // on the chat API: user and assistant do, if one leaves out calls and results
-};
 
 Request read_request(ApiKind kind, const std::string& body) {
     Request r;
@@ -146,7 +151,7 @@ Request read_request(ApiKind kind, const std::string& body) {
                     last_type = text_at(part, "type");
                     if (last_type == "text") on_text(role, text_at(part, "text"));
                     else if (last_type == "tool_use") open_calls.push_back(text_at(part, "id"));
-                    else if (last_type == "tool_result") on_result(text_at(part, "tool_use_id"), read_result(yyjson_obj_get(part, "content"), r.problem));
+                    else if (last_type == "tool_result") on_result(text_at(part, "tool_use_id"), read_result(yyjson_obj_get(part, "content"), r));
                     else if (role != "assistant") fail(last_type + " in a user message");
                 }
                 if (has(last_type, "thinking")) fail("a message ends with a thinking block");
@@ -190,7 +195,7 @@ Request read_request(ApiKind kind, const std::string& body) {
                     continue;
                 }
                 if (type == "function_call") open_calls.push_back(text_at(msg, "call_id"));
-                else if (type == "function_call_output") on_result(text_at(msg, "call_id"), read_result(yyjson_obj_get(msg, "output"), r.problem));
+                else if (type == "function_call_output") on_result(text_at(msg, "call_id"), read_result(yyjson_obj_get(msg, "output"), r));
                 else if (type != "reasoning") on_text(role, text_at(msg, "content"));
                 r.items.push_back(canon(msg));
             }
@@ -207,6 +212,7 @@ Request read_request(ApiKind kind, const std::string& body) {
                         open_calls.push_back(text_at(call, "id"));
                     } else if (yyjson_val* res = yyjson_obj_get(part, "functionResponse")) {
                         yyjson_val* out = yyjson_obj_get(res, "response");
+                        (void)read_result(yyjson_obj_get(res, "parts"), r);
                         on_result(text_at(res, "id"), text_at(out, "output") + text_at(out, "error"));
                     } else if (text_at(part, "thoughtSignature").empty()) {
                         on_text(role, text_at(part, "text"));
@@ -266,6 +272,8 @@ public:
     std::string wants_turns;     // chat API: refuses a request that doesn't take turns, in these words
     std::string turns_status = "400 Bad Request";
     size_t max_body = SIZE_MAX;  // longer requests don't fit into the context window
+    size_t max_upload = SIZE_MAX;  // longer ones aren't even read (HTTP 413)
+    bool reads_images = true;      // or it refuses each of them
     int64_t counted = 0;         // the tokens in each prompt, if not guessed from its length
 
     // The next request for a summary gets this reply.
@@ -295,11 +303,15 @@ private:
         x.request = read_request(kind_, body);
         x.refused = x.request.problem;
         if (x.refused.empty() && !x.request.takes_turns) x.refused = wants_turns;
+        const bool too_large = body.size() > max_upload;
+        if (too_large) x.refused = "Request exceeds the maximum size";
         if (x.refused.empty() && body.size() > max_body) {
             x.too_long = true;
             x.refused = too_long();
         }
         if (x.refused.empty() && kind_ == ApiKind::Anthropic) x.refused = check_claude(x);
+        const std::string image_problem = check_images(x.request);
+        if (x.refused.empty()) x.refused = image_problem;
         std::string http;
         if (x.refused.empty() && x.request.wants_summary && !spoiled_.empty()) {
             const Reply instead = std::move(spoiled_.front());
@@ -308,16 +320,37 @@ private:
             http = !instead.empty() && instead[0].kind == Piece::Fail ? error_http(instead[0].a) : reply(instead, x);
         } else if (x.refused.empty() && x.request.wants_summary) http = summary(x);
         else if (x.refused.empty() && next_ == script_.size()) x.refused = "the script is over";
-        else if (x.refused.empty() && script_[next_][0].kind == Piece::Fail) x.refused = script_[next_++][0].a;
-        else if (x.refused.empty()) http = reply(script_[next_++], x);
+        else if (x.refused.empty()) {
+            const Reply& next = script_[next_++];
+            http = !next.empty() && next[0].kind == Piece::Fail ? error_http(next[0].a) : reply(next, x);
+        }
         if (!x.refused.empty()) {
-            const bool in_stream = kind_ == ApiKind::OpenAIResponses && x.too_long;
-            http = in_stream ? sse_http(event(R"({"type":"response.failed","response":{"status":"failed","error":{"code":)"
-                                              R"("context_length_exceeded","message":)" + json_quote(x.refused) + "}}}"))
-                             : error_http(x.refused, x.refused == wants_turns ? turns_status : "400 Bad Request");
+            const char* code = x.too_long ? "context_length_exceeded" : x.refused == image_problem ? "invalid_image" : nullptr;
+            const bool in_stream = kind_ == ApiKind::OpenAIResponses && code;
+            http = in_stream ? sse_http(event(R"({"type":"response.failed","response":{"status":"failed","error":{"code":")" +
+                                              std::string(code) + R"(","message":)" + json_quote(x.refused) + "}}}"))
+                             : error_http(x.refused, too_large                  ? "413 Payload Too Large"
+                                                     : x.refused == wants_turns ? turns_status
+                                                                                : "400 Bad Request");
         }
         log_.push_back(std::move(x));
         return http;
+    }
+
+    // An image of 13 x 13 pixels stands for one that nobody can read.
+    std::string check_images(const Request& request) const {
+        const bool claude = kind_ == ApiKind::Anthropic;
+        for (const auto& [width, height] : request.images) {
+            if (width == 13 || !reads_images) {
+                return claude ? "messages.2.content.0.tool_result.content.1.image: Could not process image"
+                       : kind_ == ApiKind::Gemini ? "Unable to process input image. Please retry."
+                                                  : "The image data you provided does not represent a valid image.";
+            }
+            if (claude && request.images.size() > 20 && std::max(width, height) > 3000) {
+                return "At least one of the image dimensions exceed max allowed size for many-image requests: 3000 pixels";
+            }
+        }
+        return request.images.size() > 100 ? "Too many images: " + std::to_string(request.images.size()) : "";
     }
 
     std::string too_long() const {
@@ -2348,27 +2381,36 @@ TEST(a_prompt_names_the_session_and_not_a_command) {
     EXPECT_EQ(title(), std::string("Fix the tests"));
 }
 
+// Gives an agent the MCP server from tests/mcp_servers.cpp.
+void add_notes_server(AgentRig& rig, proteus::McpManager& mcp) {
+    proteus::McpServerConfig notes = mock_mcp_server_config();
+    notes.name = "notes";
+    notes.args.back() = "--mcp_server";
+    notes.args.push_back(rig.ws + "/diary");
+    mcp.add_server_config(notes);
+    CHECK_CASE(mcp.connect_server("notes").ok(), "the MCP server");
+    rig.mcp = &mcp;
+}
+
+// A tool returns images of these sizes, such as "640x480 320x200".
+Piece look(const std::string& id, const std::string& sizes) {
+    return call(id, "mcp__notes__look", R"({"text":)" + json_quote(sizes) + "}");
+}
+
 // Each API has a form of its own for an image from a tool. OpenAI's older one has none.
 TEST(images_from_tools_stay_in_the_conversation) {
     const std::string data = base64_of(png_image(640, 480));
     for (const ApiKind kind : kApis) {
         const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
         StrictServer server(kind, {
-            {say("Two pages."), call("c1", "mcp__notes__send", R"({"text":)" + json_quote(image_result(png_image(640, 480))) + "}"),
-             call("c2", "mcp__notes__send", R"({"text":)" + json_quote(image_result(png_image(320, 200))) + "}")},
+            {say("Two pages."), look("c1", "640x480"), look("c2", "320x200")},
             {say("I see them.")},
             {say("They are still there.")},
         });
         AgentRig rig("proteus_images", server.url());
         use_api(rig, kind);
-        proteus::McpServerConfig notes = mock_mcp_server_config();  // see tests/mcp_servers.cpp
-        notes.name = "notes";
-        notes.args.back() = "--mcp_server";
-        notes.args.push_back(rig.ws + "/diary");
         proteus::McpManager mcp(nullptr, nullptr, nullptr);
-        mcp.add_server_config(notes);
-        CHECK_CASE(mcp.connect_server("notes").ok(), api + "the MCP server");
-        rig.mcp = &mcp;
+        add_notes_server(rig, mcp);
         auto agent = rig.agent();
         for (const char* prompt : {"Look at the pages", "And now?"}) {
             const auto res = agent->run_turn(prompt, {});
@@ -2386,6 +2428,126 @@ TEST(images_from_tools_stay_in_the_conversation) {
             agent = rig.agent(agent->session_id());
         }
         for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
+}
+
+// The results that have lost their images, by the numbers of their messages. A name of a file is still there.
+std::string results_without_images(const std::vector<Message>& messages) {
+    std::string out;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        for (const auto& tr : messages[i].tool_results) {
+            if (has(tr.content, "[Image: ") && tr.images.empty() && has(tr.content, "\n[The images above are no longer in the conversation: ")) out += std::to_string(i) + " ";
+        }
+    }
+    return out;
+}
+
+// With more than 20 images, Claude takes none with a side over 3000 pixels. No provider gets more than 100.
+TEST(old_images_make_room_for_new_ones) {
+    std::string twenty = "640x480";
+    for (int i = 1; i < 20; ++i) twenty += " 640x480";
+    struct Case {
+        ApiKind kind;
+        std::string first, others;
+        int calls;           // until the images are too many
+        size_t left;         // images, after that
+    };
+    for (const Case& c : {Case{ApiKind::Anthropic, "3840x2160", "640x480", 21, 20}, Case{ApiKind::Anthropic, "640x480", "640x3001", 21, 10},
+                          Case{ApiKind::Anthropic, twenty, twenty, 6, 40}, Case{ApiKind::OpenAIResponses, "3840x2160 " + twenty.substr(8), twenty, 6, 40},
+                          Case{ApiKind::Gemini, twenty, twenty, 6, 40}}) {
+        const std::string api = std::string(proteus::provider_kind_name(c.kind)) + ", " + c.others.substr(0, 8) + ": ";
+        std::vector<Reply> script;
+        for (int i = 1; i <= c.calls + 1; ++i) script.push_back({think("The next one."), look("c" + std::to_string(i), i == 1 ? c.first : c.others)});
+        script.push_back({think("Enough."), say("I have seen them all.")});
+        script.push_back({say("Bye.")});
+        StrictServer server(c.kind, script);
+        AgentRig rig("proteus_many_images", server.url());
+        use_api(rig, c.kind);
+        proteus::McpManager mcp(nullptr, nullptr, nullptr);
+        add_notes_server(rig, mcp);
+        auto agent = rig.agent();
+        for (const char* prompt : {"Look at all pages", "Thanks"}) {
+            const auto res = agent->run_turn(prompt, {});
+            CHECK_CASE(res.ok(), api + prompt + ": " + (res.ok() ? "" : res.error->message));
+            agent = rig.agent(agent->session_id());
+        }
+        auto log = server.log();
+        size_t dropped = 0;  // the request that has a new image, but not more of them
+        for (size_t i = 0; i < log.size(); ++i) {
+            CHECK_CASE(log[i].refused.empty(), api + "request " + std::to_string(i) + ": " + log[i].refused);
+            const bool has_new_image = i > 0 && i + 1 < log.size();
+            if (has_new_image && log[i].request.images.size() <= log[i - 1].request.images.size()) {
+                CHECK_CASE(dropped == 0, api + "images were taken out twice, at " + std::to_string(dropped) + " and " + std::to_string(i));
+                dropped = i;
+            }
+        }
+        CHECK_CASE(dropped == static_cast<size_t>(c.calls), api + "images were taken out at request " + std::to_string(dropped));
+        CHECK_CASE(log[dropped].request.images.size() == c.left, api + std::to_string(log[dropped].request.images.size()) + " images are left");
+        CHECK_CASE(!results_without_images(agent->messages()).empty(), api + "the results don't say so");
+        // From there on, the conversation only grows again.
+        log.erase(log.begin(), log.begin() + static_cast<long>(dropped));
+        for (const auto& problem : session_problems(c.kind, log)) CHECK_CASE(false, api + problem);
+    }
+}
+
+// One image that the provider can't read would keep it from answering anything that comes after it.
+TEST(refused_images_leave_the_conversation) {
+    for (const ApiKind kind : {ApiKind::Anthropic, ApiKind::OpenAIResponses, ApiKind::Gemini}) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        const std::string model = kind == ApiKind::Anthropic ? "claude-image-9" : kind == ApiKind::Gemini ? "gemini-9-image" : "gpt-9-image";
+        StrictServer server(kind, {
+            {think("A page."), look("c1", "640x480+20000")},
+            {say("I see it.")},
+            {think("Two more."), look("c2", "13x13 320x200")},
+            {say("I couldn't see these.")},
+            {think("Another."), look("c3", "320x200+20000")},
+            {say("I see only the new one.")},
+            {fail("This provider has no model " + model + ".")},
+            {look("c4", "320x240")},
+            {say("I'm blind.")},
+            {say("Bye.")},
+        });
+        AgentRig rig("proteus_refused_images", server.url());
+        use_api(rig, kind);
+        proteus::McpManager mcp(nullptr, nullptr, nullptr);
+        add_notes_server(rig, mcp);
+        auto agent = rig.agent();
+        std::string notices;
+        proteus::AgentCallbacks cbs;
+        cbs.on_notice = [&](const std::string& text) { notices += text + "\n"; };
+        const auto ask = [&](const char* prompt, size_t refusals, const std::vector<std::pair<int, int>>& images, const std::string& gone) {
+            const size_t before = server.log().size();
+            notices.clear();
+            const auto res = agent->run_turn(prompt, cbs);
+            const auto log = server.log();
+            const std::string at = api + prompt + ": ";
+            CHECK_CASE(res.ok(), at + (res.ok() ? "" : res.error->message));
+            size_t refused = 0;
+            for (size_t i = before; i < log.size(); ++i) refused += log[i].refused.empty() ? 0 : 1;
+            CHECK_CASE(refused == refusals, at + std::to_string(refused) + " refusals, the last request: " + log.back().refused);
+            CHECK_CASE(log.back().request.images == images, at + std::to_string(log.back().request.images.size()) + " images are left");
+            const auto lines = std::count(notices.begin(), notices.end(), '\n');
+            CHECK_CASE(static_cast<size_t>(lines) == refusals && (refusals == 0 || has(notices, "images")), at + "the notices: " + notices);
+            agent = rig.agent(agent->session_id());
+            CHECK_CASE(results_without_images(agent->messages()) == gone, at + "without images: " + results_without_images(agent->messages()));
+        };
+        ask("Look", 0, {{640, 480}}, "");
+        ask("Look at two more", 1, {{640, 480}}, "6 ");  // the older ones were fine
+        server.max_upload = server.log().back().body.size() + 10000;
+        ask("Look at another", 1, {{320, 200}}, "2 6 ");  // here, it's the size of all together
+        server.max_upload = SIZE_MAX;
+
+        const std::string known_model = agent->config().model;
+        agent->set_model(model);
+        const auto wrong = agent->run_turn("Look with other eyes", {});
+        CHECK_CASE(!wrong.ok() && results_without_images(agent->messages()) == "2 6 ",
+                   api + "the wrong model: " + (wrong.ok() ? wrong.value->final_text : wrong.error->message) + ", without images: " + results_without_images(agent->messages()) +
+                       ", the last request: " + shortened(server.log().back().refused));
+        agent->set_model(known_model);
+
+        server.reads_images = false;
+        ask("Look again", 2, {}, "2 6 10 15 ");
+        ask("Bye", 0, {}, "2 6 10 15 ");
     }
 }
 

@@ -1662,6 +1662,7 @@ bool AgentLoop::may_shorten_results() const {
 void AgentLoop::prepare_history() {
     repair_history(messages_);
     if (!may_shorten_results()) unfold_tool_results(messages_);  // the session may come from another provider
+    take_out_images(images_without_room(messages_, request_with_settings(cfg_)), "there were too many");
     const ModelFacts facts = model();
     if (cfg_.provider != ProviderKind::Anthropic || facts.family != ModelFamily::Claude || messages_.empty()) return;
     // Another server may not know the betas that this conversation needs. It could even drop Claude's summary without
@@ -1685,6 +1686,65 @@ void AgentLoop::keep_summary_as_text() {
     messages_[0].checkpoint->block.clear();
     save_message(messages_[0]);
     leave_out_thinking();
+}
+
+// Takes the images out of these results. The text still names their files, so it says why the model can't see them.
+void AgentLoop::take_out_images(const std::vector<const ToolResultMessage*>& results, const std::string& why) {
+    if (results.empty()) return;
+    size_t counted = messages_.size();  // what the provider has counted, see context_tokens()
+    while (counted > 0 && messages_[counted - 1].context_tokens == 0) --counted;
+    int64_t tokens = 0;
+    for (size_t i = 0; i < messages_.size(); ++i) {
+        const auto size = [&] { return estimate_tokens(std::span(messages_).subspan(i, 1), false); };
+        const int64_t before = size();
+        bool changed = false;
+        for (auto& tr : messages_[i].tool_results) {
+            if (std::find(results.begin(), results.end(), &tr) == results.end()) continue;
+            const std::string line = "\n[The images above are no longer in the conversation: " + why + "]";
+            tr.images.clear();
+            tr.content += line;
+            if (!tr.unfolded.empty()) tr.unfolded += line;
+            changed = true;
+        }
+        if (!changed) continue;
+        if (i < counted) tokens += before - size();
+        save_message(messages_[i]);
+    }
+    if (counted > 0) messages_[counted - 1].context_tokens = std::max<int64_t>(1, messages_[counted - 1].context_tokens - tokens);
+    if (cfg_.provider == ProviderKind::Anthropic) leave_out_thinking();  // it's only valid behind what was there before
+}
+
+// A provider that can't take one image refuses the whole request, and so everything that comes after it. The images that
+// it hasn't seen yet go first, or the older ones if it's about their number or size. Returns false if there are none, or if
+// it's about something else. The user's own images stay.
+bool AgentLoop::take_out_refused_images(int status, const std::string& message, const AgentCallbacks& cbs) {
+    std::string why = to_lower(message);
+    const std::string model = to_lower(cfg_.model);  // "image" can also be a part of its name
+    for (size_t at; !model.empty() && (at = why.find(model)) != std::string::npos;) why.erase(at, model.size());
+    const auto says = [&](const char* words) { return why.find(words) != std::string::npos; };
+    const bool about_images = says("image") && (status == 0 || status == 400 || status == 404 || status == 415 || status == 422);
+    const bool too_much = status == 413 || (about_images && says("many"));
+    if (!about_images && !too_much) return false;
+
+    const CompletionRequest here = request_with_settings(cfg_);
+    const size_t answered = count_answered(messages_);
+    std::vector<const ToolResultMessage*> older, newer;
+    bool users = false;
+    for (size_t i = 0; i < messages_.size(); ++i) {
+        users = users || (i >= answered && !messages_[i].images.empty());
+        for (const auto& tr : messages_[i].tool_results) {
+            const bool shown = std::any_of(tr.images.begin(), tr.images.end(), [&](const auto& img) { return tool_image_problem(here, img).empty(); });
+            if (shown) (i < answered ? older : newer).push_back(&tr);
+        }
+    }
+    if (newer.empty() && users && !too_much) return false;
+    const auto& results = newer.empty() || (too_much && !older.empty()) ? older : newer;
+    if (results.empty()) return false;
+    take_out_images(results, too_much ? "the request was too large with them" : "the provider refused them");
+    if (cbs.on_notice) {
+        cbs.on_notice("The provider refused images that tools have returned. The conversation goes on without them. (" + mcp_line(message) + ")");
+    }
+    return true;
 }
 
 // Claude refuses a conversation in which something has changed before its thinking. Proteus doesn't change anything,
@@ -3050,9 +3110,14 @@ void AgentLoop::keep_shown_images(ToolExecutionResult& res) const {
         return !problem.empty() && (problems.insert(std::move(problem)), true);
     });
     for (const auto& problem : problems) res.output += "\n[Not shown, because " + problem + "]";
-    if (res.images.size() > kMostImages) {
-        res.images.resize(kMostImages);
-        res.output += "\n[Only the first " + std::to_string(kMostImages) + " images are shown]";
+    size_t shown = 0, bytes = 0;
+    for (; shown < std::min(res.images.size(), kMostImages); ++shown) {
+        bytes += res.images[shown].base64_data.size();
+        if (shown > 0 && bytes > kMostImageBytes / 2) break;
+    }
+    if (shown < res.images.size()) {
+        res.images.resize(shown);
+        res.output += "\n[Only the first " + std::to_string(shown) + (shown == 1 ? " image is shown]" : " images are shown]");
     }
 }
 
@@ -4553,12 +4618,15 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (!refused) keep_unfinished("The user interrupted this reply.");
             return Result<TurnSummary>::Err("Cancelled by user");
         }
-        if (!st.ok() && mend_conversation(*st.error, cbs)) {
+        const std::string& failure = st.ok() ? stream_err : st.error->words();
+        const int failure_code = st.ok() ? 0 : st.error->code;
+        const bool nothing_yet = assistant_msg.text.empty() && assistant_msg.tool_calls.empty();
+        if ((!failure.empty() && !refused && nothing_yet && take_out_refused_images(failure_code, failure, cbs)) ||
+            (!st.ok() && mend_conversation(*st.error, cbs))) {
             --turn;  // the same request again
             continue;
         }
-        const std::string& failure = st.ok() ? stream_err : st.error->words();
-        if (!failure.empty() && !refused && is_prompt_too_long(st.ok() ? 0 : st.error->code, failure)) {
+        if (!failure.empty() && !refused && is_prompt_too_long(failure_code, failure)) {
             std::string advice = "Shorten it with /compact, or start a new session.";
             if (cfg_.auto_compact_percent > 0) {
                 advice = "Compacting it didn't help. Shorten the prompt, or use a model with a larger context window.";
@@ -4576,7 +4644,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             }
             if (user_msg.text.size() > 10000) advice += " The prompt alone has " + format_image_size(user_msg.text.size()) + ".";
             return Result<TurnSummary>::Err(
-                Error{"The conversation is too long for the model. " + advice, st.ok() ? 0 : st.error->code, failure});
+                Error{"The conversation is too long for the model. " + advice, failure_code, failure});
         }
         // The provider stopped the reply because of its content. Nothing of it is kept, and none of its
         // tool calls runs. A conversation that still holds the refused prompt would be refused again,

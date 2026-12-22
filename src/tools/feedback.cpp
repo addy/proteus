@@ -968,6 +968,50 @@ FoldResult fold_aged_tool_results(std::vector<Message>& messages,
     return res;
 }
 
+size_t count_answered(std::span<const Message> messages) {
+    size_t count = messages.size();
+    while (count > 0 && messages[count - 1].role != Role::Assistant) --count;
+    return count;
+}
+
+// platform.claude.com/docs/en/build-with-claude/vision, read on 2026-12-22: many models of Claude take 100 images, and with
+// more than 20, none may have a side over 3000 pixels. Bedrock and Gemini take 20 MB for a whole request.
+std::vector<const ToolResultMessage*> images_without_room(std::span<const Message> messages, const CompletionRequest& here) {
+    constexpr int64_t kMostImages = 100, kMostNextToLarge = 20;
+    constexpr int kLarge = 3000;
+    int64_t count = 0, bytes = 0, large = 0;
+    const auto add = [&](const ImageAttachment& img, int sign) {
+        const bool is_large = img.width == 0 || std::max(img.width, img.height) > kLarge;
+        count += sign;
+        bytes += sign * static_cast<int64_t>(img.base64_data.size());
+        if (is_large && here.provider == ProviderKind::Anthropic) large += sign;
+    };
+    const auto add_all = [&](const ToolResultMessage& tr, int sign) {
+        const int64_t before = count;
+        for (const auto& img : tr.images) {
+            if (tool_image_problem(here, img).empty()) add(img, sign);
+        }
+        return count != before;
+    };
+    const auto fits_into = [&](int64_t part) {
+        return count <= (large > 0 ? kMostNextToLarge : kMostImages) / part && bytes <= static_cast<int64_t>(kMostImageBytes) / part;
+    };
+    for (const auto& m : messages) {
+        for (const auto& img : m.images) add(img, 1);
+        for (const auto& tr : m.tool_results) add_all(tr, 1);
+    }
+    std::vector<const ToolResultMessage*> out;
+    if (fits_into(1)) return out;
+    const size_t answered = count_answered(messages);
+    for (size_t i = 0; i < messages.size(); ++i) {
+        for (const auto& tr : messages[i].tool_results) {
+            if (fits_into(i < answered ? 2 : 1)) continue;
+            if (add_all(tr, -1)) out.push_back(&tr);
+        }
+    }
+    return out;
+}
+
 void unfold_tool_results(std::vector<Message>& messages) {
     for (auto& m : messages) {
         for (auto& tc : m.tool_calls) {
