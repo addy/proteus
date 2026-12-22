@@ -3,6 +3,7 @@
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/utf8.hpp"
+#include "core/win_files.hpp"
 
 #include "llm/provider.hpp"
 #include "llm/provider_auth.hpp"
@@ -1271,25 +1272,28 @@ std::string format_stale_read_deltas_note(const std::vector<StaleReadDelta>& del
     return to_valid_utf8(trim(note));
 }
 
-FileStamp stat_file_stamp(const std::string& abs_path) {
+FileStamp to_file_stamp(const struct stat& st) {
     FileStamp fs;
-    struct stat st {};
-    if (stat(abs_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return fs;
+    if (!S_ISREG(st.st_mode)) return fs;
+    // Seconds wouldn't do: a file can be saved twice in one of them.
+    const auto ns = [](const struct timespec& t) { return static_cast<int64_t>(t.tv_sec) * 1000000000 + t.tv_nsec; };
     fs.valid = true;
     fs.size = static_cast<int64_t>(st.st_size);
-    fs.mtime_sec = static_cast<int64_t>(st.st_mtime);
-#ifdef __COSMOPOLITAN__
-    if (!IsWindows()) {
-        fs.ctime_sec = static_cast<int64_t>(st.st_ctime);
+    fs.mtime_ns = ns(st.st_mtim);
+    if (!process_is_windows_host()) {
+        fs.ctime_ns = ns(st.st_ctim);
         fs.ino = static_cast<uint64_t>(st.st_ino);
         fs.dev = static_cast<uint64_t>(st.st_dev);
     }
-#else
-    fs.ctime_sec = static_cast<int64_t>(st.st_ctime);
-    fs.ino = static_cast<uint64_t>(st.st_ino);
-    fs.dev = static_cast<uint64_t>(st.st_dev);
-#endif
     return fs;
+}
+
+FileStamp stat_file_stamp(const std::string& abs_path) {
+    FileStamp fs;
+    fs.valid = windows_file_state(abs_path, fs.size, fs.mtime_ns);
+    if (fs.valid) return fs;
+    struct stat st {};
+    return stat(abs_path.c_str(), &st) == 0 ? to_file_stamp(st) : FileStamp{};
 }
 
 void ReadLedger::clear_entry_snapshot_locked(Entry& e) {
@@ -1403,6 +1407,7 @@ void ReadLedger::record_read(const std::string& abs_path,
 
 bool ReadLedger::check_and_mark_repeated_read(const std::string& abs_path,
                                               const FileStamp& stamp,
+                                              const std::string& content_sha256,
                                               size_t start_line,
                                               size_t end_line) {
     if (!stamp.valid) return false;
@@ -1410,7 +1415,7 @@ bool ReadLedger::check_and_mark_repeated_read(const std::string& abs_path,
     auto it = entries_.find(abs_path);
     if (it == entries_.end()) return false;
     Entry& e = it->second;
-    if (e.stamp != stamp) return false;
+    if (e.stamp != stamp || (!content_sha256.empty() && e.sha256 != content_sha256)) return false;
 
     bool covered = false;
     for (const auto& r : e.ranges) {

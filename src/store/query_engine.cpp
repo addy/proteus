@@ -943,10 +943,7 @@ Status QueryEngine::populate_repo_symbols(sqlite3* mem_db,
             continue;
         }
 
-        FileStamp stamp;
-        stamp.valid = true;
-        stamp.mtime_sec = static_cast<int64_t>(fst.st_mtime);
-        stamp.size = static_cast<int64_t>(fst.st_size);
+        const FileStamp stamp = to_file_stamp(fst);
 
         std::vector<RepoSymbolRow> syms;
         bool cache_hit = false;
