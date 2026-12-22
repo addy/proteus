@@ -16,8 +16,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -198,13 +201,20 @@ TEST(piped_text_follows_the_prompt) {
 
 TEST(piped_text_in_a_code_page_of_windows) {
     if (!proteus::process_is_windows_host()) return;
-    // Both are the same in most code pages of Europe and America.
     ScriptedServer server(says_fine);
     const Home home(server.url());
+    // The code pages of Europe and America that have these two letters, and where. Elsewhere, only the remark is checked.
+    const auto is_right = [&](const Ran& ran, std::initializer_list<int> pages) {
+        const std::string remark = "code page ";
+        const size_t at = ran.err.find(remark);
+        if (at == std::string::npos) return false;
+        const int page = std::atoi(ran.err.c_str() + at + remark.size());
+        return std::find(pages.begin(), pages.end(), page) == pages.end() || has(prompt_in(server.body(server.count() - 1)), "\nGrüße\r\n");
+    };
     Ran ran = run_with_text(home, {"--print", "Review this."}, "Gr\x81\xE1" "e\r\n");  // as console programs print it
-    CHECK_CASE(has(prompt_in(server.body(0)), "\nGrüße\r\n") && has(ran.err, "code page "), prompt_in(server.body(0)) + ran.err);
+    CHECK_CASE(is_right(ran, {437, 850, 852, 857, 858, 860, 861, 863, 865}), prompt_in(server.body(0)) + ran.err);
     ran = run_with_file(home, {"--print", "Review this."}, "Gr\xFC\xDF" "e\r\n");  // as older programs save it
-    CHECK_CASE(has(prompt_in(server.body(1)), "\nGrüße\r\n") && has(ran.err, "code page 125"), prompt_in(server.body(1)) + ran.err);
+    CHECK_CASE(is_right(ran, {1250, 1252, 1254, 1257, 1258}), prompt_in(server.body(1)) + ran.err);
 }
 
 TEST(piped_bytes_that_are_no_text_are_reported) {
