@@ -1606,22 +1606,43 @@ Result<std::vector<McpToolInfo>> McpClient::list_tools(int timeout_ms) {
     return Tools::Ok(std::move(out));
 }
 
+// Arguments are text from the model, a script or the user. Returns them as one object on one line, with the same values,
+// also if a number is larger than ours can be.
+static Result<std::string> mcpc_arguments(const std::string& text) {
+    if (text.find_first_not_of(" \t\r\n") == std::string::npos) return Result<std::string>::Ok("{}");
+    yyjson_doc* doc = yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW);
+    if (!doc) {  // a script can have cut a character in half
+        const std::string clean = clean_json_text(text);
+        doc = yyjson_read(clean.data(), clean.size(), YYJSON_READ_NUMBER_AS_RAW);
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    std::string object = yyjson_is_obj(root) ? val_to_json(root) : "";
+    yyjson_doc_free(doc);
+    if (object.empty()) return Result<std::string>::Err("The arguments have to be one JSON object. These aren't: " + mcp_line(text, 200));
+    return Result<std::string>::Ok(std::move(object));
+}
+
+// The parameters of a request for a tool or a prompt.
+static Result<std::string> mcpc_params_for(const std::string& name, const std::string& arguments) {
+    auto object = mcpc_arguments(arguments);
+    if (!object.ok()) return object;
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "name", name.c_str());
+    yyjson_mut_obj_add_val(doc, root, "arguments", yyjson_mut_rawn(doc, object.value->data(), object.value->size()));
+    std::string params = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return Result<std::string>::Ok(std::move(params));
+}
+
 Result<McpContent> McpClient::call_tool(const std::string& tool_name,
                                         const std::string& args_json,
                                         const std::function<bool()>& should_cancel,
                                         const std::string& folder) {
-    std::string a = args_json.empty() ? "{}" : args_json;
-    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-    yyjson_mut_val* root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_str(doc, root, "name", tool_name.c_str());
-    std::string prefix = mut_to_json(doc);
-    yyjson_mut_doc_free(doc);
-    // Inject raw JSON object as "arguments"
-    if (!prefix.empty() && prefix.back() == '}') prefix.pop_back();
-    std::string params = prefix + ",\"arguments\":" + a + "}";
-
-    auto res = mcpc_with_timeout_hint(rpc_request("tools/call", params, cfg_.timeout_ms, should_cancel));
+    const auto params = mcpc_params_for(tool_name, args_json);
+    if (!params.ok()) return Result<McpContent>::Err(params.error->message);
+    auto res = mcpc_with_timeout_hint(rpc_request("tools/call", *params.value, cfg_.timeout_ms, should_cancel));
     if (!res.ok()) return Result<McpContent>::Err(res.error->message, res.error->code);
 
     bool is_err = false;
@@ -1697,15 +1718,8 @@ Result<std::vector<McpPromptInfo>> McpClient::list_prompts() {
 
 Result<std::string> McpClient::get_prompt(const std::string& prompt_name,
                                           const std::string& args_json) {
-    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-    yyjson_mut_val* root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_str(doc, root, "name", prompt_name.c_str());
-    std::string prefix = mut_to_json(doc);
-    yyjson_mut_doc_free(doc);
-    if (!prefix.empty() && prefix.back() == '}') prefix.pop_back();
-    std::string a = args_json.empty() ? "{}" : args_json;
-    return rpc_request("prompts/get", prefix + ",\"arguments\":" + a + "}");
+    const auto params = mcpc_params_for(prompt_name, args_json);
+    return params.ok() ? rpc_request("prompts/get", *params.value) : params;
 }
 
 // --- Default Interactive Elicitation Prompt ---
@@ -2459,9 +2473,29 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
                                              const std::string* hook_question,
                                              const std::function<bool()>& should_cancel,
                                              const std::string& folder) {
-    int64_t t0 = unix_now_ms();
+    int64_t start_ms = unix_now_ms();
     std::string perm_tool_name = "mcp:" + server_name + ":" + tool_name;
     std::string decision_label = "allow";
+    const auto finished = [&](ToolExecutionResult out) {
+        if (store_ && store_->is_open() && !session_id.empty()) {
+            ToolAuditRecord aud;
+            aud.session_id = session_id;
+            aud.parent_call_id = parent_call_id;
+            aud.tool_name = perm_tool_name;
+            aud.args_json = args_json;
+            aud.decision = decision_label;
+            aud.duration_ms = unix_now_ms() - start_ms;
+            aud.result_summary = utf8_prefix(out.output, 512);
+            aud.is_error = out.is_error;
+            (void)store_->log_tool_audit(aud);
+        }
+        return out;
+    };
+
+    // Nobody is asked about a call that can't be made.
+    if (const auto arguments = mcpc_arguments(args_json); !arguments.ok()) {
+        return finished({"Error: " + arguments.error->message, true, "", decision_label});
+    }
 
     if (permissions_) {
         PermissionRequest preq;
@@ -2471,27 +2505,10 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
         preq.details = args_json;
         auto dec = permissions_->check(preq, hook_question);
         decision_label = dec.decision_label;
-        if (!dec.allowed) {
-            ToolExecutionResult denied{"Permission denied: " + dec.reason, true, "",
-                                       decision_label};
-            if (store_ && store_->is_open() && !session_id.empty()) {
-                ToolAuditRecord aud;
-                aud.session_id = session_id;
-                aud.parent_call_id = parent_call_id;
-                aud.tool_name = perm_tool_name;
-                aud.args_json = args_json;
-                aud.decision = decision_label;
-                aud.duration_ms = unix_now_ms() - t0;
-                aud.result_summary = denied.output;
-                aud.is_error = true;
-                (void)store_->log_tool_audit(aud);
-            }
-            return denied;
-        }
+        if (!dec.allowed) return finished({"Permission denied: " + dec.reason, true, "", decision_label});
     }
 
-    // Reset timer after interactive permission check so tool_audit.duration_ms reflects execution time.
-    t0 = unix_now_ms();
+    start_ms = unix_now_ms();  // the time that the user has taken for the answer isn't the tool's
 
     auto call_res = call_tool(server_name, tool_name, args_json, should_cancel, folder);
     const bool from_script = !parent_call_id.empty();
@@ -2500,20 +2517,7 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
             ? ToolExecutionResult{from_script ? call_res.value->for_scripts() : std::move(call_res.value->text), false, "", decision_label}
             : ToolExecutionResult{"Error: " + call_res.error->message, true, "", decision_label};
     if (call_res.ok()) out.images = std::move(call_res.value->images);
-
-    if (store_ && store_->is_open() && !session_id.empty()) {
-        ToolAuditRecord aud;
-        aud.session_id = session_id;
-        aud.parent_call_id = parent_call_id;
-        aud.tool_name = perm_tool_name;
-        aud.args_json = args_json;
-        aud.decision = decision_label;
-        aud.duration_ms = unix_now_ms() - t0;
-        aud.result_summary = utf8_prefix(out.output, 512);
-        aud.is_error = out.is_error;
-        (void)store_->log_tool_audit(aud);
-    }
-    return out;
+    return finished(std::move(out));
 }
 
 McpWaitNotice::McpWaitNotice(const McpManager& servers, std::function<void(const std::string& text)> say)
