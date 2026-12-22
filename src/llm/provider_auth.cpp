@@ -1170,12 +1170,14 @@ ReportedModel auth_read_anthropic_model(const std::string& id, yyjson_val* item)
     auto supported = [](yyjson_val* obj, const char* key) {
         return json_bool(yyjson_obj_get(obj, key), "supported", false);
     };
-    // The field is documented for the newest version of the API. Where it is missing, the table decides.
+    // Where the list doesn't say something, the table decides. "disabled" is documented for the newest version of
+    // the API only.
     const bool off = yyjson_obj_get(types, "disabled") ? supported(types, "disabled")
                                                        : model_facts("anthropic", id).accepts(Effort::Off);
     uint8_t efforts = off ? effort_bit(Effort::Off) : uint8_t{0};
     if (supported(types, "adaptive")) {
         r.thinking = ThinkingControl::Adaptive;
+        if (!yyjson_is_obj(levels)) return r;
         for (Effort e : {Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max}) {
             if (supported(levels, effort_name(e))) efforts |= effort_bit(e);
         }
