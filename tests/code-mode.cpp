@@ -14,7 +14,9 @@
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -273,6 +275,129 @@ TEST(a_script_can_write_after_a_late_answer) {
     CHECK_CASE(over.output == "Error: Code Mode timed out after 2000 ms" && user.closed_questions == 1 && !file_exists(rig.ws + "/never.txt"), over.output);
 }
 
+// Without the columns in a stack, because how QuickJS counts them doesn't matter.
+static std::string lines_only(const std::string& output) {
+    std::string out;
+    for (size_t i = 0; i < output.size(); ++i) {
+        const size_t digits = output[i] == ':' ? output.find_first_not_of("0123456789", i + 1) : i + 1;
+        const bool is_column = digits > i + 1 && !out.empty() && std::isdigit(static_cast<unsigned char>(out.back()));
+        if (is_column) i = std::min(digits, output.size()) - 1;
+        else out += output[i];
+    }
+    return out;
+}
+
+TEST(errors_name_the_line_of_the_script) {
+    AgentRig rig("proteus_script_lines", kNoServer);
+    write_file_str(rig.ws + "/a.txt", "a");
+    auto agent = rig.agent();
+    const std::string gone = "'gone.txt' doesn't exist. Paths are relative to " + proteus::native_path(rig.ws) + ".";
+    struct Case {
+        const char* what;
+        const char* code;
+        std::string output;
+    };
+    const Case cases[] = {
+        {"an error of the script", "const a = 1;\nfunction check(x) {\n  throw new Error('no ' + x);\n}\ncheck(a);",
+         "Error: no 1\n    at check (<code_exec>:3)\n    at <anonymous> (<code_exec>:5)"},
+        {"TypeScript", "interface A { a: number }\nconst a: A = { a: 1 };\nconst b = a as any;\nb.x.y = 2;",
+         "Error: TypeError: cannot set property 'y' of undefined\n    at <anonymous> (<code_exec>:4)"},
+        {"a mistake in the code", "const a = 1;\nconst b = ;\nreturn a;", "Error: SyntaxError: unexpected token in expression: ';'\n    at <code_exec>:2"},
+        {"a tool", "const a = 1;\nconsole.log(a);\nreturn await tools.read({ path: 'gone.txt' });", "1\n\nError: " + gone + "\n    at <anonymous> (<code_exec>:3)"},
+        {"a tool in a function, after others", "async function load(path) {\n  await tools.read({ path: 'a.txt' });\n  return await tools.read({ path });\n}\nawait load('gone.txt');",
+         "Error: " + gone + "\n    at load (<code_exec>:3)"},
+        {"tools in Promise.all", "await Promise.all(\n  ['a.txt', 'gone.txt'].map((path) =>\n    tools.read({ path })));",
+         "Error: " + gone + "\n    at <anonymous> (<code_exec>:3)\n    at map (native)\n    at <anonymous> (<code_exec>:2)"},
+        {"session.query", "\nreturn await session.query('SELECT 1 +');", "Error: incomplete input\n    at <anonymous> (<code_exec>:2)"},
+        {"a function of ours", "\nsetTimeout('x', 5);", "Error: TypeError: setTimeout needs a function\n    at <anonymous> (<code_exec>:2)"},
+        {"in a timer", "setTimeout(() => {\n  throw new Error('late');\n}, 5);\nawait new Promise((resolve) => setTimeout(resolve, 5000));", "Error: late\n    at <anonymous> (<code_exec>:2)"},
+        {"an error behind it", "try {\n  await tools.read({ path: 'gone.txt' });\n} catch (e) {\n  throw new Error('no data', { cause: e });\n}",
+         "Error: no data\n    at <anonymous> (<code_exec>:4)\nCaused by: " + gone + "\n    at <anonymous> (<code_exec>:2)"},
+        {"several errors behind it", "await Promise.any([\n  tools.read({ path: 'gone.txt' }),\n  Promise.reject(new TypeError('no'))]);",
+         "Error: AggregateError\n    at <anonymous> (<code_exec>:3)\nCaused by: " + gone + "\n    at <anonymous> (<code_exec>:2)\nCaused by: TypeError: no\n    at <anonymous> (<code_exec>:3)"},
+        {"a bracket is missing", "const a = 1;\nif (a) {\n  console.log(a);\nreturn a;", "Error: SyntaxError: A bracket is missing in the script, or there is one too many"},
+        {"one too many", "return 1; }", "Error: SyntaxError: A bracket is missing in the script, or there is one too many"},
+    };
+    for (const Case& c : cases) {
+        const auto res = run_script(*agent, c.code);
+        CHECK_CASE(res.is_error && lines_only(res.output) == c.output, std::string(c.what) + ": " + res.output);
+    }
+
+    // A tool of the model's own has a name of its own.
+    const auto own = run_script(*agent, "await session.promoteTool({ name: 'load_it', description: 'Loads', scope: 'session',\n"
+                                        "  code: 'export default async (args, { tools }) => {\\n  return await tools.read({ path: \"gone.txt\" });\\n};' });\n"
+                                        "return await tools.load_it({});");
+    CHECK_CASE(lines_only(own.output) == "Error: " + gone + "\n    at <anonymous> (<load_it>:2)\n    at <anonymous> (<code_exec>:3)", own.output);
+    // However long the text of an error is, the line is there.
+    const auto flood = run_script(*agent, "console.log('o'.repeat(40000));\nthrow new Error('x'.repeat(60000));");
+    CHECK_CASE(flood.is_error && has(flood.output, "oooo\n...(output truncated)") && lines_only(flood.output).ends_with("x...(truncated)\n    at <anonymous> (<code_exec>:2)"),
+               flood.output.substr(flood.output.size() - 200));
+}
+
+TEST(a_failed_call_that_nobody_awaits_is_an_error) {
+    AgentRig rig("proteus_forgotten_await", kNoServer);
+    write_file_str(rig.ws + "/a.txt", "a");
+    auto agent = rig.agent();
+    const std::string forgotten = "Error: A call that wasn't awaited failed: ";
+    const std::string gone = "'gone.txt' doesn't exist. Paths are relative to " + proteus::native_path(rig.ws) + ".";
+    struct Case {
+        const char* what;
+        const char* code;
+        bool is_error;
+        std::string output;
+    };
+    const Case cases[] = {
+        {"a tool", "tools.read({ path: 'gone.txt' });\nreturn 'done';", true, "done\n\n" + forgotten + gone + "\n    at <anonymous> (<code_exec>:1)"},
+        {"a function", "async function save() {\n  await tools.read({ path: 'gone.txt' });\n}\nsave();\nconsole.log('saved');", true,
+         "saved\n\n" + forgotten + gone + "\n    at save (<code_exec>:2)\n    at <anonymous> (<code_exec>:4)"},
+        {"two of them, and one that is fine", "tools.read({ path: 'a.txt' });\nsession.query('SELECT 1 +');\ntools.read({ path: 'gone.txt' });", true,
+         forgotten + "incomplete input\n    at <anonymous> (<code_exec>:2)\n" + forgotten + gone + "\n    at <anonymous> (<code_exec>:3)"},
+        {"next to another error", "const all = ['gone.txt', 'gone.txt'].map((path) => tools.read({ path }));\nthrow new Error('first');", true,
+         "Error: first\n    at <anonymous> (<code_exec>:2)\n" + forgotten + gone + "\n    at <anonymous> (<code_exec>:1)\n    at map (native)\n    at <anonymous> (<code_exec>:1)"},
+        {"in then()", "tools.read({ path: 'a.txt' }).then((text) => text.no.thing);", true,
+         forgotten + "TypeError: cannot read property 'thing' of undefined\n    at <anonymous> (<code_exec>:1)"},
+        {"a reason that is no error", "Promise.reject({ code: 5 });", true, forgotten + "{\"code\":5}"},
+        // These handle the error, sooner or later.
+        {"catch()", "tools.read({ path: 'gone.txt' }).catch(() => {});\nreturn 'done';", false, "done"},
+        {"awaited later", "const text = tools.read({ path: 'gone.txt' });\nawait tools.read({ path: 'a.txt' });\nawait new Promise((resolve) => setTimeout(resolve, 50));\n"
+                          "try { await text; } catch { return 'caught'; }", false, "caught"},
+        {"allSettled()", "const all = await Promise.allSettled([tools.read({ path: 'gone.txt' }), tools.read({ path: 'a.txt' })]);\nreturn all.map((one) => one.status).join();", false,
+         "rejected,fulfilled"},
+        {"race()", "return await Promise.race([Promise.resolve('first'), tools.read({ path: 'gone.txt' })]);", false, "first"},
+        // Here the script doesn't come to its end.
+        {"a promise that nothing settles", "console.log('one');\nawait new Promise(() => {});\nconsole.log('two');", true,
+         "one\n\nError: The script waits for a promise that nothing settles, so it stopped before its end"},
+        {"the same because of a failed call", "await new Promise((resolve) => tools.read({ path: 'gone.txt' }).then(resolve));", true,
+         "Error: The script waits for a promise that nothing settles, so it stopped before its end\n" + forgotten + gone + "\n    at <anonymous> (<code_exec>:1)\n    at Promise (native)\n    at <anonymous> (<code_exec>:1)"},
+        {"a value that can't be stored", "const a = {};\na.a = a;\nsession.state.set('a', a);\nreturn 'stored';", true, "Error: TypeError: circular reference\n    at <anonymous> (<code_exec>:3)"},
+    };
+    for (const Case& c : cases) {
+        const auto res = run_script(*agent, c.code);
+        CHECK_CASE(res.is_error == c.is_error && lines_only(res.output) == c.output, std::string(c.what) + ": " + res.output);
+    }
+}
+
+TEST(a_failed_call_in_verify_ts_counts) {
+    proteus::CodeModeEngine engine(nullptr, nullptr, [](const std::string&, const std::string&, const std::string&, const std::function<bool()>&) {
+        return proteus::ToolExecutionResult{"Error: 2 tests failed", true, "", ""};
+    });
+    proteus::CodeModeOptions opts;
+    opts.capture_return_json = opts.export_default_fn = true;
+    opts.script_name = "verify.ts";
+    const auto verdict = [&](const std::string& returned, bool fail_closed) {
+        const auto res = engine.execute("export default async (ctx) => {\n  ctx.tools.shell({ command: 'make test' });\n  return " + returned + ";\n};", "s", "c", opts);
+        return proteus::parse_verify_verdict(res, "verify.ts", 1, fail_closed);
+    };
+    const std::string why = "verify.ts execution error: A call that wasn't awaited failed: 2 tests failed\n    at <anonymous> (verify.ts:2)";
+    const auto open = verdict("true", false);
+    CHECK_CASE(open.passed && open.script_error && open.issues.size() == 1 && lines_only(open.issues[0].message).starts_with(why), "without --verify-fail-closed: " + open.summary);
+    const auto closed = verdict("true", true);
+    CHECK_CASE(!closed.passed && lines_only(closed.summary) == why, "with it: " + closed.summary);
+    // The script has found something itself.
+    const auto failed = verdict("{ pass: false, summary: 'No tests for a.cpp' }", false);
+    CHECK_CASE(!failed.passed && failed.summary == "No tests for a.cpp", "its own verdict: " + failed.summary);
+}
+
 // --- The audit log ---
 
 TEST(a_refused_script_is_in_the_audit_log) {
@@ -526,7 +651,7 @@ TEST(scripts_have_timers) {
     }
 
     const auto broken = run_alone("setTimeout(() => { throw new Error('in the timer'); }, 1);\nawait new Promise((resolve) => setTimeout(resolve, 50));\nreturn 'fine';");
-    CHECK_CASE(broken.is_error && broken.output.starts_with("Error: Error: in the timer"), "an error in a timer: " + broken.output);
+    CHECK_CASE(broken.is_error && broken.output.starts_with("Error: in the timer\n"), "an error in a timer: " + broken.output);
 
     // Waiting takes from the time of the script.
     proteus::CodeModeOptions options;
@@ -607,7 +732,7 @@ TEST(what_a_script_cannot_do_gets_a_hint) {
         {"import './setup';", "Error: SyntaxError: line 1: `import` "},
         {"import fs = require('fs');", "Error: SyntaxError: line 1: `import` "},
         {"const fs = await import('fs');", "Error: ReferenceError: `import` "},
-        {"const { execSync } = require('child_process');", "Error: Error: `require` "},
+        {"const { execSync } = require('child_process');", "Error: `require` "},
     };
     for (const Snippet& s : snippets) {
         const auto res = run_alone(s.code);
