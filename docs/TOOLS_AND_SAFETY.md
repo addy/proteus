@@ -83,8 +83,8 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
   | Question about | What the rule covers |
   |---|---|
   | Shell command | The words that identify it, such as `git add …` or `npm test …`, compared word by word. Every part of a chain needs a rule or must only read, and must run inside the workspace. Commands that could do anything (`rm`, `curl`, `python -c`, `docker run`, redirections to files) and chains with `pushd` are saved word for word |
-  | `write`, `edit` | Files in the workspace, except secret files |
-  | A secret file, or one outside the workspace | That file; for `glob` and `grep`, that folder |
+  | `write`, `edit` | Files in the workspace, except secret files and everything in a `.git` folder, because `git` runs programs that its own files name |
+  | A secret file, one in `.git`, or one outside the workspace | That file; for `glob` and `grep`, that folder |
   | MCP | One tool of one server, or the resources of one server |
   | `web_fetch` | One scheme, host and port |
   | `code_exec`, `subagent`, plugin tools | That tool |
@@ -95,9 +95,10 @@ Select a mode via `--mode <auto|ask|yolo>`, `--yolo`, or `/mode`:
   - `;`, `|`, `||`, `&&`, `2>&1` and redirections to the null device are understood, and so is `cd` in front of another command. If it isn't certain where a `cd` ends up, `git` asks after it.
   - These always ask: comments, more than one line, variables, substitutions, blocks, redirections to files, unknown programs or flags, programs that start other programs or use the network, and the shells `cmd`, `nu` and `fish`.
   - On Windows, `--shell bash` and `--shell sh` ask for every command with double quotes or `\\`, because those don't reach the shell as written.
-  - A command that names a secret file asks (`.env*`, `.ssh`, `.aws`, private keys and similar), and so does a wildcard that could stand for one. So does `git` in a folder that has a repository of its own.
+  - A command that names a secret file asks (`.env*`, `.ssh`, `.aws`, private keys and similar), also when it names a link to one, and so does a wildcard that could stand for one. So does `git` in a folder that has a repository of its own.
   - The read-only Apparatus lock and `--dry-run` use the same check.
 - **Deletes that go too far:** A recursive delete of `/`, a drive, the home folder, the workspace or a folder above either is refused in every mode, including `yolo`, and whatever rules allow. Proteus recognizes `rm -r`, `find -delete`, `Remove-Item -Recurse` and its aliases, `rd /s` and `del /s`, also with `~`, `$HOME` or `*`, and inside nested shells. It is a net for mistakes, not a sandbox.
+  - A filter helps only if it names what to delete. `find ~ ! -name keep -delete` is refused, because it deletes everything but one name. In the workspace itself, leaving something out asks like other deletes: `Remove-Item * -Recurse -Exclude .git`.
   - A delete is checked in every folder it could run in. `cd build; rm -rf *` is refused if there is no folder `build`, because the delete would still run. `cd build && rm -rf *` and `cd build || exit 1` in front of it are fine. So is `cd build -ErrorAction Stop; ...` in Windows PowerShell, which has no `&&`.
   - A variable without a value counts as empty: `rm -rf "$OUT"/*` is refused if nothing sets `OUT`. Every command starts in a new shell, so it has to be set in the same command.
   - A here-document is read as commands too, because a shell may run it. Two kinds are left alone: text that `cat` or `tee` writes, unless something else in the same command may run it, and messages for `git` or `gh`.
@@ -128,7 +129,7 @@ The TUI and `--chat` [ask you](CLI_AND_TUI.md#trusting-a-project). Everything el
 When an APE binary contains `/zip/apparatus.json` and/or `/zip/policy.json` (minted with `proteus pack`), those settings are loaded strictly from `/zip/` before CLI flags or SQLite rules are applied:
 
 - **Locked `Deny` / `Ask` rules:** Take precedence over persistent SQLite `Allow` rules, session approvals, and `yolo` mode. A locked `Ask` comes back every time; its answer can't be saved.
-- **Shell patterns and chained commands:** Policies are stricter here than in version 0.7.1. A `deny` or `ask` pattern applies when the whole command or any part of it matches, also inside substitutions, blocks and nested shells, and `*` in it matches across slashes. An `allow` pattern with `*` or `?` has to match every part of a chain, except parts that only read. An `allow` target without wildcards still stands for exactly that command.
+- **Shell patterns and chained commands:** Policies are stricter here than in version 0.7.1. A `deny` or `ask` pattern applies when the whole command or any part of it matches, also inside substitutions, blocks and nested shells, and `*` in it matches across slashes. It can't see into a script file or a command that is encoded, such as `powershell -EncodedCommand`. An `allow` pattern with `*` or `?` has to match every part of a chain, except parts that only read. An `allow` target without wildcards still stands for exactly that command.
 - **`lock_yolo` / `lock_mode`:** Reject `--yolo`, `--mode yolo`, and `/mode` downgrades in CLI, `--chat`, and TUI with a warning/error while preserving the locked mode. Stricter mode changes (e.g. `auto` → `ask`) remain allowed.
 - **`read_only`:** Unconditionally blocks `write`, `edit`, and any `shell` command failing `is_readonly_shell_command()` (even if `--yolo` is passed), and locks `yolo` off.
 - **`disabled_tools`:** Removes listed tools from the advertised schema and denies calls deterministically.

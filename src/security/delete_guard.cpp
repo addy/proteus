@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <sys/stat.h>
 #include <utility>
 #include <vector>
@@ -16,6 +17,8 @@
 namespace proteus {
 
 namespace delguard {
+
+constexpr const char* kWorkspace = "the workspace";
 
 struct Protected {
     std::string path;
@@ -53,8 +56,8 @@ struct Guard {
 
     Guard(const ShellContext& ctx, const std::string& main_workspace) : home(home_folder(ctx.windows)) {
         add_with_parents(home, "the home folder");
-        add_with_parents(ctx.workspace_dir, "the workspace");
-        add_with_parents(main_workspace, "the workspace");
+        add_with_parents(ctx.workspace_dir, kWorkspace);
+        add_with_parents(main_workspace, kWorkspace);
     }
 
     void add_with_parents(const std::string& folder, const std::string& what) {
@@ -79,7 +82,9 @@ struct Guard {
         return true;
     }
 
-    std::string check(std::string target, const std::string& cwd, bool windows, std::string_view shell) const {
+    // With `spares`, the command leaves something out by name. That is a usual way to empty a workspace.
+    std::string check(std::string target, const std::string& cwd, bool windows, std::string_view shell,
+                      bool spares) const {
         target = trim(target);
         if (target.empty() || target.find("$()") != std::string::npos) return "";
         for (char& c : target) {
@@ -134,6 +139,7 @@ struct Guard {
                                      : join_path(real_path(path.substr(0, last < root_of(path) ? root_of(path) : last)).path,
                                                  path.substr(last + 1));
         for (const Protected& k : kept) {
+            if (spares && k.what == kWorkspace) continue;
             if (same_path(k.path, path) || same_path(k.path, real)) return k.what + " (" + k.path + ")";
             if (glob && (glob_match(path, k.path) ||
                          (paths_ignore_case() && glob_match(to_lower(path), to_lower(k.path))))) {
@@ -146,8 +152,21 @@ struct Guard {
 
 struct Deletion {
     bool recursive = false;
+    bool spares = false;  // deletes all but what it names
     std::vector<std::string> targets;
 };
+
+// What a filter lets through, the least first.
+enum class Passes : uint8_t {
+    Named,  // only what it names
+    Rest,   // all but what it names
+    All,
+};
+
+static Passes named(std::string pattern) {
+    std::erase(pattern, '/');  // ./* and */* match everything too
+    return Guard::matches_all(pattern) ? Passes::All : Passes::Named;
+}
 
 static std::string program_name(std::string w) {
     w = to_lower(w);
@@ -192,26 +211,87 @@ static std::vector<std::string> list_items(std::string_view word) {
     return out;
 }
 
+// Reads -Filter, -Include or -Exclude and moves `i` to the end of its value. nullopt for anything else.
+static std::optional<Passes> ps_filter(const std::vector<std::string>& w, size_t& i) {
+    const size_t colon = w[i].find(':');
+    const std::string name = to_lower(w[i].substr(0, colon));
+    const bool leaves_out = name.size() >= 3 && std::string_view("-exclude").starts_with(name);
+    if (!leaves_out && !(name.size() >= 3 && std::string_view("-filter").starts_with(name)) &&
+        !(name.size() >= 4 && std::string_view("-include").starts_with(name))) {
+        return std::nullopt;
+    }
+    std::string value = colon == std::string::npos ? "" : w[i].substr(colon + 1);
+    // A list may be several words: a, b
+    for (bool more = value.empty(); i + 1 < w.size() && (more || value.ends_with(',') || w[i + 1].starts_with(','));) {
+        value += w[++i];
+        more = false;
+    }
+    if (leaves_out) return Passes::Rest;
+    Passes out = Passes::Named;
+    for (const std::string& item : list_items(value)) out = std::max(out, named(item));
+    return out;
+}
+
+static Deletion filtered(Deletion d, Passes passes) {
+    if (passes == Passes::Named) d.targets.clear();
+    d.spares = d.spares || passes == Passes::Rest;
+    return d;
+}
+
 // Remove-Item and its aliases. `piped` is what Get-ChildItem or Get-Item handed over.
-static Deletion remove_item(const std::vector<std::string>& w, const std::vector<std::string>& piped) {
+static Deletion remove_item(const std::vector<std::string>& w, const Deletion& piped) {
     Deletion d;
-    bool filtered = false;
+    Passes passes = Passes::All;
     for (size_t i = 1; i < w.size(); ++i) {
         std::string low = to_lower(w[i]);
         if (low.size() < 2 || low[0] != '-') {
             for (std::string& t : list_items(w[i])) d.targets.push_back(std::move(t));
             continue;
         }
+        if (const std::optional<Passes> filter = ps_filter(w, i)) {
+            passes = std::min(passes, *filter);
+            continue;
+        }
         std::string name = low.substr(1, low.find(':') == std::string::npos ? std::string::npos : low.find(':') - 1);
         const bool off = low.ends_with(":$false");
         if (!off && !name.empty() && std::string_view("recurse").starts_with(name)) d.recursive = true;
         else if (name == "rf" || name == "fr") d.recursive = true;
-        else if (among("filter include exclude", name)) filtered = true;
-        if (among("filter include exclude erroraction ea stream", name) && low.find(':') == std::string::npos) ++i;
+        else if (among("erroraction ea stream", name) && low.find(':') == std::string::npos) ++i;
     }
-    if (d.targets.empty()) d.targets = piped;
-    if (filtered) d.targets.clear();
-    return d;
+    if (d.targets.empty() && !piped.targets.empty()) {
+        d.targets = piped.targets;
+        d.spares = piped.spares;
+        d.recursive = d.recursive || piped.recursive;
+    }
+    return filtered(std::move(d), passes);
+}
+
+// Get-ChildItem and Get-Item: the folders they hand over, or folder/* for what is in them.
+static Deletion list_item(const std::vector<std::string>& w, bool contents) {
+    Deletion d;
+    Passes passes = Passes::All;
+    bool only_files = false;
+    const std::string below = contents ? "/*" : "";
+    for (size_t i = 1; i < w.size(); ++i) {
+        const std::string flag = to_lower(w[i]);
+        if (!flag.starts_with('-')) {
+            for (const std::string& t : list_items(w[i])) d.targets.push_back(t + below);
+        } else if (const std::optional<Passes> filter = ps_filter(w, i)) {
+            passes = std::min(passes, *filter);
+        } else if (flag == "-attributes") {
+            passes = Passes::Named;
+            ++i;
+        } else if (flag == "-file") {
+            only_files = true;
+        } else if (flag.size() > 1 && std::string_view("-recurse").starts_with(flag)) {
+            d.recursive = true;
+        } else if (among("-erroraction -ea -depth", flag)) {
+            ++i;
+        }
+    }
+    if (only_files && !d.recursive) passes = Passes::Named;
+    if (d.targets.empty() && contents) d.targets.push_back("./*");  // also for an empty path
+    return filtered(std::move(d), passes);
 }
 
 // rd /s and del /s
@@ -233,34 +313,105 @@ static Deletion cmd_delete(const std::vector<std::string>& w) {
     return d;
 }
 
-// find <folders> -delete, unless something narrows down what it finds.
+// Goes through the tests of `find` the way it does, to see how much of its folders it deletes.
+class FindTests {
+public:
+    FindTests(const std::vector<std::string>& words, size_t from) : w_(words), i_(from) { (void)any_of(Passes::All); }
+
+    std::optional<Passes> deleted() const { return deleted_; }
+
+private:
+    bool more() const { return i_ < w_.size(); }
+    std::string next() { return more() ? w_[i_++] : std::string(); }
+
+    // What a test turns down. Not everything, even if it lets everything through as far as we know: files
+    // and folders count as everything.
+    static Passes turned_down(Passes p) {
+        return p == Passes::Named ? Passes::Rest : p == Passes::Rest ? Passes::Named : Passes::All;
+    }
+
+    // Tests with -o between them. `reach` is what gets as far as here.
+    Passes any_of(Passes reach) {
+        Passes out = all_of(reach);
+        while (more() && among("-o -or ,", w_[i_])) {
+            const bool only_the_rest = next() != ",";
+            out = std::max(out, all_of(only_the_rest ? std::min(reach, turned_down(out)) : reach));
+        }
+        return out;
+    }
+
+    Passes all_of(Passes reach) {
+        Passes out = Passes::All;
+        while (more() && !among("-o -or , )", w_[i_])) {
+            bool negated = false;
+            for (; more() && among("! -not -a -and", w_[i_]); ++i_) negated = negated != among("! -not", w_[i_]);
+            const Passes passed = one(std::min(reach, out));
+            out = std::min(out, negated ? turned_down(passed) : passed);
+        }
+        return out;
+    }
+
+    Passes one(Passes reach) {
+        const std::string test = next();
+        if (test == "(") {
+            if (++depth_ > 50) i_ = w_.size();
+            const Passes passed = any_of(reach);
+            --depth_;
+            (void)next();  // the closing one
+            return passed;
+        }
+        if (test == "-delete") {
+            deleted_ = std::max(deleted_.value_or(reach), reach);
+            return Passes::All;
+        }
+        if (among("-exec -execdir -ok -okdir", test)) {
+            std::vector<std::string> run;
+            while (more() && w_[i_] != ";" && !(w_[i_] == "+" && w_[i_ - 1] == "{}")) run.push_back(next());
+            const bool at_once = next() == "+";  // then the program's answer isn't a test
+            run = without_wrappers(std::move(run));
+            if (run.empty() || program_name(run[0]) != "rm") return at_once ? Passes::All : Passes::Named;
+            deleted_ = std::max(deleted_.value_or(reach), reach);
+            return Passes::All;
+        }
+        if (among("-type -xtype", test)) {
+            // Links, sockets and the like: what they lead to stays.
+            const std::string kinds = next();
+            return !kinds.empty() && kinds.find_first_not_of("lpsbcD,") == std::string::npos ? Passes::Named : Passes::All;
+        }
+        if (among("-name -iname -path -ipath -wholename -iwholename -regex -iregex", test)) return named(next());
+        if (among("-mindepth -maxdepth -printf -fprint -fprint0 -fls -regextype", test)) {
+            (void)next();
+            return Passes::All;
+        }
+        if (test == "-fprintf") {
+            (void)next();
+            (void)next();
+            return Passes::All;
+        }
+        if (among("-depth -d -xdev -x -mount -follow -print -print0 -ls -prune -quit -true -daystart -noleaf "
+                  "-ignore_readdir_race -warn -nowarn", test)) {
+            return Passes::All;
+        }
+        if (!among("-empty -readable -writable -executable -nouser -nogroup -false", test)) (void)next();  // its value
+        return Passes::Named;
+    }
+
+    const std::vector<std::string>& w_;
+    size_t i_;
+    int depth_ = 0;
+    std::optional<Passes> deleted_;
+};
+
+// find <folders> ... -delete, or with -exec rm
 static Deletion find_delete(const std::vector<std::string>& w) {
     Deletion d;
     size_t i = 1;
     while (i < w.size() && among("-L -H -P", w[i])) ++i;
     for (; i < w.size() && !w[i].starts_with('-') && w[i] != "!" && w[i] != "("; ++i) d.targets.push_back(w[i]);
     if (d.targets.empty()) d.targets.push_back(".");
-    for (; i < w.size(); ++i) {
-        if (w[i] == "-delete") {
-            d.recursive = true;
-        } else if (among("-exec -execdir -ok -okdir", w[i])) {
-            std::vector<std::string> run(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end());
-            run = without_wrappers(run);
-            if (!run.empty() && program_name(run[0]) == "rm") d.recursive = true;
-            break;
-        } else if (among("-type -xtype", w[i])) {
-            // Links, sockets and the like: what they lead to stays.
-            if (++i < w.size() && w[i].find_first_not_of("lpsbcD,") == std::string::npos) return {};
-        } else if (among("-mindepth -maxdepth -printf -fprint -fprint0 -fls", w[i])) {
-            ++i;
-        } else if (w[i] == "-fprintf") {
-            i += 2;
-        } else if (!among("-depth -d -xdev -mount -follow -print -print0 -ls -noleaf -ignore_readdir_race", w[i])) {
-            d.targets.clear();  // a test: only what passes it is deleted
-            return d;
-        }
-    }
-    return d;
+    const std::optional<Passes> passes = FindTests(w, i).deleted();
+    d.recursive = passes.has_value();
+    return filtered(std::move(d), passes.value_or(Passes::All));
 }
 
 // Why a command may run in a folder, the most certain first.
@@ -703,8 +854,7 @@ std::string why_delete_is_refused(std::string_view cmd, const ShellContext& ctx,
     add(start, {plain_path(cwd)});
     add(start, {real_path(cwd).path});
     FolderTracker folders(std::move(start), guard);
-    std::vector<std::string> piped;  // what goes down the pipe: folders, or folder/* for their contents
-    bool piped_recursive = false;
+    Deletion piped;  // what goes down the pipe to be deleted
     const std::vector<ScannedCommand> commands = scan_shell_commands(cmd, ctx, true);
     for (size_t at = 0; at <= commands.size(); ++at) {
         while (!folders.reach(commands, at)) {}
@@ -714,7 +864,7 @@ std::string why_delete_is_refused(std::string_view cmd, const ShellContext& ctx,
         const bool ps = is_powershell(kind);
         const std::string& op = c.joined_by;
         const Places from = folders.next(op);
-        if (op != "|") piped.clear();
+        if (op != "|") piped = {};
 
         std::vector<std::string> w = without_wrappers(c.words);
         const size_t wrappers = c.words.size() - w.size();
@@ -754,26 +904,13 @@ std::string why_delete_is_refused(std::string_view cmd, const ShellContext& ctx,
         if (among("break continue", prog) && folders.leave_loop(op)) continue;
         folders.stay(op);
         if (ps && among("get-childitem gci dir ls get-item gi", prog)) {
-            bool filtered = false;
-            piped_recursive = false;
-            const std::string below = among("get-item gi", prog) ? "" : "/*";
-            for (size_t i = 1; i < w.size(); ++i) {
-                std::string flag = to_lower(w[i]);
-                if (!flag.starts_with('-')) {
-                    for (const std::string& t : list_items(w[i])) piped.push_back(t + below);
-                } else if (among("-filter -include -exclude -file -attributes", flag)) filtered = true;
-                else if (flag.size() > 1 && std::string_view("-recurse").starts_with(flag)) piped_recursive = true;
-                else if (among("-erroraction -ea -depth", flag)) ++i;
-            }
-            if (filtered) piped.clear();
-            else if (piped.empty() && !below.empty()) piped.push_back("./*");  // also for an empty path
+            piped = list_item(w, !among("get-item gi", prog));
             continue;
         }
 
         Deletion d;
         if (ps && among("remove-item ri rm rmdir rd del erase", prog)) {
             d = remove_item(w, piped);
-            if (!piped.empty() && piped_recursive) d.recursive = true;
         } else if (prog == "rm") {
             d = unix_rm(w);
         } else if (prog.starts_with("rd") || prog.starts_with("rmdir") || prog.starts_with("del") ||
@@ -782,20 +919,21 @@ std::string why_delete_is_refused(std::string_view cmd, const ShellContext& ctx,
         } else if (prog == "find") {
             d = find_delete(w);
         }
-        piped.clear();
+        piped = {};
         if (!d.recursive) continue;
         std::erase(d.targets, "");  // from a variable without a value
         const Place* worst = nullptr;
         std::string what;
         for (const Place& p : from) {
             for (const std::string& t : d.targets) {
-                const std::string hit = guard.check(t, p.path, ctx.windows, kind);
+                const std::string hit = guard.check(t, p.path, ctx.windows, kind, d.spares);
                 if (hit.empty() || (worst != nullptr && worst->why <= p.why)) continue;
                 worst = &p;
                 what = hit;
             }
         }
         if (worst != nullptr) return explain(what, *worst, c.unset.empty() ? worst->unset : c.unset[0], kind);
+        if (d.spares) continue;  // the folder itself stays
         for (const Place& p : from) {
             for (const std::string& t : d.targets) folders.deleted(folders.lead(t, p.path));
         }

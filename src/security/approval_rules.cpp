@@ -278,11 +278,19 @@ static bool bound_to_target(std::string_view tool) {
            tool.starts_with("mcp_sampling:");
 }
 
+// Files in the workspace that a rule for all of them covers. Changes to Git's own folder are left out: git
+// runs the programs that .git/config names, even for `git status`.
+static bool is_workspace_file(const PermissionRequest& req) {
+    if (req.file.secret || !path_within(req.file.workspace, req.target)) return false;
+    if (req.tool_name != "write" && req.tool_name != "edit") return true;
+    const std::string below = path_below(req.file.workspace, req.target);
+    return ("/" + (paths_ignore_case() ? to_lower(below) : below) + "/").find("/.git/") == std::string::npos;
+}
+
 static bool other_covered(const ApprovalRule& r, const PermissionRequest& req) {
     switch (r.kind) {
         case Kind::Workspace:
-            return req.file.resolved && req.file.certain && !req.file.secret &&
-                   path_within(req.file.workspace, req.target);
+            return req.file.resolved && req.file.certain && is_workspace_file(req);
         case Kind::File:
             return req.file.resolved && req.file.certain && r.value.size() == 1 &&
                    same_path(r.value[0], req.target);
@@ -328,8 +336,7 @@ std::vector<ApprovalRule> rules_for_request(const PermissionRequest& req) {
     if (tool == "shell") return apprule::shell_rules(req);
     if (req.file.resolved) {
         if (!req.file.certain) return {};
-        const bool inside = path_within(req.file.workspace, req.target);
-        if (inside && !req.file.secret) return {{0, tool, Kind::Workspace, {}}};
+        if (apprule::is_workspace_file(req)) return {{0, tool, Kind::Workspace, {}}};
         const bool folder = tool == "glob" || tool == "grep";
         return {{0, tool, folder ? Kind::Folder : Kind::File, {req.target}}};
     }

@@ -730,7 +730,21 @@ struct Scanner {
         add(std::move(nothing), lang_of(ctx));
     }
 
+    // Some shells mark the program to run: ". git push" in PowerShell, "^git push" in Nushell and
+    // "@git push" in cmd. It is the same command without that.
+    static void drop_mark(std::vector<std::string>& words, Lang lang) {
+        if (lang == Lang::PowerShell && words.size() > 1 && words[0] == ".") {
+            words.erase(words.begin());
+        } else if (lang == Lang::Nu || lang == Lang::Cmd) {
+            const size_t name = words[0].find_first_not_of(lang == Lang::Nu ? '^' : '@');
+            if (name != kNone) words[0].erase(0, name);
+            else if (words.size() > 1) words.erase(words.begin());  // @ echo off
+        }
+    }
+
     void add(ScannedCommand cmd, Lang lang) {
+        if (scan.fill_in && may_set_any(cmd.words)) scan.sets_any = true;
+        drop_mark(cmd.words, lang);
         const std::string first = cmd.words[0];
         if (lang == Lang::Fish && first == "function" && cmd.words.size() > 1) groups.back().function = cmd.words[1];
         cmd.joined_by = joined_by;
@@ -738,7 +752,6 @@ struct Scanner {
         cmd.unset = std::move(unset);
         unset.clear();
         cmd.shell = ctx;
-        if (scan.fill_in && may_set_any(cmd.words)) scan.sets_any = true;
         scan.out.push_back(std::move(cmd));
         commands_inside(without_wrappers(scan.out.back().words));
         if (in_list(lang == Lang::Fish ? "end" : lang == Lang::Posix ? "fi done" : "", first)) close("ku");
