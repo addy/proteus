@@ -539,6 +539,7 @@ public:
         describe_config();
         describe_servers();
         describe_replaced_files();
+        describe_skills();
         describe_tools();
         std::vector<std::string> rest;
         for (const auto& [rel, _] : folder_.hashes) {
@@ -714,6 +715,17 @@ private:
         if (file("themes/default.json").ok()) add(kTrustChanges, "The colors, with themes/default.json");
     }
 
+    // A project's skills load without an answer, but only a trusted project's replace others.
+    void describe_skills() {
+        std::map<std::string, Layer> own;
+        for (const auto& s : own_.list_skills()) own[s.name] = s.layer;
+        for (const auto& s : with_.list_skills()) {
+            if (s.layer != Layer::Project || own[s.name] == Layer::Project) continue;
+            add(kTrustChanges, (own[s.name] == Layer::User ? "Your skill " : "The built-in skill ") + s.name +
+                                   ", with skills/" + s.dir_path.substr(s.dir_path.rfind('/') + 1));
+        }
+    }
+
     void describe_tools() {
         for (const auto& name : with_.list_layer_files(Layer::Project, "tools")) {
             auto raw = with_.read_layer_file(Layer::Project, "tools/" + name);
@@ -869,19 +881,22 @@ ProjectTrustResult apply_project_trust(OverlayFS& overlay, const ProjectTrustOpt
     }
     const std::string root = overlay.raw_project_root();
     const ProjectFolder folder = read_project_folder(root);
-    if (folder.hashes.empty() && folder.complete) {
-        overlay.use_project_snapshot({});
-        return out;
-    }
-
     const ProjectIdentity project = identify_project(root);
     const TrustFile saved = trust_load(overlay);
     const TrustAnswer* last = nullptr;
     const TrustAnswer* answer =
         folder.complete ? trust_find(saved, project, trust_fingerprint(folder), &last) : nullptr;
+    // With nothing to ask about, the answer matters only for skills. No answer depends on their text, so
+    // the newest one for this project counts.
+    const bool nothing_to_ask = folder.hashes.empty() && folder.complete;
+    if (nothing_to_ask && !answer) answer = last;
     if (options.trust_for_this_run || (answer && answer->trusted)) {
         overlay.use_project_snapshot(folder.contents);
         out.status = answer && answer->trusted ? "trusted" : "trusted for this run";
+        return out;
+    }
+    if (nothing_to_ask) {
+        overlay.use_project_snapshot({}, /*trusted=*/false);
         return out;
     }
 
@@ -1037,12 +1052,12 @@ int run_trust_command(const std::vector<std::string>& args) {
                              "Use --trust-project to allow it for one run.\n", kTrustTooBig);
         return 1;
     }
-    if (folder.hashes.empty()) {
+    const auto effects = describe_project(overlay, folder);
+    if (folder.hashes.empty() && effects.empty()) {
         std::fprintf(stdout, "There is nothing to trust in %s\n", printable_path(dir).c_str());
         return 0;
     }
     const ProjectIdentity project = identify_project(overlay.raw_project_root());
-    const auto effects = describe_project(overlay, folder);
     if (auto st = trust_remember(overlay, trust_answer_for(project, folder, effects, true)); !st.ok()) {
         std::fprintf(stderr, "Error: %s\n", st.error->message.c_str());
         return 1;

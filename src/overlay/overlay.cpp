@@ -383,8 +383,9 @@ static std::string overlay_file_key(std::string_view path) {
     return std::string(path);
 }
 
-void OverlayFS::use_project_snapshot(const std::map<std::string, std::string>& files) {
+void OverlayFS::use_project_snapshot(const std::map<std::string, std::string>& files, bool trusted) {
     project_source_ = ProjectSource::Snapshot;
+    project_trusted_ = trusted;
     snapshot_ = std::make_shared<Snapshot>();
     for (const auto& [path, content] : files) {
         snapshot_->files[overlay_file_key(path)] = {path, content};
@@ -550,10 +551,11 @@ void OverlayFS::scan_skills_in_layer(const std::string& root,
 
 std::vector<Skill> OverlayFS::list_skills() const {
     std::map<std::string, Skill> merged;
-    // Ascending precedence so Project > User > Zip.
+    // Ascending precedence so Project > User > Zip. Until a project is trusted, its skills only add names.
+    if (!project_trusted_) scan_skills_in_layer(project_skills_root(), Layer::Project, merged);
     scan_skills_in_layer(zip_root_, Layer::Zip, merged);
     scan_skills_in_layer(user_root(), Layer::User, merged);
-    scan_skills_in_layer(project_skills_root(), Layer::Project, merged);
+    if (project_trusted_) scan_skills_in_layer(project_skills_root(), Layer::Project, merged);
 
     std::vector<Skill> result;
     result.reserve(merged.size());
