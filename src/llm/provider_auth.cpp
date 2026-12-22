@@ -1245,7 +1245,7 @@ std::vector<std::string> api_key_variables(const std::string& name, const Provid
     // Google's own variables are for Google, and for any address that the user gives the entry `gemini`.
     const bool gemini = canonical_provider_name(name) == "gemini" && settings.auth_mode != "copilot" &&
                         settings.auth_mode != "aws_sigv4";
-    if (gemini && (name == "gemini" || is_official_address(ProviderKind::Gemini, settings.base_url))) {
+    if (gemini && (to_lower(trim(name)) == "gemini" || is_official_address(ProviderKind::Gemini, settings.base_url))) {
         for (const char* variable : {"GEMINI_API_KEY", "GOOGLE_API_KEY"}) {
             if (settings.api_key_env != variable) out.push_back(variable);
         }
