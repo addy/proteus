@@ -2020,6 +2020,13 @@ std::vector<std::pair<std::string, std::string>> AgentLoop::prompt_sections() co
         }
     }
 
+    if (cfg_.enable_tools && why_unavailable("code_exec", "code_exec", Caller::Model).empty()) {
+        add("code_mode",
+            "## Code Mode\n"
+            "`code_exec` runs a script that calls your other tools as `await tools.<name>(args)`, several at once with `Promise.all`. "
+            "Use it for work that takes many calls, or if you need only a part of large results: you see only what the script logs or returns.\n");
+    }
+
     // Add concise Code Mode & connected MCP server directory (keeps MCP schemas out of prompt!)
     const auto known_servers = cfg_.enable_tools && mcp_ ? mcp_->summaries() : std::map<std::string, McpManager::Summary>{};
     if (!known_servers.empty()) {
