@@ -1158,7 +1158,7 @@ void clear_provider_auth_caches() {
 namespace {
 
 // An entry of Anthropic's model list: platform.claude.com/docs/en/api/models/list
-ReportedModel auth_read_anthropic_model(yyjson_val* item) {
+ReportedModel auth_read_anthropic_model(const std::string& id, yyjson_val* item) {
     ReportedModel r;
     r.max_prompt = json_i64(item, "max_input_tokens", 0);
     r.max_output = static_cast<int>(json_i64(item, "max_tokens", 0));
@@ -1170,7 +1170,10 @@ ReportedModel auth_read_anthropic_model(yyjson_val* item) {
     auto supported = [](yyjson_val* obj, const char* key) {
         return json_bool(yyjson_obj_get(obj, key), "supported", false);
     };
-    uint8_t efforts = supported(types, "disabled") ? effort_bit(Effort::Off) : uint8_t{0};
+    // The field is documented for the newest version of the API. Where it is missing, the table decides.
+    const bool off = yyjson_obj_get(types, "disabled") ? supported(types, "disabled")
+                                                       : model_facts("anthropic", id).accepts(Effort::Off);
+    uint8_t efforts = off ? effort_bit(Effort::Off) : uint8_t{0};
     if (supported(types, "adaptive")) {
         r.thinking = ThinkingControl::Adaptive;
         for (Effort e : {Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max}) {
@@ -1394,7 +1397,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
             }
             if (!id.empty()) {
                 if (is_copilot) remember_reported_model("copilot", id, auth_read_copilot_model(item));
-                if (is_anthropic) remember_reported_model(provider_name, id, auth_read_anthropic_model(item));
+                if (is_anthropic) remember_reported_model(provider_name, id, auth_read_anthropic_model(id, item));
                 if (is_gemini) remember_reported_model(provider_name, id, auth_read_gemini_model(item));
                 models.push_back(std::move(id));
             }
