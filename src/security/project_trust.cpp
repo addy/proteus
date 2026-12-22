@@ -685,12 +685,15 @@ private:
                 continue;
             }
             const bool http = s.transport == McpTransportKind::StreamableHttp;
+            const bool held_back = !(*with.value)[name].held_back.empty();
             std::string line = name + (http ? ": connects to " + s.url
                                             : ": starts " + trust_command_line(s.command, s.args));
-            if (s.disabled) line += " (turned off)";
+            if (held_back) line += " (stays off: it would get your GitHub token)";
+            else if (s.disabled) line += " (turned off)";
             if (http && s.oauth.insecure_skip_verify) line += ", without checking its certificate";
-            if (mine != own.value->end()) line += ", instead of your server of that name";
+            if (mine != own.value->end() && !held_back) line += ", instead of your server of that name";
             add(kTrustServers, line);
+            if (held_back) continue;
 
             for (const auto& var : mcp_server_variables(s)) {
                 add(kTrustSends, "$" + var + " to " +

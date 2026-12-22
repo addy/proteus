@@ -108,6 +108,7 @@ struct AppConfig {
     int max_verify_retries = 2;       // clamped 0..5
     bool verify_fail_closed = false;
     std::map<std::string, ProviderConfig> providers;
+    std::vector<std::string> notices;  // for the user: settings of the project that don't take effect
 };
 
 PlatformInfo get_platform_info();

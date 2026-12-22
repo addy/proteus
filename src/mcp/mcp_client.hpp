@@ -57,6 +57,7 @@ struct McpServerConfig {
     std::string expose = "codemode";  // "direct", "codemode", "both"
     OAuthConfig oauth;
     bool from_project = false;  // defined by the project's mcp.json, not by the user
+    std::string held_back;      // for the user: why the project's server of this name stays off
 
     OAuthServer oauth_server() const { return {name, url, from_project, oauth.insecure_skip_verify}; }
 };

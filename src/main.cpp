@@ -1997,6 +1997,17 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[hook warn] %s\n", w.c_str());
     }
 
+    // Tokens that stay here although the project's files ask for them. Without a word about it, a
+    // server would just look broken.
+    std::vector<std::string> held_back;
+    if (auto c = overlay.load_config(); c.ok()) held_back = c.value->notices;
+    for (const auto& [_, server] : mcp.configs()) {
+        if (!server.held_back.empty() && !no_mcp) held_back.push_back(server.held_back);
+    }
+    if (!notice_in_tui) {
+        for (const auto& line : held_back) std::fprintf(stderr, "proteus: %s\n", line.c_str());
+    }
+
     if (show_info) {
         return cmd_info(overlay, hooks, store.is_open() ? &store : nullptr,
                         ca_override, db_path, mcp_cfg_path, strict_mcp, sandbox, shell_arg, trust);
@@ -2347,6 +2358,7 @@ int main(int argc, char** argv) {
             app.set_initial_prompt(std::move(initial_prompt));
         }
         if (!trust.notice.empty()) app.add_notice(trust.notice, false);
+        for (const auto& line : held_back) app.add_notice(line, false);
         for (const auto& w : hook_warns) app.add_notice("[hook warn] " + w, true);
         for (const auto& e : mcp_errs) app.add_notice("[mcp warn] " + e, true);
         return app.run();

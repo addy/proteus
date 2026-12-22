@@ -2,6 +2,7 @@
 
 #include "core/json_compact.hpp"
 #include "core/utf8.hpp"
+#include "security/github_tokens.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -729,8 +730,12 @@ Result<AppConfig> OverlayFS::load_config() const {
 
     for (Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
         if (auto raw = read_layer_file(layer, "config.json"); raw.ok()) {
+            const AppConfig own = cfg;
             // Only the packed /zip/ layer may name environment variables inside its values.
             merge_config_json(*raw.value, cfg, /*expand_env=*/layer == Layer::Zip);
+            if (layer == Layer::Project && !project_is_home_) {
+                keep_github_tokens_home(cfg, own, join_path(user_root_, "config.json"));
+            }
         }
     }
     return Result<AppConfig>::Ok(std::move(cfg));
