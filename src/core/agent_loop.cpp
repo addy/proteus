@@ -3877,6 +3877,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             effective_prompt += note;
         }
     }
+    if (is_blank_text(effective_prompt)) {  // Claude would refuse it, now and with every later prompt
+        if (images.empty()) return Result<TurnSummary>::Err("The prompt is empty.");
+        effective_prompt.clear();
+    }
 
     Message user_msg;
     user_msg.role = Role::User;

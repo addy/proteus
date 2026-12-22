@@ -609,6 +609,26 @@ static std::string prov_prompt_text(const Message& m) {
 
 static bool prov_is_blank(std::string_view text) { return text.find_first_not_of(" \t\r\n") == std::string_view::npos; }
 
+// What Claude gets back of a reply. It refuses a text of only white space, although it sometimes writes one. Its thinking
+// belongs to exactly what came before it, so what follows such a text stays out too, and so does all thinking of a
+// message that is marked. The newest thinking may be left out, if it stays out
+// (platform.claude.com/docs/en/build-with-claude/preserved-thinking/change-tools-or-instructions).
+// Earlier models don't compare, but need the thinking before their last tool calls.
+static std::vector<ProvReplyBlock> prov_blocks_for_claude(const Message& m, bool compares) {
+    const auto is_thinking = [](const ProvReplyBlock& b) {
+        return b.kind == ReplyPart::Kind::Thinking || b.kind == ReplyPart::Kind::Hidden;
+    };
+    std::vector<ProvReplyBlock> out;
+    bool changed = m.thinking_out;
+    for (const auto& block : prov_reply_blocks(m, ProviderKind::Anthropic)) {
+        const bool blank = block.kind == ReplyPart::Kind::Text && prov_is_blank(block.words);
+        changed = changed || blank;
+        if (!blank && !(is_thinking(block) && changed && compares)) out.push_back(block);
+    }
+    while (!out.empty() && is_thinking(out.back())) out.pop_back();  // a message can't end with it
+    return out;
+}
+
 static yyjson_mut_val* make_ephemeral_cache_control(yyjson_mut_doc* doc) {
     yyjson_mut_val* cc = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, cc, "type", "ephemeral");
@@ -846,13 +866,10 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                                      (facts.family == ModelFamily::Claude
                                           ? model_family(m.reasoning_model) == ModelFamily::Claude
                                           : m.reasoning_model == req.model && m.parts_provider == req.provider_name);
-                    for (const auto& part : prov_reply_blocks(m, req.provider)) {
+                    const bool compares = facts.thinking == ThinkingControl::Adaptive;
+                    for (const auto& part : prov_blocks_for_claude(m, compares)) {
                         yyjson_mut_val* b = nullptr;
-                        const bool thinking = part.kind == ReplyPart::Kind::Thinking || part.kind == ReplyPart::Kind::Hidden;
-                        // Earlier models don't compare, but need the thinking before their last tool calls.
-                        if (thinking && m.thinking_out && facts.thinking == ThinkingControl::Adaptive) continue;
                         if (part.kind == ReplyPart::Kind::Text) {
-                            if (own ? part.words.empty() : prov_is_blank(part.words)) continue;
                             b = last = add_block("text");
                             yyjson_mut_obj_add_strn(doc, b, "text", part.words.data(), part.words.size());
                         } else if (part.kind == ReplyPart::Kind::Call) {
@@ -966,7 +983,7 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                         yyjson_mut_obj_add_strcpy(doc, tp, "text", prov_prompt_text(m).c_str());
                         yyjson_mut_arr_append(parts, tp);
                         yyjson_mut_obj_add_val(doc, obj, "content", parts);
-                    } else if (!m.text.empty() || m.tool_calls.empty()) {
+                    } else if (!prov_is_blank(m.text) || m.tool_calls.empty()) {
                         yyjson_mut_obj_add_strcpy(doc, obj, "content", prov_prompt_text(m).c_str());
                     } else {
                         yyjson_mut_obj_add_null(doc, obj, "content");
@@ -1090,7 +1107,8 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     for (const auto& part : prov_reply_blocks(m, req.provider)) {
                         yyjson_mut_val* item = yyjson_mut_obj(doc);
                         if (part.kind == ReplyPart::Kind::Text) {
-                            if (prov_is_blank(part.words)) continue;
+                            // Reasoning can't go back without the item that it led to, even if that is white space.
+                            if (same_provider && !m.parts.empty() ? part.words.empty() : prov_is_blank(part.words)) continue;
                             yyjson_mut_obj_add_str(doc, item, "role", "assistant");
                             yyjson_mut_obj_add_strn(doc, item, "content", part.words.data(), part.words.size());
                             // Without its phase, a comment between tool calls would look like a final answer.
