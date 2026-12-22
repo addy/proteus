@@ -928,16 +928,20 @@ int cmd_models_subcommand(const std::vector<std::string>& pos,
     proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
     std::string chosen = (pos.size() >= 2) ? pos[1]
                          : (!provider_arg.empty() ? provider_arg : cfg.default_provider);
-    std::string canon = proteus::canonical_provider_name(chosen);
+    const auto name = proteus::find_provider(cfg, chosen);
+    if (!name.ok()) {
+        std::fprintf(stderr, "Error: %s\n", name.error->message.c_str());
+        return 2;
+    }
 
-    const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, chosen, flags);
-    auto res = proteus::fetch_provider_models(http, &store, canon, pcfg, insecure);
+    const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, *name.value, flags);
+    auto res = proteus::fetch_provider_models(http, &store, *name.value, pcfg, insecure);
     if (!res.ok()) {
         std::fprintf(stderr, "Failed to list models for '%s': %s\n",
-                     canon.c_str(), res.error->message.c_str());
+                     name.value->c_str(), res.error->message.c_str());
         return 1;
     }
-    std::fprintf(stdout, "== %s (%zu model(s)) ==\n", canon.c_str(), res.value->size());
+    std::fprintf(stdout, "== %s (%zu model(s)) ==\n", name.value->c_str(), res.value->size());
     for (const auto& m : *res.value) {
         std::fprintf(stdout, "  %s\n", m.c_str());
     }
@@ -2126,19 +2130,19 @@ int main(int argc, char** argv) {
     // Resolve LLM provider configuration
     auto cfg_res = overlay.load_config();
     proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
-    std::string chosen_provider = provider_arg.empty() ? cfg.default_provider : provider_arg;
-    if (auto kind = proteus::parse_provider_kind(chosen_provider); !kind.ok()) {
-        std::fprintf(stderr, "Error: %s\n", kind.error->message.c_str());
+    const auto provider = proteus::find_provider(cfg, provider_arg.empty() ? cfg.default_provider : provider_arg);
+    if (!provider.ok()) {
+        std::fprintf(stderr, "Error: %s\n", provider.error->message.c_str());
         return 2;
     }
-    const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, chosen_provider, provider_flags);
+    const proteus::ProviderConfig pcfg = proteus::provider_settings(cfg, *provider.value, provider_flags);
 
     proteus::AgentConfig acfg;
     acfg.context_window = provider_flags.context_window;
     acfg.context_window_explicit = provider_flags.context_window > 0;
     acfg.max_tokens = provider_flags.max_tokens;
     acfg.max_tokens_explicit = provider_flags.max_tokens > 0;
-    proteus::use_provider(acfg, chosen_provider, pcfg);
+    proteus::use_provider(acfg, *provider.value, pcfg);
     acfg.workspace_dir = workspace;
     std::string eff_effort = proteus::to_lower(proteus::trim(pcfg.effort));
     if (eff_effort == "default" || eff_effort == "none") eff_effort.clear();

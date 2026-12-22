@@ -113,7 +113,8 @@ std::string wire_answer(ApiKind kind, const std::string& text) {
 void choose_provider(proteus::AgentConfig& agent, const std::string& provider, const proteus::ProviderConfig& flags = {},
                      const std::string& user_dir = "") {
     const auto cfg = proteus::OverlayFS("/zip", user_dir, "").load_config();
-    proteus::use_provider(agent, provider, proteus::provider_settings(*cfg.value, provider, flags));
+    const std::string name = proteus::find_provider(*cfg.value, provider).value.value_or("");
+    proteus::use_provider(agent, name, proteus::provider_settings(*cfg.value, name, flags));
 }
 
 proteus::AgentConfig agent_config_for(const std::string& provider, const proteus::ProviderConfig& flags = {},
@@ -293,6 +294,7 @@ TEST(the_api_follows_provider_and_address) {
         {"openai", "responses", "http://127.0.0.1:8080/v1", "local", ApiKind::OpenAIResponses},
         {"openai-responses", "", "http://127.0.0.1:8080/v1", "local", ApiKind::OpenAIResponses},
         {"openai-responses", "chat", "", "gpt-6.2-sol", ApiKind::OpenAIChat},
+        {"openai-chat", "", "", "gpt-6.2-sol", ApiKind::OpenAIChat},
         {"my-server", "", "http://127.0.0.1:8080/v1", "local", ApiKind::OpenAIChat},
         {"my-server", "anthropic", "http://127.0.0.1:8080", "local", ApiKind::Anthropic},
         {"bedrock-mantle", "", "", "openai.gpt-6.3-astra", ApiKind::OpenAIResponses},
@@ -447,6 +449,9 @@ TEST(tui_shows_what_the_model_takes) {
     send("/effort off");
     CHECK_CASE(last_notice().find("none is sent") != std::string::npos, "a level that nobody knows: " + last_notice());
     agent->set_model("claude-opus-4-6");
+    send("/provider antropic");
+    CHECK_CASE(last_notice().starts_with("Unknown provider: antropic. ") && agent->config().provider_name == "anthropic",
+               "an unknown provider: " + last_notice());
     send("/effort");
     proteus::tui::CellBuffer buf(120, 36);
     app.render_frame(buf, 120, 36);
@@ -730,6 +735,101 @@ TEST(print_works_with_only_a_key) {
     CHECK_CASE(chat.err.find("Unknown effort 'hihg'") != std::string::npos && chat.err.find("Effort: hihg") == std::string::npos &&
                    chat.err.find("Effort: high") != std::string::npos,
                "/effort in --chat: " + chat.err);
+}
+
+TEST(providers_can_have_any_name) {
+    const std::string dir = make_temp_dir("proteus_names");
+    write_file_str(dir + "/config.json", R"({"providers":{
+        "My-Server":  {"base_url":"http://127.0.0.1:9/v1","model":"local-model","api_key":"OWN"},
+        "My-Copilot": {"auth_mode":"copilot","model":"gpt-6.1-sol"},
+        "claude":     {"base_url":"http://127.0.0.1:9","model":"local-claude","api_key":"OWN"},
+        "google":     {"model":"gemini-4-neon"},
+        "openai":     {"api_mode":"chat"},
+        "openai-responses": {"model":"gpt-6.1-sol"}}})");
+    const auto cfg = proteus::OverlayFS("/zip", dir, "").load_config();
+    // A name as it is written, or else in upper or lower case, or else another name for a built-in provider.
+    const std::pair<const char*, const char*> names[] = {
+        {"My-Server", "My-Server"}, {"my-server", "My-Server"}, {"MY-COPILOT", "My-Copilot"}, {"claude", "claude"},
+        {"Claude", "claude"},       {"google", "google"},       {"anthropic", "anthropic"},   {"OpenAI", "openai"},
+        {"responses", "openai-responses"}, {"bedrock", "bedrock-mantle"}, {"github-copilot", "copilot"},
+    };
+    for (const auto& [typed, entry] : names) {
+        const auto found = proteus::find_provider(*cfg.value, typed);
+        CHECK_CASE(found.ok() && *found.value == entry, std::string(typed) + ": " + (found.ok() ? *found.value : found.error->message));
+    }
+    const auto unknown = proteus::find_provider(*cfg.value, "antropic");
+    CHECK_CASE(!unknown.ok() && unknown.error->message ==
+                   "Unknown provider: antropic. Choose one of these, or add it to config.json: "
+                   "My-Copilot, My-Server, anthropic, bedrock-mantle, claude, copilot, gemini, google, openai, openai-responses",
+               "an unknown name: " + (unknown.ok() ? *unknown.value : unknown.error->message));
+
+    // An entry with an address of its own has only its own settings. Without one, it starts from the built-in
+    // provider that it is another name for.
+    const auto own = agent_config_for("claude", {}, dir);
+    CHECK_CASE(own.base_url == "http://127.0.0.1:9" && own.api_key == "OWN" && own.model == "local-claude" && own.provider == ApiKind::Anthropic,
+               "claude with an address of its own: " + own.base_url);
+    const auto google = agent_config_for("google", {}, dir);
+    CHECK_CASE(is_official_address(ApiKind::Gemini, google.base_url) && !google.base_url.empty() && google.model == "gemini-4-neon" &&
+                   google.provider == ApiKind::Gemini,
+               "google without an address of its own: " + google.base_url);
+    for (const auto& [name, api] : {std::pair<const char*, ApiKind>{"openai", ApiKind::OpenAIChat},
+                                    {"openai-responses", ApiKind::OpenAIResponses}, {"openai-chat", ApiKind::OpenAIChat}}) {
+        const auto agent = agent_config_for(name, {}, dir);
+        CHECK_CASE(agent.base_url == "https://api.openai.com" && agent.provider == api &&
+                       agent.model == (agent.provider_name == "openai-responses" ? "gpt-6.1-sol" : "gpt-6.2-sol"),
+                   std::string(name) + " shares the settings of openai: " + agent.base_url + " " + agent.model);
+    }
+    CHECK_CASE(agent_config_for("my-copilot", {}, dir).auth_kind == proteus::ProviderAuthKind::GitHubCopilot, "auth_mode of an own entry");
+
+    // The model picker asks the server that belongs to the entry, in its way.
+    {
+        ScriptedServer server({json_http("200 OK", R"({"data":[{"id":"gpt-6.1-sol"}]})")});
+        proteus::OverlayFS overlay("/zip", dir, "");
+        AgentRig rig("proteus_picker", "");
+        proteus::ProviderConfig flags;
+        flags.base_url = server.url();
+        flags.api_key = "tid=mock;proxy-ep=x";
+        choose_provider(rig.cfg, "my-copilot", flags, dir);
+        auto agent = rig.agent();
+        proteus::tui::TuiContext ctx;
+        ctx.agent = agent.get();
+        ctx.overlay = &overlay;
+        ctx.permissions = &rig.perms;
+        ctx.http = &rig.http;
+        ctx.store = &rig.store;
+        proteus::tui::TuiApp app(ctx);
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Paste;
+        ev.text = "/model";
+        (void)app.handle_event(ev);
+        ev.kind = proteus::tui::InputEvent::Kind::Key;
+        ev.key = proteus::tui::KeyCode::Enter;
+        ev.text.clear();
+        (void)app.handle_event(ev);
+        for (int i = 0; i < 200 && server.count() == 0; ++i) usleep(20000);
+        const std::string head = proteus::to_lower(server.head(0));
+        CHECK_CASE(head.starts_with("get /models ") && head.find("copilot-integration-id") != std::string::npos,
+                   "the model picker: " + head.substr(0, 80));
+    }
+
+    // The same with the program.
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    for (const char* as : {"--provider My-Server", "--provider my-server", "default_provider"}) {
+        ScriptedServer server({wire_answer(ApiKind::OpenAIChat, "hello")});
+        const bool by_default = std::string(as) == "default_provider";
+        const std::string config = std::string("{") + (by_default ? R"("default_provider":"My-Server",)" : "") +
+                                   R"("providers":{"My-Server":{"base_url":")" + server.url() +
+                                   R"(/v1","model":"local-model","api_key":"not-needed"}}})";
+        const auto run = run_program(config, "", std::string("--print hi ") + (by_default ? "" : as));
+        CHECK_CASE(run.code == 0 && run.out == "hello\n" && server.head(0).starts_with("POST /v1/chat/completions ") &&
+                       json_at(server.body(0), "model") == R"("local-model")",
+                   std::string(as) + ": " + std::to_string(run.code) + " " + run.err);
+    }
+    for (const char* args : {"--print hi --provider antropic", "models antropic"}) {
+        const auto run = run_program("", "", args);
+        CHECK_CASE(run.code == 2 && run.err.find("Unknown provider: antropic. Choose one of these") != std::string::npos,
+                   std::string(args) + ": " + std::to_string(run.code) + " " + run.err);
+    }
 }
 
 }  // namespace
