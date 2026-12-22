@@ -238,7 +238,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/every <interval> <prompt>` | Auto-run prompt on recurring interval (`30s`, `5m`, `1h`) |
 | `/triggers [pause\|resume\|clear]` | List, pause, resume, or clear autonomous watcher triggers (`Esc` also pauses) |
 | `/steps` | Toggle or clear the above-the-prompt live step checklist |
-| `/compact` | Summarize older turns (fires `PreCompact` hooks) |
+| `/compact [focus]` | Make room: the model summarizes all but the last messages and goes on with the summary (fires `PreCompact` hooks). You see how much it saved. `Esc` cancels it. If it fails or is cancelled, the conversation stays as it was |
 | `/verify` | Run discovered `verify.ts`/`verify.js` pipeline on demand without spending an LLM turn |
 | `/dry-run [on\|off\|diff\|apply\|discard\|save <path>]` | Toggle dry-run overlay mode, inspect staged unified diffs in an inline review dock (`review` aliases `diff`), atomically apply (with `FileStamp` drift check), save a `.patch` file inside the workspace, or discard |
 | `/sessions` | Resume or switch SQLite session |

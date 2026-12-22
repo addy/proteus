@@ -407,8 +407,10 @@ void TuiApp::sync_from_session() {
     } else if (!steps_.empty()) {
         steps_started_ms_ = unix_now_ms();
     }
-    for (const auto& msg : ctx_.agent->messages()) {
-        if (msg.role == Role::User) {
+    for (const auto& msg : ctx_.agent->transcript()) {
+        if (msg.checkpoint) {
+            add_notice(describe_compaction(*msg.checkpoint));
+        } else if (msg.role == Role::User) {
             TranscriptItem it;
             it.kind = TranscriptItem::Kind::User;
             it.text = msg.text;
@@ -1018,6 +1020,23 @@ void TuiApp::launch_next_queued_turn() {
     start_turn_worker(std::move(combined), std::move(combined_imgs));
 }
 
+// Prompts that weren't sent go back into the input field, so that they aren't lost.
+void TuiApp::restore_queued_prompts() {
+    if (queued_messages_.empty() || !composer_.empty()) return;
+    std::string restored;
+    while (!queued_messages_.empty()) {
+        auto q = std::move(queued_messages_.front());
+        queued_messages_.pop_front();
+        if (!q.text.empty()) {
+            if (!restored.empty()) restored += "\n\n";
+            restored += std::move(q.text);
+        }
+        for (auto& img : q.images) pending_images_.push_back(std::move(img));
+    }
+    composer_ = std::move(restored);
+    cursor_ = composer_.size();
+}
+
 void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> images,
                                std::string user_badge) {
     if (busy_.load() || !ctx_.agent) return;
@@ -1103,6 +1122,12 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             ev.is_error = true;
             push_ui_event(std::move(ev));
         };
+        cbs.on_info = [this](const std::string& text) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::Notice;
+            ev.text = text;
+            push_ui_event(std::move(ev));
+        };
 
         auto res = ctx_.agent->run_turn(p, cbs, std::move(imgs));
         if (res.ok()) {
@@ -1136,20 +1161,12 @@ void TuiApp::start_compact_worker(std::string focus) {
     if (term_.active()) term_.set_program_status("working");
 
     worker_ = std::thread([this, f = std::move(focus)]() {
-        auto res = ctx_.agent->compact(f, true);
-        if (res.ok()) {
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::CompactDone;
-            ev.compact_before = res.value->messages_before;
-            ev.compact_after = res.value->messages_after;
-            ev.text = res.value->summary_text;
-            push_ui_event(std::move(ev));
-        } else {
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::CompactError;
-            ev.text = res.error->message;
-            push_ui_event(std::move(ev));
-        }
+        const auto res = ctx_.agent->compact(f, [this]() { return cancel_requested_.load(); });
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::CompactDone;
+        ev.is_error = !res.ok();
+        ev.text = res.ok() ? describe_compaction(*res.value) : res.error->message;
+        push_ui_event(std::move(ev));
     });
 }
 
@@ -1530,37 +1547,22 @@ void TuiApp::drain_ui_events() {
                         add_notice("Error: " + ev.text, true);
                         if (term_.active()) term_.set_program_status("error");
                     }
-                    // Restore any unsent queued prompt back to composer so input isn't lost.
-                    if (!queued_messages_.empty() && composer_.empty()) {
-                        std::string restored;
-                        while (!queued_messages_.empty()) {
-                            auto q = std::move(queued_messages_.front());
-                            queued_messages_.pop_front();
-                            if (!q.text.empty()) {
-                                if (!restored.empty()) restored += "\n\n";
-                                restored += std::move(q.text);
-                            }
-                            for (auto& img : q.images) pending_images_.push_back(std::move(img));
-                        }
-                        composer_ = std::move(restored);
-                        cursor_ = composer_.size();
-                    }
+                    restore_queued_prompts();
                 }
                 break;
-            case UiEvent::Kind::CompactDone:
+            case UiEvent::Kind::CompactDone: {
+                // The older messages stay on the screen: only the model gets the summary instead.
                 busy_.store(false);
                 transient_status_.clear();
-                sync_from_session();
-                add_notice("Compacted session: " + std::to_string(ev.compact_before) + " → " +
-                           std::to_string(ev.compact_after) + " messages.");
-                if (term_.active()) term_.set_program_status("idle");
+                const bool cancelled = ev.text == "Cancelled by user";
+                const bool failed = ev.is_error && !cancelled;
+                add_notice(cancelled ? "Compaction cancelled. The conversation stays as it was." : ev.text, failed);
+                if (term_.active()) term_.set_program_status(failed ? "error" : "idle");
+                if (cancelled && !steer_requested_) restore_queued_prompts();
+                else launch_next_queued_turn();
+                steer_requested_ = false;
                 break;
-            case UiEvent::Kind::CompactError:
-                busy_.store(false);
-                transient_status_.clear();
-                add_notice("Compact failed: " + ev.text, true);
-                if (term_.active()) term_.set_program_status("idle");
-                break;
+            }
             case UiEvent::Kind::VerifyDone:
                 busy_.store(false);
                 transient_status_.clear();
@@ -1706,7 +1708,15 @@ void TuiApp::drain_ui_events() {
                 break;
             }
             case UiEvent::Kind::Notice: {
+                // A reply that hasn't begun yet comes after it.
+                std::optional<TranscriptItem> waiting;
+                if (!items_.empty() && items_.back().kind == TranscriptItem::Kind::Assistant && items_.back().running &&
+                    items_.back().text.empty() && items_.back().reasoning.empty()) {
+                    waiting = std::move(items_.back());
+                    items_.pop_back();
+                }
                 add_notice(std::move(ev.text), ev.is_error);
+                if (waiting) items_.push_back(std::move(*waiting));
                 break;
             }
         }
@@ -2197,7 +2207,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/permissions", "built-in", "List and remove saved approvals"},
         {"/paste",    "built-in", "Paste image from OS clipboard (Ctrl+V / Alt+V)"},
         {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
-        {"/compact",  "built-in", "Summarize older turns (fires PreCompact hooks)"},
+        {"/compact",  "built-in", "Summarize older messages to make room (Esc cancels)"},
         {"/verify",   "built-in", "Run verify.ts verification pipeline on demand"},
         {"/dry-run",  "built-in", "Preview edits without modifying disk (/dry-run [on|off|diff|apply|discard|save <path>])"},
         {"/sessions", "built-in", "Resume or switch SQLite session"},

@@ -90,7 +90,8 @@ struct AgentCallbacks {
     std::function<void(const ToolCall&, const ToolExecutionResult&)> on_tool_end;
     std::function<void(const std::vector<struct PlanStep>&)> on_steps_updated;
     std::function<void(const StreamEvent&)> on_raw_event;
-    std::function<void(const std::string&)> on_notice;  // something to tell the user during the turn
+    std::function<void(const std::string&)> on_notice;  // a problem that the user should know about
+    std::function<void(const std::string&)> on_info;    // what Proteus does by itself, like compacting
     std::function<bool()> should_cancel;
 };
 
@@ -134,11 +135,13 @@ TurnProblem turn_problem(const Result<TurnSummary>& res);
 // The line that ends the jsonl output of an incomplete answer.
 std::string format_incomplete_jsonl(const TurnProblem& problem);
 
-struct CompactSummary {
-    size_t messages_before = 0;
-    size_t messages_after = 0;
-    std::string summary_text;
+// The numbers don't change if there was nothing to summarize yet.
+struct CompactSummary : Checkpoint {
+    std::string summary_text;  // can repeat secrets from the conversation, so never show it
 };
+
+// Tells the user what a compaction has done.
+std::string describe_compaction(const Checkpoint& done);
 
 // What every request of a session begins with. It stays the same, also after a restart: Claude's current
 // models refuse a conversation whose beginning has changed, and providers cache only an unchanged one.
@@ -186,7 +189,10 @@ public:
     ModelFacts model() const;
     PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
+    // What the model gets. After a compaction it begins with a summary.
     const std::vector<Message>& messages() const { return messages_; }
+    // Everything that was said in the session, for the user. Summaries are where they were written.
+    std::vector<Message> transcript() const;
     std::vector<OverlayFile> loaded_instructions() const;
     const PromotedToolRegistry& promoted_tools() const { return promoted_tools_; }
     PromotedToolRegistry& promoted_tools() { return promoted_tools_; }
@@ -220,9 +226,9 @@ public:
                                  const AgentCallbacks& cbs,
                                  std::vector<ImageAttachment> images = {});
 
-    // Compacts older conversation turns, firing PreCompact hooks to preserve invariants.
-    Result<CompactSummary> compact(const std::string& extra_instructions = "",
-                                   bool use_llm = true,
+    // Replaces all but the last messages by a summary that the model writes. PreCompact hooks can add what
+    // has to stay word for word. Nothing changes if it fails or is cancelled.
+    Result<CompactSummary> compact(const std::string& focus = "",
                                    const std::function<bool()>& should_cancel = {});
 
     // Public single-tool governed execution (used by direct tool calls AND Code Mode scripts).
@@ -252,6 +258,9 @@ private:
     void prepare_history();
     // The whole conversation with its frozen beginning.
     CompletionRequest make_session_request() const;
+    int64_t context_tokens() const;
+    Result<std::string> write_summary(size_t count, const std::string& focus, const std::function<bool()>& should_cancel);
+    void add_to_next_message(const std::string& note);
     std::vector<ToolSpec> collect_tools() const;
     std::set<std::string> reserved_tool_names() const;
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
@@ -294,6 +303,7 @@ private:
     std::string last_msg_id_;
     std::string session_extra_context_;
     std::string session_tag_;
+    std::string next_note_;  // for the model, with the next prompt
     FrozenPrefix prefix_;
     std::string spill_dir_;
     bool session_started_ = false;

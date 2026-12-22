@@ -213,17 +213,20 @@ TEST(compact_and_inprocess_subagent) {
     }
     EXPECT_TRUE(found_child);
 
-    // Seed messages and verify offline /compact fires PreCompact hook and preserves invariants!
+    // Seed messages and verify that /compact fires the PreCompact hook, whose invariants go to the model as they are
     for (int i = 0; i < 4; ++i) {
-        (void)store.append_message(agent.session_id(), "user", "{\"text\":\"msg\"}");
+        (void)store.append_message(agent.session_id(), i % 2 ? "assistant" : "user", "{\"text\":\"msg\"}");
     }
+    ScriptedServer summarizer({chat_text("SUMMARY"), chat_text("ok")});
+    acfg.base_url = summarizer.url();
     proteus::AgentLoop reloaded(acfg, &http, nullptr, &store, &perms, &tasks, nullptr, &hooks);
     EXPECT_TRUE(reloaded.init_session(agent.session_id()).ok());
-    auto cres = reloaded.compact("", false);
+    auto cres = reloaded.compact();
     EXPECT_TRUE(cres.ok());
     EXPECT_EQ(cres.value->messages_before, static_cast<size_t>(4));
     EXPECT_EQ(cres.value->messages_after, static_cast<size_t>(3));  // 1 summary + 2 tail
-    EXPECT_TRUE(cres.value->summary_text.find("INVARIANT: keep Pleroma port 4000") != std::string::npos);
+    EXPECT_TRUE(reloaded.run_turn("go on", {}).ok());
+    EXPECT_TRUE(summarizer.body(1).find("INVARIANT: keep Pleroma port 4000") != std::string::npos);
 }
 
 // --- Loop Resilience, Prompt Cache Tokens, Factual Meter & Opt-In Finish Gate ---
@@ -557,7 +560,7 @@ TEST(step_gated_pruning_and_auto_compact) {
 
         proteus::AgentLoop agent(acfg, &http, nullptr, &store, &perms, &tasks, nullptr);
         EXPECT_TRUE(agent.init_session(ses.value->id).ok());
-        auto cres = agent.compact("", /*use_llm=*/true);
+        auto cres = agent.compact();
         server_thr.join();
 
         EXPECT_TRUE(cres.ok());
@@ -1194,7 +1197,7 @@ TEST(outside_text_is_valid_utf8) {
             (void)rig.store.append_message(sid, "assistant", proteus::serialize_message_json(call));
             (void)rig.store.append_message(sid, "tool", proteus::serialize_message_json(result));
         }
-        auto res = rig.agent(sid)->compact("", true);
+        auto res = rig.agent(sid)->compact();
         CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && is_valid_json(server.body(0)),
                    "compaction request");
     }
@@ -1801,7 +1804,7 @@ TEST(cut_replies_are_reported) {
         for (int i = 0; i < 8; ++i) {
             (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
         }
-        auto res = rig.agent(sid)->compact("", true);
+        auto res = rig.agent(sid)->compact();
         CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && server.count() == 2,
                    "compaction: " + (res.ok() ? res.value->summary_text : res.error->message));
     }

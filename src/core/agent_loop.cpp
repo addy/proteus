@@ -716,6 +716,16 @@ std::string serialize_message_json(const Message& msg) {
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
 
+    if (msg.checkpoint) {
+        const Checkpoint& c = *msg.checkpoint;
+        yyjson_mut_val* o = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, o, "last_row", c.last_row.c_str());
+        yyjson_mut_obj_add_uint(doc, o, "messages_before", c.messages_before);
+        yyjson_mut_obj_add_uint(doc, o, "messages_after", c.messages_after);
+        yyjson_mut_obj_add_int(doc, o, "tokens_before", c.tokens_before);
+        yyjson_mut_obj_add_int(doc, o, "tokens_after", c.tokens_after);
+        yyjson_mut_obj_add_val(doc, root, "checkpoint", o);
+    }
     if (!msg.text.empty()) {
         yyjson_mut_obj_add_str(doc, root, "text", msg.text.c_str());
     }
@@ -749,7 +759,7 @@ std::string serialize_message_json(const Message& msg) {
             yyjson_mut_val* o = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_str(doc, o, "id", tc.id.c_str());
             yyjson_mut_obj_add_str(doc, o, "name", tc.name.c_str());
-            yyjson_mut_obj_add_str(doc, o, "args_json", tc.args_json.c_str());
+            yyjson_mut_obj_add_str(doc, o, "args_json", (tc.unfolded_args.empty() ? tc.args_json : tc.unfolded_args).c_str());
             if (!tc.thought_signature.empty()) {
                 yyjson_mut_obj_add_str(doc, o, "thought_signature",
                                        tc.thought_signature.c_str());
@@ -764,7 +774,7 @@ std::string serialize_message_json(const Message& msg) {
             yyjson_mut_val* o = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_str(doc, o, "tool_call_id", tr.tool_call_id.c_str());
             yyjson_mut_obj_add_str(doc, o, "tool_name", tr.tool_name.c_str());
-            yyjson_mut_obj_add_str(doc, o, "content", tr.content.c_str());
+            yyjson_mut_obj_add_str(doc, o, "content", (tr.unfolded.empty() ? tr.content : tr.unfolded).c_str());
             yyjson_mut_obj_add_bool(doc, o, "is_error", tr.is_error);
             yyjson_mut_arr_append(trs, o);
         }
@@ -797,6 +807,12 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
     yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
     if (!doc) return Result<Message>::Err("Corrupt message JSON in store");
     yyjson_val* root = yyjson_doc_get_root(doc);
+    if (yyjson_val* o = yyjson_obj_get(root, "checkpoint"); yyjson_is_obj(o)) {
+        msg.checkpoint = Checkpoint{j_str(o, "last_row"), static_cast<size_t>(j_i64(o, "messages_before", 0)),
+                                    static_cast<size_t>(j_i64(o, "messages_after", 0)),
+                                    j_i64(o, "tokens_before", 0), j_i64(o, "tokens_after", 0)};
+        msg.role = Role::User;
+    }
     msg.text = j_str(root, "text");
     msg.notes = j_str(root, "notes");
     msg.thinking = j_str(root, "thinking");
@@ -891,6 +907,127 @@ std::string format_incomplete_jsonl(const TurnProblem& problem) {
     std::string out = serialize_mut(doc);
     yyjson_mut_doc_free(doc);
     return out;
+}
+
+// The first line of each summary that takes the place of older messages.
+static constexpr std::string_view kSummaryMark = "[Session Compaction Summary]\n";
+
+// The messages of a session as they were saved.
+static std::vector<Message> compaction_read_rows(const std::vector<MessageRecord>& rows) {
+    std::vector<Message> messages;
+    for (const auto& r : rows) {
+        auto m = deserialize_message_json(r.role, r.content_json);
+        if (!m.ok()) continue;
+        Message& msg = *m.value;
+        msg.row_id = r.id;
+        if (!msg.checkpoint && r.role == "assistant" && r.tokens_in == 0 && r.tokens_out == 0 &&
+            msg.text.starts_with(kSummaryMark)) {
+            // A summary from Proteus 0.7. When the model wrote none, 0.7 saved a short excerpt in its place, but all
+            // of the messages are still here.
+            if (std::string_view(msg.text).substr(kSummaryMark.size()).starts_with("[Compacted ")) continue;
+            msg.checkpoint = Checkpoint{};
+            msg.role = Role::User;
+        }
+        messages.push_back(std::move(msg));
+    }
+    return messages;
+}
+
+// How many of these messages Proteus 0.7 replaced when it compacted them. It didn't save that.
+static size_t compaction_old_cut(const std::vector<Message>& messages) {
+    const size_t n = messages.size();
+    if (n <= 2) return 0;
+    size_t cut = n - (n > 6 ? 4 : 2);
+    while (cut > 0 && messages[cut].role == Role::Tool) --cut;
+    if (cut == 0) {
+        cut = 1;
+        while (cut < n && messages[cut].role == Role::Tool) ++cut;
+    }
+    return cut < n ? cut : 0;
+}
+
+// The conversation for the model: each summary takes the place of the messages that it covers.
+static std::vector<Message> compaction_apply(std::vector<Message> saved) {
+    std::vector<Message> messages;
+    for (auto& m : saved) {
+        if (!m.checkpoint) {
+            messages.push_back(std::move(m));
+            continue;
+        }
+        size_t cut = m.checkpoint->messages_before == 0 ? compaction_old_cut(messages) : 0;
+        for (size_t i = messages.size(); i > 0 && cut == 0; --i) {
+            if (messages[i - 1].row_id == m.checkpoint->last_row) cut = i;
+        }
+        messages.erase(messages.begin(), messages.begin() + static_cast<std::ptrdiff_t>(cut));
+        messages.insert(messages.begin(), std::move(m));
+    }
+    return messages;
+}
+
+// How many of the messages a summary should cover: at least two, or 0 if there is too little to summarize. The last
+// ones stay as they are. A call and its result stay together, and the first message that stays has another role than
+// the last one that goes: only then does Claude's thinking in the messages that stay remain valid
+// (platform.claude.com/docs/en/build-with-claude/compaction-thinking-blocks).
+static size_t compaction_cut(const std::vector<Message>& messages) {
+    const size_t n = messages.size(), keep = n > 6 ? 4 : 2;
+    const auto may_cut = [&](size_t i) {
+        return messages[i].role != Role::Tool &&
+               (messages[i].role == Role::Assistant) != (messages[i - 1].role == Role::Assistant);
+    };
+    if (n <= keep) return 0;
+    for (size_t i = std::max<size_t>(n - keep, 2); i < n; ++i) {
+        if (may_cut(i)) return i;
+    }
+    for (size_t i = n - keep; i >= 2; --i) {
+        if (may_cut(i)) return i;
+    }
+    return 0;
+}
+
+static std::string compaction_shorten(const std::string& text, size_t max_bytes) {
+    if (text.size() <= max_bytes) return text;
+    const std::string_view head = utf8_prefix(text, max_bytes / 3 * 2), tail = utf8_suffix(text, max_bytes / 3);
+    return std::string(head) + "\n[... " + std::to_string(text.size() - head.size() - tail.size()) +
+           " bytes left out ...]\n" + std::string(tail);
+}
+
+// The first `count` messages as one text for the model that summarizes them. All of it, if there is room. If not,
+// the longest pieces lose their middle, and only as much as it takes.
+static std::string compaction_transcript(const std::vector<Message>& messages, size_t count, size_t max_bytes) {
+    std::string out;
+    for (size_t longest = SIZE_MAX; longest > 250; longest = std::min<size_t>(longest / 2, 32000)) {
+        out.clear();
+        auto add = [&](const std::string& what, const std::string& text) {
+            if (!is_blank_text(text)) out += "[" + what + "]\n" + compaction_shorten(text, longest) + "\n\n";
+        };
+        for (size_t i = 0; i < count; ++i) {
+            const Message& m = messages[i];
+            const std::string who = m.checkpoint ? "summary of everything before" : role_to_str(m.role);
+            if (!m.images.empty()) add(who, "(" + std::to_string(m.images.size()) + " attached image(s))");
+            add("note to the assistant", m.notes);
+            add(who, m.text);
+            for (const auto& tc : m.tool_calls) {
+                add("assistant calls " + tc.name, tc.unfolded_args.empty() ? tc.args_json : tc.unfolded_args);
+            }
+            for (const auto& tr : m.tool_results) {
+                add((tr.is_error ? "error from " : "result of ") + tr.tool_name, tr.unfolded.empty() ? tr.content : tr.unfolded);
+            }
+        }
+        if (out.size() <= max_bytes) return out;
+    }
+    return compaction_shorten(out, max_bytes);
+}
+
+static std::string compaction_count(int64_t tokens) {
+    return tokens < 1000 ? std::to_string(tokens) : std::to_string((tokens + 500) / 1000) + "k";
+}
+
+std::string describe_compaction(const Checkpoint& done) {
+    if (done.messages_before == 0) return "The messages before this point were compacted.";
+    if (done.messages_after == done.messages_before) return "There is nothing to compact yet.";
+    return "Compacted the conversation: " + compaction_count(done.tokens_before) + " → about " +
+           compaction_count(done.tokens_after) + " tokens (" + std::to_string(done.messages_before) + " → " +
+           std::to_string(done.messages_after) + " messages).";
 }
 
 static ToolResultMessage unfinished_call_result(const ToolCall& call, const char* what_happened) {
@@ -1009,6 +1146,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     messages_.clear();
     last_msg_id_.clear();
     session_extra_context_.clear();
+    next_note_.clear();
     prefix_ = {};
     {
         std::lock_guard<std::mutex> ilk(inst_mu_);
@@ -1062,14 +1200,8 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
 
             auto rows = store_->load_messages(session_id_);
             if (!rows.ok()) return Status::Err(rows.error->message);
-            for (const auto& r : *rows.value) {
-                auto m = deserialize_message_json(r.role, r.content_json);
-                if (m.ok()) {
-                    m.value->row_id = r.id;
-                    messages_.push_back(std::move(*m.value));
-                    last_msg_id_ = r.id;
-                }
-            }
+            messages_ = compaction_apply(compaction_read_rows(*rows.value));
+            if (!rows.value->empty()) last_msg_id_ = rows.value->back().id;
             repair_history(messages_);
             if (auto saved = store_->load_session_prefix(session_id_); saved.ok() && *saved.value) {
                 restore_prefix(**saved.value);
@@ -1168,6 +1300,17 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         }
     }
     return Status::Ok();
+}
+
+std::vector<Message> AgentLoop::transcript() const {
+    if (!messages_.empty() && messages_.front().checkpoint && store_ && store_->is_open()) {
+        if (auto rows = store_->load_messages(session_id_); rows.ok()) {
+            auto all = compaction_read_rows(*rows.value);
+            repair_history(all);
+            return all;
+        }
+    }
+    return messages_;
 }
 
 void AgentLoop::close_session() {
@@ -1324,7 +1467,9 @@ void AgentLoop::save_message(Message& msg, int64_t tokens_in, int64_t tokens_out
         (void)store_->update_message(msg.row_id, json);
         return;
     }
-    auto res = store_->append_message(session_id_, role_to_str(msg.role), json, tokens_in, tokens_out, last_msg_id_);
+    // Proteus 0.7 knows a summary as a message from the assistant.
+    const std::string role = msg.checkpoint ? "assistant" : role_to_str(msg.role);
+    auto res = store_->append_message(session_id_, role, json, tokens_in, tokens_out, last_msg_id_);
     if (res.ok()) msg.row_id = last_msg_id_ = res.value->id;
 }
 
@@ -1378,6 +1523,26 @@ CompletionRequest AgentLoop::make_session_request() const {
     creq.tools = prefix_.tools;
     creq.no_tools = !cfg_.enable_tools;
     return creq;
+}
+
+int64_t AgentLoop::context_tokens() const {
+    return std::max(last_context_tokens_, estimate_context_tokens(prefix_.system_prompt, messages_));
+}
+
+// Adds a note for the model to the message that it gets next. The last message can still take it, unless that is a
+// reply.
+void AgentLoop::add_to_next_message(const std::string& note) {
+    if (note.empty()) return;
+    const std::string text = wrap_harness_note(session_tag_, "note", note);
+    if (messages_.empty() || messages_.back().role == Role::Assistant || messages_.back().checkpoint) {
+        next_note_ += (next_note_.empty() ? "" : "\n\n") + text;
+        save_session_state();
+        return;
+    }
+    Message& last = messages_.back();
+    if (last.role == Role::Tool) last.tool_results.back().content += "\n" + text;
+    else last.notes += (last.notes.empty() ? "" : "\n\n") + text;
+    save_message(last);
 }
 
 McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
@@ -1577,6 +1742,7 @@ bool AgentLoop::restore_prefix(const SessionPrefix& saved) {
             else prefix.told[yyjson_get_str(key)] = digest;
         }
         prefix.outdated = j_bool(root, "outdated");
+        next_note_ = j_str(root, "next_note");
         for (char c : saved.system_prompt) {
             if (c == kStoredTag) prefix.system_prompt += tag;
             else prefix.system_prompt += c;
@@ -1609,6 +1775,7 @@ std::string AgentLoop::session_state_json() const {
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "tag", session_tag_.c_str());
     if (prefix_.outdated) yyjson_mut_obj_add_bool(doc, root, "outdated", true);
+    if (!next_note_.empty()) yyjson_mut_obj_add_str(doc, root, "next_note", next_note_.c_str());
 
     // What it says about a tool is only stored if it differs from the list of tools; "" for one that is gone.
     std::map<std::string, std::string> told = prefix_.told;
@@ -3015,180 +3182,124 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     return apply_post_hook(std::move(res));
 }
 
-Result<CompactSummary> AgentLoop::compact(const std::string& extra_instructions,
-                                          bool use_llm,
-                                          const std::function<bool()>& should_cancel) {
+// Asks the model for a summary of the first `count` messages.
+Result<std::string> AgentLoop::write_summary(size_t count, const std::string& focus,
+                                             const std::function<bool()>& should_cancel) {
+    using Res = Result<std::string>;
+    if (!http_ || cfg_.model.empty()) return Res::Err("No model is configured.");
+    const ModelFacts facts = model();
+    CompletionRequest creq = make_base_completion_request();
+    creq.force_agent_initiator = true;
+    creq.system_prompt =
+        "Summarize the conversation history concisely using these exact structured sections:\n"
+        "## Goal\n"
+        "## Completed Work\n"
+        "## Key Decisions & Constraints\n"
+        "## Active Files\n"
+        "## Open Tasks\n"
+        "Preserve exact file paths, symbol names, errors, and user constraints. Quote the user's requests that are "
+        "still open. The work goes on from this summary, without the messages in it. Leave out the values of "
+        "passwords, keys and tokens.";
+    // Quick, and without long thinking that could use up the limit. A model that isn't in our table may not know
+    // the setting.
+    if (facts.known) creq.reasoning_effort = "low";
+    creq.max_tokens = output_limit_for(4096, "low");
+    creq.timeout_ms = 300000;  // it's a new prompt, which a local server first has to read
+    creq.should_cancel = should_cancel;
+    creq.hold_events = true;
+
+    // Newer models need about one token for 2.5 bytes.
+    const int64_t room = std::max<int64_t>(facts.max_prompt - creq.max_tokens - 1000, 4000) * 5 / 2;
+    Message request;
+    request.role = Role::User;
+    request.text = "Conversation to compact:\n" + compaction_transcript(messages_, count, static_cast<size_t>(room));
+    if (!focus.empty()) request.text += "\nExtra focus: " + focus;
+    request.text = to_valid_utf8(std::move(request.text));
+    creq.messages.push_back(std::move(request));
+
+    std::string summary, problem;
+    bool cut_off = false;
+    const Status st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
+        if (should_cancel && should_cancel()) return false;
+        if (ev.kind == StreamEventKind::TextDelta) summary += ev.text;
+        if (ev.kind == StreamEventKind::Error) problem = ev.text;
+        if (ev.kind == StreamEventKind::Done) {
+            cut_off = is_output_limit_stop(ev.stop_reason);
+            if (ev.stop_reason == kDeclinedStop) problem = "The model declined to write a summary.";
+        }
+        return true;
+    });
+    if (!st.ok()) return Res::Err(st.error->message, st.error->code);
+    if (!problem.empty()) return Res::Err(problem);
+    if (is_blank_text(summary)) return Res::Err("The model wrote no summary.");
+    if (cut_off) summary += "\n\n[This summary was cut off at the output limit.]";
+    return Res::Ok(std::move(summary));
+}
+
+Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::function<bool()>& should_cancel) {
+    using Res = Result<CompactSummary>;
+    const auto cancelled = [&]() { return should_cancel && should_cancel(); };
+    ask_for_model_limits(should_cancel);  // Copilot's list says which API the model has
+    prepare_history();
+
     CompactSummary out;
-    out.messages_before = messages_.size();
-    if (messages_.size() <= 2) {
-        out.messages_after = messages_.size();
-        out.summary_text = "(conversation already compact)";
-        return Result<CompactSummary>::Ok(std::move(out));
-    }
+    out.messages_before = out.messages_after = messages_.size();
+    out.tokens_before = out.tokens_after = context_tokens();
+    const size_t cut = compaction_cut(messages_);
+    if (cut == 0) return Res::Ok(std::move(out));
 
-    std::string pinned_invariants;
+    std::string note;  // what the model has to know word for word
     if (hooks_) {
-        std::string payload = make_hook_payload(session_id_, "compact", "{}");
-        auto ho = hooks_->fire(HookEvent::PreCompact, payload, "PreCompact");
-        pinned_invariants = ho.extra_context;
+        const auto ho = hooks_->fire(HookEvent::PreCompact, make_hook_payload(session_id_, "compact", "{}"), "PreCompact");
+        if (!ho.extra_context.empty()) note = "Keep to this:\n" + ho.extra_context;
     }
 
-    size_t keep_tail = (messages_.size() > 6) ? 4 : 2;
-    size_t split = messages_.size() - keep_tail;
-    // Never leave an orphaned Role::Tool message at the start of the kept tail.
-    while (split > 0 && messages_[split].role == Role::Tool) {
-        --split;
+    auto summary = write_summary(cut, focus, should_cancel);
+    if (cancelled()) return Res::Err("Cancelled by user");
+    if (!summary.ok()) {
+        return Res::Err("The conversation could not be compacted and stays as it was. " + summary.error->message,
+                        summary.error->code);
     }
-    if (split == 0) {
-        while (split + 1 < messages_.size() && messages_[split].role == Role::Tool) {
-            ++split;
-        }
-        if (split == 0 && messages_.size() > 1) {
-            size_t adv = 1;
-            while (adv < messages_.size() && messages_[adv].role == Role::Tool) {
-                ++adv;
-            }
-            if (adv < messages_.size()) split = adv;
-        }
-    }
-    if (split == 0 || messages_[split].role == Role::Tool) {
-        out.messages_after = messages_.size();
-        out.summary_text = "(conversation already compact)";
-        return Result<CompactSummary>::Ok(std::move(out));
-    }
+    out.summary_text = std::move(*summary.value);
 
-    std::string full_transcript;
-    for (size_t i = 0; i < split; ++i) {
-        const auto& m = messages_[i];
-        full_transcript += "[" + role_to_str(m.role) + "] ";
-        if (!m.images.empty()) {
-            full_transcript += "[" + std::to_string(m.images.size()) + " attached image(s)] ";
-        }
-        if (!m.text.empty()) full_transcript += m.text;
-        for (const auto& tc : m.tool_calls) full_transcript += " (tool:" + tc.name + ")";
-        for (const auto& tr : m.tool_results) {
-            std::string snippet(utf8_prefix(tr.content, 160));
-            full_transcript += " (result:" + tr.tool_name + "=" + snippet + ")";
-        }
-        full_transcript.push_back('\n');
+    const int64_t estimate = std::max<int64_t>(1, estimate_context_tokens(prefix_.system_prompt, messages_));
+    Message begin;
+    begin.role = Role::User;
+    begin.text = std::string(kSummaryMark) + out.summary_text;
+    begin.checkpoint = Checkpoint{};
+    for (size_t i = cut; i > 0 && begin.checkpoint->last_row.empty(); --i) {
+        begin.checkpoint->last_row = messages_[i - 1].row_id;
     }
+    messages_.erase(messages_.begin(), messages_.begin() + static_cast<std::ptrdiff_t>(cut));
+    messages_.insert(messages_.begin(), std::move(begin));
 
-    constexpr size_t kHeadBudget = 8192;
-    constexpr size_t kTailBudget = 24576;
-    std::string transcript;
-    if (full_transcript.size() > kHeadBudget + kTailBudget) {
-        size_t head_end = utf8_prefix(full_transcript, kHeadBudget).size();
-        if (size_t nl = full_transcript.rfind('\n', head_end); nl != std::string::npos && nl > 0) {
-            head_end = nl + 1;
-        }
-        size_t tail_start = full_transcript.size() - utf8_suffix(full_transcript, kTailBudget).size();
-        if (size_t nl = full_transcript.find('\n', tail_start);
-            nl != std::string::npos && nl + 1 < full_transcript.size()) {
-            tail_start = nl + 1;
-        }
-        if (tail_start < head_end) tail_start = head_end;
-        transcript = full_transcript.substr(0, head_end) +
-                     "\n... [earlier middle turns omitted] ...\n" +
-                     full_transcript.substr(tail_start);
-    } else {
-        transcript = std::move(full_transcript);
-    }
+    out.messages_after = messages_.size();
+    out.tokens_after = out.tokens_before * estimate_context_tokens(prefix_.system_prompt, messages_) / estimate;
+    out.last_row = messages_[0].checkpoint->last_row;
+    messages_[0].checkpoint = static_cast<const Checkpoint&>(out);
+    save_message(messages_[0]);
 
-    std::string summary_text;
-    if (use_llm && http_ && !cfg_.model.empty()) {
-        CompletionRequest creq = make_base_completion_request();
-        creq.force_agent_initiator = true;
-        creq.system_prompt =
-            "Summarize the conversation history concisely using these exact structured sections:\n"
-            "## Goal\n"
-            "## Completed Work\n"
-            "## Key Decisions & Constraints\n"
-            "## Active Files\n"
-            "## Open Tasks\n"
-            "Preserve exact file paths, symbol names, errors, and user constraints.";
-        // Keep compaction fast and prevent deep-thinking tokens from starving the summary budget.
-        creq.reasoning_effort = "low";
-        creq.max_tokens = output_limit_for(4096, "low");
-        std::string prompt = "Conversation to compact:\n" + transcript;
-        if (!extra_instructions.empty()) prompt += "\nExtra focus: " + extra_instructions;
-        Message compact_msg;
-        compact_msg.role = Role::User;
-        compact_msg.text = to_valid_utf8(std::move(prompt));
-        creq.messages.push_back(std::move(compact_msg));
-        creq.should_cancel = should_cancel;
-        creq.hold_events = true;
-
-        bool failed = false;
-        bool cut_off = false;
-        auto st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
-            if (should_cancel && should_cancel()) return false;
-            if (ev.kind == StreamEventKind::TextDelta) summary_text += ev.text;
-            if (ev.kind == StreamEventKind::Error) failed = true;
-            if (ev.kind == StreamEventKind::Done) {
-                cut_off = is_output_limit_stop(ev.stop_reason);
-                failed = failed || ev.stop_reason == kDeclinedStop;
-            }
-            return true;
-        });
-        if (!st.ok() || failed || (should_cancel && should_cancel())) summary_text.clear();
-        if (cut_off && !summary_text.empty()) {
-            summary_text += "\n\n[This summary was cut off at the output limit.]";
-        }
-    }
-
-    if (summary_text.empty()) {
-        // Deterministic fallback summary when offline or no LLM needed
-        summary_text = "[Compacted " + std::to_string(split) + " earlier messages]\n" +
-                       (transcript.size() > 1200 ? std::string(utf8_prefix(transcript, 1200)) + "..."
-                                                 : transcript);
-    }
-
-    if (!pinned_invariants.empty()) {
-        summary_text += "\n\n[Pinned Invariants from PreCompact Hooks]\n" + pinned_invariants;
-    }
-
-    {
-        auto cur_steps = steps();
-        bool has_open = false;
-        for (const auto& s : cur_steps) {
-            if (s.status == StepStatus::Pending || s.status == StepStatus::InProgress) {
-                has_open = true;
-                break;
-            }
-        }
-        if (has_open) {
-            summary_text += "\n\n## Active Steps\n";
-            for (const auto& s : cur_steps) {
-                summary_text += "- [" + std::string(step_status_name(s.status)) + "] " + s.title + "\n";
-            }
-        }
-    }
-
-    Message checkpoint;
-    checkpoint.role = Role::Assistant;
-    checkpoint.text = "[Session Compaction Summary]\n" + summary_text;
-    save_message(checkpoint);
-
-    std::vector<Message> compacted;
-    compacted.push_back(checkpoint);
-    for (size_t i = split; i < messages_.size(); ++i) {
-        compacted.push_back(std::move(messages_[i]));
-    }
-    messages_ = std::move(compacted);
     read_ledger_.on_compact();
     {
         std::lock_guard<std::mutex> tlk(tool_search_mu_);
         seen_tool_search_decls_.clear();
     }
+    next_note_.clear();  // it was about the beginning, which is new now, or the notes that follow replace it
     freeze_prefix();
     turns_since_last_fold_ = 0;
     next_prune_at_tokens_ = 0;
     last_context_tokens_ = 0;
     last_turn_cache_miss_ = false;
 
-    out.messages_after = messages_.size();
-    out.summary_text = std::move(summary_text);
-    return Result<CompactSummary>::Ok(std::move(out));
+    const auto plan = steps();
+    if (std::any_of(plan.begin(), plan.end(), [](const PlanStep& s) {
+            return s.status == StepStatus::Pending || s.status == StepStatus::InProgress;
+        })) {
+        note += std::string(note.empty() ? "" : "\n\n") + "The live step checklist:";
+        for (const auto& s : plan) note += "\n- [" + std::string(step_status_name(s.status)) + "] " + s.title;
+    }
+    add_to_next_message(note);
+    return Res::Ok(std::move(out));
 }
 
 std::vector<std::string> AgentLoop::last_modified_files() const {
@@ -3490,10 +3601,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     user_msg.text = effective_prompt;
     user_msg.images = std::move(images);
     load_instructions();
-    const auto told_before = prefix_.told;
-    const bool outdated_before = prefix_.outdated;
+    user_msg.notes = std::exchange(next_note_, "");
     if (prefix_.set && can_tell_changes()) {
-        user_msg.notes = tell_changes();
+        const std::string changes = tell_changes();
+        user_msg.notes += (user_msg.notes.empty() || changes.empty() ? "" : "\n\n") + changes;
     } else {
         freeze_prefix();
     }
@@ -3666,16 +3777,18 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         if (cfg_.auto_compact_percent > 0 && messages_.size() > 6 &&
             (!did_auto_compact || turns_since_auto_compact >= 4)) {
-            int64_t ctx_tokens =
-                std::max(last_context_tokens_, estimate_context_tokens(prefix_.system_prompt, messages_));
-            if (ctx_tokens >= model.room * cfg_.auto_compact_percent / 100) {
-                (void)compact("Auto-compaction triggered near context window limit; preserve all "
-                              "active file paths, decisions, and next steps.",
-                              /*use_llm=*/true,
-                              cbs.should_cancel);
+            const int64_t size = context_tokens();
+            if (size >= model.room * cfg_.auto_compact_percent / 100) {
+                if (cbs.on_info) {
+                    cbs.on_info("The conversation has reached " + compaction_count(size) + " of " +
+                                compaction_count(model.room) + " tokens. Compacting it...");
+                }
+                const auto res = compact("", cbs.should_cancel);
                 if (cbs.should_cancel && cbs.should_cancel()) {
                     return Result<TurnSummary>::Err("Cancelled by user");
                 }
+                if (!res.ok() && cbs.on_notice) cbs.on_notice(res.error->message);
+                if (res.ok() && cbs.on_info) cbs.on_info(describe_compaction(*res.value));
                 did_auto_compact = true;
                 turns_since_auto_compact = 0;
             }
@@ -3784,9 +3897,8 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             const Message prompt = messages_[end - 1];
             messages_.resize(end - 1);
             if (!prompt.row_id.empty()) (void)store_->refuse_messages_from(prompt.row_id);
-            if (!prompt.notes.empty() && prefix_.outdated) {  // the model doesn't know them now
-                prefix_.told = told_before;
-                prefix_.outdated = outdated_before;
+            if (!prompt.notes.empty()) {
+                next_note_ = prompt.notes;  // the model still has to get them
                 save_session_state();
             }
             return Result<TurnSummary>::Err(
@@ -3837,8 +3949,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 last_turn_cache_miss_ = false;
             }
         } else {
-            summary.last_context_tokens =
-                std::max(last_context_tokens_, estimate_context_tokens(prefix_.system_prompt, messages_));
+            summary.last_context_tokens = context_tokens();
         }
 
         // The output limit can cut the last tool call in the middle. Such a call never runs.
@@ -4255,8 +4366,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         // Cache-friendly factual per-turn meter (never injected into system_prompt).
         if (cfg_.enable_feedback && cfg_.enable_meter && !tool_msg.tool_results.empty()) {
-            int64_t est_ctx =
-                std::max(last_context_tokens_, estimate_context_tokens(prefix_.system_prompt, messages_));
+            const int64_t est_ctx = context_tokens();
             int64_t ctx_k = (est_ctx + 500) / 1000;
             std::string line = "turn " + std::to_string(summary.turns_executed);
             line += " | ctx ~" + std::to_string(ctx_k) + "k/" + std::to_string((model.room + 500) / 1000) + "k (" +

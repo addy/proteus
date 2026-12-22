@@ -544,7 +544,7 @@ TEST(requests_on_the_side_keep_to_the_limits) {
         }
         std::string sid = rig.agent()->session_id();
         for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
-        const auto res = rig.agent(sid)->compact("", true);
+        const auto res = rig.agent(sid)->compact();
         const std::string limit = json_at(server.body(0), "max_tokens") + json_at(server.body(0), "max_completion_tokens");
         CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && limit == c.expect, std::string("summary, ") + c.what + ": " + limit);
         proteus::forget_reported_models();
@@ -969,8 +969,8 @@ TEST(a_refusal_is_not_an_answer) {
         AgentRig rig("proteus_refused_compact", server.url());
         std::string sid = rig.agent()->session_id();
         for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
-        const auto res = rig.agent(sid)->compact("", true);
-        CHECK_CASE(res.ok() && res.value->summary_text.find("half a summary") == std::string::npos, "compaction");
+        const auto agent = rig.agent(sid);
+        CHECK_CASE(!agent->compact().ok() && agent->messages().size() == 8, "compaction");
     }
     {
         ScriptedServer server({chat_tools({{"c1", "subagent", R"({"prompt":"look around"})"}}), filter, chat_text("ok")});
