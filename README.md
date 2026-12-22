@@ -91,7 +91,7 @@ Apple Silicon (`Darwin arm64`, 15 warm runs of `--version` via `make bench`):
 | copilot | 216.1 MB | 78.7 ms | 67.4 MB |
 | tau *(excl. Node runtime)* | 9.6 MB | 443.5 ms | 96.2 MB |
 
-On Windows 11, Proteus starts in about 9 ms and an idle session uses 9 MB of memory. On Linux (WSL2) it takes 1–2 ms and 3–4 MB. See [Architecture](docs/ARCHITECTURE.md#5-performance--binary-size) for more measurements and what is in the binary.
+On Windows 11, Proteus starts in about 10 ms and an idle session uses 10 MB of memory. On Linux (WSL2) it takes 1 ms and 4 MB. See [Architecture](docs/ARCHITECTURE.md#5-performance--binary-size) for more measurements and what is in the binary.
 
 ## Build
 
