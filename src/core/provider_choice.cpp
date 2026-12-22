@@ -72,4 +72,24 @@ std::string provider_note(const ProviderChoice& choice, const AgentConfig& agent
     return "";
 }
 
+std::string key_note(const std::string& name, const ProviderConfig& settings, const KeySource& source) {
+    using Kind = KeySource::Kind;
+    const std::string builtin = canonical_provider_name(name);
+    const std::string unset = source.from.empty() ? "" : source.from + " isn't set";
+    switch (source.kind) {
+        case Kind::Settings:
+        case Kind::Environment: return "key from " + source.from;
+        case Kind::Login: return "logged in";
+        case Kind::OtherProgram: return "another program's login";
+        case Kind::AwsProfile: return "AWS profile " + source.from;
+        case Kind::Missing:
+            if (builtin == "copilot" || settings.auth_mode == "copilot") return "not logged in";
+            return unset.empty() ? "no key" : "no key: " + unset;
+        case Kind::Unknown:
+            if (builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4") return "needs AWS credentials";
+            return unset;
+    }
+    return "";
+}
+
 }  // namespace proteus

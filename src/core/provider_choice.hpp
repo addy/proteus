@@ -30,4 +30,8 @@ std::string choice_notice(const ProviderChoice& choice);
 // What the welcome screen says below the provider: why it was chosen, or else where its key comes from. May be empty.
 std::string provider_note(const ProviderChoice& choice, const AgentConfig& agent);
 
+// The key of a provider in the list of /provider: "key from OPENAI_API_KEY" or "no key: OPENAI_API_KEY isn't set". Empty
+// for a server that has no key and probably needs none.
+std::string key_note(const std::string& name, const ProviderConfig& settings, const KeySource& source);
+
 }  // namespace proteus

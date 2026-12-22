@@ -75,7 +75,7 @@ A session takes its provider, model and effort from the first of these that name
 4. `config.json`.
 5. If none of these names a provider: `openai` if it has a key, and otherwise the first provider that has one.
 
-For the last step, what you have given Proteus itself comes first: a key or an `aws_profile` in `config.json`, or the login of `proteus auth copilot`. Then come keys in the environment. Among several, the name decides. If there is no key at all, Proteus takes a server from your `config.json` that has a `base_url` but no `api_key_env`, because it probably needs none. The welcome screen says which provider was chosen and why. Without the TUI, a line on stderr says it.
+For the last step, what you have given Proteus itself comes first: a key or an `aws_profile` in `config.json`, or the login of `proteus auth copilot`. Then come keys in the environment. Among several, the name decides. If there is no key at all, Proteus takes a server from your `config.json` that has a `base_url` but no `api_key_env`, because it probably needs none. The welcome screen says which provider was chosen and why. Without the TUI, a line on stderr says it. `/provider` shows for every provider where its key comes from, but never the key.
 
 Proteus chooses only once, at the start, and never changes the provider of a session by itself. It doesn't choose what is there for other programs: their login for GitHub Copilot, or your AWS credentials. Name the provider to use them, for example with `--provider copilot`.
 
