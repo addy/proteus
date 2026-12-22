@@ -154,6 +154,7 @@ struct FrozenPrefix {
     std::vector<ToolSpec> tools;
     std::map<std::string, std::string> told;  // what the model knows: a name for each part and tool, and its digest
     bool outdated = false;                    // something was told since
+    std::string lenient_at;  // the provider whose Claude may drop thinking that doesn't fit, see mend_conversation()
 };
 
 // Serialization helpers for SQLite message persistence.
@@ -268,6 +269,8 @@ private:
     Result<Summary> write_summary(size_t count, const std::string& focus, const std::function<bool()>& should_cancel);
     Result<Summary> get_claudes_summary(size_t count, const std::string& focus, const std::function<bool()>& should_cancel);
     void keep_summary_as_text();
+    void leave_out_thinking();
+    bool mend_conversation(const Error& refusal, const AgentCallbacks& cbs);
     void add_to_next_message(const std::string& note);
     std::vector<ToolSpec> collect_tools() const;
     std::set<std::string> reserved_tool_names() const;
@@ -313,6 +316,7 @@ private:
     std::string session_tag_;
     std::string next_note_;  // for the model, with the next prompt
     std::string no_compaction_;  // the provider and model that turned out not to have Claude's compaction on demand
+    bool told_mended_ = false;
     FrozenPrefix prefix_;
     std::string spill_dir_;
     bool session_started_ = false;

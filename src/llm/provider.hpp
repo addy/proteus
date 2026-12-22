@@ -159,6 +159,8 @@ struct CompletionRequest {
     // special instructions.
     bool summarize = false;
     std::string summary_instructions;
+    // Claude leaves out thinking that doesn't belong to what comes before it, instead of refusing the request.
+    bool drop_unbound_thinking = false;
     std::string aws_profile;
     std::string aws_region;
     std::string aws_service;

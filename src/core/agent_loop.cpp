@@ -1153,6 +1153,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     last_msg_id_.clear();
     session_extra_context_.clear();
     next_note_.clear();
+    told_mended_ = false;
     prefix_ = {};
     {
         std::lock_guard<std::mutex> ilk(inst_mu_);
@@ -1520,24 +1521,60 @@ bool AgentLoop::may_shorten_results() const {
 void AgentLoop::prepare_history() {
     repair_history(messages_);
     if (!may_shorten_results()) unfold_tool_results(messages_);  // the session may come from another provider
-    if (cfg_.provider == ProviderKind::Anthropic && !messages_.empty() && messages_[0].checkpoint &&
-        !messages_[0].checkpoint->block.empty()) {
-        // A server that doesn't know Claude's block could drop it without a word, and with it all that was said.
-        const ModelFacts facts = model();
-        const bool known_there = messages_[0].checkpoint->provider == cfg_.provider_name ||
-                                 is_official_address(cfg_.provider, cfg_.base_url);
-        if (facts.family == ModelFamily::Claude && (facts.thinking != ThinkingControl::Adaptive || !known_there)) {
-            keep_summary_as_text();
-        }
+    const ModelFacts facts = model();
+    if (cfg_.provider != ProviderKind::Anthropic || facts.family != ModelFamily::Claude || messages_.empty()) return;
+    // Another server may not know the betas that this conversation needs. It could even drop Claude's summary without
+    // a word, and with it all that was said.
+    if (!prefix_.lenient_at.empty() && prefix_.lenient_at != cfg_.provider_name) leave_out_thinking();
+    if (const auto& first = messages_[0].checkpoint; first && !first->block.empty()) {
+        const bool known_there = first->provider == cfg_.provider_name || is_official_address(cfg_.provider, cfg_.base_url);
+        if (facts.thinking != ThinkingControl::Adaptive || !known_there) keep_summary_as_text();
     }
+}
+
+// Claude gets its earlier replies without their thinking from now on.
+void AgentLoop::leave_out_thinking() {
+    for (auto& m : messages_) m.thinking_out = true;
+    prefix_.lenient_at.clear();
+    save_session_state();
 }
 
 // Claude's block becomes text for good. The thinking behind it is only valid behind the block, so it has to go.
 void AgentLoop::keep_summary_as_text() {
     messages_[0].checkpoint->block.clear();
     save_message(messages_[0]);
-    for (auto& m : messages_) m.thinking_out = true;
-    save_session_state();
+    leave_out_thinking();
+}
+
+// Claude refuses a conversation in which something has changed before its thinking. Proteus doesn't change anything,
+// but a proxy could, or another account goes on with the session. Makes the conversation acceptable, step by step as
+// often as it is refused, or returns false if nothing is left to try. No text and no tool call is ever lost.
+// platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
+bool AgentLoop::mend_conversation(const Error& refusal, const AgentCallbacks& cbs) {
+    if (cfg_.provider != ProviderKind::Anthropic || refusal.code != 400 || messages_.empty()) return false;
+    const std::string why = to_lower(refusal.message);
+    const auto says = [&](const char* words) { return why.find(words) != std::string::npos; };
+    const bool bound = says("bound to a different conversation");
+    const bool lenient = !prefix_.lenient_at.empty();
+    const auto& first = messages_[0].checkpoint;
+    if (first && !first->block.empty() && (says("compact") || (says("beta") && !says("thinking-binding")))) {
+        keep_summary_as_text();
+    } else if (bound && !lenient && model().thinking == ThinkingControl::Adaptive &&
+               effort_to_send(model(), cfg_.reasoning_effort) != Effort::Off) {
+        prefix_.lenient_at = cfg_.provider_name;
+        save_session_state();
+    } else if (bound || says("invalid `signature` in `thinking`") ||
+               (lenient && (says("block_binding") || says("beta") || !is_official_address(cfg_.provider, cfg_.base_url)))) {
+        if (std::all_of(messages_.begin(), messages_.end(), [](const Message& m) { return m.thinking_out; })) return false;
+        leave_out_thinking();
+    } else {
+        return false;
+    }
+    if (!std::exchange(told_mended_, true) && cbs.on_notice) {
+        cbs.on_notice("Claude didn't accept some of its earlier thinking in this conversation. It goes on without "
+                      "that, and all messages are still there.");
+    }
+    return true;
 }
 
 CompletionRequest AgentLoop::make_session_request() const {
@@ -1546,6 +1583,7 @@ CompletionRequest AgentLoop::make_session_request() const {
     creq.messages = messages_;
     creq.tools = prefix_.tools;
     creq.no_tools = !cfg_.enable_tools;
+    creq.drop_unbound_thinking = !prefix_.lenient_at.empty();
     return creq;
 }
 
@@ -1766,6 +1804,7 @@ bool AgentLoop::restore_prefix(const SessionPrefix& saved) {
             else prefix.told[yyjson_get_str(key)] = digest;
         }
         prefix.outdated = j_bool(root, "outdated");
+        prefix.lenient_at = j_str(root, "lenient_at");
         next_note_ = j_str(root, "next_note");
         for (char c : saved.system_prompt) {
             if (c == kStoredTag) prefix.system_prompt += tag;
@@ -1799,6 +1838,7 @@ std::string AgentLoop::session_state_json() const {
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "tag", session_tag_.c_str());
     if (prefix_.outdated) yyjson_mut_obj_add_bool(doc, root, "outdated", true);
+    if (!prefix_.lenient_at.empty()) yyjson_mut_obj_add_str(doc, root, "lenient_at", prefix_.lenient_at.c_str());
     if (!next_note_.empty()) yyjson_mut_obj_add_str(doc, root, "next_note", next_note_.c_str());
 
     // What it says about a tool is only stored if it differs from the list of tools; "" for one that is gone.
@@ -3994,6 +4034,11 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         if (cbs.should_cancel && cbs.should_cancel()) {
             return Result<TurnSummary>::Err("Cancelled by user");
+        }
+        if (!st.ok() && mend_conversation(*st.error, cbs)) {
+            --turn;  // the same request again
+            --summary.turns_executed;
+            continue;
         }
         // The provider stopped the reply because of its content. Nothing of it is kept, and none of its
         // tool calls runs. A conversation that still holds the refused prompt would be refused again,

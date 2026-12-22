@@ -273,6 +273,9 @@ private:
         } else if (yyjson_obj_get(root, "compaction") && !compact_beta) {
             problem = "compaction: Extra inputs are not permitted";
         }
+        yyjson_val* binding = yyjson_obj_get(yyjson_obj_get(root, "thinking"), "block_binding");
+        if (binding && !has(x.head, "thinking-binding-controls-2026-08-01")) problem = "thinking.block_binding: Extra inputs are not permitted";
+        const bool lenient = text_at(binding, "prefix_mismatch_behavior") == "drop_block";
         yyjson_val *msg = nullptr, *part = nullptr;
         size_t i = 0, n = 0, j = 0, m = 0;
         yyjson_arr_foreach(yyjson_obj_get(root, "messages"), i, n, msg) {
@@ -297,6 +300,7 @@ private:
                     } else if (const auto& before = it->second.before;
                                it->second.prefix != fixed + prefix_ || present_.size() > before.size() ||
                                !std::equal(present_.rbegin(), present_.rend(), before.rbegin())) {
+                        if (lenient) continue;  // Claude doesn't see it
                         problem = at + "Invalid `signature` in `thinking` block. The block is bound to a different conversation. "
                                        "Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\".";
                     }
@@ -1130,6 +1134,85 @@ TEST(claudes_summary_goes_only_where_it_is_known) {
     CHECK_CASE(!has(later.body, "sum_") && has(later.body, R"("thinking":"C1?")"), "after a restart: " + later.request.items[0]);
     for (auto* server : {&first, &proxy}) {
         for (const auto& x : server->log()) CHECK_CASE(x.refused.empty(), x.refused);
+    }
+}
+
+TEST(a_conversation_that_claude_refuses_is_mended) {
+    std::string told;
+    proteus::AgentCallbacks cbs;
+    cbs.on_notice = [&](const std::string& text) { told += text + "\n"; };
+    std::unique_ptr<proteus::AgentLoop> agent;
+    // Sends a prompt, and returns how many requests that took.
+    const auto ask = [&](const std::string& what, StrictServer& server) {
+        const size_t before = server.log().size();
+        told.clear();
+        const auto res = agent->run_turn("Go on", cbs);
+        CHECK_CASE(res.ok() && res.value->turns_executed == 1, what + (res.ok() ? "turns" : res.error->message));
+        return server.log().size() - before;
+    };
+    const auto script = [](const char* name) {
+        std::vector<Reply> replies;
+        for (int i = 1; i <= 6; ++i) replies.push_back({think(name + std::to_string(i) + "?"), say(name + std::to_string(i))});
+        return replies;
+    };
+
+    // The system prompt has changed, for whatever reason. Claude can drop what doesn't belong to it. Without the beta
+    // for that, Proteus leaves all earlier thinking out.
+    for (const bool no_betas : {false, true}) {
+        const std::string what = no_betas ? "without betas: " : "with betas: ";
+        StrictServer server(ApiKind::Anthropic, script("A"));
+        server.no_betas = no_betas;
+        AgentRig rig("proteus_mend", server.url());
+        use_api(rig, ApiKind::Anthropic);
+        agent = rig.agent();
+        for (int i = 0; i < 2; ++i) CHECK_CASE(ask(what, server) == 1, what + "before");
+        auto saved = rig.store.load_session_prefix(agent->session_id());
+        (*saved.value)->system_prompt += " And smile.";
+        (void)rig.store.save_session_prefix(agent->session_id(), **saved.value);
+
+        agent = rig.agent(agent->session_id());
+        const size_t requests = ask(what, server);
+        CHECK_CASE(requests == (no_betas ? 3 : 2), what + std::to_string(requests) + " requests");
+        CHECK_CASE(has(told, "goes on without that") && told.find('\n') + 1 == told.size(), what + "told: " + told);
+        CHECK_CASE(has(server.log().back().body, R"("block_binding":{"prefix_mismatch_behavior":"drop_block"})") == !no_betas, what + "setting");
+        CHECK_CASE(has(server.log().back().body, "A2?") == !no_betas && has(server.log().back().body, "\"A2\""), what + "earlier replies");
+        // That is remembered, and new thinking is used again.
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(ask(what, server) == 1 && told.empty() && has(server.log().back().body, "A3?"), what + "after a restart");
+    }
+
+    // Another account doesn't know the blocks of the first one.
+    for (const bool compacted : {false, true}) {
+        const std::string what = compacted ? "summary from another account: " : "thinking from another account: ";
+        StrictServer first(ApiKind::Anthropic, script("A")), second(ApiKind::Anthropic, script("B"));
+        AgentRig rig("proteus_mend_account", first.url());
+        use_api(rig, ApiKind::Anthropic);
+        agent = rig.agent();
+        for (int i = 0; i < 4; ++i) CHECK_CASE(ask(what, first) == 1, what + "before");
+        if (compacted) CHECK_CASE(agent->compact().ok() && !agent->messages()[0].checkpoint->block.empty(), what + "compaction");
+        change_provider(*agent, ApiKind::Anthropic, second.url());
+        CHECK_CASE(ask(what, second) == 2 && has(told, "goes on without that"), what + "told: " + told);
+        const std::string body = second.log().back().body;
+        CHECK_CASE(!has(body, "sig_") && !has(body, "sum_") && has(body, "\"A4\"") && has(body, "SUMMARY") == compacted, what + "what is sent");
+        CHECK_CASE(ask(what, second) == 1 && told.empty(), what + "the next prompt");
+    }
+
+    // Earlier models don't compare their thinking with what comes before it, but need it before their last calls.
+    for (const char* model : {"claude-opus-5-6", "claude-haiku-4-5"}) {
+        proteus::CompletionRequest req;
+        req.provider = ApiKind::Anthropic;
+        req.model = model;
+        Message reply;
+        reply.role = Role::Assistant;
+        reply.thinking = "Hm.";
+        reply.tool_calls.push_back({"c1", "read", "{}", ""});
+        reply.parts = {{proteus::ReplyPart::Kind::Thinking, 3, R"({"signature":"s"})"}, {proteus::ReplyPart::Kind::Call, 0, ""}};
+        reply.parts_api = "anthropic";
+        reply.reasoning_model = model;
+        reply.thinking_out = true;
+        req.messages = {reply};
+        const auto http = proteus::build_provider_http_request(req);
+        CHECK_CASE(has(http.value->body, "Hm.") == (model == std::string("claude-haiku-4-5")), model);
     }
 }
 
