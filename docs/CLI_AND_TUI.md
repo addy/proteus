@@ -200,7 +200,7 @@ With `--output-format jsonl`, stdout has a line of JSON for everything that happ
 {"type":"result","is_error":false,"exit_code":0,"session_id":"ses_e6152f574a8f0fb3","text":"Proteus tries 3 times.","turns":2,"tool_calls":1,"input_tokens":3600,"output_tokens":53,"cache_read_tokens":1180}
 ```
 
-**This output can contain secrets that the terminal never shows.** A `tool_result` is complete: if the model reads a file with a password, the password is in it. Think of that before you save the output or let a CI job print it.
+**This output can contain secrets that the terminal never shows.** A `tool_result` has everything that the model gets from the tool: if it reads a file with a password, the password is in it. Think of that before you save the output or let a CI job print it.
 
 | `type` | What it says |
 |---|---|
