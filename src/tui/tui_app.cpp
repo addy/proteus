@@ -324,9 +324,11 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
     }
     if (ctx_.agent && ctx_.store) {
         prompt_folder_ = path_key(real_path(ctx_.agent->config().workspace_dir).path);
-        composer_.keep_history_in({[this] {
-                                       auto prompts = ctx_.store->load_prompts(prompt_folder_);
-                                       return prompts.ok() ? std::move(*prompts.value) : std::vector<std::string>{};
+        composer_.keep_history_in({[this]() -> std::optional<std::vector<std::string>> {
+                                       auto prompts = ctx_.store->load_prompts(prompt_folder_, 100);
+                                       if (prompts.ok()) return std::move(*prompts.value);
+                                       brief_hint_ = "The database is in use, so earlier prompts are missing. Try again";
+                                       return std::nullopt;
                                    },
                                    [this](const std::string& text) {
                                        if (text == "/exit" || text == "/quit") return;  // Up is for what comes back

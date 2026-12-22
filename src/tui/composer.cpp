@@ -421,8 +421,11 @@ bool Composer::put_back(Prompt prompt) {
 
 void Composer::load_older() {
     if (!archive_.load) return;
+    auto texts = archive_.load();
+    if (!texts) return;
+    archive_.load = nullptr;
     std::vector<Prompt> older;
-    for (std::string& text : std::exchange(archive_.load, nullptr)()) {
+    for (std::string& text : *texts) {
         const auto same = [&](const Prompt& p) { return p.text == text; };
         std::erase_if(older, same);  // a long one that was sent twice
         if (std::none_of(history_.begin(), history_.end(), same)) older.push_back({std::move(text), {}});

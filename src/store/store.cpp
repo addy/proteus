@@ -367,6 +367,30 @@ constexpr SessionTable kSessionTables[] = {
     {"session_prefix", "updated_at", "octet_length(state_json)", false},
 };
 
+// Takes the mutex and lets SQLite wait, both for about `wait_ms` at most. Another thread that waits for the database keeps
+// the mutex meanwhile.
+class StoreShortLock {
+public:
+    StoreShortLock(std::mutex& mu, sqlite3* const& db, int wait_ms) : lock_(mu, std::try_to_lock), db_(db) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        while (!lock_.owns_lock() && std::chrono::steady_clock::now() < until) {
+            usleep(2000);
+            (void)lock_.try_lock();
+        }
+        if (lock_.owns_lock() && db_) sqlite3_busy_timeout(db_, wait_ms);
+    }
+    ~StoreShortLock() {
+        if (lock_.owns_lock() && db_) sqlite3_busy_timeout(db_, kStoreWaitMs);
+    }
+    StoreShortLock(const StoreShortLock&) = delete;
+    StoreShortLock& operator=(const StoreShortLock&) = delete;
+    bool owned() const { return lock_.owns_lock(); }
+
+private:
+    std::unique_lock<std::mutex> lock_;
+    sqlite3* const& db_;
+};
+
 // The arguments of the tool calls in a saved reply
 std::vector<std::string> saved_call_arguments(const std::string& content_json) {
     std::vector<std::string> arguments;
@@ -1244,20 +1268,9 @@ Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {
 Status Store::add_prompt(const std::string& session_id, const std::string& folder, const std::string& typed, int wait_ms) {
     const std::string text = to_valid_utf8(typed);  // as the message has it
     if (text.size() > kMaxPromptBytes) return Status::Ok();
-    // Another thread that waits for the database keeps the mutex meanwhile.
-    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
-    while (!lock.owns_lock()) {
-        if (std::chrono::steady_clock::now() >= until) return Status::Err("The database is in use");
-        usleep(2000);
-        (void)lock.try_lock();
-    }
+    const StoreShortLock lock(mu_, db_, wait_ms);
+    if (!lock.owned()) return Status::Err("The database is in use");
     if (!db_) return Status::Err("Store not open");
-    struct ShortWait {
-        sqlite3* db;
-        ShortWait(sqlite3* d, int ms) : db(d) { sqlite3_busy_timeout(db, ms); }
-        ~ShortWait() { sqlite3_busy_timeout(db, kStoreWaitMs); }
-    } short_wait(db_, wait_ms);
 
     const int64_t bytes = static_cast<int64_t>(text.size());
     const Status st = run_sql(db_, "INSERT INTO prompt_history(session_id, folder, bytes, text, created_at) VALUES(?, ?, ?, ?, ?)",
@@ -1284,9 +1297,10 @@ void Store::share_long_prompts_locked(const MessageRecord& message) {
     }
 }
 
-Result<std::vector<std::string>> Store::load_prompts(const std::string& folder) {
+Result<std::vector<std::string>> Store::load_prompts(const std::string& folder, int wait_ms) {
     using Prompts = Result<std::vector<std::string>>;
-    std::lock_guard<std::mutex> lock(mu_);
+    const StoreShortLock lock(mu_, db_, wait_ms);
+    if (!lock.owned()) return Prompts::Err("The database is in use");
     if (!db_) return Prompts::Err("Store not open");
 
     std::vector<std::string> prompts;
