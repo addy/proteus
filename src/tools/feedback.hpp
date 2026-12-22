@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -122,19 +123,21 @@ std::string format_stale_read_deltas_note(const std::vector<StaleReadDelta>& del
 
 struct FileStamp {
     int64_t size = -1;
-    int64_t mtime_sec = 0;
-    int64_t ctime_sec = 0;
+    int64_t mtime_ns = 0;
+    int64_t ctime_ns = 0;
     uint64_t ino = 0;
     uint64_t dev = 0;
     bool valid = false;
 
     bool operator==(const FileStamp& o) const {
-        return valid == o.valid && size == o.size && mtime_sec == o.mtime_sec &&
-               ctime_sec == o.ctime_sec && ino == o.ino && dev == o.dev;
+        return valid == o.valid && size == o.size && mtime_ns == o.mtime_ns &&
+               ctime_ns == o.ctime_ns && ino == o.ino && dev == o.dev;
     }
     bool operator!=(const FileStamp& o) const { return !(*this == o); }
 };
 
+// What stat() says about a regular file. Not valid for anything else.
+FileStamp to_file_stamp(const struct stat& st);
 FileStamp stat_file_stamp(const std::string& abs_path);
 
 // Tracks read files for write-before-read safety, repeated-read dedup, and external stale-read warnings.
@@ -153,8 +156,10 @@ public:
 
     // Returns true if this exact range was already shown for the unchanged file
     // (unless the model asks twice in a row, in which case it returns false so it can re-view).
+    // `content_sha256` may be empty if only a part of the file has been read.
     bool check_and_mark_repeated_read(const std::string& abs_path,
                                       const FileStamp& stamp,
+                                      const std::string& content_sha256,
                                       size_t start_line,
                                       size_t end_line);
 

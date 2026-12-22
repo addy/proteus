@@ -960,7 +960,7 @@ TEST(read_ledger_diff_updates) {
         gap_ledger.record_read(fgap, st, h, 4, 5, 5, content);
         EXPECT_EQ(gap_ledger.snapshot_count(), static_cast<size_t>(0));
         EXPECT_TRUE(!gap_ledger.check_write_allowed(fgap).ok());
-        EXPECT_TRUE(!gap_ledger.check_and_mark_repeated_read(fgap, st, 3, 3));
+        EXPECT_TRUE(!gap_ledger.check_and_mark_repeated_read(fgap, st, h, 3, 3));
 
         // Reading the missing middle closes the gap -> now full_read and snapshot become valid
         gap_ledger.record_read(fgap, st, h, 3, 3, 5, content);

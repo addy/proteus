@@ -25,6 +25,8 @@
 
 namespace {
 
+bool has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
+
 struct Workspace {
     std::string dir;
     proteus::PermissionEngine perms;
@@ -92,6 +94,24 @@ struct Workspace {
         return report;
     }
 };
+
+TEST(two_saves_within_a_second_are_two_changes) {
+    Workspace ws("proteus_saves");
+    ws.put_at("a.txt", "one\n", 1700000000, 100000000);
+    auto read = [&] { return ws.run("read", R"({"path":"a.txt"})").output; };
+    CHECK_CASE(has(read(), "1: one"), "the first look");
+
+    ws.put_at("a.txt", "two\n", 1700000000, 200000000);
+    const std::string second = read();
+    CHECK_CASE(has(second, "1: two"), "read shows the new content: " + second);
+    CHECK_CASE(has(read(), "unchanged"), "read says so if nothing has changed");
+    CHECK_CASE(has(read(), "1: two"), "and shows it if it is asked again");
+
+    // Some programs set the time back to what it was.
+    ws.put_at("a.txt", "six\n", 1700000000, 200000000);
+    const std::string third = read();
+    CHECK_CASE(has(third, "1: six"), "read compares the content as well: " + third);
+}
 
 // --- Windows ---
 

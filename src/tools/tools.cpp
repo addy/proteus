@@ -1257,7 +1257,7 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     if (whole) last = std::min(last, total);
 
     if (reader && rt.read_ledger && rt.enable_feedback && stamp.valid &&
-        rt.read_ledger->check_and_mark_repeated_read(path, stamp, first, last)) {
+        rt.read_ledger->check_and_mark_repeated_read(path, stamp, sha, first, last)) {
         std::string note = "Not shown again: lines " + std::to_string(first) + "-" +
                            std::to_string(last) + " of " + raw_path +
                            " are already in context and unchanged (call read once more to force re-display).";
