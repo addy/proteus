@@ -1,6 +1,7 @@
 #include "tools/tools.hpp"
 
 #include "core/bg_tracker.hpp"
+#include "core/file_write.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/replay.hpp"
@@ -9,6 +10,7 @@
 #include "llm/provider_auth.hpp"
 #include "quickjs.h"
 #include "core/json_compact.hpp"
+#include "tools/text_format.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -276,26 +278,6 @@ static bool json_get_bool(yyjson_val* obj, const char* key, bool def = false) {
     yyjson_val* v = yyjson_obj_get(obj, key);
     if (yyjson_is_bool(v)) return yyjson_get_bool(v);
     return def;
-}
-
-static std::string normalize_to_lf(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
-        out.push_back(s[i]);
-    }
-    return out;
-}
-
-static std::string lf_to_crlf(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + s.size() / 16);
-    for (char c : s) {
-        if (c == '\n') out.push_back('\r');
-        out.push_back(c);
-    }
-    return out;
 }
 
 static std::string format_elapsed_suffix(int64_t elapsed_ms) {
@@ -1225,12 +1207,12 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         },
         {
             "write",
-            "Create or overwrite a file, automatically creating parent directories.",
+            "Create or overwrite a file, automatically creating parent directories. An existing file keeps its line endings and byte order mark.",
             R"JSON({"type":"object","properties":{"path":{"type":"string","description":"Target file path"},"content":{"type":"string","description":"Full file contents to write"}},"required":["path","content"]})JSON",
         },
         {
             "edit",
-            "Replace an exact target string in an existing file, or apply an atomic batch of non-overlapping edits via 'edits: [{target, replacement, replace_all?}]'. Preserves CRLF line endings.",
+            "Replace an exact target string in an existing file, or apply an atomic batch of non-overlapping edits via 'edits: [{target, replacement, replace_all?}]'. Lines you don't change keep their line endings.",
             R"JSON({"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"target":{"type":"string","description":"Exact text to replace (single-hunk mode)"},"replacement":{"type":"string","description":"Replacement text (single-hunk mode)"},"replace_all":{"type":"boolean","description":"Replace every occurrence (default false)"},"edits":{"type":"array","description":"Atomic batch of non-overlapping edits validated together against the original file","items":{"type":"object","properties":{"target":{"type":"string","description":"Exact text to replace"},"replacement":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence of this hunk (default false)"}},"required":["target","replacement"]}}},"required":["path"]})JSON",
         },
         {
@@ -1362,40 +1344,6 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
 
     if (doc) yyjson_doc_free(doc);
     return req;
-}
-
-static bool atomic_write_file(const std::string& path,
-                              const std::string& content,
-                              std::string& err_out) {
-    struct stat prev_st {};
-    bool had_prev = (stat(path.c_str(), &prev_st) == 0 && S_ISREG(prev_st.st_mode));
-    std::string tmp_path = path + ".proteus.tmp." + generate_id("w");
-    FILE* f = std::fopen(tmp_path.c_str(), "wb");
-    if (f) {
-        size_t written = std::fwrite(content.data(), 1, content.size(), f);
-        int fl = std::fflush(f);
-        std::fclose(f);
-        if (written == content.size() && fl == 0) {
-            if (had_prev) chmod(tmp_path.c_str(), prev_st.st_mode & 07777);
-            if (std::rename(tmp_path.c_str(), path.c_str()) == 0) {
-                return true;
-            }
-        }
-        std::remove(tmp_path.c_str());
-    }
-    // Fallback to direct write if atomic rename isn't possible (e.g. symlink or cross-device).
-    FILE* df = std::fopen(path.c_str(), "wb");
-    if (!df) {
-        err_out = "cannot open for write: " + path + " (" + std::strerror(errno) + ")";
-        return false;
-    }
-    size_t written = std::fwrite(content.data(), 1, content.size(), df);
-    std::fclose(df);
-    if (written != content.size()) {
-        err_out = "short write on " + path;
-        return false;
-    }
-    return true;
 }
 
 // Cleans what `read` shows. The result says so, because writing that text back would change the file.
@@ -1546,6 +1494,13 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
     }
     std::string path = resolve_workspace_path(rt.workspace_dir, raw_path);
 
+    // Models leave out \r and the byte order mark, so what the file had is put back in.
+    std::string kept;
+    auto wrote = [&](const char* verb) {
+        return verb + std::to_string(content.size()) + " bytes to " + raw_path +
+               (kept.empty() ? "" : " (kept its " + kept + ")");
+    };
+
     if (rt.dry_run_overlay) {
         bool already_staged = rt.dry_run_overlay->has_virtual_file(path);
         std::string old_content;
@@ -1567,13 +1522,13 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
                 old_content = std::move(*prev.value);
             }
         }
+        content = keep_text_format(old_content, std::move(content), kept);
         Status st = rt.dry_run_overlay->set_virtual_file(path, old_content, existed_orig,
                                                          orig_stamp, content);
         if (!st.ok()) {
             return {"Error: " + st.error->message, true, "", "allow"};
         }
-        std::string msg = "[dry-run] Would write " + std::to_string(content.size()) +
-                          " bytes to " + raw_path;
+        std::string msg = wrote("[dry-run] Would write ");
         std::string diff = make_tool_diff_preview(raw_path, old_content, content);
         return {std::move(msg), false, std::move(diff), "allow"};
     }
@@ -1590,20 +1545,18 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
     if (auto prev = OverlayFS::read_raw_file(path); prev.ok()) {
         old_content = std::move(*prev.value);
     }
+    content = keep_text_format(old_content, std::move(content), kept);
 
     auto mk = ensure_parent_dirs(path);
     if (!mk.ok()) return {"Error: " + mk.error->message, true, "", "allow"};
-
-    std::string werr;
-    if (!atomic_write_file(path, content, werr)) {
-        return {"Error: " + werr, true, "", "allow"};
-    }
+    Status written = write_whole_file(path, content);
+    if (!written.ok()) return {"Error: " + written.error->message, true, "", "allow"};
 
     if (rt.read_ledger) {
         rt.read_ledger->record_harness_write(path, content);
     }
 
-    std::string msg = "Wrote " + std::to_string(content.size()) + " bytes to " + raw_path;
+    std::string msg = wrote("Wrote ");
     if (rt.syntax_checker && rt.enable_feedback) {
         std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path);
         if (!note.empty()) {
@@ -1677,11 +1630,10 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         if (!orig_res.ok()) return {"Error: " + orig_res.error->message, true, "", "allow"};
         orig = std::move(*orig_res.value);
     }
-    bool orig_is_crlf = (orig.find("\r\n") != std::string::npos);
-    std::string orig_lf = orig_is_crlf ? normalize_to_lf(orig) : orig;
+    const EditableText editable(orig);
+    const std::string& orig_lf = editable.text();
 
-    std::string updated_lf;
-    size_t count = 0;
+    std::vector<TextEdit> text_edits;
     bool batch_mode = false;
 
     if (has_edits_field) {
@@ -1752,8 +1704,8 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
                 errors.push_back(prefix + "'replacement' is required");
                 continue;
             }
-            std::string t_lf = normalize_to_lf(t_raw);
-            std::string r_lf = normalize_to_lf(r_raw);
+            std::string t_lf = editable.normalize(t_raw);
+            std::string r_lf = editable.normalize(r_raw);
             if (t_lf.empty()) {
                 errors.push_back(prefix + "'target' must be non-empty");
                 continue;
@@ -1815,18 +1767,16 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
             return {std::move(err), true, "", "allow"};
         }
 
-        updated_lf.reserve(orig_lf.size());
-        size_t cursor = 0;
-        for (const auto& pe : planned) {
-            updated_lf.append(orig_lf, cursor, pe.start - cursor);
-            updated_lf.append(pe.replacement_lf);
-            cursor = pe.end;
+        for (auto& pe : planned) {
+            text_edits.push_back({pe.start, pe.end, std::move(pe.replacement_lf)});
         }
-        updated_lf.append(orig_lf, cursor, std::string::npos);
-        count = planned.size();
     } else {
-        std::string target_lf = normalize_to_lf(target_raw);
-        std::string replacement_lf = normalize_to_lf(replacement_raw);
+        std::string target_lf = editable.normalize(target_raw);
+        std::string replacement_lf = editable.normalize(replacement_raw);
+        if (target_lf.empty()) {
+            return {"Error: 'target' must be non-empty. No edit was applied; the file is unchanged.",
+                    true, "", "allow"};
+        }
         if (target_lf == replacement_lf) {
             return {"Error: no-op edit ('target' and 'replacement' are identical). No edit was applied; the file is unchanged.",
                     true, "", "allow"};
@@ -1842,17 +1792,9 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         }
 
         if (replace_all) {
-            size_t pos = 0;
-            while (true) {
-                size_t found = orig_lf.find(target_lf, pos);
-                if (found == std::string::npos) {
-                    updated_lf.append(orig_lf, pos, std::string::npos);
-                    break;
-                }
-                updated_lf.append(orig_lf, pos, found - pos);
-                updated_lf.append(replacement_lf);
-                pos = found + target_lf.size();
-                ++count;
+            for (size_t pos = first; pos != std::string::npos;
+                 pos = orig_lf.find(target_lf, pos + target_lf.size())) {
+                text_edits.push_back({pos, pos + target_lf.size(), replacement_lf});
             }
         } else {
             if (orig_lf.find(target_lf, first + 1) != std::string::npos) {
@@ -1885,13 +1827,12 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
                             "; provide more surrounding context or set replace_all=true. No edit was applied; the file is unchanged.",
                         true, "", "allow"};
             }
-            updated_lf =
-                orig_lf.substr(0, first) + replacement_lf + orig_lf.substr(first + target_lf.size());
-            count = 1;
+            text_edits.push_back({first, first + target_lf.size(), std::move(replacement_lf)});
         }
     }
 
-    std::string updated = orig_is_crlf ? lf_to_crlf(updated_lf) : std::move(updated_lf);
+    const size_t count = text_edits.size();
+    std::string updated = editable.apply(text_edits);
 
     if (rt.dry_run_overlay) {
         Status st = rt.dry_run_overlay->set_virtual_file(path, orig, /*existed_originally=*/true,
@@ -1915,10 +1856,8 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         return {std::move(msg), false, std::move(diff), "allow"};
     }
 
-    std::string werr;
-    if (!atomic_write_file(path, updated, werr)) {
-        return {"Error: " + werr, true, "", "allow"};
-    }
+    Status written = write_whole_file(path, updated);
+    if (!written.ok()) return {"Error: " + written.error->message, true, "", "allow"};
 
     if (rt.read_ledger) {
         rt.read_ledger->record_harness_write(path, updated);

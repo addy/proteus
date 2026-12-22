@@ -1462,20 +1462,24 @@ void ReadLedger::record_harness_write(const std::string& abs_path, const std::st
     std::string h = sha256_hex(new_content);
     size_t lines = feedback_diff_detail::count_text_lines(new_content);
     std::lock_guard<std::mutex> lk(mu_);
-    Entry& e = entries_[abs_path];
-    e.stamp = st;
-    e.sha256 = std::move(h);
-    e.full_read = true;
-    e.total_lines = lines;
-    e.ranges = {{1, lines}};
-    e.last_was_deduped = false;
-    e.reported_stale_stamp = FileStamp{};
-    e.reported_deleted = false;
-    if (st.size >= 0 && static_cast<size_t>(st.size) <= kMaxSnapshotFileBytes &&
-        new_content.size() <= kMaxSnapshotFileBytes) {
-        set_entry_snapshot_locked(e, new_content);
-    } else {
-        clear_entry_snapshot_locked(e);
+    (void)entries_[abs_path];
+    for (auto& [path, e] : entries_) {
+        // The same file can have been read under another name, through a symbolic link.
+        if (path != abs_path && (st.ino == 0 || stat_file_stamp(path) != st)) continue;
+        e.stamp = st;
+        e.sha256 = h;
+        e.full_read = true;
+        e.total_lines = lines;
+        e.ranges = {{1, lines}};
+        e.last_was_deduped = false;
+        e.reported_stale_stamp = FileStamp{};
+        e.reported_deleted = false;
+        if (st.size >= 0 && static_cast<size_t>(st.size) <= kMaxSnapshotFileBytes &&
+            new_content.size() <= kMaxSnapshotFileBytes) {
+            set_entry_snapshot_locked(e, new_content);
+        } else {
+            clear_entry_snapshot_locked(e);
+        }
     }
 }
 

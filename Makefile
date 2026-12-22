@@ -139,6 +139,7 @@ TP_C_SRCS   := $(YYJSON_SRC) $(MINIZ_SRC) $(SQLITE_SRC) $(QJS_SRC) $(GRAPHEME_SR
 LIB_SRCS    := \
 	src/core/json_compact.cpp \
 	src/core/utf8.cpp \
+	src/core/file_write.cpp \
 	src/overlay/overlay.cpp \
 	src/net/http_client.cpp \
 	src/store/store.cpp \
@@ -152,6 +153,7 @@ LIB_SRCS    := \
 	src/security/github_tokens.cpp \
 	src/security/project_trust.cpp \
 	src/tools/feedback.cpp \
+	src/tools/text_format.cpp \
 	src/tools/tools.cpp \
 	src/mcp/oauth.cpp \
 	src/mcp/mcp_client.cpp \
