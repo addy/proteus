@@ -846,7 +846,8 @@ TEST(a_message_after_esc_starts_the_next_turn) {
     kb.send("something else");
     model.answer(2);
     EXPECT_TRUE(kb.wait_until([&] { return last_item(kb) == "Done."; }));
-    EXPECT_TRUE(transcript_of(*kb.app).ends_with(" | you: something else | Done."));
+    const std::string all = transcript_of(*kb.app);
+    EXPECT_TRUE(all.ends_with(" | you: something else | Done."));
     EXPECT_EQ(kb.text(), std::string());
 }
 
@@ -914,6 +915,25 @@ TEST(copilot_hears_who_wrote_a_message) {
     const auto res = agent->run_turn("look around", cbs);
     EXPECT_TRUE(res.ok());
     EXPECT_TRUE((initiators == std::vector<std::string>{"user", "agent", "user"}));
+}
+
+TEST(effort_waits_for_the_end_of_a_turn) {
+    SlowModel model({chat_text("Done.")});
+    AgentRig rig("proteus_effort_waits", model.server.url());
+    auto agent = rig.agent();
+    Keyboard kb(context_of(rig, *agent));
+    begin(kb, model);
+    for (const char* command : {"/effort high", "/effort"}) {
+        kb.send(command);
+        EXPECT_EQ(agent->config().reasoning_effort, std::string());
+        EXPECT_TRUE(!kb.app->has_picker_dock());
+        const std::string answer = last_item(kb);
+        EXPECT_EQ(answer, std::string("Wait for active turn to finish before changing the effort."));
+    }
+    model.answer();
+    EXPECT_TRUE(kb.wait_until([&] { return kb.shows("Ask Proteus"); }));
+    kb.send("/effort high");
+    EXPECT_EQ(agent->config().reasoning_effort, std::string("high"));
 }
 
 }  // namespace
