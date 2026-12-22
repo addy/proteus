@@ -70,7 +70,9 @@ public:
         shown_base_ = path_below(rt.workspace_dir, base_);
         // The same spelling as for a path that is relative to the workspace.
         if (path_within(rt.workspace_dir, base_)) base_ = resolve_workspace_path(rt.workspace_dir, shown_base_);
-        real_base_ = path_below(real_path(rt.workspace_dir).path, real_path(base_).path);
+        real_folder_ = real_path(base_).path;
+        real_base_ = path_below(real_path(rt.workspace_dir).path, real_folder_);
+        own_folder_ = real_path(user_config_dir()).path;
         // Files that may hold secrets are passed over, unless the user agreed to search this very folder.
         const bool secret = is_secret("");
         skip_secrets_ = rt.exclude_sensitive_files || (reads && !secret);
@@ -235,13 +237,16 @@ private:
     // Also checks where the file really is, if the folder was reached through a link.
     bool is_secret(const std::string& rel) const {
         return is_sensitive_secret_path(shown(rel)) ||
-               (real_base_ != shown_base_ && is_sensitive_secret_path(join_path(real_base_, rel)));
+               (real_base_ != shown_base_ && is_sensitive_secret_path(join_path(real_base_, rel))) ||
+               is_own_secret_file(own_folder_, join_path(real_folder_, rel));
     }
 
     const ToolRuntime& rt_;
     std::string base_;
     std::string shown_base_;
-    std::string real_base_;  // like shown_base_, after following links
+    std::string real_base_;    // like shown_base_, after following links
+    std::string real_folder_;  // like base_, after following links
+    std::string own_folder_;   // where Proteus keeps this user's settings
     std::string error_;
     bool is_file_ = false;
     bool skip_secrets_ = false;

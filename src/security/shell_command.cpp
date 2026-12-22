@@ -499,6 +499,7 @@ struct Check {
     std::string cwd;
     bool cwd_known = true;
     bool moved = false;  // somewhere other than the workspace
+    std::string own_folder;  // where Proteus keeps this user's settings; "" if the command is only being displayed
 };
 
 // Finds a word in a list separated by spaces.
@@ -579,21 +580,55 @@ static bool wildcard_match(std::string_view p, std::string_view name) {
     return reach[name.size()] != 0;
 }
 
+// Whether one name in a path, which may have wildcards, can stand for this one. Only in PowerShell does a
+// wildcard stand for the dot at the start of a name.
+static bool can_stand_for(std::string_view pattern, std::string_view name, bool powershell) {
+    if (pattern == name) return true;
+    const size_t live = pattern.find_first_of("*?[");
+    if (live == kNpos || (live == 0 && name.starts_with('.') && !powershell)) return false;
+    return wildcard_match(pattern, name);
+}
+
+// Takes the first name off a path.
+static std::string_view next_name(std::string_view& path) {
+    const size_t end = std::min(path.find_first_of("/\\"), path.size());
+    const std::string_view name = path.substr(0, end);
+    path.remove_prefix(std::min(end + 1, path.size()));
+    return name;
+}
+
+// A name such as `*` or `*.?`, which stands for nearly everything.
+static bool stands_for_nearly_all(std::string_view name) {
+    if (name.find_first_of("*?[") != 0) return false;
+    int letters = 0;
+    for (size_t i = 0; i < name.size(); ++i) {
+        if (name[i] == '[') i = std::min(name.find(']', i), name.size());
+        else if (name[i] != '*' && name[i] != '?') ++letters;
+    }
+    return letters < 2;
+}
+
+// Could a wildcard in the middle of this path stand for a folder with secrets? The last name is left to
+// glob_names_secret().
+static bool goes_through_secret_folder(std::string_view text, bool powershell) {
+    const std::string low = to_lower(text);
+    for (std::string_view rest(low); !rest.empty();) {
+        const std::string_view name = next_name(rest);
+        if (rest.empty() || stands_for_nearly_all(name)) continue;
+        for (const char* folder : {".ssh", ".aws", ".gnupg", ".kube", ".docker"}) {
+            if (can_stand_for(name, folder, powershell)) return true;
+        }
+    }
+    return false;
+}
+
 // Could this wildcard stand for the name of a secret file? One that stands for nearly everything, such
 // as `*`, isn't counted, just as a search through a whole folder isn't.
 static bool glob_names_secret(std::string_view text, bool powershell) {
     size_t sl = text.find_last_of("/\\");
     const std::string last = to_lower(sl == kNpos ? text : text.substr(sl + 1));
     const size_t live = last.find_first_of("*?[");
-    if (live == kNpos) return false;
-    if (live == 0) {
-        int letters = 0;
-        for (size_t i = 0; i < last.size(); ++i) {
-            if (last[i] == '[') i = std::min(last.find(']', i), last.size());
-            else if (last[i] != '*' && last[i] != '?') ++letters;
-        }
-        if (letters < 2) return false;
-    }
+    if (live == kNpos || stands_for_nearly_all(last)) return false;
     static const char* kNames[] = {
         ".env", ".env.local", ".env.production", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
         ".netrc", ".npmrc", ".pypirc", ".git-credentials", "id_rsa", "id_ed25519", "id_ecdsa",
@@ -618,26 +653,60 @@ static bool is_absolute(std::string_view p) {
     return !p.empty() && (is_slash(p[0]) || (p.size() >= 2 && is_alpha(p[0]) && p[1] == ':'));
 }
 
-// Whether this is a link to a secret file, or goes through one, under a name that doesn't show it. Without
-// a workspace the command is only being displayed, on every frame, so nothing is looked up then.
+static std::string home_dir(bool windows) {
+    const char* names[] = {windows ? "USERPROFILE" : "HOME", windows ? "HOME" : "USERPROFILE"};
+    for (const char* n : names) {
+        if (const char* v = std::getenv(n); v && *v) return normalize_slashes(v);
+    }
+    return "";
+}
+
+// Whether this names a file with keys, logins or conversations in Proteus' own folder. The folder itself counts
+// too, because a search reads all its files and the next command can read what a list names. Its subfolders,
+// such as skills, don't.
+static bool names_own_files(const std::string& real, const Check& c) {
+    const std::string path = path_key(real), folder = path_key(c.own_folder);
+    std::string_view rest(path), own(folder);
+    if (own.empty()) return false;
+    while (!own.empty()) {  // name by name, because a wildcard can stand for a folder as well
+        if (rest.empty() || !can_stand_for(next_name(rest), next_name(own), c.ps)) return false;
+    }
+    if (rest.empty() || is_own_secret_file(c.own_folder, real)) return true;
+    for (const char* name : {"config.json", "mcp.json", "trust.json", "state.db", "state.db-wal"}) {
+        if (can_stand_for(rest, name, c.ps)) return true;
+    }
+    return false;
+}
+
+// Whether this is a link to a secret file, or goes through one, under a name that doesn't show it, or one of
+// Proteus' own files. Without a workspace the command is only being displayed, on every frame, so nothing is
+// looked up then.
 static bool leads_to_secret(std::string_view text, const Check& c) {
     if (c.ctx.workspace_dir.empty() || text.empty()) return false;
     std::string path(text);
-    if (!is_absolute(text)) {
+    if (text[0] == '~' && (text.size() == 1 || is_slash(text[1]))) {
+        const std::string home = home_dir(c.ctx.windows);
+        if (home.empty()) return false;
+        path = join_path(home, text.substr(1));
+    } else if (!is_absolute(text)) {
         const std::string& base = c.moved ? c.cwd : c.ctx.workspace_dir;
         if (base.empty()) return false;
         path = join_path(base, text);
     }
     const std::string real = real_path(path).path;
-    return !same_path(real, plain_path(path)) &&
-           names_secret(path_below(real_path(c.ctx.workspace_dir).path, real), c.ctx.windows);
+    return names_own_files(real, c) ||
+           (!same_path(real, plain_path(path)) &&
+            names_secret(path_below(real_path(c.ctx.workspace_dir).path, real), c.ctx.windows));
 }
 
 // A file or folder that may be read without asking.
 static bool path_ok(std::string_view text, bool glob, const Check& c) {
     if (names_network_path(text, c) || names_secret(text, c.ctx.windows)) return false;
     // Quotes don't stop PowerShell's cmdlets, or Git's programs on Windows, from expanding wildcards.
-    if ((glob || c.ps || c.ctx.windows) && glob_names_secret(text, c.ps)) return false;
+    if ((glob || c.ps || c.ctx.windows) &&
+        (glob_names_secret(text, c.ps) || goes_through_secret_folder(text, c.ps))) {
+        return false;
+    }
     if (c.moved && c.cwd_known && !is_absolute(text) && !text.starts_with('~') &&
         names_secret(below_workspace(join_path(c.cwd, text), c), c.ctx.windows)) {
         return false;
@@ -660,6 +729,7 @@ static bool has_mode(const std::string& path, mode_t type) {
 // A search pattern isn't a file name. But if it also works as a wildcard, the names of the files that
 // fit take its place.
 static bool pattern_ok(const ShellWord& w, const Check& c) {
+    if (w.glob && (goes_through_secret_folder(w.text, c.ps) || leads_to_secret(w.text, c))) return false;
     if (!may_expand(w, c) || !glob_names_secret(w.text, c.ps && w.glob)) return true;
     if (w.glob) return false;
     // Quoted, it is most likely a regular expression: 'https?://.*' names no folder.
@@ -1400,14 +1470,6 @@ static bool ro_where(const Words& w, Check& c) {
     return true;
 }
 
-static std::string home_dir(bool windows) {
-    const char* names[] = {windows ? "USERPROFILE" : "HOME", windows ? "HOME" : "USERPROFILE"};
-    for (const char* n : names) {
-        if (const char* v = std::getenv(n); v && *v) return normalize_slashes(v);
-    }
-    return "";
-}
-
 static std::string folder_after(const ShellWord& dir, const Check& c) {
     if (dir.tilde && (dir.text.size() == 1 || is_slash(dir.text[1]))) {
         std::string home = home_dir(c.ctx.windows);
@@ -1916,7 +1978,8 @@ static std::string one_spelling(const ShellWord& w, bool first, bool ps) {
 }
 
 static Check make_check(const ShellContext& ctx) {
-    Check c{ctx, dialect_of(ctx).syntax == Syntax::PowerShell, "", true, false};
+    Check c{ctx, dialect_of(ctx).syntax == Syntax::PowerShell, "", true, false, ""};
+    if (!ctx.workspace_dir.empty()) c.own_folder = real_path(user_config_dir()).path;
     std::string ws = normalize_slashes(ctx.workspace_dir);
     std::string cwd = normalize_slashes(ctx.cwd);
     if (!cwd.empty() && cwd != ws) {
@@ -1997,7 +2060,10 @@ bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx) {
     ShellScript script = parse_shell_command(cmd, ctx);
     if (!script.understood || script.multiline) return false;
     shcmd::Check c = shcmd::make_check(ctx);
-    if (c.moved && shcmd::names_secret(shcmd::below_workspace(c.cwd, c), ctx.windows)) return false;
+    if (c.moved && (shcmd::names_secret(shcmd::below_workspace(c.cwd, c), ctx.windows) ||
+                    shcmd::names_own_files(real_path(c.cwd).path, c))) {
+        return false;
+    }
     bool all = true;
     shcmd::walk_parts(script, c, [&](const ShellPart&, const shcmd::Check&, bool readonly, bool) {
         all = readonly;

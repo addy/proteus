@@ -205,6 +205,14 @@ TEST(approvals_readonly_commands) {
         {"bash", false, false, "grep -e .* notes.txt"},
         {"bash", false, false, "cat *rsa"},
         {"bash", false, false, "cat [i]d_*"},
+        {"bash", false, false, "cat ~/.aw*/credentials"},
+        {"bash", false, false, "cat .s?h/config"},
+        {"bash", false, false, "grep .s?h/* notes.txt"},
+        {"bash", false, true, "grep -rn process.env.* src"},
+        {"bash", false, true, "cat src/*/a.cpp"},
+        {"bash", false, true, "ls .github/*/ci.yml"},
+        {"powershell", true, false, "Get-Content ~/*aws/credentials"},
+        {"powershell", true, true, "Get-ChildItem src/*/*.ts"},
         {"bash", false, true, "grep '.*' notes.txt"},
         {"bash", false, true, "cat '.e*'"},
         {"bash", false, true, "cat *.json"},
@@ -585,6 +593,116 @@ TEST(approvals_file_tools) {
     EXPECT_EQ(effect("grep", top + "/outside"), proteus::PermissionEffect::Allow);
     EXPECT_EQ(effect("read", top + "/outside/plain.txt"), proteus::PermissionEffect::Allow);
     EXPECT_EQ(effect("write", top + "/outside/plain.txt"), proteus::PermissionEffect::Ask);
+}
+
+// Proteus' own folder holds keys, logins and conversations. Reading them asks, wherever the folder is and however
+// a command names it. Its subfolders, such as skills, are ordinary files.
+TEST(approvals_own_files) {
+    const std::string top = proteus::real_path(make_temp_dir("proteus_own")).path;
+    EXPECT_TRUE(!top.empty());
+    const std::string home = top + "/home";
+    const std::string ws = home + "/work";
+    EXPECT_TRUE(proteus::ensure_dir_recursive(ws).ok());
+    WithEnv home_unix("HOME", home.c_str()), home_windows("USERPROFILE", home.c_str());
+    // Where the system keeps settings, if it says so. The last one is in the middle of a project.
+    for (const std::string settings : {"", "/AppData/Roaming", "/.config", "/elsewhere", "/work/settings"}) {
+        const std::string base = home + settings;
+        WithEnv on_windows("APPDATA", settings.empty() ? nullptr : base.c_str());
+        WithEnv on_unix("XDG_CONFIG_HOME", settings.empty() ? nullptr : base.c_str());
+        const std::string own = base + (settings.empty() ? "/.proteus" : "/proteus");
+        EXPECT_EQ(proteus::user_config_dir(), own);
+        EXPECT_TRUE(proteus::ensure_dir_recursive(own + "/skills/note").ok());
+        for (const char* name : {"/config.json", "/mcp.json", "/trust.json", "/state.db", "/AGENTS.md", "/skills/note/SKILL.md"}) {
+            write_file_str(own + name, "MARK\n");
+        }
+
+        const std::tuple<const char*, const char*, const char*, bool> kReads[] = {
+            {"bash", "cat '{own}/config.json'", "", false},
+            {"bash", "grep -n key '{own}/mcp.json'", "", false},
+            {"bash", "head -c 100 '{own}/state.db-wal'", "", false},
+            {"bash", "cat ~/{own}/trust.json", "", false},
+            {"bash", "cat ~/{own}/con*", "", false},
+            {"bash", "cat ~/{own}/*", "", false},
+            {"bash", "grep -rn key ~/{own}", "", false},
+            {"bash", "grep -rn key '{own}/'", "", false},
+            {"bash", "cd ~/{own} && cat config.json", "", false},
+            {"bash", "cd ~/{own} && cat *", "", false},
+            {"bash", "cd ~/{own} && grep -rn key", "", false},
+            {"bash", "cd ~/{own}/skills && cat ../mcp.json", "", false},
+            {"bash", "cat config.json", "{own}", false},
+            {"bash", "grep -rn key", "{own}", false},
+            {"bash", "cat ../state.db", "{own}/skills", false},
+            {"bash", "cat ~/{glob}/config.json", "", false},
+            {"bash", "grep -rn key ~/{glob}", "", false},
+            {"bash", "grep ~/{own}/*", "", false},
+            {"bash", "grep -e ~/{glob}/*", "", false},
+            {"bash", "cat ~/{glob}/s*.db", "", false},
+            {"bash", "cat ~/{glob}/skills/note/SKILL.md", "", true},
+            {"bash", "cat '{own}/skills/note/SKILL.md'", "", true},
+            {"bash", "grep -rn key ~/{own}/skills", "", true},
+            {"bash", "cat ~/{own}/AGENTS.md", "", true},
+            {"bash", "cat ~/{own}/*.md", "", true},
+            {"bash", "cat note/SKILL.md", "{own}/skills", true},
+            {"bash", "ls ~ ~/*", "", true},
+            {"pwsh", "Get-Content '{own}/config.json'", "", false},
+            {"pwsh", "Get-Content ~/{own}/mcp.json", "", false},
+            {"pwsh", "Get-Content '{own}/state.*'", "", false},
+            {"pwsh", "Select-String key '{own}/*'", "", false},
+            {"pwsh", "Get-ChildItem '{own}' | Select-String key", "", false},
+            {"pwsh", "Set-Location '{own}'; Get-Content config.json", "", false},
+            {"pwsh", "Get-Content '{glob}/mcp.json'", "", false},
+            {"pwsh", "Get-Content '{own}/skills/note/SKILL.md'", "", true},
+        };
+        for (const auto& [shell, cmd, cwd, readonly] : kReads) {
+            auto in_place = [&](std::string text) {
+                const std::string glob = own.substr(0, own.size() - 6) + "?ot*";  // .p?ot* or p?ot*
+                for (const auto& [name, path] : {std::pair{"{own}", own}, std::pair{"{glob}", glob}}) {
+                    const std::string at_home = std::string("~/") + name;
+                    for (size_t p; (p = text.find(at_home)) != std::string::npos;) text.replace(p, at_home.size(), "~" + path.substr(home.size()));
+                    for (size_t p; (p = text.find(name)) != std::string::npos;) text.replace(p, std::strlen(name), path);
+                }
+                return text;
+            };
+            proteus::ShellContext c = shell_in(shell, proteus::shell_host_is_windows());
+            c.workspace_dir = ws;
+            c.cwd = in_place(cwd);
+            const std::string command = in_place(cmd);
+            CHECK_CASE(proteus::is_readonly_shell_command(command, c) == readonly,
+                       command + (readonly ? " should run without a question" : " should ask"));
+        }
+
+        auto secret = [&](const std::string& path) {
+            auto request = proteus::build_builtin_permission_request(ws, "read", "{\"path\":\"" + path + "\"}");
+            proteus::resolve_file_request(request, ws);
+            return request.file.secret;
+        };
+        EXPECT_TRUE(secret(own + "/config.json"));
+        EXPECT_TRUE(secret(own + "/skills/../state.db"));
+        EXPECT_TRUE(!secret(own + "/skills/note/SKILL.md"));
+        EXPECT_TRUE(!secret(own + "/AGENTS.md"));
+
+        // Searches pass over these files, also if the user agreed to search the folder.
+        proteus::PermissionEngine yolo;
+        yolo.load_defaults(ws);
+        yolo.set_yolo(true);
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = ws;
+        rt.permissions = &yolo;
+        auto found = proteus::execute_builtin_tool(rt, "grep", "{\"pattern\":\"MARK\",\"path\":\"" + own + "\"}").output;
+        CHECK_CASE(found.find("AGENTS.md:1:") != std::string::npos && found.find("SKILL.md:1:") != std::string::npos &&
+                       found.find("config.json:1:") == std::string::npos && found.find("state.db:1:") == std::string::npos &&
+                       found.find("not searched, may hold secrets: ") != std::string::npos,
+                   own + ": " + found);
+    }
+
+    if (WithEnv xdg("XDG_CONFIG_HOME", (home + "/elsewhere").c_str()), appdata("APPDATA", (home + "/elsewhere").c_str());
+        make_symlink(home + "/elsewhere/proteus", ws + "/link")) {
+        proteus::ShellContext c = shell_in("bash", proteus::shell_host_is_windows());
+        c.workspace_dir = ws;
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("cat link/config.json", c));
+        EXPECT_TRUE(!proteus::is_readonly_shell_command("cat link/*", c));
+        EXPECT_TRUE(proteus::is_readonly_shell_command("cat link/skills/note/SKILL.md", c));
+    }
 }
 
 // Answers every question the same way and remembers what was asked.

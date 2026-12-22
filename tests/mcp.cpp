@@ -1099,6 +1099,21 @@ TEST(mcp_server_stdio) {
             std::string gl_pdir = call_tool(srv, 49, "glob", R"({"pattern":"*","path":".proteus"})");
             EXPECT_TRUE(gl_pdir.find("config.json") == std::string::npos);
 
+            // The same for the user's own settings, if the system keeps them inside this workspace.
+            const std::string settings = proteus::join_path(ws, "settings");
+            WithEnv on_windows("APPDATA", settings.c_str()), on_unix("XDG_CONFIG_HOME", settings.c_str());
+            (void)proteus::ensure_dir_recursive(settings + "/proteus");
+            write_file_str(settings + "/proteus/config.json", R"({"providers":{"openai":{"api_key":"sk-own-secret"}}})");
+            for (const auto& [tool, args] : {std::pair{"read", R"({"path":"settings/proteus/config.json"})"},
+                                             std::pair{"grep", R"({"pattern":"sk-own"})"},
+                                             std::pair{"grep", R"({"pattern":"sk-own","path":"settings/proteus"})"},
+                                             std::pair{"glob", R"({"pattern":"**/config.json"})"}}) {
+                const std::string reply = call_tool(srv, 50, tool, args);
+                CHECK_CASE(reply.find("sk-own-secret") == std::string::npos && reply.find("proteus/config.json:") == std::string::npos &&
+                               (reply.find("\"isError\":true") != std::string::npos || reply.find("settings/proteus/config.json") == std::string::npos),
+                           std::string(tool) + " " + args + ": " + reply);
+            }
+
             // Symlinked skill escaping workspace must NOT appear in resources/list or resources/read
             if (has_leak_skill) {
                 std::string rlist = srv.handle_message_json(

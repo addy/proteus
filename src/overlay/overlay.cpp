@@ -5,6 +5,7 @@
 #include "core/utf8.hpp"
 #include "llm/provider.hpp"
 #include "security/github_tokens.hpp"
+#include "security/path_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -140,26 +141,6 @@ static std::string get_cwd_str() {
         return normalize_slashes(std::string(buf));
     }
     return ".";
-}
-
-static std::string find_user_config_dir() {
-#ifdef __COSMOPOLITAN__
-    if (IsWindows()) {
-        if (const char* appdata = std::getenv("APPDATA"); appdata && *appdata) {
-            return join_path(normalize_slashes(appdata), "proteus");
-        }
-        if (const char* home = std::getenv("USERPROFILE"); home && *home) {
-            return join_path(normalize_slashes(home), ".proteus");
-        }
-    }
-#endif
-    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
-        return join_path(normalize_slashes(xdg), "proteus");
-    }
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        return join_path(normalize_slashes(home), ".proteus");
-    }
-    return "";
 }
 
 static std::string find_home_config_dir() {
@@ -323,7 +304,7 @@ Result<Skill> parse_skill_markdown(std::string_view content,
 }
 
 OverlayFS OverlayFS::create_default(std::string_view cwd_override) {
-    std::string user = find_user_config_dir();
+    std::string user = user_config_dir();
     std::string project = find_project_config_dir(cwd_override);
     // Outside a repository the search can end at the home folder. Where that is also the user
     // folder, it loads once.
