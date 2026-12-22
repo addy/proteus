@@ -82,6 +82,21 @@ jobs:
       - run: chmod +x build/proteus.com
       - run: python3 tests/smoke.py build/proteus.com
 
+  macos:
+    name: Tests on macOS
+    needs: [test, build]
+    runs-on: macos-15-intel  # the test program is only built for x86-64
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Both programs in one folder, because some tests use the proteus.com next to them.
+      - uses: actions/download-artifact@v8
+        with:
+          path: build
+          merge-multiple: true
+      - run: chmod +x build/*.com
+      - run: python3 tests/run_tests.py build/proteus-tests.com
+
   windows:
     name: Smoke test and tests on Windows
     needs: [test, build]

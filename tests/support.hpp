@@ -33,6 +33,9 @@ class CellBuffer;
 extern std::atomic<int> g_failed_checks;
 extern std::string g_self_exe;  // path of the running test program
 
+// The finished program next to the test program: proteus-dev.com, or proteus.com where only that one is.
+std::string program_to_test();
+
 struct TestRegistration {
     TestRegistration(const char* name, void (*fn)());
 };
@@ -71,12 +74,13 @@ struct TestRegistration {
         }                                                                              \
     } while (0)
 
-// For the part of a test that needs something Windows doesn't have:
+// For the part of a test that needs something Windows or macOS doesn't have:
 //
 //     if (!skip_on_windows("needs /bin/sh")) { ... }
 //
 // The other checks of the test still run there. Its result is then SKIP, with the reasons.
 bool skip_on_windows(const char* reason);
+bool skip_on_macos(const char* reason);
 
 // Creates a symbolic link and returns whether that worked. Windows allows it only with extra
 // rights, so there it always returns false and the test ends as SKIP. Otherwise the result would

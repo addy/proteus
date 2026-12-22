@@ -30,6 +30,13 @@
 std::atomic<int> g_failed_checks{0};
 std::string g_self_exe;
 
+std::string program_to_test() {
+    const size_t slash = g_self_exe.find_last_of('/');
+    const std::string folder = slash == std::string::npos ? "build/" : g_self_exe.substr(0, slash + 1);
+    const std::string dev = folder + "proteus-dev.com";
+    return access(dev.c_str(), F_OK) == 0 ? dev : folder + "proteus.com";
+}
+
 namespace {
 
 struct TestCase {
@@ -284,14 +291,17 @@ TestRegistration::TestRegistration(const char* name, void (*fn)()) {
     all_tests().push_back({name, fn});
 }
 
-bool skip_on_windows(const char* reason) {
-    if (!proteus::process_is_windows_host()) return false;
-    if (g_skip_reasons.find(reason) == std::string::npos) {
+static bool skip_if(bool on_this_system, const char* reason) {
+    if (on_this_system && g_skip_reasons.find(reason) == std::string::npos) {
         if (!g_skip_reasons.empty()) g_skip_reasons += "; ";
         g_skip_reasons += reason;
     }
-    return true;
+    return on_this_system;
 }
+
+bool skip_on_windows(const char* reason) { return skip_if(proteus::process_is_windows_host(), reason); }
+
+bool skip_on_macos(const char* reason) { return skip_if(IsXnu(), reason); }
 
 bool make_symlink(const std::string& target, const std::string& link) {
     if (skip_on_windows("needs symbolic links")) return false;

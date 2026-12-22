@@ -1035,15 +1035,14 @@ struct ProgramRun {
     std::string out, err;
 };
 
-// Runs the dev binary like a user whose settings are `config` (for config.json) and `env`, and who types `input`.
+// Runs the program like a user whose settings are `config` (for config.json) and `env`, and who types `input`.
 ProgramRun run_program(const std::string& config, const std::string& env, const std::string& args, const std::string& input = "") {
-    const std::string exe = g_self_exe.substr(0, g_self_exe.find_last_of('/') + 1) + "proteus-dev.com";
     const std::string home = make_temp_dir("proteus_home");
     proteus::ensure_dir_recursive(home + "/.proteus");
     proteus::ensure_dir_recursive(home + "/work/.git");
     if (!config.empty()) write_file_str(home + "/.proteus/config.json", config);
     write_file_str(home + "/in.txt", input);
-    const std::string cmd = "env -i PATH=\"$PATH\" HOME='" + home + "' " + env + " sh '" + exe + "' -C '" + home + "/work' --no-mcp " +
+    const std::string cmd = "env -i PATH=\"$PATH\" HOME='" + home + "' " + env + " sh '" + program_to_test() + "' -C '" + home + "/work' --no-mcp " +
                             args + " >'" + home + "/out.txt' 2>'" + home + "/err.txt' <'" + home + "/in.txt'";
     ProgramRun run;
     const int st = std::system(cmd.c_str());

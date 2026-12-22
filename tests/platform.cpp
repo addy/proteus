@@ -301,16 +301,8 @@ TEST(pack_subcommand_roundtrip) {
     write_file_str(dir + "/pleroma-guard.ts",
                    "export default function(agent: any) { agent.setStatusSlot('pleroma', 'packed-ok'); }\n");
 
-    // Locate proteus.com alongside proteus-tests.com (works from any CWD).
-    std::string self_dir;
-    if (size_t sl = g_self_exe.find_last_of('/'); sl != std::string::npos) {
-        self_dir = g_self_exe.substr(0, sl);
-    }
-    std::string src_ape = self_dir.empty() ? "build/proteus.com" : (self_dir + "/proteus.com");
+    const std::string src_ape = program_to_test();
     struct stat st {};
-    if (stat(src_ape.c_str(), &st) != 0) {
-        src_ape = self_dir.empty() ? "build/proteus-dev.com" : (self_dir + "/proteus-dev.com");
-    }
     EXPECT_EQ(stat(src_ape.c_str(), &st), 0);
 
     proteus::PackOptions popts;
@@ -935,16 +927,8 @@ TEST(apparatus_pack_and_policy_lock) {
     }
 
     // 5. Full pack --manifest, secret-leak block, --allow-secrets-unsafe, --verify, and execution.
-    std::string self_dir;
-    if (size_t sl = g_self_exe.find_last_of('/'); sl != std::string::npos) {
-        self_dir = g_self_exe.substr(0, sl);
-    }
-    // Prefer freshly built proteus-dev.com so Apparatus CLI/runtime changes are always exercised.
-    std::string src_ape = self_dir.empty() ? "build/proteus-dev.com" : (self_dir + "/proteus-dev.com");
+    const std::string src_ape = program_to_test();
     struct stat st {};
-    if (stat(src_ape.c_str(), &st) != 0) {
-        src_ape = self_dir.empty() ? "build/proteus.com" : (self_dir + "/proteus.com");
-    }
     EXPECT_EQ(stat(src_ape.c_str(), &st), 0);
 
     std::string app_dir = dir + "/recipe";
