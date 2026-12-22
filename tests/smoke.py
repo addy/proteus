@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -546,6 +547,29 @@ with open(sys.argv[1], "a", encoding="utf-8") as file:
         terminal.press(" words\r")
         terminal.wait_for("Answer 1.")
         assert prompts == ["a draft\nand more words"], prompts
+
+
+@check
+def ctrl_c_as_an_editor_starts_and_ends(box):
+    """Ctrl+C never ends Proteus while it hands the terminal to an editor and takes it back."""
+    if SYSTEM == "windows":
+        raise Skip("Windows doesn't tell when Ctrl+C is a signal")
+    # If a script has started this with &, the signal is ignored. What this starts would ignore it, too.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    env = box.environment() | {"VISUAL": "true"}  # a program that ends at once
+    with Terminal(box.command("--tui", *start_mock_model()), box.workspace, env, timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        for _ in range(20):
+            terminal.press("a\x18")  # Ctrl+X. With a letter before it, a Ctrl+C that comes too late only clears the line.
+            end = time.monotonic() + TIMEOUT
+            while not terminal.makes_signals():  # without a pause, because the first moment counts
+                assert time.monotonic() < end, "no editor"
+            while terminal.makes_signals() and terminal.program.exit_code() is None:
+                terminal.press("\x03")
+                time.sleep(0.0003)
+            assert terminal.program.exit_code() is None, f"it ended with {terminal.program.exit_code()}"
+        terminal.press("still here")
+        terminal.wait_for("still here")
 
 
 @check
