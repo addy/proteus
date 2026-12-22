@@ -344,6 +344,8 @@ private:
     std::vector<PaletteEntry> palette_matches() const;  // those that fit what was typed, the best ones first
     std::vector<std::string> command_names() const;
     void execute_slash_command(const std::string& raw_cmd);
+    // The full path of a file in the user's folder, or "" if there is no such folder.
+    std::string user_file(const std::string& name) const;
     void refresh_mcp_picker_options();
     void start_mcp_reconnect_worker(std::string server_name);
     void start_plugin_command(std::string name, std::string arg);
@@ -393,7 +395,9 @@ private:
     void draw_modal(CellBuffer& buf, int cols, int rows);
     int compute_permission_dock_height(int width, int max_h) const;
     int compute_dry_run_dock_height(int width, int max_h) const;
-    int compute_picker_dock_height(int max_h) const;
+    // What a list says if nothing is in it, or if nothing fits what was typed.
+    std::vector<StyledLine> empty_picker_text(int width) const;
+    int compute_picker_dock_height(int max_h, int columns) const;
     int compute_steps_strip_height(int max_h) const;
     int compute_bg_tray_height(int max_h) const;
 

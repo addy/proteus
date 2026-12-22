@@ -6,6 +6,7 @@
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "hooks/hooks.hpp"
+#include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
 #include "security/permissions.hpp"
@@ -786,6 +787,55 @@ TEST(info_shows_what_the_options_change) {
     }
     const Ran unknown = home.start({"--info", "--provider", "nosuch"});
     CHECK_CASE(unknown.code == 2 && has(unknown.err, "nosuch"), std::to_string(unknown.code) + " " + unknown.err);
+}
+
+// On Windows it is %APPDATA%\proteus, and elsewhere XDG_CONFIG_HOME can move it.
+TEST(messages_name_the_real_user_folder) {
+    const Home home("");
+    const std::string folder = proteus::process_is_windows_host() ? home.user : home.base + "/settings/proteus";
+    (void)proteus::ensure_dir_recursive(folder);
+    const Args variables = {"XDG_CONFIG_HOME=" + home.base + "/settings"};
+    for (const auto& [args, name] : {std::pair{Args{"--help"}, "/state.db"}, {Args{"mcp", "list"}, "/mcp.json"}, {Args{"--info"}, "/state.db"}}) {
+        const Ran ran = home.start(args, variables);
+        CHECK_CASE(ran.code == 0 && has(ran.out, proteus::printable_path(folder + name)) && !has(ran.out, "~/.proteus"), args[0] + ": " + ran.out + ran.err);
+    }
+
+    const proteus::OverlayFS overlay("", folder, "");
+    AgentRig rig("proteus_user_folder", "");
+    proteus::McpManager no_servers(&rig.http, &rig.store, &rig.perms);
+    const auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.mcp = &no_servers;
+    ctx.overlay = &overlay;
+    ctx.store = &rig.store;
+    ctx.permissions = &rig.perms;
+    proteus::tui::TuiApp app(ctx);
+    const auto command = [&](const char* text) {
+        proteus::tui::InputEvent typed, enter;
+        typed.kind = proteus::tui::InputEvent::Kind::Paste;
+        typed.text = text;
+        enter.kind = proteus::tui::InputEvent::Kind::Key;
+        enter.key = proteus::tui::KeyCode::Enter;
+        (void)app.handle_event(typed);
+        (void)app.handle_event(enter);
+    };
+    command("/verify");
+    const auto shown = [&] {
+        app.handle_waiting_events_for_test();
+        for (const auto& item : app.items()) {
+            if (has(item.text, "(checked ./.proteus/, " + proteus::printable_path(folder) + ", /zip/)")) return true;
+        }
+        return false;
+    };
+    const int64_t before = proteus::unix_now_ms();
+    while (!shown() && proteus::unix_now_ms() - before < 60000) usleep(5000);
+    EXPECT_TRUE(shown());
+    command("/mcp");
+    // A long path goes on in the next line.
+    std::string screen = screen_of(app, 60, 24), path = proteus::printable_path(folder + "/mcp.json");
+    for (std::string* text : {&screen, &path}) std::erase(*text, ' ');
+    CHECK_CASE(has(screen, "Addserversto" + path) && has(screen, "Escclose"), screen);
 }
 
 TEST(sources_follow_the_values) {

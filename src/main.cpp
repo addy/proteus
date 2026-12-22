@@ -29,6 +29,7 @@
 #include "net/proxy.hpp"
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
+#include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "security/project_trust.hpp"
 #include "store/store.hpp"
@@ -113,6 +114,8 @@ std::string open_database(proteus::Store& store, const std::string& path, const 
 }
 
 void print_usage() {
+    const std::string folder = proteus::user_config_dir();
+    const std::string database = folder.empty() ? "nothing is saved without a home folder" : proteus::printable_path(proteus::join_path(folder, "state.db"));
     std::fprintf(
         stdout,
         "Proteus %s — Universal APE Agent Harness\n\n"
@@ -193,7 +196,7 @@ void print_usage() {
         "  --continue                 Go on with the last session of this folder (also with --print)\n"
         "  --resume [id]              Go on with a session; without an ID, choose it from a list (alias: --session <id>)\n"
         "  --session-id <id>          Start or resume a SQLite session with an explicit ID\n"
-        "  --db <path>                Override SQLite DB path (default: ~/.proteus/state.db)\n"
+        "  --db <path>                Override SQLite DB path (default: %s)\n"
         "  --mcp-config <path>        Load additional mcp.json file\n"
         "  --strict-mcp-config        Load only --mcp-config (ignore user/project/zip mcp.json)\n"
         "  --hooks-config <path>      Load explicit hooks.json file (repeatable)\n"
@@ -209,7 +212,7 @@ void print_usage() {
         "  --output-format <text|jsonl>\n"
         "  --show-reasoning           Print reasoning/thinking deltas to stderr\n"
         "  --version                  Print version and exit\n",
-        kVersion, proteus::common_uses().c_str());
+        kVersion, proteus::common_uses().c_str(), database.c_str());
 }
 
 // For the commands without PrintOutput: the value of an option, or the end of the program if it isn't valid.
@@ -711,6 +714,7 @@ std::string mcp_output(const std::string& text, FILE* out) {
 }
 
 int cmd_mcp_subcommand(const std::vector<std::string>& pos,
+                       const proteus::OverlayFS& overlay,
                        proteus::McpManager& mcp,
                        const std::string& output_path) {
     if (pos.size() < 2) {
@@ -721,7 +725,8 @@ int cmd_mcp_subcommand(const std::vector<std::string>& pos,
     const std::string& sub = pos[1];
     if (sub == "list") {
         if (mcp.configs().empty()) {
-            std::fprintf(stdout, "No MCP servers configured. Add ~/.proteus/mcp.json or ./.proteus/mcp.json (or pass --mcp-config).\n");
+            const std::string own = overlay.raw_user_root().empty() ? "" : proteus::printable_path(proteus::join_path(overlay.raw_user_root(), "mcp.json")) + " or ";
+            std::fprintf(stdout, "No MCP servers configured. Add them to %s./.proteus/mcp.json, or pass --mcp-config.\n", own.c_str());
             return 0;
         }
         for (const auto& [name, cfg] : mcp.configs()) {
@@ -2191,7 +2196,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
 
     if (!positional.empty() && positional[0] == "mcp") {
-        return cmd_mcp_subcommand(positional, mcp, output_path_arg);
+        return cmd_mcp_subcommand(positional, overlay, mcp, output_path_arg);
     }
     if (!positional.empty() && positional[0] == "auth") {
         return cmd_auth_subcommand(positional, http, mcp, store, provider_flags.enterprise_domain, insecure);

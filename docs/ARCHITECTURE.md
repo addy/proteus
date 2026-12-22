@@ -197,7 +197,7 @@ proteus/
 Cosmopolitan mounts the ZIP appended to the running executable at `/zip/`. Resolution order (highest wins):
 
 1. Project local: `./.proteus/` (walked upward to git root), in projects the user trusts
-2. User global: `$XDG_CONFIG_HOME/proteus/` (or `%APPDATA%/proteus/` on Windows; fallback `~/.proteus/`)
+2. User global: `%APPDATA%\proteus\` on Windows, otherwise `$XDG_CONFIG_HOME/proteus/` or `~/.proteus/`
 3. Baked-in APE: `/zip/`
 
 `OverlayFS::create_default()` starts without a project's folder, except for its skills. Before anything else reads the overlay, `apply_project_trust()` hashes the folder's files, compares them with the answers in `trust.json`, and asks the user if there is a terminal. After a yes, the project layer comes from the copy that was hashed, not from disk, so it is exactly what the user agreed to.
