@@ -32,6 +32,8 @@ constexpr ApiKind kApis[] = {ApiKind::Anthropic, ApiKind::OpenAIChat, ApiKind::O
 
 bool has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
 
+bool is_white_space(const std::string& text) { return text.find_first_not_of(" \t\r\n") == std::string::npos; }
+
 std::string text_at(yyjson_val* obj, const char* key) {
     const char* s = yyjson_get_str(yyjson_obj_get(obj, key));
     return s ? s : "";
@@ -96,7 +98,8 @@ Request read_request(ApiKind kind, const std::string& body) {
     };
     auto on_text = [&](const std::string& role, const std::string& text) {
         if (!open_calls.empty()) fail("a call without a result: " + open_calls.front());
-        if (text.find_first_not_of(" \t\r\n") == std::string::npos) fail("an empty text from the " + role);
+        // OpenAI gets back exactly the items that it sent, and one of them can be white space.
+        if (text.empty() || (is_white_space(text) && kind != ApiKind::OpenAIResponses)) fail("an empty text from the " + role);
     };
 
     yyjson_val *msg = nullptr, *part = nullptr;
@@ -388,8 +391,12 @@ private:
 
     std::string claude_reply(const Reply& pieces, bool calls, const std::string& cached, Exchange& x) {
         const std::string fixed = x.request.system + x.request.tools;
-        std::string prefix = prefix_ + "|assistant", blocks;
+        std::string prefix = prefix_ + "|assistant", repeated;
         std::vector<std::string> present = present_;
+        // A text of only white space is refused in a request. What Claude thought after it can't go back without it,
+        // and neither can thinking at the end of a message.
+        std::vector<std::pair<bool, std::string>> to_repeat;  // whether it is thinking, and the block
+        bool gap = false;
         // Most of the prompt comes from the cache, so input_tokens alone says little about its size.
         std::string out = event(R"({"type":"message_start","message":{"usage":{"input_tokens":406,"cache_read_input_tokens":)" +
                                 cached + R"(,"cache_creation_input_tokens":2000,"output_tokens":1}}})");
@@ -418,32 +425,36 @@ private:
                 for (const auto& h : halves(p.c)) deltas.push_back(R"({"type":"input_json_delta","partial_json":)" + h + "}");
             }
             block = canon(block);
-            if (p.kind == Piece::Think || p.kind == Piece::Hidden) {
+            const bool thinking = p.kind == Piece::Think || p.kind == Piece::Hidden, white = p.kind == Piece::Say && is_white_space(p.a);
+            if (thinking) {
                 issued_["sig_" + n] = {block, fixed + prefix, present};
                 present.push_back("sig_" + n);
             } else {
                 prefix += block;
             }
-            blocks += (blocks.empty() ? "" : ",") + block;
+            gap = gap || white;
+            if (!white && !(thinking && gap)) to_repeat.emplace_back(thinking, block);
             out += event(R"({"type":"content_block_start")" + at + R"(,"content_block":)" + start + "}");
             for (const auto& d : deltas) out += event(R"({"type":"content_block_delta")" + at + R"(,"delta":)" + d + "}");
             if (&p + 1 != pieces.data() + pieces.size() && (&p + 1)->kind == Piece::Stall) return out;
             out += event(R"({"type":"content_block_stop")" + at + "}");
         }
-        x.reply = {canon(R"({"role":"assistant","content":[)" + blocks + "]}")};
+        while (!to_repeat.empty() && to_repeat.back().first) to_repeat.pop_back();
+        for (const auto& [thinking, block] : to_repeat) repeated += (repeated.empty() ? "" : ",") + block;
+        x.reply = {canon(R"({"role":"assistant","content":[)" + repeated + "]}")};
         const char* stop = x.declined ? "refusal" : calls ? "tool_use" : "end_turn";
         return out + event(std::string(R"({"type":"message_delta","delta":{"stop_reason":")") + stop + R"("},"usage":{"output_tokens":50}})") +
                event(R"({"type":"message_stop"})");
     }
 
     std::string chat_reply(const Reply& pieces, bool calls, const std::string& tokens, Exchange& x) {
-        std::string out, text = "null", list;
+        std::string out, words, list;
         for (const Piece& p : pieces) {
             const char* key = p.kind == Piece::Think ? "reasoning_content" : "content";
             for (const auto& h : p.kind == Piece::Think || p.kind == Piece::Say ? halves(p.a) : std::vector<std::string>{}) {
                 out += event(std::string(R"({"choices":[{"delta":{")") + key + "\":" + h + "}}]}");
             }
-            if (p.kind == Piece::Say) text = json_quote(p.a);
+            if (p.kind == Piece::Say) words += p.a;
             if (p.kind == Piece::Stall) return out;
             if (p.kind != Piece::Call) continue;
             const std::string made = R"({"id":)" + json_quote(p.a) + R"(,"type":"function","function":{"name":)" + json_quote(p.b) +
@@ -451,6 +462,7 @@ private:
             out += event(R"({"choices":[{"delta":{"tool_calls":[)" + made + "]}}]}");
             list += (list.empty() ? "" : ",") + made;
         }
+        const std::string text = is_white_space(words) ? "null" : json_quote(words);
         x.reply = {canon(R"({"role":"assistant","content":)" + text + (list.empty() ? "" : R"(,"tool_calls":[)" + list + "]") + "}")};
         const char* stop = x.declined ? "content_filter" : calls ? "tool_calls" : "stop";
         return out + event(std::string(R"({"choices":[{"delta":{},"finish_reason":")") + stop + "\"}]}") +
@@ -497,14 +509,18 @@ private:
 
     std::string gemini_reply(const Reply& pieces, bool calls, const std::string& tokens, Exchange& x) {
         std::string out, signature;
-        auto part = [&](const std::string& json) { out += event(R"({"candidates":[{"content":{"role":"model","parts":[)" + json + "]}}]}"); };
+        auto part = [&](const std::string& json) {
+            std::string data = R"({"candidates":[{"content":{"role":"model","parts":[)";
+            data.append(json).append("]}}]}");
+            out += event(data);
+        };
         for (const Piece& p : pieces) {
             const std::string sig = R"("thoughtSignature":"tsig_)" + std::to_string(++ids_) + "\"";
             if (p.kind == Piece::Think) {
                 for (const auto& h : halves(p.a)) part(R"({"thought":true,"text":)" + h + "}");
             } else if (p.kind == Piece::Say) {
                 for (const auto& h : halves(p.a)) part(R"({"text":)" + h + "}");
-                x.reply.push_back("model " + canon(R"({"text":)" + json_quote(p.a) + "}"));
+                if (!is_white_space(p.a)) x.reply.push_back("model " + canon(R"({"text":)" + json_quote(p.a) + "}"));
                 if (calls || pieces.back().kind == Piece::Stall) continue;
                 // The signature of an answer comes at its end, in a part of its own.
                 part(R"({"text":"",)" + sig + "}");
@@ -677,6 +693,38 @@ TEST(replies_go_back_as_they_came) {
         CHECK_CASE(saved.ok() && saved.value->thinking == "Two files.\n\nAnd then?", api + "the saved thinking");
         CHECK_CASE(saved.ok() && proteus::serialize_message_json(*saved.value) == proteus::serialize_message_json(agent->messages()[1]),
                    api + "a saved message comes back the same");
+    }
+}
+
+// Models sometimes write a text of only white space before a call or at the end. Claude refuses a request with one.
+TEST(white_space_does_no_harm) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        const auto look = [](const char* id) { return call(id, "read", R"({"path":"a.txt"})"); };
+        StrictServer server(kind, {
+            {think("First."), say("\n\n"), look("c1")},
+            {think("Second."), say("\n\n"), think("Third."), look("c2")},
+            {say("Done."), think("Fourth."), say(" \n")},
+            {think("Fifth."), say("Bye.")},
+            {say("Still here.")},
+        });
+        AgentRig rig("proteus_white_space", server.url());
+        use_api(rig, kind);
+        auto agent = rig.agent();
+        for (const char* prompt : {"Look twice", "Bye", "Still there?"}) {
+            const auto res = agent->run_turn(prompt, {});
+            CHECK_CASE(res.ok(), api + prompt + ": " + (res.ok() ? "" : res.error->message));
+            const size_t requests = server.log().size();
+            CHECK_CASE(!agent->run_turn(" \n", {}).ok() && server.log().size() == requests, api + "a prompt of white space isn't sent");
+            agent = rig.agent(agent->session_id());
+        }
+        const auto log = server.log();
+        for (const auto& problem : session_problems(kind, log)) CHECK_CASE(false, api + problem);
+        if (kind != ApiKind::Anthropic) continue;
+        // Thinking behind such a text can't go back without it. All other thinking does.
+        std::string sent;
+        for (const char* words : {"First.", "Second.", "Third.", "Fourth.", "Fifth."}) sent += has(log.back().body, words) ? "1" : "0";
+        CHECK_CASE(sent == "11001", api + "thinking that went back: " + sent);
     }
 }
 
