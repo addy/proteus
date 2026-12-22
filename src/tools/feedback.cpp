@@ -598,7 +598,7 @@ std::string fold_tool_output_text(std::string_view body, std::string_view header
     return (out.size() * 2 <= body.size()) ? out : "";
 }
 
-int64_t estimate_messages_tokens(const std::vector<Message>& messages) {
+int64_t estimate_messages_tokens(std::span<const Message> messages) {
     int64_t est_bytes = 0;
     for (const auto& m : messages) {
         est_bytes += static_cast<int64_t>(m.text.size() + m.thinking.size() + m.notes.size());

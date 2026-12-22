@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,7 +58,7 @@ struct FoldResult {
 };
 
 // Rough token estimate across messages (text + thinking + tool calls + tool results).
-int64_t estimate_messages_tokens(const std::vector<Message>& messages);
+int64_t estimate_messages_tokens(std::span<const Message> messages);
 
 // Cache-aware aged tool-result folding (only triggers past min_context_tokens pressure,
 // keeping the last keep_recent tool turns completely intact). When spill_dir is non-empty,

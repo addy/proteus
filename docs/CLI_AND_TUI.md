@@ -52,7 +52,7 @@
 | `--max-turns <n>` | Cap agent loop turns (`0` = unlimited) |
 | `--context-window <n>` | How many tokens a conversation can have (default: what suits the model) |
 | `--auto-compact-percent <n>` | Auto-compaction threshold (`0–100`; `0` disables) |
-| `--no-meter` | Disable context window usage meter |
+| `--no-meter` | Don't tell the model how full the conversation is |
 | `--verify`, `--finish-gate` | Enable finish-gate verification (`verify.ts` pipeline if present, else prose nudge) before completing a turn |
 | `--verify-script <path>` | Explicit `verify.ts`/`verify.js` script path (implicitly enables `--verify`) |
 | `--verify-retries <n>` | Max verification pipeline retries (default `2`, range `0`–`5`) |
@@ -87,7 +87,7 @@
 | `--no-instructions` | Disable `AGENTS.md` / `CLAUDE.md` discovery |
 | `--ca-bundle <path>` | Override CA bundle (default: `/zip/certs/cacert.pem`) |
 | `--insecure` | Skip TLS certificate verification (local dev only) |
-| `--output-format <text\|jsonl>` | Output format for `--print` |
+| `--output-format <text\|jsonl>` | Output format for `--print`. In `jsonl`, the `input_tokens` of a `usage` event are the whole prompt, including `cache_read_tokens` and `cache_write_tokens` |
 | `--show-reasoning` | Stream reasoning/thinking deltas to stderr |
 | `--version` | Print version and exit |
 
