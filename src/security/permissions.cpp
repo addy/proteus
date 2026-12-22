@@ -573,6 +573,10 @@ void PermissionEngine::save_rules(const std::vector<ApprovalRule>& rules, bool f
     }
 }
 
+void PermissionEngine::approve_for_session(const PermissionRequest& req) {
+    save_rules(rules_for_request(complete(req)), /*for_good=*/false);
+}
+
 std::vector<SavedRule> PermissionEngine::saved_rules() const {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<SavedRule> out;
@@ -951,7 +955,7 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
     if (ans.size() > 2 && ans[0] == 'n' && ans[1] == ' ') {
         return ApprovalResult{UserApproval::Deny, trim(std::string_view(ans).substr(2))};
     }
-    return ApprovalResult{UserApproval::Deny, "Denied by user"};
+    return ApprovalResult{UserApproval::Deny, ""};
 }
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const std::string* hook_question) {
@@ -992,13 +996,10 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
     }
 
     if (non_interactive_ && !ask_cb_) {
-        return PermissionDecision{
-            false, "deny",
-            is_locked_ask
-                ? "Tool requires interactive approval (locked ask rule)"
-            : hook_question
-                ? "Tool requires interactive approval (a hook asks for confirmation)"
-                : "Tool requires interactive approval (pass --yolo or add an allow rule)"};
+        const char* why = is_locked_ask   ? " (locked ask rule)"
+                          : hook_question ? " (a hook asks for confirmation)"
+                                          : " (pass --yolo or add an allow rule)";
+        return PermissionDecision{false, "deny", std::string(kNobodyToAsk) + why};
     }
 
     // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
@@ -1055,8 +1056,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
             save_rules(req.remember, /*for_good=*/true);
             return PermissionDecision{true, "allow_always", ""};
         case UserApproval::Deny:
-            return PermissionDecision{false, "deny",
-                                      ans.feedback.empty() ? "Denied by user" : ans.feedback};
+            return PermissionDecision{false, "deny", std::string(kDeniedByUser) + (ans.feedback.empty() ? "" : ": " + ans.feedback)};
     }
     return PermissionDecision{false, "deny", "Denied"};
 }

@@ -58,6 +58,8 @@ Result<std::vector<CassetteEntry>> load_cassette_jsonl(const std::string& casset
 
 // Replay recorded audit steps through current HookEngine + PermissionEngine WITHOUT executing tools
 // and WITHOUT blocking on interactive stdin prompts (Ask reports "ask" cleanly).
+// If a rule asked about a call and still asks, nothing has changed, whatever the answer was. An answer "for this session"
+// or "always" counts for the calls after it, so `permissions` has these rules afterwards, but doesn't save them.
 Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& entries,
                                              const std::string& source_id,
                                              const std::string& workspace_dir,
