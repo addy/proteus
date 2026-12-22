@@ -275,10 +275,33 @@ private:
     GlobPattern pattern_{"", GlobStyle::Search};
 };
 
+size_t count_lines(std::string_view text) {
+    return static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
+}
+
+// Where the line starts that is `lines` lines before the one that starts at `pos`, or 0.
+size_t lines_before(std::string_view text, size_t pos, size_t lines) {
+    for (; lines > 0 && pos > 0; --lines) pos = pos < 2 ? 0 : text.rfind('\n', pos - 2) + 1;
+    return pos;
+}
+
+// Whether a regex asks for a line break, as \n or as the character itself. [^\n] doesn't.
+bool has_line_break(std::string_view regex) {
+    bool none_of = false;  // in [^...]
+    for (size_t i = 0; i < regex.size(); ++i) {
+        const bool escape = regex[i] == '\\' && i + 1 < regex.size();
+        if (escape) ++i;
+        if (!none_of && regex[i] == (escape ? 'n' : '\n')) return true;
+        if (!escape && regex[i] == '[') none_of = none_of || regex.substr(i + 1).starts_with('^');
+        if (!escape && regex[i] == ']') none_of = false;
+    }
+    return false;
+}
+
 // Why a search may have found nothing although the text is there.
 std::string hint(const GrepRequest& req) {
-    const bool line_break = req.pattern.find('\n') != std::string::npos;
-    if (line_break && (req.regex || req.ignore_case)) return "(the pattern has a line break, but lines are searched one by one)\n";
+    const bool line_break = req.regex ? has_line_break(req.pattern) : req.ignore_case && count_lines(req.pattern) > 0;
+    if (line_break) return "(the pattern has a line break, but lines are searched one by one)\n";
     if (req.regex) {
         const bool escaped_bar = req.pattern.find("\\|") != std::string::npos;
         return escaped_bar ? "(\\| stands for the character |. To find a or b, write a|b)\n" : "";
@@ -289,10 +312,6 @@ std::string hint(const GrepRequest& req) {
         signs.compile(R"(\\[bBdDsSwW.()[\]{}|*+?^$]|\.[*+]|[\])][*+?]|\[\^|\[(a-z|A-Z|0-9)|\w\|\w|^\^|[^\s({]\$$|\(\?)", false).ok() &&
         signs.find(req.pattern) && pattern.compile(req.pattern, false).ok();
     return looks_like_regex ? "(the pattern was taken as plain text. If it is a regex, set 'regex' to true)\n" : "";
-}
-
-size_t count_lines(std::string_view text) {
-    return static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
 }
 
 }  // namespace search_detail
@@ -357,6 +376,7 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
     if (!filter.valid()) return {"Error: the 'glob' filter has too many alternatives in {}", true, "", "allow"};
 
     LinePrinter printer(req.context);
+    const size_t line_breaks = req.regex || req.ignore_case ? 0 : count_lines(req.pattern);  // in a match
     size_t matches = 0;  // or files with matches, if only those are wanted
     size_t searched = 0;
     bool any_file = req.glob.empty();  // that fits the filter
@@ -433,18 +453,22 @@ ToolExecutionResult grep_files(const ToolRuntime& rt, const GrepRequest& req) {
                 printer.add(text, *match, number);
                 move_to(match->line.next);
             }
-            printer.finish(text, text.size());
-            if (!reader || reader->at_end()) return true;
+            if (!reader || reader->at_end()) {
+                printer.finish(text, text.size());
+                return true;
+            }
 
-            move_to(text.size());
+            // The search goes on where a match can start that goes over into the next part.
+            const size_t next = text.ends_with('\n') ? std::max(at, lines_before(text, text.size(), line_breaks)) : text.size();
+            printer.finish(text, next);
+            move_to(next);
             search.line = number - 1;
             if (!search.may_go_on()) return false;
             // The last lines stay, because they may come right before the next match.
-            size_t keep = text.size();
-            for (size_t i = 0; i < req.context && keep > 0; ++i) keep = keep < 2 ? 0 : text.rfind('\n', keep - 2) + 1;
+            const size_t keep = lines_before(text, next, req.context);
             printer.forget(keep);
             text.erase(0, keep);
-            at = text.size();
+            at = next - keep;
             if (!reader->read(text, kMaxSearchedBytes).ok()) {
                 search.unreadable.push_back(shown);
                 return true;
