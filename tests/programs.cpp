@@ -15,6 +15,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -361,6 +362,24 @@ TEST(shells_get_exactly_the_text) {
     EXPECT_EQ(proteus::without_exit_code_script("a\n" + added.substr(0, 60)), "a\n" + added.substr(0, 60));
 }
 
+// Whether the shell can be tested here. Those that Windows machines often lack are reported there.
+bool has_shell(const std::string& name) {
+    if (!proteus::process_is_windows_host()) return name == "bash" || name == "sh";
+    const std::string program = proteus::resolve_shell_spec(name).program;
+    if (proteus::find_program(program).ok() && !proteus::is_wsl_bash(program)) return true;
+    (void)skip_on_windows(("needs " + name).c_str());
+    return false;
+}
+
+// The command that starts this test program with `args` from the shell.
+std::string shell_command(const std::string& shell, const std::vector<std::string>& args) {
+    std::string out = shell == "powershell" || shell == "pwsh" ? "& " : shell == "nu" ? "^" : "";
+    const char quote = shell == "cmd" ? '"' : '\'';
+    for (const std::string& arg : self(args)) out += quote + proteus::native_path(arg) + quote + " ";
+    out.pop_back();
+    return out;
+}
+
 TEST(installed_shells_keep_texts_and_exit_codes) {
     AgentRig rig("proteus_shells", "");
     proteus::ToolRuntime rt;
@@ -368,32 +387,18 @@ TEST(installed_shells_keep_texts_and_exit_codes) {
     rt.permissions = &rig.perms;
     rt.spill_dir = rig.ws + "/spill";
     auto run = [&](const std::string& command) {
-        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-        yyjson_mut_val* args = yyjson_mut_obj(doc);
-        yyjson_mut_doc_set_root(doc, args);
-        yyjson_mut_obj_add_strcpy(doc, args, "command", command.c_str());
-        char* json = yyjson_mut_write(doc, 0, nullptr);
-        const std::string out = proteus::execute_builtin_tool(rt, "shell", json).output;
-        std::free(json);
-        yyjson_mut_doc_free(doc);
-        return out;
+        return proteus::execute_builtin_tool(rt, "shell", "{\"command\":" + json_quote(command) + "}").output;
     };
-    const bool windows = proteus::process_is_windows_host();
-    struct Shell { const char* name; const char* print; const char* quote; const char* call; };
-    for (const Shell& sh : {Shell{"powershell", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Out.Write('@')", "''", "& "},
-                            Shell{"pwsh", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Out.Write('@')", "''", "& "},
-                            Shell{"cmd", nullptr, "", ""},
-                            Shell{"bash", "printf %s '@'", "'\\''", ""},
-                            Shell{"sh", "printf %s '@'", "'\\''", ""},
-                            Shell{"gash", "printf %s '@'", "'\\''", ""},
-                            Shell{"nu", "print -n r#'@'#", "'", "^"}}) {
+    struct Shell { const char* name; const char* print; const char* quote; };
+    for (const Shell& sh : {Shell{"powershell", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Out.Write('@')", "''"},
+                            Shell{"pwsh", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Out.Write('@')", "''"},
+                            Shell{"cmd", nullptr, ""},
+                            Shell{"bash", "printf %s '@'", "'\\''"},
+                            Shell{"sh", "printf %s '@'", "'\\''"},
+                            Shell{"gash", "printf %s '@'", "'\\''"},
+                            Shell{"nu", "print -n r#'@'#", "'"}}) {
         const std::string name = sh.name;
-        if (!windows && name != "bash" && name != "sh") continue;
-        const std::string program = proteus::resolve_shell_spec(name).program;
-        if (!proteus::find_program(program).ok() || proteus::is_wsl_bash(program)) {
-            if (windows) (void)skip_on_windows(("needs " + name).c_str());
-            continue;
-        }
+        if (!has_shell(name)) continue;
         rt.shell = name;
         for (std::string text : {"\"C:\\tmp\\\" b", "a\\\"b", "a\\\\\"b\\", "it's  100%PATH%", "/c/x <1>&2|3^4", "$HOME `x` !y!", "ü€😀 *",
                                  "two\nlines"}) {
@@ -405,11 +410,7 @@ TEST(installed_shells_keep_texts_and_exit_codes) {
             const std::string out = run(command);
             CHECK_CASE(out.starts_with("exit_code: 0") && has(out, "\n" + text), name + " with " + text + ": " + out);
         }
-        std::string end_with = sh.call;
-        for (const std::string& arg : self({"--end-with"})) {
-            const char quote = name == "cmd" ? '"' : '\'';
-            end_with += quote + proteus::native_path(arg) + quote + " ";
-        }
+        const std::string end_with = shell_command(name, {"--end-with"}) + " ";
         for (const auto& [command, code] : std::vector<std::pair<std::string, int>>{
                  {"exit 3", 3}, {end_with + "0", 0}, {end_with + "3", 3}}) {
             const std::string out = run(command);
@@ -424,6 +425,43 @@ TEST(installed_shells_keep_texts_and_exit_codes) {
             CHECK_CASE(failed.starts_with("exit_code: 1") && has(failed, "not today") && !has(failed, "SetShouldExit"),
                        failed);
         }
+    }
+}
+
+// --- Hooks ---
+
+TEST(hooks_that_exit_with_2_block) {
+    for (const char* shell : {"", "powershell", "pwsh", "cmd", "bash", "sh", "gash", "nu"}) {
+        const bool windows = proteus::process_is_windows_host();
+        const std::string name = *shell ? shell : windows ? "powershell" : "sh";
+        if (!has_shell(name)) continue;
+        // Exit code 2 blocks the call. Any other one doesn't, unless the hook is fail_closed.
+        for (const auto& [code, fail_closed, blocks] : {std::tuple{"2", "false", true}, {"3", "false", false},
+                                                        {"3", "true", true}, {"0", "true", false}}) {
+            if (*shell && std::string_view(code) != "2") continue;  // the rest is the same in every shell
+            AgentRig rig("proteus_hook_exit", "");
+            write_file_str(rig.ws + "/hooks.json",
+                           "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"write\",\"timeoutMs\":30000,\"failClosed\":" +
+                               std::string(fail_closed) + ",\"command\":" +
+                               json_quote(shell_command(name, {"--end-with", code, "not on Fridays"})) + "}]}}");
+            EXPECT_TRUE(rig.hooks.load_hooks_json_explicit(rig.ws + "/hooks.json").ok());
+            EXPECT_EQ(rig.hooks.shell_hook_count(), 1u);
+            rig.hooks.set_shell(shell);
+            auto r = rig.agent()->dispatch_tool_governed("write", R"({"path":"made.txt","content":"x"})");
+            const std::string what = name + ", exit " + code + ", fail_closed " + fail_closed + ": " + r.output;
+            CHECK_CASE(r.is_error == blocks && file_exists(rig.ws + "/made.txt") != blocks, what);
+            CHECK_CASE(!blocks || has(r.output, "not on Fridays"), what);
+        }
+    }
+    if (proteus::process_is_windows_host()) {
+        AgentRig rig("proteus_hook_ps", "");
+        proteus::ShellHookSpec spec;
+        spec.command = "Write-Error 'not on Fridays'; exit 2";
+        spec.timeout_ms = 30000;
+        rig.hooks.add_shell_hook(spec);
+        auto r = rig.hooks.fire(proteus::HookEvent::PreToolUse, "{}", "write");
+        CHECK_CASE(r.action == proteus::HookAction::Deny && has(r.reason, "not on Fridays") &&
+                       !has(r.reason, "SetShouldExit"), r.reason);
     }
 }
 

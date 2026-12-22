@@ -904,7 +904,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         argv_s.reserve(1 + spec.args.size());
         argv_s.push_back(std::move(prog));
         for (const auto& a : spec.args) argv_s.push_back(a);
-    } else if (!shell_.empty()) {
+    } else if (is_win || !shell_.empty()) {
         auto call = prepare_shell_call(resolve_shell_spec(shell_, is_win), spec.command, "", is_win);
         if (!call.ok()) {
             close(in_pipe[0]); close(in_pipe[1]);
@@ -919,8 +919,6 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         argv_s = std::move(call.value->argv);
         raw_arguments = std::move(call.value->raw_arguments);
         temp_script = std::move(call.value->script_path);
-    } else if (is_win) {
-        argv_s = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", spec.command};
     } else {
         argv_s = {"/bin/sh", "-c", spec.command};
     }
@@ -1066,7 +1064,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     }
     cleanup_script();
     stdout_buf = clean_json_text(std::move(stdout_buf));
-    stderr_buf = to_valid_utf8(std::move(stderr_buf));
+    stderr_buf = to_valid_utf8(without_exit_code_script(stderr_buf));
     int exit_code = decode_wait_status(status);
 
     // Claude Code / Agy convention: exit code 2 blocks with stderr reason — honor it even
