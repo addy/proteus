@@ -1561,6 +1561,7 @@ CompletionRequest request_with_settings(const AgentConfig& cfg) {
     creq.reasoning_effort = cfg.reasoning_effort;
     creq.max_tokens = cfg.max_tokens;
     creq.insecure_skip_verify = cfg.insecure_skip_verify;
+    creq.retry = cfg.retry;
     return creq;
 }
 
@@ -1569,6 +1570,7 @@ CompletionRequest AgentLoop::make_base_completion_request() const {
     creq.store = store_;
     creq.prompt_cache_key = session_id_;
     creq.enable_prompt_cache = true;
+    creq.on_pause = on_pause_;
     return creq;
 }
 
@@ -1731,6 +1733,8 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         creq.messages.push_back(std::move(sampling_msg));
 
         creq.hold_events = true;
+        // The server gives up its own request after a while, usually after a minute.
+        creq.retry.busy_ms = std::min<int64_t>(creq.retry.busy_ms, 30000);
 
         std::string text;
         std::string stop = "endTurn";
@@ -2657,13 +2661,15 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     std::string parent_sid = session_id_;
     std::string spill_dir_copy = spill_dir_;
     std::shared_ptr<DryRunOverlay> shared_dry_run = dry_run_overlay_;
+    std::function<void(const RetryPause&)> parent_pause;
+    if (!background) parent_pause = on_pause_;  // a subagent in the background may outlive it
 
     auto make_runner = [&](std::function<bool()> parent_cancel) {
         return [child_cfg, sub_prompt, args_json, sub_id, parent_sid, spill_dir_copy,
                 shared_dry_run,
                 use_worktree, keep_worktree, wt_repo_root, wt_path, cancel_flag,
                 http_ptr, overlay_ptr, store_ptr, perms_ptr, shells_ptr, mcp_ptr,
-                hooks_ptr, tracker, parent_cancel = std::move(parent_cancel)]() -> ToolExecutionResult {
+                hooks_ptr, tracker, parent_pause, parent_cancel = std::move(parent_cancel)]() -> ToolExecutionResult {
             WorktreeGuard wt_guard;
             if (use_worktree) {
                 wt_guard.repo_root = wt_repo_root;
@@ -2730,6 +2736,20 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                     tracker->append_activity_line(sub_id, "⚠ " + text);
                 };
             }
+
+            child.set_pause_callback([tracker, sub_id, parent_pause, &turns, &tools_count](const RetryPause& pause) {
+                if (tracker && !pause.of_subagent) {
+                    tracker->update_subagent_progress(sub_id, turns, tools_count,
+                                                      pause.ms > 0 ? "waiting for the provider" : "thinking…");
+                    if (pause.ms > 0) {
+                        tracker->append_activity_line(
+                            sub_id, "⏳ " + pause.reason + " Trying again in " + duration_text(pause.ms) + ".");
+                    }
+                }
+                RetryPause shown = pause;
+                shown.of_subagent = true;
+                if (parent_pause) parent_pause(shown);
+            });
 
             auto tr = child.run_turn(sub_prompt, child_cbs);
             BgItemState final_state = BgItemState::Completed;

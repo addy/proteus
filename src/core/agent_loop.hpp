@@ -42,6 +42,7 @@ struct AgentConfig {
     std::string enterprise_domain;
     std::map<std::string, std::string> extra_headers;
     std::string reasoning_effort;  // "" (the model's default), "off", "low", "medium", "high", "xhigh", "max"
+    RetryLimits retry;             // how long to wait for a busy provider
     int max_tokens = 0;            // output limit; 0: what suits the model
     bool max_tokens_explicit = false;  // from the command line, so it stays when the provider changes
     int max_turns = 0;  // <= 0 means unlimited (interactive default)
@@ -231,6 +232,11 @@ public:
     McpClient::ElicitationHandler make_mcp_elicitation_handler(
         McpClient::ElicitationHandler ui_prompt = nullptr);
 
+    // Called before a request waits for its next try, and with an empty pause after that. For every request of
+    // this agent: turns, compaction and MCP sampling. Its subagents also report here, each from its own thread.
+    // Set it while no request is running.
+    void set_pause_callback(std::function<void(const RetryPause&)> cb) { on_pause_ = std::move(cb); }
+
     // Runs a full agentic turn (PrePrompt -> streaming LLM -> governed tools/Code Mode -> TurnEnd).
     Result<TurnSummary> run_turn(const std::string& user_prompt,
                                  const AgentCallbacks& cbs,
@@ -326,6 +332,7 @@ private:
     McpManager* mcp_ = nullptr;
     HookEngine* hooks_ = nullptr;
     BackgroundTracker* bg_tracker_ = nullptr;
+    std::function<void(const RetryPause&)> on_pause_;
 
     std::string session_id_;
     std::string last_msg_id_;

@@ -84,6 +84,7 @@ proteus/
 │   │   └── proteus_mbedtls_user_config.h
 │   ├── llm/
 │   │   ├── model_facts.cpp/hpp # Table of models: limits, effort levels, prices, room for a conversation
+│   │   ├── retry.cpp/hpp       # Whether and when a request is sent again after an error
 │   │   ├── provider.cpp/hpp    # Anthropic, OpenAI Chat/Responses, Gemini streaming adapters
 │   │   └── provider_auth.cpp/hpp # AWS SigV4 (Bedrock Mantle), Copilot OAuth Device Flow, /models
 │   ├── tools/
@@ -130,6 +131,8 @@ proteus/
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools
     ├── tools.cpp               # Built-in tools, shells, read ledger, output shortening
     ├── provider.cpp            # Provider protocols, sign-in, caching, retries, timeouts
+    ├── network.cpp             # HTTPS on many threads, busy providers
+    ├── tls_server.hpp          # An HTTPS server for tests
     ├── mcp.cpp                 # MCP over stdio & HTTP, OAuth, serve-mcp
     ├── bg.cpp                  # Background tasks & watchers
     ├── programs.cpp            # Finding & starting other programs

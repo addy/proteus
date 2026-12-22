@@ -146,6 +146,16 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 
 The codes are the same on every platform. On Windows, version 0.7.1 and earlier returned them times 256 (`1` arrived as `256`), and Git Bash read that as success.
 
+### Busy Providers
+
+If a provider is overloaded or your rate limit is reached (HTTP `429`, `503` or `529`, or the same error at the start of a reply), Proteus waits and sends the request again, for up to 10 minutes. The pauses grow from a second to a minute, and are never shorter than the provider asks for.
+
+- **While it waits:** The TUI counts down to the next try and names the reason. `--print` and `watch` write a line to stderr for each try. `Esc` or `Ctrl+C` ends the wait.
+- **If it would take too long:** If the provider asks for more time than is left, Proteus stops at once and says when the provider accepts requests again.
+- **If waiting doesn't help:** If the account has no credit or quota left, Proteus shows the error right away.
+
+After other errors of the provider (`500`, `502`, `504`) and lost connections, it tries three more times within a few seconds.
+
 ### Incomplete Answers
 
 An answer is incomplete if the connection was lost before the provider ended it, or if the model reached its output limit or the turn limit. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, the last line says so:

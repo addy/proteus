@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <poll.h>
 #include <sys/stat.h>
 
 #ifdef __COSMOPOLITAN__
@@ -633,49 +632,6 @@ static yyjson_mut_val* make_ephemeral_cache_control(yyjson_mut_doc* doc) {
     yyjson_mut_val* cc = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, cc, "type", "ephemeral");
     return cc;
-}
-
-static bool is_retryable_http_status(int status) {
-    return status == 429 || status == 500 || status == 502 || status == 503 ||
-           status == 504 || status == 529;
-}
-
-static int parse_retry_after_ms(const std::string& hdr) {
-    std::string t = trim(hdr);
-    if (t.empty()) return 0;
-    char* endp = nullptr;
-    double secs = std::strtod(t.c_str(), &endp);
-    if (endp == t.c_str() || secs <= 0.0) return 0;
-    int ms = static_cast<int>(secs * 1000.0);
-    return std::clamp(ms, 250, 30000);
-}
-
-// Parses Google API JSON error RetryInfo (e.g. {"error":{"details":[{"retryDelay":"12s"}]}}).
-static int parse_google_retry_delay_ms(const std::string& err_body) {
-    if (err_body.empty()) return 0;
-    yyjson_doc* doc = yyjson_read(err_body.c_str(), err_body.size(), 0);
-    if (!doc) return 0;
-    int delay_ms = 0;
-    yyjson_val* root = yyjson_doc_get_root(doc);
-    yyjson_val* err = yyjson_obj_get(root, "error");
-    yyjson_val* details = err ? yyjson_obj_get(err, "details") : nullptr;
-    if (yyjson_is_arr(details)) {
-        size_t idx = 0, max = 0;
-        yyjson_val* item = nullptr;
-        yyjson_arr_foreach(details, idx, max, item) {
-            std::string rd = json_str_or(item, "retryDelay");
-            if (rd.empty()) continue;
-            if (rd.back() == 's' || rd.back() == 'S') rd.pop_back();
-            char* endp = nullptr;
-            double secs = std::strtod(rd.c_str(), &endp);
-            if (endp != rd.c_str() && secs > 0.0) {
-                delay_ms = std::clamp(static_cast<int>(secs * 1000.0) + 250, 500, 30000);
-                break;
-            }
-        }
-    }
-    yyjson_doc_free(doc);
-    return delay_ms;
 }
 
 static void set_or_replace_header(std::vector<std::pair<std::string, std::string>>& headers,
@@ -1439,6 +1395,7 @@ bool ProviderStreamDecoder::finish() {
 
 bool ProviderStreamDecoder::emit(const StreamEvent& ev) {
     if (ev.kind == StreamEventKind::Done || ev.kind == StreamEventKind::Error) ended_ = true;
+    if (ev.kind == StreamEventKind::Error && ev.stop_reason.empty()) failed_ = true;
     if (!cb_) return true;
     return cb_(ev);
 }
@@ -1453,13 +1410,15 @@ bool ProviderStreamDecoder::end_part(ReplyPart::Kind kind, std::string more) {
 
 bool ProviderStreamDecoder::handle_sse(const SseEvent& ev) {
     if (!ev.data.empty()) saw_event_ = true;
+    bool cont = true;
     switch (kind_) {
-        case ProviderKind::Anthropic:       return handle_anthropic(ev);
-        case ProviderKind::OpenAIChat:      return handle_openai_chat(ev);
-        case ProviderKind::OpenAIResponses: return handle_openai_responses(ev);
-        case ProviderKind::Gemini:          return handle_gemini(ev);
+        case ProviderKind::Anthropic:       cont = handle_anthropic(ev); break;
+        case ProviderKind::OpenAIChat:      cont = handle_openai_chat(ev); break;
+        case ProviderKind::OpenAIResponses: cont = handle_openai_responses(ev); break;
+        case ProviderKind::Gemini:          cont = handle_gemini(ev); break;
     }
-    return true;
+    if (failed_ && error_json_.empty()) error_json_ = ev.data;
+    return cont;
 }
 
 bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
@@ -2215,20 +2174,9 @@ Status stream_completion(const HttpClient& http,
         return Status::Err(http_req.error->message);
     }
 
-    int max_attempts = std::clamp(effective.max_retries, 0, 5) + 1;
-    auto sleep_cancelable = [&](int delay_ms) -> bool {
-        int remaining = delay_ms;
-        while (remaining > 0) {
-            if (effective.should_cancel && effective.should_cancel()) return false;
-            int slice = remaining > 25 ? 25 : remaining;
-            poll(nullptr, 0, slice);
-            remaining -= slice;
-        }
-        return !(effective.should_cancel && effective.should_cancel());
-    };
-
+    RetryPlan retries(effective.max_retries, effective.retry, effective.on_pause, effective.should_cancel);
     int gemini_compat_retries = 0;
-    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+    while (true) {
         if (effective.should_cancel && effective.should_cancel()) {
             return Status::Ok();
         }
@@ -2275,7 +2223,7 @@ Status stream_completion(const HttpClient& http,
 
         int status_code = 0;
         std::string status_text;
-        std::string retry_after_hdr;
+        std::map<std::string, std::string> headers;
         std::string content_type;
         std::string err_body;
 
@@ -2288,7 +2236,7 @@ Status stream_completion(const HttpClient& http,
                 }
                 status_code = meta.status_code;
                 status_text = meta.status_text;
-                retry_after_hdr = meta.get_header("retry-after");
+                headers = meta.headers;
                 content_type = to_lower(meta.get_header("content-type"));
                 return true;
             },
@@ -2308,9 +2256,14 @@ Status stream_completion(const HttpClient& http,
             return Status::Ok();
         }
 
-        bool can_retry = (attempt + 1 < max_attempts) && !shown;
+        // Waits until the request can be sent again. A reply that was shown in part isn't asked for again.
+        auto again = [&](const RequestFailure& failure) { return !shown && retries.wait_for_next(failure); };
         if (status_code >= 200 && status_code < 300) {
             if (decoder.finish() && decoder.ended()) {
+                if (!shown && !decoder.error_json().empty()) {
+                    if (again(read_stream_failure(decoder.error_json()))) continue;
+                    if (!retries.gave_up().empty()) return Status::Err(retries.gave_up());
+                }
                 (void)deliver_held();
                 return Status::Ok();
             }
@@ -2324,22 +2277,15 @@ Status stream_completion(const HttpClient& http,
                                    "model (content type: " + (content_type.empty() ? "none" : content_type) +
                                    "). Check the base URL and any proxy. It starts with: " + start);
             }
-            if (can_retry) {
-                if (!sleep_cancelable(500 * (1 << attempt))) return Status::Ok();
-                continue;
-            }
             std::string msg = "The connection ended before the reply was complete";
             if (!meta_res.ok() && meta_res.error->code != kErrConnectionLost) {
                 msg += " (" + meta_res.error->message + ")";  // for example a timeout
             }
+            if (again({RequestFailure::Kind::Lost, 0, msg})) continue;
             return Status::Err(std::move(msg), kErrConnectionLost);
         }
         if (!meta_res.ok() && status_code == 0) {
-            if (can_retry) {
-                int delay_ms = 500 * (1 << attempt);
-                if (!sleep_cancelable(delay_ms)) return Status::Ok();
-                continue;
-            }
+            if (again({RequestFailure::Kind::Lost, 0, meta_res.error->message})) continue;
             return Status::Err(meta_res.error->message, meta_res.error->code);
         }
         if (status_code < 200 || status_code >= 300) {
@@ -2351,7 +2297,6 @@ Status stream_completion(const HttpClient& http,
                 auto next_req = build_provider_http_request(effective);
                 if (next_req.ok()) {
                     http_req = std::move(next_req);
-                    --attempt;
                     continue;
                 }
             }
@@ -2381,20 +2326,12 @@ Status stream_completion(const HttpClient& http,
                     if (next_req.ok()) {
                         http_req = std::move(next_req);
                         ++gemini_compat_retries;
-                        --attempt;  // Compatibility fallback shouldn't consume transient retry budget.
                         continue;
                     }
                 }
             }
-            if (can_retry && is_retryable_http_status(status_code)) {
-                int delay_ms = parse_retry_after_ms(retry_after_hdr);
-                if (delay_ms <= 0 && effective.provider == ProviderKind::Gemini) {
-                    delay_ms = parse_google_retry_delay_ms(err_body);
-                }
-                if (delay_ms <= 0) delay_ms = 500 * (1 << attempt) + (attempt * 500);
-                if (!sleep_cancelable(delay_ms)) return Status::Ok();
-                continue;
-            }
+            if (again(read_http_failure(status_code, headers, err_body, unix_now_sec()))) continue;
+            if (!retries.gave_up().empty()) return Status::Err(retries.gave_up(), status_code);
             if (yyjson_doc* doc = prov_read_event(err_body)) {
                 yyjson_val* err = yyjson_obj_get(yyjson_doc_get_root(doc), "error");
                 const std::string code = json_str_or(err, "code");
@@ -2413,7 +2350,6 @@ Status stream_completion(const HttpClient& http,
             return Status::Err(std::move(msg), status_code);
         }
     }
-    return Status::Err("Request failed after retries");
 }
 
 std::string format_stream_event_jsonl(const StreamEvent& ev) {
