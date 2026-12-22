@@ -124,6 +124,7 @@ proteus/
 │   │   ├── mcp_content.cpp/hpp # What tools and resources return: text, images, other files
 │   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback, renewal of logins
 │   ├── js/
+│   │   ├── js_memory.cpp/hpp   # Creates every QuickJS runtime, and limits the memory of its scripts
 │   │   ├── ts_stripper.cpp/hpp # Finds the types in TypeScript as TypeScript's parser does, and removes them
 │   │   ├── script_engine.cpp/hpp # Runs JS/TS for Code Mode, plugins, promoted tools and verify.ts
 │   │   ├── web_api.cpp/hpp     # URL, TextEncoder, TextDecoder and structuredClone for scripts
@@ -299,5 +300,6 @@ What is in the fat file, measured from the linker's map:
 | **Windows vs. POSIX builds** | Build with `cosmocc` on Linux/WSL/macOS; test resulting `.com` binaries on both Windows Terminal and POSIX shells. |
 | **APE ZIP integrity during `pack`** | Copy prefix byte-for-byte, rebuild central directory via `miniz`, and verify `/zip/certs/cacert.pem` access in `pack_subcommand_roundtrip`. |
 | **QuickJS-NG async & cancellation** | Drive microtasks while awaiting host tool/MCP futures and check the `JS_SetInterruptHandler` deadline so timeouts and `Ctrl+C` remain responsive. |
+| **QuickJS-NG out of memory** | Parts of the engine can't cope with getting no memory at all. So `js_memory` counts what a runtime uses, refuses only large blocks, and never while code is compiled. The `JS_SetInterruptHandler` callback stops a script that is over its limit. |
 | **TS type-stripper scope** | Removes what is only a type and keeps the line numbers. `enum`, `namespace` and parameter properties are more than types and give an error. Code that is nested more than 200 levels deep keeps its types, so it doesn't compile. |
 | **OAuth token storage** | Stored in a dedicated `0600` SQLite database table separate from shareable transcripts. |

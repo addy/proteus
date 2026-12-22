@@ -1,6 +1,7 @@
 #include "js/web_api.hpp"
 
 #include "core/utf8.hpp"
+#include "js/js_memory.hpp"
 
 #include <cstring>
 
@@ -358,6 +359,7 @@ JSValue web_call(JSContext* ctx, const char* code, int argc, JSValue* argv) {
 }
 
 JSValue web_load(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* /*argv*/) {
+    const CompilerMemory memory(ctx);
     JSValue helpers[] = {JS_NewCFunction(ctx, web_to_utf8, "toUtf8", 1), JS_NewCFunction(ctx, web_from_utf8, "fromUtf8", 2),
                          JS_NewCFunction(ctx, web_clone, "clone", 1)};
     JSValue done = web_call(ctx, kWebApis, 3, helpers);

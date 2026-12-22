@@ -2,6 +2,7 @@
 
 #include "core/json_compact.hpp"
 #include "core/thread_stack.hpp"
+#include "js/js_memory.hpp"
 #include "js/script_engine.hpp"
 #include "js/ts_stripper.hpp"
 #include "llm/provider_auth.hpp"
@@ -533,11 +534,11 @@ Status PromotedToolRegistry::validate_source_syntax(std::string_view source_ts) 
             "Promoted tool source must include `export default` function");
     }
 
-    JSRuntime* rt = JS_NewRuntime();
+    // Nothing runs here, and to compile, a source of this size needs less than that.
+    JSRuntime* rt = new_js_runtime(16 * 1024 * 1024);
     if (!rt) {
         return Status::Err("Failed to create QuickJS runtime for syntax validation");
     }
-    JS_SetMemoryLimit(rt, 16 * 1024 * 1024);
     JS_SetMaxStackSize(rt, stack_for_script(512 * 1024));
     JSContext* ctx = JS_NewContext(rt);
     if (!ctx) {

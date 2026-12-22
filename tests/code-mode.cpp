@@ -3,6 +3,7 @@
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/text_regex.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -30,6 +32,8 @@ struct Snippet {
 proteus::CodeModeExecutionResult run_alone(const std::string& code) {
     return proteus::CodeModeEngine(nullptr, nullptr, nullptr).execute(code, "s", "c");
 }
+
+const char* const kTooMuchMemory = "The script needs more than 64 MiB of memory";
 
 // The arguments of code_exec. A limit of 0 leaves it out.
 std::string script_args(const std::string& code, int timeout_ms = 0) {
@@ -458,6 +462,100 @@ TEST(what_a_script_cannot_do_gets_a_hint) {
     AgentRig rig("proteus_no_modules", kNoServer);
     const auto plugin = rig.hooks.load_js_plugin_source("p", "import fs from 'fs';\nexport default () => {};\n", "p.ts");
     CHECK_CASE(!plugin.ok() && has(plugin.error->message, "line 1: `import` isn't supported"), "a plugin: " + (plugin.ok() ? "" : plugin.error->message));
+}
+
+// --- Memory ---
+
+TEST(a_script_that_needs_too_much_memory_is_stopped) {
+    for (const char* code : {"const all = [];\nfor (let i = 0; i < 3e6; i++) all.push({ i });",
+                             "const all = new Map();\nfor (let i = 0; i < 2e6; i++) all.set(i, 'text ' + i);",
+                             "const all = [];\nfor (let i = 0; i < 5000; i++) all.push(new Uint8Array(60000));",
+                             "const next = async (n) => { await null; if (n < 2e6) await next(n + 1); };\nawait next(0);",
+                             "let text = 'x';\nwhile (text.length < 5e8) { text += text; text.at(0); }",
+                             "return new Array(5e7).fill(0).length;", "return [...Array(5e7).keys()].length;",
+                             "return 'x'.repeat(5e8).length;", "return new Uint8Array(5e8).length;",
+                             "return JSON.parse('[' + '[],'.repeat(5e6) + '[]]').length;"}) {
+        const auto res = run_alone(code);
+        CHECK_CASE(res.is_error && res.output.starts_with(std::string("Error: ") + kTooMuchMemory),
+                   std::string(code) + " -> " + res.output);
+    }
+    // It can't go on, and the error says where it was.
+    const auto res = run_alone("const write = () => {\n  try {\n    return 'x'.repeat(5e8);\n  } catch {\n    return 'caught';\n  }\n};\nreturn write();");
+    CHECK_CASE(res.is_error && has(res.output, "at write (<code_exec>:"), res.output);
+    // This result fits, but not the copy of it in UTF-8.
+    const auto result = run_alone("return '\\xe9'.repeat(5e7);");
+    CHECK_CASE(result.is_error && has(result.output, kTooMuchMemory), result.output);
+}
+
+TEST(a_result_that_takes_forever_ends_at_the_time_limit) {
+    proteus::CodeModeOptions options;
+    options.timeout_ms = 200;
+    const auto res = proteus::CodeModeEngine(nullptr, nullptr, nullptr).execute("return { toJSON() { while (true); } };", "s", "c", options);
+    CHECK_CASE(res.is_error && res.timed_out && has(res.output, "timed out after 200 ms"), res.output);
+}
+
+TEST(memory_that_a_script_no_longer_needs_is_free_again) {
+    const Snippet snippets[] = {
+        {"let n = 0; for (let i = 0; i < 50; i++) n += 'x'.repeat(2e7).length; return n;", "1000000000"},
+        // Only the garbage collector can free objects that point to each other.
+        {"let n = 0; for (let i = 0; i < 2000; i++) { const a = { text: 'x'.repeat(1e5 + i) }; a.self = a; n++; } return n;", "2000"},
+        {"let n = 0; for (let i = 0; i < 1e6; i++) { const a = { i }; a.self = a; n++; } return n;", "1000000"},
+        // The compiler gets what it needs, also at the limit.
+        {"const text = 'x'.repeat(6e7); for (let i = 1; i < 9; i++) (0, eval)('[' + '() => 0,'.repeat(2e4 * i) + ']'); return text.length;", "60000000"},
+        {"const text = 'x'.repeat(6e7); const Maker = (async () => {}).constructor; let n = 0;\n"
+         "for (let i = 1; i < 9; i++) n += await new Maker('return ' + '1 + '.repeat(5e4 * i) + '0')(); return n;", "1800000"},
+    };
+    for (const Snippet& s : snippets) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(!res.is_error && res.output == s.result, std::string(s.code) + " -> " + res.output);
+    }
+}
+
+TEST(a_script_can_still_compile_code) {
+    const Snippet snippets[] = {
+        {"const x = 2; return eval('x + 1');", "3"},
+        {"return new Function('a', 'return a * 2')(4);", "8"},
+        {"return [(() => 1).constructor === Function, (async () => 1).constructor.name].join();", "true,AsyncFunction"},
+        {"const f = () => 1; f.constructor = 'mine'; return [f.constructor, Object.keys(f)].join();", "mine,constructor"},
+        {"globalThis.eval = (code) => 'my ' + code; return globalThis.eval('1 + 1');", "my 1 + 1"},
+    };
+    for (const Snippet& s : snippets) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(!res.is_error && res.output == s.result, std::string(s.code) + " -> " + res.output);
+    }
+}
+
+TEST(a_plugin_that_needs_too_much_memory_is_stopped) {
+    proteus::HookEngine hooks;
+    const auto loaded = hooks.load_js_plugin_source("greedy", R"js(
+        export default function (agent) {
+          agent.registerTool({ name: 'collect', description: '', inputSchema: {}, execute: (args) => {
+            const all = [];
+            for (let i = 0; i < args.count; i++) all.push({ i });
+            return String(all.length);
+          } });
+          agent.registerTool({ name: 'write', description: '', inputSchema: {}, execute: (args) => String('x'.repeat(args.count).length) });
+        })js", "greedy.js", proteus::Layer::Project);
+    EXPECT_TRUE(loaded.ok());
+    for (const char* tool : {"collect", "write"}) {
+        const auto refused = hooks.execute_plugin_tool(tool, *tool == 'c' ? R"({"count":3000000})" : R"({"count":500000000})");
+        CHECK_CASE(refused.is_error && refused.output == std::string("Plugin tool error: ") + kTooMuchMemory, refused.output);
+        const auto wrong = hooks.execute_plugin_tool("write", R"({"count":-1})");
+        CHECK_CASE(wrong.is_error && has(wrong.output, "RangeError"), "another error: " + wrong.output);
+        const auto fine = hooks.execute_plugin_tool(tool, R"({"count":1000})");
+        CHECK_CASE(!fine.is_error && fine.output == "1000", fine.output);
+    }
+}
+
+TEST(a_pattern_that_needs_too_much_memory_gives_up) {
+    proteus::TextRegex regex;
+    EXPECT_TRUE(regex.compile("^(?:a|b)+c", false).ok());
+    regex.max_ms = 60000;
+    for (const auto& [length, fits] : {std::pair{1000000, true}, {7000000, false}, {1000000, true}}) {
+        const bool found = regex.find(std::string(length, 'a') + "c").has_value();
+        CHECK_CASE(found == fits && regex.end() == (fits ? proteus::TextRegex::End::Complete : proteus::TextRegex::End::GaveUp),
+                   std::to_string(length) + " characters");
+    }
 }
 
 // --- session.query ---

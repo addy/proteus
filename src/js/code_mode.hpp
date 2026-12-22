@@ -18,7 +18,7 @@
 namespace proteus {
 
 struct CodeModeOptions {
-    size_t memory_limit_bytes = 64 * 1024 * 1024;  // 64 MiB hard cap
+    size_t memory_limit_bytes = 64 * 1024 * 1024;  // 64 MiB, for a moment more
     size_t stack_limit_bytes = 1 * 1024 * 1024;    // 1 MiB stack cap
     int timeout_ms = 30000;                        // 30s wall-clock cap
     size_t max_output_bytes = 49152;               // 48 KiB output cap
