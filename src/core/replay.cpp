@@ -223,11 +223,12 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
         preq.target = srv + "/" + mtool;
         preq.summary = "Call MCP tool " + srv + "." + mtool;
         preq.details = args_json;
-        // Whoever has read a resource has named its server and its address. A tool of that name has no such arguments.
+        // Whoever has read a resource has named its server, and its address or nothing else. A tool of that name has no such
+        // arguments.
         if (yyjson_doc* d = mtool.ends_with("resource") ? yyjson_read(args_json.c_str(), args_json.size(), 0) : nullptr) {
             yyjson_val* root = yyjson_doc_get_root(d);
             std::string uri = replay_j_str(root, "uri");
-            preq.reads_mcp_resource = !uri.empty() && preq.tool_name == "mcp:" + replay_j_str(root, "server") + ":resource";
+            preq.reads_mcp_resource = (!uri.empty() || yyjson_obj_size(root) == 1) && preq.tool_name == "mcp:" + replay_j_str(root, "server") + ":resource";
             if (preq.reads_mcp_resource) preq.target = std::move(uri);
             yyjson_doc_free(d);
         }
