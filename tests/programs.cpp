@@ -1236,6 +1236,17 @@ TEST(worktree_subagent_works_in_the_same_subfolder) {
     EXPECT_EQ(read_file_str(repo + "/sub/hello.txt"), "original\n");
     const std::string left = output_of({"git", "worktree", "list", "--porcelain"}, repo);
     CHECK_CASE(left.find("worktree ") == left.rfind("worktree "), "left behind: " + left);
+
+    // git doesn't create a folder that has no committed files.
+    EXPECT_TRUE(mkdir((repo + "/new").c_str(), 0755) == 0);
+    ScriptedServer second({chat_tools({{"c1", "shell", R"({"command":"echo it runs"})"}}), chat_text("child done")});
+    AgentRig other("proteus_wt_rig", second.url());
+    other.cfg.workspace_dir = repo + "/new";
+    other.cfg.shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
+    agent = other.agent();
+    r = agent->dispatch_tool_governed("subagent", R"({"prompt":"say it","worktree":true})");
+    CHECK_CASE(!r.is_error && has(r.output, "child done"), r.output);
+    CHECK_CASE(has(second.body(1), "it runs\\n") || has(second.body(1), "it runs\\r\\n"), second.body(1));
 }
 
 }  // namespace

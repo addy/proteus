@@ -1937,6 +1937,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
 
         child_cfg.workspace_dir = workspace_in_repo.empty() ? wt_path : join_path(wt_path, workspace_in_repo);
         while (child_cfg.workspace_dir.back() == '/') child_cfg.workspace_dir.pop_back();
+        (void)ensure_dir_recursive(child_cfg.workspace_dir);  // git leaves it out if it has no committed files
     }
 
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
