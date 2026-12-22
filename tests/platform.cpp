@@ -78,10 +78,15 @@ TEST(zip_files_while_others_close) {
     const std::string want = read_config();
     EXPECT_TRUE(!want.empty());
     std::atomic<bool> stop{false};
-    std::atomic<int> wrong_pipes{0};
-    std::vector<std::thread> others;
-    for (int i = 0; i < 3; ++i) {
-        others.emplace_back([&]() {
+    std::atomic<int> wrong_files{0}, wrong_pipes{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&]() {
+            while (!stop.load()) {
+                if (read_config() != want) ++wrong_files;
+            }
+        });
+        threads.emplace_back([&]() {
             while (!stop.load()) {
                 int p[2]{-1, -1};
                 char c = 'x';
@@ -91,15 +96,11 @@ TEST(zip_files_while_others_close) {
             }
         });
     }
-    int wrong_files = 0;
-    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    while (std::chrono::steady_clock::now() < end) {
-        if (read_config() != want) ++wrong_files;
-    }
+    usleep(500 * 1000);
     stop = true;
-    for (auto& t : others) t.join();
-    CHECK_CASE(wrong_files == 0 && wrong_pipes.load() == 0,
-               std::to_string(wrong_files) + " files and " + std::to_string(wrong_pipes.load()) + " pipes were wrong");
+    for (auto& t : threads) t.join();
+    CHECK_CASE(wrong_files.load() == 0 && wrong_pipes.load() == 0,
+               std::to_string(wrong_files.load()) + " files and " + std::to_string(wrong_pipes.load()) + " pipes were wrong");
 }
 
 TEST(overlay_precedence) {
