@@ -192,6 +192,12 @@ public:
     // once.
     bool first_time(const std::string& key);
 
+    // What the user has written in a folder, for the history of the interface. The newest 1000 prompts stay, each of
+    // them once. One of more than 4 KiB that was sent isn't kept twice: when append_message() stores a message with
+    // its text, the history keeps only the place. More than 1 MiB isn't kept at all.
+    Status add_prompt(const std::string& folder, const std::string& text);
+    Result<std::vector<std::string>> load_prompts(const std::string& folder);  // the oldest first
+
 private:
     Status exec_sql_locked(const char* sql);
     // Does all of the work or, if a part of it fails, nothing.
@@ -199,6 +205,7 @@ private:
     Status upgrade_schema_locked();
     Result<std::vector<SessionRecord>> find_sessions(const std::string& condition, int limit);
     Result<std::vector<SessionTree>> unused_sessions_locked(int64_t before);
+    void share_long_prompts_locked(const MessageRecord& message);
 
     sqlite3* db_ = nullptr;
     std::shared_ptr<SessionLocks> locks_;

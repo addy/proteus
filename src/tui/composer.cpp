@@ -218,6 +218,7 @@ Composer::Did Composer::up_or_down(bool up) {
     const std::vector<Row>& all = rows();
     const Place at = cursor_place();
     if (browsing_ || (up ? at.row == 0 : at.row + 1 == all.size())) {
+        if (up && place_ == 0) load_older();
         if (up ? place_ == 0 : place_ == history_.size()) return Did::Nothing;
         show(up ? place_ - 1 : place_ + 1);
         browsing_ = place_ < history_.size();
@@ -374,7 +375,10 @@ void Composer::start_over(Prompt newest) {
 
 void Composer::remember(Prompt prompt) {
     if (trim(prompt.text).empty() && prompt.images.empty()) return;
-    if (!history_.empty() && history_.back().text == prompt.text) history_.pop_back();
+    if (!prompt.text.empty()) {
+        std::erase_if(history_, [&](const Prompt& p) { return p.text == prompt.text; });
+        if (archive_.add) archive_.add(prompt.text);
+    }
     history_.push_back(std::move(prompt));
 
     size_t bytes = 0;
@@ -393,6 +397,72 @@ void Composer::put_back(Prompt prompt) {
     cursor_ += prompt.text.size();
     shown_.images.insert(shown_.images.begin(), std::make_move_iterator(prompt.images.begin()),
                          std::make_move_iterator(prompt.images.end()));
+}
+
+void Composer::load_older() {
+    if (!archive_.load) return;
+    std::vector<Prompt> older;
+    for (std::string& text : std::exchange(archive_.load, nullptr)()) {
+        const auto same = [&](const Prompt& p) { return p.text == text; };
+        if (std::none_of(history_.begin(), history_.end(), same)) older.push_back({std::move(text), {}});
+    }
+    history_.insert(history_.begin(), std::make_move_iterator(older.begin()), std::make_move_iterator(older.end()));
+    place_ += older.size();
+    std::map<size_t, Prompt> changed;
+    for (auto& [place, prompt] : changed_) changed.emplace(place + older.size(), std::move(prompt));
+    changed_ = std::move(changed);
+}
+
+std::vector<Composer::Found> Composer::find_earlier(std::string_view query) {
+    load_older();
+    std::vector<std::string> words;
+    for (size_t end = 0;;) {
+        const size_t start = query.find_first_not_of(' ', end);
+        if (start == std::string_view::npos) break;
+        end = std::min(query.find(' ', start), query.size());
+        words.push_back(to_lower(query.substr(start, end - start)));
+    }
+    std::vector<Found> found;
+    for (size_t place = history_.size(); place-- > 0;) {
+        const std::string text = to_lower(history_[place].text);
+        size_t first = words.empty() ? 0 : std::string::npos;
+        const bool all = !text.empty() && std::all_of(words.begin(), words.end(), [&](const std::string& word) {
+            const size_t at = text.find(word);
+            first = std::min(first, at);
+            return at != std::string::npos;
+        });
+        if (all) found.push_back({place, first});
+    }
+    return found;
+}
+
+std::string Composer::line_of(const Found& found, int columns) const {
+    if (found.place >= history_.size() || columns < 1) return "";
+    const std::string_view text = history_[found.place].text;
+    const size_t width = static_cast<size_t>(columns);
+    // Bytes are never fewer than columns, so a match near the beginning is in sight.
+    size_t start = 0;
+    if (found.match > width * 3 / 4) {
+        start = found.match - width / 4;
+        const size_t gap = text.substr(0, found.match).find_first_of(" \t\n", start);
+        if (gap != std::string_view::npos) start = gap + 1;
+        while (start < found.match && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) ++start;
+    }
+    std::string line = start > 0 ? "…" : "";
+    for (const char c : utf8_prefix(text.substr(start), width * 8)) {
+        const bool blank = c == ' ' || c == '\t' || c == '\n';
+        if (!blank) line.push_back(c);
+        else if (!line.ends_with(' ')) line.push_back(' ');
+    }
+    return truncate_display(line, columns);
+}
+
+void Composer::use(const Found& found) {
+    if (found.place >= history_.size()) return;
+    Prompt prompt = history_[found.place];
+    start_over(std::move(shown_));
+    shown_ = std::move(prompt);
+    cursor_ = shown_.text.size();
 }
 
 void WaitingPrompts::add(Prompt prompt) {

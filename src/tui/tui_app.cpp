@@ -321,6 +321,17 @@ TuiApp::TuiApp(TuiContext ctx) : ctx_(ctx), theme_(Theme::load(ctx.overlay)) {
             push_ui_event(std::move(ev));
         });
     }
+    if (ctx_.agent && ctx_.store) {
+        const std::string folder = path_key(real_path(ctx_.agent->config().workspace_dir).path);
+        composer_.keep_history_in({[this, folder] {
+                                       auto prompts = ctx_.store->load_prompts(folder);
+                                       return prompts.ok() ? std::move(*prompts.value) : std::vector<std::string>{};
+                                   },
+                                   [this, folder](const std::string& text) {
+                                       if (text == "/exit" || text == "/quit") return;  // Up is for what comes back
+                                       (void)ctx_.store->add_prompt(folder, text);
+                                   }});
+    }
     sync_from_session();
 }
 
@@ -1895,6 +1906,22 @@ void TuiApp::open_elicitation_preview(const McpElicitationRequest& req) {
     ac_open_ = false;
 }
 
+void TuiApp::open_history_picker() {
+    picker_kind_ = PickerKind::History;
+    picker_title_ = "Earlier Prompts";
+    picker_query_.clear();
+    picker_loading_note_ = "↑/↓ choose  ·  Enter put it in the composer  ·  Esc back";
+    ac_open_ = false;
+    search_history();
+    history_rows_ = static_cast<int>(picker_options_.size());
+}
+
+void TuiApp::search_history() {
+    found_prompts_ = composer_.find_earlier(picker_query_);
+    picker_options_.assign(found_prompts_.size(), PickerOption{});
+    picker_selected_ = 0;
+}
+
 void TuiApp::open_model_picker() {
     picker_kind_ = PickerKind::Model;
     picker_title_ = "Select Model";
@@ -3329,6 +3356,10 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 open_slash_palette();
                 return true;
             }
+            if (ev.text == "r") {
+                open_history_picker();
+                return true;
+            }
             if (ev.text == "o") {
                 execute_slash_command("/expand");
                 return true;
@@ -3841,6 +3872,11 @@ bool TuiApp::handle_permission_dock_event(const InputEvent& ev) {
     return true;
 }
 
+bool TuiApp::picker_shows(const PickerOption& option) const {
+    if (picker_kind_ == PickerKind::History) return true;  // search_history() has chosen them
+    return fuzzy_contains(option.label + " " + option.detail, picker_query_);
+}
+
 bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
     if (ev.kind != InputEvent::Kind::Key) return true;
 
@@ -3863,9 +3899,7 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
 
     std::vector<PickerOption> filtered;
     for (const auto& o : picker_options_) {
-        if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) {
-            filtered.push_back(o);
-        }
+        if (picker_shows(o)) filtered.push_back(o);
     }
 
     if (ev.key == KeyCode::Escape) {
@@ -3893,13 +3927,21 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
                            static_cast<int>(filtered.size());
         return true;
     }
-    if (ev.key == KeyCode::Down && !filtered.empty()) {
+    const bool ctrl_r = ev.key == KeyCode::Char && (ev.mods & kModCtrl) && ev.text == "r";
+    if ((ev.key == KeyCode::Down || (ctrl_r && picker_kind_ == PickerKind::History)) && !filtered.empty()) {
         picker_selected_ = (picker_selected_ + 1) % static_cast<int>(filtered.size());
         return true;
     }
     if (ev.key == KeyCode::Backspace && !picker_query_.empty()) {
         picker_query_.resize(prev_grapheme_offset(picker_query_, picker_query_.size()));
         picker_selected_ = 0;
+        if (picker_kind_ == PickerKind::History) search_history();
+        return true;
+    }
+    if (ev.key == KeyCode::Enter && picker_kind_ == PickerKind::History) {
+        if (found_prompts_.empty()) return true;
+        composer_.use(found_prompts_[static_cast<size_t>(picker_selected_)]);
+        picker_kind_ = PickerKind::None;
         return true;
     }
     if (ev.key == KeyCode::Enter) {
@@ -4017,6 +4059,7 @@ bool TuiApp::handle_picker_dock_event(const InputEvent& ev) {
     if (ev.key == KeyCode::Char && !(ev.mods & (kModCtrl | kModAlt))) {
         picker_query_ += ev.text;
         picker_selected_ = 0;
+        if (picker_kind_ == PickerKind::History) search_history();
         return true;
     }
     return true;
@@ -4224,8 +4267,9 @@ int TuiApp::compute_picker_dock_height(int max_h) const {
     }
     int count = 0;
     for (const auto& o : picker_options_) {
-        if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) ++count;
+        if (picker_shows(o)) ++count;
     }
+    if (picker_kind_ == PickerKind::History) count = history_rows_;
     int list_h = std::clamp(count, 1, 11);
     // top rule + header/filter + list + footer + bottom rule
     return std::clamp(list_h + 4, 5, std::max(5, max_h));
@@ -5943,8 +5987,9 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
 
     std::vector<PickerOption> filtered;
     for (const auto& o : picker_options_) {
-        if (fuzzy_contains(o.label + " " + o.detail, picker_query_)) filtered.push_back(o);
+        if (picker_shows(o)) filtered.push_back(o);
     }
+    const bool history = picker_kind_ == PickerKind::History;
 
     int list_h = std::max(1, y_end - y - 1);
     int sel_idx = filtered.empty() ? 0 : std::clamp(picker_selected_, 0, static_cast<int>(filtered.size()) - 1);
@@ -5953,7 +5998,9 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
 
     if (filtered.empty()) {
         if (y < y_end - 1) {
-            buf.put_text(x, y++, w, "(no matching items)", make_style(theme_.muted, theme_.panel_bg, kAttrItalic));
+            const bool none_yet = history && picker_query_.empty();
+            buf.put_text(x, y++, w, none_yet ? "(none in this folder yet)" : "(no matching items)",
+                         make_style(theme_.muted, theme_.panel_bg, kAttrItalic));
         }
     } else {
         for (int row = 0; row < list_h && start + row < static_cast<int>(filtered.size()) && y < y_end - 1;
@@ -5979,10 +6026,12 @@ void TuiApp::draw_picker_dock(CellBuffer& buf, Rect r) {
                 ic_col = theme_.success;
             }
             buf.put_text(x + 2, y, 2, ic, make_style(ic_col, rbg, kAttrBold | rev));
-            int label_cap = picker_kind_ == PickerKind::Permissions
-                                ? std::max(12, w - 36)
-                                : std::min(34, std::max(12, w / 2));
-            int lw = buf.put_text(x + 4, y, label_cap, truncate_display(opt.label, label_cap),
+            int label_cap = history                                    ? w - 4
+                            : picker_kind_ == PickerKind::Permissions ? std::max(12, w - 36)
+                                                                      : std::min(34, std::max(12, w / 2));
+            const std::string label = history ? composer_.line_of(found_prompts_[static_cast<size_t>(idx)], label_cap)
+                                              : truncate_display(opt.label, label_cap);
+            int lw = buf.put_text(x + 4, y, label_cap, label,
                                   make_style(sel ? theme_.accent : theme_.fg, rbg,
                                              (sel ? kAttrBold : kAttrNone) | rev));
             int rem = w - 4 - lw - 2;

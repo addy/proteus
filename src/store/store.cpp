@@ -2,10 +2,12 @@
 
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
+#include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 #include "store/session_locks.hpp"
 
 #include "sqlite3.h"
+#include "yyjson.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -281,6 +283,16 @@ CREATE TABLE IF NOT EXISTS told_once (
     key TEXT PRIMARY KEY,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS prompt_history (
+    id INTEGER PRIMARY KEY,
+    folder TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    message_id TEXT NOT NULL DEFAULT '',
+    start INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_history_folder ON prompt_history(folder, id);
 )SQL";
 
 // What later versions have added to these tables. "PRAGMA user_version" is the version of a database: 0 if it
@@ -403,6 +415,19 @@ struct WaitToOpen {
         return 1;
     }
 };
+
+constexpr int64_t kMaxPrompts = 1000;                      // per folder
+constexpr size_t kLongPromptBytes = 4096;                  // what is longer isn't kept twice
+constexpr size_t kMaxPromptBytes = 1024 * 1024;            // what is longer isn't kept
+constexpr size_t kMaxLongPromptBytes = 8 * 1024 * 1024;    // of all long ones that are loaded
+
+std::string store_message_text(const std::string& content_json) {
+    yyjson_doc* doc = yyjson_read(content_json.data(), content_json.size(), 0);
+    yyjson_val* text = yyjson_obj_get(yyjson_doc_get_root(doc), "text");
+    std::string out = yyjson_is_str(text) ? std::string(yyjson_get_str(text), yyjson_get_len(text)) : "";
+    yyjson_doc_free(doc);
+    return out;
+}
 
 }  // namespace
 
@@ -801,6 +826,8 @@ Result<MessageRecord> Store::append_message(const std::string& session_id,
                         rec.tokens_in, rec.tokens_out, rec.created_at});
     });
     if (!st.ok()) return Result<MessageRecord>::Err(st.error->message);
+    if (role == "user" && content_json.size() > kLongPromptBytes) share_long_prompts_locked(rec);
+
     return Result<MessageRecord>::Ok(std::move(rec));
 }
 
@@ -1205,6 +1232,65 @@ Result<std::vector<StoredPermissionRule>> Store::load_permission_rules() {
         out.push_back(std::move(r));
     }
     return Result<std::vector<StoredPermissionRule>>::Ok(std::move(out));
+}
+
+Status Store::add_prompt(const std::string& folder, const std::string& typed) {
+    const std::string text = to_valid_utf8(typed);  // as the message has it
+    if (text.size() > kMaxPromptBytes) return Status::Ok();
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Status::Err("Store not open");
+
+    const int64_t bytes = static_cast<int64_t>(text.size());
+    const Status st = run_sql(db_, "INSERT INTO prompt_history(folder, bytes, text) VALUES(?, ?, ?)", {folder, bytes, text});
+    if (!st.ok()) return st;
+    // The same prompt from before makes way. Without one, this writes nothing.
+    return run_sql(db_, "DELETE FROM prompt_history WHERE folder = ? AND bytes = ? AND text = ? AND id < ?",
+                   {folder, bytes, text, int64_t{sqlite3_last_insert_rowid(db_)}});
+}
+
+// Long prompts that are in this message, too, need no copy of their own. They were written just before it.
+void Store::share_long_prompts_locked(const MessageRecord& message) {
+    const std::string text = store_message_text(message.content_json);
+    if (text.size() <= kLongPromptBytes) return;
+    std::vector<std::pair<int64_t, int64_t>> found;
+    (void)run_sql(db_, "SELECT id, text FROM prompt_history WHERE id > (SELECT MAX(id) FROM prompt_history) - 100 "
+                       "AND message_id = '' AND bytes > ?", {static_cast<int64_t>(kLongPromptBytes)}, [&](sqlite3_stmt* row) {
+        const size_t start = text.find(col_text(row, 1));
+        if (start != std::string::npos) found.emplace_back(sqlite3_column_int64(row, 0), static_cast<int64_t>(start));
+    });
+    for (const auto& [id, start] : found) {  // if it fails, the prompt is there twice
+        (void)run_sql(db_, "UPDATE prompt_history SET text = '', message_id = ?, start = ? WHERE id = ?", {message.id, start, id});
+    }
+}
+
+Result<std::vector<std::string>> Store::load_prompts(const std::string& folder) {
+    using Prompts = Result<std::vector<std::string>>;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return Prompts::Err("Store not open");
+
+    std::vector<std::string> prompts;
+    int64_t rows = 0, oldest = 0;
+    size_t long_bytes = 0;
+    const Status st = run_sql(db_, "SELECT h.id, h.bytes, h.text, h.message_id, h.start, m.content_json FROM prompt_history h "
+                                   "LEFT JOIN messages m ON m.id = h.message_id WHERE h.folder = ? ORDER BY h.id DESC LIMIT ?",
+                              {folder, kMaxPrompts}, [&](sqlite3_stmt* row) {
+        ++rows;
+        oldest = sqlite3_column_int64(row, 0);
+        const size_t bytes = static_cast<size_t>(sqlite3_column_int64(row, 1));
+        if (bytes > kLongPromptBytes && (long_bytes += bytes) > kMaxLongPromptBytes) return;
+        std::string text = col_text(row, 2);
+        if (!col_text(row, 3).empty()) {
+            const size_t start = static_cast<size_t>(sqlite3_column_int64(row, 4));
+            const std::string whole = store_message_text(col_text(row, 5));
+            if (start > whole.size() || whole.size() - start < bytes) return;  // the message is gone
+            text = whole.substr(start, bytes);
+        }
+        prompts.push_back(std::move(text));
+    });
+    if (!st.ok()) return Prompts::Err(st.error->message);
+    std::reverse(prompts.begin(), prompts.end());
+    if (rows == kMaxPrompts) (void)run_sql(db_, "DELETE FROM prompt_history WHERE folder = ? AND id < ?", {folder, oldest});
+    return Prompts::Ok(std::move(prompts));
 }
 
 }  // namespace proteus
