@@ -559,6 +559,23 @@ TEST(a_command_that_became_a_task_can_be_stopped) {
     }
 }
 
+// --- Syntax checks ---
+
+TEST(syntax_checks_look_only_at_folders_inside_the_project) {
+    const std::string top = make_temp_dir("proteus_checked_folders");
+    struct Case { const char *project, *file; bool checked; };
+    for (const Case& c : {Case{"app", "app/a.json", true}, {"build/app", "build/app/a.json", true}, {"build/app", "build/app/src/a.json", true},
+                          {"vendor/", "vendor/a.json", true}, {"build/app", "build/app/build/a.json", false},
+                          {"app", "app/node_modules/x/a.json", false}, {"app", "app/.env/a.json", false},
+                          {"app", "app2/a.json", false}, {"app", "a.json", false}, {nullptr, "build/a.json", false}}) {
+        const std::string file = top + "/" + c.file;
+        EXPECT_TRUE(proteus::ensure_parent_dirs(file).ok());
+        write_file_str(file, "[1,]");
+        const auto res = proteus::SyntaxChecker().check_file(c.project ? top + "/" + c.project : "", file);
+        CHECK_CASE(res.ran == c.checked && res.passed != c.checked, std::string(c.project ? c.project : "no project") + ": " + c.file);
+    }
+}
+
 // --- Windows ---
 
 TEST(windows_folders_are_listed_completely) {

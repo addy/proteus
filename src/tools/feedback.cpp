@@ -82,8 +82,9 @@ std::string file_ext_lower(std::string_view path) {
     return to_lower(path.substr(dot));
 }
 
-bool is_sensitive_or_excluded_path(std::string_view abs_path) {
-    std::string low = to_lower(normalize_slashes(std::string(abs_path)));
+// `path` starts with a slash.
+bool is_sensitive_or_excluded_path(std::string_view path) {
+    std::string low = to_lower(normalize_slashes(std::string(path)));
     static constexpr std::string_view kSkip[] = {
         "/.git/", "/node_modules/", "/.venv/", "/__pycache__/", "/vendor/",
         "/.ssh/", "/.aws/", "/.env", "/third_party/", "/build/",
@@ -1810,13 +1811,16 @@ static void blank_json_comments(std::string& json) {
 SyntaxCheckOutcome SyntaxChecker::check_file(const std::string& workspace_dir,
                                              const std::string& abs_path) {
     SyntaxCheckOutcome out;
-    if (abs_path.starts_with("/zip") || is_sensitive_or_excluded_path(abs_path)) {
-        return out;
-    }
+    if (abs_path.starts_with("/zip/")) return out;
     const std::string norm = native_path(normalize_slashes(abs_path));
-    if (!workspace_dir.empty() && !checked_path_key(norm).starts_with(checked_path_key(workspace_dir))) {
-        return out;  // Never auto-check files outside workspace
+    std::string path = checked_path_key(norm);
+    if (!workspace_dir.empty()) {
+        std::string folder = checked_path_key(workspace_dir);
+        if (!folder.ends_with('/')) folder += '/';
+        if (!path.starts_with(folder)) return out;  // Never auto-check files outside workspace
+        path.erase(0, folder.size() - 1);  // the project itself may be in a folder called build
     }
+    if (is_sensitive_or_excluded_path(path)) return out;
 
     std::string ext = file_ext_lower(norm);
     if (ext == ".json") {
