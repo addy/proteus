@@ -159,6 +159,7 @@ std::string first_body(const std::string& provider, const std::string& model, co
     flags.api_mode = api_mode;
     flags.base_url = base_url;
     auto http = proteus::build_provider_http_request(first_request(agent_config_for(provider, flags), effort));
+    CHECK_CASE(http.ok(), "no request for " + provider + " " + model);
     return http.ok() ? http.value->body : "";
 }
 
@@ -690,6 +691,35 @@ TEST(limits_that_a_provider_reports_are_used) {
         CHECK_CASE(agent->model().max_prompt == 264000, std::string(c.model) + " on Copilot: prompt limit");
         (void)agent->run_turn("again", {});
         CHECK_CASE(server.head(2).starts_with(c.path), std::string(c.model) + " on Copilot: the list is fetched once");
+    }
+    // Another provider is asked too, even if the last one didn't know the same model.
+    {
+        proteus::forget_reported_models();
+        const std::string refused = json_http("400 Bad Request", R"({"error":{"message":"mock"}})");
+        const std::string empty = json_http("200 OK", R"({"data":[]})");
+        ScriptedServer first({empty, refused, refused}), second({empty, refused});
+        AgentRig rig("proteus_copilot", "");
+        proteus::ProviderConfig flags;
+        flags.base_url = first.url();
+        flags.api_key = "tid=mock;proxy-ep=proxy.individual.githubcopilot.com";
+        flags.model = "some-model";
+        choose_provider(rig.cfg, "copilot", flags);
+        auto agent = rig.agent();
+        (void)agent->run_turn("hi", {});
+        (void)agent->run_turn("again", {});
+        CHECK_CASE(first.head(0).starts_with("GET /models ") && first.head(2).starts_with("POST "),
+                   "one provider is asked once: " + first.head(2).substr(0, 40));
+        proteus::AgentConfig other;
+        flags.base_url = second.url();
+        choose_provider(other, "copilot", flags);
+        proteus::ProviderConfig settings;
+        settings.base_url = other.base_url;
+        settings.api_key = other.api_key;
+        settings.model = other.model;
+        agent->set_provider("copilot", settings);
+        (void)agent->run_turn("hi", {});
+        CHECK_CASE(second.head(0).starts_with("GET /models ") && second.head(1).starts_with("POST "),
+                   "the next provider is asked too: " + second.head(0).substr(0, 40));
     }
     proteus::forget_reported_models();
 }

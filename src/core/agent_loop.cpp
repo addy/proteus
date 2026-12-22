@@ -1327,6 +1327,7 @@ void AgentLoop::set_reasoning_effort(std::string effort) {
 
 void AgentLoop::set_provider(const std::string& name, const ProviderConfig& settings) {
     use_provider(cfg_, name, settings);
+    limits_asked_for_.clear();
 }
 
 std::string AgentLoop::persist_message(const Message& msg, int64_t tokens_in, int64_t tokens_out) {
