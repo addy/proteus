@@ -159,6 +159,7 @@ struct FrozenPrefix {
     std::map<std::string, std::string> told;  // what the model knows: a name for each part and tool, and its digest
     bool outdated = false;                    // something was told since
     std::string lenient_at;  // the provider whose Claude may drop thinking that doesn't fit, see mend_conversation()
+    std::string strict_at;   // the provider and model that compares thinking as Claude does, although it has another name
     bool unsaved = false;    // it couldn't be written to the database yet
 };
 
@@ -269,6 +270,8 @@ private:
     CompletionRequest make_session_request() const;
     int64_t context_tokens() const;
     int64_t estimate_tokens(std::span<const Message> messages, bool with_prefix) const;
+    // For what turned out about a model at a provider.
+    std::string model_here() const { return cfg_.provider_name + "/" + cfg_.model; }
     size_t messages_to_summarize(int64_t max_kept) const;
     struct Summary {
         std::string text, block;  // see Checkpoint::block

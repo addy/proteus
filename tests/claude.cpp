@@ -1459,6 +1459,26 @@ TEST(a_conversation_that_claude_refuses_is_mended) {
         CHECK_CASE(ask(what, second) == 1 && told.empty(), what + "the next prompt");
     }
 
+    // Behind a summary from Proteus, the thinking in the last messages doesn't fit any more. That is also true for a
+    // Claude whose name doesn't say so, as a gateway can have it.
+    {
+        const std::string what = "under another name: ";
+        StrictServer server(ApiKind::Anthropic, script("A"));
+        AgentRig rig("proteus_mend_name", server.url());
+        use_api(rig, ApiKind::Anthropic);
+        rig.cfg.model = "opus";
+        agent = rig.agent();
+        for (int i = 0; i < 4; ++i) CHECK_CASE(ask(what, server) == 1, what + "before");
+        CHECK_CASE(has(server.log().back().body, "A3?"), what + "its thinking goes back");
+        CHECK_CASE(agent->compact().ok() && has(server.log().back().body, "Conversation to compact:"), what + "compaction");
+        CHECK_CASE(ask(what, server) == 2 && has(told, "goes on without that"), what + "told: " + told);
+        CHECK_CASE(!has(server.log().back().body, "sig_") && has(server.log().back().body, "\"A4\""), what + "what is sent");
+        // That is remembered for the next summary, also after a restart.
+        CHECK_CASE(agent->compact().ok(), what + "compaction again");
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(ask(what, server) == 1 && told.empty(), what + "after a restart: " + told);
+    }
+
     // Earlier models don't compare their thinking with what comes before it, but need it before their last calls.
     for (const char* model : {"claude-opus-5-6", "claude-haiku-4-5"}) {
         proteus::CompletionRequest req;
