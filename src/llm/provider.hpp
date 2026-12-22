@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -97,6 +98,13 @@ struct ReplyPart {
     std::string more;  // the block's other fields as a JSON object, like a signature; Hidden and Other: all of it
 };
 
+// Marks a message as the summary of all messages before it, see AgentLoop::compact().
+struct Checkpoint {
+    std::string last_row;  // the last message that it covers, by its row in the database; "" if not known
+    size_t messages_before = 0, messages_after = 0;
+    int64_t tokens_before = 0, tokens_after = 0;  // the size of the conversation, about
+};
+
 struct Message {
     Role role = Role::User;
     std::string text;
@@ -113,6 +121,7 @@ struct Message {
     std::string parts_provider;  // the provider's name
     std::vector<ImageAttachment> images;            // Multimodal user image attachments
     std::string notes;     // what Proteus tells the model along with a prompt; not shown to the user
+    std::optional<Checkpoint> checkpoint;
 
     // Not saved with the message:
     std::string row_id;         // its row in the database, "" if it has none

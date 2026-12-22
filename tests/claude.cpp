@@ -5,6 +5,7 @@
 #include "core/agent_loop.hpp"
 #include "llm/provider.hpp"
 #include "store/store.hpp"
+#include "tui/tui_app.hpp"
 
 #include "yyjson.h"
 
@@ -178,7 +179,7 @@ Request read_request(ApiKind kind, const std::string& body) {
 
 // One block of a scripted reply.
 struct Piece {
-    enum Kind { Think, Hidden, Say, Call, Decline, Stall } kind;
+    enum Kind { Think, Hidden, Say, Call, Decline, Stall, Fail } kind;
     std::string a, b, c;  // the words, or the ID, name and arguments of a call
 };
 using Reply = std::vector<Piece>;
@@ -191,6 +192,7 @@ Piece call(std::string id, std::string name, std::string args) {
 }
 Piece decline() { return {Piece::Decline, "", "", ""}; }
 Piece stall() { return {Piece::Stall, "", "", ""}; }  // the rest of the reply never comes
+Piece fail(std::string words) { return {Piece::Fail, std::move(words), "", ""}; }  // HTTP 400 in place of a reply
 
 struct Exchange {
     Request request;
@@ -198,6 +200,7 @@ struct Exchange {
     std::string refused;              // the error that the provider answered with
     std::vector<std::string> reply;   // what the next request has to repeat after this one's items
     bool declined = false;
+    bool no_summary = false;          // it was asked for one, but gave something else
 };
 
 // A provider that is as strict as the real ones. It refuses requests that break the rules of its API. As Claude, it
@@ -212,6 +215,11 @@ public:
     std::vector<Exchange> log() {
         std::lock_guard<std::mutex> lk(mu_);
         return log_;
+    }
+    // The next request for a summary gets this reply.
+    void spoil_summary(Reply instead) {
+        std::lock_guard<std::mutex> lk(mu_);
+        spoiled_.push_back(std::move(instead));
     }
 
 private:
@@ -236,7 +244,12 @@ private:
         x.refused = x.request.problem;
         if (x.refused.empty() && kind_ == ApiKind::Anthropic) x.refused = check_claude(x);
         std::string http;
-        if (x.refused.empty() && x.request.wants_summary) http = summary(x);
+        if (x.refused.empty() && x.request.wants_summary && !spoiled_.empty()) {
+            const Reply instead = std::move(spoiled_.front());
+            spoiled_.erase(spoiled_.begin());
+            x.no_summary = true;
+            http = !instead.empty() && instead[0].kind == Piece::Fail ? error_http(instead[0].a) : reply(instead, x);
+        } else if (x.refused.empty() && x.request.wants_summary) http = summary(x);
         else if (x.refused.empty() && next_ == script_.size()) x.refused = "the script is over";
         else if (x.refused.empty()) http = reply(script_[next_++], x);
         if (!x.refused.empty()) http = error_http(x.refused);
@@ -469,7 +482,7 @@ private:
     }
 
     ApiKind kind_;
-    std::vector<Reply> script_;
+    std::vector<Reply> script_, spoiled_;
     size_t next_ = 0;
     int ids_ = 0;
     std::vector<Exchange> log_;
@@ -493,27 +506,20 @@ std::vector<std::string> session_problems(ApiKind kind, const std::vector<Exchan
         const std::string at = "request " + std::to_string(i) + ": ";
         if (!x.refused.empty()) problems.push_back(at + "refused: " + x.refused);
         const std::vector<std::string>& items = x.request.items;
-        const bool on_demand = x.request.wants_summary && kind == ApiKind::Anthropic;  // part of the conversation
-        if (x.request.wants_summary && !on_demand) {
-            summarized = true;
-            continue;
+        const bool on_the_side = has(x.body, "Conversation to compact:");  // not a part of the conversation
+        if (last && !on_the_side && !summarized) {
+            if (x.request.system != last->system) problems.push_back(at + "the system prompt changed");
+            if (x.request.tools != last->tools) problems.push_back(at + "the tools changed");
         }
-        if (last && x.request.system != last->system) problems.push_back(at + "the system prompt changed");
-        if (last && x.request.tools != last->tools) problems.push_back(at + "the tools changed");
-        if (on_demand) {
-            if (items.size() > expected.size() || !std::equal(items.begin(), items.end(), expected.begin())) {
+        if (x.request.wants_summary) {
+            if (!on_the_side && (items.size() > expected.size() || !std::equal(items.begin(), items.end(), expected.begin()))) {
                 problems.push_back(at + "the summary isn't about what was sent");
             }
-            summarized = true;
+            summarized = summarized || !x.no_summary;
             continue;
         }
         if (summarized) {
-            // Behind the summary, the newest messages follow as they were. Other providers than Claude can't use the
-            // reasoning in them any more, because it came after what is now a summary.
-            std::vector<std::string> kept;
-            for (const auto& item : expected) {
-                if (kind != ApiKind::OpenAIResponses || !has(item, "\"type\":\"reasoning\"")) kept.push_back(item);
-            }
+            const std::vector<std::string>& kept = expected;  // the newest messages follow the summary as they were
             bool found = false;
             for (size_t from = 1; from <= kept.size() && !found; ++from) {
                 const size_t n = kept.size() - from;
@@ -531,8 +537,8 @@ std::vector<std::string> session_problems(ApiKind kind, const std::vector<Exchan
             }
         }
         last = &x.request;
-        if (x.declined) continue;
         expected = items;
+        if (x.declined && !expected.empty()) expected.pop_back();  // the prompt
         expected.insert(expected.end(), x.reply.begin(), x.reply.end());
     }
     return problems;
@@ -798,6 +804,273 @@ TEST(a_session_with_an_unknown_beginning_goes_on_without_its_old_thinking) {
     CHECK_CASE(rig.agent(id)->run_turn("Five?", {}).ok(), "and on from there");
     CHECK_CASE(has(server.log().back().body, "With tools."), "with the thinking since then");
     for (const auto& x : server.log()) CHECK_CASE(x.refused.empty(), x.refused);
+}
+
+std::string saved_form(const std::vector<Message>& messages) {
+    std::string out;
+    for (const auto& m : messages) out += proteus::serialize_message_json(m) + "\n";
+    return out;
+}
+
+TEST(a_compaction_that_fails_changes_nothing) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            {think("A file."), say("Reading."), call("c1", "read", R"({"path":"a.txt"})")},
+            {think("Short."), say("It says one.")},
+            {think("Again."), say("Still one.")},
+            {say("Bye.")},
+        });
+        AgentRig rig("proteus_no_summary", server.url());
+        use_api(rig, kind);
+        write_file_str(rig.ws + "/a.txt", "one\n");
+        auto agent = rig.agent();
+        for (const char* prompt : {"What does a.txt say?", "And now?"}) CHECK_CASE(agent->run_turn(prompt, {}).ok(), api + prompt);
+        const std::string before = saved_form(agent->messages());
+
+        const std::tuple<const char*, Reply, const char*> cases[] = {
+            {"an error", {fail("out of order")}, "stays as it was. HTTP 400"},
+            {"no words", {think("Hm.")}, "stays as it was. The model wrote no summary."},
+            {"a refusal", {say("Half a summary"), decline()}, "stays as it was."},
+            {"Esc", {say("Half a summary"), stall()}, "Cancelled by user"},
+        };
+        for (const auto& [what, reply, message] : cases) {
+            server.spoil_summary(reply);
+            const size_t requests = server.log().size();
+            const bool esc = std::string(what) == "Esc";
+            const auto res = agent->compact("", [&]() { return esc && server.log().size() > requests; });
+            CHECK_CASE(!res.ok() && has(res.error->message, message), api + what + ": " + (res.ok() ? "a summary" : res.error->message));
+            CHECK_CASE(server.log().size() == requests + 1, api + what + ": requests");
+            CHECK_CASE(saved_form(agent->messages()) == before, api + what + " changed the conversation");
+        }
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(saved_form(agent->messages()) == before, api + "changed after a restart");
+        CHECK_CASE(agent->run_turn("Bye", {}).ok(), api + "the next prompt");
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
+}
+
+TEST(automatic_compaction_tells_the_user) {
+    for (const bool works : {true, false}) {
+        const std::string what = works ? "it works: " : "it fails: ";
+        std::vector<Reply> script;
+        AgentRig rig("proteus_automatic", "");
+        for (int i = 0; i < 2; ++i) {
+            Reply reads;
+            for (int k = 0; k < 4; ++k) {
+                const std::string name = "part" + std::to_string(4 * i + k) + ".txt";
+                std::string words;
+                for (int line = 0; line < 100; ++line) words += name + std::string(80, '.') + "\n";
+                write_file_str(rig.ws + "/" + name, words);
+                reads.push_back(call(name, "read", R"({"path":")" + name + "\"}"));
+            }
+            script.push_back(reads);
+            script.push_back({say("Read.")});
+        }
+        StrictServer server(ApiKind::OpenAIChat, script);
+        rig.cfg.base_url = server.url();
+        rig.cfg.context_window = 20000;
+        auto agent = rig.agent();
+        std::string told, warned;
+        proteus::AgentCallbacks cbs;
+        cbs.on_info = [&](const std::string& text) { told += text + "\n"; };
+        cbs.on_notice = [&](const std::string& text) { warned += text + "\n"; };
+        CHECK_CASE(agent->run_turn("Read the first half", cbs).ok() && told.empty(), what + told);
+        if (!works) server.spoil_summary({fail("out of order")});
+        const auto res = agent->run_turn("Read the rest", cbs);
+        CHECK_CASE(res.ok() && res.value->final_text == "Read.", what + (res.ok() ? res.value->final_text : res.error->message));
+        CHECK_CASE(has(told, "of 20k tokens. Compacting it..."), what + told);
+        CHECK_CASE(has(told, "Compacted the conversation: ") == works && has(told, " tokens (7 → 5 messages).") == works, what + told);
+        CHECK_CASE(has(warned, "could not be compacted and stays as it was") == !works, what + warned);
+        CHECK_CASE(!has(told + warned, "SUMMARY"), what + "the summary was shown");
+        CHECK_CASE(agent->messages().size() == (works ? 6u : 8u), what + std::to_string(agent->messages().size()) + " messages");
+        const auto& first = agent->messages()[0].checkpoint;
+        CHECK_CASE(first.has_value() == works && (!works || (first->tokens_before > 17000 && first->tokens_after < 14000)), what + "sizes");
+        for (const auto& problem : session_problems(ApiKind::OpenAIChat, server.log())) CHECK_CASE(false, what + problem);
+    }
+}
+
+TEST(a_compacted_session_goes_on_after_a_restart) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {
+            {think("A."), say("One.")}, {think("B."), say("Two.")}, {think("C."), say("Three.")}, {think("D."), say("Four.")},
+            {decline()}, {think("E."), say("Five.")}, {say("Six.")},
+        });
+        AgentRig rig("proteus_restart", server.url());
+        use_api(rig, kind);
+        auto agent = rig.agent();
+        const auto ask = [&](const std::string& prompt) {
+            const auto res = agent->run_turn(prompt, {});
+            CHECK_CASE(res.ok(), api + prompt + " " + (res.ok() ? "" : res.error->message));
+            const auto log = server.log();
+            return log.empty() ? Exchange{} : log.back();
+        };
+        for (const char* prompt : {"One?", "Two?", "Three?", "Four?"}) (void)ask(prompt);
+        agent->set_steps({{"Paint the fence", proteus::StepStatus::InProgress}, {"Rest", proteus::StepStatus::Pending}});
+        const auto done = agent->compact();
+        CHECK_CASE(done.ok() && done.value->messages_before == 8 && done.value->messages_after == 5, api + "compaction");
+
+        // The next process has the same conversation, and the user can still read all of it.
+        const auto next = after_a_kill(rig, server.url());
+        const std::string before = saved_form(agent->messages());
+        agent = next->agent(agent->session_id());
+        CHECK_CASE(saved_form(agent->messages()) == before, api + "the conversation after a restart: " + saved_form(agent->messages()));
+        const auto all = agent->transcript();
+        CHECK_CASE(all.size() == 9 && all[0].text == "One?" && all[7].text == "Four." && all[8].checkpoint, api + "the transcript");
+        // What the model still has to do comes with the next prompt, once. A declined prompt doesn't count.
+        CHECK_CASE(!agent->run_turn("Something bad", {}).ok(), api + "a declined prompt");
+        CHECK_CASE(has(ask("Five?").request.items.back(), "Paint the fence"), api + "the open steps");
+        CHECK_CASE(!has(ask("Six?").request.items.back(), "Paint the fence"), api + "the open steps come again");
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, api + problem);
+    }
+
+    // Proteus 0.7 wrote its summary behind the messages, without saying which of them it replaces.
+    for (const bool excerpt : {false, true}) {
+        ScriptedServer server({chat_text("ok")});
+        AgentRig rig("proteus_restart_old", server.url());
+        const std::string sid = rig.agent()->session_id();
+        const auto add = [&](const std::string& role, const std::string& json) { (void)rig.store.append_message(sid, role, json); };
+        add("user", R"({"text":"M1"})");
+        add("assistant", R"({"text":"M2"})");
+        add("user", R"({"text":"M3"})");
+        add("assistant", R"({"text":"M4","tool_calls":[{"id":"c1","name":"read","args_json":"{}"}]})");
+        add("tool", R"({"tool_results":[{"tool_call_id":"c1","tool_name":"read","content":"M5","is_error":false}]})");
+        add("assistant", R"({"text":"M6"})");
+        add("user", R"({"text":"M7"})");
+        add("assistant", R"({"text":"M8"})");
+        add("assistant", excerpt ? R"({"text":"[Session Compaction Summary]\n[Compacted 3 earlier messages]\n[user] M1 [assis..."})"
+                                 : R"({"text":"[Session Compaction Summary]\nOLD SUMMARY"})");
+        add("user", R"({"text":"M9"})");
+        add("assistant", R"({"text":"M10"})");
+        auto agent = rig.agent(sid);
+        std::string got;
+        for (const auto& m : agent->messages()) got += (m.tool_results.empty() ? m.text : m.tool_results[0].content) + " ";
+        CHECK_CASE(got == (excerpt ? "M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 " : "[Session Compaction Summary]\nOLD SUMMARY M4 M5 M6 M7 M8 M9 M10 "),
+                   "a session from 0.7: " + got);
+        CHECK_CASE(agent->run_turn("go", {}).ok() && has(server.body(0), excerpt ? "M1" : "OLD SUMMARY"), "a session from 0.7 goes on");
+    }
+}
+
+TEST(a_summary_is_made_from_the_whole_conversation) {
+    for (const int64_t window : {0, 9000}) {
+        ScriptedServer server({chat_text("SUMMARY")});
+        AgentRig rig("proteus_whole", server.url());
+        rig.cfg.context_window = window;
+        const std::string sid = rig.agent()->session_id();
+        for (int i = 0; i < 6; ++i) {
+            const std::string n = std::to_string(i);
+            Message prompt, call_msg, result, answer;
+            prompt.text = "prompt " + n;
+            prompt.notes = "note " + n;
+            call_msg.role = answer.role = Role::Assistant;
+            call_msg.tool_calls.push_back({"c" + n, "read", R"({"path":"file )" + n + "\"}", ""});
+            result.role = Role::Tool;
+            result.tool_results.push_back({"c" + n, "read", "start " + n + std::string(9000, '.') + "end " + n, false});
+            answer.text = "answer " + n;
+            for (const auto& [role, m] : {std::pair{"user", &prompt}, {"assistant", &call_msg}, {"tool", &result}, {"assistant", &answer}}) {
+                (void)rig.store.append_message(sid, role, proteus::serialize_message_json(*m));
+            }
+        }
+        auto agent = rig.agent(sid);
+        CHECK_CASE(agent->compact("the colours").ok(), "compaction");
+        const std::string body = server.body(0);
+        for (const char* what : {"prompt ", "note ", "file ", "start ", "end ", "answer "}) {
+            for (int i = 0; i < 5; ++i) CHECK_CASE(has(body, what + std::to_string(i)), "missing: " + (what + std::to_string(i)));
+        }
+        CHECK_CASE(has(body, "Extra focus: the colours"), "the user's focus");
+        CHECK_CASE(has(body, "bytes left out") == (window > 0) && (window == 0 || body.size() < 14000), std::to_string(body.size()) + " bytes");
+    }
+}
+
+TEST(compacting_a_resumed_session_asks_copilot_for_its_models) {
+    proteus::forget_reported_models();
+    const std::string list = R"({"data":[{"id":"some-model","supported_endpoints":["/responses"],"capabilities":{"limits":{"max_prompt_tokens":264000}}}]})";
+    ScriptedServer server([&](const std::string& head, const std::string&) {
+        const bool ask = head.starts_with("GET /models ");
+        const std::string body = ask ? list : R"({"error":{"message":"mock"}})";
+        return std::string("HTTP/1.1 ") + (ask ? "200 OK" : "400 Bad Request") + "\r\nContent-Type: application/json\r\nContent-Length: " +
+               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    });
+    AgentRig rig("proteus_copilot_compact", "");
+    proteus::ProviderConfig flags;
+    flags.base_url = server.url();
+    flags.api_key = "tid=mock;proxy-ep=proxy.individual.githubcopilot.com";
+    flags.model = "some-model";
+    const auto settings = proteus::OverlayFS("/zip", "", "").load_config();
+    proteus::use_provider(rig.cfg, "copilot", proteus::provider_settings(*settings.value, "copilot", flags));
+    const std::string sid = rig.agent()->session_id();
+    for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
+    CHECK_CASE(!rig.agent(sid)->compact().ok(), "the mock has no summary");
+    CHECK_CASE(server.head(0).starts_with("GET /models ") && server.head(1).starts_with("POST /responses "),
+               server.head(0).substr(0, 30) + " | " + server.head(1).substr(0, 30));
+    proteus::forget_reported_models();
+}
+
+TEST(compacting_in_the_tui) {
+    StrictServer server(ApiKind::OpenAIChat, {{say("ANSWER 1")}, {say("ANSWER 2")}, {say("ANSWER 3")}, {say("ANSWER 4")}});
+    AgentRig rig("proteus_compact_tui", server.url());
+    auto agent = rig.agent();
+    for (const char* prompt : {"PROMPT 1", "PROMPT 2", "PROMPT 3"}) EXPECT_TRUE(agent->run_turn(prompt, {}).ok());
+    const std::string before = saved_form(agent->messages());
+
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &rig.overlay;
+    ctx.permissions = &rig.perms;
+    auto app = std::make_unique<proteus::tui::TuiApp>(ctx);
+    const auto press = [&](proteus::tui::KeyCode key) {
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Key;
+        ev.key = key;
+        (void)app->handle_event(ev);
+    };
+    const auto enter = [&](const std::string& text) {
+        proteus::tui::InputEvent paste;
+        paste.kind = proteus::tui::InputEvent::Kind::Paste;
+        paste.text = text;
+        (void)app->handle_event(paste);
+        press(proteus::tui::KeyCode::Enter);
+    };
+    const auto shows = [&](const std::string& text) {
+        return std::any_of(app->items().begin(), app->items().end(), [&](const auto& it) { return has(it.text, text); });
+    };
+    const auto wait_for = [&](const std::string& text) {
+        for (int i = 0; i < 1500 && !shows(text); ++i) {
+            usleep(20000);
+            app->notify_tool_start_for_test({"t", "read", "{}", ""});  // also handles the waiting events
+        }
+        return shows(text);
+    };
+
+    // Esc stops it, and a prompt that was waiting for its end comes back to the input field.
+    app->sync_from_session();
+    server.spoil_summary({say("SUMMARY"), stall()});
+    enter("/compact");
+    enter("TOO EARLY");
+    EXPECT_EQ(app->queued_count(), static_cast<size_t>(1));
+    press(proteus::tui::KeyCode::Escape);
+    EXPECT_TRUE(wait_for("Compaction cancelled. The conversation stays as it was."));
+    EXPECT_EQ(saved_form(agent->messages()), before);
+    EXPECT_EQ(app->composer_text(), std::string("TOO EARLY"));
+    for (size_t i = app->composer_text().size(); i > 0; --i) press(proteus::tui::KeyCode::Backspace);
+
+    // The older messages stay on the screen, and a prompt that was waiting is sent.
+    enter("/compact");
+    enter("PROMPT 4");
+    EXPECT_TRUE(wait_for("ANSWER 4"));
+    CHECK_CASE(shows("Compacted the conversation: ") && shows("PROMPT 1") && shows("ANSWER 3") && !shows("SUMMARY"), "after /compact");
+
+    // It looks the same after a restart.
+    app.reset();
+    agent = rig.agent(agent->session_id());
+    CHECK_CASE(agent->messages()[0].checkpoint.has_value(), "still compacted");
+    ctx.agent = agent.get();
+    app = std::make_unique<proteus::tui::TuiApp>(ctx);
+    app->sync_from_session();
+    std::string order;
+    for (const auto& it : app->items()) order += it.text.substr(0, 9) + "|";
+    EXPECT_EQ(order, std::string("PROMPT 1|ANSWER 1|PROMPT 2|ANSWER 2|PROMPT 3|ANSWER 3|Compacted|PROMPT 4|ANSWER 4|"));
 }
 
 }  // namespace

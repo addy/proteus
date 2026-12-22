@@ -201,7 +201,6 @@ private:
             TurnDone,
             TurnError,
             CompactDone,
-            CompactError,
             VerifyDone,
             RequestPermission,
             RequestElicitation,
@@ -222,8 +221,6 @@ private:
         int64_t tokens_in = 0;
         int64_t tokens_out = 0;
         int64_t tokens_cache_read = 0;
-        size_t compact_before = 0;
-        size_t compact_after = 0;
         uint64_t fetch_gen = 0;
         std::vector<std::string> models;
         std::vector<PlanStep> steps;
@@ -278,6 +275,7 @@ private:
     void start_turn_worker(std::string prompt, std::vector<ImageAttachment> images = {},
                            std::string user_badge = "");
     void start_compact_worker(std::string focus);
+    void restore_queued_prompts();
     void start_verify_worker(std::string script_override);
     void start_mcp_auth_worker(std::string server_name);
     void join_worker();

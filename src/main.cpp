@@ -2340,6 +2340,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "\nWarning: %s\n", text.c_str());
             std::fflush(stderr);
         };
+        cbs.on_info = [](const std::string& text) {
+            std::fprintf(stderr, "\n%s\n", text.c_str());
+            std::fflush(stderr);
+        };
         return cbs;
     };
 
@@ -2670,13 +2674,10 @@ int main(int argc, char** argv) {
         }
         if (input == "/compact" || input.starts_with("/compact ")) {
             std::string focus = input.size() > 9 ? proteus::trim(input.substr(9)) : "";
-            auto cres = agent.compact(focus, true);
-            if (!cres.ok()) {
-                std::fprintf(stderr, "Compact error: %s\n", cres.error->message.c_str());
-            } else {
-                std::fprintf(stderr, "Compacted %zu -> %zu messages.\n",
-                             cres.value->messages_before, cres.value->messages_after);
-            }
+            std::fprintf(stderr, "Compacting the conversation...\n");
+            const auto res = agent.compact(focus);
+            if (res.ok()) std::fprintf(stderr, "%s\n", proteus::describe_compaction(*res.value).c_str());
+            else std::fprintf(stderr, "Error: %s\n", res.error->message.c_str());
             continue;
         }
         if (input[0] == '/') {
