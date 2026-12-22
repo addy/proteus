@@ -3347,22 +3347,36 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     if (tool_name == "code_exec") {
         std::string call_id = generate_id("ce");
         std::string decision_label = "allow";
+        auto logged = [&](ToolExecutionResult res) {
+            if (store_ && store_->is_open() && !session_id_.empty()) {
+                ToolAuditRecord aud;
+                aud.id = call_id;
+                aud.session_id = session_id_;
+                aud.parent_call_id = parent_call_id;
+                aud.tool_name = "code_exec";
+                aud.args_json = effective_args;
+                aud.decision = decision_label;
+                aud.duration_ms = unix_now_ms() - t0;
+                aud.result_summary = utf8_prefix(res.output, 512);
+                aud.is_error = res.is_error;
+                (void)store_->log_tool_audit(aud);
+            }
+            return res;
+        };
+        PermissionDecision dec{true, decision_label, ""};
         if (permissions_) {
             PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", effective_args};
-            auto dec = permissions_->check(preq, hook_question);
+            dec = permissions_->check(preq, hook_question);
             decision_label = dec.decision_label;
-            if (!dec.allowed) {
-                return {"Permission denied: " + dec.reason, true, "", decision_label};
-            }
         }
-        // Reset timer after permission check so tool_audit.duration_ms excludes approval wait time.
-        t0 = unix_now_ms();
+        t0 = unix_now_ms();  // leaves out the time the question was open
+        if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", decision_label});
 
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
         std::string code = d ? j_str(yyjson_doc_get_root(d), "code") : "";
         int timeout_ms = d ? static_cast<int>(j_i64(yyjson_doc_get_root(d), "timeout_ms", 30000)) : 30000;
         if (d) yyjson_doc_free(d);
-        if (code.empty()) return {"Error: code_exec requires 'code'", true, "", decision_label};
+        if (code.empty()) return logged({"Error: code_exec requires 'code'", true, "", decision_label});
         if (timeout_ms < 200) timeout_ms = 200;
         if (timeout_ms > 120000) timeout_ms = 120000;
 
@@ -3371,8 +3385,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         if (g_tl_verify_deadline_ms > 0) {
             int64_t rem = g_tl_verify_deadline_ms - unix_now_ms();
             if (rem <= 0) {
-                return {"Error: Code Mode timed out (outer verification deadline reached)", true,
-                        "", decision_label};
+                return logged({"Error: Code Mode timed out (outer verification deadline reached)", true,
+                               "", decision_label});
             }
             if (rem < opts.timeout_ms) opts.timeout_ms = static_cast<int>(rem);
         }
@@ -3412,21 +3426,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
         res.only_read = only_read.load();
         res.images = images.take_all();
-
-        if (store_ && store_->is_open() && !session_id_.empty()) {
-            ToolAuditRecord aud;
-            aud.id = call_id;
-            aud.session_id = session_id_;
-            aud.parent_call_id = parent_call_id;
-            aud.tool_name = "code_exec";
-            aud.args_json = effective_args;
-            aud.decision = decision_label;
-            aud.duration_ms = unix_now_ms() - t0;
-            aud.result_summary = utf8_prefix(res.output, 512);
-            aud.is_error = res.is_error;
-            (void)store_->log_tool_audit(aud);
-        }
-        return apply_post_hook(std::move(res));
+        return apply_post_hook(logged(std::move(res)));
     }
 
     // 3. Live step tracker & subagent tools

@@ -3,6 +3,7 @@
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
+#include "core/replay.hpp"
 #include "core/text_regex.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
@@ -150,6 +151,29 @@ TEST(the_system_prompt_says_when_to_use_a_script) {
     rig.cfg.enable_tools = false;
     CHECK_CASE(!is_mentioned(), "without tools");
     CHECK_CASE(static_cast<int>(server.count()) == requests, "every prompt was sent");
+}
+
+// --- The audit log ---
+
+TEST(a_refused_script_is_in_the_audit_log) {
+    AgentRig rig("proteus_refused_script", kNoServer);
+    rig.perms.set_yolo(false);
+    rig.perms.set_non_interactive(true);
+    auto agent = rig.agent();
+    const auto is_logged = [&](const std::string& code) {
+        const auto refused = run_script(*agent, code);
+        const auto rows = rig.store.list_tool_audit(agent->session_id());
+        if (!refused.is_error || !rows.ok() || rows.value->empty()) return false;
+        const auto& row = rows.value->back();
+        return row.tool_name == "code_exec" && row.is_error && row.decision == refused.decision_label && row.args_json == script_args(code) &&
+               row.result_summary == refused.output;
+    };
+    CHECK_CASE(is_logged("return 1;"), "nobody can answer");
+    rig.perms.add_rule({proteus::PermissionEffect::Deny, "code_exec", "", "test"});
+    CHECK_CASE(is_logged("return 2;"), "a rule");
+    const auto replay = proteus::replay_session_policies(rig.store, agent->session_id(), rig.ws, &rig.perms, nullptr);
+    CHECK_CASE(replay.ok() && replay.value->total_steps == 2, "--replay goes through both");
+    CHECK_CASE(replay.ok() && replay.value->steps.back().replayed_decision == "deny" && !replay.value->steps.back().decision_changed, "and knows the rule");
 }
 
 // --- TypeScript and JavaScript ---
