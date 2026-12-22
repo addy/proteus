@@ -229,7 +229,8 @@ public:
     Result<std::string> add_watcher(const WatchRequest& req);
     // Re-snapshots a FileChange watcher baseline after an auto-turn finishes so edits
     // performed during that turn do not cause infinite self-triggering loops.
-    bool rebaseline_file_watcher(const std::string& watcher_id);
+    // This can take seconds. If should_cancel ends it early, the watcher stays paused.
+    bool rebaseline_file_watcher(const std::string& watcher_id, const std::function<bool()>& should_cancel = nullptr);
     // Pauses/resumes polling for a FileChange watcher while an auto-turn is executing so
     // edits made during a turn longer than cooldown_ms cannot self-trigger.
     bool set_watcher_paused(const std::string& watcher_id, bool paused);

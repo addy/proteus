@@ -24,6 +24,7 @@
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -364,6 +365,92 @@ TEST(a_file_watcher_forgets_a_look_that_proteus_overtook) {
     CHECK_CASE(ws.look_up(*id.value).trigger_count == 0, "nor the one of a turn: " + ws.next_report(*id.value, 100));
     ws.put("a.txt", "written by somebody else");
     CHECK_CASE(has(ws.next_report(*id.value), "~ a.txt"), "but the next one of somebody else");
+}
+
+TEST(ctrl_c_doesnt_wait_for_a_look_at_many_files) {
+    const auto here = std::this_thread::get_id();
+    std::atomic<int> looks{0};  // whole ones in this thread
+    std::atomic<bool> stop{true};
+    ScriptedServer model({chat_text("Noted.")});
+    Workspace ws("proteus_watch_leave");
+    ws.put("src/a.txt", "1");
+    AgentRig rig("proteus_watch_leave_rig", model.url());
+    rig.cfg.workspace_dir = ws.dir;
+    rig.tracker.set_after_look([&] { looks += std::this_thread::get_id() == here; });
+    const auto agent = rig.agent();
+
+    int started = 0;
+    proteus::WatchLoopOptions opts;
+    opts.watch_req = ws.file_request("src");
+    opts.watch_req.trigger.prompt_template = "Look at it.";
+    opts.should_cancel = [&] { return stop.load(); };
+    opts.on_started = [&](const proteus::BgItemSnapshot&) {
+        ++started;
+        ws.put("src/a.txt", "changed");
+    };
+    auto res = proteus::run_reactive_watch_loop(*agent, rig.tracker, &rig.tasks, opts, {});
+    CHECK_CASE(res.ok() && res.value->cancelled && started == 0, "the first look ends early, and that isn't an error");
+
+    stop = false;
+    proteus::AgentCallbacks cbs;
+    cbs.on_text_delta = [&](std::string_view) { stop = true; };
+    res = proteus::run_reactive_watch_loop(*agent, rig.tracker, &rig.tasks, opts, cbs);
+    CHECK_CASE(res.ok() && res.value->cancelled && started == 1 && res.value->auto_turns_executed == 1, "a turn runs");
+    CHECK_CASE(looks == 0, "the look after it ends early as well");
+}
+
+TEST(the_terminal_interface_doesnt_wait_for_a_look_at_many_files) {
+    using namespace proteus::tui;
+    const auto here = std::this_thread::get_id();
+    std::atomic<int> looks{0}, looks_here{0};
+    ScriptedServer model({chat_tools({{"c1", "write", R"({"path":"src/b.txt","content":"by the turn"})"}}), chat_text("Noted.")});
+    Workspace ws("proteus_watch_tui");
+    ws.put("src/a.txt", "1");
+    AgentRig rig("proteus_watch_tui_rig", model.url());
+    rig.cfg.workspace_dir = ws.dir;
+    const auto agent = rig.agent();
+    TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &rig.overlay;
+    ctx.permissions = &rig.perms;
+    ctx.bg_tracker = &rig.tracker;
+    TuiApp app(ctx);
+
+    auto request = ws.file_request("src");
+    request.trigger.action = proteus::WatchTriggerAction::WakeTurn;
+    request.trigger.prompt_template = "Look at it.";
+    const auto id = rig.tracker.add_watcher(request);
+    EXPECT_TRUE(id.ok());
+    const auto triggers = [&] { return rig.tracker.get_snapshot(*id.value).value->trigger_count; };
+    ws.put("src/a.txt", "changed");
+    EXPECT_TRUE(soon([&] { return triggers() == 1; }));
+
+    rig.tracker.set_after_look([&] {
+        ++looks;
+        looks_here += std::this_thread::get_id() == here;
+    });
+    const auto shows = [&](TranscriptItem::Kind kind, const char* text) {
+        return std::any_of(app.items().begin(), app.items().end(), [&](const TranscriptItem& it) { return it.kind == kind && has(it.text, text) && !it.running; });
+    };
+    const auto turn_starts = [&] {  // once the trigger has arrived in the terminal interface
+        InputEvent ev;
+        ev.kind = InputEvent::Kind::Paste;
+        ev.text = "/triggers resume";
+        (void)app.handle_event(ev);
+        ev.kind = InputEvent::Kind::Key;
+        ev.key = KeyCode::Enter;
+        ev.text.clear();
+        (void)app.handle_event(ev);
+        return shows(TranscriptItem::Kind::User, "Look at it.");
+    };
+    const auto turn_is_over = [&] {
+        app.notify_tool_output_for_test({}, "");  // handles the events that are waiting
+        return shows(TranscriptItem::Kind::Assistant, "Noted.");
+    };
+    CHECK_CASE(soon(turn_starts) && soon(turn_is_over) && file_exists(ws.path("src/b.txt")), "a turn that writes a file");
+    CHECK_CASE(looks_here == 0, "the thread that draws doesn't look at files");
+    const int before = looks;
+    CHECK_CASE(soon([&] { return looks >= before + 3; }) && triggers() == 1, "what the turn has written isn't news");
 }
 
 // --- Output watchers and waiting ---
