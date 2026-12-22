@@ -1,0 +1,62 @@
+// The prompt that the user is writing: its text and images, the cursor, and the prompts from before
+// that Up and Down go through. It knows neither the terminal nor the agent, so that it can be tested
+// without them.
+#pragma once
+
+#include "llm/provider.hpp"
+#include "tui/terminal.hpp"
+
+#include <cstddef>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace proteus::tui {
+
+struct Prompt {
+    std::string text;
+    std::vector<ImageAttachment> images;
+
+    bool empty() const { return text.empty() && images.empty(); }
+};
+
+class Composer {
+public:
+    const std::string& text() const { return shown_.text; }
+    const std::vector<ImageAttachment>& images() const { return shown_.images; }
+    size_t cursor() const { return cursor_; }
+    bool empty() const { return shown_.empty(); }
+
+    // What a key has done. Recalled: another prompt is there now.
+    enum class Did { Nothing, Moved, Changed, Recalled };
+    Did key(const InputEvent& ev);
+
+    void paste(std::string_view text);  // line ends can be of any kind
+    // Replaces what is between start and the cursor.
+    void replace(size_t start, std::string_view text);
+
+    void attach(ImageAttachment image) { shown_.images.push_back(std::move(image)); }
+    std::vector<ImageAttachment> take_images();
+
+    // Both empty the composer, and Up brings the prompt back. clear() returns whether there was one.
+    Prompt take();
+    bool clear();
+    // For a prompt that couldn't be sent. It comes before the draft.
+    void put_back(Prompt prompt);
+
+private:
+    void insert(std::string_view text);
+    void show(size_t place);
+    void start_over(Prompt newest);
+    void remember(Prompt prompt);
+
+    Prompt shown_;
+    size_t cursor_ = 0;  // a byte offset in the text
+
+    std::vector<Prompt> history_;  // oldest first
+    size_t place_ = 0;             // the one that is shown. history_.size() is the draft
+    std::map<size_t, Prompt> changed_;  // the draft, and prompts of the history that the user has changed
+};
+
+}  // namespace proteus::tui

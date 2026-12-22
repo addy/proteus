@@ -216,12 +216,12 @@ Proteus renders a transcript-first alternate-screen UI with DEC Mode 2026 synchr
 
 - **Inline thinking summaries:** Reasoning/thinking summaries render directly inline in the transcript as clean markdown bullets tagged with `· summary` (capped to 4 lines for long chains of thought; click or press `Ctrl+O` to expand). Between read-only steps they are part of the `Explored` row.
 - **Running commands:** Once a `shell` command has run for a second, its row shows the last four lines of its output until it ends. If it takes longer than its limit, it [goes on in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers): the row then says `→ background`, and the tray shows the task.
-- **Inline docks (no blocking modals):** Permission approvals, MCP forms, and `/model` · `/provider` · `/effort` · `/mode` · `/mcp` pickers dock cleanly in place of the composer so the transcript remains scrollable above. If you are typing when an approval opens, your letters go on into the draft until you pause for 0.7 s; only then do the approval keys work.
+- **Inline docks (no blocking modals):** Permission approvals, MCP forms, and `/model` · `/provider` · `/effort` · `/mode` · `/mcp` pickers dock cleanly in place of the composer so the transcript remains scrollable above. If you are writing or moving in the draft when an approval opens, your keys go on into the draft until you pause for 0.7 s; only then do the approval keys work.
 - **Above-the-prompt step checklist (`Ctrl+G`):** Driven by the `update_steps` tool to display live progress for multi-step work; collapses to a single line once all steps finish and auto-clears when the turn completes (while incomplete or failed plans stay pinned until resolved, cleared, or replaced by a new turn).
 - **Below-the-prompt background tray (`Ctrl+T`):** Surfaces active background shells, subagents, and reactive watchers; items that complete successfully auto-clear from the tray, status bar, and sidebar (remaining queryable via `bg_list` / `bg_inspect`), while failed, timed-out, or cancelled items stay visible until dismissed.
 - **Toggleable sidebar (`Ctrl+B`):** Off by default; shows MCP status, loaded skills by layer, hooks/plugins, active background work, and context usage.
 - **Queue & steer while streaming:** Press `Enter` while a response streams to queue a follow-up, or `Ctrl+S` to interrupt and steer immediately.
-- **Image pasting & drag-and-drop:** Press `Ctrl+V` or `Alt+V` to paste a screenshot/image directly from the OS clipboard (Windows, macOS, Wayland/X11), drag-and-drop or paste a local image path, or use `/image <path>`. Attached images show as `[Image #1]` chips in the composer (`Backspace` on empty removes the last one) and encode natively for Anthropic, OpenAI Chat/Responses, Gemini, Bedrock, and Copilot.
+- **Image pasting & drag-and-drop:** Press `Ctrl+V` or `Alt+V` to paste a screenshot/image directly from the OS clipboard (Windows, macOS, Wayland/X11), drag-and-drop or paste a local image path, or use `/image <path>`. Attached images show as `[Image #1]` chips in the composer (`Backspace` at the start of the text removes the last one) and encode natively for Anthropic, OpenAI Chat/Responses, Gemini, Bedrock, and Copilot.
 
 ### Trusting a Project
 
@@ -244,7 +244,9 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `Enter` | Send prompt (or queue follow-up while streaming) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in multi-line composer |
 | `Ctrl+V` / `Alt+V` | Paste image (or text) from OS clipboard (`Alt+V` recommended in Windows Terminal) |
-| `Backspace` *(empty composer)* | Remove last attached image chip |
+| `↑` / `↓` *(first / last line)* | Go through earlier prompts. What you were writing is kept, and `↓` brings it back |
+| `Ctrl+U` | Clear the line, or remove it if it is empty. In an empty composer: remove all images |
+| `Backspace` *(start of the text)* | Remove the last attached image |
 | `Ctrl+S` *(while streaming)* | Interrupt current turn and steer with queued/typed prompt |
 | `↑` *(empty composer, queue active)* | Recall last queued message back into composer |
 | `/` or `Ctrl+P` | Slash autocomplete / fuzzy Command Palette |
@@ -260,7 +262,8 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `n` / `4` | Approval dialog: say no and tell Proteus what to do instead (`Enter` alone just says no) |
 | `Esc` | Approval dialog: say no |
 | `v` | Approval dialog: show everything that is being approved, with `↑↓`, `PgUp`/`PgDn` and `End` to scroll; `Esc` goes back |
-| `Esc` / `Ctrl+C` | Dismiss dock/modal, cancel active turn, or exit |
+| `Esc` | Close a dock or dialog, or cancel the turn |
+| `Ctrl+C` | The same, and otherwise clear the composer: `↑` brings the text back. Press it twice within 2 seconds to leave |
 
 Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` accepts, `Ctrl+D` declines, and `Esc` cancels.
 
