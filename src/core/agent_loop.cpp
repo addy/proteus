@@ -517,14 +517,6 @@ static std::string make_hook_payload(const std::string& session_id,
     return out;
 }
 
-static std::string canonical_hook_tool_name(const std::string& tool_name) {
-    std::string srv, tool;
-    if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
-        return "mcp:" + srv + ":" + tool;
-    }
-    return tool_name;
-}
-
 static std::string extract_path_from_args(const std::string& args_json) {
     yyjson_doc* d = yyjson_read(args_json.c_str(), args_json.size(), 0);
     if (!d) return "";
@@ -3164,7 +3156,10 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                   bool typed_by_user) {
     int64_t t0 = unix_now_ms();
     std::string effective_args = args_json.empty() ? "{}" : args_json;
-    std::string hook_name = canonical_hook_tool_name(tool_name);
+    std::string mcp_server, mcp_tool;
+    const bool is_mcp_tool = mcp_ ? mcp_->find_server_of_tool(tool_name, mcp_server, mcp_tool)
+                                  : McpManager::parse_qualified_tool_name(tool_name, mcp_server, mcp_tool);
+    std::string hook_name = is_mcp_tool ? "mcp:" + mcp_server + ":" + mcp_tool : tool_name;
     if (promoted_tools_.has_tool(tool_name)) {
         hook_name = "promoted:" + tool_name;
     }
@@ -3419,17 +3414,16 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         resource.details = effective_args;
     }
     if (dry_run_.load()) {
-        std::string dsrv, dtool;
         const bool is_resource = !resource.tool_name.empty();
-        if (is_resource || McpManager::parse_qualified_tool_name(tool_name, dsrv, dtool)) {
-            std::string perm_tool_name = is_resource ? resource.tool_name : "mcp:" + dsrv + ":" + dtool;
+        if (is_resource || is_mcp_tool) {
+            std::string perm_tool_name = is_resource ? resource.tool_name : "mcp:" + mcp_server + ":" + mcp_tool;
             std::string dry_decision = "allow";
             if (permissions_) {
                 PermissionRequest preq = resource;
                 if (!is_resource) {
                     preq.tool_name = perm_tool_name;
-                    preq.target = dsrv + "/" + dtool;
-                    preq.summary = "Call MCP tool " + dsrv + "." + dtool;
+                    preq.target = mcp_server + "/" + mcp_tool;
+                    preq.summary = "Call MCP tool " + mcp_server + "." + mcp_tool;
                     preq.details = effective_args;
                 }
                 bool is_locked_ask = false;
@@ -3465,7 +3459,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                 is_resource ? "[dry-run] Skipped MCP resource read: " +
                                   sanitize_terminal_preview(resource_server + " " + resource.target)
                             : "[dry-run] Skipped MCP tool call: " +
-                                  sanitize_terminal_preview(dsrv + "." + dtool),
+                                  sanitize_terminal_preview(mcp_server + "." + mcp_tool),
                 false, "", dry_decision};
             if (store_ && store_->is_open() && !session_id_.empty()) {
                 ToolAuditRecord aud;
@@ -3483,9 +3477,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         }
     }
     if (mcp_) {
-        std::string srv, tool;
-        if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
-            return apply_post_hook(from_others(mcp_->execute_tool(srv, tool, effective_args, session_id_, parent_call_id,
+        if (is_mcp_tool) {
+            return apply_post_hook(from_others(mcp_->execute_tool(mcp_server, mcp_tool, effective_args, session_id_, parent_call_id,
                                                                   hook_question, should_cancel, spill_dir_)));
         }
         if (!resource.tool_name.empty()) {

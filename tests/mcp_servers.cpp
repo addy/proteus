@@ -391,18 +391,42 @@ struct TimedCall {
 const std::string kMoreTime = " A longer \"timeout\" in mcp.json gives it more time.";
 const std::string kMayHaveRun = "\nThe server was told to stop, but may have carried out the call.";
 
-// A provider refuses a list with two tools of the same name. The first one is the one that a call finds.
-TEST(two_servers_cant_have_tools_of_the_same_name) {
-    StdioServer server({"offers b__c other"}, 60000, "direct");
-    proteus::McpServerConfig second = server.mcp.configs().at("notes");
-    second.name = "notes__b";
-    second.args.back() = "offers c";
-    server.mcp.add_server_config(second);
-    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
-    EXPECT_TRUE(server.mcp.connect_server("notes__b").ok());
+// The names of servers and tools can have the two underscores that stand between them.
+TEST(calls_find_the_server_by_the_longest_name) {
+    StdioServer notes({"offers b__c other _x"}, 60000, "direct"), longer({"offers c other"}, 60000, "direct"), last({"offers x"}, 60000, "direct");
+    for (const auto& [name, server] : {std::pair<const char*, StdioServer*>{"notes__b", &longer}, {"notes_", &last}}) {
+        proteus::McpServerConfig cfg = server->mcp.configs().at("notes");
+        cfg.name = name;
+        notes.mcp.add_server_config(cfg);
+    }
+    proteus::McpServerConfig off = notes.mcp.configs().at("notes");
+    off.name = "notes__other";
+    off.disabled = true;
+    notes.mcp.add_server_config(off);
+    for (const char* name : {"notes", "notes__b", "notes_"}) EXPECT_TRUE(notes.mcp.connect_server(name).ok());
+
+    // The model sees each name once, with the description of the tool that a call finds. A provider refuses a list with
+    // two tools of the same name.
     std::string names;
-    for (const auto& tool : server.mcp.direct_tool_specs()) names += tool.name + " ";
-    EXPECT_EQ(names, std::string("mcp__notes__b__c mcp__notes__other "));
+    for (const auto& tool : notes.mcp.direct_tool_specs()) names += tool.name + " " + tool.description.substr(0, tool.description.find(' ')) + "\n";
+    CHECK_CASE(names == "mcp__notes__other [MCP:notes]\nmcp__notes___x [MCP:notes_]\nmcp__notes__b__c [MCP:notes__b]\nmcp__notes__b__other [MCP:notes__b]\n", names);
+
+    AgentRig rig("mcp_names", "http://127.0.0.1:9");
+    rig.mcp = &notes.mcp;
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("names", "export default (agent) => agent.on('PreToolUse', (ctx) => agent.setStatusSlot('tool', ctx.tool));").ok());
+    const auto agent = rig.agent();
+    for (const auto& [name, server, tool, hook_name] : {std::tuple<const char*, StdioServer*, const char*, const char*>{"mcp__notes__other", &notes, "other", "mcp:notes:other"},
+                                                        {"mcp__notes__b__c", &longer, "c", "mcp:notes__b:c"},
+                                                        {"mcp__notes__b__other", &longer, "other", "mcp:notes__b:other"},
+                                                        {"mcp__notes___x", &last, "x", "mcp:notes_:x"},
+                                                        {"mcp__notes__b_", &notes, "b_", "mcp:notes:b_"}}) {
+        const std::string answer = agent->dispatch_tool_governed(name, R"({"text":"hello"})", "").output;
+        CHECK_CASE(answer == "hello" && server->count(tool) == 1, std::string(name) + ": " + answer);
+        const auto slots = rig.hooks.status_slots();
+        CHECK_CASE(slots.count("tool") && slots.at("tool") == hook_name, std::string(name) + ": the hook has seen " + (slots.count("tool") ? slots.at("tool") : "nothing"));
+    }
+    const std::string unknown = agent->dispatch_tool_governed("mcp__other__b__c", "{}", "").output;
+    CHECK_CASE(has(unknown, "There is no MCP server named other"), unknown);
 }
 
 TEST(mcp_servers_that_have_ended_start_again) {
