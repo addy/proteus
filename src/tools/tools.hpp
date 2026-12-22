@@ -35,6 +35,7 @@ struct ToolExecutionResult {
     std::string decision_label = "allow";
     bool only_read = false;  // for shell and code_exec: known to have changed nothing
     bool in_background = false;  // for shell: the command runs on as a background task
+    std::string changed_args{};  // what it ran with, if a PreToolUse hook changed the arguments
 };
 
 struct BackgroundTask;
