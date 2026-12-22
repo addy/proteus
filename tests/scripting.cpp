@@ -593,6 +593,15 @@ TEST(what_is_written_after_the_check_is_not_verified) {
     CHECK_CASE(!turn.ok() && server.count() == 4, std::to_string(server.count()) + " requests");
     EXPECT_EQ(agent->last_turn().tool_calls_executed, 2);
     EXPECT_TRUE(!agent->last_turn().verified);
+
+    // The same if there are no turns left, and the model has nothing to say about it.
+    ScriptedServer other({writes("c3"), chat_text("Fine."), writes("c4"), chat_text("")});
+    rig.cfg.base_url = other.url();
+    rig.cfg.max_turns = 3;
+    auto last = rig.agent();
+    const auto limited = last->run_turn("Write.", {});
+    CHECK_CASE(limited.ok() && other.count() == 4, std::to_string(other.count()) + " requests");
+    EXPECT_TRUE(!limited.value->verified && !limited.value->incomplete_reason.empty());
 }
 
 // Node makes the pipes non-blocking that it shares with others. Then a write fails when the pipe is full.

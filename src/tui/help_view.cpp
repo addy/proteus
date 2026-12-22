@@ -131,7 +131,7 @@ void HelpView::draw(CellBuffer& buf, const Theme& theme) {
         for (const auto& [what, does] : group.rows) {
             std::string left = what;
             if (display_width(what) + 2 > names) {  // the command of a plugin can have any length
-                lines.push_back({{{what, name}}});
+                for (StyledLine& line : render_plain_wrapped(what, std::max(1, room), name)) lines.push_back(std::move(line));
                 left.clear();
             }
             for (StyledLine& line : render_plain_wrapped(does, std::max(1, room - names), text)) {

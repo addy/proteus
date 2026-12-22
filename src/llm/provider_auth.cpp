@@ -870,7 +870,7 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
         const std::string body = hide_keys(resp.value->body, req);
         const RequestFailure failure = read_http_failure(status, resp.value->meta.headers, body, unix_now_sec());
         return Result<CopilotTokenSet>::Err(
-            copilot_login_error(failure, status, answer_text(status, resp.value->meta.status_text, body), given));
+            copilot_login_error(failure, status, answer_text(status, hide_keys(resp.value->meta.status_text, req), body), given));
     }
 
     yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);
@@ -1273,7 +1273,11 @@ static std::string address_of_key(ProviderKind api, const std::string& variable)
 KeySource find_key_source(const std::string& name, const ProviderConfig& settings, Store* store) {
     using Kind = KeySource::Kind;
     const std::string given = settings.api_key_from.empty() ? "config.json" : settings.api_key_from;
-    if (!settings.api_key.empty()) return {Kind::Settings, given};
+    const std::string builtin = canonical_provider_name(name);
+    const bool aws = builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4";
+    const bool copilot = builtin == "copilot" || settings.auth_mode == "copilot";
+    // In a request, such a header takes the place of a key.
+    if (!settings.api_key.empty() || (!aws && !copilot && has_key_header(settings.headers))) return {Kind::Settings, given};
     const ProviderKind api = choose_api(name, settings.api_mode, settings.base_url, settings.model);
     const bool official = is_official_address(api, settings.base_url);
     const auto variables = api_key_variables(name, settings);
@@ -1282,17 +1286,15 @@ KeySource find_key_source(const std::string& name, const ProviderConfig& setting
     }
     const std::string missing = variables.empty() ? "" : variables[0];
 
-    const std::string builtin = canonical_provider_name(name);
-    if (builtin == "bedrock-mantle" || settings.auth_mode == "aws_sigv4") {
+    if (aws) {
         if (!settings.aws_profile.empty()) return {Kind::AwsProfile, settings.aws_profile};
         return {Kind::Unknown, missing};
     }
-    if (builtin == "copilot" || settings.auth_mode == "copilot") {
+    if (copilot) {
         if (load_copilot_store_token(store)) return {Kind::Login, ""};
         if (load_local_copilot_fallback()) return {Kind::OtherProgram, missing};
         return {Kind::Missing, missing};
     }
-    if (has_key_header(settings.headers)) return {Kind::Settings, given};
     // Only the providers' own servers are sure to want a key.
     return {official ? Kind::Missing : Kind::Unknown, missing};
 }
@@ -1426,7 +1428,7 @@ Result<std::vector<std::string>> fetch_provider_models(const HttpClient& http,
         const std::string body = hide_keys(resp.value->body, req);
         const RequestFailure failure = read_http_failure(status, resp.value->meta.headers, body, unix_now_sec());
         return Result<std::vector<std::string>>::Err(
-            provider_error(refused, failure, status, answer_text(status, resp.value->meta.status_text, body)));
+            provider_error(refused, failure, status, answer_text(status, hide_keys(resp.value->meta.status_text, req), body)));
     }
 
     yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);

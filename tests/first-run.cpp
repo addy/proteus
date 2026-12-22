@@ -14,6 +14,7 @@
 #include "overlay/overlay.hpp"
 #include "pack/pack.hpp"
 #include "store/store.hpp"
+#include "tui/help_view.hpp"
 #include "tui/tui_app.hpp"
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -218,6 +220,8 @@ TEST(first_provider_with_a_key) {
          "anthropic: ANTHROPIC_API_KEY is set" + openai_missing},
         {"another server that config.json names, too", {{"ANTHROPIC_API_KEY", "k"}, {"ANTHROPIC_BASE_URL", "https://gateway.test"}},
          R"({"providers":{"anthropic":{"base_url":"https://gateway.test"}}})", false, "anthropic: ANTHROPIC_API_KEY is set" + openai_missing},
+        {"a header takes the place of that key", {{"ANTHROPIC_API_KEY", "k"}, {"ANTHROPIC_BASE_URL", "https://gateway.test"}},
+         R"({"providers":{"anthropic":{"headers":{"x-api-key":"SECRET"}}}})", false, "anthropic: it has a key in config.json" + openai_missing},
     };
     for (const Case& c : cases) {
         std::vector<std::unique_ptr<WithEnv>> env;
@@ -271,6 +275,13 @@ TEST(flags_and_projects_decide_about_the_provider) {
     EXPECT_EQ(unreadable.choice(), chosen);
     proteus::ensure_dir_recursive(unreadable.root + "/user/config.json");
     EXPECT_EQ(unreadable.choice(), "openai");
+    if (proteus::get_platform_info().os_name != "windows" && geteuid() != 0) {
+        Setup locked;
+        (void)chmod((locked.root + "/user").c_str(), 0);
+        const std::string got = locked.choice();
+        (void)chmod((locked.root + "/user").c_str(), 0700);
+        EXPECT_EQ(got, "openai");
+    }
 
     // Neither the login of another program nor its name is reason enough to use it.
     const WithEnv no_key("ANTHROPIC_API_KEY", nullptr);
@@ -463,6 +474,7 @@ TEST(steps_to_a_key_fit_the_system_and_shell) {
         KeyPlace place;
         std::string command;
         bool lasts = true;  // the key is there in a new terminal, too
+        bool own_language = false;
     } cases[] = {
         {{"windows", ""}, R"(setx ANTHROPIC_API_KEY "your key")"},
         {{"windows", "bash"}, R"(setx ANTHROPIC_API_KEY "your key")"},  // Git Bash
@@ -470,15 +482,15 @@ TEST(steps_to_a_key_fit_the_system_and_shell) {
         {{"macos", "bash"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.bash_profile)"},
         {{"linux", "bash"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.bashrc)"},
         {{"linux", "zsh"}, R"(echo 'export ANTHROPIC_API_KEY="your key"' >> ~/.zshrc)"},
-        {{"linux", "fish"}, R"(set -Ux ANTHROPIC_API_KEY "your key")"},
+        {{"linux", "fish"}, R"(set -Ux ANTHROPIC_API_KEY "your key")", true, true},
         {{"linux", "dash"}, R"(export ANTHROPIC_API_KEY="your key")", false},
         {{"linux", ""}, R"(export ANTHROPIC_API_KEY="your key")", false},  // in a container, for example
-        {{"freebsd", "tcsh"}, R"(setenv ANTHROPIC_API_KEY "your key")", false},
-        {{"macos", "nu"}, R"($env.ANTHROPIC_API_KEY = "your key")", false},
-        {{"linux", "pwsh"}, R"($env:ANTHROPIC_API_KEY = "your key")", false},
+        {{"freebsd", "tcsh"}, R"(setenv ANTHROPIC_API_KEY "your key")", false, true},
+        {{"macos", "nu"}, R"($env.ANTHROPIC_API_KEY = "your key")", false, true},
+        {{"linux", "pwsh"}, R"($env:ANTHROPIC_API_KEY = "your key")", false, true},
     };
     for (const auto& c : cases) {
-        const std::string command = " it under the name in front of the page:\n     " + c.command + "\n";
+        const std::string command = " it under the name in front of the page" + (c.own_language ? ", in " + c.place.shell : "") + ":\n     " + c.command + "\n";
         for (const bool in_tui : {false, true}) {
             KeyPlace place = c.place;
             place.in_tui = in_tui;
@@ -907,7 +919,7 @@ TEST(errors_say_what_is_wrong_and_what_to_do) {
         return proteus::read_http_failure(429, {{"retry-after", "20"}}, R"({"error":{"message":)" + json_quote(message) + R"(,"status":"RESOURCE_EXHAUSTED"}})", 0).kind;
     };
     EXPECT_TRUE(kind_of(std::string(300, 'x') + " limit: 0, model: x") == proteus::RequestFailure::Kind::Lasting);
-    EXPECT_TRUE(kind_of("limit: 10, model: x") == proteus::RequestFailure::Kind::RateLimit);
+    for (const char* some : {"limit: 10, model: x", "limit: 0.5 requests/s"}) CHECK_CASE(kind_of(some) == proteus::RequestFailure::Kind::RateLimit, some);
 
     EXPECT_EQ(proteus::answer_text(401, "Unauthorized", " {}\n"), "HTTP 401 Unauthorized: {}");
     EXPECT_EQ(proteus::answer_text(502, "", ""), "HTTP 502");
@@ -977,6 +989,9 @@ TEST(no_part_of_a_key_is_shown) {
         CHECK_CASE(got == c.expected, c.text + " became " + got);
     }
     EXPECT_EQ(proteus::hide_keys("nothing to hide", {}), "nothing to hide");
+    request.headers = {{"Cookie", "theme=dark; session=opaqueToken123 ;id=0a1b2c3d4e"}};
+    EXPECT_EQ(proteus::hide_keys("theme=dark, but session=opaqueToken123 and 0a1b2c3d4e are unknown", request),
+              "theme=dark, but [hidden] and [hidden] are unknown");
     // Servers that need no key often get a made-up one. Such a word is no secret, but a short password is.
     request.headers = {{"Authorization", "Bearer lm-studio"}, {"x-api-key", "none"}, {"api-key", "EMPTY"}, {"X-Auth", "tr0ub"}, {"X-Token", "aBcDe"}};
     EXPECT_EQ(proteus::hide_keys("Run lm-studio, or none. EMPTY tr0ub aBcDe", request), "Run lm-studio, or none. EMPTY [hidden] [hidden]");
@@ -993,6 +1008,8 @@ TEST(errors_keep_the_providers_words) {
         {"a wrong key", refusal("401 Unauthorized", R"({"error":{"message":"Incorrect API key provided: sk-proj-*****Xy7Q.","code":"invalid_api_key"}})"),
          "The provider \"openai\" doesn't accept " + from + "; check it, and start Proteus again.",
          R"(HTTP 401 Unauthorized: {"error":{"message":"Incorrect API key provided: [hidden].","code":"invalid_api_key"}})"},
+        {"the key in the first line", refusal("401 Bad key sk-proj-*****Xy7Q", "{}"),
+         "The provider \"openai\" doesn't accept " + from + " (HTTP 401); check it, and start Proteus again.", "HTTP 401 Bad key [hidden]: {}"},
         {"no access", refusal("403 Forbidden", R"({"error":{"message":"Not in your country"}})"),
          "The provider \"openai\" denies access with " + from + " (HTTP 403: Not in your country); ", R"(HTTP 403 Forbidden: {"error":{"message":"Not in your country"}})"},
         {"an empty account", refusal("429 Too Many Requests", R"({"error":{"message":"No quota","type":"insufficient_quota"}})"),
@@ -1219,6 +1236,15 @@ TEST(help_has_all_commands_and_keys) {
                             "Ctrl+T", "Ctrl+G", "Ctrl+L", "PgUp", "@", "!"}) {
         CHECK_CASE(contains(help, "│ " + std::string(key)), std::string(key) + " isn't there");
     }
+}
+
+TEST(help_shows_long_names_in_a_narrow_window) {
+    proteus::tui::HelpView help;
+    help.show({{"/write_the_release_notes_for_this_branch", "plugin:notes", "Write the notes"}});
+    proteus::tui::CellBuffer buf(40, 200);
+    help.draw(buf, {});
+    EXPECT_TRUE(buffer_contains(buf, "/write_the_release_notes_for_thi ") && buffer_contains(buf, " s_branch "));
+    EXPECT_TRUE(buffer_contains(buf, "Write the notes"));
 }
 
 TEST(help_scrolls_and_leaves_the_rest_alone) {
@@ -1704,6 +1730,16 @@ TEST(a_new_key_is_found_when_a_prompt_is_sent) {
     screen.press(proteus::tui::KeyCode::Enter);
     CHECK_CASE(screen.app.composer_text().empty() && agent->config().api_key == "SECRET", screen.text());
     EXPECT_TRUE(screen.wait_until([&] { return screen.notices("The proxy 127.0.0.1:9") == 1; }));
+
+    // It can also be in a header.
+    proteus::use_provider(rig.cfg, "openai", proteus::provider_settings(cfg, "openai"), &setup.store);
+    rig.cfg.extra_headers = {{"X-Mine", "from --header"}};
+    auto other = rig.agent();
+    const std::string headers = R"({"providers":{"openai":{"headers":{"Authorization":"Bearer SECRET","X-Mine":"from config.json"}}}})";
+    write_file_str(setup.root + "/user/config.json", headers);
+    EXPECT_TRUE(other->find_missing_key(*setup.overlay.load_config().value));
+    const std::map<std::string, std::string> expected = {{"Authorization", "Bearer SECRET"}, {"X-Mine", "from --header"}};
+    EXPECT_TRUE(other->config().extra_headers == expected && other->config().key_source.from == "config.json");
 }
 
 TEST(typing_before_the_models_are_there_selects_the_first_match) {

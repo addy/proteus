@@ -105,7 +105,10 @@ bool retry_daily_quota(yyjson_val* error) {
 bool retry_limit_is_zero(const std::string& message) {
     constexpr std::string_view kZero = "limit: 0";
     const size_t at = message.find(kZero);
-    return at != std::string::npos && (at + kZero.size() == message.size() || !std::isdigit(static_cast<unsigned char>(message[at + kZero.size()])));
+    if (at == std::string::npos) return false;
+    std::string_view rest = std::string_view(message).substr(at + kZero.size());
+    if (rest.starts_with('.')) rest.remove_prefix(1);  // "limit: 0.5"
+    return rest.empty() || !std::isdigit(static_cast<unsigned char>(rest[0]));
 }
 
 // The provider's own words, on one line and not too long. They become a part of a sentence, so they have no full stop.

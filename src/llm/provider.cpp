@@ -2427,7 +2427,7 @@ Status stream_completion(const HttpClient& http,
             err_body = hide_keys(err_body, attempt_req);
             const RequestFailure failure = read_http_failure(status_code, headers, err_body, unix_now_sec());
             if (again(failure)) continue;
-            const std::string answer = answer_text(status_code, status_text, err_body);
+            const std::string answer = answer_text(status_code, hide_keys(status_text, attempt_req), err_body);
             if (retries.gave_up().empty()) {
                 if (yyjson_doc* doc = prov_read_event(err_body)) {
                     yyjson_val* err = yyjson_obj_get(yyjson_doc_get_root(doc), "error");

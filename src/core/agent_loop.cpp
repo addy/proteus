@@ -1506,7 +1506,9 @@ bool AgentLoop::find_missing_key(const AppConfig& cfg) {
     const std::string key = find_api_key(name, settings);
     const KeySource source = find_key_source(name, settings, store_);
     const bool login = cfg_.auth_kind == ProviderAuthKind::GitHubCopilot;  // its token comes with the request
-    if (source.kind == KeySource::Kind::Missing || (key.empty() && !login) || settings.base_url != cfg_.base_url) return false;
+    const bool header = has_key_header(settings.headers);
+    if (source.kind == KeySource::Kind::Missing || (key.empty() && !login && !header) || settings.base_url != cfg_.base_url) return false;
+    if (header) cfg_.extra_headers.insert(settings.headers.begin(), settings.headers.end());  // those from --header stay
     cfg_.api_key = key;
     cfg_.key_source = source;
     return true;
@@ -4199,10 +4201,15 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             self->active_turn_verify_dirty_ = vd;
             self->active_turn_edited_since_verify_ = ed;
         }
-        ~TurnTrackGuard() {
+        // The model can go on after the check, if a hook wants that. What it wrote then hasn't passed.
+        const TurnSummary& finish() {
             std::lock_guard<std::mutex> lock(self->mod_files_mu_);
-            // The model can go on after the check, if a hook wants that. What it wrote then hasn't passed.
             if (*self->active_turn_verify_dirty_ && self->last_turn_.verified == true) self->last_turn_.verified.reset();
+            return self->last_turn_;
+        }
+        ~TurnTrackGuard() {
+            (void)finish();
+            std::lock_guard<std::mutex> lock(self->mod_files_mu_);
             self->active_turn_modified_files_ = nullptr;
             self->active_turn_verify_dirty_ = nullptr;
             self->active_turn_edited_since_verify_ = nullptr;
@@ -4755,7 +4762,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (cfg_.subagent_depth == 0 && steps_all_completed(steps())) {
                 set_steps({});
             }
-            return Result<TurnSummary>::Ok(summary);
+            return Result<TurnSummary>::Ok(turn_track_guard.finish());
         }
 
         Message tool_msg;
@@ -5025,7 +5032,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
     // A hook or a check wanted another turn after this answer.
     summary.incomplete_kind = "turn_limit";
     summary.incomplete_reason = turn_limit + kTurnLimitAdvice;
-    return Result<TurnSummary>::Ok(summary);
+    return Result<TurnSummary>::Ok(turn_track_guard.finish());
 }
 
 Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
