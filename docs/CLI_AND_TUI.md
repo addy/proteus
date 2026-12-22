@@ -272,6 +272,8 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 
 ### Slash Commands
 
+`Enter` runs the command that you typed, also while suggestions are shown. A mistyped command isn't sent: it stays in the composer, with the closest command as a hint. A text that can't be a command, such as a path, is sent as a prompt, and so is one that starts with a space.
+
 | Command | Action |
 |---|---|
 | `/model [id]` | Switch active LLM model (fetches provider `/models`), also for [new sessions](CONFIGURATION.md#which-model-a-session-gets) |
@@ -297,5 +299,5 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/skills` | List discovered skills across `/zip/`, user, and project |
 | `/hooks` | List active JS/TS plugins and shell hooks |
 | `/mcp` | Manage MCP servers and see why one doesn't start (`/mcp`, `/mcp status`, `/mcp auth <name>`, `/mcp reconnect`) |
-| `/clear` | Clear visible transcript view |
+| `/clear` | Clear the view. The conversation goes on, and the model still knows all of it; `/new` starts a fresh one |
 | `/exit` | Exit Proteus cleanly |

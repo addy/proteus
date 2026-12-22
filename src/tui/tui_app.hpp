@@ -310,6 +310,7 @@ private:
 
     // Slash commands & completions
     std::vector<PaletteEntry> collect_palette_entries() const;
+    std::vector<std::string> command_names() const;
     void execute_slash_command(const std::string& raw_cmd);
     void refresh_mcp_picker_options();
     void start_mcp_reconnect_worker(std::string server_name);
@@ -437,11 +438,14 @@ private:
     bool leave_has_cleared_ = false;  // that Ctrl+C has emptied the composer
     bool asked_to_leave() const;
     std::string composer_hint() const;  // shown on the rule below the composer
+    std::string mistyped_command_;      // what Enter didn't send, and the hint that says why
+    std::string mistyped_command_hint_;
 
     // Inline @file / /cmd autocomplete popup
     bool ac_open_ = false;
     size_t ac_token_start_ = 0;
     int ac_selected_ = 0;
+    bool ac_chosen_ = false;  // the user has moved the selection
     std::vector<AutocompleteItem> ac_items_;
 
     // Modal stack state

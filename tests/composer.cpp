@@ -21,6 +21,7 @@ using proteus::tui::CellBuffer;
 using proteus::tui::InputEvent;
 using proteus::tui::InputParser;
 using proteus::tui::KeyCode;
+using proteus::tui::TranscriptItem;
 using proteus::tui::TuiApp;
 using proteus::tui::TuiContext;
 
@@ -319,6 +320,123 @@ TEST(new_lines_in_every_terminal) {
 
     Keyboard fresh;
     EXPECT_TRUE(fresh.shows("Ctrl+J newline"));
+}
+
+// What Enter does with a text: "sent", "run" or "stays".
+std::string fate_of(std::string_view text) {
+    Keyboard kb;
+    kb.send(text);
+    if (kb.text() == text) return "stays";
+    const auto& items = kb.app->items();
+    return !items.empty() && items.back().kind == TranscriptItem::Kind::User ? "sent" : "run";
+}
+
+TEST(enter_runs_the_command_that_was_typed) {
+    Keyboard kb;
+    kb.send("/mode");
+    EXPECT_TRUE(kb.shows("Approval Mode"));
+    EXPECT_EQ(kb.text(), std::string());
+
+    for (const char* text : {"/mode", "/bg", "/effort high", "/compact keep the\nerror messages"}) {
+        CHECK_CASE(fate_of(text) == "run", text);
+    }
+    Keyboard leaving;
+    leaving.type("/quit");
+    EXPECT_TRUE(!leaving.press(KeyCode::Enter));
+
+    // A suggestion that the user has chosen wins over what was typed.
+    Keyboard other;
+    other.type("/mode");
+    (void)other.press(KeyCode::Down);
+    (void)other.press(KeyCode::Enter);
+    EXPECT_EQ(other.text(), std::string("/model "));
+
+    // The cursor can be anywhere in the command.
+    Keyboard inside;
+    inside.type("/mode ask");
+    for (int i = 0; i < 6; ++i) (void)inside.press(KeyCode::Left);
+    (void)inside.press(KeyCode::Enter);
+    EXPECT_EQ(inside.text(), std::string());
+}
+
+TEST(what_is_no_command_is_sent) {
+    for (const char* text : {
+             "/usr/bin/env python can't be found",
+             "/etc/hosts",
+             "/tmp is full",
+             "/model: what does it do?",
+             "/* a comment */",
+             "// another one",
+             "/login fails since yesterday",
+             " /modle",
+         }) {
+        CHECK_CASE(fate_of(text) == "sent", text);
+    }
+}
+
+TEST(a_mistyped_command_stays_in_the_composer) {
+    const struct {
+        const char* text;
+        const char* hint;
+    } cases[] = {
+        {"/modle gpt-5", "Did you mean /model?"},  {"/efort high", "Did you mean /effort?"},
+        {"/onfail bg_1 fix", "Did you mean /on-fail?"}, {"/modle", "Start with a space to send it"},
+        {"/permission remove 2", "Did you mean /permissions?"}, {"/login", "Ctrl+P lists them all"},
+    };
+    for (const auto& c : cases) {
+        Keyboard kb;
+        kb.send(c.text);
+        CHECK_CASE(kb.text() == c.text && kb.app->items().empty() && kb.shows(c.hint), c.text);
+        kb.type("x");
+        CHECK_CASE(!kb.shows(c.hint), std::string("the hint goes away: ") + c.text);
+    }
+}
+
+TEST(suggestions_that_begin_with_the_text_come_first) {
+    Keyboard kb;
+    kb.type("/on");
+    (void)kb.press(KeyCode::Enter);
+    EXPECT_EQ(kb.text(), std::string("/on-fail "));
+
+    // However far down the choice is, it can be seen.
+    Keyboard all;
+    all.type("/");
+    for (int i = 0; i < 12; ++i) (void)all.press(KeyCode::Down);
+    const std::string screen = all.screen();
+    (void)all.press(KeyCode::Enter);
+    EXPECT_TRUE(all.text().size() > 2);
+    EXPECT_TRUE(screen.find(all.text()) != std::string::npos);
+
+    // Typing on begins at the first one again.
+    Keyboard again;
+    again.type("/mo");
+    (void)again.press(KeyCode::Down);
+    again.type("d");
+    (void)again.press(KeyCode::Enter);
+    EXPECT_EQ(again.text(), std::string("/model "));
+}
+
+TEST(commands_leave_attached_images) {
+    proteus::ImageAttachment image;
+    image.label = "Image #1 · a.png";
+    image.byte_size = 100;
+    Keyboard kb;
+    kb.app->attach_image(image);
+    kb.send("/effort high");
+    EXPECT_EQ(kb.text(), std::string());
+    EXPECT_EQ(kb.app->pending_image_count(), size_t{1});
+    kb.send("/image clear");
+    EXPECT_EQ(kb.app->pending_image_count(), size_t{0});
+    EXPECT_TRUE(kb.shows("Cleared 1 pending image"));
+}
+
+TEST(clear_says_that_the_conversation_goes_on) {
+    Keyboard kb;
+    kb.send("hello");
+    kb.send("/clear");
+    EXPECT_TRUE(!kb.shows("hello"));
+    EXPECT_TRUE(kb.shows("The conversation goes on"));
+    EXPECT_TRUE(kb.shows("/new"));
 }
 
 }  // namespace
