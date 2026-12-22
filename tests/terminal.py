@@ -393,6 +393,11 @@ class Terminal:
         with self.lock:
             return self.screen.modes - {"25", "2026"}
 
+    def makes_signals(self) -> bool:
+        """Whether Ctrl+C is a signal at the moment, and not a key. Only for Unix."""
+        import termios
+        return bool(termios.tcgetattr(self.program.terminal)[3] & termios.ISIG)
+
     def wait_until(self, condition, what: str) -> None:
         end = time.monotonic() + self.timeout
         while not condition():
