@@ -1613,6 +1613,22 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
         check_restart(rig, server);
     }
 
+    {
+        what = "a declined prompt: ";
+        std::vector<Reply> replies = script();
+        replies.insert(replies.begin() + 1, Reply{decline()});
+        StrictServer server(ApiKind::Anthropic, replies);
+        AgentRig rig("proteus_unsaved_refusal", server.url());
+        use_api(rig, ApiKind::Anthropic);
+        agent = rig.agent();
+        ask("Hello?");
+        refuse(rig, "UPDATE ON messages");
+        CHECK_CASE(!agent->run_turn("Something bad", cbs).ok() && has(told, notice), what + "told: " + told);
+        ask("One?");
+        check_restart(rig, server);
+        CHECK_CASE(!has(saved_form(agent->messages()), "Something bad"), what + "it came back");
+    }
+
     what = "a summary: ";
     StrictServer server(ApiKind::Anthropic, script());
     AgentRig rig("proteus_unsaved_summary", server.url());
@@ -1638,6 +1654,27 @@ TEST(the_user_hears_once_that_a_session_is_not_saved) {
     size_t shown = 0;
     for (const auto& m : agent->transcript()) shown += m.text == "Five?" || m.text == "Six?" || m.text == "Seven?";
     CHECK_CASE(shown == 3, what + "the user still sees all messages");
+}
+
+TEST(a_summary_stays_when_the_prompt_behind_it_is_declined) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        StrictServer server(kind, {{say("One.")}, {say("Two.")}, {say("Three.")}, {decline()}, {say("Four.")}, {say("Five.")}});
+        AgentRig rig("proteus_declined_summary", server.url());
+        use_api(rig, kind);
+        auto agent = rig.agent();
+        for (const char* prompt : {"One?", "Two?"}) CHECK_CASE(agent->run_turn(prompt, {}).ok(), api + prompt);
+        server.counted = 900000;  // so the conversation is compacted at the next prompt
+        CHECK_CASE(agent->run_turn("Three?", {}).ok(), api + "Three?");
+        server.counted = 5000;
+        CHECK_CASE(!agent->run_turn("Something bad", {}).ok(), api + "it wasn't declined");
+        const std::string before = saved_form(agent->messages());
+        CHECK_CASE(agent->messages()[0].checkpoint && agent->messages().size() == 4 && !has(before, "Something bad"), api + before);
+        agent = rig.agent(agent->session_id());
+        CHECK_CASE(saved_form(agent->messages()) == before, api + "after a restart: " + saved_form(agent->messages()) + "\nBefore: " + before);
+        CHECK_CASE(agent->run_turn("Four?", {}).ok() && agent->run_turn("Five?", {}).ok(), api + "it goes on");
+        for (const auto& problem : session_problems(kind, server.log())) CHECK_CASE(false, problem);
+    }
 }
 
 TEST(an_interrupted_answer_stays_in_the_conversation) {

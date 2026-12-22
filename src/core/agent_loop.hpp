@@ -332,6 +332,7 @@ private:
     bool told_mended_ = false;
     bool told_unsaved_ = false;
     std::string unsaved_notice_;  // for the user, as soon as there is a way to tell
+    std::string refused_row_;     // a prompt that the provider refused, until the database knows
     FrozenPrefix prefix_;
     std::string spill_dir_;
     bool session_started_ = false;
