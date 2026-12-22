@@ -5,6 +5,7 @@
 - `make`
 - `curl`, `tar`, `unzip`
 - `python3` (used by `scripts/link_compact.py`, `scripts/pack_zip.py`, `scripts/gen_compile_commands.py`, and `scripts/bench.py`)
+- Optional: `ccache`, for the [compiler cache](#compiler-cache)
 
 Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG`, `libgrapheme`, `yyjson`, `miniz`, and Mozilla's `cacert.pem` — is downloaded by `make fetch` in fixed versions.
 
@@ -25,6 +26,15 @@ Everything else — including `cosmocc 4.0.2`, `mbedTLS`, `SQLite3`, `QuickJS-NG
 | `make clean` | — | Remove `build/` (keeps `third_party/`) |
 
 The Makefile also includes `local.mk` if you have one. It is the place for targets of your own, and git ignores it.
+
+## Compiler Cache
+
+If `ccache` is installed, `make dev` and `make test` use it without any setup. A file that was already compiled with the same content and flags comes from the cache, also in another worktree, after `make clean`, or after switching branches. In a new worktree, an unchanged tree then builds in seconds.
+
+- `make CCACHE= test` builds without the cache.
+- `ccache -s` shows how much came from the cache.
+- With the cache, debug information has paths relative to the repository, so start a debugger there.
+- Release builds don't use it, because `cosmocc` writes a second object file for `aarch64`, which `ccache` doesn't know about.
 
 ## Release Optimization Pipeline
 

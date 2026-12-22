@@ -19,6 +19,25 @@ DEV_CC      := $(COSMO_BIN)/$(DEV_ARCH)-unknown-cosmo-cc
 DEV_CXX     := $(COSMO_BIN)/$(DEV_ARCH)-unknown-cosmo-c++
 DEV_AR      := $(COSMO_BIN)/$(DEV_ARCH)-unknown-cosmo-ar
 
+# With ccache installed, dev and test builds take what another folder has already compiled from its cache.
+# `make CCACHE=` turns that off. Release builds don't use it: cosmocc writes a second object file, for
+# aarch64, that ccache doesn't know about.
+ifeq ($(origin CCACHE),undefined)
+CCACHE      := $(shell command -v ccache 2>/dev/null)
+endif
+ifneq ($(CCACHE),)
+DEV_CC      := $(CCACHE) $(DEV_CC)
+DEV_CXX     := $(CCACHE) $(DEV_CXX)
+# Debug information names the folder of the build. Without this, every folder would need its own objects.
+DEV_MAP     := -fdebug-prefix-map=$(CURDIR)=.
+export CCACHE_COMPILERTYPE := gcc
+# The compiler is a script that hardly ever changes, so go by the checksum of the whole cosmocc archive.
+COSMOCC_SUM := $(shell cat third_party/cosmocc/.sha256 2>/dev/null)
+ifneq ($(COSMOCC_SUM),)
+export CCACHE_COMPILERCHECK := string:$(COSMOCC_SUM)
+endif
+endif
+
 BUILD_DIR   := build
 DEV_DIR     := $(BUILD_DIR)/dev
 REL_DIR     := $(BUILD_DIR)/release
@@ -75,8 +94,8 @@ COMMON_WARN := -Wall -Wextra -Wno-unused-parameter
 C_FLAGS     := -mcosmo -std=c11 -O2 $(TP_DEFS) $(INCLUDES)
 CXX_FLAGS   := -mcosmo -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON_WARN) $(TP_DEFS) $(INCLUDES)
 
-DEV_CFLAGS   := $(C_FLAGS) -g -ffunction-sections -fdata-sections
-DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g -ffunction-sections -fdata-sections -MMD -MP
+DEV_CFLAGS   := $(C_FLAGS) -g $(DEV_MAP) -ffunction-sections -fdata-sections
+DEV_CXXFLAGS := $(CXX_FLAGS) -O1 -g $(DEV_MAP) -ffunction-sections -fdata-sections -MMD -MP
 # --wrap: exit codes on Windows, see src/core/win_process.cpp (scripts/link_compact.py does the same)
 DEV_LDFLAGS  := -Wl,--gc-sections -Wl,--wrap=TerminateThisProcess
 
