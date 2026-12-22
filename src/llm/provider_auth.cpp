@@ -840,7 +840,7 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
                                                bool insecure_skip_verify,
                                                std::function<bool()> should_cancel) {
     if (github_token.empty()) {
-        return Result<CopilotTokenSet>::Err("GitHub OAuth token is empty");
+        return Result<CopilotTokenSet>::Err("GitHub OAuth token is empty", kErrLasting);
     }
     std::string domain = normalize_github_domain(enterprise_domain);
 
@@ -861,17 +861,19 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
 
     auto resp = http.request(req);
     if (!resp.ok()) {
-        return Result<CopilotTokenSet>::Err("Copilot token exchange failed: " + resp.error->message);
+        return Result<CopilotTokenSet>::Err("Copilot token exchange failed: " + resp.error->message, resp.error->code);
     }
-    if (resp.value->meta.status_code < 200 || resp.value->meta.status_code >= 300) {
-        return Result<CopilotTokenSet>::Err(
-            "Copilot token exchange HTTP " + std::to_string(resp.value->meta.status_code) + ": " +
-            trim(resp.value->body));
+    const int status = resp.value->meta.status_code;
+    if (status < 200 || status >= 300) {
+        std::string message = "Copilot token exchange HTTP " + std::to_string(status) + ": " + trim(resp.value->body);
+        if (status == 401) message += "\nLog in again with 'proteus auth copilot', or set another COPILOT_GITHUB_TOKEN.";
+        if (status == 429 || status >= 500) return Result<CopilotTokenSet>::Err(message);  // that may pass
+        return Result<CopilotTokenSet>::Err(message, kErrLasting);
     }
 
     yyjson_doc* doc = yyjson_read(resp.value->body.c_str(), resp.value->body.size(), 0);
     if (!doc) {
-        return Result<CopilotTokenSet>::Err("Invalid JSON from /copilot_internal/v2/token");
+        return Result<CopilotTokenSet>::Err("Invalid JSON from /copilot_internal/v2/token", kErrLasting);
     }
     yyjson_val* root = yyjson_doc_get_root(doc);
     std::string session_tok = json_str(root, "token");
@@ -879,7 +881,7 @@ Result<CopilotTokenSet> copilot_exchange_token(const HttpClient& http,
     yyjson_doc_free(doc);
 
     if (session_tok.empty()) {
-        return Result<CopilotTokenSet>::Err("Copilot token response missing 'token' field");
+        return Result<CopilotTokenSet>::Err("Copilot token response missing 'token' field", kErrLasting);
     }
 
     CopilotTokenSet out;
@@ -1064,6 +1066,7 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
     }
 
     // 2. Proteus SQLite store (`proteus auth copilot`)
+    std::optional<Error> login_error;  // why that login gave no token
     if (auto stored = load_copilot_store_token(store); stored.has_value()) {
         std::string dom = !enterprise_domain.empty() ? enterprise_domain : stored->enterprise_domain;
         if (!stored->access_token.empty() && stored->expires_at > now + 60) {
@@ -1081,6 +1084,7 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
                 g_copilot_cache[cache_key] = *ex.value;
                 return ex;
             }
+            login_error = ex.error;
         }
     }
 
@@ -1115,8 +1119,9 @@ Result<CopilotTokenSet> resolve_copilot_token(const HttpClient& http,
         }
     }
 
+    if (login_error) return Result<CopilotTokenSet>::Err(std::move(login_error->message), login_error->code);
     return Result<CopilotTokenSet>::Err(
-        "GitHub Copilot not authenticated. Run 'proteus auth copilot' or set COPILOT_GITHUB_TOKEN.");
+        "GitHub Copilot not authenticated. Run 'proteus auth copilot' or set COPILOT_GITHUB_TOKEN.", kErrLasting);
 }
 
 std::string copilot_auth_status_summary(Store* store, const ProviderConfig& pcfg) {

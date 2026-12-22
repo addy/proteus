@@ -19,6 +19,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -32,6 +34,24 @@ class CellBuffer;
 
 extern std::atomic<int> g_failed_checks;
 extern std::string g_self_exe;  // path of the running test program
+
+// Sets an environment variable until the end of the block, or removes it for nullptr.
+class WithEnv {
+public:
+    WithEnv(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name)) old_ = old;
+        set(value);
+    }
+    ~WithEnv() { set(old_ ? old_->c_str() : nullptr); }
+
+private:
+    void set(const char* value) {
+        if (value) setenv(name_, value, 1);
+        else unsetenv(name_);
+    }
+    const char* name_;
+    std::optional<std::string> old_;
+};
 
 // The finished program next to the test program: proteus-dev.com, or proteus.com where only that one is.
 std::string program_to_test();
