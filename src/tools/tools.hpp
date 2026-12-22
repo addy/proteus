@@ -70,6 +70,9 @@ private:
     BackgroundTracker* tracker_ = nullptr;
 };
 
+// No tool gives the model more than this. Only `web_fetch` can, with a larger 'max_bytes'.
+constexpr size_t kMaxToolResultBytes = 64 * 1024;
+
 // How far one search with glob or grep goes, and how long `read` looks for a line in a large file. The
 // answer says when it stopped early.
 struct SearchLimits {

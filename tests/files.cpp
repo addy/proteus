@@ -1039,6 +1039,35 @@ TEST(only_regular_files_are_read) {
     }
 }
 
+TEST(every_result_has_a_limit) {
+    FileWorkspace ws("proteus_limit");
+    ws.rt.spill_dir = make_temp_dir("proteus_limit_full");
+    for (int i = 100; i < 500; ++i) ws.put(std::to_string(i) + std::string(200, 'n'), "");
+    const std::string out = ws.run("glob", {{"pattern", "*"}}).output;
+    CHECK_CASE(out.size() <= 64 * 1024 && out.starts_with("100n") && has(out, "499n"), "the start and the end: " + brief(out));
+    const auto saved = names_in(ws.rt.spill_dir);
+    CHECK_CASE(saved.size() == 3 && has(out, saved.back()), "the answer names a file");
+    CHECK_CASE(has(read_file_str(ws.rt.spill_dir + "/" + saved.back()), "300n"), "with everything");
+
+    // A tool of a plugin, called by the model and by a script.
+    ScriptedServer server({chat_tools({{"c1", "big", "{}"}}),
+                           chat_tools({{"c2", "code_exec", R"({"code":"return String(await tools.big({})).length"})"}}),
+                           chat_text("Done.")});
+    AgentRig rig("proteus_limit_loop", server.url());
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("p", R"(export default function (agent) {
+        agent.registerTool({name: "big", description: "", inputSchema: {type: "object"}, execute: async () => "a".repeat(200000)});
+    })").ok());
+    (void)rig.agent()->run_turn("go", {}, {});
+    auto last_result = [&](size_t request) {
+        const std::string body = server.body(request);
+        const size_t at = body.rfind("\"role\":\"tool\"");
+        return at == std::string::npos ? body : body.substr(at);
+    };
+    CHECK_CASE(server.count() == 3 && last_result(1).size() < 70'000 && has(last_result(1), "omitted"),
+               "a large result for the model: " + brief(last_result(1)));
+    CHECK_CASE(has(last_result(2), "200000"), "a script gets everything: " + brief(last_result(2)));
+}
+
 TEST(grep_tells_why_it_may_have_found_nothing) {
     FileWorkspace ws("proteus_grep_hints");
     ws.put("a.txt", "int main() {\n  return a || b;\n}\n");
