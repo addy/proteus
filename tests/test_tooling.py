@@ -157,6 +157,17 @@ class ScreenOfATerminal(unittest.TestCase):
         screen.write("\x1b[<u\x1b[?1000l\x1b[?25h")
         self.assertEqual(screen.changed, {"1006"})
 
+    def test_another_size(self):
+        screen = Screen(10, 3)
+        screen.write("shell\r\n$ \x1b[?1049h\x1b[Habcdef\r\nx\r\ny")
+        screen.resize(4, 2)
+        self.assertEqual(screen.text(), "abcd\nx")
+        screen.resize(6, 3)
+        screen.write("\x1b[3;1Hz")
+        self.assertEqual(screen.text(), "abcd\nx\nz")
+        screen.write("\x1b[?1049l>")
+        self.assertEqual(screen.text(), "shel\n$ >\n")
+
     def test_messages_and_questions_show_nothing(self):
         self.assertEqual(self.show("a\x1b]0;title\x07b\x1b_Gi=31;AAAA\x1b\\c\x1b[c\x1b[?25ld\x1b(Be"), ["abcde", "", "", ""])
 

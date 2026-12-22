@@ -92,6 +92,19 @@ class Screen:
             elif sequence.group().startswith("\x1b]"):
                 self._message(*sequence.group()[2:].rstrip("\x07\x1b\\").partition(";")[::2])
 
+    def resize(self, columns: int, rows: int) -> None:
+        """Changes the size. What doesn't fit any more is gone. Terminals differ there, but programs draw all of it again."""
+        def fitted(lines: list[list[str]]) -> list[list[str]]:
+            return [(line + [" "] * columns)[:columns] for line in (lines + [[]] * rows)[:rows]]
+
+        self.columns, self.rows = columns, rows
+        self.top, self.bottom = 0, rows - 1
+        self.lines = fitted(self.lines)
+        self._move(self.row, self.column)
+        if self.normal:
+            lines, row, column = self.normal
+            self.normal = fitted(lines), min(row, rows - 1), min(column, columns - 1)
+
     def _empty_lines(self) -> list[list[str]]:
         return [[" "] * self.columns for _ in range(self.rows)]
 
@@ -272,6 +285,13 @@ class UnixProgram:
     def write(self, data: bytes) -> None:
         os.write(self.terminal, data)
 
+    def resize(self, columns: int, rows: int) -> None:
+        import fcntl
+        import struct
+        import termios
+
+        fcntl.ioctl(self.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
     def exit_code(self) -> int | None:
         return self.process.poll()
 
@@ -323,10 +343,12 @@ class WindowsProgram:
             _fields_ = [("process", wintypes.HANDLE), ("thread", wintypes.HANDLE),
                         ("process_id", wintypes.DWORD), ("thread_id", wintypes.DWORD)]
 
-        self.ctypes = ctypes
+        self.ctypes, self.Size = ctypes, Size
         self.kernel32 = kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreatePseudoConsole.argtypes = [Size, wintypes.HANDLE, wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p]
         kernel32.CreatePseudoConsole.restype = ctypes.c_long
+        kernel32.ResizePseudoConsole.argtypes = [wintypes.HANDLE, Size]
+        kernel32.ResizePseudoConsole.restype = ctypes.c_long
         kernel32.ClosePseudoConsole.argtypes = [wintypes.HANDLE]
         kernel32.ClosePseudoConsole.restype = None
         kernel32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, wintypes.HANDLE,
@@ -393,6 +415,9 @@ class WindowsProgram:
 
     def write(self, data: bytes) -> None:
         os.write(self.keys, data)
+
+    def resize(self, columns: int, rows: int) -> None:
+        self.kernel32.ResizePseudoConsole(self.console, self.Size(columns, rows))
 
     def exit_code(self) -> int | None:
         if self.code is None and self.kernel32.WaitForSingleObject(self.process, 0) == 0:
@@ -538,6 +563,11 @@ class Terminal:
         """Reports that the terminal has got the focus or lost it, as terminals do while a program wants to know."""
         if "1004" in self.changed_modes():
             self.press("\x1b[I" if here else "\x1b[O")
+
+    def resize(self, columns: int, rows: int) -> None:
+        with self.lock:
+            self.screen.resize(columns, rows)
+        self.program.resize(columns, rows)
 
     def text(self) -> str:
         """What is on the screen now, one line per row."""

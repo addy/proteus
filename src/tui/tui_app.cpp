@@ -3518,8 +3518,8 @@ std::string TuiApp::serialize_elicitation_fields(const std::vector<ElicitationFi
 
 bool TuiApp::handle_event(const InputEvent& ev) {
     if (ev.kind == InputEvent::Kind::Resize) {
-        last_cols_ = std::max(20, ev.cols);
-        last_rows_ = std::max(8, ev.rows);
+        last_cols_ = std::max(1, ev.cols);
+        last_rows_ = std::max(1, ev.rows);
         renderer_.invalidate();
         return true;
     }
