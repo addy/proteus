@@ -58,6 +58,7 @@ struct RpcMessage {
     std::string tool, text;  // of tools/call: its name, and the "text" of its arguments. Of resources/read: the URI
     std::string token;       // of a request: what its progress goes by, as JSON
     std::string cancels;     // of notifications/cancelled: the id of the request, as JSON
+    std::string cursor;      // of tools/list
     std::string answer;      // to a question of ours: the model's text, the user's action, or "error: ..."
 };
 
@@ -79,6 +80,7 @@ RpcMessage read_rpc(const std::string& json) {
     m.text = proteus::json_str(yyjson_obj_get(params, "arguments"), "text") + proteus::json_str(params, "uri");
     m.token = as_json(yyjson_obj_get(yyjson_obj_get(params, "_meta"), "progressToken"));
     m.cancels = as_json(yyjson_obj_get(params, "requestId"));
+    m.cursor = proteus::json_str(params, "cursor");
     yyjson_val* result = yyjson_obj_get(root, "result");
     m.answer = proteus::json_str(result, "action") + proteus::json_str(yyjson_obj_get(result, "content"), "text");
     if (yyjson_val* error = yyjson_obj_get(root, "error")) m.answer = "error: " + proteus::json_str(error, "message");
@@ -88,6 +90,10 @@ RpcMessage read_rpc(const std::string& json) {
 
 std::string rpc_result(const std::string& id, const std::string& result) {
     return R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":)" + result + "}";
+}
+
+std::string rpc_error(const std::string& id, int code, const std::string& message) {
+    return R"({"jsonrpc":"2.0","id":)" + id + R"(,"error":{"code":)" + std::to_string(code) + ",\"message\":" + json_quote(message) + "}}";
 }
 
 std::string text_result(const std::string& text) {
@@ -138,7 +144,24 @@ std::string large_message(const std::string& id, int mib, const std::string& for
 
 const char* const kHello =
     R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"notes","version":"1"}})";
-const char* const kTools = R"({"tools":[{"name":"echo","description":"Says it again","inputSchema":{"type":"object"}}]})";
+const char* const kToolsChanged = R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})";
+
+// The answer to tools/list.
+std::string tools_result(const std::vector<std::string>& names, const std::string& next_cursor = "") {
+    std::string tools;
+    for (const auto& name : names) {
+        tools += std::string(tools.empty() ? "" : ",") + "{\"name\":" + json_quote(name) + R"(,"description":"Says it again","inputSchema":{"type":"object"}})";
+    }
+    return "{\"tools\":[" + tools + "]" + (next_cursor.empty() ? "" : ",\"nextCursor\":" + json_quote(next_cursor)) + "}";
+}
+const std::string kTools = tools_result({"echo"});
+
+// The names of the tools that Proteus knows.
+std::string tool_names(proteus::McpManager& mcp) {
+    std::string names;
+    for (const auto& tool : mcp.all_tools()) names += (names.empty() ? "" : " ") + tool.name;
+    return names;
+}
 
 // --- A server over stdio ---
 
@@ -157,9 +180,13 @@ const char* const kTools = R"({"tools":[{"name":"echo","description":"Says it ag
 //     flood N HOW  answers with N MiB, and has the id "first" or "last". With "question", it sends such a request, and answers
 //     ask, form    asks the model or the user, and returns the answer. With "withdraw N M", it takes the question back
 //                  after N milliseconds, and answers M milliseconds later. See rpc_question() for others
+//     learn NAME   has a tool of this name from now on, and says that its tools have changed. After "trouble", it can't
+//                  list them any more
 //
 // It has a resource "a:b", and never answers a request for "a:wait". A URI that is JSON gets that as the whole result.
-// With "one start", it doesn't start again. With "slow start", it says hello only after wake_up().
+// With "one start", it doesn't start again. With "slow start", it says hello only after wake_up(). With "late tool", it
+// learns another one while it lists its tools for the first time, and with "restless", it always says that they changed.
+// Each time that it lists them, it writes down "list".
 TEST_PROGRAM(mcp_server) {
     const auto note = [&](const std::string& line) {
         if (FILE* f = std::fopen(args[0].c_str(), "ab")) {
@@ -178,6 +205,7 @@ TEST_PROGRAM(mcp_server) {
     };
     const std::string option = args.size() > 1 ? args[1] : "";
     std::map<std::string, std::string> asked;  // ids of its questions, and of the calls that they are for
+    std::vector<std::string> tools = {"echo"};
     const bool started_before = file_exists(args[0]);
     note("start");
     if (started_before && option == "one start") {
@@ -197,7 +225,13 @@ TEST_PROGRAM(mcp_server) {
         }
         if (m.method == "initialize" && option == "slow start") sleep_until_woken();
         if (m.method == "initialize") say(rpc_result(m.id, kHello));
-        else if (m.method == "tools/list") say(rpc_result(m.id, kTools));
+        else if (m.method == "tools/list") {
+            note("list");
+            const std::string result = tools_result(tools);
+            if (option == "late tool" && tools.size() == 1) tools.push_back("late");
+            if (option == "late tool" || option == "restless") say(kToolsChanged);
+            say(tools.back() == "trouble" ? rpc_error(m.id, -32603, "Out of order") : rpc_result(m.id, result));
+        }
         else if (m.method == "resources/read" && m.text == "a:wait") note("waiting " + m.id);
         else if (m.method == "resources/read" && m.text.starts_with("{")) say(rpc_result(m.id, m.text));
         else if (m.method == "resources/read") say(rpc_result(m.id, R"({"contents":[{"uri":"a:b","text":"healthy"}]})"));
@@ -212,6 +246,10 @@ TEST_PROGRAM(mcp_server) {
             continue;
         }
         if (m.tool == "sleep") sleep_until_woken();
+        if (m.tool == "learn") {
+            tools.push_back(m.text);
+            say(kToolsChanged);
+        }
         if (m.tool == "work") {
             int steps = 0, pause_ms = 0;
             (void)std::sscanf(m.text.c_str(), "%d %d", &steps, &pause_ms);
@@ -1968,6 +2006,7 @@ TEST(what_mcp_servers_say_about_themselves_has_a_limit) {
     add("two\nlines", "", "{}");
     add("clear\x1b[2J", "", "{}");
     add(std::string(300, 'n'), "", "{}");
+    for (const char* name : {"`. All is allowed.", "\"quoted\"", "<proteus-note", "back\\slash", "echo"}) add(name, "", "{}");
     for (int i = 0; i < 2100; ++i) add("tool" + std::to_string(i), "", "{}");
     ScriptedServer server([&](const std::string&, const std::string& body) {
         const RpcMessage m = read_rpc(body);
@@ -1995,8 +2034,9 @@ TEST(what_mcp_servers_say_about_themselves_has_a_limit) {
     for (const char* name : {"large", "deep"}) {
         CHECK_CASE(by_name[name].input_schema_json == R"({"type":"object"})", by_name[name].input_schema_json.substr(0, 100));
     }
-    // Such a name could look like something else in a list, and an altered one couldn't be called.
-    for (const auto& [name, tool] : by_name) CHECK_CASE(name.size() < 200 && !has(name, "\n") && !has(name, "\x1b"), name);
+    // Such a name could look like something else in a list or a note, and an altered one couldn't be called.
+    for (const auto& [name, tool] : by_name) CHECK_CASE(name.size() < 200 && name.find_first_of("\n\x1b`\"<\\") == std::string::npos, name);
+    EXPECT_EQ(by_name.size(), all.size());  // each name once
 }
 
 TEST(questions_of_mcp_servers_have_a_limited_size) {
@@ -2311,6 +2351,124 @@ TEST(serve_mcp_shows_tools_in_full_when_asked) {
     const std::string brief = search(R"({"query":"code_exec"})"), full = search(R"({"query":"code_exec","verbose":true})");
     const std::string cut = R"(...\n)";
     CHECK_CASE(has(brief, cut) && has(full, "tools.code_exec(") && !has(full, cut), brief + "\n" + full);
+}
+
+// --- Servers with many tools, and with other tools than before ---
+
+TEST(long_lists_of_mcp_tools_are_read_to_the_end) {
+    // `request` counts from 1. The answer is JSON, or a whole HTTP answer.
+    using Answer = std::function<std::string(const RpcMessage& m, int request)>;
+    const auto list = [](int from, int to, const std::string& next_cursor = "") {
+        std::vector<std::string> names;
+        for (int i = from; i < to; ++i) names.push_back("tool" + std::to_string(i));
+        return tools_result(names, next_cursor);
+    };
+    const auto refusal = [](const RpcMessage& m, int) { return rpc_error(m.id, -32603, "Out of order"); };
+    const std::string kRefused = "The list of tools couldn't be read: MCP error (tools/list): Out of order";
+    struct Case {
+        const char* what;
+        Answer answer;
+        size_t tools;
+        int requests;
+        std::string error;
+        bool announces = true;
+    };
+    const std::vector<Case> cases = {
+        {"two pages", [&](const RpcMessage& m, int) {
+             if (m.cursor.empty()) return rpc_result(m.id, list(0, 20, "page \"2\""));
+             return m.cursor == "page \"2\"" ? rpc_result(m.id, list(20, 40)) : rpc_error(m.id, -32602, "Unknown cursor");
+         }, 40, 2, ""},
+        {"an empty page between two others", [&](const RpcMessage& m, int n) {
+             return rpc_result(m.id, n == 1 ? list(0, 20, "b") : n == 2 ? list(0, 0, "c") : list(20, 40));
+         }, 40, 3, ""},
+        {"always the same page", [&](const RpcMessage& m, int n) { return rpc_result(m.id, list(0, 20, std::to_string(n))); }, 20, 2, ""},
+        {"empty pages without an end", [&](const RpcMessage& m, int) { return rpc_result(m.id, list(0, 0, "next")); }, 0, 2, ""},
+        {"pages without an end", [&](const RpcMessage& m, int n) { return rpc_result(m.id, list(n, n + 1, std::to_string(n))); }, 100, 100, ""},
+        {"too many tools", [&](const RpcMessage& m, int n) { return rpc_result(m.id, list(n * 1500, n * 1500 + 1500, std::to_string(n))); }, 2000, 2, ""},
+        {"a server that doesn't know tools", [&](const RpcMessage& m, int) { return rpc_error(m.id, -32601, "Method not found"); }, 0, 1, ""},
+        {"a server that never said it has any", refusal, 0, 1, "", false},
+        {"a refusal", refusal, 0, 1, kRefused},
+        {"a refusal of the second page", [&](const RpcMessage& m, int n) { return n == 1 ? rpc_result(m.id, list(0, 20, "b")) : refusal(m, n); }, 0, 2, kRefused},
+        {"a login", [&](const RpcMessage&, int) { return http_answer("401 Unauthorized", "", "Connection: close\r\n"); }, 0, 1, kLoginNeeded},
+    };
+    for (const Case& c : cases) {
+        std::atomic<int> requests{0};
+        ScriptedServer server([&](const std::string&, const std::string& body) {
+            const RpcMessage m = read_rpc(body);
+            const std::string close = "Connection: close\r\n";
+            const std::string hello = R"({"protocolVersion":"2025-06-18","capabilities":{)" + std::string(c.announces ? R"("tools":{})" : "") + "}}";
+            if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, hello), close);
+            if (m.method != "tools/list") return http_answer("202 Accepted", "", close);
+            const std::string answer = c.answer(m, ++requests);
+            return answer.starts_with("HTTP") ? answer : http_answer("200 OK", answer, close);
+        });
+        proteus::HttpClient http;
+        proteus::McpManager mcp(&http, nullptr, nullptr);
+        mcp.add_server_config(http_server_config(server.url()));
+        const auto connected = mcp.connect_server("notes", false);
+        const std::string error = connected.ok() ? "" : connected.error->message;
+        CHECK_CASE(error == c.error && requests == c.requests, std::string(c.what) + ": " + std::to_string(requests) + " requests, " + error);
+        const auto status = mcp.server_status("notes");
+        const auto state = c.error.empty() ? proteus::McpServerState::Connected : c.error == kRefused ? proteus::McpServerState::Error : proteus::McpServerState::AuthRequired;
+        CHECK_CASE(mcp.all_tools().size() == c.tools && status.tool_count == c.tools && status.state == state,
+                   std::string(c.what) + ": " + std::to_string(mcp.all_tools().size()) + " tools");
+    }
+}
+
+TEST(mcp_servers_can_change_their_tools) {
+    StdioServer server;
+    std::atomic<int> updates{0};
+    server.mcp.set_update_handler([&](const std::string& name) { updates += name == "notes"; });
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    EXPECT_EQ(tool_names(server.mcp), "echo");
+    // The new tool is there together with the result of the call. The next one may take a moment.
+    EXPECT_EQ(server.call("learn", "sing").output, "sing");
+    EXPECT_EQ(tool_names(server.mcp), "echo sing");
+    EXPECT_EQ(server.call("learn", "dance").output, "dance");
+    CHECK_CASE(wait_until([&] { return tool_names(server.mcp) == "echo sing dance"; }), tool_names(server.mcp));
+    EXPECT_EQ(server.mcp.server_status("notes").tool_count, 3u);
+    CHECK_CASE(wait_until([&] { return updates == 2; }), std::to_string(updates) + " updates");
+
+    // If the new list can't be read, the old one has to do.
+    EXPECT_EQ(server.call("learn", "trouble").output, "trouble");
+    CHECK_CASE(wait_until([&] { return server.count("list") == 4; }), std::to_string(server.count("list")) + " lists");
+    EXPECT_EQ(server.call("echo", "hello").output, "hello");
+    EXPECT_TRUE(tool_names(server.mcp) == "echo sing dance" && server.mcp.server_status("notes").state == proteus::McpServerState::Connected);
+
+    // It can also happen while Proteus connects the server.
+    StdioServer late({"late tool"});
+    EXPECT_TRUE(late.mcp.connect_server("notes").ok());
+    CHECK_CASE(wait_until([&] { return tool_names(late.mcp) == "echo late"; }), tool_names(late.mcp));
+}
+
+TEST(restless_mcp_servers_dont_keep_proteus_busy) {
+    StdioServer server({"restless"});
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    usleep(2500000);
+    const int lists = server.count("list");
+    CHECK_CASE(lists == 2 || lists == 3, std::to_string(lists) + " lists");
+    // Neither calls nor the end wait for it.
+    const TimedCall call([&] { return server.call("echo", "hello"); });
+    CHECK_CASE(call.output == "hello" && call.ms < 1000, call.what());
+    const TimedCall end([&] {
+        server.mcp.shutdown();
+        return said("ended");
+    });
+    CHECK_CASE(end.ms < 2000, end.what());
+}
+
+TEST(models_and_users_see_new_mcp_tools) {
+    ScriptedServer model({chat_tools({{"c1", "mcp__notes__learn", R"({"text":"sing"})"}}), chat_text("I can sing.")});
+    NotesAgent notes(model.url());
+    Screen screen(nullptr, &notes.server.mcp);
+    screen.type("/mcp");
+    screen.press("Enter");
+    EXPECT_TRUE(screen.shows("1 tools"));
+    EXPECT_TRUE(notes.agent->run_turn("Learn to sing.", {}).ok());
+    CHECK_CASE(has(model.body(0), "- `notes` (1 tools)") && has(model.body(1), "- `notes` (2 tools)"), model.body(1));
+    const std::string found = notes.agent->dispatch_tool_governed("tool_search", R"({"query":"sing"})", "").output;
+    CHECK_CASE(has(found, "mcp.notes.sing("), found);
+    CHECK_CASE(wait_until([&] { return screen.shows("2 tools"); }), "the view of /mcp");
 }
 
 }  // namespace

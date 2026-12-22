@@ -104,6 +104,8 @@ struct McpToolInfo {
     std::string name;
     std::string description;
     std::string input_schema_json;
+
+    bool operator==(const McpToolInfo&) const = default;
 };
 
 struct McpResourceInfo {
@@ -200,9 +202,15 @@ public:
     // The last 4 KB that a stdio server has printed, apart from its messages to us.
     std::string printed() const;
 
+    // Reads the server's tools, all pages of them. A server that has none may refuse that.
+    Result<std::vector<McpToolInfo>> list_tools(int timeout_ms = 30000);
+    // Whether the server has said that its tools have changed, after list_tools() began to read them. The handler runs
+    // whenever it says so, on a thread that reads its messages.
+    bool tools_are_outdated() const { return tools_outdated_.load(); }
+    void set_tools_changed_handler(std::function<void()> h) { tools_changed_cb_ = std::move(h); }
+
     // Core MCP operations. Those with `should_cancel` return soon after it does, and tell the server. In `folder`, images
     // and other files of a result are saved.
-    Result<std::vector<McpToolInfo>> list_tools();
     Result<McpContent> call_tool(const std::string& tool_name,
                                  const std::string& args_json,
                                  const std::function<bool()>& should_cancel = nullptr,
@@ -306,12 +314,15 @@ private:
     OAuthManager* oauth_ = nullptr;
     SamplingHandler sampling_cb_;
     ElicitationHandler elicitation_cb_;
+    std::function<void()> tools_changed_cb_;
 
     std::atomic<bool> connected_{false};
     std::atomic<bool> stopped_{false};  // by disconnect(), and for good
     std::atomic<bool> allow_interactive_oauth_{true};
     std::atomic<int64_t> next_id_{1};
     std::string server_info_;
+    bool says_it_has_tools_ = false;
+    std::atomic<bool> tools_outdated_{false};
 
     mutable std::mutex calls_mu_;       // for everything about calls, questions and what the writer has to send
     std::condition_variable calls_cv_;  // something about them has changed
@@ -361,6 +372,8 @@ public:
 
     void set_sampling_handler(McpClient::SamplingHandler h);
     void set_elicitation_handler(McpClient::ElicitationHandler h);
+    // Runs on another thread when something about a server has changed that nobody here has asked for, such as its tools.
+    void set_update_handler(std::function<void(const std::string& name)> h);
 
     Status load_configs(const OverlayFS& overlay,
                         const std::string& explicit_mcp_json = "",
@@ -479,6 +492,12 @@ private:
                          const std::function<bool()>& should_cancel,
                          const std::function<Result<T>(McpClient&)>& ask);
 
+    // `from` says that its server has other tools now. If it is still in use, they are read in the background.
+    void tools_have_changed(const std::string& name, const McpClient* from);
+    void renew_tools(const std::string& name);
+    // A call may have changed the server's tools. Waits a moment for the new ones, so that they come with its result.
+    void wait_for_new_tools(const std::string& name, const std::function<bool()>& should_cancel);
+
     const HttpClient* http_ = nullptr;
     Store* store_ = nullptr;
     PermissionEngine* permissions_ = nullptr;
@@ -487,6 +506,7 @@ private:
     mutable std::mutex mu_;
     McpClient::SamplingHandler sampling_cb_;
     McpClient::ElicitationHandler elicitation_cb_;
+    std::function<void(const std::string&)> update_cb_;
 
     std::map<std::string, McpServerConfig> configs_;
     std::map<std::string, std::shared_ptr<McpClient>> clients_;
@@ -495,11 +515,12 @@ private:
     std::map<std::string, AttemptPtr> attempts_;
     std::condition_variable connect_cv_;
     std::map<std::string, std::vector<McpToolInfo>> cached_tools_;
+    std::map<std::string, bool> renewing_;  // servers with other tools, and whether we are reading them right now
     std::map<std::string, std::vector<McpToolInfo>> schema_cache_;
     std::map<std::string, McpServerStatus> statuses_;
 
     std::atomic<bool> shutting_down_{false};
-    BackgroundWork connecting_;
+    BackgroundWork connecting_;  // servers, or reading their new tools
 };
 
 // Says which servers are still being connected after a second, while it exists. `say` runs on another thread.
