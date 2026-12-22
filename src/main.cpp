@@ -157,7 +157,7 @@ void print_usage() {
         "  --export-cassette <session_id> -o <file.jsonl>  Export a session's tool audit log as a JSONL cassette\n"
         "  --fail-on-drift            Exit 1 if replay detects any permission/hook decision drift\n"
         "  --append-system-prompt-file <path>  Append file content to system prompt (repeatable)\n"
-        "  --effort <off|low|medium|high|xhigh|max>  Set reasoning/thinking effort\n"
+        "  --effort <off|minimal|low|medium|high|xhigh|max>  Set reasoning/thinking effort\n"
         "  --mode <auto|ask|yolo>     Approval mode (default: auto; --yolo aliases --mode yolo)\n"
         "  --shell <name|path>        Override shell (auto|gash|bash|powershell|pwsh|nu|cmd|path)\n"
         "  -i, --initial-prompt <p>   Launch interactive TUI and auto-submit an initial prompt\n"
@@ -2143,7 +2143,7 @@ int main(int argc, char** argv) {
     std::string eff_effort = proteus::to_lower(proteus::trim(pcfg.effort));
     if (eff_effort == "default" || eff_effort == "none") eff_effort.clear();
     if (!eff_effort.empty() && !proteus::parse_effort(eff_effort)) {
-        std::fprintf(stderr, "Error: unknown effort '%s' (use default, off, low, medium, high, xhigh or max)\n",
+        std::fprintf(stderr, "Error: unknown effort '%s' (use default, off, minimal, low, medium, high, xhigh or max)\n",
                      eff_effort.c_str());
         return 2;
     }
@@ -2573,7 +2573,7 @@ int main(int argc, char** argv) {
         if (input.starts_with("/effort ")) {
             const std::string level = proteus::to_lower(proteus::trim(input.substr(8)));
             if (level != "default" && level != "none" && !proteus::parse_effort(level)) {
-                std::fprintf(stderr, "Unknown effort '%s' (use default, off, low, medium, high, xhigh or max)\n", level.c_str());
+                std::fprintf(stderr, "Unknown effort '%s' (use default, off, minimal, low, medium, high, xhigh or max)\n", level.c_str());
                 continue;
             }
             agent.set_reasoning_effort(level);

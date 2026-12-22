@@ -2082,7 +2082,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
     std::vector<PaletteEntry> out = {
         {"/model",    "built-in", "Switch active LLM model (fetches provider /models)"},
         {"/provider", "built-in", "Switch LLM provider (copilot, bedrock-mantle, anthropic, openai, gemini)"},
-        {"/effort",   "built-in", "Set reasoning effort (default, off, low, medium, high, xhigh, max)"},
+        {"/effort",   "built-in", "Set reasoning effort (default, off, minimal, low, medium, high, xhigh, max)"},
         {"/mode",     "built-in", "Switch approval mode (auto, ask, yolo)"},
         {"/paste",    "built-in", "Paste image from OS clipboard (Ctrl+V / Alt+V)"},
         {"/image",    "built-in", "Attach an image file (/image <path> or /image clear)"},
@@ -2175,7 +2175,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         }
         std::string lo = to_lower_copy(arg);
         if (lo != "default" && lo != "none" && !parse_effort(lo)) {
-            add_notice("Invalid effort '" + arg + "' (use: default, off, low, medium, high, xhigh, max)", true);
+            add_notice("Invalid effort '" + arg + "' (use: default, off, minimal, low, medium, high, xhigh, max)", true);
             return;
         }
         if (ctx_.agent) {

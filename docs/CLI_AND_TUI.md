@@ -36,7 +36,7 @@
 | `--base-url <url>` | Override provider API base URL |
 | `--api-key <key>` | Provide an API key directly |
 | `--api-mode <mode>` | `auto` (default), `chat`, `responses`, or `anthropic`; see [Providers](CONFIGURATION.md#providers--authentication) |
-| `--effort <level>` | Reasoning/thinking effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max`; see [Models](CONFIGURATION.md#models) |
+| `--effort <level>` | Reasoning/thinking effort: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; see [Models](CONFIGURATION.md#models) |
 | `--aws-profile <profile>` | AWS CLI/SSO profile for `bedrock-mantle` |
 | `--aws-region <region>` | AWS region for `bedrock-mantle` |
 | `--enterprise <domain>` | GitHub Enterprise domain for `copilot` |
@@ -223,7 +223,7 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 |---|---|
 | `/model [id]` | Switch active LLM model (fetches provider `/models`) |
 | `/provider [name]` | Switch LLM provider, also to one from `config.json` |
-| `/effort [level]` | Set reasoning effort (`default`, `off`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has |
+| `/effort [level]` | Set reasoning effort (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); without a level, a picker shows those that the model has |
 | `/mode [mode]` | Switch approval mode (`auto`, `ask`, `yolo`) |
 | `/paste` | Paste an image (or text) from the OS clipboard |
 | `/image <path\|clear>` | Attach a local image file (PNG/JPEG/WebP/GIF) or clear pending attachments |
