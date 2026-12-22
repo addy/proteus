@@ -279,7 +279,7 @@ std::string output_of(const std::vector<std::string>& argv, const std::string& c
 }
 
 TEST(started_programs_get_exact_arguments) {
-    const std::vector<std::string> args = {"a b", "", "C:\\tmp\\", "\"C:\\tmp\\\" b", "it's", "/c/x/y", "a\\\\b",
+    const std::vector<std::string> args = {"a b", "", "C:\\no-such-folder\\", "\"C:\\tmp\\\" b", "it's", "/c/x/y", "a\\\\b",
                                            "%PATH%", "x&y|z<1>2^3", "*", "ü€😀", "line\nbreak", "\ttab"};
     std::string expected;
     for (const std::string& a : args) (expected += a) += '\0';
