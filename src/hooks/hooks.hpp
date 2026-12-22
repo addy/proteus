@@ -70,11 +70,11 @@ struct ShellHookSpec {
     Layer layer = Layer::Project;
 };
 
-// Reads the hooks of a hooks.json file. path only labels the warnings.
-std::vector<ShellHookSpec> parse_hooks_json(const std::string& json,
-                                            const std::string& path,
-                                            Layer layer,
-                                            std::vector<std::string>* warnings_out = nullptr);
+// Reads the hooks of a hooks.json file, or says where and why it can't be read. path is what messages call the file.
+Result<std::vector<ShellHookSpec>> parse_hooks_json(const std::string& json,
+                                                    const std::string& path,
+                                                    Layer layer,
+                                                    std::vector<std::string>* warnings_out = nullptr);
 
 struct PluginCommandInfo {
     std::string name;
@@ -113,7 +113,8 @@ public:
     HookEngine& operator=(const HookEngine&) = delete;
 
     // Loads JS/TS plugins (hooks/*.js, hooks/*.ts) and external shell hooks (hooks.json)
-    // in deterministic precedence order: Project -> User -> /zip/.
+    // in deterministic precedence order: Project -> User -> /zip/. A hooks.json that can't be read is an error, because
+    // one of its hooks may be there to block something. The other files are loaded all the same.
     Status load_from_overlay(const OverlayFS& overlay, std::vector<std::string>* warnings_out = nullptr);
 
     // Programmatic registration (useful for tests or explicit CLI flags).

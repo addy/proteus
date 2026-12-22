@@ -131,6 +131,7 @@ public:
     // State inspection & test helpers.
     void sync_from_session();
     void add_notice(std::string text, bool is_error = false);
+    void show_mistakes(std::vector<std::string> mistakes);
     void add_user_item(std::string text, std::vector<std::string> image_labels = {},
                        std::string badge = "");
     bool auto_turns_paused() const { return auto_turns_paused_; }
@@ -508,6 +509,9 @@ private:
     std::string unsent_hint_;
     std::string brief_hint_;  // until the next key
     std::string shell_name_;  // that runs the commands of the user
+
+    std::vector<std::string> mistakes_;  // in config.json, when it was last read
+    AppConfig read_config();
 
     KeyHelp key_help_;  // the steps to a key while the provider has none
     void check_key();

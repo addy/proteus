@@ -1134,7 +1134,11 @@ int cmd_serve_mcp(int argc, char** argv) {
     std::string workspace = get_cwd_str();
     opts.workspace_dir = workspace;
 
-    const std::string shell = shell_setting(opts.shell, overlay.load_config()).spec;
+    const auto cfg = overlay.load_config();
+    if (cfg.ok()) {
+        for (const auto& line : cfg.value->mistakes) std::fprintf(stderr, "proteus: %s\n", line.c_str());
+    }
+    const std::string shell = shell_setting(opts.shell, cfg).spec;
     opts.shell = proteus::pick_tool_shell(shell).spec;
 
     proteus::HttpClient http;
@@ -1157,7 +1161,10 @@ int cmd_serve_mcp(int argc, char** argv) {
 
     proteus::PermissionEngine perms(&store);
     perms.load_defaults(workspace);
-    (void)perms.load_from_store();
+    if (const auto loaded = perms.load_from_store(); !loaded.ok()) {
+        std::fprintf(stderr, "Error: %s\n", loaded.error->message.c_str());
+        return 1;
+    }
 
     // Load locked Apparatus policy strictly from /zip/ BEFORE applying CLI --mode / --yolo.
     std::vector<std::string> locked_disabled_tools;
@@ -1204,6 +1211,9 @@ int cmd_serve_mcp(int argc, char** argv) {
                 opts.disable_tools.push_back(dt);
             }
         }
+    } else if (pol.error->code != proteus::kErrNoFile) {
+        std::fprintf(stderr, "Error: %s\n", pol.error->message.c_str());
+        return 1;
     }
     if (perms.read_only()) {
         opts.read_only = true;
@@ -1253,15 +1263,18 @@ int cmd_serve_mcp(int argc, char** argv) {
     hooks.set_shell(shell);
     for (const auto& hpath : hooks_config_paths) {
         if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
-            std::fprintf(stderr, "Error loading hooks config (%s): %s\n",
-                         hpath.c_str(), st.error->message.c_str());
+            std::fprintf(stderr, "Error loading hooks config: %s\n", st.error->message.c_str());
             return 1;
         }
     }
     std::vector<std::string> hook_warns;
-    (void)hooks.load_from_overlay(overlay, &hook_warns);
+    const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns);
     for (const auto& w : hook_warns) {
         std::fprintf(stderr, "[hook warn] %s\n", w.c_str());
+    }
+    if (!hooks_loaded.ok()) {
+        std::fprintf(stderr, "Error: %s\n", hooks_loaded.error->message.c_str());
+        return 1;
     }
 
     proteus::McpServer server(std::move(opts), &overlay, &http, &perms,
@@ -1908,6 +1921,20 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     if (trust.quit) return 0;
     const bool notice_in_tui = interactive && !chat_mode;
     if (!trust.notice.empty() && !show_info && !notice_in_tui) output.say("warning", "proteus: ", trust.notice);
+    std::vector<std::string> mistakes;
+    if (const auto cfg = overlay.load_config(); cfg.ok()) mistakes = cfg.value->mistakes;
+    if (!notice_in_tui) {
+        for (const auto& line : mistakes) output.say("warning", "proteus: ", line);
+    }
+
+    // Proteus doesn't start if it can't read something that may be there to block something. What only shows something
+    // works all the same.
+    const bool only_shows = show_info || list_skills || !show_skill_name.empty() || list_sessions || !audit_session_id.empty() ||
+                            subcommand == "models";
+    const auto can_go_on = [&](const proteus::Status& loaded) {
+        if (!loaded.ok() && only_shows) output.say("warning", "proteus: ", loaded.error->message);
+        return loaded.ok() || only_shows;
+    };
 
     std::string db_path = db_override.empty() ? default_db_path(overlay) : db_override;
     if (db_override.empty() && overlay.raw_user_root().empty()) {
@@ -1983,7 +2010,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
 
     proteus::PermissionEngine perms(&store);
     perms.load_defaults(workspace);
-    (void)perms.load_from_store();
+    if (const auto loaded = perms.load_from_store(); !can_go_on(loaded)) return output.fail(1, loaded.error->message);
 
     // Load locked Apparatus policy strictly from /zip/ BEFORE applying CLI --mode / --yolo.
     if (overlay.apparatus_manifest().has_value()) {
@@ -2015,6 +2042,8 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         if (!pst.ok()) {
             return output.fail(1, "Error loading locked /zip/policy.json: " + pst.error->message);
         }
+    } else if (pol.error->code != proteus::kErrNoFile) {
+        return output.fail(1, pol.error->message);
     }
     if (!disabled_tools.empty()) {
         perms.set_disabled_tools(disabled_tools);
@@ -2048,12 +2077,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     proteus::HookEngine hooks(&mcp);
     for (const auto& hpath : hooks_config_paths) {
         if (auto st = hooks.load_hooks_json_explicit(hpath); !st.ok()) {
-            return output.fail(1, "Error loading hooks config (" + hpath + "): " + st.error->message);
+            return output.fail(1, "Error loading hooks config: " + st.error->message);
         }
     }
     std::vector<std::string> hook_warns;
-    (void)hooks.load_from_overlay(overlay, &hook_warns);
+    const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns);
     for (const auto& w : hook_warns) output.say("warning", "[hook warn] ", w);
+    if (!can_go_on(hooks_loaded)) return output.fail(1, hooks_loaded.error->message);
 
     // Tokens that stay here although the project's files ask for them, and settings that aren't used. Without a
     // word about it, a server would just look broken.
@@ -2367,6 +2397,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         if (!store_problem.empty()) app.add_notice(store_problem, true);
         if (!trust.notice.empty()) app.add_notice(trust.notice, false);
         if (!ca_notice.empty()) app.add_notice(ca_notice, true);
+        app.show_mistakes(mistakes);
         for (const auto& line : held_back) app.add_notice(line, false);
         if (!old_rules.empty()) app.add_notice(old_rules);
         if (!new_shell.empty()) app.add_notice(new_shell);

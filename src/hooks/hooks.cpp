@@ -1,5 +1,6 @@
 #include "hooks/hooks.hpp"
 
+#include "core/json_file.hpp"
 #include "core/lock_unless.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
@@ -13,6 +14,7 @@
 #include "llm/retry.hpp"
 #include "quickjs.h"
 #include "security/permissions.hpp"
+#include "security/project_trust.hpp"
 #include "store/store.hpp"
 #include "core/json_compact.hpp"
 
@@ -832,31 +834,30 @@ void HookEngine::add_shell_hook(ShellHookSpec spec) {
 Status HookEngine::load_hooks_json_explicit(const std::string& path) {
     auto raw = OverlayFS::read_raw_file(path);
     if (!raw.ok()) return Status::Err(raw.error->message);
-    yyjson_doc* check = yyjson_read(raw.value->c_str(), raw.value->size(), 0);
-    if (!check) return Status::Err("Invalid hooks JSON: " + path);
-    yyjson_doc_free(check);
     std::vector<std::string> warnings;
     auto specs = parse_hooks_json(*raw.value, path, Layer::Explicit, &warnings);
-    for (auto& spec : specs) add_shell_hook(std::move(spec));
+    if (!specs.ok()) return Status::Err(specs.error->message);
+    for (auto& spec : *specs.value) add_shell_hook(std::move(spec));
     if (!warnings.empty()) {
         return Status::Err(warnings.front());
     }
     return Status::Ok();
 }
 
-std::vector<ShellHookSpec> parse_hooks_json(const std::string& json,
-                                            const std::string& path,
-                                            Layer layer,
-                                            std::vector<std::string>* warnings_out) {
+Result<std::vector<ShellHookSpec>> parse_hooks_json(const std::string& json,
+                                                    const std::string& path,
+                                                    Layer layer,
+                                                    std::vector<std::string>* warnings_out) {
+    using Hooks = Result<std::vector<ShellHookSpec>>;
     std::vector<ShellHookSpec> out;
-    yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
-    if (!doc) return out;
-    yyjson_val* root = yyjson_doc_get_root(doc);
+    const JsonFile file(printable_path(path), json);
+    yyjson_val* root = file.root();
+    if (!root) return Hooks::Err(file.problem());
     yyjson_val* hooks_obj = yyjson_obj_get(root, "hooks");
     if (!yyjson_is_obj(hooks_obj)) hooks_obj = root;
 
     auto warn = [&](const std::string& msg) {
-        if (warnings_out) warnings_out->push_back(path + ": " + msg);
+        if (warnings_out) warnings_out->push_back(printable_path(path) + ": " + msg);
     };
 
     if (yyjson_is_obj(hooks_obj)) {
@@ -926,12 +927,13 @@ std::vector<ShellHookSpec> parse_hooks_json(const std::string& json,
             }
         }
     }
-    yyjson_doc_free(doc);
-    return out;
+    return Hooks::Ok(std::move(out));
 }
 
 Status HookEngine::load_from_overlay(const OverlayFS& overlay,
                                      std::vector<std::string>* warnings_out) {
+    std::string problems;
+    const auto broken = [&](const std::string& why) { problems += why + ". "; };
     // Project -> User -> Zip execution order!
     for (Layer layer : {Layer::Project, Layer::User, Layer::Zip}) {
         const std::string& root = overlay.layer_root(layer);
@@ -939,7 +941,10 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
         // 1. Load external hooks.json if present
         if (auto raw = overlay.read_layer_file(layer, "hooks.json"); raw.ok()) {
             auto specs = parse_hooks_json(*raw.value, join_path(root, "hooks.json"), layer, warnings_out);
-            for (auto& spec : specs) add_shell_hook(std::move(spec));
+            if (!specs.ok()) broken(specs.error->message);
+            for (auto& spec : specs.value.value_or(std::vector<ShellHookSpec>{})) add_shell_hook(std::move(spec));
+        } else if (raw.error->code != kErrNoFile) {
+            broken(raw.error->message);
         }
 
         // 2. Scan hooks/*.js and hooks/*.ts
@@ -947,7 +952,10 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
             if (!fn.ends_with(".js") && !fn.ends_with(".ts")) continue;
             std::string rel = join_path("hooks", fn);
             auto raw = overlay.read_layer_file(layer, rel);
-            if (!raw.ok()) continue;
+            if (!raw.ok()) {
+                if (warnings_out) warnings_out->push_back("Plugin '" + fn + "' doesn't load: " + raw.error->message);
+                continue;
+            }
             std::string pname = fn.substr(0, fn.rfind('.'));
             auto st = load_js_plugin_source(pname, *raw.value, join_path(root, rel), layer);
             if (!st.ok() && warnings_out) {
@@ -955,7 +963,8 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
             }
         }
     }
-    return Status::Ok();
+    if (problems.empty()) return Status::Ok();
+    return Status::Err(problems + "Proteus doesn't start without its hooks, because one of them may be there to block something.");
 }
 
 HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,

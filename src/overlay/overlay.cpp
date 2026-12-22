@@ -1,11 +1,13 @@
 #include "overlay/overlay.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/json_file.hpp"
 #include "core/process_util.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider.hpp"
 #include "security/github_tokens.hpp"
 #include "security/path_policy.hpp"
+#include "security/project_trust.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -367,13 +369,15 @@ static std::string overlay_file_key(std::string_view path) {
     return std::string(path);
 }
 
-void OverlayFS::use_project_snapshot(const std::map<std::string, std::string>& files, bool trusted) {
+void OverlayFS::use_project_snapshot(const std::map<std::string, std::string>& files, bool trusted,
+                                     const std::set<std::string>& unread) {
     project_source_ = ProjectSource::Snapshot;
     project_trusted_ = trusted;
     snapshot_ = std::make_shared<Snapshot>();
     for (const auto& [path, content] : files) {
         snapshot_->files[overlay_file_key(path)] = {path, content};
     }
+    for (const auto& path : unread) snapshot_->unread[overlay_file_key(path)] = path;
 }
 
 void OverlayFS::update_project_snapshot(const std::string& rel_path,
@@ -393,14 +397,23 @@ Result<std::string> OverlayFS::read_layer_file(Layer layer, std::string_view rel
             std::lock_guard<std::mutex> lk(snapshot_->mu);
             auto it = snapshot_->files.find(overlay_file_key(rel_path));
             if (it != snapshot_->files.end()) return Result<std::string>::Ok(it->second.content);
+            if (snapshot_->unread.count(overlay_file_key(rel_path))) {
+                return Result<std::string>::Err("Can't read " + printable_path(join_path(project_root_, rel_path)));
+            }
         }
-        return Result<std::string>::Err("Not in the project folder: " + std::string(rel_path));
+        return Result<std::string>::Err("Not in the project folder: " + std::string(rel_path), kErrNoFile);
     }
     const std::string& root = layer_root(layer);
     if (root.empty()) {
-        return Result<std::string>::Err(std::string("No folder for layer ") + layer_name(layer));
+        return Result<std::string>::Err(std::string("No folder for layer ") + layer_name(layer), kErrNoFile);
     }
-    return read_raw_file(join_path(root, rel_path));
+    const std::string path = join_path(root, rel_path);
+    auto raw = read_raw_file(path);
+    struct stat st {};
+    if (!raw.ok() && raw.error->code == kErrNoFile && lstat(path.c_str(), &st) == 0) {
+        return Result<std::string>::Err("Can't read " + printable_path(path) + ": it is a link to a file that doesn't exist");
+    }
+    return raw;
 }
 
 std::vector<std::string> OverlayFS::list_layer_files(Layer layer, std::string_view rel_dir) const {
@@ -409,11 +422,13 @@ std::vector<std::string> OverlayFS::list_layer_files(Layer layer, std::string_vi
         if (lock_mode_ == OverlayLock::None) {
             const std::string prefix = overlay_file_key(rel_dir) + "/";
             std::lock_guard<std::mutex> lk(snapshot_->mu);
-            for (const auto& [key, file] : snapshot_->files) {
+            const auto add = [&](const std::string& key, const std::string& path) {
                 if (key.starts_with(prefix) && key.find('/', prefix.size()) == std::string::npos) {
-                    names.push_back(file.path.substr(prefix.size()));
+                    names.push_back(path.substr(prefix.size()));
                 }
-            }
+            };
+            for (const auto& [key, file] : snapshot_->files) add(key, file.path);
+            for (const auto& [key, path] : snapshot_->unread) add(key, path);
         }
     } else if (const std::string& root = layer_root(layer); !root.empty()) {
         if (DIR* dir = opendir(join_path(root, rel_dir).c_str())) {
@@ -430,15 +445,20 @@ std::vector<std::string> OverlayFS::list_layer_files(Layer layer, std::string_vi
 
 Result<std::string> OverlayFS::read_zip_file(std::string_view rel_path) const {
     if (zip_root_.empty()) {
-        return Result<std::string>::Err("Zip root not configured");
+        return Result<std::string>::Err("Zip root not configured", kErrNoFile);
     }
     return read_raw_file(join_path(zip_root_, rel_path));
 }
 
 Result<std::string> OverlayFS::read_raw_file(const std::string& path) {
+    const auto cant_read = [&](int why) {
+        return Result<std::string>::Err("Can't read " + printable_path(path) + ": " + std::strerror(why));
+    };
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
-        return Result<std::string>::Err("Cannot open file: " + path);
+        const int why = errno;
+        if (why != ENOENT && why != ENOTDIR) return cant_read(why);
+        return Result<std::string>::Err("Cannot open file: " + path, kErrNoFile);
     }
 
     std::string data;
@@ -450,8 +470,9 @@ Result<std::string> OverlayFS::read_raw_file(const std::string& path) {
         }
         if (n < sizeof(buf)) {
             if (std::ferror(f)) {
+                const int why = errno;
                 std::fclose(f);
-                return Result<std::string>::Err("Read error on file: " + path);
+                return cant_read(why);
             }
             break;
         }
@@ -575,13 +596,10 @@ static std::string overlay_expand_env_vars(std::string_view in) {
     return out;
 }
 
-// Returns false if this isn't valid JSON.
-static bool merge_config_json(const std::string& json_str, AppConfig& cfg, bool expand_env) {
-    yyjson_doc* doc = yyjson_read(json_str.c_str(), json_str.size(), 0);
-    if (!doc) return false;
-
-    yyjson_val* root = yyjson_doc_get_root(doc);
-    if (yyjson_is_obj(root)) {
+// Adds what is wrong in the file to cfg.mistakes. Returns false if it can't be read at all.
+static bool merge_config_json(const std::string& path, const std::string& json_str, AppConfig& cfg, bool expand_env) {
+    const JsonFile file(printable_path(path), json_str);
+    if (yyjson_val* root = file.root()) {
         if (yyjson_val* dp = yyjson_obj_get(root, "default_provider"); yyjson_is_str(dp)) {
             cfg.default_provider = yyjson_get_str(dp);
         }
@@ -682,9 +700,10 @@ static bool merge_config_json(const std::string& json_str, AppConfig& cfg, bool 
                 }
             }
         }
+        return true;
     }
-    yyjson_doc_free(doc);
-    return true;
+    cfg.mistakes.push_back(file.problem() + ". Proteus uses nothing from this file.");
+    return false;
 }
 
 // `settings` with everything that `changes` has.
@@ -786,11 +805,14 @@ Result<AppConfig> OverlayFS::load_config() const {
     AppConfig own;  // without the project's changes
     bool has_project = false;
     for (Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
-        if (auto raw = read_layer_file(layer, "config.json"); raw.ok()) {
+        auto raw = read_layer_file(layer, "config.json");
+        if (raw.ok()) {
             has_project = layer == Layer::Project && !project_is_home_;
             if (has_project) own = cfg;
             // Only the packed /zip/ layer may name environment variables inside its values.
-            merge_config_json(*raw.value, cfg, /*expand_env=*/layer == Layer::Zip);
+            merge_config_json(join_path(layer_root(layer), "config.json"), *raw.value, cfg, /*expand_env=*/layer == Layer::Zip);
+        } else if (raw.error->code != kErrNoFile) {
+            cfg.mistakes.push_back(raw.error->message + ". Proteus uses nothing from this file.");
         }
     }
     complete_providers(cfg);
@@ -807,12 +829,10 @@ Result<AppConfig> OverlayFS::written_config(const std::vector<Layer>& layers) co
     cfg.default_provider.clear();
     for (const Layer layer : layers) {
         const auto raw = read_layer_file(layer, "config.json");
-        struct stat st {};
-        if (!raw.ok() && !layer_root(layer).empty() &&
-            (stat(join_path(layer_root(layer), "config.json").c_str(), &st) == 0 || (errno != ENOENT && errno != ENOTDIR))) {
-            return Result<AppConfig>::Err("config.json can't be read");
+        if (!raw.ok() && raw.error->code != kErrNoFile) return Result<AppConfig>::Err(raw.error->message);
+        if (raw.ok() && !merge_config_json(join_path(layer_root(layer), "config.json"), *raw.value, cfg, false)) {
+            return Result<AppConfig>::Err(cfg.mistakes.back());
         }
-        if (raw.ok() && !merge_config_json(*raw.value, cfg, false)) return Result<AppConfig>::Err("config.json isn't valid JSON");
     }
     return Result<AppConfig>::Ok(std::move(cfg));
 }
@@ -824,7 +844,7 @@ std::string OverlayFS::packed_defaults() const {
     };
     const AppConfig usual = built_in_config();
     AppConfig packed = usual;
-    if (auto raw = read_layer_file(Layer::Zip, "config.json"); raw.ok()) merge_config_json(*raw.value, packed, false);
+    if (auto raw = read_layer_file(Layer::Zip, "config.json"); raw.ok()) merge_config_json("config.json", *raw.value, packed, false);
     const std::string name = has_apparatus() ? apparatus_->name + "/" : "";
     return name.empty() && text(packed) == text(usual) ? "" : name + text(packed);
 }
