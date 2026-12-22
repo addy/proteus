@@ -65,6 +65,7 @@ proteus/
 │   │   ├── agent_loop.cpp/hpp  # AgentLoop, parallel reads, update_steps, compaction, finish gate
 │   │   ├── sessions.cpp/hpp    # Opens a saved session, and decides which provider, model and effort a session gets
 │   │   ├── saved_sessions.cpp/hpp # Age, folder and title of saved sessions for lists, `proteus sessions`
+│   │   ├── piped_input.cpp/hpp # What is piped into --print: waits for it, reads it, adds it to the prompt
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)

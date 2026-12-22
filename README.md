@@ -57,6 +57,7 @@ proteus --provider bedrock-mantle --aws-profile my-profile --aws-region us-east-
 ```sh
 proteus                                          # Interactive TUI
 proteus --print "explain the auth flow"          # One-shot agentic turn
+git diff | proteus --print "review this"         # The same, with piped input
 proteus --chat                                   # Line-mode REPL
 proteus --info                                   # Environment, overlay, skills, hooks, MCPs
 proteus --sessions                               # List saved sessions

@@ -205,6 +205,8 @@ public:
     const AgentConfig& config() const { return cfg_; }
     // What the current model can do, with the limits that the user has set.
     ModelFacts model() const;
+    // About how many tokens of every request go to the system prompt and the tools.
+    int64_t prefix_tokens();
     PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
     const std::string& output_folder() const { return spill_dir_; }  // for output that is too long. It goes with the session
@@ -332,6 +334,7 @@ private:
     std::string system_prompt() const;
     void load_instructions();
     void delete_spill_dir();
+    FrozenPrefix new_prefix() const;
     void freeze_prefix();
     bool restore_prefix(const SessionPrefix& saved);
     bool can_tell_changes() const;
