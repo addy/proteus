@@ -38,19 +38,23 @@ class SseParser {
 public:
     using Callback = std::function<bool(const SseEvent&)>;
 
-    explicit SseParser(Callback cb) : cb_(std::move(cb)) {}
+    // It gives up at an event with more than `most_bytes`.
+    explicit SseParser(Callback cb, size_t most_bytes = SIZE_MAX) : cb_(std::move(cb)), most_bytes_(most_bytes) {}
 
     // Feeds raw bytes; returns false if callback requested abort.
     bool feed(std::string_view chunk);
 
     // Flushes any remaining line/event on EOF.
     bool finish();
+    bool is_too_long() const { return too_long_; }
 
 private:
     bool process_line(std::string_view line);
     bool dispatch();
 
     Callback cb_;
+    const size_t most_bytes_;
+    bool too_long_ = false;
     std::string line_buf_;
     std::string cur_event_;
     std::string cur_data_;
@@ -76,6 +80,7 @@ struct HttpRequest {
     bool send_once = false;
     std::function<void()> on_sent = nullptr;  // from now on, the server may have read all of the request
     int answer_timeout_ms = 0;  // for each wait until the next part of the answer, if that isn't timeout_ms
+    size_t most_body = SIZE_MAX;  // bytes that request() reads. A longer answer is an error
 };
 
 struct HttpResponseMeta {

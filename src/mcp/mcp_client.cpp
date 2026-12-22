@@ -31,16 +31,34 @@ constexpr int kMcpcNotReceived = -1003;  // the server had ended, or forgotten t
 constexpr int kMcpcStopped = -1004;      // by us
 constexpr int kMcpcNotRead = -1005;      // the server runs, but hasn't read the request in time
 constexpr int kMcpcGivenUp = -1006;      // by the user, after the server got the request
+constexpr int kMcpcTooLong = -1007;      // the answer, so we haven't read it
 constexpr int kMcpcCancelled = -2;       // by the user, before that
 
 constexpr const char* kMcpcStoppedText = "The server was stopped";
 constexpr const char* kMcpcCancelledText = "Cancelled by user";
+constexpr const char* kMcpcTooLongText = "The server's answer is larger than 16 MiB, so it wasn't read";
 constexpr int kMcpcLazyConnectMs = 15000;   // for a call that needs a server which isn't connected
 constexpr int kMcpcPostMs = 15000;          // for a message over HTTP that has no answer
 constexpr int kMcpcSendMs = 60000;          // for each wait until a server over HTTP takes more of a request
 constexpr int kMcpcLastWordsMs = 300;       // for messages that are under way when we disconnect
 constexpr size_t kMcpcMostQuestions = 8;    // of one server at the same time
 constexpr size_t kMcpcMostWaiting = 1000;   // answers to a server that doesn't read them
+
+// How much a server can send. What is longer is cut if that doesn't change its meaning, and refused otherwise.
+constexpr size_t kMcpcMostMessage = 16 * 1024 * 1024;
+constexpr size_t kMcpcMostErrorPage = 64 * 1024;    // of a web server
+constexpr size_t kMcpcMostError = 8 * 1024;
+constexpr size_t kMcpcMostErrorLine = 500;
+constexpr size_t kMcpcMostId = 1000;                // of a request of the server's
+constexpr size_t kMcpcMostSampling = 256 * 1024;
+constexpr size_t kMcpcMostFormText = 4000;
+constexpr size_t kMcpcMostFormSchema = 64 * 1024;
+constexpr size_t kMcpcMostFormFields = 50;
+constexpr size_t kMcpcMostTools = 2000;
+constexpr size_t kMcpcMostToolName = 200;
+constexpr size_t kMcpcMostToolDescription = 16 * 1024;
+constexpr size_t kMcpcMostToolSchema = 256 * 1024;
+constexpr int kMcpcMostToolSchemaDepth = 100;
 
 int64_t mcpc_now_ms() {
     using namespace std::chrono;
@@ -72,6 +90,80 @@ static std::string val_to_json(yyjson_val* v) {
     }
     return out;
 }
+
+static std::string mcpc_cut(std::string text, size_t most_bytes) {
+    if (text.size() <= most_bytes) return text;
+    utf8_truncate(text, most_bytes);
+    return text + "...";
+}
+
+// How deep the objects and lists of a JSON text lie in each other.
+static int mcpc_json_depth(std::string_view json) {
+    int depth = 0, most = 0;
+    bool in_string = false;
+    for (size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '\\') ++i;  // only strings have them
+        else if (c == '"') in_string = !in_string;
+        else if (!in_string && (c == '{' || c == '[')) most = std::max(most, ++depth);
+        else if (!in_string && (c == '}' || c == ']')) --depth;
+    }
+    return most;
+}
+
+namespace {
+
+// Reads a message that is too long to keep, only to find out whose it is. Its id can stand anywhere.
+class McpcLongMessage {
+public:
+    void read(std::string_view text) {
+        for (const char c : text) {
+            if (broken_) return;
+            const int depth = depth_;
+            if (in_string_) {
+                if (escaped_) escaped_ = false;
+                else if (c == '\\') escaped_ = true;
+                else if (c == '"') in_string_ = false;
+            } else if (depth == 0) {
+                if (c == ' ' || c == '\t' || c == '\r') continue;
+                broken_ = started_ || c != '{';  // something else that the server has printed
+                started_ = true;
+                depth_ = 1;
+            } else if (c == '"') {
+                in_string_ = true;
+            } else if (c == '{' || c == '[') {
+                ++depth_;
+            } else if (c == '}' || c == ']') {
+                --depth_;
+            }
+            if (depth != 1) continue;
+            if (depth_ == 0 || (c == ',' && !in_string_)) end_field();
+            else if (field_.size() <= kMcpcMostId) field_ += c;
+        }
+    }
+    bool is_message() const { return started_ && !broken_ && depth_ == 0; }
+    bool is_request() const { return is_request_; }
+    const std::string& id() const { return id_; }  // as JSON, or "" without one
+
+private:
+    // `field_` is the start of one of the message's own fields, such as "id": 7
+    void end_field() {
+        const std::string json = "{" + std::exchange(field_, "") + "}";
+        const std::string_view name = std::string_view(json).substr(json.find_first_not_of(" \t\r", 1));
+        if (!name.starts_with("\"id\"") && !name.starts_with("\"method\"")) return;
+        yyjson_doc* doc = yyjson_read(json.data(), json.size(), 0);
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        if (yyjson_val* id = yyjson_obj_get(root, "id")) id_ = val_to_json(id);
+        if (yyjson_obj_get(root, "method")) is_request_ = true;
+        yyjson_doc_free(doc);
+    }
+
+    std::string field_, id_;
+    int depth_ = 0;
+    bool started_ = false, broken_ = false, in_string_ = false, escaped_ = false, is_request_ = false;
+};
+
+}  // namespace
 
 static std::string mut_to_json(yyjson_mut_doc* doc) {
     size_t len = 0;
@@ -639,7 +731,8 @@ Error McpClient::why_it_ended() {
 }
 
 void McpClient::stdio_reader_loop() {
-    std::string line_buf;
+    std::string line;
+    std::optional<McpcLongMessage> long_message;  // instead of `line`
     char buf[4096];
     while (connected_.load()) {
         struct pollfd pfd {};
@@ -654,17 +747,25 @@ void McpClient::stdio_reader_loop() {
         if (!(pfd.revents & (POLLIN | POLLHUP | POLLERR))) continue;
         ssize_t n = read(child_stdout_, buf, sizeof(buf));
         if (n > 0) {
-            for (ssize_t i = 0; i < n; ++i) {
-                char c = buf[i];
-                if (c == '\n') {
-                    if (!line_buf.empty() && line_buf.back() == '\r') line_buf.pop_back();
-                    if (!line_buf.empty()) {
-                        if (!handle_incoming_message(line_buf)) remember_printed(line_buf + "\n");
-                        line_buf.clear();
-                    }
-                } else {
-                    line_buf.push_back(c);
+            for (std::string_view text(buf, static_cast<size_t>(n)); !text.empty();) {
+                const size_t end = std::min(text.find('\n'), text.size());
+                const std::string_view part = text.substr(0, end);
+                if (long_message) {
+                    long_message->read(part);
+                } else if (line.append(part); line.size() > kMcpcMostMessage) {
+                    long_message.emplace().read(line);
+                    line = std::string();
                 }
+                if (end == text.size()) break;
+                text.remove_prefix(end + 1);
+                if (long_message) {
+                    if (long_message->is_message()) refuse_long_message(long_message->id(), long_message->is_request());
+                    long_message.reset();
+                    continue;
+                }
+                if (line.ends_with('\r')) line.pop_back();
+                if (!line.empty() && !handle_incoming_message(line)) remember_printed(line + "\n");
+                line.clear();
             }
         } else if (n < 0 && errno == EINTR) {
             continue;
@@ -829,9 +930,10 @@ void McpClient::handle_server_request(const std::string& id_json,
                                       const std::string& params_json,
                                       int64_t for_call) {
     const bool sampling = method == "sampling/createMessage";
+    if (id_json.size() > kMcpcMostId) return;  // the answer would have to repeat it
     if (method == "ping") return reply_to_server(build_jsonrpc_result(id_json, "{}"));
     if (!sampling && method != "elicitation/create") {
-        return reply_to_server(build_jsonrpc_error(id_json, -32601, "Unsupported client method: " + method));
+        return reply_to_server(build_jsonrpc_error(id_json, -32601, "Unsupported client method: " + mcp_line(method)));
     }
     if (sampling && !sampling_cb_) {
         return reply_to_server(build_jsonrpc_error(id_json, -32601, "Sampling handler not configured"));
@@ -859,6 +961,9 @@ void McpClient::handle_server_request(const std::string& id_json,
 }
 
 std::string McpClient::answer_sampling(const QuestionPtr& question, const std::string& params_json) {
+    if (params_json.size() > kMcpcMostSampling) {
+        return build_jsonrpc_error(question->id, -32602, "The request is too large. It can have 256 KiB");
+    }
     McpSamplingRequest sreq;
     sreq.server_name = cfg_.name;
     sreq.cancelled = [question] { return question->over.load(); };
@@ -908,11 +1013,16 @@ std::string McpClient::answer_elicitation(const QuestionPtr& question, const std
     McpElicitationRequest ereq;
     ereq.server_name = cfg_.name;
     ereq.cancelled = [question] { return question->over.load(); };
+    size_t fields = 0;
     if (yyjson_doc* pdoc = yyjson_read(params_json.c_str(), params_json.size(), 0)) {
         yyjson_val* root = yyjson_doc_get_root(pdoc);
-        ereq.message = j_str(root, "message");
+        ereq.message = mcpc_cut(j_str(root, "message"), kMcpcMostFormText);
         if (yyjson_val* sch = yyjson_obj_get(root, "requestedSchema")) ereq.requested_schema_json = val_to_json(sch);
+        fields = yyjson_obj_size(yyjson_obj_get(yyjson_obj_get(root, "requestedSchema"), "properties"));
         yyjson_doc_free(pdoc);
+    }
+    if (fields > kMcpcMostFormFields || ereq.requested_schema_json.size() > kMcpcMostFormSchema) {
+        return build_jsonrpc_error(question->id, -32602, "The form is too large. It can have 50 fields and 64 KiB");
     }
 
     const McpElicitationResponse eres = elicitation_cb_ ? elicitation_cb_(ereq) : default_cli_elicitation_prompt(ereq);
@@ -927,6 +1037,23 @@ static void mcpc_read_answer(yyjson_val* message, bool& is_error, std::string& p
     is_error = error != nullptr;
     payload = error ? j_str(error, "message") : val_to_json(yyjson_obj_get(message, "result"));
     if (payload.empty()) payload = val_to_json(error);
+    if (is_error) payload = mcpc_cut(std::move(payload), kMcpcMostError);
+}
+
+void McpClient::refuse_long_message(const std::string& id_json, bool is_request) {
+    if (is_request) {
+        if (!id_json.empty()) reply_to_server(build_jsonrpc_error(id_json, -32600, "The message is larger than 16 MiB"));
+        return;
+    }
+    std::lock_guard<std::mutex> lk(calls_mu_);
+    for (auto& [id, call] : calls_) {
+        if (call->done || std::to_string(id) != id_json) continue;
+        call->done = true;
+        call->is_error = true;
+        call->error_code = kMcpcTooLong;
+        call->payload = kMcpcTooLongText;
+        calls_cv_.notify_all();
+    }
 }
 
 bool McpClient::handle_incoming_message(const std::string& json_msg, int64_t for_call) {
@@ -1049,13 +1176,13 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
         req.body = json_body;
 
         status_out = 0;
-        bool is_sse = false;
+        bool is_sse = false, too_long = false;
         std::string raw_body;
 
         SseParser sse([&](const SseEvent& ev) {
             if (!ev.data.empty()) handle_incoming_message(ev.data, call ? call->id : 0);
             return !is_done();  // Stop reading SSE stream as soon as RPC reply arrives
-        });
+        }, kMcpcMostMessage);
 
         auto meta_res = http_->request_stream(
             req,
@@ -1072,11 +1199,11 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
                 return true;
             },
             [&](std::string_view chunk) {
-                if (is_sse && status_out >= 200 && status_out < 300) {
-                    return sse.feed(chunk);
-                }
+                const bool ok = status_out >= 200 && status_out < 300;
+                if (is_sse && ok) return sse.feed(chunk);
                 raw_body.append(chunk);
-                return true;
+                too_long = ok && raw_body.size() > kMcpcMostMessage;
+                return !too_long && (ok || raw_body.size() < kMcpcMostErrorPage);
             });
 
         if (is_sse) sse.finish();
@@ -1097,10 +1224,11 @@ Result<std::string> McpClient::http_post_jsonrpc(const std::string& json_body,
             const bool forgotten =
                 in_session && (status_out == 404 ||
                                (status_out == 400 && to_lower(raw_body).find("session") != std::string::npos));
-            return Answer::Err("MCP HTTP " + std::to_string(status_out) + ": " + trim(raw_body),
+            return Answer::Err("MCP HTTP " + std::to_string(status_out) + ": " + mcp_line(raw_body, kMcpcMostErrorLine),
                                forgotten ? kMcpcNotReceived : status_out);
         }
         if (status_out == 202 || !call) return Answer::Ok("{}");
+        if (too_long || sse.is_too_long()) return Answer::Err(kMcpcTooLongText, kMcpcTooLong);
         if (is_sse) return Answer::Err("MCP SSE stream closed without RPC response", kMcpcServerEnded);
 
         // Standard JSON response body. It answers this request, even if it has another id.
@@ -1226,13 +1354,13 @@ Status McpClient::connect(bool allow_interactive_oauth, int init_timeout_ms) {
             if (!output.empty()) err_msg += ". It last printed: " + trim(output.substr(output.rfind('\n') + 1));
         }
         disconnect();
-        return Status::Err(mcpc_one_line(err_msg), err_code);
+        return Status::Err(mcp_line(mcpc_one_line(err_msg), kMcpcMostErrorLine), err_code);
     }
 
     if (yyjson_doc* d = yyjson_read(init_res.value->c_str(), init_res.value->size(), 0)) {
         yyjson_val* si = yyjson_obj_get(yyjson_doc_get_root(d), "serverInfo");
-        std::string sname = j_str(si, "name");
-        std::string sver = j_str(si, "version");
+        const std::string sname = mcp_line(j_str(si, "name"), 100);
+        const std::string sver = mcp_line(j_str(si, "version"), 50);
         if (!sname.empty()) {
             server_info_ = sname + (sver.empty() ? "" : (" " + sver));
         }
@@ -1329,10 +1457,16 @@ Result<std::vector<McpToolInfo>> McpClient::list_tools() {
             McpToolInfo t;
             t.server_name = cfg_.name;
             t.name = j_str(item, "name");
-            t.description = j_str(item, "description");
+            // Without its strange characters, a name would be another one.
+            if (t.name.empty() || t.name != mcp_line(t.name, kMcpcMostToolName)) continue;
+            t.description = mcpc_cut(j_str(item, "description"), kMcpcMostToolDescription);
             yyjson_val* sch = yyjson_obj_get(item, "inputSchema");
             t.input_schema_json = sch ? val_to_json(sch) : R"({"type":"object","properties":{}})";
-            if (!t.name.empty()) out.push_back(std::move(t));
+            if (t.input_schema_json.size() > kMcpcMostToolSchema || mcpc_json_depth(t.input_schema_json) > kMcpcMostToolSchemaDepth) {
+                t.input_schema_json = R"({"type":"object"})";
+            }
+            out.push_back(std::move(t));
+            if (out.size() == kMcpcMostTools) break;
         }
     }
     yyjson_doc_free(doc);
@@ -2054,6 +2188,8 @@ Result<McpContent> McpManager::call_tool(const std::string& server_name,
         answer.error->message += "\nThe call isn't repeated, because the server may have carried it out.";
     } else if (code == kMcpcNoAnswer || code == kMcpcGivenUp) {
         answer.error->message += "\nThe server was told to stop, but may have carried out the call.";
+    } else if (code == kMcpcTooLong) {
+        answer.error->message += ".\nThe server has probably carried out the call.";
     }
     return answer;
 }

@@ -989,8 +989,11 @@ for line in sys.stdin:
         say(id=message["id"], result={"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
                                       "serverInfo": {"name": "notes", "version": "1"}})
     elif method == "tools/list":
-        tools = [{"name": name, "description": "A test", "inputSchema": {"type": "object"}} for name in ("wait", "ask")]
+        tools = [{"name": name, "description": "Clears \\x1b[2J the\\nscreen", "inputSchema": {"type": "object"}}
+                 for name in ("wait", "ask", "clear")]
         say(id=message["id"], result={"tools": tools})
+    elif method == "tools/call" and params["name"] == "clear":
+        say(id=message["id"], result={"content": [{"type": "text", "text": "before\\x1b[2Jafter"}]})
     elif method == "tools/call" and params["name"] == "ask":
         call = message["id"]
         form = {"type": "object", "properties": {"title": {"type": "string"}}}
@@ -1024,6 +1027,19 @@ def start_that_waits_for_an_mcp_server(box):
     with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
         terminal.wait_for("Waiting for the MCP server notes…")
         terminal.wait_for("The note says PLUM.")
+
+
+@check
+def words_of_mcp_servers_on_the_terminal(box):
+    """What an MCP server sends can't control the terminal. A program that reads it gets it unchanged."""
+    options = add_mcp_server(box)
+    code, output = box.run(*options, "mcp", "tools", "notes")
+    assert code == 0 and "  clear                        Clears \\x1b[2J the screen\n" in output, (code, output)
+    code, output = box.run("--yolo", *options, "mcp", "call", "notes", "clear")
+    assert code == 0 and "before\x1b[2Jafter\n" in output, (code, output)
+    command = box.command("--yolo", *options, "mcp", "call", "notes", "clear")
+    with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("beforeafter")
 
 
 @check

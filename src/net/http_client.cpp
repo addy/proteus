@@ -80,6 +80,9 @@ std::vector<std::string> loopback_addresses(std::string_view host) {
 
 Result<ParsedUrl> parse_url(std::string_view url) {
     ParsedUrl out;
+    if (std::any_of(url.begin(), url.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+        return Result<ParsedUrl>::Err("Invalid URL (it has control characters)");
+    }
     size_t scheme_end = url.find("://");
     if (scheme_end == std::string_view::npos) {
         return Result<ParsedUrl>::Err("Invalid URL (missing scheme): " + std::string(url));
@@ -150,6 +153,9 @@ bool SseParser::feed(std::string_view chunk) {
                 return false;
             }
             line_buf_.clear();
+        } else if (line_buf_.size() + cur_data_.size() >= most_bytes_) {
+            aborted_ = too_long_ = true;
+            return false;
         } else {
             line_buf_.push_back(c);
         }
@@ -1123,7 +1129,7 @@ static Status net_open_tunnel(int fd,
     return Status::Err(name + " doesn't allow a connection to " + server + code, kErrLasting);
 }
 
-static Result<std::string> gunzip_buffer(const std::string& input) {
+static Result<std::string> gunzip_buffer(const std::string& input, size_t most_bytes) {
     // Minimal RFC 1952 gzip header validation + raw deflate inflate via miniz.
     if (input.size() < 18 ||
         static_cast<unsigned char>(input[0]) != 0x1F ||
@@ -1155,6 +1161,13 @@ static Result<std::string> gunzip_buffer(const std::string& input) {
     }
 
     size_t deflate_len = input.size() - pos - 8;
+    if (most_bytes != SIZE_MAX) {
+        std::string out(most_bytes, '\0');
+        const size_t length = tinfl_decompress_mem_to_mem(out.data(), out.size(), input.data() + pos, deflate_len, 0);
+        if (length == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED) return Result<std::string>::Err("Gzip decompression failed");
+        out.resize(length);
+        return Result<std::string>::Ok(std::move(out));
+    }
     size_t out_len = 0;
     void* raw = tinfl_decompress_mem_to_heap(input.data() + pos, deflate_len, &out_len, 0);
     if (!raw) {
@@ -1683,16 +1696,18 @@ Result<HttpResponse> HttpClient::request(const HttpRequest& req) const {
         nullptr,
         [&](std::string_view chunk) {
             body.append(chunk);
-            return true;
+            return body.size() <= req.most_body;
         });
     if (!meta_res.ok()) {
         return Result<HttpResponse>::Err(meta_res.error->message, meta_res.error->code);
     }
 
+    if (body.size() > req.most_body) return Result<HttpResponse>::Err("The answer is too long");
+
     HttpResponse resp;
     resp.meta = std::move(*meta_res.value);
     if (to_lower(resp.meta.get_header("content-encoding")) == "gzip" && !body.empty()) {
-        auto dec = gunzip_buffer(body);
+        auto dec = gunzip_buffer(body, req.most_body);
         if (!dec.ok()) return Result<HttpResponse>::Err(dec.error->message);
         resp.body = std::move(*dec.value);
     } else {
