@@ -68,7 +68,7 @@ proteus/
 │   │   ├── key_help.cpp/hpp    # The steps to a key for this system and shell, if there is none
 │   │   ├── command_words.cpp/hpp # Words on the command line without an option: a prompt or a typo? Also the start of --help
 │   │   ├── saved_sessions.cpp/hpp # Age, folder and title of saved sessions for lists, `proteus sessions`
-│   │   ├── cli_args.cpp/hpp    # The options of Proteus, so that none of them is taken for a prompt
+│   │   ├── cli_args.cpp/hpp    # The options of Proteus, so that none of them is taken for a prompt, and what their values can be
 │   │   ├── piped_input.cpp/hpp # What is piped into --print: waits for it, reads it, adds it to the prompt
 │   │   ├── print_output.cpp/hpp # What --print, watch and --chat write: text, or the lines of --output-format jsonl
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
@@ -77,6 +77,7 @@ proteus/
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── json_file.cpp/hpp   # A JSON file that people write by hand: where a mistake in it is, and why it is one
+│   │   ├── run_settings.cpp/hpp # The settings of one run: config.json, then variables, then options, and which of them has won
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
 │   │   ├── typos.cpp/hpp       # How many typos are between two words, and which word was meant
 │   │   ├── text_regex.cpp/hpp  # Regexes for UTF-8 text, on QuickJS's regex engine

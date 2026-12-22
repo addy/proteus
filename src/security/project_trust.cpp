@@ -842,6 +842,7 @@ std::string printable_line(const std::string& text) {
 }
 
 std::string printable_path(const std::string& path) {
+    if (path == "/zip" || path.starts_with("/zip/")) return printable_line(path);  // inside the program, on Windows, too
     std::string out = trust_with_drive(normalize_slashes(path));
     if (trust_on_windows()) std::replace(out.begin(), out.end(), '/', '\\');
     return printable_line(out);

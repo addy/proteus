@@ -339,7 +339,7 @@ def which_shell(box):
     other = "cmd" if windows else "sh"
     box.write("config/.proteus/config.json", b'{"shell": "nu"}')
     for options, expected in (([], default), (["--shell", "auto"], default), (["--shell", other], rf"{other}(\.exe)? \[--shell\]"),
-                              (["-C", "config", "--trust-project"], r"\(Nushell\) \[config\.json\]")):
+                              (["-C", "config", "--trust-project"], r"\(Nushell\) \[.+[/\\]config[/\\]\.proteus[/\\]config\.json\]")):
         code, output = box.run("--info", *options)
         assert code == 0 and re.search(rf"  Shell: .*{expected}\n", output), (options, output)
     if not windows:

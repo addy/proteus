@@ -191,6 +191,24 @@ Per-provider overrides under `providers.<name>`: `base_url`, `model`, `effort`, 
 
 In a `base_url` and in the `url` of an MCP server, `localhost` and names that end with `.localhost` stand for this computer: `127.0.0.1`, or `::1` if nothing answers there. They need no DNS lookup.
 
+### Where a Value Comes From
+
+An option on the command line wins over a variable such as `PROTEUS_SHELL`, and both win over the files. Among these, the project's file wins over yours, and yours over the one that is packed into the program. `proteus --info` shows which value counts in the end, and the file, variable or option behind it. Put other options next to it to see what they change:
+
+```
+$ proteus --info --auto-compact-percent 70
+...
+  Settings:
+    default_provider      local                       /home/me/.proteus/config.json
+    max_turns             7                           /home/me/src/app/.proteus/config.json
+    auto_compact_percent  70                          --auto-compact-percent
+    shell_timeout_ms      5000                        PROTEUS_SHELL_TIMEOUT_MS
+    enable_meter          true                        default
+...
+    - local           model=qwen3                      key=set (LOCAL_KEY)
+      api_key_env, base_url, model from /home/me/.proteus/config.json
+```
+
 ### Mistakes in Your Files
 
 If Proteus can't read one of its files, for example because of a comma too many, it says where the mistake is, and why:

@@ -79,6 +79,10 @@ struct Skill {
     std::vector<std::string> companion_files;
 };
 
+// What settings come from, by their names in config.json: a file, an option such as "--model", or a variable. A setting
+// that isn't in here has its default.
+using SettingSources = std::map<std::string, std::string>;
+
 struct ProviderConfig {
     std::string base_url;
     std::string model;
@@ -95,6 +99,7 @@ struct ProviderConfig {
     std::map<std::string, std::string> headers;  // Extra HTTP headers (e.g. OpenAI-Project)
     int64_t context_window = 0;     // In tokens; 0: the one from AppConfig
     int max_tokens = 0;             // Output limit; 0: the one from AppConfig
+    SettingSources from;            // each header has an entry of its own: "headers.OpenAI-Project"
 };
 
 struct AppConfig {
@@ -113,12 +118,16 @@ struct AppConfig {
     bool verify_fail_closed = false;
     bool notifications = true;        // of the terminal interface
     std::map<std::string, ProviderConfig> providers;
+    SettingSources from;
     std::vector<std::string> notices;   // for the user: settings of the project that don't take effect
     std::vector<std::string> mistakes;  // for the user: what is wrong in a config.json, and where
 };
 
 // What is wrong in this config.json, as in AppConfig::mistakes. path is what messages call the file.
 std::vector<std::string> config_mistakes(const std::string& path, const std::string& json);
+
+// Makes the source of a setting in `to` the same as in `from`.
+void copy_source(const std::string& name, const SettingSources& from, SettingSources& to);
 
 // `settings` with everything that `changes` has.
 ProviderConfig with_changes(ProviderConfig settings, const ProviderConfig& changes);

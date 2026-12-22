@@ -596,7 +596,17 @@ static std::string overlay_expand_env_vars(std::string_view in) {
     return out;
 }
 
-static void read_provider_settings(JsonSettings& from, ProviderConfig& to, bool expand_env) {
+// The texts among the settings of a provider
+static constexpr std::pair<const char*, std::string ProviderConfig::*> kProviderTexts[] = {
+    {"base_url", &ProviderConfig::base_url},       {"model", &ProviderConfig::model},
+    {"effort", &ProviderConfig::effort},           {"api_key_env", &ProviderConfig::api_key_env},
+    {"api_key", &ProviderConfig::api_key},         {"api_mode", &ProviderConfig::api_mode},
+    {"auth_mode", &ProviderConfig::auth_mode},     {"aws_profile", &ProviderConfig::aws_profile},
+    {"aws_region", &ProviderConfig::aws_region},   {"aws_service", &ProviderConfig::aws_service},
+    {"enterprise_domain", &ProviderConfig::enterprise_domain},
+};
+
+static void read_provider_settings(JsonSettings& from, ProviderConfig& to, bool expand_env, const std::string& file) {
     const auto expanded = [&](const std::string& text) { return expand_env ? overlay_expand_env_vars(text) : text; };
     from.text("base_url", to.base_url);
     from.text("model", to.model);
@@ -613,12 +623,19 @@ static void read_provider_settings(JsonSettings& from, ProviderConfig& to, bool 
     if (const auto n = from.number("max_tokens", 1, INT32_MAX)) to.max_tokens = static_cast<int>(*n);
     std::map<std::string, std::string> headers;
     from.named_texts("headers", headers);
-    for (const auto& [name, value] : headers) to.headers[name] = expanded(value);
+    for (const auto& name : from.used()) {
+        if (name != "headers") to.from[name] = file;
+    }
+    for (const auto& [name, value] : headers) {
+        to.headers[name] = expanded(value);
+        to.from["headers." + name] = file;
+    }
 }
 
 // Adds what is wrong in the file to cfg.mistakes. Returns false if it can't be read at all.
 static bool merge_config_json(const std::string& path, const std::string& json_str, AppConfig& cfg, bool expand_env) {
-    const JsonFile file(printable_path(path), json_str);
+    const std::string source = printable_path(path);
+    const JsonFile file(source, json_str);
     if (!file.root()) {
         cfg.mistakes.push_back(file.problem() + ". Proteus uses nothing from this file.");
         return false;
@@ -638,13 +655,14 @@ static bool merge_config_json(const std::string& path, const std::string& json_s
     if (const auto n = from.number("max_verify_retries", 0, INT64_MAX)) cfg.max_verify_retries = static_cast<int>(std::min<int64_t>(*n, 5));
     from.flag("verify_fail_closed", cfg.verify_fail_closed);
     from.flag("notifications", cfg.notifications);
+    for (const auto& name : from.used()) cfg.from[name] = source;
     yyjson_val* providers = from.object("providers");
 
     // Settings that somebody has put one level too high or too low
     std::map<std::string, std::string> belongs_in_provider, belongs_at_top;
     JsonSettings none(file, nullptr, cfg.mistakes);
     ProviderConfig unused;
-    read_provider_settings(none, unused, false);
+    read_provider_settings(none, unused, false, "");
     for (const auto& name : none.names()) belongs_in_provider[name] = "is a setting of a provider, so it belongs in its entry in \"providers\".";
     belongs_in_provider["provider"] = "is called \"default_provider\" here.";
     belongs_in_provider["effort"] = "is called \"default_effort\" here.";
@@ -661,7 +679,7 @@ static bool merge_config_json(const std::string& path, const std::string& json_s
         yyjson_val* entry = entries.object(provider);
         if (!entry) continue;
         JsonSettings settings(file, entry, cfg.mistakes);
-        read_provider_settings(settings, cfg.providers[provider], expand_env);
+        read_provider_settings(settings, cfg.providers[provider], expand_env, source);
         settings.check_names(belongs_at_top);
     }
     entries.check_names();
@@ -674,26 +692,28 @@ std::vector<std::string> config_mistakes(const std::string& path, const std::str
     return cfg.mistakes;
 }
 
+void copy_source(const std::string& name, const SettingSources& from, SettingSources& to) {
+    const auto source = from.find(name);
+    if (source != from.end()) to[name] = source->second;
+    else to.erase(name);
+}
+
 // `settings` with everything that `changes` has.
 ProviderConfig with_changes(ProviderConfig settings, const ProviderConfig& changes) {
-    auto take = [](std::string& setting, const std::string& change) {
-        if (!change.empty()) setting = change;
+    const auto take = [&](const std::string& name, auto& setting, const auto& change) {
+        setting = change;
+        copy_source(name, changes.from, settings.from);
     };
-    if (!changes.api_key_env.empty()) settings.api_key.clear();  // or the key would win over the variable
-    take(settings.base_url, changes.base_url);
-    take(settings.model, changes.model);
-    take(settings.effort, changes.effort);
-    take(settings.api_key_env, changes.api_key_env);
-    take(settings.api_key, changes.api_key);
-    take(settings.api_mode, changes.api_mode);
-    take(settings.auth_mode, changes.auth_mode);
-    take(settings.aws_profile, changes.aws_profile);
-    take(settings.aws_region, changes.aws_region);
-    take(settings.aws_service, changes.aws_service);
-    take(settings.enterprise_domain, changes.enterprise_domain);
-    if (changes.context_window > 0) settings.context_window = changes.context_window;
-    if (changes.max_tokens > 0) settings.max_tokens = changes.max_tokens;
-    for (const auto& [header, value] : changes.headers) settings.headers[header] = value;
+    if (!changes.api_key_env.empty()) {  // or the key would win over the variable
+        settings.api_key.clear();
+        settings.from.erase("api_key");
+    }
+    for (const auto& [name, text] : kProviderTexts) {
+        if (!(changes.*text).empty()) take(name, settings.*text, changes.*text);
+    }
+    if (changes.context_window > 0) take("context_window", settings.context_window, changes.context_window);
+    if (changes.max_tokens > 0) take("max_tokens", settings.max_tokens, changes.max_tokens);
+    for (const auto& [header, value] : changes.headers) take("headers." + header, settings.headers[header], value);
     return settings;
 }
 
@@ -705,7 +725,10 @@ static ProviderConfig settings_behind(const AppConfig& cfg, const std::string& n
     const auto it = cfg.providers.find(shares_openai ? "openai" : builtin);
     if (it == cfg.providers.end() || it->first == name) return {};
     ProviderConfig settings = it->second;
-    if (shares_openai) settings.api_mode.clear();  // the name says which API
+    if (shares_openai) {  // the name says which API
+        settings.api_mode.clear();
+        settings.from.erase("api_mode");
+    }
     return settings;
 }
 
@@ -768,6 +791,17 @@ static AppConfig built_in_config() {
     return cfg;
 }
 
+// What the packed file only repeats is still the default.
+static void forget_usual_sources(AppConfig& cfg, const AppConfig& usual) {
+    if (cfg.default_provider == usual.default_provider) cfg.from.erase("default_provider");
+    for (const auto& [name, entry] : usual.providers) {
+        ProviderConfig& packed = cfg.providers[name];
+        for (const auto& [setting, text] : kProviderTexts) {
+            if (packed.*text == entry.*text) packed.from.erase(setting);
+        }
+    }
+}
+
 Result<AppConfig> OverlayFS::load_config() const {
     AppConfig cfg = built_in_config();
     AppConfig own;  // without the project's changes
@@ -779,6 +813,7 @@ Result<AppConfig> OverlayFS::load_config() const {
             if (has_project) own = cfg;
             // Only the packed /zip/ layer may name environment variables inside its values.
             merge_config_json(join_path(layer_root(layer), "config.json"), *raw.value, cfg, /*expand_env=*/layer == Layer::Zip);
+            if (layer == Layer::Zip) forget_usual_sources(cfg, built_in_config());
         } else if (raw.error->code != kErrNoFile) {
             cfg.mistakes.push_back(raw.error->message + ". Proteus uses nothing from this file.");
         }

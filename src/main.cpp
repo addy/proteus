@@ -3,6 +3,7 @@
 #include "core/command_words.hpp"
 #include "core/replay.hpp"
 #include "core/result.hpp"
+#include "core/run_settings.hpp"
 #include "core/json_compact.hpp"
 #include "core/key_help.hpp"
 #include "core/piped_input.hpp"
@@ -119,7 +120,7 @@ void print_usage() {
         "Usage:\n"
         "  proteus.com [opts]                           Launch interactive TUI (default on TTY)\n"
         "  proteus.com --tui [opts]                     Explicitly launch alternate-screen TUI\n"
-        "  proteus.com --info                           Show platform, /zip/ overlay, certs, skills, hooks, MCPs\n"
+        "  proteus.com --info                           Show platform, layers, every setting and its source, skills, hooks, MCPs\n"
         "  proteus.com --skills                         List merged skills across /zip/, user, and project\n"
         "  proteus.com --show-skill <name>              Print a skill's full content and metadata\n"
         "  proteus.com --sessions                       List saved sessions, those of this folder first\n"
@@ -403,35 +404,39 @@ int cmd_pack(int argc, char** argv) {
     return 0;
 }
 
-// The setting `shell`, and where it comes from. --shell wins over PROTEUS_SHELL, which wins over config.json.
-struct ShellSetting {
-    std::string spec;
-    const char* from;
+// What the options say about the things that --info shows.
+struct InfoOptions {
+    proteus::ModelFlags model;
+    std::string ca_bundle, db, mcp_config, system_prompt;
+    bool strict_mcp_config = false, sandbox = false;
+    std::string approvals;       // the mode that counts, and
+    std::string approvals_from;  // what has set it
 };
 
-ShellSetting shell_setting(const std::string& arg, const proteus::Result<proteus::AppConfig>& cfg) {
-    if (!arg.empty()) return {arg, "--shell"};
-    if (const char* env = std::getenv("PROTEUS_SHELL"); env && *env) return {env, "PROTEUS_SHELL"};
-    return {cfg.ok() ? cfg.value->shell : std::string(), "config.json"};
-}
-
-// An error if there is no such shell on this computer.
-proteus::Status check_shell(const ShellSetting& setting) {
-    const std::string from = setting.from;
-    return proteus::check_shell(from == "config.json" ? "\"shell\" in config.json" : from, setting.spec);
-}
-
+// `cfg` already has what the options say about its settings.
 int cmd_info(const proteus::OverlayFS& overlay,
              const proteus::HookEngine& hooks,
              proteus::Store* store,
-             const std::string& ca_override,
              const std::string& db_path,
-             const std::string& mcp_cfg_path,
-             bool strict_mcp,
-             bool sandbox_enabled,
-             const std::string& shell_override,
+             proteus::AppConfig cfg,
+             const InfoOptions& options,
              const proteus::ProjectTrustResult& trust) {
+    // The provider that a new session gets, because the options belong to it.
+    proteus::AppConfig chosen = cfg;
+    const auto choice = proteus::choose_provider(chosen, overlay, options.model, store);
+    const auto used = proteus::find_provider(cfg, options.model.provider.empty() ? chosen.default_provider : options.model.provider);
+    if (!options.model.provider.empty()) {
+        if (!used.ok()) {
+            std::fprintf(stderr, "Error: %s\n", used.error->message.c_str());
+            return 2;
+        }
+        cfg.default_provider = *used.value;
+        cfg.from["default_provider"] = "--provider";
+    }
+    if (used.ok()) cfg.providers[*used.value] = proteus::provider_settings(cfg, *used.value, options.model.settings);
+
     auto plat = proteus::get_platform_info();
+    const std::string executable = plat.exe_path.empty() ? "(unknown)" : proteus::printable_path(plat.exe_path);
     if (isatty(STDOUT_FILENO)) {
         std::fprintf(stdout,
                      "◢█\x1b[7;100m▎\x1b[0m███◣    \x1b[1mProteus %s\x1b[0m\n"
@@ -442,34 +447,34 @@ int cmd_info(const proteus::OverlayFS& overlay,
                      "██         Code Mode:  QuickJS-NG (TS type-stripping, ephemeral sandbox)\n",
                      kVersion,
                      plat.os_name.c_str(), plat.arch_name.c_str(),
-                     plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str(),
+                     executable.c_str(),
                      plat.has_zip_fs ? "mounted" : "not mounted",
-                     proteus::os_sandbox_label(sandbox_enabled));
+                     proteus::os_sandbox_label(options.sandbox));
     } else {
         std::fprintf(stdout, "Proteus %s\n", kVersion);
         std::fprintf(stdout, "  Platform:     %s/%s\n", plat.os_name.c_str(), plat.arch_name.c_str());
         std::fprintf(stdout, "  Executable:   %s\n",
-                     plat.exe_path.empty() ? "(unknown)" : plat.exe_path.c_str());
+                     executable.c_str());
         std::fprintf(stdout, "  /zip/ VFS:    %s\n", plat.has_zip_fs ? "mounted" : "not mounted");
-        std::fprintf(stdout, "  Sandbox:      %s\n", proteus::os_sandbox_label(sandbox_enabled));
+        std::fprintf(stdout, "  Sandbox:      %s\n", proteus::os_sandbox_label(options.sandbox));
         std::fprintf(stdout, "  Code Mode:    QuickJS-NG (TS type-stripping, ephemeral sandbox)\n");
     }
     std::fprintf(stdout, "  TUI Engine:   Alternate-screen (DEC 2026 sync, Truecolor, libgrapheme, Kitty keys)\n");
-    std::fprintf(stdout, "  SQLite DB:    %s\n", db_path.c_str());
+    std::fprintf(stdout, "  SQLite DB:    %s%s\n", proteus::printable_path(db_path).c_str(), options.db.empty() ? "" : " [--db]");
     std::fprintf(stdout, "  Layers:\n");
     std::fprintf(stdout, "    [zip]       %s\n", overlay.zip_root().c_str());
     if (overlay.lock_mode() == proteus::OverlayLock::All) {
         std::fprintf(stdout, "    [user]      (locked/ignored by lock_overlay=all)\n");
     } else {
         std::fprintf(stdout, "    [user]      %s\n",
-                     overlay.user_root().empty() ? "(none)" : overlay.user_root().c_str());
+                     overlay.user_root().empty() ? "(none)" : proteus::printable_path(overlay.user_root()).c_str());
     }
     if (overlay.lock_mode() != proteus::OverlayLock::None) {
         std::fprintf(stdout, "    [proj]      (locked/ignored by lock_overlay=%s)\n",
                      proteus::overlay_lock_name(overlay.lock_mode()));
     } else {
         std::fprintf(stdout, "    [proj]      %s%s\n",
-                     overlay.raw_project_root().empty() ? "(none)" : overlay.raw_project_root().c_str(),
+                     overlay.raw_project_root().empty() ? "(none)" : proteus::printable_path(overlay.raw_project_root()).c_str(),
                      trust.status.empty() ? "" : (" (" + trust.status + ")").c_str());
         if (!trust.skipped.empty()) {
             std::fprintf(stdout, "                Left out:");
@@ -494,11 +499,13 @@ int cmd_info(const proteus::OverlayFS& overlay,
     }
 
     std::string ca_notice;
-    auto ca = overlay.load_ca_bundle(ca_override, &ca_notice);
+    auto ca = overlay.load_ca_bundle(options.ca_bundle, &ca_notice);
     if (ca.ok()) {
         std::fprintf(stdout, "  CA Bundle:    [%s] %s (%zu bytes)\n",
-                     proteus::layer_name(ca.value->layer),
-                     ca.value->resolved_path.c_str(),
+                     !options.ca_bundle.empty()                      ? "--ca-bundle"
+                     : ca.value->layer == proteus::Layer::Explicit ? "SSL_CERT_FILE"
+                                                                     : proteus::layer_name(ca.value->layer),
+                     proteus::printable_path(ca.value->resolved_path).c_str(),
                      ca.value->content.size());
     } else {
         std::fprintf(stdout, "  CA Bundle:    MISSING (%s)\n", ca.error->message.c_str());
@@ -512,10 +519,12 @@ int cmd_info(const proteus::OverlayFS& overlay,
     std::fprintf(stdout, "  Proxy:        %s\n", proxies.empty() ? "(none)" : proxies.c_str());
 
     auto sys = overlay.read_overlay_file("prompts/system.md");
-    if (sys.ok()) {
+    if (!options.system_prompt.empty()) {
+        std::fprintf(stdout, "  System Prompt:[--system] (%zu bytes)\n", options.system_prompt.size());
+    } else if (sys.ok()) {
         std::fprintf(stdout, "  System Prompt:[%s] %s (%zu bytes)\n",
                      proteus::layer_name(sys.value->layer),
-                     sys.value->resolved_path.c_str(),
+                     proteus::printable_path(sys.value->resolved_path).c_str(),
                      sys.value->content.size());
     }
 
@@ -524,7 +533,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
     for (const auto& inst : insts) {
         std::fprintf(stdout, "    - [%s] %s (%zu bytes)\n",
                      proteus::layer_name(inst.layer),
-                     inst.resolved_path.c_str(),
+                     proteus::printable_path(inst.resolved_path).c_str(),
                      inst.content.size());
     }
 
@@ -561,7 +570,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
                  plugins.size(), hooks.shell_hook_count());
     for (const auto& p : plugins) {
         std::fprintf(stdout, "    - %-18s [%s] %s\n",
-                     p.name.c_str(), proteus::layer_name(p.layer), p.path.c_str());
+                     p.name.c_str(), proteus::layer_name(p.layer), proteus::printable_path(p.path).c_str());
     }
     auto slots = hooks.status_slots();
     if (!slots.empty()) {
@@ -571,7 +580,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
         }
     }
 
-    auto mcps = proteus::load_mcp_configs(overlay, mcp_cfg_path, strict_mcp);
+    auto mcps = proteus::load_mcp_configs(overlay, options.mcp_config, options.strict_mcp_config);
     if (mcps.ok()) {
         std::fprintf(stdout, "  MCP Servers:  %zu configured\n", mcps.value->size());
         for (const auto& [name, m] : *mcps.value) {
@@ -585,63 +594,44 @@ int cmd_info(const proteus::OverlayFS& overlay,
         }
     }
 
-    auto cfg = overlay.load_config();
-    {
-        const ShellSetting setting = shell_setting(shell_override, cfg);
-        const proteus::ToolShell shell = proteus::pick_tool_shell(setting.spec);
-        std::fprintf(stdout, "  Shell:        %s [%s]\n",
-                     proteus::resolve_shell_spec(shell.spec).display_label.c_str(),
-                     shell.why.empty() ? setting.from : shell.why.c_str());
-        if (shell.spec != setting.spec) {
-            std::fprintf(stdout, "  Hook Shell:   %s\n",
-                         proteus::resolve_shell_spec(setting.spec).display_label.c_str());
-        }
+    const proteus::ToolShell shell = proteus::pick_tool_shell(cfg.shell);
+    std::fprintf(stdout, "  Shell:        %s [%s]\n", proteus::resolve_shell_spec(shell.spec).display_label.c_str(),
+                 shell.why.empty() ? cfg.from["shell"].c_str() : shell.why.c_str());
+    if (shell.spec != cfg.shell) {
+        std::fprintf(stdout, "  Hook Shell:   %s\n", proteus::resolve_shell_spec(cfg.shell).display_label.c_str());
     }
-    if (cfg.ok()) {
-        if (!cfg.value->default_effort.empty()) {
-            std::fprintf(stdout, "  Providers (default: %s, effort: %s):\n",
-                         cfg.value->default_provider.c_str(),
-                         cfg.value->default_effort.c_str());
+    std::fprintf(stdout, "  Approvals:    %s [%s]\n", options.approvals.c_str(), options.approvals_from.c_str());
+
+    std::fprintf(stdout, "  Settings:\n");
+    for (const auto& line : proteus::describe_settings(cfg)) std::fprintf(stdout, "    %s\n", line.c_str());
+
+    const std::string effort = cfg.default_effort.empty() ? "" : ", effort: " + cfg.default_effort;
+    std::fprintf(stdout, "  Providers (default: %s%s):\n", cfg.default_provider.c_str(), effort.c_str());
+    if (!used.ok()) std::fprintf(stdout, "    %s\n", used.error->message.c_str());
+    if (const auto last = store ? proteus::last_choice(*store, overlay) : proteus::ModelChoice{};
+        !last.provider.empty() || !last.effort.empty()) {
+        const std::string last_model = last.provider + (last.model.empty() ? "" : "/" + last.model);
+        const std::string last_effort = last.effort.empty() ? "" : "effort: " + last.effort;
+        std::fprintf(stdout, "    Picked last, for new sessions in the TUI: %s%s%s\n", last_model.c_str(),
+                     !last_model.empty() && !last_effort.empty() ? ", " : "", last_effort.c_str());
+    }
+    if (!choice.provider.empty()) {
+        std::fprintf(stdout, "    Without a choice of yours: %s, because %s\n", choice.provider.c_str(), choice.why.c_str());
+    }
+    for (const auto& [name, p] : cfg.providers) {
+        const std::string canon = proteus::canonical_provider_name(name);
+        std::string key;
+        if (canon == "bedrock-mantle" || p.auth_mode == "aws_sigv4") {
+            key = "auth=" + proteus::aws_auth_status_summary(p);
+        } else if (canon == "copilot" || p.auth_mode == "copilot") {
+            key = "auth=" + proteus::copilot_auth_status_summary(store, p);
         } else {
-            std::fprintf(stdout, "  Providers (default: %s):\n", cfg.value->default_provider.c_str());
+            const proteus::KeySource source = proteus::find_key_source(name, p, store);
+            const bool has_key = source.kind == proteus::KeySource::Kind::Settings || source.kind == proteus::KeySource::Kind::Environment;
+            key = (has_key ? "key=set" : "key=unset") + (source.from.empty() ? "" : " (" + source.from + ")");
         }
-        if (const auto last = store ? proteus::last_choice(*store, overlay) : proteus::ModelChoice{};
-            !last.provider.empty() || !last.effort.empty()) {
-            const std::string model = last.provider + (last.model.empty() ? "" : "/" + last.model);
-            const std::string effort = last.effort.empty() ? "" : "effort: " + last.effort;
-            std::fprintf(stdout, "    Picked last, for new sessions in the TUI: %s%s%s\n", model.c_str(),
-                         !model.empty() && !effort.empty() ? ", " : "", effort.c_str());
-        }
-        proteus::AppConfig chosen = *cfg.value;
-        if (const auto choice = proteus::choose_provider(chosen, overlay, {}, store); !choice.provider.empty()) {
-            std::fprintf(stdout, "    Without a choice of yours: %s, because %s\n", choice.provider.c_str(), choice.why.c_str());
-        }
-        for (const auto& [name, p] : cfg.value->providers) {
-            std::string canon = proteus::canonical_provider_name(name);
-            if (canon == "bedrock-mantle" || p.auth_mode == "aws_sigv4") {
-                std::string auth_desc = proteus::aws_auth_status_summary(p);
-                std::fprintf(stdout, "    - %-15s model=%-26s auth=%s\n",
-                             name.c_str(), p.model.c_str(), auth_desc.c_str());
-            } else if (canon == "copilot" || p.auth_mode == "copilot") {
-                std::string auth_desc = proteus::copilot_auth_status_summary(store, p);
-                std::fprintf(stdout, "    - %-15s model=%-26s auth=%s\n",
-                             name.c_str(), p.model.c_str(), auth_desc.c_str());
-            } else {
-                bool has_key = !p.api_key.empty();
-                std::string key_env = p.api_key_env;
-                for (const auto& variable : proteus::api_key_variables(name, p)) {
-                    if (has_key) break;
-                    const char* value = std::getenv(variable.c_str());
-                    has_key = value && *value;
-                    if (has_key) key_env = variable;
-                }
-                std::fprintf(stdout, "    - %-15s model=%-26s key=%s (%s)\n",
-                             name.c_str(),
-                             p.model.c_str(),
-                             has_key ? "set" : "unset",
-                             key_env.c_str());
-            }
-        }
+        std::fprintf(stdout, "    - %-15s model=%-26s %s\n", name.c_str(), p.model.c_str(), key.c_str());
+        for (const auto& line : proteus::describe_sources(p.from)) std::fprintf(stdout, "      %s\n", line.c_str());
     }
     return 0;
 }
@@ -1149,13 +1139,11 @@ int cmd_serve_mcp(int argc, char** argv) {
     std::string workspace = get_cwd_str();
     opts.workspace_dir = workspace;
 
-    const auto cfg = overlay.load_config();
-    if (cfg.ok()) {
-        for (const auto& line : cfg.value->mistakes) std::fprintf(stderr, "proteus: %s\n", line.c_str());
-    }
-    const ShellSetting shell_from = shell_setting(opts.shell, cfg);
-    const std::string shell = shell_from.spec;
-    if (const auto found = check_shell(shell_from); !found.ok()) {
+    proteus::AppConfig cfg = overlay.load_config().value.value_or(proteus::AppConfig{});
+    for (const auto& line : proteus::apply_options(cfg, {.shell = opts.shell})) cfg.mistakes.push_back(line);
+    for (const auto& line : cfg.mistakes) std::fprintf(stderr, "proteus: %s\n", line.c_str());
+    const std::string shell = cfg.shell;
+    if (const auto found = proteus::check_shell(cfg); !found.ok()) {
         std::fprintf(stderr, opts.shell.empty() ? "proteus: %s\n" : "Error: %s\n", found.error->message.c_str());
         if (!opts.shell.empty()) return 2;
     }
@@ -1616,19 +1604,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     bool trust_project = false;
     bool yolo = false;
     bool sandbox = false;
-    bool finish_gate_cli = false;
-    std::string verify_script_cli;
-    int verify_retries_cli = -1;
-    bool verify_fail_closed_cli = false;
-    bool no_meter = false;
+    proteus::SettingOptions options;
     bool dry_run_cli = false;
     bool fail_on_drift = false;
     std::string replay_session_id;
     std::string replay_cassette_path;
     std::string export_cassette_path;
-    int auto_compact_percent_cli = -1;
     std::string mode_arg;
-    std::string shell_arg;
 
     std::string show_skill_name;
     std::string audit_session_id;
@@ -1652,7 +1634,6 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     std::string explicit_session_id;
     std::string output_format = "text";
     std::string output_path_arg;
-    int max_turns = -1;
 
     std::vector<std::string> positional;
 
@@ -1691,8 +1672,14 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         return 2;
     };
 
+    const std::map<std::string_view, const char*> provider_options = {
+        {"--model", "model"}, {"--base-url", "base_url"}, {"--api-key", "api_key"}, {"--api-mode", "api_mode"}, {"--effort", "effort"},
+        {"--aws-profile", "aws_profile"}, {"--aws-region", "aws_region"}, {"--enterprise", "enterprise_domain"},
+        {"--max-tokens", "max_tokens"}, {"--context-window", "context_window"},
+    };
     for (int i = arg_start; i < argc; ++i) {
         std::string_view arg(argv[i]);
+        if (const auto it = provider_options.find(arg); it != provider_options.end()) provider_flags.from[it->second] = arg;
         if (has_prompt(arg, "--print=", prompt)) { has_print = true; }
         else if (has_prompt(arg, "--initial-prompt=", initial_prompt)) {}
         else if (watch_mode && has_prompt(arg, "--prompt=", watch_prompt)) {}
@@ -1764,8 +1751,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             if (colon == std::string::npos || colon == 0) {
                 return output.fail(2, "--header expects <Key:Value>");
             }
-            provider_flags.headers[proteus::trim(spec.substr(0, colon))] =
-                proteus::trim(spec.substr(colon + 1));
+            const std::string name = proteus::trim(spec.substr(0, colon));
+            provider_flags.headers[name] = proteus::trim(spec.substr(colon + 1));
+            provider_flags.from["headers." + name] = "--header";
         } else if (arg == "--system") {
             system_arg = need_val(i, "--system");
         } else if (arg == "--append-system-prompt-file") {
@@ -1773,22 +1761,22 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         } else if (arg == "--max-tokens") {
             provider_flags.max_tokens = static_cast<int>(need_number(i, "--max-tokens", 1, INT32_MAX));
         } else if (arg == "--max-turns") {
-            max_turns = static_cast<int>(need_number(i, "--max-turns", 0, INT32_MAX));
+            options.max_turns = static_cast<int>(need_number(i, "--max-turns", 0, INT32_MAX));
         } else if (arg == "--context-window") {
             provider_flags.context_window = need_number(i, "--context-window", 1, INT64_MAX);
         } else if (arg == "--auto-compact-percent") {
-            auto_compact_percent_cli = static_cast<int>(need_number(i, "--auto-compact-percent", 0, 100));
+            options.auto_compact_percent = static_cast<int>(need_number(i, "--auto-compact-percent", 0, 100));
         } else if (arg == "--no-meter") {
-            no_meter = true;
+            options.no_meter = true;
         } else if (arg == "--verify" || arg == "--finish-gate") {
-            finish_gate_cli = true;
+            options.finish_gate = arg;
         } else if (arg == "--verify-script") {
-            verify_script_cli = need_val(i, "--verify-script");
-            finish_gate_cli = true;
+            options.verify_script = need_val(i, "--verify-script");
+            if (options.finish_gate.empty()) options.finish_gate = arg;
         } else if (arg == "--verify-retries") {
-            verify_retries_cli = static_cast<int>(need_number(i, "--verify-retries", 0, 5));
+            options.verify_retries = static_cast<int>(need_number(i, "--verify-retries", 0, 5));
         } else if (arg == "--verify-fail-closed") {
-            verify_fail_closed_cli = true;
+            options.verify_fail_closed = true;
         } else if (arg == "--dry-run") {
             dry_run_cli = true;
         } else if (arg == "--fail-on-drift") {
@@ -1804,7 +1792,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         } else if (arg == "--mode") {
             mode_arg = need_choice(i, "--mode", proteus::approval_mode_choices());
         } else if (arg == "--shell") {
-            shell_arg = need_val(i, "--shell");
+            options.shell = need_val(i, "--shell");
         } else if (arg == "--resume") {
             if (i + 1 < argc && argv[i + 1][0] != '-') resume_session_id = argv[++i];
             resume_from_list = resume_session_id.empty();
@@ -1926,9 +1914,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         if (notice_in_tui) mistakes.push_back(mistake);
         else output.say("warning", "proteus: ", mistake);
     };
-    if (const auto cfg = overlay.load_config(); cfg.ok()) {
-        for (const auto& mistake : cfg.value->mistakes) report(mistake);
-    }
+    proteus::AppConfig cfg = overlay.load_config().value.value_or(proteus::AppConfig{});
+    for (const auto& mistake : cfg.mistakes) report(mistake);
+    for (const auto& mistake : proteus::apply_options(cfg, options)) report(mistake);
 
     // Proteus doesn't start if it can't read something that may be there to block something. What only shows something
     // works all the same.
@@ -2016,11 +2004,13 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     if (const auto loaded = perms.load_from_store(); !can_go_on(loaded)) return output.fail(1, loaded.error->message);
 
     // Load locked Apparatus policy strictly from /zip/ BEFORE applying CLI --mode / --yolo.
+    std::string mode_from = "default";
     if (overlay.apparatus_manifest().has_value()) {
         const auto& am = *overlay.apparatus_manifest();
         if (!am.default_mode.empty()) {
             auto pm = proteus::parse_approval_mode(am.default_mode);
             if (pm.ok()) perms.set_mode(*pm.value);
+            mode_from = "/zip/apparatus.json";
         }
         for (const auto& dt : am.disabled_tools) {
             if (std::find(disabled_tools.begin(), disabled_tools.end(), dt) == disabled_tools.end()) {
@@ -2041,10 +2031,12 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         }
     }
     if (auto pol = overlay.read_zip_file("policy.json"); pol.ok()) {
+        const auto mode_before = perms.mode();
         auto pst = perms.load_policy_from_json(*pol.value, &disabled_tools);
         if (!pst.ok()) {
             return output.fail(1, "Error loading locked /zip/policy.json: " + pst.error->message);
         }
+        if (perms.mode() != mode_before) mode_from = "/zip/policy.json";
     } else if (pol.error->code != proteus::kErrNoFile) {
         return output.fail(1, pol.error->message);
     }
@@ -2058,20 +2050,23 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         auto mst = perms.try_set_mode(*parsed.value);
         if (!mst.ok()) {
             output.say("warning", "Warning: ", mst.error->message + " Keeping mode '" + proteus::approval_mode_name(perms.mode()) + "'.");
+        } else {
+            mode_from = "--mode";
         }
     }
     if (yolo) {
         auto yst = perms.try_set_yolo(true);
         if (!yst.ok()) {
             output.say("warning", "Warning: ", yst.error->message + " Keeping mode '" + proteus::approval_mode_name(perms.mode()) + "'.");
+        } else {
+            mode_from = "--yolo";
         }
     }
     perms.set_sandbox_enabled(sandbox);
     perms.set_non_interactive(watch_mode || !isatty(STDIN_FILENO));
-    const ShellSetting shell_from = shell_setting(shell_arg, overlay.load_config());
-    const std::string shell = shell_from.spec;
-    if (const auto found = check_shell(shell_from); !found.ok()) {
-        if (!shell_arg.empty()) return output.fail(2, found.error->message);
+    const std::string shell = cfg.shell;
+    if (const auto found = proteus::check_shell(cfg); !found.ok()) {
+        if (!options.shell.empty()) return output.fail(2, found.error->message);
         report(found.error->message);
     }
     const proteus::ToolShell tool_shell = proteus::pick_tool_shell(shell);
@@ -2097,8 +2092,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
 
     // Tokens that stay here although the project's files ask for them, and settings that aren't used. Without a
     // word about it, a server would just look broken.
-    std::vector<std::string> held_back;
-    if (auto c = overlay.load_config(); c.ok()) held_back = c.value->notices;
+    std::vector<std::string> held_back = cfg.notices;
     for (const auto& [_, server] : mcp.configs()) {
         for (const std::string* notice : {&server.held_back, &server.notice}) {
             if (!notice->empty() && !no_mcp) held_back.push_back(*notice);
@@ -2109,8 +2103,10 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
 
     if (show_info) {
-        return cmd_info(overlay, hooks, store.is_open() ? &store : nullptr,
-                        ca_override, db_path, mcp_cfg_path, strict_mcp, sandbox, shell_arg, trust);
+        const InfoOptions shown{.model = {provider_arg, provider_flags}, .ca_bundle = ca_override, .db = db_override, .mcp_config = mcp_cfg_path,
+                                .system_prompt = system_arg, .strict_mcp_config = strict_mcp, .sandbox = sandbox,
+                                .approvals = proteus::approval_mode_name(perms.mode()), .approvals_from = mode_from};
+        return cmd_info(overlay, hooks, store.is_open() ? &store : nullptr, db_path, std::move(cfg), shown, trust);
     }
     if (list_skills || !show_skill_name.empty()) {
         return cmd_skills(overlay, show_skill_name);
@@ -2227,8 +2223,6 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
 
     // Resolve LLM provider configuration
-    auto cfg_res = overlay.load_config();
-    proteus::AppConfig cfg = cfg_res.ok() ? std::move(*cfg_res.value) : proteus::AppConfig{};
     const proteus::ModelFlags model_flags{provider_arg, provider_flags};
     // Not in scripts: what somebody picks in the TUI must not change their model.
     const bool has_user = tui_mode || (chat_mode && isatty(STDIN_FILENO));
@@ -2251,24 +2245,16 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         return output.fail(2, "unknown effort '" + eff_effort + "' (use default, off, minimal, low, medium, high, xhigh or max)");
     }
     acfg.reasoning_effort = eff_effort;
-    acfg.max_turns = (max_turns >= 0) ? max_turns : (cfg.max_turns >= 0 ? cfg.max_turns : 0);
-    acfg.auto_compact_percent = (auto_compact_percent_cli >= 0) ? auto_compact_percent_cli
-                                                                : cfg.auto_compact_percent;
-    int64_t eff_shell_timeout = (cfg.shell_timeout_ms > 0) ? cfg.shell_timeout_ms : 120000;
-    if (const char* env_to = std::getenv("PROTEUS_SHELL_TIMEOUT_MS"); env_to && *env_to) {
-        const auto given = proteus::read_number("PROTEUS_SHELL_TIMEOUT_MS", env_to, 1);
-        if (given.ok()) eff_shell_timeout = *given.value;
-        else report(given.error->message);
-    }
-    acfg.default_shell_timeout_ms = eff_shell_timeout;
+    acfg.max_turns = std::max(cfg.max_turns, 0);
+    acfg.auto_compact_percent = cfg.auto_compact_percent;
+    acfg.default_shell_timeout_ms = cfg.shell_timeout_ms;
     acfg.shell = tool_shell.spec;
     hooks.set_shell(shell);
-    acfg.enable_meter = no_meter ? false : cfg.enable_meter;
-    acfg.finish_gate = finish_gate_cli ? true : cfg.finish_gate;
-    acfg.verify_script_path = !verify_script_cli.empty() ? verify_script_cli : cfg.verify_script_path;
-    acfg.max_verify_retries =
-        (verify_retries_cli >= 0) ? verify_retries_cli : std::clamp(cfg.max_verify_retries, 0, 5);
-    acfg.verify_fail_closed = verify_fail_closed_cli ? true : cfg.verify_fail_closed;
+    acfg.enable_meter = cfg.enable_meter;
+    acfg.finish_gate = cfg.finish_gate;
+    acfg.verify_script_path = cfg.verify_script_path;
+    acfg.max_verify_retries = cfg.max_verify_retries;
+    acfg.verify_fail_closed = cfg.verify_fail_closed;
     acfg.disabled_tools = disabled_tools;
     acfg.enable_tools = !no_tools;
     acfg.enable_feedback = !no_feedback;

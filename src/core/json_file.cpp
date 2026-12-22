@@ -94,13 +94,19 @@ yyjson_val* JsonSettings::any(const char* name) {
     yyjson_obj_foreach(object_, i, n, key, value) {
         if (!yyjson_equals_str(key, name) || (null_is_unset_ && yyjson_is_null(value))) continue;
         key_ = key;
+        used_.insert(name);
         return value;
     }
     return nullptr;
 }
 
-void JsonSettings::wrong(const std::string& what) {
+void JsonSettings::report(const std::string& what) {
     mistakes_.push_back(file_.place(key_) + ": " + json_file_name(key_) + " " + what);
+}
+
+void JsonSettings::wrong(const std::string& what) {
+    report(what);
+    used_.erase(yyjson_get_str(key_));
 }
 
 bool JsonSettings::text(const char* name, std::string& value) {
@@ -182,9 +188,9 @@ void JsonSettings::check_names(const std::map<std::string, std::string>& hints) 
         key_ = key;
         if (std::find(names_.begin(), names_.end(), name) != names_.end()) {
             const bool counts = !null_is_unset_ || !yyjson_is_null(value);
-            if (counts && !seen.insert(name).second) wrong("is here twice, and only the first one counts.");
+            if (counts && !seen.insert(name).second) report("is here twice, and only the first one counts.");
         } else if (const auto hint = hints.find(name); hint != hints.end()) {
-            wrong(hint->second);
+            report(hint->second);
         } else if (!is_note(key)) {
             mistakes_.push_back(file_.unknown(key, "setting", names_));
         }

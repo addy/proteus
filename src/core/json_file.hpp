@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,16 +79,21 @@ public:
 
     // The names that were asked for.
     const std::vector<std::string>& names() const { return names_; }
+    // Those of them that the file has, with something that can be used.
+    const std::set<std::string>& used() const { return used_; }
     // Reports the other names, and settings that are there twice. `hints` says something better about a name than that there
     // is no such setting.
     void check_names(const std::map<std::string, std::string>& hints = {});
 
 private:
+    void report(const std::string& what);
+
     const JsonFile& file_;
     yyjson_val* object_;
     std::vector<std::string>& mistakes_;
     const bool null_is_unset_;
     std::vector<std::string> names_;
+    std::set<std::string> used_;
     yyjson_val* key_ = nullptr;
 };
 
