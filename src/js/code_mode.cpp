@@ -3,7 +3,7 @@
 #include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
 #include "js/script_clock.hpp"
-#include "js/ts_stripper.hpp"
+#include "js/script_engine.hpp"
 #include "quickjs.h"
 #include "core/json_compact.hpp"
 #include "store/query_engine.hpp"
@@ -667,17 +667,8 @@ CodeModeExecutionResult CodeModeEngine::execute_promoted(const PromotedToolDef& 
                     std::to_string(opts.max_nested_depth) + ")",
                 true, 0, "", false, false};
     }
-    std::string js = rewrite_export_default(strip_typescript_types(def.source_ts),
-                                            "globalThis.__proteus_promoted_fn");
-    std::string wrapped = js +
-                          "\nif (typeof globalThis.__proteus_promoted_fn !== 'function') {\n"
-                          "  throw new TypeError('Promoted tool must export a default function');\n"
-                          "}\n"
-                          "const __pt_args = JSON.parse(globalThis.__proteus_promoted_args_json || '{}');\n"
-                          "return await globalThis.__proteus_promoted_fn(__pt_args, "
-                          "{ tools: globalThis.tools, mcp: globalThis.mcp, session: globalThis.session });\n";
     std::string safe_args = args_json.empty() ? "{}" : args_json;
-    return execute_internal(wrapped, session_id, parent_call_id, opts, &safe_args);
+    return execute_internal(def.source_ts, session_id, parent_call_id, opts, &safe_args);
 }
 
 CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& script_src,
@@ -771,13 +762,20 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     }
     JS_FreeValue(ctx, boot);
 
-    // Strip TypeScript type annotations while preserving line numbers.
-    // (execute_promoted already strips and rewrites `export default`.)
-    std::string js_code = promoted_args_json ? script_src : strip_typescript_types(script_src);
-    std::string wrapped;
-    if (opts.export_default_fn) {
-        js_code = rewrite_export_default(js_code, "globalThis.__verify_export");
-        wrapped =
+    ScriptFrame frame{"(async () => {\n", "\n})()", ""};
+    if (promoted_args_json) {
+        frame.export_target = "globalThis.__proteus_promoted_fn";
+        frame.after =
+            "\nif (typeof globalThis.__proteus_promoted_fn !== 'function') {\n"
+            "  throw new TypeError('Promoted tool must export a default function');\n"
+            "}\n"
+            "const __pt_args = JSON.parse(globalThis.__proteus_promoted_args_json || '{}');\n"
+            "return await globalThis.__proteus_promoted_fn(__pt_args, "
+            "{ tools: globalThis.tools, mcp: globalThis.mcp, session: globalThis.session });\n"
+            "})()";
+    } else if (opts.export_default_fn) {
+        frame.export_target = "globalThis.__verify_export";
+        frame.before =
             "(async () => {\n"
             "const ctx = Object.assign(\n"
             "  (typeof globalThis.__verify_ctx_json === \"string\" && globalThis.__verify_ctx_json.length > 0)\n"
@@ -787,8 +785,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             ");\n"
             "globalThis.ctx = ctx;\n"
             "globalThis.__verify_export = undefined;\n"
-            "const __verify_top = await (async () => {\n" +
-            js_code +
+            "const __verify_top = await (async () => {\n";
+        frame.after =
             "\n})();\n"
             "if (typeof globalThis.__verify_export === \"function\") {\n"
             "  return await globalThis.__verify_export(ctx);\n"
@@ -798,12 +796,8 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             "}\n"
             "return __verify_top;\n"
             "})()";
-    } else {
-        wrapped = "(async () => {\n" + js_code + "\n})()";
     }
-
-    JSValue promise = JS_Eval(ctx, wrapped.c_str(), wrapped.size(), "<code_exec>",
-                              JS_EVAL_TYPE_GLOBAL);
+    JSValue promise = eval_script(ctx, script_src, frame, "<code_exec>");
 
     CodeModeExecutionResult out;
     auto cleanup_async_calls = [&]() {

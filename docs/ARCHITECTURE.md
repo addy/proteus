@@ -124,7 +124,8 @@ proteus/
 │   │   ├── mcp_content.cpp/hpp # What tools and resources return: text, images, other files
 │   │   └── oauth.cpp/hpp       # OAuth 2.1 DCR (RFC 7591) + PKCE S256 loopback, renewal of logins
 │   ├── js/
-│   │   ├── ts_stripper.cpp/hpp # Newline-preserving TypeScript type stripper
+│   │   ├── ts_stripper.cpp/hpp # Finds the types in TypeScript as TypeScript's parser does, and removes them
+│   │   ├── script_engine.cpp/hpp # Runs JS/TS for Code Mode, plugins, promoted tools and verify.ts
 │   │   ├── promoted_tools.cpp/hpp # Persistent TS/JS micro-tool registry, validation & overlay loader
 │   │   ├── script_clock.hpp    # How long a script may take, without the time that it only waits for MCP servers
 │   │   ├── tool_search.cpp/hpp # Finds tools and shows their schemas as TypeScript
@@ -297,5 +298,5 @@ What is in the fat file, measured from the linker's map:
 | **Windows vs. POSIX builds** | Build with `cosmocc` on Linux/WSL/macOS; test resulting `.com` binaries on both Windows Terminal and POSIX shells. |
 | **APE ZIP integrity during `pack`** | Copy prefix byte-for-byte, rebuild central directory via `miniz`, and verify `/zip/certs/cacert.pem` access in `pack_subcommand_roundtrip`. |
 | **QuickJS-NG async & cancellation** | Drive microtasks while awaiting host tool/MCP futures and check the `JS_SetInterruptHandler` deadline so timeouts and `Ctrl+C` remain responsive. |
-| **TS type-stripper scope** | Targets standard LLM-emitted TS types (annotations, interfaces, type aliases, generics, `as` casts) while preserving line numbers. |
+| **TS type-stripper scope** | Removes what is only a type and keeps the line numbers. `enum`, `namespace` and parameter properties are more than types and give an error. Code that is nested more than 200 levels deep keeps its types, so it doesn't compile. |
 | **OAuth token storage** | Stored in a dedicated `0600` SQLite database table separate from shareable transcripts. |
