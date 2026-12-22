@@ -1927,6 +1927,7 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
             if (ho.action == HookAction::Deny) {
                 return Result<McpSamplingResponse>::Err("MCP sampling blocked by hook: " + ho.reason);
             }
+            if (ends_soon()) return Result<McpSamplingResponse>::Err("Proteus is ending");
         }
         if (cancelled()) return Result<McpSamplingResponse>::Err(kCancelled);
 
@@ -2522,6 +2523,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
             log_audit("deny", msg, true);
             return Result<PromotedToolDef>::Err(msg);
         }
+        if (ends_soon()) return Result<PromotedToolDef>::Err("Cancelled before the call");
         if (ho.action == HookAction::Ask) {
             force_ask = true;
             force_ask_reason = ho.reason;
@@ -2666,6 +2668,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
             log_audit("deny", msg, true);
             return Status::Err(msg);
         }
+        if (ends_soon()) return Status::Err("Cancelled before the call");
         if (ho.action == HookAction::Ask) {
             force_ask = true;
             force_ask_reason = ho.reason;
@@ -2828,7 +2831,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
         if (ho.action == HookAction::Deny) {
             return {"Subagent blocked by hook: " + ho.reason, true, "", "deny"};
         }
-        if (should_cancel && should_cancel()) return {"Error: Cancelled before the subagent started", true, "", "deny"};
+        if (ends_soon() || (should_cancel && should_cancel())) return {"Error: Cancelled before the subagent started", true, "", "deny"};
     }
 
     AgentConfig child_cfg = cfg_;
@@ -3225,7 +3228,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             return denied;
         }
         // The hook may have had no time for its decision.
-        if (should_cancel && should_cancel()) return {"Error: Cancelled before the call", true, "", "deny"};
+        if (ends_soon() || (should_cancel && should_cancel())) return {"Error: Cancelled before the call", true, "", "deny"};
         if (ho.action == HookAction::Ask) {
             force_ask = true;
             force_ask_reason = ho.reason;
@@ -3246,7 +3249,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             };
             auto ho = hooks_->fire(HookEvent::PostToolUse, payload, hook_name, stop);
             if (ho.cut_off) {
-                res.output = "[This call may have been carried out. Its output isn't shown, because a plugin was stopped before it was done with it]";
+                res.output = "[This call may have been carried out. Its output isn't shown, because a hook was stopped before it was done with it]";
             } else if (ho.updated_output.has_value()) {
                 res.output = *ho.updated_output;
             }
@@ -4201,7 +4204,7 @@ Result<std::string> AgentLoop::run_prompt_hooks(const std::string& typed, const 
         return Result<std::string>::Err("Prompt blocked by PrePrompt hook: " + ho.reason);
     }
     // The hook may have had no time to change the prompt.
-    if (should_cancel && should_cancel()) return Result<std::string>::Err("Cancelled by user", -2);
+    if (ends_soon() || (should_cancel && should_cancel())) return Result<std::string>::Err("Cancelled by user", -2);
     if (ho.updated_input.has_value() && !ho.updated_input->empty()) {
         prompt = *ho.updated_input;
     }

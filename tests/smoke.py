@@ -533,6 +533,64 @@ time.sleep(float(sys.argv[2]))
 
 
 @check
+def kept_once_hooks_are_done(box):
+    """A prompt or an output only joins the conversation once its hooks are done with it."""
+    box.write("word.txt", b"Nightingale\n")
+    box.write("hook.py", b"""import sys, time
+if "Nightingale" in sys.stdin.read():
+    open("started", "w").close()
+    time.sleep(30)
+""")
+    hook = {"command": sys.executable, "args": ["hook.py"]}
+    box.write("hooks.json", json.dumps({"hooks": {"PostToolUse": [hook], "PrePrompt": [hook]}}).encode())
+    asked = []
+
+    class Model(MockModel):
+        def answer(self, messages):
+            asked.append(json.dumps([m for m in messages if m["role"] != "system"]))
+            if messages[-1]["content"].startswith("Read"):
+                return call_tool("read", path="word.txt")
+            return {"content": f"Answer number {len(asked)}."}
+
+    def start(*options: str) -> Terminal:
+        command = box.command("--tui", "--yolo", "--hooks-config", box.path("hooks.json"), *start_mock_model(Model), *options)
+        return Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT)
+
+    def end_during_the_hook_for(terminal: Terminal, prompt: str) -> None:
+        terminal.press(prompt + "\r")
+        terminal.wait_until(lambda: os.path.exists(box.path("started")), "the hook")
+        expected = 129
+        if SYSTEM == "windows":
+            expected = send_signal(terminal)  # it reaches the hook, too
+        else:
+            os.killpg(terminal.program.process.pid, signal.SIGHUP)  # like a shell whose terminal closes
+        code = terminal.wait_for_exit()
+        assert code == expected, code
+        os.remove(box.path("started"))
+
+    def go_on(terminal: Terminal) -> None:
+        answer = f"Answer number {len(asked) + 1}."
+        terminal.press("Go on.\r")
+        terminal.wait_for(answer)
+        assert "Nightingale" not in asked[-1], asked[-1]
+
+    with start() as terminal:
+        terminal.wait_for("Ask Proteus")
+        end_during_the_hook_for(terminal, "Read it.")
+    with start("--continue") as terminal:
+        terminal.wait_for("Read it.")
+        go_on(terminal)
+        assert "Its output isn't shown" in asked[-1], asked[-1]
+        end_during_the_hook_for(terminal, "Say Nightingale.")
+    with start("--continue") as terminal:
+        terminal.wait_for("Go on.")
+        go_on(terminal)
+        assert "Nightingale" not in terminal.text(), terminal.text()
+        terminal.press("\x1b[A\x1b[A")  # Up twice, because the first one brings back what was sent last
+        terminal.wait_for("Say Nightingale.")
+
+
+@check
 def terminal_that_is_gone(box):
     """Without its terminal, the terminal interface ends in order, even if no signal has told it."""
     box.write("work.py", b"import time\nwhile True:\n    open('log', 'a').write('x')\n    time.sleep(0.05)\n")
