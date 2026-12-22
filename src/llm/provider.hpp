@@ -47,6 +47,7 @@ struct ToolCall {
     std::string name;
     std::string args_json;
     std::string thought_signature;  // Gemini opaque thoughtSignature for multi-turn tool calls
+    std::string unfolded_args{};    // all of args_json, while that holds a shortened version
 };
 
 struct ToolResultMessage {
@@ -54,6 +55,7 @@ struct ToolResultMessage {
     std::string tool_name;
     std::string content;
     bool is_error = false;
+    std::string unfolded{};  // all of content, while that holds a shortened version
 };
 
 struct ImageAttachment {

@@ -695,6 +695,47 @@ TEST(what_changes_during_a_session_is_told_at_its_end) {
     }
 }
 
+TEST(old_results_stay_whole_where_reasoning_comes_back) {
+    for (const ApiKind kind : kApis) {
+        const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";
+        AgentRig files("proteus_long", "");
+        std::vector<Reply> script;
+        for (int round = 0; round < 16; ++round) {
+            Reply reads{think("Part " + std::to_string(round) + ".")};
+            for (int k = 0; k < 4; ++k) {
+                const std::string id = std::to_string(round * 4 + k), name = "part" + id + ".txt";
+                std::string words;
+                for (int line = 0; line < 100; ++line) words += "part " + id + ", line " + std::to_string(line) + std::string(60, '.') + "\n";
+                write_file_str(files.ws + "/" + name, words);
+                reads.push_back(call("c" + id, "read", R"({"path":")" + name + "\"}"));
+            }
+            script.push_back(std::move(reads));
+        }
+        script.push_back({think("That's all."), say("Read.")});
+        StrictServer server(kind, script);
+        use_api(files, kind);
+        files.cfg.base_url = server.url();
+        files.cfg.auto_compact_percent = 0;
+        auto agent = files.agent();
+        const auto res = agent->run_turn("Read all parts", {});
+        CHECK_CASE(res.ok() && res.value->final_text == "Read.", api + (res.ok() ? res.value->final_text : res.error->message));
+        const auto log = server.log();
+        CHECK_CASE(!log.empty() && log.back().body.size() > 200000, api + "the results are large");
+
+        if (kind == ApiKind::Anthropic || kind == ApiKind::OpenAIResponses) {
+            for (const auto& problem : session_problems(kind, log)) CHECK_CASE(false, api + problem);
+            continue;
+        }
+        // Here Proteus shortens old results on purpose: it saves tokens, and no reasoning depends on them.
+        CHECK_CASE(has(log.back().body, "[Folded earlier read result"), api + "old results are shortened");
+        for (const auto& x : log) CHECK_CASE(x.refused.empty(), api + x.refused);
+        StrictServer claude(ApiKind::Anthropic, {{think("All there."), say("Yes.")}});
+        change_provider(*agent, ApiKind::Anthropic, claude.url());
+        CHECK_CASE(agent->run_turn("Is it all there?", {}).ok(), api + "on to Claude");
+        CHECK_CASE(!has(claude.log().back().body, "[Folded") && has(claude.log().back().body, "part 0, line 99"), api + "Claude gets all of them");
+    }
+}
+
 TEST(a_run_without_tools_leaves_the_list_of_tools_alone) {
     for (const ApiKind kind : kApis) {
         const std::string api = std::string(proteus::provider_kind_name(kind)) + ": ";

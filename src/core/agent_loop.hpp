@@ -248,6 +248,8 @@ public:
 
 private:
     CompletionRequest make_base_completion_request() const;
+    bool may_shorten_results() const;
+    void prepare_history();
     // The whole conversation with its frozen beginning.
     CompletionRequest make_session_request() const;
     std::vector<ToolSpec> collect_tools() const;
