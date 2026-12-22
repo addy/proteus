@@ -210,6 +210,9 @@ ZIP_TOOL := $(shell if [ -x "$(COSMO_BIN)/zip" ]; then echo "$(CURDIR)/$(COSMO_B
 
 .PHONY: all fetch dev release release-host install bench test test-program test-tooling compile-commands clean pack-assets FORCE
 
+# A program whose link has failed must not look finished to the next `make`.
+.DELETE_ON_ERROR:
+
 all: dev
 
 fetch:
@@ -294,7 +297,12 @@ $(BUILD_DIR)/proteus.com: $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a
 # --- Compact single-arch host release APE (reuses Clang -Oz unity release objects for local arch) ---
 release-host: $(BUILD_DIR)/proteus-host.com
 
-$(BUILD_DIR)/proteus-host.com: $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a
+# The architecture. When it changes, the program is linked again.
+$(REL_DIR)/host-arch: FORCE
+	@mkdir -p $(dir $@)
+	@echo "$(DEV_ARCH)" | cmp -s - $@ || echo "$(DEV_ARCH)" > $@
+
+$(BUILD_DIR)/proteus-host.com: $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a $(REL_DIR)/host-arch
 	@mkdir -p $(dir $@)
 	python3 scripts/link_compact.py --cosmo-bin $(COSMO_BIN) --mode $(DEV_ARCH) --work-dir $(REL_DIR) -o $@ $(REL_UNITY_OBJ) $(REL_JSON_OBJ) $(REL_DIR)/libdeps.a
 	@$(MAKE) --no-print-directory pack-assets TARGET_BIN=$(CURDIR)/$@
