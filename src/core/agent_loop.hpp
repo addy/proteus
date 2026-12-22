@@ -304,6 +304,7 @@ private:
     std::vector<std::pair<std::string, std::string>> prompt_sections() const;
     std::string system_prompt() const;
     void load_instructions();
+    void delete_spill_dir();
     void freeze_prefix();
     bool restore_prefix(const SessionPrefix& saved);
     bool can_tell_changes() const;

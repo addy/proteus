@@ -72,6 +72,9 @@ public:
     // `folder`, and the text says where.
     Result<std::string> get_output(const std::string& task_id, size_t max_bytes = 16384,
                                    const std::string& folder = "") const;
+    // For the end of a session: deletes its folder with saved output. If a task needs the folder, that waits
+    // until Proteus ends.
+    void delete_folder(const std::string& folder);
     // Stops a task with everything it started, waits until that is done, and says what happened.
     Result<std::string> kill_task(const std::string& task_id);
     std::vector<std::string> list_ids() const;
@@ -81,6 +84,7 @@ private:
 
     mutable std::mutex mu_;
     std::map<std::string, std::shared_ptr<BackgroundTask>> tasks_;
+    std::vector<std::string> folders_;  // to delete at the end
     BackgroundTracker* tracker_ = nullptr;
     std::string note_;
 };

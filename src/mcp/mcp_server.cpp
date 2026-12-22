@@ -726,12 +726,7 @@ McpServer::McpServer(McpServerOptions opts,
     }
 }
 
-McpServer::~McpServer() {
-    if (!spill_dir_.empty()) {
-        remove_output_folder(spill_dir_);
-        spill_dir_.clear();
-    }
-}
+McpServer::~McpServer() { shell_tasks_.delete_folder(spill_dir_); }
 
 bool McpServer::is_tool_exposed(std::string_view name) const {
     if (name.empty()) return false;

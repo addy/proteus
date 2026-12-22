@@ -504,6 +504,9 @@ public:
         return lines;
     }
 
+    // Whether the file with all of the output is in this folder, or will be if a running command prints more.
+    bool needs(const std::string& folder, bool running) const { return folder_ == folder && (file_ || running); }
+
     // The output so far as the model gets it: readable, and if it's long, shortened and with the path of a
     // file that has all of it.
     std::string shown(size_t max_chars) {
@@ -518,7 +521,7 @@ public:
             path_.clear();
         }
         const auto [text, saved] = readable(max_chars);
-        if (text.size() <= max_chars) return text;
+        if (text.size() <= max_chars) return shorten_output(text, max_chars, saved);
         std::string_view end = utf8_suffix(text, max_chars);
         if (const size_t line = end.find('\n') + 1; line != 0 && line < end.size()) end.remove_prefix(line);
         return "... [the end of " + std::to_string(size_) + " bytes of output" + (saved.empty() ? "" : "; " + saved) +
@@ -728,6 +731,19 @@ ShellTaskManager::~ShellTaskManager() {
         if (runs) task->stop(kLeavingPatienceMs);
     }
     for (auto& [_, task] : tasks_) task->thread.join();
+    tasks_.clear();
+    for (const std::string& folder : folders_) remove_output_folder(folder);
+}
+
+void ShellTaskManager::delete_folder(const std::string& folder) {
+    if (folder.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool needed = std::any_of(tasks_.begin(), tasks_.end(), [&](const auto& entry) {
+        std::lock_guard<std::mutex> task_lock(entry.second->mu);
+        return entry.second->output->needs(folder, entry.second->running);
+    });
+    if (needed) folders_.push_back(folder);
+    else remove_output_folder(folder);
 }
 
 Result<std::string> ShellTaskManager::start_background(const std::string& command,
