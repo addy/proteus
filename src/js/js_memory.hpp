@@ -8,12 +8,13 @@ struct JSRuntime;
 
 namespace proteus {
 
-// A QuickJS runtime whose scripts can use `max_bytes` of memory, and more for a moment. JS_FreeRuntime() frees it.
+// A QuickJS runtime whose scripts can use `max_bytes` of memory, and more for a moment. JS_FreeRuntime() frees it. An error
+// about the limit begins with `who_needs`.
 //
 // JS_SetMemoryLimit() won't do for scripts, because parts of QuickJS can't cope with getting no memory at all. So only a large
 // block is refused, such as a long text or a big array, which ends the script. Everything else it gets, until it is stopped:
 // the runtime's interrupt handler has to ask memory_stops_script().
-JSRuntime* new_js_runtime(size_t max_bytes);
+JSRuntime* new_js_runtime(size_t max_bytes, const char* who_needs = "The script needs");
 
 // Takes the place of JS_NewContext() where scripts run.
 JSContext* new_js_context(JSRuntime* rt);

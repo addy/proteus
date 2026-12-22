@@ -705,7 +705,7 @@ Status HookEngine::ensure_js_runtime_locked() {
     impl_ = new Impl();
     impl_->mcp = mcp_;
     impl_->registered = &registered_;
-    impl_->rt = new_js_runtime(64 * 1024 * 1024);
+    impl_->rt = new_js_runtime(256 * 1024 * 1024, "The plugins need");
     if (!impl_->rt) return Status::Err("Failed to create plugin QuickJS runtime");
     use_stack_of_this_thread(impl_->rt);
     JS_SetInterruptHandler(impl_->rt, plugin_interrupt_cb, impl_);
