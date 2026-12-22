@@ -923,7 +923,8 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
             store_, nullptr,
             [this](const std::string& nested_tool,
                    const std::string& nested_args,
-                   const std::string& parent_id) {
+                   const std::string& parent_id,
+                   const std::function<bool()>& /*script_is_over*/) {
                 return dispatch_tool(nested_tool, nested_args, parent_id);
             });
         auto cm = engine.execute(code, session_id_, call_id, cm_opts);

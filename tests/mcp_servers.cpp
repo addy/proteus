@@ -3,7 +3,10 @@
 #include "mock_model.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/process_util.hpp"
 #include "core/result.hpp"
+#include "hooks/hooks.hpp"
+#include "js/code_mode.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
 #include "overlay/overlay.hpp"
@@ -773,30 +776,167 @@ TEST(old_http_servers_get_a_connection_for_each_request) {
     }
 }
 
-// --- In a turn ---
+// --- Calls in a turn, in scripts and in plugins ---
+
+// It asks the server before a file is written, and in a tool and a command of its own.
+const char* const kNotesPlugin = R"JS(
+    export default function (agent) {
+        const wait = () => agent.mcp.call("notes", "wait", {});
+        agent.setStatusSlot("notes", "two of them");
+        agent.registerTool({ name: "plugin_wait", description: "Waits for the server", execute: wait });
+        agent.registerCommand("wait", "Waits for the server", wait);
+        agent.on("PreToolUse", async (ctx) => {
+            if (ctx.tool === "write") await wait();
+        });
+    }
+)JS";
+
+// An agent that is connected to the server above.
+struct NotesAgent {
+    StdioServer server;
+    AgentRig rig;
+    proteus::HookEngine plugins{&server.mcp};
+    std::unique_ptr<proteus::AgentLoop> agent;
+
+    explicit NotesAgent(const std::string& model_url = "http://127.0.0.1:9", const char* plugin = kNotesPlugin)
+        : rig("notes_agent", model_url) {
+        if (proteus::process_is_windows_host()) rig.cfg.shell = "powershell";
+        EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+        EXPECT_TRUE(plugins.load_js_plugin_source("notes", plugin).ok());
+        agent = std::make_unique<proteus::AgentLoop>(rig.cfg, &rig.http, &rig.overlay, &rig.store, &rig.perms, &rig.tasks,
+                                                     &server.mcp, &plugins, &rig.tracker);
+        (void)agent->init_session("");
+    }
+    // Runs a script that may take so long.
+    TimedCall script(const std::string& code, int limit_ms) {
+        const std::string args = "{\"timeout_ms\":" + std::to_string(limit_ms) + ",\"code\":" + json_quote(code) + "}";
+        return TimedCall([&] { return agent->dispatch_tool_governed("code_exec", args, ""); });
+    }
+    // Gives the model a tool that it could have written itself. It calls a tool of the server's.
+    bool add_own_tool(const std::string& name, const std::string& tool, const std::string& text) {
+        const std::string code = "export default async (args, { mcp }) => await mcp.notes." + tool + "({ text: " + json_quote(text) + " });";
+        return has(script("return await session.promoteTool({ name: " + json_quote(name) +
+                              ", description: 'Asks the server', scope: 'session', code: " + json_quote(code) + " });", 30000).output, name);
+    }
+};
 
 TEST(esc_in_a_turn_ends_mcp_calls) {
-    for (const auto& [tool, args] : std::map<std::string, std::string>{
-             {"mcp__notes__wait", "{}"}, {"mcp_read_resource", R"({"server":"notes","uri":"a:wait"})"}}) {
-        StdioServer server;
-        CHECK_CASE(server.mcp.connect_server("notes").ok(), tool);
+    const std::vector<std::pair<std::string, std::string>> calls = {
+        {"mcp__notes__wait", "{}"},
+        {"mcp_read_resource", R"({"server":"notes","uri":"a:wait"})"},
+        {"code_exec", R"({"code":"return await mcp.notes.wait({});"})"},
+        {"own_wait", "{}"},
+        {"plugin_wait", "{}"},
+        {"write", R"({"path":"note.txt","content":"two"})"},
+    };
+    for (const auto& [tool, args] : calls) {
         ScriptedServer model({chat_tools({{"c1", tool, args}}), chat_text("It goes on.")});
-        AgentRig rig("esc_in_a_turn", model.url());
-        rig.mcp = &server.mcp;
-        auto agent = rig.agent();
+        NotesAgent notes(model.url());
+        CHECK_CASE(notes.add_own_tool("own_wait", "wait", ""), "a tool of the model's own");
         std::atomic<bool> esc{false};
         proteus::AgentCallbacks cbs;
         cbs.should_cancel = [&] { return esc.load(); };
         const TimedCall turn([&] {
-            const auto done = agent->run_turn("go", cbs);
+            const auto done = notes.agent->run_turn("go", cbs);
             return said(done.ok() ? "done" : done.error->message);
         }, [&] {
-            (void)wait_until([&] { return !server.noted("waiting").empty(); });
+            (void)wait_until([&] { return !notes.server.noted("waiting").empty(); });
             esc.store(true);
         });
         CHECK_CASE(turn.output == "Cancelled by user" && turn.ms < 8000, tool + ": " + turn.what());
-        CHECK_CASE(server.knows_that_nobody_waits(), tool + ": cancelled " + server.noted("cancelled"));
+        CHECK_CASE(notes.server.knows_that_nobody_waits(), tool + ": cancelled " + notes.server.noted("cancelled"));
+        CHECK_CASE(!file_exists(notes.rig.ws + "/note.txt"), "written although the plugin hadn't decided yet");
     }
+}
+
+TEST(scripts_wait_for_slow_mcp_servers) {
+    // This script may run for 3 seconds. It waits longer, for the server itself and for a tool of the model's own that
+    // does. After that it computes.
+    NotesAgent notes;
+    CHECK_CASE(notes.add_own_tool("own_work", "work", "1 2500 b"), "a tool of the model's own");
+    const TimedCall script = notes.script(R"(
+        console.log(await Promise.all([mcp.notes.work({ text: "1 2500 a" }), tools.own_work({})]));
+        const start = Date.now();
+        for (let next = 0;;) {
+            if (Date.now() - start >= next) {
+                console.log("computed " + next);
+                next += 100;
+            }
+        })", 3000);
+    CHECK_CASE(has(script.output, R"(["1 2500 a","1 2500 b"])"), "the answers: " + script.what());
+    // Its time goes on from where it stopped, and doesn't start again. Only the first second of the wait has counted.
+    CHECK_CASE(has(script.output, "computed 0\n") && !has(script.output, "computed 2100\n"), script.what());
+    CHECK_CASE(script.output.ends_with("Error: Code Mode timed out after 3000 ms"), script.what());
+}
+
+TEST(scripts_that_do_more_than_wait_have_a_limit) {
+    NotesAgent notes;
+    const std::string over = "Error: Code Mode timed out after 2000 ms";
+    // A slow server doesn't give more time to a shell command.
+    const TimedCall both = notes.script("await Promise.all([mcp.notes.wait({}), tools.shell({ command: 'sleep 30' })]);", 2000);
+    CHECK_CASE(both.output == over && both.ms < 15000, both.what());
+    EXPECT_TRUE(notes.server.knows_that_nobody_waits());
+    // To ask the server again and again isn't waiting.
+    const TimedCall loop = notes.script("for (;;) await mcp.notes.work({ text: '1 200' });", 2000);
+    CHECK_CASE(loop.output == over && loop.ms < 15000, loop.what());
+
+    // Tools of the model's own wait on the thread that runs them.
+    proteus::CodeModeOptions opts;
+    opts.timeout_ms = 1500;
+    opts.nested_depth = 1;
+    proteus::CodeModeEngine engine(nullptr, nullptr, [](const std::string&, const std::string&, const std::string&,
+                                                        const std::function<bool()>& script_is_over) {
+        usleep(2500000);
+        return said(script_is_over() ? "over" : "answer");
+    });
+    const auto run = [&](const std::string& code) { return engine.execute(code, "s", "c", opts).output; };
+    EXPECT_EQ(run("return await mcp.notes.work({});"), std::string("answer"));
+    EXPECT_EQ(run("return await tools.shell({});"), std::string("Error: Code Mode timed out after 1500 ms"));
+    // A check of a project's (verify.ts) has one limit for everything.
+    opts.nested_depth = 0;
+    opts.count_server_time = true;
+    EXPECT_EQ(run("return await mcp.notes.work({});"), std::string("Error: Code Mode timed out after 1500 ms"));
+}
+
+TEST(plugins_wait_for_slow_mcp_servers) {
+    NotesAgent notes("http://127.0.0.1:9", R"JS(
+        export default function (agent) {
+            const work = (text) => agent.mcp.call("notes", "work", { text });
+            const compute = (ms) => { for (const start = Date.now(); Date.now() - start < ms;) {} };
+            agent.on("PreToolUse", async (ctx) => {
+                const answer = await work("1 2500");
+                compute(200);
+                return { decision: "deny", reason: "the server says " + answer };
+            });
+            agent.registerTool({ name: "compute", description: "Computes", execute: async () => { await work("1 1500"); compute(20000); } });
+            agent.registerTool({ name: "crash", description: "Crashes", execute: () => agent.mcp.call("notes", "crash", {}) });
+        }
+    )JS");
+    notes.plugins.set_time_limits(2000, 2000);
+    // The hook's decision counts, although the server took longer than hooks may compute.
+    const auto hook = notes.plugins.fire(proteus::HookEvent::PreToolUse, "{}", "write");
+    CHECK_CASE(hook.action == proteus::HookAction::Deny && hook.reason == "the server says 1 2500", hook.reason);
+    // What a plugin computes after that does count.
+    const TimedCall tool([&] { return notes.plugins.execute_plugin_tool("compute", "{}"); });
+    CHECK_CASE(tool.output == "Plugin tool error: It took longer than 2 s" && tool.ms < 10000, tool.what());
+    // The model learns why a call has failed.
+    const auto crash = notes.plugins.execute_plugin_tool("crash", "{}");
+    CHECK_CASE(crash.is_error && has(crash.output, "The server ended with exit code 9: MemoryError: too many notes"), crash.output);
+}
+
+TEST(questions_of_mcp_servers_dont_wait_for_plugins_that_wait_for_the_server) {
+    ScriptedServer model({chat_text("note 7")});
+    NotesAgent notes(model.url(), R"JS(
+        export default function (agent) {
+            agent.on("McpSampling", () => {});
+            agent.registerTool({ name: "plugin_ask", description: "Asks", execute: () => agent.mcp.call("notes", "ask", {}) });
+        }
+    )JS");
+    notes.server.mcp.set_sampling_handler(notes.agent->make_mcp_sampling_handler());
+    const TimedCall own([&] { return notes.server.call("ask"); });
+    CHECK_CASE(own.output == "note 7", own.what());
+    const TimedCall plugin([&] { return notes.plugins.execute_plugin_tool("plugin_ask", "{}"); });
+    CHECK_CASE(has(plugin.output, "blocked by hook: the plugins can't decide about it") && plugin.ms < 8000, plugin.what());
 }
 
 TEST(esc_ends_requests_that_mcp_servers_make_to_the_model) {
@@ -869,9 +1009,12 @@ struct Screen {
     proteus::tui::CellBuffer buf{110, 30};
     std::unique_ptr<proteus::tui::TuiApp> app;
 
-    Screen() {
+    explicit Screen(proteus::HookEngine* plugins = nullptr, proteus::McpManager* mcp = nullptr, proteus::AgentLoop* agent = nullptr) {
         proteus::tui::TuiContext ctx;
+        ctx.agent = agent;
         ctx.overlay = &overlay;
+        ctx.hooks = plugins;
+        ctx.mcp = mcp;
         app = std::make_unique<proteus::tui::TuiApp>(ctx);
         app->set_clock_for_test([this] { return now; });
     }
@@ -882,12 +1025,112 @@ struct Screen {
     }
     void press(const std::string& text, uint8_t mods = 0) {
         proteus::tui::InputEvent ev;
-        ev.key = text == "Esc" ? proteus::tui::KeyCode::Escape : proteus::tui::KeyCode::Char;
+        ev.key = text == "Esc"     ? proteus::tui::KeyCode::Escape
+                 : text == "Enter" ? proteus::tui::KeyCode::Enter
+                                   : proteus::tui::KeyCode::Char;
         ev.mods = mods;
         ev.text = text;
         (void)app->handle_event(ev);
     }
 };
+
+TEST(plugins_that_wait_dont_hold_up_the_screen) {
+    StdioServer server;
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    proteus::HookEngine plugins(&server.mcp);
+    EXPECT_TRUE(plugins.load_js_plugin_source("notes", kNotesPlugin).ok());
+    Screen screen(&plugins);
+    const TimedCall tool([&] { return plugins.execute_plugin_tool("plugin_wait", "{}"); }, [&] {
+        CHECK_CASE(wait_until([&] { return server.count("wait") == 1; }), "the plugin's call");
+        const TimedCall frame([&] { return said(screen.shows("notes: two of them") ? "shown" : "not shown"); });
+        CHECK_CASE(frame.output == "shown" && frame.ms < 3000, frame.what());
+        const TimedCall facts([&] {
+            return said(std::to_string(plugins.plugin_commands().size()) + std::to_string(plugins.plugin_tool_specs().size()) +
+                        std::to_string(plugins.loaded_plugins().size()) + std::to_string(plugins.shell_hook_count()) +
+                        (plugins.has_plugin_tool("plugin_wait") && plugins.has_tool_hooks() ? " yes" : " no"));
+        });
+        CHECK_CASE(facts.output == "1110 yes" && facts.ms < 3000, facts.what());
+        // An event that no plugin listens to doesn't have to wait for them either.
+        const TimedCall event([&] {
+            (void)plugins.fire(proteus::HookEvent::PostToolUse, "{}", "write");
+            return said("done");
+        });
+        CHECK_CASE(event.ms < 3000, event.what());
+        // A plugin's command waits for its turn, and the screen doesn't.
+        const TimedCall command([&] {
+            screen.press("/wait now");
+            screen.press("Enter");
+            return said("sent");
+        });
+        CHECK_CASE(command.ms < 3000, command.what());
+        CHECK_CASE(screen.shows("/wait · Esc ends it"), "that the command runs");
+        screen.press("Esc");
+        server.mcp.shutdown();
+    });
+    CHECK_CASE(has(tool.output, "The server was stopped"), tool.what());
+    CHECK_CASE(wait_until([&] { return screen.shows("Cancelled /wait"); }), "the end of the command");
+}
+
+TEST(esc_and_the_messages_of_a_turn) {
+    // The plugin asks its server about messages in which there is something about French.
+    const char* const plugin = R"JS(
+        export default function (agent) {
+            const wait = () => agent.mcp.call("notes", "wait", {});
+            agent.on("PrePrompt", async (ctx) => {
+                if (ctx.prompt.includes("French")) await wait();
+            });
+            agent.registerCommand("wait", "Waits for the server", wait);
+        }
+    )JS";
+    for (const std::string which : {"the first message", "a message during the turn", "a command during the turn"}) {
+        std::atomic<bool> answers{false};
+        std::atomic<int> asked{0};
+        ScriptedServer model([&](const std::string&, const std::string&) {
+            if (asked.fetch_add(1) > 0) return chat_text("It goes on.");
+            (void)wait_until([&] { return answers.load(); });
+            return chat_tools({{"c1", "glob", R"({"pattern":"*"})"}});
+        });
+        NotesAgent notes(model.url(), plugin);
+        Screen screen(&notes.plugins, nullptr, notes.agent.get());
+        const auto send = [&](const std::string& text) {
+            screen.press(text);
+            screen.press("Enter");
+        };
+        if (which != "the first message") {
+            send("go");
+            CHECK_CASE(wait_until([&] { return asked == 1; }), which + ": the request");
+        }
+        if (which == "a command during the turn") {
+            // Esc takes a waiting message back before it stops anything, and that goes for the command, too.
+            send("/wait now");
+            CHECK_CASE(wait_until([&] { return notes.server.count("wait") == 1; }), "the call of the command");
+            send("in German");
+            CHECK_CASE(screen.shows("Waiting: in German"), "the message that waits");
+            screen.press("Esc");
+            CHECK_CASE(screen.app->composer_text() == "in German" && !screen.shows("Waiting: in German"), screen.app->composer_text());
+            usleep(300000);
+            CHECK_CASE(notes.server.noted("cancelled").empty() && !screen.shows("Turn cancelled."), "stopped: " + notes.server.noted("cancelled"));
+            screen.press("Esc");
+            CHECK_CASE(wait_until([&] { return screen.shows("Turn cancelled.") && screen.shows("Cancelled /wait"); }), "the end of both");
+            answers.store(true);
+            continue;
+        }
+        // The model gets no message that the plugin was still looking at.
+        send("in French");
+        answers.store(true);
+        CHECK_CASE(wait_until([&] { return notes.server.count("wait") == 1 && !screen.shows("Waiting: in French"); }), which + ": the call of the plugin");
+        screen.now += 5000;  // until then, Esc could be meant for a message that was still waiting
+        const TimedCall esc([&] {
+            screen.press("Esc");
+            return said(wait_until([&] { return screen.shows("Turn cancelled."); }) ? "cancelled" : "goes on");
+        });
+        CHECK_CASE(esc.output == "cancelled" && esc.ms < 8000, which + ": " + esc.what());
+        CHECK_CASE(screen.shows("The model hasn't got your message") == (which != "the first message"), which + ": the notice");
+        CHECK_CASE(notes.server.knows_that_nobody_waits(), which + ": cancelled " + notes.server.noted("cancelled"));
+        for (const auto& m : notes.agent->messages()) CHECK_CASE(!has(m.text, "French"), which + ": " + m.text);
+        CHECK_CASE(asked == (which == "the first message" ? 0 : 1), which + ": " + std::to_string(asked) + " requests");
+    }
+}
 
 TEST(forms_of_mcp_servers_wait_in_line) {
     Screen screen;

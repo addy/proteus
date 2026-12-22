@@ -22,6 +22,7 @@ struct CodeModeOptions {
     int timeout_ms = 30000;                        // 30s wall-clock cap
     size_t max_output_bytes = 49152;               // 48 KiB output cap
     std::function<bool()> should_cancel;           // optional cooperative cancel callback
+    bool count_server_time = false;                // timeout_ms also covers the time that the script only waits for MCP servers
     std::string ctx_json;                          // optional JSON injected as globalThis.ctx metadata
     bool capture_return_json = false;              // populate return_json with JSON-serialized return value
     bool export_default_fn = false;                // rewrite `export default` and invoke with `ctx`
@@ -30,11 +31,13 @@ struct CodeModeOptions {
 };
 
 // Host dispatcher callback invoked whenever a Code Mode script calls tools.* or mcp.*.
-// Must enforce permissions, hooks, and audit logging with parent_call_id!
+// Must enforce permissions, hooks, and audit logging with parent_call_id! The call should end soon after `script_is_over`
+// returns true: the user has cancelled the script, or its time is up.
 using CodeModeToolDispatcher =
     std::function<ToolExecutionResult(const std::string& tool_name,
                                       const std::string& args_json,
-                                      const std::string& parent_call_id)>;
+                                      const std::string& parent_call_id,
+                                      const std::function<bool()>& script_is_over)>;
 
 // Host callback invoked by session.promoteTool(spec).
 // Must enforce PermissionEngine("tool:promote"), HookEngine, and tool_audit!

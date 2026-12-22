@@ -328,7 +328,7 @@ private:
     void leave_out_thinking();
     bool mend_conversation(const Error& refusal, const AgentCallbacks& cbs);
     void add_to_next_message(const std::string& note);
-    Result<std::string> run_prompt_hooks(const std::string& typed);
+    Result<std::string> run_prompt_hooks(const std::string& typed, const std::function<bool()>& should_cancel);
     // A prompt as the model gets it, and what Proteus tells the model about it.
     struct PromptInTurn {
         std::string text, note;

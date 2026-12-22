@@ -445,7 +445,7 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `n` / `4` | Approval dialog: say no and tell Proteus what to do instead (`Enter` alone just says no) |
 | `Esc` | Approval dialog: say no |
 | `v` | Approval dialog: show everything that is being approved, with `↑↓`, `PgUp`/`PgDn` and `End` to scroll; `Esc` goes back |
-| `Esc` | Close a dock or dialog. During a turn: take the waiting messages back, or stop the turn if there are none |
+| `Esc` | Close a dock or dialog. During a turn: take the waiting messages back, or stop the turn if there are none. It also ends the command of a plugin, which runs next to everything else |
 | `Ctrl+C` | Close a dock or dialog, or stop the turn. Otherwise clear the composer: `↑` brings the text back. Press it twice within 2 seconds to leave |
 
 In tmux and in the console built into Windows, `Shift+Enter` arrives as `Enter`. Use `Ctrl+J` there.

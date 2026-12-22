@@ -49,6 +49,8 @@ When the time is up, the call fails, and Proteus tells the server to stop (`noti
 
 Connecting to a server has a limit of its own, 10 to 20 seconds.
 
+Scripts (`code_exec`) and plugins can wait for a server as long as a direct call can. Their own limits are for what they do themselves: while they only wait for a server, just the first second of each call counts. A project's [`verify.ts`](TOOLS_AND_SAFETY.md) has 60 seconds for everything.
+
 ### When a Server Doesn't Start
 
 The error says why: the server's exit code, or that it didn't answer in time, and the line of its output that tells the most. Proteus keeps the last 4 KB that a `stdio` server has printed to stderr, and to stdout if it isn't a message. It is shown in these places:
@@ -97,6 +99,7 @@ A login belongs to the server it was made for. Proteus stores it with the server
 - **`sampling/createMessage`:** Gated by permissions and the `McpSampling` hook; shows server, prompt preview, requested model preferences, and token cap before dispatching to the active LLM provider.
 - **`elicitation/create`:** Renders a dynamic interactive form inside the TUI (string, number, boolean, enum fields with Accept / Decline / Cancel) and fires the `McpElicitation` hook.
 - **One question at a time:** If servers ask several questions at once, the next one opens when you have answered the first. A question closes by itself when its call ends or the server takes it back. The transcript then says that the server doesn't wait for your answer any more.
+- **Questions to a plugin that waits:** If a plugin has a hook for these requests and is itself waiting for the server that asks, it can't decide, and the request is refused.
 
 ## Running Proteus as an MCP Server
 
@@ -158,6 +161,9 @@ Plugins can:
 - `ask` opens the normal approval dialog, with the hook's reason and the real call in it. That one answer also settles the call's own permission check. Deny rules still come first, `yolo` mode answers yes, and without a terminal the call is refused. The answer can't be saved, because the hook asks every time.
 - Register custom tools (available to both LLM tool calls and Code Mode).
 - Register custom slash commands and status-bar/sidebar slots.
+- Call the tools of MCP servers: `await agent.mcp.call("github", "get_issue", { number: 7 })`.
+
+A plugin may compute for 10 seconds when an event fires, and for 30 seconds in a tool or a command. The time in which it waits for an MCP server [doesn't count](#how-long-a-call-may-take). **Esc** ends a plugin at once. A call, prompt or subagent that its hook was asked about doesn't go ahead then.
 
 ### 2. External JSON Hooks (`hooks.json`)
 
