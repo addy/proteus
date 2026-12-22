@@ -14,6 +14,7 @@
 #include "core/json_compact.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +69,25 @@ Result<HookEvent> parse_hook_event(std::string_view name) {
     return Result<HookEvent>::Err("Unknown hook event: " + s);
 }
 
+namespace {
+
+// When a signal ends Proteus, all hooks together get this long, from the first one that runs then.
+constexpr int64_t kHooksAtTheEndMs = 2000;
+
+// How long a hook that has to end by `deadline` may still take, in milliseconds.
+int64_t hook_time_left(int64_t deadline) {
+    const int64_t now = unix_now_ms();
+    if (ends_soon()) {
+        static std::atomic<int64_t> last_end{0};
+        int64_t none = 0;
+        last_end.compare_exchange_strong(none, now + kHooksAtTheEndMs);
+        deadline = std::min(deadline, last_end.load());
+    }
+    return deadline - now;
+}
+
+}  // namespace
+
 struct HookEngine::Impl {
     JSRuntime* rt = nullptr;
     JSContext* ctx = nullptr;
@@ -81,7 +101,8 @@ struct HookEngine::Impl {
     const std::function<bool()>* should_cancel = nullptr;
     std::vector<ImageAttachment> images;  // that it has got from MCP servers
     bool is_cancelled() const { return should_cancel && *should_cancel && (*should_cancel)(); }
-    bool has_to_stop() const { return is_cancelled() || clock.is_over(); }
+    // Also when Proteus ends and the hooks have used up the time that they have then.
+    bool has_to_stop() const { return is_cancelled() || clock.is_over() || hook_time_left(ScriptClock::kNever) <= 0; }
 };
 
 namespace {
@@ -923,6 +944,15 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     HookOutcome out;
     // The time limit covers all of it: starting the hook, writing its input and waiting for its end.
     const int64_t deadline = unix_now_ms() + (spec.timeout_ms > 0 ? spec.timeout_ms : 10000);
+    const auto no_answer_in_time = [&spec] {
+        HookOutcome none;
+        if (spec.fail_closed) {
+            none.action = HookAction::Deny;
+            none.reason = "Fail-closed hook timed out (" + spec.command + ")";
+        }
+        return none;
+    };
+    if (hook_time_left(deadline) <= 0) return no_answer_in_time();  // Proteus ends, and other hooks have used up the time
     int in_pipe[2]{-1, -1};
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
@@ -1032,7 +1062,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     bool reaped = false;
     bool wrapper_reaped_before_timeout = false;
     while (out_open || err_open) {
-        int64_t rem = deadline - unix_now_ms();
+        int64_t rem = hook_time_left(deadline);
         if (rem <= 0) {
             timed_out = true;
             break;
@@ -1117,7 +1147,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     while (!reaped && !timed_out) {
         const pid_t ended = waitpid(pid, &status, WNOHANG);
         reaped = wrapper_reaped_before_timeout = ended == pid || (ended < 0 && errno != EINTR);
-        timed_out = !reaped && unix_now_ms() >= deadline;
+        timed_out = !reaped && hook_time_left(deadline) <= 0;
         if (!reaped && !timed_out) usleep(2000);
     }
     if (timed_out && (is_win || !reaped)) started.value->kill_all();
@@ -1152,13 +1182,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
                 }
             }
         }
-        if (spec.fail_closed) {
-            out.action = HookAction::Deny;
-            out.reason = "Fail-closed hook timed out (" + spec.command + ")";
-        } else {
-            out = HookOutcome{};
-        }
-        return out;
+        return no_answer_in_time();
     }
 
     if (exit_code == 2) {

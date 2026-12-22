@@ -1,7 +1,9 @@
 #include "mock_model.hpp"
 
 #include "core/process_util.hpp"
+#include "core/program.hpp"
 #include "core/utf8.hpp"
+#include "hooks/hooks.hpp"
 #include "tui/attention.hpp"
 #include "tui/terminal.hpp"
 #include "tui/terminal_guard.hpp"
@@ -10,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
@@ -228,6 +231,24 @@ TEST(a_second_signal_ends_proteus_at_once) {
     EXPECT_TRUE(written.find("it goes on") != std::string::npos && written.find("a late frame") == std::string::npos);
     const size_t normal_screen = written.find("\x1b[?1049l");
     EXPECT_TRUE(normal_screen != std::string::npos && written.find("\x1b[?1049l", normal_screen + 1) == std::string::npos);
+}
+
+TEST(plugins_have_little_time_when_proteus_ends_soon) {
+    if (skip_on_windows("there are no such signals")) return;
+    const pid_t child = fork();  // because there is no way back
+    if (child == 0) {
+        HookEngine hooks;
+        const Status loaded = hooks.load_js_plugin_source(
+            "endless", "export default function(agent) { agent.on('SessionEnd', () => { while (true) {} }); }");
+        end_soon();
+        const int64_t start = unix_now_ms();
+        (void)hooks.fire(HookEvent::SessionEnd, "{}", "SessionEnd");
+        const int64_t took = unix_now_ms() - start;
+        _exit(!loaded.ok() ? 2 : took < 1000 ? 3 : took > 8000 ? 4 : 0);  // without a signal, it has 10 seconds
+    }
+    int status = -1;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    EXPECT_EQ(status, 0);
 }
 
 TEST(the_view_stays_where_the_user_scrolled) {
