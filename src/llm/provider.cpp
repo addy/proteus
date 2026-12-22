@@ -2291,7 +2291,7 @@ Status stream_completion(const HttpClient& http,
             held.clear();
             return true;
         };
-        ProviderStreamDecoder decoder(effective.provider, [&](const StreamEvent& ev) {
+        const auto hold_or_deliver = [&](const StreamEvent& ev) {
             const bool visible = ev.kind == StreamEventKind::TextDelta ||
                                  ev.kind == StreamEventKind::ReasoningDelta ||
                                  ev.kind == StreamEventKind::ToolCallStart;
@@ -2301,6 +2301,12 @@ Status stream_completion(const HttpClient& http,
             }
             shown = true;
             return deliver_held() && deliver(ev);
+        };
+        ProviderStreamDecoder decoder(effective.provider, [&](const StreamEvent& ev) {
+            if (ev.kind != StreamEventKind::Error) return hold_or_deliver(ev);
+            StreamEvent error = ev;
+            error.text = hide_keys(ev.text, attempt_req);
+            return hold_or_deliver(error);
         });
 
         int status_code = 0;
