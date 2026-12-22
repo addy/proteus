@@ -337,7 +337,6 @@ TEST(started_programs_get_the_environment) {
 TEST(started_programs_dont_ignore_sigpipe) {
     if (skip_on_windows("needs /bin/sh")) return;
     // Proteus does ignore it, or it would end when it writes to a program that has already ended.
-    proteus::HttpClient http;
     EXPECT_EQ(output_of({"/bin/sh", "-c", "yes | head -1"}), "y\n");
     const std::vector<std::string> signalled = {"/bin/sh", "-c", "kill -PIPE $$; echo ignored"};
     EXPECT_EQ(output_of(signalled), "");
@@ -478,6 +477,33 @@ TEST(hooks_that_exit_with_2_block) {
         auto r = rig.hooks.fire(proteus::HookEvent::PreToolUse, "{}", "write");
         CHECK_CASE(r.action == proteus::HookAction::Deny && has(r.reason, "not on Fridays") &&
                        !has(r.reason, "SetShouldExit"), r.reason);
+    }
+}
+
+TEST(hooks_have_to_end_within_their_time_limit) {
+    const std::string payload = "{\"tool_name\":\"" + std::string(200000, 'x') + "\"}";  // more than a pipe holds
+    const std::string all = "read " + std::to_string(payload.size()) + " bytes";
+    struct Case { const char* mode; int limit_ms; bool fail_closed; proteus::HookAction action; std::string reason; };
+    using enum proteus::HookAction;
+    for (const Case& c : {Case{"never", 700, true, Deny, "timed out"}, Case{"never", 700, false, Continue, ""},
+                          Case{"silent", 700, true, Deny, "timed out"}, Case{"slowly", 60000, false, Deny, all},
+                          Case{"slowly", 200, true, Deny, "timed out"}}) {
+        proteus::HookEngine hooks;
+        proteus::ShellHookSpec spec;
+        const std::vector<std::string> argv = self({"--mock-slow-hook", c.mode});
+        spec.command = argv[0];
+        spec.args.assign(argv.begin() + 1, argv.end());
+        spec.exec_mode = proteus::HookExecMode::Direct;
+        spec.timeout_ms = c.limit_ms;
+        spec.fail_closed = c.fail_closed;
+        hooks.add_shell_hook(spec);
+        const int64_t start = proteus::unix_now_ms();
+        auto r = hooks.fire(proteus::HookEvent::PreToolUse, payload, "write");
+        const int64_t took = proteus::unix_now_ms() - start;
+        const std::string what = std::string(c.mode) + " with " + std::to_string(c.limit_ms) + " ms took " +
+                                 std::to_string(took) + " ms: " + r.reason;
+        CHECK_CASE(r.action == c.action && has(r.reason, c.reason), what);
+        CHECK_CASE(took < (c.limit_ms < 1000 ? 5000 : c.limit_ms), what);
     }
 }
 

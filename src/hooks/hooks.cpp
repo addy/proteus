@@ -23,6 +23,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 #ifdef __COSMOPOLITAN__
@@ -868,6 +869,8 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
 HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
                                        const std::string& payload_json) const {
     HookOutcome out;
+    // The time limit covers all of it: starting the hook, writing its input and waiting for its end.
+    const int64_t deadline = unix_now_ms() + (spec.timeout_ms > 0 ? spec.timeout_ms : 10000);
     int in_pipe[2]{-1, -1};
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
@@ -934,6 +937,8 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     start.in = in_pipe[0];
     start.out = out_pipe[1];
     start.err = err_pipe[1];
+    // A hook may ask something on the terminal, and only the group of Proteus can read from it.
+    start.own_group = is_win;
     auto started = start_program(start);
     close(in_pipe[0]);
     close(out_pipe[1]);
@@ -952,20 +957,20 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     }
     const pid_t pid = started.value->pid();
 
-    // Write payload JSON to stdin and close stdin so the hook sees EOF.
-    size_t sent = 0;
-    while (sent < payload_json.size()) {
-        ssize_t n = write(in_pipe[1], payload_json.data() + sent, payload_json.size() - sent);
-        if (n > 0) sent += static_cast<size_t>(n);
-        else if (n < 0 && errno == EINTR) continue;
-        else break;
-    }
-    close(in_pipe[1]);
+    // Another thread writes the input, because a hook can read it slowly or not at all. It ends when
+    // the hook does, and nothing waits for it.
+    std::thread([fd = in_pipe[1], input = payload_json] {
+        for (size_t sent = 0; sent < input.size();) {
+            const ssize_t n = write(fd, input.data() + sent, input.size() - sent);
+            if (n > 0) sent += static_cast<size_t>(n);
+            else if (n == 0 || errno != EINTR) break;
+        }
+        close(fd);
+    }).detach();
 
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL, 0) | O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL, 0) | O_NONBLOCK);
 
-    int64_t deadline = unix_now_ms() + (spec.timeout_ms > 0 ? spec.timeout_ms : 10000);
     bool timed_out = false;
     bool out_open = true, err_open = true;
     std::string stdout_buf, stderr_buf;
@@ -978,7 +983,6 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            terminate_process_tree(pid, hooks_is_windows_host());
             break;
         }
         struct pollfd pfds[2]{};
@@ -1058,9 +1062,15 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
 
     close(out_pipe[0]);
     close(err_pipe[0]);
+    while (!reaped && !timed_out) {
+        const pid_t ended = waitpid(pid, &status, WNOHANG);
+        reaped = wrapper_reaped_before_timeout = ended == pid || (ended < 0 && errno != EINTR);
+        timed_out = !reaped && unix_now_ms() >= deadline;
+        if (!reaped && !timed_out) usleep(2000);
+    }
+    if (timed_out && (is_win || !reaped)) started.value->kill_all();
     if (!reaped) {
-        waitpid(pid, &status, 0);
-        if (!timed_out) wrapper_reaped_before_timeout = true;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
     cleanup_script();
     stdout_buf = clean_json_text(std::move(stdout_buf));

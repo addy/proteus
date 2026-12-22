@@ -202,6 +202,28 @@ int run_mock_direct_hook(int argc, char** argv) {
     return 0;
 }
 
+// A hook that takes its time. "slowly" reads 4 KB at a time and then denies the call with the number
+// of bytes. "never" doesn't read its input, and "silent" also closes its outputs.
+int run_mock_slow_hook(std::string_view mode) {
+    if (mode == "silent") {
+        close(STDOUT_FILENO);
+        close(STDERR_FILENO);
+    }
+    if (mode != "slowly") {
+        sleep(8);
+        return 0;
+    }
+    size_t total = 0;
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
+        total += static_cast<size_t>(n);
+        usleep(10000);
+    }
+    std::printf("{\"decision\":\"deny\",\"reason\":\"read %zu bytes\"}\n", total);
+    return 0;
+}
+
 }  // namespace
 
 TestRegistration::TestRegistration(const char* name, void (*fn)()) {
@@ -380,6 +402,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--mock-direct-hook") == 0) {
         return run_mock_direct_hook(argc, argv);
     }
+    if (argc >= 3 && std::strcmp(argv[1], "--mock-slow-hook") == 0) return run_mock_slow_hook(argv[2]);
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);
         return 0;
