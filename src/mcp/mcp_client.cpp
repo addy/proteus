@@ -744,6 +744,11 @@ Error McpClient::why_it_ended() {
     return {end_reason_, kMcpcServerEnded};
 }
 
+std::string McpClient::end_reason() const {
+    std::lock_guard<std::mutex> lk(end_mu_);
+    return end_reason_;
+}
+
 void McpClient::stdio_reader_loop() {
     std::string line;
     std::optional<McpcLongMessage> long_message;  // instead of `line`
@@ -795,6 +800,7 @@ void McpClient::stdio_reader_loop() {
         outgoing_cv_.notify_all();
     }
     const Error reason = why_it_ended();
+    if (reason.code == kMcpcServerEnded && ended_cb_) ended_cb_();
     std::unique_lock<std::mutex> lk(calls_mu_);
     // The writer knows best whether the server got the last request.
     calls_cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return !writing_; });
@@ -1941,6 +1947,7 @@ Status McpManager::start_server(const std::string& name,
         if (sampling_cb_) client->set_sampling_handler(sampling_cb_);
         if (elicitation_cb_) client->set_elicitation_handler(elicitation_cb_);
         client->set_tools_changed_handler([this, name, from = client.get()] { tools_have_changed(name, from); });
+        client->set_ended_handler([this, name, from = client.get()] { server_has_ended(name, from); });
         connecting_clients_[name] = client;  // from now on, shutdown() stops it
         if (auto cit = clients_.find(name); cit != clients_.end()) {
             previous = std::move(cit->second);
@@ -1980,7 +1987,7 @@ Status McpManager::start_server(const std::string& name,
     std::unique_lock<std::mutex> lk(mu_);
     connecting_clients_.erase(name);
     McpServerStatus ms;
-    // From now on, the client's handler finds it in `clients_`.
+    // From now on, the client's handlers find it in `clients_`.
     const bool outdated = st.ok() && client->tools_are_outdated();
     if (st.ok()) {
         ms.state = McpServerState::Connected;
@@ -1988,7 +1995,7 @@ Status McpManager::start_server(const std::string& name,
         ms.instructions = client->instructions();
         ms.tool_count = tools_vec.size();
         cached_tools_[name] = std::move(tools_vec);
-        clients_[name] = std::move(client);
+        clients_[name] = client;
     } else {
         ms.state = (st.error->code == 401) ? McpServerState::AuthRequired : McpServerState::Error;
         ms.error = st.error->message;
@@ -1998,7 +2005,31 @@ Status McpManager::start_server(const std::string& name,
     statuses_[name] = std::move(ms);
     lk.unlock();
     if (outdated) tools_have_changed(name, from);
+    if (st.ok() && !client->is_connected()) server_has_ended(name, from);
     return st;
+}
+
+void McpManager::server_has_ended(const std::string& name, const McpClient* client) {
+    const std::string why = client->end_reason();
+    if (why.empty()) return;  // its handler comes later
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto now = clients_.find(name);
+        if (now == clients_.end() || now->second.get() != client) return;
+        // Its tools stay known, because the next call starts it again.
+        statuses_[name].state = McpServerState::Error;
+        statuses_[name].error = why;
+    }
+    tell_of_update(name);
+}
+
+void McpManager::tell_of_update(const std::string& name) {
+    std::function<void(const std::string&)> tell;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!shutting_down_.load()) tell = update_cb_;
+    }
+    if (tell) tell(name);
 }
 
 void McpManager::tools_have_changed(const std::string& name, const McpClient* from) {
@@ -2035,9 +2066,8 @@ void McpManager::renew_tools(const std::string& name) {
             statuses_[name].tool_count = known.size();
         }
         connect_cv_.notify_all();
-        const auto tell = is_new && !shutting_down_.load() ? update_cb_ : nullptr;
         lk.unlock();
-        if (tell) tell(name);
+        if (is_new) tell_of_update(name);
         // A server that says it for no reason is asked less and less often.
         pause_ms = is_new ? kMcpcRenewPauseMs : std::min(2 * pause_ms, kMcpcMostRenewPauseMs);
         lk.lock();
@@ -2082,6 +2112,7 @@ Result<std::shared_ptr<McpClient>> McpManager::working_client(const std::string&
         // It goes on when the caller has stopped waiting: the next call needs the server, too.
         const auto connect = [this, name, attempt] {
             (void)make_attempt(name, attempt, /*allow_interactive_oauth=*/false, kMcpcLazyConnectMs, /*recovering=*/true);
+            tell_of_update(name);
         };
         if (!connecting_.start(connect)) connect();  // after shutdown(), so it only says that
     }
