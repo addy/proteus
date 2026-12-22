@@ -24,7 +24,7 @@ struct SessionRecord {
     std::string title;
     std::string provider;  // these three as they were used last
     std::string model;
-    std::optional<std::string> effort;  // "": the model's own default. Unknown for sessions from Proteus 0.7.1
+    std::optional<std::string> effort;  // "": the model's own default. Unknown for sessions from older versions
     int64_t created_at = 0;
     int64_t updated_at = 0;  // the last message, in lists the last use
     bool open_elsewhere = false;  // in another running Proteus. Lists of sessions have this
@@ -34,7 +34,7 @@ struct SessionRecord {
 struct SessionTree {
     SessionRecord session;         // `updated_at` is the last use of any of them, `open_elsewhere` whether one of them is open
     std::vector<std::string> ids;  // of all of them
-    bool empty = true;             // without a message or a tool call. Proteus 0.7.1 left one behind at every start
+    bool empty = true;             // without a message or a tool call. Older versions left one behind at every start
     int64_t bytes = 0;             // about what they take in the database
 };
 
