@@ -100,6 +100,7 @@ struct ToolRuntime {
     DryRunOverlay* dry_run_overlay = nullptr;
     std::function<bool()> should_cancel;
     bool exclude_sensitive_files = false;
+    const std::string* hook_question = nullptr;  // a hook wants the user to confirm this call
     bool insecure_skip_verify = false;
 };
 

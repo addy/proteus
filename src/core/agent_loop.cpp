@@ -1716,24 +1716,12 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
             def.name + " (" + tool_promote_scope_name(scope) + ")";
         PermissionRequest preq{"tool:promote", target, summary,
                                sanitize_terminal_preview(def.source_ts)};
-        auto dec = permissions_->check(preq);
+        auto dec = permissions_->check(preq, force_ask ? &force_ask_reason : nullptr);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             std::string msg = "Permission denied: " + dec.reason;
             log_audit(decision_label, msg, true);
             return Result<PromotedToolDef>::Err(msg);
-        }
-        if (force_ask && !permissions_->yolo() &&
-            decision_label != "allow_once" && decision_label != "allow_session" &&
-            decision_label != "allow_always") {
-            ApprovalResult ans = permissions_->prompt_for_ask(preq);
-            if (ans.choice == UserApproval::Deny) {
-                std::string msg = "Permission denied (hook ask): " +
-                                  (force_ask_reason.empty() ? ans.feedback : force_ask_reason);
-                log_audit("deny", msg, true);
-                return Result<PromotedToolDef>::Err(msg);
-            }
-            decision_label = "allow_once";
         }
     }
 
@@ -1869,24 +1857,12 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
                                "Delete promoted micro-tool " + eff_name + " (" +
                                    tool_promote_scope_name(scope) + ")",
                                ""};
-        auto dec = permissions_->check(preq);
+        auto dec = permissions_->check(preq, force_ask ? &force_ask_reason : nullptr);
         decision_label = dec.decision_label;
         if (!dec.allowed) {
             std::string msg = "Permission denied: " + dec.reason;
             log_audit(decision_label, msg, true);
             return Status::Err(msg);
-        }
-        if (force_ask && !permissions_->yolo() &&
-            decision_label != "allow_once" && decision_label != "allow_session" &&
-            decision_label != "allow_always") {
-            ApprovalResult ans = permissions_->prompt_for_ask(preq);
-            if (ans.choice == UserApproval::Deny) {
-                std::string msg = "Permission denied (hook ask): " +
-                                  (force_ask_reason.empty() ? ans.feedback : force_ask_reason);
-                log_audit("deny", msg, true);
-                return Status::Err(msg);
-            }
-            decision_label = "allow_once";
         }
     }
 
@@ -2349,24 +2325,16 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         return res;
     };
 
-    // If a hook explicitly forced confirmation, check permissions interactively even if normally allowed.
-    if (force_ask && permissions_) {
-        PermissionRequest preq{hook_name, hook_name,
-                               force_ask_reason.empty() ? ("Hook requires confirmation for " + hook_name)
-                                                        : force_ask_reason,
-                               effective_args};
-        // Temporarily enforce Ask via check() only if not already denied; if yolo is false and rule was Allow,
-        // prompt explicitly by bypassing default Allow via an Ask rule evaluation.
-        if (!permissions_->yolo()) {
-            ApprovalResult ans = PermissionEngine::default_cli_prompt(preq);
-            if (ans.choice == UserApproval::Deny) {
-                return {"Permission denied (hook ask): " + ans.feedback, true, "", "deny"};
-            }
-        }
-    }
+    // A hook that wants a confirmation gets it through the permission check of the tool itself, so
+    // the user sees the real call and answers once.
+    const std::string* hook_question = force_ask ? &force_ask_reason : nullptr;
 
     // 2. Code Mode tools: tool_search & code_exec
     if (tool_name == "tool_search") {
+        if (hook_question && permissions_) {
+            auto dec = permissions_->check({"tool_search", "tools", "Search tools", effective_args}, hook_question);
+            if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
+        }
         yyjson_doc* d = yyjson_read(effective_args.c_str(), effective_args.size(), 0);
         std::string query = d ? j_str(yyjson_doc_get_root(d), "query") : "";
         std::string server = d ? j_str(yyjson_doc_get_root(d), "server") : "";
@@ -2400,7 +2368,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
         std::string decision_label = "allow";
         if (permissions_) {
             PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", effective_args};
-            auto dec = permissions_->check(preq);
+            auto dec = permissions_->check(preq, hook_question);
             decision_label = dec.decision_label;
             if (!dec.allowed) {
                 return {"Permission denied: " + dec.reason, true, "", decision_label};
@@ -2477,7 +2445,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     if (tool_name == "update_steps") {
         if (permissions_) {
             PermissionRequest preq{"update_steps", "steps", "Update live step checklist", effective_args};
-            auto dec = permissions_->check(preq);
+            auto dec = permissions_->check(preq, hook_question);
             if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
         }
         return apply_post_hook(run_update_steps_tool(effective_args));
@@ -2486,7 +2454,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     if (tool_name == "subagent") {
         if (permissions_) {
             PermissionRequest preq{"subagent", "child-agent", "Spawn in-process subagent", effective_args};
-            auto dec = permissions_->check(preq);
+            auto dec = permissions_->check(preq, hook_question);
             if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
         }
         return apply_post_hook(run_subagent_tool(effective_args, should_cancel));
@@ -2496,7 +2464,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     if (hooks_ && hooks_->has_plugin_tool(tool_name)) {
         if (permissions_) {
             PermissionRequest preq{tool_name, "plugin", "Execute plugin tool " + tool_name, effective_args};
-            auto dec = permissions_->check(preq);
+            auto dec = permissions_->check(preq, hook_question);
             if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
         }
         return apply_post_hook(hooks_->execute_plugin_tool(tool_name, effective_args));
@@ -2585,11 +2553,12 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     if (mcp_) {
         std::string srv, tool;
         if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
-            return apply_post_hook(mcp_->execute_tool(srv, tool, effective_args, session_id_, parent_call_id));
+            return apply_post_hook(mcp_->execute_tool(srv, tool, effective_args, session_id_, parent_call_id,
+                                                      hook_question));
         }
         if (!resource.tool_name.empty()) {
             PermissionDecision dec{true, "allow", ""};
-            if (permissions_) dec = permissions_->check(resource);
+            if (permissions_) dec = permissions_->check(resource, hook_question);
             t0 = unix_now_ms();  // leaves out the time the question was open
             ToolExecutionResult res{"Permission denied: " + dec.reason, true, "", dec.decision_label};
             if (dec.allowed) {
@@ -2662,7 +2631,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
                  bare_eff == PermissionEffect::Ask)
                     ? bare_req
                     : preq;
-            auto dec = permissions_->check(check_req);
+            auto dec = permissions_->check(check_req, hook_question);
             decision_label = dec.decision_label;
             if (!dec.allowed) {
                 std::string msg = "Permission denied: " + dec.reason;
@@ -2738,6 +2707,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.overlay = overlay_;
     rt.http = http_;
     rt.permissions = permissions_;
+    rt.hook_question = hook_question;
     rt.store = store_;
     rt.shell_tasks = shell_tasks_;
     rt.bg_tracker = bg_tracker_;

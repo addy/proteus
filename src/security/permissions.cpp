@@ -943,16 +943,7 @@ ApprovalResult PermissionEngine::default_cli_prompt(const PermissionRequest& req
     return ApprovalResult{UserApproval::Deny, "Denied by user"};
 }
 
-ApprovalResult PermissionEngine::prompt_for_ask(const PermissionRequest& req) const {
-    if (non_interactive_ && !ask_cb_) {
-        return ApprovalResult{UserApproval::Deny,
-                              "Tool requires interactive approval (hook ask)"};
-    }
-    AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
-    return cb(req);
-}
-
-PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
+PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const std::string* hook_question) {
     PermissionRequest req = complete(asked);
     bool is_locked_ask = false;
     PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
@@ -973,7 +964,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
         }
         return PermissionDecision{false, "deny", "Blocked by deny permission rule"};
     }
-    if (eff == PermissionEffect::Allow) {
+    if (eff == PermissionEffect::Allow && !hook_question) {
         return PermissionDecision{true, "allow", ""};
     }
     ApprovalMode cur_mode = mode();
@@ -981,7 +972,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
         if (cur_mode == ApprovalMode::Yolo) {
             return PermissionDecision{true, "yolo", ""};
         }
-        if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" && only_reads(req)) {
+        if (cur_mode == ApprovalMode::Auto && req.tool_name == "shell" && !hook_question && only_reads(req)) {
             return PermissionDecision{true, "allow_auto_ro", ""};
         }
     }
@@ -991,6 +982,8 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
             false, "deny",
             is_locked_ask
                 ? "Tool requires interactive approval (locked ask rule)"
+            : hook_question
+                ? "Tool requires interactive approval (a hook asks for confirmation)"
                 : "Tool requires interactive approval (pass --yolo or add an allow rule)"};
     }
 
@@ -1003,7 +996,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
         if (re_eff == PermissionEffect::Deny) {
             return PermissionDecision{false, "deny", "Blocked by deny permission rule"};
         }
-        if (re_eff == PermissionEffect::Allow) {
+        if (re_eff == PermissionEffect::Allow && !hook_question) {
             return PermissionDecision{true, "allow", ""};
         }
         ApprovalMode re_mode = mode();
@@ -1011,7 +1004,8 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
             if (re_mode == ApprovalMode::Yolo) {
                 return PermissionDecision{true, "yolo", ""};
             }
-            if (re_mode == ApprovalMode::Auto && req.tool_name == "shell" && only_reads(req)) {
+            if (re_mode == ApprovalMode::Auto && req.tool_name == "shell" && !hook_question &&
+                only_reads(req)) {
                 return PermissionDecision{true, "allow_auto_ro", ""};
             }
         }
@@ -1019,9 +1013,15 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked) {
 
     if (is_locked_ask) {
         req.cannot_remember = "the policy asks every time";
+    } else if (hook_question) {
+        req.cannot_remember = "a hook asks every time";
     } else {
         req.remember = rules_for_request(req);
         if (req.remember.empty()) req.cannot_remember = perm_detail::why_not_remembered(req);
+    }
+
+    if (hook_question) {
+        req.summary = "A hook asks" + (hook_question->empty() ? "" : ": " + *hook_question);
     }
 
     AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;

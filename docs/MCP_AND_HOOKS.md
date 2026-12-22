@@ -120,6 +120,7 @@ export default function (agent) {
 Plugins can:
 
 - Intercept hooks and return decisions (`allow`, `ask`, `deny`) or mutate payloads (`updatedInput`, `updatedOutput`).
+- `ask` opens the normal approval dialog, with the hook's reason and the real call in it. That one answer also settles the call's own permission check. Deny rules still come first, `yolo` mode answers yes, and without a terminal the call is refused. The answer can't be saved, because the hook asks every time.
 - Register custom tools (available to both LLM tool calls and Code Mode).
 - Register custom slash commands and status-bar/sidebar slots.
 

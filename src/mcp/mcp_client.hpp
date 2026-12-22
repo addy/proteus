@@ -299,7 +299,8 @@ public:
                                      const std::string& tool_name,
                                      const std::string& args_json,
                                      const std::string& session_id = "",
-                                     const std::string& parent_call_id = "");
+                                     const std::string& parent_call_id = "",
+                                     const std::string* hook_question = nullptr);
 
     // Parses "mcp__<server>__<tool>" naming convention used for direct LLM tool dispatch.
     static bool parse_qualified_tool_name(std::string_view full_name,
