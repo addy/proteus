@@ -983,14 +983,17 @@ private:
     }
 };
 
-// A running Proteus that is signed in to the server above. Several can use the same database.
+// A running Proteus that is signed in to the server above.
 struct SignedIn {
     proteus::HttpClient http;
-    proteus::Store store;
+    // Several can share it. On Windows, two connections to one file block each other if they are in the same process.
+    std::shared_ptr<proteus::Store> database;
+    proteus::Store& store = *database;
     proteus::McpManager mcp{&http, &store, nullptr};
 
-    SignedIn(LoginServer& server, const std::string& database) {
-        EXPECT_TRUE(store.open(database).ok());
+    SignedIn(LoginServer& server, const std::string& path, const SignedIn* other = nullptr)
+        : database(other ? other->database : std::make_shared<proteus::Store>()) {
+        if (!other) EXPECT_TRUE(store.open(path).ok());
         EXPECT_TRUE(store.save_oauth_token("notes", server.row(), 0).ok());
         mcp.add_server_config(http_server_config(server.server.url()));
         const auto connected = mcp.connect_server("notes", false);
@@ -1045,7 +1048,9 @@ TEST(one_renewal_of_a_login_serves_all_calls) {
         };
         const std::string folder = make_temp_dir("mcp_login"), database = c.in_file ? folder + "/state.db" : ":memory:";
         std::vector<std::unique_ptr<SignedIn>> programs;
-        for (int i = 0; i < c.programs; ++i) programs.push_back(std::make_unique<SignedIn>(server, database));
+        for (int i = 0; i < c.programs; ++i) {
+            programs.push_back(std::make_unique<SignedIn>(server, database, i ? programs[0].get() : nullptr));
+        }
         server.expire();
         EXPECT_TRUE(programs[0]->store.save_oauth_token("notes", server.row(c.expires_at), c.expires_at).ok());
 
