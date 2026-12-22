@@ -31,6 +31,9 @@ public:
     // What a key has done. Recalled: another prompt is there now.
     enum class Did { Nothing, Moved, Changed, Recalled };
     Did key(const InputEvent& ev);
+    // Whether the key makes a new line: Ctrl+J, Enter after a backslash, or Enter with Shift, Alt or Ctrl.
+    // Few terminals tell the last three from Enter alone.
+    bool is_new_line(const InputEvent& ev) const;
 
     void paste(std::string_view text);  // line ends can be of any kind
     // Replaces what is between start and the cursor.

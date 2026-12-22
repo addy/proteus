@@ -242,7 +242,8 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | Key / Input | Action |
 |---|---|
 | `Enter` | Send prompt (or queue follow-up while streaming) |
-| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in multi-line composer |
+| `Ctrl+J`, or `\` then `Enter` | New line, in every terminal |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` | New line, where the terminal tells them from `Enter` |
 | `Ctrl+V` / `Alt+V` | Paste image (or text) from OS clipboard (`Alt+V` recommended in Windows Terminal) |
 | `↑` / `↓` *(first / last line)* | Go through earlier prompts. What you were writing is kept, and `↓` brings it back |
 | `Ctrl+U` | Clear the line, or remove it if it is empty. In an empty composer: remove all images |
@@ -264,6 +265,8 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 | `v` | Approval dialog: show everything that is being approved, with `↑↓`, `PgUp`/`PgDn` and `End` to scroll; `Esc` goes back |
 | `Esc` | Close a dock or dialog, or cancel the turn |
 | `Ctrl+C` | The same, and otherwise clear the composer: `↑` brings the text back. Press it twice within 2 seconds to leave |
+
+In tmux and in the console built into Windows, `Shift+Enter` arrives as `Enter`. Use `Ctrl+J` there.
 
 Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` accepts, `Ctrl+D` declines, and `Esc` cancels.
 
