@@ -1,6 +1,7 @@
 #include "js/code_mode.hpp"
 
 #include "core/utf8.hpp"
+#include "js/script_clock.hpp"
 #include "js/ts_stripper.hpp"
 #include "quickjs.h"
 #include "core/json_compact.hpp"
@@ -96,6 +97,7 @@ struct PendingHostCall {
     std::string args_json;
     ToolExecutionResult result;
     std::atomic<bool> done{false};
+    ScriptClock clock;  // stands still while the call only waits for MCP servers
     std::thread worker;
 };
 
@@ -111,9 +113,10 @@ struct SandboxState {
     CodeModeDeletePromotedCallback* delete_cb = nullptr;
     std::string session_id;
     std::string parent_call_id;
-    int64_t deadline_ms = 0;
+    ScriptClock clock;
     size_t max_output_bytes = 49152;
     const std::function<bool()>* should_cancel = nullptr;
+    std::function<bool()> is_over;  // cancelled, or out of time
     std::atomic<bool> cancelled{false};
     std::atomic<bool> timed_out{false};
     std::atomic<int> nested_calls{0};
@@ -136,7 +139,7 @@ int qjs_interrupt_handler(JSContext* /*ctx*/, void* opaque) {
         st->async_cv.notify_all();
         return 1;
     }
-    if (st->deadline_ms > 0 && unix_now_ms() >= st->deadline_ms) {
+    if (st->clock.is_over()) {
         st->timed_out.store(true);
         st->async_cv.notify_all();
         return 1;
@@ -208,14 +211,41 @@ JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
     return JS_Throw(ctx, err);
 }
 
+bool calls_mcp_server(std::string_view tool_name) {
+    return tool_name.starts_with("mcp__") || tool_name == "mcp_read_resource";
+}
+
 void launch_host_call_worker(SandboxState* st, const std::shared_ptr<PendingHostCall>& call) {
+    if (calls_mcp_server(call->tool_name)) call->clock.wait_for_server();
     call->worker = std::thread([st, call]() {
-        call->result = (*st->dispatcher)(call->tool_name, call->args_json, st->parent_call_id);
+        const ScriptClock::Nested nested(call->clock);
+        call->result = (*st->dispatcher)(call->tool_name, call->args_json, st->parent_call_id, st->is_over);
         call->done.store(true);
         st->completed_count.fetch_add(1);
         std::lock_guard<std::mutex> lk(st->async_mu);
         st->async_cv.notify_all();
     });
+}
+
+// Runs a call while the script stands still.
+ToolExecutionResult run_host_call(SandboxState* st, const std::string& tool_name, const std::string& args_json) {
+    st->nested_calls.fetch_add(1);
+    const ScriptClock::Nested nested(st->clock);
+    if (calls_mcp_server(tool_name)) st->clock.wait_for_server();
+    ToolExecutionResult res = (*st->dispatcher)(tool_name, args_json, st->parent_call_id, st->is_over);
+    st->clock.go_on();
+    return res;
+}
+
+// Since when the script only waits for MCP servers, or kNever if it also waits for something else.
+int64_t waits_for_servers_since(const SandboxState& st) {
+    int64_t since = ScriptClock::kNever;
+    for (const auto& call : st.active_calls) {
+        const int64_t call_since = call->clock.still_from();
+        if (call_since == ScriptClock::kNever) return ScriptClock::kNever;
+        since = std::min(since, call_since);
+    }
+    return since;
 }
 
 JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) {
@@ -252,8 +282,7 @@ JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, J
                                 : "{}";
     if (args_json.empty()) args_json = "{}";
 
-    st->nested_calls.fetch_add(1);
-    ToolExecutionResult res = (*st->dispatcher)(tool_name, args_json, st->parent_call_id);
+    const ToolExecutionResult res = run_host_call(st, tool_name, args_json);
     if (res.is_error) {
         return js_throw_error(ctx, res.output);
     }
@@ -282,8 +311,7 @@ JSValue js_host_call_tool_async(JSContext* ctx, JSValueConst /*this_val*/, int a
 
     // Preserve thread-local recursion depth checks for nested promoted-tool execution.
     if (st->nested_depth > 0) {
-        st->nested_calls.fetch_add(1);
-        ToolExecutionResult res = (*st->dispatcher)(tool_name, args_json, st->parent_call_id);
+        const ToolExecutionResult res = run_host_call(st, tool_name, args_json);
         JSValue arg = res.is_error ? js_make_error_val(ctx, res.output)
                                    : tool_result_to_js_value(ctx, res);
         JSValue fn = res.is_error ? resolving[1] : resolving[0];
@@ -441,15 +469,9 @@ JSValue js_session_query(JSContext* ctx, JSValueConst /*this_val*/, int argc, JS
         }
     }
     // Never let a single SQL query outlive the parent code_exec sandbox deadline.
-    if (st->deadline_ms > 0) {
-        int64_t rem = st->deadline_ms - unix_now_ms();
-        if (rem <= 0) {
-            return js_throw_error(ctx, "Code Mode execution timed out");
-        }
-        if (rem < lim.timeout_ms) {
-            lim.timeout_ms = static_cast<int>(rem);
-        }
-    }
+    const int64_t left_ms = st->clock.left_ms();
+    if (left_ms == 0) return js_throw_error(ctx, "Code Mode execution timed out");
+    if (left_ms < lim.timeout_ms) lim.timeout_ms = static_cast<int>(left_ms);
 
     auto res = st->query_engine->execute_json(sql, params_json, lim);
     if (!res.ok()) {
@@ -660,7 +682,7 @@ std::vector<ToolSpec> code_mode_tool_specs() {
         {
             "code_exec",
             "Execute a JavaScript or TypeScript script inside an isolated QuickJS-NG sandbox with `tools.*`, `mcp.<server>.<tool>(...)`, `mcp.readResource(...)`, `session.state.{get,set,del,keys}`, `session.query(sql, params?)`, `session.querySchema()`, `session.promoteTool(spec)`, `session.listPromotedTools()`, and `session.deletePromotedTool(name, scope?)`. Independent calls inside `Promise.all(...)` execute concurrently.",
-            R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await, Promise.all concurrency, and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000)"}},"required":["code"]})JSON",
+            R"JSON({"type":"object","properties":{"code":{"type":"string","description":"JavaScript or TypeScript code (top-level await, Promise.all concurrency, and return supported)"},"timeout_ms":{"type":"integer","description":"Optional execution timeout in milliseconds (default 30000, max 120000). Waiting for a slow MCP server doesn't count"}},"required":["code"]})JSON",
         },
     };
 }
@@ -886,9 +908,10 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     state.delete_cb = &delete_cb_;
     state.session_id = session_id;
     state.parent_call_id = parent_call_id;
-    state.deadline_ms = unix_now_ms() + opts.timeout_ms;
+    state.clock.start(opts.timeout_ms);
     state.max_output_bytes = opts.max_output_bytes;
     state.should_cancel = opts.should_cancel ? &opts.should_cancel : nullptr;
+    state.is_over = [&state] { return (state.should_cancel && (*state.should_cancel)()) || state.clock.is_over(); };
     state.nested_depth = opts.nested_depth;
     state.max_nested_depth = opts.max_nested_depth;
 
@@ -1020,7 +1043,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             state.cancelled.store(true);
             return true;
         }
-        if (state.deadline_ms > 0 && unix_now_ms() >= state.deadline_ms) {
+        if (state.clock.is_over()) {
             state.timed_out.store(true);
             return true;
         }
@@ -1116,10 +1139,12 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
 
             // 4. Wait briefly for any worker completion (wakes immediately on finish, or 25ms for cancel/deadline).
             std::unique_lock<std::mutex> lk(state.async_mu);
+            if (!opts.count_server_time) state.clock.stand_still(waits_for_servers_since(state));
             state.async_cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
                 return state.completed_count.load() > 0 || state.cancelled.load() ||
                        state.timed_out.load();
             });
+            state.clock.go_on();
         }
 
         if (!out.is_error) {

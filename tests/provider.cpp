@@ -862,7 +862,7 @@ TEST(copilot_perf_and_concurrency_optimizations) {
         proteus::CodeModeEngine engine(
             nullptr, nullptr,
             [&](const std::string& tool_name, const std::string& args_json,
-                const std::string&) -> proteus::ToolExecutionResult {
+                const std::string&, const std::function<bool()>&) -> proteus::ToolExecutionResult {
                 int cur = in_flight.fetch_add(1) + 1;
                 int prev = max_in_flight.load();
                 while (cur > prev && !max_in_flight.compare_exchange_weak(prev, cur)) {}

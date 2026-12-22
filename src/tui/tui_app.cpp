@@ -356,6 +356,7 @@ TuiApp::~TuiApp() {
     cancel_requested_.store(true);
     prewarm_cancel_.store(true);
     mcp_auth_cancel_.store(true);
+    plugin_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
     mcp_auth_gen_.fetch_add(1);
     // Unblock any pending dock/modal bridges before joining worker threads
@@ -366,6 +367,7 @@ TuiApp::~TuiApp() {
     if (ctx_.agent) ctx_.agent->set_pause_callback(nullptr);
     join_models_worker();
     join_mcp_auth_worker();
+    if (plugin_worker_.joinable()) plugin_worker_.join();
     if (prewarm_worker_.joinable()) prewarm_worker_.join();
     save_prompts(kStoreWaitMs);
 }
@@ -953,6 +955,7 @@ int TuiApp::run() {
     cancel_requested_.store(true);
     prewarm_cancel_.store(true);
     mcp_auth_cancel_.store(true);
+    plugin_cancel_.store(true);
     models_fetch_gen_.fetch_add(1);
     mcp_auth_gen_.fetch_add(1);
     resolve_permission(UserApproval::Deny);
@@ -961,6 +964,7 @@ int TuiApp::run() {
     join_worker();
     join_models_worker();
     join_mcp_auth_worker();
+    if (plugin_worker_.joinable()) plugin_worker_.join();
     if (prewarm_worker_.joinable()) prewarm_worker_.join();
     term_.leave();
     return 0;
@@ -1474,6 +1478,32 @@ void TuiApp::start_mcp_reconnect_worker(std::string server_name) {
         UiEvent upd;
         upd.kind = UiEvent::Kind::McpUpdated;
         push_ui_event(std::move(upd));
+    });
+}
+
+// A plugin can take its time, so its command runs next to everything else.
+void TuiApp::start_plugin_command(std::string name, std::string arg) {
+    if (plugin_busy_.exchange(true)) {
+        add_notice("/" + plugin_command_ + " is still running. Esc ends it.", true);
+        return;
+    }
+    if (plugin_worker_.joinable()) plugin_worker_.join();
+    plugin_cancel_.store(false);
+    plugin_command_ = name;
+    plugin_worker_ = std::thread([this, name = std::move(name), arg = std::move(arg)]() {
+        const auto res = ctx_.hooks->invoke_plugin_command(name, arg, [this] { return plugin_cancel_.load(); });
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::Notice;
+        if (res.ok()) {
+            ev.text = res.value->empty() ? "Executed /" + name : *res.value;
+        } else if (plugin_cancel_.load()) {
+            ev.text = "Cancelled /" + name;
+        } else {
+            ev.is_error = true;
+            ev.text = "Plugin command /" + name + " error: " + res.error->message;
+        }
+        plugin_busy_.store(false);
+        push_ui_event(std::move(ev));
     });
 }
 
@@ -3196,12 +3226,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
     if (ctx_.hooks && name.size() > 1 && name[0] == '/') {
         std::string bare = name.substr(1);
         if (ctx_.hooks->has_plugin_command(bare)) {
-            auto res = ctx_.hooks->invoke_plugin_command(bare, arg);
-            if (!res.ok()) {
-                add_notice("Plugin command /" + bare + " error: " + res.error->message, true);
-            } else {
-                add_notice(res.value->empty() ? ("Executed /" + bare) : *res.value);
-            }
+            start_plugin_command(bare, arg);
             return;
         }
     }
@@ -3568,6 +3593,7 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                     late_esc_ms_ = now_ms();
                     return true;
                 }
+                plugin_cancel_.store(true);
                 steer_requested_ = false;
                 cancel_requested_.store(true);
                 if (!active_auto_turn_watcher_id_.empty() || !pending_auto_turns_.empty() ||
@@ -3578,6 +3604,10 @@ bool TuiApp::handle_event(const InputEvent& ev) {
                 } else {
                     transient_status_ = "Cancelling…";
                 }
+                return true;
+            }
+            if (plugin_busy_.load()) {
+                plugin_cancel_.store(true);
                 return true;
             }
             if (!auto_turns_paused_ && (!pending_auto_turns_.empty() || has_active_auto_watcher())) {
@@ -6836,6 +6866,8 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
         st_text = pause_text();
     } else if (transient_status_ == "Compacting session…" || transient_status_ == "Connecting MCP…") {
         st_text = transient_status_;
+    } else if (plugin_busy_.load()) {
+        st_text = "/" + plugin_command_ + " · Esc ends it";
     } else if (!pending_auto_turns_.empty()) {
         st_text = std::to_string(pending_auto_turns_.size()) + " auto-turn queued · Ctrl+T";
     } else if (!busy_.load() && !transient_status_.empty()) {

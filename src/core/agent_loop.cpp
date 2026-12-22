@@ -1838,7 +1838,7 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, perm_tool,
                                                     "{\"server\":\"" + sreq.server_name + "\"}");
-            auto ho = hooks_->fire(HookEvent::McpSampling, payload, perm_tool);
+            auto ho = hooks_->fire(HookEvent::McpSampling, payload, perm_tool, sreq.cancelled);
             if (ho.action == HookAction::Deny) {
                 return Result<McpSamplingResponse>::Err("MCP sampling blocked by hook: " + ho.reason);
             }
@@ -1901,7 +1901,7 @@ McpClient::ElicitationHandler AgentLoop::make_mcp_elicitation_handler(
                 session_id_, "mcp_elicitation:" + ereq.server_name,
                 "{\"server\":\"" + ereq.server_name + "\"}");
             auto ho = hooks_->fire(HookEvent::McpElicitation, payload,
-                                   "mcp_elicitation:" + ereq.server_name);
+                                   "mcp_elicitation:" + ereq.server_name, ereq.cancelled);
             if (ho.action == HookAction::Deny) {
                 return McpElicitationResponse{"decline", "{}"};
             }
@@ -2727,10 +2727,11 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
 
     if (hooks_) {
         std::string payload = make_hook_payload(session_id_, "subagent", args_json);
-        auto ho = hooks_->fire(HookEvent::SubagentStart, payload, "subagent");
+        auto ho = hooks_->fire(HookEvent::SubagentStart, payload, "subagent", should_cancel);
         if (ho.action == HookAction::Deny) {
             return {"Subagent blocked by hook: " + ho.reason, true, "", "deny"};
         }
+        if (should_cancel && should_cancel()) return {"Error: Cancelled before the subagent started", true, "", "deny"};
     }
 
     AgentConfig child_cfg = cfg_;
@@ -3053,7 +3054,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     if (hooks_) {
         std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
                                                 "", false, parent_call_id, hook_cwd);
-        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, hook_name);
+        auto ho = hooks_->fire(HookEvent::PreToolUse, payload, hook_name, should_cancel);
         if (ho.updated_input.has_value()) {
             args_changed = *ho.updated_input != effective_args;
             effective_args = *ho.updated_input;
@@ -3074,6 +3075,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             }
             return denied;
         }
+        // The hook may have had no time for its decision.
+        if (should_cancel && should_cancel()) return {"Error: Cancelled before the call", true, "", "deny"};
         if (ho.action == HookAction::Ask) {
             force_ask = true;
             force_ask_reason = ho.reason;
@@ -3086,7 +3089,10 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
                                                     res.output, res.is_error, parent_call_id, hook_cwd);
-            auto ho = hooks_->fire(HookEvent::PostToolUse, payload, hook_name);
+            // After Esc, plugins still hear how the call has ended, but they have to be quick.
+            const int64_t esc_ms = should_cancel && should_cancel() ? unix_now_ms() : 0;
+            const auto stop = [&] { return esc_ms ? unix_now_ms() - esc_ms > 2000 : should_cancel && should_cancel(); };
+            auto ho = hooks_->fire(HookEvent::PostToolUse, payload, hook_name, stop);
             if (ho.updated_output.has_value()) {
                 res.output = *ho.updated_output;
             }
@@ -3168,20 +3174,16 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             }
             if (rem < opts.timeout_ms) opts.timeout_ms = static_cast<int>(rem);
         }
-        const int64_t exec_deadline_ms = unix_now_ms() + opts.timeout_ms;
-        auto exec_cancel = [should_cancel, exec_deadline_ms]() -> bool {
-            if (should_cancel && should_cancel()) return true;
-            return unix_now_ms() >= exec_deadline_ms;
-        };
         opts.should_cancel = should_cancel;
         std::atomic<bool> only_read{true};  // calls in Promise.all come from several threads
         CodeModeEngine engine(
             store_, mcp_,
-            [this, exec_cancel, &only_read](const std::string& nested_tool,
-                                            const std::string& nested_args,
-                                            const std::string& parent_id) {
+            [this, &only_read](const std::string& nested_tool,
+                               const std::string& nested_args,
+                               const std::string& parent_id,
+                               const std::function<bool()>& script_is_over) {
                 ToolExecutionResult nested =
-                    dispatch_tool_governed(nested_tool, nested_args, parent_id, exec_cancel);
+                    dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
                 if (!nested.only_read && !tool_only_reads(nested_tool)) only_read.store(false);
                 return nested;
             },
@@ -3247,7 +3249,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             auto dec = permissions_->check(preq, hook_question);
             if (!dec.allowed) return {"Permission denied: " + dec.reason, true, "", dec.decision_label};
         }
-        return apply_post_hook(hooks_->execute_plugin_tool(tool_name, effective_args));
+        return apply_post_hook(hooks_->execute_plugin_tool(tool_name, effective_args, should_cancel));
     }
 
     // 5. MCP tools & resources
@@ -3437,12 +3439,14 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         CodeModeOptions opts;
         opts.nested_depth = tl_promoted_depth;
         opts.max_nested_depth = kMaxPromotedNestedDepth;
+        opts.should_cancel = should_cancel;
         CodeModeEngine engine(
             store_, mcp_,
             [this](const std::string& nested_tool,
                    const std::string& nested_args,
-                   const std::string& parent_id) {
-                return dispatch_tool_governed(nested_tool, nested_args, parent_id);
+                   const std::string& parent_id,
+                   const std::function<bool()>& script_is_over) {
+                return dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
             },
             cfg_.workspace_dir);
         engine.set_promoted_tools(
@@ -3703,7 +3707,8 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
 
     std::string note;  // what the model has to know word for word
     if (hooks_) {
-        const auto ho = hooks_->fire(HookEvent::PreCompact, make_hook_payload(session_id_, "compact", "{}"), "PreCompact");
+        const auto ho = hooks_->fire(HookEvent::PreCompact, make_hook_payload(session_id_, "compact", "{}"), "PreCompact",
+                                     should_cancel);
         if (!ho.extra_context.empty()) note = "Keep to this:\n" + ho.extra_context;
     }
 
@@ -3919,6 +3924,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
 
     CodeModeOptions opts;
     opts.timeout_ms = 60000;
+    opts.count_server_time = true;
     opts.should_cancel = cbs.should_cancel;
     opts.ctx_json =
         vp_build_ctx_json(session_id_, cfg_.workspace_dir, rel_files, final_text, attempt, max_attempts);
@@ -3948,7 +3954,8 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
         store_, mcp_,
         [this, &nested_cancel](const std::string& nested_tool,
                                const std::string& nested_args,
-                               const std::string& parent_id) {
+                               const std::string& parent_id,
+                               const std::function<bool()>& /*script_is_over*/) {
             return dispatch_tool_governed(nested_tool, nested_args, parent_id, nested_cancel);
         },
         cfg_.workspace_dir);
@@ -4008,7 +4015,7 @@ static void reply_drop_calls(Message& reply, size_t first) {
 }
 
 // What the model gets for a text of the user. Hooks can change it, add to it, or block it.
-Result<std::string> AgentLoop::run_prompt_hooks(const std::string& typed) {
+Result<std::string> AgentLoop::run_prompt_hooks(const std::string& typed, const std::function<bool()>& should_cancel) {
     std::string prompt = to_valid_utf8(typed);
     if (!hooks_) return Result<std::string>::Ok(std::move(prompt));
     Message hook_prompt_msg;
@@ -4018,10 +4025,12 @@ Result<std::string> AgentLoop::run_prompt_hooks(const std::string& typed) {
         session_id_, "prompt",
         "{\"prompt\":" + serialize_message_json(hook_prompt_msg) + "}",
         "", false, "", cfg_.workspace_dir, false, prompt);
-    auto ho = hooks_->fire(HookEvent::PrePrompt, payload, "PrePrompt");
+    auto ho = hooks_->fire(HookEvent::PrePrompt, payload, "PrePrompt", should_cancel);
     if (ho.action == HookAction::Deny) {
         return Result<std::string>::Err("Prompt blocked by PrePrompt hook: " + ho.reason);
     }
+    // The hook may have had no time to change the prompt.
+    if (should_cancel && should_cancel()) return Result<std::string>::Err("Cancelled by user", -2);
     if (ho.updated_input.has_value() && !ho.updated_input->empty()) {
         prompt = *ho.updated_input;
     }
@@ -4036,9 +4045,10 @@ Result<std::string> AgentLoop::run_prompt_hooks(const std::string& typed) {
 std::optional<AgentLoop::PromptInTurn> AgentLoop::add_prompt_in_turn(const AgentCallbacks& cbs) {
     auto prompt = cbs.next_prompt ? cbs.next_prompt() : std::nullopt;
     if (!prompt) return std::nullopt;
-    auto text = run_prompt_hooks(prompt->text);
+    auto text = run_prompt_hooks(prompt->text, cbs.should_cancel);
     if (!text.ok()) {
-        if (cbs.on_notice) cbs.on_notice(text.error->message);
+        const bool stopped = text.error->code == -2;
+        if (cbs.on_notice) cbs.on_notice(stopped ? "The model hasn't got your message, because a hook was still checking it when the turn ended." : text.error->message);
         return std::nullopt;
     }
     if (is_blank_text(*text.value)) {
@@ -4096,7 +4106,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         set_steps({});
     }
 
-    auto prompt_text = run_prompt_hooks(user_prompt);
+    auto prompt_text = run_prompt_hooks(user_prompt, cbs.should_cancel);
     if (!prompt_text.ok()) return Result<TurnSummary>::Err(prompt_text.error->message);
     std::string effective_prompt = std::move(*prompt_text.value);
 
@@ -4755,7 +4765,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 std::string payload = make_hook_payload(session_id_, "", "{}", summary.final_text,
                                                         false, "", cfg_.workspace_dir,
                                                         stop_blocks > 0);
-                auto ho = hooks_->fire(HookEvent::TurnEnd, payload, "TurnEnd");
+                auto ho = hooks_->fire(HookEvent::TurnEnd, payload, "TurnEnd", cbs.should_cancel);
                 if (ho.action == HookAction::Deny && !is_blank_text(ho.reason) && stop_blocks < 2) {
                     ++stop_blocks;
                     Message cont;

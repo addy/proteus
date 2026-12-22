@@ -122,6 +122,7 @@ proteus/
 │   ├── js/
 │   │   ├── ts_stripper.cpp/hpp # Newline-preserving TypeScript type stripper
 │   │   ├── promoted_tools.cpp/hpp # Persistent TS/JS micro-tool registry, validation & overlay loader
+│   │   ├── script_clock.hpp    # How long a script may take, without the time that it only waits for MCP servers
 │   │   └── code_mode.cpp/hpp   # Ephemeral QuickJS-NG sandbox, tool_search, tools.*/mcp.*/session.*
 │   ├── hooks/
 │   │   ├── hooks.cpp/hpp       # In-process QuickJS-NG plugin runtime + direct-exec/shell hooks.json runner

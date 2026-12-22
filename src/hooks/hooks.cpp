@@ -4,8 +4,10 @@
 #include "core/program.hpp"
 #include "core/utf8.hpp"
 
+#include "js/script_clock.hpp"
 #include "js/ts_stripper.hpp"
 #include "llm/provider_auth.hpp"
+#include "llm/retry.hpp"
 #include "quickjs.h"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
@@ -19,7 +21,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <set>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -71,21 +72,22 @@ struct HookEngine::Impl {
     JSRuntime* rt = nullptr;
     JSContext* ctx = nullptr;
     McpManager* mcp = nullptr;
+    RegisteredHooks* registered = nullptr;
     std::string current_plugin;
-    int64_t deadline_ms = 0;
-
-    std::map<std::string, std::string> status_slots;
-    std::vector<ToolSpec> plugin_tools;
-    std::vector<PluginCommandInfo> plugin_commands;
-    std::set<std::string> registered_js_events;
     std::string last_ui_notify;
+
+    // Of the plugin that runs now
+    ScriptClock clock;
+    const std::function<bool()>* should_cancel = nullptr;
+    bool is_cancelled() const { return should_cancel && *should_cancel && (*should_cancel)(); }
+    bool has_to_stop() const { return is_cancelled() || clock.is_over(); }
 };
 
 namespace {
 
 std::string js_to_str(JSContext* ctx, JSValueConst v) {
     if (JS_IsUndefined(v) || JS_IsNull(v)) return "";
-    if (JS_IsString(v)) {
+    if (JS_IsString(v) || JS_IsError(v)) {
         const char* s = JS_ToCString(ctx, v);
         std::string out = to_valid_utf8(s ? s : "");
         if (s) JS_FreeCString(ctx, s);
@@ -115,9 +117,20 @@ std::string js_exc_str(JSContext* ctx) {
 }
 
 int plugin_interrupt_cb(JSContext* /*ctx*/, void* opaque) {
-    auto* deadline = static_cast<int64_t*>(opaque);
-    if (deadline && *deadline > 0 && unix_now_ms() >= *deadline) return 1;
-    return 0;
+    return static_cast<const HookEngine::Impl*>(opaque)->has_to_stop() ? 1 : 0;
+}
+
+// Registers something under its name, in place of what had the name before.
+template <typename T>
+void hook_register(std::mutex& mu, std::vector<T>& list, T item) {
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto& existing : list) {
+        if (existing.name == item.name) {
+            existing = std::move(item);
+            return;
+        }
+    }
+    list.push_back(std::move(item));
 }
 
 bool matcher_matches(std::string_view matcher, std::string_view subject) {
@@ -409,7 +422,10 @@ globalThis.__proteus_exec_cmd = async function(name, argText) {
 static JSValue js_plugin_set_status_slot(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
     if (impl && argc >= 2) {
-        impl->status_slots[js_to_str(ctx, argv[0])] = js_to_str(ctx, argv[1]);
+        const std::string key = js_to_str(ctx, argv[0]);
+        std::string text = js_to_str(ctx, argv[1]);
+        std::lock_guard<std::mutex> lk(impl->registered->mu);
+        impl->registered->status_slots[key] = std::move(text);
     }
     return JS_UNDEFINED;
 }
@@ -418,7 +434,8 @@ static JSValue js_plugin_register_hook(JSContext* ctx, JSValueConst, int argc, J
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
     if (impl && argc >= 1) {
         std::string ev = js_to_str(ctx, argv[0]);
-        if (!ev.empty()) impl->registered_js_events.insert(std::move(ev));
+        std::lock_guard<std::mutex> lk(impl->registered->mu);
+        if (!ev.empty()) impl->registered->js_events.insert(std::move(ev));
     }
     return JS_UNDEFINED;
 }
@@ -441,15 +458,7 @@ static JSValue js_plugin_register_tool(JSContext* ctx, JSValueConst, int argc, J
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
     if (impl && argc >= 3) {
         ToolSpec spec{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]), js_to_str(ctx, argv[2])};
-        bool replaced = false;
-        for (auto& existing : impl->plugin_tools) {
-            if (existing.name == spec.name) {
-                existing = spec;
-                replaced = true;
-                break;
-            }
-        }
-        if (!replaced) impl->plugin_tools.push_back(std::move(spec));
+        hook_register(impl->registered->mu, impl->registered->plugin_tools, std::move(spec));
     }
     return JS_UNDEFINED;
 }
@@ -459,15 +468,7 @@ static JSValue js_plugin_register_command(JSContext* ctx, JSValueConst, int argc
     if (impl && argc >= 3) {
         PluginCommandInfo ci{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]),
                              js_to_str(ctx, argv[2])};
-        bool replaced = false;
-        for (auto& existing : impl->plugin_commands) {
-            if (existing.name == ci.name) {
-                existing = ci;
-                replaced = true;
-                break;
-            }
-        }
-        if (!replaced) impl->plugin_commands.push_back(std::move(ci));
+        hook_register(impl->registered->mu, impl->registered->plugin_commands, std::move(ci));
     }
     return JS_UNDEFINED;
 }
@@ -497,9 +498,20 @@ static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValu
     std::string srv = js_to_str(ctx, argv[0]);
     std::string tool = js_to_str(ctx, argv[1]);
     std::string args = (argc >= 3) ? js_to_str(ctx, argv[2]) : "{}";
-    auto res = impl->mcp->call_tool(srv, tool, args);
-    if (!res.ok()) return JS_ThrowInternalError(ctx, "%s", res.error->message.c_str());
-    return JS_NewStringLen(ctx, res.value->data(), res.value->size());
+    const auto set_called_server = [&](const std::string& name) {
+        std::lock_guard<std::mutex> lk(impl->registered->mu);
+        impl->registered->called_server = name;
+    };
+    set_called_server(srv);
+    impl->clock.wait_for_server();
+    auto res = impl->mcp->call_tool(srv, tool, args, [impl] { return impl->has_to_stop(); });
+    impl->clock.go_on();
+    set_called_server("");
+    if (res.ok()) return JS_NewStringLen(ctx, res.value->data(), res.value->size());
+    JSValue err = JS_NewError(ctx);  // JS_ThrowInternalError() would cut the text
+    JS_DefinePropertyValueStr(ctx, err, "message", JS_NewStringLen(ctx, res.error->message.data(), res.error->message.size()),
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    return JS_Throw(ctx, err);
 }
 
 static Result<std::string> pump_and_extract_promise(JSRuntime* rt, JSContext* ctx, JSValue promise) {
@@ -655,11 +667,12 @@ Status HookEngine::ensure_js_runtime_locked() {
     if (impl_ && impl_->ctx) return Status::Ok();
     impl_ = new Impl();
     impl_->mcp = mcp_;
+    impl_->registered = &registered_;
     impl_->rt = JS_NewRuntime();
     if (!impl_->rt) return Status::Err("Failed to create plugin QuickJS runtime");
     JS_SetMemoryLimit(impl_->rt, 64 * 1024 * 1024);
     JS_SetMaxStackSize(impl_->rt, 1 * 1024 * 1024);
-    JS_SetInterruptHandler(impl_->rt, plugin_interrupt_cb, &impl_->deadline_ms);
+    JS_SetInterruptHandler(impl_->rt, plugin_interrupt_cb, impl_);
 
     impl_->ctx = JS_NewContext(impl_->rt);
     if (!impl_->ctx) return Status::Err("Failed to create plugin QuickJS context");
@@ -695,6 +708,38 @@ Status HookEngine::ensure_js_runtime_locked() {
     return Status::Ok();
 }
 
+Result<std::string> HookEngine::call_js_locked(const char* function,
+                                               const std::string& first,
+                                               const std::string& second,
+                                               int limit_ms,
+                                               const std::function<bool()>& should_cancel) {
+    using Answer = Result<std::string>;
+    if (!impl_ || !impl_->ctx) return Answer::Err("The plugin runtime isn't initialized");
+    JSContext* ctx = impl_->ctx;
+    JS_UpdateStackTop(impl_->rt);
+    impl_->clock.start(limit_ms);
+    impl_->should_cancel = &should_cancel;
+
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue fn = JS_GetPropertyStr(ctx, g, function);
+    JSValue args[2] = {
+        JS_NewStringLen(ctx, first.data(), first.size()),
+        JS_NewStringLen(ctx, second.data(), second.size()),
+    };
+    JSValue prom = JS_Call(ctx, fn, g, 2, args);
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, g);
+    Answer res = pump_and_extract_promise(impl_->rt, ctx, prom);
+    JS_FreeValue(ctx, prom);
+
+    if (!res.ok() && impl_->is_cancelled()) res = Answer::Err("Cancelled by user", -2);
+    else if (!res.ok() && impl_->clock.is_over()) res = Answer::Err("It took longer than " + duration_text(limit_ms));
+    impl_->should_cancel = nullptr;
+    return res;
+}
+
 Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
                                          const std::string& source_code,
                                          const std::string& display_path,
@@ -705,7 +750,7 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
     JS_UpdateStackTop(impl_->rt);
 
     impl_->current_plugin = plugin_name;
-    impl_->deadline_ms = unix_now_ms() + 10000;
+    impl_->clock.start(event_limit_ms_);
 
     std::string js = rewrite_export_default(strip_typescript_types(source_code),
                                             "globalThis.__proteus_default");
@@ -719,20 +764,20 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
 
     JSValue v = JS_Eval(impl_->ctx, wrapper.c_str(), wrapper.size(), display_path.c_str(),
                         JS_EVAL_TYPE_GLOBAL);
-    impl_->deadline_ms = 0;
     if (JS_IsException(v)) {
         std::string err = js_exc_str(impl_->ctx);
         JS_FreeValue(impl_->ctx, v);
         return Status::Err("Plugin '" + plugin_name + "' load error: " + err);
     }
     JS_FreeValue(impl_->ctx, v);
-    plugins_.push_back({plugin_name, display_path, layer});
+    std::lock_guard<std::mutex> registered_lk(registered_.mu);
+    registered_.plugins.push_back({plugin_name, display_path, layer});
     return Status::Ok();
 }
 
 void HookEngine::add_shell_hook(ShellHookSpec spec) {
-    std::lock_guard<std::mutex> lk(mu_);
-    shell_hooks_.push_back(std::move(spec));
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    registered_.shell_hooks.push_back(std::move(spec));
 }
 
 Status HookEngine::load_hooks_json_explicit(const std::string& path) {
@@ -1140,51 +1185,41 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
 
 HookOutcome HookEngine::fire(HookEvent ev,
                              const std::string& payload_json,
-                             const std::string& match_subject) {
+                             const std::string& match_subject,
+                             const std::function<bool()>& should_cancel) {
     HookOutcome combined;
     std::string cur_payload = payload_json;
     const char* ev_name = hook_event_name(ev);
 
-    // 1. Run in-process QuickJS-NG plugin hooks (skip JS dispatch if no plugin listens to this event)
+    bool for_plugins = false;
+    std::vector<ShellHookSpec> matching;
     {
+        std::lock_guard<std::mutex> lk(registered_.mu);
+        for_plugins = registered_.js_events.count(ev_name) > 0;
+        // A server's question can't wait for a plugin that is waiting for that server.
+        const bool is_question = ev == HookEvent::McpSampling || ev == HookEvent::McpElicitation;
+        if (for_plugins && is_question && !registered_.called_server.empty() &&
+            match_subject.ends_with(":" + registered_.called_server)) {
+            combined.action = HookAction::Deny;
+            combined.reason = "the plugins can't decide about it while one of them waits for this server";
+            return combined;
+        }
+        for (const auto& s : registered_.shell_hooks) {
+            if (s.event == ev && matcher_matches(s.matcher, match_subject)) matching.push_back(s);
+        }
+    }
+
+    // 1. Run in-process QuickJS-NG plugin hooks (skip JS dispatch if no plugin listens to this event)
+    if (for_plugins) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (impl_ && impl_->ctx && impl_->registered_js_events.count(ev_name) > 0) {
-            JS_UpdateStackTop(impl_->rt);
-            impl_->deadline_ms = unix_now_ms() + 10000;
-            JSValue g = JS_GetGlobalObject(impl_->ctx);
-            JSValue fire_fn = JS_GetPropertyStr(impl_->ctx, g, "__proteus_fire");
-            JSValue args[2] = {
-                JS_NewString(impl_->ctx, ev_name),
-                JS_NewStringLen(impl_->ctx, cur_payload.data(), cur_payload.size()),
-            };
-            JSValue prom = JS_Call(impl_->ctx, fire_fn, g, 2, args);
-            JS_FreeValue(impl_->ctx, args[0]);
-            JS_FreeValue(impl_->ctx, args[1]);
-            JS_FreeValue(impl_->ctx, fire_fn);
-            JS_FreeValue(impl_->ctx, g);
-
-            auto res = pump_and_extract_promise(impl_->rt, impl_->ctx, prom);
-            JS_FreeValue(impl_->ctx, prom);
-            impl_->deadline_ms = 0;
-
-            if (res.ok()) {
-                apply_hook_decision_json(clean_json_text(std::move(*res.value)), combined);
-                if (combined.action == HookAction::Deny) return combined;
-            }
+        auto res = call_js_locked("__proteus_fire", ev_name, cur_payload, event_limit_ms_, should_cancel);
+        if (res.ok()) {
+            apply_hook_decision_json(clean_json_text(std::move(*res.value)), combined);
+            if (combined.action == HookAction::Deny) return combined;
         }
     }
 
     // 2. Run matching external shell JSON hooks
-    std::vector<ShellHookSpec> matching;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const auto& s : shell_hooks_) {
-            if (s.event == ev && matcher_matches(s.matcher, match_subject)) {
-                matching.push_back(s);
-            }
-        }
-    }
-
     for (const auto& spec : matching) {
         HookOutcome sh = run_shell_hook(spec, cur_payload);
         if (sh.updated_input.has_value()) combined.updated_input = sh.updated_input;
@@ -1210,84 +1245,46 @@ HookOutcome HookEngine::fire(HookEvent ev,
 }
 
 std::vector<ToolSpec> HookEngine::plugin_tool_specs() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return impl_ ? impl_->plugin_tools : std::vector<ToolSpec>{};
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    return registered_.plugin_tools;
 }
 
 bool HookEngine::has_plugin_tool(const std::string& name) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!impl_) return false;
-    for (const auto& t : impl_->plugin_tools) {
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    for (const auto& t : registered_.plugin_tools) {
         if (t.name == name) return true;
     }
     return false;
 }
 
 ToolExecutionResult HookEngine::execute_plugin_tool(const std::string& name,
-                                                    const std::string& args_json) {
+                                                    const std::string& args_json,
+                                                    const std::function<bool()>& should_cancel) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!impl_ || !impl_->ctx) return {"Error: plugin runtime not initialized", true, "", "allow"};
-    JS_UpdateStackTop(impl_->rt);
-
-    impl_->deadline_ms = unix_now_ms() + 30000;
-    JSValue g = JS_GetGlobalObject(impl_->ctx);
-    JSValue fn = JS_GetPropertyStr(impl_->ctx, g, "__proteus_exec_tool");
-    JSValue args[2] = {
-        JS_NewString(impl_->ctx, name.c_str()),
-        JS_NewStringLen(impl_->ctx, args_json.data(), args_json.size()),
-    };
-    JSValue prom = JS_Call(impl_->ctx, fn, g, 2, args);
-    JS_FreeValue(impl_->ctx, args[0]);
-    JS_FreeValue(impl_->ctx, args[1]);
-    JS_FreeValue(impl_->ctx, fn);
-    JS_FreeValue(impl_->ctx, g);
-
-    auto res = pump_and_extract_promise(impl_->rt, impl_->ctx, prom);
-    JS_FreeValue(impl_->ctx, prom);
-    impl_->deadline_ms = 0;
-
+    auto res = call_js_locked("__proteus_exec_tool", name, args_json, tool_limit_ms_, should_cancel);
     if (!res.ok()) return {"Plugin tool error: " + res.error->message, true, "", "allow"};
     return {std::move(*res.value), false, "", "allow"};
 }
 
 std::vector<PluginCommandInfo> HookEngine::plugin_commands() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return impl_ ? impl_->plugin_commands : std::vector<PluginCommandInfo>{};
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    return registered_.plugin_commands;
 }
 
 bool HookEngine::has_plugin_command(const std::string& name) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!impl_) return false;
-    for (const auto& c : impl_->plugin_commands) {
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    for (const auto& c : registered_.plugin_commands) {
         if (c.name == name) return true;
     }
     return false;
 }
 
 Result<std::string> HookEngine::invoke_plugin_command(const std::string& name,
-                                                      const std::string& arg_text) {
+                                                      const std::string& arg_text,
+                                                      const std::function<bool()>& should_cancel) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!impl_ || !impl_->ctx) return Result<std::string>::Err("Plugin runtime not initialized");
-    JS_UpdateStackTop(impl_->rt);
-
-    impl_->last_ui_notify.clear();
-    impl_->deadline_ms = unix_now_ms() + 30000;
-    JSValue g = JS_GetGlobalObject(impl_->ctx);
-    JSValue fn = JS_GetPropertyStr(impl_->ctx, g, "__proteus_exec_cmd");
-    JSValue args[2] = {
-        JS_NewString(impl_->ctx, name.c_str()),
-        JS_NewStringLen(impl_->ctx, arg_text.data(), arg_text.size()),
-    };
-    JSValue prom = JS_Call(impl_->ctx, fn, g, 2, args);
-    JS_FreeValue(impl_->ctx, args[0]);
-    JS_FreeValue(impl_->ctx, args[1]);
-    JS_FreeValue(impl_->ctx, fn);
-    JS_FreeValue(impl_->ctx, g);
-
-    auto res = pump_and_extract_promise(impl_->rt, impl_->ctx, prom);
-    JS_FreeValue(impl_->ctx, prom);
-    impl_->deadline_ms = 0;
-
+    if (impl_) impl_->last_ui_notify.clear();
+    auto res = call_js_locked("__proteus_exec_cmd", name, arg_text, tool_limit_ms_, should_cancel);
     if (!res.ok()) return res;
     std::string out = impl_->last_ui_notify;
     if (!res.value->empty()) {
@@ -1298,27 +1295,24 @@ Result<std::string> HookEngine::invoke_plugin_command(const std::string& name,
 }
 
 std::map<std::string, std::string> HookEngine::status_slots() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return impl_ ? impl_->status_slots : std::map<std::string, std::string>{};
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    return registered_.status_slots;
 }
 
 std::vector<LoadedPluginInfo> HookEngine::loaded_plugins() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return plugins_;
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    return registered_.plugins;
 }
 
 size_t HookEngine::shell_hook_count() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return shell_hooks_.size();
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    return registered_.shell_hooks.size();
 }
 
 bool HookEngine::has_tool_hooks() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (impl_ && (impl_->registered_js_events.count("PreToolUse") > 0 ||
-                  impl_->registered_js_events.count("PostToolUse") > 0)) {
-        return true;
-    }
-    for (const auto& s : shell_hooks_) {
+    std::lock_guard<std::mutex> lk(registered_.mu);
+    if (registered_.js_events.count("PreToolUse") > 0 || registered_.js_events.count("PostToolUse") > 0) return true;
+    for (const auto& s : registered_.shell_hooks) {
         if (s.event == HookEvent::PreToolUse || s.event == HookEvent::PostToolUse) {
             return true;
         }

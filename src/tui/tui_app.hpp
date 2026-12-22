@@ -314,6 +314,7 @@ private:
     void execute_slash_command(const std::string& raw_cmd);
     void refresh_mcp_picker_options();
     void start_mcp_reconnect_worker(std::string server_name);
+    void start_plugin_command(std::string name, std::string arg);
     void refresh_workspace_files();
     void update_autocomplete();
     bool accept_autocomplete();
@@ -596,6 +597,10 @@ private:
     std::atomic<bool> mcp_auth_cancel_{false};
     std::atomic<uint64_t> mcp_auth_gen_{0};
     std::thread mcp_auth_worker_;
+    std::atomic<bool> plugin_busy_{false};
+    std::atomic<bool> plugin_cancel_{false};
+    std::string plugin_command_;  // the one that runs, or ran last
+    std::thread plugin_worker_;
     std::atomic<bool> prewarm_cancel_{false};
     std::thread prewarm_worker_;
     std::mutex ev_mu_;
