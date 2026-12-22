@@ -2844,7 +2844,12 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
     else if (tool_name == "glob") res = run_glob_tool(rt, args);
     else if (tool_name == "grep") res = run_grep_tool(rt, args);
     else if (tool_name == "web_fetch") res = run_web_fetch_tool(rt, args);
-    else if (tool_name == "shell") res = run_shell_tool(rt, args);
+    else if (tool_name == "shell") {
+        res = run_shell_tool(rt, args);
+        res.only_read = is_readonly_shell_command(
+            json_get_str_alias(args, {"command", "cmd", "script"}),
+            shell_context_for(rt.workspace_dir, rt.shell, json_get_str(args, "cwd")));
+    }
     else if (tool_name == "shell_status") {
         std::string id = json_get_str(args, "task_id");
         auto s = rt.shell_tasks ? rt.shell_tasks->get_status(id)

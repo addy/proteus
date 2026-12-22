@@ -34,6 +34,7 @@ struct ToolExecutionResult {
     bool is_error = false;
     std::string diff_preview;
     std::string decision_label = "allow";
+    bool only_read = false;  // for shell and code_exec: known to have changed nothing
 };
 
 struct BackgroundTask {

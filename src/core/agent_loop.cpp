@@ -579,6 +579,13 @@ static std::string relative_subpath_if_inside(const std::string& root, const std
     return "";
 }
 
+// Tools that never change anything, whatever their arguments. A shell command says so in its result.
+static bool tool_only_reads(const std::string& name) {
+    return name == "read" || name == "glob" || name == "grep" || name == "web_fetch" ||
+           name == "tool_search" || name == "mcp_read_resource" || name == "shell_status" ||
+           name == "shell_output" || name == "bg_list" || name == "bg_inspect" || name == "bg_wait";
+}
+
 static bool is_parallel_readonly_tool(const std::string& name) {
     return name == "read" || name == "glob" || name == "grep" || name == "web_fetch" ||
            name == "tool_search";
@@ -2401,29 +2408,36 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
             return unix_now_ms() >= exec_deadline_ms;
         };
         opts.should_cancel = should_cancel;
+        std::atomic<bool> only_read{true};  // calls in Promise.all come from several threads
         CodeModeEngine engine(
             store_, mcp_,
-            [this, exec_cancel](const std::string& nested_tool,
-                                const std::string& nested_args,
-                                const std::string& parent_id) {
-                return dispatch_tool_governed(nested_tool, nested_args, parent_id, exec_cancel);
+            [this, exec_cancel, &only_read](const std::string& nested_tool,
+                                            const std::string& nested_args,
+                                            const std::string& parent_id) {
+                ToolExecutionResult nested =
+                    dispatch_tool_governed(nested_tool, nested_args, parent_id, exec_cancel);
+                if (!nested.only_read && !tool_only_reads(nested_tool)) only_read.store(false);
+                return nested;
             },
             cfg_.workspace_dir);
         engine.set_promoted_tools(
             &promoted_tools_,
-            [this](const std::string& spec_json,
-                   const std::string& sid,
-                   const std::string& parent_id) {
+            [this, &only_read](const std::string& spec_json,
+                               const std::string& sid,
+                               const std::string& parent_id) {
+                only_read.store(false);
                 return promote_tool_governed(spec_json, sid, parent_id);
             },
-            [this](const std::string& name,
-                   const std::string& scope,
-                   const std::string& sid,
-                   const std::string& parent_id) {
+            [this, &only_read](const std::string& name,
+                               const std::string& scope,
+                               const std::string& sid,
+                               const std::string& parent_id) {
+                only_read.store(false);
                 return delete_promoted_tool_governed(name, scope, sid, parent_id);
             });
         auto cm = engine.execute(code, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
+        res.only_read = only_read.load();
 
         if (store_ && store_->is_open() && !session_id_.empty()) {
             ToolAuditRecord aud;

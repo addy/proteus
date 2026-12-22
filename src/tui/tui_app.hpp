@@ -57,6 +57,7 @@ struct TranscriptItem {
     bool running = false;
     bool is_error = false;
     bool expanded = false;
+    bool only_read = false;  // see ToolExecutionResult; unknown (false) in resumed sessions
 
     // Per-item render cache (invalidated only when width, state, or content changes).
     mutable int cached_width = -1;

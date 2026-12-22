@@ -723,7 +723,7 @@ TEST(tui_exploration_grouping_and_ctrl_o) {
     app.add_tool_item("ts1", "tool_search", R"({"query":"jira"})",
                       proteus::ToolExecutionResult{"mcp.atlassian.getJiraIssue", false, "", "allow"});
     app.add_tool_item("ce1", "code_exec", R"({"code":"return 42;"})",
-                      proteus::ToolExecutionResult{"42", false, "", "allow"});
+                      proteus::ToolExecutionResult{"42", false, "", "allow", /*only_read=*/true});
     app.add_tool_item("sh1", "shell", R"({"command":"git log -n 5 --oneline"})",
                       proteus::ToolExecutionResult{"abc123 init", false, "", "allow"});
     // Mutating tool, errored tool, and running tool must stay standalone (never buried in group)
