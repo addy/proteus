@@ -9,6 +9,7 @@
 #include "core/result.hpp"
 #include "mcp/mcp_client.hpp"
 #include "mcp/mcp_server.hpp"
+#include "net/http_client.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <string>
@@ -365,6 +367,62 @@ TEST(started_programs_dont_ignore_signals) {
         "sh", {"--shell", "/bin/sh", "/tmp", R"({"command":"echo starts; kill -INT $$; echo ignored"})"});
     const std::string answer = output_of({"/bin/sh", "-c", "trap '' INT; " + started});
     CHECK_CASE(has(answer, "starts") && !has(answer, "ignored"), answer);
+}
+
+// --- localhost ---
+
+// Listens on ::1. Returns -1 where there is no IPv6.
+int listen_on_ipv6(int& port) {
+    const int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 address {};
+    address.sin6_family = AF_INET6;
+    address.sin6_addr.s6_addr[15] = 1;
+    socklen_t size = sizeof(address);
+    if (fd >= 0 && bind(fd, reinterpret_cast<struct sockaddr*>(&address), size) == 0 && listen(fd, 8) == 0 &&
+        getsockname(fd, reinterpret_cast<struct sockaddr*>(&address), &size) == 0) {
+        port = ntohs(address.sin6_port);
+        return fd;
+    }
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+TEST(localhost_is_this_computer) {
+    for (const std::string host : {"localhost", "LOCALHOST", "app.localhost", "localhost."}) {
+        for (const bool ipv6 : {false, true}) {
+            int port = 0;
+            const int srv = ipv6 ? listen_on_ipv6(port) : create_loopback_listener(port);
+            if (srv < 0) continue;
+            std::thread server([&] {
+                struct pollfd pfd {srv, POLLIN, 0};
+                const int c = poll(&pfd, 1, 10000) == 1 ? accept_client(srv) : -1;
+                if (c < 0) return;
+                (void)recv_http_request(c);
+                const std::string reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+                (void)send(c, reply.data(), reply.size(), 0);
+                close(c);
+            });
+            proteus::HttpRequest request;
+            request.url = "http://" + host + ":" + std::to_string(port) + "/";
+            const int64_t start = proteus::unix_now_ms();
+            const auto answer = proteus::HttpClient().request(request);
+            const int64_t took = proteus::unix_now_ms() - start;
+            server.join();
+            close(srv);
+            const std::string what = request.url + (ipv6 ? " on ::1: " : " on 127.0.0.1: ");
+            CHECK_CASE(answer.ok() && answer.value->body == "hi", what + (answer.ok() ? "" : answer.error->message));
+            CHECK_CASE(took < 1500, what + std::to_string(took) + " ms");  // Windows refuses only after 2 s
+        }
+    }
+}
+
+TEST(only_localhost_needs_no_lookup) {
+    for (const char* host : {"localhost", "LocalHost", "localhost.", "app.localhost", "a.b.LOCALHOST."}) {
+        CHECK_CASE((proteus::loopback_addresses(host) == std::vector<std::string>{"127.0.0.1", "::1"}), host);
+    }
+    for (const char* host : {"", ".", "::1", "127.0.0.1", "mylocalhost", "localhost.example.com", "localhosts"}) {
+        CHECK_CASE(proteus::loopback_addresses(host).empty(), host);
+    }
 }
 
 // --- Paths ---
