@@ -1,4 +1,4 @@
-// Connections: HTTPS from many threads at once, and providers that are busy.
+// Connections: HTTPS from many threads at once, busy providers, and addresses that don't answer.
 
 #include "mock_model.hpp"
 #include "support.hpp"
@@ -14,15 +14,24 @@
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <netdb.h>
+#include <poll.h>
 #include <set>
 #include <string>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
+
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
 
 namespace {
 
@@ -524,6 +533,204 @@ TEST(waits_are_shown) {
                        run.err.find("\nThe provider is busy (HTTP 529: Overloaded). Trying again in 1 s.\n") != std::string::npos,
                    "--print: " + std::to_string(run.code) + "\n" + run.out + "\n" + run.err);
     }
+}
+
+// --- Addresses that don't answer ---
+
+using proteus::HttpRequest;
+
+// Replaces the name lookup for as long as it exists.
+struct FakeLookup {
+    explicit FakeLookup(proteus::HostLookup lookup) { proteus::set_host_lookup_for_tests(std::move(lookup)); }
+    ~FakeLookup() { proteus::set_host_lookup_for_tests(nullptr); }
+};
+
+// Makes sure that nobody answers at an address of this computer. While the queue of a listening socket is full,
+// Linux and macOS ignore new connections to it. Windows takes two seconds to refuse one where nobody listens. On
+// macOS, 127.0.0.1 is the only address of its kind, and nobody answers at the others anyway.
+class SilentAddress {
+public:
+    explicit SilentAddress(const std::string& address, int port = 0) {  // 0 for any free port
+        if (IsWindows()) return;
+        struct addrinfo hints {};
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_NUMERICHOST;
+        struct addrinfo* a = nullptr;
+        if (getaddrinfo(address.c_str(), std::to_string(port).c_str(), &hints, &a) != 0) return;
+        const int listener = socket(a->ai_family, SOCK_STREAM, 0);
+        sockets_.push_back(listener);
+        if (bind(listener, a->ai_addr, a->ai_addrlen) == 0 && listen(listener, 1) == 0 &&
+            getsockname(listener, a->ai_addr, &a->ai_addrlen) == 0) {
+            port_ = ntohs(reinterpret_cast<const struct sockaddr_in*>(a->ai_addr)->sin_port);  // the same place for IPv6
+            for (int i = 0; i < 8; ++i) {
+                const int fd = socket(a->ai_family, SOCK_STREAM, 0);
+                sockets_.push_back(fd);
+                (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+                (void)connect(fd, a->ai_addr, a->ai_addrlen);
+                // Until the first one is complete, macOS would drop it for the next.
+                struct pollfd waiting {listener, POLLIN, 0};
+                if (i == 0) (void)poll(&waiting, 1, 10000);
+            }
+        }
+        freeaddrinfo(a);
+    }
+    ~SilentAddress() {
+        for (const int fd : sockets_) close(fd);
+    }
+    SilentAddress(const SilentAddress&) = delete;
+    SilentAddress& operator=(const SilentAddress&) = delete;
+
+    int port() const { return port_; }
+
+private:
+    std::vector<int> sockets_;
+    int port_ = 0;
+};
+
+struct Answer {
+    std::string text;  // the body, or what went wrong
+    int64_t took_ms = 0;
+};
+
+Answer send_request(const HttpRequest& request) {
+    proteus::HttpClient http;
+    http.set_ca_bundle_pem(kTestCertificate);
+    const int64_t start = steady_ms();
+    const auto res = http.request(request);
+    return {res.ok() ? res.value->body : res.error->message, steady_ms() - start};
+}
+
+TEST(the_next_address_gets_its_turn_soon) {
+    ScriptedServer server(std::vector<std::string>(2, http_answer("200 OK", "hi")));
+    const std::string port = server.url().substr(server.url().rfind(':') + 1);
+    const SilentAddress v4("127.0.0.2", std::stoi(port)), v6("::1", std::stoi(port));
+    std::vector<std::string> many(20, "::1");
+    many.push_back("127.0.0.1");
+    const struct {
+        const char* name;
+        std::vector<std::string> addresses;
+    } cases[] = {
+        {"the first address is silent", {"127.0.0.2", "127.0.0.1"}},
+        {"all IPv6 addresses are silent", many},
+    };
+    for (const auto& c : cases) {
+        const FakeLookup lookup([&c](const std::string&) { return c.addresses; });
+        HttpRequest request;
+        request.url = "http://model.test:" + port + "/";
+        request.connect_timeout_ms = 4000;
+        const Answer answer = send_request(request);
+        CHECK_CASE(answer.text == "hi" && answer.took_ms < 3500,
+                   std::string(c.name) + ": " + answer.text + " after " + std::to_string(answer.took_ms) + " ms");
+    }
+}
+
+TEST(a_server_that_cannot_be_reached_is_given_up) {
+    CHECK_CASE(HttpRequest().connect_timeout_ms == 10000, "ten seconds");
+    const SilentAddress silent("127.0.0.1");
+    const FakeLookup lookup([](const std::string&) { return std::vector<std::string>(8, "127.0.0.1"); });
+    HttpRequest request;
+    request.timeout_ms = 5000;
+    request.connect_timeout_ms = 500;
+    // All addresses together get that time.
+    if (!skip_on_windows("no address of this computer stays silent there")) {
+        const std::string server = "model.test:" + std::to_string(silent.port());
+        request.url = "http://" + server + "/";
+        const Answer answer = send_request(request);
+        CHECK_CASE(answer.text == "TCP connect failed to " + server + " (no answer within 500 ms)" && answer.took_ms < 3500,
+                   answer.text + " after " + std::to_string(answer.took_ms) + " ms");
+    }
+    int port = 0;
+    const int listener = create_loopback_listener(port);  // takes connections, but never says a word
+    request.url = "https://localhost:" + std::to_string(port) + "/";
+    const Answer answer = send_request(request);
+    CHECK_CASE(answer.text == "TLS handshake failed: no answer within 500 ms", answer.text);
+    close(listener);
+}
+
+TEST(a_name_lookup_can_be_cancelled) {
+    struct Shared {
+        std::atomic<bool> started{false}, go_on{false}, finished{false};
+    };
+    const auto shared = std::make_shared<Shared>();  // the lookup may outlive this test
+    const FakeLookup lookup([shared](const std::string&) {
+        shared->started.store(true);
+        for (int i = 0; i < 1000 && !shared->go_on.load(); ++i) usleep(10000);
+        shared->finished.store(true);
+        return std::vector<std::string>{"127.0.0.1"};
+    });
+    HttpRequest request;
+    request.url = "http://model.test:1/";
+    request.should_cancel = [shared] { return shared->started.load(); };
+    Answer answer = send_request(request);
+    CHECK_CASE(answer.text == "Cancelled by user" && !shared->finished.load(), "Esc during a lookup: " + answer.text);
+    request.should_cancel = nullptr;
+    request.connect_timeout_ms = 300;
+    answer = send_request(request);
+    CHECK_CASE(answer.text == "DNS lookup failed for model.test: no answer within 300 ms" && !shared->finished.load(),
+               "a lookup without an answer: " + answer.text);
+    shared->go_on.store(true);
+}
+
+TEST(sending_has_a_time_limit) {
+    int port = 0;
+    const int listener = create_loopback_listener(port);
+    const std::string plain_url = "http://127.0.0.1:" + std::to_string(port) + "/";
+    // Two servers that take the connection, but read nothing from it.
+    {
+        std::atomic<bool> done{false};
+        TlsServer server([&done](TlsConnection&) {
+            for (int i = 0; i < 1000 && !done.load(); ++i) usleep(10000);
+        });
+        for (const std::string& url : {server.url(), plain_url}) {
+            for (const bool cancel : {false, true}) {
+                HttpRequest request;
+                request.method = "POST";
+                request.url = url;
+                request.body = std::string(32 << 20, 'x');  // more than fits into the buffers on the way
+                request.timeout_ms = cancel ? 20000 : 300;
+                if (cancel) request.should_cancel = [start = steady_ms()] { return steady_ms() - start > 300; };
+                const Answer answer = send_request(request);
+                CHECK_CASE(answer.text == (cancel ? "Cancelled by user" : "Socket write timed out") && answer.took_ms < 15000,
+                           url + " " + answer.text + " after " + std::to_string(answer.took_ms) + " ms");
+            }
+        }
+        done.store(true);
+    }
+    // A slow server gets everything, unchanged.
+    {
+        std::string body;
+        for (int i = 0; body.size() < 3u << 20; ++i) body += std::to_string(i) + ",";
+        std::string got;
+        TlsServer server([&got](TlsConnection& c) {
+            usleep(200000);
+            got = c.read_request();
+            (void)c.write(http_answer("200 OK", "got it"));
+        });
+        while (true) {  // connections of the first part that nobody has accepted
+            struct pollfd pfd {listener, POLLIN, 0};
+            if (poll(&pfd, 1, 0) <= 0) break;
+            close(accept_client(listener));
+        }
+        std::thread plain([&got, listener] {
+            const int c = accept_client(listener);
+            usleep(200000);
+            got = recv_http_request(c);
+            const std::string answer = http_answer("200 OK", "got it");
+            (void)send(c, answer.data(), answer.size(), 0);
+            close(c);
+        });
+        for (const std::string& url : {server.url(), plain_url}) {
+            HttpRequest request;
+            request.method = "POST";
+            request.url = url;
+            request.body = body;
+            const Answer answer = send_request(request);
+            CHECK_CASE(answer.text == "got it" && got.ends_with("\r\n\r\n" + body),
+                       url + " " + answer.text + ", " + std::to_string(got.size()) + " bytes");
+        }
+        plain.join();
+    }
+    close(listener);
 }
 
 }  // namespace
