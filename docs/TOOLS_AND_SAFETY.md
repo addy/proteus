@@ -67,7 +67,7 @@ Proteus unifies background shells, async subagents, and watchers under a single 
 - **Background shells:** `shell(background=true)` returns a task handle immediately and pushes a completion notification automatically. The task runs until its shell has ended and nothing that it has started can print any more.
 - **Async subagents:** `subagent(background=true)` runs a child `AgentLoop` on a worker thread with its own child `session_id` in SQLite. Pass `worktree: true` to isolate edits inside a temporary git worktree (removed after completion unless `keep_worktree: true`).
 - **Watchers (`watch`):**
-  - `output` — regex/substring match on a background shell or subagent output stream.
+  - `output` — regex/substring match on a background shell or subagent output stream, with the same regexes as `grep`.
   - `exit` — fires when a tracked task ID or OS PID exits. Watching a PID never affects the process. On Windows, Proteus holds a handle to it while watching, so another process that gets the same PID later isn't mistaken for it.
   - `file` — watches a file or directory (with optional glob) for create/modify/delete changes.
   - `timer` — one-shot or repeating interval timer (`delay_ms`, `interval_ms`, `max_triggers`).

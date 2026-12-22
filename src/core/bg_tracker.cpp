@@ -1,10 +1,9 @@
 #include "core/bg_tracker.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/text_regex.hpp"
 #include "core/utf8.hpp"
 #include "core/win_process.hpp"
-#include "libregexp.h"
-#include "quickjs.h"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
@@ -280,10 +279,7 @@ struct BackgroundTracker::TrackedItem {
     bool use_regex = false;
     bool ignore_case = false;
     bool repeat = false;
-    JSRuntime* re_rt = nullptr;
-    JSContext* re_ctx = nullptr;
-    uint8_t* re_bc = nullptr;
-    std::vector<uint8_t*> re_cap;
+    std::unique_ptr<TextRegex> regex;  // if use_regex
     pid_t watch_pid = -1;
     std::unique_ptr<PidExitWatch> pid_watch;  // set with watch_pid, until the watcher ends
     size_t scanned_bytes = 0;  // total output bytes scanned by OutputRegex watcher
@@ -300,21 +296,6 @@ struct BackgroundTracker::TrackedItem {
     bool paused_for_turn = false;
     bool deferred_reach_max = false;
     size_t in_flight_hooks = 0;
-
-    ~TrackedItem() {
-        if (re_bc) {
-            lre_realloc(re_ctx, re_bc, 0);
-            re_bc = nullptr;
-        }
-        if (re_ctx) {
-            JS_FreeContext(re_ctx);
-            re_ctx = nullptr;
-        }
-        if (re_rt) {
-            JS_FreeRuntime(re_rt);
-            re_rt = nullptr;
-        }
-    }
 };
 
 BackgroundTracker::BackgroundTracker() = default;
@@ -793,22 +774,10 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
             return Result<std::string>::Err("watch(kind='output') requires 'pattern'");
         }
         if (req.use_regex) {
-            item->re_rt = JS_NewRuntime();
-            item->re_ctx = item->re_rt ? JS_NewContextRaw(item->re_rt) : nullptr;
-            if (!item->re_ctx) {
-                return Result<std::string>::Err("Failed to initialize watcher regex engine");
+            item->regex = std::make_unique<TextRegex>();
+            if (Status st = item->regex->compile(req.pattern, req.ignore_case); !st.ok()) {
+                return Result<std::string>::Err("Invalid watcher regex: " + st.error->message);
             }
-            int re_len = 0;
-            char ebuf[128]{};
-            int re_flags = req.ignore_case ? LRE_FLAG_IGNORECASE : 0;
-            item->re_bc = lre_compile(&re_len, ebuf, sizeof(ebuf),
-                                      req.pattern.c_str(), req.pattern.size(),
-                                      re_flags, item->re_ctx);
-            if (!item->re_bc) {
-                return Result<std::string>::Err("Invalid watcher regex: " + std::string(ebuf));
-            }
-            int cap_cnt = lre_get_capture_count(item->re_bc);
-            item->re_cap.resize(static_cast<size_t>(cap_cnt > 0 ? cap_cnt * 2 : 2));
         }
         item->title = req.label.empty()
                           ? ("output " + req.target + " /" + one_line_trim(req.pattern, 28) + "/")
@@ -1863,11 +1832,8 @@ void BackgroundTracker::check_output_watchers_locked(const std::string& target_i
             std::string cleaned = clean_terminal_output(line);
 
             bool matched = false;
-            if (w.re_bc) {
-                int rc = lre_exec(w.re_cap.data(), w.re_bc,
-                                  reinterpret_cast<const uint8_t*>(cleaned.data()),
-                                  0, static_cast<int>(cleaned.size()), 0, w.re_ctx);
-                matched = (rc == 1);
+            if (w.regex) {
+                matched = w.regex->find(cleaned).has_value();
             } else if (w.ignore_case) {
                 matched = contains_icase(cleaned, w.pattern_lower);
             } else {

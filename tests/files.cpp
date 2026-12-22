@@ -1,6 +1,7 @@
 // The file tools: read, write, edit, glob and grep.
 #include "support.hpp"
 
+#include "core/bg_tracker.hpp"
 #include "core/file_walk.hpp"
 #include "core/glob_pattern.hpp"
 #include "core/process_util.hpp"
@@ -831,6 +832,28 @@ TEST(grep_understands_regexes) {
     ws.put("a.txt", "bab\n");
     for (int i = 0; i < 20; ++i) {
         CHECK_CASE(has(ws.run("grep", {{"pattern", repeats}}, "\"regex\":true").output, "a.txt:1: bab"), "repeats in repeats");
+    }
+}
+
+TEST(output_watchers_understand_the_same_regexes) {
+    std::string repeats = "a";
+    for (int i = 0; i < 40; ++i) repeats = "(?:" + repeats + "){1,2}";
+    for (const auto& [pattern, line] : std::initializer_list<std::pair<std::string, const char*>>{
+             {"caf[éè]", "un café"}, {"^[[:digit:]]+ passed$", "12 passed"}, {"\\<done\\>", "all done."}, {repeats, "bab"}}) {
+        proteus::BackgroundTracker tracker;
+        tracker.register_shell("bg_1", "make", "make", true, nullptr);
+        proteus::WatchRequest req;
+        req.kind = proteus::WatcherKind::OutputRegex;
+        req.target = "bg_1";
+        req.pattern = pattern;
+        const auto id = tracker.add_watcher(req);
+        CHECK_CASE(id.ok(), "a watcher for " + pattern);
+        if (!id.ok()) continue;
+        auto state = [&]() { return tracker.get_snapshot(*id.value).value->state; };
+        tracker.append_output("bg_1", "undone 12 cfe\n");
+        CHECK_CASE(state() == proteus::BgItemState::Running, "waits for " + pattern);
+        tracker.append_output("bg_1", std::string(line) + "\n");
+        CHECK_CASE(state() == proteus::BgItemState::Completed, "sees " + pattern);
     }
 }
 
