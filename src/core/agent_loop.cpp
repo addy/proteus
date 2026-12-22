@@ -2843,7 +2843,8 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
 ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_name,
                                                       const std::string& args_json,
                                                       const std::string& parent_call_id,
-                                                      const std::function<bool()>& should_cancel) {
+                                                      const std::function<bool()>& should_cancel,
+                                                      const std::function<void(const std::string&)>& on_output) {
     int64_t t0 = unix_now_ms();
     std::string effective_args = args_json.empty() ? "{}" : args_json;
     std::string hook_name = canonical_hook_tool_name(tool_name);
@@ -3323,6 +3324,7 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     rt.enable_feedback = cfg_.enable_feedback;
     rt.dry_run_overlay = dry_run_.load() ? dry_run_overlay_.get() : nullptr;
     rt.should_cancel = should_cancel;
+    rt.on_output = on_output;
     rt.has_tool = [this](std::string_view name) {
         const auto &off = cfg_.disabled_tools, &on = cfg_.allowed_tools;
         return std::find(off.begin(), off.end(), name) == off.end() &&
@@ -4607,7 +4609,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         // Limits what the model gets. A script that calls a plugin or MCP tool gets everything, because it
         // can pick out what matters. Our own tools have limits for everyone.
         auto run_tool = [&](const ToolCall& tc) {
-            ToolExecutionResult res = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel);
+            std::function<void(const std::string&)> on_output;
+            if (cbs.on_tool_output) on_output = [&](const std::string& lines) { cbs.on_tool_output(tc, lines); };
+            ToolExecutionResult res = dispatch_tool_governed(tc.name, tc.args_json, "", cbs.should_cancel, on_output);
             if (tc.name != "web_fetch") {  // has a limit of its own, max_bytes
                 res.output = shape_large_output(res.output, spill_dir_, "tool", kMaxToolResultBytes);
             }

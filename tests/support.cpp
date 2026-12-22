@@ -270,11 +270,12 @@ int beat(const char* path) {
     return 0;
 }
 
-// Prints a line 20 times a second until a file exists, and then a last one. Ends with exit code 7.
-int print_until(const char* path) {
+// Prints a line 20 times a second until a file exists, and then a last one. Ends with exit code 7. As a
+// progress bar, it's always the same line, in green.
+int print_until(const char* path, bool bar) {
     proteus::require_native_exit_codes();
     for (int i = 1; i <= 2400 && !file_exists(path); ++i) {
-        std::printf("line %d\n", i);
+        std::printf(bar ? "\r\x1b[32mline %d\x1b[0m" : "line %d\n", i);
         std::fflush(stdout);
         usleep(50000);
     }
@@ -528,7 +529,7 @@ int main(int argc, char** argv) {
     if (argc >= 4 && std::strcmp(argv[1], "--check-syntax") == 0) return run_syntax_check(argv[2], argv[3]);
     if (argc >= 3 && std::strcmp(argv[1], "--print-log") == 0) return print_log(std::atoi(argv[2]));
     if (argc >= 3 && std::strcmp(argv[1], "--beat") == 0) return beat(argv[2]);
-    if (argc >= 3 && std::strcmp(argv[1], "--print-until") == 0) return print_until(argv[2]);
+    if (argc >= 3 && std::strcmp(argv[1], "--print-until") == 0) return print_until(argv[2], argc >= 4);
     if (argc >= 5 && std::strcmp(argv[1], "--shell") == 0) return run_shell_command(argv[2], argv[3], argv[4]);
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);

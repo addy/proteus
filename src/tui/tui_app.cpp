@@ -576,6 +576,7 @@ void TuiApp::add_tool_item(std::string id, std::string name, std::string args, T
     it.decision_label = std::move(res.decision_label);
     it.is_error = res.is_error;
     it.only_read = res.only_read;
+    it.in_background = res.in_background;
     it.running = false;
     it.expanded = !it.diff_preview.empty() || it.is_error;
     items_.push_back(std::move(it));
@@ -586,6 +587,15 @@ void TuiApp::notify_tool_start_for_test(const ToolCall& tc) {
     UiEvent ev;
     ev.kind = UiEvent::Kind::ToolStart;
     ev.tool_call = tc;
+    push_ui_event(std::move(ev));
+    drain_ui_events();
+}
+
+void TuiApp::notify_tool_output_for_test(const ToolCall& tc, const std::string& lines) {
+    UiEvent ev;
+    ev.kind = UiEvent::Kind::ToolOutput;
+    ev.tool_call = tc;
+    ev.text = lines;
     push_ui_event(std::move(ev));
     drain_ui_events();
 }
@@ -741,7 +751,8 @@ int TuiApp::run() {
             had_ui = !ev_queue_.empty();
             for (const auto& e : ev_queue_) {
                 if (e.kind != UiEvent::Kind::TextDelta &&
-                    e.kind != UiEvent::Kind::ReasoningDelta) {
+                    e.kind != UiEvent::Kind::ReasoningDelta &&
+                    e.kind != UiEvent::Kind::ToolOutput) {
                     had_non_delta = true;
                     break;
                 }
@@ -1120,6 +1131,13 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
             ev.tool_result = res;
             push_ui_event(std::move(ev));
         };
+        cbs.on_tool_output = [this](const ToolCall& tc, const std::string& lines) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::ToolOutput;
+            ev.tool_call = tc;
+            ev.text = lines;
+            push_ui_event(std::move(ev));
+        };
         cbs.on_steps_updated = [this](const std::vector<PlanStep>& steps) {
             UiEvent ev;
             ev.kind = UiEvent::Kind::StepsUpdated;
@@ -1439,6 +1457,17 @@ void TuiApp::drain_ui_events() {
                 }
                 break;
             }
+            case UiEvent::Kind::ToolOutput: {
+                const auto card = std::find_if(items_.rbegin(), items_.rend(), [&](const TranscriptItem& it) {
+                    return it.kind == TranscriptItem::Kind::ToolCard && it.running &&
+                           it.tool_id == ev.tool_call.id && it.tool_args == ev.tool_call.args_json;
+                });
+                if (card != items_.rend()) {
+                    card->live_output = std::move(ev.text);
+                    card->cached_width = -1;  // draw it anew
+                }
+                break;
+            }
             case UiEvent::Kind::ToolEnd: {
                 if (ev.tool_call.name == "update_steps") {
                     if (ev.tool_result.is_error) {
@@ -1487,6 +1516,7 @@ void TuiApp::drain_ui_events() {
                     target->decision_label = ev.tool_result.decision_label;
                     target->is_error = ev.tool_result.is_error;
                     target->only_read = ev.tool_result.only_read;
+                    target->in_background = ev.tool_result.in_background;
                     if (!target->diff_preview.empty() || target->is_error) {
                         target->expanded = true;
                     }
@@ -4994,7 +5024,9 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
         }
 
         std::string arg_sum = summarize_tool_args(it.tool_name, it.tool_args);
-        int max_sum = std::max(8, content_w - display_width(it.tool_name) - 12);
+        constexpr const char* kInBackground = "  → background";
+        int max_sum = std::max(8, content_w - display_width(it.tool_name) - 12 -
+                                      (it.in_background ? display_width(kInBackground) - 3 : 0));
 
         StyledLine hdr;
         hdr.has_line_bg = true;
@@ -5007,7 +5039,9 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
                                            make_style(theme_.muted, theme_.bg)});
             hdr.spans.push_back(StyledSpan{")", make_style(theme_.border, theme_.bg)});
         }
-        if (!it.running) {
+        if (it.in_background) {
+            hdr.spans.push_back(StyledSpan{kInBackground, make_style(theme_.muted, theme_.bg)});
+        } else if (!it.running) {
             hdr.spans.push_back(StyledSpan{it.is_error ? "  ✖" : "  ✓",
                                            make_style(it.is_error ? theme_.error : theme_.success, theme_.bg)});
         }
@@ -5088,6 +5122,19 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
                 }
             }
         }
+        if (it.running) {
+            for (std::string_view rest = it.live_output; !rest.empty();) {
+                const size_t len = std::min(rest.find('\n'), rest.size());
+                StyledLine row;
+                row.has_line_bg = true;
+                row.line_bg = theme_.bg;
+                row.spans.push_back(StyledSpan{"  │ ", make_style(theme_.border, theme_.bg)});
+                row.spans.push_back(StyledSpan{truncate_display(rest.substr(0, len), std::max(4, content_w - 4)),
+                                               make_style(theme_.muted, theme_.bg)});
+                out.push_back(std::move(row));
+                rest.remove_prefix(std::min(len + 1, rest.size()));
+            }
+        }
         if (!next_is_tool || it.expanded) {
             blank_line();
         }
@@ -5114,7 +5161,7 @@ void TuiApp::ensure_item_lines(const TranscriptItem& it, int content_w, bool nex
 namespace {
 
 bool is_exploration_item_kind(const TranscriptItem& it, const ShellContext& shell) {
-    if (it.running || it.is_error) return false;
+    if (it.running || it.is_error || it.in_background) return false;
     if (it.kind == TranscriptItem::Kind::Assistant) {
         return it.text.empty() && !it.reasoning.empty();
     }

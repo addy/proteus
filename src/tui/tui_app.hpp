@@ -58,6 +58,8 @@ struct TranscriptItem {
     bool is_error = false;
     bool expanded = false;
     bool only_read = false;  // see ToolExecutionResult; unknown (false) in resumed sessions
+    bool in_background = false;  // the same
+    std::string live_output;  // the last lines of a running command
 
     // Per-item render cache (invalidated only when width, state, or content changes).
     mutable int cached_width = -1;
@@ -127,6 +129,7 @@ public:
     void add_tool_item(std::string id, std::string name, std::string args, ToolExecutionResult res);
     void notify_tool_start_for_test(const ToolCall& tc);
     void notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionResult& res);
+    void notify_tool_output_for_test(const ToolCall& tc, const std::string& lines);
 
     void open_slash_palette();
     void open_session_switcher();
@@ -196,6 +199,7 @@ private:
             TextDelta,
             ReasoningDelta,
             ToolStart,
+            ToolOutput,
             ToolEnd,
             UsageDelta,
             TurnDone,
