@@ -1,9 +1,11 @@
 // TypeScript and Code Mode: the type stripper, the sandbox, SQL views, promoted tools and verify.ts.
+#include "mock_model.hpp"
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
 #include "core/json_compact.hpp"
 #include "core/result.hpp"
+#include "core/text_regex.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
@@ -1815,6 +1817,52 @@ TEST(code_mode_promoted_tools) {
         auto allowed_res = allow_agent.dispatch_tool_governed("no_trailing_nl", "{}", "");
         EXPECT_TRUE(!allowed_res.is_error);
     }
+}
+
+// Turns, subagents and calls from scripts run in threads of their own. Such a thread has less stack than the program has,
+// and whoever goes beyond its end ends the whole program.
+TEST(scripts_can_go_deep_in_every_thread) {
+    AgentRig rig("proteus_deep", "http://127.0.0.1:9");
+    const auto agent = rig.agent();
+    auto run = [&](const std::string& code) {
+        return agent->dispatch_tool_governed("code_exec", "{\"code\":" + json_quote(code) + "}", "");
+    };
+    const std::string down = "const down = (n) => n ? [n].map((x) => down(x - 1) + 1)[0] : 0; ";
+    const std::string too_deep = "Maximum call stack size exceeded";
+    std::thread([&] {
+        const auto deep = run(down + "return 'levels: ' + down(200);");
+        CHECK_CASE(deep.output.find("levels: 200") != std::string::npos, deep.output);
+        const auto endless = run(down + "return down(-1);");
+        CHECK_CASE(endless.is_error && endless.output.find(too_deep) != std::string::npos, endless.output);
+        const auto caught = run(down + "try { down(-1); } catch (e) { return 'caught: ' + e.name; }");
+        CHECK_CASE(caught.output.find("caught: RangeError") != std::string::npos, caught.output);
+
+        // A call from a script has its own thread, too.
+        const auto promoted = run("return await session.promoteTool({ name: 'go_down', description: 'Goes down', scope: 'session', "
+                                  "code: 'export default function(args) { " + down + "return down(args.n); }' });");
+        CHECK_CASE(!promoted.is_error, promoted.output);
+        const auto nested = run("const calls = await Promise.allSettled([tools.go_down({ n: 200 }), tools.go_down({ n: -1 })]); "
+                                "return calls.map((c) => String(c.value ?? c.reason));");
+        CHECK_CASE(nested.output.find("200") != std::string::npos && nested.output.find(too_deep) != std::string::npos, nested.output);
+
+        // All plugins share one engine, which every thread can enter.
+        const proteus::Status loaded = rig.hooks.load_js_plugin_source("deep", "export default function(agent) { " + down + R"(
+            agent.registerTool({ name: "plugin_down", description: "Goes down", inputSchema: {}, execute: (args) => "levels: " + down(args.n) });
+        })");
+        CHECK_CASE(loaded.ok(), loaded.ok() ? "" : loaded.error->message);
+        std::thread([&] {
+            const auto ok = rig.hooks.execute_plugin_tool("plugin_down", "{\"n\":200}");
+            CHECK_CASE(ok.output.find("levels: 200") != std::string::npos, ok.output);
+            const auto error = rig.hooks.execute_plugin_tool("plugin_down", "{\"n\":-1}");
+            CHECK_CASE(error.is_error && error.output.find(too_deep) != std::string::npos, error.output);
+        }).join();
+
+        // Groups within groups need the stack while the regex is compiled.
+        proteus::TextRegex regex;
+        EXPECT_TRUE(regex.compile(std::string(100, '(') + "a" + std::string(100, ')'), false).ok());
+        proteus::TextRegex endless_regex;
+        EXPECT_TRUE(!endless_regex.compile(std::string(200000, '(') + "a" + std::string(200000, ')'), false).ok());
+    }).join();
 }
 
 }  // namespace

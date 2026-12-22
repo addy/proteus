@@ -2,6 +2,7 @@
 
 #include "core/process_util.hpp"
 #include "core/program.hpp"
+#include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
 
 #include "js/script_clock.hpp"
@@ -690,6 +691,12 @@ Result<std::string> HookEngine::materialize_zip_hook(const std::string& zip_path
     return Result<std::string>::Ok(dest);
 }
 
+// Each call can come from another thread.
+static void use_stack_of_this_thread(JSRuntime* rt) {
+    JS_UpdateStackTop(rt);
+    JS_SetMaxStackSize(rt, stack_for_script(1024 * 1024));
+}
+
 Status HookEngine::ensure_js_runtime_locked() {
     if (impl_ && impl_->ctx) return Status::Ok();
     impl_ = new Impl();
@@ -698,7 +705,7 @@ Status HookEngine::ensure_js_runtime_locked() {
     impl_->rt = JS_NewRuntime();
     if (!impl_->rt) return Status::Err("Failed to create plugin QuickJS runtime");
     JS_SetMemoryLimit(impl_->rt, 64 * 1024 * 1024);
-    JS_SetMaxStackSize(impl_->rt, 1 * 1024 * 1024);
+    use_stack_of_this_thread(impl_->rt);
     JS_SetInterruptHandler(impl_->rt, plugin_interrupt_cb, impl_);
 
     impl_->ctx = JS_NewContext(impl_->rt);
@@ -745,7 +752,7 @@ Result<std::string> HookEngine::call_js_locked(const char* function,
     using Answer = Result<std::string>;
     if (!impl_ || !impl_->ctx) return Answer::Err("The plugin runtime isn't initialized");
     JSContext* ctx = impl_->ctx;
-    JS_UpdateStackTop(impl_->rt);
+    use_stack_of_this_thread(impl_->rt);
     impl_->clock.start(limit_ms);
     impl_->should_cancel = &should_cancel;
     impl_->images.clear();
@@ -777,7 +784,7 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
     std::lock_guard<std::mutex> lk(mu_);
     auto st = ensure_js_runtime_locked();
     if (!st.ok()) return st;
-    JS_UpdateStackTop(impl_->rt);
+    use_stack_of_this_thread(impl_->rt);
 
     impl_->current_plugin = plugin_name;
     impl_->clock.start(event_limit_ms_);

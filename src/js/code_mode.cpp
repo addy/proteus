@@ -1,5 +1,6 @@
 #include "js/code_mode.hpp"
 
+#include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
 #include "js/script_clock.hpp"
 #include "js/ts_stripper.hpp"
@@ -697,7 +698,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     if (!rt) return {"Error: failed to create QuickJS runtime", true, 0, "", false, false};
 
     JS_SetMemoryLimit(rt, opts.memory_limit_bytes);
-    JS_SetMaxStackSize(rt, opts.stack_limit_bytes);
+    JS_SetMaxStackSize(rt, stack_for_script(opts.stack_limit_bytes));
 
     QueryEngine query_engine(store_, session_id, workspace_dir_);
 

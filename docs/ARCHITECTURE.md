@@ -90,6 +90,7 @@ proteus/
 │   │   ├── win_files.cpp/hpp   # Windows: listing folders and asking for size and time without opening files
 │   │   ├── zip_file_close.cpp  # Corrects how Cosmopolitan closes files while another thread opens one in /zip
 │   │   ├── sched_yield.cpp     # Corrects how Cosmopolitan's threads wait on Intel Macs
+│   │   ├── thread_stack.cpp/hpp # Gives every thread 2 MiB of stack, and tells scripts how much of it they can use
 │   │   └── result.hpp          # Result<T> / Status (no exceptions), and all error codes
 │   ├── overlay/overlay.cpp/hpp # 3-layer VFS, SKILL.md YAML parser, hierarchical AGENTS.md discovery
 │   ├── net/

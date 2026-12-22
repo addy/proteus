@@ -1,6 +1,7 @@
 #include "js/promoted_tools.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/thread_stack.hpp"
 #include "js/ts_stripper.hpp"
 #include "llm/provider_auth.hpp"
 #include "quickjs.h"
@@ -537,7 +538,7 @@ Status PromotedToolRegistry::validate_source_syntax(std::string_view source_ts) 
         return Status::Err("Failed to create QuickJS runtime for syntax validation");
     }
     JS_SetMemoryLimit(rt, 16 * 1024 * 1024);
-    JS_SetMaxStackSize(rt, 512 * 1024);
+    JS_SetMaxStackSize(rt, stack_for_script(512 * 1024));
     JSContext* ctx = JS_NewContext(rt);
     if (!ctx) {
         JS_FreeRuntime(rt);

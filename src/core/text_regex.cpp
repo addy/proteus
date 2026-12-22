@@ -1,5 +1,6 @@
 #include "core/text_regex.hpp"
 
+#include "core/thread_stack.hpp"
 #include "core/utf8.hpp"
 #include "libregexp.h"
 #include "quickjs.h"
@@ -199,6 +200,7 @@ Status TextRegex::compile(std::string_view pattern, bool ignore_case) {
     rt_ = JS_NewRuntime();
     ctx_ = rt_ ? JS_NewContextRaw(rt_) : nullptr;
     if (!ctx_) return Status::Err("out of memory");
+    JS_SetMaxStackSize(rt_, stack_for_script(JS_DEFAULT_STACK_SIZE));  // for groups within groups
     int length = 0;
     char problem[128]{};
     code_ = lre_compile(&length, problem, sizeof(problem), rewritten.c_str(), rewritten.size(),
