@@ -55,7 +55,8 @@ std::string print_out_result(const std::string& session_id, int exit_code, const
     if (!problem.kind.empty()) line.text("reason", problem.kind);
     if (!problem.message.empty()) line.text("error", problem.message);
     if (summary) {
-        line.text("text", summary->final_text);
+        if (problem.message.empty() || !summary->final_text.empty()) line.text("text", summary->final_text);
+        if (summary->verified) line.flag("verified", *summary->verified);
         line.number("turns", summary->turns_executed);
         line.number("tool_calls", summary->tool_calls_executed);
         line.number("input_tokens", summary->total_input_tokens);
@@ -155,6 +156,7 @@ void PrintOutput::session(const AgentLoop& agent) {
     first.text("model", agent.config().model);
     const std::lock_guard<std::mutex> lock(mu_);
     session_id_ = agent.session_id();
+    agent_ = &agent;
     print_out_write(first.json() + "\n" + waiting_);
     waiting_.clear();
     if (jsonl_) print_out_expect_signals(session_id_);
@@ -229,7 +231,8 @@ AgentCallbacks PrintOutput::callbacks(bool show_reasoning) {
 
 void PrintOutput::keep(const Result<TurnSummary>& res) {
     problem_ = turn_problem(res);
-    summary_ = res.ok() ? std::optional(*res.value) : std::nullopt;
+    summary_ = res.ok() ? *res.value : agent_ ? agent_->last_turn() : TurnSummary{};
+    if (!res.ok()) summary_->final_text.clear();
     turn_without_result_ = true;
 }
 

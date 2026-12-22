@@ -236,10 +236,10 @@ New types and fields can be added, so skip what you don't know.
 
 #### The Last Line
 
-`result` comes at the end, whatever happened: after a wrong option, if the session is open in another window, and after `Ctrl+C`, too. If it is missing, Proteus was killed, the disk is full, or nobody read the output any more.
+`result` comes at the end, whatever happened: after a wrong option, if the session is open in another window, and after `Ctrl+C`, too. If it is missing, Proteus was killed, the disk is full, or nobody read the output any more. After a signal, an empty line can stand before it.
 
 ```json
-{"type":"result","is_error":true,"exit_code":1,"session_id":"ses_96aca48f21a5ec84","error":"Provider error: Internal server error"}
+{"type":"result","is_error":true,"exit_code":1,"session_id":"ses_96aca48f21a5ec84","error":"Provider error: Internal server error","turns":0,"tool_calls":0,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0}
 ```
 
 | Field | Meaning |
@@ -250,10 +250,11 @@ New types and fields can be added, so skip what you don't know.
 | `error` | What went wrong, as on stderr |
 | `reason` | Why the answer is incomplete, if it is |
 | `text` | The answer: the model's last reply. What it said between its tool calls is only in `text_delta` |
+| `verified` | If a [verification script](TOOLS_AND_SAFETY.md#declarative-verification-pipelines-verifyts) had to check the work: whether it let it pass in the end. It is `false`, too, if the script broke off or wasn't allowed to run. The exit code doesn't depend on it |
 | `turns`, `tool_calls` | How often the model replied, and how many tools it called |
-| `input_tokens`, `output_tokens`, `cache_read_tokens` | The tokens of all requests together |
+| `input_tokens`, `output_tokens`, `cache_read_tokens` | The tokens of these replies together |
 
-A field that has nothing to say is left out. To get only the answer, in a Unix shell with [jq](https://jqlang.org) and in PowerShell:
+After an error, the numbers say how far the model got. Those of subagents aren't in them. A field that has nothing to say is left out. To get only the answer, in a Unix shell with [jq](https://jqlang.org) and in PowerShell:
 
 ```sh
 proteus --print "Review this." --output-format jsonl | jq -r 'select(.type == "result") | .text'

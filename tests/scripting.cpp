@@ -507,6 +507,52 @@ size_t count_of(std::string_view text, std::string_view part) {
     return n;
 }
 
+// What was asked and paid for before the error counts, too.
+TEST(the_result_has_the_numbers_of_a_failed_turn) {
+    const std::string call = R"({"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"notes.txt\"}"}})";
+    ScriptedServer server({sse_http("data: {\"choices\":[{\"delta\":{\"tool_calls\":[" + call + "]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":7,"
+                                    "\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\ndata: [DONE]\n\n"),
+                           "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"});
+    const Home home(server.url());
+    write_file_str(home.ws + "/notes.txt", "x\n");
+    const Lines lines(run(home, as_jsonl({"--print", "Review this."})));
+    const std::string last = lines.last();
+    CHECK_CASE(lines.ran.code == 1 && field(last, "type") == "result" && field(last, "is_error") == "true" && has(field(last, "error"), "401") &&
+                   !has(last, "\"text\""),
+               last);
+    CHECK_CASE(field(last, "turns") == "1" && field(last, "tool_calls") == "1" && field(last, "input_tokens") == "100" &&
+                   field(last, "output_tokens") == "7" && field(last, "cache_read_tokens") == "60",
+               last);
+}
+
+TEST(the_result_says_whether_the_work_was_verified) {
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        return has(body, R"("role":"tool")") ? chat_text("Fine.") : chat_tools({{"c1", "write", R"({"path":"new.txt","content":"x\n"})"}});
+    });
+    const Home home(server.url());
+    struct Case {
+        std::string script, verified;
+    };
+    const std::vector<Case> cases = {
+        {"export default () => ({pass: true});", "true"},
+        {"export default () => 'Nobody has tested this.';", "false"},
+        {"export default () => { throw new Error('no tests'); };", "false"},  // lets the answer pass, but has checked nothing
+        {"", ""},
+    };
+    for (const Case& c : cases) {
+        write_file_str(home.ws + "/check.ts", c.script + "\n");
+        (void)unlink((home.ws + "/new.txt").c_str());
+        Args args = as_jsonl({"--yolo", "--print", "Write."});
+        if (!c.script.empty()) args.insert(args.begin(), {"--verify-script", "check.ts"});
+        const Lines lines(run(home, args));
+        const std::string last = lines.last();
+        CHECK_CASE(lines.ran.code == 0 && field(last, "is_error") == "false" && field(last, "text") == "Fine." &&
+                       field(last, "verified") == c.verified,
+                   c.script + ": " + last);
+    }
+}
+
 TEST(output_that_gets_lost_is_an_error) {
     ScriptedServer server(says_fine);
     const Home home(server.url());
@@ -565,7 +611,7 @@ TEST(print_names_each_refused_tool_and_the_reason) {
     CHECK_CASE(refused.size() == 3 && field(refused[0], "tool_name") == "tool:promote" && field(refused[1], "tool_name") == "shell" &&
                    field(refused[2], "tool_name") == "shell" && field(refused[2], "reason") == rule,
                lines.ran.out);
-    write_file_str(home.ws + "/check.ts", "export default () => ({ok: true});\n");
+    write_file_str(home.ws + "/check.ts", "export default () => ({pass: true});\n");
     ran = run(home, {"--db", db, "--yolo", "--verify-script", "check.ts", "--print", "Write."});
     CHECK_CASE(count_of(ran.err, refusal("verify_pipeline", rule)) == 1, ran.err);
 
