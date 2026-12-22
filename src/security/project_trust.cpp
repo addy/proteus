@@ -585,7 +585,7 @@ private:
         if (auto raw = file("hooks.json"); raw.ok()) {
             const auto hooks = parse_hooks_json(*raw.value, "hooks.json", Layer::Project);
             if (!hooks.ok()) add(kTrustRuns, "Proteus won't start: " + hooks.error->message);
-            for (const auto& h : hooks.value.value_or(std::vector<ShellHookSpec>{})) {
+            for (const auto& h : hooks.value.value_or(HooksFile{}).hooks) {
                 add(kTrustRuns, std::string("On ") + hook_event_name(h.event) +
                                     (h.matcher.empty() ? "" : " (" + h.matcher + ")") + ": " +
                                     trust_command_line(h.command, h.args));

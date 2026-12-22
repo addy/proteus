@@ -58,19 +58,10 @@ const char* hook_event_name(HookEvent ev) {
 }
 
 Result<HookEvent> parse_hook_event(std::string_view name) {
-    std::string s = trim(name);
-    if (s == "SessionStart")   return Result<HookEvent>::Ok(HookEvent::SessionStart);
-    if (s == "SessionEnd")     return Result<HookEvent>::Ok(HookEvent::SessionEnd);
-    if (s == "PrePrompt")      return Result<HookEvent>::Ok(HookEvent::PrePrompt);
-    if (s == "PreToolUse")     return Result<HookEvent>::Ok(HookEvent::PreToolUse);
-    if (s == "PostToolUse")    return Result<HookEvent>::Ok(HookEvent::PostToolUse);
-    if (s == "PreCompact")     return Result<HookEvent>::Ok(HookEvent::PreCompact);
-    if (s == "TurnEnd")        return Result<HookEvent>::Ok(HookEvent::TurnEnd);
-    if (s == "McpSampling")    return Result<HookEvent>::Ok(HookEvent::McpSampling);
-    if (s == "McpElicitation") return Result<HookEvent>::Ok(HookEvent::McpElicitation);
-    if (s == "SubagentStart")   return Result<HookEvent>::Ok(HookEvent::SubagentStart);
-    if (s == "SubagentEnd")     return Result<HookEvent>::Ok(HookEvent::SubagentEnd);
-    if (s == "BackgroundEvent") return Result<HookEvent>::Ok(HookEvent::BackgroundEvent);
+    const std::string s = trim(name);
+    for (int i = 0; i <= static_cast<int>(kLastHookEvent); ++i) {
+        if (s == hook_event_name(static_cast<HookEvent>(i))) return Result<HookEvent>::Ok(static_cast<HookEvent>(i));
+    }
     return Result<HookEvent>::Err("Unknown hook event: " + s);
 }
 
@@ -92,6 +83,12 @@ int64_t hook_time_left(int64_t deadline) {
 }
 
 }  // namespace
+
+std::vector<std::string> hook_event_names() {
+    std::vector<std::string> out;
+    for (int i = 0; i <= static_cast<int>(kLastHookEvent); ++i) out.push_back(hook_event_name(static_cast<HookEvent>(i)));
+    return out;
+}
 
 struct HookEngine::Impl {
     JSRuntime* rt = nullptr;
@@ -831,103 +828,112 @@ void HookEngine::add_shell_hook(ShellHookSpec spec) {
     registered_.shell_hooks.push_back(std::move(spec));
 }
 
-Status HookEngine::load_hooks_json_explicit(const std::string& path) {
+Status HookEngine::load_hooks_json_explicit(const std::string& path, std::vector<std::string>* warnings_out) {
     auto raw = OverlayFS::read_raw_file(path);
     if (!raw.ok()) return Status::Err(raw.error->message);
-    std::vector<std::string> warnings;
-    auto specs = parse_hooks_json(*raw.value, path, Layer::Explicit, &warnings);
-    if (!specs.ok()) return Status::Err(specs.error->message);
-    for (auto& spec : *specs.value) add_shell_hook(std::move(spec));
-    if (!warnings.empty()) {
-        return Status::Err(warnings.front());
-    }
+    auto file = parse_hooks_json(*raw.value, path, Layer::Explicit);
+    if (!file.ok()) return Status::Err(file.error->message);
+    if (!file.value->unusable.empty()) return Status::Err(file.value->unusable.front());
+    for (auto& spec : file.value->hooks) add_shell_hook(std::move(spec));
+    if (warnings_out) warnings_out->insert(warnings_out->end(), file.value->mistakes.begin(), file.value->mistakes.end());
     return Status::Ok();
 }
 
-Result<std::vector<ShellHookSpec>> parse_hooks_json(const std::string& json,
-                                                    const std::string& path,
-                                                    Layer layer,
-                                                    std::vector<std::string>* warnings_out) {
-    using Hooks = Result<std::vector<ShellHookSpec>>;
-    std::vector<ShellHookSpec> out;
-    const JsonFile file(printable_path(path), json);
-    yyjson_val* root = file.root();
-    if (!root) return Hooks::Err(file.problem());
-    yyjson_val* hooks_obj = yyjson_obj_get(root, "hooks");
-    if (!yyjson_is_obj(hooks_obj)) hooks_obj = root;
+namespace {
 
-    auto warn = [&](const std::string& msg) {
-        if (warnings_out) warnings_out->push_back(printable_path(path) + ": " + msg);
+// Reads one hook of a hooks.json. `which` says where it is: "hooks.json, line 2, column 13: entry 1 of "PreToolUse"".
+void hooks_read_entry(const JsonFile& file, yyjson_val* entry, const std::string& which, ShellHookSpec spec, HooksFile& out) {
+    if (!yyjson_is_obj(entry)) {
+        out.unusable.push_back(which + " isn't an object, from { to }, so it can't run.");
+        return;
+    }
+    const auto has_text = [&](const char* name) { return yyjson_is_str(yyjson_obj_get(entry, name)); };
+    if (!has_text("command")) {
+        out.unusable.push_back(which + " has no \"command\", so it can't run.");
+        return;
+    }
+    JsonSettings from(file, entry, out.mistakes);
+    from.text("command", spec.command);
+    from.text("matcher", spec.matcher);
+    if (const auto n = from.number("timeoutMs", 1, INT32_MAX)) spec.timeout_ms = static_cast<int>(*n);
+    // Whoever writes this wants the hook to block. So it does if it isn't clear what the value means.
+    spec.fail_closed = from.any("failClosed") != nullptr;
+    from.flag("failClosed", spec.fail_closed);
+    bool direct = false, shell = false;
+    const bool says_shell = from.flag("shell", shell), says_direct = from.flag("direct", direct);
+    if (says_direct || says_shell) spec.exec_mode = (says_direct ? direct : !shell) ? HookExecMode::Direct : HookExecMode::Shell;
+    if (from.any("args")) {
+        size_t i = 0, n = 0;
+        yyjson_val* arg = nullptr;
+        yyjson_arr_foreach(yyjson_obj_get(entry, "args"), i, n, arg) {
+            if (yyjson_is_str(arg)) spec.args.emplace_back(yyjson_get_str(arg));
+        }
+        if (!yyjson_is_arr(yyjson_obj_get(entry, "args")) || spec.args.size() != n) {
+            out.unusable.push_back(which + " can't run, because its \"args\" aren't a list of texts, from [ to ].");
+            return;
+        }
+        if (spec.exec_mode == HookExecMode::Shell) {
+            out.unusable.push_back(which + " can't run, because a shell takes no \"args\". Leave out one of the two.");
+            return;
+        }
+        spec.exec_mode = HookExecMode::Direct;
+    }
+    from.check_names();
+    out.hooks.push_back(std::move(spec));
+}
+
+}  // namespace
+
+Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& path, Layer layer) {
+    HooksFile out;
+    const JsonFile file(printable_path(path), json);
+    if (!file.root()) return Result<HooksFile>::Err(file.problem());
+
+    const auto read_event = [&](yyjson_val* name, HookEvent event, yyjson_val* entries) {
+        const std::string quoted = std::string("\"") + hook_event_name(event) + "\"";
+        if (!yyjson_is_arr(entries)) {
+            out.unusable.push_back(file.place(name) + ": " + quoted + " has to be a list, from [ to ]. Its hooks can't run.");
+            return;
+        }
+        size_t i = 0, n = 0;
+        yyjson_val* entry = nullptr;
+        yyjson_arr_foreach(entries, i, n, entry) {
+            ShellHookSpec spec;
+            spec.event = event;
+            spec.layer = layer;
+            hooks_read_entry(file, entry, file.place(name) + ": entry " + std::to_string(i + 1) + " of " + quoted, std::move(spec), out);
+        }
+    };
+    const auto read_events = [&](yyjson_val* events, const std::vector<std::string>& names) {
+        size_t i = 0, n = 0;
+        yyjson_val* name = nullptr;
+        yyjson_val* entries = nullptr;
+        yyjson_obj_foreach(events, i, n, name, entries) {
+            if (yyjson_is_null(entries)) continue;
+            const auto event = parse_hook_event(yyjson_get_str(name));
+            if (event.ok()) read_event(name, *event.value, entries);
+            else if (!names.empty() && !is_note(name)) out.mistakes.push_back(file.unknown(name, "hook event", names));
+        }
     };
 
-    if (yyjson_is_obj(hooks_obj)) {
-        size_t i = 0, m = 0;
-        yyjson_val* k = nullptr;
-        yyjson_val* arr = nullptr;
-        yyjson_obj_foreach(hooks_obj, i, m, k, arr) {
-            if (!yyjson_is_str(k) || !yyjson_is_arr(arr)) continue;
-            auto ev_res = parse_hook_event(yyjson_get_str(k));
-            if (!ev_res.ok()) continue;
-
-            size_t ai = 0, am = 0;
-            yyjson_val* entry = nullptr;
-            yyjson_arr_foreach(arr, ai, am, entry) {
-                if (!yyjson_is_obj(entry)) continue;
-                yyjson_val* cmd_v = yyjson_obj_get(entry, "command");
-                if (!yyjson_is_str(cmd_v)) continue;
-                ShellHookSpec spec;
-                spec.event = *ev_res.value;
-                spec.command = yyjson_get_str(cmd_v);
-
-                bool has_args = false;
-                bool entry_invalid = false;
-                if (yyjson_val* av = yyjson_obj_get(entry, "args"); av != nullptr) {
-                    if (!yyjson_is_arr(av)) {
-                        warn("hook '" + spec.command + "' has non-array 'args' field; skipping");
-                        entry_invalid = true;
-                    } else {
-                        has_args = true;
-                        size_t arg_i = 0, arg_m = 0;
-                        yyjson_val* arg_el = nullptr;
-                        yyjson_arr_foreach(av, arg_i, arg_m, arg_el) {
-                            if (!yyjson_is_str(arg_el)) {
-                                warn("hook '" + spec.command +
-                                     "' has non-string entry in 'args'; skipping");
-                                entry_invalid = true;
-                                break;
-                            }
-                            spec.args.emplace_back(yyjson_get_str(arg_el));
-                        }
-                        if (!entry_invalid) {
-                            spec.exec_mode = HookExecMode::Direct;
-                        }
-                    }
-                }
-                if (entry_invalid) continue;
-
-                if (yyjson_val* dv = yyjson_obj_get(entry, "direct"); yyjson_is_bool(dv)) {
-                    spec.exec_mode = yyjson_get_bool(dv) ? HookExecMode::Direct : HookExecMode::Shell;
-                } else if (yyjson_val* sv = yyjson_obj_get(entry, "shell"); yyjson_is_bool(sv)) {
-                    spec.exec_mode = yyjson_get_bool(sv) ? HookExecMode::Shell : HookExecMode::Direct;
-                }
-                if (has_args && spec.exec_mode == HookExecMode::Shell) {
-                    warn("hook '" + spec.command +
-                         "' cannot combine 'args' with shell=true / direct=false; skipping");
-                    continue;
-                }
-
-                if (yyjson_val* mv = yyjson_obj_get(entry, "matcher"); yyjson_is_str(mv))
-                    spec.matcher = yyjson_get_str(mv);
-                if (yyjson_val* tv = yyjson_obj_get(entry, "timeoutMs"); yyjson_is_int(tv))
-                    spec.timeout_ms = static_cast<int>(yyjson_get_sint(tv));
-                if (yyjson_val* fc = yyjson_obj_get(entry, "failClosed"); yyjson_is_bool(fc))
-                    spec.fail_closed = yyjson_get_bool(fc);
-                spec.layer = layer;
-                out.push_back(std::move(spec));
-            }
-        }
+    // The events are in "hooks", or at the top of the file. Next to "hooks", there can be settings of other programs.
+    bool has_hooks = false;
+    size_t i = 0, n = 0;
+    yyjson_val* name = nullptr;
+    yyjson_val* value = nullptr;
+    yyjson_obj_foreach(file.root(), i, n, name, value) {
+        if (!yyjson_equals_str(name, "hooks") || yyjson_is_null(value)) continue;
+        if (!yyjson_is_obj(value)) return Result<HooksFile>::Err(file.place(name) + ": \"hooks\" has to be an object, from { to }.");
+        read_events(value, hook_event_names());
+        has_hooks = true;
     }
-    return Hooks::Ok(std::move(out));
+    std::vector<std::string> names;
+    if (!has_hooks) {
+        names = hook_event_names();
+        names.push_back("hooks");
+    }
+    read_events(file.root(), names);
+    return Result<HooksFile>::Ok(std::move(out));
 }
 
 Status HookEngine::load_from_overlay(const OverlayFS& overlay,
@@ -940,9 +946,13 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
 
         // 1. Load external hooks.json if present
         if (auto raw = overlay.read_layer_file(layer, "hooks.json"); raw.ok()) {
-            auto specs = parse_hooks_json(*raw.value, join_path(root, "hooks.json"), layer, warnings_out);
-            if (!specs.ok()) broken(specs.error->message);
-            for (auto& spec : specs.value.value_or(std::vector<ShellHookSpec>{})) add_shell_hook(std::move(spec));
+            auto file = parse_hooks_json(*raw.value, join_path(root, "hooks.json"), layer);
+            if (!file.ok()) broken(file.error->message);
+            const HooksFile found = file.value.value_or(HooksFile{});
+            for (const auto& spec : found.hooks) add_shell_hook(spec);
+            for (const auto* messages : {&found.mistakes, &found.unusable}) {
+                if (warnings_out) warnings_out->insert(warnings_out->end(), messages->begin(), messages->end());
+            }
         } else if (raw.error->code != kErrNoFile) {
             broken(raw.error->message);
         }

@@ -212,6 +212,14 @@ The TUI shows this as a notice, and everything else writes it to stderr. With `-
 
 Both `config.json` and `hooks.json` can start with a byte order mark or be UTF-16, as some Windows programs save them. There are no comments in JSON.
 
+If Proteus can read the file, but doesn't know a setting or a hook event in it, or can't use a value, it leaves out only that and uses the rest. The message names what comes closest:
+
+```
+proteus: C:\Users\me\AppData\Roaming\proteus\config.json, line 6, column 18: "api_mode" can be auto, chat, responses or anthropic. Did you mean "responses"?
+```
+
+This is never a reason not to start, because the setting may come from a newer version. Only in a `policy.json`, where it could be a rule that is missing then, it is an error. `proteus pack` shows the same warnings for the files that it packs. Names that don't start with a letter, such as `"$schema"` or `"//"`, are free for your notes, and `null` is the same as leaving a setting out.
+
 ## Shell Configuration (Windows & POSIX)
 
 Which shell runs the model's commands and your hooks is decided in this order:

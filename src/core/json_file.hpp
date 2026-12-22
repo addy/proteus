@@ -1,7 +1,13 @@
 #pragma once
 
+#include "core/typos.hpp"
+
+#include <cstdint>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct yyjson_doc;
 struct yyjson_val;
@@ -29,6 +35,8 @@ public:
 
     // Where a name or a text in the file is: "config.json, line 3, column 14".
     std::string place(yyjson_val* string) const;
+    // The same, and that Proteus doesn't know the name of this setting, hook event or the like. Names the closest of `names`.
+    std::string unknown(yyjson_val* name, const char* kind, const std::vector<std::string>& names) const;
 
 private:
     std::string place_at(size_t at) const;
@@ -39,6 +47,48 @@ private:
     yyjson_doc* doc_ = nullptr;
     yyjson_val* root_ = nullptr;
     std::string problem_;
+};
+
+// Names in a file that don't start with a letter, such as "$schema" or "//", are notes of the user and not settings.
+bool is_note(yyjson_val* name);
+
+// Reads the settings in one object of a JsonFile. What is wrong there goes to `mistakes`: values that can't be used, which
+// count as not there, and names that no setting has.
+class JsonSettings {
+public:
+    // A setting that is null isn't there either, or is a mistake, too, if `null_is_unset` is false.
+    JsonSettings(const JsonFile& file, yyjson_val* object, std::vector<std::string>& mistakes, bool null_is_unset = true)
+        : file_(file), object_(object), mistakes_(mistakes), null_is_unset_(null_is_unset) {}
+
+    // These change `value` and return true if the file has something that can be used.
+    bool text(const char* name, std::string& value);
+    bool flag(const char* name, bool& value);
+    // An empty text is the same as none.
+    bool choice(const char* name, std::string& value, const Choices& choices);
+    std::optional<int64_t> number(const char* name, int64_t least, int64_t most);
+    std::optional<std::vector<std::string>> texts(const char* name);
+    // Adds the texts of an object with names that anybody can choose, such as HTTP headers.
+    void named_texts(const char* name, std::map<std::string, std::string>& values);
+    yyjson_val* object(const char* name);
+    // Whatever the file has, or null.
+    yyjson_val* any(const char* name);
+
+    // Says what is wrong with the setting that was asked for last.
+    void wrong(const std::string& what);
+
+    // The names that were asked for.
+    const std::vector<std::string>& names() const { return names_; }
+    // Reports the other names, and settings that are there twice. `hints` says something better about a name than that there
+    // is no such setting.
+    void check_names(const std::map<std::string, std::string>& hints = {});
+
+private:
+    const JsonFile& file_;
+    yyjson_val* object_;
+    std::vector<std::string>& mistakes_;
+    const bool null_is_unset_;
+    std::vector<std::string> names_;
+    yyjson_val* key_ = nullptr;
 };
 
 }  // namespace proteus

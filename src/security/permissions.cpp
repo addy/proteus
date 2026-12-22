@@ -365,78 +365,44 @@ Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
     yyjson_val* root = file.root();
     if (!root) return Status::Err(file.problem());
 
-    // A setting of the wrong type would count as one that isn't there.
-    if (yyjson_val* v = yyjson_obj_get(root, "mode"); v && !yyjson_is_str(v)) {
-        return Status::Err("policy.json: \"mode\" has to be a text");
-    }
-    for (const char* key : {"lock_yolo", "lock_mode", "read_only"}) {
-        if (yyjson_val* v = yyjson_obj_get(root, key); v && !yyjson_is_bool(v)) {
-            return Status::Err(std::string("policy.json: \"") + key + "\" has to be true or false");
-        }
-    }
-    std::string mode_s = json_str(root, "mode");
-    bool has_lock_yolo = json_bool(root, "lock_yolo", false);
-    bool has_lock_mode = json_bool(root, "lock_mode", false);
-    bool has_read_only = json_bool(root, "read_only", false);
+    // A rule that is left out, or that counts for more than it should, is worse than an error. So every mistake is one.
+    std::vector<std::string> mistakes;
+    JsonSettings policy(file, root, mistakes, /*null_is_unset=*/false);
+    std::string mode_s;
+    bool has_lock_yolo = false, has_lock_mode = false, has_read_only = false;
+    policy.text("mode", mode_s);
+    policy.flag("lock_yolo", has_lock_yolo);
+    policy.flag("lock_mode", has_lock_mode);
+    policy.flag("read_only", has_read_only);
+    const std::vector<std::string> new_disabled = policy.texts("disabled_tools").value_or(std::vector<std::string>{});
 
     ApprovalMode parsed_mode = ApprovalMode::Auto;
-    bool mode_set = false;
-    if (!mode_s.empty()) {
+    const bool mode_set = !mode_s.empty();
+    if (mode_set) {
         auto pm = parse_approval_mode(mode_s);
         if (!pm.ok()) return Status::Err("policy.json: " + pm.error->message);
         parsed_mode = *pm.value;
-        mode_set = true;
     }
-
-    auto read_rules = [&](const char* key, PermissionEffect eff,
-                          std::vector<PermissionRule>& out) -> Status {
-        yyjson_val* arr = yyjson_obj_get(root, key);
-        if (!arr) return Status::Ok();
-        if (!yyjson_is_arr(arr)) {
-            return Status::Err(std::string("policy.json '") + key + "' must be an array");
-        }
-        size_t i = 0, n = 0;
-        yyjson_val* v = nullptr;
-        yyjson_arr_foreach(arr, i, n, v) {
-            // A rule that is left out, or that counts for more than it should, is worse than an error.
-            const auto wrong = [&](const std::string& why) {
-                return Status::Err("policy.json: rule " + std::to_string(i + 1) + " of \"" + key + "\" " + why);
-            };
-            if (!yyjson_is_obj(v)) return wrong("isn't an object with a \"tool\"");
-            size_t j = 0, m = 0;
-            yyjson_val* name = nullptr;
-            yyjson_val* value = nullptr;
-            yyjson_obj_foreach(v, j, m, name, value) {
-                if (!yyjson_equals_str(name, "tool") && !yyjson_equals_str(name, "target")) {
-                    return wrong(std::string("can only have \"tool\" and \"target\", not \"") + yyjson_get_str(name) + "\"");
-                }
-                if (!yyjson_is_str(value)) return wrong(std::string("needs a text for \"") + yyjson_get_str(name) + "\"");
-            }
-            std::string tool = json_str(v, "tool");
-            std::string target = json_str(v, "target");
-            if (tool.empty()) return wrong("has no \"tool\"");
-            out.push_back(PermissionRule{eff, std::move(tool), std::move(target), "locked"});
-        }
-        return Status::Ok();
-    };
 
     std::vector<PermissionRule> new_rules;
-    Status st = read_rules("deny", PermissionEffect::Deny, new_rules);
-    if (st.ok()) st = read_rules("ask", PermissionEffect::Ask, new_rules);
-    if (st.ok()) st = read_rules("allow", PermissionEffect::Allow, new_rules);
-    if (!st.ok()) return st;
-
-    std::vector<std::string> new_disabled;
-    if (yyjson_val* dt = yyjson_obj_get(root, "disabled_tools")) {
-        bool all_names = yyjson_is_arr(dt);
+    for (const auto& [key, effect] : {std::pair{"deny", PermissionEffect::Deny}, {"ask", PermissionEffect::Ask}, {"allow", PermissionEffect::Allow}}) {
+        yyjson_val* rules = policy.any(key);
+        if (rules && !yyjson_is_arr(rules)) policy.wrong("has to be a list, from [ to ].");
         size_t i = 0, n = 0;
-        yyjson_val* v = nullptr;
-        yyjson_arr_foreach(dt, i, n, v) {
-            all_names = all_names && yyjson_is_str(v);
-            if (all_names) new_disabled.emplace_back(yyjson_get_str(v));
+        yyjson_val* entry = nullptr;
+        yyjson_arr_foreach(rules, i, n, entry) {
+            const size_t before = mistakes.size();
+            std::string tool, target;
+            JsonSettings rule(file, entry, mistakes, /*null_is_unset=*/false);
+            rule.text("tool", tool);
+            rule.text("target", target);
+            rule.check_names();
+            if (mistakes.size() == before && tool.empty()) policy.wrong("has a rule without a \"tool\": number " + std::to_string(i + 1) + ".");
+            new_rules.push_back(PermissionRule{effect, std::move(tool), std::move(target), "locked"});
         }
-        if (!all_names) return Status::Err("policy.json: \"disabled_tools\" has to be a list of names");
     }
+    policy.check_names();
+    if (!mistakes.empty()) return Status::Err(mistakes.front());
 
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& r : new_rules) locked_rules_.push_back(std::move(r));

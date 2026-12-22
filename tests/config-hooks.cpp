@@ -7,6 +7,7 @@
 #include "core/program.hpp"
 #include "hooks/hooks.hpp"
 #include "overlay/overlay.hpp"
+#include "pack/pack.hpp"
 #include "security/permissions.hpp"
 #include "security/project_trust.hpp"
 #include "store/store.hpp"
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <fcntl.h>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -49,12 +51,12 @@ struct Home {
     }
 
     // Runs the program without a shell, so this works on Windows, too.
-    Ran run(const Args& args) const {
+    Ran run(const Args& args, const Args& variables = {}) const {
         Args all = model;
         all.insert(all.end(), args.begin(), args.end());
-        return start(all);
+        return start(all, variables);
     }
-    Ran start(const Args& args) const {
+    Ran start(const Args& args, const Args& variables = {}) const {
         static std::atomic<int> runs{0};
         const std::string number = std::to_string(++runs);
         proteus::ProgramStart start;
@@ -66,6 +68,7 @@ struct Home {
         for (const char* name : {"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP"}) {
             start.env.push_back(std::string(name) + "=" + proteus::native_path(base));
         }
+        start.env.insert(start.env.end(), variables.begin(), variables.end());
         start.cwd = ws;
         start.own_group = start.ends_with_us = true;
         const std::string out = base + "/out" + number, err = base + "/err" + number;
@@ -183,6 +186,53 @@ TEST(broken_config_json_is_reported) {
     CHECK_CASE(ran.code == 0 && !has(ran.err, broken.place), "a project that isn't trusted: " + ran.err);
     ran = home.run({"--print", "hi", "--trust-project"});
     CHECK_CASE(ran.code == 0 && has(ran.err, expected), "a trusted project: " + ran.err);
+}
+
+// What the terminal shows, with the lines of a message in one piece.
+std::string screen_of(proteus::tui::TuiApp& app, int columns, int rows) {
+    proteus::tui::CellBuffer buf(columns, rows);
+    app.render_frame(buf, columns, rows);
+    std::string out;
+    for (int y = 0; y < rows; ++y) out += proteus::trim(buffer_row_text(buf, y)) + " ";
+    return out;
+}
+
+// Otherwise the user reads only how to get a key, although the file may have one.
+TEST(a_broken_config_is_named_before_the_missing_key) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::string file = home.user + "/config.json";
+    const WithEnv no_key("OPENAI_API_KEY", nullptr);
+    for (const bool is_folder : {false, true}) {
+        if (is_folder) EXPECT_TRUE(unlink(file.c_str()) == 0 && mkdir(file.c_str(), 0700) == 0);
+        else write_file_str(file, R"({"default_provider": "local", "providers": {"local": {"base_url": ")" + server.url() + R"(", "model": "mock",}}})");
+        const std::string reason = is_folder ? "Can't read" : "trailing comma";
+        for (const Args& args : {Args{"--print", "hi"}, Args{"--chat"}}) {
+            const Ran ran = home.start(args);
+            const size_t mistake = ran.err.find(reason), key = ran.err.find("openai has no key");
+            CHECK_CASE(ran.code == 1 && mistake < key && key != std::string::npos && has(ran.err, "config.json"),
+                       args[0] + ", " + reason + ": " + std::to_string(ran.code) + " " + ran.err);
+        }
+
+        const proteus::OverlayFS overlay("", home.user, "");
+        AgentRig rig("proteus_no_config_no_key", "");
+        rig.cfg.api_key.clear();
+        rig.cfg.key_source = {proteus::KeySource::Kind::Missing, "OPENAI_API_KEY"};
+        const auto agent = rig.agent();
+        proteus::tui::TuiContext ctx;
+        ctx.agent = agent.get();
+        ctx.overlay = &overlay;
+        ctx.store = &rig.store;
+        ctx.permissions = &rig.perms;
+        proteus::tui::TuiApp app(ctx);
+        app.show_mistakes(overlay.load_config().value->mistakes);
+        for (const auto& [columns, rows] : {std::pair{110, 34}, {80, 24}}) {
+            const std::string shown = screen_of(app, columns, rows);
+            const size_t mistake = shown.find(reason), key = shown.find("has no key");
+            CHECK_CASE(mistake < key && key != std::string::npos, reason + ", " + std::to_string(columns) + " columns: " + shown);
+        }
+    }
+    EXPECT_EQ(server.count(), 0u);
 }
 
 TEST(a_mistake_that_is_made_while_proteus_runs_is_shown_once) {
@@ -373,6 +423,14 @@ TEST(policy_rules_that_make_no_sense_are_errors) {
         {R"({"read_only": "true"})", "read_only"},
         {R"({"lock_yolo": 1})", "lock_yolo"},
         {R"({"mode": true})", "mode"},
+        {R"({"lock_yollo": true})", "\"lock_yolo\""},
+        {R"({"denny": [{"tool": "shell"}]})", "\"deny\""},
+        {R"({"$schema": "schema.json", "//": "My notes", "deny": [{"tool": "shell", "_why": "It is dangerous."}], "mode": "ask"})", ""},
+        // These would allow every command, or leave out rules.
+        {R"({"allow": [{"tool": "shell", "target": null}]})", "\"target\" has to be a text"},
+        {R"({"allow": [{"tool": "shell", "target": "ls"}, {"tool": "shell", "target": "ls", "target": "cat"}]})", "\"target\" is here twice"},
+        {R"({"deny": null})", "\"deny\" has to be a list"},
+        {R"({"deny": [{"tool": "shell"}], "ask": [{"tool": "edit"}], "deny": [{"tool": "write"}]})", "\"deny\" is here twice"},
     };
     for (const Case& c : cases) {
         proteus::PermissionEngine perms;
@@ -384,6 +442,177 @@ TEST(policy_rules_that_make_no_sense_are_errors) {
     const Marked broken("{\n  \"deny\": [{\"tool\": \"shell\"}^,]\n}");
     const proteus::Status loaded = perms.load_policy_from_json(broken.text);
     EXPECT_TRUE(!loaded.ok() && has(loaded.error->message, "policy.json, " + broken.place + ": "));
+}
+
+// --- Misspelled names and values ---
+
+struct Misspelled {
+    std::string marked, says;
+};
+
+// Checks that each of these texts gives one message, with the place of the ^ and these words.
+void check_mistakes(const std::string& file, const std::vector<Misspelled>& cases,
+                    const std::function<std::vector<std::string>(const std::string& text)>& mistakes_in) {
+    for (const Misspelled& c : cases) {
+        const Marked marked(c.marked);
+        const std::vector<std::string> found = mistakes_in(marked.text);
+        const std::string first = found.empty() ? "" : found[0];
+        CHECK_CASE(found.size() == 1 && has(first, file + ", " + marked.place + ": ") && has(first, c.says),
+                   c.marked + " at " + marked.place + ": " + std::to_string(found.size()) + " mistakes, " + first);
+    }
+}
+
+proteus::AppConfig config_from(const std::string& text) {
+    const std::string root = make_temp_dir("proteus_settings");
+    write_file_str(root + "/config.json", text);
+    return *proteus::OverlayFS("", root, "").load_config().value;
+}
+
+TEST(misspelled_settings_name_what_was_meant) {
+    const auto mistakes_in = [](const std::string& text) { return config_from(text).mistakes; };
+    check_mistakes("config.json", {
+        {R"({^"max_turn": 5})", R"( has no setting "max_turn". Did you mean "max_turns"?)"},
+        {R"({^"shellTimeoutMs": 5000})", R"(Did you mean "shell_timeout_ms"?)"},
+        {R"({"providers": {"openai": {^"modle": "mock"}}})", R"( has no setting "modle". Did you mean "model"?)"},
+        {R"({^"something_new": {"max_turns": 1}})", R"( has no setting "something_new".)"},
+        {R"({^"model": "mock"})", R"("model" is a setting of a provider)"},
+        {R"({^"provider": "openai"})", R"("default_provider")"},
+        {R"({^"effort": "high"})", R"("default_effort")"},
+        {R"({"providers": {"openai": {^"max_turns": 5}}})", R"("max_turns" belongs at the top)"},
+        {R"({^"max_turns": "5"})", R"("max_turns" has to be a whole number, at least 0, without quotes.)"},
+        {R"({^"max_turns": 2.5})", R"("max_turns" has to be a whole number, at least 0.)"},
+        {R"({^"max_turns": -5})", R"("max_turns" has to be a whole number, at least 0.)"},
+        {R"({^"max_turns": 99999999999})", R"("max_turns" has to be a whole number from 0 to 2147483647.)"},
+        {R"({^"context_window": 0})", R"("context_window" has to be a whole number, at least 1.)"},
+        {R"({^"auto_compact_percent": 850})", R"("auto_compact_percent" has to be a whole number from 0 to 100.)"},
+        {R"({^"finish_gate": "true"})", R"("finish_gate" has to be true or false, without quotes.)"},
+        {R"({^"shell": true})", R"("shell" has to be a text in quotes.)"},
+        {R"({^"default_effort": "hgih"})", R"(Did you mean "high"?)"},
+        {R"({"providers": {"openai": {^"api_mode": "respones"}}})",
+         R"("api_mode" can be auto, chat, responses or anthropic. Did you mean "responses"?)"},
+        {R"({"providers": {"openai": {^"auth_mode": "oauth"}}})", R"("auth_mode" can be api_key, aws_sigv4 or copilot.)"},
+        {R"({^"providers": ["openai"]})", R"("providers" has to be an object, from { to }.)"},
+        {R"({"providers": {^"openai": "mock"}})", R"("openai" has to be an object, from { to }.)"},
+        {R"({"providers": {"openai": {^"headers": "X-A: 1"}}})", R"("headers" has to be an object, from { to }.)"},
+        {R"({"providers": {"openai": {"headers": {^"X-A": 5}}}})", R"("X-A" has to be a text in quotes.)"},
+        {R"({"max_turns": 5, "shell": "bash", ^"max_turns": 6})", R"("max_turns" is here twice, and only the first one counts.)"},
+        {R"({"providers": {"local": {"model": "a"}, ^"local": {"api_key": "sk-secret"}}})", R"("local" is here twice, and only the first one counts.)"},
+    }, mistakes_in);
+    CHECK_CASE(mistakes_in("").size() == 1 && proteus::OverlayFS("/zip", "", "").load_config().value->mistakes.empty(), "the settings in the program");
+
+    // The rest of the file counts.
+    const proteus::AppConfig cfg = config_from(R"({"max_turn": 5, "max_turns": 7, "finish_gate": "yes", "shell_timeout_ms": 0, "enable_meter": false,
+        "providers": {"local": {"modle": "a", "model": "b", "headers": {"X-A": 5, "X-B": "6"}}}})");
+    EXPECT_EQ(cfg.mistakes.size(), size_t{5});
+    EXPECT_TRUE(cfg.max_turns == 7 && !cfg.finish_gate && cfg.shell_timeout_ms == 120000 && !cfg.enable_meter);
+    EXPECT_TRUE(cfg.providers.at("local").model == "b" && cfg.providers.at("local").headers == (std::map<std::string, std::string>{{"X-B", "6"}}));
+
+    // Everything here has a meaning. Names that don't start with a letter are for notes, and null is for "not set".
+    const auto none = mistakes_in(R"({"$schema": "https://example.test/schema.json", "//": "My notes", "_old": {"max_turns": 5},
+        "default_provider": "local", "default_effort": "High", "max_turns": 0, "context_window": 200000, "max_tokens": 8192,
+        "auto_compact_percent": 0, "shell": "auto", "shell_timeout_ms": 120000, "enable_meter": true, "finish_gate": null,
+        "verify_script": "", "max_verify_retries": 9, "verify_fail_closed": false, "providers": {"//": "Mine", "openai": null, "local": {
+        "base_url": "http://127.0.0.1:1/v1", "model": "mock", "effort": "none", "api_key_env": "LOCAL_KEY", "api_key": "sk-secret",
+        "api_mode": "Messages", "auth_mode": "api_key", "aws_profile": "", "aws_region": "", "aws_service": "", "enterprise_domain": "",
+        "context_window": 1, "max_tokens": 1, "headers": {"X-Anything": "1"}}}})");
+    CHECK_CASE(none.empty(), none.empty() ? "" : none[0]);
+}
+
+TEST(messages_about_settings_show_no_values) {
+    // Somebody may have put a key where a name or another value belongs.
+    const std::string key = "sk-secret-0123456789012345678901234567890123456789";
+    for (const std::string& text : {R"({")" + key + R"(": 5})", R"({"default_effort": ")" + key + R"("})", R"({"providers": {"openai": {"api_key": [")" + key + R"("]}}})",
+                                    R"({"providers": {"openai": {"headers": {"X-A": [")" + key + R"("]}}}})", R"({"providers": {")" + key + R"(": 5}})"}) {
+        const auto found = config_from(text).mistakes;
+        CHECK_CASE(found.size() == 1 && !has(found[0], "sk-secret"), text + ": " + (found.empty() ? "" : found[0]));
+    }
+    // Nor does a name reach the terminal as a command.
+    const auto found = config_from(R"({"max\\u001b[2Jturns": 5})").mistakes;
+    CHECK_CASE(found.size() == 1 && !has(found[0], "\x1b"), "a name with a control code");
+}
+
+TEST(misspelled_hooks_name_what_was_meant) {
+    const auto mistakes_in = [](const std::string& text) {
+        const std::string root = make_temp_dir("proteus_misspelled_hooks");
+        write_file_str(root + "/hooks.json", text);
+        std::vector<std::string> warnings;
+        proteus::HookEngine hooks;
+        const proteus::Status loaded = hooks.load_from_overlay(proteus::OverlayFS("", root, ""), &warnings);
+        return loaded.ok() ? warnings : std::vector<std::string>{loaded.error->message, "an error"};
+    };
+    check_mistakes("hooks.json", {
+        {R"({"hooks": {^"PreToolUsse": [{"command": "true"}]}})", R"( has no hook event "PreToolUsse". Did you mean "PreToolUse"?)"},
+        {R"({^"hook": {"PreToolUse": [{"command": "true"}]}})", R"(Did you mean "hooks"?)"},
+        {R"({"hooks": {"PreToolUse": [{"command": "true", ^"failClose": true}]}})", R"( has no setting "failClose". Did you mean "failClosed"?)"},
+        {R"({"hooks": {"PreToolUse": [{"command": "true", ^"timeout_ms": 5000}]}})", R"(Did you mean "timeoutMs"?)"},
+        {R"({"hooks": {"PreToolUse": [{"command": "true", ^"timeoutMs": "5000"}]}})", R"("timeoutMs" has to be a whole number, at least 1, without quotes.)"},
+        {R"({"hooks": {"PreToolUse": [{"command": "true", ^"failClosed": "yes"}]}})", R"("failClosed" has to be true or false, without quotes.)"},
+        {R"({"hooks": {"PreToolUse": [{"command": "true", ^"matcher": ["shell", "edit"]}]}})", R"("matcher" has to be a text in quotes.)"},
+        {R"({"hooks": {^"PreToolUse": {"command": "true"}}})", R"("PreToolUse" has to be a list, from [ to ].)"},
+        {R"({"hooks": {^"PreToolUse": ["true"]}})", R"(entry 1 of "PreToolUse")"},
+        {R"({"hooks": {^"PreToolUse": [{"command": "true"}, {"matcher": "shell"}]}})", R"(entry 2 of "PreToolUse" has no "command")"},
+        {R"({"hooks": {^"PreToolUse": [{"command": ["true"]}]}})", R"(entry 1 of "PreToolUse" has no "command")"},
+        {R"({"hooks": {^"PreToolUse": [{"command": "echo", "args": "hi"}]}})", R"("args")"},
+        {R"({"hooks": {^"PreToolUse": [{"command": "echo", "args": ["hi"], "shell": true}]}})", R"("args")"},
+    }, mistakes_in);
+    EXPECT_EQ(mistakes_in(R"({"hooks": {"//": "My notes", "PreToolUse": [{"_why": "It guards.", "matcher": "shell", "command": "true", "args": ["a"], "direct": true,
+        "timeoutMs": 5000, "failClosed": false}]}})").size(), size_t{0});
+    EXPECT_EQ(mistakes_in(R"({"hooks": ["PreToolUse"]})").size(), size_t{2});  // an error, because no hook can be read
+
+    // Every hook counts, wherever it is, and next to "hooks" there can be the settings of another program.
+    const std::string everywhere = R"({"permissions": {"allow": []}, "hooks": {"PreToolUse": [{"command": "a"}], "PreToolUse": [{"command": "b"}]},
+        "PreToolUse": [{"command": "c"}], "PostToolUse": null, "hooks": {"TurnEnd": [{"command": "d"}]}})";
+    std::string found;
+    const auto file = proteus::parse_hooks_json(everywhere, "hooks.json", proteus::Layer::User);
+    for (const auto& hook : file.value->hooks) found += hook.command;
+    EXPECT_EQ(found, "abdc");
+    EXPECT_EQ(mistakes_in(everywhere).size(), size_t{0});
+    EXPECT_EQ(mistakes_in(R"({"hooks": null, "PreToolUse": [{"command": "true"}]})").size(), size_t{0});
+
+    // If it isn't clear what "failClosed" is, the hook blocks.
+    proteus::HookEngine hooks;
+    const std::string path = make_temp_dir("proteus_fail_closed") + "/hooks.json";
+    write_file_str(path, R"({"hooks": {"PreToolUse": [{"command": "exit 3", "shell": true, "failClosed": "yes"}]}})");
+    (void)hooks.load_hooks_json_explicit(path);
+    EXPECT_EQ(hooks.fire(proteus::HookEvent::PreToolUse, "{}", "shell").action, proteus::HookAction::Deny);
+}
+
+// Whoever starts the packed program can't change these files.
+TEST(pack_says_what_the_program_wont_use) {
+    const std::string dir = make_temp_dir("proteus_pack_mistakes");
+    proteus::PackOptions options;
+    options.source_ape_path = program_to_test();
+    options.output_path = dir + "/packed.com";
+    options.set_config_json = dir + "/team.json";
+    options.add_hooks = {dir + "/hooks.json"};
+    write_file_str(options.set_config_json, R"({"max_turn": 5})");
+    write_file_str(options.add_hooks[0], R"({"hooks": {"PreToolUsse": []}})");
+    const auto packed = proteus::pack_ape_binary(options);
+    CHECK_CASE(packed.ok() && packed.value->warnings.size() == 2, packed.ok() ? "" : packed.error->message);
+    CHECK_CASE(has(packed.value->warnings[0] + packed.value->warnings[1], "\"max_turns\"") &&
+                   has(packed.value->warnings[0] + packed.value->warnings[1], "\"PreToolUse\""), packed.value->warnings[0]);
+    write_file_str(options.add_hooks[0], R"({"hooks": {"PreToolUse": [{"matcher": "shell"}]}})");
+    const auto lacks_hook = proteus::pack_ape_binary(options);
+    CHECK_CASE(!lacks_hook.ok() && has(lacks_hook.error->message, "\"command\""), lacks_hook.ok() ? "packed" : lacks_hook.error->message);
+}
+
+TEST(misspelled_names_dont_stop_proteus) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    write_file_str(home.user + "/config.json", "{\"max_turn\": 5}");
+    write_file_str(home.user + "/hooks.json", R"({"hooks": {"PreToolUsse": [{"command": "true"}]}})");
+    write_file_str(home.ws + "/own.json", R"({"hooks": {"PreToolUse": [{"command": "true", "failClose": true}]}})");
+    for (const Args& args : {Args{"--print", "hi"}, Args{"--chat"}, Args{"--info"}}) {
+        Args all = args;
+        all.insert(all.end(), {"--hooks-config", "own.json"});
+        const Ran ran = home.run(all);
+        CHECK_CASE(ran.code == 0, args[0] + ": " + std::to_string(ran.code) + " " + ran.err);
+        for (const char* meant : {"Did you mean \"max_turns\"?", "Did you mean \"PreToolUse\"?", "Did you mean \"failClosed\"?"}) {
+            CHECK_CASE(has(ran.err, meant), args[0] + ": " + ran.err);
+        }
+    }
+    const Ran served = home.start({"serve-mcp"});
+    CHECK_CASE(served.code == 0 && has(served.err, "\"max_turns\"") && has(served.err, "\"PreToolUse\""), "serve-mcp: " + served.err);
 }
 
 }  // namespace

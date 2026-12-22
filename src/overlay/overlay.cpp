@@ -596,114 +596,82 @@ static std::string overlay_expand_env_vars(std::string_view in) {
     return out;
 }
 
+static void read_provider_settings(JsonSettings& from, ProviderConfig& to, bool expand_env) {
+    const auto expanded = [&](const std::string& text) { return expand_env ? overlay_expand_env_vars(text) : text; };
+    from.text("base_url", to.base_url);
+    from.text("model", to.model);
+    from.choice("effort", to.effort, effort_choices());
+    from.text("api_key_env", to.api_key_env);
+    if (from.text("api_key", to.api_key)) to.api_key = expanded(to.api_key);
+    from.choice("api_mode", to.api_mode, api_mode_choices());
+    from.choice("auth_mode", to.auth_mode, Choices{{"api_key", "aws_sigv4", "copilot"}});
+    from.text("aws_profile", to.aws_profile);
+    from.text("aws_region", to.aws_region);
+    from.text("aws_service", to.aws_service);
+    from.text("enterprise_domain", to.enterprise_domain);
+    if (const auto n = from.number("context_window", 1, INT64_MAX)) to.context_window = *n;
+    if (const auto n = from.number("max_tokens", 1, INT32_MAX)) to.max_tokens = static_cast<int>(*n);
+    std::map<std::string, std::string> headers;
+    from.named_texts("headers", headers);
+    for (const auto& [name, value] : headers) to.headers[name] = expanded(value);
+}
+
 // Adds what is wrong in the file to cfg.mistakes. Returns false if it can't be read at all.
 static bool merge_config_json(const std::string& path, const std::string& json_str, AppConfig& cfg, bool expand_env) {
     const JsonFile file(printable_path(path), json_str);
-    if (yyjson_val* root = file.root()) {
-        if (yyjson_val* dp = yyjson_obj_get(root, "default_provider"); yyjson_is_str(dp)) {
-            cfg.default_provider = yyjson_get_str(dp);
-        }
-        if (yyjson_val* de = yyjson_obj_get(root, "default_effort"); yyjson_is_str(de)) {
-            cfg.default_effort = yyjson_get_str(de);
-        }
-        if (yyjson_val* mt = yyjson_obj_get(root, "max_turns"); yyjson_is_int(mt)) {
-            cfg.max_turns = static_cast<int>(yyjson_get_sint(mt));
-        }
-        if (yyjson_val* cw = yyjson_obj_get(root, "context_window"); yyjson_is_int(cw)) {
-            int64_t v = yyjson_get_sint(cw);
-            if (v > 0) cfg.context_window = v;
-        }
-        if (yyjson_val* mo = yyjson_obj_get(root, "max_tokens"); yyjson_is_int(mo)) {
-            int64_t v = yyjson_get_sint(mo);
-            if (v > 0 && v <= INT32_MAX) cfg.max_tokens = static_cast<int>(v);
-        }
-        if (yyjson_val* acp = yyjson_obj_get(root, "auto_compact_percent"); yyjson_is_int(acp)) {
-            int64_t v = yyjson_get_sint(acp);
-            if (v >= 0 && v <= 100) cfg.auto_compact_percent = static_cast<int>(v);
-        }
-        if (yyjson_val* st = yyjson_obj_get(root, "shell_timeout_ms"); yyjson_is_int(st)) {
-            int64_t v = yyjson_get_sint(st);
-            if (v > 0) cfg.shell_timeout_ms = v;
-        }
-        if (yyjson_val* sh = yyjson_obj_get(root, "shell"); yyjson_is_str(sh)) {
-            cfg.shell = yyjson_get_str(sh);
-        }
-        if (yyjson_val* em = yyjson_obj_get(root, "enable_meter"); yyjson_is_bool(em)) {
-            cfg.enable_meter = yyjson_get_bool(em);
-        }
-        if (yyjson_val* fg = yyjson_obj_get(root, "finish_gate"); yyjson_is_bool(fg)) {
-            cfg.finish_gate = yyjson_get_bool(fg);
-        }
-        if (yyjson_val* vs = yyjson_obj_get(root, "verify_script"); yyjson_is_str(vs)) {
-            cfg.verify_script_path = yyjson_get_str(vs);
-        }
-        if (yyjson_val* mvr = yyjson_obj_get(root, "max_verify_retries"); yyjson_is_int(mvr)) {
-            int64_t v = yyjson_get_sint(mvr);
-            cfg.max_verify_retries = static_cast<int>(std::clamp<int64_t>(v, 0, 5));
-        }
-        if (yyjson_val* vfc = yyjson_obj_get(root, "verify_fail_closed"); yyjson_is_bool(vfc)) {
-            cfg.verify_fail_closed = yyjson_get_bool(vfc);
-        }
-        if (yyjson_val* n = yyjson_obj_get(root, "notifications"); yyjson_is_bool(n)) {
-            cfg.notifications = yyjson_get_bool(n);
-        }
-        if (yyjson_val* providers = yyjson_obj_get(root, "providers"); yyjson_is_obj(providers)) {
-            size_t idx = 0, max = 0;
-            yyjson_val* key = nullptr;
-            yyjson_val* val = nullptr;
-            yyjson_obj_foreach(providers, idx, max, key, val) {
-                if (!yyjson_is_str(key) || !yyjson_is_obj(val)) continue;
-                std::string pname = yyjson_get_str(key);
-                ProviderConfig& pcfg = cfg.providers[pname];
-                if (yyjson_val* v = yyjson_obj_get(val, "base_url"); yyjson_is_str(v))
-                    pcfg.base_url = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "model"); yyjson_is_str(v))
-                    pcfg.model = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "effort"); yyjson_is_str(v))
-                    pcfg.effort = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "api_key_env"); yyjson_is_str(v))
-                    pcfg.api_key_env = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "api_key"); yyjson_is_str(v))
-                    pcfg.api_key = expand_env ? overlay_expand_env_vars(yyjson_get_str(v))
-                                              : std::string(yyjson_get_str(v));
-                if (yyjson_val* v = yyjson_obj_get(val, "api_mode"); yyjson_is_str(v))
-                    pcfg.api_mode = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "auth_mode"); yyjson_is_str(v))
-                    pcfg.auth_mode = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "aws_profile"); yyjson_is_str(v))
-                    pcfg.aws_profile = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "aws_region"); yyjson_is_str(v))
-                    pcfg.aws_region = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "aws_service"); yyjson_is_str(v))
-                    pcfg.aws_service = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "enterprise_domain"); yyjson_is_str(v))
-                    pcfg.enterprise_domain = yyjson_get_str(v);
-                if (yyjson_val* v = yyjson_obj_get(val, "context_window"); yyjson_is_int(v)) {
-                    int64_t n = yyjson_get_sint(v);
-                    if (n > 0) pcfg.context_window = n;
-                }
-                if (yyjson_val* v = yyjson_obj_get(val, "max_tokens"); yyjson_is_int(v)) {
-                    int64_t n = yyjson_get_sint(v);
-                    if (n > 0 && n <= INT32_MAX) pcfg.max_tokens = static_cast<int>(n);
-                }
-                if (yyjson_val* hdrs = yyjson_obj_get(val, "headers"); yyjson_is_obj(hdrs)) {
-                    size_t hi = 0, hmax = 0;
-                    yyjson_val* hk = nullptr;
-                    yyjson_val* hv = nullptr;
-                    yyjson_obj_foreach(hdrs, hi, hmax, hk, hv) {
-                        if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
-                            pcfg.headers[yyjson_get_str(hk)] =
-                                expand_env ? overlay_expand_env_vars(yyjson_get_str(hv))
-                                           : std::string(yyjson_get_str(hv));
-                        }
-                    }
-                }
-            }
-        }
-        return true;
+    if (!file.root()) {
+        cfg.mistakes.push_back(file.problem() + ". Proteus uses nothing from this file.");
+        return false;
     }
-    cfg.mistakes.push_back(file.problem() + ". Proteus uses nothing from this file.");
-    return false;
+    JsonSettings from(file, file.root(), cfg.mistakes);
+    from.text("default_provider", cfg.default_provider);
+    from.choice("default_effort", cfg.default_effort, effort_choices());
+    if (const auto n = from.number("max_turns", 0, INT32_MAX)) cfg.max_turns = static_cast<int>(*n);
+    if (const auto n = from.number("context_window", 1, INT64_MAX)) cfg.context_window = *n;
+    if (const auto n = from.number("max_tokens", 1, INT32_MAX)) cfg.max_tokens = static_cast<int>(*n);
+    if (const auto n = from.number("auto_compact_percent", 0, 100)) cfg.auto_compact_percent = static_cast<int>(*n);
+    if (const auto n = from.number("shell_timeout_ms", 1, INT64_MAX)) cfg.shell_timeout_ms = *n;
+    from.text("shell", cfg.shell);
+    from.flag("enable_meter", cfg.enable_meter);
+    from.flag("finish_gate", cfg.finish_gate);
+    from.text("verify_script", cfg.verify_script_path);
+    if (const auto n = from.number("max_verify_retries", 0, INT64_MAX)) cfg.max_verify_retries = static_cast<int>(std::min<int64_t>(*n, 5));
+    from.flag("verify_fail_closed", cfg.verify_fail_closed);
+    from.flag("notifications", cfg.notifications);
+    yyjson_val* providers = from.object("providers");
+
+    // Settings that somebody has put one level too high or too low
+    std::map<std::string, std::string> belongs_in_provider, belongs_at_top;
+    JsonSettings none(file, nullptr, cfg.mistakes);
+    ProviderConfig unused;
+    read_provider_settings(none, unused, false);
+    for (const auto& name : none.names()) belongs_in_provider[name] = "is a setting of a provider, so it belongs in its entry in \"providers\".";
+    belongs_in_provider["provider"] = "is called \"default_provider\" here.";
+    belongs_in_provider["effort"] = "is called \"default_effort\" here.";
+    for (const auto& name : from.names()) belongs_at_top[name] = "belongs at the top of the file, next to \"providers\".";
+    from.check_names(belongs_in_provider);
+
+    size_t i = 0, n = 0;
+    yyjson_val* name = nullptr;
+    yyjson_val* value = nullptr;
+    JsonSettings entries(file, providers, cfg.mistakes);
+    yyjson_obj_foreach(providers, i, n, name, value) {
+        if (is_note(name) && !yyjson_is_obj(value)) continue;
+        const char* provider = yyjson_get_str(name);
+        yyjson_val* entry = entries.object(provider);
+        if (!entry) continue;
+        JsonSettings settings(file, entry, cfg.mistakes);
+        read_provider_settings(settings, cfg.providers[provider], expand_env);
+        settings.check_names(belongs_at_top);
+    }
+    entries.check_names();
+    return true;
+}
+
+std::vector<std::string> config_mistakes(const std::string& path, const std::string& json) {
+    AppConfig cfg;
+    (void)merge_config_json(path, json, cfg, false);
+    return cfg.mistakes;
 }
 
 // `settings` with everything that `changes` has.

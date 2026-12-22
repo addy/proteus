@@ -328,6 +328,12 @@ ProviderKind prov_choose_copilot_api(std::string_view model) {
 
 }  // namespace
 
+const Choices& api_mode_choices() {
+    static const Choices choices{{"auto", "chat", "responses", "anthropic"},
+                                 {{"openai-chat", "chat"}, {"completions", "chat"}, {"openai-responses", "responses"}, {"messages", "anthropic"}}};
+    return choices;
+}
+
 ProviderKind choose_api(std::string_view provider, std::string_view api_mode,
                         std::string_view base_url, std::string_view model) {
     const std::string name = to_lower(trim(provider));

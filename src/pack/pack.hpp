@@ -47,6 +47,7 @@ struct PackResult {
     size_t total_output_bytes = 0;
     bool wrote_apparatus_manifest = false;
     std::string policy_sha256;
+    std::vector<std::string> warnings;  // what the packed program can't use of its settings and hooks
 };
 
 struct PackInspection {

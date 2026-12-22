@@ -39,4 +39,21 @@ std::string closest_word(std::string_view typed, const std::vector<std::string>&
     return closest;
 }
 
+std::string did_you_mean(std::string_view typed, const std::vector<std::string>& words) {
+    const std::string closest = closest_word(typed, words);
+    return closest.empty() ? "" : " Did you mean \"" + closest + "\"?";
+}
+
+std::string Choices::find(std::string_view typed) const {
+    const std::string name = to_lower(trim(typed));
+    if (const auto other = other_names.find(name); other != other_names.end()) return other->second;
+    return std::find(words.begin(), words.end(), name) == words.end() ? "" : name;
+}
+
+std::string list_words(const std::vector<std::string>& words) {
+    std::string out;
+    for (size_t i = 0; i < words.size(); ++i) out += (i == 0 ? "" : i + 1 < words.size() ? ", " : " or ") + words[i];
+    return out;
+}
+
 }  // namespace proteus

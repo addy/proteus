@@ -284,6 +284,11 @@ std::optional<Effort> parse_effort(std::string_view name) {
     return std::nullopt;
 }
 
+const Choices& effort_choices() {
+    static const Choices choices{{"off", "minimal", "low", "medium", "high", "xhigh", "max", "default", "none"}};
+    return choices;
+}
+
 const char* effort_name(Effort effort) {
     switch (effort) {
         case Effort::Off:     return "off";

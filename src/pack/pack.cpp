@@ -672,6 +672,7 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
 
     // Collect all new/overridden entries.
     std::map<std::string, std::string> additions;
+    std::vector<std::string> warnings;
 
     for (const auto& skill_dir : opts.add_skills) {
         std::string norm = normalize_slashes(skill_dir);
@@ -701,9 +702,11 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
             additions["hooks/" + bn] = std::move(*raw.value);
             continue;
         }
-        // The packed program wouldn't start.
+        // The packed program wouldn't start, or would lack a hook.
         const auto hooks = parse_hooks_json(*raw.value, hook_path, Layer::Zip);
         if (!hooks.ok()) return Result<PackResult>::Err(hooks.error->message);
+        if (!hooks.value->unusable.empty()) return Result<PackResult>::Err(hooks.value->unusable.front());
+        warnings.insert(warnings.end(), hooks.value->mistakes.begin(), hooks.value->mistakes.end());
         additions["hooks.json"] = std::move(*raw.value);
     }
 
@@ -722,6 +725,7 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
         if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
         const JsonFile file(printable_path(opts.set_config_json), *raw.value);
         if (!file.root()) return Result<PackResult>::Err(file.problem());
+        for (std::string& mistake : config_mistakes(opts.set_config_json, *raw.value)) warnings.push_back(std::move(mistake));
         additions["config.json"] = std::move(*raw.value);
     }
     if (!opts.lock_policy_json.empty()) {
@@ -1020,6 +1024,7 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
     result.added_entries = additions.size();
     result.wrote_apparatus_manifest = wrote_manifest;
     result.policy_sha256 = std::move(policy_sha256);
+    result.warnings = std::move(warnings);
     struct stat out_st {};
     if (stat(opts.output_path.c_str(), &out_st) == 0) {
         result.total_output_bytes = static_cast<size_t>(out_st.st_size);
