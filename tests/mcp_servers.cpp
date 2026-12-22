@@ -632,6 +632,48 @@ TEST(calls_over_http_are_sent_only_once) {
     }
 }
 
+// The server mixes up two calls that are open at the same time.
+TEST(answers_over_http_belong_to_the_request_of_their_connection) {
+    for (const bool as_stream : {false, true}) {
+        std::mutex mu;
+        std::string id_of_second;
+        const auto second = [&] {
+            std::lock_guard<std::mutex> lk(mu);
+            return id_of_second;
+        };
+        std::atomic<bool> first_is_over{false};
+        KeepAliveServer server([&](const RpcMessage& m, const KeepAliveServer::Connection&) -> std::optional<std::string> {
+            if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
+            if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
+            if (m.method != "tools/call") return http_answer("202 Accepted", "");
+            if (m.text == "second") {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    id_of_second = m.id;
+                }
+                (void)wait_until([&] { return first_is_over.load(); });
+                return http_answer("200 OK", rpc_result(m.id, text_result("the second answer")));
+            }
+            (void)wait_until([&] { return !second().empty(); });
+            const std::string answer = rpc_result(second(), text_result("the first answer"));
+            return as_stream ? sse_http("data: " + answer + "\n\n") : http_answer("200 OK", answer);
+        });
+        proteus::HttpClient http;
+        proteus::McpManager mcp(&http, nullptr, nullptr);
+        mcp.add_server_config(http_server_config(server.url()));
+        EXPECT_TRUE(mcp.connect_server("notes", false).ok());
+        const auto call = [&](const std::string& text) { return mcp.execute_tool("notes", "echo", "{\"text\":" + json_quote(text) + "}").output; };
+        std::string answer;
+        std::thread other([&] { answer = call("second"); });
+        const TimedCall first([&] { return said(call("first")); });
+        first_is_over.store(true);
+        other.join();
+        const std::string expected = as_stream ? "MCP SSE stream closed without RPC response" : "the first answer";
+        CHECK_CASE(has(first.output, expected) && first.ms < kAtOnceMs, first.what());
+        CHECK_CASE(answer == "the second answer", std::string(as_stream ? "as a stream: " : "as JSON: ") + answer);
+    }
+}
+
 // The model, a script, a plugin or the command line has written them.
 TEST(arguments_of_mcp_tools_are_one_json_object) {
     std::atomic<int> calls_over_http{0}, questions{0};
