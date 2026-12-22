@@ -1,5 +1,6 @@
 #include "tui/transcript.hpp"
 
+#include "core/utf8.hpp"
 #include "tui/tui_app.hpp"
 #include "yyjson.h"
 
@@ -188,13 +189,37 @@ std::string reply_text(const Message& reply) {
     return text.append(rest);
 }
 
+namespace {
+
+// The characters of a text that the screen shows. It leaves out control characters and all others that take no room.
+std::string shown_characters(std::string_view text) {
+    std::string shown;
+    for (const GraphemeSlice& character : split_graphemes(text)) {
+        if (character.width > 0 || character.bytes == "\t" || character.bytes == "\n") shown += character.bytes;
+        else if (character.bytes == "\r\n") shown += '\n';
+    }
+    return to_valid_utf8(std::move(shown));
+}
+
+// Without the empty lines before and after it. The indentation of its first line stays.
+std::string answer_to_copy(const TranscriptItem& item) {
+    const std::string text = shown_characters(item.text);
+    const size_t first = text.find_first_not_of(" \t\n");
+    if (first == std::string::npos) return "";
+    return std::string(without_last_empty_lines(text)).substr(text.rfind('\n', first) + 1);  // npos + 1 is 0
+}
+
+}  // namespace
+
 Result<CopiedText> text_to_copy(const std::vector<TranscriptItem>& items, std::string_view code_block) {
     using R = Result<CopiedText>;
-    const auto answer = std::find_if(items.rbegin(), items.rend(), [](const TranscriptItem& item) {
-        return item.kind == TranscriptItem::Kind::Assistant && !trim(item.text).empty();
+    CopiedText out;
+    const auto answer = std::find_if(items.rbegin(), items.rend(), [&out](const TranscriptItem& item) {
+        if (item.kind == TranscriptItem::Kind::Assistant) out.text = answer_to_copy(item);
+        return !out.text.empty();
     });
     if (answer == items.rend()) return R::Err("There is no answer to copy yet.");
-    CopiedText out{trim(answer->text), answer->running ? "the answer so far" : "the last answer"};
+    out.name = answer->running ? "the answer so far" : "the last answer";
     if (!code_block.empty()) {
         size_t number = 0;
         const auto [end, error] = std::from_chars(code_block.data(), code_block.data() + code_block.size(), number);
@@ -207,7 +232,7 @@ Result<CopiedText> text_to_copy(const std::vector<TranscriptItem>& items, std::s
                           : blocks.size() == 1 ? "There is only one code block in " + out.name + "."
                                                : "There are only " + std::to_string(blocks.size()) + " code blocks in " + out.name + ".");
         }
-        out.text = blocks[number - 1];
+        out.text = shown_characters(blocks[number - 1]);
         out.name = "code block " + std::to_string(number) + " of " + out.name;
         if (trim(out.text).empty()) return R::Err("There is nothing in " + out.name + ".");
     }
