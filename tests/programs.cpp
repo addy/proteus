@@ -137,7 +137,7 @@ TEST(windows_names_get_their_extension) {
     EXPECT_EQ(found("cmd", windows_machine("", {"C:\\Windows\\System32\\cmd.exe"})), "C:\\Windows\\System32\\cmd.exe");
 }
 
-// --- Arguments on Windows ---
+// --- Arguments and environment on Windows ---
 
 // How most Windows programs split their command line: the rules in Microsoft's C documentation.
 std::vector<std::string> split_like_microsoft(const std::string& line) {
@@ -217,6 +217,25 @@ TEST(batch_files_get_exact_arguments_or_none) {
     EXPECT_TRUE(line({"two\rlines"}).starts_with("error: "));
 }
 
+TEST(windows_environment_values_stay_as_they_are) {
+    // What Windows has, and what Cosmopolitan makes of it.
+    const std::vector<std::string> original = {
+        "=C:=C:\\work", "Path=C:\\Windows;D:\\my;x;\"C:\\Program Files\\Foo\"", "TEMP=C:\\Temp",
+        "NOTE=C:\\a;note: x", "PLAIN=a;b\\c", "SystemRoot=C:\\Windows", "API_KEY=secret"};
+    const std::vector<std::string> inherited = {
+        "PATH=/C/Windows:/D/my:x:\"C:/Program Files/Foo\"", "TEMP=/C/Temp", "NOTE=/C/a:note: x", "PLAIN=a;b\\c",
+        "SYSTEMROOT=/C/Windows", "API_KEY=secret", "TERM=xterm-256color", "TZ=America/Chicago", "USER=me"};
+    using Env = std::vector<std::string>;
+    Env env(inherited.begin(), inherited.begin() + 4);  // without the key, and with some new values
+    EXPECT_TRUE(proteus::windows_environment(env, inherited, original) ==
+                (Env{original[3], original[1], original[4], original[5], original[2]}));
+
+    env = {"PATH=/C/Windows:/D/my:x:\"C:/Program Files/Foo\"", "Path=C:\\tools", "OPTION=/c/x:y", "TZ=UTC",
+           "TERM=xterm-256color"};
+    EXPECT_TRUE(proteus::windows_environment(env, inherited, original) ==
+                (Env{"OPTION=/c/x:y", "Path=C:\\tools", original[5], "TZ=UTC"}));
+}
+
 // --- Starting a program ---
 
 // This test program, started again with \`args\`.
@@ -274,6 +293,18 @@ TEST(started_programs_get_exact_arguments) {
         print.push_back("line\nbreak");
         EXPECT_TRUE(has(output_of(print), "can't pass on an argument with a line break"));
     }
+}
+
+TEST(started_programs_get_the_environment) {
+    // Two values: one that Windows started this program with, and one that is set here.
+    setenv("PROTEUS_TEST_NOTE", "C:\\a;note: x", 1);
+    if (proteus::process_is_windows_host()) {
+        const std::string out = output_of({"cmd", "/c", "echo %SystemRoot%=%PROTEUS_TEST_NOTE%=%TZ%"});
+        EXPECT_EQ(out, proteus::original_env_value("SystemRoot") + "=C:\\a;note: x=%TZ%\r\n");
+    } else {
+        EXPECT_EQ(output_of({"/bin/sh", "-c", "printf %s \"$PROTEUS_TEST_NOTE\""}), "C:\\a;note: x");
+    }
+    unsetenv("PROTEUS_TEST_NOTE");
 }
 
 TEST(commands_dont_run_in_a_missing_folder) {

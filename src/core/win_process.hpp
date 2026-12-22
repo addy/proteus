@@ -75,8 +75,9 @@ void windows_release_job(int64_t job);       // they run on, also when Proteus e
 
 ProgramFile windows_look_at_program(const std::string& file);
 std::string windows_system_folder();
-// An environment variable as Windows has it, without Cosmopolitan's changes.
+// The environment as Windows has it, without Cosmopolitan's changes.
 std::string windows_environment_value(const std::string& name);
+std::vector<std::string> windows_environment_entries();
 
 // The exit code that other Windows programs should see for a Cosmopolitan wait status. exit(2) is
 // 2, where Cosmopolitan reports 512, and a death by signal N is 128 + N, as shells show it.
