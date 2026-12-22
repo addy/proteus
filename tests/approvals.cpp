@@ -1466,24 +1466,6 @@ TEST(approvals_hook_questions) {
     }
 }
 
-// Sets an environment variable until the end of the block, or removes it for nullptr.
-class WithEnv {
-public:
-    WithEnv(const char* name, const char* value) : name_(name) {
-        if (const char* old = std::getenv(name)) old_ = old;
-        set(value);
-    }
-    ~WithEnv() { set(old_ ? old_->c_str() : nullptr); }
-
-private:
-    void set(const char* value) {
-        if (value) setenv(name_, value, 1);
-        else unsetenv(name_);
-    }
-    const char* name_;
-    std::optional<std::string> old_;
-};
-
 // A recursive delete of something irreplaceable is refused in every mode and every shell.
 TEST(approvals_delete_guard) {
     std::string top = proteus::real_path(make_temp_dir("proteus_del")).path;

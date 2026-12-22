@@ -2145,20 +2145,25 @@ Status stream_completion(const HttpClient& http,
 
     std::string aws_region;
     std::string aws_service;
+    RetryPlan retries(effective.max_retries, effective.retry, effective.on_pause, effective.should_cancel);
     const auto use_copilot_token = [&]() {
-        auto tok = resolve_copilot_token(http, effective.store, req.api_key,
-                                         effective.enterprise_domain,
-                                         effective.insecure_skip_verify,
-                                         effective.should_cancel);
-        if (!tok.ok()) {
-            return Status::Err(tok.error->message);
+        while (true) {
+            auto tok = resolve_copilot_token(http, effective.store, req.api_key,
+                                             effective.enterprise_domain,
+                                             effective.insecure_skip_verify,
+                                             effective.should_cancel);
+            if (!tok.ok()) {
+                const bool cancelled = effective.should_cancel && effective.should_cancel();
+                if (!cancelled && retries.wait_for_next(read_connection_failure(*tok.error))) continue;
+                return Status::Err(tok.error->message, tok.error->code);
+            }
+            effective.api_key = tok.value->access_token;
+            if (effective.base_url.empty()) {
+                effective.base_url = copilot_base_url_from_token(tok.value->access_token,
+                                                                 tok.value->enterprise_domain);
+            }
+            return Status::Ok();
         }
-        effective.api_key = tok.value->access_token;
-        if (effective.base_url.empty()) {
-            effective.base_url = copilot_base_url_from_token(tok.value->access_token,
-                                                             tok.value->enterprise_domain);
-        }
-        return Status::Ok();
     };
     if (effective.auth_kind == ProviderAuthKind::GitHubCopilot) {
         if (Status st = use_copilot_token(); !st.ok()) return st;
@@ -2178,7 +2183,6 @@ Status stream_completion(const HttpClient& http,
         return Status::Err(http_req.error->message);
     }
 
-    RetryPlan retries(effective.max_retries, effective.retry, effective.on_pause, effective.should_cancel);
     int gemini_compat_retries = 0;
     while (true) {
         if (effective.should_cancel && effective.should_cancel()) {

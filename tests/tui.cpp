@@ -168,7 +168,7 @@ TEST(tui_input_parser) {
 // Windows delivers characters that aren't on the keyboard layout in a way of its own. These events are recorded.
 TEST(every_character_from_a_windows_console_arrives) {
     constexpr uint16_t kAlt = 18, kNumber6 = 102;
-    proteus::WindowsKeyText keys;
+    proteus::tui::WindowsKeyText keys;
     std::string text;
     auto press = [&](uint16_t key, uint16_t utf16) {
         keys.add(true, key, utf16, text);
@@ -190,14 +190,14 @@ TEST(every_character_from_a_windows_console_arrives) {
     keys.add(true, 0, 0xD83C, text);  // some terminals send the halves as normal keys
     keys.add(true, 0, 0xDF52, text);
     press('Z', 'z');
-    CHECK(text == "aü€–🍒🍒z");
+    EXPECT_EQ(text, std::string("aü€–🍒🍒z"));
 
     // Half a character from before a reset doesn't change what comes next
     text.clear();
     type_number(0xD83C);
     keys.reset();
     press('B', 'b');
-    CHECK(text == "b");
+    EXPECT_EQ(text, std::string("b"));
 }
 
 // --- Milestone 4: Incremental Markdown, Syntax Lexer & Colored Unified Diff ---

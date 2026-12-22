@@ -927,6 +927,65 @@ TEST(sending_has_a_time_limit) {
     close(listener);
 }
 
+// Fetching a token for Copilot is a request of its own, and it can fail like any other.
+TEST(a_copilot_token_is_asked_for_again) {
+    const int64_t now = std::time(nullptr);
+    const std::string new_token =
+        http_answer("200 OK", R"({"token":"tid=new;proxy-ep=x","expires_at":)" + std::to_string(now + 1800) + "}");
+    const std::string hang_up;
+    struct Case {
+        std::string name;
+        std::vector<std::string> github;  // its answers; after the last one it hangs up
+        size_t asked;
+        std::string error;                // empty if the request works
+    };
+    const std::vector<Case> cases = {
+        {"the connection is lost twice", {hang_up, hang_up, new_token}, 3, ""},
+        {"GitHub has an error", {http_answer("502 Bad Gateway", "{}"), new_token}, 2, ""},
+        {"no connection lasts", {}, 4, "Copilot token exchange failed: "},
+        {"GitHub doesn't accept the login", {http_answer("401 Unauthorized", R"({"message":"Bad credentials"})")}, 1,
+         "Copilot token exchange HTTP 401: {\"message\":\"Bad credentials\"}\nLog in again with 'proteus auth copilot'"},
+        {"the account has no Copilot", {http_answer("403 Forbidden", "no access")}, 1, "Copilot token exchange HTTP 403: no access"},
+    };
+    const FakeLookup lookup([](const std::string&) { return std::vector<std::string>{"127.0.0.1"}; });
+    for (const Case& c : cases) {
+        std::atomic<size_t> asked{0};
+        TlsServer github([&](TlsConnection& connection) {
+            const size_t n = asked++;
+            if (!connection.read_request().empty() && n < c.github.size()) (void)connection.write(c.github[n]);
+        });
+        ScriptedServer server({chat_text("ok")});
+        AgentRig rig("proteus_copilot_token", server.url());
+        const WithEnv home("HOME", rig.ws.c_str());  // without the logins of other programs
+        const std::string login = R"({"access_token":"tid=old;proxy-ep=x","refresh_token":"login","enterprise_domain":"model.test:)" +
+                                  std::to_string(github.port()) + R"(","expires_at":)" + std::to_string(now - 60) + "}";
+        EXPECT_TRUE(rig.store.save_oauth_token(proteus::kCopilotOAuthStoreKey, login, now - 60).ok());
+        proteus::clear_provider_auth_caches();
+
+        proteus::CompletionRequest request;
+        request.provider = ApiKind::OpenAIChat;
+        request.auth_kind = proteus::ProviderAuthKind::GitHubCopilot;
+        request.store = &rig.store;
+        request.base_url = server.url();
+        request.model = "mock";
+        request.retry = short_pauses();
+        proteus::HttpClient http;
+        http.set_ca_bundle_pem(kTestCertificate);
+        const auto status = proteus::stream_completion(http, request, {});
+        const std::string error = status.ok() ? "" : status.error->message;
+        CHECK_CASE(asked.load() == c.asked, c.name + ": GitHub was asked " + std::to_string(asked.load()) + " times");
+        if (c.error.empty()) {
+            CHECK_CASE(status.ok() && server.count() == 1 && server.head(0).find("Bearer tid=new;") != std::string::npos,
+                       c.name + ": " + error);
+        } else {
+            CHECK_CASE(!status.ok() && error.starts_with(c.error) && server.count() == 0 &&
+                           (error.find("proteus auth") != std::string::npos) == (c.error.find("proteus auth") != std::string::npos),
+                       c.name + ": " + error);
+        }
+    }
+    proteus::clear_provider_auth_caches();
+}
+
 // --- Proxies ---
 
 std::string basic(const std::string& login) {
