@@ -22,6 +22,7 @@ constexpr int kErrRefusedLater = -6;    // the same, but the prompt stays in the
 constexpr int kErrTurnLimit = -7;       // the turn limit was reached before the model gave an answer
 constexpr int kErrLasting = -8;         // it would fail again: the proxy refuses it, or the certificate isn't valid
 constexpr int kErrNotRunning = -9;      // nobody listens at an address of this computer
+constexpr int kErrNoSession = -10;      // there is no session with this ID
 
 template <typename T>
 struct Result {

@@ -87,6 +87,7 @@ private:
     ReadLedger read_ledger_;
     SyntaxChecker syntax_checker_;
     std::string session_id_;
+    bool session_saved_ = false;
     std::string session_tag_;
     std::string spill_dir_;
     std::mutex out_mu_;

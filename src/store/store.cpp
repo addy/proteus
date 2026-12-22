@@ -14,6 +14,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <variant>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -296,8 +297,38 @@ int64_t store_number(sqlite3* db, const char* sql) {
     return sqlite3_step(sg.stmt) == SQLITE_ROW ? sqlite3_column_int64(sg.stmt, 0) : 0;
 }
 
+// A value for a statement: a number, a text or NULL. A text has to live until the statement is done.
+using SqlValue = std::variant<std::nullptr_t, int64_t, std::string_view>;
+
+// Runs a statement. `read_row` gets each row of the result.
+Status run_sql(sqlite3* db, const std::string& sql, std::initializer_list<SqlValue> values,
+               const std::function<void(sqlite3_stmt*)>& read_row = nullptr) {
+    StmtGuard sg;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) return Status::Err(sqlite3_errmsg(db));
+    int i = 0;
+    for (const SqlValue& value : values) {
+        ++i;
+        if (const auto* number = std::get_if<int64_t>(&value)) {
+            sqlite3_bind_int64(sg.stmt, i, *number);
+        } else if (const auto* text = std::get_if<std::string_view>(&value)) {
+            sqlite3_bind_text(sg.stmt, i, text->data(), static_cast<int>(text->size()), SQLITE_STATIC);
+        }
+    }
+    int rc = SQLITE_DONE;
+    while ((rc = sqlite3_step(sg.stmt)) == SQLITE_ROW) {
+        if (read_row) read_row(sg.stmt);
+    }
+    return rc == SQLITE_DONE ? Status::Ok() : Status::Err(sqlite3_errmsg(db));
+}
+
 constexpr const char* kSessionColumns =
     "id, parent_session_id, workspace_path, title, provider, model, effort, created_at, updated_at";
+
+Status insert_session(sqlite3* db, const SessionRecord& s) {
+    return run_sql(db, std::string("INSERT INTO sessions(") + kSessionColumns + ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   {s.id, s.parent_session_id, s.workspace_path, s.title, s.provider, s.model,
+                    s.effort ? SqlValue(*s.effort) : SqlValue(nullptr), s.created_at, s.updated_at});
+}
 
 SessionRecord read_session_row(sqlite3_stmt* stmt) {
     SessionRecord rec;
@@ -447,27 +478,7 @@ Result<SessionRecord> Store::create_session(const std::string& workspace_path,
     rec.effort = effort;
     rec.created_at = unix_now_sec();
     rec.updated_at = rec.created_at;
-
-    StmtGuard sg;
-    const char* sql =
-        "INSERT INTO sessions(id, parent_session_id, workspace_path, title, provider, model, "
-        "created_at, updated_at, effort) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
-    }
-    sqlite3_bind_text(sg.stmt, 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 2, rec.parent_session_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 3, rec.workspace_path.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 4, rec.title.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 5, rec.provider.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 6, rec.model.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(sg.stmt, 7, rec.created_at);
-    sqlite3_bind_int64(sg.stmt, 8, rec.updated_at);
-    if (rec.effort) sqlite3_bind_text(sg.stmt, 9, rec.effort->c_str(), -1, SQLITE_TRANSIENT);
-
-    if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
-        return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
-    }
+    if (const Status st = insert_session(db_, rec); !st.ok()) return Result<SessionRecord>::Err(st.error->message);
     return Result<SessionRecord>::Ok(std::move(rec));
 }
 
@@ -482,7 +493,7 @@ Result<SessionRecord> Store::get_session(const std::string& session_id) {
     }
     sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
     const int rc = sqlite3_step(sg.stmt);
-    if (rc == SQLITE_DONE) return Result<SessionRecord>::Err("Session not found: " + session_id);
+    if (rc == SQLITE_DONE) return Result<SessionRecord>::Err("Session not found: " + session_id, kErrNoSession);
     if (rc != SQLITE_ROW) return Result<SessionRecord>::Err(sqlite3_errmsg(db_));
     return Result<SessionRecord>::Ok(read_session_row(sg.stmt));
 }
@@ -519,34 +530,11 @@ Status Store::save_session_settings(const SessionRecord& session) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Status::Err("Store not open");
 
-    StmtGuard sg;
-    const char* sql =
-        "UPDATE sessions SET workspace_path = ?2, provider = ?3, model = ?4, effort = ?5 WHERE id = ?1 "
-        "AND (workspace_path <> ?2 OR provider <> ?3 OR model <> ?4 OR effort IS NOT ?5)";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) return Status::Err(sqlite3_errmsg(db_));
-    sqlite3_bind_text(sg.stmt, 1, session.id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 2, session.workspace_path.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 3, session.provider.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 4, session.model.c_str(), -1, SQLITE_TRANSIENT);
-    if (session.effort) sqlite3_bind_text(sg.stmt, 5, session.effort->c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
-    return Status::Ok();
-}
-
-Status Store::update_session_title(const std::string& session_id, const std::string& title) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return Status::Err("Store not open");
-
-    StmtGuard sg;
-    const char* sql = "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        return Status::Err(sqlite3_errmsg(db_));
-    }
-    sqlite3_bind_text(sg.stmt, 1, title.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(sg.stmt, 2, unix_now_sec());
-    sqlite3_bind_text(sg.stmt, 3, session_id.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
-    return Status::Ok();
+    return run_sql(db_,
+                   "UPDATE sessions SET workspace_path = ?2, title = ?3, provider = ?4, model = ?5, effort = ?6 WHERE id = ?1 "
+                   "AND (workspace_path <> ?2 OR title <> ?3 OR provider <> ?4 OR model <> ?5 OR effort IS NOT ?6)",
+                   {session.id, session.workspace_path, session.title, session.provider, session.model,
+                    session.effort ? SqlValue(*session.effort) : SqlValue(nullptr)});
 }
 
 Result<MessageRecord> Store::append_message(const std::string& session_id,
@@ -554,67 +542,40 @@ Result<MessageRecord> Store::append_message(const std::string& session_id,
                                             const std::string& content_json,
                                             int64_t tokens_in,
                                             int64_t tokens_out,
-                                            const std::string& parent_msg_id) {
+                                            const std::string& parent_msg_id,
+                                            const SessionRecord& session) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Result<MessageRecord>::Err("Store not open");
-
-    int64_t next_seq = 1;
-    {
-        StmtGuard sg;
-        if (sqlite3_prepare_v2(db_,
-                               "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?",
-                               -1, &sg.stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(sg.stmt) == SQLITE_ROW) {
-                next_seq = sqlite3_column_int64(sg.stmt, 0);
-            }
-        }
-    }
 
     MessageRecord rec;
     rec.id = generate_id("msg");
     rec.session_id = session_id;
     rec.parent_msg_id = parent_msg_id;
-    rec.seq = next_seq;
     rec.role = role;
     rec.content_json = content_json;
     rec.tokens_in = tokens_in;
     rec.tokens_out = tokens_out;
     rec.created_at = unix_now_sec();
-
-    {
-        StmtGuard sg;
-        const char* sql =
-            "INSERT INTO messages(id, session_id, parent_msg_id, seq, role, content_json, "
-            "tokens_in, tokens_out, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-            return Result<MessageRecord>::Err(sqlite3_errmsg(db_));
+    const Status st = in_transaction_locked([&]() {
+        Status done = run_sql(db_, "UPDATE sessions SET updated_at = ? WHERE id = ?", {rec.created_at, rec.session_id});
+        if (done.ok() && sqlite3_changes(db_) == 0) {
+            SessionRecord fresh = session;
+            fresh.id = rec.session_id;
+            fresh.created_at = fresh.updated_at = rec.created_at;
+            done = insert_session(db_, fresh);
         }
-        sqlite3_bind_text(sg.stmt, 1, rec.id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 2, rec.session_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 3, rec.parent_msg_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(sg.stmt, 4, rec.seq);
-        sqlite3_bind_text(sg.stmt, 5, rec.role.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 6, rec.content_json.c_str(),
-                          static_cast<int>(rec.content_json.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(sg.stmt, 7, rec.tokens_in);
-        sqlite3_bind_int64(sg.stmt, 8, rec.tokens_out);
-        sqlite3_bind_int64(sg.stmt, 9, rec.created_at);
-        if (sqlite3_step(sg.stmt) != SQLITE_DONE) {
-            return Result<MessageRecord>::Err(sqlite3_errmsg(db_));
+        if (done.ok()) {
+            done = run_sql(db_, "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?", {rec.session_id},
+                           [&](sqlite3_stmt* row) { rec.seq = sqlite3_column_int64(row, 0); });
         }
-    }
-
-    {
-        StmtGuard sg;
-        if (sqlite3_prepare_v2(db_, "UPDATE sessions SET updated_at = ? WHERE id = ?",
-                               -1, &sg.stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(sg.stmt, 1, rec.created_at);
-            sqlite3_bind_text(sg.stmt, 2, session_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(sg.stmt);
-        }
-    }
-
+        if (!done.ok()) return done;
+        return run_sql(db_,
+                       "INSERT INTO messages(id, session_id, parent_msg_id, seq, role, content_json, "
+                       "tokens_in, tokens_out, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       {rec.id, rec.session_id, rec.parent_msg_id, rec.seq, rec.role, rec.content_json,
+                        rec.tokens_in, rec.tokens_out, rec.created_at});
+    });
+    if (!st.ok()) return Result<MessageRecord>::Err(st.error->message);
     return Result<MessageRecord>::Ok(std::move(rec));
 }
 
@@ -754,36 +715,20 @@ Status Store::save_session_prefix(const std::string& session_id, const SessionPr
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return Status::Err("Store not open");
 
-    // Most sessions begin with the same texts, so each text is stored once.
+    // Most sessions begin with the same texts, so each text is stored once. The row that names them comes in the same
+    // step: a text that no row names could be deleted.
     const std::string system_prompt_id = sha256_hex(prefix.system_prompt);
     const std::string tools_id = sha256_hex(prefix.tools_json);
-    for (const auto& [id, text] : {std::pair{&system_prompt_id, &prefix.system_prompt},
-                                   std::pair{&tools_id, &prefix.tools_json}}) {
-        StmtGuard sg;
-        if (sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO prefix_texts(id, text) VALUES(?, ?)", -1, &sg.stmt,
-                               nullptr) != SQLITE_OK) {
-            return Status::Err(sqlite3_errmsg(db_));
-        }
-        sqlite3_bind_text(sg.stmt, 1, id->c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(sg.stmt, 2, text->c_str(), static_cast<int>(text->size()), SQLITE_TRANSIENT);
-        if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
-    }
-
-    StmtGuard sg;
-    const char* sql =
-        "INSERT OR REPLACE INTO session_prefix(session_id, system_prompt_id, tools_id, state_json, updated_at) "
-        "VALUES(?, ?, ?, ?, ?)";
-    if (sqlite3_prepare_v2(db_, sql, -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        return Status::Err(sqlite3_errmsg(db_));
-    }
-    sqlite3_bind_text(sg.stmt, 1, session_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 2, system_prompt_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 3, tools_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(sg.stmt, 4, prefix.state_json.c_str(), static_cast<int>(prefix.state_json.size()),
-                      SQLITE_TRANSIENT);
-    sqlite3_bind_int64(sg.stmt, 5, unix_now_sec());
-    if (sqlite3_step(sg.stmt) != SQLITE_DONE) return Status::Err(sqlite3_errmsg(db_));
-    return Status::Ok();
+    return in_transaction_locked([&]() {
+        const char* add_text = "INSERT OR IGNORE INTO prefix_texts(id, text) VALUES(?, ?)";
+        Status st = run_sql(db_, add_text, {system_prompt_id, prefix.system_prompt});
+        if (st.ok()) st = run_sql(db_, add_text, {tools_id, prefix.tools_json});
+        if (!st.ok()) return st;
+        return run_sql(db_,
+                       "INSERT OR REPLACE INTO session_prefix(session_id, system_prompt_id, tools_id, state_json, updated_at) "
+                       "VALUES(?, ?, ?, ?, ?)",
+                       {session_id, system_prompt_id, tools_id, prefix.state_json, unix_now_sec()});
+    });
 }
 
 Status Store::update_session_state(const std::string& session_id, const std::string& state_json) {

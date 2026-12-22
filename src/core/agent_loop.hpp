@@ -190,8 +190,8 @@ public:
 
     // Starts a fresh SQLite session (with optional parent_session_id) or resumes an existing one.
     // When create_if_missing is true and resume_session_id is provided, creates a session with that exact ID if absent.
-    // The session before that is closed. If it fails, that one goes on. A resumed session doesn't get its own
-    // model here, see open_session().
+    // A new session is in the database from the first message on. The session before that is closed. If it fails, that
+    // one goes on. A resumed session doesn't get its own model here, see open_session().
     Status init_session(const std::string& resume_session_id = "",
                         const std::string& parent_session_id = "",
                         bool create_if_missing = false);
@@ -320,6 +320,7 @@ private:
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
     void add_message(Message msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     void save_message(Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
+    SessionRecord session_record() const;
     bool write_message(Message& msg, int64_t tokens_in = 0, int64_t tokens_out = 0);
     bool save_what_is_missing();
     void save_prefix();
@@ -341,6 +342,8 @@ private:
     std::function<void(const RetryPause&)> on_pause_;
 
     std::string session_id_;
+    std::string parent_session_id_;  // if this is a subagent
+    std::string session_title_;
     std::string last_msg_id_;
     std::string session_extra_context_;
     std::string session_tag_;

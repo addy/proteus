@@ -510,11 +510,13 @@ TEST(pleroma_hooks_sessions_effort_and_strict_mcp) {
         proteus::AgentLoop loop(acfg, &http, &ov, &store, &perms, &shell_tasks, nullptr, &hooks);
         // Without create_if_missing, unknown session fails
         EXPECT_TRUE(!loop.init_session(custom_uuid, "", false).ok());
-        // With create_if_missing, creates exact UUID in SQLite
+        // With create_if_missing, the session gets exactly this UUID. It is in SQLite once it has a message.
         EXPECT_TRUE(loop.init_session(custom_uuid, "", true).ok());
         EXPECT_EQ(loop.session_id(), custom_uuid);
     }
     {
+        EXPECT_TRUE(!store.get_session(custom_uuid).ok());
+        EXPECT_TRUE(store.append_message(custom_uuid, "user", R"({"text":"hi"})").ok());
         auto rec = store.get_session(custom_uuid);
         EXPECT_TRUE(rec.ok());
         EXPECT_EQ(rec.value->id, custom_uuid);

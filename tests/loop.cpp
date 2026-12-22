@@ -859,6 +859,7 @@ TEST(live_step_tracker_and_tui_strip) {
     EXPECT_EQ(agent.steps()[2].status, proteus::StepStatus::InProgress);
 
     // Resuming the same session restores the checklist automatically!
+    EXPECT_TRUE(store.append_message(sid, "user", R"({"text":"Plan it"})").ok());
     proteus::AgentLoop resumed(acfg, &http, &overlay, &store, &perms, &shells, nullptr, nullptr, &tracker);
     EXPECT_TRUE(resumed.init_session(sid).ok());
     EXPECT_EQ(resumed.steps().size(), static_cast<size_t>(4));

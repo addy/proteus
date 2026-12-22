@@ -106,17 +106,17 @@ public:
     Result<std::vector<SessionRecord>> list_sessions(int limit = 25);
     // The conversations of the user, the last used first: sessions that have messages and weren't started by another one.
     Result<std::vector<SessionRecord>> sessions_to_resume();
-    Status update_session_title(const std::string& session_id, const std::string& title);
-    // Saves the folder, provider, model and effort of a session.
+    // Saves the folder, title, provider, model and effort of a session. Does nothing if it has no row yet.
     Status save_session_settings(const SessionRecord& session);
 
-    // Messages
+    // Messages. A session gets its row with the first one: `session` has what the row says besides ID and times.
     Result<MessageRecord> append_message(const std::string& session_id,
                                          const std::string& role,
                                          const std::string& content_json,
                                          int64_t tokens_in = 0,
                                          int64_t tokens_out = 0,
-                                         const std::string& parent_msg_id = "");
+                                         const std::string& parent_msg_id = "",
+                                         const SessionRecord& session = {});
     Status update_message(const std::string& message_id, const std::string& content_json);
     // The conversation. A prompt that the provider refused isn't part of it, but keeps its row.
     Result<std::vector<MessageRecord>> load_messages(const std::string& session_id);
