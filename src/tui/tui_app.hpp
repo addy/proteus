@@ -11,6 +11,7 @@
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 #include "tui/composer.hpp"
+#include "tui/help_view.hpp"
 #include "tui/markdown.hpp"
 #include "tui/session_list.hpp"
 #include "tui/terminal.hpp"
@@ -85,12 +86,6 @@ struct TranscriptItem {
     mutable uint32_t cached_spinner_frame = 0;
     mutable int cached_card_rel_line = -1;
     mutable std::vector<StyledLine> cached_lines;
-};
-
-struct PaletteEntry {
-    std::string command;      // e.g. "/compact"
-    std::string category;     // "built-in", "plugin", "mcp"
-    std::string description;
 };
 
 struct ElicitationField {
@@ -189,6 +184,7 @@ private:
         SlashPalette,
         Elicitation,
         SessionSwitcher,
+        Help,
     };
 
     enum class PickerKind {
@@ -490,6 +486,7 @@ private:
     std::string palette_query_;
     int palette_selected_ = 0;
     SessionList session_list_;
+    HelpView help_view_;
     ModelFlags session_flags_;  // from the command line, for the list that --resume opens
 
     // Message queueing while streaming

@@ -2005,6 +2005,7 @@ void TuiApp::open_permission_preview(const PermissionRequest& req) {
 }
 
 void TuiApp::open_permission_question(const PermissionRequest& req) {
+    if (modal_kind_ == ModalKind::Help) modal_kind_ = ModalKind::None;  // it would cover the question
     open_permission_preview(req);
     perm_dock_opened_ms_ = now_ms();
     perm_was_typing_ = last_typed_ms_ > 0 && perm_dock_opened_ms_ - last_typed_ms_ < kTypingRecentMs;
@@ -2473,8 +2474,8 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/compact",  "built-in", "Summarize older messages to make room (Esc cancels)"},
         {"/verify",   "built-in", "Run verify.ts verification pipeline on demand"},
         {"/dry-run",  "built-in", "Preview edits without modifying disk (/dry-run [on|off|diff|apply|discard|save <path>])"},
-        {"/sessions", "built-in", "Resume or switch SQLite session"},
-        {"/new",      "built-in", "Start a brand-new SQLite session"},
+        {"/sessions", "built-in", "Go on with a saved session"},
+        {"/new",      "built-in", "Start a new session"},
         {"/sidebar",  "built-in", "Toggle right context sidebar (Ctrl+B)"},
         {"/tasks",    "built-in", "Inspect background agents, shells & watchers (Ctrl+T, alias /bg)"},
         {"/on-fail",  "built-in", "Auto-run prompt on task failure (/on-fail <bg_id> <prompt>)"},
@@ -2488,6 +2489,7 @@ std::vector<PaletteEntry> TuiApp::collect_palette_entries() const {
         {"/hooks",    "built-in", "List active JS/TS plugins and shell hooks"},
         {"/mcp",      "built-in", "Manage MCP servers (/mcp, /mcp auth <name>, /mcp reconnect)"},
         {"/clear",    "built-in", "Clear visible transcript view"},
+        {"/help",     "built-in", "List all commands and keys"},
         {"/exit",     "built-in", "Exit Proteus cleanly"},
     };
     if (ctx_.hooks) {
@@ -2519,6 +2521,11 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
 
     if (name == "/exit" || name == "/quit") {
         running_ = false;
+        return;
+    }
+    if (name == "/help") {
+        help_view_.show(collect_palette_entries());
+        modal_kind_ = ModalKind::Help;
         return;
     }
     if (name == "/model") {
@@ -3665,6 +3672,10 @@ std::string TuiApp::composer_hint() const {
 }
 
 bool TuiApp::handle_modal_event(const InputEvent& ev) {
+    if (modal_kind_ == ModalKind::Help) {
+        if (!help_view_.handle(ev)) modal_kind_ = ModalKind::None;
+        return true;
+    }
     if (modal_kind_ == ModalKind::SessionSwitcher) {
         const auto choice = session_list_.handle(ev);
         if (choice == SessionList::Choice::None) return true;
@@ -5652,7 +5663,7 @@ void TuiApp::draw_transcript(CellBuffer& buf, Rect r) {
         }
         if (y < y_end) {
             buf.put_text(tx, y++, tw,
-                         truncate_display(indent + "/model · /provider · /effort · /mode · /mcp · @file", tw),
+                         truncate_display(indent + "/help · /model · /provider · /effort · /mode · /mcp · @file", tw),
                          make_style(theme_.accent, theme_.bg));
         }
         if (y < y_end) {
@@ -6351,7 +6362,7 @@ void TuiApp::draw_composer(CellBuffer& buf, Rect r) {
         std::string ph = busy_.load()
                              ? "Add a message…  (Enter with the next step · ^S right now · Esc stop)"
                              : (images.empty()
-                                    ? "Ask Proteus anything…  (/model · /mode · @file · !command · ^V/Alt+V paste image)"
+                                    ? "Ask Proteus anything…  (/help · /model · @file · !command · ^V/Alt+V paste image)"
                                     : "Add a message for the attached image(s), or press Enter to send…");
         buf.put_text(ix, iy, iw, truncate_display(ph, iw), make_style(theme_.muted, theme_.bg));
         if (modal_kind_ == ModalKind::None && !bg_tray_expanded_) {
@@ -6875,6 +6886,10 @@ void TuiApp::draw_modal(CellBuffer& buf, int cols, int rows) {
 
     if (modal_kind_ == ModalKind::SessionSwitcher) {
         session_list_.draw(buf, theme_, now_ms() / 1000);
+        return;
+    }
+    if (modal_kind_ == ModalKind::Help) {
+        help_view_.draw(buf, theme_);
         return;
     }
 

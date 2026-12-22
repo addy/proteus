@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -83,13 +85,14 @@ struct ProgramRun {
 // Runs the finished program like a user whose settings are `config` (for config.json) and `env`. Nothing can leave
 // this computer, because the proxy doesn't exist. Addresses on 127.0.0.1 don't use it.
 ProgramRun run_program(const std::string& config, const std::string& env, const std::string& args,
-                       const std::string& home = make_temp_dir("proteus_home")) {
+                       const std::string& home = make_temp_dir("proteus_home"), const std::string& input = "") {
     proteus::ensure_dir_recursive(home + "/.proteus");
     proteus::ensure_dir_recursive(home + "/work/.git");
     if (!config.empty()) write_file_str(home + "/.proteus/config.json", config);
+    write_file_str(home + "/in.txt", input);
     const std::string cmd = "env -i PATH=\"$PATH\" HOME='" + home + "' HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 " +
                             env + " sh '" + program_to_test() + "' " + args + " -C '" + home + "/work' >'" + home + "/out.txt' 2>'" +
-                            home + "/err.txt' </dev/null";
+                            home + "/err.txt' <'" + home + "/in.txt'";
     ProgramRun run;
     const int st = std::system(cmd.c_str());
     if (WIFEXITED(st)) run.code = WEXITSTATUS(st);
@@ -894,6 +897,183 @@ TEST(program_prints_the_providers_words_below) {
         CHECK_CASE(run.code == 1 && contains(run.err, report), std::string(args) + ": " + std::to_string(run.code) + " " + run.err);
         CHECK_CASE(!contains(run.out + run.err, "Xy7Q") && !contains(run.out + run.err, "sk-pr"), std::string(args) + " shows a part of the key: " + run.out + run.err);
     }
+}
+
+// The commands at the start of a line in a box.
+std::set<std::string> commands_in(const std::string& screen) {
+    const std::string border = "│ ";
+    std::set<std::string> out;
+    for (size_t at = screen.find(border + "/"); at != std::string::npos; at = screen.find(border + "/", at + 1)) {
+        const size_t start = at + border.size();
+        const std::string word = screen.substr(start, screen.find_first_of(" \n", start) - start);
+        if (word.size() > 1) out.insert(word);
+    }
+    return out;
+}
+
+TEST(help_has_all_commands_and_keys) {
+    AgentRig rig("proteus_help", "");
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("greeter", R"JS(
+        export default function(agent) { agent.registerCommand("hello", "Say hello", (ui) => ui.notify("hello")); }
+    )JS").ok());
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &rig.overlay;
+    ctx.permissions = &rig.perms;
+    ctx.hooks = &rig.hooks;
+    Screen screen(ctx);
+    CHECK_CASE(contains(screen.text(), "/help · "), "the welcome screen names it");
+    CHECK_CASE(contains(screen.text(), "Ask Proteus anything…  (/help · "), "the empty composer names it");
+
+    // Ctrl+P has all commands, too, on more than one page.
+    screen.press(proteus::tui::KeyCode::Char, "p", proteus::tui::kModCtrl);
+    std::set<std::string> commands = commands_in(screen.text());
+    screen.press(proteus::tui::KeyCode::Up);
+    commands.merge(commands_in(screen.text()));
+    screen.press(proteus::tui::KeyCode::Escape);
+    CHECK_CASE(commands.size() > 25 && commands.contains("/help") && commands.contains("/hello"), std::to_string(commands.size()) + " commands");
+
+    screen.send("/help");
+    const std::string help = screen.text(100, 200);
+    const std::set<std::string> listed = commands_in(help);
+    for (const auto& command : commands) CHECK_CASE(listed.contains(command), command + " isn't there");
+    EXPECT_EQ(listed.size(), commands.size());
+    CHECK_CASE(!contains(help, "More commands"), "every command needs a group, see kHelpCommands in src/tui/help_view.cpp");
+
+    size_t last = 0;
+    for (const char* heading : {"Basics", "Commands: model", "/model ", "/provider ", "Commands: conversation", "/new ", "/sessions ", "Plugin greeter", "/hello ", "Keys: "}) {
+        const size_t at = help.find("│ " + std::string(heading));
+        CHECK_CASE(at != std::string::npos && at > last, std::string(heading) + " isn't there, or not in its place");
+        last = at;
+    }
+    CHECK_CASE(contains(help, "Say hello"), "what the command of the plugin does");
+    for (const char* key : {"Enter", "Ctrl+J", "Esc", "Ctrl+C", "Ctrl+O", "Ctrl+P", "Ctrl+V", "Ctrl+R", "Ctrl+X", "Ctrl+W", "Ctrl+U", "Ctrl+S", "Ctrl+B",
+                            "Ctrl+T", "Ctrl+G", "Ctrl+L", "PgUp", "@", "!"}) {
+        CHECK_CASE(contains(help, "│ " + std::string(key)), std::string(key) + " isn't there");
+    }
+}
+
+TEST(help_scrolls_and_leaves_the_rest_alone) {
+    using proteus::tui::KeyCode;
+    std::atomic<bool> answer{false};
+    ScriptedServer server([&](const std::string&, const std::string&) {
+        while (!answer) usleep(10000);
+        return chat_text("THE ANSWER");
+    });
+    AgentRig rig("proteus_help_scrolls", server.url());
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.overlay = &rig.overlay;
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+    const auto shown = [&] { return screen.text(80, 24); };
+    // Only the help, without what is to be seen on both sides of it. It is 76 columns wide here.
+    const auto help = [&](int rows = 24) {
+        const std::string text = screen.text(80, rows);
+        std::string out;
+        int column = 0;
+        for (const auto& letter : proteus::tui::split_graphemes(text)) {
+            if (letter.bytes == "\n") column = -1;
+            if (column < 0 || (column >= 2 && column < 78)) out += letter.bytes;
+            column += letter.bytes == "\n" ? 1 : letter.width;
+        }
+        return out;
+    };
+    const auto wheel = [&](proteus::tui::MouseKind kind) {
+        proteus::tui::InputEvent ev;
+        ev.kind = proteus::tui::InputEvent::Kind::Mouse;
+        ev.mouse_kind = kind;
+        (void)screen.app.handle_event(ev);
+    };
+
+    // It also opens while the model works, and stays open when the answer comes.
+    screen.send("hi");
+    screen.send("/help");
+    const std::string top = help();
+    CHECK_CASE(contains(top, "Help") && contains(top, "Basics") && contains(top, "more"), top);
+    screen.press(KeyCode::End);
+    const std::string bottom = help();
+    CHECK_CASE(bottom != top && contains(bottom, "Help") && !contains(bottom, "Basics") && !contains(bottom, "more"), bottom);
+    screen.press(KeyCode::Home);
+    CHECK_CASE(help() == top, shown());
+    answer = true;
+    EXPECT_TRUE(screen.wait_until([&] { return screen.notices("THE ANSWER") == 1; }));
+    CHECK_CASE(help() == top, shown());
+
+    const struct {
+        const char* what;
+        std::function<void()> down, up;
+    } ways[] = {
+        {"arrows", [&] { screen.press(KeyCode::Down); }, [&] { screen.press(KeyCode::Up); }},
+        {"pages", [&] { screen.press(KeyCode::PageDown); }, [&] { screen.press(KeyCode::PageUp); }},
+        {"the wheel", [&] { wheel(proteus::tui::MouseKind::WheelDown); }, [&] { wheel(proteus::tui::MouseKind::WheelUp); }},
+    };
+    const std::string all = help(200);
+    for (const auto& way : ways) {
+        std::set<std::string> commands = commands_in(help());
+        for (int i = 0; i < 200; ++i) {
+            way.down();
+            commands.merge(commands_in(help()));
+        }
+        CHECK_CASE(help() == bottom, std::string(way.what) + " to the end: " + shown());
+        CHECK_CASE(commands == commands_in(all), std::string(way.what) + " skip something");
+        for (int i = 0; i < 200; ++i) way.up();
+        CHECK_CASE(help() == top, std::string(way.what) + " to the start: " + shown());
+    }
+    // A larger window shows more, also at the end.
+    screen.press(KeyCode::End);
+    CHECK_CASE(help(200) == all, "a large window after the end of a small one");
+    for (const auto& [columns, rows] : {std::pair{40, 12}, {20, 8}}) CHECK_CASE(!screen.text(columns, rows).empty(), "a tiny window");
+
+    // What is typed meanwhile goes nowhere, and a draft is still there afterwards.
+    screen.press(KeyCode::Char, "x");
+    EXPECT_EQ(screen.app.composer_text(), "");
+    screen.press(KeyCode::Escape);
+    CHECK_CASE(!screen.app.has_modal() && screen.wait_until([&] { return contains(shown(), "THE ANSWER") && contains(shown(), "Ask Proteus"); }), shown());
+    for (const char* letter : {"d", "r", "a", "f", "t"}) screen.press(KeyCode::Char, letter);
+    screen.press(KeyCode::Char, "p", proteus::tui::kModCtrl);
+    for (const char letter : std::string("all commands")) screen.press(KeyCode::Char, std::string(1, letter));
+    screen.press(KeyCode::Enter);
+    CHECK_CASE(contains(shown(), "Basics"), shown());
+    screen.press(KeyCode::Char, "c", proteus::tui::kModCtrl);
+    CHECK_CASE(!screen.app.has_modal() && screen.app.composer_text() == "draft", shown());
+    EXPECT_EQ(server.count(), 1u);
+
+    // It doesn't cover a question.
+    screen.press(KeyCode::Char, "c", proteus::tui::kModCtrl);
+    screen.send("/help");
+    EXPECT_TRUE(screen.app.has_modal());
+    proteus::PermissionRequest question;
+    question.tool_name = "shell";
+    question.target = "make install";
+    screen.app.open_permission_question(question);
+    CHECK_CASE(!screen.app.has_modal() && screen.app.has_permission_dock() && contains(shown(), "make install"), shown());
+}
+
+TEST(usage_starts_with_what_people_do_most) {
+    if (skip_on_windows("needs a POSIX shell to start the program")) return;
+    const auto run = run_program("", "", "--help");
+    const std::string start = run.out.substr(0, run.out.find("\nUsage:\n"));
+    CHECK_CASE(run.code == 0 && start.size() < run.out.size() && start.starts_with("Proteus "), run.out + run.err);
+    size_t uses = 0;
+    for (size_t at = start.find("\n  proteus "); at != std::string::npos; at = start.find("\n  proteus ", at + 1)) ++uses;
+    EXPECT_EQ(uses, 5u);
+    size_t last = 0;
+    for (const char* use : {"\n  proteus   ", "\n  proteus -i \"", "\n  proteus --continue ", "\n  proteus --print \"", "\n  proteus auth copilot ", "/help"}) {
+        const size_t at = start.find(use);
+        CHECK_CASE(at != std::string::npos && at > last, std::string("not there, or not in its place: ") + use + "\n" + start);
+        last = at;
+    }
+    CHECK_CASE(contains(run.out, "\nAgent options:\n") && contains(run.out, "--version"), "the options still follow");
+
+    // In the chat without the TUI, /help isn't a prompt either.
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("no"); });
+    const auto chat = run_program("", "OPENAI_API_KEY=SECRET", "--no-mcp --base-url " + server.url() + "/v1 --chat", make_temp_dir("proteus_home"), "/help\n/exit\n");
+    size_t lists = 0;
+    for (size_t at = chat.err.find("Commands: /"); at != std::string::npos; at = chat.err.find("Commands: /", at + 1)) ++lists;
+    CHECK_CASE(chat.code == 0 && lists == 2 && server.count() == 0, chat.out + chat.err);
 }
 
 }  // namespace

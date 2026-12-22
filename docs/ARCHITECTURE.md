@@ -66,6 +66,7 @@ proteus/
 │   │   ├── sessions.cpp/hpp    # Opens a saved session, and decides which provider, model and effort a session gets
 │   │   ├── provider_choice.cpp/hpp # Takes the first provider with a key if nobody has named one
 │   │   ├── key_help.cpp/hpp    # The steps to a key for this system and shell, if there is none
+│   │   ├── command_words.cpp/hpp # The start of `proteus --help`
 │   │   ├── saved_sessions.cpp/hpp # Age, folder and title of saved sessions for lists, `proteus sessions`
 │   │   ├── cli_args.cpp/hpp    # The options of Proteus, so that none of them is taken for a prompt
 │   │   ├── piped_input.cpp/hpp # What is piped into --print: waits for it, reads it, adds it to the prompt
@@ -139,13 +140,14 @@ proteus/
 │       ├── trust_prompt.cpp/hpp # The question whether to trust a project
 │       ├── session_list.cpp/hpp # The list of saved sessions, with its filter
 │       ├── key_help_view.cpp/hpp # The steps to a key on the welcome screen
+│       ├── help_view.cpp/hpp   # All commands and keys in groups, for /help
 │       └── tui_app.cpp/hpp     # Transcript UI, inline docks, live step strip, bg tray, sidebar
 └── tests/
     ├── support.cpp/hpp         # TEST(), checks, mock servers & the test runner
     ├── mock_model.hpp          # A model server that answers from a script & an agent that talks to it
     ├── claude.cpp              # The conversation as providers get it, checked by strict servers for all four APIs
     ├── composer.cpp            # What keys do to a prompt, driven through the whole interface
-    ├── first-run.cpp           # Which provider a new user gets, the steps to a key, errors of a provider
+    ├── first-run.cpp           # Which provider a new user gets, the steps to a key, errors of a provider, help
     ├── platform.cpp            # Overlay, SQLite, permissions, hooks, pack, replay, exit codes
     ├── approvals.cpp           # Commands that only read, saved rules, the approval dialog, refused deletes
     ├── loop.cpp                # Turns, compaction, subagents, plan steps, cut-off replies & tools

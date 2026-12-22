@@ -91,6 +91,7 @@
 | `--insecure` | Skip TLS certificate verification (local dev only) |
 | `--output-format <text\|jsonl>` | What `--print`, `watch` and `--chat` write to stdout: the model's text (default), or a line of JSON for everything that happens. See [Output for Scripts](#output-for-scripts) |
 | `--show-reasoning` | Stream reasoning/thinking deltas to stderr |
+| `-h`, `--help` | Print what people do most, then all subcommands and flags |
 | `--version` | Print version and exit |
 
 ### `serve-mcp` Flags
@@ -396,6 +397,8 @@ Choose with `↑`/`↓` and `Enter`. Scroll with `PgUp`/`PgDn` or the mouse whee
 
 ### Keybindings
 
+`/help` shows the most important ones in the TUI.
+
 | Key / Input | Action |
 |---|---|
 | `Enter` | Send the prompt. During a turn, the model gets it with its next step |
@@ -463,4 +466,5 @@ Inside MCP elicitation forms: `Tab` moves to the next field, `Enter`/`Ctrl+S` ac
 | `/hooks` | List active JS/TS plugins and shell hooks |
 | `/mcp` | Manage MCP servers and see why one doesn't start (`/mcp`, `/mcp status`, `/mcp auth <name>`, `/mcp reconnect`) |
 | `/clear` | Clear the view. The conversation goes on, and the model still knows all of it; `/new` starts a fresh one |
+| `/help` | Show all commands and keys in groups. `↑`/`↓`, `PgUp`/`PgDn` and the mouse wheel scroll, `Esc` closes it. It also works during a turn, and makes room if Proteus has a question |
 | `/exit` | Exit Proteus cleanly |
