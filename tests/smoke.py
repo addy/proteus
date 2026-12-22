@@ -30,7 +30,7 @@ WINDOWS = ("windows",)
 EVERYWHERE = ("linux", "macos", "windows")
 
 # Checks that fail today, the systems they fail on, and the branch that will fix them, such as
-# "glob_braces": (EVERYWHERE, "files"). A check that passes although it is listed here fails the run,
+# "name_of_the_check": (WINDOWS, "branch"). A check that passes although it is listed here fails the run,
 # so the list can only get shorter.
 EXPECTED_FAILURES = {}
 
