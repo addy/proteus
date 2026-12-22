@@ -108,6 +108,8 @@ The list of tools stays the same for a whole session, because Claude refuses a c
 
 A server can change its tools while you work, and say so (`notifications/tools/list_changed`). Proteus then reads its list again, and the model hears of the changes with the next request. If a call has changed the tools, the new ones are usually there together with its result. If the new list can't be read, the old one stays. A server that says so all the time is asked less and less often, at least once a minute.
 
+A `Streamable HTTP` server that announces such changes (`listChanged`) gets a second connection, so that it can speak at any time and not only during a call. Its questions to you or the model can come there, too. If this connection ends, Proteus opens it again and also reads the list of tools again. It waits a second before that, or as long as the server asks for (`retry`), and longer and longer, up to 5 minutes, if the connection doesn't last. A server that answers with 405 or 404 has no such stream, and isn't asked again.
+
 ### OAuth 2.1 (DCR + PKCE S256)
 
 Remote Streamable HTTP servers returning `401 Unauthorized` trigger discovery (`/.well-known/oauth-protected-resource` → `/.well-known/oauth-authorization-server`), Dynamic Client Registration (RFC 7591), PKCE S256 with a local loopback callback listener, and token persistence in SQLite (`0600`). Trigger or manage auth via:

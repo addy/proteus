@@ -47,6 +47,8 @@ public:
     // Flushes any remaining line/event on EOF.
     bool finish();
     bool is_too_long() const { return too_long_; }
+    // How long the server wants us to wait before we open the stream again, or -1 if it hasn't said so.
+    int retry_ms() const { return retry_ms_; }
 
 private:
     bool process_line(std::string_view line);
@@ -55,6 +57,7 @@ private:
     Callback cb_;
     const size_t most_bytes_;
     bool too_long_ = false;
+    int retry_ms_ = -1;
     std::string line_buf_;
     std::string cur_event_;
     std::string cur_data_;

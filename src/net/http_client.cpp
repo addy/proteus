@@ -206,6 +206,8 @@ bool SseParser::process_line(std::string_view line) {
         has_data_ = true;
     } else if (field == "id") {
         cur_id_ = std::string(val);
+    } else if (field == "retry" && !val.empty() && val.find_first_not_of("0123456789") == std::string_view::npos) {
+        retry_ms_ = val.size() > 9 ? INT32_MAX : std::atoi(std::string(val).c_str());
     }
     return true;
 }

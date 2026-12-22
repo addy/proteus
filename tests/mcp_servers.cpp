@@ -145,6 +145,9 @@ std::string large_message(const std::string& id, int mib, const std::string& for
 const char* const kHello =
     R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"notes","version":"1"}})";
 const char* const kToolsChanged = R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})";
+// Of a server over HTTP that opens a stream for this.
+const char* const kHelloWithStream = R"({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}}})";
+const char* const kStreamHead = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
 
 // The answer to tools/list.
 std::string tools_result(const std::vector<std::string>& names, const std::string& next_cursor = "") {
@@ -914,11 +917,18 @@ struct LoginServer {
     std::function<std::string()> at_renewal = [] { return ""; };
     // Can answer a request instead of this server, if it returns something.
     std::function<std::string(const std::string& head)> instead = [](const std::string&) { return ""; };
+    std::string hello = kHello;
+    std::atomic<int> streams{0};    // that somebody has opened for messages outside of a call
+    std::atomic<bool> cut{false};  // ends them
     KeepAliveServer server{[this](const RpcMessage& m, const KeepAliveServer::Connection& c) { return answer(m, c); }};
 
     void expire() {
         std::lock_guard<std::mutex> lk(mu);
         expired = true;
+    }
+    void end_login() {
+        std::lock_guard<std::mutex> lk(mu);
+        over = true;
     }
     std::string row(int64_t expires_at = 0) {  // the login as Proteus stores it
         std::lock_guard<std::mutex> lk(mu);
@@ -960,7 +970,13 @@ private:
                 return http_answer("401 Unauthorized", "", close);
             }
         }
-        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, kHello));
+        if (c.head.starts_with("GET ")) {
+            c.say(kStreamHead);
+            ++streams;
+            while (!cut.load() && !c.is_closed()) usleep(5000);
+            return std::nullopt;
+        }
+        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, hello));
         if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, kTools));
         if (m.method != "tools/call") return http_answer("202 Accepted", "");
         return http_answer("200 OK", rpc_result(m.id, text_result(m.text)));
@@ -2469,6 +2485,229 @@ TEST(models_and_users_see_new_mcp_tools) {
     const std::string found = notes.agent->dispatch_tool_governed("tool_search", R"({"query":"sing"})", "").output;
     CHECK_CASE(has(found, "mcp.notes.sing("), found);
     CHECK_CASE(wait_until([&] { return screen.shows("2 tools"); }), "the view of /mcp");
+}
+
+// --- What servers over HTTP say outside of a call ---
+
+// Such a server, and the Proteus that uses it.
+struct StreamServer {
+    using Connection = KeepAliveServer::Connection;
+    // Answers a request for the stream. `number` counts from 1. Without an answer, the connection is closed.
+    std::function<std::optional<std::string>(int number, const Connection&)> at_stream = [this](int, const Connection& c) { return hold(c); };
+    // Answers a call.
+    std::function<std::string(const RpcMessage&)> at_call = [](const RpcMessage& m) { return m.text; };
+    std::string hello = kHelloWithStream;
+    std::atomic<int> open{0};      // streams
+    std::atomic<bool> cut{false};  // ends them
+    std::mutex mu;
+    std::vector<std::string> tools{"echo"}, events, answers;  // answers: to questions of the server
+    std::vector<int64_t> asked;                               // when somebody asked for the stream
+    std::string head;                                         // of the last request for it
+    KeepAliveServer server{[this](const RpcMessage& m, const Connection& c) { return answer(m, c); }};
+    proteus::HttpClient http;
+    proteus::McpManager mcp{&http, nullptr, nullptr};
+
+    // Returns how long it takes, or -1 if it fails.
+    int64_t connect(int timeout_ms = 60000) {
+        proteus::McpServerConfig cfg = http_server_config(server.url());
+        cfg.timeout_ms = timeout_ms;
+        mcp.add_server_config(cfg);
+        const int64_t start = proteus::unix_now_ms();
+        return mcp.connect_server("notes", false).ok() ? proteus::unix_now_ms() - start : -1;
+    }
+    std::string call(const std::string& text, const std::function<bool()>& should_cancel = nullptr) {
+        return mcp.execute_tool("notes", "echo", "{\"text\":" + json_quote(text) + "}", "", "", nullptr, should_cancel).output;
+    }
+    std::optional<std::string> hold(const Connection& c) {
+        c.say(kStreamHead);
+        size_t said = with([&] { return events.size(); });
+        ++open;
+        while (!c.is_closed() && !cut.load()) {
+            for (; said < with([&] { return events.size(); }); ++said) c.say("data: " + with([&] { return events[said]; }) + "\n\n");
+            usleep(5000);
+        }
+        --open;
+        return std::nullopt;
+    }
+    void say(const std::string& event) {
+        with([&] { events.push_back(event); });
+    }
+    void learn(const std::string& name) {
+        with([&] { tools.push_back(name); });
+    }
+    size_t requests() {
+        return with([&] { return asked.size(); });
+    }
+    template <typename F>
+    auto with(F what) -> decltype(what()) {
+        std::lock_guard<std::mutex> lk(mu);
+        return what();
+    }
+
+private:
+    std::optional<std::string> answer(const RpcMessage& m, const Connection& c) {
+        if (c.head.starts_with("GET ")) {
+            const int number = with([&] {
+                asked.push_back(proteus::unix_now_ms());
+                head = c.head;
+                return static_cast<int>(asked.size());
+            });
+            return at_stream(number, c);
+        }
+        if (!m.answer.empty()) with([&] { answers.push_back(m.answer); });
+        if (m.method == "initialize") return http_answer("200 OK", rpc_result(m.id, hello), "Mcp-Session-Id: s1\r\n");
+        if (m.method == "tools/list") return http_answer("200 OK", rpc_result(m.id, with([&] { return tools_result(tools); })));
+        if (m.method != "tools/call") return http_answer("202 Accepted", "");
+        return http_answer("200 OK", rpc_result(m.id, text_result(at_call(m))));
+    }
+};
+
+TEST(http_servers_can_change_their_tools_at_any_time) {
+    StreamServer server;
+    EXPECT_TRUE(server.connect() >= 0);
+    CHECK_CASE(wait_until([&] { return server.open == 1; }), std::to_string(server.requests()) + " requests");
+    for (const char* header : {"Accept: text/event-stream\r\n", "Mcp-Session-Id: s1\r\n", "MCP-Protocol-Version: 2025-06-18\r\n"}) {
+        CHECK_CASE(has(server.with([&] { return server.head; }), header), server.head);
+    }
+    server.learn("sing");
+    server.say(kToolsChanged);
+    CHECK_CASE(wait_until([&] { return tool_names(server.mcp) == "echo sing"; }), tool_names(server.mcp));
+
+    // Proteus opens the stream again when it has ended, and looks for what it may have missed.
+    server.cut.store(true);
+    EXPECT_TRUE(wait_until([&] { return server.open == 0; }));
+    server.learn("dance");
+    server.cut.store(false);
+    CHECK_CASE(wait_until([&] { return tool_names(server.mcp) == "echo sing dance"; }), tool_names(server.mcp));
+
+    // An event that is too long ends it, too.
+    EXPECT_TRUE(wait_until([&] { return server.open == 1; }));
+    const size_t before = server.requests();
+    server.say(large_message("7", 17, "question"));
+    EXPECT_TRUE(wait_until([&] { return server.requests() > before && server.open == 1; }));
+    EXPECT_EQ(server.call("hello"), "hello");
+}
+
+TEST(streams_of_http_servers_are_opened_again_after_a_pause) {
+    using Connection = KeepAliveServer::Connection;
+    const auto status = [](const char* line) { return [line](int, const Connection&) { return http_answer(line, "", "Connection: close\r\n"); }; };
+    const auto stream = [](const std::string& events) { return [events](int, const Connection&) { return sse_http(events); }; };
+    struct Case {
+        const char* what;
+        std::function<std::optional<std::string>(int, const Connection&)> at_stream;
+        std::vector<int64_t> pauses;  // at least, in milliseconds. After them, or at once, it is asked no more for a while
+        const char* hello = kHelloWithStream;
+    };
+    const std::vector<Case> cases = {
+        {"no stream", status("405 Method Not Allowed"), {}},
+        {"nothing there", status("404 Not Found"), {}},
+        {"not announced", status("405 Method Not Allowed"), {-1}, kHello},
+        {"busy", status("503 Busy"), {1000, 2000}},
+        {"ends at once", stream(""), {1000, 2000}},
+        {"wants it sooner", stream("retry: 10\n\n"), {1000, 2000}},
+        {"names a pause", stream("retry: 1700\ndata: {}\n\n"), {1700, 3400}},
+        {"no such stream", [](int, const Connection&) { return http_answer("200 OK", "{}"); }, {1000, 2000}},
+    };
+    std::vector<std::thread> threads;
+    for (const Case& c : cases) {
+        threads.emplace_back([&c] {
+            StreamServer server;
+            server.hello = c.hello;
+            server.at_stream = c.at_stream;
+            EXPECT_TRUE(server.connect() >= 0);
+            const bool none = c.pauses == std::vector<int64_t>{-1};
+            const size_t requests = none ? 0 : c.pauses.size() + 1;
+            CHECK_CASE(wait_until([&] { return server.requests() >= requests; }), std::string(c.what) + ": " + std::to_string(server.requests()) + " requests");
+            usleep(1500000);
+            const std::vector<int64_t> asked = server.with([&] { return server.asked; });
+            CHECK_CASE(asked.size() == requests, std::string(c.what) + ": " + std::to_string(asked.size()) + " requests");
+            for (size_t i = 0; !none && i < c.pauses.size() && i + 1 < asked.size(); ++i) {
+                const int64_t pause = asked[i + 1] - asked[i];
+                CHECK_CASE(pause >= c.pauses[i] - 50, std::string(c.what) + ": a pause of " + std::to_string(pause) + " ms");
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+}
+
+TEST(streams_of_http_servers_hold_up_nothing) {
+    using Connection = KeepAliveServer::Connection;
+    const std::vector<std::pair<const char*, std::function<std::optional<std::string>(StreamServer&, const Connection&)>>> cases = {
+        {"open", [](StreamServer& server, const Connection& c) { return server.hold(c); }},
+        {"without an answer", [](StreamServer&, const Connection& c) {
+             while (!c.is_closed()) usleep(5000);
+             return std::nullopt;
+         }},
+        {"in a pause", [](StreamServer&, const Connection&) { return sse_http("retry: 100000\n\n"); }},
+    };
+    for (const auto& [what, at_stream] : cases) {
+        StreamServer server;
+        server.at_stream = [&](int, const Connection& c) { return at_stream(server, c); };
+        const int64_t start_ms = server.connect();
+        CHECK_CASE(start_ms >= 0 && start_ms < 1000, std::string(what) + ": connected after " + std::to_string(start_ms) + " ms");
+        EXPECT_TRUE(wait_until([&] { return server.requests() == 1; }));
+        usleep(100000);
+        EXPECT_EQ(server.call("hello"), "hello");
+        const TimedCall end([&] {
+            server.mcp.shutdown();
+            return said("ended");
+        });
+        CHECK_CASE(end.ms < 1000, std::string(what) + ": " + end.what());
+    }
+}
+
+TEST(streams_of_http_servers_use_the_same_login) {
+    LoginServer server;
+    server.hello = kHelloWithStream;
+    SignedIn proteus(server, make_temp_dir("stream_login") + "/state.db");
+    EXPECT_TRUE(wait_until([&] { return server.streams == 1; }));
+    server.expire();
+    server.cut.store(true);
+    // The stream and the calls need a new login at the same time. It is renewed once.
+    EXPECT_TRUE(wait_until([&] { return server.refusals > 0; }));
+    server.cut.store(false);
+    EXPECT_EQ(proteus.call(), "hello");
+    CHECK_CASE(wait_until([&] { return server.streams >= 2; }) && server.renewals == 1, server.what());
+    // Once the login is over, only the user can help, so nobody asks for the stream any more.
+    const int before = server.refusals;
+    server.end_login();
+    server.cut.store(true);
+    EXPECT_TRUE(wait_until([&] { return server.refusals > before && server.renewals == 2; }));
+    usleep(4500000);
+    CHECK_CASE(server.refusals == before + 1 && server.renewals == 2, server.what());
+    const std::string answer = proteus.call();
+    CHECK_CASE(has(answer, kLoginNeeded), answer);
+}
+
+TEST(questions_can_come_on_the_stream_of_an_http_server) {
+    StreamServer server;
+    server.at_call = [&](const RpcMessage& m) {
+        const size_t before = server.with([&] { return server.answers.size(); });
+        server.say(rpc_question("\"q" + m.text + "\"", "form"));
+        (void)wait_until([&] { return server.with([&] { return server.answers.size(); }) > before; });
+        return server.with([&] { return server.answers.empty() ? std::string("no answer") : server.answers.back(); });
+    };
+    std::atomic<bool> closed{false};
+    std::atomic<int> forms{0};
+    server.mcp.set_elicitation_handler([&](const proteus::McpElicitationRequest& form) {
+        // The first one is answered late, and the second one never.
+        if (++forms == 1) usleep(1800000);
+        else closed.store(wait_until([&] { return form.cancelled(); }));
+        return proteus::McpElicitationResponse{"accept", R"({"text":" blue"})"};
+    });
+    EXPECT_TRUE(server.connect(1000) >= 0 && wait_until([&] { return server.open == 1; }));
+    // While the server waits for the user, its time stands still.
+    const std::string answer = server.call("1");
+    CHECK_CASE(answer == "accept blue", answer);
+    // The question ends with the call.
+    std::atomic<bool> esc{false};
+    std::thread user([&] {
+        (void)wait_until([&] { return forms == 2; });
+        esc.store(true);
+    });
+    const std::string cancelled = server.call("2", [&] { return esc.load(); });
+    user.join();
+    CHECK_CASE(has(cancelled, "Cancelled by user") && wait_until([&] { return closed.load(); }), cancelled);
 }
 
 }  // namespace
