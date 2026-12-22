@@ -722,16 +722,18 @@ static int stop_foreground_pgid(pid_t pid, int grace_ms = 1500) {
     return status;
 }
 
+static std::string shell_temp_dir() {
+    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
+        if (const char* v = std::getenv(var); v && *v) return normalize_slashes(v);
+    }
+    return "/tmp";
+}
+
 static std::string make_shell_output_path(const ToolRuntime& rt, const std::string& id) {
     if (!rt.spill_dir.empty()) {
         return join_path(rt.spill_dir, id + ".log");
     }
-    for (const char* var : {"TMPDIR", "TEMP", "TMP"}) {
-        if (const char* v = std::getenv(var); v && *v) {
-            return join_path(normalize_slashes(v), "proteus_" + id + ".log");
-        }
-    }
-    return join_path("/tmp", "proteus_" + id + ".log");
+    return join_path(shell_temp_dir(), "proteus_" + id + ".log");
 }
 
 struct BoundedFileRead {
@@ -803,11 +805,13 @@ static Result<StartedShell> start_shell(const std::string& command,
                                         const std::string& shell_spec,
                                         const std::string& temp_dir) {
     using R = Result<StartedShell>;
+    auto call = prepare_shell_call(resolve_shell_spec(shell_spec), command, temp_dir, is_windows_host());
+    if (!call.ok()) return R::Err(call.error->message);
     StartedShell shell;
+    shell.script_path = std::move(call.value->script_path);
     ProgramStart start;
-    Status prep = prepare_shell_argv(resolve_shell_spec(shell_spec), command, temp_dir, is_windows_host(),
-                                     start.argv, shell.script_path);
-    if (!prep.ok()) return R::Err(prep.error->message);
+    start.argv = std::move(call.value->argv);
+    start.raw_arguments = std::move(call.value->raw_arguments);
     // Strips LLM API keys unless listed in PROTEUS_PASS_KEYS.
     start.env = build_sanitized_env_storage();
     start.cwd = cwd;
@@ -932,7 +936,7 @@ Result<std::string> ShellTaskManager::start_background(const std::string& comman
                 std::lock_guard<std::mutex> lk(raw->out_mu);
                 tail = utf8_suffix(raw->output, 4096);
             }
-            tracker->finish_item(id, st, code, det, clean_terminal_output(tail));
+            tracker->finish_item(id, st, code, det, clean_terminal_output(without_exit_code_script(tail)));
         }
     });
 
@@ -967,7 +971,7 @@ Result<std::string> ShellTaskManager::get_output(const std::string& task_id,
     if (it == tasks_.end()) return Result<std::string>::Err("Unknown background task: " + task_id);
     const auto& t = *it->second;
     std::lock_guard<std::mutex> olk(t.out_mu);
-    return Result<std::string>::Ok(std::string(utf8_suffix(t.output, max_bytes)));
+    return Result<std::string>::Ok(without_exit_code_script(utf8_suffix(t.output, max_bytes)));
 }
 
 Status ShellTaskManager::kill_task(const std::string& task_id) {
@@ -1061,145 +1065,159 @@ ResolvedShell resolve_shell_spec(std::string_view spec, bool windows_host) {
     }
 
     if (low == "cmd" || low == "cmd.exe") {
-        return ResolvedShell{"cmd.exe", {"/c"}, "cmd", "cmd.exe"};
+        return ResolvedShell{"cmd.exe", {"/d", "/s", "/c"}, "cmd", "cmd.exe"};
+    }
+
+    if (windows_host && (low == "bash" || low == "bash.exe" || low == "sh" || low == "sh.exe")) {
+        const std::string name = low.starts_with("bash") ? "bash" : "sh";
+        std::string prog = is_windows_host() ? find_windows_bash(name) : "";
+        std::string label = name + " (Git Bash on Windows)";
+        if (prog.empty()) {
+            // Whatever PATH has, which may be the bash.exe of WSL.
+            auto found = find_program(name + ".exe");
+            prog = found.ok() ? *found.value : name + ".exe";
+            if (is_wsl_bash(prog)) label = "bash (WSL)";
+        }
+        return ResolvedShell{prog, {"-c"}, name, label};
     }
 
     if (low == "bash" || low == "bash.exe") {
-        if (windows_host) {
-            // Prefer Git Bash over System32\bash.exe (WSL launcher) when installed.
-            std::string prog = "bash.exe";
-            if (is_windows_host()) {
-                const char* candidates[] = {
-                    "C:/Program Files/Git/bin/bash.exe",
-                    "C:/Program Files/Git/usr/bin/bash.exe",
-                };
-                for (const char* cand : candidates) {
-                    if (access(cand, X_OK) == 0) {
-                        prog = cand;
-                        break;
-                    }
-                }
-            }
-            return ResolvedShell{prog, {"-c"}, "bash", "bash (Git Bash on Windows)"};
-        }
         const char* prog = (!is_windows_host() && access("/bin/bash", X_OK) == 0) ? "/bin/bash" : "bash";
         return ResolvedShell{prog, {"-c"}, "bash", prog};
     }
 
-    // Explicit executable name or path: normalize backslashes for Cosmopolitan posix_spawnp
-    // and infer flags from the executable basename.
+    // Another name or a path: the last part of it tells which shell it is.
     std::string prog = (raw.find('\\') != std::string::npos) ? normalize_slashes(raw) : raw;
+    const std::string label = native_path(prog);
     std::string base = shell_basename_lower(raw);
     if (base == "powershell") {
-        return ResolvedShell{prog, {"-NoProfile", "-NonInteractive", "-Command"}, "powershell", prog};
+        return ResolvedShell{prog, {"-NoProfile", "-NonInteractive", "-Command"}, "powershell", label};
     }
     if (base == "pwsh") {
-        return ResolvedShell{prog, {"-NoProfile", "-NonInteractive", "-Command"}, "pwsh", prog};
+        return ResolvedShell{prog, {"-NoProfile", "-NonInteractive", "-Command"}, "pwsh", label};
     }
     if (base == "cmd") {
-        return ResolvedShell{prog, {"/c"}, "cmd", prog};
+        return ResolvedShell{prog, {"/d", "/s", "/c"}, "cmd", label};
     }
     if (base == "nu" || base == "nushell") {
-        return ResolvedShell{prog, {"--no-config-file", "-c"}, "nu", prog};
+        return ResolvedShell{prog, {"--no-config-file", "-c"}, "nu", label};
     }
     if (base == "gash") {
-        return ResolvedShell{prog, {"-c"}, "gash", prog};
+        return ResolvedShell{prog, {"-c"}, "gash", label};
     }
     if (base == "bash") {
-        return ResolvedShell{prog, {"-c"}, "bash", prog};
+        return ResolvedShell{prog, {"-c"}, "bash", label};
     }
     if (base == "sh" || base == "dash" || base == "ash") {
-        return ResolvedShell{prog, {"-c"}, "sh", prog};
+        return ResolvedShell{prog, {"-c"}, "sh", label};
     }
     if (base == "zsh") {
-        return ResolvedShell{prog, {"-c"}, "zsh", prog};
+        return ResolvedShell{prog, {"-c"}, "zsh", label};
     }
     if (base == "fish") {
-        return ResolvedShell{prog, {"-c"}, "fish", prog};
+        return ResolvedShell{prog, {"-c"}, "fish", label};
     }
-    return ResolvedShell{prog, {"-c"}, "custom", prog};
+    return ResolvedShell{prog, {"-c"}, "custom", label};
 }
 
 ResolvedShell resolve_shell_spec(std::string_view spec) {
     return resolve_shell_spec(spec, is_windows_host());
 }
 
-Status prepare_shell_argv(const ResolvedShell& rs,
-                          const std::string& command,
-                          const std::string& temp_dir,
-                          bool windows_host,
-                          std::vector<std::string>& argv_out,
-                          std::string& temp_script_out) {
-    argv_out.clear();
-    temp_script_out.clear();
+// Writes the command to a new file in `dir` and returns the full path of the file.
+static Result<std::string> write_shell_script(const std::string& command, std::string dir) {
+    using R = Result<std::string>;
+    if (dir.empty()) dir = shell_temp_dir();
+    std::string path = join_path(normalize_slashes(dir), "proteus_" + generate_id("sh") + ".sh");
+    (void)ensure_parent_dirs(path);
+    char full[4096]{};
+    if (realpath(dir.c_str(), full)) path = join_path(normalize_slashes(full), path.substr(path.rfind('/') + 1));
 
-    // On Windows, native Win32 gash.exe fails with syntax errors when double quotes are passed
-    // through Cosmopolitan posix_spawnp("-c", cmd). Running a temporary script file avoids all
-    // Win32 command-line quoting corruption while preserving exact POSIX shell semantics.
-    if (windows_host && rs.kind == "gash") {
-        std::string base = temp_dir;
-        if (base.empty()) {
-            for (const char* var : {"TEMP", "TMP", "TMPDIR"}) {
-                if (const char* v = std::getenv(var); v && *v) {
-                    base = normalize_slashes(v);
-                    break;
-                }
-            }
-        }
-        if (base.empty()) base = "/tmp";
-        base = normalize_slashes(base);
-        if (!is_absolute_path(base)) {
-            char cwd_buf[4096]{};
-            if (getcwd(cwd_buf, sizeof(cwd_buf)) && cwd_buf[0] != '\0') {
-                base = normalize_slashes(join_path(cwd_buf, base));
-            }
-        }
-        std::string script_path = join_path(base, "proteus_" + generate_id("sh") + ".sh");
-        (void)ensure_parent_dirs(script_path);
-        {
-            char rbuf[4096]{};
-            if (realpath(base.c_str(), rbuf)) {
-                script_path = join_path(normalize_slashes(rbuf),
-                                        "proteus_" + generate_id("sh") + ".sh");
-            }
-        }
-        int fd = open(script_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd < 0) {
-            return Status::Err("Failed to create temporary shell script " + script_path + ": " +
-                               std::strerror(errno));
-        }
-        (void)chmod(script_path.c_str(), 0600);
-        std::string payload = command;
-        if (!payload.empty() && payload.back() != '\n') payload.push_back('\n');
-        size_t written = 0;
-        while (written < payload.size()) {
-            ssize_t n = write(fd, payload.data() + written, payload.size() - written);
-            if (n > 0) {
-                written += static_cast<size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                int err = errno;
-                close(fd);
-                std::remove(script_path.c_str());
-                return Status::Err("Failed to write temporary shell script " + script_path + ": " +
-                                   std::strerror(err));
-            }
-        }
-        close(fd);
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    bool ok = fd >= 0;
+    for (size_t written = 0; ok && written < command.size();) {
+        const ssize_t n = write(fd, command.data() + written, command.size() - written);
+        if (n > 0) written += static_cast<size_t>(n);
+        else ok = n < 0 && errno == EINTR;
+    }
+    const int err = errno;
+    if (fd >= 0) close(fd);
+    if (ok) return R::Ok(std::move(path));
+    if (fd >= 0) std::remove(path.c_str());
+    return R::Err("Can't write the command to a temporary file (" + native_path(path) + "): " + std::strerror(err));
+}
 
-        argv_out.reserve(2);
-        argv_out.push_back(rs.program);
-        argv_out.push_back(to_windows_shell_path(script_path));
-        temp_script_out = std::move(script_path);
-        return Status::Ok();
+// PowerShell ends with 1 whenever the last command failed. This passes on the exit code of a program.
+// In PowerShell 5.1, a program that ends with 0 also counts as failed if its error output is
+// redirected. The first line break ends a comment, the second one follows a backtick.
+static constexpr const char* kPowerShellExitCode =
+    "\n\n;if(-not $?){$host.SetShouldExit($(if(Test-Path Variable:LASTEXITCODE){"
+    "if($LASTEXITCODE -ne 0){$LASTEXITCODE}"
+    "elseif($Error.Count -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*'){0}"
+    "else{1}}else{1}))}";
+
+std::string without_exit_code_script(std::string_view output) {
+    const std::string_view added = std::string_view(kPowerShellExitCode).substr(2);
+    const std::string_view start = added.substr(0, added.find("$("));
+    auto is_space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    std::string out;
+    for (size_t at = 0; (at = output.find(start, at)) != std::string_view::npos;) {
+        // PowerShell wraps the text to the width of the console.
+        size_t o = at, a = 0;
+        while (a < added.size() && o < output.size()) {
+            if (is_space(added[a])) ++a;
+            else if (is_space(output[o])) ++o;
+            else if (added[a] == output[o]) ++a, ++o;
+            else break;
+        }
+        if (a < added.size()) {
+            ++at;
+            continue;
+        }
+        while (at > 0 && (output[at - 1] == '\n' || output[at - 1] == '\r')) --at;
+        out += output.substr(0, at);
+        output.remove_prefix(o);
+        at = 0;
+    }
+    return out += output;
+}
+
+Result<ShellCall> prepare_shell_call(const ResolvedShell& rs,
+                                     const std::string& command,
+                                     const std::string& temp_dir,
+                                     bool windows_host) {
+    using R = Result<ShellCall>;
+    ShellCall call;
+    call.argv.push_back(rs.program);
+
+    const bool takes_a_script = rs.kind == "bash" || rs.kind == "sh" || rs.kind == "gash" ||
+                                rs.kind == "zsh" || rs.kind == "fish";
+    if (windows_host && takes_a_script) {
+        auto script = write_shell_script(command, temp_dir);
+        if (!script.ok()) return R::Err(script.error->message);
+        call.script_path = std::move(*script.value);
+        std::string path = to_windows_shell_path(call.script_path);
+        if (is_wsl_bash(rs.program) && path.size() > 2 && path[1] == ':') {
+            path = std::string("/mnt/") + static_cast<char>(std::tolower(static_cast<unsigned char>(path[0]))) +
+                   path.substr(2);
+        }
+        call.argv.push_back(std::move(path));
+        return R::Ok(std::move(call));
     }
 
-    argv_out.reserve(rs.prefix_args.size() + 2);
-    argv_out.push_back(rs.program);
-    for (const auto& a : rs.prefix_args) argv_out.push_back(a);
-    argv_out.push_back(command);
-    return Status::Ok();
+    call.argv.insert(call.argv.end(), rs.prefix_args.begin(), rs.prefix_args.end());
+    if (windows_host && rs.kind == "cmd") {
+        const std::string text = command.substr(0, command.find_last_not_of("\r\n") + 1);
+        if (text.find_first_of("\r\n") != std::string::npos) {
+            return R::Err("cmd.exe runs only the first line of a command, and this one has more. "
+                          "Join the lines with & or &&, or put them into a .cmd file");
+        }
+        call.raw_arguments = "\"" + text + "\"";  // cmd.exe removes exactly these two quotes
+        return R::Ok(std::move(call));
+    }
+    const bool powershell = rs.kind == "powershell" || rs.kind == "pwsh";
+    call.argv.push_back(windows_host && powershell ? command + kPowerShellExitCode : command);
+    return R::Ok(std::move(call));
 }
 
 std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) {
@@ -1210,7 +1228,9 @@ std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) 
                "(supports &&, ||, pipes, $(...), quotes, and Git for Windows Unix tools). "
                "Use forward slashes for Windows paths (e.g. C:/Users/...); do NOT use unquoted backslashes (C:\\...) or MSYS /c/... drive paths (gash is native Win32). "
                "Use POSIX commands rather than PowerShell cmdlets unless invoking `powershell.exe -NoProfile -File ...` or `-Command ...`.";
-    } else if (windows_host && rs.kind == "bash") {
+    } else if (windows_host && is_wsl_bash(rs.program)) {
+        lead = "Execute a non-interactive bash command in Linux (WSL). The Windows drives are in /mnt, e.g. /mnt/c.";
+    } else if (windows_host && (rs.kind == "bash" || rs.display_label == "sh (Git Bash on Windows)")) {
         lead = "Execute a non-interactive POSIX/bash shell command via Git Bash on Windows (supports &&, ||, pipes, and Unix tools).";
     } else if (rs.kind == "powershell") {
         lead = "Execute a non-interactive Windows PowerShell 5.1 command (use ';' instead of '&&').";
@@ -1219,7 +1239,7 @@ std::string describe_shell_tool(std::string_view shell_spec, bool windows_host) 
     } else if (rs.kind == "nu") {
         lead = "Execute a non-interactive Nushell command (use Nushell syntax, e.g. `^cmd` for externals and `;` to chain).";
     } else if (rs.kind == "cmd") {
-        lead = "Execute a non-interactive Windows cmd.exe command.";
+        lead = "Execute a non-interactive Windows cmd.exe command. It has to be a single line (join commands with & or &&).";
     } else if (rs.kind == "fish") {
         lead = "Execute a non-interactive fish shell command (" + rs.display_label + ").";
     } else {
@@ -2394,7 +2414,7 @@ static ToolExecutionResult run_shell_tool(const ToolRuntime& rt, yyjson_val* arg
                                    const std::string& raw_log_path,
                                    uint64_t raw_file_size,
                                    bool raw_truncated) -> ToolExecutionResult {
-        std::string cleaned = clean_terminal_output(raw_output);
+        std::string cleaned = clean_terminal_output(without_exit_code_script(raw_output));
         std::string shaped = shape_large_output(cleaned, rt.spill_dir, "sh", 14336);
         if (raw_truncated && !raw_log_path.empty() &&
             shaped.find(raw_log_path) == std::string::npos) {

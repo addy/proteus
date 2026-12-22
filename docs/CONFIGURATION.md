@@ -110,7 +110,7 @@ Example `~/.proteus/config.json` or `./.proteus/config.json`:
 | `context_window` | what suits the [model](#models) | How many tokens a conversation can have |
 | `max_tokens` | what suits the [model](#models) | Output limit per reply in tokens, including the model's thinking |
 | `auto_compact_percent` | `85` | Auto-compact when this percentage of `context_window` is used (`0` disables) |
-| `shell` | `"auto"` | Shell used by the `shell` tool and shell hooks (`auto`, `gash`, `bash`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path) |
+| `shell` | `"auto"` | Shell used by the `shell` tool and shell hooks (`auto`, `gash`, `bash`, `sh`, `powershell`, `pwsh`, `nu`, `cmd`, or an explicit path) |
 | `shell_timeout_ms` | `120000` | Default shell tool timeout in milliseconds |
 | `enable_meter` | `true` | Show context meter notes |
 | `finish_gate` | `false` | Require finish-gate verification (`verify.ts` pipeline or prose nudge) before completing a turn |
@@ -136,13 +136,15 @@ Proteus automatically tailors the `shell` tool description sent to the model so 
 | Value | Executable & Flags | Notes |
 |---|---|---|
 | `"auto"` *(default)* | Windows: `powershell.exe -NoProfile -NonInteractive -Command`<br>POSIX: `/bin/bash -c` (or `/bin/sh -c`) | Zero-setup default on every OS |
-| `"gash"` | `gash.exe -c` | **Recommended on Windows** — native Rust bash-compatible shell (see below) |
-| `"bash"` | Windows: Git Bash (`C:\Program Files\Git\bin\bash.exe`)<br>POSIX: `/bin/bash -c` | Standard bash; on Windows avoids WSL's `System32\bash.exe` |
+| `"gash"` | `gash.exe <file>` | **Recommended on Windows** — native Rust bash-compatible shell (see below) |
+| `"bash"`, `"sh"` | Windows: Git Bash, `bash.exe <file>`<br>POSIX: `/bin/bash -c`, `sh -c` | On Windows, Proteus finds Git's bash next to `git.exe` or in Git's usual folders, then any other on `PATH`. `"bash"` stands for the bash of WSL only if there is no other |
 | `"powershell"` | `powershell.exe -NoProfile -NonInteractive -Command` | Windows PowerShell 5.1 |
 | `"pwsh"` | `pwsh.exe -NoProfile -NonInteractive -Command` | PowerShell 7+ |
 | `"nu"` / `"nushell"` | `nu.exe --no-config-file -c` | Nushell (fast startup, non-POSIX syntax) |
-| `"cmd"` | `cmd.exe /c` | Windows Command Prompt |
+| `"cmd"` | `cmd.exe /d /s /c` | Windows Command Prompt. A command has to be a single line, because `cmd.exe` would ignore the others |
 | *Explicit path* | e.g. `C:\tools\gash.exe` or `/usr/local/bin/zsh` | Flags are inferred from the executable basename |
+
+On Windows, each of these shells runs exactly the text of the command, with all its quotes and backslashes. Bash, sh, and gash get it in a temporary file (`<file>`). The model sees the exit code of the program that ran last: PowerShell would report 1 for every failed program, so Proteus adds a line after the command that passes the real code on.
 
 ### Recommended on Windows: [`gash`](https://github.com/hex2f/gash)
 

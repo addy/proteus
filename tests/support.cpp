@@ -2,6 +2,7 @@
 
 #include "core/process_util.hpp"
 #include "core/result.hpp"
+#include "core/win_process.hpp"
 #include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
 #include "tui/terminal.hpp"
@@ -382,6 +383,11 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--print-args") == 0) {  // each one followed by a NUL
         for (int i = 2; i < argc; ++i) std::fwrite(argv[i], 1, std::strlen(argv[i]) + 1, stdout);
         return 0;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--end-with") == 0) {  // an exit code, and a text for stderr
+        proteus::require_native_exit_codes();
+        if (argc >= 4) std::fputs(argv[3], stderr);
+        return std::atoi(argv[2]);
     }
 
     // As in Proteus, where creating the HTTP client does this. A test that has none would otherwise end here

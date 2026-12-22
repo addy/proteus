@@ -2,6 +2,7 @@
 #include "core/replay.hpp"
 #include "core/result.hpp"
 #include "core/json_compact.hpp"
+#include "core/process_util.hpp"
 #include "core/utf8.hpp"
 #include "core/win_process.hpp"
 #include "hooks/hooks.hpp"
@@ -548,7 +549,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
         auto rs = proteus::resolve_shell_spec(eff_shell);
         std::fprintf(stdout, "  Shell:        %s%s\n",
                      rs.display_label.c_str(),
-                     eff_shell.empty() ? " (default)" : (" (configured: " + eff_shell + ")").c_str());
+                     eff_shell.empty() ? " (default)" : (" (configured: " + proteus::native_path(eff_shell) + ")").c_str());
     }
     if (cfg.ok()) {
         if (!cfg.value->default_effort.empty()) {

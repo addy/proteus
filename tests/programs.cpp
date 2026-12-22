@@ -137,6 +137,28 @@ TEST(windows_names_get_their_extension) {
     EXPECT_EQ(found("cmd", windows_machine("", {"C:\\Windows\\System32\\cmd.exe"})), "C:\\Windows\\System32\\cmd.exe");
 }
 
+TEST(bash_on_windows_is_the_one_of_git) {
+    const std::string wsl = "C:\\Windows\\System32\\bash.exe";
+    const std::string alias = "C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe";
+    auto bash = [&](const std::string& path, std::vector<std::string> files) {
+        files.insert(files.end(), {wsl, alias});
+        const std::string wsl_first = "C:\\Windows\\System32;C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps;";
+        return proteus::find_windows_bash("bash", windows_machine(wsl_first + path, files),
+                                          {"C:\\Program Files\\Git"});
+    };
+    const std::string dll = "D:\\Git\\usr\\bin\\msys-2.0.dll", git_bash = "D:\\Git\\bin\\bash.exe";
+    for (const char* folder : {"cmd", "bin", "mingw64\\bin"}) {
+        const std::string git = std::string("D:\\Git\\") + folder;
+        CHECK_CASE(bash(git, {git + "\\git.exe", git_bash, dll}) == git_bash, folder);
+    }
+    // Git isn't on PATH, but in its usual folder.
+    EXPECT_EQ(bash("", {"C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\usr\\bin\\msys-2.0.dll"}),
+              "C:\\Program Files\\Git\\bin\\bash.exe");
+    // Another bash on PATH, and only the one that runs commands in Linux.
+    EXPECT_EQ(bash("C:\\msys64\\usr\\bin", {"C:\\msys64\\usr\\bin\\bash.exe"}), "C:\\msys64\\usr\\bin\\bash.exe");
+    EXPECT_EQ(bash("D:\\tools", {"D:\\tools\\git.exe"}), "");
+}
+
 // --- Arguments and environment on Windows ---
 
 // How most Windows programs split their command line: the rules in Microsoft's C documentation.
@@ -238,10 +260,10 @@ TEST(windows_environment_values_stay_as_they_are) {
 
 // --- Starting a program ---
 
-// This test program, started again with \`args\`.
+// This test program, started again with `args`.
 std::vector<std::string> self(const std::vector<std::string>& args) {
     const auto cfg = mock_mcp_server_config();
-    std::vector<std::string> argv = {cfg.command};
+    std::vector<std::string> argv = {*proteus::find_program(cfg.command).value};
     argv.insert(argv.end(), cfg.args.begin(), cfg.args.end() - 1);
     argv.insert(argv.end(), args.begin(), args.end());
     return argv;
@@ -305,6 +327,104 @@ TEST(started_programs_get_the_environment) {
         EXPECT_EQ(output_of({"/bin/sh", "-c", "printf %s \"$PROTEUS_TEST_NOTE\""}), "C:\\a;note: x");
     }
     unsetenv("PROTEUS_TEST_NOTE");
+}
+
+// --- Shells ---
+
+TEST(shells_get_exactly_the_text) {
+    const std::string dir = make_temp_dir("proteus_shell_text");
+    const std::string text = "echo \"C:\\tmp\\\" b 'it''s' %PATH% $x `y` ü\\";
+    auto call = [&](const char* shell, const std::string& command) {
+        return proteus::prepare_shell_call(proteus::resolve_shell_spec(shell, true), command, dir, true);
+    };
+    for (const char* shell : {"bash", "sh", "gash", "C:\\msys64\\usr\\bin\\zsh.exe", "C:\\Windows\\System32\\bash.exe"}) {
+        auto r = call(shell, text);
+        CHECK_CASE(r.ok() && r.value->argv.size() == 2 && read_file_str(r.value->script_path) == text, shell);
+        const bool wsl = has(shell, "System32") && proteus::process_is_windows_host();
+        CHECK_CASE(r.ok() && r.value->argv[1].starts_with("/mnt/") == wsl, shell);
+    }
+    auto nu = call("nu", text), ps = call("powershell", text), pwsh = call("pwsh", text), cmd = call("cmd", text);
+    EXPECT_TRUE(nu.ok() && nu.value->argv.back() == text);
+    EXPECT_TRUE(ps.ok() && ps.value->argv.back().starts_with(text + "\n\n;if(-not $?)"));
+    EXPECT_TRUE(pwsh.ok() && pwsh.value->argv.back() == ps.value->argv.back());
+    EXPECT_TRUE(cmd.ok() && cmd.value->argv.back() == "/c" && cmd.value->raw_arguments == "\"" + text + "\"");
+    // cmd.exe would run only the first line.
+    EXPECT_TRUE(!call("cmd", "echo a\necho b").ok());
+    EXPECT_EQ(call("cmd", "echo a\r\n").value->raw_arguments, "\"echo a\"");
+
+    // What was added for the exit code isn't in the output, however PowerShell wraps it.
+    const std::string added = ps.value->argv.back().substr(text.size() + 2);
+    std::string wrapped = added;
+    wrapped.insert(wrapped.find("0){$LASTEXITCODE}"), "\r\n");
+    const std::string message = "Write-Error x" + ("\r\n\r\n" + wrapped) + " : x\r\nnext ";
+    EXPECT_EQ(proteus::without_exit_code_script(message + added), "Write-Error x : x\r\nnext ");
+    EXPECT_EQ(proteus::without_exit_code_script("a\n" + added.substr(0, 60)), "a\n" + added.substr(0, 60));
+}
+
+TEST(installed_shells_keep_texts_and_exit_codes) {
+    AgentRig rig("proteus_shells", "");
+    proteus::ToolRuntime rt;
+    rt.workspace_dir = rig.ws;
+    rt.permissions = &rig.perms;
+    rt.spill_dir = rig.ws + "/spill";
+    auto run = [&](const std::string& command) {
+        yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* args = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, args);
+        yyjson_mut_obj_add_strcpy(doc, args, "command", command.c_str());
+        char* json = yyjson_mut_write(doc, 0, nullptr);
+        const std::string out = proteus::execute_builtin_tool(rt, "shell", json).output;
+        std::free(json);
+        yyjson_mut_doc_free(doc);
+        return out;
+    };
+    const bool windows = proteus::process_is_windows_host();
+    struct Shell { const char* name; const char* print; const char* quote; const char* call; };
+    for (const Shell& sh : {Shell{"powershell", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Out.Write('@')", "''", "& "},
+                            Shell{"pwsh", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Out.Write('@')", "''", "& "},
+                            Shell{"cmd", nullptr, "", ""},
+                            Shell{"bash", "printf %s '@'", "'\\''", ""},
+                            Shell{"sh", "printf %s '@'", "'\\''", ""},
+                            Shell{"gash", "printf %s '@'", "'\\''", ""},
+                            Shell{"nu", "print -n r#'@'#", "'", "^"}}) {
+        const std::string name = sh.name;
+        if (!windows && name != "bash" && name != "sh") continue;
+        const std::string program = proteus::resolve_shell_spec(name).program;
+        if (!proteus::find_program(program).ok() || proteus::is_wsl_bash(program)) {
+            if (windows) (void)skip_on_windows(("needs " + name).c_str());
+            continue;
+        }
+        rt.shell = name;
+        for (std::string text : {"\"C:\\tmp\\\" b", "a\\\"b", "a\\\\\"b\\", "it's  100%PATH%", "/c/x <1>&2|3^4", "$HOME `x` !y!", "ü€😀 *",
+                                 "two\nlines"}) {
+            if (sh.print == nullptr) break;
+            std::string quoted;
+            for (char c : text) quoted += c == '\'' ? sh.quote : std::string(1, c);
+            std::string command = sh.print;
+            command.replace(command.find('@'), 1, quoted);
+            const std::string out = run(command);
+            CHECK_CASE(out.starts_with("exit_code: 0") && has(out, "\n" + text), name + " with " + text + ": " + out);
+        }
+        std::string end_with = sh.call;
+        for (const std::string& arg : self({"--end-with"})) {
+            const char quote = name == "cmd" ? '"' : '\'';
+            end_with += quote + proteus::native_path(arg) + quote + " ";
+        }
+        for (const auto& [command, code] : std::vector<std::pair<std::string, int>>{
+                 {"exit 3", 3}, {end_with + "0", 0}, {end_with + "3", 3}}) {
+            const std::string out = run(command);
+            CHECK_CASE(out.starts_with("exit_code: " + std::to_string(code)), name + ", " + command + ": " + out);
+        }
+        if (name == "cmd") EXPECT_TRUE(has(run("echo \"C:\\tmp\\\" b"), "\n\"C:\\tmp\\\" b"));
+        if (name == "powershell") {
+            // Text on stderr doesn't make a program fail, a failed cmdlet does.
+            const std::string noisy = run(end_with + "0 'some progress' 2>&1");
+            CHECK_CASE(noisy.starts_with("exit_code: 0") && has(noisy, "some progress"), noisy);
+            const std::string failed = run("Write-Error 'not today'");
+            CHECK_CASE(failed.starts_with("exit_code: 1") && has(failed, "not today") && !has(failed, "SetShouldExit"),
+                       failed);
+        }
+    }
 }
 
 TEST(commands_dont_run_in_a_missing_folder) {

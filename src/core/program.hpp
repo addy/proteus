@@ -40,6 +40,14 @@ ProgramPlaces system_program_places();
 Result<std::string> find_program(std::string_view name, const ProgramPlaces& places);
 Result<std::string> find_program(std::string_view name);
 
+// The bash.exe or sh.exe for commands on Windows, "" if there is none. PATH often has only Git's
+// `cmd` folder, so this looks for Git for Windows first: next to its git.exe, then in
+// `git_folders`. The bash.exe of WSL doesn't count, as it runs commands in Linux.
+std::string find_windows_bash(std::string_view name, const ProgramPlaces& places,
+                              const std::vector<std::string>& git_folders);
+std::string find_windows_bash(std::string_view name);
+bool is_wsl_bash(std::string_view program);
+
 // --- Windows command lines ---
 
 // Windows passes one string to a program, and the program splits it into arguments itself. Nearly

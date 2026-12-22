@@ -116,15 +116,23 @@ struct ResolvedShell {
 ResolvedShell resolve_shell_spec(std::string_view spec, bool windows_host);
 ResolvedShell resolve_shell_spec(std::string_view spec);
 
-// Prepares argv for launching a shell command. On Windows with gash.exe, writes the command
-// to a temporary .sh script file (returned in temp_script_out for caller cleanup) to avoid
-// Win32 command-line double-quote mangling via posix_spawnp("-c", cmd).
-Status prepare_shell_argv(const ResolvedShell& rs,
-                          const std::string& command,
-                          const std::string& temp_dir,
-                          bool windows_host,
-                          std::vector<std::string>& argv_out,
-                          std::string& temp_script_out);
+// How to start a shell so that it runs exactly the text of a command.
+struct ShellCall {
+    std::vector<std::string> argv;
+    std::string raw_arguments;  // see ProgramStart
+    std::string script_path;    // a temporary file with the command, to be deleted when it has run
+};
+
+// On Windows, bash and similar shells get the command in a file, in `temp_dir` or the temporary
+// folder: they split their command line by rules of their own.
+Result<ShellCall> prepare_shell_call(const ResolvedShell& rs,
+                                     const std::string& command,
+                                     const std::string& temp_dir,
+                                     bool windows_host);
+
+// Some error messages of PowerShell 5.1 show the whole script. This removes the part that
+// prepare_shell_call() has added to keep the exit code.
+std::string without_exit_code_script(std::string_view output);
 
 // Builds the `shell` tool description tailored to the active shell.
 std::string describe_shell_tool(std::string_view shell_spec, bool windows_host);
