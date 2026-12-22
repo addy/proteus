@@ -1678,7 +1678,7 @@ TEST(queries_of_scripts_stay_in_their_own_database) {
     proteus::Store store;
     EXPECT_TRUE(store.open(ws + "/state.db").ok());
     proteus::QueryEngine engine(&store, "ses_a", ws);
-    for (const std::string text : {"ATTACH '" + ws + "/state.db' AS other", "/* */ attach database '" + ws + "/new.db' AS other", "VACUUM INTO '" + ws + "/new.db'",
+    for (const std::string& text : {"ATTACH '" + ws + "/state.db' AS other", "/* */ attach database '" + ws + "/new.db' AS other", "VACUUM INTO '" + ws + "/new.db'",
                                    std::string("VACUUM"), std::string("DETACH main"), "SELECT 1; ATTACH '" + ws + "/new.db' AS other"}) {
         CHECK_CASE(!engine.execute_json(text).ok(), text);
     }
