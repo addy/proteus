@@ -407,6 +407,11 @@ class WindowsProgram:
         self.kernel32.GetProcessIoCounters(self.process, counters)
         return counters[2]
 
+    def hang_up(self) -> None:
+        """Takes the console away. The program goes on until it notices: only a console that closes tells its programs."""
+        host = self.ctypes.cast(self.console, self.ctypes.POINTER(self.ctypes.c_void_p))[2]  # its process
+        self.kernel32.TerminateProcess(host, 1)
+
     def crash(self, text: str) -> None:
         """Takes the memory with this text away from the program, which crashes when it uses the text again."""
         import struct

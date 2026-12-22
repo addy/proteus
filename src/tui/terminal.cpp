@@ -1712,7 +1712,11 @@ bool TerminalSession::poll_events(int timeout_ms, std::vector<InputEvent>& out) 
         while (true) {
             bool got_stdin = false;
             uint32_t avail = 0;
-            if (GetNumberOfConsoleInputEvents(hin, &avail) && avail > 0) {
+            if (!GetNumberOfConsoleInputEvents(hin, &avail)) {
+                end_without_terminal();
+                return true;
+            }
+            if (avail > 0) {
                 struct NtInputRecord recs[64];
                 uint32_t got = 0;
                 uint32_t want = (avail > 64) ? 64 : avail;
