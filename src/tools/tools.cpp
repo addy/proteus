@@ -1971,6 +1971,7 @@ static bool can_use(const ToolRuntime& rt, const char* tool) {
     if (rt.has_tool && !rt.has_tool(tool)) return false;
     PermissionRequest request;
     request.tool_name = tool;
+    request.target = generate_id("bg");  // like the ID that the task would get, because a rule can be for bg_*
     return !rt.permissions || rt.permissions->evaluate(request) != PermissionEffect::Deny;
 }
 

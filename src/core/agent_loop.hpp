@@ -203,6 +203,7 @@ public:
     ModelFacts model() const;
     PermissionEngine* permissions() const { return permissions_; }
     const std::string& session_id() const { return session_id_; }
+    const std::string& output_folder() const { return spill_dir_; }  // for output that is too long. It goes with the session
     // What the model gets. After a compaction it begins with a summary.
     const std::vector<Message>& messages() const { return messages_; }
     // Everything that was said in the session, for the user. Summaries are where they were written.
