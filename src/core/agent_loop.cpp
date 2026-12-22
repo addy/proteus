@@ -3361,8 +3361,6 @@ static constexpr const char* kSummaryTask =
     "still open. The work goes on from this summary, without the messages in it. Leave out the values of "
     "passwords, keys and tokens.";
 
-static constexpr int kErrNoCompaction = -20;  // Claude has no summary for us, but another request may get one
-
 static void compaction_count_usage(const StreamEvent& ev, int64_t& in, int64_t& out, int64_t& cached) {
     if (ev.kind != StreamEventKind::Usage) return;
     in = std::max(in, ev.input_tokens);
@@ -3423,7 +3421,8 @@ Result<AgentLoop::Summary> AgentLoop::write_summary(size_t count, const std::str
 
 // Claude's compaction on demand (platform.claude.com/docs/en/build-with-claude/compaction-on-demand): the
 // conversation up to the message `count` as it was sent, most of it from the cache. The answer is a block that takes
-// the place of these messages, so that Claude's thinking in the later ones stays valid.
+// the place of these messages, so that Claude's thinking in the later ones stays valid. The text is empty if Claude has
+// no summary for us, but another request may get one.
 Result<AgentLoop::Summary> AgentLoop::get_claudes_summary(size_t count, const std::string& focus,
                                                           const std::function<bool()>& should_cancel) {
     using Res = Result<Summary>;
@@ -3473,10 +3472,8 @@ Result<AgentLoop::Summary> AgentLoop::get_claudes_summary(size_t count, const st
     } else if (!problem.empty()) {
         return Res::Err(problem);
     }
-    if (not_there) no_compaction_ = cfg_.provider_name + "/" + cfg_.model;
-    if (not_there || !st.ok() || stop_reason != "compaction" || is_blank_text(out.text)) {
-        return Res::Err("Claude made no summary.", kErrNoCompaction);
-    }
+    if (not_there) no_compaction_ = model_here();
+    if (not_there || !st.ok() || stop_reason != "compaction" || is_blank_text(out.text)) out.text.clear();
     return Res::Ok(std::move(out));
 }
 
@@ -3505,15 +3502,20 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
     }
 
     const bool claude = cfg_.provider == ProviderKind::Anthropic && facts.family == ModelFamily::Claude &&
-                        facts.thinking == ThinkingControl::Adaptive && no_compaction_ != cfg_.provider_name + "/" + cfg_.model;
+                        facts.thinking == ThinkingControl::Adaptive && no_compaction_ != model_here();
     if (claude && !prefix_.set) freeze_prefix();
-    const std::string not_there_before = no_compaction_;
     auto summary = claude ? get_claudes_summary(cut, focus, should_cancel) : write_summary(cut, focus, should_cancel);
-    if (!summary.ok() && summary.error->code == kErrNoCompaction && !cancelled()) {
-        if (no_compaction_ != not_there_before) {
-            out.remark = "Claude's own compaction isn't available here, so Proteus asked for a summary itself.";
-        }
+    if (claude && summary.ok() && summary.value->text.empty() && !cancelled()) {
+        out.remark = no_compaction_ == model_here()
+                         ? "Claude's own compaction isn't available here, so Proteus asked for a summary itself."
+                         : "Claude made no summary of its own this time, so Proteus asked for one itself.";
+        const Summary unused = *summary.value;
         summary = write_summary(cut, focus, should_cancel);
+        if (summary.ok()) {
+            summary.value->input_tokens += unused.input_tokens;
+            summary.value->output_tokens += unused.output_tokens;
+            summary.value->cache_read_tokens += unused.cache_read_tokens;
+        }
     }
     if (cancelled()) return Res::Err("Cancelled by user");
     if (!summary.ok()) {
@@ -3523,9 +3525,9 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
     out.summary_text = std::move(summary.value->text);
     out.block = std::move(summary.value->block);
     if (!out.block.empty()) out.provider = cfg_.provider_name;
-    session_input_tokens_ += summary.value->input_tokens;
-    session_output_tokens_ += summary.value->output_tokens;
-    session_cache_read_tokens_ += summary.value->cache_read_tokens;
+    out.input_tokens = summary.value->input_tokens;
+    out.output_tokens = summary.value->output_tokens;
+    out.cache_read_tokens = summary.value->cache_read_tokens;
 
     const int64_t estimate = std::max<int64_t>(1, estimate_tokens(messages_, true));
     Message begin;
@@ -3934,6 +3936,9 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         if (cbs.on_info) cbs.on_info(why + " Compacting it...");
         auto res = compact("", cbs.should_cancel, too_long);
         if (res.ok() && !res.value->summary_text.empty()) {
+            summary.total_input_tokens += res.value->input_tokens;
+            summary.total_output_tokens += res.value->output_tokens;
+            summary.total_cache_read_tokens += res.value->cache_read_tokens;
             if (cbs.on_info) cbs.on_info(describe_compaction(*res.value));
             if (messages_.size() == 1) {  // the last results are in the summary too
                 Message go_on;

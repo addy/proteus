@@ -1073,6 +1073,8 @@ TEST(automatic_compaction_tells_the_user) {
         if (!works) server.spoil_summary({fail("out of order")});
         const auto res = agent->run_turn("Read the rest", cbs);
         CHECK_CASE(res.ok() && res.value->final_text == "Read.", what + (res.ok() ? res.value->final_text : res.error->message));
+        // Each reply takes 50 tokens, and so does the summary.
+        CHECK_CASE(res.ok() && res.value->total_output_tokens == (works ? 150 : 100), what + std::to_string(res.value->total_output_tokens) + " tokens");
         CHECK_CASE(has(told, "of 26k tokens. Compacting it..."), what + told);
         CHECK_CASE(has(told, "Compacted the conversation: ") == works && has(told, " tokens (7 → 5 messages).") == works, what + told);
         CHECK_CASE(has(warned, "could not be compacted and stays as it was") == !works, what + warned);
@@ -1339,7 +1341,7 @@ TEST(claude_without_compaction_gets_our_summary) {
             CHECK_CASE(done.ok() && log.size() == requests + (again ? 1 : 2), what + (done.ok() ? "requests" : done.error->message));
             if (!done.ok()) break;
             CHECK_CASE(has(log.back().body, "Conversation to compact:") == (!again || c.remembered), what + "who writes the summary");
-            CHECK_CASE(!done.value->remark.empty() == (!again && c.remembered), what + "remark: " + done.value->remark);
+            CHECK_CASE(!done.value->remark.empty() == !again, what + "remark: " + done.value->remark);
             CHECK_CASE(has(describe_compaction(*done.value), done.value->remark), what + "the user sees the remark");
             const auto res = agent->run_turn(again ? "Six?" : "Five?", {});
             CHECK_CASE(res.ok(), what + (res.ok() ? "" : res.error->message));
@@ -1602,10 +1604,21 @@ TEST(compacting_in_the_tui) {
     for (size_t i = app->composer_text().size(); i > 0; --i) press(proteus::tui::KeyCode::Backspace);
 
     // The older messages stay on the screen, and a prompt that was waiting is sent.
+    server.counted = 7000;
     enter("/compact");
     enter("PROMPT 4");
     EXPECT_TRUE(wait_for("ANSWER 4"));
     CHECK_CASE(shows("Compacted the conversation: ") && shows("PROMPT 1") && shows("ANSWER 3") && !shows("SUMMARY"), "after /compact");
+    // The summary and the answer took 7,000 and 50 tokens each.
+    proteus::tui::CellBuffer buf(110, 30);
+    std::string status;
+    for (int i = 0; i < 1500 && !has(status, "14.1k tok"); ++i) {
+        usleep(20000);
+        app->notify_tool_start_for_test({"t", "read", "{}", ""});
+        app->render_frame(buf, 110, 30);
+        status = buffer_row_text(buf, 29);
+    }
+    CHECK_CASE(has(status, "14.1k tok"), "the tokens of the summary count too: " + status);
 
     // It looks the same after a restart.
     app.reset();

@@ -1166,6 +1166,11 @@ void TuiApp::start_compact_worker(std::string focus) {
         ev.kind = UiEvent::Kind::CompactDone;
         ev.is_error = !res.ok();
         ev.text = res.ok() ? describe_compaction(*res.value) : res.error->message;
+        if (res.ok()) {
+            ev.tokens_in = res.value->input_tokens;
+            ev.tokens_out = res.value->output_tokens;
+            ev.tokens_cache_read = res.value->cache_read_tokens;
+        }
         push_ui_event(std::move(ev));
     });
 }
@@ -1552,6 +1557,9 @@ void TuiApp::drain_ui_events() {
                 break;
             case UiEvent::Kind::CompactDone: {
                 // The older messages stay on the screen: only the model gets the summary instead.
+                total_tokens_in_ += ev.tokens_in;
+                total_tokens_out_ += ev.tokens_out;
+                total_tokens_cache_read_ += ev.tokens_cache_read;
                 busy_.store(false);
                 transient_status_.clear();
                 const bool cancelled = ev.text == "Cancelled by user";

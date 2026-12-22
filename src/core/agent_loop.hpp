@@ -143,6 +143,7 @@ std::string format_incomplete_jsonl(const TurnProblem& problem);
 struct CompactSummary : Checkpoint {
     std::string summary_text;  // "" if there was nothing to summarize yet. It can repeat secrets, so never show it
     std::string remark;        // something else that the user should know
+    int64_t input_tokens = 0, output_tokens = 0, cache_read_tokens = 0;  // what the summary took
 };
 
 // Tells the user what a compaction has done.
