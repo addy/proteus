@@ -614,6 +614,17 @@ with open(sys.argv[1], "a", encoding="utf-8") as file:
         assert prompts == ["a draft\nand more words"], prompts
 
 
+def type_again(terminal, text):
+    """Types a text until it is there. Proteus drops what is typed before it has the terminal back from an editor."""
+    end = time.monotonic() + TIMEOUT
+    while text not in terminal.text():
+        assert time.monotonic() < end, f"{text!r} doesn't arrive:\n{terminal.text()}"
+        terminal.press(text)
+        pause = time.monotonic() + 1
+        while text not in terminal.text() and time.monotonic() < pause:
+            time.sleep(0.02)
+
+
 @check
 def ctrl_c_as_an_editor_starts_and_ends(box):
     """Ctrl+C never ends Proteus while it hands the terminal to an editor and takes it back."""
@@ -636,8 +647,26 @@ def ctrl_c_as_an_editor_starts_and_ends(box):
                 time.sleep(0.0003)
             assert terminal.program.exit_code() is None, f"it ended with {terminal.program.exit_code()}"
         assert seen > 0, "no editor"
-        terminal.press("still here")
-        terminal.wait_for("still here")
+        type_again(terminal, "still here")
+
+
+@check
+def an_editor_that_breaks_off(box):
+    """If an editor ends in the middle of its output, the screen is still in order afterwards."""
+    box.write("editor.py", b"""import sys
+sys.stdout.write("Words \x1b[31mof an editor \x1b^")
+sys.stdout.flush()
+sys.exit(1)
+""")
+    env = box.environment() | {"VISUAL": f'"{sys.executable}" editor.py'}
+    with Terminal(box.command("--tui", *start_mock_model()), box.workspace, env, timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("first words")
+        terminal.wait_for("first words")
+        terminal.press("\x18")
+        terminal.wait_for("The editor ended with")
+        assert "first words" in terminal.text() and "of an editor" not in terminal.text(), terminal.text()
+        type_again(terminal, "more words")
 
 
 @check
