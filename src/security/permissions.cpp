@@ -1,6 +1,7 @@
 #include "security/permissions.hpp"
 
 #include "core/json_compact.hpp"
+#include "security/path_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -233,7 +234,56 @@ static bool is_disabled_tool_match(const std::vector<std::string>& disabled,
     return false;
 }
 
+static bool is_file_tool(std::string_view tool) {
+    return tool == "read" || tool == "write" || tool == "edit" || tool == "glob" || tool == "grep";
+}
+
+// The spellings of a file that a rule may use. Asking and denying also look at the path as it was
+// requested; allowing only counts for where it really leads.
+static std::vector<std::string> names_of_file(const PermissionRequest& req,
+                                              const std::string& workspace_dir,
+                                              PermissionEffect effect) {
+    std::vector<std::string> names{req.target};
+    if (path_within(req.file.workspace, req.target)) {
+        std::string rel = path_below(req.file.workspace, req.target);
+        names.push_back(rel.empty() ? workspace_dir : join_path(workspace_dir, rel));
+    }
+    if (effect != PermissionEffect::Allow) {
+        names.push_back(normalize_slashes(req.file.requested));
+        names.push_back(plain_path(req.file.requested));
+    }
+    for (size_t i = 0, n = names.size(); i < n; ++i) {
+        if (names[i].size() >= 3 && names[i][1] == ':' && names[i][2] == '/') {
+            names.push_back("/" + names[i].substr(0, 1) + names[i].substr(2));  // C:/x as /C/x
+        }
+    }
+    return names;
+}
+
+static bool path_matches(const std::string& pattern, const std::string& path) {
+    std::string_view exact = std::string_view(pattern).starts_with("exact:")
+                                 ? std::string_view(pattern).substr(6)
+                                 : std::string_view();
+    if (!exact.empty()) return same_path(exact, path);
+    if (glob_match(pattern, path)) return true;
+    return paths_ignore_case() && glob_match(to_lower(pattern), to_lower(path));
+}
+
 }  // namespace perm_detail
+
+void resolve_file_request(PermissionRequest& req, const std::string& workspace_dir) {
+    if (req.file.resolved || !perm_detail::is_file_tool(req.tool_name)) return;
+    RealPath target = real_path(req.target);
+    req.file.resolved = true;
+    req.file.requested = req.target;
+    req.file.workspace = real_path(workspace_dir).path;
+    req.file.certain = target.certain;
+    std::string asked = path_below(workspace_dir, plain_path(req.target));
+    if (shell_host_is_windows()) asked = windows_plain_name(asked);
+    req.file.secret = is_sensitive_secret_path(path_below(req.file.workspace, target.path)) ||
+                      is_sensitive_secret_path(asked);
+    req.target = std::move(target.path);
+}
 
 Status PermissionEngine::try_set_mode(ApprovalMode mode) {
     std::lock_guard<std::mutex> lock(mu_);
@@ -436,25 +486,13 @@ Status PermissionEngine::load_policy_from_json(std::string_view json_str_in,
 void PermissionEngine::load_defaults(const std::string& workspace_dir) {
     std::lock_guard<std::mutex> lock(mu_);
     rules_.clear();
+    workspace_dir_ = normalize_slashes(workspace_dir);
 
-    // Protect sensitive credential locations by requiring explicit confirmation/denial.
-    rules_.push_back({PermissionEffect::Ask, "read", "**/.ssh/**", "default"});
-    rules_.push_back({PermissionEffect::Ask, "read", "**/.aws/**", "default"});
-    rules_.push_back({PermissionEffect::Ask, "read", "**/.env*", "default"});
     rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf /*", "default"});
     rules_.push_back({PermissionEffect::Deny, "shell", "rm -rf ~*", "default"});
     rules_.push_back({PermissionEffect::Ask, "tool:promote", "", "default"});
 
-    // Safe read-only workspace inspection tools allowed by default.
-    std::string ws_norm = normalize_slashes(workspace_dir);
-    if (!ws_norm.empty()) {
-        rules_.push_back({PermissionEffect::Allow, "read", ws_norm + "/**", "default"});
-        rules_.push_back({PermissionEffect::Allow, "glob", ws_norm + "/**", "default"});
-        rules_.push_back({PermissionEffect::Allow, "grep", ws_norm + "/**", "default"});
-    }
-    rules_.push_back({PermissionEffect::Allow, "read", "/zip/**", "default"});
-    rules_.push_back({PermissionEffect::Allow, "glob", "", "default"});
-    rules_.push_back({PermissionEffect::Allow, "grep", "", "default"});
+    // Reading files inside the workspace is allowed too: see evaluate_with_meta.
     rules_.push_back({PermissionEffect::Allow, "shell_status", "", "default"});
     rules_.push_back({PermissionEffect::Allow, "shell_output", "", "default"});
     rules_.push_back({PermissionEffect::Allow, "bg_list", "", "default"});
@@ -485,6 +523,14 @@ void PermissionEngine::add_rule(PermissionRule rule) {
     rules_.push_back(std::move(rule));
 }
 
+void PermissionEngine::add_readable_dir(const std::string& dir) {
+    if (dir.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (std::find(readable_dirs_.begin(), readable_dirs_.end(), dir) == readable_dirs_.end()) {
+        readable_dirs_.push_back(dir);
+    }
+}
+
 void PermissionEngine::add_session_allow(const std::string& tool_pattern,
                                          const std::string& target_pattern) {
     std::lock_guard<std::mutex> lock(mu_);
@@ -497,7 +543,14 @@ bool PermissionEngine::rule_matches(const PermissionRule& rule,
     if (!rule.tool_pattern.empty() && !glob_match(rule.tool_pattern, req.tool_name)) {
         return false;
     }
-    if (!rule.target_pattern.empty()) {
+    if (rule.target_pattern.empty()) return true;
+    if (req.file.resolved) {
+        for (const std::string& name : perm_detail::names_of_file(req, workspace_dir_, rule.effect)) {
+            if (perm_detail::path_matches(rule.target_pattern, name)) return true;
+        }
+        return false;
+    }
+    {
         std::string norm_target = normalize_slashes(req.target);
         if (rule.target_pattern.starts_with("exact:")) {
             std::string_view expected = std::string_view(rule.target_pattern).substr(6);
@@ -522,12 +575,20 @@ PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const 
     return evaluate_with_meta(req, nullptr);
 }
 
-PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& req,
+PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& asked,
                                                       bool* locked_ask_out,
                                                       bool* explicit_ask_out) const {
     if (locked_ask_out) *locked_ask_out = false;
     if (explicit_ask_out) *explicit_ask_out = false;
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::mutex> lock(mu_);
+    PermissionRequest req = asked;
+    const bool file_tool = perm_detail::is_file_tool(req.tool_name);
+    if (file_tool && !req.file.resolved) {
+        std::string workspace = workspace_dir_;
+        lock.unlock();  // following links can take a while
+        resolve_file_request(req, workspace);
+        lock.lock();
+    }
 
     // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
     for (const auto& r : locked_rules_) {
@@ -594,6 +655,10 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
     if (has_explicit_allow) {
         return PermissionEffect::Allow;
     }
+    if (file_tool && (req.file.secret || !req.file.certain)) {
+        if (explicit_ask_out) *explicit_ask_out = true;
+        return PermissionEffect::Ask;
+    }
 
     for (const auto& r : rules_) {
         if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
@@ -608,6 +673,15 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& r
         }
     }
 
+    // Looking around in the workspace, and in what is packed into the program, needs no question.
+    if (req.tool_name == "read" || req.tool_name == "glob" || req.tool_name == "grep") {
+        if (path_within(req.file.workspace, req.target) || path_within("/zip", req.target)) {
+            return PermissionEffect::Allow;
+        }
+        for (const auto& dir : readable_dirs_) {
+            if (path_within(real_path(dir).path, req.target)) return PermissionEffect::Allow;
+        }
+    }
     return PermissionEffect::Ask;
 }
 

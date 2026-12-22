@@ -36,13 +36,27 @@ struct PermissionRule {
     std::string scope;           // "default", "config", "session", "global"
 };
 
+// For read, write, edit, glob and grep: what the path in the request turned out to be.
+struct FileTarget {
+    bool resolved = false;    // the fields below are filled in, and `target` is the real path
+    bool secret = false;      // on the list of secret files
+    bool certain = true;      // false if a link on the way can't be followed
+    std::string requested{};  // the path as it was asked for
+    std::string workspace{};  // real path of the workspace the request belongs to
+};
+
 struct PermissionRequest {
     std::string tool_name;
     std::string target;   // path, shell command, url, or mcp target
     std::string summary;  // short human description for approval prompt
     std::string details;  // optional preview (diff, command, sampling prompt)
     ShellContext shell{};  // for shell commands: which shell runs it, and where
+    FileTarget file{};
 };
+
+// Replaces the target of a file tool's request with the file it really leads to. Requests for other
+// tools stay as they are.
+void resolve_file_request(PermissionRequest& req, const std::string& workspace_dir);
 
 enum class UserApproval {
     AllowOnce,
@@ -139,6 +153,10 @@ public:
     Status load_from_store();
 
     void add_rule(PermissionRule rule);
+
+    // A folder outside the workspace that may be read without asking, such as the one where Proteus
+    // saves long command output.
+    void add_readable_dir(const std::string& dir);
     void add_session_allow(const std::string& tool_pattern, const std::string& target_pattern);
 
     // Whether a shell request is a command that only reads (see shell_command.hpp).
@@ -165,6 +183,8 @@ private:
 
     Store* store_ = nullptr;
     std::string default_shell_;
+    std::string workspace_dir_;
+    std::vector<std::string> readable_dirs_;
     ApprovalMode mode_ = ApprovalMode::Auto;
     ApprovalMode locked_mode_ = ApprovalMode::Auto;
     bool policy_locked_ = false;

@@ -471,7 +471,8 @@ static void walk_files_recursive(const std::string& root_abs,
                                  bool exclude_sensitive = false,
                                  const std::string& workspace_dir = "",
                                  const std::string& real_root_abs = "",
-                                 const std::string& real_workspace_dir = "") {
+                                 const std::string& real_workspace_dir = "",
+                                 std::vector<std::string>* skipped_secrets = nullptr) {
     if (out_rel.size() >= max_files || depth > max_depth) return;
     std::string cur_dir = rel_prefix.empty() ? root_abs : join_path(root_abs, rel_prefix);
     DIR* dir = opendir(cur_dir.c_str());
@@ -497,27 +498,32 @@ static void walk_files_recursive(const std::string& root_abs,
         if (entry.d_type == DT_DIR && is_default_ignored_dir_name(entry.name)) continue;
 
         std::string rel = rel_prefix.empty() ? entry.name : (rel_prefix + "/" + entry.name);
+        if (!ignore_pats.empty() && is_ignored_rel(rel, ignore_pats)) continue;
         if (exclude_sensitive) {
+            bool secret = false;
             std::string check_path =
                 workspace_dir.empty() ? rel
                                       : sensitive_path_for_check(workspace_dir, join_path(root_abs, rel));
-            if (is_sensitive_secret_path(rel) || is_sensitive_secret_path(check_path)) continue;
-            if (!real_root_abs.empty()) {
+            secret = is_sensitive_secret_path(rel) || is_sensitive_secret_path(check_path);
+            if (!secret && !real_root_abs.empty()) {
                 const std::string& rws =
                     real_workspace_dir.empty() ? workspace_dir : real_workspace_dir;
                 std::string real_check =
                     rws.empty() ? join_path(real_root_abs, rel)
                                 : sensitive_path_for_check(rws, join_path(real_root_abs, rel));
-                if (is_sensitive_secret_path(real_check)) continue;
+                secret = is_sensitive_secret_path(real_check);
+            }
+            if (secret) {
+                if (skipped_secrets) skipped_secrets->push_back(rel);
+                continue;
             }
         }
-        if (!ignore_pats.empty() && is_ignored_rel(rel, ignore_pats)) continue;
 
         if (entry.d_type == DT_DIR) {
-            if (depth < max_depth) {
+            if (depth < max_depth && !is_junction(join_path(root_abs, rel))) {
                 walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
                                      depth + 1, max_depth, exclude_sensitive, workspace_dir,
-                                     real_root_abs, real_workspace_dir);
+                                     real_root_abs, real_workspace_dir, skipped_secrets);
             }
         } else if (entry.d_type == DT_REG) {
             out_rel.push_back(std::move(rel));
@@ -528,10 +534,10 @@ static void walk_files_recursive(const std::string& root_abs,
             if (S_ISLNK(st.st_mode)) continue;
             if (S_ISDIR(st.st_mode)) {
                 if (is_default_ignored_dir_name(entry.name)) continue;
-                if (depth < max_depth) {
+                if (depth < max_depth && !is_junction(abs)) {
                     walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
                                          depth + 1, max_depth, exclude_sensitive, workspace_dir,
-                                         real_root_abs, real_workspace_dir);
+                                         real_root_abs, real_workspace_dir, skipped_secrets);
                 }
             } else if (S_ISREG(st.st_mode)) {
                 out_rel.push_back(std::move(rel));
@@ -1525,7 +1531,14 @@ PermissionRequest build_builtin_permission_request(const std::string& workspace_
         std::string p = json_get_str_alias(
             root, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
         req.target = resolve_workspace_path(workspace_dir, p);
+        std::string asked = plain_path(req.target);
+        resolve_file_request(req, workspace_dir);
         req.summary = tool_name + " " + req.target;
+        if (!same_path(asked, req.target)) {
+            req.summary = tool_name + " " + asked + ", which leads to " + req.target;
+        } else if (!req.file.certain) {
+            req.summary += ", which goes through a link that can't be followed";
+        }
     } else if (tool_name == "shell") {
         req.target = json_get_str_alias(root, {"command", "cmd", "script"});
         req.summary = "Run shell command";
@@ -2249,8 +2262,9 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     std::vector<std::pair<std::string, std::string>> targets;  // (display, abs)
     bool home_capped = false;
     struct stat st {};
-    std::string real_base = rt.exclude_sensitive_files ? realpath_or_self(base) : "";
-    std::string real_ws = rt.exclude_sensitive_files ? realpath_or_self(rt.workspace_dir) : "";
+    std::string real_base = realpath_or_self(base);
+    std::string real_ws = realpath_or_self(rt.workspace_dir);
+    std::vector<std::string> skipped_secrets;
     bool base_is_virtual_file =
         (rt.dry_run_overlay && rt.dry_run_overlay->has_virtual_file(base));
     if (base_is_virtual_file || (stat(base.c_str(), &st) == 0 && S_ISREG(st.st_mode))) {
@@ -2268,13 +2282,15 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
         size_t file_cap = home_guard ? 2000 : 10000;
         int depth_cap = home_guard ? 3 : 64;
         std::vector<std::string> rels;
-        bool base_is_sensitive =
-            rt.exclude_sensitive_files &&
-            (is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
-             is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base)));
+        // A search passes over secret files, unless the user agreed to search this very folder.
+        const bool secret_folder =
+            is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
+            is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base));
+        const bool base_is_sensitive = rt.exclude_sensitive_files && secret_folder;
+        const bool skip_secrets = rt.exclude_sensitive_files || !secret_folder;
         if (!base_is_sensitive) {
-            walk_files_recursive(base, "", ignore, rels, file_cap, 0, depth_cap,
-                                 rt.exclude_sensitive_files, rt.workspace_dir, real_base, real_ws);
+            walk_files_recursive(base, "", ignore, rels, file_cap, 0, depth_cap, skip_secrets,
+                                 rt.workspace_dir, real_base, real_ws, &skipped_secrets);
         }
         home_capped = home_guard && (rels.size() >= file_cap);
         std::set<std::string> seen_abs;
@@ -2299,10 +2315,13 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
                 if (!sp_norm.starts_with(base_prefix)) continue;
                 std::string rel = sp_norm.substr(base_prefix.size());
                 if (rel.empty() || is_likely_binary_filename(rel)) continue;
-                if (rt.exclude_sensitive_files) {
-                    if (is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, sp_norm))) {
-                        continue;
+                if (skip_secrets &&
+                    is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, sp_norm))) {
+                    if (std::find(skipped_secrets.begin(), skipped_secrets.end(), rel) ==
+                        skipped_secrets.end()) {
+                        skipped_secrets.push_back(rel);
                     }
+                    continue;
                 }
                 if (!file_glob.empty() && !glob_match(file_glob, rel)) {
                     size_t sl = rel.find_last_of('/');
@@ -2459,6 +2478,20 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
     if (re_ctx) JS_FreeContext(re_ctx);
     if (re_rt) JS_FreeRuntime(re_rt);
     if (matches == 0) out = "(no matches)";
+    if (!rt.exclude_sensitive_files) {
+        std::string names;
+        size_t count = 0;
+        for (const auto& s : skipped_secrets) {
+            std::string fname = s.substr(s.find_last_of('/') + 1);
+            if (!file_glob.empty() && !glob_match(file_glob, s) && !glob_match(file_glob, fname)) continue;
+            if (++count <= 5) names += (count > 1 ? ", " : "") + s;
+        }
+        if (count > 5) names += ", …";
+        if (count > 0) {
+            if (out.back() != '\n') out.push_back('\n');
+            out += "(not searched, may hold secrets: " + names + ". Name one as 'path' to ask for it.)";
+        }
+    }
     if (home_capped) {
         out += "\n...(search capped at depth 3 / 2000 files in home directory; pass a narrower 'path')";
     }
