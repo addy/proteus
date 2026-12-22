@@ -930,6 +930,12 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
             }
             for (size_t next = 0; next < req.messages.size();) {
                 if (req.messages[next].role == Role::User) {
+                    if (req.reply_after_results && next > 0 && req.messages[next - 1].role == Role::Tool) {
+                        yyjson_mut_val* reply = yyjson_mut_obj(doc);
+                        yyjson_mut_obj_add_str(doc, reply, "role", "assistant");
+                        yyjson_mut_obj_add_str(doc, reply, "content", "OK.");
+                        yyjson_mut_arr_append(msgs, reply);
+                    }
                     const auto parts = prov_chat_prompt(req.messages, next);
                     yyjson_mut_val* obj = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_str(doc, obj, "role", "user");
@@ -2103,6 +2109,14 @@ bool is_prompt_too_long(int http_status, const std::string& message) {
         if (text.find(words) != std::string::npos) return true;
     }
     return false;
+}
+
+bool is_order_refused(const std::string& message) {
+    const std::string text = to_lower(message);
+    // The chat templates of many models. Mistral's leave out tool calls and their results before they look at the order, so
+    // a prompt behind a result is the second one in a row for them.
+    return text.find("conversation roles must alternate") != std::string::npos ||
+           text.find("unexpected role 'user' after role 'tool'") != std::string::npos;  // Mistral's own servers
 }
 
 std::string explain_model_error(const CompletionRequest& req, int http_status, const std::string& body,

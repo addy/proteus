@@ -166,6 +166,7 @@ struct FrozenPrefix {
     bool outdated = false;                    // something was told since
     std::string lenient_at;  // the provider whose Claude may drop thinking that doesn't fit, see mend_conversation()
     std::string strict_at;   // the provider and model that compares thinking as Claude does, although it has another name
+    bool reply_after_results = false;  // a server has refused a prompt there, see is_order_refused()
     bool unsaved = false;    // it couldn't be written to the database yet
 };
 

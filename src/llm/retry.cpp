@@ -1,6 +1,7 @@
 #include "llm/retry.hpp"
 
 #include "core/utf8.hpp"
+#include "llm/provider.hpp"
 #include "net/http_client.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
@@ -133,7 +134,8 @@ RequestFailure retry_read(int status, const std::map<std::string, std::string>& 
     // OpenAI also uses 429 for a single request that is larger than the limit.
     const auto says = [&message](const char* words) { return message.find(words) != std::string::npos; };
     const bool hopeless = named({"quota", "billing", "credit", "spend_limit", "usage_limit"}) ||
-                          says("credit balance is too low") || says("insufficient balance") || says("request too large");
+                          says("credit balance is too low") || says("insufficient balance") || says("request too large") ||
+                          is_order_refused(std::string(body));  // some servers use 500 for it
     const bool rate_limit = status == 429 || named({"rate_limit", "resource_exhausted", "slow_down", "too_many_requests"});
     const bool busy = status == 503 || status == 529 || named({"overloaded", "unavailable"});
     // Also what Cloudflare adds, 520 to 524. After 501 and 505, the same request would fail again.
