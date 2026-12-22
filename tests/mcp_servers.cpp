@@ -410,7 +410,7 @@ TEST(approvals_tell_tools_from_resources) {
     std::string offered;
     rig.perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
         offered = proteus::describe_rules(req.remember);
-        return proteus::ApprovalResult{proteus::UserApproval::AllowSession};
+        return proteus::ApprovalResult{proteus::UserApproval::AllowSession, ""};
     });
     proteus::McpManager mcp(&rig.http, &rig.store, &rig.perms);
     for (const char* name : {"notes", "notes:x"}) {
@@ -779,7 +779,7 @@ TEST(arguments_of_mcp_tools_are_one_json_object) {
     proteus::PermissionEngine perms;
     perms.set_ask_callback([&](const proteus::PermissionRequest&) {
         ++questions;
-        return proteus::ApprovalResult{proteus::UserApproval::AllowOnce};
+        return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
     });
     for (const bool over_http : {false, true}) {
         questions = 0;

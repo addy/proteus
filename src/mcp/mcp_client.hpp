@@ -193,8 +193,15 @@ public:
     McpClient(const McpClient&) = delete;
     McpClient& operator=(const McpClient&) = delete;
 
-    void set_sampling_handler(SamplingHandler h) { sampling_cb_ = std::move(h); }
-    void set_elicitation_handler(ElicitationHandler h) { elicitation_cb_ = std::move(h); }
+    // Also while the server is connected.
+    void set_sampling_handler(SamplingHandler h) {
+        std::lock_guard<std::mutex> lk(calls_mu_);
+        sampling_cb_ = std::move(h);
+    }
+    void set_elicitation_handler(ElicitationHandler h) {
+        std::lock_guard<std::mutex> lk(calls_mu_);
+        elicitation_cb_ = std::move(h);
+    }
 
     Status connect(bool allow_interactive_oauth = true, int init_timeout_ms = 20000);
     void disconnect();
