@@ -411,7 +411,10 @@ Result<std::string> find_program(std::string_view name, const ProgramPlaces& pla
 
     std::vector<std::string> folders, left_out;
     auto add = [&](std::string f) {
-        if (std::find(folders.begin(), folders.end(), f) == folders.end()) folders.push_back(std::move(f));
+        const bool known = std::any_of(folders.begin(), folders.end(), [&](const std::string& other) {
+            return places.windows ? to_lower(other) == to_lower(f) : other == f;
+        });
+        if (!known) folders.push_back(std::move(f));
     };
     auto add_system = [&] {
         if (!places.windows || places.system.empty()) return;

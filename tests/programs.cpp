@@ -95,6 +95,9 @@ TEST(programs_are_not_taken_from_the_current_folder) {
     const std::string error = found("git", places);
     EXPECT_TRUE(error.starts_with("git wasn't found. Proteus looked in: C:\\Users\\me\\bin; C:\\Windows\\System32"));
     EXPECT_TRUE(error.ends_with("Left out, because they aren't full paths: .; D:; C:; bin; \\tools"));
+    EXPECT_EQ(found("git", windows_machine("C:\\Tools;c:\\tools\\;C:\\WINDOWS\\system32", {})),
+              "git wasn't found. Proteus looked in: C:\\Tools; C:\\WINDOWS\\system32; "
+              "C:\\Windows\\System32\\WindowsPowerShell\\v1.0");
 
     if (!skip_on_windows("needs executable bits")) {
         const std::string dir = make_temp_dir("proteus_path");
