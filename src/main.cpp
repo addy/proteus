@@ -1815,7 +1815,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
             insecure = true;
         } else if (arg == "--show-reasoning") {
             show_reasoning = true;
-        } else if (!arg.empty() && arg[0] != '-') {
+        } else if (!arg.starts_with('-')) {
             positional.emplace_back(arg);
         } else {
             return unknown_option(argv[i]);

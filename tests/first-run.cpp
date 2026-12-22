@@ -1355,6 +1355,7 @@ TEST(program_says_what_to_write_instead) {
     const std::pair<const char*, const char*> cases[] = {
         {"'fix the bug'", "proteus --print \"fix the bug\""}, {"fix the bug", "proteus --print \"fix the bug\""}, {"sesions", "`proteus sessions`"},
         {"model the data", "proteus \"model the data\""}, {"--yolo trust", "right after `proteus`"}, {"version", "`proteus --version`"}, {"--chat fix it", "proteus \"fix it\""},
+        {"''", "The prompt is empty."}, {"-i fix the bug", "Put the whole prompt in double quotes"},
     };
     for (const auto& [words, part] : cases) {
         const std::string home = make_temp_dir("proteus_words");
