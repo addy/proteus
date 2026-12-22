@@ -4809,6 +4809,7 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
                                                  const AgentCallbacks& turn_cbs) {
     WatchLoopSummary summary;
     WatchRequest wreq = opts.watch_req;
+    wreq.should_cancel = opts.should_cancel;
     wreq.workspace_dir = wreq.workspace_dir.empty() ? agent.config().workspace_dir : wreq.workspace_dir;
     wreq.trigger.action = WatchTriggerAction::WakeTurn;
     int max_auto = std::clamp(opts.max_auto_turns > 0 ? opts.max_auto_turns : wreq.trigger.max_auto_turns,
@@ -4864,6 +4865,8 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
         if (!summary.spawned_task_id.empty() && shell_tasks) {
             (void)shell_tasks->kill_task(summary.spawned_task_id);
         }
+        summary.cancelled = opts.should_cancel && opts.should_cancel();
+        if (summary.cancelled) return Result<WatchLoopSummary>::Ok(std::move(summary));
         return Result<WatchLoopSummary>::Err(wid_res.error->message);
     }
     summary.watcher_id = *wid_res.value;
@@ -4903,15 +4906,17 @@ Result<WatchLoopSummary> run_reactive_watch_loop(AgentLoop& agent,
                 struct FileTurnPauseGuard {
                     BackgroundTracker& tr;
                     const std::string& wid;
+                    const std::function<bool()>& should_cancel;
                     bool active;
-                    explicit FileTurnPauseGuard(BackgroundTracker& t, const std::string& id, bool act)
-                        : tr(t), wid(id), active(act) {
+                    explicit FileTurnPauseGuard(BackgroundTracker& t, const std::string& id,
+                                                const std::function<bool()>& cancel, bool act)
+                        : tr(t), wid(id), should_cancel(cancel), active(act) {
                         if (active) (void)tr.set_watcher_paused(wid, true);
                     }
                     ~FileTurnPauseGuard() {
-                        if (active) (void)tr.rebaseline_file_watcher(wid);
+                        if (active) (void)tr.rebaseline_file_watcher(wid, should_cancel);
                     }
-                } pause_guard(tracker, summary.watcher_id, wreq.kind == WatcherKind::FileChange);
+                } pause_guard(tracker, summary.watcher_id, opts.should_cancel, wreq.kind == WatcherKind::FileChange);
                 tres = agent.run_turn(ev.auto_turn_prompt, cbs);
             }
             ++summary.auto_turns_executed;

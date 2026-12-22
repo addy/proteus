@@ -529,6 +529,7 @@ private:
     // Background worker & event queue
     std::atomic<bool> busy_{false};
     std::atomic<bool> cancel_requested_{false};
+    std::atomic<bool> leaving_{false};
     std::thread worker_;
     std::atomic<bool> mcp_auth_busy_{false};
     std::atomic<bool> mcp_auth_cancel_{false};

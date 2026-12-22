@@ -371,6 +371,7 @@ TuiApp::~TuiApp() {
         tr->set_ui_callback(nullptr);
         tr->set_auto_turns_deferred(false);
     }
+    leaving_.store(true);
     cancel_requested_.store(true);
     prewarm_cancel_.store(true);
     mcp_auth_cancel_.store(true);
@@ -888,6 +889,7 @@ int TuiApp::run() {
     if (BackgroundTracker* tr = tracker()) {
         tr->set_ui_callback(nullptr);
     }
+    leaving_.store(true);
     cancel_requested_.store(true);
     prewarm_cancel_.store(true);
     mcp_auth_cancel_.store(true);
@@ -1103,7 +1105,8 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
     asst.running = true;
     items_.push_back(std::move(asst));
 
-    worker_ = std::thread([this, p = std::move(prompt), imgs = std::move(images)]() mutable {
+    worker_ = std::thread([this, p = std::move(prompt), imgs = std::move(images),
+                           watcher = active_auto_turn_watcher_id_]() mutable {
         AgentCallbacks cbs;
         cbs.should_cancel = [this]() { return cancel_requested_.load(); };
         cbs.on_text_delta = [this](std::string_view d) {
@@ -1159,6 +1162,10 @@ void TuiApp::start_turn_worker(std::string prompt, std::vector<ImageAttachment> 
         };
 
         auto res = ctx_.agent->run_turn(p, cbs, std::move(imgs));
+        // What the turn has changed itself isn't news. In a large project, this takes a while.
+        if (BackgroundTracker* tr = tracker(); tr && !watcher.empty()) {
+            (void)tr->rebaseline_file_watcher(watcher, [this] { return leaving_.load(); });
+        }
         if (res.ok()) {
             if (std::string problem = turn_problem(res).message; !problem.empty()) cbs.on_notice(problem);
             UiEvent ev;
@@ -1557,12 +1564,7 @@ void TuiApp::drain_ui_events() {
                         steps_finished_ms_ = unix_now_ms();
                     }
                 }
-                if (!active_auto_turn_watcher_id_.empty()) {
-                    if (BackgroundTracker* tr = tracker()) {
-                        (void)tr->rebaseline_file_watcher(active_auto_turn_watcher_id_);
-                    }
-                    active_auto_turn_watcher_id_.clear();
-                }
+                active_auto_turn_watcher_id_.clear();
                 if (!queued_messages_.empty()) {
                     launch_next_queued_turn();
                 } else {
@@ -1580,12 +1582,7 @@ void TuiApp::drain_ui_events() {
                 for (auto& it : items_) it.running = false;
                 busy_.store(false);
                 transient_status_.clear();
-                if (!active_auto_turn_watcher_id_.empty()) {
-                    if (BackgroundTracker* tr = tracker()) {
-                        (void)tr->rebaseline_file_watcher(active_auto_turn_watcher_id_);
-                    }
-                    active_auto_turn_watcher_id_.clear();
-                }
+                active_auto_turn_watcher_id_.clear();
                 if (steer_requested_ && !queued_messages_.empty()) {
                     steer_requested_ = false;
                     add_notice("Interrupted — steering with queued prompt.");

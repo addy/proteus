@@ -950,8 +950,10 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
     return Result<std::string>::Ok(std::move(new_id));
 }
 
-bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
+bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id,
+                                                const std::function<bool()>& should_cancel) {
     std::shared_ptr<const FileWatch> watch;
+    std::function<void()> after_look;
     {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = items_.find(watcher_id);
@@ -962,9 +964,12 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
         watch = it->second->file_watch;
         ++it->second->baseline;
         it->second->paused_for_turn = true;  // until the new baseline is there
+        after_look = after_look_;
     }
     const auto start = std::chrono::steady_clock::now();
-    WatchedFiles fresh = watch->look([this] { return stop_looking_.load(); });
+    WatchedFiles fresh = watch->look([&] { return stop_looking_ || (should_cancel && should_cancel()); });
+    if (fresh.cancelled()) return false;
+    if (after_look) after_look();
     bool completed_now = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -977,7 +982,7 @@ bool BackgroundTracker::rebaseline_file_watcher(const std::string& watcher_id) {
         auto& w = *it->second;
         bool had_reached_max = w.pending_reached_max_triggers ||
                                (w.trigger_count >= w.max_triggers && w.in_flight_hooks == 0);
-        if (!fresh.cancelled()) (void)w.files.update(std::move(fresh));
+        (void)w.files.update(std::move(fresh));
         w.look_ms = ms_since(start);
         w.paused_for_turn = false;
         w.cooldown_pending = false;
