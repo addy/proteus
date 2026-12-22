@@ -89,7 +89,7 @@ bool error_shows_key(std::string_view word, std::string_view key) {
 const ProviderPages& provider_pages(ProviderKind api) {
     static constexpr ProviderPages kPages[] = {
         {ProviderKind::Anthropic, "ANTHROPIC_API_KEY", "https://platform.claude.com/keys/api-keys", "https://platform.claude.com/spending/billing"},
-        {ProviderKind::Gemini, "GEMINI_API_KEY", "https://aistudio.google.com/apikey", "https://aistudio.google.com/billing"},
+        {ProviderKind::Gemini, "GEMINI_API_KEY", "https://aistudio.google.com/api-keys", "https://aistudio.google.com/billing"},
         {ProviderKind::OpenAIChat, "OPENAI_API_KEY", "https://platform.openai.com/api-keys", "https://platform.openai.com/settings/organization/billing"},
     };
     for (const ProviderPages& pages : kPages) {
