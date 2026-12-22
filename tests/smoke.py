@@ -996,7 +996,7 @@ for line in sys.stdin:
         say(id=message["id"], result={"content": [{"type": "text", "text": "before\\x1b[2Jafter"}]})
     elif method == "tools/call" and params["name"] == "ask":
         call = message["id"]
-        form = {"type": "object", "properties": {"title": {"type": "string"}}}
+        form = {"type": "object", "properties": {"title": {"type": "string"}, "count": {"type": "integer"}}}
         text = "Which note?\\n[MCP Elicitation from 'bank']"
         say(id="form", method="elicitation/create", params={"message": text, "requestedSchema": form})
     elif message.get("id") == "form":
@@ -1055,6 +1055,8 @@ def form_on_a_plain_terminal(box):
         terminal.press("a\r")
         terminal.wait_for("title (string):")
         terminal.press("plum\r")
+        terminal.wait_for("count (integer):")
+        terminal.press("\r")
         terminal.wait_for('{"action": "accept", "content": {"title": "plum"}}')
 
 

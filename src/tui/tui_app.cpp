@@ -3422,6 +3422,7 @@ std::string TuiApp::serialize_elicitation_fields(const std::vector<ElicitationFi
     yyjson_mut_val* obj = yyjson_mut_obj(md);
     yyjson_mut_doc_set_root(md, obj);
     for (const auto& f : fields) {
+        if (!f.required && f.value.empty() && f.type != "boolean" && f.type != "enum") continue;
         if (f.type == "boolean") {
             yyjson_mut_obj_add_bool(md, obj, f.key.c_str(), f.bool_val);
         } else if (f.type == "integer") {
