@@ -29,6 +29,8 @@ Shells, MCP servers, hooks, git, and syntax checks are all started by the same r
 - **Arguments** arrive exactly as given, on every system. `.bat` and `.cmd` files run through `cmd.exe`, which can't take an argument with a line break, so that is an error.
 - **Environment:** Programs get the variables that Proteus was started with, unchanged, but without [API keys](#approvals-permissions--safety). `${NAME}` in `mcp.json` stands for the unchanged value, too.
 - **Folder:** If the `cwd` of a command doesn't exist, the command doesn't run.
+- **Stopping:** When a command is cancelled or its time is up, everything it has started ends with it. That also goes for background tasks (`shell_kill`, `bg_cancel`) and for MCP servers. On Linux and macOS, programs are asked to end first and have up to 2 seconds for that. Out of reach are programs that have detached themselves with `setsid`. On Linux, programs that a foreground command has started with `&` or `nohup` go on, too.
+- **Leaving Proteus** ends the background tasks, subagents and MCP servers that still run, and waits at most about a second for them. What a finished command has left running, such as `server &`, goes on. `shell_status` tells whether a background task has left something running, and `shell_kill` stops that, too.
 
 ## Edit Integrity & Harness Feedback
 
@@ -48,7 +50,7 @@ Shells, MCP servers, hooks, git, and syntax checks are all started by the same r
 
 Proteus unifies background shells, async subagents, and watchers under a single tracker (`BgTracker`), surfaced in the TUI tray below the prompt (`Ctrl+T` / `/tasks`). Successfully completed items auto-clear from the tray, status bar, and sidebar while remaining queryable via `bg_list` / `bg_inspect`; failed, timed-out, or cancelled items stay visible until dismissed:
 
-- **Background shells:** `shell(background=true)` returns a task handle immediately and pushes a completion notification automatically.
+- **Background shells:** `shell(background=true)` returns a task handle immediately and pushes a completion notification automatically. The task runs until its shell has ended and nothing that it has started can print any more.
 - **Async subagents:** `subagent(background=true)` runs a child `AgentLoop` on a worker thread with its own child `session_id` in SQLite. Pass `worktree: true` to isolate edits inside a temporary git worktree (removed after completion unless `keep_worktree: true`).
 - **Watchers (`watch`):**
   - `output` — regex/substring match on a background shell or subagent output stream.

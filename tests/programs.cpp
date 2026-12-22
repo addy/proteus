@@ -2,6 +2,7 @@
 #include "support.hpp"
 #include "mock_model.hpp"
 
+#include "core/bg_tracker.hpp"
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <poll.h>
 #include <signal.h>
 #include <string>
 #include <sys/stat.h>
@@ -338,15 +340,30 @@ TEST(started_programs_get_the_environment) {
     unsetenv("PROTEUS_TEST_NOTE");
 }
 
-TEST(started_programs_dont_ignore_sigpipe) {
+// The command that starts this test program with `args` from the shell.
+std::string shell_command(const std::string& shell, const std::vector<std::string>& args) {
+    std::string out = shell == "powershell" || shell == "pwsh" ? "& " : shell == "nu" ? "^" : "";
+    const char quote = shell == "cmd" ? '"' : '\'';
+    for (const std::string& arg : self(args)) out += quote + proteus::native_path(arg) + quote + " ";
+    out.pop_back();
+    return out;
+}
+
+TEST(started_programs_dont_ignore_signals) {
     if (skip_on_windows("needs /bin/sh")) return;
-    // Proteus does ignore it, or it would end when it writes to a program that has already ended.
+    // Proteus does ignore SIGPIPE, or it would end when it writes to a program that has already ended.
     EXPECT_EQ(output_of({"/bin/sh", "-c", "yes | head -1"}), "y\n");
     const std::vector<std::string> signalled = {"/bin/sh", "-c", "kill -PIPE $$; echo ignored"};
     EXPECT_EQ(output_of(signalled), "");
     EXPECT_EQ(output_of(signalled, "", [] {}), "");  // with something to do before it starts
     struct sigaction ours {};
     EXPECT_TRUE(sigaction(SIGPIPE, nullptr, &ours) == 0 && ours.sa_handler == SIG_IGN);
+
+    // A script that starts Proteus with & lets it ignore Ctrl+C.
+    const std::string started = shell_command(
+        "sh", {"--shell", "/bin/sh", "/tmp", R"({"command":"echo starts; kill -INT $$; echo ignored"})"});
+    const std::string answer = output_of({"/bin/sh", "-c", "trap '' INT; " + started});
+    CHECK_CASE(has(answer, "starts") && !has(answer, "ignored"), answer);
 }
 
 // --- Shells ---
@@ -388,15 +405,6 @@ bool has_shell(const std::string& name) {
     if (proteus::find_program(program).ok() && !proteus::is_wsl_bash(program)) return true;
     (void)skip_on_windows(("needs " + name).c_str());
     return false;
-}
-
-// The command that starts this test program with `args` from the shell.
-std::string shell_command(const std::string& shell, const std::vector<std::string>& args) {
-    std::string out = shell == "powershell" || shell == "pwsh" ? "& " : shell == "nu" ? "^" : "";
-    const char quote = shell == "cmd" ? '"' : '\'';
-    for (const std::string& arg : self(args)) out += quote + proteus::native_path(arg) + quote + " ";
-    out.pop_back();
-    return out;
 }
 
 TEST(installed_shells_keep_texts_and_exit_codes) {
@@ -628,6 +636,190 @@ TEST(programs_that_a_command_leaves_running_go_on) {
     CHECK_CASE(has(printed, "up") && !has(printed, "late"), printed);
     EXPECT_TRUE(proteus::unix_now_ms() - start < 5000);
     EXPECT_TRUE(appears("one.txt") && appears("two.txt"));
+}
+
+// --- Stopping ---
+
+// Files of test programs that were started with --beat. They end at the latest when this goes.
+class Beats {
+public:
+    explicit Beats(const char* name) : folder_(make_temp_dir(name)) {}
+    ~Beats() {
+        for (const char* name : {"a", "b"}) (void)std::remove(path(name).c_str());
+    }
+    std::string path(const std::string& name) const { return folder_ + "/" + name; }
+    const std::string& folder() const { return folder_; }
+    bool started(const char* name) const { return !read_file_str(path(name)).empty(); }
+    bool wait_for(const char* name) const {
+        for (int i = 0; i < 3000 && !started(name); ++i) usleep(10000);
+        return started(name);
+    }
+    bool still_runs(const char* name) const {
+        const size_t before = read_file_str(path(name)).size();
+        usleep(400000);
+        return read_file_str(path(name)).size() > before;
+    }
+
+private:
+    std::string folder_;
+};
+
+TEST(stopped_commands_end_with_everything_they_started) {
+    for (const char* shell : {"bash", "sh", "gash", "nu", "cmd", "powershell"}) {
+        if (!has_shell(shell)) continue;
+        Beats beats("proteus_stopped");
+        proteus::ToolRuntime rt;
+        rt.workspace_dir = beats.folder();
+        rt.shell = shell;
+        rt.should_cancel = [&] { return beats.started("a"); };
+        const std::string command = shell_command(shell, {"--beat", beats.path("a")}) +
+                                    (std::string(shell) == "cmd" ? " & " : "; ") + "echo end";
+        const std::string answer =
+            proteus::execute_builtin_tool(rt, "shell", "{\"command\":" + json_quote(command) + "}").output;
+        CHECK_CASE(has(answer, "cancelled"), std::string(shell) + ": " + answer);
+        CHECK_CASE(beats.started("a") && !beats.still_runs("a"), shell);
+    }
+}
+
+TEST(killed_tasks_end_with_everything_they_started) {
+    for (const char* shell : {"bash", "sh", "gash", "nu", "cmd", "powershell"}) {
+        if (!has_shell(shell)) continue;
+        const std::string name = shell;
+        const bool two = name == "bash" || name == "sh" || name == "cmd";
+        Beats beats("proteus_killed");
+        const std::string a = shell_command(name, {"--beat", beats.path("a")});
+        const std::string b = shell_command(name, {"--beat", beats.path("b")});
+        const std::string both = name == "cmd" ? "start /b \"\" " + b + " & " + a : b + " & " + a;
+        proteus::ShellTaskManager tasks;
+        const auto id = tasks.start_background(two ? both : a, beats.folder(), false, "", true, name);
+        CHECK_CASE(id.ok(), name);
+        if (!id.ok()) continue;
+        CHECK_CASE(beats.wait_for("a") && (!two || beats.wait_for("b")), name + ": " + *tasks.get_output(*id.value).value);
+        EXPECT_TRUE(has(*tasks.get_status(*id.value).value, "status: running"));
+        const auto killed = tasks.kill_task(*id.value);
+        CHECK_CASE(killed.ok() && *killed.value == "Killed background task: " + *id.value,
+                   name + ": " + (killed.ok() ? *killed.value : killed.error->message));
+        CHECK_CASE(!beats.still_runs("a") && !beats.still_runs("b"), name);
+        EXPECT_TRUE(has(*tasks.get_status(*id.value).value, "status: killed"));
+        EXPECT_TRUE(has(*tasks.kill_task(*id.value).value, "already ended"));
+    }
+}
+
+TEST(tasks_that_dont_want_to_end_are_killed) {
+    if (skip_on_windows("needs SIGTERM")) return;
+    Beats beats("proteus_stubborn");
+    proteus::ShellTaskManager tasks;
+    const auto id = tasks.start_background("trap '' TERM; " + shell_command("sh", {"--beat", beats.path("a")}),
+                                           beats.folder(), false, "", true, "/bin/sh");
+    EXPECT_TRUE(id.ok() && beats.wait_for("a"));
+    EXPECT_TRUE(tasks.kill_task(*id.value).ok() && !beats.still_runs("a"));
+}
+
+TEST(detached_programs_dont_hold_up_anything) {
+    if (!proteus::find_program("setsid").ok()) return;
+    Beats beats("proteus_detached");
+    proteus::ShellTaskManager tasks;
+    const auto id = tasks.start_background("setsid " + shell_command("sh", {"--beat", beats.path("a")}) + " & echo up",
+                                           beats.folder(), false, "", true, "/bin/sh");
+    EXPECT_TRUE(id.ok() && beats.wait_for("a"));
+    const auto killed = tasks.kill_task(*id.value);
+    CHECK_CASE(killed.ok() && has(*killed.value, "detached itself"), killed.ok() ? *killed.value : killed.error->message);
+    EXPECT_TRUE(beats.still_runs("a"));
+}
+
+TEST(finished_tasks_tell_what_they_left_running) {
+    if (!has_shell("bash")) return;
+    Beats beats("proteus_left");
+    proteus::ShellTaskManager tasks;
+    const auto id = tasks.start_background(
+        shell_command("bash", {"--beat", beats.path("a")}) + " >/dev/null 2>&1 & echo up", beats.folder(), false, "", true, "bash");
+    EXPECT_TRUE(id.ok() && beats.wait_for("a"));
+    std::string status;
+    for (int i = 0; i < 500 && !has(status, "status: finished"); ++i) {
+        usleep(10000);
+        status = *tasks.get_status(*id.value).value;
+    }
+    CHECK_CASE(has(status, "exit_code: 0") && has(status, "still running"), status);
+    EXPECT_TRUE(beats.still_runs("a"));
+    EXPECT_TRUE(has(*tasks.kill_task(*id.value).value, "left running") && !beats.still_runs("a"));
+    status = *tasks.get_status(*id.value).value;
+    CHECK_CASE(has(status, "status: finished") && !has(status, "still running"), status);
+}
+
+TEST(leaving_stops_tasks_and_doesnt_wait_for_them) {
+    if (!has_shell("bash")) return;
+    Beats beats("proteus_leaving");
+    proteus::BackgroundTracker tracker;
+    auto tasks = std::make_unique<proteus::ShellTaskManager>();
+    tasks->set_tracker(&tracker);
+    // The shell has ended, but the program still prints to our pipe.
+    const auto id = tasks->start_background(shell_command("bash", {"--beat", beats.path("a")}) + " & echo up",
+                                            beats.folder(), false, "", true, "bash");
+    // This task has finished, and its program is meant to stay.
+    const auto stays = tasks->start_background(
+        shell_command("bash", {"--beat", beats.path("b")}) + " >/dev/null 2>&1 & echo up", beats.folder(), false, "", true, "bash");
+    EXPECT_TRUE(id.ok() && stays.ok() && beats.wait_for("a") && beats.wait_for("b"));
+    for (int i = 0; i < 500 && !has(*tasks->get_status(*stays.value).value, "status: finished"); ++i) usleep(10000);
+    EXPECT_TRUE(has(*tasks->get_status(*id.value).value, "status: running"));
+    // Nor for hooks that want to hear about them.
+    tracker.set_event_hook_callback([](const proteus::BgEvent&) { sleep(20); });
+    const int64_t start = proteus::unix_now_ms();
+    tasks.reset();
+    const int64_t took = proteus::unix_now_ms() - start;
+    CHECK_CASE(took < 5000, std::to_string(took) + " ms");
+    EXPECT_TRUE(!beats.still_runs("a") && beats.still_runs("b"));
+}
+
+TEST(mcp_servers_end_with_everything_they_started) {
+    if (!has_shell("bash")) return;
+    Beats beats("proteus_mcp_end");
+    proteus::McpManager mcp(nullptr, nullptr, nullptr);
+    for (const char* name : {"a", "b"}) {
+        proteus::McpServerConfig cfg;
+        cfg.name = name;
+        cfg.command = proteus::resolve_shell_spec("bash").program;
+        cfg.args = {"-c", shell_command("bash", {"--beat", beats.path(name)}) + " >/dev/null 2>&1 & " +
+                              shell_command("bash", {"--mock-mcp-stdio"})};
+        mcp.add_server_config(cfg);
+    }
+    std::vector<std::string> errors;
+    (void)mcp.connect_all(&errors);
+    CHECK_CASE(errors.empty(), errors[0]);
+    EXPECT_TRUE(beats.wait_for("a") && beats.wait_for("b"));
+    mcp.shutdown();
+    EXPECT_TRUE(!beats.still_runs("a") && !beats.still_runs("b"));
+}
+
+TEST(stopping_mcp_servers_ends_calls_that_wait_for_them) {
+    proteus::HttpClient http;
+    proteus::McpManager mcp(&http, nullptr, nullptr);
+    proteus::McpServerConfig local = mock_mcp_server_config(), remote;
+    int port = 0;
+    const int silent = create_loopback_listener(port);  // takes requests and never answers
+    remote.name = "remote";
+    remote.transport = proteus::McpTransportKind::StreamableHttp;
+    remote.url = "http://127.0.0.1:" + std::to_string(port) + "/mcp";
+    mcp.add_server_config(local);
+    mcp.add_server_config(remote);
+    EXPECT_TRUE(mcp.connect_server(local.name).ok());
+
+    std::string answer, connected;
+    std::thread call([&] { answer = mcp.execute_tool(local.name, "never_answers", "{}", "ses").output; });
+    std::thread connect([&] {
+        const auto st = mcp.connect_server(remote.name);
+        connected = st.ok() ? "yes" : st.error->message;
+    });
+    struct pollfd request {silent, POLLIN, 0};
+    CHECK_CASE(poll(&request, 1, 10000) == 1, "no request");
+    usleep(200000);
+    const int64_t start = proteus::unix_now_ms();
+    mcp.shutdown();
+    call.join();
+    connect.join();
+    const int64_t took = proteus::unix_now_ms() - start;
+    CHECK_CASE(took < 5000, std::to_string(took) + " ms");
+    CHECK_CASE(has(answer, "closed") && connected != "yes", answer + " / " + connected);
+    close(silent);
 }
 
 // --- Syntax checks ---

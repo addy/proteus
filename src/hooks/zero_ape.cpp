@@ -210,9 +210,7 @@ Status run_zero_verify_leaf(const std::string& zero_bin,
         int64_t rem = deadline - unix_now_ms();
         if (rem <= 0) {
             timed_out = true;
-            if (!reaped) {
-                terminate_process_tree(pid);
-            }
+            if (!reaped) started.value->kill_all();
             break;
         }
 

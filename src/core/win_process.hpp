@@ -67,11 +67,12 @@ struct WindowsStart {
 };
 Status windows_spawn(pid_t* pid, WindowsStart& start, const posix_spawn_file_actions_t* actions);
 
-// A job holds a program and everything that it starts, except what explicitly breaks away.
+// A job holds a program and everything that it starts.
 int64_t windows_new_job(bool ends_with_us);  // 0 if there can't be one
 bool windows_end_job(int64_t job);           // ends all its programs
 bool windows_job_runs(int64_t job);          // whether any of them still runs
-void windows_release_job(int64_t job);       // they run on, also when Proteus ends
+void windows_keep_job(int64_t job);          // from now on, they run on when Proteus ends
+void windows_release_job(int64_t job);       // the same, and they can't be stopped any more
 
 ProgramFile windows_look_at_program(const std::string& file);
 std::string windows_system_folder();

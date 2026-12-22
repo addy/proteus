@@ -84,18 +84,24 @@ public:
 
     pid_t pid() const { return pid_; }
 
-    // These reach the whole group if the program was started with `own_group`, else the program.
+    // Whether the program itself has ended, and how. What it has started may still run.
+    bool has_ended(int* exit_code);
+
+    // These reach the whole group. A program that was started without `own_group` is alone in it.
     void ask_to_stop();  // SIGTERM. Windows has nothing like it, so nothing happens there
     void kill_all();
     bool anything_runs() const;
 
-    // From now on, whatever still runs is left alone, also when Proteus ends.
+    // From now on, whatever still runs goes on when Proteus ends...
+    void outlive_us();
+    // ...and can't be stopped here any more.
     void release();
 
 private:
     pid_t pid_ = -1;
     bool own_group_ = false;
-    int64_t job_ = 0;  // Windows: the job object that holds the group
+    bool ends_with_us_ = false;  // POSIX: the group is in the list that the signal handler goes through
+    int64_t job_ = 0;            // Windows: the job object that holds the group
 };
 
 struct ProgramStart {
@@ -106,7 +112,7 @@ struct ProgramStart {
     int in = -1;                    // descriptors for the program's input and outputs.
     int out = -1;                   // -1 stands for the null device
     int err = -1;
-    bool own_group = false;         // can be stopped together with everything it starts
+    bool own_group = false;         // can be stopped together with everything it starts. On Windows always
     bool ends_with_us = false;      // Windows: the group ends when Proteus ends, however that happens
     std::function<void()> before_exec;  // POSIX: called in the new process, for the sandbox
 };
@@ -116,6 +122,27 @@ Result<StartedProgram> start_program(const ProgramStart& start);
 
 // A pipe whose ends other programs don't inherit, unless start_program() is given them.
 bool open_pipe(int fds[2]);
+
+// The reading end of a pipe.
+class PipeReader {
+public:
+    explicit PipeReader(int fd);
+    ~PipeReader() { close(); }
+    PipeReader(PipeReader&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+    PipeReader& operator=(PipeReader&&) = delete;
+
+    bool is_open() const { return fd_ >= 0; }  // false when no program can write to it any more
+
+    // Passes on what programs have written, up to 4 MB at once. Waits at most `ms` for it.
+    void read_for(int64_t ms, const std::function<void(std::string_view)>& printed);
+
+    int take() { return std::exchange(fd_, -1); }
+    void close();
+
+private:
+    int fd_;
+    std::string buf_;
+};
 
 struct ProgramEnd {
     int exit_code = -1;

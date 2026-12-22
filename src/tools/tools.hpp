@@ -8,14 +8,12 @@
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
 
-#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace proteus {
@@ -37,23 +35,10 @@ struct ToolExecutionResult {
     bool only_read = false;  // for shell and code_exec: known to have changed nothing
 };
 
-struct BackgroundTask {
-    std::string id;
-    std::string command;
-    std::string cwd;
-    pid_t pid = -1;
-    std::atomic<bool> running{true};
-    std::atomic<int> exit_code{-1};
-    std::atomic<bool> killed{false};
-    int64_t started_at_ms = 0;
-    int64_t finished_at_ms = 0;
-    mutable std::mutex out_mu;
-    std::string output;
-    std::thread reader_thread;
+struct BackgroundTask;
 
-    ~BackgroundTask();
-};
-
+// The commands that run in the background. When the manager goes, it stops those that still run. What a
+// finished one has left running goes on.
 class ShellTaskManager {
 public:
     ShellTaskManager() = default;
@@ -73,12 +58,15 @@ public:
                                          const std::string& shell = "");
     Result<std::string> get_status(const std::string& task_id) const;
     Result<std::string> get_output(const std::string& task_id, size_t max_bytes = 16384) const;
-    Status kill_task(const std::string& task_id);
+    // Stops a task with everything it started, waits until that is done, and says what happened.
+    Result<std::string> kill_task(const std::string& task_id);
     std::vector<std::string> list_ids() const;
 
 private:
+    std::shared_ptr<BackgroundTask> find(const std::string& task_id) const;
+
     mutable std::mutex mu_;
-    std::map<std::string, std::unique_ptr<BackgroundTask>> tasks_;
+    std::map<std::string, std::shared_ptr<BackgroundTask>> tasks_;
     BackgroundTracker* tracker_ = nullptr;
 };
 

@@ -2208,6 +2208,16 @@ int main(int argc, char** argv) {
     shell_tasks.set_tracker(&bg_tracker);
     proteus::AgentLoop agent(acfg, &http, &overlay, &store, &perms, &shell_tasks,
                              no_mcp ? nullptr : &mcp, &hooks, &bg_tracker);
+    // Subagents in the background use everything above, so they end before it does.
+    const struct EndBackgroundWork {
+        proteus::BackgroundTracker& tracker;
+        proteus::McpManager& mcp;
+        ~EndBackgroundWork() {
+            (void)tracker.cancel_all();
+            mcp.shutdown();  // a subagent may be waiting for an answer from a server
+            tracker.shutdown();
+        }
+    } end_background_work{bg_tracker, mcp};
     const std::string target_session = !explicit_session_id.empty() ? explicit_session_id : resume_session_id;
     const bool create_session_if_missing = !explicit_session_id.empty();
     if (auto st = agent.init_session(target_session, "", create_session_if_missing); !st.ok()) {
