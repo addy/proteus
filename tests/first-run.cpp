@@ -5,6 +5,7 @@
 #include "core/agent_loop.hpp"
 #include "core/command_words.hpp"
 #include "core/key_help.hpp"
+#include "core/process_util.hpp"
 #include "core/provider_choice.hpp"
 #include "core/sessions.hpp"
 #include "llm/error_text.hpp"
@@ -568,9 +569,9 @@ TEST(welcome_screen_shows_the_steps_to_a_key) {
     const auto help = help_here();
     has_room(screen, help);
     {
-        const WithEnv other_shell("SHELL", "/bin/dash");  // has the most steps
+        const WithEnv other_shell("SHELL", "/bin/dash");  // has the most steps, but on Windows all shells have the same
         Screen other(ctx);
-        EXPECT_TRUE(help_here().steps.size() > help.steps.size());
+        EXPECT_TRUE(proteus::process_is_windows_host() || help_here().steps.size() > help.steps.size());
         has_room(other, help_here());
     }
     // Where the steps have no room, the screen says so.
