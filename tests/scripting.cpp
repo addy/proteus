@@ -792,6 +792,34 @@ TEST(the_model_learns_that_the_user_said_no) {
     EXPECT_EQ(perms.check(push).reason, std::string("Denied by user: ask me again tomorrow"));
 }
 
+TEST(the_comment_of_a_no_stays_as_it_was_typed) {
+    using proteus::UserApproval;
+    struct Case {
+        std::string line;
+        UserApproval choice;
+        std::string comment;
+    };
+    const std::vector<Case> cases = {
+        {"y\n", UserApproval::AllowOnce, ""},
+        {" YES \r\n", UserApproval::AllowOnce, ""},
+        {"s\n", UserApproval::AllowSession, ""},
+        {"Always\n", UserApproval::AllowAlways, ""},
+        {"n\n", UserApproval::Deny, ""},
+        {"\n", UserApproval::Deny, ""},
+        {"n  Use the Makefile in src/UI.\n", UserApproval::Deny, "Use the Makefile in src/UI."},
+        {"N GRÜN statt grün\r\n", UserApproval::Deny, "GRÜN statt grün"},
+        {"", UserApproval::Deny, "EOF on approval prompt"},
+    };
+    const std::string path = make_temp_dir("proteus_answer") + "/typed";
+    for (const Case& c : cases) {
+        write_file_str(path, c.line);
+        FILE* in = std::fopen(path.c_str(), "rb");
+        const proteus::ApprovalResult answer = proteus::PermissionEngine::read_cli_answer(in);
+        std::fclose(in);
+        CHECK_CASE(answer.choice == c.choice && answer.feedback == c.comment, c.line + " -> " + answer.feedback);
+    }
+}
+
 TEST(jsonl_has_a_last_line_after_a_signal) {
     if (skip_on_windows("has no signals between programs")) return;
     std::atomic<bool> asked{false}, answer{false};
