@@ -1233,7 +1233,7 @@ TEST(help_has_all_commands_and_keys) {
     }
     CHECK_CASE(contains(help, "Say hello"), "what the command of the plugin does");
     for (const char* key : {"Enter", "Ctrl+J", "Esc", "Ctrl+C", "Ctrl+O", "Ctrl+P", "Ctrl+V", "Ctrl+R", "Ctrl+X", "Ctrl+W", "Ctrl+U", "Ctrl+S", "Ctrl+B",
-                            "Ctrl+T", "Ctrl+G", "Ctrl+L", "PgUp", "@", "!"}) {
+                            "Ctrl+T", "Ctrl+G", "Ctrl+L", "PgUp", "End", "Ctrl+F", "Shift+↑", "@", "!"}) {
         CHECK_CASE(contains(help, "│ " + std::string(key)), std::string(key) + " isn't there");
     }
 }
@@ -1262,14 +1262,14 @@ TEST(help_scrolls_and_leaves_the_rest_alone) {
     ctx.permissions = &rig.perms;
     Screen screen(ctx);
     const auto shown = [&] { return screen.text(80, 24); };
-    // Only the help, without what is to be seen on both sides of it. It is 76 columns wide here.
+    // Only the help, without what is to be seen around it. It is 76 columns wide here, and ends above the status bar.
     const auto help = [&](int rows = 24) {
         const std::string text = screen.text(80, rows);
         std::string out;
-        int column = 0;
+        int column = 0, row = 0;
         for (const auto& letter : proteus::tui::split_graphemes(text)) {
-            if (letter.bytes == "\n") column = -1;
-            if (column < 0 || (column >= 2 && column < 78)) out += letter.bytes;
+            if (letter.bytes == "\n") column = -1, ++row;
+            if (row < rows - 1 && (column < 0 || (column >= 2 && column < 78))) out += letter.bytes;
             column += letter.bytes == "\n" ? 1 : letter.width;
         }
         return out;
