@@ -134,6 +134,13 @@ public:
         max_depth_ = options.max_depth;
         options.deadline_ms = deadline_ms_;
         options.should_cancel = rt_.should_cancel;
+        if (rt_.exclude_sensitive_files) {  // the answer is as if these files weren't there
+            options.relevant = [this, relevant = std::move(options.relevant)](const std::string& rel) {
+                const bool secret = is_secret(rel);
+                if (secret) ++hidden_;
+                return !secret && (!relevant || relevant(rel));
+            };
+        }
         if (skip_secrets_) {
             // With a filter, the answer names the files that fit, also those in a folder such as .aws.
             const bool enter_folders = options.relevant && !rt_.exclude_sensitive_files;
@@ -166,7 +173,7 @@ public:
     }
 
     // How many files the search looked at.
-    size_t files() const { return is_file_ ? 1 : walk_.files; }
+    size_t files() const { return is_file_ ? 1 : walk_.files - hidden_; }
 
     std::vector<std::string> too_large;
     std::vector<std::string> unreadable;
@@ -179,7 +186,7 @@ public:
         using End = FileWalkReport::End;
         std::string out;
         const End end = stopped_.value_or(walk_.end);
-        const std::string done = is_file_ ? "line " + std::to_string(line) : number_of(walk_.files, "file", "files");
+        const std::string done = is_file_ ? "line " + std::to_string(line) : number_of(files(), "file", "files");
         const std::string rest = is_file_ ? ")\n" : ". Name a smaller folder as 'path' to search the rest.)\n";
         if (end == End::TooManyFiles) out += "(stopped after " + done + rest;
         if (end == End::OutOfTime) out += "(out of time after " + done + rest;
@@ -192,15 +199,14 @@ public:
         std::vector<std::pair<size_t, std::string>> by_count;
         size_t folders = 0;
         for (const auto& [name, count] : walk_.ignored_folders) {
+            if (rt_.exclude_sensitive_files && is_sensitive_secret_path(name)) continue;
             by_count.emplace_back(count, name);
             folders += count;
         }
         std::stable_sort(by_count.begin(), by_count.end(),
                          [](const auto& a, const auto& b) { return a.first > b.first; });
         std::vector<std::string> names;
-        for (auto& [count, name] : by_count) {
-            if (!rt_.exclude_sensitive_files || !is_sensitive_secret_path(name)) names.push_back(std::move(name));
-        }
+        for (auto& [count, name] : by_count) names.push_back(std::move(name));
         add(folders, "ignored folder", "ignored folders", names);
         add(walk_.ignored_files, "ignored file", "ignored files");
         add(too_large.size(), "file over 4 MiB", "files over 4 MiB", too_large);
@@ -240,6 +246,7 @@ private:
     bool is_file_ = false;
     bool skip_secrets_ = false;
     std::vector<std::string> secrets_;  // files and folders that were passed over
+    size_t hidden_ = 0;                 // files that the answer doesn't mention at all
     std::set<std::string> staged_;  // files of a dry run that the walk hasn't seen yet
     int max_depth_ = 0;
     int64_t deadline_ms_ = 0;
