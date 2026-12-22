@@ -15,7 +15,7 @@ struct ScriptFrame {
 };
 
 // Runs JavaScript or TypeScript, as JS_Eval() runs JavaScript. A script that is valid JavaScript stays as it is, and only
-// from others the types are removed. With `only_compile`, it returns the compiled script.
+// from others the types are removed. Errors name the lines of `source`. With `only_compile`, it returns the compiled script.
 JSValue eval_script(JSContext* ctx,
                     std::string_view source,
                     const ScriptFrame& frame,

@@ -21,15 +21,27 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 
 namespace proteus {
 
 namespace {
 
-struct PendingHostCall {
+// The promise that a script gets for a call to the host
+struct HostPromise {
     JSValue resolve = JS_UNDEFINED;
     JSValue reject = JS_UNDEFINED;
+    JSValue error = JS_UNDEFINED;  // what it is rejected with. It was created with the call, so it knows the line
+
+    void free(JSContext* ctx) {
+        for (JSValue* v : {&resolve, &reject, &error}) JS_FreeValue(ctx, std::exchange(*v, JS_UNDEFINED));
+    }
+};
+
+struct PendingHostCall {
+    HostPromise promise;
     std::string tool_name;
     std::string args_json;
     ToolExecutionResult result;
@@ -44,6 +56,11 @@ struct ScriptTimer {
     int64_t due_ms = 0;
     int64_t every_ms = 0;  // 0: only once
     JSValue fn = JS_UNDEFINED;
+};
+
+struct FailedPromise {
+    JSValue promise;
+    JSValue reason;
 };
 
 struct SandboxState {
@@ -78,6 +95,10 @@ struct SandboxState {
 
     std::vector<ScriptTimer> timers;
     int last_timer_id = 0;
+
+    std::string script_name;
+    int script_lines = 0;
+    std::vector<FailedPromise> unhandled;  // nothing in the script has asked for their results so far
 };
 
 int qjs_interrupt_handler(JSContext* ctx, void* opaque) {
@@ -120,17 +141,63 @@ std::string js_val_to_string(JSContext* ctx, JSValueConst val) {
     return out;
 }
 
-std::string js_exception_to_string(JSContext* ctx) {
-    JSValue exc = JS_GetException(ctx);
-    std::string msg = js_val_to_string(ctx, exc);
-    if (JS_IsError(exc)) {
-        JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
-        if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
-            std::string st = js_val_to_string(ctx, stack);
-            if (!st.empty()) msg += "\n" + st;
-        }
-        JS_FreeValue(ctx, stack);
+// The text of a string. If there is no memory left for it, an exception is pending.
+std::optional<std::string> js_text(JSContext* ctx, JSValueConst string) {
+    const char* s = JS_ToCString(ctx, string);
+    if (!s) return std::nullopt;
+    std::string out = to_valid_utf8(s);
+    JS_FreeCString(ctx, s);
+    return out;
+}
+
+// Whether a line of a stack is about the script. The others are about our code around it.
+bool is_line_of_script(const SandboxState& st, std::string_view line) {
+    for (const char* ours : {"(<bootstrap>:", "(<web_api>:", "    at __"}) {
+        if (line.find(ours) != std::string_view::npos) return false;
     }
+    const std::string place = "(" + st.script_name + ":";
+    const size_t at = line.find(place);
+    if (at == std::string_view::npos) return true;
+    const int number = std::atoi(std::string(line.substr(at + place.size())).c_str());
+    return number >= 1 && number <= st.script_lines;
+}
+
+// An error as text, with the lines of the script that have led to it, and with the errors behind it. If the text is long,
+// it is cut before these lines.
+std::string js_error_to_string(JSContext* ctx, JSValueConst error, size_t max_bytes, int depth = 0) {
+    std::string out = js_val_to_string(ctx, error);
+    while (out.starts_with("Error: ")) out.erase(0, 7);  // those of tools begin like this, too
+    if (out.size() > max_bytes) {
+        utf8_truncate(out, max_bytes);
+        out += "...(truncated)";
+    }
+    if (!JS_IsError(error)) return out;
+    JSValue stack = JS_GetPropertyStr(ctx, error, "stack");
+    const std::string lines = JS_IsString(stack) ? js_val_to_string(ctx, stack) : "";
+    JS_FreeValue(ctx, stack);
+    while (out.ends_with('\n')) out.pop_back();
+    for (std::string_view rest = lines; !rest.empty();) {
+        const std::string_view line = rest.substr(0, rest.find('\n'));
+        rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+        if (!line.empty() && is_line_of_script(*static_cast<SandboxState*>(JS_GetContextOpaque(ctx)), line)) out.append("\n").append(line);
+    }
+    const auto add_reason = [&](JSValue reason) {
+        if (JS_IsError(reason)) out += "\nCaused by: " + js_error_to_string(ctx, reason, max_bytes / 8, depth + 1);
+        if (JS_IsException(reason)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, reason);
+    };
+    if (depth < 3) {
+        add_reason(JS_GetPropertyStr(ctx, error, "cause"));
+        JSValue all = JS_GetPropertyStr(ctx, error, "errors");  // of Promise.any()
+        for (uint32_t i = 0; JS_IsArray(all) && i < 5; ++i) add_reason(JS_GetPropertyUint32(ctx, all, i));
+        JS_FreeValue(ctx, all);
+    }
+    return out;
+}
+
+std::string js_exception_to_string(JSContext* ctx, size_t max_bytes) {
+    JSValue exc = JS_GetException(ctx);
+    std::string msg = js_error_to_string(ctx, exc, max_bytes);
     JS_FreeValue(ctx, exc);
     return msg;
 }
@@ -152,19 +219,38 @@ JSValue js_host_log(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValue
     return JS_UNDEFINED;
 }
 
-// An exception if there is no memory left for it.
-JSValue js_make_error_val(JSContext* ctx, const std::string& msg) {
+const char* const kResultTooLarge = "The result is too large for the memory of a script (64 MiB)";
+
+void js_set_message(JSContext* ctx, JSValueConst error, const std::string& msg) {
     JSValue text = JS_NewStringLen(ctx, msg.data(), msg.size());
-    if (JS_IsException(text)) return text;
-    JSValue err = JS_NewError(ctx);
-    if (JS_IsException(err)) JS_FreeValue(ctx, text);
-    else JS_DefinePropertyValueStr(ctx, err, "message", text, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    return err;
+    if (JS_IsException(text)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        text = JS_NewString(ctx, kResultTooLarge);
+    }
+    JS_DefinePropertyValueStr(ctx, error, "message", text, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
 }
 
 JSValue js_throw_error(JSContext* ctx, const std::string& msg) {
-    JSValue err = js_make_error_val(ctx, msg);
-    return JS_IsException(err) ? err : JS_Throw(ctx, err);
+    JSValue err = JS_NewError(ctx);
+    if (JS_IsException(err)) return err;
+    js_set_message(ctx, err, msg);
+    return JS_Throw(ctx, err);
+}
+
+void js_track_failed_promise(JSContext* ctx, JSValueConst promise, JSValueConst reason, bool is_handled, void* opaque) {
+    auto& unhandled = static_cast<SandboxState*>(opaque)->unhandled;
+    if (!is_handled) {
+        unhandled.push_back({JS_DupValue(ctx, promise), JS_DupValue(ctx, reason)});
+        return;
+    }
+    const auto it = std::find_if(unhandled.begin(), unhandled.end(), [&](const FailedPromise& failed) {
+        return JS_VALUE_GET_PTR(failed.promise) == JS_VALUE_GET_PTR(promise);
+    });
+    if (it == unhandled.end()) return;
+    const FailedPromise handled = *it;
+    unhandled.erase(it);
+    JS_FreeValue(ctx, handled.promise);
+    JS_FreeValue(ctx, handled.reason);
 }
 
 // Whether the call waits for an MCP server, whose time doesn't count
@@ -230,9 +316,7 @@ int64_t only_waits_since(const SandboxState& st) {
     return since;
 }
 
-const char* const kResultTooLarge = "The result is too large for the memory of a script (64 MiB)";
-
-// An exception if the result doesn't fit into the memory of the script.
+// JS_EXCEPTION if the result doesn't fit into the memory of the script. The error isn't set then.
 JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) {
     const std::string trimmed = trim(res.output);
     bool is_json = trimmed.starts_with('{') || trimmed.starts_with('[');
@@ -251,43 +335,21 @@ JSValue tool_result_to_js_value(JSContext* ctx, const ToolExecutionResult& res) 
     if (!JS_IsException(value) && !uses_too_much_memory(JS_GetRuntime(ctx))) return value;
     JS_FreeValue(ctx, value);
     JS_FreeValue(ctx, JS_GetException(ctx));
-    return js_throw_error(ctx, kResultTooLarge);
+    return JS_EXCEPTION;
 }
 
 // Gives the result of a host call to the script that waits for it.
-void settle_host_call(JSContext* ctx, const ToolExecutionResult& res, JSValue resolve, JSValue reject) {
-    bool failed = res.is_error;
-    JSValue arg = failed ? js_make_error_val(ctx, res.output) : tool_result_to_js_value(ctx, res);
-    if (JS_IsException(arg)) {
-        failed = true;
-        arg = JS_GetException(ctx);  // the error that says why
+void settle_host_call(JSContext* ctx, const ToolExecutionResult& res, HostPromise& promise) {
+    JSValue value = res.is_error ? JS_EXCEPTION : tool_result_to_js_value(ctx, res);
+    const bool failed = JS_IsException(value);
+    if (failed) {
+        js_set_message(ctx, promise.error, res.is_error ? res.output : kResultTooLarge);
+        value = JS_DupValue(ctx, promise.error);
     }
-    JSValue r = JS_Call(ctx, failed ? reject : resolve, JS_UNDEFINED, 1, &arg);
+    JSValue r = JS_Call(ctx, failed ? promise.reject : promise.resolve, JS_UNDEFINED, 1, &value);
     JS_FreeValue(ctx, r);
-    JS_FreeValue(ctx, arg);
-    JS_FreeValue(ctx, resolve);
-    JS_FreeValue(ctx, reject);
-}
-
-JSValue js_host_call_tool(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
-    auto* st = static_cast<SandboxState*>(JS_GetContextOpaque(ctx));
-    if (!st || !st->dispatcher || !(*st->dispatcher)) {
-        return js_throw_error(ctx, "Host tool dispatcher unavailable");
-    }
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "__host_call requires (toolName, argsJson)");
-    }
-    std::string tool_name = js_val_to_string(ctx, argv[0]);
-    std::string args_json = (argc >= 2 && !JS_IsUndefined(argv[1]))
-                                ? js_val_to_string(ctx, argv[1])
-                                : "{}";
-    if (args_json.empty()) args_json = "{}";
-
-    const ToolExecutionResult res = run_host_call(st, tool_name, args_json);
-    if (res.is_error) {
-        return js_throw_error(ctx, res.output);
-    }
-    return tool_result_to_js_value(ctx, res);
+    JS_FreeValue(ctx, value);
+    promise.free(ctx);
 }
 
 JSValue js_host_call_tool_async(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
@@ -299,27 +361,35 @@ JSValue js_host_call_tool_async(JSContext* ctx, JSValueConst /*this_val*/, int a
         return JS_ThrowTypeError(ctx, "__host_call_async requires (toolName, argsJson)");
     }
     std::string tool_name = js_val_to_string(ctx, argv[0]);
-    std::string args_json = (argc >= 2 && !JS_IsUndefined(argv[1]))
-                                ? js_val_to_string(ctx, argv[1])
-                                : "{}";
+    std::string args_json;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        auto text = js_text(ctx, argv[1]);
+        if (!text) return JS_EXCEPTION;  // no memory left for them, and the tool must not run with others
+        args_json = std::move(*text);
+    }
     if (args_json.empty()) args_json = "{}";
 
+    HostPromise ends;
+    ends.error = JS_NewError(ctx);
+    if (JS_IsException(ends.error)) return JS_EXCEPTION;
     JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
     JSValue promise = JS_NewPromiseCapability(ctx, resolving);
     if (JS_IsException(promise)) {
+        ends.free(ctx);
         return promise;
     }
+    ends.resolve = resolving[0];
+    ends.reject = resolving[1];
 
     // Preserve thread-local recursion depth checks for nested promoted-tool execution.
     if (st->nested_depth > 0) {
-        settle_host_call(ctx, run_host_call(st, tool_name, args_json), resolving[0], resolving[1]);
+        settle_host_call(ctx, run_host_call(st, tool_name, args_json), ends);
         return promise;
     }
 
     st->nested_calls.fetch_add(1);
     auto call = std::make_shared<PendingHostCall>();
-    call->resolve = resolving[0];
-    call->reject = resolving[1];
+    call->promise = ends;
     call->tool_name = std::move(tool_name);
     call->args_json = std::move(args_json);
 
@@ -391,15 +461,12 @@ JSValue js_kv_set(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueCo
             "Modifying promoted tools via session.state.set() is forbidden; use session.promoteTool()");
     }
     JSValue j = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
-    std::string val_json = "null";
-    if (!JS_IsException(j) && JS_IsString(j)) {
-        val_json = js_val_to_string(ctx, j);
-    } else if (JS_IsException(j)) {
-        JS_FreeValue(ctx, JS_GetException(ctx));
-    }
+    if (JS_IsException(j)) return j;
+    const auto val_json = JS_IsString(j) ? js_text(ctx, j) : std::optional<std::string>("null");
     JS_FreeValue(ctx, j);
-    (void)st->store->kv_set(st->session_id, key, val_json);
-    return JS_TRUE;
+    if (!val_json) return JS_EXCEPTION;
+    const Status saved = st->store->kv_set(st->session_id, key, *val_json);
+    return saved.ok() ? JS_TRUE : js_throw_error(ctx, saved.error->message);
 }
 
 JSValue js_kv_del(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
@@ -747,7 +814,9 @@ CodeModeExecutionResult CodeModeEngine::execute_promoted(const PromotedToolDef& 
                 true, 0, "", false, false};
     }
     std::string safe_args = args_json.empty() ? "{}" : args_json;
-    return execute_internal(def.source_ts, session_id, parent_call_id, opts, &safe_args);
+    CodeModeOptions named = opts;
+    named.script_name = "<" + def.name + ">";
+    return execute_internal(def.source_ts, session_id, parent_call_id, named, &safe_args);
 }
 
 CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& script_src,
@@ -784,8 +853,11 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     state.is_over = [&state] { return (state.should_cancel && (*state.should_cancel)()) || state.clock.is_over(); };
     state.nested_depth = opts.nested_depth;
     state.max_nested_depth = opts.max_nested_depth;
+    state.script_name = opts.script_name;
+    state.script_lines = 1 + static_cast<int>(std::count(script_src.begin(), script_src.end(), '\n'));
 
     JS_SetInterruptHandler(rt, qjs_interrupt_handler, &state);
+    JS_SetHostPromiseRejectionTracker(rt, js_track_failed_promise, &state);
     JS_SetModuleLoaderFunc(rt, nullptr, js_refuse_module, nullptr);
 
     JSContext* ctx = new_js_context(rt);
@@ -801,8 +873,6 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     JS_SetPropertyStr(ctx, global, "__set_timer", JS_NewCFunction(ctx, js_set_timer, "__set_timer", 3));
     JS_SetPropertyStr(ctx, global, "__clear_timer", JS_NewCFunction(ctx, js_clear_timer, "__clear_timer", 1));
     JS_SetPropertyStr(ctx, global, "__no_modules", JS_NewString(ctx, kNoModules));
-    JS_SetPropertyStr(ctx, global, "__host_call",
-                      JS_NewCFunction(ctx, js_host_call_tool, "__host_call", 2));
     JS_SetPropertyStr(ctx, global, "__host_call_async",
                       JS_NewCFunction(ctx, js_host_call_tool_async, "__host_call_async", 2));
     JS_SetPropertyStr(ctx, global, "__host_list_mcp_tools",
@@ -837,7 +907,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     JSValue boot = add_web_apis(ctx) ? JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>", JS_EVAL_TYPE_GLOBAL)
                                      : JS_EXCEPTION;
     if (JS_IsException(boot)) {
-        std::string err = js_exception_to_string(ctx);
+        std::string err = js_exception_to_string(ctx, opts.max_output_bytes);
         JS_FreeValue(ctx, boot);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
@@ -880,32 +950,16 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             "return __verify_top;\n"
             "})()";
     }
-    JSValue promise = eval_script(ctx, script_src, frame, "<code_exec>");
+    JSValue promise = eval_script(ctx, script_src, frame, opts.script_name.c_str());
 
     CodeModeExecutionResult out;
     auto cleanup_async_calls = [&]() {
         for (auto& call : state.active_calls) {
             if (call->worker.joinable()) call->worker.join();
-            if (!JS_IsUndefined(call->resolve)) {
-                JS_FreeValue(ctx, call->resolve);
-                call->resolve = JS_UNDEFINED;
-            }
-            if (!JS_IsUndefined(call->reject)) {
-                JS_FreeValue(ctx, call->reject);
-                call->reject = JS_UNDEFINED;
-            }
+            call->promise.free(ctx);
         }
         state.active_calls.clear();
-        for (auto& call : state.queued_calls) {
-            if (!JS_IsUndefined(call->resolve)) {
-                JS_FreeValue(ctx, call->resolve);
-                call->resolve = JS_UNDEFINED;
-            }
-            if (!JS_IsUndefined(call->reject)) {
-                JS_FreeValue(ctx, call->reject);
-                call->reject = JS_UNDEFINED;
-            }
-        }
+        for (auto& call : state.queued_calls) call->promise.free(ctx);
         state.queued_calls.clear();
         for (const ScriptTimer& timer : state.timers) JS_FreeValue(ctx, timer.fn);
         state.timers.clear();
@@ -928,17 +982,25 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         }
         return state.cancelled.load() || state.timed_out.load() || memory_stops_script(rt);
     };
+    const size_t max_error_bytes = opts.max_output_bytes / 2;
+    std::vector<std::string> errors;
+    std::string problems;  // the same as one text
+    auto add_error = [&](const char* what, std::string_view error) {
+        if (std::find(errors.begin(), errors.end(), error) != errors.end()) return;
+        errors.emplace_back(error);
+        problems.append(problems.empty() ? "Error: " : "\nError: ").append(what).append(error);
+    };
     // If the script was stopped, that is the reason why it failed.
     auto fail = [&](const std::string& error) {
         const std::string stopped = abort_reason();
         out.is_error = true;
         out.cancelled = state.cancelled.load();
         out.timed_out = state.timed_out.load();
-        out.output = (state.logs.empty() ? "" : state.logs + "\n") + "Error: " +
-                     (stopped.empty() ? explain_memory_error(rt, error) : stopped);
+        add_error("", stopped.empty() ? explain_memory_error(rt, error) : stopped);
     };
+    std::string shown;  // what the script has returned
     if (JS_IsException(promise)) {
-        fail(js_exception_to_string(ctx));
+        fail(js_exception_to_string(ctx, max_error_bytes));
     } else {
         // Pump QuickJS microtasks + concurrent async host-call completions until settled,
         // cancelled, or timed out.
@@ -960,7 +1022,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 int rc = JS_ExecutePendingJob(rt, &job_ctx);
                 if (rc == 0) break;
                 if (rc < 0) {
-                    fail(js_exception_to_string(job_ctx ? job_ctx : ctx));
+                    fail(js_exception_to_string(job_ctx ? job_ctx : ctx, max_error_bytes));
                     job_failed = true;
                     break;
                 }
@@ -977,8 +1039,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 }
                 if (call->worker.joinable()) call->worker.join();
                 state.completed_count.fetch_sub(1);
-                settle_host_call(ctx, call->result, call->resolve, call->reject);
-                call->resolve = call->reject = JS_UNDEFINED;
+                settle_host_call(ctx, call->result, call->promise);
                 it = state.active_calls.erase(it);
                 settled_any = true;
             }
@@ -1007,7 +1068,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                 JS_FreeValue(ctx, fn);
                 JS_FreeValue(ctx, r);
                 if (!JS_IsException(r)) continue;
-                fail(js_exception_to_string(ctx));
+                fail(js_exception_to_string(ctx, max_error_bytes));
                 break;
             }
 
@@ -1028,87 +1089,61 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
             state.clock.go_on();
         }
 
-        if (!out.is_error) {
-            JSPromiseStateEnum pst = JS_PromiseState(ctx, promise);
-            if (pst == JS_PROMISE_REJECTED) {
-                JSValue reason = JS_PromiseResult(ctx, promise);
-                std::string msg = js_val_to_string(ctx, reason);
-                if (JS_IsError(reason)) {
-                    JSValue stack = JS_GetPropertyStr(ctx, reason, "stack");
-                    if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
-                        msg += "\n" + js_val_to_string(ctx, stack);
-                    }
-                    JS_FreeValue(ctx, stack);
-                }
-                JS_FreeValue(ctx, reason);
-                fail(msg);
-            } else if (pst == JS_PROMISE_FULFILLED) {
-                JSValue val = JS_PromiseResult(ctx, promise);
-                bool stringify_failed = false;
-                std::string stringify_err;
-                if (opts.capture_return_json) {
-                    if (JS_IsUndefined(val)) {
-                        out.return_json = "undefined";
-                    } else {
-                        JSValue j = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
-                        if (!JS_IsException(j) && JS_IsString(j)) {
-                            const char* s = JS_ToCString(ctx, j);
-                            if (s) {
-                                out.return_json = clean_json_text(s);
-                                JS_FreeCString(ctx, s);
-                            } else {
-                                stringify_failed = true;
-                                stringify_err = "failed to convert serialized return value to UTF-8";
-                            }
-                        } else {
-                            if (JS_IsException(j)) {
-                                stringify_err = js_exception_to_string(ctx);
-                            } else {
-                                stringify_err = "value is not JSON-serializable (e.g. function or symbol)";
-                            }
-                            stringify_failed = true;
-                        }
-                        JS_FreeValue(ctx, j);
-                    }
-                }
-                JS_FreeValue(ctx, JS_GetException(ctx));
-                std::string res_str = JS_IsUndefined(val) ? "" : js_val_to_string(ctx, val);
-                JS_FreeValue(ctx, val);
-                JSValue problem = JS_GetException(ctx);
-                const bool stopped = JS_IsUncatchableError(problem);  // there is no time or memory left for the text
-                const std::string why = stopped ? js_val_to_string(ctx, problem) : "";
-                JS_FreeValue(ctx, problem);
-                if (stringify_failed) {
-                    fail("verify script returned non-JSON-serializable value: " + stringify_err);
-                } else if (stopped) {
-                    fail(why);
-                } else if (!state.logs.empty() && !res_str.empty()) {
-                    out.output = state.logs + "\nResult:\n" + res_str;
-                } else if (!res_str.empty()) {
-                    out.output = std::move(res_str);
-                } else if (!state.logs.empty()) {
-                    out.output = state.logs;
-                } else {
-                    out.output = "(completed with undefined result)";
-                }
-            } else {
-                if (opts.capture_return_json) {
-                    fail("verify script promise did not settle");
-                } else {
-                    out.output = state.logs.empty() ? "(pending promise did not settle)" : state.logs;
-                }
+        const JSPromiseStateEnum pst = JS_PromiseState(ctx, promise);
+        if (out.is_error) {
+            // It was stopped.
+        } else if (pst == JS_PROMISE_REJECTED) {
+            JSValue reason = JS_PromiseResult(ctx, promise);
+            fail(js_error_to_string(ctx, reason, max_error_bytes));
+            JS_FreeValue(ctx, reason);
+        } else if (pst == JS_PROMISE_PENDING) {
+            fail("The script waits for a promise that nothing settles, so it stopped before its end");
+        } else {
+            JSValue val = JS_PromiseResult(ctx, promise);
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            if (opts.capture_return_json) {
+                JSValue j = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+                const auto json = JS_IsString(j) ? js_text(ctx, j) : std::nullopt;
+                if (json) out.return_json = clean_json_text(*json);
+                else if (JS_IsUndefined(val)) out.return_json = "undefined";
+                else fail("verify script returned non-JSON-serializable value: " +
+                          (JS_HasException(ctx) ? js_exception_to_string(ctx, max_error_bytes) : "value is not JSON-serializable (e.g. function or symbol)"));
+                JS_FreeValue(ctx, j);
+            } else if (!JS_IsUndefined(val)) {
+                shown = js_val_to_string(ctx, val);
             }
+            JS_FreeValue(ctx, val);
+            JSValue problem = JS_GetException(ctx);
+            if (JS_IsUncatchableError(problem)) fail(js_val_to_string(ctx, problem));  // no time or memory left for the text
+            JS_FreeValue(ctx, problem);
         }
     }
 
-    cleanup_async_calls();
-
-    if (out.output.size() > opts.max_output_bytes) {
-        utf8_truncate(out.output, opts.max_output_bytes);
-        out.output += "\n...(output truncated)";
+    // What failed without the script's noticing
+    size_t more_errors = 0;
+    for (const FailedPromise& failed : state.unhandled) {
+        if (JS_VALUE_GET_PTR(failed.promise) != JS_VALUE_GET_PTR(promise)) {
+            if (errors.size() > 5) ++more_errors;
+            else add_error("A call that wasn't awaited failed: ", js_error_to_string(ctx, failed.reason, opts.max_output_bytes / 16));
+        }
+        JS_FreeValue(ctx, failed.promise);
+        JS_FreeValue(ctx, failed.reason);
     }
+    if (more_errors > 0) problems += "\n... and " + std::to_string(more_errors) + " more";
+    out.is_error = !errors.empty();
+
+    if (!state.logs.empty()) shown = shown.empty() ? state.logs : state.logs + "\nResult:\n" + shown;
+    if (shown.empty() && problems.empty()) shown = "(completed with undefined result)";
+    const size_t room = opts.max_output_bytes - std::min(opts.max_output_bytes, problems.size());
+    if (shown.size() > room) {
+        utf8_truncate(shown, room);
+        shown += "\n...(output truncated)";
+    }
+    if (!shown.empty() && !problems.empty()) shown += shown.ends_with('\n') ? "\n" : "\n\n";
+    out.output = shown + problems;
     out.nested_tool_calls = state.nested_calls.load();
 
+    cleanup_async_calls();
     JS_FreeValue(ctx, promise);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
@@ -1133,6 +1168,13 @@ VerifyVerdict parse_verify_verdict(const CodeModeExecutionResult& exec_res,
     }
 
     if (exec_res.is_error) {
+        // Its own verdict still counts if a call failed that it didn't await, unless it is a good one.
+        if (!exec_res.return_json.empty()) {
+            CodeModeExecutionResult returned = exec_res;
+            returned.is_error = false;
+            const VerifyVerdict own = parse_verify_verdict(returned, source_path, duration_ms, fail_closed);
+            if (!own.passed) return own;
+        }
         v.script_error = true;
         std::string err = trim(exec_res.output);
         if (err.empty()) err = "unknown execution error";

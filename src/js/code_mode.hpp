@@ -24,6 +24,7 @@ struct CodeModeOptions {
     size_t max_output_bytes = 49152;               // 48 KiB output cap
     std::function<bool()> should_cancel;           // optional cooperative cancel callback
     bool count_server_time = false;                // timeout_ms also covers the time that the script only waits for MCP servers
+    std::string script_name = "<code_exec>";       // in the errors of the script
     std::string ctx_json;                          // optional JSON injected as globalThis.ctx metadata
     bool capture_return_json = false;              // populate return_json with JSON-serialized return value
     bool export_default_fn = false;                // rewrite `export default` and invoke with `ctx`
