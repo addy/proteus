@@ -56,7 +56,8 @@ struct HttpRequest {
     std::string url;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
-    int timeout_ms = 60000;
+    int timeout_ms = 60000;           // for each wait: to send, and until the next part of the answer
+    int connect_timeout_ms = 120000;  // if it is shorter than timeout_ms
     bool insecure_skip_verify = false;
     std::function<bool()> should_cancel;
 };

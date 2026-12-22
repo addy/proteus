@@ -1035,6 +1035,7 @@ TEST(http_timeout_is_not_resent) {
                 while (!stop.load()) usleep(10000);
                 break;
             }
+            if (path == "/late") usleep(400 * 1000);
             if (path == "/closes" && count(path) == 1) break;
             if (path == "/resets" && count(path) == 1) {
                 struct linger lg {1, 0};
@@ -1057,12 +1058,13 @@ TEST(http_timeout_is_not_resent) {
     });
 
     proteus::HttpClient http;
-    auto post = [&](const std::string& path, int timeout_ms, bool with_cancel) {
+    auto post = [&](const std::string& path, int timeout_ms, bool with_cancel, int connect_timeout_ms = 120000) {
         proteus::HttpRequest req;
         req.method = "POST";
         req.url = "http://127.0.0.1:" + std::to_string(port) + path;
         req.body = R"({"charge_card":1})";
         req.timeout_ms = timeout_ms;
+        req.connect_timeout_ms = connect_timeout_ms;
         if (with_cancel) req.should_cancel = []() { return false; };  // reads wait in poll()
         return http.request(req);
     };
@@ -1091,6 +1093,12 @@ TEST(http_timeout_is_not_resent) {
             failed += std::string(tc.path) + ": " + (res.ok() ? "ok" : res.error->message) + ", " +
                       std::to_string(count(tc.path)) + " request(s)\n";
         }
+    }
+    // The limit for connecting doesn't apply to the answer, which can take longer.
+    for (const bool with_cancel : {false, true}) {
+        http.clear_connection_pool();
+        const auto res = post("/late", 3000, with_cancel, 200);
+        if (!res.ok()) failed += "/late: " + res.error->message + "\n";
     }
 
     stop.store(true);

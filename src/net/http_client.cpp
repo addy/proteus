@@ -1196,7 +1196,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
         }
         if (!conn) {
             // The timeout is for a server that takes long to answer, not for one that can't be reached.
-            const int connect_ms = std::min(req.timeout_ms, 120000);
+            const int connect_ms = std::min(req.timeout_ms, req.connect_timeout_ms);
             auto sock_res = connect_tcp(u.host, u.port, connect_ms, cancel_ptr, cancelled);
             if (!sock_res.ok()) {
                 return Result<HttpResponseMeta>::Err(sock_res.error->message, sock_res.error->code);
@@ -1207,6 +1207,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
             conn->port = u.port;
             conn->insecure = req.insecure_skip_verify;
             conn->fd = *sock_res.value;
+            apply_socket_timeouts(conn->fd, req.timeout_ms);
 
             if (u.scheme == "https") {
                 auto tls = std::make_unique<TlsSession>();
