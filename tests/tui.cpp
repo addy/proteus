@@ -261,10 +261,10 @@ TEST(tui_headless_frame_render) {
     EXPECT_TRUE(!buffer_contains(buf, " AUTO "));
     EXPECT_TRUE(!buffer_contains(buf, "Ready"));
 
-    // 2. Rich transcript (User + Assistant Markdown/Reasoning + Tool diff row + Code Mode row)
+    // 2. Rich transcript (User + Assistant Markdown/Inline Thinking Summary + Tool diff row + Code Mode row)
     app.add_user_item("Inspect main.cpp and run a quick check.");
     app.add_assistant_item("Here is a **summary** with `code_exec`:\n```cpp\nint main() { return 0; }\n```",
-                           "Checking workspace layout first.");
+                           "Checking `workspace` layout first.");
     app.add_tool_item("tc_1", "edit", R"({"path":"src/main.cpp"})",
                       proteus::ToolExecutionResult{"Edited src/main.cpp", false,
                                                    "@@ -1,1 +1,1 @@\n-old\n+new\n", "allow"});
@@ -273,8 +273,31 @@ TEST(tui_headless_frame_render) {
 
     app.render_frame(buf, 120, 36);
     EXPECT_TRUE(buffer_contains(buf, "Inspect main.cpp"));
+    EXPECT_TRUE(buffer_contains(buf, "Checking workspace layout first."));
+    EXPECT_TRUE(buffer_contains(buf, "· summary"));
+    EXPECT_TRUE(!buffer_contains(buf, "▸ thought"));
     EXPECT_TRUE(buffer_contains(buf, "edit"));
     EXPECT_TRUE(buffer_contains(buf, "code_exec"));
+
+    // Long multi-line reasoning caps cleanly when collapsed and expands in full via Ctrl+O. It follows an edit,
+    // because next to a read-only step it is part of the "Explored" row.
+    app.add_tool_item("tc_3", "edit", R"({"path":"src/util.cpp"})",
+                      proteus::ToolExecutionResult{"Edited src/util.cpp", false, "", "allow"});
+    app.add_assistant_item(
+        "",
+        "Line one of reasoning.\nLine two of reasoning.\nLine three of reasoning.\n"
+        "Line four of reasoning.\nLine five hidden tail.\nLine six hidden tail.");
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "Line one of reasoning."));
+    EXPECT_TRUE(buffer_contains(buf, "+2 lines"));
+    EXPECT_TRUE(!buffer_contains(buf, "Line six hidden tail."));
+
+    InputEvent ctrl_o; ctrl_o.kind = InputEvent::Kind::Key; ctrl_o.key = KeyCode::Char;
+    ctrl_o.mods = kModCtrl; ctrl_o.text = "o";
+    EXPECT_TRUE(app.handle_event(ctrl_o));
+    app.render_frame(buf, 120, 36);
+    EXPECT_TRUE(buffer_contains(buf, "Line six hidden tail."));
+    EXPECT_TRUE(app.handle_event(ctrl_o));
 
     // 3. Composer typing + Shift+Enter newline + Ctrl+B toggles sidebar ON and OFF
     InputEvent k_a; k_a.kind = InputEvent::Kind::Key; k_a.key = KeyCode::Char; k_a.text = "h";
