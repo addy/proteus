@@ -426,6 +426,8 @@ public:
 
     std::map<std::string, McpServerStatus> status_snapshot() const;
     McpServerStatus server_status(const std::string& name) const;
+    // "Waiting for the MCP server docs…", with all that are being connected. Empty if there is none.
+    std::string waiting_text() const;
 
     // Returns LLM ToolSpecs for all connected MCP servers exposed directly ("mcp__<srv>__<tool>").
     std::vector<ToolSpec> direct_tool_specs();
@@ -511,6 +513,21 @@ private:
 
     std::atomic<bool> shutting_down_{false};
     BackgroundWork connecting_;
+};
+
+// Says which servers are still being connected after a second, while it exists. `say` runs on another thread.
+class McpWaitNotice {
+public:
+    McpWaitNotice(const McpManager& servers, std::function<void(const std::string& text)> say);
+    ~McpWaitNotice();
+    McpWaitNotice(const McpWaitNotice&) = delete;
+    McpWaitNotice& operator=(const McpWaitNotice&) = delete;
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool over_ = false;
+    std::thread thread_;
 };
 
 }  // namespace proteus

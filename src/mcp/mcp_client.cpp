@@ -1857,6 +1857,7 @@ std::vector<std::string> McpManager::connect_all(std::vector<std::string>* error
                 if (sit != schema_cache_.end() && !sit->second.empty()) continue;
             }
             targets.push_back(name);
+            statuses_[name].state = McpServerState::Connecting;
         }
     }
     if (targets.empty()) return {};
@@ -2028,6 +2029,28 @@ std::map<std::string, McpServerStatus> McpManager::status_snapshot() const {
     return statuses_;
 }
 
+std::string McpManager::waiting_text() const {
+    constexpr size_t kMostNames = 3;
+    std::vector<std::string> names;
+    size_t more = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [name, status] : statuses_) {
+            if (status.state != McpServerState::Connecting) continue;
+            if (names.size() < kMostNames) names.push_back(name);
+            else ++more;
+        }
+    }
+    if (names.empty()) return "";
+    if (more > 0) names.push_back(std::to_string(more) + " more");
+    std::string text = names.size() == 1 ? "Waiting for the MCP server " : "Waiting for the MCP servers ";
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i > 0) text += i + 1 == names.size() ? " and " : ", ";
+        text += names[i];
+    }
+    return text + "…";
+}
+
 McpServerStatus McpManager::server_status(const std::string& name) const {
     std::lock_guard<std::mutex> lk(mu_);
     if (auto it = statuses_.find(name); it != statuses_.end()) return it->second;
@@ -2168,6 +2191,24 @@ ToolExecutionResult McpManager::execute_tool(const std::string& server_name,
         (void)store_->log_tool_audit(aud);
     }
     return out;
+}
+
+McpWaitNotice::McpWaitNotice(const McpManager& servers, std::function<void(const std::string& text)> say)
+    : thread_([this, &servers, say = std::move(say)] {
+          std::unique_lock<std::mutex> lk(mu_);
+          if (cv_.wait_for(lk, std::chrono::seconds(1), [this] { return over_; })) return;
+          lk.unlock();
+          const std::string text = servers.waiting_text();
+          if (!text.empty()) say(text);
+      }) {}
+
+McpWaitNotice::~McpWaitNotice() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        over_ = true;
+    }
+    cv_.notify_all();
+    thread_.join();
 }
 
 }  // namespace proteus

@@ -972,6 +972,74 @@ def mcp_server_that_fails(box):
     assert f"notes: {error}notes has printed:\n  Loading.\n  Error: TOKEN" in output, (code, output)
 
 
+# It writes down which messages it gets. Its tool "wait" never answers.
+MCP_SERVER = b"""
+import json, sys, time
+
+def answer(message, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+
+for line in sys.stdin:
+    message = json.loads(line)
+    with open("messages.txt", "a") as log:
+        log.write(message.get("method", "answer") + "\\n")
+    if message.get("method") == "initialize":
+        time.sleep(float(sys.argv[1]))
+        answer(message, {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                         "serverInfo": {"name": "notes", "version": "1"}})
+    elif message.get("method") == "tools/list":
+        answer(message, {"tools": [{"name": "wait", "description": "Waits", "inputSchema": {"type": "object"}}]})
+"""
+
+
+def add_mcp_server(box, starts_after: float = 0) -> list[str]:
+    """Writes the server above, and returns the options that make Proteus use it under the name notes."""
+    box.write("server.py", MCP_SERVER)
+    server = {"command": sys.executable, "args": [box.path("server.py"), str(starts_after)], "expose": "direct"}
+    box.write("servers.json", json.dumps({"mcpServers": {"notes": server}}).encode())
+    return ["--mcp-config", "servers.json"]
+
+
+@check
+def start_that_waits_for_an_mcp_server(box):
+    """If a start has to wait for an MCP server, Proteus says for which one."""
+    box.write("note.txt", b"plum\n")
+    options = [*add_mcp_server(box, starts_after=2), *start_mock_model()]
+    code, output = box.run("--print", "What does the note say?", *options)
+    assert code == 0 and output.startswith("proteus: Waiting for the MCP server notes…\n"), (code, output)
+    code, output = box.run("--print", "What does the note say?", "--output-format", "jsonl", *options)
+    events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert code == 0 and {"type": "info", "message": "Waiting for the MCP server notes…"} in events, (code, output)
+    code, output = box.run("--mcp-config", "servers.json", "mcp", "tools", "notes")
+    assert code == 0 and output.startswith("Waiting for the MCP server notes…\n"), (code, output)
+    command = box.command("--tui", "--initial-prompt", "What does the note say?", *options)
+    with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Waiting for the MCP server notes…")
+        terminal.wait_for("The note says PLUM.")
+
+
+@check
+def esc_ends_an_mcp_call(box):
+    """Esc ends a call that an MCP server is busy with, and the server gets to know."""
+    class Model(MockModel):
+        def answer(self, messages):
+            return call_tool("mcp__notes__wait")
+
+    def server_got(message: bytes) -> bool:
+        return os.path.exists(box.path("messages.txt")) and message in box.read("messages.txt")
+
+    command = box.command("--tui", "--yolo", *add_mcp_server(box), *start_mock_model(Model))
+    with Terminal(command, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Ask Proteus")
+        terminal.press("Wait.\r")
+        terminal.wait_until(lambda: server_got(b"tools/call"), "the call")
+        pressed = time.monotonic()
+        terminal.press("\x1b")
+        terminal.wait_for("Turn cancelled.")
+        assert time.monotonic() - pressed < TIMEOUT / 4, "Esc took too long"
+        terminal.wait_until(lambda: server_got(b"notifications/cancelled"), "the message to the server")
+
+
 @check
 def watch_pid(box):
     """A process that is watched by its PID runs to its end."""
