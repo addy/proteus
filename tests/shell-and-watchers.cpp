@@ -624,7 +624,7 @@ TEST(a_command_that_reaches_its_limit_goes_on_as_a_task) {
 
 TEST(all_output_of_a_task_can_be_read) {
     Workspace ws("proteus_task_output");
-    std::string id;
+    std::string id, longest;
     for (const int lines : {20, 300000, 12000}) {  // fits, is too long to stay in memory, and is saved when asked for
         const std::string what = std::to_string(lines) + " lines: ";
         const std::string command = shell_command(ws.rt.shell, {"--print-log", std::to_string(lines)});
@@ -644,11 +644,44 @@ TEST(all_output_of_a_task_can_be_read) {
         const std::string most = ws.output_of_task(id, 1 << 30);
         CHECK_CASE(most.starts_with("... [the end of ") && !has(most, "[omitted") && most.size() > 60000 && most.size() < 66000,
                    what + "as much as a tool may give: " + std::to_string(most.size()));
+        if (lines == 300000) longest = id;
     }
 
-    // A subagent's files go when it does. The task stays, and with it the output.
+    // A session's files go when it ends, and so do those of a subagent. The task stays, and with it the output.
+    ws.tasks.delete_folder(ws.path("saved"));
     const std::string elsewhere = saved_in(*ws.tasks.get_output(id, 100, ws.path("other")).value);
     CHECK_CASE(has(elsewhere, "other") && !read_file_str(elsewhere).empty(), "in the folder of whoever asks: " + elsewhere);
+    const std::string file = saved_in(*ws.tasks.get_output(longest, 100, ws.path("other")).value);
+    CHECK_CASE(proteus::terminal_text(read_file_str(file)) == long_log(300000), "what didn't stay in memory is still in " + file);
+    ws.tasks.delete_folder(ws.path("other"));
+    CHECK_CASE(!file_exists(elsewhere) && file_exists(file), "a folder that no task needs goes at once");
+}
+
+TEST(a_folder_with_output_stays_while_a_task_may_need_it) {
+    Workspace ws("proteus_task_folder");
+    ws.put("saved/earlier.log", "x");
+    {
+        proteus::ShellTaskManager tasks;
+        ws.rt.shell_tasks = &tasks;
+        const std::string command = shell_command(ws.rt.shell, {"--print-until", ws.path("stop")});
+        EXPECT_TRUE(ws.run("shell", "{\"command\":" + json_quote(command) + ",\"background\":true}").in_background);
+        tasks.delete_folder(ws.path("saved"));
+        CHECK_CASE(file_exists(ws.path("saved/earlier.log")), "a running command could still print a lot");
+    }
+    CHECK_CASE(!file_exists(ws.path("saved")), "it goes when Proteus ends");
+}
+
+TEST(output_that_gets_short_names_the_file_with_all_of_it) {
+    Workspace ws("proteus_task_same_lines");
+    std::string lines;
+    while (lines.size() <= 16 << 20) lines += "the same line again and again\n";
+    ws.put("same.txt", lines);
+    const std::string command = std::string(ws.rt.shell == "cmd" ? "type" : "cat") + " same.txt";
+    const std::string id = task_in(ws.run("shell", "{\"command\":" + json_quote(command) + ",\"background\":true}").output);
+    CHECK_CASE(has(ws.run("bg_wait", "{\"id\":\"" + id + "\",\"timeout\":60}").output, "exit 0"), id);
+    const std::string output = ws.output_of_task(id);
+    CHECK_CASE(output.size() < 2000 && has(output, "bytes left out"), output.substr(0, 3000));
+    CHECK_CASE(read_file_str(saved_in(output)) == lines, output);
 }
 
 TEST(a_command_ends_at_its_limit_if_nobody_can_look_after_it) {

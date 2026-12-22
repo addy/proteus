@@ -1203,10 +1203,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     next_prune_at_tokens_ = 0;
     last_turn_cache_miss_ = false;
 
-    if (!spill_dir_.empty()) {
-        remove_output_folder(spill_dir_);
-        spill_dir_.clear();
-    }
+    delete_spill_dir();
     session_tag_ = generate_session_tag();
 
     if (!store_ || !store_->is_open()) {
@@ -1339,6 +1336,12 @@ std::vector<Message> AgentLoop::transcript() const {
     return messages_;
 }
 
+void AgentLoop::delete_spill_dir() {
+    if (shell_tasks_) shell_tasks_->delete_folder(spill_dir_);
+    else remove_output_folder(spill_dir_);
+    spill_dir_.clear();
+}
+
 void AgentLoop::close_session() {
     if (session_started_ && hooks_) {
         std::string payload = make_hook_payload(session_id_, "", "{}");
@@ -1353,10 +1356,7 @@ void AgentLoop::close_session() {
         std::lock_guard<std::mutex> tlk(tool_search_mu_);
         seen_tool_search_decls_.clear();
     }
-    if (!spill_dir_.empty()) {
-        remove_output_folder(spill_dir_);
-        spill_dir_.clear();
-    }
+    delete_spill_dir();
 }
 
 Result<std::string> find_provider(const AppConfig& cfg, const std::string& name) {
