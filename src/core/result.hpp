@@ -13,6 +13,16 @@ struct Error {
     int code = 0;
 };
 
+// Codes for errors of requests and turns that some callers treat in their own way. Other errors have -1, and -2
+// means that the user cancelled. All codes are in this list, so that no two get the same number.
+constexpr int kErrConnectionLost = -3;  // the connection ended before all of a response had arrived
+constexpr int kErrOutputLimit = -4;     // the output limit cut off the reply
+constexpr int kErrRefused = -5;         // the provider stopped the reply because of its content
+constexpr int kErrRefusedLater = -6;    // the same, but the prompt stays in the conversation
+constexpr int kErrTurnLimit = -7;       // the turn limit was reached before the model gave an answer
+constexpr int kErrLasting = -8;         // it would fail again: the proxy refuses it, or the certificate isn't valid
+constexpr int kErrNotRunning = -9;      // nobody listens at an address of this computer
+
 template <typename T>
 struct Result {
     std::optional<T> value;

@@ -78,7 +78,7 @@ proteus/
 │   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes
 │   │   ├── zip_file_close.cpp  # Corrects how Cosmopolitan closes files while another thread opens one in /zip
 │   │   ├── sched_yield.cpp     # Corrects how Cosmopolitan's threads wait on Intel Macs
-│   │   └── result.hpp          # Result<T> / Status (no exceptions)
+│   │   └── result.hpp          # Result<T> / Status (no exceptions), and all error codes
 │   ├── overlay/overlay.cpp/hpp # 3-layer VFS, SKILL.md YAML parser, hierarchical AGENTS.md discovery
 │   ├── net/
 │   │   ├── http_client.cpp/hpp # mbedTLS 3.6 keep-alive pool, HTTP/1.1 + SSE + gzip

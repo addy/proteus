@@ -223,17 +223,12 @@ struct StreamEvent {
 
 using StreamEventCallback = std::function<bool(const StreamEvent&)>;
 
-// Error code for a reply that the output limit cut off (see also kErrConnectionLost).
-constexpr int kErrOutputLimit = -4;
-
 // Whether a stop reason, of any provider, means that the reply reached the output limit.
 bool is_output_limit_stop(std::string_view stop_reason);
 
-// Error code for a reply that the provider stopped because of its content, for example Claude's
+// kErrRefused is for a reply that the provider stopped because of its content, for example Claude's
 // refusals and content filters. Its Error event has the provider's reason in `stop_reason`.
 // A model that declines in its own words is different: that is an answer, with kDeclinedStop.
-constexpr int kErrRefused = -5;
-constexpr int kErrRefusedLater = -6;  // the same, but the prompt stays in the conversation
 constexpr const char* kDeclinedStop = "refusal";
 
 // Whether an error means that the conversation doesn't fit into the model's context window. The status is 0 if the error
