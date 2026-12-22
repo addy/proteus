@@ -93,6 +93,9 @@ struct SessionPrefix {
 std::string generate_id(std::string_view prefix);
 int64_t unix_now_sec();
 int64_t unix_now_ms();
+
+// Has to run before anything else uses SQLite. On Windows, it lets SQLite find the folder for its temporary files.
+void prepare_sqlite();
 Status ensure_parent_dirs(const std::string& file_path);
 Status ensure_dir_recursive(const std::string& dir_path);
 

@@ -462,10 +462,26 @@ std::string store_message_text(const std::string& content_json) {
 
 }  // namespace
 
+// SQLite looks for a folder where it may write and search with the bits 03. On Windows, both have other values.
+static int store_access(const char* path, int mode) { return access(path, mode == 03 ? W_OK | X_OK : mode); }
+
+void prepare_sqlite() {
+    static const bool done = [] {
+        sqlite3_vfs* vfs = store_is_windows_host() ? sqlite3_vfs_find(nullptr) : nullptr;
+        if (vfs) {
+            vfs->xSetSystemCall(vfs, "access", reinterpret_cast<sqlite3_syscall_ptr>(store_access));
+            sqlite3_temp_directory = sqlite3_mprintf("%s", own_path(temp_folder()).c_str());
+        }
+        return true;
+    }();
+    (void)done;
+}
+
 Store::~Store() { close(); }
 
 Status Store::open(const std::string& path, const std::function<void()>& on_wait) {
     const std::string db_path = own_path(path);
+    prepare_sqlite();
     std::lock_guard<std::mutex> lock(mu_);
     if (db_) {
         sqlite3_close(db_);
@@ -502,8 +518,8 @@ Status Store::open(const std::string& path, const std::function<void()>& on_wait
     // run is saved, so this waits longer than saving does later. On Windows, `proteus sessions prune` locks a large one for a while.
     WaitToOpen wait{on_wait};
     sqlite3_busy_handler(db_, WaitToOpen::again, &wait);
-    // What SQLite needs for a moment, to sort many rows or for VACUUM, stays in memory. On Windows it finds no folder for
-    // temporary files, and on a full disk they would take even more space.
+    // What SQLite needs for a moment, to sort many rows or for VACUUM, stays in memory. On a full disk, temporary files
+    // would take even more space.
     (void)exec_sql_locked("PRAGMA temp_store = MEMORY");
 
     // Cosmopolitan builds SQLite with SQLITE_OS_UNIX even on Windows; POSIX WAL's

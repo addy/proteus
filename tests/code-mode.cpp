@@ -7,6 +7,7 @@
 #include "js/code_mode.hpp"
 #include "js/promoted_tools.hpp"
 #include "overlay/overlay.hpp"
+#include "store/query_engine.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 
@@ -457,4 +458,37 @@ TEST(what_a_script_cannot_do_gets_a_hint) {
     AgentRig rig("proteus_no_modules", kNoServer);
     const auto plugin = rig.hooks.load_js_plugin_source("p", "import fs from 'fs';\nexport default () => {};\n", "p.ts");
     CHECK_CASE(!plugin.ok() && has(plugin.error->message, "line 1: `import` isn't supported"), "a plugin: " + (plugin.ok() ? "" : plugin.error->message));
+}
+
+// --- session.query ---
+
+TEST(session_query_sorts_more_than_fits_in_its_memory) {
+    // SQLite sorts up to 2 MB in memory. This is about 6 MB.
+    const std::string rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000), "
+                             "t AS (SELECT i, hex(randomblob(60)) AS text FROM n) ";
+    for (const char* query : {"SELECT min(i), max(i), count(*) FROM (SELECT i FROM t ORDER BY text LIMIT 40000)",
+                              "SELECT min(i), max(i), count(DISTINCT text) FROM t"}) {
+        const auto res = run_alone("const found = await session.query(`" + rows + query + "`);\nreturn Object.values(found.rows[0]).join();");
+        CHECK_CASE(!res.is_error && res.output == "1,40000,40000", std::string(query) + " -> " + res.output);
+    }
+}
+
+TEST(session_query_leaves_out_the_secret_files_that_grep_does) {
+    const std::string ws = make_temp_dir("proteus_query_secrets");
+    // Proteus keeps the user's settings in this workspace, too.
+    const std::string settings = ws + "/settings";
+    WithEnv on_windows("APPDATA", settings.c_str()), on_unix("XDG_CONFIG_HOME", settings.c_str());
+    for (const char* name : {".env.local", ".docker/tool.ts", ".proteus/config.json", ".proteus/state.db-shm", "certs/server.key", "certs/site.pem",
+                             "id_rsa", "settings/proteus/config.json", "settings/proteus/state.db", "settings/proteus/state.db-shm",
+                             "settings/other/config.json", "src/keys.ts"}) {
+        proteus::ensure_parent_dirs(ws + "/" + name);
+        write_file_str(ws + "/" + name, "export function shown() {}\n");
+    }
+    proteus::QueryEngine queries(nullptr, "s", ws);
+    const auto files = queries.execute_json("SELECT path FROM repo_files ORDER BY path");
+    CHECK_CASE(files.ok() && has(*files.value, R"("rows":[{"path":"settings/other/config.json"},{"path":"src/keys.ts"}])"),
+               "repo_files: " + (files.ok() ? *files.value : files.error->message));
+    const auto symbols = queries.execute_json("SELECT path FROM repo_symbols ORDER BY path");
+    CHECK_CASE(symbols.ok() && has(*symbols.value, R"("rows":[{"path":"src/keys.ts"}])"),
+               "repo_symbols: " + (symbols.ok() ? *symbols.value : symbols.error->message));
 }
