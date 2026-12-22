@@ -35,10 +35,19 @@ If several of these files have an entry for the same server, the entries are mer
 | `command`, `args`, `env` | `stdio` | Child process JSON-RPC over newline-delimited stdin/stdout. `command` is a name on `PATH`, such as `npx` (on Windows, too), or a path. See [how programs are started](TOOLS_AND_SAFETY.md#how-programs-are-started) |
 | `url`, `headers` | `Streamable HTTP` | HTTP POST JSON-RPC with SSE response streaming and `Mcp-Session-Id` tracking |
 | `expose` | Both | `"codemode"` *(default)*, `"direct"`, or `"both"` |
+| `timeout` | Both | [How long a call may take](#how-long-a-call-may-take), in milliseconds. The default is `60000`, the least is `1000` |
 | `disabled` | Both | Set `true` in a higher overlay layer to disable a baked-in server |
 | `oauth` | `Streamable HTTP` | Optional OAuth 2.1 overrides |
 
-A `tools/call` that gets no answer within 60 seconds fails with an error. It isn't sent again, because the server may still be running it.
+### How Long a Call May Take
+
+A server has one minute to carry out a call, or as long as its `timeout` says. The time in which it reads the request counts, too. The clock starts again when the server reports progress (`notifications/progress`). It stands still while the server waits for you or the model, and starts again with the answer.
+
+A server that keeps reporting progress has one hour in total, or its `timeout` if that is longer.
+
+When the time is up, the call fails, and Proteus tells the server to stop (`notifications/cancelled`). **Esc** does the same at once. The call isn't sent again. The error tells the model that the server may have carried it out.
+
+Connecting to a server has a limit of its own, 10 to 20 seconds.
 
 ### When a Server Doesn't Start
 

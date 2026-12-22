@@ -1832,6 +1832,8 @@ std::optional<std::string> users_command_output(const Message& message, std::str
 
 McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
     return [this](const McpSamplingRequest& sreq) -> Result<McpSamplingResponse> {
+        const auto cancelled = [&] { return sreq.cancelled && sreq.cancelled(); };
+        const char* const kCancelled = "The request was cancelled";
         std::string perm_tool = "mcp_sampling:" + sreq.server_name;
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, perm_tool,
@@ -1841,6 +1843,7 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
                 return Result<McpSamplingResponse>::Err("MCP sampling blocked by hook: " + ho.reason);
             }
         }
+        if (cancelled()) return Result<McpSamplingResponse>::Err(kCancelled);
 
         if (permissions_) {
             PermissionRequest preq;
@@ -1865,10 +1868,12 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
         sampling_msg.text = sreq.user_prompt_preview;
         creq.messages.push_back(std::move(sampling_msg));
 
+        creq.should_cancel = sreq.cancelled;
         creq.hold_events = true;
         // The server gives up its own request after a while, usually after a minute.
         creq.retry.busy_ms = std::min<int64_t>(creq.retry.busy_ms, 30000);
-        creq.on_pause = nullptr;  // nobody is told to press Esc, which doesn't reach this request
+        // The countdown to the next try tells the user to press Esc, but that only ends calls.
+        if (!sreq.during_call) creq.on_pause = nullptr;
 
         std::string text;
         std::string stop = "endTurn";
@@ -1879,6 +1884,7 @@ McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
             if (ev.kind == StreamEventKind::Error) stream_err = ev.text;
             return true;
         });
+        if (cancelled()) return Result<McpSamplingResponse>::Err(kCancelled);
         if (!st.ok()) return Result<McpSamplingResponse>::Err(st.error->message);
         if (!stream_err.empty()) return Result<McpSamplingResponse>::Err("Provider error: " + stream_err);
         return Result<McpSamplingResponse>::Ok(McpSamplingResponse{std::move(text), cfg_.model, stop});
@@ -3326,7 +3332,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         std::string srv, tool;
         if (McpManager::parse_qualified_tool_name(tool_name, srv, tool)) {
             return apply_post_hook(mcp_->execute_tool(srv, tool, effective_args, session_id_, parent_call_id,
-                                                      hook_question));
+                                                      hook_question, should_cancel));
         }
         if (!resource.tool_name.empty()) {
             PermissionDecision dec{true, "allow", ""};
@@ -3334,7 +3340,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             t0 = unix_now_ms();  // leaves out the time the question was open
             ToolExecutionResult res{"Permission denied: " + dec.reason, true, "", dec.decision_label};
             if (dec.allowed) {
-                auto content = mcp_->read_resource(resource_server, resource.target);
+                auto content = mcp_->read_resource(resource_server, resource.target, should_cancel);
                 res = content.ok()
                           ? ToolExecutionResult{std::move(*content.value), false, "", dec.decision_label}
                           : ToolExecutionResult{"Error: " + content.error->message, true, "", dec.decision_label};
