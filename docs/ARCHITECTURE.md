@@ -233,7 +233,7 @@ What is in the fat file, measured by symbol size. The parts add up to slightly m
 | `sqlite3` *(amalgamation + `SQLITE_OMIT_*` + `sqlite_stubs.c`)* | Session, audit, KV, and token persistence | ~1.11 MB |
 | `quickjs-ng` *(`-DNDEBUG -D__STDC_NO_ATOMICS__=1`)* | Code Mode sandbox, JS plugins, and `libregexp` grep | ~1.10 MB |
 | Cosmopolitan `-mtiny` (`libcosmo`) and `libgrapheme` | Portable 6-OS runtime, allocators, `pledge`/`unveil`; Unicode 15 grapheme cluster & width tables | ~0.77 MB |
-| `mbedTLS` *(trimmed TLS 1.2/1.3 client, `RSA_NO_CRT`, HW AES)* | TLS 1.2/1.3, SHA-256 (PKCE & AWS SigV4), crypto | ~0.32 MB |
+| `mbedTLS` *(trimmed TLS 1.2/1.3 client, safe on several threads, `RSA_NO_CRT`, HW AES)* | TLS 1.2/1.3, SHA-256 (PKCE & AWS SigV4), crypto | ~0.32 MB |
 | `yyjson` *(trimmed reader + mutable writer)* | Fast C JSON parser/serializer | ~0.22 MB |
 | `libcxx` | C++ standard library | ~0.18 MB |
 | `/zip/` runtime assets *(level-9 deflate, stripped `cacert.pem`)* | Mozilla CA bundle (~98 KB), PNG marks, skills, prompts, zoneinfo | ~0.15 MB |
