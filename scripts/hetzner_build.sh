@@ -147,6 +147,11 @@ ensure_firewall() {
     rm -f "$tmp_rules"
 }
 
+# When this machine's public address changes, the firewall blocks it until the rule is updated.
+update_firewall_if_blocked() {
+    ssh -n "${SSH_OPTS[@]}" "${REMOTE_USER}@$1" true 2>/dev/null || (ensure_firewall) || true
+}
+
 resolve_image() {
     if [[ "$IMAGE" != "auto" ]]; then
         echo "$IMAGE"
@@ -163,6 +168,7 @@ resolve_image() {
 
 remote_activity_probe() {
     local ip="$1"
+    update_firewall_if_blocked "$ip"
     ssh "${SSH_OPTS[@]}" "${REMOTE_USER}@${ip}" 'bash -s' <<'EOF'
 set -euo pipefail
 mkdir -p /tmp/proteus-active-jobs
@@ -182,7 +188,7 @@ last=0
 if [ -f /tmp/proteus-last-activity ]; then
   last=$(cat /tmp/proteus-last-activity 2>/dev/null || echo 0)
 fi
-[ "$last" -gt 0 ] || last=$now
+[ "${last:-0}" -gt 0 ] || last=$now
 echo "ACTIVE=${active}"
 echo "IDLE_SECS=$((now - last))"
 EOF
@@ -198,7 +204,7 @@ ensure_up() {
     local ip
     ip="$(get_server_ip)"
     if [[ -n "$ip" ]]; then
-        if [[ "$refresh_fw" == "1" ]]; then ensure_firewall; fi
+        if [[ "$refresh_fw" == "1" ]]; then ensure_firewall; else update_firewall_if_blocked "$ip"; fi
         echo "==> Reusing running Hetzner builder '$SERVER_NAME' ($ip, workspace=$WORKSPACE_SLUG)" >&2
         flock -u 7
         echo "$ip"
@@ -368,7 +374,10 @@ stop_builder() {
     fi
     if [[ "$force_stop" != "1" ]]; then
         local probe active
-        probe="$(remote_activity_probe "$ip" 2>/dev/null || true)"
+        if ! probe="$(remote_activity_probe "$ip")"; then
+            echo "==> '$SERVER_NAME' doesn't answer, so builds may still be running. Skipping teardown (set HETZNER_FORCE=1 to delete it anyway)."
+            return
+        fi
         active="$(printf '%s\n' "$probe" | awk -F= '/^ACTIVE=/{print $2}')"
         if [[ -n "$active" ]]; then
             echo "==> Active build(s) still running on '$SERVER_NAME': $active. Skipping teardown (set HETZNER_FORCE=1 to override)."
@@ -461,7 +470,11 @@ exec 9>'/tmp/proteus-ws-${WORKSPACE_SLUG}.lock'
 flock 9
 LEASE='/tmp/proteus-active-jobs/${WORKSPACE_SLUG}-${target}-\$\$.lease'
 printf 'pid=%s\nworkspace=%s\nop=%s\n' \"\$\$\" '$WORKSPACE_SLUG' '$target' > \"\$LEASE\"
-trap 'rm -f \"\$LEASE\"; date +%s > /tmp/proteus-last-activity' EXIT
+# /tmp is kept in memory, so every run gets a folder of its own there and removes it.
+export TMPDIR=\"/tmp/proteus-run-\$\$\"
+trap 'rm -rf \"\$TMPDIR\" || true; rm -f \"\$LEASE\"; date +%s > /tmp/proteus-last-activity' EXIT
+for old in /tmp/proteus-run-*; do kill -0 \"\${old##*-}\" 2>/dev/null || rm -rf \"\$old\" || true; done
+mkdir -p \"\$TMPDIR\"
 cd '$REMOTE_WS_DIR'
 if [ ! -x third_party/cosmocc/bin/cosmoc++ ]; then
     (
@@ -472,8 +485,23 @@ if [ ! -x third_party/cosmocc/bin/cosmoc++ ]; then
         fi
     ) 8>/tmp/proteus-fetch.lock
 fi
-echo \"==> Building '$target' in workspace '$WORKSPACE_SLUG' with \$(nproc) cores...\"
-make -j\$(nproc) '$target'
+# Two builds at a time. More wouldn't finish sooner, and together they could use up the memory.
+waiting=
+until { exec 7>/tmp/proteus-build-1.lock && flock -n 7; } || { exec 7>/tmp/proteus-build-2.lock && flock -n 7; }; do
+    [ -n \"\$waiting\" ] || echo '==> Two other builds are running. Waiting until one of them is done...'
+    waiting=yes
+    sleep 2
+done
+# One job per GB of free memory, but at least 2 and no more than there are cores.
+jobs=\$(( \$(awk '/^MemAvailable:/ { print \$2 }' /proc/meminfo) / 1048576 ))
+[ \"\$jobs\" -le \"\$(nproc)\" ] || jobs=\$(nproc)
+[ \"\$jobs\" -ge 2 ] || jobs=2
+echo \"==> Building '$target' in workspace '$WORKSPACE_SLUG' with \$jobs jobs...\"
+# Neither a test that hangs nor a program that it leaves behind may keep the place of this build.
+rc=0
+timeout -k 30 30m make -j\$jobs '$target' 7>&- < /dev/null || rc=\$?
+[ \$rc -ne 124 ] || echo \"==> Stopped '$target', because it wasn't done after 30 minutes.\"
+[ \$rc -eq 0 ] || exit \$rc
 avail_mb=\$(df -Pm /mnt/proteus | awk 'NR==2{print \$4}')
 if [ \"\${avail_mb:-9999}\" -lt 1536 ]; then
     echo \"==> Warning: proteus-cache volume has only \${avail_mb} MiB free. Run 'make remote-prune' to clear old worktree builds.\"
@@ -512,7 +540,7 @@ case "$CMD" in
     reap)
         IP="$(get_server_ip)"
         [[ -n "$IP" ]] || exit 0
-        PROBE="$(remote_activity_probe "$IP" 2>/dev/null || true)"
+        PROBE="$(remote_activity_probe "$IP" || true)"
         ACTIVE="$(printf '%s\n' "$PROBE" | awk -F= '/^ACTIVE=/{print $2}')"
         IDLE_SECS="$(printf '%s\n' "$PROBE" | awk -F= '/^IDLE_SECS=/{print $2}')"
         if [[ -n "$ACTIVE" ]]; then
