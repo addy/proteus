@@ -89,7 +89,7 @@
 | `--no-instructions` | Disable `AGENTS.md` / `CLAUDE.md` discovery |
 | `--ca-bundle <path>` | Override CA bundle (default: `/zip/certs/cacert.pem`). See [Proxies & Certificates](CONFIGURATION.md#proxies--certificates) |
 | `--insecure` | Skip TLS certificate verification (local dev only) |
-| `--output-format <text\|jsonl>` | Output format for `--print`. In `jsonl`, the `input_tokens` of a `usage` event are the whole prompt, including `cache_read_tokens` and `cache_write_tokens` |
+| `--output-format <text\|jsonl>` | What `--print`, `watch` and `--chat` write to stdout: the model's text (default), or a line of JSON for everything that happens. See [Output for Scripts](#output-for-scripts) |
 | `--show-reasoning` | Stream reasoning/thinking deltas to stderr |
 | `--version` | Print version and exit |
 
@@ -135,7 +135,7 @@ By default, `proteus serve-mcp` exposes `read`, `write`, `edit`, `glob`, `grep`,
 | `--cooldown <duration>` | `5s` | Minimum spacing between auto-turns to coalesce bursts (min `250ms`) |
 | `--max-turns-auto <n>` | `5` | Hard cap on auto-turns (clamped `1..50`). After the last one, Proteus [stops what still runs in the background](TOOLS_AND_SAFETY.md#background-work--reactive-watchers) |
 | `--max-triggers <n>` | `50` | Max raw watcher triggers for repeating watches |
-| `--output-format <text\|jsonl>` | `text` | Emit JSONL events (`watch_trigger`, `watch_turn_done`, `watch_done`) |
+| `--output-format <text\|jsonl>` | `text` | With `jsonl`, stdout has a line of JSON for everything that happens. See [Output for Scripts](#other-modes) |
 
 ## Pipes & Scripts
 
@@ -164,6 +164,108 @@ proteus --print "Why did this build fail?" < build.log
   $OutputEncoding = [Console]::OutputEncoding = [Text.Encoding]::UTF8
   ```
 
+### Output for Scripts
+
+With `--output-format jsonl`, stdout has a line of JSON for everything that happens, as soon as it happens. That works with `--print`, `proteus watch` and `--chat`, and in packed programs that print without `--print`. Here is a whole run:
+
+```json
+{"type":"session","session_id":"ses_e6152f574a8f0fb3","provider":"anthropic","model":"claude-opus-5-6"}
+{"type":"usage","input_tokens":1180,"output_tokens":1}
+{"type":"reasoning_delta","text":"I'll look at the settings."}
+{"type":"thinking_signature_delta","text":"EqQBCgIYAhIM"}
+{"type":"tool_call_start","tool_id":"toolu_01","tool_name":"read"}
+{"type":"tool_call_arg_delta","text":"{\"path\": \"settings.toml\"}","tool_id":"toolu_01","tool_name":"read"}
+{"type":"tool_call_end","tool_id":"toolu_01","tool_name":"read"}
+{"type":"usage","input_tokens":1180,"output_tokens":41}
+{"type":"done","stop_reason":"tool_use"}
+{"type":"tool_result","tool_id":"toolu_01","tool_name":"read","is_error":false,"output":"1: retries = 3\n"}
+{"type":"usage","input_tokens":2420,"output_tokens":1,"cache_read_tokens":1180}
+{"type":"text_delta","text":"Proteus tries 3 times."}
+{"type":"usage","input_tokens":2420,"output_tokens":12,"cache_read_tokens":1180}
+{"type":"done","stop_reason":"end_turn"}
+{"type":"result","is_error":false,"exit_code":0,"session_id":"ses_e6152f574a8f0fb3","text":"Proteus tries 3 times.","turns":2,"tool_calls":1,"input_tokens":3600,"output_tokens":53,"cache_read_tokens":1180}
+```
+
+**This output can contain secrets that the terminal never shows.** A `tool_result` is complete: if the model reads a file with a password, the password is in it. Think of that before you save the output or let a CI job print it.
+
+| `type` | What it says |
+|---|---|
+| `session` | Always the first line, unless Proteus ends before it has a session. The ID is for `--resume` and `--audit` |
+| `text_delta`, `reasoning_delta` | The next piece of the model's text, or of its thoughts if the provider sends them |
+| `thinking_signature_delta`, `reasoning_item` | Data that the provider needs to recognize these thoughts later. There is nothing in it to read |
+| `tool_call_start`, `tool_call_arg_delta`, `tool_call_end` | The model calls a tool. The pieces in `text` add up to the arguments, which are JSON |
+| `usage` | The tokens of this request so far, so the last of these lines counts. `input_tokens` is the whole prompt, including `cache_read_tokens` and `cache_write_tokens` |
+| `done` | The model's reply has ended. `stop_reason` is the provider's word for the reason |
+| `tool_result` | What a tool gave back, in the order of the calls. `is_error` is `true` if the call failed. A call in a reply that was cut off doesn't run, so it has no result |
+| `result` | Always the last line (see below) |
+
+These lines come only if there is a reason for them:
+
+```json
+{"type":"info","message":"Added 1.2 KB of piped input to the prompt."}
+{"type":"warning","message":"Proteus ends and stops what still runs in the background: npm run dev"}
+{"type":"reasoning_item","text":"{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"gAAAAB\"}"}
+{"type":"error","text":"Internal server error"}
+{"type":"incomplete","reason":"output_limit","message":"The answer was cut off at the output limit. Ask to continue, or raise the limit with --max-tokens."}
+{"type":"dry_run_summary","staged_files":1,"skipped_commands":0,"summary":"[dry-run] 1 staged file(s), 0 skipped command(s)/call(s), 20 virtual bytes"}
+```
+
+- `info` and `warning`: what Proteus tells the user on stderr, too.
+- `error`: the provider broke off its reply with this error.
+- `incomplete`: the answer isn't complete. See [Incomplete Answers](#incomplete-answers).
+- `dry_run_summary`: what `--dry-run` has held back.
+
+New types and fields can be added, so skip what you don't know.
+
+#### The Last Line
+
+`result` comes at the end, whatever happened: after a wrong option, if the session is open in another window, and after `Ctrl+C`, too. If it is missing, Proteus was killed, or nobody read its output any more.
+
+```json
+{"type":"result","is_error":true,"exit_code":1,"session_id":"ses_96aca48f21a5ec84","error":"Provider error: Internal server error"}
+```
+
+| Field | Meaning |
+|---|---|
+| `is_error` | `false` if everything went well |
+| `exit_code` | The [exit code](#exit-codes) of Proteus |
+| `session_id` | The ID from the first line |
+| `error` | What went wrong, as on stderr |
+| `reason` | Why the answer is incomplete, if it is |
+| `text` | The answer: the model's last reply. What it said between its tool calls is only in `text_delta` |
+| `turns`, `tool_calls` | How often the model replied, and how many tools it called |
+| `input_tokens`, `output_tokens`, `cache_read_tokens` | The tokens of all requests together |
+
+A field that has nothing to say is left out. To get only the answer, in a Unix shell with [jq](https://jqlang.org) and in PowerShell:
+
+```sh
+proteus --print "Review this." --output-format jsonl | jq -r 'select(.type == "result") | .text'
+```
+
+```powershell
+proteus --print "Review this." --output-format jsonl | ConvertFrom-Json | Where-Object type -eq result | ForEach-Object text
+```
+
+#### Other Modes
+
+With `--chat` and `proteus watch`, each turn has a `result` without an `exit_code`, because more can follow. `watch` puts it between two lines of its own, and ends with `watch_done`. If it can't start, the last line is a `result`.
+
+```json
+{"type":"watch_trigger","watcher_id":"w_7f0b8468182ccbd6","trigger_index":1,"trigger_max":1,"title":"output bg_0e5c5cd4420d3a73 /ready/","summary":"Output watcher w_7f0b8468182ccbd6 matched /ready/ on bg_0e5c5cd4420d3a73 (#1):\nserver ready"}
+{"type":"result","is_error":false,"session_id":"ses_a8b9ad01436e50a4","text":"Fine.","turns":1,"tool_calls":0,"input_tokens":10,"output_tokens":2,"cache_read_tokens":0}
+{"type":"watch_turn_done","watcher_id":"w_7f0b8468182ccbd6","trigger_index":1,"trigger_max":1,"title":"output bg_0e5c5cd4420d3a73 /ready/","summary":"Output watcher w_7f0b8468182ccbd6 matched /ready/ on bg_0e5c5cd4420d3a73 (#1):\nserver ready","status":"ok"}
+{"type":"watch_done","watcher_id":"w_7f0b8468182ccbd6","auto_turns":1,"errors":0,"cancelled":false}
+```
+
+`status` is `ok`, `incomplete` or `error`.
+
+`--replay` and `--replay-cassette` have only these lines, one for each recorded call and one for all of them:
+
+```json
+{"type":"replay_step","index":0,"audit_id":"aud_4147811784dac57c","parent_call_id":"","tool_name":"read","recorded_decision":"allow","replayed_decision":"allow","hook_reason":"","decision_changed":false,"blocked_by_hook":false}
+{"type":"replay_summary","source_id":"ses_4c723a19c82c5acb","total_steps":1,"matched_decisions":1,"changed_decisions":0,"newly_denied":0,"newly_allowed":0}
+```
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -187,7 +289,7 @@ After other errors of the provider's server (`500`, `502`, `504`, or `520` to `5
 
 ### Incomplete Answers
 
-An answer is incomplete if the connection was lost before the provider ended it, or if the model reached its output limit or the turn limit. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, the last line says so:
+An answer is incomplete if the connection was lost before the provider ended it, or if the model reached its output limit or the turn limit. `--print` then exits with `1`: the partial text is on stdout and the reason on stderr. With `--output-format jsonl`, a line of its own says so, and the last line has the same `reason`:
 
 ```json
 {"type":"incomplete","reason":"output_limit","message":"The answer was cut off at the output limit. Ask to continue, or raise the limit with --max-tokens."}

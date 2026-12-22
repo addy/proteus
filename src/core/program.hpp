@@ -120,6 +120,10 @@ struct ProgramStart {
 // Starts a program with exactly these arguments, in exactly this folder, or says why it can't.
 Result<StartedProgram> start_program(const ProgramStart& start);
 
+// When SIGINT, SIGTERM or SIGHUP ends Proteus, `call` comes first. It runs in the signal handler, so it can only use
+// async-signal-safe functions.
+void before_signal_ends_us(void (*call)(int sig));
+
 // A pipe whose ends other programs don't inherit, unless start_program() is given them.
 bool open_pipe(int fds[2]);
 

@@ -1870,7 +1870,7 @@ TEST(cut_replies_are_reported) {
     }
 
     // 8. --print: exit code 1, the partial text on stdout, the reason on stderr, and in jsonl output
-    //    a last line that says that the answer is incomplete.
+    //    a line that says that the answer is incomplete, followed only by the result.
     if (!skip_on_windows("needs /bin/sh")) {
         const std::string lost = sse_http(reply_text(Kind::Anthropic, "The fix is"), 500);
         const std::string limit = sse_http(reply_text(Kind::Anthropic, "The first part") + reply_end(Kind::Anthropic, true));
@@ -1887,23 +1887,23 @@ TEST(cut_replies_are_reported) {
             });
         }
         for (auto& t : threads) t.join();
-        auto last_line = [](std::string s) {
-            while (!s.empty() && s.back() == '\n') s.pop_back();
-            return s.substr(s.find_last_of('\n') + 1);
+        auto ends_as_incomplete = [](const std::string& out, const std::string& reason) {
+            const size_t at = out.find("\n{\"type\":\"incomplete\",\"reason\":\"" + reason + "\"");
+            const size_t next = at == std::string::npos ? at : out.find('\n', at + 1);
+            return next != std::string::npos && out.substr(next + 1).starts_with(R"({"type":"result","is_error":true,"exit_code":1,)") &&
+                   out.find('\n', next + 1) == out.size() - 1;
         };
         const CliRun& r0 = cases[0].run;
         CHECK_CASE(r0.code == 1 && r0.out.starts_with("The fix is") && r0.err.find("connection ended") != std::string::npos,
                    "--print, lost connection: " + std::to_string(r0.code) + " | " + r0.out + " | " + r0.err);
         const CliRun& r1 = cases[1].run;
-        CHECK_CASE(r1.code == 1 && last_line(r1.out).starts_with(R"({"type":"incomplete","reason":"connection_lost")") &&
-                       r1.err.find("connection ended") != std::string::npos,
+        CHECK_CASE(r1.code == 1 && ends_as_incomplete(r1.out, "connection_lost") && r1.err.find("connection ended") != std::string::npos,
                    "--print jsonl, lost connection: " + r1.out);
         const CliRun& r2 = cases[2].run;
         CHECK_CASE(r2.code == 1 && r2.out == "The first part\n" && r2.err.find("output limit") != std::string::npos,
                    "--print, output limit: " + std::to_string(r2.code) + " | " + r2.out + " | " + r2.err);
         const CliRun& r3 = cases[3].run;
-        CHECK_CASE(r3.code == 1 && last_line(r3.out).starts_with(R"({"type":"incomplete","reason":"output_limit")"),
-                   "--print jsonl, output limit: " + r3.out);
+        CHECK_CASE(r3.code == 1 && ends_as_incomplete(r3.out, "output_limit"), "--print jsonl, output limit: " + r3.out);
         const CliRun& r4 = cases[4].run;
         CHECK_CASE(r4.code == 0 && r4.out == "all of it\n" && r4.err.empty(), "--print, complete answer: " + r4.err);
     }
