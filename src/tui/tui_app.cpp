@@ -1979,7 +1979,7 @@ void TuiApp::resume_session(const std::string& id) {
     if (!ctx_.agent || !ctx_.store || id == ctx_.agent->session_id()) return;
     const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
     AppConfig cfg = loaded.ok() ? *loaded.value : AppConfig{};
-    if (ctx_.overlay) use_last_choice(*ctx_.store, *ctx_.overlay, cfg, session_flags_);  // sessions of 0.8.0 have no effort
+    if (ctx_.overlay) (void)choose_defaults(cfg, *ctx_.overlay, session_flags_, *ctx_.store, true);  // sessions of 0.8.0 have no effort
     const auto opened = open_session(*ctx_.agent, *ctx_.store, cfg, {.id = id}, session_flags_);
     if (!opened.ok()) {
         add_notice("Can't open the session: " + opened.error->message, true);

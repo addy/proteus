@@ -2169,8 +2169,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     const proteus::ModelFlags model_flags{provider_arg, provider_flags};
     // Not in scripts: what somebody picks in the TUI must not change their model.
     const bool has_user = tui_mode || (chat_mode && isatty(STDIN_FILENO));
-    const bool picked = has_user && proteus::use_last_choice(store, overlay, cfg, model_flags);
-    auto choice = picked ? proteus::ProviderChoice{} : proteus::choose_provider(cfg, overlay, model_flags, &store);
+    auto choice = proteus::choose_defaults(cfg, overlay, model_flags, store, has_user);
     const bool remembers = has_user && provider_flags.base_url.empty();  // another server may have other models
     const auto provider = proteus::find_provider(cfg, provider_arg.empty() ? cfg.default_provider : provider_arg);
     if (!provider.ok()) return output.fail(2, provider.error->message);
