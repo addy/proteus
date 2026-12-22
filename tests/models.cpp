@@ -518,19 +518,21 @@ TEST(requests_on_the_side_keep_to_the_limits) {
         const char *what, *provider, *model;
         int users, reported;
         const char* expect;
+        const char* on_demand = "";  // for Claude's own summary, which needs at least 16,000
     };
     const Case cases[] = {
-        {"a model in the table", "anthropic", "claude-opus-5-6", 0, 0, "20480"},
+        {"a model in the table", "anthropic", "claude-opus-5-6", 0, 0, "20480", "20480"},
         {"a model that doesn't think", "openai", "gpt-4.1", 0, 0, "4096"},
         {"an unknown model", "openai", "local-model", 0, 0, "16384"},
         {"the user's limit", "openai", "local-model", 8192, 0, "8192"},
-        {"the user's limit for a known model", "anthropic", "claude-opus-5-6", 8192, 0, "8192"},
-        {"a limit above the model's own", "anthropic", "claude-next-7", 50000, 10000, "10000"},
-        {"the provider's limit", "anthropic", "claude-next-7", 0, 10000, "10000"},
+        {"the user's limit for a known model", "anthropic", "claude-opus-5-6", 8192, 0, "8192", "16000"},
+        {"a limit above the model's own", "anthropic", "claude-next-7", 50000, 10000, "10000", "10000"},
+        {"the provider's limit", "anthropic", "claude-next-7", 0, 10000, "10000", "10000"},
     };
     for (const Case& c : cases) {
         const bool claude = std::string(c.provider) == "anthropic";
-        ScriptedServer server({wire_answer(claude ? ApiKind::Anthropic : ApiKind::OpenAIChat, "SUMMARY")});
+        // Claude is asked for its own summary first. This server just answers that request, so it gets ours too.
+        ScriptedServer server(std::vector<std::string>(claude ? 2 : 1, wire_answer(claude ? ApiKind::Anthropic : ApiKind::OpenAIChat, "SUMMARY")));
         AgentRig rig("proteus_side_request", "");
         proteus::ProviderConfig flags;
         flags.base_url = server.url();
@@ -545,8 +547,11 @@ TEST(requests_on_the_side_keep_to_the_limits) {
         std::string sid = rig.agent()->session_id();
         for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
         const auto res = rig.agent(sid)->compact();
-        const std::string limit = json_at(server.body(0), "max_tokens") + json_at(server.body(0), "max_completion_tokens");
+        const std::string body = server.body(claude ? 1 : 0);
+        const std::string limit = json_at(body, "max_tokens") + json_at(body, "max_completion_tokens");
         CHECK_CASE(res.ok() && res.value->summary_text == "SUMMARY" && limit == c.expect, std::string("summary, ") + c.what + ": " + limit);
+        const std::string on_demand = claude ? json_at(server.body(0), "max_tokens") : "";
+        CHECK_CASE(on_demand == c.on_demand, std::string("Claude's own summary, ") + c.what + ": " + on_demand);
         proteus::forget_reported_models();
     }
 
@@ -594,7 +599,7 @@ TEST(conversations_are_compacted_where_it_suits_the_model) {
             end = sse_event(R"({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":)" + n + "}}}");
         }
         ScriptedServer server({sse_http(usage + wire_call(c.kind, "read", R"({"path":"a.txt"})") + end),
-                               wire_answer(c.kind, "one"), wire_answer(c.kind, "two")});
+                               wire_answer(c.kind, "one"), wire_answer(c.kind, "two"), wire_answer(c.kind, "three")});
         AgentRig rig("proteus_room", server.url());
         rig.cfg.provider = c.kind;
         rig.cfg.model = c.model;
@@ -602,7 +607,8 @@ TEST(conversations_are_compacted_where_it_suits_the_model) {
         std::string sid = rig.agent()->session_id();
         for (int i = 0; i < 8; ++i) (void)rig.store.append_message(sid, i % 2 ? "assistant" : "user", R"({"text":"words"})");
         const bool ok = rig.agent(sid)->run_turn("go", {}).ok();
-        const bool compacted = server.body(1).find("Conversation to compact:") != std::string::npos;
+        const bool compacted = server.body(1).find("Conversation to compact:") != std::string::npos ||
+                               server.body(1).find(R"("compaction":{"type":"summarize"})") != std::string::npos;
         CHECK_CASE(ok && compacted == c.compacts, std::string(c.model) + " at " + n + " tokens, user's window " + std::to_string(c.user_window));
     }
 }

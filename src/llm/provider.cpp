@@ -453,6 +453,11 @@ static int prov_thinking_budget(Effort effort) {
     return effort <= Effort::Low ? 2048 : effort == Effort::Medium ? 6144 : effort == Effort::High ? 12288 : 24576;
 }
 
+// These are the models with compaction on demand.
+static bool prov_reads_compaction_blocks(const ModelFacts& facts) {
+    return facts.family == ModelFamily::Claude && facts.thinking == ThinkingControl::Adaptive;
+}
+
 static void prov_add_claude_thinking(yyjson_mut_doc* doc, yyjson_mut_val* root, const ModelFacts& facts,
                                      const CompletionRequest& req, int max_tokens) {
     const auto effort = effort_to_send(facts, req.reasoning_effort);
@@ -677,6 +682,28 @@ void end_reply_part(Message& reply, ReplyPart::Kind kind, std::string more) {
     reply.parts.push_back(std::move(part));
 }
 
+bool read_compaction_block(const std::string& json, std::string& summary, std::string& block) {
+    yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    const bool found = json_str_or(root, "type") == "compaction";
+    if (found) {
+        summary = json_str_or(root, "content");
+        block = prov_other_fields(root, {"content"});
+    }
+    yyjson_doc_free(doc);
+    return found;
+}
+
+// Several betas go into one header.
+static void prov_add_beta(std::vector<std::pair<std::string, std::string>>& headers, const std::string& beta) {
+    for (auto& [key, value] : headers) {
+        if (to_lower(key) != "anthropic-beta") continue;
+        if (value.find(beta) == std::string::npos) value = beta.find(value) == std::string::npos ? value + "," + beta : beta;
+        return;
+    }
+    headers.emplace_back("anthropic-beta", beta);
+}
+
 Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
     if (req.model.empty()) {
         return Result<HttpRequest>::Err("Model name must not be empty");
@@ -754,12 +781,24 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                 }
             }
 
+            // platform.claude.com/docs/en/build-with-claude/compaction-on-demand
+            bool has_summary = req.summarize;
+            if (req.summarize) {
+                yyjson_mut_val* summarize = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, summarize, "type", "summarize");
+                if (!req.summary_instructions.empty()) {
+                    yyjson_mut_obj_add_str(doc, summarize, "instructions", req.summary_instructions.c_str());
+                }
+                yyjson_mut_obj_add_val(doc, root, "compaction", summarize);
+            }
+
             // Every message keeps its form for good: a list of blocks, whether it is the last one or not. Claude
             // compares each thinking block with what came before it, and refuses the request if that has changed
             // (platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
             yyjson_mut_val* msgs = yyjson_mut_arr(doc);
             for (const auto& m : req.messages) {
                 yyjson_mut_val* content = yyjson_mut_arr(doc);
+                const bool is_block = m.checkpoint && !m.checkpoint->block.empty() && prov_reads_compaction_blocks(facts);
                 yyjson_mut_val* last = nullptr;  // the last block that may have a cache marker
                 auto add_block = [&](const char* type) {
                     yyjson_mut_val* b = yyjson_mut_obj(doc);
@@ -773,7 +812,14 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_obj_add_str(doc, last, "content", tr.content.c_str());
                     if (tr.is_error) yyjson_mut_obj_add_bool(doc, last, "is_error", true);
                 }
-                if (m.role == Role::User) {
+                if (is_block) {
+                    has_summary = true;
+                    yyjson_mut_val* b = yyjson_mut_obj(doc);
+                    prov_add_fields(doc, b, m.checkpoint->block);
+                    const auto summary = std::string_view(m.text).substr(std::min(kSummaryMark.size(), m.text.size()));
+                    yyjson_mut_obj_add_strn(doc, b, "content", summary.data(), summary.size());
+                    yyjson_mut_arr_append(content, b);
+                } else if (m.role == Role::User) {
                     for (const auto& img : m.images) {
                         yyjson_mut_val* src = yyjson_mut_obj(doc);
                         yyjson_mut_obj_add_str(doc, src, "type", "base64");
@@ -821,11 +867,12 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
                     yyjson_mut_obj_add_val(doc, last, "cache_control", make_ephemeral_cache_control(doc));
                 }
                 yyjson_mut_val* obj = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_str(doc, obj, "role", m.role == Role::Assistant ? "assistant" : "user");
+                yyjson_mut_obj_add_str(doc, obj, "role", m.role == Role::Assistant || is_block ? "assistant" : "user");
                 yyjson_mut_obj_add_val(doc, obj, "content", content);
                 yyjson_mut_arr_append(msgs, obj);
             }
             yyjson_mut_obj_add_val(doc, root, "messages", msgs);
+            if (has_summary) prov_add_beta(http.headers, "compact-2026-09-04");
             break;
         }
 
@@ -1282,7 +1329,8 @@ Result<HttpRequest> build_provider_http_request(const CompletionRequest& req) {
         }
     }
     for (const auto& [k, v] : req.extra_headers) {
-        set_or_replace_header(http.headers, k, v);
+        if (to_lower(k) == "anthropic-beta") prov_add_beta(http.headers, v);
+        else set_or_replace_header(http.headers, k, v);
     }
 
     http.body = serialize_mut_doc(doc);
@@ -1491,9 +1539,17 @@ bool ProviderStreamDecoder::handle_anthropic(const SseEvent& ev) {
         if (usage) {
             StreamEvent u;
             u.kind = StreamEventKind::Usage;
-            u.input_tokens = json_i64_or(usage, "input_tokens");
-            u.output_tokens = json_i64_or(usage, "output_tokens");
-            u.cache_read_tokens = json_i64_or(usage, "cache_read_input_tokens");
+            auto add = [&u](yyjson_val* from) {
+                u.input_tokens += json_i64_or(from, "input_tokens");
+                u.output_tokens += json_i64_or(from, "output_tokens");
+                u.cache_read_tokens += json_i64_or(from, "cache_read_input_tokens");
+            };
+            add(usage);
+            yyjson_val* call = nullptr;
+            size_t i = 0, n = 0;
+            yyjson_arr_foreach(yyjson_obj_get(usage, "iterations"), i, n, call) {
+                if (json_str_or(call, "type") == "compaction") add(call);  // not in the numbers above
+            }
             cont = emit(u);
         }
         yyjson_val* delta = yyjson_obj_get(root, "delta");

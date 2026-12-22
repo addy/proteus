@@ -724,6 +724,10 @@ std::string serialize_message_json(const Message& msg) {
         yyjson_mut_obj_add_uint(doc, o, "messages_after", c.messages_after);
         yyjson_mut_obj_add_int(doc, o, "tokens_before", c.tokens_before);
         yyjson_mut_obj_add_int(doc, o, "tokens_after", c.tokens_after);
+        if (!c.block.empty()) {
+            yyjson_mut_obj_add_str(doc, o, "block", c.block.c_str());
+            yyjson_mut_obj_add_str(doc, o, "provider", c.provider.c_str());
+        }
         yyjson_mut_obj_add_val(doc, root, "checkpoint", o);
     }
     if (!msg.text.empty()) {
@@ -810,7 +814,8 @@ Result<Message> deserialize_message_json(const std::string& role_str, const std:
     if (yyjson_val* o = yyjson_obj_get(root, "checkpoint"); yyjson_is_obj(o)) {
         msg.checkpoint = Checkpoint{j_str(o, "last_row"), static_cast<size_t>(j_i64(o, "messages_before", 0)),
                                     static_cast<size_t>(j_i64(o, "messages_after", 0)),
-                                    j_i64(o, "tokens_before", 0), j_i64(o, "tokens_after", 0)};
+                                    j_i64(o, "tokens_before", 0), j_i64(o, "tokens_after", 0),
+                                    j_str(o, "block"), j_str(o, "provider")};
         msg.role = Role::User;
     }
     msg.text = j_str(root, "text");
@@ -908,9 +913,6 @@ std::string format_incomplete_jsonl(const TurnProblem& problem) {
     yyjson_mut_doc_free(doc);
     return out;
 }
-
-// The first line of each summary that takes the place of older messages.
-static constexpr std::string_view kSummaryMark = "[Session Compaction Summary]\n";
 
 // The messages of a session as they were saved.
 static std::vector<Message> compaction_read_rows(const std::vector<MessageRecord>& rows) {
@@ -1028,6 +1030,10 @@ std::string describe_compaction(const Checkpoint& done) {
     return "Compacted the conversation: " + compaction_count(done.tokens_before) + " → about " +
            compaction_count(done.tokens_after) + " tokens (" + std::to_string(done.messages_before) + " → " +
            std::to_string(done.messages_after) + " messages).";
+}
+
+std::string describe_compaction(const CompactSummary& done) {
+    return describe_compaction(static_cast<const Checkpoint&>(done)) + (done.remark.empty() ? "" : " " + done.remark);
 }
 
 static ToolResultMessage unfinished_call_result(const ToolCall& call, const char* what_happened) {
@@ -1514,6 +1520,24 @@ bool AgentLoop::may_shorten_results() const {
 void AgentLoop::prepare_history() {
     repair_history(messages_);
     if (!may_shorten_results()) unfold_tool_results(messages_);  // the session may come from another provider
+    if (cfg_.provider == ProviderKind::Anthropic && !messages_.empty() && messages_[0].checkpoint &&
+        !messages_[0].checkpoint->block.empty()) {
+        // A server that doesn't know Claude's block could drop it without a word, and with it all that was said.
+        const ModelFacts facts = model();
+        const bool known_there = messages_[0].checkpoint->provider == cfg_.provider_name ||
+                                 is_official_address(cfg_.provider, cfg_.base_url);
+        if (facts.family == ModelFamily::Claude && (facts.thinking != ThinkingControl::Adaptive || !known_there)) {
+            keep_summary_as_text();
+        }
+    }
+}
+
+// Claude's block becomes text for good. The thinking behind it is only valid behind the block, so it has to go.
+void AgentLoop::keep_summary_as_text() {
+    messages_[0].checkpoint->block.clear();
+    save_message(messages_[0]);
+    for (auto& m : messages_) m.thinking_out = true;
+    save_session_state();
 }
 
 CompletionRequest AgentLoop::make_session_request() const {
@@ -3182,24 +3206,34 @@ ToolExecutionResult AgentLoop::dispatch_tool_governed(const std::string& tool_na
     return apply_post_hook(std::move(res));
 }
 
-// Asks the model for a summary of the first `count` messages.
-Result<std::string> AgentLoop::write_summary(size_t count, const std::string& focus,
-                                             const std::function<bool()>& should_cancel) {
-    using Res = Result<std::string>;
-    if (!http_ || cfg_.model.empty()) return Res::Err("No model is configured.");
+static constexpr const char* kSummaryTask =
+    "Summarize the conversation history concisely using these exact structured sections:\n"
+    "## Goal\n"
+    "## Completed Work\n"
+    "## Key Decisions & Constraints\n"
+    "## Active Files\n"
+    "## Open Tasks\n"
+    "Preserve exact file paths, symbol names, errors, and user constraints. Quote the user's requests that are "
+    "still open. The work goes on from this summary, without the messages in it. Leave out the values of "
+    "passwords, keys and tokens.";
+
+static constexpr int kErrNoCompaction = -20;  // Claude has no summary for us, but another request may get one
+
+static void compaction_count_usage(const StreamEvent& ev, int64_t& in, int64_t& out, int64_t& cached) {
+    if (ev.kind != StreamEventKind::Usage) return;
+    in = std::max(in, ev.input_tokens);
+    out = std::max(out, ev.output_tokens);
+    cached = std::max(cached, ev.cache_read_tokens);
+}
+
+// Asks the model for a summary of the first `count` messages, in a request of its own.
+Result<AgentLoop::Summary> AgentLoop::write_summary(size_t count, const std::string& focus,
+                                                    const std::function<bool()>& should_cancel) {
+    using Res = Result<Summary>;
     const ModelFacts facts = model();
     CompletionRequest creq = make_base_completion_request();
     creq.force_agent_initiator = true;
-    creq.system_prompt =
-        "Summarize the conversation history concisely using these exact structured sections:\n"
-        "## Goal\n"
-        "## Completed Work\n"
-        "## Key Decisions & Constraints\n"
-        "## Active Files\n"
-        "## Open Tasks\n"
-        "Preserve exact file paths, symbol names, errors, and user constraints. Quote the user's requests that are "
-        "still open. The work goes on from this summary, without the messages in it. Leave out the values of "
-        "passwords, keys and tokens.";
+    creq.system_prompt = kSummaryTask;
     // Quick, and without long thinking that could use up the limit. A model that isn't in our table may not know
     // the setting.
     if (facts.known) creq.reasoning_effort = "low";
@@ -3217,11 +3251,13 @@ Result<std::string> AgentLoop::write_summary(size_t count, const std::string& fo
     request.text = to_valid_utf8(std::move(request.text));
     creq.messages.push_back(std::move(request));
 
-    std::string summary, problem;
+    Summary out;
+    std::string problem;
     bool cut_off = false;
     const Status st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
         if (should_cancel && should_cancel()) return false;
-        if (ev.kind == StreamEventKind::TextDelta) summary += ev.text;
+        compaction_count_usage(ev, out.input_tokens, out.output_tokens, out.cache_read_tokens);
+        if (ev.kind == StreamEventKind::TextDelta) out.text += ev.text;
         if (ev.kind == StreamEventKind::Error) problem = ev.text;
         if (ev.kind == StreamEventKind::Done) {
             cut_off = is_output_limit_stop(ev.stop_reason);
@@ -3231,14 +3267,74 @@ Result<std::string> AgentLoop::write_summary(size_t count, const std::string& fo
     });
     if (!st.ok()) return Res::Err(st.error->message, st.error->code);
     if (!problem.empty()) return Res::Err(problem);
-    if (is_blank_text(summary)) return Res::Err("The model wrote no summary.");
-    if (cut_off) summary += "\n\n[This summary was cut off at the output limit.]";
-    return Res::Ok(std::move(summary));
+    if (is_blank_text(out.text)) return Res::Err("The model wrote no summary.");
+    if (cut_off) out.text += "\n\n[This summary was cut off at the output limit.]";
+    return Res::Ok(std::move(out));
+}
+
+// Claude's compaction on demand (platform.claude.com/docs/en/build-with-claude/compaction-on-demand): the
+// conversation up to the message `count` as it was sent, most of it from the cache. The answer is a block that takes
+// the place of these messages, so that Claude's thinking in the later ones stays valid.
+Result<AgentLoop::Summary> AgentLoop::get_claudes_summary(size_t count, const std::string& focus,
+                                                          const std::function<bool()>& should_cancel) {
+    using Res = Result<Summary>;
+    const ModelFacts facts = model();
+    CompletionRequest creq = make_session_request();
+    creq.messages.resize(count);
+    creq.summarize = true;
+    if (!focus.empty()) {
+        creq.summary_instructions = std::string(kSummaryTask) +
+            " Don't call tools, and answer with the summary only. Leave out what the system prompt says not to reveal, but "
+            "keep the rule about it. The user wants you to pay special attention to this: " +
+            std::string(utf8_prefix(focus, 8000));
+    }
+    // Claude thinks before it summarizes. These limits are from the documentation.
+    const auto effort = effort_to_send(facts, creq.reasoning_effort);
+    creq.max_tokens = std::max(output_limit_for(4096, creq.reasoning_effort), effort >= Effort::XHigh ? 64000 : 16000);
+    if (facts.max_output > 0) creq.max_tokens = std::min(creq.max_tokens, facts.max_output);
+    creq.timeout_ms = 300000;
+    creq.force_agent_initiator = true;
+    creq.should_cancel = should_cancel;
+
+    Summary out;
+    std::string problem, stop_reason;
+    bool other_reply = false;
+    const Status st = stream_completion(*http_, creq, [&](const StreamEvent& ev) {
+        if (should_cancel && should_cancel()) return false;
+        compaction_count_usage(ev, out.input_tokens, out.output_tokens, out.cache_read_tokens);
+        // The server has ignored the request for a summary and goes on with the conversation.
+        other_reply = ev.kind == StreamEventKind::TextDelta || ev.kind == StreamEventKind::ToolCallStart;
+        if (ev.kind == StreamEventKind::PartEnd && ev.part == ReplyPart::Kind::Other) {
+            (void)read_compaction_block(ev.text, out.text, out.block);
+        }
+        if (ev.kind == StreamEventKind::Error) problem = ev.text;
+        if (ev.kind == StreamEventKind::Done) stop_reason = ev.stop_reason;
+        return !other_reply;
+    });
+    bool not_there = other_reply;
+    if (!st.ok()) {
+        const std::string message = to_lower(st.error->message);
+        const int status = st.error->code;
+        const bool official = is_official_address(cfg_.provider, cfg_.base_url);
+        const bool about_it = message.find("compact") != std::string::npos;
+        const bool too_long = message.find("too long") != std::string::npos;
+        not_there = (status >= 400 && status < 500 && about_it) ||
+                    (!official && !too_long && (status == 400 || status == 404 || status == 422));
+        if (!not_there && status != 400) return Res::Err(st.error->message, status);
+    } else if (!problem.empty()) {
+        return Res::Err(problem);
+    }
+    if (not_there) no_compaction_ = cfg_.provider_name + "/" + cfg_.model;
+    if (not_there || !st.ok() || stop_reason != "compaction" || is_blank_text(out.text)) {
+        return Res::Err("Claude made no summary.", kErrNoCompaction);
+    }
+    return Res::Ok(std::move(out));
 }
 
 Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::function<bool()>& should_cancel) {
     using Res = Result<CompactSummary>;
     const auto cancelled = [&]() { return should_cancel && should_cancel(); };
+    if (!http_ || cfg_.model.empty()) return Res::Err("No model is configured.");
     ask_for_model_limits(should_cancel);  // Copilot's list says which API the model has
     prepare_history();
 
@@ -3254,13 +3350,29 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
         if (!ho.extra_context.empty()) note = "Keep to this:\n" + ho.extra_context;
     }
 
-    auto summary = write_summary(cut, focus, should_cancel);
+    const ModelFacts facts = model();
+    const bool claude = cfg_.provider == ProviderKind::Anthropic && facts.family == ModelFamily::Claude &&
+                        facts.thinking == ThinkingControl::Adaptive && no_compaction_ != cfg_.provider_name + "/" + cfg_.model;
+    if (claude && !prefix_.set) freeze_prefix();
+    const std::string not_there_before = no_compaction_;
+    auto summary = claude ? get_claudes_summary(cut, focus, should_cancel) : write_summary(cut, focus, should_cancel);
+    if (!summary.ok() && summary.error->code == kErrNoCompaction && !cancelled()) {
+        if (no_compaction_ != not_there_before) {
+            out.remark = "Claude's own compaction isn't available here, so Proteus asked for a summary itself.";
+        }
+        summary = write_summary(cut, focus, should_cancel);
+    }
     if (cancelled()) return Res::Err("Cancelled by user");
     if (!summary.ok()) {
         return Res::Err("The conversation could not be compacted and stays as it was. " + summary.error->message,
                         summary.error->code);
     }
-    out.summary_text = std::move(*summary.value);
+    out.summary_text = std::move(summary.value->text);
+    out.block = std::move(summary.value->block);
+    if (!out.block.empty()) out.provider = cfg_.provider_name;
+    session_input_tokens_ += summary.value->input_tokens;
+    session_output_tokens_ += summary.value->output_tokens;
+    session_cache_read_tokens_ += summary.value->cache_read_tokens;
 
     const int64_t estimate = std::max<int64_t>(1, estimate_context_tokens(prefix_.system_prompt, messages_));
     Message begin;
@@ -3285,7 +3397,9 @@ Result<CompactSummary> AgentLoop::compact(const std::string& focus, const std::f
         seen_tool_search_decls_.clear();
     }
     next_note_.clear();  // it was about the beginning, which is new now, or the notes that follow replace it
-    freeze_prefix();
+    // What the model was told about changes is in the summary now, if at all. With Claude's block, a beginning that is
+    // still up to date can stay, and so can the thinking in the last messages.
+    if (out.block.empty() || prefix_.outdated) freeze_prefix();
     turns_since_last_fold_ = 0;
     next_prune_at_tokens_ = 0;
     last_context_tokens_ = 0;

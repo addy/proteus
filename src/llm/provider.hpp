@@ -98,11 +98,17 @@ struct ReplyPart {
     std::string more;  // the block's other fields as a JSON object, like a signature; Hidden and Other: all of it
 };
 
+// The first line of a message that has a Checkpoint. The summary follows.
+constexpr std::string_view kSummaryMark = "[Session Compaction Summary]\n";
+
 // Marks a message as the summary of all messages before it, see AgentLoop::compact().
 struct Checkpoint {
     std::string last_row;  // the last message that it covers, by its row in the database; "" if not known
     size_t messages_before = 0, messages_after = 0;
     int64_t tokens_before = 0, tokens_after = 0;  // the size of the conversation, about
+    // Claude's own summaries are blocks that have to go back unchanged.
+    std::string block;     // the block without its text, as a JSON object; "" for any other summary
+    std::string provider;  // the name of the provider that it came from
 };
 
 struct Message {
@@ -135,6 +141,9 @@ std::string_view append_thinking(Message& reply, std::string_view text);
 // Ends a block of a reply that is arriving. All text or thinking since the last such block belongs to it.
 void end_reply_part(Message& reply, ReplyPart::Kind kind, std::string more);
 
+// Takes a compaction block of Claude's apart, for Message::text and Checkpoint::block. False for any other JSON.
+bool read_compaction_block(const std::string& json, std::string& summary, std::string& block);
+
 struct CompletionRequest {
     ProviderKind provider = ProviderKind::OpenAIChat;
     ProviderAuthKind auth_kind = ProviderAuthKind::ApiKey;
@@ -146,6 +155,10 @@ struct CompletionRequest {
     std::vector<Message> messages;
     std::vector<ToolSpec> tools;
     bool no_tools = false;  // the tools stay in the request, but the model may not call them
+    // Asks Claude for a compaction block in place of a reply. Its own prompt for that is good, unless there are
+    // special instructions.
+    bool summarize = false;
+    std::string summary_instructions;
     std::string aws_profile;
     std::string aws_region;
     std::string aws_service;

@@ -216,6 +216,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return log_;
     }
+    bool no_betas = false;  // Claude: refuses every beta header
+
     // The next request for a summary gets this reply.
     void spoil_summary(Reply instead) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -266,7 +268,11 @@ private:
         prefix_.clear();
         present_.clear();
         std::string problem;
-        if (yyjson_obj_get(root, "compaction") && !compact_beta) problem = "compaction: Extra inputs are not permitted";
+        if (no_betas && has(x.head, "anthropic-beta:")) {
+            problem = "Unexpected value(s) `compact-2026-09-04` for the `anthropic-beta` header.";
+        } else if (yyjson_obj_get(root, "compaction") && !compact_beta) {
+            problem = "compaction: Extra inputs are not permitted";
+        }
         yyjson_val *msg = nullptr, *part = nullptr;
         size_t i = 0, n = 0, j = 0, m = 0;
         yyjson_arr_foreach(yyjson_obj_get(root, "messages"), i, n, msg) {
@@ -495,6 +501,27 @@ private:
 
 std::string shortened(const std::string& s) { return s.size() <= 300 ? s : s.substr(0, 300) + "..."; }
 
+// A message to or from Claude without its thinking blocks.
+std::string without_thinking(const std::string& item) {
+    yyjson_doc* doc = yyjson_read(item.data(), item.size(), 0);
+    yyjson_val *root = yyjson_doc_get_root(doc), *part = nullptr;
+    std::string out = text_at(root, "role") + ":";
+    size_t i = 0, n = 0;
+    yyjson_arr_foreach(yyjson_obj_get(root, "content"), i, n, part) {
+        if (!has(text_at(part, "type"), "thinking")) out += canon(part);
+    }
+    yyjson_doc_free(doc);
+    return out;
+}
+
+// Whether `items` goes on with at least the last one of `before` behind its first, which is a summary.
+bool goes_on_after_summary(const std::vector<std::string>& before, const std::vector<std::string>& items) {
+    for (size_t n = std::min(before.size(), items.size()) - 1; n > 0; --n) {
+        if (std::equal(before.end() - static_cast<long>(n), before.end(), items.begin() + 1)) return true;
+    }
+    return false;
+}
+
 // Checks a whole session. Each request has to repeat the one before it and the reply to that, and then only adds
 // something. A summary may replace the oldest messages, and a prompt that was declined may go.
 std::vector<std::string> session_problems(ApiKind kind, const std::vector<Exchange>& log) {
@@ -519,11 +546,15 @@ std::vector<std::string> session_problems(ApiKind kind, const std::vector<Exchan
             continue;
         }
         if (summarized) {
-            const std::vector<std::string>& kept = expected;  // the newest messages follow the summary as they were
-            bool found = false;
-            for (size_t from = 1; from <= kept.size() && !found; ++from) {
-                const size_t n = kept.size() - from;
-                found = n + 1 <= items.size() && std::equal(kept.begin() + static_cast<long>(from), kept.end(), items.begin() + 1);
+            // The newest messages follow the summary as they were. Only Claude's thinking may be missing, and only
+            // if it isn't valid any more: behind a summary that is text, or with a new system prompt or new tools.
+            bool found = !items.empty() && goes_on_after_summary(expected, items);
+            if (!found && !items.empty() && kind == ApiKind::Anthropic &&
+                (!has(items[0], R"("type":"compaction")") || x.request.system != last->system || x.request.tools != last->tools)) {
+                std::vector<std::string> before, now;
+                for (const auto& item : expected) before.push_back(without_thinking(item));
+                for (const auto& item : items) now.push_back(without_thinking(item));
+                found = goes_on_after_summary(before, now);
             }
             if (items.empty() || !has(items[0], "SUMMARY")) problems.push_back(at + "no summary at the start");
             else if (!found) problems.push_back(at + "the messages behind the summary changed");
@@ -828,19 +859,26 @@ TEST(a_compaction_that_fails_changes_nothing) {
         for (const char* prompt : {"What does a.txt say?", "And now?"}) CHECK_CASE(agent->run_turn(prompt, {}).ok(), api + prompt);
         const std::string before = saved_form(agent->messages());
 
-        const std::tuple<const char*, Reply, const char*> cases[] = {
-            {"an error", {fail("out of order")}, "stays as it was. HTTP 400"},
-            {"no words", {think("Hm.")}, "stays as it was. The model wrote no summary."},
-            {"a refusal", {say("Half a summary"), decline()}, "stays as it was."},
-            {"Esc", {say("Half a summary"), stall()}, "Cancelled by user"},
+        const bool claude = kind == ApiKind::Anthropic;
+        struct Case {
+            const char* what;
+            Reply reply;
+            const char* message;
+            size_t requests;
         };
-        for (const auto& [what, reply, message] : cases) {
-            server.spoil_summary(reply);
+        const Case cases[] = {
+            {"no words", {think("Hm.")}, "stays as it was. The model wrote no summary.", claude ? 2u : 1u},
+            {"a refusal", claude ? Reply{decline()} : Reply{say("Half a summary"), decline()}, "stays as it was. ", 1},
+            {"Esc", {say("Half a summary"), stall()}, "Cancelled by user", 1},
+            {"an error", {fail("out of order")}, "stays as it was. HTTP 400", claude ? 2u : 1u},
+        };
+        for (const auto& [what, reply, message, asked] : cases) {
+            for (size_t i = 0; i < asked; ++i) server.spoil_summary(reply);
             const size_t requests = server.log().size();
             const bool esc = std::string(what) == "Esc";
             const auto res = agent->compact("", [&]() { return esc && server.log().size() > requests; });
             CHECK_CASE(!res.ok() && has(res.error->message, message), api + what + ": " + (res.ok() ? "a summary" : res.error->message));
-            CHECK_CASE(server.log().size() == requests + 1, api + what + ": requests");
+            CHECK_CASE(server.log().size() == requests + asked, api + what + ": " + std::to_string(server.log().size() - requests) + " requests");
             CHECK_CASE(saved_form(agent->messages()) == before, api + what + " changed the conversation");
         }
         agent = rig.agent(agent->session_id());
@@ -949,6 +987,149 @@ TEST(a_compacted_session_goes_on_after_a_restart) {
         CHECK_CASE(got == (excerpt ? "M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 " : "[Session Compaction Summary]\nOLD SUMMARY M4 M5 M6 M7 M8 M9 M10 "),
                    "a session from 0.7: " + got);
         CHECK_CASE(agent->run_turn("go", {}).ok() && has(server.body(0), excerpt ? "M1" : "OLD SUMMARY"), "a session from 0.7 goes on");
+    }
+}
+
+TEST(claude_summarizes_on_demand) {
+    StrictServer server(ApiKind::Anthropic, {
+        {think("A."), say("One.")}, {think("B."), say("Two.")}, {think("C."), say("Three.")}, {think("D."), say("Four.")},
+        {think("E."), say("Five.")}, {think("F."), say("Six.")}, {think("G."), say("Seven.")}, {say("Eight.")},
+    });
+    AgentRig rig("proteus_on_demand", server.url());
+    use_api(rig, ApiKind::Anthropic);
+    rig.cfg.extra_headers["Anthropic-Beta"] = "a-beta-of-the-user";
+    write_file_str(rig.ws + "/AGENTS.md", "Be brief.");
+    auto agent = rig.agent();
+    const auto ask = [&](const std::string& prompt) {
+        const auto res = agent->run_turn(prompt, {});
+        CHECK_CASE(res.ok(), prompt + " " + (res.ok() ? "" : res.error->message));
+        const auto log = server.log();
+        return log.empty() ? Exchange{} : log.back();
+    };
+    for (const char* prompt : {"One?", "Two?", "Three?", "Four?"}) CHECK_CASE(!has(ask(prompt).head, "compact-"), prompt);
+
+    // Claude gets the messages again as they were, and a request to summarize them.
+    auto done = agent->compact();
+    CHECK_CASE(done.ok() && done.value->remark.empty() && done.value->messages_after == 5, "compaction");
+    Exchange asked = server.log().back();
+    CHECK_CASE(has(asked.body, R"("compaction":{"type":"summarize"})") && has(asked.body, R"("max_tokens":20480)"), shortened(asked.body));
+    CHECK_CASE(asked.request.items.size() == 4, "the messages to summarize");
+
+    // Its block takes their place, and Claude still knows what it thought in the last messages.
+    const Exchange next = ask("Five?");
+    CHECK_CASE(has(next.request.items[0], R"("signature":"sum_)") && has(next.request.items[0], R"("role":"assistant")"), next.request.items[0]);
+    CHECK_CASE(has(next.request.items[2], R"("thinking":"C.")") && !has(next.body, "Two."), "after the summary: " + shortened(next.request.items[2]));
+    const size_t beta = next.head.find("nthropic-beta: ");
+    CHECK_CASE(beta != std::string::npos && next.head.substr(beta + 15, 39) == "compact-2026-09-04,a-beta-of-the-user\r\n", next.head);
+
+    // The same after a restart. The next summary covers the first one, and what the model was told about changes.
+    const auto later = after_a_kill(rig, server.url());
+    write_file_str(later->ws + "/AGENTS.md", "Be thorough.");
+    later->cfg.workspace_dir = later->ws;
+    later->cfg.reasoning_effort = "xhigh";
+    agent = later->agent(agent->session_id());
+    (void)ask("Six?");
+    done = agent->compact("the colours");
+    CHECK_CASE(done.ok() && done.value->remark.empty(), "compaction again");
+    asked = server.log().back();
+    CHECK_CASE(has(asked.request.items[0], "sum_") && has(asked.body, R"("instructions":"Summarize)") && has(asked.body, "the colours") &&
+                   has(asked.body, R"("max_tokens":64000)"), "compaction with a focus: " + shortened(asked.body));
+    const Exchange last = ask("Seven?");
+    CHECK_CASE(last.body.find("sum_") == last.body.rfind("sum_") && !has(last.body, "Four.") && has(last.body, "Five."), "only the last summary");
+    CHECK_CASE(has(last.request.system, "Be thorough."), "a new beginning");
+    (void)ask("Eight?");
+    for (const auto& problem : session_problems(ApiKind::Anthropic, server.log())) CHECK_CASE(false, problem);
+}
+
+TEST(claude_without_compaction_gets_our_summary) {
+    struct Case {
+        const char* what;
+        bool no_betas;
+        Reply reply;
+        bool remembered;  // Claude isn't asked for its own summary a second time
+    };
+    const Case cases[] = {
+        {"the header is refused", true, {}, true},
+        {"the request for a summary is ignored", false, {say("Hello!")}, true},
+        {"no summary comes back", false, {}, false},
+        {"the conversation is too long", false, {fail("prompt is too long: 250000 tokens > 200000 maximum")}, false},
+    };
+    for (const auto& c : cases) {
+        const std::string what = std::string(c.what) + ": ";
+        StrictServer server(ApiKind::Anthropic, {
+            {think("A."), say("One.")}, {think("B."), say("Two.")}, {think("C."), say("Three.")}, {think("D."), say("Four.")},
+            {think("E."), say("Five.")}, {think("F."), say("Six.")},
+        });
+        server.no_betas = c.no_betas;
+        AgentRig rig("proteus_not_on_demand", server.url());
+        use_api(rig, ApiKind::Anthropic);
+        auto agent = rig.agent();
+        for (const char* prompt : {"One?", "Two?", "Three?", "Four?"}) CHECK_CASE(agent->run_turn(prompt, {}).ok(), what + prompt);
+        if (!c.no_betas) server.spoil_summary(c.reply);
+        for (const bool again : {false, true}) {
+            const size_t requests = server.log().size();
+            const auto done = agent->compact();
+            const auto log = server.log();
+            CHECK_CASE(done.ok() && log.size() == requests + (again ? 1 : 2), what + (done.ok() ? "requests" : done.error->message));
+            if (!done.ok()) break;
+            CHECK_CASE(has(log.back().body, "Conversation to compact:") == (!again || c.remembered), what + "who writes the summary");
+            CHECK_CASE(!done.value->remark.empty() == (!again && c.remembered), what + "remark: " + done.value->remark);
+            CHECK_CASE(has(describe_compaction(*done.value), done.value->remark), what + "the user sees the remark");
+            const auto res = agent->run_turn(again ? "Six?" : "Five?", {});
+            CHECK_CASE(res.ok(), what + (res.ok() ? "" : res.error->message));
+        }
+        auto log = server.log();
+        log.erase(std::remove_if(log.begin(), log.end(), [](const Exchange& x) { return !x.refused.empty(); }), log.end());
+        for (const auto& problem : session_problems(ApiKind::Anthropic, log)) CHECK_CASE(false, what + problem);
+    }
+}
+
+TEST(claudes_summary_goes_only_where_it_is_known) {
+    const auto turns = [](std::initializer_list<const char*> names) {
+        std::vector<Reply> script;
+        for (const char* name : names) script.push_back({think(std::string(name) + "?"), say(name)});
+        return script;
+    };
+    StrictServer first(ApiKind::Anthropic, turns({"A1", "A2", "A3", "A4", "A5", "A6"}));
+    StrictServer other(ApiKind::OpenAIChat, turns({"B1"})), proxy(ApiKind::Anthropic, turns({"C1", "C2"}));
+    AgentRig rig("proteus_block", first.url());
+    use_api(rig, ApiKind::Anthropic);
+    auto agent = rig.agent();
+    const auto ask = [&](StrictServer& server) {
+        const auto res = agent->run_turn("Go on", {});
+        CHECK_CASE(res.ok(), res.ok() ? "" : res.error->message);
+        const auto log = server.log();
+        return log.empty() ? Exchange{} : log.back();
+    };
+    for (int i = 0; i < 4; ++i) (void)ask(first);
+    CHECK_CASE(agent->compact().ok() && has(ask(first).request.items[0], "sum_"), "Claude's own summary");
+
+    // Any other API gets the text of it. Back at Claude, the block and the thinking behind it are still valid.
+    change_provider(*agent, ApiKind::OpenAIChat, other.url());
+    const Exchange text = ask(other);
+    CHECK_CASE(has(text.request.items[0], "SUMMARY") && !has(text.body, "sum_"), "the text for others: " + text.request.items[0]);
+    change_provider(*agent, ApiKind::Anthropic, first.url());
+    const Exchange back = ask(first);
+    CHECK_CASE(has(back.request.items[0], "sum_") && has(back.body, R"("thinking":"A5?")"), "back at Claude: " + back.request.items[0]);
+
+    // Another server for Claude may not know such blocks. So the summary is text from then on, also after a restart.
+    proteus::ProviderConfig settings;
+    settings.base_url = proxy.url();
+    settings.api_key = "test";
+    settings.model = "claude-opus-5-6";
+    settings.api_mode = "anthropic";
+    agent->set_provider("my-proxy", settings);
+    const Exchange there = ask(proxy);
+    CHECK_CASE(has(there.request.items[0], "SUMMARY") && !has(there.body, "sum_") && !has(there.head, "compact-"), "at the proxy: " + there.request.items[0]);
+    CHECK_CASE(!has(there.body, R"("type":"thinking")"), "thinking at the proxy");
+    const auto next = after_a_kill(rig, proxy.url());
+    next->cfg.provider_name = "my-proxy";
+    next->cfg.base_url = proxy.url();
+    agent = next->agent(agent->session_id());
+    const Exchange later = ask(proxy);
+    CHECK_CASE(!has(later.body, "sum_") && has(later.body, R"("thinking":"C1?")"), "after a restart: " + later.request.items[0]);
+    for (auto* server : {&first, &proxy}) {
+        for (const auto& x : server->log()) CHECK_CASE(x.refused.empty(), x.refused);
     }
 }
 
