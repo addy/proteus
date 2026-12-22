@@ -83,7 +83,7 @@ Apple Silicon (`Darwin arm64`, 15 warm runs of `--version` via `make bench`):
 
 | Harness | Disk Footprint | Startup (Median) | Peak RSS |
 |---|---:|---:|---:|
-| **proteus** *(single-arch)* | **2.7–3.0 MB** | **9.6 ms** | **4.9 MB** |
+| **proteus** *(single-arch)* | **3.1–3.4 MB** | **9.6 ms** | **4.9 MB** |
 | **proteus** *(fat, direct loader)* | **6.4 MB** | **11.2 ms** | **4.9 MB** |
 | **proteus** *(fat, `make install`)* | **6.4 MB** | **15.5 ms** | **4.9 MB** |
 | codex *(native binary)* | 285.1 MB | 19.7 ms | 20.8 MB |

@@ -228,7 +228,7 @@ Medians for `proteus.com` v0.7.1. A range means that two series of runs differed
 
 ### Measured Fat-Binary Footprint
 
-`build/proteus.com` v0.7.1: **6.06 MiB / 6.35 MB**. `make release-host` builds a file for one architecture: 3.1 MB for `x86_64`, 2.7 MB for `aarch64`.
+`build/proteus.com` v0.7.1: **6.06 MiB / 6.35 MB**. `make release-host` builds a file for one architecture: 3.4 MB for `x86_64`, 3.1 MB for `aarch64`.
 
 What is in the fat file, measured by symbol size. The parts add up to slightly more than the file:
 
