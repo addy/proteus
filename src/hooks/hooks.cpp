@@ -32,6 +32,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #ifdef __COSMOPOLITAN__
 #include <cosmo.h>
@@ -90,7 +91,15 @@ std::vector<std::string> hook_event_names() {
     return out;
 }
 
+// What came of one hook.
+struct HookRun {
+    HookOutcome outcome;
+    std::string failure;      // what went wrong, for "This hook ...", such as "ended with exit code 1"
+    bool unreadable = false;  // it has refused or changed something, but nobody can tell what
+};
+
 struct HookEngine::Impl {
+    const HookEngine* engine = nullptr;
     JSRuntime* rt = nullptr;
     JSContext* ctx = nullptr;
     McpManager* mcp = nullptr;
@@ -174,78 +183,143 @@ bool matcher_matches(std::string_view matcher, std::string_view subject) {
     return false;
 }
 
-void apply_hook_decision_json(const std::string& json, HookOutcome& out) {
-    if (json.empty()) return;
-    yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
-    if (!doc) return;
-    yyjson_val* root = yyjson_doc_get_root(doc);
-    if (!yyjson_is_obj(root)) {
-        yyjson_doc_free(doc);
+// A text from an answer, or any other value as JSON.
+std::optional<std::string> hook_value(yyjson_val* value) {
+    if (!value || yyjson_is_null(value)) return std::nullopt;
+    if (yyjson_is_str(value)) return std::string(yyjson_get_str(value), yyjson_get_len(value));
+    size_t size = 0;
+    char* json = yyjson_val_write(value, 0, &size);
+    std::string out(json ? json : "", json ? size : 0);
+    std::free(json);
+    return out;
+}
+
+// Reads what a hook has answered in JSON.
+void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
+    const JsonFile answer("its output", json);
+    if (!answer.root()) {
+        run.failure = "didn't answer in valid JSON (" + answer.problem() + ")";
+        // Most of such texts say nothing. But one that has refused or changed something must not be lost.
+        for (const char* word : {"ecision\"", "\"updated"}) run.unreadable |= json.find(word) != std::string::npos;
         return;
     }
-
-    auto jstr_obj = [](yyjson_val* obj, const char* k) -> std::string {
-        if (!obj || !yyjson_is_obj(obj)) return "";
-        yyjson_val* v = yyjson_obj_get(obj, k);
-        return yyjson_is_str(v) ? yyjson_get_str(v) : "";
+    const auto unclear = [&](const std::string& what) {
+        run.failure = what;
+        run.unreadable = true;
     };
-    yyjson_val* hso = yyjson_obj_get(root, "hookSpecificOutput");
-    if (hso && !yyjson_is_obj(hso)) hso = nullptr;
-
-    auto jstr = [&](const char* k) -> std::string {
-        std::string v = jstr_obj(root, k);
-        if (v.empty() && hso) v = jstr_obj(hso, k);
-        return v;
-    };
-
-    std::string dec = to_lower(jstr("decision"));
-    if (dec.empty()) dec = to_lower(jstr("permissionDecision"));
-    std::string reason = jstr("reason");
-    if (reason.empty()) reason = jstr("permissionDecisionReason");
-
-    if (dec == "deny" || dec == "block") {
-        out.action = HookAction::Deny;
-        if (!reason.empty()) out.reason = reason;
-    } else if (dec == "ask" && out.action != HookAction::Deny) {
-        out.action = HookAction::Ask;
-        if (!reason.empty()) out.reason = reason;
-    } else if (dec == "allow" && out.action == HookAction::Continue) {
-        out.action = HookAction::Allow;
-    }
-
-    if (yyjson_val* ui = yyjson_obj_get(root, "updatedInput"); ui != nullptr) {
-        if (yyjson_is_str(ui)) {
-            out.updated_input = yyjson_get_str(ui);
-        } else {
-            size_t len = 0;
-            char* raw = yyjson_val_write(ui, 0, &len);
-            if (raw) {
-                out.updated_input = std::string(raw, len);
-                std::free(raw);
+    yyjson_val* const specific = yyjson_obj_get(answer.root(), "hookSpecificOutput");
+    // Each field can be in either place.
+    const auto find = [&](std::initializer_list<const char*> names) -> yyjson_val* {
+        for (const char* name : names) {
+            for (yyjson_val* object : {answer.root(), specific}) {
+                yyjson_val* value = yyjson_obj_get(object, name);
+                if (value && !yyjson_is_null(value)) return value;
             }
         }
+        return nullptr;
+    };
+    HookOutcome& out = run.outcome;
+    if (yyjson_val* decision = find({"decision", "permissionDecision"})) {
+        static const Choices kDecisions{{"allow", "ask", "deny"}, {{"block", "deny"}}};
+        const std::string word = yyjson_is_str(decision) ? kDecisions.find(yyjson_get_str(decision)) : "";
+        if (word == "allow") out.action = HookAction::Allow;
+        else if (word == "ask") out.action = HookAction::Ask;
+        else if (word == "deny") out.action = HookAction::Deny;
+        else unclear("answered with a decision that isn't " + list_words(kDecisions.words));
+        if (word != "allow") out.reason = hook_value(find({"reason", "permissionDecisionReason"})).value_or("");
     }
-    if (yyjson_val* uo = yyjson_obj_get(root, "updatedOutput"); uo != nullptr) {
-        if (yyjson_is_str(uo)) {
-            out.updated_output = yyjson_get_str(uo);
-        } else {
-            size_t len = 0;
-            char* raw = yyjson_val_write(uo, 0, &len);
-            if (raw) {
-                out.updated_output = std::string(raw, len);
-                std::free(raw);
-            }
+    out.updated_input = hook_value(find({"updatedInput"}));
+    if (ev == HookEvent::PreToolUse && out.updated_input) {
+        if (const JsonFile input("\"updatedInput\"", *out.updated_input); !input.root()) {
+            unclear("answered with an input for the tool that can't be read (" + input.problem() + ")");
+            out.updated_input.reset();
         }
     }
-    for (const char* key : {"extraContext", "additionalContext"}) {
-        std::string ec = jstr(key);
-        if (!ec.empty()) {
-            if (!out.extra_context.empty()) out.extra_context.push_back('\n');
-            out.extra_context += ec;
-        }
+    out.updated_output = hook_value(find({"updatedOutput"}));
+    for (const char* name : {"extraContext", "additionalContext"}) {
+        const std::string text = hook_value(find({name})).value_or("");
+        if (!text.empty()) out.extra_context += (out.extra_context.empty() ? "" : "\n") + text;
     }
+}
 
-    yyjson_doc_free(doc);
+// Adds what one more hook says. Returns whether that is a refusal, which ends the matter.
+bool hook_combine(HookOutcome& all, HookOutcome one) {
+    all.cut_off = all.cut_off || one.cut_off;
+    if (one.updated_input) all.updated_input = std::move(one.updated_input);
+    if (one.updated_output) all.updated_output = std::move(one.updated_output);
+    if (!one.extra_context.empty()) all.extra_context += (all.extra_context.empty() ? "" : "\n") + one.extra_context;
+    if (one.action == HookAction::Deny || one.action == HookAction::Ask) {
+        all.action = one.action;
+        all.reason = std::move(one.reason);
+    } else if (one.action == HookAction::Allow && all.action == HookAction::Continue) {
+        all.action = HookAction::Allow;
+    }
+    return all.action == HookAction::Deny;
+}
+
+// What the next hook gets after one has changed something, so that it judges what will really happen.
+std::string hook_next_payload(HookEvent ev, const std::string& payload, const HookOutcome& change) {
+    yyjson_doc* before = change.updated_input || change.updated_output ? yyjson_read(payload.data(), payload.size(), 0) : nullptr;
+    if (!before) return payload;
+    yyjson_mut_doc* doc = yyjson_doc_mut_copy(before, nullptr);
+    yyjson_doc_free(before);
+    const auto text = [&](const std::string& value) { return yyjson_mut_strncpy(doc, value.data(), value.size()); };
+    const auto put = [&](const char* name, yyjson_mut_val* value) {
+        yyjson_mut_obj_put(yyjson_mut_doc_get_root(doc), yyjson_mut_str(doc, name), value);
+    };
+    if (change.updated_output) put("output", text(*change.updated_output));
+    if (change.updated_input && (ev == HookEvent::PrePrompt || ev == HookEvent::BackgroundEvent)) {
+        put("prompt", text(*change.updated_input));
+        yyjson_mut_val* message = yyjson_mut_obj_get(yyjson_mut_obj_get(yyjson_mut_doc_get_root(doc), "input"), "prompt");
+        if (message) yyjson_mut_obj_put(message, yyjson_mut_str(doc, "text"), text(*change.updated_input));
+    } else if (change.updated_input && ev == HookEvent::PreToolUse) {
+        yyjson_doc* input = yyjson_read(change.updated_input->data(), change.updated_input->size(), 0);
+        put("args", text(*change.updated_input));
+        put("input", yyjson_val_mut_copy(doc, yyjson_doc_get_root(input)));
+        put("tool_input", yyjson_val_mut_copy(doc, yyjson_doc_get_root(input)));
+        yyjson_doc_free(input);
+    }
+    const std::string out = serialize_mut(doc);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+// What a program has written about an error. PowerShell also shows the line of the script where it is. That line is from
+// hooks.json and can have a key in it, so it is left out:
+//     At line:1 char:1                 Line |
+//     + guard.exe --key ...               1 |  guard.exe --key ...
+//     + ~~~~~~~~~                           |  ~~~~~~~~~
+std::string hook_errors_without_source(std::string_view errors) {
+    std::vector<std::string_view> kept;
+    bool in_source = false;
+    while (!errors.empty()) {
+        const std::string_view line = errors.substr(0, errors.find('\n'));
+        errors.remove_prefix(std::min(line.size() + 1, errors.size()));
+        const bool was_in_source = std::exchange(in_source, line.starts_with("+ "));
+        if (in_source && !was_in_source && kept.size() > 1) kept.pop_back();
+        const size_t number = line.find_first_not_of(' '), bar = line.find_first_not_of("0123456789", number);
+        const bool numbered = number != std::string_view::npos && bar != std::string_view::npos && bar > number && line.substr(bar).starts_with(" |");
+        if (!in_source && !numbered) kept.push_back(line);
+    }
+    std::string out;
+    for (const std::string_view line : kept) out.append(line).push_back('\n');
+    return out;
+}
+
+// "10 s" or "1500 ms"
+std::string hook_limit_text(int ms) { return ms % 1000 ? std::to_string(ms) + " ms" : duration_text(ms); }
+
+// The beginning of what a program has printed, in one line.
+std::string hook_words(std::string_view printed) {
+    std::string out;
+    for (const char c : printed) {
+        if (!std::isspace(static_cast<unsigned char>(c))) out.push_back(c);
+        else if (!out.empty() && out.back() != ' ') out.push_back(' ');
+    }
+    out = trim(out);
+    constexpr size_t kMost = 300;
+    if (out.size() > kMost) out = out.substr(0, utf8_complete_length(std::string_view(out).substr(0, kMost))) + "…";
+    return printable_line(out);
 }
 
 bool hooks_is_windows_host() {
@@ -330,17 +404,17 @@ std::string sanitize_hook_basename(std::string_view path) {
 }
 
 constexpr const char* kPluginRuntimeBootstrap = R"JS(
-globalThis.__proteus_hooks = {};
+globalThis.__proteus_handlers = [];
 globalThis.__proteus_tools = {};
 globalThis.__proteus_commands = {};
 
 globalThis.__proteus_create_agent = function(pluginName) {
   return {
     pluginName,
-    on(eventName, fn) {
-      if (!globalThis.__proteus_hooks[eventName]) globalThis.__proteus_hooks[eventName] = [];
-      globalThis.__proteus_hooks[eventName].push({ plugin: pluginName, fn });
-      __plugin_register_hook(String(eventName));
+    on(eventName, fn, options) {
+      if (typeof fn !== "function") throw new Error("on requires (event, function)");
+      const number = __plugin_register_hook(String(eventName), String(pluginName), JSON.stringify(options ?? {}));
+      if (number >= 0) globalThis.__proteus_handlers[number] = fn;
     },
     registerTool(spec) {
       if (!spec || !spec.name || typeof spec.execute !== "function") {
@@ -378,45 +452,11 @@ globalThis.__proteus_create_agent = function(pluginName) {
   };
 };
 
-globalThis.__proteus_fire = async function(eventName, payloadJson) {
-  const list = globalThis.__proteus_hooks[eventName];
-  if (!list || list.length === 0) return "{}";
-  let ctx = {};
-  try { ctx = JSON.parse(payloadJson || "{}"); } catch {}
-  let combined = {};
-  for (const h of list) {
-    const res = await h.fn(ctx);
-    if (!res || typeof res !== "object") continue;
-    if (res.updatedInput !== undefined) {
-      combined.updatedInput = res.updatedInput;
-      ctx.args = typeof res.updatedInput === "string" ? res.updatedInput : JSON.stringify(res.updatedInput);
-      try { ctx.input = typeof res.updatedInput === "string" ? JSON.parse(res.updatedInput) : res.updatedInput; } catch {}
-    }
-    if (res.updatedOutput !== undefined) {
-      combined.updatedOutput = res.updatedOutput;
-      ctx.output = res.updatedOutput;
-    }
-    if (res.extraContext) {
-      combined.extraContext = combined.extraContext
-        ? (combined.extraContext + "\n" + res.extraContext)
-        : String(res.extraContext);
-    }
-    if (res.decision) {
-      const d = String(res.decision).toLowerCase();
-      if (d === "deny" || d === "block") {
-        combined.decision = "deny";
-        combined.reason = String(res.reason ?? ("Blocked by plugin " + h.plugin));
-        return JSON.stringify(combined);
-      }
-      if (d === "ask") {
-        combined.decision = "ask";
-        combined.reason = String(res.reason ?? ("Confirmation requested by plugin " + h.plugin));
-      } else if (d === "allow" && !combined.decision) {
-        combined.decision = "allow";
-      }
-    }
-  }
-  return JSON.stringify(combined);
+globalThis.__proteus_fire = async function(number, payloadJson) {
+  const res = await globalThis.__proteus_handlers[number](JSON.parse(payloadJson || "{}"));
+  if (!res || typeof res !== "object") return "{}";
+  const { decision, reason, updatedInput, updatedOutput, extraContext } = res;
+  return JSON.stringify({ decision, reason, updatedInput, updatedOutput, extraContext });
 };
 
 globalThis.__proteus_exec_tool = async function(name, argsJson) {
@@ -455,14 +495,31 @@ static JSValue js_plugin_set_status_slot(JSContext* ctx, JSValueConst, int argc,
     return JS_UNDEFINED;
 }
 
+// The event, the plugin and the options of agent.on(). Returns the number of the handler, or -1 if there is no such event.
 static JSValue js_plugin_register_hook(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
-    if (impl && argc >= 1) {
-        std::string ev = js_to_str(ctx, argv[0]);
-        std::lock_guard<std::mutex> lk(impl->registered->mu);
-        if (!ev.empty()) impl->registered->js_events.insert(std::move(ev));
+    if (!impl || argc < 3) return JS_NewInt32(ctx, -1);
+    PluginHandler handler{.plugin = js_to_str(ctx, argv[1])};
+    const std::string name = js_to_str(ctx, argv[0]), about = "Plugin '" + handler.plugin + "': ";
+    const auto ev = parse_hook_event(name);
+    if (!ev.ok()) {
+        impl->engine->report(about + "There is no hook event \"" + printable_line(name) + "\"." + did_you_mean(name, hook_event_names()));
+        return JS_NewInt32(ctx, -1);
     }
-    return JS_UNDEFINED;
+    handler.event = *ev.value;
+    const JsonFile options("the options", js_to_str(ctx, argv[2]));
+    size_t i = 0, n = 0;
+    yyjson_val* option = nullptr;
+    yyjson_val* value = nullptr;
+    yyjson_obj_foreach(options.root(), i, n, option, value) {
+        const std::string typed = yyjson_get_str(option);
+        // As in hooks.json, whatever isn't a clear "no" makes a hook strict.
+        if (typed == "failClosed") handler.fail_closed = !yyjson_is_false(value) && !yyjson_is_null(value);
+        else impl->engine->report(about + "agent.on() has no option \"" + printable_line(typed) + "\"." + did_you_mean(typed, {"failClosed"}));
+    }
+    std::lock_guard<std::mutex> lk(impl->registered->mu);
+    impl->registered->handlers.push_back(std::move(handler));
+    return JS_NewInt32(ctx, static_cast<int32_t>(impl->registered->handlers.size() - 1));
 }
 
 static JSValue js_plugin_get_env(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -578,7 +635,8 @@ static Result<std::string> pump_and_extract_promise(JSRuntime* rt, JSContext* ct
         JS_FreeValue(ctx, r);
         return out ? Result<std::string>::Ok(std::move(*out)) : Result<std::string>::Err(js_exc_str(ctx));
     }
-    return Result<std::string>::Ok(js_to_str(ctx, promise));
+    // Nothing is left that could settle it.
+    return Result<std::string>::Err(JS_HasException(ctx) ? js_exc_str(ctx) : "It waits for something that never happens");
 }
 
 HookEngine::HookEngine(McpManager* mcp) : mcp_(mcp) {}
@@ -711,6 +769,7 @@ static void use_stack_of_this_thread(JSRuntime* rt) {
 Status HookEngine::ensure_js_runtime_locked() {
     if (impl_ && impl_->ctx) return Status::Ok();
     impl_ = new Impl();
+    impl_->engine = this;
     impl_->mcp = mcp_;
     impl_->registered = &registered_;
     impl_->rt = new_js_runtime(256 * 1024 * 1024, "The plugins need");
@@ -726,7 +785,7 @@ Status HookEngine::ensure_js_runtime_locked() {
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_set_status_slot",
                       JS_NewCFunction(impl_->ctx, js_plugin_set_status_slot, "__plugin_set_status_slot", 2));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_hook",
-                      JS_NewCFunction(impl_->ctx, js_plugin_register_hook, "__plugin_register_hook", 1));
+                      JS_NewCFunction(impl_->ctx, js_plugin_register_hook, "__plugin_register_hook", 3));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_get_env",
                       JS_NewCFunction(impl_->ctx, js_plugin_get_env, "__plugin_get_env", 1));
     JS_SetPropertyStr(impl_->ctx, g, "__plugin_register_tool",
@@ -785,7 +844,7 @@ Result<std::string> HookEngine::call_js_locked(const char* function,
     resume_garbage_collection(impl_->rt);
 
     if (!res.ok() && impl_->is_cancelled()) res = hook_cancelled();
-    else if (!res.ok() && impl_->clock.is_over()) res = Answer::Err("It took longer than " + duration_text(limit_ms));
+    else if (!res.ok() && impl_->clock.is_over()) res = Answer::Err("It took longer than " + hook_limit_text(limit_ms));
     impl_->should_cancel = nullptr;
     return res;
 }
@@ -823,6 +882,57 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
     return Status::Ok();
 }
 
+void HookEngine::set_report_callback(std::function<void(const std::string&)> tell) {
+    std::lock_guard<std::mutex> lk(report_mu_);
+    tell_ = std::move(tell);
+    if (!tell_) return;
+    for (const auto& text : std::exchange(untold_, {})) tell_(text);
+}
+
+void HookEngine::start_session() {
+    std::lock_guard<std::mutex> lk(report_mu_);
+    reported_.clear();
+}
+
+void HookEngine::report(const std::string& text) const {
+    std::lock_guard<std::mutex> lk(report_mu_);
+    if (tell_) tell_(text);
+    else untold_.push_back(text);
+}
+
+HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, bool fail_closed) const {
+    if (run.outcome.cut_off && fail_closed && run.outcome.action != HookAction::Deny) {
+        run.outcome.action = HookAction::Deny;
+        run.outcome.reason = hook + " wasn't done when Proteus ended.";
+    }
+    if (run.failure.empty()) return std::move(run.outcome);
+    // The others only tell what happens. And at the end of a turn, a refusal means that the model has to go on, but it can't
+    // do anything about a broken hook.
+    const bool can_refuse = ev != HookEvent::SessionStart && ev != HookEvent::SessionEnd && ev != HookEvent::PreCompact && ev != HookEvent::SubagentEnd;
+    const bool may_have = run.unreadable && ev != HookEvent::TurnEnd;
+    const bool refuses = run.outcome.action == HookAction::Deny || (can_refuse && (fail_closed || may_have));
+    std::string what = hook + " " + run.failure;
+    if (!what.ends_with('.')) what += '.';
+    const bool answered = run.outcome.action != HookAction::Continue || run.outcome.updated_input || run.outcome.updated_output;
+    std::string so = " Proteus goes on without it";
+    if (refuses && run.outcome.action != HookAction::Deny) {
+        so = fail_closed ? " It has \"failClosed\", so Proteus refuses what it was asked about" : " Its answer may be a refusal or a change, so Proteus takes it as a no";
+    } else if (answered) {
+        so = " Proteus takes the answer that it gave before";
+    }
+    if (std::unique_lock<std::mutex> lk(report_mu_); reported_.insert(id).second) {
+        lk.unlock();
+        report(what + so + ", and says this only once per session.");
+    }
+    if (refuses && run.outcome.action != HookAction::Deny) {
+        run.outcome.action = HookAction::Deny;
+        run.outcome.reason = what;
+        // What a tool has done is done. But its output has not been checked, so the model doesn't get it.
+        if (ev == HookEvent::PostToolUse) run.outcome.updated_output = "The output of this call is withheld. " + what;
+    }
+    return std::move(run.outcome);
+}
+
 void HookEngine::add_shell_hook(ShellHookSpec spec) {
     std::lock_guard<std::mutex> lk(registered_.mu);
     registered_.shell_hooks.push_back(std::move(spec));
@@ -847,13 +957,13 @@ void hooks_read_entry(const JsonFile& file, yyjson_val* entry, const std::string
         out.unusable.push_back(which + " isn't an object, from { to }, so it can't run.");
         return;
     }
-    const auto has_text = [&](const char* name) { return yyjson_is_str(yyjson_obj_get(entry, name)); };
-    if (!has_text("command")) {
-        out.unusable.push_back(which + " has no \"command\", so it can't run.");
-        return;
-    }
+    yyjson_obj_iter names = yyjson_obj_iter_with(entry);
+    if (yyjson_val* first = yyjson_obj_iter_next(&names)) spec.place = file.place(first);
+    const auto cant_run = [&](const char* why) { spec.problem = std::string("can't run, because ") + why; };
+
     JsonSettings from(file, entry, out.mistakes);
-    from.text("command", spec.command);
+    if (yyjson_val* command = from.any("command"); yyjson_is_str(command)) spec.command = yyjson_get_str(command);
+    else cant_run("it has no \"command\"");
     from.text("matcher", spec.matcher);
     if (const auto n = from.number("timeoutMs", 1, INT32_MAX)) spec.timeout_ms = static_cast<int>(*n);
     // Whoever writes this wants the hook to block. So it does if it isn't clear what the value means.
@@ -862,24 +972,19 @@ void hooks_read_entry(const JsonFile& file, yyjson_val* entry, const std::string
     bool direct = false, shell = false;
     const bool says_shell = from.flag("shell", shell), says_direct = from.flag("direct", direct);
     if (says_direct || says_shell) spec.exec_mode = (says_direct ? direct : !shell) ? HookExecMode::Direct : HookExecMode::Shell;
-    if (from.any("args")) {
+    if (yyjson_val* args = from.any("args")) {
         size_t i = 0, n = 0;
         yyjson_val* arg = nullptr;
-        yyjson_arr_foreach(yyjson_obj_get(entry, "args"), i, n, arg) {
+        yyjson_arr_foreach(args, i, n, arg) {
             if (yyjson_is_str(arg)) spec.args.emplace_back(yyjson_get_str(arg));
         }
-        if (!yyjson_is_arr(yyjson_obj_get(entry, "args")) || spec.args.size() != n) {
-            out.unusable.push_back(which + " can't run, because its \"args\" aren't a list of texts, from [ to ].");
-            return;
-        }
-        if (spec.exec_mode == HookExecMode::Shell) {
-            out.unusable.push_back(which + " can't run, because a shell takes no \"args\". Leave out one of the two.");
-            return;
-        }
+        if (!yyjson_is_arr(args) || spec.args.size() != n) cant_run("its \"args\" aren't a list of texts, from [ to ]");
+        else if (spec.exec_mode == HookExecMode::Shell) cant_run("a shell takes no \"args\", so one of the two has to go");
         spec.exec_mode = HookExecMode::Direct;
     }
     from.check_names();
-    out.hooks.push_back(std::move(spec));
+    if (!spec.problem.empty()) out.unusable.push_back(which + " " + spec.problem + ".");
+    if (spec.problem.empty() || spec.fail_closed) out.hooks.push_back(std::move(spec));
 }
 
 }  // namespace
@@ -977,34 +1082,22 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
     return Status::Err(problems + "Proteus doesn't start without its hooks, because one of them may be there to block something.");
 }
 
-HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
-                                       const std::string& payload_json) const {
-    HookOutcome out;
+HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const {
     // The time limit covers all of it: starting the hook, writing its input and waiting for its end.
-    const int64_t deadline = unix_now_ms() + (spec.timeout_ms > 0 ? spec.timeout_ms : 10000);
-    const auto no_answer_in_time = [&spec] {
-        HookOutcome none;
-        none.cut_off = ends_soon();
-        if (spec.fail_closed) {
-            none.action = HookAction::Deny;
-            none.reason = "Fail-closed hook timed out (" + spec.command + ")";
+    const int limit_ms = spec.timeout_ms > 0 ? spec.timeout_ms : 10000;
+    const int64_t deadline = unix_now_ms() + limit_ms;
+    if (hook_time_left(deadline) <= 0) return HookRun{.outcome = {.cut_off = true}};  // Proteus ends, and other hooks have used up the time
+    // Of each pair, the first one is the end to read from. What is still open at the end gets closed.
+    struct Pipe {
+        int fds[2]{-1, -1};
+        ~Pipe() { shut(0), shut(1); }
+        void shut(int end) {
+            if (fds[end] >= 0) close(std::exchange(fds[end], -1));
         }
-        return none;
-    };
-    if (hook_time_left(deadline) <= 0) return no_answer_in_time();  // Proteus ends, and other hooks have used up the time
-    int in_pipe[2]{-1, -1};
-    int out_pipe[2]{-1, -1};
-    int err_pipe[2]{-1, -1};
-    if (!open_pipe(in_pipe) || !open_pipe(out_pipe) || !open_pipe(err_pipe)) {
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
-        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
-        if (spec.fail_closed) {
-            out.action = HookAction::Deny;
-            out.reason = "Fail-closed hook failed to create pipes";
-        }
-        return out;
-    }
+        int& operator[](int end) { return fds[end]; }
+    } in_pipe, out_pipe, err_pipe;
+    const auto cant_start = [](const std::string& why) { return HookRun{.failure = "can't start: " + why}; };
+    if (!open_pipe(in_pipe.fds) || !open_pipe(out_pipe.fds) || !open_pipe(err_pipe.fds)) return cant_start(std::strerror(errno));
 
     std::vector<std::string> argv_s;
     std::string raw_arguments, temp_script;
@@ -1013,16 +1106,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         std::string prog = trim(spec.command);
         if (prog.starts_with("/zip/")) {
             auto mat = materialize_zip_hook(prog);
-            if (!mat.ok()) {
-                close(in_pipe[0]); close(in_pipe[1]);
-                close(out_pipe[0]); close(out_pipe[1]);
-                close(err_pipe[0]); close(err_pipe[1]);
-                if (spec.fail_closed) {
-                    out.action = HookAction::Deny;
-                    out.reason = "Fail-closed hook materialize failed: " + mat.error->message;
-                }
-                return out;
-            }
+            if (!mat.ok()) return cant_start(mat.error->message);
             prog = *mat.value;
         }
         argv_s.reserve(1 + spec.args.size());
@@ -1030,16 +1114,7 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         for (const auto& a : spec.args) argv_s.push_back(a);
     } else if (is_win || !shell_.empty()) {
         auto call = prepare_shell_call(resolve_shell_spec(shell_, is_win), spec.command, "", is_win);
-        if (!call.ok()) {
-            close(in_pipe[0]); close(in_pipe[1]);
-            close(out_pipe[0]); close(out_pipe[1]);
-            close(err_pipe[0]); close(err_pipe[1]);
-            if (spec.fail_closed) {
-                out.action = HookAction::Deny;
-                out.reason = "Fail-closed hook prep failed: " + call.error->message;
-            }
-            return out;
-        }
+        if (!call.ok()) return cant_start(call.error->message);
         argv_s = std::move(call.value->argv);
         raw_arguments = std::move(call.value->raw_arguments);
         temp_script = std::move(call.value->script_path);
@@ -1061,26 +1136,19 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
     // Without a group of its own: a hook may ask something on the terminal, and only the group of
     // Proteus can read from it.
     auto started = start_program(start);
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
+    in_pipe.shut(0);
+    out_pipe.shut(1);
+    err_pipe.shut(1);
 
     if (!started.ok()) {
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(err_pipe[0]);
         cleanup_script();
-        if (spec.fail_closed) {
-            out.action = HookAction::Deny;
-            out.reason = "Fail-closed hook spawn failed: " + started.error->message;
-        }
-        return out;
+        return cant_start(started.error->message);
     }
     const pid_t pid = started.value->pid();
 
     // Another thread writes the input, because a hook can read it slowly or not at all. It ends when
     // the hook does, and nothing waits for it.
-    std::thread([fd = in_pipe[1], input = payload_json] {
+    std::thread([fd = std::exchange(in_pipe[1], -1), input = payload_json] {
         for (size_t sent = 0; sent < input.size();) {
             const ssize_t n = write(fd, input.data() + sent, input.size() - sent);
             if (n > 0) sent += static_cast<size_t>(n);
@@ -1181,8 +1249,8 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         }
     }
 
-    close(out_pipe[0]);
-    close(err_pipe[0]);
+    out_pipe.shut(0);
+    err_pipe.shut(0);
     while (!reaped && !timed_out) {
         const pid_t ended = waitpid(pid, &status, WNOHANG);
         reaped = wrapper_reaped_before_timeout = ended == pid || (ended < 0 && errno != EINTR);
@@ -1194,71 +1262,46 @@ HookOutcome HookEngine::run_shell_hook(const ShellHookSpec& spec,
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
     cleanup_script();
-    stdout_buf = clean_json_text(std::move(stdout_buf));
-    stderr_buf = to_valid_utf8(without_exit_code_script(stderr_buf));
-    int exit_code = decode_wait_status(status);
+    const std::string answer = trim(json_file_text(clean_json_text(std::move(stdout_buf))));
+    const std::string errors = trim(to_valid_utf8(without_exit_code_script(stderr_buf)));
+    const int exit_code = decode_wait_status(status);
+
     // A signal that ends Proteus often reaches its hooks, too. They may be gone a moment before Proteus knows of it, and
     // some end with a code of their own.
     const int number = exit_code - 128;
     const bool asked_to_end = number == SIGHUP || number == SIGINT || number == SIGQUIT || number == SIGTERM;
     for (int i = 0; i < 100 && asked_to_end && !timed_out && !ends_soon(); ++i) usleep(5000);
-    out.cut_off = ends_soon() && (timed_out || (exit_code != 0 && exit_code != 2));
 
-    // Claude Code / Agy convention: exit code 2 blocks with stderr reason — honor it even
-    // if a background child kept the pipes open until the drain deadline.
-    if (wrapper_reaped_before_timeout && exit_code == 2) {
-        out.action = HookAction::Deny;
-        out.reason = trim(stderr_buf).empty() ? "Blocked by shell hook (exit 2)" : trim(stderr_buf);
-        return out;
+    HookRun run;
+    if (answer.starts_with('{')) {
+        hook_read_answer(spec.event, answer, run);
+    } else if (spec.fail_closed && !answer.empty()) {
+        yyjson_doc* json = yyjson_read(answer.data(), answer.size(), 0);
+        if (!json) run.failure = "didn't answer in JSON: " + hook_words(answer);
+        yyjson_doc_free(json);
     }
-
+    // Exit code 2 refuses, also if something that the hook has started keeps its output open until the time is up.
+    if (exit_code == 2 && (wrapper_reaped_before_timeout || !timed_out)) {
+        const std::string reason = run.outcome.action == HookAction::Deny ? run.outcome.reason : "";
+        run = {.outcome = {.action = HookAction::Deny, .reason = !reason.empty() ? reason : !errors.empty() ? errors : "Blocked by shell hook (exit 2)"}};
+        return run;
+    }
+    // Proteus ends, which isn't the hook's mistake. But nobody knows what it would have done.
+    if (ends_soon() && (timed_out || exit_code != 0)) {
+        run.outcome.cut_off = true;
+        run.failure.clear();
+        if (run.outcome.action == HookAction::Allow) run.outcome.action = HookAction::Continue;
+        return run;
+    }
     if (timed_out) {
-        // Honor any already-emitted JSON deny decision; only preserve Ask when not fail_closed
-        // (a fail_closed hook that stalls after emitting Ask must still Deny on timeout).
-        std::string trimmed_partial = trim(stdout_buf);
-        if (!trimmed_partial.empty()) {
-            yyjson_doc* check = yyjson_read(trimmed_partial.c_str(), trimmed_partial.size(), 0);
-            if (check) {
-                yyjson_doc_free(check);
-                apply_hook_decision_json(trimmed_partial, out);
-                if (out.action == HookAction::Deny ||
-                    (!spec.fail_closed && out.action == HookAction::Ask)) {
-                    return out;
-                }
-            }
-        }
-        return no_answer_in_time();
+        run.failure = "timed out after " + hook_limit_text(limit_ms) + ", so Proteus has stopped it. Its \"timeoutMs\" sets this limit";
+    } else if (exit_code != 0) {
+        const std::string why = hook_words(hook_errors_without_source(errors));
+        run.failure = "ended with exit code " + std::to_string(exit_code) + (why.empty() ? "" : ": " + why);
     }
-
-    if (exit_code == 2) {
-        out.action = HookAction::Deny;
-        out.reason = trim(stderr_buf).empty() ? "Blocked by shell hook (exit 2)" : trim(stderr_buf);
-        return out;
-    }
-
-    if (exit_code != 0) {
-        if (spec.fail_closed) {
-            out.action = HookAction::Deny;
-            out.reason = "Fail-closed hook failed with exit " + std::to_string(exit_code) +
-                         (trim(stderr_buf).empty() ? "" : (": " + trim(stderr_buf)));
-        }
-        return out;
-    }
-
-    std::string trimmed_out = trim(stdout_buf);
-    if (!trimmed_out.empty()) {
-        yyjson_doc* check = yyjson_read(trimmed_out.c_str(), trimmed_out.size(), 0);
-        if (!check) {
-            if (spec.fail_closed) {
-                out.action = HookAction::Deny;
-                out.reason = "Fail-closed hook returned invalid JSON";
-            }
-            return out;
-        }
-        yyjson_doc_free(check);
-        apply_hook_decision_json(trimmed_out, out);
-    }
-    return out;
+    // What a hook has said before it failed counts, but nobody knows whether it was done, so it can't approve anything.
+    if (!run.failure.empty() && run.outcome.action == HookAction::Allow) run.outcome.action = HookAction::Continue;
+    return run;
 }
 
 HookOutcome HookEngine::fire(HookEvent ev,
@@ -1267,16 +1310,22 @@ HookOutcome HookEngine::fire(HookEvent ev,
                              const std::function<bool()>& should_cancel) {
     HookOutcome combined;
     std::string cur_payload = payload_json;
-    const char* ev_name = hook_event_name(ev);
+    // Returns whether that settles the matter.
+    const auto add = [&](HookOutcome one) {
+        cur_payload = hook_next_payload(ev, cur_payload, one);
+        return hook_combine(combined, std::move(one));
+    };
 
-    bool for_plugins = false;
+    std::vector<std::pair<size_t, PluginHandler>> handlers;  // with their numbers
     std::vector<ShellHookSpec> matching;
     {
         std::lock_guard<std::mutex> lk(registered_.mu);
-        for_plugins = registered_.js_events.count(ev_name) > 0;
+        for (size_t i = 0; i < registered_.handlers.size(); ++i) {
+            if (registered_.handlers[i].event == ev) handlers.emplace_back(i, registered_.handlers[i]);
+        }
         // A server's question can't wait for a plugin that is waiting for that server.
         const bool is_question = ev == HookEvent::McpSampling || ev == HookEvent::McpElicitation;
-        if (for_plugins && is_question && !registered_.called_server.empty() &&
+        if (!handlers.empty() && is_question && !registered_.called_server.empty() &&
             match_subject.ends_with(":" + registered_.called_server)) {
             combined.action = HookAction::Deny;
             combined.reason = "the plugins can't decide about it while one of them waits for this server";
@@ -1287,41 +1336,32 @@ HookOutcome HookEngine::fire(HookEvent ev,
         }
     }
 
-    // 1. Run in-process QuickJS-NG plugin hooks (skip JS dispatch if no plugin listens to this event)
-    if (for_plugins) {
+    // 1. Handlers of plugins. One that fails doesn't keep the others from running.
+    if (!handlers.empty()) {
         const auto lk = lock_unless(mu_, should_cancel);
-        auto res = lk ? call_js_locked("__proteus_fire", ev_name, cur_payload, event_limit_ms_, should_cancel) : hook_cancelled();
-        if (res.ok()) {
-            apply_hook_decision_json(clean_json_text(std::move(*res.value)), combined);
-            if (combined.action == HookAction::Deny) return combined;
-        } else {
-            combined.cut_off = ends_soon() || res.error->code == kHookCancelled;
+        for (const auto& [number, handler] : handlers) {
+            auto res = lk ? call_js_locked("__proteus_fire", std::to_string(number), cur_payload, event_limit_ms_, should_cancel) : hook_cancelled();
+            if (!res.ok() && (ends_soon() || res.error->code == kHookCancelled)) {
+                combined.cut_off = true;  // that isn't the plugin's fault
+                break;
+            }
+            HookRun run;
+            if (res.ok()) hook_read_answer(ev, clean_json_text(std::move(*res.value)), run);
+            else run.failure = "failed: " + hook_words(res.error->message);
+            if (run.outcome.action == HookAction::Deny && run.outcome.reason.empty()) run.outcome.reason = "Blocked by plugin " + handler.plugin;
+            if (run.outcome.action == HookAction::Ask && run.outcome.reason.empty()) run.outcome.reason = "Confirmation requested by plugin " + handler.plugin;
+            const std::string hook = "Plugin '" + handler.plugin + "': Its " + hook_event_name(ev) + " handler";
+            if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), handler.fail_closed))) return combined;
         }
     }
 
     // 2. Run matching external shell JSON hooks
     for (const auto& spec : matching) {
-        HookOutcome sh = run_shell_hook(spec, cur_payload);
-        combined.cut_off = combined.cut_off || sh.cut_off;
-        if (sh.updated_input.has_value()) combined.updated_input = sh.updated_input;
-        if (sh.updated_output.has_value()) combined.updated_output = sh.updated_output;
-        if (!sh.extra_context.empty()) {
-            if (!combined.extra_context.empty()) combined.extra_context.push_back('\n');
-            combined.extra_context += sh.extra_context;
-        }
-        if (sh.action == HookAction::Deny) {
-            combined.action = HookAction::Deny;
-            combined.reason = sh.reason;
-            return combined;
-        }
-        if (sh.action == HookAction::Ask && combined.action != HookAction::Deny) {
-            combined.action = HookAction::Ask;
-            combined.reason = sh.reason;
-        } else if (sh.action == HookAction::Allow && combined.action == HookAction::Continue) {
-            combined.action = HookAction::Allow;
-        }
+        const std::string event = hook_event_name(ev);
+        const std::string hook = spec.place.empty() ? "The " + event + " hook \"" + hook_words(spec.command) + "\"" : spec.place + ": This " + event + " hook";
+        HookRun run = spec.problem.empty() ? run_shell_hook(spec, cur_payload) : HookRun{.failure = spec.problem};
+        if (add(outcome_of(std::move(run), ev, hook, hook, spec.fail_closed))) return combined;
     }
-
     return combined;
 }
 
@@ -1395,13 +1435,9 @@ size_t HookEngine::shell_hook_count() const {
 
 bool HookEngine::has_tool_hooks() const {
     std::lock_guard<std::mutex> lk(registered_.mu);
-    if (registered_.js_events.count("PreToolUse") > 0 || registered_.js_events.count("PostToolUse") > 0) return true;
-    for (const auto& s : registered_.shell_hooks) {
-        if (s.event == HookEvent::PreToolUse || s.event == HookEvent::PostToolUse) {
-            return true;
-        }
-    }
-    return false;
+    const auto for_tools = [](const auto& hook) { return hook.event == HookEvent::PreToolUse || hook.event == HookEvent::PostToolUse; };
+    return std::any_of(registered_.shell_hooks.begin(), registered_.shell_hooks.end(), for_tools) ||
+           std::any_of(registered_.handlers.begin(), registered_.handlers.end(), for_tools);
 }
 
 }  // namespace proteus

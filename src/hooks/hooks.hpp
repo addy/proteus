@@ -70,6 +70,8 @@ struct ShellHookSpec {
     int timeout_ms = 10000;
     bool fail_closed = false;
     Layer layer = Layer::Project;
+    std::string place;    // for messages: "/home/me/.proteus/hooks.json, line 5, column 7"
+    std::string problem;  // why it can't run, if it can't. With fail_closed, it is here to refuse everything
 };
 
 // What a hooks.json file has. The messages are for the user, with the place in the file.
@@ -94,6 +96,13 @@ struct LoadedPluginInfo {
     Layer layer = Layer::Zip;
 };
 
+// A function that a plugin has registered with agent.on().
+struct PluginHandler {
+    std::string plugin;
+    HookEvent event = HookEvent::PreToolUse;
+    bool fail_closed = false;
+};
+
 // What plugins and hooks.json files have registered. A plugin can run for a while, and the TUI draws meanwhile. So this has
 // a lock of its own, which nobody holds for long.
 struct RegisteredHooks {
@@ -101,12 +110,14 @@ struct RegisteredHooks {
     std::map<std::string, std::string> status_slots;
     std::vector<ToolSpec> plugin_tools;
     std::vector<PluginCommandInfo> plugin_commands;
-    std::set<std::string> js_events;  // those that a plugin listens to
+    std::vector<PluginHandler> handlers;  // in the order in which they run
     std::vector<ShellHookSpec> shell_hooks;
     std::vector<LoadedPluginInfo> plugins;
     std::string called_server;        // the MCP server that a plugin waits for right now
     std::string output_folder;        // for images and other files from MCP servers
 };
+
+struct HookRun;
 
 class HookEngine {
 public:
@@ -123,6 +134,20 @@ public:
     // one of its hooks may be there to block something. The other files are loaded all the same.
     Status load_from_overlay(const OverlayFS& overlay, std::vector<std::string>* warnings_out = nullptr);
 
+    // Tells the user about hooks that don't work, each of them once per session. What there is before this is called
+    // waits for it. Any thread can call `tell`, but none does any more after the next call of this.
+    void set_report_callback(std::function<void(const std::string&)> tell);
+    // From now on, each hook that fails is reported again.
+    void start_session();
+    void report(const std::string& text) const;
+
+    // How long plugins may compute: 10 seconds for an event, 30 for a tool or a command. The time in which they only
+    // wait for MCP servers doesn't count. `should_cancel` ends them early, also while they wait for another one.
+    void set_time_limits(int event_ms, int tool_ms) {
+        event_limit_ms_ = event_ms;
+        tool_limit_ms_ = tool_ms;
+    }
+
     // Programmatic registration (useful for tests or explicit CLI flags).
     void set_shell(std::string shell) { shell_ = std::move(shell); }
     const std::string& shell() const { return shell_; }
@@ -134,21 +159,15 @@ public:
     // For --hooks-config. A hook that can't run is an error here, and then none of the file's hooks is added.
     Status load_hooks_json_explicit(const std::string& path, std::vector<std::string>* warnings_out = nullptr);
 
-    // How long plugins may compute: 10 seconds for an event, 30 for a tool or a command. The time in which they only
-    // wait for MCP servers doesn't count. `should_cancel` ends them early, also while they wait for another one.
-    void set_time_limits(int event_ms, int tool_ms) {
-        event_limit_ms_ = event_ms;
-        tool_limit_ms_ = tool_ms;
-    }
-
     void set_output_folder(const std::string& folder) {
         std::lock_guard<std::mutex> lk(registered_.mu);
         registered_.output_folder = folder;
     }
 
-    // Fires a lifecycle event across all matching JS plugins and shell hooks.
-    // Short-circuits immediately on Deny. A plugin that `should_cancel` has ended may not have decided yet, so what it was
-    // asked about must not happen then.
+    // Fires a lifecycle event across all matching JS plugins and shell hooks. Each one gets what the ones before it have
+    // made of the input. Short-circuits immediately on Deny. A hook that fails refuses what it was asked about if it has
+    // "failClosed", or if it has answered something that can't be read and that may have been a refusal or a change.
+    // A plugin that `should_cancel` has ended may not have decided yet, so what it was asked about must not happen then.
     HookOutcome fire(HookEvent ev,
                      const std::string& payload_json,
                      const std::string& match_subject = "",
@@ -184,7 +203,10 @@ private:
                                        int limit_ms,
                                        const std::function<bool()>& should_cancel);
     Result<std::string> materialize_zip_hook(const std::string& zip_path) const;
-    HookOutcome run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const;
+    HookRun run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const;
+    // Reports what has gone wrong, and decides what follows from it. `hook` is the hook for messages, and `id` tells it
+    // from all others.
+    HookOutcome outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, bool fail_closed) const;
 
     McpManager* mcp_ = nullptr;
     std::mutex mu_;  // the plugins' runtime, for as long as one of them runs
@@ -196,6 +218,11 @@ private:
     mutable std::string materialized_dir_;
     mutable std::map<std::string, std::string> materialized_hooks_;
     std::string shell_;
+
+    mutable std::mutex report_mu_;
+    std::function<void(const std::string&)> tell_;
+    mutable std::vector<std::string> untold_;
+    mutable std::set<std::string> reported_;  // hooks that have failed in this session
 };
 
 }  // namespace proteus

@@ -837,6 +837,31 @@ def small_window(box):
 
 
 @check
+def failing_hooks(box):
+    """A hook that doesn't work is reported once, also one that runs when the terminal interface is gone already."""
+    hooks = {"PreToolUse": [{"matcher": "glob", "command": "no-such-guard", "timeoutMs": 60000}],
+             "SessionEnd": [{"command": "no-such-log", "args": []}]}
+    box.write_settings("hooks.json", json.dumps({"hooks": hooks}).encode())
+    before, after = "This PreToolUse hook ended with exit code", "This SessionEnd hook can't start"
+
+    class Model(MockModel):
+        def answer(self, messages):
+            calls = sum(m["role"] == "tool" for m in messages)
+            return call_tool("glob", pattern="*") if calls < 2 else {"content": "Looked twice."}
+
+    options = start_mock_model(Model)
+    code, output = box.run("--print", "Look.", *options)
+    assert code == 0 and "Looked twice." in output, (code, output)
+    assert output.count(before) == 1 and output.count(after) == 1, output
+    with Terminal(box.command("--tui", "-i", "Look.", *options), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("Looked twice.")
+        assert shows(terminal, before) and "no-such-guard" in terminal.text(), terminal.text()
+        terminal.press("\x03\x03")
+        code = terminal.wait_for_exit()
+        assert code == 0 and shows(terminal, after), (code, terminal.text())
+
+
+@check
 def running_command(box):
     """The terminal interface shows the last lines of a command while it runs."""
     box.write("slow.py", b"import os, time\nfor i in range(1, 6): print(f'Step {i} of 5', flush=True)\n"

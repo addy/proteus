@@ -268,6 +268,23 @@ int run_mock_slow_hook(std::string_view mode) {
     return 0;
 }
 
+// A hook that prints `answer` and ends with an exit code, or not at all if that is "never". It adds its input to `file`, if
+// there is one, as a line of its own.
+int run_answering_hook(const char* exit_code, const char* answer, const char* file) {
+    std::string input;
+    char buf[4096];
+    for (ssize_t n = 0; (n = read(STDIN_FILENO, buf, sizeof(buf))) > 0;) input.append(buf, static_cast<size_t>(n));
+    if (FILE* f = file ? std::fopen(file, "ab") : nullptr) {
+        std::fprintf(f, "%s\n", input.c_str());
+        std::fclose(f);
+    }
+    std::fputs(answer, stdout);
+    std::fflush(stdout);
+    if (std::strcmp(exit_code, "never") == 0) sleep(8);
+    proteus::require_native_exit_codes();
+    return std::atoi(exit_code);
+}
+
 // Prints long_log() in pieces, as Python and many others do, with colors in its last line.
 int print_log(int lines) {
     std::string text = long_log(lines);
@@ -596,6 +613,7 @@ int main(int argc, char** argv) {
         while (std::getc(stdin) != EOF) {}
         return 0;
     }
+    if (argc >= 4 && std::strcmp(argv[1], "--answer") == 0) return run_answering_hook(argv[2], argv[3], argc >= 5 ? argv[4] : nullptr);
     if (argc >= 3 && std::strcmp(argv[1], "--end-with") == 0) {  // an exit code, and a text for stderr
         proteus::require_native_exit_codes();
         if (argc >= 4) std::fputs(argv[3], stderr);
