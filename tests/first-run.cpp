@@ -1374,6 +1374,27 @@ TEST(program_says_what_to_write_instead) {
     CHECK_CASE(server.count() == 1 && !contains(models.err, "right after"), models.out + models.err);
 }
 
+// The TUI starts while somebody types a command.
+TEST(typing_before_the_prompt_of_the_command_line_is_sent) {
+    const NoKeys none;
+    AgentRig rig("proteus_typed_early", "");
+    rig.cfg.api_key.clear();
+    rig.cfg.key_source = {KeySource::Kind::Missing, "OPENAI_API_KEY"};
+    auto agent = rig.agent();
+    proteus::tui::TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.permissions = &rig.perms;
+    Screen screen(ctx);
+    screen.press(proteus::tui::KeyCode::Char, "/");
+    screen.press(proteus::tui::KeyCode::Char, "h");
+    CHECK_CASE(commands_in(screen.text()).contains("/help"), screen.text());
+
+    screen.app.set_initial_prompt("fix the bug");
+    screen.app.send_initial_prompt_for_test();
+    EXPECT_EQ(screen.app.composer_text(), "fix the bug\n\n/h");
+    CHECK_CASE(commands_in(screen.text()).empty(), screen.text());
+}
+
 // A program that was packed with --default-print has no option in front of its prompt.
 TEST(packed_program_takes_all_words) {
     if (skip_on_windows("needs a POSIX shell to start the program")) return;
