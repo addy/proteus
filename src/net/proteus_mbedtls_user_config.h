@@ -9,9 +9,17 @@
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
 
-/* DTLS timing & TLS server code are unused (Proteus only acts as a TLS client). */
+/* Subagents, MCP servers and models use HTTPS at the same time. All TLS 1.3 connections share the state of PSA,
+   and all connections share the root certificates, so both need locks. */
+#define MBEDTLS_THREADING_C
+#define MBEDTLS_THREADING_PTHREAD
+
+/* DTLS timing & TLS server code are unused (Proteus only acts as a TLS client). The tests need a server, so
+   development builds keep it. */
 #undef MBEDTLS_TIMING_C
+#ifndef PROTEUS_WITH_TLS_SERVER
 #undef MBEDTLS_SSL_SRV_C
+#endif
 #undef MBEDTLS_SSL_DTLS_ANTI_REPLAY
 #undef MBEDTLS_SSL_DTLS_HELLO_VERIFY
 #undef MBEDTLS_SSL_DTLS_CLIENT_PORT_REUSE
