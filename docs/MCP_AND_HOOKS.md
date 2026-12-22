@@ -179,7 +179,7 @@ For autonomous watcher triggers (`watch` with `on_trigger: "turn"`, `/on-fail`, 
 
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)
 
-Plugins load into a dedicated QuickJS-NG runtime (separate from ephemeral `code_exec` sandboxes):
+Plugins load into a dedicated QuickJS-NG runtime (separate from ephemeral `code_exec` sandboxes). In TypeScript, they can use [the same types as a script](TOOLS_AND_SAFETY.md#code-mode-tool_search--code_exec):
 
 ```ts
 export default function (agent) {

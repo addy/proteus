@@ -3,6 +3,9 @@
 #include "support.hpp"
 
 #include "core/agent_loop.hpp"
+#include "hooks/hooks.hpp"
+#include "js/code_mode.hpp"
+#include "js/promoted_tools.hpp"
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
@@ -14,6 +17,16 @@
 namespace {
 
 bool has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
+
+struct Snippet {
+    const char* code;
+    const char* result;
+};
+
+// Runs a script on its own, without an agent and its tools.
+proteus::CodeModeExecutionResult run_alone(const std::string& code) {
+    return proteus::CodeModeEngine(nullptr, nullptr, nullptr).execute(code, "s", "c");
+}
 
 // The arguments of code_exec. A limit of 0 leaves it out.
 std::string script_args(const std::string& code, int timeout_ms = 0) {
@@ -108,4 +121,212 @@ TEST(a_subagent_cannot_pass_on_more_tools_than_it_has) {
     CHECK_CASE(!some.is_error, "one in common: " + some.output);
     CHECK_CASE(has(server.body(0), R"("name":"read")") && !has(server.body(0), R"("name":"write")"), "its tools: " + server.body(0));
     CHECK_CASE(!file_exists(rig.ws + "/b.txt"), "the other one doesn't run");
+}
+
+// --- TypeScript and JavaScript ---
+
+TEST(everyday_typescript_runs) {
+    const Snippet snippets[] = {
+        // Annotations
+        {"const x: number = 1; const f = (a: string): string => a + x; return f('v');", "v1"},
+        {"let x: string | undefined\nlet y = 2\nx = 'a'\nreturn x + y;", "a2"},
+        {"let n!: number; n = 4; return n;", "4"},
+        {"const { a }: { a: number } = { a: 3 }; return a;", "3"},
+        {"const [a, b]: [number, string] = [1, 'z']; return a + b;", "1z"},
+        {"const { a: { b = 2 as number } = {} }: { a?: { b?: number } } = {}; return b;", "2"},
+        {"const f: (a: number, b?: string) => number = (a) => a * 2; return f(4);", "8"},
+        {"function f(a?: number, b: number = 2): number { return (a ?? 0) + b; } return f();", "2"},
+        {"function f({ a, b }: { a: number; b?: string }, ...rest: number[]): string { return a + (b ?? '-') + rest.length; } return f({ a: 1 }, 2, 3);", "1-2"},
+        {"function f(this: { n: number }, m: number) { return this.n * m; } return f.call({ n: 3 }, 2);", "6"},
+        {"const list: Array<number>= [1, 2]; return list.length;", "2"},
+        {"try { throw new Error('a'); } catch (e: unknown) { return String(e); }", "Error: a"},
+        {"for (const [k, v] of Object.entries({ a: 1 }) as [string, number][]) { return k + v; }", "a1"},
+        {"const s: string = `a${`b${1 as number}`}c`; return s;", "ab1c"},
+        {"const re: RegExp = /[/'\"`]+/g; return \"a/b'c\".replace(re, '-');", "a-b-c"},
+        {"const n = 1_000 as number; return n / 4 / 5;", "50"},
+        // Declarations of types
+        {"type Item = { id: number }\nconst items: Item[] = [{ id: 4 }];\nreturn items[0].id;", "4"},
+        {"type S =\n  | 'a'\n  | 'b'\nconst s: S = 'b';\nreturn s;", "b"},
+        {"interface I { a: number }\nconst i: I = { a: 9 };\nreturn i.a;", "9"},
+        {"interface A<T extends object = {}> extends Record<string, T> {\n  get(key: string): T;\n  readonly [k: string]: any;\n}\ntype B = A<{ n: 1 }>;\nreturn 1;", "1"},
+        {"type F = { (a: string): void; new (b: number): F; readonly c?: string }; type G = abstract new () => F;\nreturn 1;", "1"},
+        {"type If<T> = T extends (infer U extends string)[] ? U : T extends () => infer R ? R : never;\ntype M<T> = { readonly [K in keyof T as `get${string & K}`]-?: T[K] };\nreturn 1;", "1"},
+        {"type P = [first: string, second?: number, ...rest: Array<Array<number>>]; type Q = typeof globalThis['Math'];\nreturn 1;", "1"},
+        {"declare const outside: string;\ndeclare function g(a: number): void;\ndeclare global { interface Window { a: 1 } }\nreturn typeof outside;", "undefined"},
+        {"import type { Foo } from './foo';\nexport type Bar = Foo;\nexport interface Baz { a: Bar }\nconst x: Baz = { a: 1 };\nreturn x.a;", "1"},
+        {"const f = String\ninterface X { a: 1 }\n(1 + 1)\nreturn typeof f;", "function"},
+        // Casts
+        {"const m = new Map([['a', 1]]); const v = m.get('a')!; return v + 1;", "2"},
+        {"const o = { a: { b: 7 } }; return o.a!.b;", "7"},
+        {"const o = { a: null as null | { b: number } }; return String(o.a?.b);", "undefined"},
+        {"const c = { a: 1 } satisfies Record<string, number>; return c.a;", "1"},
+        {"const list = [1, 2] as const; return list.length;", "2"},
+        {"return (1 as number) < 2 && (3 as any as number) > 2;", "true"},
+        {"const v = <number>5; return <any>v + 1;", "6"},
+        {"const f = () => {\n  return <{\n    a: number;\n  }>{ a: 3 };\n};\nreturn f().a;", "3"},
+        {"try { throw new Error('boom') } catch (e) { return `failed: ${(e as Error).message}`; }", "failed: boom"},
+        {"const v = [7] as number[]\n[1].forEach(() => {})\nreturn v[0];", "7"},
+        {"const o: Record<string, number[]> = {}; (o['a'] ?\?= []).push(1); (o as any).b = 2; return Object.keys(o).length;", "2"},
+        // Generics. Some of these are also valid JavaScript, with another meaning.
+        {"const m = new Map<string, number>(); m.set('a', 1); return m.size;", "1"},
+        {"return new Map<string, number>([['a', 1]]).get('a');", "1"},
+        {"const s = new Set<string>(['a','b']); return s.size;", "2"},
+        {"const add = (a, b) => a + b; return [1, 2, 3].reduce<number>(add, 0);", "6"},
+        {"return [1, 2].reduce<Record<string, number>>((all, n) => ({ ...all, [n]: n * 2 }), {})['2'];", "4"},
+        {"const p = new Promise<string>((resolve) => resolve('x')); return await p;", "x"},
+        {"const all = await Promise.all<number>([1, 2].map(async (n) => n)); return all.length;", "2"},
+        {"const tag = (s) => s[0]; return tag<string>`hi`;", "hi"},
+        {"const Numbers = Array<number>; return new Numbers(3).length;", "3"},
+        {"const id = <T>(x: T): T => x; return id(5);", "5"},
+        {"const id = <T,>(x: T): T => x; return id<number>(5);", "5"},
+        {"const pick = async <\n  T extends object,\n  K extends keyof T = keyof T,\n>(o: T, k: K): Promise<T[K]> => o[k]; return await pick({ a: 4 }, 'a');", "4"},
+        {"const f = async (a: number): Promise<{\n  n: number;\n}> => ({ n: a }); return (await f(2)).n;", "2"},
+        // Functions and classes
+        {"return [1, null, 2].filter((x): x is number => x !== null).length;", "2"},
+        {"function check(x: unknown): asserts x is string { if (typeof x !== 'string') throw new Error('no'); } check('a'); return 'ok';", "ok"},
+        {"function f(a: string): string;\nfunction f(a: number): number;\nfunction f(a: any) { return a; }\nreturn f(5);", "5"},
+        {"async function* g(): AsyncGenerator<number> { yield 1; yield 2; } let s = 0; for await (const n of g()) s += n; return s;", "3"},
+        {"const o = { get<T>(k: string): T | string { return k; }, set size(v: number) {}, async f(): Promise<void> {} }; return o.get<number>('k');", "k"},
+        {"class P { x: number = 1; private y: string; constructor(y: string) { this.y = y; } get() { return this.x + this.y; } } return new P('q').get();", "1q"},
+        {"abstract class A<T> {\n  protected abstract name(): string;\n  [key: string]: any;\n  static readonly n: number = 2;\n  #secret?: T;\n  declare extra: string;\n  hello(): string { return 'I am ' + this.name(); }\n}\n"
+         "class B extends A<string> implements Iterable<number>, Object {\n  public override name(): string { return 'B'; }\n  get(): void;\n  get(a?: number): void {}\n  *[Symbol.iterator](): Iterator<number> { yield A.n; }\n}\nreturn new B().hello() + [...new B()][0];", "I am B2"},
+        {"class C { get: number\n  size() { return 4; }\n}\nreturn new C().size();", "4"},
+        // JavaScript that has to stay as it is next to types
+        {"const yes = true; const f = yes ? (x: number): number => x * 2 : (x: number) => x; return f(2);", "4"},
+        {"const o: { as: string } = { as: 'button' }; return 2 * Number(o.as ? 3 : 4);", "6"},
+        {"// enum A {}\nconst s: string = 'interface B {}'; /* type C = */ return s;", "interface B {}"},
+    };
+    for (const Snippet& s : snippets) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(!res.is_error && res.output == s.result, std::string(s.code) + " -> " + res.output);
+    }
+}
+
+TEST(valid_javascript_stays_as_it_is) {
+    const Snippet snippets[] = {
+        {"return { as: 'button', n: 1 }.n;", "1"},
+        {"const ok = true; return 2 * Number(ok ? 3 : 4);", "6"},
+        {"switch (true) {\n case 'ab'.startsWith('a'): return { k: 1 }.k;\n}", "1"},
+        {"const t = true; const f = t ? String(1) : x => x; return typeof f;", "string"},
+        {"const a = 1, b = 2, c = 3; return a < b && c > (b);", "true"},
+        {"const a = 1, b = 2, c = 3, d = 1; return [a < b, c > d].length;", "2"},
+        {"const t = false; const f = t ? (1) : x => x; return typeof f;", "function"},
+        {"const b = 2, t = true; return t ? (b) : c => c;", "2"},
+        {"const f = 1 ? (x) => ({ x }) : (y) => ({ y }); return f(3).x;", "3"},
+        {"const type = 'x', as = 1, of = 2, satisfies = 3; return type + as + of + satisfies;", "x123"},
+        {"let type; type = 5; return type;", "5"},
+        {"const o = { type: 1, interface: 2, enum: 3, declare: 4, get: 5, set: 6, static: 7, async: 8, public: 9 }; return Object.keys(o).length;", "9"},
+        {"const o = { get() { return 1; }, set() {}, async() { return 2; }, get a() { return 3; } }; return o.get() + o.async() + o.a;", "6"},
+        {"class A { get = 1; static static = 2; async = 3; static { A.more = 4; } } return A.static + new A().get + A.more;", "7"},
+        {"class A { #x = 1; static has(o) { return #x in o; } } return A.has(new A());", "true"},
+        {"const async = x => x; return async(3);", "3"},
+        {"const f = async x => x; return await f(3);", "3"},
+        {"return (function () { return new.target; })() === undefined;", "true"},
+        {"if (true) /a/.test('a'); return 8 / 2 / 1;", "4"},
+        {"const a = 8, g = 2; return a / g / 1;", "4"},
+        {"return '</b>'.replace(/[/]b/g, '');", "<>"},
+        {"return 1 << 2 >> 1 >>> 0 >= 2;", "true"},
+        {"let n = 1; n <<= 3; n >>= 1; n >>>= 1; n **= 3; return n;", "8"},
+        {"const i = 1, n = 2; return i < n;", "true"},
+        {"let s = 0; for (let i = 0, n = 3; i < n; i++) s += i; return s;", "3"},
+        {"return `${{ a: '}' }.a}${`${1}`}`;", "}1"},
+        {"let a = 1\nlet b = a\n++b\nreturn b", "2"},
+        {"const { a: x = 5, ...rest } = { b: 1, c: 2 }; return x + Object.keys(rest).length;", "7"},
+        {"let a, b; [a, b = 2] = [1]; ({ a, b = 3 } = { a: 4 }); return a + b;", "7"},
+        {"const a = 0; return a?.5:1;", "1"},
+        {"const o = { f: null }; return String(o.f?.(1)?.[0]);", "undefined"},
+        {"return -1 < 0 ? 'a' : 'b';", "a"},
+        {"const f = () => ({}), g = 1; return g;", "1"},
+        {"function* g() { const x = yield 1; yield* [2]; yield } return [...g()].length;", "3"},
+        {"for (const x of [1]) for (var k in { a: 1 }) return k + x;", "a1"},
+        {"let x = 0; do x++; while (x < 5) return x;", "5"},
+        {"outer: for (const a of [1, 2]) { for (;;) continue outer; }\nreturn 'done';", "done"},
+        {"block: { break block; }\nreturn 'a' in { a: 1 } ? 1 : 0;", "1"},
+        {"try { null.x; } catch { return 'caught'; } finally { void 0; }", "caught"},
+        {"'use strict'; return typeof undefined;", "undefined"},
+        {"const gr\xc3\xb6\xc3\x9f" "e = 3;\xc2\xa0return gr\xc3\xb6\xc3\x9f" "e;", "3"},
+        {"return\n1;", "(completed with undefined result)"},
+        {"const namespace = { module: 1 }, abstract = 2; return namespace.module + abstract;", "3"},
+        {"if (0) { return 1; } else if (0) { return 2; } else return 1..toFixed(1) + 0x1f + 1e-1 + .5;", "1.0310.10.5"},
+        {"const f = (a, { b } = { b: 2 }, [c] = [3], ...d) => a + b + c + d.length; return f(1);", "6"},
+    };
+    for (const Snippet& s : snippets) {
+        // The second one isn't valid JavaScript, so the types are removed from it.
+        for (const std::string& code : {std::string(s.code), "const typed: number = 0;\n" + std::string(s.code)}) {
+            const auto res = run_alone(code);
+            CHECK_CASE(!res.is_error && res.output == s.result, code + " -> " + res.output);
+        }
+    }
+}
+
+TEST(typescript_that_is_more_than_types_gets_a_hint) {
+    const Snippet snippets[] = {
+        {"const a: number = 1;\nenum Color { Red, Green }\nreturn Color.Green;",
+         "Error: SyntaxError: line 2: `enum Color` isn't supported. Use a plain object, such as `const Color = { Red: 0, Green: 1 };`"},
+        {"const enum Size { S = 's' }", "Error: SyntaxError: line 1: `enum Size` isn't supported."},
+        {"namespace N { export const a = 1; }\nreturn N.a;", "Error: SyntaxError: line 1: a namespace isn't supported. Use a plain object."},
+        {"class A {\n  constructor(private readonly name: string) {}\n}", "Error: SyntaxError: line 2: `private readonly name` in the parameters of a constructor isn't supported."},
+    };
+    for (const Snippet& s : snippets) {
+        const auto res = run_alone(s.code);
+        CHECK_CASE(res.is_error && res.output.starts_with(s.result), std::string(s.code) + " -> " + res.output);
+    }
+    // What only describes an enum that exists elsewhere is fine.
+    CHECK_CASE(run_alone("declare enum E { A }\nreturn 1;").output == "1", "declare enum");
+}
+
+TEST(a_mistake_in_typescript_is_reported_where_it_is) {
+    // The types before the mistake aren't the mistake.
+    const auto res = run_alone("const a: number = 1;\ntype B = {\n  c: string;\n};\nconst d = ;\nconst e: B = { c: '' };\n");
+    CHECK_CASE(res.is_error && has(res.output, "SyntaxError: unexpected token in expression: ';'"), res.output);
+    // Code can be nested deeper than there is room for.
+    for (const char* const part : {"(", "[", "{", "a<", "a ? (b) : ", "(a) => ", "class extends ", "`${", "x as (", "({ a = "}) {
+        std::string code = "const a: number = 1;\n";
+        for (int i = 0; i < 20000; ++i) code += part;
+        CHECK_CASE(run_alone(code).is_error, std::string("a lot of ") + part);
+    }
+}
+
+TEST(plugins_promoted_tools_and_verify_scripts_can_be_typescript) {
+    AgentRig rig("proteus_ts_everywhere", kNoServer);
+    // Types that the finding names, a default export with a name that the rest uses, and "a<b>(c)"
+    const std::string helpers =
+        "type Names = Map<string, number>\n"
+        "export interface Options { n?: number }\n"
+        "export const count = (names: Names): number => [...names.values()].reduce<number>((a, b) => a + b, 0);\n"
+        "const names = new Map<string, number>([['a', 1], ['b', 2]]);\n";
+
+    const auto loaded = rig.hooks.load_js_plugin_source(
+        "typed", helpers + "export default function register(agent: any): void {\n"
+                           "  agent.registerCommand('count', 'Counts.', (): string => `${register.name} ${count(names)!}`);\n"
+                           "}\n",
+        "typed.ts");
+    CHECK_CASE(loaded.ok(), "plugin: " + (loaded.ok() ? "" : loaded.error->message));
+    const auto answer = rig.hooks.invoke_plugin_command("count", "");
+    CHECK_CASE(answer.ok() && *answer.value == "register 3", "plugin command: " + (answer.ok() ? *answer.value : answer.error->message));
+
+    const std::string tool = helpers + "async function run(args: Options, { session }: { session: any }): Promise<string> {\n"
+                                       "  return `tool ${count(names) + (args.n as number)}`;\n"
+                                       "}\n"
+                                       "export default run;\n";
+    CHECK_CASE(proteus::PromotedToolRegistry::validate_source_syntax(tool).ok(), "a promoted tool is checked before it is saved");
+    auto agent = rig.agent();
+    const auto promoted = run_script(*agent, "await session.promoteTool({ name: 'count_names', description: 'Counts.', code: " + json_quote(tool) +
+                                                 " });\nreturn await tools.count_names({ n: 4 });");
+    CHECK_CASE(!promoted.is_error && promoted.output.starts_with("tool 7"), "promoted tool: " + promoted.output);
+
+    const std::string script = rig.ws + "/check.ts";
+    write_file_str(script, helpers + "const summary: string = `verified ${count(names)}`;\nexport default async (): Promise<{\n  pass: boolean;\n}> => ({ pass: true, summary });\n");
+    const auto verdict = agent->run_verify_pipeline({"a.txt"}, "", 1, 1, {}, script);
+    CHECK_CASE(verdict.ran && verdict.passed && verdict.summary == "verified 3", "verify.ts: " + verdict.summary);
+
+    // All of them say what is wrong with an enum.
+    const std::string bad = "enum E { A }\nexport default () => E.A;\n";
+    const auto plugin = rig.hooks.load_js_plugin_source("bad", bad, "bad.ts");
+    CHECK_CASE(!plugin.ok() && has(plugin.error->message, "`enum E` isn't supported"), "plugin with an enum: " + (plugin.ok() ? "" : plugin.error->message));
+    const auto checked = proteus::PromotedToolRegistry::validate_source_syntax(bad);
+    CHECK_CASE(!checked.ok() && has(checked.error->message, "`enum E` isn't supported"), "promoted tool with an enum: " + (checked.ok() ? "" : checked.error->message));
+    write_file_str(script, bad);
+    const auto refused = agent->run_verify_pipeline({"a.txt"}, "", 1, 1, {}, script);
+    CHECK_CASE(refused.script_error && has(refused.summary, "`enum E` isn't supported"), "verify.ts with an enum: " + refused.summary);
 }

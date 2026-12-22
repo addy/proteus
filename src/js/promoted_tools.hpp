@@ -49,7 +49,7 @@ public:
     // Validates JSON Schema string is a valid JSON object with `"type": "object"`.
     static Status validate_schema_json(std::string_view schema_json);
 
-    // Validates TS/JS source via ts_stripper + rewrite_export_default + QuickJS compile-only eval.
+    // Compiles the source, which can be TypeScript, without running it.
     // Fails with clear line-numbered syntax error messages before anything is persisted.
     static Status validate_source_syntax(std::string_view source_ts);
 

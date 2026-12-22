@@ -2,6 +2,7 @@
 
 #include "core/json_compact.hpp"
 #include "core/thread_stack.hpp"
+#include "js/script_engine.hpp"
 #include "js/ts_stripper.hpp"
 #include "llm/provider_auth.hpp"
 #include "quickjs.h"
@@ -526,9 +527,8 @@ Status PromotedToolRegistry::validate_source_syntax(std::string_view source_ts) 
         return Status::Err("Promoted tool source exceeds maximum size of 128 KiB");
     }
 
-    std::string stripped = strip_typescript_types(source_ts);
-    std::string rewritten = rewrite_export_default(stripped, "globalThis.__proteus_promoted_fn");
-    if (rewritten == stripped) {
+    const ScriptFrame frame{"", "", "globalThis.__proteus_promoted_fn"};
+    if (!strip_typescript_types(source_ts, frame.export_target).has_default_export) {
         return Status::Err(
             "Promoted tool source must include `export default` function");
     }
@@ -545,8 +545,7 @@ Status PromotedToolRegistry::validate_source_syntax(std::string_view source_ts) 
         return Status::Err("Failed to create QuickJS context for syntax validation");
     }
 
-    JSValue val = JS_Eval(ctx, rewritten.c_str(), rewritten.size(), "<promoted_tool>",
-                          JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    JSValue val = eval_script(ctx, source_ts, frame, "<promoted_tool>", true);
     Status out = Status::Ok();
     if (JS_IsException(val)) {
         out = Status::Err("Syntax error in promoted tool: " + ptools::qjs_error_message_with_line(ctx));

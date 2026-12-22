@@ -7,7 +7,7 @@
 #include "core/utf8.hpp"
 
 #include "js/script_clock.hpp"
-#include "js/ts_stripper.hpp"
+#include "js/script_engine.hpp"
 #include "llm/provider_auth.hpp"
 #include "llm/retry.hpp"
 #include "quickjs.h"
@@ -791,18 +791,15 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
     impl_->current_plugin = plugin_name;
     impl_->clock.start(event_limit_ms_);
 
-    std::string js = rewrite_export_default(strip_typescript_types(source_code),
-                                            "globalThis.__proteus_default");
-    std::string wrapper =
+    const ScriptFrame frame{
         "globalThis.__proteus_default = undefined;\n"
-        "(() => {\n" + js + "\n})();\n"
+        "(() => {\n",
+        "\n})();\n"
         "if (typeof globalThis.__proteus_default === 'function') {\n"
-        "  globalThis.__proteus_default(globalThis.__proteus_create_agent(" +
-        ("\"" + plugin_name + "\"") + "));\n"
-        "}\n";
-
-    JSValue v = JS_Eval(impl_->ctx, wrapper.c_str(), wrapper.size(), display_path.c_str(),
-                        JS_EVAL_TYPE_GLOBAL);
+        "  globalThis.__proteus_default(globalThis.__proteus_create_agent(\"" + plugin_name + "\"));\n"
+        "}\n",
+        "globalThis.__proteus_default"};
+    JSValue v = eval_script(impl_->ctx, source_code, frame, display_path.c_str());
     if (JS_IsException(v)) {
         std::string err = js_exc_str(impl_->ctx);
         JS_FreeValue(impl_->ctx, v);

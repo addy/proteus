@@ -58,7 +58,7 @@ TEST(ts_type_stripper) {
         "  return label;\n"
         "};\n";
 
-    std::string js = proteus::strip_typescript_types(ts);
+    std::string js = proteus::strip_typescript_types(ts).js;
     // Exact line count preserved!
     size_t ts_lines = 0, js_lines = 0;
     for (char c : ts) if (c == '\n') ++ts_lines;

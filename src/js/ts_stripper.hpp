@@ -5,20 +5,17 @@
 
 namespace proteus {
 
-// Lightweight, newline-preserving TypeScript-to-JavaScript type stripper for LLM-written
-// Code Mode scripts and user hooks. Strips:
-//   - interface / type alias declarations
-//   - import type / export type statements
-//   - variable, parameter, and function return type annotations
-//   - optional parameter `?` markers (`foo?: string`)
-//   - `as Type` and `satisfies Type` assertions
-//   - non-null postfix `!` where unambiguous and generic `<T>` parameter lists on functions
-// Preserves exact line numbers so QuickJS stack traces align with the source script.
-std::string strip_typescript_types(std::string_view ts_src);
+struct StrippedScript {
+    std::string js;           // has as many lines as the source, so that the line numbers of errors stay right
+    std::string unsupported;  // the first thing in the source that is more than a type, such as an enum
+    bool has_default_export = false;
+};
 
-// Rewrites top-level `export default ...` into an assignment to `target_global` so JS/TS
-// hook plugins can be evaluated directly in QuickJS without filesystem ESM imports.
-std::string rewrite_export_default(std::string_view js_src,
-                                   std::string_view target_global = "globalThis.__proteus_default");
+// Removes the types from TypeScript. "export default x" becomes "<export_target> = x".
+// Some TypeScript is also valid JavaScript with another meaning: "list.reduce<number>(add, 0)" reads as two comparisons.
+// In a source that is valid JavaScript, only the types of such calls are removed.
+StrippedScript strip_typescript_types(std::string_view source,
+                                      std::string_view export_target = "",
+                                      bool valid_javascript = false);
 
 }  // namespace proteus
