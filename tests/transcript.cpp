@@ -1,6 +1,7 @@
 #include "mock_model.hpp"
 
 #include "core/process_util.hpp"
+#include "core/utf8.hpp"
 #include "tui/attention.hpp"
 #include "tui/terminal.hpp"
 #include "tui/terminal_guard.hpp"
@@ -523,6 +524,38 @@ TEST(copying_takes_the_last_answer_or_one_of_its_code_blocks) {
     EXPECT_EQ(copied("4"), "There is nothing in code block 4 of the answer so far.");
     EXPECT_EQ(copied("5"), "last(|code block 5 of the answer so far (1 line)");
     EXPECT_EQ(copied("6"), "There are only 5 code blocks in the answer so far.");
+}
+
+TEST(copying_takes_what_the_screen_shows) {
+    std::vector<TranscriptItem> items(1);
+    items[0].kind = TranscriptItem::Kind::Assistant;
+    const auto copied = [&](std::string text, std::string_view code_block = "") {
+        items[0].text = std::move(text);
+        const auto found = text_to_copy(items, code_block);
+        return found.ok() ? found.value->text : found.error->message;
+    };
+    // The indentation of the first line belongs to the answer, the empty lines around it don't.
+    EXPECT_EQ(copied("\n \t\r\n    first\r\n\n\tsecond \n \n"), "    first\n\n\tsecond");
+
+    // Control characters are left out, and with them whatever they would make a terminal do.
+    const std::string code = "a\x1B[201~b\r\n\t\x1B]52;c;eA==\x07" "c\xC2\x9B" "2J\x7F";
+    EXPECT_EQ(copied("```\n" + code + "\n```"), "```\na[201~b\n\t]52;c;eA==c2J\n```");
+    EXPECT_EQ(copied("```\n" + code + "\n```", "1"), "a[201~b\n\t]52;c;eA==c2J");
+    EXPECT_EQ(copied("\x1B\x07\n\xC2\x9D"), "There is no answer to copy yet.");
+    EXPECT_EQ(copied("a\x9B" "b"), "a\xEF\xBF\xBD" "b");
+
+    // For all others, the screen decides, too. It leaves out U+202E, for example, which turns the direction of the text.
+    EXPECT_EQ(copied("a\rb"), "ab");
+    CellBuffer buf(8, 1);
+    for (char32_t c = 1; c < 0x3000; ++c) {
+        if (c == U'\t' || c == U'\n' || c == U'\r') continue;  // a row on the screen has none of these
+        const std::string text = "a" + utf16_to_utf8(std::u16string(1, static_cast<char16_t>(c))) + "b";
+        buf.clear(CellStyle{});
+        buf.put_text(0, 0, 8, text, CellStyle{});
+        std::string shown = buffer_row_text(buf, 0);
+        shown.resize(shown.find_last_not_of(' ') + 1);
+        CHECK_CASE(copied(text) == shown, "character " + std::to_string(c) + " is shown as " + shown);
+    }
 }
 
 TEST(selecting_code_with_the_mouse_takes_nothing_else) {
