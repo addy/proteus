@@ -70,6 +70,12 @@ private:
     BackgroundTracker* tracker_ = nullptr;
 };
 
+// How far one search with glob or grep goes. Its answer says when it stopped early.
+struct SearchLimits {
+    size_t max_files = 200000;
+    int64_t max_ms = 10000;
+};
+
 struct ToolRuntime {
     std::string workspace_dir;
     const OverlayFS* overlay = nullptr;
@@ -91,6 +97,7 @@ struct ToolRuntime {
     bool exclude_sensitive_files = false;
     const std::string* hook_question = nullptr;  // a hook wants the user to confirm this call
     bool insecure_skip_verify = false;
+    SearchLimits search_limits;
 };
 
 struct ResolvedShell {

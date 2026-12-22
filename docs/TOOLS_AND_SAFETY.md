@@ -9,8 +9,8 @@ All file and search tools are implemented in pure C++ with zero external depende
 | `read` | Line-ranged reads (`offset`/`limit`), lexical declaration index (`outline: true`), declaration extraction (`symbol: "Name"`), and `/zip/` access |
 | `write` | Creates or overwrites a file, with parent directory creation. An existing file keeps its line endings and byte order mark |
 | `edit` | Exact-target replacement or atomic `edits[]` batch (supporting per-hunk `replace_all` and exact duplicate line-number diagnostics) returning a compact line-count summary to the LLM while preserving full unified diffs for the TUI. Lines that aren't edited keep their line endings |
-| `glob` | Recursive walk honoring `.gitignore`, O(1) cache/build directory ignores, and a home-directory depth cap (skips `lstat()` when `d_type` is populated) |
-| `grep` | Literal (`memmem()` whole-file pre-filter) and regex (`libregexp`) search honoring `.gitignore`, skipping binary extensions, default cache/build directories and [secret files](#safety-controls) |
+| `glob` | Lists the files whose path matches a pattern. See [Searching](#searching) |
+| `grep` | Literal (`memmem()`) and regex (`libregexp`) search in text files, one line at a time. See [Searching](#searching) |
 | `shell` | Runs a non-interactive command with a configurable shell (`config.json` `"shell"` / `PROTEUS_SHELL` / `--shell`; defaults to `powershell.exe` on Windows, `/bin/bash` on POSIX — [`gash`](CONFIGURATION.md#recommended-on-windows-gash) recommended on Windows), timeouts, cancellation, and `background: true` handles (`shell_status`, `shell_output`, `shell_kill`) |
 | `web_fetch` | HTTPS GET via embedded `mbedTLS` with readable text extraction and byte cap |
 | `update_steps` | Updates the live step checklist strip displayed above the TUI prompt (`Ctrl+G`) |
@@ -19,6 +19,16 @@ All file and search tools are implemented in pure C++ with zero external depende
 | `bg_list`, `bg_inspect`, `bg_wait`, `bg_cancel` | Inspect, synchronize on, or cancel background shells, async subagents, and watchers |
 | `tool_search` | Searches built-in, plugin, and MCP tools and returns compact TypeScript declarations |
 | `code_exec` | Runs JavaScript/TypeScript inside an ephemeral QuickJS-NG sandbox |
+
+## Searching
+
+`glob` and `grep` print paths relative to the workspace, or absolute ones outside of it, so that the next call can use them. A `path` that doesn't exist is an error. The last lines of the answer say what was left out, and why:
+
+- **Ignored:** what the `.gitignore` in the searched folder names, and folders that rarely hold sources, such as `node_modules` and `dist`. The answer has their number and the most common names. An ignored folder is searched if it is named as `path`. `.git` is left out without a word.
+- **Large and binary files** (`grep`): files over 4 MiB, files with a null byte in the first 4 KiB, and names such as `photo.png`.
+- **Symbolic links:** `grep` doesn't follow them. `glob` lists links to files, but doesn't enter links to folders. Junctions on Windows count as links.
+- **Secret files** (`grep`): see [Safety controls](#safety-controls).
+- **Stopped early:** one search looks at up to 200,000 files and takes up to 10 seconds. In the home folder it is 2,000 files and three levels of folders. `glob` lists up to 500 files, `grep` shows up to `max_results` matches (100 by default, at most 500). `Esc` ends a search with the matches found so far.
 
 ## How Programs Are Started
 

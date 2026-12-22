@@ -68,6 +68,7 @@ proteus/
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
 │   │   ├── file_write.cpp/hpp  # Writes a whole file or leaves it as it was; follows symbolic links
+│   │   ├── file_walk.cpp/hpp   # Visits the files below a folder and reports what it left out
 │   │   ├── program.cpp/hpp     # Finds and starts every other program: shells, MCP servers, hooks, git
 │   │   ├── win_process.cpp/hpp # Windows: starting programs, watching a PID, plain exit codes
 │   │   ├── zip_file_close.cpp  # Corrects how Cosmopolitan closes files while another thread opens one in /zip
@@ -82,7 +83,8 @@ proteus/
 │   │   ├── provider.cpp/hpp    # Anthropic, OpenAI Chat/Responses, Gemini streaming adapters
 │   │   └── provider_auth.cpp/hpp # AWS SigV4 (Bedrock Mantle), Copilot OAuth Device Flow, /models
 │   ├── tools/
-│   │   ├── tools.cpp/hpp       # read, write, edit, glob, grep, web_fetch, piped/bg shell
+│   │   ├── tools.cpp/hpp       # read, write, edit, web_fetch, piped/bg shell
+│   │   ├── search.cpp/hpp      # glob and grep
 │   │   ├── text_format.cpp/hpp # Keeps line endings and the byte order mark when a file is changed
 │   │   └── feedback.cpp/hpp    # ANSI/repeat cleaner, spill logs, aged folding, ReadLedger, SyntaxChecker
 │   ├── security/

@@ -6,10 +6,9 @@
 #include "core/program.hpp"
 #include "core/replay.hpp"
 #include "core/utf8.hpp"
-#include "libregexp.h"
 #include "llm/provider_auth.hpp"
-#include "quickjs.h"
 #include "core/json_compact.hpp"
+#include "tools/search.hpp"
 #include "tools/text_format.hpp"
 
 #include <algorithm>
@@ -24,11 +23,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <initializer_list>
-#include <set>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
-#include <unordered_set>
 #include <utility>
 
 #ifdef __COSMOPOLITAN__
@@ -303,14 +300,6 @@ static bool is_absolute_path(std::string_view p) {
     return false;
 }
 
-static bool looks_binary(std::string_view data) {
-    size_t check = data.size() < 4096 ? data.size() : 4096;
-    for (size_t i = 0; i < check; ++i) {
-        if (data[i] == '\0') return true;
-    }
-    return false;
-}
-
 static std::vector<std::string> split_lines(std::string_view text) {
     std::vector<std::string> lines;
     size_t pos = 0;
@@ -340,190 +329,6 @@ static std::string make_tool_diff_preview(const std::string& path,
     opts.max_changed_lines_per_side = 80;
     opts.max_output_bytes = 0;  // Uncapped for TUI diff previews
     return build_unified_diff(path, old_text, new_text, opts);
-}
-
-static bool is_default_ignored_dir_name(std::string_view name) {
-    static const std::unordered_set<std::string_view> kSkip = {
-        ".git", "node_modules", ".cache", ".bun", ".cargo", ".rustup", ".npm",
-        ".pnpm-store", ".yarn", ".venv", "venv", "__pycache__", ".mypy_cache",
-        ".pytest_cache", "target", "dist", "build", ".next", ".nuxt", ".turbo",
-        ".parcel-cache", ".gradle", ".idea", ".vscode", "AppData", "Library",
-        ".local", ".agents", ".Trash", "$RECYCLE.BIN",
-    };
-    return kSkip.find(name) != kSkip.end();
-}
-
-static bool is_likely_binary_filename(std::string_view name) {
-    size_t dot = name.rfind('.');
-    if (dot == std::string_view::npos || dot + 1 >= name.size()) return false;
-    std::string ext = to_lower(name.substr(dot));
-    static const std::unordered_set<std::string> kBinExts = {
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
-        ".pdf", ".zip", ".gz", ".bz2", ".xz", ".zst", ".tar", ".7z", ".rar",
-        ".exe", ".dll", ".so", ".dylib", ".com", ".o", ".a", ".obj", ".lib",
-        ".pdb", ".wasm", ".ttf", ".otf", ".woff", ".woff2", ".eot",
-        ".db", ".sqlite", ".sqlite3", ".pyc", ".pyo", ".class", ".jar",
-        ".mp3", ".mp4", ".wav", ".ogg", ".mov", ".avi", ".mkv", ".webm",
-    };
-    return kBinExts.find(ext) != kBinExts.end();
-}
-
-static bool is_windows_host();
-
-static bool is_home_directory_path(std::string_view abs_dir) {
-    std::string norm = normalize_slashes(std::string(abs_dir));
-    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
-    for (const char* var : {"HOME", "USERPROFILE"}) {
-        if (const char* v = std::getenv(var); v && *v) {
-            std::string h = normalize_slashes(v);
-            while (h.size() > 1 && h.back() == '/') h.pop_back();
-            if (is_windows_host()) {
-                if (h.size() >= 3 && std::isalpha(static_cast<unsigned char>(h[0])) &&
-                    h[1] == ':' && h[2] == '/') {
-                    h = std::string("/") +
-                        static_cast<char>(std::toupper(static_cast<unsigned char>(h[0]))) +
-                        h.substr(2);
-                }
-                if (to_lower(norm) == to_lower(h)) return true;
-            } else if (norm == h) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static std::vector<std::string> load_gitignore_patterns(const std::string& dir) {
-    std::vector<std::string> pats;
-    auto raw = OverlayFS::read_raw_file(join_path(dir, ".gitignore"));
-    if (!raw.ok()) return pats;
-    for (const auto& line_raw : split_lines(*raw.value)) {
-        std::string line = trim(line_raw);
-        if (line.empty() || line[0] == '#' || line[0] == '!') continue;
-        while (line.size() > 1 && line.back() == '/') line.pop_back();
-        if (line.starts_with("./")) line = line.substr(2);
-        if (line.starts_with("/")) line = line.substr(1);
-        pats.push_back(line);
-        pats.push_back("**/" + line);
-        pats.push_back(line + "/**");
-        pats.push_back("**/" + line + "/**");
-    }
-    return pats;
-}
-
-static bool is_ignored_rel(const std::string& rel, const std::vector<std::string>& pats) {
-    for (const auto& p : pats) {
-        if (glob_match(p, rel)) return true;
-    }
-    return false;
-}
-
-static std::string realpath_or_self(const std::string& p) {
-    char rbuf[4096]{};
-    if (realpath(p.c_str(), rbuf)) {
-        return normalize_slashes(rbuf);
-    }
-    return normalize_slashes(p);
-}
-
-static std::string sensitive_path_for_check(const std::string& workspace_dir,
-                                            const std::string& full_path) {
-    std::string ws_norm = normalize_slashes(workspace_dir);
-    while (ws_norm.size() > 1 && ws_norm.back() == '/') ws_norm.pop_back();
-    std::string full_norm = normalize_slashes(full_path);
-    while (full_norm.size() > 1 && full_norm.back() == '/') full_norm.pop_back();
-    if (!ws_norm.empty()) {
-        if (full_norm == ws_norm) return "";
-        if (full_norm.starts_with(ws_norm + "/")) {
-            return full_norm.substr(ws_norm.size() + 1);
-        }
-    }
-    return full_norm;
-}
-
-static void walk_files_recursive(const std::string& root_abs,
-                                 const std::string& rel_prefix,
-                                 const std::vector<std::string>& ignore_pats,
-                                 std::vector<std::string>& out_rel,
-                                 size_t max_files,
-                                 int depth = 0,
-                                 int max_depth = 64,
-                                 bool exclude_sensitive = false,
-                                 const std::string& workspace_dir = "",
-                                 const std::string& real_root_abs = "",
-                                 const std::string& real_workspace_dir = "",
-                                 std::vector<std::string>* skipped_secrets = nullptr) {
-    if (out_rel.size() >= max_files || depth > max_depth) return;
-    std::string cur_dir = rel_prefix.empty() ? root_abs : join_path(root_abs, rel_prefix);
-    DIR* dir = opendir(cur_dir.c_str());
-    if (!dir) return;
-
-    struct DirEnt {
-        std::string name;
-        unsigned char d_type = DT_UNKNOWN;
-    };
-    std::vector<DirEnt> entries;
-    while (struct dirent* ent = readdir(dir)) {
-        const char* dn = ent->d_name;
-        if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
-        entries.push_back(DirEnt{dn, ent->d_type});
-    }
-    closedir(dir);
-    std::sort(entries.begin(), entries.end(),
-              [](const DirEnt& a, const DirEnt& b) { return a.name < b.name; });
-
-    for (const auto& entry : entries) {
-        if (out_rel.size() >= max_files) break;
-        if (entry.d_type == DT_LNK) continue;
-        if (entry.d_type == DT_DIR && is_default_ignored_dir_name(entry.name)) continue;
-
-        std::string rel = rel_prefix.empty() ? entry.name : (rel_prefix + "/" + entry.name);
-        if (!ignore_pats.empty() && is_ignored_rel(rel, ignore_pats)) continue;
-        if (exclude_sensitive) {
-            bool secret = false;
-            std::string check_path =
-                workspace_dir.empty() ? rel
-                                      : sensitive_path_for_check(workspace_dir, join_path(root_abs, rel));
-            secret = is_sensitive_secret_path(rel) || is_sensitive_secret_path(check_path);
-            if (!secret && !real_root_abs.empty()) {
-                const std::string& rws =
-                    real_workspace_dir.empty() ? workspace_dir : real_workspace_dir;
-                std::string real_check =
-                    rws.empty() ? join_path(real_root_abs, rel)
-                                : sensitive_path_for_check(rws, join_path(real_root_abs, rel));
-                secret = is_sensitive_secret_path(real_check);
-            }
-            if (secret) {
-                if (skipped_secrets) skipped_secrets->push_back(rel);
-                continue;
-            }
-        }
-
-        if (entry.d_type == DT_DIR) {
-            if (depth < max_depth && !is_junction(join_path(root_abs, rel))) {
-                walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
-                                     depth + 1, max_depth, exclude_sensitive, workspace_dir,
-                                     real_root_abs, real_workspace_dir, skipped_secrets);
-            }
-        } else if (entry.d_type == DT_REG) {
-            out_rel.push_back(std::move(rel));
-        } else {
-            std::string abs = join_path(root_abs, rel);
-            struct stat st {};
-            if (lstat(abs.c_str(), &st) != 0) continue;
-            if (S_ISLNK(st.st_mode)) continue;
-            if (S_ISDIR(st.st_mode)) {
-                if (is_default_ignored_dir_name(entry.name)) continue;
-                if (depth < max_depth && !is_junction(abs)) {
-                    walk_files_recursive(root_abs, rel, ignore_pats, out_rel, max_files,
-                                         depth + 1, max_depth, exclude_sensitive, workspace_dir,
-                                         real_root_abs, real_workspace_dir, skipped_secrets);
-                }
-            } else if (S_ISREG(st.st_mode)) {
-                out_rel.push_back(std::move(rel));
-            }
-        }
-    }
 }
 
 static std::string strip_html_to_text(std::string_view html) {
@@ -1217,12 +1022,12 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec) {
         },
         {
             "glob",
-            "Find files matching a glob pattern (pure C++, honors .gitignore).",
+            "Find files matching a glob pattern. Leaves out what .gitignore names and says so. Paths in the answer are relative to the workspace.",
             R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern such as **/*.cpp or src/*.hpp"},"path":{"type":"string","description":"Optional root directory (defaults to workspace)"}},"required":["pattern"]})JSON",
         },
         {
             "grep",
-            "Search file contents for a literal string or extended regex (pure C++, honors .gitignore).",
+            "Search file contents for a literal string or extended regex. Leaves out what .gitignore names and says so. Paths in the answer are relative to the workspace.",
             R"JSON({"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern"},"path":{"type":"string","description":"Optional directory or file path (defaults to workspace)"},"glob":{"type":"string","description":"Optional file glob filter (e.g. *.cpp)"},"regex":{"type":"boolean","description":"Interpret pattern as POSIX extended regex (default false)"},"ignore_case":{"type":"boolean","description":"Case-insensitive match (default false)"},"max_results":{"type":"integer","description":"Maximum matches to return (default 100)"}},"required":["pattern"]})JSON",
         },
         {
@@ -1887,58 +1692,29 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
     return {std::move(msg), false, std::move(diff), "allow"};
 }
 
+static std::string search_path_arg(yyjson_val* args) {
+    return json_get_str_alias(args, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
+}
+
 static ToolExecutionResult run_glob_tool(const ToolRuntime& rt, yyjson_val* args) {
-    std::string pattern = json_get_str(args, "pattern");
-    if (pattern.empty()) {
+    GlobRequest req;
+    req.path = search_path_arg(args);
+    req.pattern = json_get_str(args, "pattern");
+    if (req.pattern.empty()) {
         return {format_missing_args_error("glob", args,
                                           {{"pattern", "required glob pattern"},
                                            {"path", "optional root directory"}},
                                           {"pattern"}),
                 true, "", "allow"};
     }
-    std::string base = resolve_workspace_path(
-        rt.workspace_dir,
-        json_get_str_alias(args,
-                           {"path", "file_path", "filePath", "filename", "file", "absolute_path"}));
-    auto ignore = load_gitignore_patterns(base);
-    bool home_guard = is_home_directory_path(base);
-    size_t file_cap = home_guard ? 2000 : 20000;
-    int depth_cap = home_guard ? 3 : 64;
-
-    std::vector<std::string> files;
-    std::string real_base = rt.exclude_sensitive_files ? realpath_or_self(base) : "";
-    std::string real_ws = rt.exclude_sensitive_files ? realpath_or_self(rt.workspace_dir) : "";
-    bool base_is_sensitive =
-        rt.exclude_sensitive_files &&
-        (is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
-         is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base)));
-    if (!base_is_sensitive) {
-        walk_files_recursive(base, "", ignore, files, file_cap, 0, depth_cap,
-                             rt.exclude_sensitive_files, rt.workspace_dir, real_base, real_ws);
-    }
-
-    std::string out;
-    size_t matched = 0;
-    for (const auto& rel : files) {
-        if (glob_match(pattern, rel)) {
-            out += rel + "\n";
-            ++matched;
-            if (matched >= 500) {
-                out += "...(capped at 500 matches)\n";
-                break;
-            }
-        }
-    }
-    if (home_guard && files.size() >= file_cap) {
-        out += "...(capped at depth 3 / 2000 files in home directory; pass a narrower 'path')\n";
-    }
-    if (matched == 0) out = "(no matching files)";
-    return {std::move(out), false, "", "allow"};
+    return glob_files(rt, req);
 }
 
 static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args) {
-    std::string pattern = json_get_str(args, "pattern");
-    if (pattern.empty()) {
+    GrepRequest req;
+    req.path = search_path_arg(args);
+    req.pattern = json_get_str(args, "pattern");
+    if (req.pattern.empty()) {
         return {format_missing_args_error("grep", args,
                                           {{"pattern", "required search pattern"},
                                            {"path", "optional directory or file path"},
@@ -1949,281 +1725,11 @@ static ToolExecutionResult run_grep_tool(const ToolRuntime& rt, yyjson_val* args
                                           {"pattern"}),
                 true, "", "allow"};
     }
-    std::string base = resolve_workspace_path(
-        rt.workspace_dir,
-        json_get_str_alias(args,
-                           {"path", "file_path", "filePath", "filename", "file", "absolute_path"}));
-    std::string file_glob = json_get_str(args, "glob");
-    bool use_regex = json_get_bool(args, "regex", false);
-    bool ignore_case = json_get_bool(args, "ignore_case", false);
-    int64_t max_results = json_get_i64(args, "max_results", 100);
-    if (max_results < 1) max_results = 1;
-    if (max_results > 500) max_results = 500;
-
-    JSRuntime* re_rt = nullptr;
-    JSContext* re_ctx = nullptr;
-    uint8_t* re_bc = nullptr;
-    std::vector<uint8_t*> re_cap;
-    if (use_regex) {
-        re_rt = JS_NewRuntime();
-        re_ctx = re_rt ? JS_NewContextRaw(re_rt) : nullptr;
-        if (!re_ctx) {
-            if (re_rt) JS_FreeRuntime(re_rt);
-            return {"Error: failed to initialize regex engine", true, "", "allow"};
-        }
-        int re_len = 0;
-        char ebuf[128]{};
-        int re_flags = ignore_case ? LRE_FLAG_IGNORECASE : 0;
-        re_bc = lre_compile(&re_len, ebuf, sizeof(ebuf),
-                            pattern.c_str(), pattern.size(), re_flags, re_ctx);
-        if (!re_bc) {
-            JS_FreeContext(re_ctx);
-            JS_FreeRuntime(re_rt);
-            return {"Error: invalid regex: " + std::string(ebuf), true, "", "allow"};
-        }
-        int cap_cnt = lre_get_capture_count(re_bc);
-        re_cap.resize(static_cast<size_t>(cap_cnt > 0 ? cap_cnt * 2 : 2));
-    }
-
-    std::string needle = ignore_case ? to_lower(pattern) : pattern;
-
-    std::vector<std::pair<std::string, std::string>> targets;  // (display, abs)
-    bool home_capped = false;
-    struct stat st {};
-    std::string real_base = realpath_or_self(base);
-    std::string real_ws = realpath_or_self(rt.workspace_dir);
-    std::vector<std::string> skipped_secrets;
-    bool base_is_virtual_file =
-        (rt.dry_run_overlay && rt.dry_run_overlay->has_virtual_file(base));
-    if (base_is_virtual_file || (stat(base.c_str(), &st) == 0 && S_ISREG(st.st_mode))) {
-        bool skip = false;
-        if (rt.exclude_sensitive_files) {
-            skip = is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
-                   is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base));
-        }
-        if (!skip) {
-            targets.emplace_back(base, base);
-        }
-    } else {
-        auto ignore = load_gitignore_patterns(base);
-        bool home_guard = is_home_directory_path(base);
-        size_t file_cap = home_guard ? 2000 : 10000;
-        int depth_cap = home_guard ? 3 : 64;
-        std::vector<std::string> rels;
-        // A search passes over secret files, unless the user agreed to search this very folder.
-        const bool secret_folder =
-            is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, base)) ||
-            is_sensitive_secret_path(sensitive_path_for_check(real_ws, real_base));
-        const bool base_is_sensitive = rt.exclude_sensitive_files && secret_folder;
-        const bool skip_secrets = rt.exclude_sensitive_files || !secret_folder;
-        if (!base_is_sensitive) {
-            walk_files_recursive(base, "", ignore, rels, file_cap, 0, depth_cap, skip_secrets,
-                                 rt.workspace_dir, real_base, real_ws, &skipped_secrets);
-        }
-        home_capped = home_guard && (rels.size() >= file_cap);
-        std::set<std::string> seen_abs;
-        for (auto& r : rels) {
-            if (is_likely_binary_filename(r)) continue;
-            if (!file_glob.empty() && !glob_match(file_glob, r)) {
-                size_t sl = r.find_last_of('/');
-                std::string fname = (sl == std::string::npos) ? r : r.substr(sl + 1);
-                if (!glob_match(file_glob, fname)) continue;
-            }
-            std::string abs = join_path(base, r);
-            if (rt.dry_run_overlay) seen_abs.insert(normalize_slashes(abs));
-            targets.emplace_back(r, std::move(abs));
-        }
-        if (rt.dry_run_overlay && !base_is_sensitive) {
-            std::string base_norm = normalize_slashes(base);
-            while (base_norm.size() > 1 && base_norm.back() == '/') base_norm.pop_back();
-            std::string base_prefix = base_norm == "/" ? "/" : (base_norm + "/");
-            for (const auto& sp : rt.dry_run_overlay->staged_paths()) {
-                std::string sp_norm = normalize_slashes(sp);
-                if (seen_abs.count(sp_norm)) continue;
-                if (!sp_norm.starts_with(base_prefix)) continue;
-                std::string rel = sp_norm.substr(base_prefix.size());
-                if (rel.empty() || is_likely_binary_filename(rel)) continue;
-                if (skip_secrets &&
-                    is_sensitive_secret_path(sensitive_path_for_check(rt.workspace_dir, sp_norm))) {
-                    if (std::find(skipped_secrets.begin(), skipped_secrets.end(), rel) ==
-                        skipped_secrets.end()) {
-                        skipped_secrets.push_back(rel);
-                    }
-                    continue;
-                }
-                if (!file_glob.empty() && !glob_match(file_glob, rel)) {
-                    size_t sl = rel.find_last_of('/');
-                    std::string fname = (sl == std::string::npos) ? rel : rel.substr(sl + 1);
-                    if (!glob_match(file_glob, fname)) continue;
-                }
-                targets.emplace_back(std::move(rel), std::move(sp_norm));
-            }
-        }
-    }
-
-    std::string out;
-    int64_t matches = 0;
-    constexpr int64_t kMaxGrepFileBytes = 4 * 1024 * 1024;  // Skip > 4 MiB files
-
-    auto find_icase = [](std::string_view hay, std::string_view ndl_lower) -> bool {
-        if (ndl_lower.empty()) return true;
-        if (ndl_lower.size() > hay.size()) return false;
-        unsigned char first = static_cast<unsigned char>(ndl_lower[0]);
-        size_t limit = hay.size() - ndl_lower.size();
-        for (size_t i = 0; i <= limit; ++i) {
-            if (static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(hay[i]))) != first) {
-                continue;
-            }
-            size_t j = 1;
-            for (; j < ndl_lower.size(); ++j) {
-                if (static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(hay[i + j]))) !=
-                    static_cast<unsigned char>(ndl_lower[j])) {
-                    break;
-                }
-            }
-            if (j == ndl_lower.size()) return true;
-        }
-        return false;
-    };
-
-    for (const auto& [disp, abs] : targets) {
-        if (matches >= max_results) break;
-        std::string vbuf;
-        const std::string* data_ptr = nullptr;
-        std::string disk_buf;
-        if (rt.dry_run_overlay) {
-            if (auto vf = rt.dry_run_overlay->get_virtual_file(abs); vf.has_value()) {
-                vbuf = std::move(*vf);
-                if (vbuf.empty() || static_cast<int64_t>(vbuf.size()) > kMaxGrepFileBytes ||
-                    looks_binary(vbuf)) {
-                    continue;
-                }
-                data_ptr = &vbuf;
-            }
-        }
-        if (!data_ptr) {
-            struct stat fst {};
-            if (stat(abs.c_str(), &fst) != 0 || fst.st_size <= 0 || fst.st_size > kMaxGrepFileBytes) {
-                continue;
-            }
-            auto raw = OverlayFS::read_raw_file(abs);
-            if (!raw.ok() || looks_binary(*raw.value)) continue;
-            disk_buf = std::move(*raw.value);
-            data_ptr = &disk_buf;
-        }
-        const std::string& data = *data_ptr;
-
-        // Ultra-fast literal case-sensitive path: whole-buffer memmem() pre-filter + jump-by-hit!
-        if (!use_regex && !ignore_case) {
-            const char* base_ptr = data.data();
-            size_t data_len = data.size();
-            const char* hit_ptr = static_cast<const char*>(
-                memmem(base_ptr, data_len, needle.data(), needle.size()));
-            if (!hit_ptr) continue;  // Zero line allocations for non-matching files!
-
-            size_t cur_pos = 0;
-            size_t cur_line = 1;
-            while (hit_ptr && matches < max_results) {
-                size_t hit_off = static_cast<size_t>(hit_ptr - base_ptr);
-                // Count newlines from cur_pos to hit_off
-                const char* scan = base_ptr + cur_pos;
-                size_t rem = hit_off - cur_pos;
-                while (rem > 0) {
-                    const char* nl = static_cast<const char*>(std::memchr(scan, '\n', rem));
-                    if (!nl) break;
-                    ++cur_line;
-                    size_t step = static_cast<size_t>(nl - scan) + 1;
-                    scan += step;
-                    rem -= step;
-                }
-                size_t line_start = hit_off;
-                while (line_start > 0 && base_ptr[line_start - 1] != '\n') --line_start;
-                const char* nl_end = static_cast<const char*>(
-                    std::memchr(base_ptr + hit_off, '\n', data_len - hit_off));
-                size_t line_end = nl_end ? static_cast<size_t>(nl_end - base_ptr) : data_len;
-                size_t disp_end = line_end;
-                if (disp_end > line_start && base_ptr[disp_end - 1] == '\r') --disp_end;
-
-                out += disp;
-                out.push_back(':');
-                out += std::to_string(cur_line);
-                out += ": ";
-                out.append(base_ptr + line_start, disp_end - line_start);
-                out.push_back('\n');
-                ++matches;
-                if (matches >= max_results) {
-                    out += "...(capped at " + std::to_string(max_results) + " matches)\n";
-                    break;
-                }
-                if (line_end >= data_len) break;
-                cur_pos = line_end + 1;
-                ++cur_line;
-                if (cur_pos >= data_len) break;
-                hit_ptr = static_cast<const char*>(
-                    memmem(base_ptr + cur_pos, data_len - cur_pos, needle.data(), needle.size()));
-            }
-            continue;
-        }
-
-        // Zero-allocation line-by-line scan for case-insensitive literal and regex searches.
-        size_t pos = 0;
-        size_t line_no = 1;
-        while (pos < data.size() && matches < max_results) {
-            size_t nl = data.find('\n', pos);
-            size_t end = (nl == std::string::npos) ? data.size() : nl;
-            size_t disp_end = (end > pos && data[end - 1] == '\r') ? (end - 1) : end;
-            std::string_view lv(data.data() + pos, disp_end - pos);
-
-            bool hit = false;
-            if (use_regex) {
-                int rc = lre_exec(re_cap.data(), re_bc,
-                                  reinterpret_cast<const uint8_t*>(lv.data()),
-                                  0, static_cast<int>(lv.size()), 0, re_ctx);
-                hit = (rc == 1);
-            } else {
-                hit = find_icase(lv, needle);
-            }
-            if (hit) {
-                out += disp;
-                out.push_back(':');
-                out += std::to_string(line_no);
-                out += ": ";
-                out.append(lv.data(), lv.size());
-                out.push_back('\n');
-                ++matches;
-                if (matches >= max_results) {
-                    out += "...(capped at " + std::to_string(max_results) + " matches)\n";
-                    break;
-                }
-            }
-            if (nl == std::string::npos) break;
-            pos = nl + 1;
-            ++line_no;
-        }
-    }
-
-    if (re_bc) lre_realloc(re_ctx, re_bc, 0);
-    if (re_ctx) JS_FreeContext(re_ctx);
-    if (re_rt) JS_FreeRuntime(re_rt);
-    if (matches == 0) out = "(no matches)";
-    if (!rt.exclude_sensitive_files) {
-        std::string names;
-        size_t count = 0;
-        for (const auto& s : skipped_secrets) {
-            std::string fname = s.substr(s.find_last_of('/') + 1);
-            if (!file_glob.empty() && !glob_match(file_glob, s) && !glob_match(file_glob, fname)) continue;
-            if (++count <= 5) names += (count > 1 ? ", " : "") + s;
-        }
-        if (count > 5) names += ", …";
-        if (count > 0) {
-            if (out.back() != '\n') out.push_back('\n');
-            out += "(not searched, may hold secrets: " + names + ". Name one as 'path' to ask for it.)";
-        }
-    }
-    if (home_capped) {
-        out += "\n...(search capped at depth 3 / 2000 files in home directory; pass a narrower 'path')";
-    }
-    return {std::move(out), false, "", "allow"};
+    req.glob = json_get_str(args, "glob");
+    req.regex = json_get_bool(args, "regex", false);
+    req.ignore_case = json_get_bool(args, "ignore_case", false);
+    req.max_results = static_cast<size_t>(std::clamp<int64_t>(json_get_i64(args, "max_results", 100), 1, 500));
+    return grep_files(rt, req);
 }
 
 static ToolExecutionResult run_web_fetch_tool(const ToolRuntime& rt, yyjson_val* args) {
