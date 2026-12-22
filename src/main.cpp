@@ -2343,6 +2343,7 @@ int main(int argc, char** argv) {
         tctx.overlay = &overlay;
         tctx.store = &store;
         tctx.remembers_choices = remembers;
+        tctx.new_sessions = {*provider.value, pcfg};
         tctx.permissions = &perms;
         tctx.shell_tasks = &shell_tasks;
         tctx.bg_tracker = &bg_tracker;

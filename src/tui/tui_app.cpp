@@ -1828,14 +1828,30 @@ void TuiApp::choose_session(ModelFlags flags) {
 
 std::string TuiApp::save_choice(const ModelChoice& picked) {
     ctx_.agent->save_settings();
+    SessionModel& next = ctx_.new_sessions;
+    if (!picked.provider.empty() && (picked.model.empty() || picked.provider != next.provider)) {
+        const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
+        const std::string effort = next.settings.effort;
+        next = {picked.provider, provider_settings(loaded.ok() ? *loaded.value : AppConfig{}, picked.provider)};
+        next.settings.effort = effort;
+    }
+    if (!picked.model.empty()) next.settings.model = picked.model;
+    if (!picked.effort.empty()) next.settings.effort = picked.effort;
     const bool kept = ctx_.remembers_choices && ctx_.store && ctx_.overlay && remember_choice(*ctx_.store, *ctx_.overlay, picked);
     return kept ? ", also for new sessions" : "";
+}
+
+std::string TuiApp::model_in_use() const {
+    const AgentConfig& now = ctx_.agent->config();
+    return now.provider_label() + "/" + now.model + (now.reasoning_effort.empty() ? "" : " (effort: " + now.reasoning_effort + ")");
 }
 
 void TuiApp::resume_session(const std::string& id) {
     if (!ctx_.agent || !ctx_.store || id == ctx_.agent->session_id()) return;
     const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
-    const auto opened = open_session(*ctx_.agent, *ctx_.store, loaded.ok() ? *loaded.value : AppConfig{}, {.id = id}, session_flags_);
+    AppConfig cfg = loaded.ok() ? *loaded.value : AppConfig{};
+    if (ctx_.overlay) use_last_choice(*ctx_.store, *ctx_.overlay, cfg, session_flags_);  // sessions of 0.8.0 have no effort
+    const auto opened = open_session(*ctx_.agent, *ctx_.store, cfg, {.id = id}, session_flags_);
     if (!opened.ok()) {
         add_notice("Can't open the session: " + opened.error->message, true);
         return;
@@ -1844,9 +1860,7 @@ void TuiApp::resume_session(const std::string& id) {
     total_tokens_out_ = 0;
     total_tokens_cache_read_ = 0;
     sync_from_session();
-    const AgentConfig& now = ctx_.agent->config();
-    add_notice("Resumed session " + id + " with " + now.provider_label() + "/" + now.model +
-               (now.reasoning_effort.empty() ? "" : " (effort: " + now.reasoning_effort + ")"));
+    add_notice("Resumed session " + id + " with " + model_in_use());
     if (!opened.value->empty()) add_notice(*opened.value, true);
 }
 
@@ -2828,11 +2842,15 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             if (!st.ok()) {
                 add_notice("Failed to create new session: " + st.error->message, true);
             } else {
+                if (const SessionModel& own = ctx_.new_sessions; !own.provider.empty()) {  // not that of the session before
+                    ctx_.agent->set_provider(own.provider, own.settings);
+                    ctx_.agent->set_reasoning_effort(own.settings.effort);
+                }
                 total_tokens_in_ = 0;
                 total_tokens_out_ = 0;
                 total_tokens_cache_read_ = 0;
                 sync_from_session();
-                add_notice("Started new session " + ctx_.agent->session_id());
+                add_notice("Started new session " + ctx_.agent->session_id() + " with " + model_in_use());
             }
         }
         return;
