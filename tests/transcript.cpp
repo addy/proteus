@@ -136,6 +136,13 @@ std::string selection(const CellBuffer& buf, int first, int last) {
     return out;
 }
 
+// A reply in the chat API that ends with the size of its prompt.
+std::string counted_reply(const std::string& delta, const char* reason, int prompt_tokens) {
+    return sse_http("data: {\"choices\":[{\"delta\":" + delta + ",\"finish_reason\":\"" + reason +
+                    "\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+                    ",\"completion_tokens\":10}}\n\ndata: [DONE]\n\n");
+}
+
 ToolExecutionResult tool_result(std::string output, bool is_error = false) {
     ToolExecutionResult result;
     result.output = std::move(output);
@@ -639,4 +646,73 @@ TEST(the_diff_of_an_edit_is_complete) {
     EXPECT_TRUE(written.diff_preview.find("+line 1\n") != std::string::npos);
     EXPECT_TRUE(written.diff_preview.find("+line 150\n") != std::string::npos);
     EXPECT_TRUE(written.diff_preview.find("+line 300\n") != std::string::npos);
+}
+
+TEST(the_status_bar_shows_how_close_the_next_compaction_is) {
+    TestScreen* screen = nullptr;
+    std::string while_working;
+    int requests = 0;
+    ScriptedServer server([&](const std::string&, const std::string&) {
+        ++requests;
+        if (requests == 1) {
+            return counted_reply(R"({"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]})",
+                                 "tool_calls", 57000);
+        }
+        if (requests == 2) {
+            screen->draw();  // on another thread than the turn, as in the real program
+            while_working = screen->row(23);
+        }
+        return counted_reply(R"({"content":"Done."})", "stop", requests == 2 ? 59000 : 60000);
+    });
+    AgentRig rig("proteus_context", server.url());
+    write_file_str(rig.ws + "/a.txt", numbered("some text that takes a few tokens in every line", 80));
+    rig.cfg.context_window = 100000;
+    auto agent = rig.agent();
+    TuiContext ctx;
+    ctx.agent = agent.get();
+    ctx.permissions = &rig.perms;
+    const auto color = [](const TestScreen& s, std::string_view text) {
+        const std::string row = s.row(23);
+        return s.buf.at(display_width(row.substr(0, row.find(text))), 23).style.fg;
+    };
+
+    {
+        TestScreen s(ctx);
+        screen = &s;
+        s.draw();
+        EXPECT_TRUE(!s.shows("ctx "));  // nothing was said yet
+        EXPECT_TRUE(agent->run_turn("Read it.", {}).ok());
+        EXPECT_TRUE(while_working.find("ctx 58k/85k") != std::string::npos);
+        s.draw();
+        EXPECT_TRUE(s.shows("openai/mock · ctx 59k/85k "));
+        EXPECT_TRUE(color(s, "ctx") == color(s, "openai"));
+        EXPECT_TRUE(agent->run_turn("Again.", {}).ok());
+        s.draw();
+        EXPECT_TRUE(s.shows("ctx 60k/85k") && color(s, "ctx") == color(s, "yolo"));  // from 70%
+
+        // It goes last if there is little space.
+        s.cols = 30;
+        s.draw();
+        EXPECT_EQ(s.row(23), " yolo             ctx 60k/85k ");
+        s.cols = 120;
+        s.press(ctrl("b"));
+        EXPECT_TRUE(s.shows("ctx: 60k/85k"));
+    }
+
+    // A session that goes on, and without automatic compaction: what the model takes is the limit then.
+    const std::string id = agent->session_id();
+    agent.reset();
+    rig.cfg.auto_compact_percent = 0;
+    agent = rig.agent(id);
+    ctx.agent = agent.get();
+    TestScreen later(ctx);
+    later.draw();
+    EXPECT_TRUE(later.shows("ctx 60k/100k") && color(later, "ctx") == color(later, "openai"));
+
+    // A compaction makes the conversation shorter.
+    for (int i = 0; i < 6; ++i) EXPECT_TRUE(agent->run_turn(std::string(40000, 'x'), {}).ok());
+    const int64_t before = agent->context_size();
+    const auto done = agent->compact();
+    EXPECT_TRUE(done.ok() && !done.value->summary_text.empty());
+    EXPECT_TRUE(before >= 60000 && agent->context_size() < 50000);
 }
