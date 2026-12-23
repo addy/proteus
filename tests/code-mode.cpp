@@ -1560,9 +1560,13 @@ TEST(a_script_can_still_compile_code) {
     }
 }
 
+// The user's plugins and those of a project have a runtime each. This is how an error about the memory of one begins.
+static std::string too_much_for_plugins(proteus::Layer layer) {
+    return std::string("Plugin tool error: The plugins ") + (layer == proteus::Layer::Project ? "of the project " : "") + "need more than 256 MiB of memory";
+}
+
 TEST(plugins_that_need_too_much_memory_are_stopped) {
-    proteus::HookEngine hooks;
-    const auto loaded = hooks.load_js_plugin_source("greedy", R"js(
+    const char* const source = R"js(
         export default function (agent) {
           agent.registerTool({ name: 'collect', description: '', inputSchema: {}, execute: (args) => {
             const all = [];
@@ -1571,16 +1575,19 @@ TEST(plugins_that_need_too_much_memory_are_stopped) {
           } });
           agent.registerTool({ name: 'write', description: '', inputSchema: {}, execute: (args) => String('x'.repeat(args.count).length) });
           agent.registerTool({ name: 'check', description: '', inputSchema: {}, execute: () => String(agent instanceof Function) });
-        })js", "greedy.js", proteus::Layer::Project);
-    EXPECT_TRUE(loaded.ok());
-    EXPECT_EQ(hooks.execute_plugin_tool("check", "{}").output, std::string("false"));
-    for (const char* tool : {"collect", "write"}) {
-        const auto refused = hooks.execute_plugin_tool(tool, *tool == 'c' ? R"({"count":6000000})" : R"({"count":1000000000})");
-        CHECK_CASE(refused.is_error && refused.output == "Plugin tool error: The plugins need more than 256 MiB of memory", refused.output);
-        const auto wrong = hooks.execute_plugin_tool("write", R"({"count":-1})");
-        CHECK_CASE(wrong.is_error && has(wrong.output, "RangeError"), "another error: " + wrong.output);
-        const auto fine = hooks.execute_plugin_tool(tool, R"({"count":1000})");
-        CHECK_CASE(!fine.is_error && fine.output == "1000", fine.output);
+        })js";
+    for (const proteus::Layer layer : {proteus::Layer::User, proteus::Layer::Project}) {
+        proteus::HookEngine hooks;
+        EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", layer).ok());
+        EXPECT_EQ(hooks.execute_plugin_tool("check", "{}").output, std::string("false"));
+        for (const char* tool : {"collect", "write"}) {
+            const auto refused = hooks.execute_plugin_tool(tool, *tool == 'c' ? R"({"count":6000000})" : R"({"count":1000000000})");
+            CHECK_CASE(refused.is_error && refused.output == too_much_for_plugins(layer), refused.output);
+            const auto wrong = hooks.execute_plugin_tool("write", R"({"count":-1})");
+            CHECK_CASE(wrong.is_error && has(wrong.output, "RangeError"), "another error: " + wrong.output);
+            const auto fine = hooks.execute_plugin_tool(tool, R"({"count":1000})");
+            CHECK_CASE(!fine.is_error && fine.output == "1000", fine.output);
+        }
     }
 }
 
@@ -1608,14 +1615,13 @@ TEST(plugins_work_again_after_too_much_memory) {
             agent.registerTool({ name, description: '', inputSchema: {}, execute: async (args) => String(await run(args)) });
           }
         })js";
-    const std::string too_much = "Plugin tool error: The plugins need more than 256 MiB of memory";
     const auto call = [](proteus::HookEngine& hooks, const char* tool, const std::string& args) { return hooks.execute_plugin_tool(tool, args).output; };
-    {
+    for (const proteus::Layer layer : {proteus::Layer::User, proteus::Layer::Project}) {
         // Afterwards, garbage is still collected.
         proteus::HookEngine hooks;
-        EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", proteus::Layer::Project).ok());
+        EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", layer).ok());
         const std::string refused = call(hooks, "write", R"({"mb":1000})");
-        CHECK_CASE(refused.starts_with(too_much), "a block that is too large: " + refused.substr(0, 200));
+        CHECK_CASE(refused.starts_with(too_much_for_plugins(layer)), "a block that is too large: " + refused.substr(0, 200));
         (void)call(hooks, "litter", R"({"count":1})");
         (void)call(hooks, "litter", R"({"count":300})");
         CHECK_CASE(call(hooks, "has_litter", "{}") == "false", "the garbage stays");
@@ -1625,13 +1631,16 @@ TEST(plugins_work_again_after_too_much_memory) {
     proteus::McpManager mcp(&http, nullptr, nullptr);
     proteus::HookEngine hooks(&mcp);
     EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", proteus::Layer::Project).ok());
+    EXPECT_TRUE(hooks.load_js_plugin_source("modest", "export default (agent) => agent.registerTool({ name: 'user_size', description: '', inputSchema: {}, "
+                                                      "execute: ({ text }) => String(text.length) });", "modest.js", proteus::Layer::User).ok());
     for (int i = 0; i < 2; ++i) (void)call(hooks, "keep", R"({"mb":245})");
     const std::string text = "{\"text\":\"" + std::string(30 << 20, 'x') + "\"}";
     for (const auto& [what, tool, args] : {std::tuple{"the arguments for a server", "send", std::string(R"({"mb":7})")}, {"the arguments of a tool", "size", text},
                                            {"the result of a tool", "write", R"({"mb":8})"}}) {
         const std::string output = call(hooks, tool, args);
-        CHECK_CASE(output.starts_with(too_much), std::string(what) + ": " + output.substr(0, 200));
+        CHECK_CASE(output.starts_with(too_much_for_plugins(proteus::Layer::Project)), std::string(what) + ": " + output.substr(0, 200));
     }
+    CHECK_CASE(call(hooks, "user_size", text) == std::to_string(30 << 20), "the user's plugins have memory of their own");
     CHECK_CASE(has(call(hooks, "send", R"({"mb":1})"), "no MCP server named nobody"), "arguments that fit");
     (void)call(hooks, "forget_all", "{}");
     CHECK_CASE(call(hooks, "size", text) == std::to_string(30 << 20), "when there is room again");
