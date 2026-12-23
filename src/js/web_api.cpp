@@ -45,11 +45,43 @@ JSValue web_clone(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSVal
 }
 
 constexpr const char* kWebApis = R"JS(((toUtf8, fromUtf8, clone) => {
+  // For what clone() refuses because an error or an object with a getter is in it
+  const cloneParts = (value, copies = new Map()) => {
+    if (Object(value) !== value) return clone(value);
+    if (copies.has(value)) return copies.get(value);
+    const isError = value instanceof Error;
+    let copy, keys = [];
+    if (isError) {
+      const kinds = [EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError];
+      copy = new (kinds.find((kind) => kind.name === value.name) ?? Error)(value.message);
+      keys = ["stack", "cause"].filter((key) => key in value);
+    } else if (value instanceof Map) {
+      copy = new Map();
+    } else if (value instanceof Set) {
+      copy = new Set();
+    } else if (Array.isArray(value) || Object.prototype.toString.call(value) === "[object Object]") {
+      copy = Array.isArray(value) ? new Array(value.length) : {};
+      keys = Object.keys(value);
+    } else {
+      copy = clone(value);
+    }
+    copies.set(value, copy);
+    if (copy instanceof Map) for (const [key, item] of [...value]) copy.set(cloneParts(key, copies), cloneParts(item, copies));
+    if (copy instanceof Set) for (const item of [...value]) copy.add(cloneParts(item, copies));
+    for (const key of keys) {
+      Object.defineProperty(copy, key, { value: cloneParts(value[key], copies), writable: true, enumerable: !isError, configurable: true });
+    }
+    return copy;
+  };
   globalThis.structuredClone = (value) => {
     try {
       return clone(value);
-    } catch (e) {
-      throw new DOMException("structuredClone can't copy this value: " + e.message, "DataCloneError");
+    } catch {
+      try {
+        return cloneParts(value);
+      } catch (e) {
+        throw new DOMException("structuredClone can't copy this value: " + e.message, "DataCloneError");
+      }
     }
   };
 
@@ -58,16 +90,28 @@ constexpr const char* kWebApis = R"JS(((toUtf8, fromUtf8, clone) => {
     encode(text = "") { return toUtf8(String(text).toWellFormed()); }
   };
   globalThis.TextDecoder = class TextDecoder {
+    #rest = new Uint8Array(); // the start of a character that goes on in the next part of a stream
+    #isGoingOn = false;
     constructor(label = "utf-8", { fatal = false, ignoreBOM = false } = {}) {
       if (!/^\s*utf-?8\s*$/i.test(label)) throw new RangeError("TextDecoder only knows UTF-8, not " + label);
       this.fatal = Boolean(fatal);
       this.ignoreBOM = Boolean(ignoreBOM);
     }
     get encoding() { return "utf-8"; }
-    decode(data = new Uint8Array()) {
-      const bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
-      const mark = !this.ignoreBOM && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
-      return fromUtf8(mark ? bytes.subarray(3) : bytes, this.fatal);
+    decode(data = new Uint8Array(), { stream = false } = {}) {
+      let bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+      if (this.#rest.length > 0) bytes = Uint8Array.from([...this.#rest, ...bytes]);
+      let end = bytes.length;
+      if (stream && end > 0) {
+        const start = bytes.subarray(-3).findLastIndex((byte) => (byte & 0xc0) !== 0x80) + Math.max(0, end - 3);
+        const first = bytes[start] ?? 0;
+        const size = first < 0xc2 || first > 0xf4 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+        if (start + size > end) end = start;
+      }
+      const mark = !this.ignoreBOM && !this.#isGoingOn && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+      this.#rest = bytes.slice(end);
+      this.#isGoingOn = Boolean(stream) && (this.#isGoingOn || end > 0);
+      return fromUtf8(bytes.subarray(mark ? 3 : 0, end), this.fatal);
     }
   };
 
@@ -360,8 +404,8 @@ JSValue web_call(JSContext* ctx, const char* code, int argc, JSValue* argv) {
 
 JSValue web_load(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* /*argv*/) {
     const CompilerMemory memory(ctx);
-    JSValue helpers[] = {JS_NewCFunction(ctx, web_to_utf8, "toUtf8", 1), JS_NewCFunction(ctx, web_from_utf8, "fromUtf8", 2),
-                         JS_NewCFunction(ctx, web_clone, "clone", 1)};
+    JSValue helpers[] = {JS_NewCFunction(ctx, web_to_utf8, "__to_utf8", 1), JS_NewCFunction(ctx, web_from_utf8, "__from_utf8", 2),
+                         JS_NewCFunction(ctx, web_clone, "__clone", 1)};
     JSValue done = web_call(ctx, kWebApis, 3, helpers);
     for (JSValue helper : helpers) JS_FreeValue(ctx, helper);
     return done;
