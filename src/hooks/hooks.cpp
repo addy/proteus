@@ -195,9 +195,15 @@ std::string js_to_str(JSContext* ctx, JSValueConst v) {
     return out;
 }
 
+// What a plugin has thrown. That can be anything, also nothing.
+std::string js_error_text(JSContext* ctx, JSValueConst thrown) {
+    std::string text = js_to_str(ctx, thrown);
+    return trim(text).empty() ? "It threw an error without a text" : text;
+}
+
 std::string js_exc_str(JSContext* ctx) {
     JSValue exc = JS_GetException(ctx);
-    std::string msg = js_to_str(ctx, exc);
+    std::string msg = js_error_text(ctx, exc);
     JS_FreeValue(ctx, exc);
     return explain_memory_error(JS_GetRuntime(ctx), msg);
 }
@@ -768,7 +774,7 @@ static Result<std::string> pump_and_extract_promise(JSRuntime* rt, JSContext* ct
     JSPromiseStateEnum st = JS_PromiseState(ctx, promise);
     if (st == JS_PROMISE_REJECTED) {
         JSValue r = JS_PromiseResult(ctx, promise);
-        std::string err = js_to_str(ctx, r);
+        std::string err = js_error_text(ctx, r);
         JS_FreeValue(ctx, r);
         return Result<std::string>::Err(explain_memory_error(rt, err));
     }
@@ -1804,8 +1810,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
             }
             HookRun run;
             if (res.ok()) hook_read_answer(ev, clean_json_text(std::move(*res.value)), run);
-            else if (const std::string why = hook_words(res.error->message); !why.empty()) run.failure = "failed: " + why;
-            else run.failure = "failed and gave no reason";
+            else run.failure = "failed: " + hook_words(res.error->message);
             if (run.outcome.action == HookAction::Deny && run.outcome.reason.empty()) run.outcome.reason = "Blocked by plugin " + handler.plugin;
             if (run.outcome.action == HookAction::Ask && run.outcome.reason.empty()) run.outcome.reason = "Confirmation requested by plugin " + handler.plugin;
             tell(handler.event_name, run.message);
