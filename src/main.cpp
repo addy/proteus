@@ -2113,6 +2113,8 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         for (const auto& w : hook_warns) output.say("warning", "proteus: ", w);
     }
     if (!can_go_on(hooks_loaded)) return output.fail(1, hooks_loaded.error->message);
+    hooks.set_shell(shell);
+    hooks.set_project_dir(workspace);
 
     // Tokens that stay here although the project's files ask for them. Without a word about it, a server would
     // just look broken.
@@ -2271,8 +2273,6 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     acfg.auto_compact_percent = cfg.auto_compact_percent;
     acfg.default_shell_timeout_ms = cfg.shell_timeout_ms;
     acfg.shell = tool_shell.spec;
-    hooks.set_shell(shell);
-    hooks.set_project_dir(workspace);
     acfg.enable_meter = cfg.enable_meter;
     acfg.finish_gate = cfg.finish_gate;
     acfg.verify_script_path = cfg.verify_script_path;

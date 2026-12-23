@@ -50,6 +50,9 @@ struct CassetteEntry {
     std::string decision;
     bool is_error = false;
     std::string output;
+    // For the hooks. A cassette from an older version doesn't have them.
+    std::string session_id{};
+    std::string model{};  // that the session used last
 };
 
 // Export a SQLite session's tool_audit sequence into a portable JSONL cassette.
@@ -62,6 +65,7 @@ Result<std::vector<CassetteEntry>> load_cassette_jsonl(const std::string& casset
 
 // Replay recorded audit steps through current HookEngine + PermissionEngine WITHOUT executing tools
 // and WITHOUT blocking on interactive stdin prompts (Ask reports "ask" cleanly).
+// Hooks get what the recording knows. Which subagent made a call isn't in it.
 // If a rule asked about a call and still asks, nothing has changed, whatever the answer was. An answer "for this session"
 // or "always" counts for the calls after it, so `permissions` has these rules afterwards, but doesn't save them.
 Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& entries,

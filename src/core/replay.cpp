@@ -64,8 +64,10 @@ static std::string make_replay_hook_payload(const std::string& session_id,
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_strcpy(doc, root, "sessionId", session_id.c_str());
-    yyjson_mut_obj_add_strcpy(doc, root, "session_id", session_id.c_str());
+    if (!session_id.empty()) {
+        yyjson_mut_obj_add_strcpy(doc, root, "sessionId", session_id.c_str());
+        yyjson_mut_obj_add_strcpy(doc, root, "session_id", session_id.c_str());
+    }
     if (!cwd.empty()) yyjson_mut_obj_add_strcpy(doc, root, "cwd", cwd.c_str());
     if (!tool_name.empty()) {
         yyjson_mut_obj_add_strcpy(doc, root, "tool", tool_name.c_str());
@@ -320,6 +322,8 @@ Status export_session_cassette(Store& store,
 
     auto audit_res = store.list_tool_audit(session_id, 100000);
     if (!audit_res.ok()) return Status::Err(audit_res.error->message);
+    const auto session = store.get_session(session_id);
+    const std::string model = session.ok() ? session.value->model : "";
 
     std::string jsonl;
     jsonl.reserve(audit_res.value->size() * 256);
@@ -334,6 +338,8 @@ Status export_session_cassette(Store& store,
         yyjson_mut_obj_add_strcpy(doc, root, "decision", rec.decision.c_str());
         yyjson_mut_obj_add_bool(doc, root, "is_error", rec.is_error);
         yyjson_mut_obj_add_strcpy(doc, root, "output", rec.result_summary.c_str());
+        yyjson_mut_obj_add_str(doc, root, "session_id", session_id.c_str());
+        if (!model.empty()) yyjson_mut_obj_add_str(doc, root, "model", model.c_str());
         jsonl += serialize_mut(doc);
         jsonl.push_back('\n');
         yyjson_mut_doc_free(doc);
@@ -379,6 +385,8 @@ Result<std::vector<CassetteEntry>> load_cassette_jsonl(const std::string& casset
         e.decision = replay_detail::replay_j_str(root, "decision", "allow");
         e.is_error = replay_detail::replay_j_bool(root, "is_error", false);
         e.output = replay_detail::replay_j_str(root, "output");
+        e.session_id = replay_detail::replay_j_str(root, "session_id");
+        e.model = replay_detail::replay_j_str(root, "model");
         yyjson_doc_free(doc);
 
         if (e.tool_name.empty()) {
@@ -441,9 +449,10 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
             step.replayed_decision = "deny";
         } else if (hooks) {
             std::string payload = replay_detail::make_replay_hook_payload(
-                source_id, hook_name, effective_args, e.parent_call_id, tool_call_folder(workspace_dir, hook_name, effective_args));
+                e.session_id, hook_name, effective_args, e.parent_call_id, tool_call_folder(workspace_dir, hook_name, effective_args));
             payload = add_hook_facts(payload, {{"tool_use_id", e.id},
                                                {"shell", e.tool_name == "shell" ? resolve_shell_spec(hooks->shell()).kind : ""},
+                                               {"model", e.model},
                                                {"permission_mode", permissions ? approval_mode_name(permissions->mode()) : ""}});
             HookOutcome ho = hooks->fire(HookEvent::PreToolUse, payload, hook_name, nullptr, workspace_dir);
             if (ho.updated_input.has_value()) {
@@ -472,8 +481,13 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
             }
             // As in a session, these hooks only hear of a subagent that may start.
             if (hooks && e.tool_name == "subagent" && step.replayed_decision != "deny") {
-                const HookOutcome start = hooks->fire(
-                    HookEvent::SubagentStart, replay_detail::make_replay_hook_payload(source_id, "subagent", effective_args, "", ""), "subagent");
+                yyjson_doc* args = yyjson_read(effective_args.data(), effective_args.size(), 0);
+                const std::string role = replay_detail::replay_j_str(yyjson_doc_get_root(args), "role");
+                yyjson_doc_free(args);
+                const std::string payload = add_hook_facts(replay_detail::make_replay_hook_payload(e.session_id, "subagent", effective_args, "", ""),
+                                                           {{"agent_type", role}, {"model", e.model},
+                                                            {"permission_mode", permissions ? approval_mode_name(permissions->mode()) : ""}});
+                const HookOutcome start = hooks->fire(HookEvent::SubagentStart, payload, "subagent");
                 if (start.action == HookAction::Deny) refused_by(start);
             }
         }
@@ -527,6 +541,7 @@ Result<ReplayReport> replay_session_policies(Store& store,
         if (const auto session = store.get_session(session_id); !session.ok()) return Result<ReplayReport>::Err(session.error->message);
     }
 
+    const auto session = store.get_session(session_id);
     std::vector<CassetteEntry> entries;
     entries.reserve(audit_res.value->size());
     for (const auto& rec : *audit_res.value) {
@@ -538,6 +553,8 @@ Result<ReplayReport> replay_session_policies(Store& store,
         e.decision = rec.decision;
         e.is_error = rec.is_error;
         e.output = rec.result_summary;
+        e.session_id = session_id;
+        if (session.ok()) e.model = session.value->model;
         entries.push_back(std::move(e));
     }
 

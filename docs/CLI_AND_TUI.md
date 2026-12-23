@@ -303,6 +303,8 @@ With `--chat` and `proteus watch`, each turn has a `result` without an `exit_cod
 {"type":"replay_summary","source_id":"ses_4c723a19c82c5acb","total_steps":1,"matched_decisions":1,"changed_decisions":0,"newly_denied":0,"newly_allowed":0}
 ```
 
+Hooks run in a replay as they do in a session: in the folder of the project, with the arguments, the ID of the session, and the model that it used last. `permission_mode` is the one of now, because the replay is about that. A recording doesn't know which subagent has made a call, so `agent_id` is missing, and `agent_type` is only there for `SubagentStart`. A cassette from an older version has no session ID and no model either. A hook that decides by one of these can therefore answer something else than it did then.
+
 ## Exit Codes
 
 | Code | Meaning |
