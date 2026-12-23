@@ -836,6 +836,37 @@ TEST(mistakes_in_mcp_json_are_named) {
     CHECK_CASE(proteus::parse_mcp_servers(server(R"("expose": "codeMode")"), false).at("notes").expose == "codemode", "another case");
 }
 
+// "args" that can't be read keep a server off, and nothing else does that for them.
+TEST(files_change_only_what_they_say_about_a_server) {
+    const std::string base = make_temp_dir("proteus_mcp_layers"), user = base + "/user", project = base + "/ws/.proteus", own = base + "/own.json";
+    for (const std::string& folder : {user, project}) (void)proteus::ensure_dir_recursive(folder);
+    struct Case { const char* what; std::string users, projects, explicits; bool off; std::vector<std::string> args{}; size_t mistakes = 0; };
+    const std::string broken = R"("command": "x", "args": ["--root", 5])", fine = R"("command": "x", "args": ["a"])";
+    for (const Case& c : {
+             Case{"broken", broken, "", "", true, {}, 1}, {"other arguments", broken, "", R"("args": ["--safe"])", false, {"--safe"}, 1}, {"none", broken, "", R"("args": [])", false, {}, 1},
+             {"switched on", broken, "", R"("disabled": false)", true, {}, 1}, {"switched on by the project", broken, R"("disabled": false)", "", true, {}, 1},
+             {"other arguments, switched on", broken, "", R"("args": ["--safe"], "disabled": false)", false, {"--safe"}, 1},
+             {"other arguments, but the user has switched it off", broken + R"(, "disabled": true)", "", R"("args": ["--safe"])", true, {"--safe"}, 1},
+             {"broken later", fine, "", R"("args": "b")", true, {}, 1}, {"broken later, switched on", fine, "", R"("args": "b", "disabled": false)", true, {}, 1},
+             // The entry of the user only says how the tools of such a server are offered.
+             {"a server of the project", R"("expose": "direct")", fine, "", false, {"a"}}, {"a broken one", R"("expose": "direct")", broken, "", true, {}, 1},
+             {"no server at all", R"("expose": "direct")", "", "", true, {}, 1},
+         }) {
+        const auto put = [](const std::string& path, const std::string& entry) { write_file_str(path, entry.empty() ? "{}" : "{\"mcpServers\": {\"notes\": {" + entry + "}}}"); };
+        put(user + "/mcp.json", c.users);
+        put(project + "/mcp.json", c.projects);
+        put(own, c.explicits);
+        std::vector<std::string> mistakes;
+        const auto servers = proteus::load_mcp_configs(proteus::OverlayFS("", user, project), own, false, &mistakes);
+        EXPECT_TRUE(servers.ok());
+        const auto notes = servers.value->find("notes");
+        const std::string what = std::string(c.what) + ": " + std::to_string(mistakes.size()) + " mistakes" + (mistakes.empty() ? "" : ", " + mistakes[0]);
+        CHECK_CASE(mistakes.size() == c.mistakes, what);
+        CHECK_CASE((notes == servers.value->end() || notes->second.disabled) == c.off, what);
+        if (!c.off) CHECK_CASE(notes->second.command == "x" && notes->second.args == c.args, what);
+    }
+}
+
 TEST(a_broken_mcp_json_is_reported) {
     ScriptedServer server(says_fine);
     const Home home(server.url());

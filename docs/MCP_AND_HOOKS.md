@@ -39,7 +39,7 @@ If several of these files have an entry for the same server, the entries are mer
 | `disabled` | Both | Set `true` in a higher overlay layer to disable a baked-in server |
 | `oauth` | `Streamable HTTP` | Optional OAuth 2.1 overrides |
 
-Proteus says so when it starts if it can't read the file, or if there is a name or a value in it that it doesn't know. See [Mistakes in Your Files](CONFIGURATION.md#mistakes-in-your-files). A server stays off if its `args` aren't a list of texts, or if `disabled` is neither `true` nor `false`. If an entry has both a `command` and a `url`, only the `command` counts. `type`, which other programs need, isn't used here. `proteus --info` lists the servers, and which file each of their settings is from.
+Proteus says so when it starts if it can't read the file, or if there is a name or a value in it that it doesn't know. See [Mistakes in Your Files](CONFIGURATION.md#mistakes-in-your-files). A server stays off if its `args` aren't a list of texts, or if `disabled` is neither `true` nor `false`. With wrong `args`, it does so until a later file has right ones: `"disabled": false` alone doesn't start it. If an entry has both a `command` and a `url`, only the `command` counts. `type`, which other programs need, isn't used here. `proteus --info` lists the servers, and which file each of their settings is from.
 
 ### How Long a Call May Take
 

@@ -66,6 +66,9 @@ struct McpServerConfig {
     std::map<std::string, std::string> headers;
     // General options
     bool disabled = false;
+    // The last "args" can't be read. A program could do something else without them, so it stays off, whatever "disabled"
+    // says, until another file has other "args". load_mcp_configs() also sets `disabled` then.
+    bool args_unusable = false;
     std::string expose = "codemode";  // "direct", "codemode", "both"
     OAuthConfig oauth;
     int timeout_ms = 60000;     // for the answer to a call, see McpCallLimit
