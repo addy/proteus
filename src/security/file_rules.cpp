@@ -83,10 +83,13 @@ struct FileRules::Found {
     const ForTool& of;
     const std::vector<Name>& names;
     const PermissionRequest& request;
+    bool named = false;  // by somebody who wants to see what is in it, if it is a folder
 
     bool matches(const Rule& rule) const {
         const bool allows = rule.effect == PermissionEffect::Allow;
-        return std::any_of(names.begin(), names.end(), [&](const Name& name) { return (name.real || !allows) && rule.pattern.matches(name.text); });
+        return std::any_of(names.begin(), names.end(), [&](const Name& name) {
+            return (name.real || !allows) && (rule.pattern.matches(name.text) || (named && rule.pattern.covers(name.text)));
+        });
     }
     bool covered_by(const Rule& rule) const {
         return std::any_of(names.begin(), names.end(), [&](const Name& name) { return rule.pattern.covers(name.text); });
@@ -108,6 +111,7 @@ struct FileRules::Found {
 // to get the names of each file. The folder has been resolved, and a walk doesn't follow links, so this is the same.
 void FileRules::start_in(const PermissionRequest& folder, const std::string& workspace_dir) {
     folder_ = folder;
+    workspace_dir_ = workspace_dir;
     const auto add = [&](std::string below, PermissionRequest some_file, const std::string& in, const std::string& requested) {
         some_file.target = join_path(in, filerules::kSomeFile);
         some_file.file.requested = join_path(requested, filerules::kSomeFile);
@@ -136,22 +140,58 @@ std::vector<FileRules::Name> FileRules::names(std::string_view rel) const {
     return out;
 }
 
+// Whether any rule could close it. Most files are done after this.
+bool FileRules::any_about(const std::vector<Name>& names, bool named) const {
+    return std::any_of(tools_.begin(), tools_.end(), [&](const ForTool& of) {
+        const Found found{of, names, folder_, named};
+        const auto about = [&](const Rule& rule) { return rule.effect != PermissionEffect::Allow && found.matches(rule); };
+        return std::any_of(of.locked.begin(), of.locked.end(), about) || std::any_of(of.rules.begin(), of.rules.end(), about);
+    });
+}
+
+FileRules::Access FileRules::answer(const std::vector<Name>& names, const PermissionRequest& request, bool named, PermissionRule* rule) const {
+    const auto answer_for = [&](const ForTool& of) { return answer_of_rules(of.locked, of.rules, Found{of, names, request, named}); };
+    RuleAnswer<Rule> answer = answer_for(tools_[0]);
+    if (tools_.size() > 1) answer = search_and_read(answer, answer_for(tools_[1]));
+    if (rule && answer.rule) *rule = *answer.rule;
+    return answer.effect == PermissionEffect::Deny ? Access::Denied : answer.effect == PermissionEffect::Ask ? Access::Ask : Access::Open;
+}
+
 FileRules::Access FileRules::file(std::string_view rel) const {
     if (!any()) return Access::Open;
     const std::vector<Name> found = names(rel);
-    const auto closes = [&](const ForTool& of) {
-        const Found file{of, found, folder_};
-        const auto about = [&](const Rule& rule) { return rule.effect != PermissionEffect::Allow && file.matches(rule); };
-        return std::any_of(of.locked.begin(), of.locked.end(), about) || std::any_of(of.rules.begin(), of.rules.end(), about);
-    };
-    if (std::none_of(tools_.begin(), tools_.end(), closes)) return Access::Open;
-
+    if (!any_about(found, false)) return Access::Open;
     PermissionRequest request = folder_;
     request.target = join_path(folder_.target, rel);
-    const auto answer_for = [&](const ForTool& of) { return answer_of_rules(of.locked, of.rules, Found{of, found, request}); };
-    RuleAnswer<Rule> answer = answer_for(tools_[0]);
-    if (tools_.size() > 1) answer = search_and_read(answer, answer_for(tools_[1]));
-    return answer.effect == PermissionEffect::Deny ? Access::Denied : answer.effect == PermissionEffect::Ask ? Access::Ask : Access::Open;
+    return answer(found, request, false, nullptr);
+}
+
+FileRules::Access FileRules::path(const std::string& absolute, PermissionRule* rule) const {
+    if (!any()) return Access::Open;
+    PermissionRequest request = folder_;
+    request.target = real_path(absolute).path;
+    request.file.requested = absolute;
+    std::vector<Name> names;
+    for (const PermissionEffect effect : {PermissionEffect::Allow, PermissionEffect::Deny}) {
+        for (const std::string& name : names_of_file(request, workspace_dir_, effect)) {
+            const std::string text = FilePattern::comparable(name);
+            if (std::none_of(names.begin(), names.end(), [&](const Name& known) { return known.text == text; })) {
+                names.push_back({text, effect == PermissionEffect::Allow});
+            }
+        }
+    }
+    return any_about(names, true) ? answer(names, request, true, rule) : Access::Open;
+}
+
+FileRules FileRules::only_locked() const {
+    FileRules out = *this;
+    bool any = false;
+    for (ForTool& of : out.tools_) {
+        of.rules.clear();
+        of.approvals.clear();
+        any = any || std::any_of(of.locked.begin(), of.locked.end(), [](const Rule& rule) { return rule.effect != PermissionEffect::Allow; });
+    }
+    return any ? out : FileRules();
 }
 
 FileRules::Access FileRules::folder(std::string_view rel) const {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +16,9 @@ struct ShellContext {
     std::string workspace_dir{};  // "" when unknown
     std::string cwd{};            // "" is the workspace
     bool windows = shell_host_is_windows();
+    // Whether a rule says that this file or folder, an absolute path, may not be read without a question. Empty if there
+    // are no such rules, or if only the command itself matters.
+    std::function<bool(const std::string& path)> closed{};
 };
 
 struct ShellWord {
@@ -47,13 +51,19 @@ struct ShellScript {
 ShellScript parse_shell_command(std::string_view cmd, const ShellContext& ctx);
 
 // True only if every program in the command is on a list, with flags that are known to be harmless.
+// Not if one of them names a file or folder that is `closed`.
 bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx);
+
+// Whether any command in the text, also one that does more than read, names a file or folder that is `closed`. It goes by
+// what looks like a path, so it finds neither what a program or a script opens on its own nor what is in a variable.
+bool names_closed_file(std::string_view cmd, const ShellContext& ctx);
 
 // What one part of a chain does, for comparing it with saved rules.
 struct ShellStep {
     std::vector<std::string> words;  // each in one spelling, however it was quoted
     std::string source;              // as it was written
     bool readonly = false;
+    bool closed = false;          // names a file or folder that is `closed`
     bool changes_folder = false;  // cd
     bool at_home = false;         // runs in the workspace folder itself
     bool in_project = false;      // runs in the workspace or below it

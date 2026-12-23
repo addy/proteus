@@ -52,6 +52,12 @@ public:
     Access file(std::string_view rel) const;
     // Open unless the answer is the same for everything in it.
     Access folder(std::string_view rel) const;
+    // For a file or folder anywhere that somebody has named by its absolute path. This looks up where the path leads.
+    // `rule` gets the rule that forbids it or wants a question.
+    Access path(const std::string& absolute, PermissionRule* rule = nullptr) const;
+
+    // Only what the policy of a packed program says.
+    FileRules only_locked() const;
 
 private:
     friend class PermissionEngine;
@@ -78,10 +84,13 @@ private:
 
     void start_in(const PermissionRequest& folder, const std::string& workspace_dir);
     std::vector<Name> names(std::string_view rel) const;
+    bool any_about(const std::vector<Name>& names, bool named) const;
+    Access answer(const std::vector<Name>& names, const PermissionRequest& request, bool named, PermissionRule* rule) const;
 
     std::vector<ForTool> tools_;  // the tool that shows the files, and for grep also read
     std::vector<Start> starts_;
     PermissionRequest folder_;
+    std::string workspace_dir_;
 };
 
 }  // namespace proteus

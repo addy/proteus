@@ -5047,7 +5047,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
             if (tc.name == "shell") {
                 PermissionRequest preq = build_builtin_permission_request(
                     cfg_.workspace_dir, tc.name, tc.args_json, cfg_.shell);
-                if (!is_readonly_shell_command(preq.target, preq.shell)) return false;
+                if (!(permissions_ ? permissions_->only_reads(preq) : is_readonly_shell_command(preq.target, preq.shell))) return false;
                 if (permissions_) {
                     bool locked_ask = false;
                     PermissionEffect eff = permissions_->evaluate_with_meta(preq, &locked_ask);

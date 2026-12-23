@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -500,6 +501,7 @@ struct Check {
     bool cwd_known = true;
     bool moved = false;  // somewhere other than the workspace
     std::string own_folder;  // where Proteus keeps this user's settings; "" if the command is only being displayed
+    bool in_closed = false;  // starts in a folder that is `closed`
 };
 
 // Finds a word in a list separated by spaces.
@@ -678,25 +680,95 @@ static bool names_own_files(const std::string& real, const Check& c) {
     return false;
 }
 
+// The absolute path that a word stands for, or "" if that isn't certain.
+static std::string full_path(std::string_view text, const Check& c) {
+    if (text.empty()) return "";
+    if (text[0] == '~' && (text.size() == 1 || is_slash(text[1]))) {
+        const std::string home = home_dir(c.ctx.windows);
+        return home.empty() ? "" : join_path(home, text.substr(1));
+    }
+    if (is_absolute(text)) return std::string(text);
+    const std::string& base = c.moved ? c.cwd : c.ctx.workspace_dir;
+    return base.empty() ? "" : join_path(base, text);
+}
+
 // Whether this is a link to a secret file, or goes through one, under a name that doesn't show it, or one of
 // Proteus' own files. Without a workspace the command is only being displayed, on every frame, so nothing is
 // looked up then.
 static bool leads_to_secret(std::string_view text, const Check& c) {
-    if (c.ctx.workspace_dir.empty() || text.empty()) return false;
-    std::string path(text);
-    if (text[0] == '~' && (text.size() == 1 || is_slash(text[1]))) {
-        const std::string home = home_dir(c.ctx.windows);
-        if (home.empty()) return false;
-        path = join_path(home, text.substr(1));
-    } else if (!is_absolute(text)) {
-        const std::string& base = c.moved ? c.cwd : c.ctx.workspace_dir;
-        if (base.empty()) return false;
-        path = join_path(base, text);
-    }
+    if (c.ctx.workspace_dir.empty()) return false;
+    const std::string path = full_path(text, c);
+    if (path.empty()) return false;
     const std::string real = real_path(path).path;
     return names_own_files(real, c) ||
            (!same_path(real, plain_path(path)) &&
             names_secret(path_below(real_path(c.ctx.workspace_dir).path, real), c.ctx.windows));
+}
+
+// Whether a wildcard stands for something that is `closed`: `rest` is what comes below the folder. With more than
+// `budget` names, nobody looks.
+static bool expands_to_closed(const std::string& folder, std::string_view rest, const Check& c, int& budget) {
+    const std::string_view pattern = next_name(rest);
+    const auto go_on = [&](std::string_view name) {
+        const std::string path = join_path(folder, name);
+        return rest.empty() ? c.ctx.closed(path) : expands_to_closed(path, rest, c, budget);
+    };
+    if (pattern.find_first_of("*?[") == kNpos) return go_on(pattern);
+    if (pattern == "**" && dialect_of(c.ctx).zsh) return true;  // all folders below
+
+    std::vector<std::string> names;
+    if (DIR* dir = opendir(folder.c_str())) {
+        const auto folded = [](std::string_view name) { return paths_ignore_case() ? to_lower(name) : std::string(name); };
+        const std::string wanted = folded(pattern);
+        while (const dirent* entry = readdir(dir)) {
+            const std::string_view name = entry->d_name;
+            if (name != "." && name != ".." && can_stand_for(wanted, folded(name), c.ps)) names.emplace_back(name);
+        }
+        closedir(dir);
+    }
+    budget -= static_cast<int>(names.size());
+    return budget < 0 || std::any_of(names.begin(), names.end(), go_on);
+}
+
+static bool path_is_closed(const std::string& path, bool expands, const Check& c) {
+    if (c.ctx.closed(path)) return true;
+    const std::string plain = normalize_slashes(path);
+    const size_t live = expands ? plain.find_first_of("*?[") : kNpos;
+    const size_t slash = live == kNpos ? kNpos : plain.rfind('/', live);
+    if (slash == kNpos) return false;
+    int budget = 2000;
+    return expands_to_closed(plain.substr(0, slash + 1), std::string_view(plain).substr(slash + 1), c, budget);
+}
+
+// Whether a rule says that this file or folder may not be read without a question. If it isn't certain which
+// file it is, that could be.
+static bool is_closed(std::string_view text, bool expands, const Check& c) {
+    if (!c.ctx.closed || text.empty() || text == "-") return false;
+    const std::string path = full_path(text, c);
+    return path.empty() || path_is_closed(path, expands, c);
+}
+
+// The same for whatever looks like a path in a word of any program: private/x, --file=private/x, -fprivate/x,
+// HEAD:private/x and :(top)private/x, below any of these folders.
+static bool word_is_closed(std::string_view word, const std::vector<std::string>& folders, const Check& c) {
+    if (!c.ctx.closed) return false;
+    const auto closed = [&](std::string_view text) {
+        if (text.empty() || text == "-") return false;
+        if (is_absolute(text) || text[0] == '~') return is_closed(text, true, c);
+        return std::any_of(folders.begin(), folders.end(), [&](const std::string& folder) { return path_is_closed(join_path(folder, text), true, c); });
+    };
+    const size_t scheme = word.find("://");
+    if (scheme != kNpos && scheme > 1 && std::all_of(word.begin(), word.begin() + static_cast<std::ptrdiff_t>(scheme), is_alnum)) return false;
+    if (!word.starts_with('-') ? closed(word) : word.size() > 2 && word[1] != '-' && closed(word.substr(2))) return true;
+    for (size_t at = word.find_first_of("=:"); at != kNpos; at = word.find_first_of("=:", at + 1)) {
+        std::string_view rest = word.substr(at + 1);
+        if (closed(rest)) return true;
+        if (word[at] == '=') continue;
+        if (rest.starts_with('(')) rest.remove_prefix(std::min(rest.find(')'), rest.size() - 1) + 1);
+        while (!rest.empty() && (rest[0] == '!' || rest[0] == '^' || rest[0] == '/')) rest.remove_prefix(1);
+        if (closed(rest)) return true;
+    }
+    return false;
 }
 
 // A file or folder that may be read without asking.
@@ -711,7 +783,7 @@ static bool path_ok(std::string_view text, bool glob, const Check& c) {
         names_secret(below_workspace(join_path(c.cwd, text), c), c.ctx.windows)) {
         return false;
     }
-    return !leads_to_secret(text, c);
+    return !leads_to_secret(text, c) && !is_closed(text, glob || c.ps || c.ctx.windows, c);
 }
 
 static bool path_ok(const ShellWord& w, const Check& c) { return path_ok(w.text, w.glob, c); }
@@ -729,7 +801,7 @@ static bool has_mode(const std::string& path, mode_t type) {
 // A search pattern isn't a file name. But if it also works as a wildcard, the names of the files that
 // fit take its place.
 static bool pattern_ok(const ShellWord& w, const Check& c) {
-    if (w.glob && (goes_through_secret_folder(w.text, c.ps) || leads_to_secret(w.text, c))) return false;
+    if (w.glob && (goes_through_secret_folder(w.text, c.ps) || leads_to_secret(w.text, c) || is_closed(w.text, true, c))) return false;
     if (!may_expand(w, c) || !glob_names_secret(w.text, c.ps && w.glob)) return true;
     if (w.glob) return false;
     // Quoted, it is most likely a regular expression: 'https?://.*' names no folder.
@@ -1655,6 +1727,15 @@ static bool ro_git(const Words& w, Check& c) {
         }
     }
 
+    // git has more ways to name a file, such as HEAD:src/a.txt, and that one starts at the top of the repository.
+    if (c.ctx.closed) {
+        std::vector<std::string> folders{at.moved ? at.cwd : c.ctx.workspace_dir};
+        if (std::string top = find_git(folders[0]).top; !top.empty()) folders.push_back(std::move(top));
+        for (size_t k = i + 1; k < w.size(); ++k) {
+            if (word_is_closed(w[k].text, folders, at)) return false;
+        }
+    }
+
     const std::string& sub = w[i].text;
     auto next = [&](size_t k) -> std::string_view {
         return i + k < w.size() ? std::string_view(w[i + k].text) : std::string_view();
@@ -1917,12 +1998,23 @@ static bool part_is_readonly(const ShellPart& part, Check& c) {
     return p != nullptr && run_program(*p, w, 1, c);
 }
 
-// The program that a part runs: git for `X=1 command git push`. "" if there is none.
-static std::string program_in(const ShellPart& part) {
+static std::vector<std::string> texts_of(const ShellPart& part) {
     std::vector<std::string> words;
     for (const ShellWord& w : part.words) words.push_back(w.text);
+    return words;
+}
+
+// The program that some words run: git for `X=1 command git push`. "" if there is none.
+static std::string program_in(std::vector<std::string> words) {
     words = without_wrappers(std::move(words));
     return words.empty() ? "" : words[0];
+}
+static std::string program_in(const ShellPart& part) { return program_in(texts_of(part)); }
+
+static bool runs_git(const std::vector<std::string>& words) {
+    const std::string name = to_lower(program_in(words));
+    const std::string_view file = std::string_view(name).substr(name.find_last_of("/\\") + 1);
+    return file == "git" || file == "git.exe";
 }
 
 // Whether what comes after this part may run in another folder.
@@ -1949,7 +2041,7 @@ static void walk_parts(const ShellScript& script, Check& c, Visit visit) {
         if (doubtful && (first || op == "||")) lose_track();
         if (first) doubtful = false;
         const Check before = c;
-        const bool readonly = part_is_readonly(part, c);
+        const bool readonly = part_is_readonly(part, c) && !c.in_closed;
         const bool cd = is_cd(part, c);
         if (cd) {
             const std::string next = i + 1 < script.parts.size() ? script.parts[i + 1].joined_by : "";
@@ -1977,14 +2069,84 @@ static std::string one_spelling(const ShellWord& w, bool first, bool ps) {
     return out + "'";
 }
 
+// The folders that the commands of a text may run in. A `cd` may fail or be skipped, so the folder before it stays one
+// of them. Where a `cd` with a variable leads, nobody knows, and names in variables aren't known either.
+class Places {
+public:
+    Places(const Check& c, std::string start) : c_(c), all_{std::move(start)} {}
+
+    void follow(const std::vector<std::string>& words) {
+        if (!listed("cd chdir pushd set-location sl push-location", to_lower(program_in(words)))) return;
+        std::string_view to = "~";
+        for (size_t i = 1; i < words.size(); ++i) {
+            if (!words[i].empty() && words[i][0] != '-') to = words[i];
+        }
+        if (to.find('$') == kNpos) go_to(all_, to);
+    }
+
+    const std::vector<std::string>& all() const { return all_; }
+    // With so many, some are missing.
+    bool too_many() const { return all_.size() >= kMost; }
+
+    // What the names in these words may start from, if the command runs in one of `folders`.
+    std::vector<std::string> of_names(const std::vector<std::string>& words, std::vector<std::string> folders) const {
+        for (size_t i = 1; i + 1 < words.size(); ++i) {
+            if (words[i] == "-C") go_to(folders, words[i + 1]);  // git, make, tar
+        }
+        if (runs_git(words)) {
+            for (size_t i = 0, n = folders.size(); i < n; ++i) add(folders, find_git(folders[i]).top);
+        }
+        return folders;
+    }
+
+private:
+    static constexpr size_t kMost = 64;
+
+    static void add(std::vector<std::string>& folders, const std::string& folder) {
+        const std::string plain = plain_path(folder);
+        if (plain.empty() || folders.size() >= kMost) return;
+        if (std::find(folders.begin(), folders.end(), plain) == folders.end()) folders.push_back(plain);
+    }
+
+    void go_to(std::vector<std::string>& folders, std::string_view to) const {
+        const std::string name = c_.ctx.windows || c_.ps ? normalize_slashes(std::string(to)) : std::string(to);
+        if (is_absolute(name) || name.starts_with('~')) return add(folders, full_path(name, c_));
+        for (size_t i = 0, n = folders.size(); i < n; ++i) add(folders, join_path(folders[i], name));
+    }
+
+    const Check& c_;
+    std::vector<std::string> all_;
+};
+
+// Whether one of these words, whatever the program does with it, may name something that is `closed`.
+static bool words_are_closed(const std::vector<std::string>& words, const std::vector<std::string>& folders, const Check& c) {
+    for (size_t i = 0; i < words.size(); ++i) {
+        if (i == 0 && words[i].find_first_of("/\\") == kNpos) continue;  // a program from the PATH
+        if (word_is_closed(words[i], folders, c)) return true;
+    }
+    return false;
+}
+
+static bool part_is_closed(const ShellPart& part, const Places& places, const Check& at, const std::string& start) {
+    const std::vector<std::string> words = texts_of(part);
+    std::vector<std::string> folders = places.all();
+    if (at.cwd_known) folders = {at.moved ? at.cwd : start};
+    folders = places.of_names(words, std::move(folders));
+    if (words_are_closed(words, folders, at)) return true;
+    return std::any_of(part.words.begin(), part.words.end(), [&](const ShellWord& w) {
+        return std::any_of(w.list.begin(), w.list.end(), [&](const std::string& element) { return word_is_closed(element, folders, at); });
+    });
+}
+
 static Check make_check(const ShellContext& ctx) {
-    Check c{ctx, dialect_of(ctx).syntax == Syntax::PowerShell, "", true, false, ""};
+    Check c{ctx, dialect_of(ctx).syntax == Syntax::PowerShell, "", true, false, "", false};
     if (!ctx.workspace_dir.empty()) c.own_folder = real_path(user_config_dir()).path;
     std::string ws = normalize_slashes(ctx.workspace_dir);
     std::string cwd = normalize_slashes(ctx.cwd);
     if (!cwd.empty() && cwd != ws) {
         c.cwd = cwd;
         c.moved = true;
+        c.in_closed = ctx.closed && ctx.closed(cwd);
     }
     return c;
 }
@@ -2072,17 +2234,86 @@ bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx) {
     return all;
 }
 
-ShellSteps shell_command_steps(std::string_view cmd, const ShellContext& ctx) {
+// The files that the commands in a text read with <. Text after << isn't a file.
+static std::vector<std::string> input_files(std::string_view cmd) {
+    std::vector<std::string> out;
+    for (size_t at = cmd.find('<'); at != std::string_view::npos; at = cmd.find('<', at)) {
+        const size_t start = std::min(cmd.find_first_not_of('<', at), cmd.size());
+        const bool file = start == at + 1;
+        at = start;
+        while (at < cmd.size() && shcmd::is_blank(cmd[at])) ++at;
+        std::string name;
+        while (at < cmd.size() && !std::isspace(static_cast<unsigned char>(cmd[at])) && !std::strchr(";|&<>()", cmd[at])) {
+            if (cmd[at] != '"' && cmd[at] != '\'') name.push_back(cmd[at]);
+            ++at;
+        }
+        if (file && !name.empty()) out.push_back(std::move(name));
+    }
+    return out;
+}
+
+bool names_closed_file(std::string_view cmd, const ShellContext& asked) {
+    if (!asked.closed) return false;
+    bool found = false;
+    ShellContext ctx = asked;
+    ctx.closed = [&](const std::string& path) {
+        const bool closed = asked.closed(path);
+        found = found || closed;
+        return closed;
+    };
+    shcmd::Check c = shcmd::make_check(ctx);
+    const std::string start = c.moved ? c.cwd : ctx.workspace_dir;
+    shcmd::Places places(c, start);
+    const ShellScript script = parse_shell_command(cmd, ctx);
+    if (!script.understood) {
+        const std::vector<ScannedCommand> commands = scan_shell_commands(cmd, ctx);
+        for (const ScannedCommand& command : commands) places.follow(command.words);
+        if (places.too_many()) return true;
+        for (const ScannedCommand& command : commands) {
+            if (shcmd::words_are_closed(command.words, places.of_names(command.words, places.all()), c)) return true;
+        }
+        for (const std::string& name : input_files(cmd)) {
+            if (shcmd::word_is_closed(name, places.all(), c)) return true;
+        }
+        return found;
+    }
+    for (const ShellPart& part : script.parts) places.follow(shcmd::texts_of(part));
+    shcmd::Check moving = c;
+    shcmd::walk_parts(script, moving, [&](const ShellPart& part, const shcmd::Check& at, bool, bool) {
+        found = found || (!at.cwd_known && places.too_many()) || shcmd::part_is_closed(part, places, at, start);
+        return !found;
+    });
+    return found;
+}
+
+ShellSteps shell_command_steps(std::string_view cmd, const ShellContext& asked) {
     ShellSteps out;
+    ShellContext ctx = asked;
+    bool closed = false;  // something in the current step
+    if (asked.closed) {
+        ctx.closed = [&](const std::string& path) {
+            const bool is_closed = asked.closed(path);
+            closed = closed || is_closed;
+            return is_closed;
+        };
+    }
     ShellScript script = parse_shell_command(cmd, ctx);
     if (!script.understood) return out;
     shcmd::Check c = shcmd::make_check(ctx);
     const std::string ws = ctx.workspace_dir.empty() ? "" : real_path(ctx.workspace_dir).path;
+    const std::string start = c.moved ? c.cwd : ctx.workspace_dir;
+    shcmd::Places places(c, start);
+    if (ctx.closed) {
+        for (const ShellPart& part : script.parts) places.follow(shcmd::texts_of(part));
+    }
     out.understood = true;
     shcmd::walk_parts(script, c, [&](const ShellPart& part, const shcmd::Check& at, bool readonly, bool cd) {
         ShellStep step;
         step.source = part.source;
         step.readonly = readonly;
+        // A command that does more than read hasn't been looked at for this yet.
+        if (ctx.closed && !closed && !readonly) closed = (!at.cwd_known && places.too_many()) || shcmd::part_is_closed(part, places, at, start);
+        step.closed = std::exchange(closed, at.in_closed);
         step.changes_folder = cd;
         for (const ShellWord& w : part.words) {
             // A list of quoted words has no single spelling.
@@ -2096,11 +2327,7 @@ ShellSteps shell_command_steps(std::string_view cmd, const ShellContext& ctx) {
             step.at_home = same_path(ws, cwd);
             step.in_project = path_within(ws, cwd);
             // A folder in the project may hold a repository with settings of its own.
-            const std::string name = to_lower(shcmd::program_in(part));
-            if (const std::string_view file = std::string_view(name).substr(name.find_last_of("/\\") + 1);
-                file == "git" || file == "git.exe") {
-                step.in_project = step.in_project && same_git_repository(ws, cwd);
-            }
+            if (shcmd::runs_git(shcmd::texts_of(part))) step.in_project = step.in_project && same_git_repository(ws, cwd);
         }
         out.steps.push_back(std::move(step));
         return true;

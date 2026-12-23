@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <poll.h>
 #include <termios.h>
 #include <unistd.h>
@@ -704,14 +705,56 @@ PermissionRequest PermissionEngine::complete(const PermissionRequest& asked) con
     if (req.tool_name == "shell") {
         if (req.shell.kind.empty()) req.shell.kind = default_shell_;
         if (req.shell.workspace_dir.empty()) req.shell.workspace_dir = workspace;
+        // Always the rules of this moment, also if the request has been here before.
+        const auto rules = std::make_shared<const FileRules>(file_rules("read", workspace));
+        req.shell.closed = nullptr;
+        if (rules->any()) req.shell.closed = [rules](const std::string& path) { return rules->path(path) != FileRules::Access::Open; };
     }
     return req;
 }
 
 bool PermissionEngine::only_reads(const PermissionRequest& req) const {
+    const PermissionRequest full = complete(req);
+    return is_readonly_shell_command(full.target, full.shell);
+}
+
+// Whatever it reads. This is what the read-only lock is about.
+bool PermissionEngine::changes_nothing(const PermissionRequest& req) const {
     ShellContext ctx = req.shell;
     if (ctx.kind.empty()) ctx.kind = default_shell_;
+    ctx.closed = nullptr;
     return is_readonly_shell_command(req.target, ctx);
+}
+
+// Whether a command names a file that the policy of a packed program closes to `read`. Then it asks in every mode.
+bool PermissionEngine::names_locked_file(const PermissionRequest& req) const {
+    if (!req.shell.closed) return false;
+    const FileRules rules = file_rules("read", req.shell.workspace_dir).only_locked();
+    if (!rules.any()) return false;
+    ShellContext ctx = req.shell;
+    ctx.closed = [&](const std::string& path) { return rules.path(path) != FileRules::Access::Open; };
+    return names_closed_file(req.target, ctx);
+}
+
+// For the question about a command: the first file in it that a rule closes to `read`, and which rule that is.
+std::string PermissionEngine::named_file_with_rule(const PermissionRequest& req) const {
+    if (!req.shell.closed) return "";
+    const FileRules rules = file_rules("read", req.shell.workspace_dir);
+    std::string out;
+    ShellContext ctx = req.shell;
+    ctx.closed = [&](const std::string& path) {
+        PermissionRule rule;
+        const FileRules::Access access = rules.path(path, &rule);
+        if (access == FileRules::Access::Open) return false;
+        if (out.empty()) {
+            const std::string name = path_below(ctx.workspace_dir, plain_path(path));
+            out = access == FileRules::Access::Denied ? "a rule forbids reading " : "a rule says to ask before reading ";
+            out += (name.empty() ? plain_path(path) : name) + ": " + permission_effect_name(rule.effect) + " " +
+                   (rule.tool_pattern.empty() ? "*" : rule.tool_pattern) + " " + (rule.target_pattern.empty() ? "**" : rule.target_pattern);
+        }
+        return true;
+    };
+    return names_closed_file(req.target, ctx) ? out : "";
 }
 
 std::string PermissionEngine::deletes_too_much(const PermissionRequest& req) const {
@@ -787,7 +830,7 @@ struct PermissionEngine::Call {
         if (perm_detail::is_disabled_tool_match(engine.locked_disabled_tools_, req.tool_name)) return true;
         if (!engine.read_only_) return false;
         return req.tool_name == "write" || req.tool_name == "edit" ||
-               (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) || (shell && !engine.only_reads(req));
+               (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) || (shell && !engine.changes_nothing(req));
     }
 };
 
@@ -811,9 +854,11 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     const PermissionRequest req = complete(asked);
     // Comes before every rule and mode.
     if (req.tool_name == "shell" && !deletes_too_much(req).empty()) return PermissionEffect::Deny;
+    const bool names_locked = req.tool_name == "shell" && names_locked_file(req);
     std::lock_guard<std::mutex> lock(mu_);
 
-    const RuleAnswer<PermissionRule> answer = rules_for_call(req);
+    RuleAnswer<PermissionRule> answer = rules_for_call(req);
+    if (names_locked && answer.effect != PermissionEffect::Deny) answer = {PermissionEffect::Ask, nullptr, true};
     if (locked_ask_out) *locked_ask_out = answer.locked;
     if (explicit_ask_out) *explicit_ask_out = answer.effect == PermissionEffect::Ask;
     if (answer.effect) return *answer.effect;
@@ -977,7 +1022,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
                 return PermissionDecision{false, "deny",
                                           "Blocked disk micro-tool promotion in read-only Apparatus"};
             }
-            if (req.tool_name == "shell" && !only_reads(req)) {
+            if (req.tool_name == "shell" && !changes_nothing(req)) {
                 return PermissionDecision{false, "deny",
                                           "Blocked non-readonly shell command in read-only Apparatus"};
             }
@@ -997,11 +1042,13 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
         }
     }
 
+    const std::string rule = req.tool_name == "shell" ? named_file_with_rule(req) : "";
     if (non_interactive_ && !ask_cb_) {
-        const char* why = is_locked_ask   ? " (locked ask rule)"
-                          : hook_question ? " (a hook asks for confirmation)"
-                                          : " (pass --yolo or add an allow rule)";
-        return PermissionDecision{false, "deny", std::string(kNobodyToAsk) + why};
+        const std::string why = !rule.empty()   ? rule
+                                : is_locked_ask ? "locked ask rule"
+                                : hook_question ? "a hook asks for confirmation"
+                                                : "pass --yolo or add an allow rule";
+        return PermissionDecision{false, "deny", std::string(kNobodyToAsk) + " (" + why + ")"};
     }
 
     const ScriptClock::Question question;
@@ -1048,6 +1095,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
     if (hook_question) {
         req.summary = "A hook asks" + (hook_question->empty() ? "" : ": " + *hook_question);
     }
+    if (!rule.empty()) req.summary = (hook_question ? req.summary + ". " : "") + "A" + rule.substr(1);
 
     AskCallback cb = ask_cb_ ? ask_cb_ : default_cli_prompt;
     ApprovalResult ans = cb(req);

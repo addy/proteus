@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -349,6 +350,216 @@ TEST(rules_can_change_while_searches_run) {
     done = true;
     for (std::thread& search : searches) search.join();
     EXPECT_EQ(leaks.load(), 0);
+}
+
+// --- Commands ---
+
+proteus::PermissionRequest command(const RuleWorkspace& ws, const std::string& text, const char* shell = "bash", const std::string& folder = "") {
+    proteus::PermissionRequest request;
+    request.tool_name = "shell";
+    request.target = text;
+    request.summary = "Run shell command";
+    request.shell.kind = shell;
+    request.shell.workspace_dir = ws.dir;
+    if (!folder.empty()) request.shell.cwd = ws.path(folder);
+    if (const size_t at = request.target.find("{ws}"); at != std::string::npos) request.target.replace(at, 4, ws.dir);
+    return request;
+}
+
+// Whether a command runs without a question. If there is one, it is in ws.asked, and the answer is ws.answer.
+bool runs(RuleWorkspace& ws, const std::string& text, const char* shell = "bash", const std::string& folder = "") {
+    ws.asked.clear();
+    return ws.perms.check(command(ws, text, shell, folder)).allowed && ws.asked.empty();
+}
+
+const std::vector<const char*> kNamesPrivate = {
+    "cat private/notes.txt", "cat ./src/../private/notes.txt", "cat {ws}/private/notes.txt", "cat \"private/notes.txt\"",
+    "head -n 5 private/notes.txt", "sed -n 1p private/notes.txt", "diff a.txt private/notes.txt", "cat a.txt; cat private/notes.txt",
+    "cat a.txt | grep -f private/notes.txt", "grep needle a.txt private/notes.txt", "grep -r needle private", "rg needle private/deep",
+    "cat priv*/notes.txt", "cat p[r]ivate/notes.txt", "cat private/*", "cat */notes.txt", "cat */deep/more.txt", "grep needle */*.txt",
+    "ls private", "find private -type f", "cd private", "cd private && ls", "cd src && cat ../private/notes.txt", "cd nowhere; cat private/notes.txt",
+    "git diff -- private/notes.txt", "git log -p -- private", "git blame private/notes.txt", "git show HEAD:private/notes.txt",
+    "git show HEAD~2:./private/notes.txt", "git log -L1,3:private/notes.txt", "git diff -- ':(top)private'", "git diff -- ':/private'",
+    "git diff -- 'priv*/notes.txt'", "git -C src show HEAD:private/notes.txt",
+};
+const std::vector<const char*> kOtherCommands = {
+    "cat a.txt", "ls", "cat src/*.cpp", "cat *.txt", "grep private a.txt", "test -f private/notes.txt", "echo private/notes.txt",
+    "cd src && cat b.cpp", "find . -name notes.txt", "git status", "git log -p -- src", "git show HEAD:a.txt", "git log --format='%h: %s' -n 3",
+    // A decision that is still to be made: these go through folders that have files with a rule in them.
+    "grep -r needle .", "git diff", "git show HEAD",
+};
+
+TEST(commands_ask_before_they_read_a_file_with_a_rule) {
+    RuleWorkspace open(kFiles);
+    (void)proteus::ensure_parent_dirs(open.path(".git/objects/x"));
+    for (const auto* list : {&kNamesPrivate, &kOtherCommands}) {
+        for (const char* text : *list) CHECK_CASE(runs(open, text), std::string("without a rule: ") + text);
+    }
+    for (const PermissionEffect effect : {PermissionEffect::Deny, PermissionEffect::Ask}) {
+        for (const char* target : {"**/private/**", "private/**"}) {
+            RuleWorkspace ws(kFiles, {rule(effect, "read", target)});
+            for (const char* folder : {".git/objects/x", ".git/refs/x"}) (void)proteus::ensure_parent_dirs(ws.path(folder));
+            write_file_str(ws.path(".git/HEAD"), "ref: refs/heads/main\n");
+            for (const char* text : kNamesPrivate) {
+                CHECK_CASE(!runs(ws, text) && ws.asked.size() == 1 && has(ws.asked[0].summary, "private"),
+                           std::string(target) + ": " + text + (ws.asked.empty() ? " runs" : ": " + ws.asked[0].summary));
+            }
+            for (const char* text : kOtherCommands) CHECK_CASE(runs(ws, text), std::string(target) + ": " + text + " asks");
+        }
+    }
+    RuleWorkspace names(kFiles, {rule(PermissionEffect::Deny, "grep", "**/private/**"), rule(PermissionEffect::Deny, "glob", "**/private/**")});
+    EXPECT_TRUE(runs(names, "cat private/notes.txt"));  // a rule for read is the one for the content of a file
+}
+
+TEST(commands_of_powershell_ask_before_they_read_a_file_with_a_rule) {
+    RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "read", "**/private/**")});
+    for (const char* text : {"Get-Content private/notes.txt", "gc private\\notes.txt", "Get-Content a.txt,private/notes.txt", "Get-ChildItem private",
+                             "Get-Content -Path:private/notes.txt", "Get-Content priv*/notes.txt", "Select-String needle private/*", "Set-Location private",
+                             "Set-Location src; Get-Content ../private/notes.txt", "git show HEAD:private/notes.txt"}) {
+        CHECK_CASE(!runs(ws, text, "powershell") && ws.asked.size() == 1 && has(ws.asked[0].summary, "private"), std::string(text) + " runs");
+    }
+    for (const char* text : {"Get-Content a.txt", "Get-ChildItem", "Get-Content src/*.cpp", "Set-Location src; Get-Content b.cpp"}) {
+        CHECK_CASE(runs(ws, text, "powershell"), std::string(text) + " asks");
+    }
+}
+
+TEST(commands_in_a_folder_with_a_rule_ask) {
+    RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "read", "**/private/**")});
+    for (const char* text : {"ls", "cat notes.txt", "cat *"}) CHECK_CASE(!runs(ws, text, "bash", "private"), std::string(text) + " runs");
+    EXPECT_TRUE(runs(ws, "cat b.cpp", "bash", "src"));
+    EXPECT_TRUE(!runs(ws, "cat ../private/notes.txt", "bash", "src"));
+
+    // Links lead to the file, whatever they are called.
+    if (make_folder_link(ws.path("private"), ws.path("src/link"))) {
+        EXPECT_TRUE(!runs(ws, "cat src/link/notes.txt"));
+        EXPECT_TRUE(!runs(ws, "cat src/l*/notes.txt"));
+        EXPECT_TRUE(!runs(ws, "cd src/link && cat notes.txt"));
+    }
+}
+
+TEST(names_in_a_command_never_count_from_the_folder_of_proteus) {
+    RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "read", "**/private/**")});
+    EXPECT_EQ(chdir(ws.path("private").c_str()), 0);
+    EXPECT_TRUE(runs(ws, "git log -- notes.txt"));  // git finds no repository here
+    EXPECT_EQ(chdir(ws.dir.c_str()), 0);
+}
+
+TEST(the_question_about_a_command_names_the_rule) {
+    RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "read", "**/private/**"), rule(PermissionEffect::Ask, "*", "src/**")});
+    EXPECT_TRUE(!runs(ws, "cat private/notes.txt"));
+    EXPECT_EQ(ws.asked.at(0).summary, std::string("A rule forbids reading private/notes.txt: deny read **/private/**"));
+    EXPECT_TRUE(!runs(ws, "cat s*/b.cpp"));
+    EXPECT_EQ(ws.asked.at(0).summary, std::string("A rule says to ask before reading src/b.cpp: ask * src/**"));
+    // It helps with other commands, too, which ask anyway.
+    EXPECT_TRUE(!runs(ws, "cp private/notes.txt copy.txt"));
+    EXPECT_EQ(ws.asked.at(0).summary, std::string("A rule forbids reading private/notes.txt: deny read **/private/**"));
+    EXPECT_TRUE(!runs(ws, "touch new.txt"));
+    EXPECT_EQ(ws.asked.at(0).summary, std::string("Run shell command"));
+    const std::string hook = "sure?";
+    ws.asked.clear();
+    (void)ws.perms.check(command(ws, "cat private/notes.txt"), &hook);
+    EXPECT_EQ(ws.asked.at(0).summary, std::string("A hook asks: sure?. A rule forbids reading private/notes.txt: deny read **/private/**"));
+
+    // "Always" is about this command, and not about others that read files with a rule.
+    ws.answer = proteus::UserApproval::AllowSession;
+    for (const char* text : {"cat private/notes.txt", "git diff private/notes.txt", "pytest private/notes.txt", "python3 tool.py private/notes.txt",
+                             "npm run lint -- --file=private/notes.txt", "cd src && pytest ../private/notes.txt"}) {
+        (void)runs(ws, text);
+        EXPECT_EQ(proteus::describe_rules(ws.asked.at(0).remember), std::string(text));
+        CHECK_CASE(runs(ws, text), std::string("agreed: ") + text);
+    }
+    ws.answer = proteus::UserApproval::Deny;
+    EXPECT_TRUE(!runs(ws, "cat private/deep/more.txt"));
+    EXPECT_TRUE(!runs(ws, "git diff private/deep/more.txt"));
+    EXPECT_TRUE(!runs(ws, "pytest private/deep/more.txt"));
+    EXPECT_TRUE(!runs(ws, "pytest a.txt"));
+    EXPECT_EQ(proteus::describe_rules(ws.asked.at(0).remember), std::string("pytest …"));  // without such a file, as before
+
+    // A command that the user has allowed doesn't take another one along.
+    ws.answer = proteus::UserApproval::AllowSession;
+    (void)runs(ws, "npm test");
+    ws.answer = proteus::UserApproval::Deny;
+    EXPECT_TRUE(runs(ws, "npm test && cat a.txt"));
+    EXPECT_TRUE(!runs(ws, "npm test && cat private/deep/more.txt"));
+
+    ws.perms.set_ask_callback(nullptr);
+    ws.perms.set_non_interactive(true);
+    EXPECT_EQ(ws.perms.check(command(ws, "cat private/deep/more.txt")).reason,
+              std::string("Tool requires interactive approval (a rule forbids reading private/deep/more.txt: deny read **/private/**)"));
+
+    // What read may show without a question, a command may show, too.
+    RuleWorkspace some(kFiles, {rule(PermissionEffect::Ask, "read", "**/private/**"), rule(PermissionEffect::Allow, "read", "**/private/notes.txt")});
+    EXPECT_TRUE(runs(some, "cat private/notes.txt"));
+    EXPECT_TRUE(!runs(some, "cat private/deep/more.txt"));
+}
+
+TEST(locked_rules_for_files_hold_for_commands_in_every_mode) {
+    const std::vector<const char*> named = {"cat private/notes.txt", "cp private/notes.txt copy.txt", "python3 private/run.py", "wc -l < private/notes.txt",
+                                            "tool --file=private/notes.txt", "cat \"$(echo private/notes.txt)\"", "cd private; make", "cat priv*/notes.txt",
+                                            // From another folder, which may not be certain.
+                                            "cd src && cat ../private/notes.txt > out.txt", "cd src && wc -l < ../private/notes.txt", "cd src; cp ../private/notes.txt .",
+                                            "cd src/deep; cd ..; cp ../private/notes.txt .", "(cd src && tool ../private/notes.txt) 2>&1", "make -C src ../private/notes.txt",
+                                            // git counts from the top of the repository.
+                                            "cd src && git -c core.pager=cat show HEAD:private/notes.txt", "cd src && git show HEAD:private/notes.txt > out.txt",
+                                            "git -C src -c core.pager=cat diff ../private/notes.txt"};
+    const std::vector<const char*> others = {"cat a.txt", "npm test", "curl https://example.com/private/notes.txt", "touch src/new.txt", "make; ls src", "cd src && cat b.cpp > out.txt",
+                                             "cd src; make test", "cd \"$X\" && make test", "git -c core.pager=cat show HEAD:src/b.cpp", "cd src && git show HEAD:a.txt > out.txt"};
+    const auto make_repository = [](const RuleWorkspace& ws) {
+        ws.put(".git/HEAD", "ref: refs/heads/main\n");
+        for (const char* folder : {".git/objects/x", ".git/refs/x"}) (void)proteus::ensure_parent_dirs(ws.path(folder));
+    };
+    using Case = std::pair<PermissionEffect, const char*>;
+    for (const auto& [effect, target] : {Case{PermissionEffect::Deny, "**/private/**"}, Case{PermissionEffect::Ask, "**/private/**"}, Case{PermissionEffect::Deny, "private/**"}}) {
+        RuleWorkspace own(kFiles, {rule(effect, "read", target)}, ApprovalMode::Yolo);
+        make_repository(own);
+        for (const char* text : named) CHECK_CASE(runs(own, text), std::string("a rule of the user in yolo: ") + text);
+
+        RuleWorkspace ws(kFiles, {rule(effect, "read", target, "locked"), rule(PermissionEffect::Allow, "shell", "")}, ApprovalMode::Yolo);
+        make_repository(ws);
+        ws.answer = proteus::UserApproval::AllowAlways;
+        for (const char* text : named) {
+            for (int i = 0; i < 2; ++i) {
+                CHECK_CASE(!runs(ws, text) && ws.asked.size() == 1 && has(ws.asked[0].summary, "ule") && ws.asked[0].remember.empty(),
+                           std::string("a locked rule in yolo: ") + text);
+            }
+        }
+        for (const char* text : others) CHECK_CASE(runs(ws, text), std::string("a locked rule in yolo asks for ") + text);
+        ws.perms.set_ask_callback(nullptr);
+        ws.perms.set_non_interactive(true);
+        const proteus::PermissionDecision alone = ws.perms.check(command(ws, "cat private/notes.txt"));
+        CHECK_CASE(!alone.allowed && has(alone.reason, "Tool requires interactive approval (a rule "), alone.reason);
+    }
+
+    {
+        RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "read", "private/**", "locked")}, ApprovalMode::Yolo);
+        EXPECT_TRUE(!runs(ws, "Set-Location -Path src; Get-Content ../private/notes.txt > out.txt", "pwsh"));
+        EXPECT_TRUE(!runs(ws, "Push-Location src; tool.exe ../private/notes.txt; Pop-Location", "pwsh"));
+        EXPECT_TRUE(runs(ws, "Set-Location -Path src; Get-Content b.cpp > out.txt", "pwsh"));
+        for (const auto& [text, shell] : {std::pair{"cd src & type ..\\private\\notes.txt", "cmd"}, {"cd /d src && copy ..\\private\\notes.txt x.txt", "cmd"},
+                                          {"sl .\\src; gc ..\\PRIVATE\\notes.txt > out.txt", "powershell"}}) {
+            if (!proteus::paths_ignore_case()) break;
+            CHECK_CASE(!runs(ws, text, shell), text);
+        }
+    }
+
+    // The workspace can be a folder in the repository.
+    RuleWorkspace inner({"sub/private/notes.txt", "sub/a.txt"}, {rule(PermissionEffect::Deny, "read", "private/**", "locked")}, ApprovalMode::Yolo);
+    make_repository(inner);
+    using Text = std::pair<const char*, bool>;
+    for (const auto& [text, open] : {Text{"git show HEAD:sub/private/notes.txt > out.txt", false}, Text{"git -c core.pager=cat show HEAD:sub/private/notes.txt", false},
+                                     Text{"git show HEAD:sub/a.txt > out.txt", true}}) {
+        proteus::PermissionRequest request = command(inner, text);
+        request.shell.workspace_dir = inner.path("sub");
+        CHECK_CASE(inner.perms.check(request).allowed == open, std::string("in a folder of the repository: ") + text);
+    }
+
+    // The read-only lock is about what a command changes, so such a command still asks.
+    RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "read", "**/private/**")});
+    ws.perms.set_read_only(true);
+    ws.answer = proteus::UserApproval::AllowOnce;
+    EXPECT_TRUE(ws.perms.check(command(ws, "cat private/notes.txt")).allowed);
+    EXPECT_EQ(ws.asked.size(), 1u);
+    EXPECT_TRUE(!ws.perms.check(command(ws, "touch a.txt")).allowed);
 }
 
 }  // namespace
