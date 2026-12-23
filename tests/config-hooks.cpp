@@ -369,6 +369,19 @@ TEST(plugins_that_cant_be_read_are_reported) {
     overlay.use_project_snapshot({}, /*trusted=*/true, {"hooks/guard.js"});  // a project that was read before the question
     said = warnings_of(overlay);
     CHECK_CASE(has(said, "guard.js") && has(said, "Can't read"), "of the project: " + said);
+
+    // Once it's written or deleted, that is over.
+    const auto files = [&] {
+        const auto names = overlay.list_layer_files(proteus::Layer::Project, "hooks");
+        return std::to_string(names.size()) + (names.empty() ? "" : " " + names[0]);
+    };
+    overlay.update_project_snapshot("hooks/guard.js", std::nullopt);
+    const auto deleted = overlay.read_layer_file(proteus::Layer::Project, "hooks/guard.js");
+    CHECK_CASE(!deleted.ok() && deleted.error->code == proteus::kErrNoFile && files() == "0", files() + " " + (deleted.ok() ? *deleted.value : deleted.error->message));
+    overlay.use_project_snapshot({}, /*trusted=*/true, {"hooks/guard.js"});
+    overlay.update_project_snapshot("hooks/guard.js", "export default () => {};");
+    overlay.update_project_snapshot("hooks/guard.js", std::nullopt);
+    CHECK_CASE(files() == "0" && !overlay.read_layer_file(proteus::Layer::Project, "hooks/guard.js").ok(), "written and deleted: " + files());
 }
 
 TEST(hooks_json_from_windows_programs_works) {
