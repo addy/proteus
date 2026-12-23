@@ -5,6 +5,7 @@
 
 #include "mcp/mcp_client.hpp"
 #include "overlay/overlay.hpp"
+#include "security/path_policy.hpp"
 #include "tools/tools.hpp"
 
 #include "yyjson.h"
@@ -142,8 +143,10 @@ static bool replay_is_within_dir(std::string_view dir, std::string_view path) {
 static bool replay_resolve_realpath(const std::string& path, std::string& out) {
     char* rp = realpath(path.c_str(), nullptr);
     if (!rp) return false;
-    out = replay_norm_no_trailing_slash(rp);
+    const RealPath real = real_path(rp);  // which also follows junctions
     std::free(rp);
+    if (!real.certain) return false;
+    out = replay_norm_no_trailing_slash(real.path);
     return true;
 }
 

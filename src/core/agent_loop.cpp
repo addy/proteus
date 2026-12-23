@@ -6,6 +6,7 @@
 #include "core/program.hpp"
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
+#include "security/path_policy.hpp"
 
 #include "core/json_compact.hpp"
 
@@ -214,10 +215,8 @@ static VpDiscoveredScript vp_discover_verify_script(const OverlayFS* overlay,
             return out;
         }
         if (overlay && !overlay->project_root().empty()) {
-            char root_buf[4096]{};
-            if (realpath(overlay->project_root().c_str(), root_buf) &&
-                vp_path_eq_or_under(canon, root_buf) &&
-                !vp_is_checked_version(*overlay, vp_rel_workspace_path(root_buf, canon), *raw.value)) {
+            const std::string root = real_path(overlay->project_root()).path, real = real_path(canon).path;
+            if (path_within(root, real) && !vp_is_checked_version(*overlay, path_below(root, real), *raw.value)) {
                 out.explicit_missing = true;
                 out.error = vp_unchecked_message(canon);
                 out.path = std::move(canon);

@@ -1561,12 +1561,15 @@ static std::string folder_after(const ShellWord& dir, const Check& c) {
 
 static std::string real_path_or(const std::string& p) {
     char buf[4096]{};
-    return normalize_slashes(realpath(p.c_str(), buf) ? buf : p);
+    return real_path(realpath(p.c_str(), buf) ? buf : p).path;
 }
 
 // Shells and Windows drop ".." from a path as it is written. Everything else follows links first.
 // False if that makes a difference for this path.
 static bool leads_one_way(const std::string& path) {
+    for (size_t at = path.find(".."); at != kNpos; at = path.find("..", at + 2)) {
+        if (is_junction(plain_path(path.substr(0, at)))) return false;  // Git Bash follows these, too
+    }
     return path.find("..") == std::string::npos ||
            same_path(real_path_or(path), real_path_or(plain_path(path)));
 }
