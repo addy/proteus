@@ -6,6 +6,7 @@
 #include "core/process_util.hpp"
 #include "core/replay.hpp"
 #include "core/text_regex.hpp"
+#include "security/file_rules.hpp"
 #include "security/path_policy.hpp"
 #include "tools/line_search.hpp"
 #include "tools/text_format.hpp"
@@ -53,6 +54,10 @@ public:
         real_base_ = path_below(real_path(rt.workspace_dir).path, real_folder_);
         own_folder_ = real_path(user_config_dir()).path;
         // Files that may hold secrets are passed over, unless the user agreed to search this very folder.
+        if (rt.permissions) {
+            rules_ = rt.permissions->file_rules(reads ? "grep" : "glob", base_, true);
+            name_rules_ = reads && rules_.any() ? rt.permissions->file_rules("glob", base_) : rules_;
+        }
         const bool secret = is_secret("");
         skip_secrets_ = rt.exclude_sensitive_files || (reads && !secret);
         if (rt.dry_run_overlay) {
@@ -115,6 +120,12 @@ public:
         max_depth_ = options.max_depth;
         options.deadline_ms = deadline_ms_;
         options.should_cancel = rt_.should_cancel;
+        if (rules_.any() && options.relevant) {
+            // The answer doesn't tell whether such a file fits, because that could tell its name.
+            options.relevant = [this, relevant = std::move(options.relevant)](const std::string& rel) {
+                return (access_to(rel) != Access::Open && !may_name(rel)) || relevant(rel);
+            };
+        }
         if (rt_.exclude_sensitive_files) {  // the answer is as if these files weren't there
             options.relevant = [this, relevant = std::move(options.relevant)](const std::string& rel) {
                 const bool secret = is_secret(rel);
@@ -130,6 +141,11 @@ public:
                 staged_.erase(path(rel));
                 secrets_.push_back(shown(rel));
                 return true;
+            };
+        }
+        if (rules_.any()) {
+            options.skip = [this, skip = std::move(options.skip)](const std::string& rel, bool is_folder) {
+                return leave_out(rel, is_folder) || (skip && skip(rel, is_folder));
             };
         }
         walk_ = walk_files(base_, options, [&](const std::string& rel) {
@@ -196,13 +212,64 @@ public:
             if (!found && !which.empty()) out += ". Name " + which + " as 'path' to search it";
             out += ")\n";
         }
+        const std::string offer = ". Name one as 'path' to ask for it.";
+        if (forbidden_.any()) out += "(" + std::string(verb) + ", a rule forbids it: " + forbidden_.in_words() + ")\n";
+        if (asks_.any()) {
+            const bool can_ask = !asks_.names.empty() && !rt_.exclude_sensitive_files;
+            out += "(" + std::string(verb) + ", a rule says to ask first: " + asks_.in_words() + (can_ask ? offer : "") + ")\n";
+        }
         if (!secrets_.empty() && !rt_.exclude_sensitive_files) {
-            out += "(not searched, may hold secrets: " + some_names(secrets_, 5) + ". Name one as 'path' to ask for it.)\n";
+            out += "(not searched, may hold secrets: " + some_names(secrets_, 5) + offer + ")\n";
         }
         return out;
     }
 
 private:
+    using Access = FileRules::Access;
+
+    // What was passed over because of a rule. There can be a rule against telling the names, too.
+    struct LeftOut {
+        std::vector<std::string> names;
+        size_t files = 0;
+        size_t folders = 0;
+
+        bool any() const { return !names.empty() || files + folders > 0; }
+        std::string in_words() const {
+            std::string out = some_names(names, 5);
+            if (folders > 0) out += (out.empty() ? "" : ", ") + number_of(folders, "folder", "folders");
+            if (files > 0) out += (out.empty() ? "" : ", ") + number_of(files, "file", "files");
+            return out;
+        }
+    };
+
+    Access access_to(const std::string& rel) {
+        if (last_ != rel) {
+            last_ = rel;
+            last_access_ = rules_.file(rel);
+        }
+        return last_access_;
+    }
+    bool may_name(const std::string& rel) const { return name_rules_.file(rel) == Access::Open; }
+
+    bool leave_out(const std::string& rel, bool is_folder) {
+        const Access found = is_folder ? rules_.folder(rel) : access_to(rel);
+        if (found == Access::Open) return false;
+        if (!is_folder) {
+            ++hidden_;
+            staged_.erase(path(rel));
+            // A dry run can have more files in a folder that the walk has passed over.
+            for (size_t i = rel.find('/'); i != std::string::npos; i = rel.find('/', i + 1)) {
+                if (closed_folders_.contains(rel.substr(0, i))) return true;
+            }
+        } else {
+            closed_folders_.insert(rel);
+        }
+        LeftOut& list = found == Access::Denied ? forbidden_ : asks_;
+        if (may_name(rel)) list.names.push_back(shown(rel));
+        else ++(is_folder ? list.folders : list.files);
+        return true;
+    }
+
     // Also checks where the file really is, if the folder was reached through a link.
     bool is_secret(const std::string& rel) const {
         return is_sensitive_secret_path(shown(rel)) ||
@@ -220,7 +287,14 @@ private:
     bool is_file_ = false;
     bool skip_secrets_ = false;
     std::vector<std::string> secrets_;  // files and folders that were passed over
-    size_t hidden_ = 0;                 // files that the answer doesn't mention at all
+    size_t hidden_ = 0;                 // files that don't count as searched
+    FileRules rules_;                   // for this search
+    FileRules name_rules_;              // for the names of what it leaves out
+    std::string last_ = "/";            // the file that was looked up last,
+    Access last_access_ = Access::Open;  // and the answer
+    LeftOut forbidden_;
+    LeftOut asks_;
+    std::set<std::string> closed_folders_;  // that were passed over because of a rule
     std::set<std::string> staged_;  // files of a dry run that the walk hasn't seen yet
     int max_depth_ = 0;
     int64_t deadline_ms_ = 0;

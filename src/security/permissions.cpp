@@ -5,7 +5,9 @@
 #include "core/utf8.hpp"
 #include "js/script_clock.hpp"
 #include "security/delete_guard.hpp"
+#include "security/file_rules.hpp"
 #include "security/path_policy.hpp"
+#include "security/rule_order.hpp"
 #include "security/shell_scan.hpp"
 
 #include <algorithm>
@@ -250,41 +252,10 @@ static bool is_file_tool(std::string_view tool) {
     return tool == "read" || tool == "write" || tool == "edit" || tool == "glob" || tool == "grep";
 }
 
-// The spellings of a file that a rule may use. Asking and denying also look at the path as it was
-// requested; allowing only counts for where it really leads.
-static std::vector<std::string> names_of_file(const PermissionRequest& req,
-                                              const std::string& workspace_dir,
-                                              PermissionEffect effect) {
-    std::vector<std::string> names{req.target};
-    if (path_within(req.file.workspace, req.target)) {
-        std::string rel = path_below(req.file.workspace, req.target);
-        names.push_back(rel.empty() ? workspace_dir : join_path(workspace_dir, rel));
-    }
-    if (effect != PermissionEffect::Allow) {
-        names.push_back(normalize_slashes(req.file.requested));
-        names.push_back(plain_path(req.file.requested));
-    }
-    for (size_t i = 0, n = names.size(); i < n; ++i) {
-        if (names[i].size() >= 3 && names[i][1] == ':' && names[i][2] == '/') {
-            names.push_back("/" + names[i].substr(0, 1) + names[i].substr(2));  // C:/x as /C/x
-        }
-    }
-    return names;
-}
-
 static const char* why_not_remembered(const PermissionRequest& req) {
     if (req.tool_name == "shell") return "it runs outside the workspace";
     if (req.file.resolved) return "it goes through a link that can't be followed";
     return "there is no address to remember";
-}
-
-static bool path_matches(const std::string& pattern, const std::string& path) {
-    std::string_view exact = std::string_view(pattern).starts_with("exact:")
-                                 ? std::string_view(pattern).substr(6)
-                                 : std::string_view();
-    if (!exact.empty()) return same_path(exact, path);
-    if (glob_match(pattern, path)) return true;
-    return paths_ignore_case() && glob_match(to_lower(pattern), to_lower(path));
 }
 
 }  // namespace perm_detail
@@ -705,12 +676,7 @@ bool PermissionEngine::rule_matches(const PermissionRule& rule,
         shell_pattern_hits(rule.target_pattern, req.target, req.shell)) {
         return true;
     }
-    if (req.file.resolved) {
-        for (const std::string& name : perm_detail::names_of_file(req, workspace_dir_, rule.effect)) {
-            if (perm_detail::path_matches(rule.target_pattern, name)) return true;
-        }
-        return false;
-    }
+    if (req.file.resolved) return rule_matches_file(FilePattern(rule.target_pattern), req, workspace_dir_, rule.effect);
     {
         std::string norm_target = normalize_slashes(req.target);
         if (rule.target_pattern.starts_with("exact:")) {
@@ -801,6 +767,38 @@ bool PermissionEngine::shell_allowed(const std::vector<PermissionRule>& rules, c
     return used;
 }
 
+// One call, for answer_of_rules().
+struct PermissionEngine::Call {
+    const PermissionEngine& engine;
+    const PermissionRequest& req;
+    bool shell = req.tool_name == "shell";
+
+    bool matches(const PermissionRule& rule) const { return engine.rule_matches(rule, req); }
+    bool allows(const std::vector<PermissionRule>& rules, bool skip_defaults) const {
+        if (shell) return engine.shell_allowed(rules, req, skip_defaults);
+        return first_rule(rules, PermissionEffect::Allow, [&](const PermissionRule& rule) {
+            return !(skip_defaults && rule.scope == "default") && matches(rule);
+        }) != nullptr;
+    }
+    bool allowed(const std::vector<PermissionRule>& rules) const { return allows(rules, false); }
+    bool allowed_by_user() const { return rules_cover(engine.approvals_, req) || allows(engine.rules_, true); }
+    bool needs_question() const { return perm_detail::is_file_tool(req.tool_name) && (req.file.secret || !req.file.certain); }
+    bool refused() const {
+        if (perm_detail::is_disabled_tool_match(engine.locked_disabled_tools_, req.tool_name)) return true;
+        if (!engine.read_only_) return false;
+        return req.tool_name == "write" || req.tool_name == "edit" ||
+               (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) || (shell && !engine.only_reads(req));
+    }
+};
+
+RuleAnswer<PermissionRule> PermissionEngine::rules_for_call(const PermissionRequest& req) const {
+    const RuleAnswer<PermissionRule> answer = answer_of_rules(locked_rules_, rules_, Call{*this, req});
+    if (req.tool_name != "grep") return answer;
+    PermissionRequest as_read = req;
+    as_read.tool_name = "read";
+    return search_and_read(answer, answer_of_rules(locked_rules_, rules_, Call{*this, as_read}));
+}
+
 PermissionEffect PermissionEngine::evaluate(const PermissionRequest& req) const {
     return evaluate_with_meta(req, nullptr);
 }
@@ -811,94 +809,14 @@ PermissionEffect PermissionEngine::evaluate_with_meta(const PermissionRequest& a
     if (locked_ask_out) *locked_ask_out = false;
     if (explicit_ask_out) *explicit_ask_out = false;
     const PermissionRequest req = complete(asked);
-    const bool file_tool = perm_detail::is_file_tool(req.tool_name);
-    const bool shell = req.tool_name == "shell";
     // Comes before every rule and mode.
-    if (shell && !deletes_too_much(req).empty()) return PermissionEffect::Deny;
+    if (req.tool_name == "shell" && !deletes_too_much(req).empty()) return PermissionEffect::Deny;
     std::lock_guard<std::mutex> lock(mu_);
 
-    // 0. Locked Apparatus policy rules & read_only enforcement can NEVER be overridden.
-    for (const auto& r : locked_rules_) {
-        if (r.effect == PermissionEffect::Deny && rule_matches(r, req)) {
-            return PermissionEffect::Deny;
-        }
-    }
-    if (perm_detail::is_disabled_tool_match(locked_disabled_tools_, req.tool_name)) {
-        return PermissionEffect::Deny;
-    }
-    if (read_only_) {
-        if (req.tool_name == "write" || req.tool_name == "edit") {
-            return PermissionEffect::Deny;
-        }
-        if (req.tool_name == "tool:promote" && !req.target.starts_with("session:")) {
-            return PermissionEffect::Deny;
-        }
-        if (req.tool_name == "shell" && !only_reads(req)) {
-            return PermissionEffect::Deny;
-        }
-    }
-
-    // 1. Explicit Deny always wins.
-    for (const auto& r : rules_) {
-        if (r.effect == PermissionEffect::Deny && rule_matches(r, req)) {
-            return PermissionEffect::Deny;
-        }
-    }
-
-    // 1b. Locked Ask beats non-locked Allow rules (cannot be silenced by SQLite/user config/yolo).
-    for (const auto& r : locked_rules_) {
-        if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
-            if (locked_ask_out) *locked_ask_out = true;
-            if (explicit_ask_out) *explicit_ask_out = true;
-            return PermissionEffect::Ask;
-        }
-    }
-
-    // 1c. Locked Allow rules grant access without prompting.
-    if (shell) {
-        if (shell_allowed(locked_rules_, req, false)) return PermissionEffect::Allow;
-    } else {
-        for (const auto& r : locked_rules_) {
-            if (r.effect == PermissionEffect::Allow && rule_matches(r, req)) {
-                return PermissionEffect::Allow;
-            }
-        }
-    }
-
-    // 2. Explicit Ask overrides general defaults (e.g. sensitive paths like .env / .ssh)
-    //    unless a user/session/config Allow rule explicitly approved this exact tool/target.
-    bool has_explicit_allow = rules_cover(approvals_, req) || (shell && shell_allowed(rules_, req, true));
-    if (!shell && !has_explicit_allow) {
-        for (const auto& r : rules_) {
-            if (r.effect == PermissionEffect::Allow && r.scope != "default" && rule_matches(r, req)) {
-                has_explicit_allow = true;
-                break;
-            }
-        }
-    }
-    if (has_explicit_allow) {
-        return PermissionEffect::Allow;
-    }
-    if (file_tool && (req.file.secret || !req.file.certain)) {
-        if (explicit_ask_out) *explicit_ask_out = true;
-        return PermissionEffect::Ask;
-    }
-
-    for (const auto& r : rules_) {
-        if (r.effect == PermissionEffect::Ask && rule_matches(r, req)) {
-            if (explicit_ask_out) *explicit_ask_out = true;
-            return PermissionEffect::Ask;
-        }
-    }
-
-    if (shell) {
-        return shell_allowed(rules_, req, false) ? PermissionEffect::Allow : PermissionEffect::Ask;
-    }
-    for (const auto& r : rules_) {
-        if (r.effect == PermissionEffect::Allow && rule_matches(r, req)) {
-            return PermissionEffect::Allow;
-        }
-    }
+    const RuleAnswer<PermissionRule> answer = rules_for_call(req);
+    if (locked_ask_out) *locked_ask_out = answer.locked;
+    if (explicit_ask_out) *explicit_ask_out = answer.effect == PermissionEffect::Ask;
+    if (answer.effect) return *answer.effect;
 
     if (mode_ == ApprovalMode::Auto && perm_detail::runs_script(req.tool_name)) return PermissionEffect::Allow;
 
@@ -920,13 +838,15 @@ bool PermissionEngine::allows_at_once(const PermissionRequest& req) const {
     return effect == PermissionEffect::Allow || (effect == PermissionEffect::Ask && !always_asks && yolo());
 }
 
-// In the order of evaluate_with_meta().
+// In the order of answer_of_rules().
 bool PermissionEngine::can_allow(const std::string& tool, std::optional<ApprovalMode> in_mode) const {
     std::lock_guard<std::mutex> lock(mu_);
     const ApprovalMode mode = in_mode.value_or(mode_);
     const auto any = [&](const std::vector<PermissionRule>& rules, PermissionEffect effect, const auto& also) {
+        const bool reads = tool == "grep" && effect != PermissionEffect::Allow;  // see search_and_read()
         return std::any_of(rules.begin(), rules.end(), [&](const PermissionRule& r) {
-            return r.effect == effect && (r.tool_pattern.empty() || glob_match(r.tool_pattern, tool)) && also(r);
+            const bool about = r.tool_pattern.empty() || glob_match(r.tool_pattern, tool) || (reads && glob_match(r.tool_pattern, "read"));
+            return r.effect == effect && about && also(r);
         });
     };
     const auto every_call = [](const PermissionRule& r) { return r.target_pattern.empty() || r.target_pattern == "**"; };

@@ -602,7 +602,7 @@ void apply_mcp_server_baseline_rules(PermissionEngine& perms,
     static const char* kFileTools[] = {"read", "write", "edit", "glob", "grep"};
     for (const char* tool : kFileTools) {
         for (const char* pat : kSensitiveTargets) {
-            perms.add_rule({PermissionEffect::Deny, tool, pat, "serve_mcp_default"});
+            perms.add_rule({PermissionEffect::Deny, tool, pat, std::string(kServeMcpScope)});
         }
     }
     // In Auto mode, allow the QuickJS-NG sandbox itself; every nested tools.* call
