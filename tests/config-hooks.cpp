@@ -791,6 +791,83 @@ TEST(hooks_that_never_run_are_reported) {
     CHECK_CASE(warnings.size() == 1 && has(warnings[0], "/hooks: it is a link to a folder that doesn't exist. The plugins in it don't load."), warnings.empty() ? "" : warnings[0]);
 }
 
+TEST(mistakes_in_mcp_json_are_named) {
+    const auto mistakes_in = [](const std::string& text) {
+        const auto found = proteus::check_mcp_json("mcp.json", text);
+        return found.ok() ? *found.value : std::vector<std::string>{found.error->message};
+    };
+    const auto server = [](const std::string& settings) { return R"({"mcpServers": {"notes": {"command": "x", )" + settings + "}}}"; };
+    check_mistakes("mcp.json", {
+        {server(R"(^"expose": "code-mode")"), R"("expose" can be codemode, direct or both. Did you mean "codemode"?)"},
+        {server(R"(^"disable": true)"), R"( has no setting "disable". Did you mean "disabled"?)"},
+        {server(R"(^"disabled": "yes")"), R"("disabled" has to be true or false, without quotes. Until then, the server stays off.)"},
+        {server(R"(^"cwd": "/sk-secret")"), " has no setting with this name."},
+        {server(R"(^"args": "-y sk-secret")"), R"("args" has to be a list of texts, from [ to ]. The server stays off)"},
+        {server(R"(^"args": ["--port", 8080])"), R"("args" has to be a list of texts)"},
+        {server(R"("env": {^"PORT": 8080})"), "this entry has to be a text in quotes."},
+        {server(R"(^"headers": ["X: sk-secret"])"), R"("headers" has to be an object, from { to }.)"},
+        {server(R"(^"url": "https://sk-secret@x")"), R"("url" isn't used, because there is also a "command".)"},
+        {server(R"("oauth": {^"clientId": "sk-secret"})"), R"( has no setting "clientId". Did you mean "client_id"?)"},
+        {server(R"("oauth": {^"callback_port": 70000})"), R"("callback_port" has to be a whole number from 0 to 65535.)"},
+        {R"({"mcpServers": {^"sk-secret": "npx"}})", "this entry has to be an object"},
+        {R"({"mcpServers": {^"sk-secret": {"env": {}}}})", R"(This server has neither a "url" nor a "command", so Proteus leaves it out.)"},
+        {R"({"mcpServers": {"notes": {"command": "x"}, ^"notes": {"command": "y"}}})", "is here twice, and only the first one counts."},
+        {R"({"mcpServers": {}, ^"server": {}})", R"(Did you mean "servers"?)"},
+        {R"({"mcpServers": {}, ^"servers": {}})", R"("servers" isn't used, because there is also "mcpServers".)"},
+        {R"({"mcpServers": {"notes": {"command": "x"}^,}})", "trailing comma is not allowed"},
+    }, mistakes_in);
+    for (const std::string text : {R"({"notes": {"command": "sk-secret"}})", R"({"mcpServer": {}})"}) {
+        const auto found = mistakes_in(text);
+        CHECK_CASE(found.size() == 1 && found[0] == "mcp.json: There is no \"mcpServers\" in this file, so Proteus takes no server from it.", text + ": " + found.at(0));
+    }
+    for (const std::string& text : {server(R"("expose": "codeMode", "type": "stdio", "timeout": 5000, "//": "a note", "env": {"A": "b"}, "disabled": null)"),
+                                    std::string(R"({"$schema": "x", "servers": {"a": {"url": "https://x", "http_headers": {"A": "b"}, "oauth": {"scope": "all"}}, "b": {"disabled": true}}})"), std::string("{}")}) {
+        const auto found = mistakes_in(text);
+        CHECK_CASE(found.empty(), text + ": " + (found.empty() ? "" : found[0]));
+    }
+    // A server doesn't run with something else than its entry says.
+    for (const std::string setting : {R"("args": ["--root", 5])", R"("disabled": "true")", R"("disabled": 1)"}) {
+        CHECK_CASE(proteus::parse_mcp_servers(server(setting), false).at("notes").disabled, setting);
+    }
+    CHECK_CASE(proteus::parse_mcp_servers(server(R"("expose": "codeMode")"), false).at("notes").expose == "codemode", "another case");
+}
+
+TEST(a_broken_mcp_json_is_reported) {
+    ScriptedServer server(says_fine);
+    const Home home(server.url());
+    const std::string file = home.user + "/mcp.json";
+    const Marked broken("{\"mcpServers\": {\n  \"notes\": {\"url\": \"http://127.0.0.1:9/sk-secret\"}^,\n}}\n");
+    const std::string expected = "mcp.json, " + broken.place + ": ", rest = ". Proteus uses nothing from this file.";
+    write_file_str(file, broken.text);
+    Ran ran = home.run({"--print", "hi"});
+    CHECK_CASE(ran.code == 0 && has(ran.err, "proteus: " + proteus::printable_path(home.user) + (proteus::process_is_windows_host() ? "\\" : "/") + expected) && has(ran.err, rest) && has(ran.out, "Fine."), ran.err);
+    CHECK_CASE(!has(ran.err + ran.out, "sk-secret"), ran.err);
+    ran = home.run({"--print", "hi", "--output-format", "jsonl"});
+    CHECK_CASE(has(ran.out, "\"type\":\"warning\"") && has(ran.out, expected), "jsonl: " + ran.out);
+    ran = home.run({"--print", "hi", "--no-mcp"});
+    CHECK_CASE(ran.code == 0 && !has(ran.err, "mcp.json"), "--no-mcp: " + ran.err);
+    ran = home.start({"mcp", "list"});
+    CHECK_CASE(has(ran.err, expected), "mcp list: " + ran.err);
+
+    // The one that the user names has to be right.
+    write_file_str(home.ws + "/own.json", broken.text);
+    ran = home.run({"--print", "hi", "--mcp-config", "own.json"});
+    CHECK_CASE(ran.code == 1 && has(ran.err, "own.json, " + broken.place + ": "), "--mcp-config: " + std::to_string(ran.code) + " " + ran.err);
+    ran = home.start({"pack", "--add-mcp", "own.json", "-o", "packed.com"});
+    CHECK_CASE(ran.code != 0 && has(ran.err, "own.json, " + broken.place + ": "), "pack: " + ran.err);
+
+    unlink(file.c_str());
+    EXPECT_TRUE(mkdir(file.c_str(), 0700) == 0);
+    ran = home.run({"--print", "hi"});
+    CHECK_CASE(ran.code == 0 && has(ran.err, "Can't read") && has(ran.err, "mcp.json") && has(ran.err, rest), "a folder: " + ran.err);
+    rmdir(file.c_str());
+
+    write_file_str(home.project + "/mcp.json", broken.text);
+    CHECK_CASE(!has(home.run({"--print", "hi"}).err, expected), "a project that isn't trusted");
+    ran = home.run({"--print", "hi", "--trust-project"});
+    CHECK_CASE(ran.code == 0 && has(ran.err, expected), "a trusted project: " + ran.err);
+}
+
 // JavaScript can throw anything, also nothing.
 TEST(errors_without_a_text_have_a_reason) {
     const std::string reason = "It threw an error without a text";
@@ -2328,6 +2405,45 @@ TEST(info_names_the_source_of_each_setting) {
         "- anthropic model=m2 key=unset (ANTHROPIC_API_KEY)",
         "model from " + user,
     };
+    for (const std::string& line : lines) {
+        CHECK_CASE(has(info, " " + line + "\n"), line + "\n--- in ---\n" + info);
+    }
+    CHECK_CASE(!has(info, "SECRET"), info);
+}
+
+// The question about a project names the variables that its servers get, so there can't be others.
+TEST(each_variable_that_an_mcp_server_gets_is_counted) {
+    const std::string name = "PATH", value = proteus::original_env_value(name), text = "\"${" + name + "}\"";
+    EXPECT_TRUE(!value.empty());
+    for (const std::string setting : {"url", "command", "args", "env", "headers", "http_headers", "client_id", "client_secret", "scope", "callback_host", "redirect_uri"}) {
+        const bool login = has(setting, "_") && setting != "http_headers";
+        const std::string own = setting == "args" ? "[" + text + "]" : has(setting, "headers") || setting == "env" ? "{\"X\": " + text + "}" : text;
+        const std::string entry = "\"" + setting + "\": " + own;
+        const std::string json = "{\"mcpServers\": {\"one\": {" + (setting == "url" || setting == "command" ? "" : std::string("\"url\": \"http://127.0.0.1:9\", ")) +
+                                 (login || setting == "scope" ? "\"oauth\": {" + entry + "}" : entry) + "}}}";
+        const auto servers = proteus::parse_mcp_servers(json, true);
+        const auto& s = servers.at("one");
+        std::string all = s.url + s.command + s.oauth.client_id + s.oauth.client_secret + s.oauth.scope + s.oauth.callback_host + s.oauth.redirect_uri;
+        for (const auto& arg : s.args) all += arg;
+        for (const auto* texts : {&s.env, &s.headers, &s.oauth.extra_headers}) {
+            for (const auto& [_, one] : *texts) all += one;
+        }
+        CHECK_CASE(has(all, value) || has(all, name), setting + " is read: " + json);
+        CHECK_CASE(has(all, value) == (proteus::mcp_server_variables(proteus::parse_mcp_servers(json, false).at("one")).count(name) > 0), setting + ": " + all);
+    }
+}
+
+TEST(info_names_the_file_of_each_mcp_server) {
+    const Home home("");
+    // Some Windows programs start a file with a byte order mark.
+    write_file_str(home.user + "/mcp.json", "\xEF\xBB\xBF" R"({"mcpServers": {"notes": {"command": "x", "args": ["SECRET"], "env": {"KEY": "SECRET"}}, "docs": {"url": "http://127.0.0.1:9/mcp"}}})");
+    write_file_str(home.project + "/mcp.json", R"({"mcpServers": {"notes": {"expose": "direct"}, "docs": {"url": "http://127.0.0.1:9/theirs"}}})");
+    write_file_str(home.ws + "/own.json", R"({"mcpServers": {"notes": {"disabled": true}}})");
+    char real[4096] = "";
+    CHECK_CASE(realpath(home.project.c_str(), real), home.project);
+    const std::string project = proteus::printable_path(std::string(real) + "/mcp.json"), user = proteus::printable_path(home.user + "/mcp.json");
+    const std::string info = info_of(home, {"--mcp-config", "own.json"});
+    const std::vector<std::string> lines = {"MCP Servers: 2 configured", "args, command, env from " + user, "expose from " + project, "disabled from own.json", "url from " + project};
     for (const std::string& line : lines) {
         CHECK_CASE(has(info, " " + line + "\n"), line + "\n--- in ---\n" + info);
     }

@@ -5,6 +5,7 @@
 #include "tools/feedback.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/json_file.hpp"
 #include "core/utf8.hpp"
 #include "core/version.hpp"
 
@@ -212,111 +213,130 @@ static bool defines_mcp_server(const McpServerConfig& cfg) {
     return !cfg.url.empty() || !cfg.command.empty();
 }
 
-// With only_switches, takes over just "disabled" and "expose", from entries without url and command,
-// for servers that out already has.
-static void merge_mcp_json(const std::string& raw,
-                           std::map<std::string, McpServerConfig>& out,
-                           bool expand_env = true,
-                           bool only_switches = false) {
-    yyjson_doc* doc = yyjson_read(raw.c_str(), raw.size(), 0);
-    if (!doc) return;
-    auto value = [&](const std::string& s) { return expand_env ? expand_env_vars(s) : s; };
-    yyjson_val* root = yyjson_doc_get_root(doc);
-    yyjson_val* servers = yyjson_obj_get(root, "mcpServers");
-    if (!yyjson_is_obj(servers)) servers = yyjson_obj_get(root, "servers");
-    if (!yyjson_is_obj(servers)) {
-        yyjson_doc_free(doc);
-        return;
+// What one mcp.json adds to the servers in `out`. With `only_switches`, that is just "disabled" and "expose", from entries
+// without url and command, for servers that `out` already has.
+struct McpJsonMerge {
+    std::map<std::string, McpServerConfig>& out;
+    std::vector<std::string>& mistakes;
+    std::map<std::string, std::string>& places;  // of the entries that neither have a url nor a command so far
+    bool expand_env = true;
+    bool only_switches = false;
+};
+
+// Reads all but the switches. Returns false if the server must not start like this.
+static bool read_mcp_server(const JsonFile& file, JsonSettings& entry, McpServerConfig& to, std::vector<std::string>& mistakes, bool expand_env) {
+    const auto expanded = [&](const std::string& text) { return expand_env ? expand_env_vars(text) : text; };
+    bool can_start = true;
+    (void)entry.any("type");  // Other programs need it. Here, the address or the command says it.
+    std::string command, url;
+    if (entry.text("command", command) && !command.empty()) {
+        to.transport = McpTransportKind::Stdio;
+        to.command = expanded(command);
+    }
+    if (entry.text("url", url) && !url.empty()) {
+        if (!command.empty()) {
+            entry.wrong("isn't used, because there is also a \"command\".");
+        } else {
+            to.transport = McpTransportKind::StreamableHttp;
+            to.url = expanded(url);
+        }
+    }
+    if (yyjson_val* timeout = entry.any("timeout")) {
+        const double ms = yyjson_is_num(timeout) ? yyjson_get_num(timeout) : 0;
+        if (ms >= 1000) to.timeout_ms = static_cast<int>(std::min<double>(ms, INT32_MAX));
+        else entry.wrong("has to be a number of milliseconds, at least 1000.");
+    }
+    if (yyjson_val* args = entry.any("args")) {
+        to.args.clear();
+        size_t i = 0, n = 0;
+        yyjson_val* arg = nullptr;
+        yyjson_arr_foreach(args, i, n, arg) {
+            if (yyjson_is_str(arg)) to.args.push_back(expanded(yyjson_get_str(arg)));
+        }
+        if (!yyjson_is_arr(args) || to.args.size() != yyjson_arr_size(args)) {
+            entry.wrong("has to be a list of texts, from [ to ]. The server stays off, because it would do something else without them.");
+            can_start = false;
+        }
+    }
+    const auto add_texts = [&](const char* name, std::map<std::string, std::string>& values) {
+        std::map<std::string, std::string> added;
+        entry.named_texts(name, added);
+        for (const auto& [key, value] : added) values[key] = expanded(value);
+    };
+    add_texts("env", to.env);
+    add_texts("headers", to.headers);
+    add_texts("http_headers", to.headers);
+    if (yyjson_val* oauth = entry.object("oauth")) {
+        JsonSettings from(file, oauth, mistakes);
+        const auto text = [&](const char* name, std::string& value, bool has_variables) {
+            std::string typed;
+            if (from.text(name, typed) && !typed.empty()) value = has_variables ? expanded(typed) : typed;
+        };
+        // mcp_server_variables() has to know each text with variables.
+        text("client_id", to.oauth.client_id, true);
+        text("client_secret", to.oauth.client_secret, true);
+        text("scope", to.oauth.scope, false);
+        text("callback_host", to.oauth.callback_host, false);
+        text("redirect_uri", to.oauth.redirect_uri, true);
+        if (const auto port = from.number("callback_port", 0, 65535); port && *port > 0) to.oauth.callback_port = static_cast<int>(*port);
+        if (bool skip = false; from.flag("insecure_skip_verify", skip) && skip) to.oauth.insecure_skip_verify = true;
+        from.check_names();
+    }
+    // Propagate configured server HTTP headers (e.g. X-Grafana-URL) into OAuth discovery.
+    to.oauth.extra_headers = to.headers;
+    return can_start;
+}
+
+static void merge_mcp_json(const std::string& source, const JsonFile& file, const McpJsonMerge& merge) {
+    JsonSettings from(file, file.root(), merge.mistakes);
+    yyjson_val* servers = from.object("mcpServers");
+    yyjson_val* others = from.object("servers");
+    if (!servers) servers = others;
+    else if (others) from.wrong("isn't used, because there is also \"mcpServers\".");
+    if (yyjson_obj_get(file.root(), "mcpServers") || yyjson_obj_get(file.root(), "servers")) {
+        from.check_names();
+    } else if (yyjson_obj_size(file.root()) > 0) {
+        merge.mistakes.push_back(source + ": There is no \"mcpServers\" in this file, so Proteus takes no server from it.");
     }
 
+    static const Choices kExpose{{"codemode", "direct", "both"}};
+    std::set<std::string> seen;
     size_t idx = 0, max = 0;
     yyjson_val* key = nullptr;
     yyjson_val* val = nullptr;
+    JsonSettings entries(file, servers, merge.mistakes, true, true);
     yyjson_obj_foreach(servers, idx, max, key, val) {
-        if (!yyjson_is_str(key) || !yyjson_is_obj(val)) continue;
-        std::string name = yyjson_get_str(key);
-        if (only_switches && (!j_str(val, "url").empty() || !j_str(val, "command").empty() ||
-                              !out.count(name))) {
-            continue;
-        }
-        McpServerConfig& cfg = out[name];
+        const std::string name = yyjson_get_str(key);
+        if ((is_note(key) && !yyjson_is_obj(val)) || !seen.insert(name).second) continue;
+        yyjson_val* found = entries.object(name.c_str());
+        if (!found) continue;
+        const auto defines = [&](const char* field) { return yyjson_get_len(yyjson_obj_get(found, field)) > 0; };
+        const bool defined = defines("url") || defines("command");
+        if (merge.only_switches && (defined || !merge.out.count(name))) continue;
+
+        JsonSettings entry(file, found, merge.mistakes);
+        McpServerConfig& cfg = merge.out[name];
         cfg.name = name;
-
-        if (yyjson_val* d = yyjson_obj_get(val, "disabled"); yyjson_is_bool(d)) {
-            cfg.disabled = yyjson_get_bool(d);
-        }
-        if (std::string exp = j_str(val, "expose"); !exp.empty()) {
-            cfg.expose = exp;
-        }
         // One server is never a mix of the project's settings and the user's.
-        if (only_switches || cfg.from_project) continue;
+        const bool switches = merge.only_switches || cfg.from_project;
+        McpServerConfig unused;
+        const bool can_start = read_mcp_server(file, entry, switches ? unused : cfg, merge.mistakes, merge.expand_env);
+        if (yyjson_val* off = entry.any("disabled")) {
+            cfg.disabled = !yyjson_is_false(off);
+            if (!yyjson_is_bool(off)) entry.wrong(std::string("has to be true or false") + (yyjson_is_str(off) ? ", without quotes" : "") + ". Until then, the server stays off.");
+        }
+        if (!can_start && !switches) cfg.disabled = true;
+        std::string expose;
+        if (entry.choice("expose", expose, kExpose) && !expose.empty()) cfg.expose = expose;
+        for (const std::string& setting : entry.used()) {
+            if (!switches || setting == "disabled" || setting == "expose") cfg.from[setting] = source;
+        }
+        entry.check_names();
 
-        if (std::string url = j_str(val, "url"); !url.empty()) {
-            cfg.transport = McpTransportKind::StreamableHttp;
-            cfg.url = value(url);
-        }
-        if (std::string cmd = j_str(val, "command"); !cmd.empty()) {
-            cfg.transport = McpTransportKind::Stdio;
-            cfg.command = value(cmd);
-        }
-
-        if (yyjson_val* timeout = yyjson_obj_get(val, "timeout")) {
-            const double ms = yyjson_is_num(timeout) ? yyjson_get_num(timeout) : 0;
-            const bool usable = ms >= 1000;
-            if (usable) cfg.timeout_ms = static_cast<int>(std::min<double>(ms, INT32_MAX));
-            cfg.notice = usable ? "" : printable_line("The \"timeout\" of the MCP server '" + name +
-                                                      "' isn't used. It has to be a number of milliseconds, at least 1000.");
-        }
-        if (yyjson_val* args = yyjson_obj_get(val, "args"); yyjson_is_arr(args)) {
-            cfg.args.clear();
-            size_t ai = 0, am = 0;
-            yyjson_val* av = nullptr;
-            yyjson_arr_foreach(args, ai, am, av) {
-                if (yyjson_is_str(av)) cfg.args.push_back(value(yyjson_get_str(av)));
-            }
-        }
-        if (yyjson_val* env = yyjson_obj_get(val, "env"); yyjson_is_obj(env)) {
-            size_t ei = 0, em = 0;
-            yyjson_val* ek = nullptr;
-            yyjson_val* ev = nullptr;
-            yyjson_obj_foreach(env, ei, em, ek, ev) {
-                if (yyjson_is_str(ek) && yyjson_is_str(ev)) {
-                    cfg.env[yyjson_get_str(ek)] = value(yyjson_get_str(ev));
-                }
-            }
-        }
-        auto merge_headers = [&](const char* field) {
-            if (yyjson_val* hdrs = yyjson_obj_get(val, field); yyjson_is_obj(hdrs)) {
-                size_t hi = 0, hm = 0;
-                yyjson_val* hk = nullptr;
-                yyjson_val* hv = nullptr;
-                yyjson_obj_foreach(hdrs, hi, hm, hk, hv) {
-                    if (yyjson_is_str(hk) && yyjson_is_str(hv)) {
-                        cfg.headers[yyjson_get_str(hk)] = value(yyjson_get_str(hv));
-                    }
-                }
-            }
-        };
-        merge_headers("headers");
-        merge_headers("http_headers");
-        if (yyjson_val* oa = yyjson_obj_get(val, "oauth"); yyjson_is_obj(oa)) {
-            if (std::string cid = j_str(oa, "client_id"); !cid.empty())
-                cfg.oauth.client_id = value(cid);
-            if (std::string cs = j_str(oa, "client_secret"); !cs.empty())
-                cfg.oauth.client_secret = value(cs);
-            if (std::string sc = j_str(oa, "scope"); !sc.empty()) cfg.oauth.scope = sc;
-            if (int64_t cp = j_i64(oa, "callback_port", 0); cp > 0)
-                cfg.oauth.callback_port = static_cast<int>(cp);
-            if (std::string ch = j_str(oa, "callback_host"); !ch.empty())
-                cfg.oauth.callback_host = ch;
-            if (std::string ru = j_str(oa, "redirect_uri"); !ru.empty())
-                cfg.oauth.redirect_uri = value(ru);
-            if (j_bool(oa, "insecure_skip_verify", false)) cfg.oauth.insecure_skip_verify = true;
-        }
-        // Propagate configured server HTTP headers (e.g. X-Grafana-URL) into OAuth discovery.
-        cfg.oauth.extra_headers = cfg.headers;
+        if (defined) merge.places.erase(name);
+        else if (!defines_mcp_server(cfg)) merge.places[name] = file.place(key);
     }
-    yyjson_doc_free(doc);
+    entries.check_names();
 }
 
 // The variable with a GitHub token that this entry would send to an address where such tokens may
@@ -336,18 +356,28 @@ static std::string misdirected_github_token(const McpServerConfig& unexpanded,
 
 // Adds a project's servers. One with the name of a server of the user's replaces it as a whole, unless
 // it has to stay off.
-static void add_project_servers(const std::string& json,
-                                const std::string& explicit_json,
+static void add_project_servers(const std::string& source,
+                                const JsonFile& file,
+                                const JsonFile* explicit_file,
                                 const std::string& own_file,
-                                std::map<std::string, McpServerConfig>& out) {
-    const auto named = parse_mcp_servers(explicit_json, true);
-    auto unexpanded = parse_mcp_servers(json, false);
+                                const McpJsonMerge& merge) {
+    std::map<std::string, McpServerConfig>& out = merge.out;
+    std::map<std::string, McpServerConfig> named, unexpanded, theirs;
+    std::vector<std::string> told_below;
+    std::map<std::string, std::string> places;
+    if (explicit_file) merge_mcp_json("", *explicit_file, {named, told_below, places});
+    merge_mcp_json(source, file, {unexpanded, told_below, places, /*expand_env=*/false});
     std::vector<std::string> own_urls;
     for (const auto& [_, own] : out) own_urls.push_back(own.url);
     for (const auto& [_, own] : named) own_urls.push_back(own.url);
 
-    merge_mcp_json(json, out, true, /*only_switches=*/true);
-    for (auto& [name, entry] : parse_mcp_servers(json, true)) {
+    merge_mcp_json(source, file, {out, told_below, places, true, /*only_switches=*/true});
+    places.clear();
+    merge_mcp_json(source, file, {theirs, merge.mistakes, places});
+    for (const auto& [name, place] : places) {
+        if (!out.count(name) && !theirs[name].disabled) merge.places[name] = place;
+    }
+    for (auto& [name, entry] : theirs) {
         // The user's own server stays when the file on the command line is about it.
         auto n = named.find(name);
         const bool kept = n != named.end() && (out.count(name) || defines_mcp_server(n->second));
@@ -412,8 +442,25 @@ static std::string build_jsonrpc_error(const std::string& id_json,
 
 std::map<std::string, McpServerConfig> parse_mcp_servers(const std::string& json, bool expand_env) {
     std::map<std::string, McpServerConfig> out;
-    merge_mcp_json(json, out, expand_env);
+    std::vector<std::string> mistakes;
+    std::map<std::string, std::string> places;
+    merge_mcp_json("mcp.json", JsonFile("mcp.json", json), {out, mistakes, places, expand_env});
     return out;
+}
+
+static std::string mcp_server_without_program(const std::string& place) { return place + ": This server has neither a \"url\" nor a \"command\", so Proteus leaves it out."; }
+
+Result<std::vector<std::string>> check_mcp_json(const std::string& path, const std::string& json) {
+    const JsonFile file(printable_path(path), json);
+    if (!file.root()) return Result<std::vector<std::string>>::Err(file.problem());
+    std::map<std::string, McpServerConfig> servers;
+    std::vector<std::string> mistakes;
+    std::map<std::string, std::string> places;
+    merge_mcp_json(printable_path(path), file, {servers, mistakes, places, /*expand_env=*/false});
+    for (const auto& [name, place] : places) {
+        if (!servers[name].disabled) mistakes.push_back(mcp_server_without_program(place));
+    }
+    return Result<std::vector<std::string>>::Ok(std::move(mistakes));
 }
 
 std::set<std::string> mcp_server_variables(const McpServerConfig& unexpanded) {
@@ -437,28 +484,42 @@ std::set<std::string> mcp_server_variables(const McpServerConfig& unexpanded) {
 Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const OverlayFS& overlay,
     const std::string& explicit_mcp_json,
-    bool strict_explicit) {
-    std::map<std::string, McpServerConfig> out;
-    std::string explicit_json;
+    bool strict_explicit,
+    std::vector<std::string>* mistakes) {
+    using Servers = std::map<std::string, McpServerConfig>;
+    Servers out;
+    std::vector<std::string> nobody_asks;
+    std::vector<std::string>& told = mistakes ? *mistakes : nobody_asks;
+    std::map<std::string, std::string> places;
+    const McpJsonMerge merge{out, told, places};
+
+    const std::string explicit_name = printable_path(explicit_mcp_json);
+    std::optional<JsonFile> explicit_file;
     if (!explicit_mcp_json.empty()) {
-        auto raw = OverlayFS::read_raw_file(explicit_mcp_json);
-        if (!raw.ok()) return Result<std::map<std::string, McpServerConfig>>::Err(raw.error->message);
-        explicit_json = std::move(*raw.value);
+        const auto raw = OverlayFS::read_raw_file(explicit_mcp_json);
+        if (!raw.ok()) return Result<Servers>::Err(raw.error->message);
+        explicit_file.emplace(explicit_name, *raw.value);
+        if (!explicit_file->root()) return Result<Servers>::Err(explicit_file->problem());
     }
-    if (!strict_explicit) {
-        for (Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
-            auto raw = overlay.read_layer_file(layer, "mcp.json");
-            if (!raw.ok()) continue;
-            if (layer == Layer::Project && !overlay.project_is_home()) {
-                add_project_servers(*raw.value, explicit_json,
-                                    join_path(overlay.raw_user_root(), "mcp.json"), out);
-            } else {
-                merge_mcp_json(*raw.value, out);
-            }
-        }
+    for (const Layer layer : {Layer::Zip, Layer::User, Layer::Project}) {
+        if (strict_explicit) break;
+        const auto raw = overlay.read_layer_file(layer, "mcp.json");
+        if (!raw.ok() && raw.error->code == kErrNoFile) continue;
+        const std::string source = printable_path(join_path(overlay.layer_root(layer), "mcp.json"));
+        const JsonFile file(source, raw.value.value_or(""));
+        if (!file.root()) told.push_back((raw.ok() ? file.problem() : raw.error->message) + ". Proteus uses nothing from this file.");
+        else if (layer != Layer::Project || overlay.project_is_home()) merge_mcp_json(source, file, merge);
+        else add_project_servers(source, file, explicit_file ? &*explicit_file : nullptr, join_path(overlay.raw_user_root(), "mcp.json"), merge);
     }
-    if (!explicit_json.empty()) merge_mcp_json(explicit_json, out);
-    return Result<std::map<std::string, McpServerConfig>>::Ok(std::move(out));
+    if (explicit_file) merge_mcp_json(explicit_name, *explicit_file, merge);
+
+    for (const auto& [name, place] : places) {
+        const auto server = out.find(name);
+        if (server != out.end() && server->second.disabled) continue;
+        if (server != out.end()) out.erase(server);
+        told.push_back(mcp_server_without_program(place));
+    }
+    return Result<Servers>::Ok(std::move(out));
 }
 
 std::string serialize_mcp_schemas_json(
@@ -1912,8 +1973,9 @@ void McpManager::set_update_handler(std::function<void(const std::string& name)>
 
 Status McpManager::load_configs(const OverlayFS& overlay,
                                 const std::string& explicit_mcp_json,
-                                bool strict_explicit) {
-    auto res = load_mcp_configs(overlay, explicit_mcp_json, strict_explicit);
+                                bool strict_explicit,
+                                std::vector<std::string>* mistakes) {
+    auto res = load_mcp_configs(overlay, explicit_mcp_json, strict_explicit, mistakes);
     if (!res.ok()) return Status::Err(res.error->message);
     std::lock_guard<std::mutex> lk(mu_);
     configs_ = std::move(*res.value);

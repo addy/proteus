@@ -723,6 +723,9 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
     if (!opts.add_mcp_json.empty()) {
         auto raw = OverlayFS::read_raw_file(opts.add_mcp_json);
         if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
+        const auto mistakes = check_mcp_json(opts.add_mcp_json, *raw.value);
+        if (!mistakes.ok()) return Result<PackResult>::Err(mistakes.error->message);
+        warnings.insert(warnings.end(), mistakes.value->begin(), mistakes.value->end());
         additions["mcp.json"] = std::move(*raw.value);
     }
     if (!opts.set_prompt_md.empty()) {

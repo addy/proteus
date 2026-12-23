@@ -222,13 +222,14 @@ The TUI shows this as a notice, and everything else writes it to stderr. With `-
 | File | If it can't be read |
 |---|---|
 | `config.json` | Proteus goes on without it. If you change the file while the TUI runs, a new mistake is shown as soon as Proteus reads it again |
+| `mcp.json` | Proteus goes on without the servers in it. If you name the file with `--mcp-config`, Proteus doesn't start |
 | `hooks.json`, or a file that you name with `--hooks-config` | Proteus doesn't start, because one of the hooks may be there to block something |
 | The database with your [saved approvals](TOOLS_AND_SAFETY.md#safety-controls) and other permission rules | If it can't be opened at all, Proteus goes on, and nothing is saved. If only the rules in it can't be read, it doesn't start, for the same reason as above |
 | `policy.json` in a [packed program](#custom-binaries-with-proteus-pack) | The program doesn't start. `proteus pack` refuses such a file |
 
 `--info`, `--skills`, `--sessions`, `--audit` and `proteus models` run no tools, so they work even then, and show the message.
 
-Both `config.json` and `hooks.json` can start with a byte order mark or be UTF-16, as some Windows programs save them. There are no comments in JSON.
+`config.json`, `mcp.json` and `hooks.json` can start with a byte order mark or be UTF-16, as some Windows programs save them. There are no comments in JSON.
 
 If Proteus can read the file, but doesn't know a setting or a hook event in it, or can't use a value, it leaves out only that and uses the rest. The message names what comes closest:
 

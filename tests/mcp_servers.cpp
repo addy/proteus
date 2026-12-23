@@ -848,17 +848,15 @@ TEST(arguments_of_mcp_tools_are_one_json_object) {
 // --- Servers that take their time ---
 
 TEST(mcp_servers_can_have_a_timeout_of_their_own) {
-    const auto servers = proteus::parse_mcp_servers(R"({"mcpServers":{
-        "build": {"command":"x","timeout":600000}, "plain": {"command":"x"}, "endless": {"url":"http://x","timeout":1e15},
-        "seconds": {"command":"x","timeout":30}, "text": {"command":"x","timeout":"600000"}}})", false);
-    for (const auto& [name, ms] : std::map<std::string, int>{
-             {"build", 600000}, {"plain", 60000}, {"endless", INT32_MAX}, {"seconds", 60000}, {"text", 60000}}) {
-        const auto& server = servers.at(name);
-        const bool ignored = name == "seconds" || name == "text";
-        const std::string notice = "The \"timeout\" of the MCP server '" + name +
-                                   "' isn't used. It has to be a number of milliseconds, at least 1000.";
-        CHECK_CASE(server.timeout_ms == ms && server.notice == (ignored ? notice : ""),
-                   name + ": " + std::to_string(server.timeout_ms) + " " + server.notice);
+    for (const auto& [timeout, ms] : std::map<std::string, int>{{"", 60000}, {"600000", 600000}, {"1e15", INT32_MAX}, {"30", 60000}, {"\"600000\"", 60000}}) {
+        const std::string json = R"({"mcpServers":{"build":{"command":"x")" + (timeout.empty() ? "" : ",\"timeout\":" + timeout) + "}}}";
+        const auto servers = proteus::parse_mcp_servers(json, false);
+        const auto mistakes = proteus::check_mcp_json("mcp.json", json);
+        const bool ignored = !timeout.empty() && ms == 60000;
+        CHECK_CASE(servers.at("build").timeout_ms == ms, timeout + ": " + std::to_string(servers.at("build").timeout_ms));
+        CHECK_CASE(mistakes.ok() && mistakes.value->size() == (ignored ? 1 : 0) &&
+                       (!ignored || has(mistakes.value->front(), "\"timeout\" has to be a number of milliseconds, at least 1000.")),
+                   timeout + (mistakes.ok() && !mistakes.value->empty() ? ": " + mistakes.value->front() : ""));
     }
 }
 

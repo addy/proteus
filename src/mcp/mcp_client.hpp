@@ -71,7 +71,7 @@ struct McpServerConfig {
     int timeout_ms = 60000;     // for the answer to a call, see McpCallLimit
     bool from_project = false;  // defined by the project's mcp.json, not by the user
     std::string held_back;      // for the user: why the project's server of this name stays off
-    std::string notice;         // for the user: what Proteus leaves out of this entry, and why
+    SettingSources from;        // the file that has set "url", "args" and so on
 
     OAuthServer oauth_server() const { return {name, url, from_project, oauth.insecure_skip_verify}; }
 };
@@ -156,6 +156,9 @@ struct McpElicitationResponse {
 // Reads the servers of one mcp.json. With expand_env, ${VAR} in its values becomes the variable's value.
 std::map<std::string, McpServerConfig> parse_mcp_servers(const std::string& json, bool expand_env);
 
+// What is wrong in one mcp.json that can be used all the same. The error says why it can't be used at all.
+Result<std::vector<std::string>> check_mcp_json(const std::string& path, const std::string& json);
+
 // The environment variables that an entry refers to, before they are expanded.
 std::set<std::string> mcp_server_variables(const McpServerConfig& unexpanded);
 
@@ -164,10 +167,12 @@ std::set<std::string> mcp_server_variables(const McpServerConfig& unexpanded);
 // as a whole. Without url and command it only switches the user's server ("disabled", "expose"), and
 // so does an explicit entry for a project's server.
 // When strict_explicit is true, skips /zip/, user, and project layers and loads only explicit_mcp_json.
+// What is wrong in the files, and where, goes to `mistakes`. Only the explicit file has to be readable.
 Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
     const OverlayFS& overlay,
     const std::string& explicit_mcp_json = "",
-    bool strict_explicit = false);
+    bool strict_explicit = false,
+    std::vector<std::string>* mistakes = nullptr);
 
 // Serializes MCP tool schemas into { "servers": { "<name>": [ { name, description, inputSchema } ] } }.
 // Deliberately strips server URLs, headers, env vars, and OAuth tokens.
@@ -405,7 +410,8 @@ public:
 
     Status load_configs(const OverlayFS& overlay,
                         const std::string& explicit_mcp_json = "",
-                        bool strict_explicit = false);
+                        bool strict_explicit = false,
+                        std::vector<std::string>* mistakes = nullptr);
     // Loads cached MCP tool schemas from /zip/mcp-schemas.json (or raw JSON) so tool_search
     // works before servers are connected; live connected schemas always override cached ones.
     size_t load_schema_cache_from_overlay(const OverlayFS& overlay);
