@@ -6184,11 +6184,10 @@ void TuiApp::draw_queue_strip(CellBuffer& buf, Rect r) {
 
 // The end of the draft, in a dialog or a form. While that waits for a pause, the cursor is there.
 void TuiApp::draw_draft(CellBuffer& buf, int x, int y, int w, bool waiting) const {
-    std::string last = sanitize_terminal_preview(composer_.text().substr(composer_.text().rfind('\n') + 1));
+    const std::string last = sanitize_terminal_preview(composer_.text().substr(composer_.text().rfind('\n') + 1));
     const int cap = std::max(4, w - 9);
-    while (display_width(last) > cap) last.erase(0, next_grapheme_offset(last, 0));
     const int lw = buf.put_text(x, y, 7, "Draft: ", make_style(theme_.muted, theme_.panel_bg));
-    const int tw = buf.put_text(x + lw, y, cap, last, make_style(waiting ? theme_.fg : theme_.muted, theme_.panel_bg));
+    const int tw = buf.put_text(x + lw, y, cap, display_end(last, cap), make_style(waiting ? theme_.fg : theme_.muted, theme_.panel_bg));
     if (waiting) buf.set_cursor(std::min(x + w - 1, x + lw + tw), y, true);
 }
 
