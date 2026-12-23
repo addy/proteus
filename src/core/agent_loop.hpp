@@ -328,6 +328,8 @@ public:
                                       int max_attempts,
                                       const AgentCallbacks& cbs = {},
                                       const std::string& script_override = "");
+    // The same for /verify, which is not a part of any turn. `script_override` can be empty.
+    VerifyVerdict verify_for_user(const std::string& script_override, const AgentCallbacks& cbs = {});
 
     // Relative paths modified during the current session (used by /verify in TUI).
     std::vector<std::string> last_modified_files() const;

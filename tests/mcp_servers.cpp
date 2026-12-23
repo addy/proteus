@@ -2953,6 +2953,13 @@ TEST(images_of_mcp_servers_reach_the_model) {
         if (!c.named || has(c.what, "prints") || has(c.what, "data")) continue;  // there, the path is quoted
         CHECK_CASE(read_file_str(saved_as(text)) == png, std::string(c.what) + ": saved as " + saved_as(text));
     }
+
+    // A script doesn't get what a hook takes out, because it could show it to the model.
+    NotesAgent notes("http://127.0.0.1:9", kPicturePlugin, true);
+    const auto in_script = notes.agent->dispatch_tool_governed("mcp__notes__send", send(result), "call_1");
+    CHECK_CASE(in_script.images.size() == 1, "a call of a script: " + in_script.output);
+    const auto checked = notes.agent->dispatch_tool_governed("mcp__notes__send", send(secret), "call_1");
+    CHECK_CASE(checked.output == "It has a secret." && checked.images.empty(), "a call of a script, after the hook: " + checked.output + ", " + std::to_string(checked.images.size()) + " images");
 }
 
 TEST(results_of_mcp_servers_say_what_they_are) {

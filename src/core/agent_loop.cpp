@@ -3416,6 +3416,10 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             // Hooks may want to take something out of the output.
             const auto after = fire_hooks(HookEvent::PostToolUse, payload, hook_name, facts, a_moment_after(should_cancel));
             res.output = output_after_hooks(std::move(res.output), before, after);
+            // If the model doesn't get the output, it doesn't get the images in it either. A script could still name them.
+            std::erase_if(res.images, [&](const ImageAttachment& img) {
+                return after.cut_off || (after.updated_output && (img.label.empty() || after.updated_output->find(img.label) == std::string::npos));
+            });
         }
         return res;
     };
@@ -4179,6 +4183,13 @@ std::vector<std::string> AgentLoop::git_modified_files() const {
         }
     }
     return files;
+}
+
+VerifyVerdict AgentLoop::verify_for_user(const std::string& script_override, const AgentCallbacks& cbs) {
+    forget_stop();
+    auto files = last_modified_files();
+    if (files.empty()) files = git_modified_files();
+    return run_verify_pipeline(files, "", 1, 1, cbs, script_override);
 }
 
 VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& modified_files,

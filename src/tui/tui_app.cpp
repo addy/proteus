@@ -1503,12 +1503,7 @@ void TuiApp::start_verify_worker(std::string script_override) {
         };
         cbs.should_cancel = [this]() { return cancel_requested_.load(); };
 
-        auto mod_files = ctx_.agent->last_modified_files();
-        if (mod_files.empty()) {
-            mod_files = ctx_.agent->git_modified_files();
-        }
-        VerifyVerdict v =
-            ctx_.agent->run_verify_pipeline(mod_files, "", 1, 1, cbs, script_override);
+        const VerifyVerdict v = ctx_.agent->verify_for_user(script_override, cbs);
 
         UiEvent ev;
         ev.kind = UiEvent::Kind::VerifyDone;
