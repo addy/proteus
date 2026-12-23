@@ -25,6 +25,9 @@ bool uses_too_much_memory(JSRuntime* rt);
 // For the interrupt handler. If this is true, the script has to end, and explain_memory_error() knows why.
 bool memory_stops_script(JSRuntime* rt);
 
+// For a runtime that is used again, after each call into it: a block that was refused has switched the garbage collector off.
+void resume_garbage_collection(JSRuntime* rt);
+
 // The text for a script that failed with `error`. If the limit is the reason, it says so.
 std::string explain_memory_error(JSRuntime* rt, const std::string& error);
 

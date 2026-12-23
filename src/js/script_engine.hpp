@@ -2,6 +2,7 @@
 
 #include "quickjs.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -21,6 +22,9 @@ JSValue eval_script(JSContext* ctx,
                     const ScriptFrame& frame,
                     const char* file_name,
                     bool only_compile = false);
+
+// The text of a string. If there is no memory left for it, an exception is pending.
+std::optional<std::string> js_text(JSContext* ctx, JSValueConst string);
 
 // An Error, or a DOMException, such as those of atob() and structuredClone(). For QuickJS, that is no Error.
 bool is_js_error(JSContext* ctx, JSValueConst value);

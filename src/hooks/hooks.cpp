@@ -523,7 +523,12 @@ static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValu
     }
     std::string srv = js_to_str(ctx, argv[0]);
     std::string tool = js_to_str(ctx, argv[1]);
-    std::string args = (argc >= 3) ? js_to_str(ctx, argv[2]) : "{}";
+    std::string args = "{}";
+    if (argc >= 3) {
+        auto text = js_text(ctx, argv[2]);
+        if (!text) return JS_EXCEPTION;  // no memory left for them, and the tool must not run with others
+        args = std::move(*text);
+    }
     const auto set_called_server = [&](const std::string& name) {
         std::lock_guard<std::mutex> lk(impl->registered->mu);
         impl->registered->called_server = name;
@@ -539,9 +544,13 @@ static JSValue js_plugin_mcp_call(JSContext* ctx, JSValueConst, int argc, JSValu
         const std::string& result = res.value->for_scripts();
         return JS_NewStringLen(ctx, result.data(), result.size());
     }
-    JSValue err = JS_NewError(ctx);  // JS_ThrowInternalError() would cut the text
-    JS_DefinePropertyValueStr(ctx, err, "message", JS_NewStringLen(ctx, res.error->message.data(), res.error->message.size()),
-                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JSValue message = JS_NewStringLen(ctx, res.error->message.data(), res.error->message.size());
+    JSValue err = JS_IsException(message) ? JS_EXCEPTION : JS_NewError(ctx);  // JS_ThrowInternalError() would cut the text
+    if (JS_IsException(err)) {
+        JS_FreeValue(ctx, message);
+        return err;
+    }
+    JS_DefinePropertyValueStr(ctx, err, "message", message, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     return JS_Throw(ctx, err);
 }
 
@@ -566,9 +575,9 @@ static Result<std::string> pump_and_extract_promise(JSRuntime* rt, JSContext* ct
     }
     if (st == JS_PROMISE_FULFILLED) {
         JSValue r = JS_PromiseResult(ctx, promise);
-        std::string out = js_to_str(ctx, r);
+        auto out = JS_IsString(r) ? js_text(ctx, r) : js_to_str(ctx, r);
         JS_FreeValue(ctx, r);
-        return Result<std::string>::Ok(std::move(out));
+        return out ? Result<std::string>::Ok(std::move(*out)) : Result<std::string>::Err(js_exc_str(ctx));
     }
     return Result<std::string>::Ok(js_to_str(ctx, promise));
 }
@@ -766,13 +775,15 @@ Result<std::string> HookEngine::call_js_locked(const char* function,
         JS_NewStringLen(ctx, first.data(), first.size()),
         JS_NewStringLen(ctx, second.data(), second.size()),
     };
-    JSValue prom = JS_Call(ctx, fn, g, 2, args);
+    const bool has_args = !JS_IsException(args[0]) && !JS_IsException(args[1]);
+    JSValue prom = has_args ? JS_Call(ctx, fn, g, 2, args) : JS_EXCEPTION;
     JS_FreeValue(ctx, args[0]);
     JS_FreeValue(ctx, args[1]);
     JS_FreeValue(ctx, fn);
     JS_FreeValue(ctx, g);
     Answer res = pump_and_extract_promise(impl_->rt, ctx, prom);
     JS_FreeValue(ctx, prom);
+    resume_garbage_collection(impl_->rt);
 
     if (!res.ok() && impl_->is_cancelled()) res = hook_cancelled();
     else if (!res.ok() && impl_->clock.is_over()) res = Answer::Err("It took longer than " + duration_text(limit_ms));
@@ -801,6 +812,7 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
         "}\n",
         "globalThis.__proteus_default"};
     JSValue v = eval_script(impl_->ctx, source_code, frame, display_path.c_str());
+    resume_garbage_collection(impl_->rt);
     if (JS_IsException(v)) {
         std::string err = js_exc_str(impl_->ctx);
         JS_FreeValue(impl_->ctx, v);

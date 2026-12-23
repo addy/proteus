@@ -144,15 +144,6 @@ std::string js_val_to_string(JSContext* ctx, JSValueConst val, JSValueConst repl
     return out;
 }
 
-// The text of a string. If there is no memory left for it, an exception is pending.
-std::optional<std::string> js_text(JSContext* ctx, JSValueConst string) {
-    const char* s = JS_ToCString(ctx, string);
-    if (!s) return std::nullopt;
-    std::string out = to_valid_utf8(s);
-    JS_FreeCString(ctx, s);
-    return out;
-}
-
 // Whether a line of a stack is about the script. The others are about our code around it.
 bool is_line_of_script(const SandboxState& st, std::string_view line) {
     if (line.find("(<bootstrap>:") != std::string_view::npos || line.find("(<web_api>:") != std::string_view::npos) return false;
@@ -920,10 +911,12 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                       JS_NewCFunction(ctx, js_session_query, "__session_query", 3));
     JS_SetPropertyStr(ctx, global, "__session_query_schema",
                       JS_NewCFunction(ctx, js_session_query_schema, "__session_query_schema", 0));
-    if (!opts.ctx_json.empty()) {
-        JS_SetPropertyStr(ctx, global, "__verify_ctx_json",
-                          JS_NewStringLen(ctx, opts.ctx_json.data(), opts.ctx_json.size()));
-    }
+    bool has_input = true;  // no script runs without it
+    const auto set_input = [&](const char* name, const std::string& json) {
+        JSValue text = JS_NewStringLen(ctx, json.data(), json.size());
+        has_input = !JS_IsException(text) && JS_SetPropertyStr(ctx, global, name, text) >= 0;
+    };
+    if (!opts.ctx_json.empty()) set_input("__verify_ctx_json", opts.ctx_json);
     JS_SetPropertyStr(ctx, global, "__session_promote_tool",
                       JS_NewCFunction(ctx, js_session_promote_tool, "__session_promote_tool", 1));
     JS_SetPropertyStr(ctx, global, "__session_list_promoted_tools",
@@ -932,21 +925,17 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     JS_SetPropertyStr(ctx, global, "__session_delete_promoted_tool",
                       JS_NewCFunction(ctx, js_session_delete_promoted_tool,
                                       "__session_delete_promoted_tool", 2));
-    if (promoted_args_json) {
-        JS_SetPropertyStr(ctx, global, "__proteus_promoted_args_json",
-                          JS_NewStringLen(ctx, promoted_args_json->data(),
-                                          promoted_args_json->size()));
-    }
+    if (promoted_args_json && has_input) set_input("__proteus_promoted_args_json", *promoted_args_json);
     JS_FreeValue(ctx, global);
 
-    JSValue boot = add_web_apis(ctx) ? JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>", JS_EVAL_TYPE_GLOBAL)
+    JSValue boot = has_input && add_web_apis(ctx) ? JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>", JS_EVAL_TYPE_GLOBAL)
                                      : JS_EXCEPTION;
     if (JS_IsException(boot)) {
-        std::string err = js_exception_to_string(ctx, opts.max_output_bytes);
+        const std::string err = explain_memory_error(rt, js_exception_to_string(ctx, opts.max_output_bytes));
         JS_FreeValue(ctx, boot);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
-        return {"Code Mode bootstrap error: " + err, true, 0, "", false, false};
+        return {(has_input ? "Code Mode bootstrap error: " : "Error: ") + err, true, 0, "", false, false};
     }
     state.show = boot;
 
