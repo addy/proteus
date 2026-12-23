@@ -611,7 +611,11 @@ static void read_provider_settings(JsonSettings& from, ProviderConfig& to, bool 
     from.text("base_url", to.base_url);
     from.text("model", to.model);
     from.choice("effort", to.effort, effort_choices());
-    from.text("api_key_env", to.api_key_env);
+    if (std::string variable; from.text("api_key_env", variable)) {
+        const char* key = std::getenv(variable.c_str());
+        if (variable.empty() || (key && *key) || (!may_be_key(variable) && variable.find_first_of("-.") == std::string::npos)) to.api_key_env = variable;
+        else from.wrong("has to be the name of a variable, such as OPENAI_API_KEY. The key itself can be in \"api_key\".");
+    }
     if (from.text("api_key", to.api_key)) to.api_key = expanded(to.api_key);
     from.choice("api_mode", to.api_mode, api_mode_choices());
     from.choice("auth_mode", to.auth_mode, Choices{{"api_key", "aws_sigv4", "copilot"}});
@@ -672,7 +676,7 @@ static bool merge_config_json(const std::string& path, const std::string& json_s
     size_t i = 0, n = 0;
     yyjson_val* name = nullptr;
     yyjson_val* value = nullptr;
-    JsonSettings entries(file, providers, cfg.mistakes);
+    JsonSettings entries(file, providers, cfg.mistakes, true, true);
     yyjson_obj_foreach(providers, i, n, name, value) {
         if (is_note(name) && !yyjson_is_obj(value)) continue;
         const char* provider = yyjson_get_str(name);

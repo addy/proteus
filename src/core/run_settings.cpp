@@ -1,6 +1,7 @@
 #include "core/run_settings.hpp"
 
 #include "core/cli_args.hpp"
+#include "core/json_file.hpp"
 #include "security/project_trust.hpp"
 #include "tools/tools.hpp"
 
@@ -76,7 +77,8 @@ std::vector<std::string> describe_sources(const SettingSources& from) {
     std::map<std::string, std::string> names;  // by source
     for (const auto& [name, source] : from) {
         std::string& list = names[source];
-        list += (list.empty() ? "" : ", ") + printable_line(name);
+        const bool shown = !name.starts_with("headers.") || !may_be_key(name.substr(8));
+        list += (list.empty() ? "" : ", ") + (shown ? name : "a header");
     }
     std::vector<std::string> lines;
     for (const auto& [source, list] : names) lines.push_back(list + " from " + source);

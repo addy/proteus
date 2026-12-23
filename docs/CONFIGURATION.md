@@ -217,7 +217,7 @@ If Proteus can't read one of its files, for example because of a comma too many,
 proteus: C:\Users\me\AppData\Roaming\proteus\config.json, line 4, column 23: trailing comma is not allowed. Proteus uses nothing from this file.
 ```
 
-The TUI shows this as a notice, and everything else writes it to stderr. With `--output-format jsonl`, there is a `warning` line, too. The message never quotes the file, because there can be keys in it.
+The TUI shows this as a notice, and everything else writes it to stderr. With `--output-format jsonl`, there is a `warning` line, too. There can be keys in the file, so the message never quotes it. It only repeats the names of settings, and misspelled ones if it can say what was probably meant.
 
 | File | If it can't be read |
 |---|---|

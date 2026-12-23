@@ -28,12 +28,6 @@ std::string json_file_reason(const yyjson_read_err& err, std::string_view text) 
     return err.msg;
 }
 
-// A name from a file, in quotes. It can come from a project, and a long one may be a key in the wrong place.
-std::string json_file_name(yyjson_val* name) {
-    const std::string text = yyjson_get_str(name);
-    return text.size() > 30 ? "this name" : "\"" + printable_line(text) + "\"";
-}
-
 }  // namespace
 
 std::string json_file_text(std::string_view raw) {
@@ -70,15 +64,20 @@ std::string JsonFile::place(yyjson_val* string) const {
 }
 
 std::string JsonFile::unknown(yyjson_val* name, const char* kind, const std::vector<std::string>& names) const {
-    const std::string typed = json_file_name(name);
-    return place(name) + ": Proteus " + kVersion + " has no " + kind + " " + (typed[0] == '"' ? typed : "with " + typed) + "." +
-           did_you_mean(yyjson_get_str(name), names);
+    const std::string typed = yyjson_get_str(name), meant = did_you_mean(typed, names);
+    return place(name) + ": Proteus " + kVersion + " has no " + kind + " " + (meant.empty() ? "with this name" : "\"" + printable_line(typed) + "\"") + "." + meant;
 }
 
 std::string JsonFile::place_at(size_t at) const {
     size_t line = 1, column = 1;
     (void)yyjson_locate_pos(text_.data(), text_.size(), at, &line, &column, nullptr);
     return name_ + ", line " + std::to_string(line) + ", column " + std::to_string(column);
+}
+
+bool may_be_key(std::string_view name) {
+    const auto any = [&](int (*is)(int)) { return std::any_of(name.begin(), name.end(), [&](unsigned char c) { return is(c) != 0; }); };
+    const bool plain = std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-' || c == '.'; });
+    return !plain || (name.size() >= 20 && any(std::islower) && any(std::isdigit));
 }
 
 bool is_note(yyjson_val* name) {
@@ -101,7 +100,8 @@ yyjson_val* JsonSettings::any(const char* name) {
 }
 
 void JsonSettings::report(const std::string& what) {
-    mistakes_.push_back(file_.place(key_) + ": " + json_file_name(key_) + " " + what);
+    const std::string name = free_names_ ? "this entry" : "\"" + std::string(yyjson_get_str(key_)) + "\"";
+    mistakes_.push_back(file_.place(key_) + ": " + name + " " + what);
 }
 
 void JsonSettings::wrong(const std::string& what) {
@@ -161,7 +161,7 @@ std::optional<std::vector<std::string>> JsonSettings::texts(const char* name) {
 }
 
 void JsonSettings::named_texts(const char* name, std::map<std::string, std::string>& values) {
-    JsonSettings inside(file_, object(name), mistakes_);
+    JsonSettings inside(file_, object(name), mistakes_, true, true);
     size_t i = 0, n = 0;
     yyjson_val* key = nullptr;
     yyjson_val* value = nullptr;

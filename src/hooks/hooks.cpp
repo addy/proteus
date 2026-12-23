@@ -430,10 +430,10 @@ std::string hook_next_payload(HookEvent ev, const std::string& payload, const Ho
     return out;
 }
 
-// What a program has written about an error. PowerShell also shows the line of the script where it is. That line is from
+// What a program has written about an error. Shells also show the line of the script where it is. That line is from
 // hooks.json and can have a key in it, so it is left out:
 //     At line:1 char:1                 Line |
-//     + guard.exe --key ...               1 |  guard.exe --key ...
+//     + guard.exe --key ...               1 |  guard.exe --key ...       bash: line 1: `guard.exe --key ...'
 //     + ~~~~~~~~~                           |  ~~~~~~~~~
 std::string hook_errors_without_source(std::string_view errors) {
     std::vector<std::string_view> kept;
@@ -441,11 +441,16 @@ std::string hook_errors_without_source(std::string_view errors) {
     while (!errors.empty()) {
         const std::string_view line = errors.substr(0, errors.find('\n'));
         errors.remove_prefix(std::min(line.size() + 1, errors.size()));
-        const bool was_in_source = std::exchange(in_source, line.starts_with("+ "));
+        // Other lines with a "+" can be a part of what a hook has to say.
+        const std::string before = kept.empty() ? "" : trim(kept.back());
+        const bool behind_place = before.find(':') != std::string::npos && std::isdigit(static_cast<unsigned char>(before.back()));
+        const bool was_in_source = std::exchange(in_source, line.starts_with("+ ") && (in_source || behind_place));
+        const size_t quote = line.find(": `");
+        const bool from_bash = quote != 0 && quote != std::string_view::npos && std::isdigit(static_cast<unsigned char>(line[quote - 1])) && trim(line).ends_with('\'');
         if (in_source && !was_in_source && kept.size() > 1) kept.pop_back();
         const size_t number = line.find_first_not_of(' '), bar = line.find_first_not_of("0123456789", number);
         const bool numbered = number != std::string_view::npos && bar != std::string_view::npos && bar > number && line.substr(bar).starts_with(" |");
-        if (!in_source && !numbered) kept.push_back(line);
+        if (!in_source && !numbered && !from_bash) kept.push_back(line);
     }
     std::string out;
     for (const std::string_view line : kept) out.append(line).push_back('\n');
@@ -1550,10 +1555,10 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     // Python and others also end with 2 if there is no such script. The model would have to go on because of that.
     const bool no_script = ev == HookEvent::TurnEnd && printed.empty() && (errors.find("No such file") != std::string::npos || errors.find("can't open") != std::string::npos);
     if (exit_code == 2 && reaped && hook_can_refuse(ev) && !no_script) {
-        const std::string reason = run.outcome.action == HookAction::Deny ? run.outcome.reason : "";
+        const std::string reason = run.outcome.action == HookAction::Deny ? run.outcome.reason : "", said = trim(hook_errors_without_source(errors));
         const std::string context = run.failure.empty() ? run.outcome.extra_context : "";
         run = {.outcome = {.action = HookAction::Deny,
-                           .reason = !reason.empty() ? reason : !errors.empty() ? errors : "Blocked by shell hook (exit 2)",
+                           .reason = !reason.empty() ? reason : !said.empty() ? said : "Blocked by shell hook (exit 2)",
                            .extra_context = context,
                            .stop = run.outcome.stop},
                .message = run.message};

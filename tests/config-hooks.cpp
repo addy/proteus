@@ -8,6 +8,7 @@
 #include "core/program.hpp"
 #include "core/win_process.hpp"
 #include "core/replay.hpp"
+#include "core/run_settings.hpp"
 #include "hooks/claude_code.hpp"
 #include "hooks/hooks.hpp"
 #include "mcp/mcp_client.hpp"
@@ -483,7 +484,7 @@ TEST(misspelled_settings_name_what_was_meant) {
         {R"({^"max_turn": 5})", R"( has no setting "max_turn". Did you mean "max_turns"?)"},
         {R"({^"shellTimeoutMs": 5000})", R"(Did you mean "shell_timeout_ms"?)"},
         {R"({"providers": {"openai": {^"modle": "mock"}}})", R"( has no setting "modle". Did you mean "model"?)"},
-        {R"({^"something_new": {"max_turns": 1}})", R"( has no setting "something_new".)"},
+        {R"({^"something_new": {"max_turns": 1}})", R"( has no setting with this name.)"},
         {R"({^"model": "mock"})", R"("model" is a setting of a provider)"},
         {R"({^"provider": "openai"})", R"("default_provider")"},
         {R"({^"effort": "high"})", R"("default_effort")"},
@@ -501,11 +502,12 @@ TEST(misspelled_settings_name_what_was_meant) {
          R"("api_mode" can be auto, chat, responses or anthropic. Did you mean "responses"?)"},
         {R"({"providers": {"openai": {^"auth_mode": "oauth"}}})", R"("auth_mode" can be api_key, aws_sigv4 or copilot.)"},
         {R"({^"providers": ["openai"]})", R"("providers" has to be an object, from { to }.)"},
-        {R"({"providers": {^"openai": "mock"}})", R"("openai" has to be an object, from { to }.)"},
+        {R"({"providers": {^"openai": "mock"}})", R"(this entry has to be an object, from { to }.)"},
         {R"({"providers": {"openai": {^"headers": "X-A: 1"}}})", R"("headers" has to be an object, from { to }.)"},
-        {R"({"providers": {"openai": {"headers": {^"X-A": 5}}}})", R"("X-A" has to be a text in quotes.)"},
+        {R"({"providers": {"openai": {"headers": {^"X-A": 5}}}})", R"(this entry has to be a text in quotes.)"},
         {R"({"max_turns": 5, "shell": "bash", ^"max_turns": 6})", R"("max_turns" is here twice, and only the first one counts.)"},
-        {R"({"providers": {"local": {"model": "a"}, ^"local": {"api_key": "sk-secret"}}})", R"("local" is here twice, and only the first one counts.)"},
+        {R"({"providers": {"local": {"model": "a"}, ^"local": {"api_key": "sk-secret"}}})", R"(this entry is here twice, and only the first one counts.)"},
+        {R"({"providers": {"local": {^"api_key_env": "sk-secret"}}})", R"("api_key_env" has to be the name of a variable, such as OPENAI_API_KEY.)"},
     }, mistakes_in);
     CHECK_CASE(mistakes_in("").size() == 1 && proteus::OverlayFS("/zip", "", "").load_config().value->mistakes.empty(), "the settings in the program");
 
@@ -529,9 +531,9 @@ TEST(misspelled_settings_name_what_was_meant) {
 
 TEST(messages_about_settings_show_no_values) {
     // Somebody may have put a key where a name or another value belongs.
-    const std::string key = "sk-secret-0123456789012345678901234567890123456789";
-    for (const std::string& text : {R"({")" + key + R"(": 5})", R"({"default_effort": ")" + key + R"("})", R"({"providers": {"openai": {"api_key": [")" + key + R"("]}}})",
-                                    R"({"providers": {"openai": {"headers": {"X-A": [")" + key + R"("]}}}})", R"({"providers": {")" + key + R"(": 5}})"}) {
+    for (const std::string key : {"sk-secret-0123456789012345678901234567890123456789", "sk-secret"}) for (const std::string& text : {R"({")" + key + R"(": 5})", R"({"default_effort": ")" + key + R"("})", R"({"providers": {"openai": {"api_key": [")" + key + R"("]}}})",
+                                    R"({"providers": {"openai": {"headers": {"X-A": [")" + key + R"("]}}}})", R"({"providers": {")" + key + R"(": 5}})",
+                                    R"({"providers": {"openai": {"headers": {")" + key + R"(": 5}}}})", R"({"providers": {"openai": {"api_key_env": ")" + key + R"("}}})"}) {
         const auto found = config_from(text).mistakes;
         CHECK_CASE(found.size() == 1 && !has(found[0], "sk-secret"), text + ": " + (found.empty() ? "" : found[0]));
     }
@@ -551,6 +553,7 @@ TEST(misspelled_hooks_name_what_was_meant) {
     };
     check_mistakes("hooks.json", {
         {R"({"hooks": {^"PreToolUsse": [{"command": "true"}]}})", R"( has no hook event "PreToolUsse". Did you mean "PreToolUse"?)"},
+        {R"({"hooks": {^"sk-secret": [{"command": "true"}]}})", R"( has no hook event with this name.)"},
         {R"({^"hook": {"PreToolUse": [{"command": "true"}]}})", R"(Did you mean "hooks"?)"},
         {R"({"hooks": {"PreToolUse": [{"command": "true", ^"failClose": true}]}})", R"( has no setting "failClose". Did you mean "failClosed"?)"},
         {R"({"hooks": {"PreToolUse": [{"command": "true", ^"timeout_ms": 5000}]}})", R"(Did you mean "timeoutMs"?)"},
@@ -673,6 +676,35 @@ TEST(hooks_that_fail_are_reported_once) {
     // A hook that works has nothing to report, and neither has one that refuses.
     Hooks fine({answer("{}"), answer(""), answer("Checked."), own_hook({"--answer", "2", ""})});
     CHECK_CASE(fine.fire().action == proteus::HookAction::Deny && fine.told().empty(), fine.told());
+}
+
+TEST(messages_about_hooks_show_no_command_lines) {
+    // Shells repeat the line with the mistake, and it can have a key in it.
+    const std::string not_there = "guard : The term 'guard' is not\nrecognized.\n";
+    for (const auto& [shown, reason] : {std::pair<std::string, std::string>
+             {not_there + "At line:1 char:1\n+ guard --key sk-secret\n+ ~~~~~\n    + CategoryInfo : ObjectNotFound", not_there + "    + CategoryInfo : ObjectNotFound"},
+             {"bash: -c: line 1: syntax error near unexpected token `('\nbash: -c: line 1: `guard --key sk-secret (x)'", "bash: -c: line 1: syntax error near unexpected token `('"},
+             {"Not like this:\n- old\n+ new\n+ newer", "Not like this:\n- old\n+ new\n+ newer"}, {"bash: -c: line 1: `guard sk-secret (x)'", "Blocked by shell hook (exit 2)"}}) {
+        Hooks hooks({own_hook({"--end-with", "2", shown})});
+        const auto outcome = hooks.fire("ls");
+        CHECK_CASE(outcome.action == proteus::HookAction::Deny && outcome.reason == reason, outcome.reason);
+    }
+    for (const std::string more : {"\"direct\": true", "\"args\": []"}) {
+        Hooks hooks({"{\"command\": \"no-such-guard --key sk-secret\", " + more + "}"});
+        (void)hooks.fire("ls");
+        CHECK_CASE(has(hooks.told(), "no-such-guard ... wasn't found") && !has(hooks.told(), "sk-secret"), hooks.told());
+    }
+    // A path can have blanks, too.
+    const std::string folder = make_temp_dir("proteus my tools");
+    const std::string missing = proteus::find_program(folder + "/not here/guard --key sk-secret").error->message;
+    CHECK_CASE(has(missing, folder + "/not ...: there is no such file") && !has(missing, "sk-secret"), missing);
+}
+
+TEST(info_shows_no_keys_in_the_place_of_names) {
+    const proteus::AppConfig cfg = config_from(R"({"providers": {"openai": {"headers": {"X-Team": "a", "Authorization: Bearer sk-secret": "", "glpat-0123456789abcdefghij": "b"}}}})");
+    std::string lines;
+    for (const auto& line : proteus::describe_sources(cfg.providers.at("openai").from)) lines += line + "\n";
+    CHECK_CASE(has(lines, "headers.X-Team") && has(lines, "a header") && !has(lines, "sk-secret") && !has(lines, "glpat"), lines);
 }
 
 TEST(what_a_hook_says_before_it_fails_counts) {
