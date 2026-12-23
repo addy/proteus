@@ -1,5 +1,7 @@
 #include "js/ts_stripper.hpp"
 
+#include "core/thread_stack.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -59,7 +61,7 @@ public:
 private:
     static constexpr size_t kNone = std::string_view::npos;
     static constexpr const char* kUseReturn = " isn't supported in a script. Use `return` to give back the result.";
-    static constexpr int kMaxDepth = 200;  // of nested code, because each level takes some of the stack
+    static constexpr int kMaxDepth = 200;  // of nested code, because each level takes some of the stack, up to 2 KB
 
     struct Edit {
         size_t start;
@@ -76,12 +78,14 @@ private:
 
     class Level {
     public:
-        explicit Level(int& depth) : depth_(depth) { ++depth_; }
-        ~Level() { --depth_; }
-        bool too_deep() const { return depth_ > kMaxDepth; }
+        explicit Level(TypeStripper& stripper) : stripper_(stripper) { ++stripper_.depth_; }
+        ~Level() { --stripper_.depth_; }
+        bool too_deep() const {
+            return stripper_.depth_ > kMaxDepth || reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) < stripper_.stack_end_;
+        }
 
     private:
-        int& depth_;
+        TypeStripper& stripper_;
     };
 
     // --- Tokens ---
@@ -285,7 +289,7 @@ private:
     // --- Statements ---
 
     bool statement() {
-        const Level level(depth_);
+        const Level level(*this);
         if (level.too_deep()) return false;
         for (;;) {  // again after an "else" and after a label
             if (is("{")) return block();
@@ -581,7 +585,7 @@ private:
 
     // The name of a variable, or a pattern such as "{ a, b: [c, ...d] = [] }"
     bool binding() {
-        const Level level(depth_);
+        const Level level(*this);
         if (level.too_deep()) return false;
         if (is_name(tok_)) {
             next();
@@ -612,7 +616,7 @@ private:
     }
 
     bool class_definition() {
-        const Level level(depth_);
+        const Level level(*this);
         if (level.too_deep()) return false;
         next();
         if (is_name(tok_) && !is("implements")) next();
@@ -695,7 +699,7 @@ private:
     // An expression without a comma. Between "?" and ":", an arrow function has a return type only if another ":" comes
     // after it: "a ? (b) : c => d" has none.
     bool assignment(bool has_in = true, bool before_colon = false) {
-        const Level level(depth_);
+        const Level level(*this);
         if (level.too_deep()) return false;
         for (;;) {
             bool is_arrow = false;
@@ -866,7 +870,7 @@ private:
 
     // "<T>x"
     bool cast() {
-        const Level level(depth_);
+        const Level level(*this);
         if (level.too_deep()) return false;
         const size_t start = tok_.start;
         next();
@@ -1034,7 +1038,7 @@ private:
     }
 
     bool type() {
-        const Level level(depth_);
+        const Level level(*this);
         if (level.too_deep()) return false;
         if (!union_type()) return false;
         if (tok_.on_new_line || !eat("extends")) return true;
@@ -1198,6 +1202,7 @@ private:
     TsToken tok_;
     size_t last_end_ = 0;  // where the token before this one ended
     int depth_ = 0;
+    uintptr_t stack_end_ = reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) - stack_for_script(1024 * 1024);
     std::vector<Edit> edits_;
     std::set<size_t> no_arrow_;  // places where no arrow function starts, so that it isn't tried again and again
     std::string unsupported_;
