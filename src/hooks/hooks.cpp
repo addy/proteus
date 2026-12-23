@@ -1301,7 +1301,8 @@ Result<HooksFile> parse_hooks_json(const std::string& json, const std::string& p
 }
 
 Status HookEngine::load_from_overlay(const OverlayFS& overlay,
-                                     std::vector<std::string>* warnings_out) {
+                                     std::vector<std::string>* warnings_out,
+                                     const std::vector<std::string>& more_files) {
     std::string problems;
     const auto broken = [&](const std::string& why) { problems += why + (why.ends_with('.') ? " " : ". "); };
     const auto warn = [&](const std::string& what) { if (warnings_out) warnings_out->push_back(what); };
@@ -1346,6 +1347,10 @@ Status HookEngine::load_from_overlay(const OverlayFS& overlay,
             if (!st.ok()) warn(st.error->message);
         }
     }
+    for (const auto& path : more_files) {
+        if (const auto st = load_hooks_json_explicit(path, warnings_out); !st.ok()) broken("Can't use this hooks config: " + st.error->message);
+    }
+
     std::set<std::string> tools = own_tool_names();
     for (const auto& tool : plugin_tool_specs()) tools.insert(tool.name);
     const std::lock_guard<std::mutex> lk(registered_.mu);

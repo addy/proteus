@@ -1278,13 +1278,7 @@ int cmd_serve_mcp(int argc, char** argv) {
     hooks.set_shell(shell);
     hooks.set_project_dir(workspace);
     std::vector<std::string> hook_warns;
-    for (const auto& hpath : hooks_config_paths) {
-        if (auto st = hooks.load_hooks_json_explicit(hpath, &hook_warns); !st.ok()) {
-            std::fprintf(stderr, "Error loading hooks config: %s\n", st.error->message.c_str());
-            return 1;
-        }
-    }
-    const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns);
+    const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns, hooks_config_paths);
     for (const auto& w : hook_warns) std::fprintf(stderr, "proteus: %s\n", w.c_str());
     if (!hooks_loaded.ok()) {
         std::fprintf(stderr, "Error: %s\n", hooks_loaded.error->message.c_str());
@@ -2094,12 +2088,7 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
         ~ReportTheRest() { hooks.set_report_callback(report); }
     } report_the_rest{hooks, report_hook};
     std::vector<std::string> hook_warns;
-    for (const auto& hpath : hooks_config_paths) {
-        if (auto st = hooks.load_hooks_json_explicit(hpath, &hook_warns); !st.ok()) {
-            return output.fail(1, "Error loading hooks config: " + st.error->message);
-        }
-    }
-    const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns);
+    const auto hooks_loaded = hooks.load_from_overlay(overlay, &hook_warns, hooks_config_paths);
     if (!notice_in_tui) {
         for (const auto& w : hook_warns) output.say("warning", "proteus: ", w);
     }

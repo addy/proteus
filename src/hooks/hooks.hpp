@@ -168,9 +168,10 @@ public:
     HookEngine& operator=(const HookEngine&) = delete;
 
     // Loads JS/TS plugins (hooks/*.js, hooks/*.ts) and external shell hooks (hooks.json)
-    // in deterministic precedence order: Project -> User -> /zip/. A hooks.json that can't be read is an error, because
-    // one of its hooks may be there to block something. The other files are loaded all the same.
-    Status load_from_overlay(const OverlayFS& overlay, std::vector<std::string>* warnings_out = nullptr);
+    // in deterministic precedence order: Project -> User -> /zip/ -> the hooks.json files in `more_files`, which the user has
+    // named. A hooks.json that can't be read is an error, because one of its hooks may be there to block something. The
+    // other files are loaded all the same.
+    Status load_from_overlay(const OverlayFS& overlay, std::vector<std::string>* warnings_out = nullptr, const std::vector<std::string>& more_files = {});
 
     // Tells the user about hooks that don't work, each of them once per session. What there is before this is called
     // waits for it. Any thread can call `tell`, but none does any more after the next call of this.
