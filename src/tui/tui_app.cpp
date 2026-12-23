@@ -377,6 +377,8 @@ TuiApp::~TuiApp() {
     // Unblock any pending dock/modal bridges before joining worker threads
     resolve_permission(UserApproval::Deny);
     resolve_elicitation("cancel");
+    permission_questions_.close();
+    forms_.close();
     if (ctx_.mcp) ctx_.mcp->shutdown();
     join_worker();
     if (ctx_.agent) ctx_.agent->set_pause_callback(nullptr);
@@ -979,6 +981,8 @@ int TuiApp::run() {
     mcp_auth_gen_.fetch_add(1);
     resolve_permission(UserApproval::Deny);
     resolve_elicitation("cancel");
+    permission_questions_.close();
+    forms_.close();
     if (ctx_.mcp) ctx_.mcp->shutdown();
     join_worker();
     join_models_worker();

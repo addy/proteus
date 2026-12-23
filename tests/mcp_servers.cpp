@@ -2616,6 +2616,32 @@ TEST(esc_leaves_the_questions_of_others_open) {
     CHECK_CASE(wait_until([&] { return screen.shows("The subagent doesn't wait for your answer any more."); }), "why the approval has closed");
 }
 
+TEST(questions_end_with_the_interface) {
+    // They are for subagents and servers that don't know yet that Proteus ends. Only one of them is on the screen.
+    Screen screen;
+    std::atomic<bool> over{false};
+    std::atomic<int> ended{0};
+    std::vector<std::thread> others;
+    for (int i = 0; i < 4; ++i) {
+        others.emplace_back([&, i, app = screen.app.get()] {
+            const auto withdrawn = [&] { return over.load(); };
+            proteus::PermissionRequest install{"shell", "make install", "Run shell command", "make install"};
+            install.withdrawn = withdrawn;
+            const bool none = i % 2 ? app->request_permission_blocking(install).choice == proteus::UserApproval::Deny
+                                    : app->request_elicitation_blocking({"alpha", "Which note?", "{}", withdrawn}).action == "cancel";
+            if (none) ++ended;
+        });
+    }
+    CHECK_CASE(wait_until([&] { return screen.shows("make install"); }), "the approval isn't on the screen");
+    usleep(300000);
+    CHECK_CASE(ended.load() == 0, "questions have ended too early");
+    screen.app.reset();
+    const bool all = wait_until([&] { return ended.load() == 4; });
+    CHECK_CASE(all, "questions that have ended: " + std::to_string(ended.load()));
+    over.store(true);
+    for (auto& other : others) other.join();
+}
+
 TEST(forms_of_mcp_servers_wait_in_line) {
     Screen screen;
     AskedForm alpha(screen, "alpha");
