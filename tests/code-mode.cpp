@@ -332,6 +332,50 @@ static std::string lines_only(const std::string& output) {
     return out;
 }
 
+TEST(a_script_that_was_stopped_leaves_no_calls_behind) {
+    struct Case {
+        const char* what;
+        const char* code;
+        std::string output;
+        bool asks = false;
+    };
+    const Case cases[] = {
+        {"an error in a timer, next to a question", "tools.write({});\nsetTimeout(() => {\n  throw new Error('boom');\n}, 50);\nawait new Promise(() => {});",
+         "Error: boom\n    at <anonymous> (<code_exec>:3)\n[Stopped with the script: write {}]", true},
+        {"the same while the script waits for a call", "setInterval(() => {\n  throw new Error('boom');\n}, 50);\nreturn await tools.slow({ n: 1 });",
+         "Error: boom\n    at <anonymous> (<code_exec>:2)\n[Stopped with the script: slow {\"n\":1}]"},
+        {"too much memory", "tools.slow({});\nawait new Promise((resolve) => setTimeout(resolve, 50));\nconst all = [];\nfor (;;) all.push({ all });",
+         "Error: " + std::string(kTooMuchMemory) + "\n    near <anonymous> (<code_exec>:2)\n[Stopped with the script: slow {}]"},
+        {"too much memory before the first await", "tools.slow({});\nconst all = [];\nfor (;;) all.push({ all });",
+         "Error: " + std::string(kTooMuchMemory) + "\n    near <anonymous> (<code_exec>:1)\n[Stopped with the script: slow {}]"},
+    };
+    std::vector<std::thread> threads;
+    for (const Case& c : cases) {
+        threads.emplace_back([&c] {
+            proteus::PermissionEngine perms;
+            SlowUser user{60000};
+            user.answer_for(perms);
+            std::atomic<int> stopped{0};
+            proteus::CodeModeEngine engine(nullptr, nullptr, [&](const std::string& tool, const std::string&, const std::string&, const std::function<bool()>& script_is_over) {
+                if (tool == "slow") {
+                    for (int i = 0; i < 6000 && !script_is_over(); ++i) usleep(10000);
+                    stopped += script_is_over();
+                } else {
+                    stopped += !perms.check({tool, "a.txt", "Write", "{}"}).allowed;
+                }
+                return proteus::ToolExecutionResult{"done", false, "", ""};
+            });
+            proteus::CodeModeOptions opts;
+            opts.timeout_ms = 15000;
+            const int64_t start = proteus::unix_now_ms();
+            const auto res = engine.execute(c.code, "s", "c", opts);
+            CHECK_CASE(res.is_error && !res.timed_out && lines_only(res.output) == c.output, std::string(c.what) + ": " + res.output);
+            CHECK_CASE(proteus::unix_now_ms() - start < 10000 && stopped == 1 && user.closed_questions == c.asks, std::string(c.what) + ": the call went on");
+        });
+    }
+    for (auto& t : threads) t.join();
+}
+
 TEST(errors_name_the_line_of_the_script) {
     AgentRig rig("proteus_script_lines", kNoServer);
     write_file_str(rig.ws + "/a.txt", "a");
