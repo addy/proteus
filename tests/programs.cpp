@@ -737,16 +737,23 @@ TEST(stopped_hooks_end_with_everything_they_started) {
             const bool two = shell == "bash" || shell == "sh";
             Beats beats("proteus_stopped_hook");
             const std::string a = shell_command(shell, {"--beat", beats.path("a")}), b = shell_command(shell, {"--beat", beats.path("b")});
-            proteus::HookEngine hooks;
-            hooks.set_shell(shell);
             proteus::ShellHookSpec spec;
             spec.command = two ? b + " & (" + a + "; echo end); echo end" : a + (shell == "cmd" ? " & " : "; ") + "echo end";
-            spec.timeout_ms = esc ? 60000 : 3000;
-            hooks.add_shell_hook(spec);
-            const std::function<bool()> started = [&] { return esc && beats.started("a") && (!two || beats.started("b")); };
-            const auto r = hooks.fire(proteus::HookEvent::PreToolUse, "{}", "write", started);
+            const auto all_run = [&] { return beats.started("a") && (!two || beats.started("b")); };
+            proteus::HookOutcome r;
+            std::string told;
+            // On a slow computer, the programs may need more time to start than the hook has. Then it gets more.
+            for (const int limit_ms : esc ? std::vector<int>{60000} : std::vector<int>{3000, 12000, 48000}) {
+                if (all_run()) break;
+                proteus::HookEngine hooks;
+                hooks.set_shell(shell);
+                hooks.set_report_callback([&](const std::string& text) { told = text; });
+                spec.timeout_ms = limit_ms;
+                hooks.add_shell_hook(spec);
+                r = hooks.fire(proteus::HookEvent::PreToolUse, "{}", "write", [&] { return esc && all_run(); });
+            }
             const std::string what = shell + (esc ? ", Esc" : ", the time limit");
-            CHECK_CASE(r.cut_off == esc && (!esc || (beats.started("a") && (!two || beats.started("b")))), what + ": the hook hasn't been stopped");
+            CHECK_CASE(all_run() && r.cut_off == esc && has(told, "timed out") != esc, what + ": the hook hasn't been stopped: " + told);
             CHECK_CASE(!beats.still_runs("a") && !beats.still_runs("b"), what);
         }
     }
