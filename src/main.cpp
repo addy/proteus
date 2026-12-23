@@ -2335,8 +2335,9 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     auto tools = agent.tool_names(request.id);
     const auto check_names = [&] { return proteus::check_tool_names("--disable-tool", named_to_disable, tools); };
     auto known = check_names();
-    if (const auto saved = store.sessions_to_resume(); !known.ok() && resume_from_list && saved.ok()) {
-        for (const auto& session : *saved.value) tools.merge(agent.tool_names(session.id));
+    if (!known.ok() && resume_from_list) {
+        const auto saved = store.sessions_to_resume();
+        for (const auto& session : saved.value.value_or(std::vector<proteus::SessionRecord>{})) tools.merge(agent.tool_names(session.id));
         known = check_names();
     }
     if (!known.ok() && request.newest) {
