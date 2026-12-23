@@ -159,7 +159,11 @@ private:
             // by the files behind it where the target can't be read, like that of a Windows junction.
             const bool followed = rel == "hooks" || rel == "prompts" || rel == "certs" ||
                                   rel == "themes" || rel == "icons";
-            if (S_ISLNK(lst.st_mode) && !followed && count_link(rel)) return;
+            const std::string target = S_ISLNK(lst.st_mode) ? follow_link(rel) : "";
+            if (!target.empty() && !followed) {
+                out_.hashes[rel] = sha256_hex("link to " + target);
+                return;
+            }
             if (depth >= kTrustMaxDepth) out_.complete = false;
             else walk(rel, depth + 1);
         } else if (S_ISREG(st.st_mode)) {
@@ -168,17 +172,19 @@ private:
         }
     }
 
-    bool count_link(const std::string& rel) {
+    // A link names what it leads to, as a path in a script does. Returns the target, or nothing if this
+    // isn't a link or its target can't be read.
+    std::string follow_link(const std::string& rel) {
         char buf[4096];
         const ssize_t n = readlink(join_path(root_, rel).c_str(), buf, sizeof(buf));
-        if (n <= 0) return false;
+        if (n <= 0) return "";
         const std::string target(buf, static_cast<size_t>(n));
-        out_.hashes[rel] = sha256_hex("link to " + target);
-        add_names(rel, "/" + target);  // a part of a path, also when it is only a neighbour's name
-        return true;
+        add_names("", "/" + target);  // a part of a path, also when it is only a neighbour's name
+        return target;
     }
 
     void count(const std::string& rel) {
+        follow_link(rel);
         std::string full = join_path(root_, rel);
         // Never waits: a pipe could have taken the file's place.
         int fd = open(full.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
