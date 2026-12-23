@@ -916,8 +916,19 @@ TEST(everyday_typescript_runs) {
         {"const c = { a: 1 } satisfies Record<string, number>; return c.a;", "1"},
         {"const list = [1, 2] as const; return list.length;", "2"},
         {"return (1 as number) < 2 && (3 as any as number) > 2;", "true"},
+        {"const list = [1, 2];\nif (list.length as number < 5) return 'short';\nreturn 'long';", "short"},
+        {"const a: any = 1, b: any = 2; return a < b >= a;", "true"},
+        {"const n: unknown = 3; return [n as number < 5, n as number << 1, n as any > 2, n as bigint <= 3].join();", "true,6,true,true"},
+        // "as" binds like "<", so everything before it that binds tighter belongs to it.
+        {"const a = { x: 1 }, b = { y: 5 };\nreturn a.x + b.y as number * 2;", "12"},
+        {"return [1 + 2 as any as number * 3 + 1, 2 * 3 as number + 1, 1 - 2 as number - 3, 8 >> 1 as number + 1].join();", "10,7,-4,5"},
+        {"return [2 ** 3 as number ** 2, -2 as number ** 2, 1 < 2 as any + 1, 6 == 1 + 2 as number * 2].join();", "64,4,2,true"},
+        {"const n = 5, x = n > 3 ? n + 1 as number * 2 : 0; return x || n + 1 as number * 3;", "12"},
         {"const v = <number>5; return <any>v + 1;", "6"},
         {"const f = () => {\n  return <{\n    a: number;\n  }>{ a: 3 };\n};\nreturn f().a;", "3"},
+        {"type Item = { id: number };\nreturn [1, 2].map((n) => <Item>{ id: n });", "[{\"id\":1},{\"id\":2}]"},
+        {"const f = (n: number) => <any>{ a: n, ...{ b: 2 } }.b; return f(1);", "2"},
+        {"let ran = '';\n<any>{ a: 1 }.a;\n<any>function () { ran += 'f'; }();\n<any>class { static { ran += 'c'; } };\n<any>async function () { ran += 'a'; }();\nreturn ran;", "fca"},
         {"try { throw new Error('boom') } catch (e) { return `failed: ${(e as Error).message}`; }", "failed: boom"},
         {"const v = [7] as number[]\n[1].forEach(() => {})\nreturn v[0];", "7"},
         {"const o: Record<string, number[]> = {}; (o['a'] ?\?= []).push(1); (o as any).b = 2; return Object.keys(o).length;", "2"},
@@ -931,6 +942,8 @@ TEST(everyday_typescript_runs) {
         {"const all = await Promise.all<number>([1, 2].map(async (n) => n)); return all.length;", "2"},
         {"const tag = (s) => s[0]; return tag<string>`hi`;", "hi"},
         {"const Numbers = Array<number>; return new Numbers(3).length;", "3"},
+        {"const names = new Set<string>\nnames.add('a')\nreturn names.size", "1"},
+        {"class Box {}\nlet boxes\nboxes = new Set<Box>\nboxes.add(new Box)\nreturn boxes.size", "1"},
         {"const id = <T>(x: T): T => x; return id(5);", "5"},
         {"const id = <T,>(x: T): T => x; return id<number>(5);", "5"},
         {"const pick = async <\n  T extends object,\n  K extends keyof T = keyof T,\n>(o: T, k: K): Promise<T[K]> => o[k]; return await pick({ a: 4 }, 'a');", "4"},
@@ -1011,6 +1024,9 @@ TEST(valid_javascript_stays_as_it_is) {
             CHECK_CASE(!res.is_error && res.output == s.result, code + " -> " + res.output);
         }
     }
+    // As TypeScript, this would be a mistake.
+    const auto two = run_alone("const a = 1, b = 2, c = 3, d = 1, count = (...all) => all.length;\nreturn [[a < b, c >\n  d].length, count(a < b, c >\n  d, new Array<Number>(2))].join();");
+    CHECK_CASE(two.output == "2,3", two.output);
 }
 
 TEST(typescript_that_is_more_than_types_gets_a_hint) {
