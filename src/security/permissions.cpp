@@ -937,6 +937,7 @@ bool PermissionEngine::can_allow(const std::string& tool, std::optional<Approval
 TerminalQuestion::TerminalQuestion(std::function<bool()> withdrawn, int input) : withdrawn_(std::move(withdrawn)) {
     static std::mutex one_at_a_time;
     turn_ = lock_unless(one_at_a_time, withdrawn_);
+    if (turn_ && withdrawn_ && withdrawn_()) turn_.unlock();
     if (input < 0) input = own_input_ = open("/dev/tty", O_RDONLY | O_CLOEXEC);
     input_ = input < 0 ? STDIN_FILENO : input;
 }
@@ -951,6 +952,10 @@ std::optional<std::string> TerminalQuestion::read_line() {
     // What was typed before the question must not answer it.
     if (!std::exchange(cleared_, true) && isatty(input_)) (void)tcflush(input_, TCIFLUSH);
     for (;;) {
+        if (withdrawn_ && withdrawn_()) {
+            std::fputs("\n  Nobody waits for your answer any more.\n", stderr);
+            return std::nullopt;
+        }
         if (const size_t end = typed_.find('\n'); end != std::string::npos) {
             const std::string line = typed_.substr(0, end);
             typed_.erase(0, end + 1);
@@ -958,11 +963,7 @@ std::optional<std::string> TerminalQuestion::read_line() {
         }
         if (withdrawn_) {
             struct pollfd pfd {input_, POLLIN, 0};
-            if (poll(&pfd, 1, 100) <= 0) {
-                if (!withdrawn_()) continue;
-                std::fputs("\n  Nobody waits for your answer any more.\n", stderr);
-                return std::nullopt;
-            }
+            if (poll(&pfd, 1, 100) <= 0) continue;
         }
         char buf[1024];
         const ssize_t n = read(input_, buf, sizeof(buf));
