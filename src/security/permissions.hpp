@@ -260,8 +260,8 @@ public:
     // `read`.
     bool only_reads(const PermissionRequest& req) const;
 
-    // Whether a hook of the user can answer the question about this call. Commands that may open a file with keys always need
-    // the user, as such calls of the file tools do.
+    // Whether a hook of the user can answer the question about this call. Commands that may open a file with keys, or that
+    // name a file which a rule closes to `read`, always need the user, as such calls of the file tools do.
     bool hook_can_approve(const PermissionRequest& req, bool a_rule_asks) const;
 
     // Whether any call of this tool can go ahead. If nobody can be asked, a rule or the mode has to allow it.
