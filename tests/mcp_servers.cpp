@@ -1215,6 +1215,19 @@ TEST(questions_end_when_their_call_has_an_answer) {
     CHECK_CASE(has(second.output, "didn't answer within 2 seconds") && second.ms > 4500 && second.ms < kAtOnceMs, second.what());
 }
 
+// A message over stdio ends with its line, and a form is always an object.
+TEST(filled_in_forms_reach_the_server_in_one_line) {
+    for (const auto& [content, expected] : {
+             std::pair<std::string, std::string>{"{\n  \"text\": \" blue\"\n}", "accept blue"}, {"{}", "accept"}, {"", "accept"},
+             {"\"yes\"", ""}, {"[1, 2]", ""}, {"{\"text\": \"blue\"", ""}, {"{}}\n{\"text\":\" blue\"", ""},
+         }) {
+        StdioServer server({}, 3000);
+        server.mcp.set_elicitation_handler([&](const proteus::McpElicitationRequest&) { return proteus::McpElicitationResponse{"accept", content}; });
+        const std::string answer = server.call("form").output;
+        CHECK_CASE(answer == (expected.empty() ? "error: The answer can't be read" : expected), content + ": " + answer);
+    }
+}
+
 TEST(old_http_servers_get_a_connection_for_each_request) {
     // One that answers with HTTP/1.0 closes the connection soon, unless it says that it doesn't.
     for (const std::string header : {"", "Connection: keep-alive\r\n"}) {

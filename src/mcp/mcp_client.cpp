@@ -1119,7 +1119,12 @@ std::string McpClient::answer_elicitation(const QuestionPtr& question, const std
     }
     const McpElicitationResponse eres = ask ? ask(ereq) : default_cli_elicitation_prompt(ereq);
     std::string res_json = "{\"action\":\"" + eres.action + "\"";
-    if (eres.action == "accept" && !eres.content_json.empty()) res_json += ",\"content\":" + eres.content_json;
+    if (eres.action == "accept" && !eres.content_json.empty()) {
+        // Over stdio, a message ends with its line, so the content is written anew.
+        const JsonFile content("the answer", eres.content_json);
+        if (!content.root()) return build_jsonrpc_error(question->id, -32603, "The answer can't be read");
+        res_json += ",\"content\":" + val_to_json(content.root());
+    }
     return build_jsonrpc_result(question->id, res_json + "}");
 }
 

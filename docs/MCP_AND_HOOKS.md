@@ -224,7 +224,7 @@ The answer is a JSON object on `stdout`, or what the handler returns. Other text
 | `"updatedInput"` | Replaces the arguments of the call, or the text of the message |
 | `"updatedOutput"` | Replaces the result |
 | `"extraContext"` | Text for the model |
-| `"action": "accept"` or `"decline"`, `"content"` | Answers the question of an MCP server for you. Only your own hooks can accept |
+| `"action": "accept"` or `"decline"`, `"content"` | Answers the question of an MCP server for you. Only your own hooks can accept. `content` is an object with the fields of the form. If it is something else, Proteus declines |
 | `"continue": false`, `"stopReason"` | Ends the turn. If a tool has just been used, the answer counts as [incomplete](CLI_AND_TUI.md#incomplete-answers) |
 | `"systemMessage"` | A message for you |
 

@@ -363,7 +363,8 @@ void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
         else unclear(other("decision", decision) + list_words(kDecisions.words));
         if (word != "allow") out.reason = hook_value(find({"reason", "permissionDecisionReason"})).value_or("");
     }
-    out.updated_input = hook_value(find({"updatedInput"}));
+    // The answer to a question of a server is in "content".
+    if (ev != HookEvent::McpElicitation) out.updated_input = hook_value(find({"updatedInput"}));
     if (ev == HookEvent::PreToolUse && out.updated_input) {
         if (const JsonFile input("\"updatedInput\"", *out.updated_input); !input.root()) {
             unclear("answered with an input for the tool that can't be read (" + input.problem() + ")");
@@ -372,9 +373,12 @@ void hook_read_answer(HookEvent ev, const std::string& json, HookRun& run) {
     }
     if (yyjson_val* action = find({"action"}); action && ev == HookEvent::McpElicitation) {
         const std::string word = hook_value(action).value_or("");
-        if (word == "accept") {
-            out.action = HookAction::Allow;
-            out.updated_input = hook_value(find({"content"})).value_or("{}");
+        yyjson_val* const content = find({"content"});
+        if (word == "accept" && content && !yyjson_is_obj(content)) {
+            unclear("answered with a \"content\" that isn't an object, from { to }");
+        } else if (word == "accept") {
+            if (out.action != HookAction::Deny) out.action = HookAction::Allow;
+            out.updated_input = hook_value(content).value_or("{}");
         } else if (word == "decline" || word == "cancel") {
             out.action = HookAction::Deny;
         } else {
@@ -1764,6 +1768,8 @@ HookOutcome HookEngine::fire(HookEvent ev,
     const auto add = [&](HookOutcome one, bool of_project) {
         // What comes with a project can't approve anything.
         if (one.action == HookAction::Allow && of_project) one.action = HookAction::Continue;
+        // What a hook fills in for the user counts only together with its own approval.
+        if (ev == HookEvent::McpElicitation && one.action != HookAction::Allow) one.updated_input.reset();
         const bool too_late = ev == HookEvent::PostToolUse || ev == HookEvent::TurnEnd || !hook_can_refuse(ev);
         if (one.stop && !too_late && one.action != HookAction::Deny) {
             one.action = HookAction::Deny;

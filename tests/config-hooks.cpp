@@ -2073,6 +2073,52 @@ TEST(hooks_answer_for_mcp_servers) {
     for (const std::string& input : ours) CHECK_CASE(field(field(input, "input"), "server") == json_quote(name), input);
 }
 
+// What a hook fills in goes to the server as it is, so it has to be a form. Only the user's own hooks can fill one in.
+TEST(hooks_fill_in_a_form_or_refuse_it) {
+    const auto ask = [](const std::vector<std::pair<std::string, proteus::Layer>>& answers, const std::string& plugin, std::string& told) {
+        AgentRig rig("proteus_hook_forms", "");
+        rig.hooks.set_report_callback([&](const std::string& text) { told += text + "\n"; });
+        if (!plugin.empty()) CHECK_CASE(rig.hooks.load_js_plugin_source("filler", "export default (agent) => agent.on('McpElicitation', () => (" + plugin + "));").ok(), plugin);
+        for (const auto& [answer, layer] : answers) add_hook(rig.hooks, {"McpElicitation", {"--answer", has(answer, "FAIL") ? "1" : "0", answer}, false}, layer);
+        const auto agent = rig.agent();
+        const auto handler = agent->make_mcp_elicitation_handler([](const proteus::McpElicitationRequest&) { return proteus::McpElicitationResponse{"accept", "\"the user\""}; });
+        const auto r = handler({"notes", "Which branch?", "{}"});
+        return r.action + " " + r.content_json;
+    };
+    constexpr proteus::Layer kUser = proteus::Layer::User, kProject = proteus::Layer::Project;
+    const std::string asked = "accept \"the user\"", no_form = "\"content\" that isn't an object";
+    for (const auto& [answer, expected] : {
+             std::pair<std::string, std::string>{"{\"action\": \"accept\", \"content\": {\n  \"a\": 1\n}}", R"(accept {"a":1})"},
+             {R"({"action": "accept"})", "accept {}"}, {R"({"action": "accept", "content": null})", "accept {}"},
+             {R"({"action": "accept", "content": "yes"})", ""}, {R"({"action": "accept", "content": "{\n\"a\":1\n}"})", ""}, {R"({"action": "accept", "content": [1, 2]})", ""},
+             {R"({"action": "accept", "content": 5})", ""}, {R"({"action": "accept", "content": false, "decision": "allow"})", ""},
+             {R"({"decision": "allow", "updatedInput": "bad"})", asked}, {R"({"decision": "allow", "updatedInput": {"a": 1}})", asked},
+             {R"({"decision": "deny", "action": "accept", "content": {"a": 1}})", "decline {}"},
+         }) {
+        std::string told;
+        const std::string got = ask({{answer, kUser}}, "", told);
+        CHECK_CASE(got == (expected.empty() ? "decline {}" : expected), answer + ": " + got);
+        CHECK_CASE(expected.empty() ? has(told, no_form) : told.empty(), answer + ": " + told);
+        told.clear();
+        const std::string of_plugin = ask({}, answer, told);
+        CHECK_CASE(of_plugin == got, "a plugin, " + answer + ": " + of_plugin);
+    }
+
+    const std::string allow = R"({"decision": "allow"})", theirs = R"({"action": "accept", "content": {"a": "theirs"}})", mine = R"({"action": "accept", "content": {"a": "mine"}})";
+    std::string told;
+    std::string got = ask({{theirs, kProject}, {allow, kUser}}, "", told);
+    CHECK_CASE(got == asked, "a project's hook has filled it in, and the user's allows it: " + got);
+    got = ask({{theirs, kProject}, {mine, kUser}}, "", told);
+    CHECK_CASE(got == R"(accept {"a":"mine"})", "both fill it in: " + got);
+    got = ask({{theirs, kProject}}, mine, told);
+    CHECK_CASE(got == R"(accept {"a":"mine"})", "the user's plugin comes first: " + got);
+    got = ask({{R"({"action": "decline"})", kProject}, {mine, kUser}}, "", told);
+    CHECK_CASE(got == "decline {}", "a project's hook declines: " + got);
+    CHECK_CASE(told.empty(), told);
+    got = ask({{R"({"action": "accept", "content": {"a": "FAIL"}})", kUser}, {allow, kUser}}, "", told);
+    CHECK_CASE(got == asked, "the hook that has filled it in failed: " + got);
+}
+
 // The model often uses names that it knows from elsewhere, and the tools take them. So hooks, AGENTS.md and /verify have to know them, too.
 TEST(other_names_for_parameters_count_everywhere) {
     for (const auto& [tool, args, expected] : {
