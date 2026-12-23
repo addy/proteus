@@ -791,6 +791,25 @@ TEST(hooks_that_never_run_are_reported) {
     CHECK_CASE(warnings.size() == 1 && has(warnings[0], "/hooks: it is a link to a folder that doesn't exist. The plugins in it don't load."), warnings.empty() ? "" : warnings[0]);
 }
 
+// JavaScript can throw anything, also nothing.
+TEST(errors_without_a_text_have_a_reason) {
+    const std::string reason = "It threw an error without a text";
+    for (const std::string what : {"''", "undefined", "'  '"}) {
+        const Hooks at_start({}, "export default () => { throw " + what + "; };");
+        CHECK_CASE(has(at_start.told(), "load error: " + reason), what + " at the start: " + at_start.told());
+        Hooks hooks({}, "export default (agent) => {\n"
+                        "  agent.on('PreToolUse', async () => { throw " + what + "; });\n"
+                        "  agent.registerTool({name: 'shelf', description: 'x', parameters: {type: 'object'}, execute: () => { throw " + what + "; }});\n"
+                        "  agent.registerCommand('greet', 'x', async () => { throw " + what + "; });\n};");
+        EXPECT_TRUE(hooks.fire().action == proteus::HookAction::Deny);
+        CHECK_CASE(has(hooks.told(), "failed: " + reason), what + " in a handler: " + hooks.told());
+        const auto tool = hooks.engine.execute_plugin_tool("shelf", "{}");
+        CHECK_CASE(tool.is_error && has(tool.output, reason), what + " in a tool: " + tool.output);
+        const auto command = hooks.engine.invoke_plugin_command("greet", "");
+        CHECK_CASE(!command.ok() && has(command.error->message, reason), what + " in a command");
+    }
+}
+
 TEST(plugins_can_start_with_a_wait) {
     Hooks hooks({}, "export default async (agent) => { await null; agent.on('PreToolUse', () => ({decision: 'deny', reason: 'waited'})); };");
     const auto outcome = hooks.fire("ls");
