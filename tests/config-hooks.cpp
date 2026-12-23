@@ -2243,6 +2243,9 @@ TEST(other_names_for_parameters_count_everywhere) {
              {"shell", R"({"script":"ls","timeout_seconds":3})", R"({"command":"ls","timeout":3})"}, {"shell", R"({"command":"ls","command":"rm"})", R"({"command":"ls"})"},
              {"grep", R"({"pattern":"x","include":"*.c","-i":true,"output_mode":"files_with_matches"})", R"({"pattern":"x","glob":"*.c","ignore_case":true,"files_only":true})"},
              {"code_exec", R"({"file_path":"b"})", R"({"file_path":"b"})"}, {"write", "not JSON", "not JSON"},
+             // Of two names, the tool takes the one with a value that it can use.
+             {"read", R"({"path":"a","limit":"1e2","lines":20})", R"({"path":"a","limit":20})"}, {"read", R"({"path":"a","limit":" 7 ","lines":20})", R"({"path":"a","limit":" 7 "})"},
+             {"watch", R"({"kind":"timer","delay_seconds":3,"timeout_sec":9})", R"({"kind":"timer","delay":3,"timeout":9})"},
          }) {
         CHECK_CASE(proteus::usual_tool_args(tool, args) == expected, std::string(args) + ": " + proteus::usual_tool_args(tool, args));
     }

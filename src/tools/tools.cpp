@@ -106,29 +106,29 @@ static int64_t json_get_i64(yyjson_val* obj, const char* key, int64_t def = 0) {
     return def;
 }
 
+// A whole number, also as a text. Nothing if the tools can't use it.
+static std::optional<int64_t> json_whole_number(yyjson_val* v) {
+    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
+    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
+    if (yyjson_is_real(v)) {
+        const double d = yyjson_get_real(v);
+        if (std::isfinite(d)) return static_cast<int64_t>(d);
+    }
+    if (yyjson_is_str(v) && yyjson_get_len(v) > 0) {
+        char* end = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(yyjson_get_str(v), &end, 10);
+        while (std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (errno == 0 && *end == '\0') return static_cast<int64_t>(parsed);
+    }
+    return std::nullopt;
+}
+
 static int64_t json_get_i64_alias(yyjson_val* obj,
                                   std::initializer_list<const char*> keys,
                                   int64_t def = 0) {
-    if (!obj || !yyjson_is_obj(obj)) return def;
     for (const char* k : keys) {
-        yyjson_val* v = yyjson_obj_get(obj, k);
-        if (!v) continue;
-        if (yyjson_is_sint(v)) return yyjson_get_sint(v);
-        if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
-        if (yyjson_is_real(v)) {
-            double d = yyjson_get_real(v);
-            if (std::isfinite(d)) return static_cast<int64_t>(d);
-        }
-        if (yyjson_is_str(v)) {
-            const char* s = yyjson_get_str(v);
-            if (s && *s != '\0') {
-                char* end = nullptr;
-                errno = 0;
-                long long parsed = std::strtoll(s, &end, 10);
-                while (end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-                if (errno == 0 && end && *end == '\0') return static_cast<int64_t>(parsed);
-            }
-        }
+        if (const auto number = json_whole_number(yyjson_obj_get(obj, k))) return *number;
     }
     return def;
 }
@@ -303,8 +303,12 @@ static const std::vector<ToolParameter>& tool_parameters() {
         {{"grep"}, Number, {"context", "-C"}},
         {{"grep"}, Number, {"max_results", "head_limit"}},
         {{"shell"}, Text, {"command", "cmd", "script"}},
-        {{"shell"}, Any, {"timeout_ms", "timeout_msec"}},
-        {{"shell"}, Any, {"timeout", "timeout_seconds", "timeout_sec"}},
+        {{"shell", "watch", "bg_wait"}, Any, {"timeout_ms", "timeout_msec"}},
+        {{"shell", "watch", "bg_wait"}, Any, {"timeout", "timeout_seconds", "timeout_sec"}},
+        {{"watch"}, Number, {"delay_ms", "delay_msec"}},
+        {{"watch"}, Number, {"delay", "delay_seconds", "duration_seconds"}},
+        {{"watch"}, Number, {"interval_ms", "interval_msec"}},
+        {{"watch"}, Number, {"interval", "interval_seconds"}},
         {{"watch"}, Text, {"target", "task_id", "path", "id"}},
         {{"watch"}, Text, {"pattern", "glob"}},
         {{"bg_inspect", "bg_wait", "bg_cancel"}, Text, {"id", "task_id"}},
@@ -319,11 +323,10 @@ static yyjson_mut_val* with_usual_names(yyjson_mut_doc* doc, yyjson_val* object,
         if (std::find(p.tools.begin(), p.tools.end(), tool) == p.tools.end()) continue;
         const auto counts = [&](const char* name) {
             yyjson_val* value = yyjson_obj_get(object, name);
-            double number = 0;
             switch (p.kind) {
                 case ToolParameter::Kind::Text: return yyjson_is_str(value);
                 case ToolParameter::Kind::Flag: return yyjson_is_bool(value);
-                case ToolParameter::Kind::Number: return json_parse_number(value, number);
+                case ToolParameter::Kind::Number: return json_whole_number(value).has_value();
                 case ToolParameter::Kind::Any: return value != nullptr && !yyjson_is_null(value);
             }
             return false;
