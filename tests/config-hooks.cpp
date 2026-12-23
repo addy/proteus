@@ -1618,6 +1618,26 @@ TEST(hooks_know_subagents) {
     CHECK_CASE(events == "\"SessionStart\" \"UserPromptSubmit\" \"SubagentStart\" \"SubagentStop\" \"Stop\" ", events);
 }
 
+// A hook at SubagentStart can write a log, or ask somebody. In a session, it only hears of a subagent that may start.
+TEST(replay_asks_hooks_only_about_subagents_that_may_start) {
+    using enum proteus::PermissionEffect;
+    struct Case { std::optional<proteus::PermissionEffect> rule; bool yolo, asked; };
+    for (const Case& c : {Case{Deny, true, false}, {Deny, false, false}, {{}, true, true}, {{}, false, true}, {Allow, false, true}}) {
+        AgentRig rig("proteus_replay_subagent", "");
+        rig.perms.set_yolo(c.yolo);
+        if (c.rule) rig.perms.add_rule({*c.rule, "subagent", "", "config"});
+        EXPECT_TRUE(rig.hooks.load_js_plugin_source("guard", "export default (agent) => agent.on('SubagentStart', () => { agent.setStatusSlot('asked', 'yes'); "
+                                                             "return {decision: 'deny', reason: 'Not that'}; });").ok());
+        const proteus::CassetteEntry recorded{"1", "", "subagent", R"({"prompt":"Look"})", "deny", true, "Permission denied"};
+        const auto report = proteus::replay_entries_policies({recorded}, "test", rig.ws, &rig.perms, &rig.hooks);
+        EXPECT_TRUE(report.ok() && report.value->steps.size() == 1);
+        const auto& step = report.value->steps[0];
+        const std::string what = std::string(c.rule ? proteus::permission_effect_name(*c.rule) : "no rule") + (c.yolo ? " in yolo: " : ": ");
+        CHECK_CASE(rig.hooks.status_slots().contains("asked") == c.asked, what + (c.asked ? "the hook wasn't asked" : "the hook was asked"));
+        CHECK_CASE(step.replayed_decision == "deny" && step.blocked_by_hook == c.asked && step.hook_reason == (c.asked ? "Not that" : ""), what + step.replayed_decision + " " + step.hook_reason);
+    }
+}
+
 // A hook is only left out if the same file has another one that is equal in everything and has seen the same input.
 TEST(copies_of_a_hook_replace_nothing) {
     using enum proteus::HookAction;
