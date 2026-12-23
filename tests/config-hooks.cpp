@@ -2257,8 +2257,10 @@ TEST(hooks_after_a_tool_talk_to_the_model) {
     (void)unlink(log.c_str());
     (void)engine.fire(proteus::HookEvent::PostToolUse, R"({"tool":"shell","input":{},"output":"exit_code: 0\nfine"})", "shell");
     (void)engine.fire(proteus::HookEvent::PostToolUse, R"({"tool":"shell","input":{},"output":"exit_code: 3 (12 s)\noops","isError":true})", "shell");
+    (void)engine.fire(proteus::HookEvent::PostToolUse, R"({"tool":"shell","input":{},"output":"exit_code: 0\nfine","isError":false})", "shell");
     const auto inputs = lines_of(log);
-    CHECK_CASE(inputs.size() == 2 && field(inputs[0], "tool_response") == R"({"stdout":"fine","stderr":"","interrupted":false,"isImage":false})" &&
+    CHECK_CASE(inputs.size() == 3 && field(inputs[0], "tool_response") == R"({"stdout":"fine","stderr":"","interrupted":false,"isImage":false})" &&
+                   field(inputs[2], "tool_response") == field(inputs[0], "tool_response") && field(inputs[2], "error").empty() &&
                    field(inputs[1], "error") == R"("Exit code 3\noops")", read_file_str(log));
 }
 
