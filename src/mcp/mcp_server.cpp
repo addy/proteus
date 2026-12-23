@@ -702,10 +702,20 @@ std::vector<ToolSpec> McpServer::exposed_tool_specs(bool also_useless) const {
     return out;
 }
 
+std::string McpServer::ClientCall::why_ended() {
+    const std::lock_guard<std::mutex> lock(mu);
+    return ended;
+}
+
 ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
                                              const std::string& args_json,
-                                             const std::string& parent_call_id) {
+                                             const std::string& parent_call_id,
+                                             ClientCall& request) {
     int64_t t0 = unix_now_ms();
+    const TurnScope::WhyOver why_over = [&request] { return request.why_ended(); };
+    const TurnScope turn(&why_over);
+    const auto not_started = [](const std::string& why) { return ToolExecutionResult{"Error: " + why + " This call didn't run.", true, "", "deny"}; };
+    if (const std::string why = why_over(); !why.empty()) return not_started(why);
     std::string effective_args = usual_tool_args(name, args_json.empty() ? "{}" : args_json);
 
     auto log_audit_entry = [&](const std::string& call_id,
@@ -750,6 +760,15 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
 
     const auto folder = [&] { return tool_call_folder(opts_.workspace_dir, name, effective_args); };
 
+    const auto fire = [&](HookEvent ev, const std::string& payload) {
+        HookOutcome out = hooks_->fire(ev, payload, name, nullptr, opts_.workspace_dir);
+        if (out.stop) {
+            const std::lock_guard<std::mutex> lock(request.mu);
+            if (request.ended.empty()) request.ended = why_turn_ended(out);
+        }
+        return out;
+    };
+
     // 1. PreToolUse hooks
     HookOutcome before;
     std::vector<std::pair<std::string, std::string>> facts;
@@ -759,13 +778,15 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         if (permissions_) facts.emplace_back("permission_mode", approval_mode_name(permissions_->mode()));
         std::string payload = mcpsrv::mcpsrv_make_hook_payload(
             session_id_, name, effective_args, "", false, parent_call_id, folder());
-        before = hooks_->fire(HookEvent::PreToolUse, add_hook_facts(payload, facts), name, nullptr, opts_.workspace_dir);
+        before = fire(HookEvent::PreToolUse, add_hook_facts(payload, facts));
         if (before.updated_input) effective_args = *before.updated_input;
         if (before.action == HookAction::Deny) {
             ToolExecutionResult denied{output_after_hooks("Blocked by PreToolUse hook: " + before.reason, before, {}), true, "", "deny"};
             log_audit_entry(generate_id("tc"), "deny", denied);
             return denied;
         }
+        // In the meantime, one of another call can have ended the script.
+        if (const std::string why = why_over(); !why.empty()) return not_started(why);
     }
     const std::optional<HookVerdict> hooks_say = verdict_of(before);
     const HookVerdict* const verdict = hooks_say ? &*hooks_say : nullptr;
@@ -774,8 +795,10 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         if (hooks_) {
             std::string payload = mcpsrv::mcpsrv_make_hook_payload(
                 session_id_, name, effective_args, res.output, res.is_error, parent_call_id, folder());
-            const auto after = hooks_->fire(HookEvent::PostToolUse, add_hook_facts(payload, facts), name);
+            const auto after = fire(HookEvent::PostToolUse, add_hook_facts(payload, facts));
             res.output = output_after_hooks(std::move(res.output), before, after);
+            // The client doesn't see hooks, so its model has to read it here.
+            if (after.stop && parent_call_id.empty()) res.output += (res.output.empty() ? "" : "\n\n") + why_turn_ended(after);
         }
         return res;
     };
@@ -842,16 +865,17 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
 
         CodeModeOptions cm_opts;
         cm_opts.timeout_ms = timeout_ms;
+        cm_opts.why_turn_ended = why_over;
         cm_opts.why_no_files = [this](const std::string& tool) {
             return is_tool_exposed(tool) ? why_no_search(permissions_, opts_.workspace_dir, tool) : "This server doesn't offer `" + tool + "`.";
         };
         CodeModeEngine engine(
             store_, nullptr,
-            [this](const std::string& nested_tool,
-                   const std::string& nested_args,
-                   const std::string& parent_id,
-                   const std::function<bool()>& /*script_is_over*/) {
-                return dispatch_tool(nested_tool, nested_args, parent_id);
+            [this, &request](const std::string& nested_tool,
+                             const std::string& nested_args,
+                             const std::string& parent_id,
+                             const std::function<bool()>& /*script_is_over*/) {
+                return dispatch_tool(nested_tool, nested_args, parent_id, request);
             },
             opts_.workspace_dir);
         auto cm = engine.execute(code, session_id_, call_id, cm_opts);
@@ -1020,7 +1044,8 @@ std::string McpServer::handle_tools_call(std::string_view id_json, yyjson_val* p
     if (!session_saved_ && store_ && store_->is_open()) {
         session_saved_ = store_->create_session(opts_.workspace_dir, "mcp-server", opts_.server_name, "serve-mcp", "", session_id_).ok();
     }
-    ToolExecutionResult res = dispatch_tool(tool_name, args_json, "");
+    ClientCall request;
+    ToolExecutionResult res = dispatch_tool(tool_name, args_json, "", request);
 
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(doc);

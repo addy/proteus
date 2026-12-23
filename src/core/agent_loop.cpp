@@ -1202,18 +1202,25 @@ HookOutcome AgentLoop::fire_hooks(HookEvent ev, const std::string& payload, cons
         facts.emplace_back("agent_id", cfg_.subagent_id);
         facts.emplace_back("agent_type", cfg_.subagent_role);
     }
-    return hooks_->fire(ev, add_hook_facts(payload, facts), subject, should_cancel, cfg_.workspace_dir);
+    HookOutcome out = hooks_->fire(ev, add_hook_facts(payload, facts), subject, should_cancel, cfg_.workspace_dir);
+    remember_stop(out);
+    return out;
 }
 
-void AgentLoop::remember_stop(const HookOutcome& hooks) {
+void AgentLoop::remember_stop(const HookOutcome& hooks) const {
     if (!hooks.stop) return;
     std::lock_guard<std::mutex> lock(stop_mu_);
-    if (!stop_) stop_ = trim(*hooks.stop);
+    if (!stop_) stop_ = {trim(*hooks.stop), proteus::why_turn_ended(hooks)};
 }
 
-std::optional<std::string> AgentLoop::wanted_stop() const {
+std::string AgentLoop::why_turn_ended() const {
     std::lock_guard<std::mutex> lock(stop_mu_);
-    return stop_;
+    return stop_ ? stop_->text : "";
+}
+
+void AgentLoop::forget_stop() {
+    std::lock_guard<std::mutex> lock(stop_mu_);
+    stop_.reset();
 }
 
 // Names of the parts that the model is told about, see FrozenPrefix::told.
@@ -1955,6 +1962,7 @@ std::string AgentLoop::why_no_commands() const {
 ToolExecutionResult AgentLoop::run_users_command(const std::string& command, const std::function<bool()>& should_cancel,
                                                  const std::function<void(const std::string&)>& on_output) {
     if (const std::string why = why_no_commands(); !why.empty()) return {why + ".", true, "", "deny"};
+    forget_stop();
     if (session_id_.empty()) {
         if (const auto st = init_session(); !st.ok()) return {st.error->message, true, "", "deny"};
     }
@@ -2008,6 +2016,7 @@ std::optional<std::string> users_command_output(const Message& message, std::str
 
 McpClient::SamplingHandler AgentLoop::make_mcp_sampling_handler() {
     return [this](const McpSamplingRequest& sreq) -> Result<McpSamplingResponse> {
+        const TurnScope call_runs(nullptr);  // so it may still ask
         const auto cancelled = [&] { return sreq.cancelled && sreq.cancelled(); };
         const char* const kCancelled = "The request was cancelled";
         std::string perm_tool = "mcp_sampling:" + sreq.server_name;
@@ -2521,6 +2530,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
                                                            const std::function<bool()>& should_cancel,
                                                            Caller caller) {
     int64_t t0 = unix_now_ms();
+    if (const std::string why = why_turn_ended(); !why.empty()) return Result<PromotedToolDef>::Err(why + " This call didn't run.");
     if (!overlay_) {
         return Result<PromotedToolDef>::Err("OverlayFS unavailable for tool promotion");
     }
@@ -2701,6 +2711,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
                                                 const std::function<bool()>& should_cancel,
                                                 Caller caller) {
     int64_t t0 = unix_now_ms();
+    if (const std::string why = why_turn_ended(); !why.empty()) return Status::Err(why + " This call didn't run.");
     if (!overlay_) {
         return Status::Err("OverlayFS unavailable for deleting promoted tool");
     }
@@ -3054,12 +3065,13 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     std::function<void(const RetryPause&)> parent_pause;
     if (!background) parent_pause = on_pause_;  // a subagent in the background may outlive it
 
+    const auto at_end = std::make_shared<HookOutcome>();  // what the SubagentEnd hooks have said
     auto make_runner = [&](std::function<bool()> parent_cancel) {
         return [child_cfg, sub_prompt, args_json, sub_id, parent_sid, spill_dir_copy,
                 shared_dry_run,
                 use_worktree, keep_worktree, wt_repo_root, wt_path, cancel_flag,
                 http_ptr, overlay_ptr, store_ptr, perms_ptr, shells_ptr, mcp_ptr,
-                hooks_ptr, tracker, parent_pause, on_refusal = on_refusal_,
+                hooks_ptr, tracker, parent_pause, at_end, on_refusal = on_refusal_,
                 parent_cancel = std::move(parent_cancel)]() -> ToolExecutionResult {
             WorktreeGuard wt_guard;
             if (use_worktree) {
@@ -3206,7 +3218,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                 std::string payload = make_hook_payload(child_session_id, "subagent", args_json,
                                                         res.output, res.is_error);
                 payload = add_hook_facts(payload, {{"agent_id", sub_id}, {"agent_type", child_cfg.subagent_role}});
-                (void)hooks_ptr->fire(HookEvent::SubagentEnd, payload, "subagent", a_moment_after(child_cbs.should_cancel));
+                *at_end = hooks_ptr->fire(HookEvent::SubagentEnd, payload, "subagent", a_moment_after(child_cbs.should_cancel));
             }
             return res;
         };
@@ -3229,6 +3241,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
     ToolExecutionResult result;
     std::thread worker([&]() { result = runner(); });
     worker.join();
+    remember_stop(*at_end);
     return result;
 }
 
@@ -3330,6 +3343,10 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                   Caller caller) {
     int64_t t0 = unix_now_ms();
     const QuestionScope questions(&should_cancel);
+    const TurnScope::WhyOver why_over = [this] { return why_turn_ended(); };
+    const TurnScope turn(&why_over);
+    const auto not_started = [](const std::string& why) { return ToolExecutionResult{"Error: " + why + " This call didn't run.", true, "", "deny"}; };
+    if (const std::string why = why_over(); !why.empty()) return not_started(why);
     std::string mcp_server, mcp_tool;
     const bool is_mcp_tool = mcp_ ? mcp_->find_server_of_tool(tool_name, mcp_server, mcp_tool)
                                   : McpManager::parse_qualified_tool_name(tool_name, mcp_server, mcp_tool);
@@ -3369,7 +3386,6 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
                                                 "", false, parent_call_id, folder());
         before = fire_hooks(HookEvent::PreToolUse, payload, hook_name, facts, should_cancel);
-        remember_stop(before);
         if (before.updated_input) {
             args_changed = *before.updated_input != effective_args;
             effective_args = *before.updated_input;
@@ -3377,6 +3393,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         if (before.action == HookAction::Deny) return refuse(output_after_hooks("Blocked by PreToolUse hook: " + before.reason, before, {}));
         // The hook may have had no time for its decision.
         if (ends_soon() || (should_cancel && should_cancel())) return {"Error: Cancelled before the call", true, "", "deny"};
+        // In the meantime, one of another call can have ended the turn.
+        if (const std::string why = why_over(); !why.empty()) return not_started(why);
     }
 
     auto apply_post_hook = [&](ToolExecutionResult res) {
@@ -3387,7 +3405,6 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                     res.output, res.is_error, parent_call_id, folder());
             // Hooks may want to take something out of the output.
             const auto after = fire_hooks(HookEvent::PostToolUse, payload, hook_name, facts, a_moment_after(should_cancel));
-            remember_stop(after);
             res.output = output_after_hooks(std::move(res.output), before, after);
         }
         return res;
@@ -3485,6 +3502,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         CodeModeOptions opts;
         opts.timeout_ms = timeout_ms;
         opts.should_cancel = should_cancel;
+        opts.why_turn_ended = why_over;
         opts.why_no_files = [this, caller](const std::string& tool) { return why_no_files(tool, caller); };
         opts.file_rules = [this](const std::string& tool) { return file_rules(tool); };
         std::atomic<bool> only_read{true};  // calls in Promise.all come from several threads
@@ -3738,6 +3756,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         opts.nested_depth = tl_promoted_depth;
         opts.max_nested_depth = kMaxPromotedNestedDepth;
         opts.should_cancel = should_cancel;
+        opts.why_turn_ended = why_over;
         opts.why_no_files = [this, caller](const std::string& tool) { return why_no_files(tool, caller); };
         opts.file_rules = [this](const std::string& tool) { return file_rules(tool); };
         ScriptImages images;
@@ -4259,6 +4278,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     opts.timeout_ms = 60000;
     opts.count_server_time = true;
     opts.should_cancel = cbs.should_cancel;
+    opts.why_turn_ended = [this] { return why_turn_ended(); };
     opts.why_no_files = [this](const std::string& tool) { return why_no_files(tool, Caller::VerifyScript); };
     opts.file_rules = [this](const std::string& tool) { return file_rules(tool); };
     opts.ctx_json =
@@ -4384,10 +4404,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                                         std::vector<ImageAttachment> images) {
     TurnSummary& summary = last_turn_;
     summary = {};
-    {
-        std::lock_guard<std::mutex> lock(stop_mu_);
-        stop_.reset();
-    }
+    forget_stop();
     if (session_id_.empty()) {
         auto st = init_session();
         if (!st.ok()) return Result<TurnSummary>::Err(st.error->message);
@@ -4552,6 +4569,15 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         return normalize_slashes(resolve_workspace_path(cfg_.workspace_dir, p));
     };
 
+    // Whether a hook has ended the turn with "continue": false.
+    const auto stopped_by_hook = [&] {
+        std::lock_guard<std::mutex> lock(stop_mu_);
+        if (!stop_) return false;
+        summary.incomplete_kind = "stopped_by_hook";
+        summary.incomplete_reason = "A hook has stopped the turn" + (stop_->reason.empty() ? "." : ": " + stop_->reason);
+        return true;
+    };
+
     auto record_tool_outcome = [&](const ToolCall& tc, ToolResultMessage& tr_msg) {
         std::string path_key;
         if (tc.name == "edit" || tc.name == "write" || tc.name == "read") {
@@ -4673,6 +4699,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                     return Result<TurnSummary>::Err("Cancelled by user");
                 }
                 if (!res.ok() && cbs.on_notice) cbs.on_notice(res.error->message);
+                if (stopped_by_hook()) return Result<TurnSummary>::Ok(turn_track_guard.finish());
             }
         }
         ++turns_since_auto_compact;
@@ -5008,6 +5035,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                         if (verdict.cancelled || (cbs.should_cancel && cbs.should_cancel())) {
                             return Result<TurnSummary>::Err("Cancelled by user");
                         }
+                        if (stopped_by_hook()) return Result<TurnSummary>::Ok(turn_track_guard.finish());
                         summary.verified = verdict.passed && !verdict.script_error;
                         if (!verdict.passed) {
                             ++verify_attempts;
@@ -5241,7 +5269,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
                 add_message(std::move(tool_msg));
                 return Result<TurnSummary>::Err("Cancelled by user");
             }
-            if (wanted_stop()) {
+            if (!why_turn_ended().empty()) {
                 skip_the_rest("Error: a hook stopped the turn before this call started. It did not run.");
                 break;
             }
@@ -5369,11 +5397,7 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
         add_message(std::move(tool_msg));
         if (!changes.empty()) save_session_state();
 
-        if (const auto why = wanted_stop()) {
-            summary.incomplete_kind = "stopped_by_hook";
-            summary.incomplete_reason = "A hook has stopped the turn" + (why->empty() ? "." : ": " + *why);
-            return Result<TurnSummary>::Ok(turn_track_guard.finish());
-        }
+        if (stopped_by_hook()) return Result<TurnSummary>::Ok(turn_track_guard.finish());
     }
 
     if (is_blank_text(summary.final_text)) {

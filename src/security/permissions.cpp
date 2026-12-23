@@ -1018,6 +1018,14 @@ bool PermissionEngine::hook_can_approve(const PermissionRequest& req, bool a_rul
 }
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const HookVerdict* hook) {
+    const TurnScope::WhyOver* const turn = TurnScope::current();
+    PermissionDecision decision = decide(asked, hook, turn);
+    // A hook of another call can have ended the turn while the user was asked about this one.
+    if (std::string why = decision.allowed && turn ? (*turn)() : ""; !why.empty()) decision = {false, "deny", std::move(why)};
+    return decision;
+}
+
+PermissionDecision PermissionEngine::decide(const PermissionRequest& asked, const HookVerdict* hook, const TurnScope::WhyOver* turn) {
     PermissionRequest req = complete(asked);
     const std::string* const hook_question = hook && !hook->allows ? &hook->question : nullptr;
     bool is_locked_ask = false, a_rule_asks = false;
@@ -1071,6 +1079,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
         req.from_script = req.withdrawn != nullptr;
     }
     if (!req.withdrawn && QuestionScope::current()) req.withdrawn = *QuestionScope::current();
+    if (req.withdrawn && turn) req.withdrawn = [turn, before = std::move(req.withdrawn)] { return before() || !(*turn)().empty(); };
 
     // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
     // and re-evaluate rules after acquiring the lock so AllowSession/AllowAlways/Yolo answers apply immediately.

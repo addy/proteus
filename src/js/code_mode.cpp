@@ -80,6 +80,7 @@ struct SandboxState {
     size_t max_output_bytes = 49152;
     const std::function<bool()>* should_cancel = nullptr;
     std::function<bool()> is_over;  // cancelled, out of time or stopped
+    std::function<std::string()> why_turn_ended;  // see CodeModeOptions, never empty here
     std::atomic<bool> stopped{false};  // the script goes on no more, so its calls have to end, too
     std::atomic<bool> cancelled{false};
     std::atomic<bool> timed_out{false};
@@ -116,7 +117,7 @@ int qjs_interrupt_handler(JSContext* ctx, void* opaque) {
         st->async_cv.notify_all();
         return 1;
     }
-    return memory_stops_script(JS_GetRuntime(ctx)) ? 1 : 0;
+    return memory_stops_script(JS_GetRuntime(ctx)) || !st->why_turn_ended().empty() ? 1 : 0;
 }
 
 // `replacer` is the one of JSON.stringify().
@@ -898,6 +899,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     state.max_output_bytes = opts.max_output_bytes;
     state.should_cancel = opts.should_cancel ? &opts.should_cancel : nullptr;
     state.is_over = [&state] { return state.stopped.load() || (state.should_cancel && (*state.should_cancel)()) || state.clock.is_over(); };
+    state.why_turn_ended = opts.why_turn_ended ? opts.why_turn_ended : [] { return std::string(); };
     state.nested_depth = opts.nested_depth;
     state.max_nested_depth = opts.max_nested_depth;
     state.script_name = opts.script_name;
@@ -1014,7 +1016,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         if (state.timed_out.load()) {
             return "Code Mode timed out after " + std::to_string(opts.timeout_ms) + " ms";
         }
-        return "";
+        return state.why_turn_ended();
     };
     auto check_abort = [&]() -> bool {
         if (state.should_cancel && (*state.should_cancel)()) {
@@ -1045,6 +1047,15 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     };
     std::string shown;          // what the script has returned
     std::string stopped_calls;  // those that hadn't ended when its time was over, although the script itself had
+    const auto wait_for_calls = [&](int64_t wait_ms, bool also_for_servers) {
+        std::unique_lock<std::mutex> lk(state.async_mu);
+        const bool for_user = std::all_of(state.active_calls.begin(), state.active_calls.end(), [](const auto& call) { return call->clock.waits_for_user(); });
+        state.clock.stand_still(also_for_servers || for_user ? only_waits_since(state) : ScriptClock::kNever, for_user);
+        state.async_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+            return state.completed_count.load() > 0 || state.cancelled.load() || state.timed_out.load();
+        });
+        state.clock.go_on();
+    };
     if (JS_IsException(promise)) {
         fail(js_exception_to_string(ctx, max_error_bytes));
     } else {
@@ -1052,7 +1063,12 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         bool stopped = false;
         // It's no error if the script itself has ended and only calls that it doesn't wait for are still open.
         const auto has_to_stop = [&] {
-            if (stopped || !check_abort()) return stopped;
+            if (stopped) return true;
+            if (!check_abort()) {
+                if (state.why_turn_ended().empty()) return false;
+                fail("");
+                return stopped = true;
+            }
             stopped = true;
             if (!state.timed_out.load() || !has_ended() || JS_IsJobPending(rt)) {
                 fail("");
@@ -1132,25 +1148,19 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
 
             // 5. Wait briefly for any worker completion (wakes immediately on finish, for the next timer, or 25ms for
             // cancel/deadline).
-            const int64_t wait_ms = has_timer ? std::clamp<int64_t>(timer->due_ms - unix_now_ms(), 0, 25) : 25;
-            std::unique_lock<std::mutex> lk(state.async_mu);
             // Once the script has ended, it doesn't wait for servers anymore.
-            const bool for_user = std::all_of(state.active_calls.begin(), state.active_calls.end(), [](const auto& call) { return call->clock.waits_for_user(); });
-            state.clock.stand_still(has_ended() && !for_user ? ScriptClock::kNever : only_waits_since(state), for_user);
-            state.async_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
-                return state.completed_count.load() > 0 || state.cancelled.load() ||
-                       state.timed_out.load();
-            });
-            state.clock.go_on();
+            wait_for_calls(has_timer ? std::clamp<int64_t>(timer->due_ms - unix_now_ms(), 0, 25) : 25, !has_ended());
         }
+        (void)has_to_stop();  // a hook of the last call can have ended the turn
 
         if (!has_ended()) {
             if (!stopped) fail("The script waits for a promise that nothing settles, so it stopped before its end");
         } else if (JS_PromiseState(ctx, promise) == JS_PROMISE_REJECTED) {
             JSValue reason = JS_PromiseResult(ctx, promise);
             const std::string error = js_error_to_string(ctx, reason, max_error_bytes);
+            const std::string turn_ended = state.why_turn_ended();
             if (JS_IsUncatchableError(reason)) fail(error);
-            else add_error("", explain_memory_error(rt, error));
+            else if (turn_ended.empty() || error.find(turn_ended) == std::string::npos) add_error("", explain_memory_error(rt, error));
             JS_FreeValue(ctx, reason);
         } else {
             JSValue val = JS_PromiseResult(ctx, promise);
@@ -1173,8 +1183,20 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         }
     }
 
+    // When a hook has ended the turn, the calls that already run come to their end.
+    while (!state.why_turn_ended().empty() && !state.active_calls.empty() && !check_abort()) {
+        std::erase_if(state.active_calls, [&](const auto& call) {
+            if (!call->done.load()) return false;
+            if (call->worker.joinable()) call->worker.join();
+            call->promise.free(ctx);
+            state.completed_count.fetch_sub(1);
+            return true;
+        });
+        if (!state.active_calls.empty()) wait_for_calls(25, true);
+    }
+
     // If calls are still open now, the script was stopped before its end. Nobody would hear how they end, so they stop, too.
-    const std::string open_calls = abort_reason().empty() ? list_open_calls(state, false) : "";
+    const std::string open_calls = state.cancelled.load() || state.timed_out.load() ? "" : list_open_calls(state, false);
     state.stopped.store(true);
 
     // What failed without the script's noticing
