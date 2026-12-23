@@ -362,7 +362,7 @@ def which_shell(box):
             return call_tool("shell", command="echo plum")
 
     # The change is announced once, and only if there are earlier sessions. Hooks stay with PowerShell.
-    hook = {"command": "Add-Content hooks.txt $PSVersionTable.PSVersion.Major", "shell": True}
+    hook = {"command": "Add-Content hooks.txt $PSVersionTable.PSVersion.Major", "shell": True, "timeoutMs": 50000}
     box.write("hooks.json", json.dumps({"hooks": {"PostToolUse": [hook]}}).encode())
     options = ["--yolo", "--hooks-config", box.path("hooks.json"), *start_mock_model(Model)]
     for database, folder, says, announced in (("a.db", "", "plum", False), ("a.db", tools, "echo plum", True),
