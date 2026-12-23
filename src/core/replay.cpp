@@ -451,6 +451,11 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
                                                                  : e.output.find(kNotOnToolList) != std::string::npos);
         bool hook_denied = false;
         bool hook_ask = false, hook_allows = false;
+        const auto refused_by = [&step](const HookOutcome& hook) {
+            step.blocked_by_hook = true;
+            step.hook_reason = hook.reason;
+            step.replayed_decision = "deny";
+        };
         if (e.tool_name == "verify_pipeline") {
             // A verification script isn't a tool, so no hook sees it, and it can't be switched off.
         } else if (is_disabled(e.tool_name) || is_disabled(hook_name)) {
@@ -467,16 +472,9 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
             if (ho.updated_input.has_value()) {
                 effective_args = *ho.updated_input;
             }
-            if (e.tool_name == "subagent" && ho.action != HookAction::Deny) {
-                const HookOutcome start = hooks->fire(
-                    HookEvent::SubagentStart, replay_detail::make_replay_hook_payload(source_id, "subagent", effective_args, "", ""), "subagent");
-                if (start.action == HookAction::Deny) ho = start;
-            }
             if (ho.action == HookAction::Deny) {
                 hook_denied = true;
-                step.blocked_by_hook = true;
-                step.hook_reason = ho.reason;
-                step.replayed_decision = "deny";
+                refused_by(ho);
             } else if (ho.action == HookAction::Ask) {
                 hook_ask = true;
                 step.hook_reason = ho.reason;
@@ -494,6 +492,12 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
                 step.replayed_decision = "ask";
             } else {
                 step.replayed_decision = std::move(perm_dec);
+            }
+            // As in a session, these hooks only hear of a subagent that may start.
+            if (hooks && e.tool_name == "subagent" && step.replayed_decision != "deny") {
+                const HookOutcome start = hooks->fire(
+                    HookEvent::SubagentStart, replay_detail::make_replay_hook_payload(source_id, "subagent", effective_args, "", ""), "subagent");
+                if (start.action == HookAction::Deny) refused_by(start);
             }
         }
 
