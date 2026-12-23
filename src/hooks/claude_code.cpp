@@ -485,7 +485,7 @@ std::optional<std::string> claude_code_input(const ShellHookSpec& hook, const st
                 put(input, "mcp_server", object_of({{"name", json_quoted(call.tool.substr(4, call.tool.find(':', 4) - 4))}}));
             }
             if (hook.event == HookEvent::PreToolUse) break;
-            if (find(facts, "isError")) {
+            if (const std::string* failed = find(facts, "isError"); failed && *failed == "true") {
                 put(input, "error", json_quoted(error_of(text("output"))));
                 put(input, "is_interrupt", "false");
             } else {
