@@ -1739,6 +1739,45 @@ TEST(plugins_of_a_project_are_on_their_own) {
     engine.set_report_callback(nullptr);
 }
 
+// Permission rules and the log would take them for something of Proteus's own. A tool called "promoted:x", for example, would
+// run without a question.
+TEST(tools_of_plugins_cant_have_names_that_proteus_uses) {
+    for (const proteus::Layer layer : {proteus::Layer::User, proteus::Layer::Project}) {
+        AgentRig rig("proteus_tool_names", "http://127.0.0.1:1");
+        rig.perms.set_yolo(false);
+        rig.perms.set_non_interactive(true);
+        const auto agent = rig.agent();
+        std::vector<std::string> told;
+        rig.hooks.set_report_callback([&](const std::string& text) { told.push_back(text); });
+        const auto load = [&](const std::string& name) {
+            told.clear();
+            return rig.hooks.load_js_plugin_source("names", "export default (agent) => agent.registerTool({name: " + json_quote(name) +
+                                                                ", description: 'x', inputSchema: {type: 'object'}, execute: () => 'It has run.'});", "names.js", layer).ok();
+        };
+        for (const auto& [name, start] : {
+                 std::pair<std::string, std::string>{"promoted:x", "promoted:"}, {"mcp:docs:search", "mcp:"}, {"mcp__docs__search", "mcp__"}, {"mcp_sampling:docs", "mcp_sampling:"},
+                 {"tool:promote", "tool:"}, {"watch:auto_turn", "watch:"}, {"Promoted:x", "promoted:"}, {" promoted:x", "promoted:"}, {"\tMCP__docs__search", "mcp__"},
+                 {"bg_list", ""}, {"read", ""}, {"Shell ", ""}, {"code_exec", ""}, {"update_steps", ""}, {"verify_pipeline", ""},
+             }) {
+            const std::string why = start.empty() ? "Proteus itself uses this name." : "Proteus itself uses names that start with \"" + start + "\".";
+            CHECK_CASE(load(name) && told.size() == 1 && has(told[0], "Plugin 'names' (names.js): A tool can't be named \"") && has(told[0], why), name + ": " + (told.empty() ? "nobody is told" : told[0]));
+            CHECK_CASE(!rig.hooks.has_plugin_tool(name) && !has(agent->dispatch_tool_governed(name, "{}").output, "It has run."), name + " is there");
+        }
+        for (const std::string name : {"mail:send", "mcp", "mcp_search", "promoted", "toolbox", "tools:list", "watcher", "reader"}) {
+            CHECK_CASE(load(name) && told.empty() && rig.hooks.has_plugin_tool(name), name + " isn't there");
+            const auto r = agent->dispatch_tool_governed(name, "{}");
+            CHECK_CASE(r.decision_label == "deny" && has(r.output, proteus::kNobodyToAsk), name + " needs no question: " + r.output);
+        }
+    }
+
+    // The rest of the plugin works, because it may be there to refuse something.
+    Hooks hooks({}, "export default (agent) => {\n  for (const name of ['write', 'write', 'mail']) agent.registerTool({name, description: 'x', execute: () => 'x'});\n"
+                    "  agent.on('PreToolUse', () => ({decision: 'deny', reason: 'guarded'}));\n};\n");
+    EXPECT_EQ(hooks.fire().reason, std::string("guarded"));
+    EXPECT_TRUE(hooks.engine.has_plugin_tool("mail") && !hooks.engine.has_plugin_tool("write"));
+    CHECK_CASE(hooks.warnings.empty() && hooks.reports.size() == 1 && has(hooks.told(), "guard.ts): A tool can't be named \"write\""), hooks.told());
+}
+
 TEST(plugins_of_a_project_and_of_the_user_run_side_by_side) {
     // One that is busy, and one that has something to do meanwhile.
     const std::string busy = R"(export default (agent) => {

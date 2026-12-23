@@ -259,7 +259,7 @@ export default function (agent) {
 Plugins can:
 
 - Handle hook events, with the answers above.
-- Register custom tools (available to both LLM tool calls and Code Mode).
+- Register custom tools (available to both LLM tool calls and Code Mode). A tool can't have the name of one of Proteus's own tools, such as `read`, or a name that starts with `mcp:`, `mcp__`, `mcp_sampling:`, `promoted:`, `tool:` or `watch:`, because permission rules and the log would take it for something else. Upper case makes no difference. Proteus leaves out such a tool and says so with the plugin's file, and the rest of the plugin works.
 - Register custom slash commands and status-bar/sidebar slots.
 - Call the tools of MCP servers: `await agent.mcp.call("github", "get_issue", { number: 7 })`.
 
