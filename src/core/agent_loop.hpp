@@ -353,13 +353,16 @@ private:
     std::vector<ToolSpec> collect_tools() const;
     std::string own_tool_name(const std::string& name) const;
     std::set<std::string> reserved_tool_names() const;
+    std::string why_only_for_session(ToolPromoteScope scope, Caller caller) const;
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
                                                   const std::string& session_id,
-                                                  const std::string& parent_call_id);
+                                                  const std::string& parent_call_id,
+                                                  Caller caller);
     Status delete_promoted_tool_governed(const std::string& name,
                                          const std::string& scope_str,
                                          const std::string& session_id,
-                                         const std::string& parent_call_id);
+                                         const std::string& parent_call_id,
+                                         Caller caller);
     // The parts of the system prompt, each with a name that stays the same when its text changes.
     std::vector<std::pair<std::string, std::string>> prompt_sections() const;
     std::string system_prompt() const;
