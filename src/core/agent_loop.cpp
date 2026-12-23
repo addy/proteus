@@ -2077,7 +2077,7 @@ McpClient::ElicitationHandler AgentLoop::make_mcp_elicitation_handler(
         if (const JsonFile schema("the schema", ereq.requested_schema_json); schema.root()) asked += ",\"requested_schema\":" + ereq.requested_schema_json;
         const auto ho = fire_hooks(HookEvent::McpElicitation, make_hook_payload(session_id_, subject, asked + "}"), subject, {}, ereq.cancelled);
         if (ho.action == HookAction::Deny) return McpElicitationResponse{"decline", "{}"};
-        if (ereq.cancelled && ereq.cancelled()) return McpElicitationResponse{"cancel", "{}"};
+        if (ends_soon() || (ereq.cancelled && ereq.cancelled())) return McpElicitationResponse{"cancel", "{}"};
         // A hook of the user can also answer for them.
         if (ho.action == HookAction::Allow && ho.updated_input) return McpElicitationResponse{"accept", *ho.updated_input};
         return prompt_fn ? prompt_fn(ereq) : default_cli_elicitation_prompt(ereq);
