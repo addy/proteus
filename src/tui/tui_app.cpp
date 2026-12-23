@@ -994,9 +994,8 @@ int TuiApp::run() {
 // ---------------------------------------------------------------------------
 
 ApprovalResult TuiApp::request_permission_blocking(const PermissionRequest& req) {
-    const auto is_over = [&] {
-        return !running_ || cancel_requested_.load() || (req.withdrawn && req.withdrawn());
-    };
+    // A question that knows what it is for ends with that. Esc can be for something else.
+    const auto is_over = [&] { return !running_ || (req.withdrawn ? req.withdrawn() : cancel_requested_.load()); };
     const auto answer = permission_questions_.ask(req, is_over, [this] {
         UiEvent ev;
         ev.kind = UiEvent::Kind::RequestPermission;
@@ -1006,9 +1005,7 @@ ApprovalResult TuiApp::request_permission_blocking(const PermissionRequest& req)
 }
 
 McpElicitationResponse TuiApp::request_elicitation_blocking(const McpElicitationRequest& req) {
-    const auto is_over = [&] {
-        return !running_ || cancel_requested_.load() || (req.cancelled && req.cancelled());
-    };
+    const auto is_over = [&] { return !running_ || (req.cancelled ? req.cancelled() : cancel_requested_.load()); };
     const auto answer = forms_.ask(req, is_over, [this] {
         UiEvent ev;
         ev.kind = UiEvent::Kind::RequestElicitation;
@@ -1017,10 +1014,14 @@ McpElicitationResponse TuiApp::request_elicitation_blocking(const McpElicitation
     return answer.value_or(McpElicitationResponse{"cancel", "{}"});
 }
 
+static std::string tui_who_asks(const PermissionRequest& req) {
+    return req.tool_name.starts_with("mcp_sampling:") ? "The MCP server " + req.target : "The subagent";
+}
+
 void TuiApp::show_open_permission_question() {
     const auto open = permission_questions_.open();
     if (open == shown_permission_) return;
-    if (shown_permission_) note_unneeded_answer(shown_permission_->request.target, shown_permission_->stopped);
+    if (shown_permission_) note_unneeded_answer(tui_who_asks(shown_permission_->request), shown_permission_->stopped);
     shown_permission_ = open;
     if (!open) return close_permission_dock();
     open_permission_question(open->request);
@@ -1032,7 +1033,7 @@ void TuiApp::show_open_form() {
     // The approval dialog goes first. Somebody may be typing a reason into it.
     if (perm_dock_active_ && open != shown_form_) open = nullptr;
     if (open == shown_form_) return;
-    if (shown_form_) note_unneeded_answer(shown_form_->request.server_name, shown_form_->stopped);
+    if (shown_form_) note_unneeded_answer("The MCP server " + shown_form_->request.server_name, shown_form_->stopped);
     shown_form_ = open;
     if (!open) return resolve_elicitation("cancel");
     open_elicitation_preview(open->request);
@@ -1040,14 +1041,15 @@ void TuiApp::show_open_form() {
     question_opens("question");
 }
 
-// Unless we are leaving or the user has stopped something, only the question of an MCP server ends without an answer.
-void TuiApp::note_unneeded_answer(const std::string& server_name, bool stopped) {
-    if (running_ && !stopped && !cancel_requested_.load()) add_notice("The MCP server " + server_name + " doesn't wait for your answer any more.");
+// Unless we are leaving or the user has stopped something, only the question of an MCP server or of a subagent in the
+// background ends without an answer.
+void TuiApp::note_unneeded_answer(const std::string& who, bool stopped) {
+    if (running_ && !stopped && !cancel_requested_.load()) add_notice(who + " doesn't wait for your answer any more.");
 }
 
 void TuiApp::resolve_permission(UserApproval choice, std::string feedback) {
     if (const auto shown = std::exchange(shown_permission_, nullptr)) {
-        if (!permission_questions_.answer(shown, {choice, std::move(feedback)})) note_unneeded_answer(shown->request.target, shown->stopped);
+        if (!permission_questions_.answer(shown, {choice, std::move(feedback)})) note_unneeded_answer(tui_who_asks(shown->request), shown->stopped);
         last_typed_ms_ = 0;  // done, so the next question interrupts nobody
     }
     close_permission_dock();
@@ -1068,7 +1070,7 @@ void TuiApp::resolve_elicitation(const std::string& action) {
     resp.action = action;
     resp.content_json = (action == "accept") ? serialize_elicitation_fields(elicit_fields_) : "{}";
     if (const auto shown = std::exchange(shown_form_, nullptr)) {
-        if (!forms_.answer(shown, std::move(resp))) note_unneeded_answer(shown->request.server_name, shown->stopped);
+        if (!forms_.answer(shown, std::move(resp))) note_unneeded_answer("The MCP server " + shown->request.server_name, shown->stopped);
         last_typed_ms_ = 0;
     }
     if (modal_kind_ == ModalKind::Elicitation) modal_kind_ = ModalKind::None;

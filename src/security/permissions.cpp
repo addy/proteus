@@ -1029,6 +1029,7 @@ ApprovalResult PermissionEngine::read_cli_answer(TerminalQuestion& terminal) {
 
 PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const std::string* hook_question) {
     PermissionRequest req = complete(asked);
+    if (!req.withdrawn && QuestionScope::current()) req.withdrawn = *QuestionScope::current();
     bool is_locked_ask = false;
     PermissionEffect eff = evaluate_with_meta(req, &is_locked_ask);
     if (eff == PermissionEffect::Deny) {

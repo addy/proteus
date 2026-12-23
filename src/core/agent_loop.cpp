@@ -3178,6 +3178,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                   const std::function<void(const std::string&)>& on_output,
                                                   bool typed_by_user) {
     int64_t t0 = unix_now_ms();
+    const QuestionScope questions(&should_cancel);
     std::string effective_args = args_json.empty() ? "{}" : args_json;
     std::string mcp_server, mcp_tool;
     const bool is_mcp_tool = mcp_ ? mcp_->find_server_of_tool(tool_name, mcp_server, mcp_tool)
@@ -3349,10 +3350,11 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, &only_read, &images](const std::string& nested_tool,
-                                        const std::string& nested_args,
-                                        const std::string& parent_id,
-                                        const std::function<bool()>& script_is_over) {
+            [this, &only_read, &images, over = QuestionScope::current()](const std::string& nested_tool,
+                                                                         const std::string& nested_args,
+                                                                         const std::string& parent_id,
+                                                                         const std::function<bool()>& script_is_over) {
+                const QuestionScope questions(over);
                 ToolExecutionResult nested =
                     dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
                 images.take_from(nested);
@@ -3616,10 +3618,11 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
-            [this, &images](const std::string& nested_tool,
-                            const std::string& nested_args,
-                            const std::string& parent_id,
-                            const std::function<bool()>& script_is_over) {
+            [this, &images, over = QuestionScope::current()](const std::string& nested_tool,
+                                                             const std::string& nested_args,
+                                                             const std::string& parent_id,
+                                                             const std::function<bool()>& script_is_over) {
+                const QuestionScope questions(over);
                 ToolExecutionResult nested = dispatch_tool_governed(nested_tool, nested_args, parent_id, script_is_over);
                 images.take_from(nested);
                 return nested;
@@ -4054,6 +4057,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     bool is_zip_virt = disc.layer == Layer::Zip &&
                        (disc.path == "/zip" || disc.path.starts_with("/zip/"));
     if (permissions_ && !is_zip_virt) {
+        const QuestionScope questions(&cbs.should_cancel);
         const PermissionDecision dec = permissions_->check(build_verify_script_request(*permissions_, disc.path, disc.content));
         decision_label = dec.decision_label;
         if (!dec.allowed) {

@@ -373,7 +373,7 @@ private:
     void show_open_permission_question();
     void show_open_form();
     void close_permission_dock();
-    void note_unneeded_answer(const std::string& server_name, bool stopped);
+    void note_unneeded_answer(const std::string& who, bool stopped);
 
     // Rendering helpers
     void draw_header(CellBuffer& buf, Rect r);
