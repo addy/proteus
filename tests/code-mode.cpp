@@ -1325,6 +1325,9 @@ TEST(a_script_that_needs_too_much_memory_is_stopped) {
     // It can't go on, and the error says where it was.
     const auto res = run_alone("const write = () => {\n  try {\n    return 'x'.repeat(5e8);\n  } catch {\n    return 'caught';\n  }\n};\nreturn write();");
     CHECK_CASE(res.is_error && has(res.output, "at write (<code_exec>:"), res.output);
+    // When a loop has to end, QuickJS only knows the last call before it.
+    const auto loop = run_alone("let all = {};\nMath.abs(1);\nwhile (true) all = { all };");
+    CHECK_CASE(loop.output.starts_with(std::string("Error: ") + kTooMuchMemory + "\n    near <anonymous> (<code_exec>:2:"), loop.output);
     // This result fits, but not the copy of it in UTF-8.
     const auto result = run_alone("return '\\xe9'.repeat(5e7);");
     CHECK_CASE(result.is_error && has(result.output, kTooMuchMemory), result.output);
