@@ -1124,6 +1124,10 @@ def end(*_):  # vim uses the terminal then, too, and the system stops the whole 
     os._exit(1)
 
 signal.signal(signal.SIGTERM, end)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+os.kill(0, signal.SIGTTOU)  # what the system does then. It mustn't stop Proteus, or the SIGTERM would have to wait
+time.sleep(0.5)
+signal.signal(signal.SIGTTOU, signal.SIG_DFL)
 print("\x1b[?1049h\x1b[?1049l", end="", flush=True)  # it leaves its screen when it is stopped
 os.kill(0, signal.SIGTSTP)
 time.sleep(60)
@@ -1135,9 +1139,10 @@ time.sleep(60)
         terminal.wait_for("Ask Proteus")
         terminal.press("\x18")  # Ctrl+X
         terminal.wait_for("Stopped")
-        terminal.press("stty intr ^G; pid=$(jobs -p %1); kill %1; while kill -0 $pid 2> kill.txt; do sleep 0.1; done; echo 'the end'; stty -a\r")
+        terminal.press("jobs -l; stty intr ^G; pid=$(jobs -p %1); kill %1; while kill -0 $pid 2> kill.txt; do sleep 0.1; done; echo 'the end'; stty -a\r")
         terminal.wait_for("\nthe end")
         terminal.wait_for("intr = ^G")
+        assert "tty output" not in terminal.text(), terminal.text()
         assert terminal.changed_modes() <= {"2004", "1034"}, terminal.changed_modes()  # these belong to the shell
 
 
