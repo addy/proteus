@@ -387,6 +387,20 @@ Result<std::string> find_program(std::string_view name) {
     return find_program(name, system_program_places());
 }
 
+// The name of a program that isn't there. If somebody has written a whole command line, there can be a key behind the
+// program, so only folders that exist and one more word are shown.
+static std::string prog_shown_name(std::string_view name) {
+    size_t start = 0;
+    for (size_t i = name.find_first_of("/\\"); i != std::string_view::npos; i = name.find_first_of("/\\", i + 1)) {
+        struct stat folder {};
+        const std::string path = normalize_slashes(std::string(name.substr(0, i + 1)));
+        if (stat(path.c_str(), &folder) != 0 || !S_ISDIR(folder.st_mode)) break;
+        start = i + 1;
+    }
+    const size_t blank = name.find_first_of(" \t\r\n", start);
+    return std::string(name.substr(0, blank)) + (blank == std::string_view::npos ? "" : " ...");
+}
+
 Result<std::string> find_program(std::string_view name, const ProgramPlaces& places) {
     using R = Result<std::string>;
     const std::string shown(name);
@@ -403,8 +417,9 @@ Result<std::string> find_program(std::string_view name, const ProgramPlaces& pla
             }
         }
         if (!there) {
-            return R::Err("Can't start " + shown + ": there is no such file" +
-                          (full.empty() || full == shown ? "" : " (" + full + ")"));
+            const std::string start = prog_shown_name(name);
+            return R::Err("Can't start " + start + ": there is no such file" +
+                          (full.empty() || full == shown || start != shown ? "" : " (" + full + ")"));
         }
         return R::Err("Can't start " + full + ": " +
                       (places.windows ? "Windows starts only .exe, .com, .bat and .cmd files. For a script, "
@@ -443,7 +458,7 @@ Result<std::string> find_program(std::string_view name, const ProgramPlaces& pla
             if (places.look_at(candidate) == ProgramFile::CanStart) return R::Ok(candidate);
         }
     }
-    std::string message = shown + " wasn't found. Proteus looked in: " +
+    std::string message = prog_shown_name(name) + " wasn't found. Proteus looked in: " +
                           (folders.empty() ? "nothing, as PATH has no folders" : prog_join(folders));
     if (!left_out.empty()) {
         message += ". Left out, because they aren't full paths: " + prog_join(left_out);
