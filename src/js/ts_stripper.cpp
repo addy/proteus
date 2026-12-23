@@ -457,7 +457,7 @@ private:
         next();
         do {
             next();
-        } while (is("."));
+        } while (eat("."));
         return is("{") ? brackets() : end_of_statement();
     }
 
