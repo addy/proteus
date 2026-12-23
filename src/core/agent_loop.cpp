@@ -1286,7 +1286,8 @@ static std::string prefix_tools_to_json(const std::vector<ToolSpec>& tools) {
 Status AgentLoop::init_session(const std::string& resume_session_id,
                                const std::string& parent_session_id,
                                bool create_if_missing,
-                               const EndsHooks& ends_hooks) {
+                               const EndsHooks& ends_hooks,
+                               const std::function<void()>& choose_model) {
     // What can fail comes first, so that the current session isn't lost if it does.
     SessionRecord session;  // a new one gets its row with the first message
     session.id = resume_session_id.empty() ? generate_id("ses") : resume_session_id;
@@ -1312,6 +1313,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     }
     const bool another = session_started_;
     if (another) close_session(found ? "resume" : "clear", ends_hooks);
+    if (choose_model) choose_model();
     session_id_ = session.id;
     session_lock_ = std::move(lock);
     parent_session_id_ = session.parent_session_id;

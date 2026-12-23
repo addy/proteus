@@ -1812,9 +1812,15 @@ TEST(a_new_session_looks_for_the_key_of_its_provider) {
     // The steps for one session don't stay for the next.
     ctx.new_sessions = {"local", proteus::provider_settings(cfg, "local")};
     agent->set_provider("gemini", proteus::provider_settings(cfg, "gemini"));
+    agent->set_model("some-gemini");
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("log", R"(export default (agent) => {
+        for (const event of ["SessionStart", "SessionEnd"]) agent.on(event, (ctx) => { agent.setStatusSlot(event, ctx.model); });
+    };)").ok());
     Screen screen(ctx);
     CHECK_CASE(contains(screen.text(), "gemini has no key"), screen.text());
     screen.send("/new");
+    auto heard = rig.hooks.status_slots();
+    CHECK_CASE(heard["SessionEnd"] == "some-gemini" && heard["SessionStart"] == "mock", "hooks heard of " + heard["SessionEnd"] + " and " + heard["SessionStart"]);
     CHECK_CASE(agent->config().provider_label() == "local" && !contains(screen.text(), "has no key"), screen.text());
 }
 

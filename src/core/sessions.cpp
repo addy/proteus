@@ -28,20 +28,23 @@ Result<std::string> open_saved_session(AgentLoop& agent, Store& store, const App
     }
 
     if (const auto right = request.check ? request.check(id) : Status::Ok(); !right.ok()) return Opened::Err(right.error->message);
-    if (const auto st = agent.init_session(id, "", false, request.ends_hooks); !st.ok()) return Opened::Err(st.error->message);
-    std::string effort = agent.config().reasoning_effort;
-    if (provider.ok()) {
-        ProviderConfig changes = flags.settings;
-        if (changes.model.empty() && own_provider.ok() && *provider.value == *own_provider.value) changes.model = own.model;
-        const ProviderConfig settings = provider_settings(cfg, *provider.value, changes);
-        if (*provider.value == agent.config().provider_label()) {
-            agent.set_model(settings.model);  // the address and the key may come from the command line, so they stay
-        } else {
-            agent.set_provider(*provider.value, settings);
+
+    const auto choose_model = [&] {
+        std::string effort = agent.config().reasoning_effort;
+        if (provider.ok()) {
+            ProviderConfig changes = flags.settings;
+            if (changes.model.empty() && own_provider.ok() && *provider.value == *own_provider.value) changes.model = own.model;
+            const ProviderConfig settings = provider_settings(cfg, *provider.value, changes);
+            if (*provider.value == agent.config().provider_label()) {
+                agent.set_model(settings.model);  // the address and the key may come from the command line, so they stay
+            } else {
+                agent.set_provider(*provider.value, settings);
+            }
+            effort = settings.effort;
         }
-        effort = settings.effort;
-    }
-    agent.set_reasoning_effort(own.effort && flags.settings.effort.empty() ? *own.effort : effort);
+        agent.set_reasoning_effort(own.effort && flags.settings.effort.empty() ? *own.effort : effort);
+    };
+    if (const auto st = agent.init_session(id, "", false, request.ends_hooks, choose_model); !st.ok()) return Opened::Err(st.error->message);
     if (provider.ok()) return Opened::Ok("");
     return Opened::Ok("This session " + gone + "It goes on with " + agent.config().provider_label() + "/" + agent.config().model + ".");
 }

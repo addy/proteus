@@ -241,6 +241,40 @@ TEST(a_session_that_cannot_be_opened_leaves_the_current_one_alone) {
     }
 }
 
+// A hook at SessionStart hears of the model that the session goes on with, and one at SessionEnd of the one before.
+TEST(hooks_know_the_model_of_the_session_that_starts) {
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
+    const proteus::AppConfig cfg = two_providers(server.url(), server.url());
+    AgentRig rig("proteus_session_model", server.url());
+    use_default(rig, cfg);
+    std::string id;
+    {
+        auto agent = rig.agent();
+        id = agent->session_id();
+        agent->set_provider("second", proteus::provider_settings(cfg, "second"));
+        agent->set_model("large-model");
+        EXPECT_TRUE(agent->run_turn("One?", {}).ok());
+    }
+    auto agent = rig.agent();
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("log", R"(export default (agent) => {
+        for (const event of ["SessionStart", "SessionEnd"]) agent.on(event, (ctx) => { agent.setStatusSlot(event, ctx.model); });
+    };)").ok());
+    const auto log = [&] {
+        auto slots = rig.hooks.status_slots();
+        return slots["SessionEnd"] + ", " + slots["SessionStart"];
+    };
+    // If the session can't be opened, everything stays as it is.
+    EXPECT_TRUE(!proteus::open_session(*agent, rig.store, cfg, {.id = "ses_unknown"}).ok());
+    std::string asked;
+    const auto refused = proteus::open_session(*agent, rig.store, cfg, {.id = id, .check = [&](const std::string& session) { asked = session; return proteus::Status::Err("Not this one."); }});
+    CHECK_CASE(!refused.ok() && refused.error->message == "Not this one." && asked == id, asked);
+    CHECK_CASE(log() == ", " && model_of(*agent) == "first/first-model" && agent->messages().empty(), log() + " " + model_of(*agent));
+
+    EXPECT_TRUE(proteus::open_session(*agent, rig.store, cfg, {.id = id}).ok());
+    EXPECT_EQ(log(), "first-model, large-model");
+    EXPECT_EQ(model_of(*agent), "second/large-model");
+}
+
 TEST(continue_opens_the_newest_session_of_the_folder) {
     ScriptedServer server([](const std::string&, const std::string&) { return chat_text("Fine."); });
     const proteus::AppConfig cfg = two_providers(server.url(), server.url());

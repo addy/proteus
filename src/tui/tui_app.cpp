@@ -3273,14 +3273,16 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         }
         if (ctx_.agent) {
             Status st;
-            const std::string stopped = wait_for_hooks([&](const AgentLoop::EndsHooks& ends) { st = ctx_.agent->init_session("", "", false, ends); });
+            const auto choose_model = [&] {
+                const SessionModel& own = ctx_.new_sessions;
+                if (own.provider.empty()) return;  // not that of the session before
+                ctx_.agent->set_provider(own.provider, own.settings);
+                ctx_.agent->set_reasoning_effort(own.settings.effort);
+            };
+            const std::string stopped = wait_for_hooks([&](const AgentLoop::EndsHooks& ends) { st = ctx_.agent->init_session("", "", false, ends, choose_model); });
             if (!st.ok()) {
                 add_notice("Failed to create new session: " + st.error->message, true);
             } else {
-                if (const SessionModel& own = ctx_.new_sessions; !own.provider.empty()) {  // not that of the session before
-                    ctx_.agent->set_provider(own.provider, own.settings);
-                    ctx_.agent->set_reasoning_effort(own.settings.effort);
-                }
                 total_tokens_in_ = 0;
                 total_tokens_out_ = 0;
                 total_tokens_cache_read_ = 0;
