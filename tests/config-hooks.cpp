@@ -1915,6 +1915,10 @@ TEST(a_hook_cannot_approve_commands_with_secret_files) {
     rig.perms.set_non_interactive(true);
     for (const char* file : {".env", "notes.txt"}) write_file_str(rig.ws + "/" + file, "x");
     const bool links = !proteus::process_is_windows_host() && make_symlink(".env", rig.ws + "/other.txt");
+    for (const char* folder : {"sub", "plain", ".ssh"}) (void)proteus::ensure_dir_recursive(rig.ws + "/" + folder);
+    for (const char* file : {"sub/server.pem", "sub/list.txt", "plain/list.txt", ".ssh/known"}) write_file_str(rig.ws + "/" + file, "x");
+    if (links) (void)make_symlink("../.env", rig.ws + "/sub/alias");
+    EXPECT_TRUE(make_folder_link(rig.ws + "/.ssh", rig.ws + "/sub/keys"));
     const proteus::HookVerdict yes{.allows = true};
     const auto decide = [&](const std::string& command, const std::string& kind, const std::string& cwd) {
         proteus::PermissionRequest request{"shell", command, "", ""};
@@ -1928,7 +1932,14 @@ TEST(a_hook_cannot_approve_commands_with_secret_files) {
         {"openssl rsa -in=server.key", "deny"}, {"cd ~/.aws && cp credentials x", "deny"}, {"cp config x", "deny", "bash", ".ssh"}, {"Copy-Item .env x", "deny", "powershell"},
         {"Copy-Item -Path:.env x", "deny", "powershell"}, {"copy .env x", "deny", "cmd"}, {"cp other.txt x", links ? "deny" : "allow_hook"},
         {"npm test", "allow_hook"}, {"node -e 'console.log(process.env.HOME)'", "allow_hook"}, {"sed 's/.*//' notes.txt > x", "allow_hook"}, {"cp notes.txt x", "allow_hook"}, {"python3 a.py < notes.txt > x", "allow_hook"}, {"git commit -m 'Read the environment from a file'", "allow_hook"},
-        {"cp *.txt x/", "allow_hook"}, {"make -C src KEY=1", "allow_hook"}, {"cp a x", "allow_hook", "bash", "src"}, {"Copy-Item notes.txt x", "allow_hook", "powershell"},
+        {"cp *.txt x/", links ? "deny" : "allow_hook"}, {"make -C src KEY=1", "allow_hook"}, {"cp a x", "allow_hook", "bash", "src"}, {"Copy-Item notes.txt x", "allow_hook", "powershell"},
+        // A name behind a `cd` starts in the new folder, or in the old one if that has failed.
+        {"cd sub && cp keys/known x", "deny"}, {"cd sub; cp keys/known x", "deny"}, {"cd plain; cd ../sub; cp keys/known x", "deny"}, {"cd sub && cd ../plain && cp keys/known x", "deny"},
+        {"(cd sub && tar cf x keys)", "deny"}, {"bash -c 'cd sub && cp keys/known x'", "deny"}, {"cd sub && python3 a.py < keys/known", "deny"}, {"git -C sub add keys/known", "deny"}, {"cp keys/known x", "deny", "bash", "sub"},
+        {"Set-Location sub; Copy-Item keys/known x", "deny", "powershell"}, {"cd plain && cp ../sub/keys/known x", "deny"}, {"cd sub && cp alias x", links ? "deny" : "allow_hook"}, {"cd plain && cp alias x", "allow_hook"},
+        {"cd sub && cp list.txt x", "allow_hook"}, {"cd plain && cp list.txt x && npm test", "allow_hook"}, {"cd plain; cp keys/known x", "allow_hook"},
+        // What the shell puts in the place of a wildcard
+        {"cp sub/server* x", "deny"}, {"cd sub && cp server* x", "deny"}, {"cp sub/ke*/known x", "deny"}, {"cp sub/li* x", "allow_hook"}, {"cp sub/a[a-m]ias x", links ? "deny" : "allow_hook"}, {"grep 'server*' sub/list.txt > x", "allow_hook"},
     };
     for (const Case& c : cases) CHECK_CASE(decide(c.command, c.kind, c.cwd) == c.label, c.command + ": " + decide(c.command, c.kind, c.cwd));
 
@@ -1993,7 +2004,8 @@ TEST(a_hook_cannot_approve_commands_with_files_that_have_a_rule) {
             proteus::PermissionRequest request{"shell", command, "", ""};
             request.shell = {.kind = kind, .workspace_dir = rig.ws};
             const auto decision = rig.perms.check(request, &yes);
-            CHECK_CASE(decision.decision_label == (with_rule ? "deny" : "allow_hook"), std::string(command) + (with_rule ? " with" : " without") + " a rule: " + decision.decision_label);
+            const bool approved = !with_rule && kind == std::string("zsh");  // with so many folders, any name can lead to a secret file
+            CHECK_CASE(decision.decision_label == (approved ? "allow_hook" : "deny"), std::string(command) + (with_rule ? " with" : " without") + " a rule: " + decision.decision_label);
         }
     }
 }
