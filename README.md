@@ -8,7 +8,7 @@
 
 **The shape-shifting universal coding agent harness.**
 
-C++20 · Single ~6.9 MiB zero-dependency APE (`x86_64` + `aarch64`) · MCP & Code Mode
+C++20 · Single ~7.0 MiB zero-dependency APE (`x86_64` + `aarch64`) · MCP & Code Mode
 
 [Quick start](#quick-start) &nbsp;·&nbsp; [Docs](docs/README.md) &nbsp;·&nbsp; [Benchmarks](#benchmarks) &nbsp;·&nbsp; [Build](#build) &nbsp;·&nbsp; [Contributing](CONTRIBUTING.md)
 
@@ -107,7 +107,7 @@ Requires `make`, `curl`/`tar`/`unzip`, and `python3`. `make fetch` downloads `co
 ```sh
 make fetch            # Fetch toolchain, C libraries, and Mozilla CA bundle
 make -j8 dev          # Fast single-arch dev build -> build/proteus-dev.com
-make test             # Run unit & integration suite (619 tests)
+make test             # Run unit & integration suite (641 tests)
 make -j8 release      # Fat x86_64 + aarch64 release -> build/proteus.com
 make -j8 release-host # Compact single-arch release -> build/proteus-host.com
 ```

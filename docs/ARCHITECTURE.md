@@ -276,13 +276,13 @@ Medians for `proteus.com` v0.9.0. A range means that two series of runs differed
 
 ### Measured Fat-Binary Footprint
 
-`build/proteus.com`: **6.93 MiB / 7.27 MB**. `make release-host` builds a file for one architecture: 3.8 MB for `x86_64`, 3.5 MB for `aarch64`.
+`build/proteus.com`: **7.00 MiB / 7.34 MB**. `make release-host` builds a file for one architecture: 3.8 MB for `x86_64`, 3.5 MB for `aarch64`.
 
 What is in the fat file, measured from the linker's map:
 
 | Component | Role | Footprint (Fat `x86_64`+`aarch64`) |
 | :--- | :--- | ---: |
-| **Core C++20 Harness** *(Unity Clang `-Oz` + outliner)* | Loop, TUI, MCP, Providers, Tools, TS Stripper, `BgTracker` | ~3.88 MB |
+| **Core C++20 Harness** *(Unity Clang `-Oz` + outliner)* | Loop, TUI, MCP, Providers, Tools, TS Stripper, `BgTracker` | ~3.96 MB |
 | `quickjs-ng` *(`-DNDEBUG -D__STDC_NO_ATOMICS__=1`)* | Code Mode sandbox, JS plugins, and `libregexp` grep | ~1.03 MB |
 | `sqlite3` *(amalgamation + `SQLITE_OMIT_*` + `sqlite_stubs.c`)* | Session, audit, KV, and token persistence | ~0.98 MB |
 | Cosmopolitan `-mtiny` (`libcosmo`) and `libgrapheme` | Portable 6-OS runtime, allocators, `pledge`/`unveil`; Unicode 15 grapheme cluster & width tables | ~0.65 MB |
@@ -291,7 +291,7 @@ What is in the fat file, measured from the linker's map:
 | `yyjson` *(trimmed reader + mutable writer)* | Fast C JSON parser/serializer | ~0.11 MB |
 | `miniz` *(trimmed inflate/deflate/ZIP reader)* | APE `pack` + HTTP gzip | ~0.05 MB |
 | `libcxx` | C++ standard library, without the templates compiled into the core | ~0.04 MB |
-| **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **6.93 MiB / 7.27 MB** |
+| **Total Fat APE (`proteus.com`)** | **Runs natively on 6 OSes × 2 CPU archs** | **7.00 MiB / 7.34 MB** |
 
 ---
 
