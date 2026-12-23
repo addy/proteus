@@ -1495,6 +1495,7 @@ Result<HttpResponseMeta> HttpClient::request_stream(
 
         if (req.on_sent) req.on_sent();
         if (conn->tls) conn->tls->bio_ctx.timeout_ms = answer_ms;
+        apply_socket_timeouts(conn->fd, answer_ms);
 
         header_buf.clear();
         header_end = std::string::npos;

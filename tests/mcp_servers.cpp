@@ -1227,6 +1227,25 @@ TEST(old_http_servers_get_a_connection_for_each_request) {
     }
 }
 
+TEST(answers_can_take_longer_than_sending) {
+    KeepAliveServer server([&](const RpcMessage&, const KeepAliveServer::Connection&) -> std::optional<std::string> {
+        usleep(2500000);
+        return http_answer("200 OK", "ok");
+    });
+    proteus::HttpClient http;
+    proteus::HttpRequest req;
+    req.url = server.url();
+    req.timeout_ms = 1000;
+    for (const int answer_ms : {60000, 0}) {
+        req.answer_timeout_ms = answer_ms;
+        const TimedCall call([&] {
+            const auto res = http.request(req);
+            return said(res.ok() ? res.value->body : res.error->message);
+        });
+        CHECK_CASE((call.output == "ok") == (answer_ms > 0) && call.ms < kAtOnceMs, std::to_string(answer_ms) + ": " + call.what());
+    }
+}
+
 // --- Logins ---
 
 // An MCP server with its login server. Each refresh token is good for one renewal. Whoever comes with one a second time
