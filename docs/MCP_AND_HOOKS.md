@@ -364,7 +364,7 @@ Proteus reports a hook that doesn't work once per session: on stderr, as a `warn
 
 - **Failures of a hook in `hooks.json`:** it can't start, ends with another exit code than `0` and `2`, takes longer than `"timeoutMs"` (or `"timeout"` in Claude Code's format), or gives an answer that Proteus can't read. If that is the time limit of all your hooks on Windows, PowerShell may take that long to start. Then set a higher `"timeoutMs"`, or start the program without a shell.
 - **Failures of a plugin's handler:** it throws an error, takes longer than 10 seconds, waits for something that never happens, or gives an answer that Proteus can't read.
-- **What follows:** Proteus goes on without that hook, and all others still run. Only a plugin that fails at `PreToolUse` refuses the call, and the message says that this isn't a decision of the plugin. That is different from `hooks.json`, where a hook runs in a process of its own: your plugins share their memory, so one that guards something can fail because of another one. `{ failClosed: false }` in its `agent.on` switches this off. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a change, but can't be read, Proteus refuses what the hook was asked about. That goes for JSON with a mistake in it, for JSON with text around it on the same line, and for a `"decision"` that Proteus doesn't know.
+- **What follows:** Proteus goes on without that hook, and all others still run, also if the failure refuses the call. That refusal stays, whatever they say. Only a plugin that fails at `PreToolUse` refuses the call, and the message says that this isn't a decision of the plugin. That is different from `hooks.json`, where a hook runs in a process of its own: your plugins share their memory, so one that guards something can fail because of another one. `{ failClosed: false }` in its `agent.on` switches this off. What it has answered before it failed counts, except for an `allow`. If the answer may be a refusal or a change, but can't be read, Proteus refuses what the hook was asked about. That goes for JSON with a mistake in it, for JSON with text around it on the same line, and for a `"decision"` that Proteus doesn't know.
 - **Strict hooks:** every failure refuses what the hook was asked about. Use this for hooks that guard something. In `hooks.json`, it is `"failClosed": true`, and then an answer that is neither empty nor a JSON object is a failure, too. In Claude Code's format, it is `"onFailure": "block"`. In a plugin, it is an option of `agent.on`. At `PreToolUse`, a plugin is strict unless it says `false`:
 
   ```ts
@@ -372,7 +372,7 @@ Proteus reports a hook that doesn't work once per session: on stderr, as a `warn
   agent.on("PreToolUse", countCalls, { failClosed: false });
   ```
 
-  When a strict `PostToolUse` hook fails, the tool has already run, so the model gets a note instead of its output. `SessionStart`, `SessionEnd` and `SubagentEnd` only tell what happens, so there is nothing to refuse.
+  When a strict `PostToolUse` hook fails, the tool has already run, so the model gets a note instead of its output, whatever the hook has said before it failed. `SessionStart`, `SessionEnd` and `SubagentEnd` only tell what happens, so there is nothing to refuse.
 
 ### 3. Native `zero-ape` Hook Tooling (`proteus hook`)
 

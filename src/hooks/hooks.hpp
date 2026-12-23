@@ -75,6 +75,7 @@ struct HookOutcome {
     std::optional<std::string> stop{};  // the turn has to end, and why
     std::string stopped_by{};           // the hook that wants this, as messages name it
     bool cut_off = false;               // a hook was stopped, so nobody knows what it would have done
+    bool only_failed = false;           // the refusal isn't a decision of the hook, which has failed. So the others still run
 };
 
 enum class HookExecMode {

@@ -1105,11 +1105,13 @@ HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string&
         so = " Proteus takes the answer that it gave before";
     }
     report_once(id, what + so + ", and says this only once per session." + way_out);
+    // What a tool has done is done. But its output has not been checked, so the model doesn't get it, whatever the hook has
+    // said before it failed.
+    if (ev == HookEvent::PostToolUse && (!strict.empty() || may_have)) run.outcome.updated_output = "The output of this call is withheld.";
     if (refuses && run.outcome.action != HookAction::Deny) {
         run.outcome.action = HookAction::Deny;
+        run.outcome.only_failed = true;
         run.outcome.reason = what + (may_have ? "" : " This isn't a decision of the hook. Proteus refuses only because of the failure.");
-        // What a tool has done is done. But its output has not been checked, so the model doesn't get it.
-        if (ev == HookEvent::PostToolUse) run.outcome.updated_output = "The output of this call is withheld.";
     }
     return std::move(run.outcome);
 }
@@ -1796,8 +1798,9 @@ HookOutcome HookEngine::fire(HookEvent ev,
             if (!workspace_dir.empty()) folder = tool_call_folder(workspace_dir, now.tool, *one.updated_input);
         }
         cur_payload = hook_next_payload(ev, cur_payload, one, folder);
+        const bool refused = one.action == HookAction::Deny && !one.only_failed;
         hook_combine(combined, std::move(one));
-        return combined.action == HookAction::Deny && ev != HookEvent::PostToolUse && ev != HookEvent::TurnEnd;
+        return refused && ev != HookEvent::PostToolUse && ev != HookEvent::TurnEnd;
     };
     const auto tell = [&](const std::string& event, const std::string& message) {
         if (!message.empty()) report("A hook for " + event + " says: " + sanitize_terminal_preview(trim(message)));
