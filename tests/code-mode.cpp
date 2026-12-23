@@ -90,6 +90,13 @@ TEST(a_list_of_tools_holds_inside_scripts) {
     CHECK_CASE(has(res.output, "error: Tool 'write' isn't available to this subagent. It has `code_exec`, `read`."), "the error: " + res.output);
     CHECK_CASE(!file_exists(rig.ws + "/b.txt") && !file_exists(rig.ws + "/c.txt"), "no other tool runs");
     CHECK_CASE(refused == (std::vector<std::string>{"write", "shell"}), "the user hears of both: " + std::to_string(refused.size()));
+    const auto rows = rig.store.list_tool_audit(agent->session_id());
+    const auto logged = std::count_if(rows.value->begin(), rows.value->end(), [](const auto& row) { return row.decision == "deny" && !row.parent_call_id.empty(); });
+    CHECK_CASE(logged == 2, "the audit log has both: " + std::to_string(logged));
+    // --replay doesn't know what the subagent had, so nothing has changed.
+    rig.perms.set_mode(proteus::ApprovalMode::Yolo);
+    const auto replay = proteus::replay_session_policies(rig.store, agent->session_id(), rig.ws, &rig.perms, nullptr);
+    CHECK_CASE(replay.ok() && replay.value->steps.size() == 4 && replay.value->changed_decisions == 0, "what --replay finds");
 
     // A promoted tool is a script, too.
     const char* const promote = "await session.promoteTool({ name: 'note_it', description: 'Writes a file.', "

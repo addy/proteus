@@ -460,9 +460,11 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
         step.tool_name = e.tool_name;
         step.recorded_decision = e.decision.empty() ? "allow" : e.decision;
 
-        // A verification script that couldn't be read was refused without a decision, so none can have changed.
-        const bool undecided = e.tool_name == "verify_pipeline" && replay_detail::is_deny_decision(e.decision) &&
-                               !e.output.starts_with("Permission denied");
+        // A verification script that couldn't be read was refused without a decision, so none can have changed. The same goes for
+        // a tool that a subagent didn't have.
+        const bool undecided = replay_detail::is_deny_decision(e.decision) &&
+                               (e.tool_name == "verify_pipeline" ? !e.output.starts_with("Permission denied")
+                                                                 : e.output.find(kNotOnToolList) != std::string::npos);
         bool hook_denied = false;
         bool hook_ask = false;
         if (e.tool_name == "verify_pipeline") {
