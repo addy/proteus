@@ -1,5 +1,6 @@
 #include "js/script_engine.hpp"
 
+#include "core/utf8.hpp"
 #include "js/js_memory.hpp"
 #include "js/ts_stripper.hpp"
 
@@ -59,6 +60,14 @@ JSValue eval_script(JSContext* ctx,
         }
     }
     return only_compile || JS_IsException(compiled) ? compiled : JS_EvalFunction(ctx, compiled);
+}
+
+std::optional<std::string> js_text(JSContext* ctx, JSValueConst string) {
+    const char* s = JS_ToCString(ctx, string);
+    if (!s) return std::nullopt;
+    std::string out = to_valid_utf8(s);
+    JS_FreeCString(ctx, s);
+    return out;
 }
 
 bool is_js_error(JSContext* ctx, JSValueConst value) {

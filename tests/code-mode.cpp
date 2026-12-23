@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -1506,6 +1507,75 @@ TEST(plugins_that_need_too_much_memory_are_stopped) {
         const auto fine = hooks.execute_plugin_tool(tool, R"({"count":1000})");
         CHECK_CASE(!fine.is_error && fine.output == "1000", fine.output);
     }
+}
+
+TEST(plugins_work_again_after_too_much_memory) {
+    const char* const source = R"js(
+        export default function (agent) {
+          const kept = [];
+          let last;
+          const tools = {
+            keep: ({ mb }) => { kept.push(new Uint8Array(mb * 1048576)); },
+            forget_all: () => { kept.length = 0; },
+            size: ({ text }) => text.length,
+            write: ({ mb }) => 'é'.repeat(mb * 1048576),
+            send: ({ mb }) => agent.mcp.call('nobody', 'send', { text: 'é'.repeat(mb * 1048576) }),
+            litter: ({ count }) => {
+              for (let i = 0; i < count; i++) {
+                const litter = { data: new Array(2000).fill(0) };
+                litter.itself = litter;
+                last ??= new WeakRef(litter);
+              }
+            },
+            has_litter: () => last.deref() !== undefined,
+          };
+          for (const [name, run] of Object.entries(tools)) {
+            agent.registerTool({ name, description: '', inputSchema: {}, execute: async (args) => String(await run(args)) });
+          }
+        })js";
+    const std::string too_much = "Plugin tool error: The plugins need more than 256 MiB of memory";
+    const auto call = [](proteus::HookEngine& hooks, const char* tool, const std::string& args) { return hooks.execute_plugin_tool(tool, args).output; };
+    {
+        // Afterwards, garbage is still collected.
+        proteus::HookEngine hooks;
+        EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", proteus::Layer::Project).ok());
+        const std::string refused = call(hooks, "write", R"({"mb":1000})");
+        CHECK_CASE(refused.starts_with(too_much), "a block that is too large: " + refused.substr(0, 200));
+        (void)call(hooks, "litter", R"({"count":1})");
+        (void)call(hooks, "litter", R"({"count":300})");
+        CHECK_CASE(call(hooks, "has_litter", "{}") == "false", "the garbage stays");
+    }
+    // What doesn't fit any more is an error, and not an empty text.
+    proteus::HttpClient http;
+    proteus::McpManager mcp(&http, nullptr, nullptr);
+    proteus::HookEngine hooks(&mcp);
+    EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", proteus::Layer::Project).ok());
+    for (int i = 0; i < 2; ++i) (void)call(hooks, "keep", R"({"mb":245})");
+    const std::string text = "{\"text\":\"" + std::string(30 << 20, 'x') + "\"}";
+    for (const auto& [what, tool, args] : {std::tuple{"the arguments for a server", "send", std::string(R"({"mb":7})")}, {"the arguments of a tool", "size", text},
+                                           {"the result of a tool", "write", R"({"mb":8})"}}) {
+        const std::string output = call(hooks, tool, args);
+        CHECK_CASE(output.starts_with(too_much), std::string(what) + ": " + output.substr(0, 200));
+    }
+    CHECK_CASE(has(call(hooks, "send", R"({"mb":1})"), "no MCP server named nobody"), "arguments that fit");
+    (void)call(hooks, "forget_all", "{}");
+    CHECK_CASE(call(hooks, "size", text) == std::to_string(30 << 20), "when there is room again");
+}
+
+TEST(a_script_never_runs_without_its_input) {
+    const std::string input = "{\"text\":\"" + std::string(30 << 20, 'x') + "\"}";
+    proteus::CodeModeEngine engine(nullptr, nullptr, nullptr);
+    proteus::CodeModeOptions opts;
+    opts.memory_limit_bytes = 8 << 20;
+    proteus::PromotedToolDef tool;
+    tool.name = "size";
+    tool.source_ts = "export default (args) => 'has ' + Object.keys(args).length;";
+    const auto promoted = engine.execute_promoted(tool, input, "s", "c", opts);
+    CHECK_CASE(promoted.is_error && has(promoted.output, "8 MiB of memory"), promoted.output.substr(0, 200));
+    opts.ctx_json = input;
+    opts.export_default_fn = opts.capture_return_json = true;
+    const auto verify = engine.execute("export default (ctx) => 'has ' + typeof ctx.text;", "s", "c", opts);
+    CHECK_CASE(verify.is_error && has(verify.output, "8 MiB of memory"), verify.output.substr(0, 200) + verify.return_json);
 }
 
 TEST(a_pattern_that_needs_too_much_memory_gives_up) {

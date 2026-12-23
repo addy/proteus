@@ -115,9 +115,14 @@ JSContext* new_js_context(JSRuntime* rt) {
     return nullptr;
 }
 
-bool uses_too_much_memory(JSRuntime* rt) {
+void resume_garbage_collection(JSRuntime* rt) {
     JsMemory& memory = js_memory_of(rt);
     if (memory.gc_threshold > 0) JS_SetGCThreshold(rt, std::exchange(memory.gc_threshold, 0));
+}
+
+bool uses_too_much_memory(JSRuntime* rt) {
+    JsMemory& memory = js_memory_of(rt);
+    resume_garbage_collection(rt);
     if (memory.used <= memory.max_bytes) return false;
     JS_RunGC(rt);
     // A script that needs only a little less than the limit would otherwise do nothing but collect garbage.
