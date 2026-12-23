@@ -217,10 +217,14 @@ public:
     //
     // The answer is only Allow if a hook of the user wants that and has seen the input as it is now. It is about the
     // question that would come, and not about rules that deny.
+    //
+    // The payload has the arguments of a call as usual_tool_args() gives them. `workspace_dir` is where a "cwd" starts that
+    // a hook has put into them.
     HookOutcome fire(HookEvent ev,
                      const std::string& payload_json,
                      const std::string& match_subject = "",
-                     const std::function<bool()>& should_cancel = nullptr);
+                     const std::function<bool()>& should_cancel = nullptr,
+                     const std::string& workspace_dir = "");
 
     // Custom tools registered by JS plugins via agent.registerTool(...)
     std::vector<ToolSpec> plugin_tool_specs() const;

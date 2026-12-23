@@ -706,7 +706,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
                                              const std::string& args_json,
                                              const std::string& parent_call_id) {
     int64_t t0 = unix_now_ms();
-    std::string effective_args = args_json.empty() ? "{}" : args_json;
+    std::string effective_args = usual_tool_args(name, args_json.empty() ? "{}" : args_json);
 
     auto log_audit_entry = [&](const std::string& call_id,
                                const std::string& decision,
@@ -748,16 +748,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         return denied;
     }
 
-    std::string hook_cwd = opts_.workspace_dir;
-    if (name == "shell") {
-        if (yyjson_doc* sd = yyjson_read(effective_args.c_str(), effective_args.size(), 0)) {
-            std::string arg_cwd = json_str(yyjson_doc_get_root(sd), "cwd");
-            yyjson_doc_free(sd);
-            if (!arg_cwd.empty()) {
-                hook_cwd = resolve_workspace_path(opts_.workspace_dir, arg_cwd);
-            }
-        }
-    }
+    const auto folder = [&] { return tool_call_folder(opts_.workspace_dir, name, effective_args); };
 
     // 1. PreToolUse hooks
     HookOutcome before;
@@ -767,8 +758,8 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
         if (name == "shell") facts.emplace_back("shell", resolve_shell_spec(opts_.shell).kind);
         if (permissions_) facts.emplace_back("permission_mode", approval_mode_name(permissions_->mode()));
         std::string payload = mcpsrv::mcpsrv_make_hook_payload(
-            session_id_, name, effective_args, "", false, parent_call_id, hook_cwd);
-        before = hooks_->fire(HookEvent::PreToolUse, add_hook_facts(payload, facts), name);
+            session_id_, name, effective_args, "", false, parent_call_id, folder());
+        before = hooks_->fire(HookEvent::PreToolUse, add_hook_facts(payload, facts), name, nullptr, opts_.workspace_dir);
         if (before.updated_input) effective_args = *before.updated_input;
         if (before.action == HookAction::Deny) {
             ToolExecutionResult denied{output_after_hooks("Blocked by PreToolUse hook: " + before.reason, before, {}), true, "", "deny"};
@@ -782,7 +773,7 @@ ToolExecutionResult McpServer::dispatch_tool(const std::string& name,
     auto apply_post_hook = [&](ToolExecutionResult res) {
         if (hooks_) {
             std::string payload = mcpsrv::mcpsrv_make_hook_payload(
-                session_id_, name, effective_args, res.output, res.is_error, parent_call_id, hook_cwd);
+                session_id_, name, effective_args, res.output, res.is_error, parent_call_id, folder());
             const auto after = hooks_->fire(HookEvent::PostToolUse, add_hook_facts(payload, facts), name);
             res.output = output_after_hooks(std::move(res.output), before, after);
         }

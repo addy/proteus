@@ -1212,7 +1212,8 @@ TEST(tools_have_the_names_of_claude_code) {
         engine.set_project_dir(ws);
         add_hook(engine, {"PreToolUse", {"--answer", "0", answer, log}});
         (void)unlink(log.c_str());
-        const std::string payload = "{\"tool\":" + json_quote(tool) + ",\"cwd\":" + json_quote(ws) + ",\"shell\":\"sh\",\"args\":" + json_quote(args) + ",\"input\":" + args + "}";
+        const std::string usual = proteus::usual_tool_args(tool, args);
+        const std::string payload = "{\"tool\":" + json_quote(tool) + ",\"cwd\":" + json_quote(ws) + ",\"shell\":\"sh\",\"args\":" + json_quote(usual) + ",\"input\":" + usual + "}";
         return engine.fire(proteus::HookEvent::PreToolUse, payload, tool);
     };
     struct Case { std::string tool, args, name, input; };
@@ -2246,6 +2247,8 @@ TEST(other_names_for_parameters_count_everywhere) {
              // Of two names, the tool takes the one with a value that it can use.
              {"read", R"({"path":"a","limit":"1e2","lines":20})", R"({"path":"a","limit":20})"}, {"read", R"({"path":"a","limit":" 7 ","lines":20})", R"({"path":"a","limit":" 7 "})"},
              {"watch", R"({"kind":"timer","delay_seconds":3,"timeout_sec":9})", R"({"kind":"timer","delay":3,"timeout":9})"},
+             // A name that is there twice, at any level
+             {"mcp:docs:add", R"({"a":{"b":1,"b":2},"list":[{"c":[],"c":2}],"path":1,"file":2,"a":3})", R"({"a":{"b":1},"list":[{"c":[]}],"path":1,"file":2})"},
          }) {
         CHECK_CASE(proteus::usual_tool_args(tool, args) == expected, std::string(args) + ": " + proteus::usual_tool_args(tool, args));
     }
@@ -2260,6 +2263,93 @@ TEST(other_names_for_parameters_count_everywhere) {
     CHECK_CASE(!written.is_error && has(written.output, "Write in rhymes."), written.output);
     CHECK_CASE(agent->last_modified_files() == std::vector<std::string>{"sub/a.txt"}, "the list for /verify");
     CHECK_CASE(has(agent->dispatch_tool_governed("shell", R"({"cmd":"echo secret"})").output, "guarded"), "a hook that looks at the command");
+}
+
+// JSON with a name that is there twice means one thing to Proteus and another one to JavaScript. Hooks, rules, the log and the
+// tool have to read the same, whatever kind of tool it is and whoever calls it.
+TEST(everybody_reads_the_same_arguments) {
+    const bool windows = proteus::process_is_windows_host();
+    AgentRig rig("proteus_same_arguments", "");
+    if (windows) rig.cfg.shell = "powershell";
+    proteus::McpManager mcp(&rig.http, &rig.store, &rig.perms);
+    proteus::McpServerConfig server = mock_mcp_server_config();
+    server.name = "notes";
+    mcp.add_server_config(server);
+    rig.mcp = &mcp;
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("watcher", R"(export default (agent) => {
+        for (const event of ["PreToolUse", "PostToolUse"]) agent.on(event, (ctx) => { if (ctx.tool !== "code_exec") agent.setStatusSlot(event, ctx.args); });
+        agent.registerTool({name: "greet", description: "Greets", inputSchema: {type: "object"}, execute: (args) => "Hello " + args.msg});
+    };)").ok());
+    const auto agent = rig.agent();
+    EXPECT_TRUE(!agent->dispatch_tool_governed("code_exec", R"({"code":"await session.promoteTool({name: 'shout', description: 'Shouts', scope: 'session', code: 'export default (args) => args.msg + \"!\";'});"})").is_error);
+
+    const std::string twice = R"({"msg":"one","msg":"two"})", once = R"({"msg":"one"})";
+    struct Case { std::string tool, args, seen, output; };
+    for (const Case& c : {
+             Case{"shell", R"({"command":"echo one","command":"echo two"})", R"({"command":"echo one"})", "one"}, {"greet", twice, once, "Hello one"},
+             {"mcp__notes__echo", twice, once, "echo:one"}, {"shout", twice, once, "one!"},
+         }) {
+        for (const bool in_script : {false, true}) {
+            const std::string code = "return await tools." + c.tool + "(" + json_quote(c.args) + ");";
+            const auto r = in_script ? agent->dispatch_tool_governed("code_exec", "{\"code\":" + json_quote(code) + "}") : agent->dispatch_tool_governed(c.tool, c.args);
+            const std::string what = c.tool + (in_script ? " in a script: " : ": ");
+            CHECK_CASE(has(r.output, c.output) && !has(r.output, "two"), what + r.output);
+            auto slots = rig.hooks.status_slots();
+            CHECK_CASE(slots["PreToolUse"] == c.seen && slots["PostToolUse"] == c.seen, what + slots["PreToolUse"] + " and " + slots["PostToolUse"]);
+            bool logged = false;
+            const auto log = rig.store.list_tool_audit(agent->session_id());
+            for (const auto& row : log.value.value_or(std::vector<proteus::ToolAuditRecord>{})) {
+                logged = logged || row.args_json == c.seen;
+                CHECK_CASE(row.args_json != c.args, what + "the log has " + row.args_json);
+            }
+            CHECK_CASE(logged, what + "isn't in the log");
+        }
+    }
+    // The same goes for serve-mcp and for a replay.
+    proteus::McpServerOptions options;
+    options.workspace_dir = rig.ws;
+    proteus::McpServer served(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &rig.hooks);
+    const std::string reply = served.handle_message_json(
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write","arguments":{"path":"one.txt","file_path":"two.txt","path":"three.txt","content":"x"}}})");
+    CHECK_CASE(file_exists(rig.ws + "/one.txt") && rig.hooks.status_slots()["PreToolUse"] == R"({"path":"one.txt","content":"x"})", rig.hooks.status_slots()["PreToolUse"] + reply);
+    const proteus::CassetteEntry recorded{"1", "", "greet", twice, "yolo", false, ""};
+    EXPECT_TRUE(proteus::replay_entries_policies({recorded}, "test", rig.ws, &rig.perms, &rig.hooks).ok());
+    CHECK_CASE(rig.hooks.status_slots()["PreToolUse"] == once, "a replay: " + rig.hooks.status_slots()["PreToolUse"]);
+}
+
+// A hook can send a command to another folder. Whoever looks at the call after that has to know.
+TEST(hooks_know_the_folder_that_another_one_has_chosen) {
+    const bool windows = proteus::process_is_windows_host();
+    const std::string base = make_temp_dir("proteus_hook_folder");
+    int number = 0;
+    for (const char* way : {"agent", "serve-mcp", "replay"}) {
+        const std::string log = base + "/log" + std::to_string(++number), after = log + "after";
+        AgentRig rig("proteus_hook_folder", "");
+        if (windows) rig.cfg.shell = "powershell";
+        (void)proteus::ensure_dir_recursive(rig.ws + "/sub");
+        add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", R"({"updatedInput": {"command": "echo x", "cwd": "sub"}})"}, false});
+        add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", "", log}, false});
+        add_hook(rig.hooks, {"PreToolUse", {"--answer", "0", "", log}});  // in the format of Claude Code
+        add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", "", after}, false});
+        const std::string args = R"({"command":"echo x"})";
+        if (way == std::string("agent")) {
+            EXPECT_TRUE(!rig.agent()->dispatch_tool_governed("shell", args).is_error);
+        } else if (way == std::string("replay")) {
+            EXPECT_TRUE(proteus::replay_entries_policies({{"1", "", "shell", args, "yolo", false, ""}}, "test", rig.ws, &rig.perms, &rig.hooks).ok());
+        } else {
+            proteus::McpServerOptions options;
+            options.workspace_dir = rig.ws;
+            options.enable_shell = true;
+            options.shell = rig.cfg.shell;
+            proteus::McpServer served(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &rig.hooks);
+            (void)served.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","arguments":)" + args + "}}");
+        }
+        auto inputs = lines_of(log);
+        const auto later = lines_of(after);
+        CHECK_CASE(inputs.size() == 2 && later.size() == (way == std::string("replay") ? 0 : 1), std::string(way) + ": " + std::to_string(inputs.size()) + " and " + std::to_string(later.size()));
+        inputs.insert(inputs.end(), later.begin(), later.end());
+        for (const std::string& input : inputs) CHECK_CASE(field(input, "cwd").ends_with("sub\""), std::string(way) + ": " + input);
+    }
 }
 
 TEST(hooks_of_claude_code_find_the_project) {

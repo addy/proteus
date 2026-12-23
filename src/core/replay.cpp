@@ -313,18 +313,6 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
     return decide(preq);
 }
 
-static std::string effective_hook_cwd(const std::string& workspace_dir,
-                                      const std::string& tool_name,
-                                      const std::string& args_json) {
-    if (tool_name != "shell") return workspace_dir;
-    yyjson_doc* sd = yyjson_read(args_json.c_str(), args_json.size(), 0);
-    if (!sd) return workspace_dir;
-    std::string arg_cwd = replay_j_str(yyjson_doc_get_root(sd), "cwd");
-    yyjson_doc_free(sd);
-    if (arg_cwd.empty()) return workspace_dir;
-    return resolve_workspace_path(workspace_dir, arg_cwd);
-}
-
 }  // namespace replay_detail
 
 Status write_file_atomic_checked(const std::string& abs_path, const std::string& content) {
@@ -432,10 +420,8 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
 
     for (size_t i = 0; i < entries.size(); ++i) {
         const CassetteEntry& e = entries[i];
-        std::string effective_args = e.args_json.empty() ? "{}" : e.args_json;
         std::string hook_name = replay_detail::canonical_replay_tool_name(e.tool_name);
-        std::string hook_cwd =
-            replay_detail::effective_hook_cwd(workspace_dir, e.tool_name, effective_args);
+        std::string effective_args = usual_tool_args(hook_name, e.args_json.empty() ? "{}" : e.args_json);
 
         ReplayStepResult step;
         step.index = i;
@@ -464,11 +450,11 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
             step.replayed_decision = "deny";
         } else if (hooks) {
             std::string payload = replay_detail::make_replay_hook_payload(
-                source_id, hook_name, effective_args, e.parent_call_id, hook_cwd);
+                source_id, hook_name, effective_args, e.parent_call_id, tool_call_folder(workspace_dir, hook_name, effective_args));
             payload = add_hook_facts(payload, {{"tool_use_id", e.id},
                                                {"shell", e.tool_name == "shell" ? resolve_shell_spec(hooks->shell()).kind : ""},
                                                {"permission_mode", permissions ? approval_mode_name(permissions->mode()) : ""}});
-            HookOutcome ho = hooks->fire(HookEvent::PreToolUse, payload, hook_name);
+            HookOutcome ho = hooks->fire(HookEvent::PreToolUse, payload, hook_name, nullptr, workspace_dir);
             if (ho.updated_input.has_value()) {
                 effective_args = *ho.updated_input;
             }

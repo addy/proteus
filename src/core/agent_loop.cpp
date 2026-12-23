@@ -1202,7 +1202,7 @@ HookOutcome AgentLoop::fire_hooks(HookEvent ev, const std::string& payload, cons
         facts.emplace_back("agent_id", cfg_.subagent_id);
         facts.emplace_back("agent_type", cfg_.subagent_role);
     }
-    return hooks_->fire(ev, add_hook_facts(payload, facts), subject, should_cancel);
+    return hooks_->fire(ev, add_hook_facts(payload, facts), subject, should_cancel, cfg_.workspace_dir);
 }
 
 void AgentLoop::remember_stop(const HookOutcome& hooks) {
@@ -3330,7 +3330,6 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                   Caller caller) {
     int64_t t0 = unix_now_ms();
     const QuestionScope questions(&should_cancel);
-    std::string effective_args = args_json.empty() ? "{}" : args_json;
     std::string mcp_server, mcp_tool;
     const bool is_mcp_tool = mcp_ ? mcp_->find_server_of_tool(tool_name, mcp_server, mcp_tool)
                                   : McpManager::parse_qualified_tool_name(tool_name, mcp_server, mcp_tool);
@@ -3338,6 +3337,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     if (promoted_tools_.has_tool(tool_name)) {
         hook_name = "promoted:" + tool_name;
     }
+    std::string effective_args = usual_tool_args(hook_name, args_json.empty() ? "{}" : args_json);
 
     const auto refuse = [&](std::string why) {
         if (store_ && store_->is_open() && !session_id_.empty()) {
@@ -3356,17 +3356,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
     };
     if (std::string why = why_unavailable(tool_name, hook_name, caller); !why.empty()) return refuse(std::move(why));
 
-    // Resolve effective cwd for shell tool so PreToolUse / PostToolUse hooks inspect the real execution dir.
-    std::string hook_cwd = cfg_.workspace_dir;
-    if (tool_name == "shell") {
-        if (yyjson_doc* sd = yyjson_read(effective_args.c_str(), effective_args.size(), 0)) {
-            std::string arg_cwd = j_str(yyjson_doc_get_root(sd), "cwd");
-            yyjson_doc_free(sd);
-            if (!arg_cwd.empty()) {
-                hook_cwd = resolve_workspace_path(cfg_.workspace_dir, arg_cwd);
-            }
-        }
-    }
+    // Hooks get the folder that the call starts in.
+    const auto folder = [&] { return tool_call_folder(cfg_.workspace_dir, tool_name, effective_args); };
 
     // 1. PreToolUse hooks (in-process JS plugins + external shell hooks)
     bool args_changed = false;
@@ -3376,7 +3367,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         facts.emplace_back("tool_use_id", generate_id("call"));
         if (tool_name == "shell") facts.emplace_back("shell", resolve_shell_spec(cfg_.shell).kind);
         std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
-                                                "", false, parent_call_id, hook_cwd);
+                                                "", false, parent_call_id, folder());
         before = fire_hooks(HookEvent::PreToolUse, payload, hook_name, facts, should_cancel);
         remember_stop(before);
         if (before.updated_input) {
@@ -3393,7 +3384,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         if (args_changed) res.changed_args = effective_args;
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
-                                                    res.output, res.is_error, parent_call_id, hook_cwd);
+                                                    res.output, res.is_error, parent_call_id, folder());
             // Hooks may want to take something out of the output.
             const auto after = fire_hooks(HookEvent::PostToolUse, payload, hook_name, facts, a_moment_after(should_cancel));
             remember_stop(after);
