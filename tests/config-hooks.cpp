@@ -1963,6 +1963,59 @@ TEST(replay_asks_hooks_only_about_subagents_that_may_start) {
     }
 }
 
+// What the recording knows, hooks hear in a replay, too. A made-up value would be worse than none.
+TEST(hooks_get_the_same_facts_in_a_replay) {
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        if (has(body, "Look around")) return chat_text("A report.");
+        return has(body, "call_1") ? chat_text("Done.") : chat_tools({{"call_1", "glob", R"({"pattern":"*"})"}, {"call_2", "subagent", R"({"prompt":"Look around","role":"scout"})"}});
+    });
+    AgentRig rig("proteus_replay_facts", server.url());
+    const std::string log = rig.ws + "/log.txt", cassette = rig.ws + "/tape.jsonl";
+    for (const char* event : {"PreToolUse", "SubagentStart"}) add_hook(rig.hooks, {event, {"--answer", "0", "", log}, false});
+    std::string session;
+    {
+        const auto agent = rig.agent();
+        session = agent->session_id();
+        EXPECT_TRUE(agent->run_turn("go", {}).ok());
+    }
+    const auto facts = [&] {
+        std::string all;
+        for (const std::string& input : lines_of(log)) {
+            for (const char* name : {"tool", "session_id", "model", "permission_mode", "agent_type"}) all += field(input, name) + " ";
+            all += "\n";
+        }
+        (void)unlink(log.c_str());
+        return all;
+    };
+    const std::string live = facts();
+    CHECK_CASE(live == "\"glob\" \"" + session + "\" \"mock\" \"yolo\"  \n\"subagent\" \"" + session + "\" \"mock\" \"yolo\"  \n\"subagent\" \"" + session + "\" \"mock\" \"yolo\" \"scout\" \n", live);
+    EXPECT_TRUE(proteus::replay_session_policies(rig.store, session, rig.ws, &rig.perms, &rig.hooks).ok());
+    std::string replayed = facts();
+    CHECK_CASE(replayed == live, "a session: " + replayed);
+    EXPECT_TRUE(proteus::export_session_cassette(rig.store, session, cassette).ok() && proteus::replay_cassette_policies(cassette, rig.ws, &rig.perms, &rig.hooks).ok());
+    replayed = facts();
+    CHECK_CASE(replayed == live, "a cassette: " + replayed);
+    // One from an older version
+    write_file_str(cassette, R"({"id":"1","parent_call_id":"","tool_name":"glob","args_json":"{\"pattern\":\"*\"}","decision":"yolo","is_error":false,"output":""})" "\n");
+    EXPECT_TRUE(proteus::replay_cassette_policies(cassette, rig.ws, &rig.perms, &rig.hooks).ok());
+    replayed = facts();
+    CHECK_CASE(replayed == "\"glob\"   \"yolo\"  \n", "an old cassette: " + replayed);
+}
+
+TEST(hooks_find_the_project_in_a_replay) {
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        return has(body, "call_1") ? chat_text("Done.") : chat_tools({{"call_1", "glob", R"({"pattern":"*"})"}});
+    });
+    const Home home(server.url());
+    write_file_str(home.user + "/hooks.json", TestHook{"PreToolUse", {"--answer", "0", "", "${CLAUDE_PROJECT_DIR}/seen.txt"}}.json());
+    const std::string seen = home.ws + "/seen.txt";
+    const Ran ran = home.run({"--yolo", "--session-id", "recorded", "--print", "go"});
+    CHECK_CASE(ran.code == 0 && lines_of(seen).size() == 1, ran.err);
+    (void)unlink(seen.c_str());
+    const Ran replay = home.start({"--replay", "recorded"});
+    CHECK_CASE(replay.code == 0 && lines_of(seen).size() == 1 && replay.err.empty(), replay.err + replay.out);
+}
+
 // A hook is only left out if the same file has another one that is equal in everything and has seen the same input.
 TEST(copies_of_a_hook_replace_nothing) {
     using enum proteus::HookAction;
