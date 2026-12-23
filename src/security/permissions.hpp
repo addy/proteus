@@ -61,6 +61,7 @@ struct PermissionRequest {
 
     // For questions that can end before the answer: true once nobody waits for it any more.
     std::function<bool()> withdrawn{};
+    bool from_script = false;  // a script waits for the answer
 
     // To read a resource of an MCP server, with its address as the target. The name of the tool doesn't tell, because servers
     // name their tools themselves.

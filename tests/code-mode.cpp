@@ -18,6 +18,8 @@
 #include "store/query_engine.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
+#include "tui/terminal.hpp"
+#include "tui/tui_app.hpp"
 
 #include "yyjson.h"
 
@@ -375,6 +377,38 @@ TEST(a_script_that_was_stopped_leaves_no_calls_behind) {
         });
     }
     for (auto& t : threads) t.join();
+}
+
+TEST(the_screen_says_that_a_script_needs_no_answer_any_more) {
+    proteus::OverlayFS overlay{"/zip", "", ""};
+    proteus::tui::TuiContext ctx;
+    ctx.overlay = &overlay;
+    proteus::tui::TuiApp app(ctx);
+    const auto comes = [&app](const std::string& text) {
+        for (int i = 0; i < 1500; ++i) {
+            proteus::tui::CellBuffer screen(110, 30);
+            app.handle_waiting_events_for_test();
+            app.render_frame(screen, 110, 30);
+            if (buffer_contains(screen, text)) return true;
+            usleep(20000);
+        }
+        return false;
+    };
+    proteus::PermissionEngine perms;
+    perms.set_ask_callback([&app](const proteus::PermissionRequest& question) { return app.request_permission_blocking(question); });
+    std::atomic<bool> seen{false};
+    proteus::CodeModeEngine engine(nullptr, nullptr, [&](const std::string& tool, const std::string&, const std::string&, const std::function<bool()>& script_is_over) {
+        if (tool == "write") return proteus::ToolExecutionResult{perms.check({tool, "a.txt", "Write a.txt", "{}"}).allowed ? "written" : "refused", false, "", ""};
+        while (!seen.load() && !script_is_over()) usleep(10000);
+        return proteus::ToolExecutionResult{"seen", false, "", ""};
+    });
+    std::string output;
+    std::thread script([&] { output = engine.execute("tools.write({});\nawait tools.wait_for_the_question({});\nsetTimeout(() => { throw new Error('boom'); });\nawait new Promise(() => {});", "s", "c").output; });
+    CHECK_CASE(comes("a.txt"), "the question isn't on the screen");
+    seen.store(true);
+    CHECK_CASE(comes("The script doesn't wait for your answer any more."), "why the question has closed");
+    script.join();
+    CHECK_CASE(output.starts_with("Error: boom"), output);
 }
 
 TEST(errors_name_the_line_of_the_script) {

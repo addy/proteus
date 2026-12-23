@@ -1020,7 +1020,8 @@ McpElicitationResponse TuiApp::request_elicitation_blocking(const McpElicitation
 }
 
 static std::string tui_who_asks(const PermissionRequest& req) {
-    return req.tool_name.starts_with("mcp_sampling:") ? "The MCP server " + req.target : "The subagent";
+    if (req.tool_name.starts_with("mcp_sampling:")) return "The MCP server " + req.target;
+    return req.from_script ? "The script" : "The subagent";
 }
 
 void TuiApp::show_open_permission_question() {
@@ -1046,8 +1047,8 @@ void TuiApp::show_open_form() {
     question_opens("question");
 }
 
-// Unless we are leaving or the user has stopped something, only the question of an MCP server or of a subagent in the
-// background ends without an answer.
+// Unless we are leaving or the user has stopped something, only the question of an MCP server, of a script or of a subagent
+// in the background ends without an answer.
 void TuiApp::note_unneeded_answer(const std::string& who, bool stopped) {
     if (running_ && !stopped && !cancel_requested_.load()) add_notice(who + " doesn't wait for your answer any more.");
 }
