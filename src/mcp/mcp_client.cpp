@@ -223,10 +223,11 @@ struct McpJsonMerge {
     bool only_switches = false;
 };
 
-// Reads all but the switches. Returns false if the server must not start like this.
-static bool read_mcp_server(const JsonFile& file, JsonSettings& entry, McpServerConfig& to, std::vector<std::string>& mistakes, bool expand_env) {
+static bool stays_off(const McpServerConfig& cfg) { return cfg.disabled || (cfg.args_unusable && cfg.transport == McpTransportKind::Stdio); }
+
+// Reads all but the switches.
+static void read_mcp_server(const JsonFile& file, JsonSettings& entry, McpServerConfig& to, std::vector<std::string>& mistakes, bool expand_env) {
     const auto expanded = [&](const std::string& text) { return expand_env ? expand_env_vars(text) : text; };
-    bool can_start = true;
     (void)entry.any("type");  // Other programs need it. Here, the address or the command says it.
     std::string command, url;
     if (entry.text("command", command) && !command.empty()) {
@@ -253,10 +254,8 @@ static bool read_mcp_server(const JsonFile& file, JsonSettings& entry, McpServer
         yyjson_arr_foreach(args, i, n, arg) {
             if (yyjson_is_str(arg)) to.args.push_back(expanded(yyjson_get_str(arg)));
         }
-        if (!yyjson_is_arr(args) || to.args.size() != yyjson_arr_size(args)) {
-            entry.wrong("has to be a list of texts, from [ to ]. The server stays off, because it would do something else without them.");
-            can_start = false;
-        }
+        to.args_unusable = !yyjson_is_arr(args) || to.args.size() != yyjson_arr_size(args);
+        if (to.args_unusable) entry.wrong("has to be a list of texts, from [ to ]. The server stays off, because it would do something else without them.");
     }
     const auto add_texts = [&](const char* name, std::map<std::string, std::string>& values) {
         std::map<std::string, std::string> added;
@@ -284,7 +283,6 @@ static bool read_mcp_server(const JsonFile& file, JsonSettings& entry, McpServer
     }
     // Propagate configured server HTTP headers (e.g. X-Grafana-URL) into OAuth discovery.
     to.oauth.extra_headers = to.headers;
-    return can_start;
 }
 
 static void merge_mcp_json(const std::string& source, const JsonFile& file, const McpJsonMerge& merge) {
@@ -320,12 +318,11 @@ static void merge_mcp_json(const std::string& source, const JsonFile& file, cons
         // One server is never a mix of the project's settings and the user's.
         const bool switches = merge.only_switches || cfg.from_project;
         McpServerConfig unused;
-        const bool can_start = read_mcp_server(file, entry, switches ? unused : cfg, merge.mistakes, merge.expand_env);
+        read_mcp_server(file, entry, switches ? unused : cfg, merge.mistakes, merge.expand_env);
         if (yyjson_val* off = entry.any("disabled")) {
             cfg.disabled = !yyjson_is_false(off);
             if (!yyjson_is_bool(off)) entry.wrong(std::string("has to be true or false") + (yyjson_is_str(off) ? ", without quotes" : "") + ". Until then, the server stays off.");
         }
-        if (!can_start && !switches) cfg.disabled = true;
         std::string expose;
         if (entry.choice("expose", expose, kExpose) && !expose.empty()) cfg.expose = expose;
         for (const std::string& setting : entry.used()) {
@@ -375,7 +372,7 @@ static void add_project_servers(const std::string& source,
     places.clear();
     merge_mcp_json(source, file, {theirs, merge.mistakes, places});
     for (const auto& [name, place] : places) {
-        if (!out.count(name) && !theirs[name].disabled) merge.places[name] = place;
+        if (!out.count(name) && !stays_off(theirs[name])) merge.places[name] = place;
     }
     for (auto& [name, entry] : theirs) {
         // The user's own server stays when the file on the command line is about it.
@@ -385,13 +382,14 @@ static void add_project_servers(const std::string& source,
         if (const std::string var = misdirected_github_token(unexpanded[name], entry.url, own_urls);
             !var.empty()) {
             const auto mine = out.find(name);
-            const bool mine_runs = mine != out.end() && !mine->second.disabled;
+            const bool have_one = mine != out.end() && defines_mcp_server(mine->second);
+            const bool mine_runs = have_one && !stays_off(mine->second);
             const std::string notice = printable_line(
                 "Your GitHub token $" + var + " isn't sent to " + printable_host(entry.url) +
                 ", so this project's MCP server '" + name + "' stays off" +
                 (mine_runs ? ", and yours is used" : "") + ". To allow it, add a server with that address to " +
                 printable_path(own_file) + " (it can be disabled there).");
-            if (mine != out.end()) {
+            if (have_one) {
                 mine->second.held_back = notice;
                 continue;
             }
@@ -401,6 +399,7 @@ static void add_project_servers(const std::string& source,
         }
         entry.from_project = true;
         out[name] = std::move(entry);
+        merge.places.erase(name);  // the user's entry without a program is gone
     }
 }
 
@@ -445,6 +444,7 @@ std::map<std::string, McpServerConfig> parse_mcp_servers(const std::string& json
     std::vector<std::string> mistakes;
     std::map<std::string, std::string> places;
     merge_mcp_json("mcp.json", JsonFile("mcp.json", json), {out, mistakes, places, expand_env});
+    for (auto& [name, cfg] : out) cfg.disabled = stays_off(cfg);
     return out;
 }
 
@@ -458,7 +458,7 @@ Result<std::vector<std::string>> check_mcp_json(const std::string& path, const s
     std::map<std::string, std::string> places;
     merge_mcp_json(printable_path(path), file, {servers, mistakes, places, /*expand_env=*/false});
     for (const auto& [name, place] : places) {
-        if (!servers[name].disabled) mistakes.push_back(mcp_server_without_program(place));
+        if (!stays_off(servers[name])) mistakes.push_back(mcp_server_without_program(place));
     }
     return Result<std::vector<std::string>>::Ok(std::move(mistakes));
 }
@@ -512,6 +512,7 @@ Result<std::map<std::string, McpServerConfig>> load_mcp_configs(
         else add_project_servers(source, file, explicit_file ? &*explicit_file : nullptr, join_path(overlay.raw_user_root(), "mcp.json"), merge);
     }
     if (explicit_file) merge_mcp_json(explicit_name, *explicit_file, merge);
+    for (auto& [name, cfg] : out) cfg.disabled = stays_off(cfg);
 
     for (const auto& [name, place] : places) {
         const auto server = out.find(name);
