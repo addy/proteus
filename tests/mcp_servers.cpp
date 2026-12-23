@@ -474,6 +474,31 @@ TEST(calls_find_the_server_by_the_longest_name) {
     CHECK_CASE(has(unknown, "There is no MCP server named other"), unknown);
 }
 
+TEST(the_name_of_a_tool_goes_before_the_short_name_of_another) {
+    // No provider takes a dot. So the model knows the first tool by a name that the second one really has.
+    const std::string dot = "admin.reset", same = "admin_reset_9c01d703";
+    EXPECT_EQ(proteus::provider_tool_name("mcp__notes__" + dot), "mcp__notes__" + same);
+    for (const std::string& offers : {dot + " " + same, same + " " + dot}) {
+        StdioServer server({"offers " + offers}, 60000, "direct");
+        EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+        std::string names;
+        for (const auto& tool : server.mcp.direct_tool_specs()) names += tool.name + " ";
+        CHECK_CASE(names == "mcp__notes__" + same + " ", names);
+        for (const std::string& disabled : {std::string(), "mcp__notes__" + same}) {
+            AgentRig rig("tool_names", "http://127.0.0.1:9");
+            if (!disabled.empty()) rig.cfg.disabled_tools = {disabled};
+            proteus::AgentLoop agent(rig.cfg, &rig.http, &rig.overlay, &rig.store, &rig.perms, &rig.tasks, &server.mcp, &rig.hooks, &rig.tracker);
+            (void)agent.init_session("");
+            const int before = server.count(dot);
+            const std::string answer = agent.dispatch_tool_governed("mcp__notes__" + same, R"({"text":"hello"})", "").output;
+            CHECK_CASE(server.count(dot) == before, offers + ": the other tool has run, " + answer);
+            CHECK_CASE(!disabled.empty() || (answer == "hello" && server.count(same) == 1), offers + ": " + answer);
+            const std::string other = agent.dispatch_tool_governed("mcp__notes__" + dot, R"({"text":"hello"})", "").output;
+            CHECK_CASE(other == "hello" && server.count(dot) == before + 1, offers + ": the other tool, " + other);
+        }
+    }
+}
+
 TEST(mcp_servers_that_have_ended_start_again) {
     StdioServer server;
     EXPECT_TRUE(server.mcp.connect_server("notes").ok());

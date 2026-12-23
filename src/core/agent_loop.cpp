@@ -2380,12 +2380,19 @@ std::vector<ToolSpec> AgentLoop::collect_tools() const {
     return specs;
 }
 
-// The model knows some tools by another name (see provider_tool_name()), and can use that in scripts, too.
+// The model knows some tools by another name (see provider_tool_name()), and can use that in scripts, too. If a tool really
+// has this name, it is that one, even if the model can't use it.
 std::string AgentLoop::own_tool_name(const std::string& name) const {
-    for (const auto& tool : collect_tools()) {
-        if (provider_tool_name(tool.name) == name) return tool.name;
+    const auto tools = collect_tools();
+    const auto tool = std::find_if(tools.begin(), tools.end(), [&](const ToolSpec& t) { return provider_tool_name(t.name) == name; });
+    if (tool == tools.end() || tool->name == name) return name;
+    std::string server, short_name;
+    if (mcp_ && mcp_->find_server_of_tool(name, server, short_name)) {
+        for (const auto& t : mcp_->all_tools()) {
+            if (t.server_name == server && t.name == short_name) return name;
+        }
     }
-    return name;
+    return tool->name;
 }
 
 std::set<std::string> AgentLoop::reserved_tool_names() const {
