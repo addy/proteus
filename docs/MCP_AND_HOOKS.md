@@ -331,7 +331,7 @@ An entry with a list of `"hooks"` is in Claude Code's format, and one file can h
 
 - **When a hook runs:** `"matcher"` with names or a regular expression, and `"if"` with a rule such as `Bash(git push *)`, `Edit(src/**)` or `WebFetch(domain:example.com)`. `"disableAllHooks"` switches off the hooks of its file. If several matchers of a file have the same hook, it runs once. With other settings, or in another file, it is a hook of its own.
 - **How it runs:** `"command"`, `"args"`, `"shell"`, `"timeout"` in seconds, `"async"` and `"onFailure"`. It starts in the folder of the project, and `CLAUDE_PROJECT_DIR` has its path.
-- **What it gets:** the fields and the parameters of tools have their names there, such as `tool_input.file_path`.
+- **What it gets:** the fields and the parameters of tools have their names there, such as `tool_input.file_path`, which is always the whole path without `..` in it.
 - **What it answers:** exit code `2`, `decision`, `permissionDecision`, `updatedInput`, `updatedToolOutput`, `additionalContext`, `continue`, `stopReason` and `systemMessage`, and plain text for the model. At `PreCompact`, that text goes to whoever writes the summary. At `SessionStart` with the source `compact`, the model gets it after a summary.
 
 **What is different:**

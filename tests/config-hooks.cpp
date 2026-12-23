@@ -1683,6 +1683,37 @@ TEST(esc_ends_hooks_at_once) {
     CHECK_CASE(quick(), "the last session");
 }
 
+// The hook, its "if" and the tool have to mean the same file.
+TEST(hooks_get_the_whole_path_of_a_file) {
+    const std::string base = make_temp_dir("proteus_hook_paths"), ws = base + "/ws", log = base + "/log.txt";
+    for (const char* folder : {"/ws/src", "/ws/lib", "/elsewhere/deep"}) (void)proteus::ensure_dir_recursive(base + folder);
+    const bool links = !proteus::process_is_windows_host() && make_symlink(base + "/elsewhere/deep", ws + "/link");
+    struct Case { std::string path, seen; bool in_src; };
+    std::vector<Case> cases{
+        {"src/a.ts", ws + "/src/a.ts", true}, {"./src/a.ts", ws + "/src/a.ts", true}, {"lib/../src/a.ts", ws + "/src/a.ts", true}, {"src//./a.ts", ws + "/src/a.ts", true},
+        {ws + "/lib/../src/a.ts", ws + "/src/a.ts", true}, {"src/../a.ts", ws + "/a.ts", false}, {"../outside.txt", base + "/outside.txt", false}, {"~/a.ts", ws + "/~/a.ts", false},
+    };
+    if (links) cases.push_back({"link/a.ts", ws + "/link/a.ts", false});
+    if (proteus::process_is_windows_host()) cases.push_back({"src/a.ts.", ws + "/src/a.ts", true});
+    const auto fire = [&](const std::string& path, const std::string& more) {
+        proteus::HookEngine engine;
+        engine.set_project_dir(ws);
+        add_hook(engine, {"PreToolUse", {"--answer", "0", "", log}, true, "Write", more});
+        (void)unlink(log.c_str());
+        const std::string args = "{\"path\":" + json_quote(path) + ",\"content\":\"x\"}";
+        (void)engine.fire(proteus::HookEvent::PreToolUse, "{\"tool\":\"write\",\"cwd\":" + json_quote(ws) + ",\"args\":" + json_quote(args) + ",\"input\":" + args + "}", "write");
+        const auto lines = lines_of(log);
+        return lines.empty() ? "" : field(field(lines[0], "tool_input"), "file_path");
+    };
+    for (const Case& c : cases) {
+        CHECK_CASE(fire(c.path, "") == claude_path(c.seen), c.path + ": " + fire(c.path, ""));
+        CHECK_CASE(fire(c.path, "\"if\": \"Write(src/**)\"").empty() != c.in_src, c.path + " and its rule");
+    }
+    // Here, ".." is the folder around the one that the link leads to.
+    char real[4096] = "";
+    if (links && realpath((base + "/elsewhere").c_str(), real)) CHECK_CASE(fire("link/../a.ts", "") == claude_path(std::string(real) + "/a.ts"), fire("link/../a.ts", ""));
+}
+
 TEST(hooks_in_the_background_hold_up_nobody) {
     const std::string log = make_temp_dir("proteus_hook_background") + "/log.txt", content(150 * 1024, 'x');
     proteus::HookEngine engine;

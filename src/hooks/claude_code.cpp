@@ -5,6 +5,7 @@
 #include "core/process_util.hpp"
 #include "core/text_regex.hpp"
 #include "hooks/hooks.hpp"
+#include "security/path_policy.hpp"
 #include "security/shell_scan.hpp"
 #include "tools/tools.hpp"
 
@@ -122,11 +123,20 @@ static std::string their_path(const std::string& path) {
     return out;
 }
 
+// The file that a tool opens for this path.
+static std::string opened_file(const std::string& cwd, const std::string& path) {
+    const std::string asked = resolve_workspace_path(cwd, path);
+    const std::string plain = plain_path(process_is_windows_host() ? windows_plain_name(asked) : asked);
+    // Behind a link, ".." is the folder around the one that the link leads to.
+    const std::string real = real_path(asked).path;
+    return same_path(real, real_path(plain).path) ? plain : real;
+}
+
 static std::string to_theirs(std::string_view name, const std::string& value, const std::string& cwd) {
     if (name == "output_mode") return value == "true" ? "\"files_with_matches\"" : "\"content\"";
     if (name != "file_path") return value;
     const std::string path = text_of(&value);
-    return path.empty() ? value : json_quoted(their_path(resolve_workspace_path(cwd, path)));
+    return path.empty() ? value : json_quoted(their_path(opened_file(cwd, path)));
 }
 
 static std::string to_ours(std::string_view name, const std::string& value) {
