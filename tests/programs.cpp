@@ -1199,8 +1199,8 @@ TEST(worktree_subagent_works_in_the_same_subfolder) {
     AgentRig other("proteus_wt_rig", second.url());
     other.cfg.workspace_dir = repo + "/new";
     other.cfg.shell = proteus::process_is_windows_host() ? "cmd" : "/bin/sh";
-    agent = other.agent();
-    r = agent->dispatch_tool_governed("subagent", R"({"prompt":"say it","worktree":true})");
+    const auto other_agent = other.agent();
+    r = other_agent->dispatch_tool_governed("subagent", R"({"prompt":"say it","worktree":true})");
     CHECK_CASE(!r.is_error && has(r.output, "child done"), r.output);
     CHECK_CASE(has(second.body(1), "it runs\\n") || has(second.body(1), "it runs\\r\\n"), second.body(1));
 }
