@@ -875,12 +875,11 @@ static bool is_safe_regular_file(const std::string& path, const std::string& all
         if (!realpath(path.c_str(), rbuf) || !realpath(allowed_root.c_str(), root_buf)) {
             return false;
         }
-        std::string rp = normalize_slashes(rbuf);
-        std::string ar = normalize_slashes(root_buf);
-        if (!ar.empty() && ar.back() == '/') ar.pop_back();
-        if (rp != ar && !rp.starts_with(ar + "/")) return false;
+        // On Windows, realpath() takes a junction for a normal folder.
+        const RealPath target = real_path(rbuf), root = real_path(root_buf);
+        if (!target.certain || !root.certain || !path_within(root.path, target.path)) return false;
         struct stat st {};
-        if (stat(rp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        if (stat(rbuf, &st) != 0 || !S_ISREG(st.st_mode)) return false;
         return true;
     }
     return S_ISREG(lst.st_mode);

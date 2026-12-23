@@ -2820,6 +2820,14 @@ TEST(links_to_folders_count_as_what_they_lead_to) {
         CHECK_CASE(!verdict.passed && has(verdict.summary, "it is new or changed since Proteus started"), std::string(script) + ": " + verdict.summary);
     }
 
+    // If the project's settings are a link that leads out of it, its script doesn't run.
+    AgentRig linked("proteus_linked_settings", "");
+    write_file_str(outside + "/verify.ts", "export default () => true;\n");
+    EXPECT_TRUE(make_folder_link(outside, linked.ws + "/.proteus"));
+    linked.overlay = proteus::OverlayFS("", "", linked.ws + "/.proteus");
+    const auto outer = linked.agent()->run_verify_pipeline({}, "", 1, 1, {}, "");
+    CHECK_CASE(!outer.passed && has(outer.summary, "escaping overlay root"), "a script outside of the project: " + outer.summary);
+
     // Nothing is written or deleted outside of the project.
     proteus::PromotedToolRegistry tools;
     proteus::PromotedToolDef tool;
