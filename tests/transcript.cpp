@@ -321,6 +321,7 @@ TEST(nothing_goes_ahead_after_its_hook_once_proteus_ends_soon) {
                   script("await session.deletePromotedTool('first')")},
              Case{"a subagent", HookEvent::SubagentStart, "", "subagent", R"({"prompt":"Work."})"},
              Case{"a server's request", HookEvent::McpSampling, "", "", ""},
+             Case{"a server's question", HookEvent::McpElicitation, "", "", ""},
              Case{"a prompt", HookEvent::PrePrompt, "", "", ""},
          }) {
         const int result = run_in_child([&] {
@@ -337,7 +338,8 @@ TEST(nothing_goes_ahead_after_its_hook_once_proteus_ends_soon) {
             std::string said = "Cancelled before";
             if (!c.tool.empty()) said = agent->dispatch_tool_governed(c.tool, c.args, "", go_on.should_cancel).output;
             else if (c.event == HookEvent::PrePrompt) (void)agent->run_turn("Work.", go_on);
-            else (void)agent->make_mcp_sampling_handler()(McpSamplingRequest{});
+            else if (c.event == HookEvent::McpSampling) (void)agent->make_mcp_sampling_handler()(McpSamplingRequest{});
+            else said = agent->make_mcp_elicitation_handler([](const McpElicitationRequest&) { return McpElicitationResponse{"accept", "{}"}; })({}).action == "cancel" ? said : "";
             end.join();
             return access("started", F_OK) != 0                         ? 4
                    : access("made.txt", F_OK) == 0                      ? 5
