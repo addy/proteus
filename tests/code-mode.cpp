@@ -106,6 +106,39 @@ TEST(a_list_of_tools_holds_inside_scripts) {
     CHECK_CASE(!run_script(*agent, "return await tools.write({ path: 'b.txt', content: 'x' });").is_error && file_exists(rig.ws + "/b.txt"), "no list");
 }
 
+// Tools in the scopes "project" and "user" are for agents that come later, with all of their tools.
+TEST(a_subagent_with_a_list_of_tools_saves_tools_only_for_itself) {
+    AgentRig rig("proteus_tool_list_scopes", kNoServer);
+    rig.overlay = proteus::OverlayFS("", rig.ws + "/user", rig.ws + "/.proteus");
+    const std::vector<std::string> only_these = {"code_exec", "read"};
+    for (const auto& [scope, folder] : {std::pair("project", "/.proteus"), std::pair("user", "/user")}) {
+        const std::string file = rig.ws + folder + "/tools/helper.ts";
+        const std::string promote = std::string("await session.promoteTool({ name: 'helper', description: 'Helps', scope: '") + scope + "', code: 'export default () => 1;' });";
+        const std::string only_session = std::string("A subagent with a list of tools can only save and delete tools in the scope 'session', not in '") + scope + "'.";
+        rig.cfg.allowed_tools = only_these;
+        auto agent = rig.agent();
+        std::vector<std::string> refused;
+        agent->set_refusal_callback([&](const std::string& tool, const std::string&) { refused.push_back(tool); });
+        const auto saved = run_script(*agent, promote);
+        CHECK_CASE(saved.is_error && has(saved.output, only_session) && !file_exists(file), saved.output);
+        CHECK_CASE(refused == std::vector<std::string>{"tool:promote"}, "the user hears of it");
+        const auto rows = rig.store.list_tool_audit(agent->session_id());
+        CHECK_CASE(rows.ok() && rows.value->size() == 2 && rows.value->front().tool_name == "tool:promote" && rows.value->front().decision == "deny", "the audit log has it");
+
+        rig.cfg.allowed_tools.clear();
+        CHECK_CASE(!run_script(*rig.agent(), promote).is_error && file_exists(file), std::string("without a list: ") + scope);
+        rig.cfg.allowed_tools = only_these;
+        const auto deleted = run_script(*rig.agent(), std::string("await session.deletePromotedTool('helper', '") + scope + "');");
+        CHECK_CASE(deleted.is_error && has(deleted.output, only_session) && file_exists(file), deleted.output);
+
+        // The project's own check isn't bound to the list.
+        const std::string check = rig.ws + "/check.ts";
+        write_file_str(check, std::string("export default async ({ tools }) => {\n  await tools.code_exec({ code: \"await session.deletePromotedTool('helper', '") + scope + "');\" });\n  return { pass: true };\n};\n");
+        const auto verdict = rig.agent()->run_verify_pipeline({"a.txt"}, "", 1, 1, {}, check);
+        CHECK_CASE(verdict.passed && !file_exists(file), "the check: " + verdict.summary);
+    }
+}
+
 TEST(tool_search_shows_what_the_list_of_tools_allows) {
     AgentRig rig("proteus_tool_list_search", kNoServer);
     rig.cfg.allowed_tools = {"code_exec", "tool_search", "read"};

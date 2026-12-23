@@ -2429,9 +2429,16 @@ std::set<std::string> AgentLoop::reserved_tool_names() const {
     return out;
 }
 
+// Why this agent can't save or delete tools in a scope, or "". Agents that come later can use what is in the others.
+std::string AgentLoop::why_only_for_session(ToolPromoteScope scope, Caller caller) const {
+    if (scope == ToolPromoteScope::Session || caller != Caller::Model || cfg_.allowed_tools.empty()) return "";
+    return "A subagent with a list of tools can only save and delete tools in the scope 'session', not in '" + std::string(tool_promote_scope_name(scope)) + "'.";
+}
+
 Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec_json,
                                                            const std::string& session_id,
-                                                           const std::string& parent_call_id) {
+                                                           const std::string& parent_call_id,
+                                                           Caller caller) {
     int64_t t0 = unix_now_ms();
     if (!overlay_) {
         return Result<PromotedToolDef>::Err("OverlayFS unavailable for tool promotion");
@@ -2558,6 +2565,11 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
         }
     }
 
+    if (const std::string why = why_only_for_session(scope, caller); !why.empty()) {
+        log_audit("deny", why, true);
+        return Result<PromotedToolDef>::Err(why);
+    }
+
     std::string decision_label = "allow";
     if (permissions_) {
         std::string summary =
@@ -2607,7 +2619,8 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
 Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
                                                 const std::string& scope_str,
                                                 const std::string& session_id,
-                                                const std::string& parent_call_id) {
+                                                const std::string& parent_call_id,
+                                                Caller caller) {
     int64_t t0 = unix_now_ms();
     if (!overlay_) {
         return Status::Err("OverlayFS unavailable for deleting promoted tool");
@@ -2701,6 +2714,11 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
             force_ask = true;
             force_ask_reason = ho.reason;
         }
+    }
+
+    if (const std::string why = why_only_for_session(scope, caller); !why.empty()) {
+        log_audit("deny", why, true);
+        return Status::Err(why);
     }
 
     std::string decision_label = "allow";
@@ -3420,18 +3438,18 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             cfg_.workspace_dir);
         engine.set_promoted_tools(
             &promoted_tools_,
-            [this, &only_read](const std::string& spec_json,
+            [this, caller, &only_read](const std::string& spec_json,
                                const std::string& sid,
                                const std::string& parent_id) {
                 only_read.store(false);
-                return promote_tool_governed(spec_json, sid, parent_id);
+                return promote_tool_governed(spec_json, sid, parent_id, caller);
             },
-            [this, &only_read](const std::string& name,
+            [this, caller, &only_read](const std::string& name,
                                const std::string& scope,
                                const std::string& sid,
                                const std::string& parent_id) {
                 only_read.store(false);
-                return delete_promoted_tool_governed(name, scope, sid, parent_id);
+                return delete_promoted_tool_governed(name, scope, sid, parent_id, caller);
             });
         auto cm = engine.execute(code, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
@@ -3678,16 +3696,16 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             cfg_.workspace_dir);
         engine.set_promoted_tools(
             &promoted_tools_,
-            [this](const std::string& spec_json,
-                   const std::string& sid,
-                   const std::string& parent_id) {
-                return promote_tool_governed(spec_json, sid, parent_id);
+            [this, caller](const std::string& spec_json,
+                           const std::string& sid,
+                           const std::string& parent_id) {
+                return promote_tool_governed(spec_json, sid, parent_id, caller);
             },
-            [this](const std::string& name,
-                   const std::string& scope,
-                   const std::string& sid,
-                   const std::string& parent_id) {
-                return delete_promoted_tool_governed(name, scope, sid, parent_id);
+            [this, caller](const std::string& name,
+                           const std::string& scope,
+                           const std::string& sid,
+                           const std::string& parent_id) {
+                return delete_promoted_tool_governed(name, scope, sid, parent_id, caller);
             });
         auto cm = engine.execute_promoted(*pdef.value, effective_args, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
