@@ -110,6 +110,8 @@ public:
     void close();
     bool is_open() const { return db_ != nullptr; }
     const std::string& path() const { return db_path_; }
+    // The same file without links, "" for a database in memory. What several Proteus lock is next to it.
+    const std::string& real_path() const { return real_path_; }
 
     // Sessions
     Result<SessionRecord> create_session(const std::string& workspace_path,
@@ -220,7 +222,7 @@ private:
 
     sqlite3* db_ = nullptr;
     std::shared_ptr<SessionLocks> locks_;
-    std::string db_path_;
+    std::string db_path_, real_path_;
     mutable std::mutex mu_;
 };
 

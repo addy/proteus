@@ -1373,18 +1373,21 @@ TEST(one_renewal_of_a_login_serves_all_calls) {
         int64_t expires_at;
         int programs;
         bool in_file;  // Without one, there is nothing that several Proteus could share
+        bool by_link = false;  // the second one opens the database through a link
     };
     for (const Case& c : {Case{"the server refuses the token", 0, 1, true}, Case{"the time is over", 1000, 1, true},
-                          Case{"without a file", 0, 1, false}, Case{"two running Proteus", 0, 2, true}}) {
+                          Case{"without a file", 0, 1, false}, Case{"two running Proteus", 0, 2, true}, Case{"two ways to the database", 0, 2, true, true}}) {
         LoginServer server;
         server.at_renewal = [] {
             usleep(300000);
             return "";
         };
         const std::string folder = make_temp_dir("mcp_login"), database = c.in_file ? folder + "/state.db" : ":memory:";
+        const std::string link = folder + "/link.db";
+        if (c.by_link && !make_symlink(database, link)) continue;
         std::vector<std::unique_ptr<SignedIn>> programs;
         for (int i = 0; i < c.programs; ++i) {
-            programs.push_back(std::make_unique<SignedIn>(server, database, i ? programs[0].get() : nullptr));
+            programs.push_back(std::make_unique<SignedIn>(server, i && c.by_link ? link : database, i && !c.by_link ? programs[0].get() : nullptr));
         }
         server.expire();
         EXPECT_TRUE(programs[0]->store.save_oauth_token("notes", server.row(c.expires_at), c.expires_at).ok());
@@ -1404,7 +1407,7 @@ TEST(one_renewal_of_a_login_serves_all_calls) {
         CHECK_CASE(server.renewals == 1 && server.refusals == 0, std::string(c.what) + ": " + server.what());
 
         // The files that it leaves don't count for the trust in a project.
-        CHECK_CASE(proteus::read_project_folder(folder).hashes.empty(), std::string(c.what) + ": " + files_in(folder));
+        CHECK_CASE(c.by_link || proteus::read_project_folder(folder).hashes.empty(), std::string(c.what) + ": " + files_in(folder));
         // Nothing of the login stays when the user signs out.
         CHECK_CASE(has(files_in(folder), ".lock") == c.in_file, std::string(c.what) + ": " + files_in(folder));
         const auto removed = programs[0]->mcp.oauth().forget_login(http_server_config(server.server.url()).oauth_server());
@@ -3916,10 +3919,15 @@ TEST(signing_out_says_whether_there_was_a_login) {
         EXPECT_EQ(sqlite3_exec(db, "CREATE TRIGGER keep BEFORE DELETE ON oauth_tokens BEGIN SELECT RAISE(ABORT, 'it is kept'); END", nullptr, nullptr, nullptr), SQLITE_OK);
         sqlite3_close(db);
         SignedIn user(server, database);
+        server.expire();
+        CHECK_CASE(user.call() == "hello" && server.renewals == 1, server.what());
         Screen screen(nullptr, &user.mcp);
         sign_out(screen);
         CHECK_CASE(screen.shows("Couldn't sign out of MCP server 'notes': ") && screen.shows("it is kept"), "the login is still there");
         CHECK_CASE(state_of(user.mcp) == "connected" && user.call() == "hello", state_of(user.mcp));
+        // So is the file that Proteus locks when it renews this login.
+        const std::string files = files_in(database.substr(0, database.rfind('/')));
+        CHECK_CASE(has(files, ".lock"), files);
     }
 }
 
