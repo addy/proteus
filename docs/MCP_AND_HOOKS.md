@@ -227,7 +227,7 @@ The answer is a JSON object on `stdout`, or what the handler returns. Other text
 | `"systemMessage"` | A message for you |
 
 - **`ask`** opens the normal approval dialog, with the hook's reason and the real call in it. That one answer also settles the call's own permission check. Deny rules still come first, `yolo` mode answers yes, and without a terminal the call is refused. The answer can't be saved, because the hook asks every time.
-- **`allow`** skips the question about this call, but only if the hook is your own: from your folder, from `--hooks-config`, or packed into the program. A project's hook can't approve anything. `deny` rules still refuse, and `ask` rules and secret files still ask. If another hook changes the call later, the approval no longer counts. `tool_audit` shows such a call as `allow_hook`.
+- **`allow`** skips the question about this call, but only if the hook is your own: from your folder, from `--hooks-config`, or packed into the program. A project's hook can't approve anything. `deny` rules still refuse, and `ask` rules and [secret files](TOOLS_AND_SAFETY.md#safety-controls) still ask, also if a shell command names such a file. If another hook changes the call later, the approval no longer counts. `tool_audit` shows such a call as `allow_hook`.
 - **Plain text** that a program prints at `SessionStart`, `PrePrompt` or `PreCompact` is for the model, too, up to 10,000 bytes. A hook with `"failClosed"` has to answer in JSON, except at `SessionStart`.
 
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)

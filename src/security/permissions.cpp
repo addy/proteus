@@ -999,6 +999,10 @@ ApprovalResult PermissionEngine::read_cli_answer(TerminalQuestion& terminal) {
     return ApprovalResult{UserApproval::Deny, ""};
 }
 
+bool PermissionEngine::hook_can_approve(const PermissionRequest& req, bool a_rule_asks) const {
+    return !a_rule_asks && !(req.tool_name == "shell" && may_name_secret(req.target, req.shell));
+}
+
 PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const HookVerdict* hook) {
     PermissionRequest req = complete(asked);
     const std::string* const hook_question = hook && !hook->allows ? &hook->question : nullptr;
@@ -1036,7 +1040,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
             return PermissionDecision{true, "allow_auto_ro", ""};
         }
     }
-    if (hook && hook->allows && !a_rule_asks) return PermissionDecision{true, "allow_hook", ""};
+    if (hook && hook->allows && hook_can_approve(req, a_rule_asks)) return PermissionDecision{true, "allow_hook", ""};
 
     const std::string rule = req.tool_name == "shell" ? named_file_with_rule(req) : "";
     if (non_interactive_ && !ask_cb_) {

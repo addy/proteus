@@ -184,7 +184,7 @@ static std::string replay_decide(PermissionEngine& permissions,
             return "allow_auto_ro";
         }
     }
-    if (hook_allows && !a_rule_asks) return "allow_hook";
+    if (hook_allows && permissions.hook_can_approve(preq, a_rule_asks)) return "allow_hook";
     // Such an answer covers later calls, too. They are recorded as allowed. A locked rule asks every time.
     const bool covers_more = recorded == "allow_session" || recorded == "allow_always";
     if (covers_more && !is_locked_ask) permissions.approve_for_session(preq);
