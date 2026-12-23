@@ -61,4 +61,15 @@ JSValue eval_script(JSContext* ctx,
     return only_compile || JS_IsException(compiled) ? compiled : JS_EvalFunction(ctx, compiled);
 }
 
+bool is_js_error(JSContext* ctx, JSValueConst value) {
+    if (JS_IsError(value) || !JS_IsObject(value)) return JS_IsError(value);
+    const JSAtom name = JS_GetClassName(JS_GetRuntime(ctx), JS_GetClassID(value));
+    const char* text = JS_AtomToCString(ctx, name);
+    const bool is_exception = text && std::string_view(text) == "DOMException";
+    if (text) JS_FreeCString(ctx, text);
+    else JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeAtom(ctx, name);
+    return is_exception;
+}
+
 }  // namespace proteus
