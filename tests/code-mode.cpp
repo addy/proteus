@@ -1194,9 +1194,23 @@ TEST(scripts_have_what_browsers_and_node_have) {
          "const c = structuredClone(a);\nc.list[1].b = 3;\nreturn [a.list[1].b, c.list[1].b, c.when.getTime(), c.map.get('k').has(1), c.bytes[1], String(c.re), c.self === c].join();",
          "2,3,5,true,2,/x/gi,true"},
         {"try { structuredClone({ f() {} }); } catch (e) { return e.name + ' ' + e.message; }", "DataCloneError structuredClone can't copy this value: unsupported object class"},
+        {"const e = new TypeError('bad', { cause: new Error('why') });\ne.more = 1;\nconst c = structuredClone({ list: [e], same: new Map([['e', e]]) });\nconst [copy] = c.list;\n"
+         "return [copy instanceof TypeError, copy.message, copy.cause.message, copy === c.same.get('e'), copy === e, 'more' in copy, copy.stack === e.stack].join();", "true,bad,why,true,false,false,true"},
+        {"class NoRows extends Error { name = 'NoRows'; }\nconst c = structuredClone(new NoRows('x'));\nreturn [c.name, c.constructor === Error, c.message].join();", "Error,true,x"},
+        {"const a = { get sum() { return 3; }, deep: { get list() { return [new Set([1]), , null]; }, when: new Date(5) }, ['__proto__']: 4 };\na.deep.self = a;\nconst c = structuredClone(a);\n"
+         "return [Object.getOwnPropertyDescriptor(c, 'sum').value, c.deep.list[0].has(1), c.deep.list.length, 1 in c.deep.list, c.deep.when.getTime(), c.deep.self === c, Object.keys(c)].join();", "3,true,3,false,5,true,sum,deep,__proto__"},
+        {"try { structuredClone([new Error('a'), () => 1]); } catch (e) { return e.name; }", "DataCloneError"},
         // TextEncoder and TextDecoder
         {"return [...new TextEncoder().encode('a\xc3\xa9\xf0\x9f\x98\x80\\0')].join();", "97,195,169,240,159,152,128,0"},
         {"return new TextEncoder().encode('a\xc3\xa9').length + new TextEncoder().encode().length;", "3"},
+        // One byte at a time, then the byte order mark, and bytes that are missing at the end
+        {"const d = new TextDecoder();\nlet text = '';\nfor (const byte of new TextEncoder().encode('gr\xc3\xbc\xc3\x9f" "e \xf0\x9f\x98\x80!')) text += d.decode(new Uint8Array([byte]), { stream: true });\nreturn text + d.decode();",
+         "gr\xc3\xbc\xc3\x9f" "e \xf0\x9f\x98\x80!"},
+        {"const d = new TextDecoder(), mark = [0xef, 0xbb, 0xbf];\nreturn [d.decode(new Uint8Array([0xef]), { stream: true }), d.decode(new Uint8Array([0xbb, 0xbf, 97]), { stream: true }),\n"
+         "  d.decode(new Uint8Array([...mark, 98])), d.decode(new Uint8Array([...mark, 99]))].map((text) => text.length).join();", "0,1,2,1"},
+        {"const d = new TextDecoder(), part = new Uint8Array([97, 0xe2, 0x82]);\nreturn [d.decode(part, { stream: true }), /^[^a-z]+$/.test(d.decode()), d.decode(new Uint8Array([98]))].join();", "a,true,b"},
+        {"const d = new TextDecoder();\nreturn [[0xe2, 65], [0xff], [0x82, 0x82, 0x82, 0x82]].map((part) => d.decode(new Uint8Array(part), { stream: true }).replace(/[^A-Z]+/g, '?')).join();", "?A,?,?"},
+        {"const d = new TextDecoder('utf-8', { fatal: true });\nd.decode(new Uint8Array([0xe2]), { stream: true });\ntry { d.decode(); } catch (e) { return e.name + d.decode(new Uint8Array([97])); }", "TypeErrora"},
         {"const bytes = Uint8Array.from(atob('Z3LDvMOfZSDwn5iA'), (c) => c.charCodeAt(0));\nreturn new TextDecoder().decode(bytes);", "gr\xc3\xbc\xc3\x9f" "e \xf0\x9f\x98\x80"},
         {"const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 65, 0xff, 66]);\nreturn new TextDecoder('UTF-8').decode(bytes.buffer) + new TextDecoder().decode(bytes.subarray(3, 4));", "A\xef\xbf\xbd" "BA"},
         {"try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([65, 0xc3])); } catch (e) { return String(e); }", "TypeError: The bytes aren't valid UTF-8"},
