@@ -192,6 +192,7 @@ private:
 };
 
 class FileRules;
+struct ClosedFile;
 template <class Rule>
 struct RuleAnswer;
 
@@ -276,8 +277,7 @@ public:
     // saves long command output.
     void add_readable_dir(const std::string& dir);
 
-    // Whether a shell request is a command that only reads (see shell_command.hpp), and nothing that a rule closes to
-    // `read`.
+    // Whether a shell request is a command that only reads (see shell_command.hpp), and shows nothing that a rule closes.
     bool only_reads(const PermissionRequest& req) const;
 
     // Whether a hook of the user can answer the question about this call. Commands that may open a file with keys, or that
@@ -334,10 +334,12 @@ private:
                        bool skip_defaults) const;
     PermissionRequest complete(const PermissionRequest& asked) const;
     std::string deletes_too_much(const PermissionRequest& req) const;
-    FileRules rules_for_command(const PermissionRequest& req) const;
+    FileRules rules_for_command(const PermissionRequest& req, const char* tool) const;
+    void look_up_files(ShellContext& shell, FileRules reading, FileRules naming, std::optional<ClosedFile>* found = nullptr) const;
     bool changes_nothing(const PermissionRequest& req) const;
-    bool names_locked_file(const PermissionRequest& req) const;
-    std::string named_file_with_rule(const PermissionRequest& req) const;
+    bool shows_locked_file(const PermissionRequest& req) const;
+    std::optional<ClosedFile> file_with_rule(const PermissionRequest& req) const;
+    bool allows_parts_of_commands() const;
     void save_rules(const std::vector<ApprovalRule>& rules, bool for_good);
 
     Store* store_ = nullptr;

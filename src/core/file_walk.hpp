@@ -18,11 +18,14 @@ struct FileWalkOptions {
     std::function<bool()> should_cancel;
     bool links_to_files = false;  // also visit symbolic links that lead to a file
     bool require_rules = false;   // leave out a folder if its .gitignore can't be read
+    bool everything = false;      // also what git ignores, and .git itself
 
     // Files that the caller has no interest in. The report says nothing about them.
     std::function<bool(const std::string& rel)> relevant;
     // Files and folders to pass over for a reason of the caller, who also has to report them.
     std::function<bool(const std::string& rel, bool is_folder)> skip;
+    // Called for each symbolic link and junction that the walk doesn't follow.
+    std::function<void(const std::string& rel)> link;
     // Whether the report may tell the name of an ignored folder.
     std::function<bool(const std::string& rel)> may_name;
 };
