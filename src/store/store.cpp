@@ -531,8 +531,8 @@ Status Store::open(const std::string& path, const std::function<void()>& on_wait
     sqlite3_busy_timeout(db_, kStoreWaitMs);
     db_path_ = db_path;
     // SQLite knows the real path, also if this one goes through a link. It has none for a database in memory.
-    const std::string file = sqlite3_db_filename(db_, "main");
-    locks_ = std::make_shared<SessionLocks>(file);
+    real_path_ = sqlite3_db_filename(db_, "main");
+    locks_ = std::make_shared<SessionLocks>(real_path_);
     return Status::Ok();
 }
 

@@ -552,12 +552,12 @@ std::string OAuthManager::load_json(const std::string& store_key) const {
 }
 
 std::string OAuthManager::lock_path(const std::string& store_key) const {
-    if (!store_ || !store_->is_open() || store_->path() == ":memory:") return "";
+    if (!store_ || !store_->is_open() || store_->real_path().empty()) return "";
     uint64_t hash = 14695981039346656037ull;  // FNV-1a
     for (const unsigned char c : store_key) hash = (hash ^ c) * 1099511628211ull;
     char name[40]{};
     std::snprintf(name, sizeof(name), "-login-%016llx.lock", static_cast<unsigned long long>(hash));
-    return store_->path() + name;
+    return store_->real_path() + name;
 }
 
 Result<int> OAuthManager::delete_token(const std::string& store_key) const {
@@ -567,9 +567,10 @@ Result<int> OAuthManager::delete_token(const std::string& store_key) const {
         removed = static_cast<int>(unsaved_.erase(store_key));
     }
     if (!store_ || !store_->is_open()) return Result<int>::Ok(removed);
-    if (const std::string lock = lock_path(store_key); !lock.empty()) unlink(lock.c_str());
     const auto deleted = store_->delete_oauth_token(store_key);
     if (!deleted.ok()) return deleted;
+    // Only now, because as long as there is a login, others may be renewing it.
+    if (const std::string lock = lock_path(store_key); !lock.empty()) unlink(lock.c_str());
     return Result<int>::Ok(std::max(removed, *deleted.value));
 }
 
