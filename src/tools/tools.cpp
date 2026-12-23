@@ -345,7 +345,7 @@ static yyjson_mut_val* with_usual_names(yyjson_mut_doc* doc, yyjson_val* object,
         const std::string name(yyjson_get_str(key), yyjson_get_len(key));
         const auto known = usual.find(name);
         const std::string& shown = known == usual.end() ? name : known->second;
-        // A name can be there twice, too. Then the tool takes the first one, and other programs the last one.
+        // See drop_repeated_names().
         if ((shown.empty() && !name.empty()) || !seen.insert(shown).second) {
             changed = true;
             continue;
@@ -365,6 +365,37 @@ static yyjson_mut_val* with_usual_names(yyjson_mut_doc* doc, yyjson_val* object,
         yyjson_mut_obj_add(out, yyjson_mut_strncpy(doc, shown.data(), shown.size()), copy);
     }
     return out;
+}
+
+// A name can be there twice. Then Proteus takes the first value, and other programs the last one. So only the first stays,
+// at every level. Returns whether that has changed anything.
+static bool drop_repeated_names(yyjson_mut_val* value) {
+    bool dropped = false;
+    std::vector<yyjson_mut_val*> open{value};  // no recursion, because a model can nest them as deep as it likes
+    while (!open.empty()) {
+        yyjson_mut_val* const at = open.back();
+        open.pop_back();
+        if (yyjson_mut_is_arr(at)) {
+            size_t i = 0, n = 0;
+            yyjson_mut_val* item = nullptr;
+            yyjson_mut_arr_foreach(at, i, n, item) {
+                if (yyjson_mut_is_ctn(item)) open.push_back(item);
+            }
+        } else if (yyjson_mut_is_obj(at)) {
+            std::set<std::string_view> seen;
+            yyjson_mut_obj_iter all = yyjson_mut_obj_iter_with(at);
+            while (yyjson_mut_val* key = yyjson_mut_obj_iter_next(&all)) {
+                yyjson_mut_val* const item = yyjson_mut_obj_iter_get_val(key);
+                if (!seen.emplace(yyjson_mut_get_str(key), yyjson_mut_get_len(key)).second) {
+                    (void)yyjson_mut_obj_iter_remove(&all);
+                    dropped = true;
+                } else if (yyjson_mut_is_ctn(item)) {
+                    open.push_back(item);
+                }
+            }
+        }
+    }
+    return dropped;
 }
 
 static std::string format_elapsed_suffix(int64_t elapsed_ms) {
@@ -539,10 +570,19 @@ std::string usual_tool_args(const std::string& tool_name, const std::string& arg
         (void)yyjson_mut_obj_remove_str(root, "output_mode");
         changed = true;
     }
+    changed |= drop_repeated_names(yyjson_mut_doc_get_root(doc));
     const std::string out = changed ? serialize_mut(doc) : args_json;
     yyjson_mut_doc_free(doc);
     yyjson_doc_free(args);
     return out;
+}
+
+std::string tool_call_folder(const std::string& workspace_dir, const std::string& tool_name, const std::string& args_json) {
+    if (tool_name != "shell") return workspace_dir;
+    yyjson_doc* args = yyjson_read(args_json.data(), args_json.size(), 0);
+    const std::string cwd = json_get_str(yyjson_doc_get_root(args), "cwd");
+    yyjson_doc_free(args);
+    return cwd.empty() ? workspace_dir : resolve_workspace_path(workspace_dir, cwd);
 }
 
 // What a command prints. Up to 16 MB stay in memory. More goes to a file as it is, while only its

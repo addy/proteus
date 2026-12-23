@@ -416,8 +416,9 @@ void hook_combine(HookOutcome& all, HookOutcome one) {
     }
 }
 
-// What the next hook gets after one has changed something, so that it judges what will really happen.
-std::string hook_next_payload(HookEvent ev, const std::string& payload, const HookOutcome& change) {
+// What the next hook gets after one has changed something, so that it judges what will really happen. `folder` is the one
+// that a changed call starts in, or empty if nobody knows it.
+std::string hook_next_payload(HookEvent ev, const std::string& payload, const HookOutcome& change, const std::string& folder) {
     yyjson_doc* before = change.updated_input || change.updated_output ? yyjson_read(payload.data(), payload.size(), 0) : nullptr;
     if (!before) return payload;
     yyjson_mut_doc* doc = yyjson_doc_mut_copy(before, nullptr);
@@ -436,6 +437,7 @@ std::string hook_next_payload(HookEvent ev, const std::string& payload, const Ho
         put("args", text(*change.updated_input));
         put("input", yyjson_val_mut_copy(doc, yyjson_doc_get_root(input)));
         put("tool_input", yyjson_val_mut_copy(doc, yyjson_doc_get_root(input)));
+        if (!folder.empty()) put("cwd", text(folder));
         yyjson_doc_free(input);
     }
     const std::string out = serialize_mut(doc);
@@ -1749,21 +1751,13 @@ struct HookSituation {
     }
 };
 
-// Gives the arguments of a call their documented names, so that a hook finds "command" whatever the model has called it.
-std::string hook_with_usual_args(const std::string& payload, const std::string& tool) {
-    yyjson_doc* doc = yyjson_read(payload.data(), payload.size(), 0);
-    const std::string args = json_str(yyjson_doc_get_root(doc), "args");
-    yyjson_doc_free(doc);
-    const std::string usual = usual_tool_args(tool, args);
-    return usual == args ? payload : hook_next_payload(HookEvent::PreToolUse, payload, {.updated_input = usual});
-}
-
 }  // namespace
 
 HookOutcome HookEngine::fire(HookEvent ev,
                              const std::string& payload_json,
                              const std::string& match_subject,
-                             const std::function<bool()>& should_cancel) {
+                             const std::function<bool()>& should_cancel,
+                             const std::string& workspace_dir) {
     HookOutcome combined;
     const HookSituation now(ev, payload_json);
     const bool about_tools = ev == HookEvent::PreToolUse || ev == HookEvent::PostToolUse;
@@ -1774,7 +1768,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
     }
     for (const auto& [hook, why] : failed) (void)outcome_of(HookRun{.failure = why}, hook.event, hook_in_messages(hook), hook_in_messages(hook), "");
 
-    std::string cur_payload = about_tools ? hook_with_usual_args(payload_json, now.tool) : payload_json;
+    std::string cur_payload = payload_json;
     // Returns whether that settles the matter. What has happened already goes to all hooks.
     const auto add = [&](HookOutcome one, bool of_project) {
         // What comes with a project can't approve anything.
@@ -1786,8 +1780,12 @@ HookOutcome HookEngine::fire(HookEvent ev,
             one.action = HookAction::Deny;
             one.reason = one.stop->empty() ? "it wants Proteus to stop here" : *one.stop;
         }
-        if (ev == HookEvent::PreToolUse && one.updated_input) one.updated_input = usual_tool_args(now.tool, *one.updated_input);
-        cur_payload = hook_next_payload(ev, cur_payload, one);
+        std::string folder;
+        if (ev == HookEvent::PreToolUse && one.updated_input) {
+            one.updated_input = usual_tool_args(now.tool, *one.updated_input);
+            if (!workspace_dir.empty()) folder = tool_call_folder(workspace_dir, now.tool, *one.updated_input);
+        }
+        cur_payload = hook_next_payload(ev, cur_payload, one, folder);
         hook_combine(combined, std::move(one));
         return combined.action == HookAction::Deny && ev != HookEvent::PostToolUse && ev != HookEvent::TurnEnd;
     };

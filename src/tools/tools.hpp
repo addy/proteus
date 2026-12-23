@@ -193,8 +193,12 @@ std::vector<ToolSpec> builtin_tool_specs(std::string_view shell_spec = "");
 
 // The arguments of a call with the documented names of the parameters. The tools also take others, such as "file_path" for
 // "path", but whoever checks a call shouldn't have to know them. Of two that mean the same, this keeps the one that the
-// tool uses.
+// tool uses, and of a name that is there twice, the first value. Whatever carries out calls does this at the start, so that
+// hooks, rules, the log and the tool all read the same text.
 std::string usual_tool_args(const std::string& tool_name, const std::string& args_json);
+
+// The folder that a call starts in: that of a shell command, or else the workspace.
+std::string tool_call_folder(const std::string& workspace_dir, const std::string& tool_name, const std::string& args_json);
 
 // Builds a PermissionRequest for a built-in tool call before executing it.
 PermissionRequest build_builtin_permission_request(const std::string& workspace_dir,
