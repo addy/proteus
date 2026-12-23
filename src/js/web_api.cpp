@@ -100,7 +100,12 @@ constexpr const char* kWebApis = R"JS(((toUtf8, fromUtf8, clone) => {
     get encoding() { return "utf-8"; }
     decode(data = new Uint8Array(), { stream = false } = {}) {
       let bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
-      if (this.#rest.length > 0) bytes = Uint8Array.from([...this.#rest, ...bytes]);
+      if (this.#rest.length > 0) {
+        const all = new Uint8Array(this.#rest.length + bytes.length);
+        all.set(this.#rest);
+        all.set(bytes, this.#rest.length);
+        bytes = all;
+      }
       let end = bytes.length;
       if (stream && end > 0) {
         const start = bytes.subarray(-3).findLastIndex((byte) => (byte & 0xc0) !== 0x80) + Math.max(0, end - 3);
