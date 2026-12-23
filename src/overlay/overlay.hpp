@@ -207,7 +207,8 @@ public:
     // Reads one file, or lists the names in one folder (sorted), of a single layer. If the layer doesn't have the file,
     // the error is kErrNoFile. A link that leads nowhere is a file that can't be read.
     Result<std::string> read_layer_file(Layer layer, std::string_view rel_path) const;
-    std::vector<std::string> list_layer_files(Layer layer, std::string_view rel_dir) const;
+    // The names of the files and folders in a folder of this layer. If it is there but can't be read, `problem` says why.
+    std::vector<std::string> list_layer_files(Layer layer, std::string_view rel_dir, std::string* problem = nullptr) const;
 
     // Resolves rel_path with precedence: Project -> User -> Zip.
     Result<OverlayFile> read_overlay_file(std::string_view rel_path) const;

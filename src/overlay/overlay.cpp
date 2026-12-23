@@ -416,30 +416,34 @@ Result<std::string> OverlayFS::read_layer_file(Layer layer, std::string_view rel
     return raw;
 }
 
-std::vector<std::string> OverlayFS::list_layer_files(Layer layer, std::string_view rel_dir) const {
+std::vector<std::string> OverlayFS::list_layer_files(Layer layer, std::string_view rel_dir, std::string* problem) const {
     std::vector<std::string> names;
     if (layer == Layer::Project && project_source_ == ProjectSource::Snapshot) {
         if (lock_mode_ == OverlayLock::None) {
             const std::string prefix = overlay_file_key(rel_dir) + "/";
             std::lock_guard<std::mutex> lk(snapshot_->mu);
             const auto add = [&](const std::string& key, const std::string& path) {
-                if (key.starts_with(prefix) && key.find('/', prefix.size()) == std::string::npos) {
-                    names.push_back(path.substr(prefix.size()));
-                }
+                if (key.starts_with(prefix)) names.push_back(path.substr(prefix.size(), path.find('/', prefix.size()) - prefix.size()));
             };
             for (const auto& [key, file] : snapshot_->files) add(key, file.path);
             for (const auto& [key, path] : snapshot_->unread) add(key, path);
+            if (problem && snapshot_->unread.count(overlay_file_key(rel_dir))) *problem = "Can't read " + printable_path(join_path(project_root_, rel_dir));
         }
     } else if (const std::string& root = layer_root(layer); !root.empty()) {
-        if (DIR* dir = opendir(join_path(root, rel_dir).c_str())) {
+        const std::string folder = join_path(root, rel_dir);
+        struct stat st {};
+        if (DIR* dir = opendir(folder.c_str())) {
             while (struct dirent* ent = readdir(dir)) {
                 std::string name(ent->d_name);
                 if (name != "." && name != "..") names.push_back(std::move(name));
             }
             closedir(dir);
+        } else if (const int why = errno; problem && lstat(folder.c_str(), &st) == 0) {
+            *problem = "Can't read " + printable_path(folder) + ": " + (why == ENOENT ? "it is a link to a folder that doesn't exist" : std::strerror(why));
         }
     }
     sort_strings(names);
+    names.erase(std::unique(names.begin(), names.end()), names.end());
     return names;
 }
 

@@ -23,6 +23,7 @@
 #include "yyjson.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <csignal>
 #include <fcntl.h>
@@ -722,6 +723,71 @@ TEST(what_a_hook_says_before_it_fails_counts) {
     }
 }
 
+TEST(hooks_that_never_run_are_reported) {
+    const auto warnings_for = [](const std::string& hooks_json, const std::map<std::string, std::string>& files = {}) {
+        const std::string root = make_temp_dir("proteus_idle_hooks");
+        write_file_str(root + "/hooks.json", hooks_json);
+        for (const auto& [name, text] : files) {
+            const std::string path = root + "/hooks/" + name;
+            (void)proteus::ensure_dir_recursive(path.substr(0, path.rfind('/')));
+            write_file_str(path, text);
+        }
+        std::string all;
+        std::vector<std::string> warnings;
+        proteus::HookEngine hooks;
+        const auto loaded = hooks.load_from_overlay(proteus::OverlayFS("", root, ""), &warnings);
+        for (const auto& w : warnings) all += w + "\n";
+        return loaded.ok() ? all : loaded.error->message;
+    };
+    const auto ours = [](const std::string& matcher) { return R"({"hooks": {"PreToolUse": [{"command": "true", "matcher": ")" + matcher + R"("}]}})"; };
+    const auto theirs = [](const std::string& matcher, const std::string& more = "") {
+        return R"({"hooks": {"PreToolUse": [{"matcher": ")" + matcher + R"(", "hooks": [{"type": "command", "command": "true")" + more + "}]}]}}";
+    };
+    const std::string never = "fits no tool, so this hook never runs.", bash = never + " Did you mean \"Bash\"?";
+    for (const auto& [file, expected] : {std::pair<std::string, std::string>
+             {theirs("shel"), never + " Did you mean \"shell\"?"}, {theirs("Bsh"), bash}, {theirs("bash"), bash}, {theirs("Bash(touch *)"), bash + " A rule for arguments"},
+             {theirs("^Edti$"), never + " Did you mean \"Edit\"?"}, {theirs("NotebookEdit"), never + "\n"}, {theirs("Edit|Wirte"), "has a name that no tool has. Did you mean \"Write\"?"},
+             {ours("^Bash"), bash}, {ours("Bash.*"), bash}, {ours("shel"), never + " Did you mean \"shell\"?"}, {ours("read|wirte"), "has a name that no tool has. Did you mean \"write\"?"},
+             {theirs("", R"x(, "if": "Bsh(git *)")x"), "Its \"if\" is about a tool that isn't there, so this hook never runs. Did you mean \"Bash\"?"},
+             {R"({"hooks": {"PreToolUse": [{"command": " "}]}})", "can't run, because its \"command\" is empty."},
+             {R"({"hooks": {}, "PreToolUsse": [{"command": "true"}]})", "Did you mean \"PreToolUse\"?"}, {R"({"Hooks": {"PreToolUse": [{"command": "true"}]}})", "Did you mean \"hooks\"?"},
+             {R"({"hooks": {}, "Hooks": {"PreToolUse": [{"command": "true"}]}})", "Did you mean \"hooks\"?"}}) {
+        const std::string found = warnings_for(file);
+        CHECK_CASE(has(found, "hooks.json, line 1, column ") && has(found, expected) && std::count(found.begin(), found.end(), '\n') == 1, file + ": " + found);
+    }
+    // These can fit something. The tools of servers aren't known yet, and Claude Code has tools that Proteus hasn't.
+    for (const std::string& file : {theirs("Edit|MultiEdit|Write"), theirs("mcp__github__.*"), theirs(".*issue.*"), theirs("mcp__github"), theirs("*"), theirs("Task"), theirs("^(Edit|Write)$"),
+                                    theirs("PowerShell"), theirs("", R"(, "if": "mcp__github__*")"), ours("mcp:github:*"), ours("*issue*"), ours("sh*|read"), ours("Bash"), ours("promoted:*"), ours("shell | edit"),
+                                    std::string(R"({"hooks": {}, "model": "opus", "env": {}, "permissions": {"deny": []}, "statusLine": {}, "disableAllHooks": false})")}) {
+        CHECK_CASE(warnings_for(file).empty(), file + ": " + warnings_for(file));
+    }
+
+    // Plugins
+    const std::string none = "{}", works = "export default (agent) => { agent.registerTool({name: 'deploy', description: 'x', inputSchema: {}, execute: () => 1}); };";
+    for (const auto& [name, text, expected] : {std::array<std::string, 3>
+             {"guard.mjs", works, "guard.mjs isn't loaded, because plugins have to be .js or .ts files right in this folder."}, {"guard.JS", works, "guard.JS isn't loaded"},
+             {"guard/index.js", works, "index.js isn't loaded"}, {"guard.js", "const guard = (agent) => {};", "Plugin 'guard' does nothing, because it has no function as its default export"},
+             {"guard.js", "export default async (agent) => { await null; throw new Error('no network'); };", "Plugin 'guard' load error: Error: no network"}}) {
+        const std::string found = warnings_for(none, {{name, text}});
+        CHECK_CASE(has(found, expected) && std::count(found.begin(), found.end(), '\n') == 1, name + ": " + found);
+    }
+    const std::string fine = warnings_for(R"({"hooks": {"PreToolUse": [{"command": "node ~/.proteus/hooks/check.mjs", "matcher": "deploy"}]}})",
+        {{"check.mjs", "1"}, {"lib/tool.js", "1"}, {"types.d.ts", "declare const x: number;"}, {"README.md", "Hi"}, {"tools.js", works}});
+    CHECK_CASE(fine.empty(), fine);
+    if (skip_on_windows("needs links")) return;
+    const std::string root = make_temp_dir("proteus_plugin_link");
+    EXPECT_EQ(symlink("nowhere", (root + "/hooks").c_str()), 0);
+    std::vector<std::string> warnings;
+    EXPECT_TRUE(proteus::HookEngine().load_from_overlay(proteus::OverlayFS("", root, ""), &warnings).ok());
+    CHECK_CASE(warnings.size() == 1 && has(warnings[0], "/hooks: it is a link to a folder that doesn't exist. The plugins in it don't load."), warnings.empty() ? "" : warnings[0]);
+}
+
+TEST(plugins_can_start_with_a_wait) {
+    Hooks hooks({}, "export default async (agent) => { await null; agent.on('PreToolUse', () => ({decision: 'deny', reason: 'waited'})); };");
+    const auto outcome = hooks.fire("ls");
+    CHECK_CASE(outcome.action == proteus::HookAction::Deny && outcome.reason == "waited", outcome.reason + hooks.told());
+}
+
 TEST(hooks_that_cant_run_refuse_if_they_are_strict) {
     for (const auto& [entry, why] : {std::pair{R"("matcher": "shell")", "it has no \"command\""}, {R"("command": "x", "args": "y")", "its \"args\" aren't a list"}}) {
         for (const bool strict : {false, true}) {
@@ -730,6 +796,16 @@ TEST(hooks_that_cant_run_refuse_if_they_are_strict) {
             const auto r = hooks.fire();
             CHECK_CASE((r.action == proteus::HookAction::Deny) == strict && has(r.reason, strict ? why : ""), entry + (": " + r.reason));
         }
+    }
+    // Also if they aren't where hooks belong.
+    for (const auto& [event, strict] : {std::pair<std::string, bool>{R"({"command": "x", "failClosed": true})", true}, {R"({"command": "x"})", false}, {R"({"command": "x", "failClosed": false})", false},
+             {R"({"matcher": "Bash", "hooks": [{"type": "command", "command": "x", "onFailure": "block"}]})", true}, {R"([{"matcher": "Bash", "hooks": {"command": "x", "onFailure": "block"}}])", true},
+             {R"([{"matcher": "Write", "hooks": {"command": "x", "onFailure": "block"}}])", false}}) {
+        const auto file = proteus::parse_hooks_json("{\"hooks\": {\"PreToolUse\": " + event + "}}", "hooks.json", proteus::Layer::User);
+        proteus::HookEngine hooks;
+        for (const auto& hook : file.value->hooks) hooks.add_shell_hook(hook);
+        const auto r = hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool": "shell", "input": {"command": "ls"}})", "shell");
+        CHECK_CASE(file.value->unusable.size() == 1 && (r.action == proteus::HookAction::Deny) == strict && has(r.reason, strict ? "list" : ""), event + ": " + r.reason);
     }
 }
 
@@ -1505,7 +1581,7 @@ TEST(plugins_of_a_project_are_on_their_own) {
             proteus::HookEngine engine;
             const auto load = [&](bool project) {
                 const auto st = engine.load_js_plugin_source(project ? "theirs" : "mine", project ? theirs : mine, "<inline>", project ? Layer::Project : Layer::User);
-                CHECK_CASE(st.ok(), theirs + (st.ok() ? "" : ": " + st.error->message));
+                CHECK_CASE(st.ok() || (project && has(st.error->message, "no function as its default export")), theirs + (st.ok() ? "" : ": " + st.error->message));
             };
             load(project_first);
             load(!project_first);
@@ -1787,6 +1863,21 @@ TEST(hooks_in_the_background_hold_up_nobody) {
     CHECK_CASE(r.action == proteus::HookAction::Continue && took < 5000 && told.empty(), std::to_string(took) + " ms");
     while (lines_of(log).empty() && proteus::unix_now_ms() - start < 60000) usleep(10000);
     CHECK_CASE(!lines_of(log).empty() && has(lines_of(log)[0], content), "its input");
+}
+
+TEST(hooks_in_the_background_have_to_start) {
+    if (!has_shell("bash")) return;
+    proteus::HookEngine engine;
+    std::vector<std::string> told;
+    engine.set_report_callback([&](const std::string& text) { told.push_back(text); });
+    add_hooks(engine, R"({"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "no-such-program-here", "async": true}]}]}})");
+    // Nobody waits for the hook, so the next event tells about it.
+    const int64_t start = proteus::unix_now_ms();
+    while (told.empty() && proteus::unix_now_ms() - start < 60000) {
+        EXPECT_EQ(engine.fire(proteus::HookEvent::PostToolUse, R"({"tool": "write", "input": {}})", "write").action, proteus::HookAction::Continue);
+        usleep(20000);
+    }
+    CHECK_CASE(told.size() == 1 && has(told[0], "This PostToolUse hook ended with exit code 127, so its program isn't there."), told.empty() ? "nothing" : told[0]);
 }
 
 TEST(hooks_answer_for_mcp_servers) {

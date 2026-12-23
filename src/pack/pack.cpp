@@ -4,6 +4,7 @@
 #include "core/json_compact.hpp"
 #include "core/json_file.hpp"
 #include "core/version.hpp"
+#include "hooks/claude_code.hpp"
 #include "hooks/hooks.hpp"
 #include "js/code_mode.hpp"
 #include "llm/provider_auth.hpp"
@@ -701,6 +702,10 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
         if (!raw.ok()) return Result<PackResult>::Err(raw.error->message);
         std::string bn = basename_of(hook_path);
         if (bn != "hooks.json") {
+            const std::string low = to_lower(bn);
+            for (const char* ending : {".mjs", ".mts", ".cjs", ".cts"}) {
+                if (low.ends_with(ending)) warnings.push_back(hook_path + " won't load as a plugin, because these have to be .js or .ts files.");
+            }
             additions["hooks/" + bn] = std::move(*raw.value);
             continue;
         }
@@ -709,6 +714,9 @@ Result<PackResult> pack_ape_binary(const PackOptions& opts) {
         if (!hooks.ok()) return Result<PackResult>::Err(hooks.error->message);
         if (!hooks.value->unusable.empty()) return Result<PackResult>::Err(hooks.value->unusable.front());
         warnings.insert(warnings.end(), hooks.value->mistakes.begin(), hooks.value->mistakes.end());
+        for (const auto& hook : hooks.value->hooks) {
+            if (const std::string mistake = matcher_mistake(hook, own_tool_names()); !mistake.empty()) warnings.push_back(hook.place + ": " + mistake);
+        }
         additions["hooks.json"] = std::move(*raw.value);
     }
 

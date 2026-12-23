@@ -4,6 +4,7 @@
 #include "core/json_compact.hpp"
 #include "core/process_util.hpp"
 #include "core/text_regex.hpp"
+#include "core/typos.hpp"
 #include "hooks/hooks.hpp"
 #include "security/path_policy.hpp"
 #include "security/shell_scan.hpp"
@@ -390,6 +391,64 @@ std::vector<std::string> claude_code_tool_names(const std::string& tool, const s
     if (tool == "shell" && (shell == "powershell" || shell == "pwsh")) return {"PowerShell", "Bash"};
     if (tool == "subagent") return {"Agent", "Task"};  // the older name
     return {known ? known->theirs : tool};
+}
+
+std::string matcher_mistake(const ShellHookSpec& hook, const std::set<std::string>& tools) {
+    if (hook.event != HookEvent::PreToolUse && hook.event != HookEvent::PostToolUse) return "";
+    // Those of the hook's own format first, for suggestions
+    std::vector<std::string> names;
+    for (const std::string& tool : tools) {
+        for (const char* shell : {"bash", "powershell"}) {
+            for (std::string& name : claude_code_tool_names(tool, shell)) {
+                if (name != tool) names.push_back(std::move(name));
+            }
+        }
+    }
+    names.insert(hook.claude_code ? names.end() : names.begin(), tools.begin(), tools.end());
+    const auto suggestion = [&](std::string_view text) {
+        const auto in_name = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+        const auto start = std::find_if(text.begin(), text.end(), in_name);
+        return closest_word(std::string(start, std::find_if_not(start, text.end(), in_name)), names);
+    };
+    // A pattern with this beginning may be about a tool that isn't known yet.
+    const auto may_come = [](std::string_view start) {
+        for (const std::string_view other : {"mcp", "promoted:"}) {
+            if (start.starts_with(other) || other.starts_with(start)) return true;
+        }
+        return false;
+    };
+    const auto meant = [](const std::string& name) { return name.empty() ? "" : " Did you mean \"" + name + "\"?"; };
+    const std::string never = ", so this hook never runs.";
+
+    if (const auto rule = claude_code::read_condition(hook.condition); rule && !rule->tool.starts_with("mcp") && std::find(names.begin(), names.end(), rule->tool) == names.end()) {
+        return "Its \"if\" is about a tool that isn't there" + never + meant(suggestion(rule->tool));
+    }
+    const std::string& matcher = hook.matcher;
+    if (matcher.empty() || matcher == "*") return "";
+    const bool is_list = !hook.claude_code || std::all_of(matcher.begin(), matcher.end(), [](unsigned char c) {
+        return std::isalnum(c) || std::string_view("_- ,|").find(static_cast<char>(c)) != std::string_view::npos;
+    });
+    if (!is_list) {
+        if (std::any_of(names.begin(), names.end(), [&](const std::string& name) { return claude_code::match(matcher, {name}).has_value(); })) return "";
+        const std::string name = suggestion(matcher);
+        const bool whole = matcher.starts_with('^') && matcher.size() > 1 && std::isalnum(static_cast<unsigned char>(matcher[1]));
+        if (matcher.find("mcp") != std::string::npos || (name.empty() && !whole)) return "";
+        return "Its \"matcher\" fits no tool" + never + meant(name) + (matcher.ends_with(')') && !name.empty() ? " A rule for arguments, such as \"Bash(git *)\", belongs in \"if\"." : "");
+    }
+    bool any = false;
+    std::string misspelled;
+    for (size_t at = 0; at <= matcher.size();) {
+        const size_t end = std::min(matcher.find_first_of(hook.claude_code ? ",|" : "|", at), matcher.size());
+        const std::string word = trim(std::string_view(matcher).substr(at, end - at));
+        at = end + 1;
+        if (word.empty()) continue;
+        const bool fits = std::any_of(names.begin(), names.end(), [&](const std::string& name) { return hook.claude_code ? word == name : glob_match(word, name); });
+        const size_t start = std::min(word.find_first_of("*?["), word.size());
+        if (fits || (start < word.size() ? may_come(word.substr(0, start)) : word.starts_with("mcp") || word.starts_with("promoted:"))) any = true;
+        else if (misspelled.empty()) misspelled = suggestion(word);
+    }
+    if (!any) return "Its \"matcher\" fits no tool" + never + meant(misspelled);
+    return misspelled.empty() ? "" : "Its \"matcher\" has a name that no tool has." + meant(misspelled);
 }
 
 bool is_hook_condition(const std::string& rule) { return claude_code::read_condition(rule).has_value(); }
