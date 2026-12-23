@@ -2330,17 +2330,25 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     request.create = !explicit_session_id.empty();
     request.newest = continue_newest;
     request.scripted = !tui_mode && !chat_mode;
-    const auto check_names = [&](const std::string& session_id) {
-        return proteus::check_tool_names("--disable-tool", named_to_disable, agent.tool_names(session_id));
-    };
-    auto known = check_names(request.id);
-    // The session that --continue finds can have tools of its own.
-    const bool ask_again = !known.ok() && request.newest;
-    if (!known.ok() && !ask_again) return output.fail(2, known.error->message);
-    const auto opened = proteus::open_session(agent, store, cfg, request, model_flags);
-    if (!opened.ok()) return output.fail(1, opened.error->message);
-    if (ask_again) known = check_names(agent.session_id());
+    // A saved session can have tools of its own. Which one it is, --continue still has to find out, and with a list the user has
+    // to choose.
+    auto tools = agent.tool_names(request.id);
+    const auto check_names = [&] { return proteus::check_tool_names("--disable-tool", named_to_disable, tools); };
+    auto known = check_names();
+    if (const auto saved = store.sessions_to_resume(); !known.ok() && resume_from_list && saved.ok()) {
+        for (const auto& session : *saved.value) tools.merge(agent.tool_names(session.id));
+        known = check_names();
+    }
+    if (!known.ok() && request.newest) {
+        known = proteus::Status::Ok();
+        request.check = [&](const std::string& session_id) {
+            tools = agent.tool_names(session_id);
+            return known = check_names();
+        };
+    }
     if (!known.ok()) return output.fail(2, known.error->message);
+    const auto opened = proteus::open_session(agent, store, cfg, request, model_flags);
+    if (!opened.ok()) return output.fail(known.ok() ? 1 : 2, opened.error->message);
     if (!tui_mode) output.session(agent);
     if (request.scripted && !opened.value->empty()) output.say("warning", "proteus: ", *opened.value);
     if (!agent.messages().empty()) choice = {};  // a saved session goes on with its own provider

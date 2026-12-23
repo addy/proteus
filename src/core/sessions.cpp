@@ -27,6 +27,7 @@ Result<std::string> open_saved_session(AgentLoop& agent, Store& store, const App
         return Opened::Err("Session " + id + " " + gone + "Add it there, or go on with another one: --provider <name>");
     }
 
+    if (const auto right = request.check ? request.check(id) : Status::Ok(); !right.ok()) return Opened::Err(right.error->message);
     if (const auto st = agent.init_session(id, "", false, request.ends_hooks); !st.ok()) return Opened::Err(st.error->message);
     std::string effort = agent.config().reasoning_effort;
     if (provider.ok()) {
@@ -76,6 +77,7 @@ Result<std::string> open_session(AgentLoop& agent, Store& store, const AppConfig
         auto opened = open_saved_session(agent, store, cfg, request.id, request, flags);
         if (opened.ok() || !request.create || opened.error->code != kErrNoSession) return opened;
     }
+    if (const auto right = request.check ? request.check(request.id) : Status::Ok(); !right.ok()) return Opened::Err(right.error->message);
     const auto st = agent.init_session(request.id, "", request.create, request.ends_hooks);
     return st.ok() ? Opened::Ok(remark) : Opened::Err(st.error->message, st.error->code);
 }

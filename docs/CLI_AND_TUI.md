@@ -44,7 +44,7 @@ To send a single word that isn't taken as a prompt, write `proteus -i sessions`.
 
 ## CLI Flags
 
-If the value of an option can't be right, such as `--max-turns abc` or `--output-format jsnol`, Proteus says what is valid and exits with `2`. The same goes for a shell that isn't on this computer, for a file that `--image`, `--verify-script` or `--ca-bundle` names but that isn't there, and for a tool that doesn't exist: a misspelled `--disable-tool` would leave the tool on. Tools of MCP servers (`mcp__…` and `mcp:…`) aren't checked, because Proteus knows them only once their server runs. All this comes before the first hook runs and before a server starts.
+If the value of an option can't be right, such as `--max-turns abc` or `--output-format jsnol`, Proteus says what is valid and exits with `2`. The same goes for a shell that isn't on this computer, for a file that `--image`, `--verify-script` or `--ca-bundle` names but that isn't there, and for a tool that doesn't exist: a misspelled `--disable-tool` would leave the tool on. Tools of MCP servers (`mcp__…` and `mcp:…`) aren't checked, because Proteus knows them only once their server runs. With `--continue` and the list of `--resume`, the tools of the saved sessions count, too. All this comes before the first hook runs and before a server starts.
 
 ### Provider, Model & Reasoning
 
