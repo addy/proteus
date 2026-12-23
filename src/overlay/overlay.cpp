@@ -681,9 +681,10 @@ static bool merge_config_json(const std::string& path, const std::string& json_s
     yyjson_val* name = nullptr;
     yyjson_val* value = nullptr;
     JsonSettings entries(file, providers, cfg.mistakes, true, true);
+    std::set<std::string> seen;
     yyjson_obj_foreach(providers, i, n, name, value) {
-        if (is_note(name) && !yyjson_is_obj(value)) continue;
         const char* provider = yyjson_get_str(name);
+        if ((is_note(name) && !yyjson_is_obj(value)) || !seen.insert(provider).second) continue;
         yyjson_val* entry = entries.object(provider);
         if (!entry) continue;
         JsonSettings settings(file, entry, cfg.mistakes);

@@ -521,6 +521,8 @@ TEST(misspelled_settings_name_what_was_meant) {
         {R"({"providers": {"local": {^"api_key_env": "sk-secret"}}})", R"("api_key_env" has to be the name of a variable, such as OPENAI_API_KEY.)"},
     }, mistakes_in);
     CHECK_CASE(mistakes_in("").size() == 1 && proteus::OverlayFS("/zip", "", "").load_config().value->mistakes.empty(), "the settings in the program");
+    const auto twice = mistakes_in(R"({"providers": {"local": {"modle": "a"}, "local": {"model": "b"}}})");
+    CHECK_CASE(twice.size() == 2, "a mistake in an entry that is there twice: " + std::to_string(twice.size()));
 
     // The rest of the file counts.
     const proteus::AppConfig cfg = config_from(R"({"max_turn": 5, "max_turns": 7, "finish_gate": "yes", "shell_timeout_ms": 0, "enable_meter": false,
