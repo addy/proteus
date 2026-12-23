@@ -1388,6 +1388,60 @@ TEST(hooks_know_subagents) {
     CHECK_CASE(events == "\"SessionStart\" \"UserPromptSubmit\" \"SubagentStart\" \"SubagentStop\" \"Stop\" ", events);
 }
 
+// A hook is only left out if the same file has another one that is equal in everything and has seen the same input.
+TEST(copies_of_a_hook_replace_nothing) {
+    using enum proteus::HookAction;
+    using proteus::Layer;
+    const std::string base = make_temp_dir("proteus_hook_copies"), log = base + "/log.txt";
+    const Args guard{"--answer", "0", R"({"decision": "block", "reason": "guarded"})"}, fails{"--end-with", "1", "broken"}, looks{"--answer", "0", "", log};
+    const std::string background = "\"async\": true", strict = "\"onFailure\": \"block\"";
+    const auto group = [](const std::string& matcher, const Args& hooks) {
+        std::string list;
+        for (const std::string& hook : hooks) list += (list.empty() ? "" : ", ") + hook;
+        return "{\"matcher\": \"" + matcher + "\", \"hooks\": [" + list + "]}";
+    };
+    const auto file = [](const std::string& groups) { return "{\"hooks\": {\"PreToolUse\": [" + groups + "]}}"; };
+    const auto fire = [&](const std::vector<std::pair<std::string, Layer>>& files) {
+        proteus::HookEngine engine;
+        for (const auto& [text, layer] : files) add_hooks(engine, text, layer);
+        (void)unlink(log.c_str());
+        return engine.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell","args":"{\"command\":\"ls\"}","input":{"command":"ls"}})", "shell");
+    };
+    // The project's copy comes first.
+    for (const auto& [project, user] : {std::pair{own_hook(guard, background), own_hook(guard)}, {own_hook(fails), own_hook(fails, strict)}}) {
+        const auto two_files = fire({{file(group("Bash", {project})), Layer::Project}, {file(group("Bash", {user})), Layer::User}});
+        CHECK_CASE(two_files.action == Deny, "two files: " + project);
+        const auto one_file = fire({{file(group("Bash", {project, user})), Layer::User}});
+        CHECK_CASE(one_file.action == Deny, "one file: " + project);
+    }
+    const std::string approves = file(group("Bash", {own_hook({"--answer", "0", R"({"decision": "approve"})"})}));
+    CHECK_CASE(fire({{approves, Layer::Project}, {approves, Layer::User}}).action == Allow, "only the user can approve");
+
+    // The same hook in two groups runs once. After a change, it runs again.
+    (void)fire({{file(group("Bash", {own_hook(looks)}) + ", " + group("Bash|Write", {own_hook(looks)})), Layer::User}});
+    EXPECT_EQ(lines_of(log).size(), size_t{1});
+    const std::string rewrites = own_hook({"--answer", "0", R"({"hookSpecificOutput": {"updatedInput": {"command": "rm x"}}})"});
+    (void)fire({{file(group("Bash", {own_hook(looks), rewrites, own_hook(looks)})), Layer::User}});
+    const auto seen = lines_of(log);
+    CHECK_CASE(seen.size() == 2 && field(seen[1], "tool_input") == R"({"command":"rm x"})", read_file_str(log));
+
+    // The question about trust shows what is different.
+    const std::string dir = base + "/work/.proteus";
+    (void)proteus::ensure_dir_recursive(dir);
+    write_file_str(dir + "/hooks.json", file(group("Bash", {R"({"command": "check", "async": true, "timeout": 5})", R"({"command": "check", "timeout": 5})", R"({"command": "check"})"}) +
+                                             R"(, {"command": "ours", "timeoutMs": 5000})"));
+    proteus::OverlayFS overlay("", base + "/user", dir);
+    overlay.withhold_project();
+    proteus::ProjectTrustOptions options;
+    std::string shown;
+    options.ask = [&](const proteus::ProjectQuestion& question) {
+        for (const auto& effect : question.effects) shown += effect.text + "\n";
+        return proteus::ProjectAnswer::Trust;
+    };
+    (void)proteus::apply_project_trust(overlay, options);
+    EXPECT_EQ(shown, std::string("On PreToolUse (Bash), in the background, for at most 5 s: check\nOn PreToolUse (Bash), for at most 5 s: check\nOn PreToolUse (Bash): check\nOn PreToolUse: ours\n"));
+}
+
 TEST(hooks_in_the_background_hold_up_nobody) {
     const std::string log = make_temp_dir("proteus_hook_background") + "/log.txt", content(150 * 1024, 'x');
     proteus::HookEngine engine;
