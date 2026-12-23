@@ -2323,6 +2323,27 @@ TEST(plugins_that_wait_dont_hold_up_the_screen) {
     CHECK_CASE(wait_until([&] { return screen.shows("Cancelled /wait"); }), "the end of the command");
 }
 
+TEST(esc_doesnt_wait_for_another_plugin) {
+    StdioServer server;
+    EXPECT_TRUE(server.mcp.connect_server("notes").ok());
+    proteus::HookEngine plugins(&server.mcp);
+    EXPECT_TRUE(plugins.load_js_plugin_source("notes", kNotesPlugin).ok());
+    std::atomic<bool> done{false}, over{false};
+    const TimedCall tool([&] { return plugins.execute_plugin_tool("plugin_wait", "{}", [&] { return over.load(); }); }, [&] {
+        CHECK_CASE(wait_until([&] { return server.count("wait") == 1; }), "the plugin's call");
+        const auto esc = [] { return true; };
+        const TimedCall others([&] {
+            const bool cut_off = plugins.fire(proteus::HookEvent::PreToolUse, "{}", "write", esc).cut_off;
+            const std::string answer = plugins.execute_plugin_tool("plugin_wait", "{}", esc).output;
+            const auto command = plugins.invoke_plugin_command("wait", "", esc);
+            done.store(true);
+            return said(std::string(cut_off ? "cut off" : "decided") + ", " + answer + ", " + (command.ok() ? *command.value : command.error->message));
+        }, [&] { (void)wait_until([&] { return done.load(); }); over.store(true); });
+        CHECK_CASE(others.output == "cut off, Plugin tool error: Cancelled by user, Cancelled by user" && others.ms < kAtOnceMs, others.what());
+    });
+    CHECK_CASE(tool.output == "Plugin tool error: Cancelled by user" && server.count("wait") == 1, tool.what());
+}
+
 TEST(esc_and_the_messages_of_a_turn) {
     // The plugin asks its server about messages in which there is something about French.
     const char* const plugin = R"JS(

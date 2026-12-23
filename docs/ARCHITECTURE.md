@@ -73,6 +73,7 @@ proteus/
 │   │   ├── print_output.cpp/hpp # What --print, watch and --chat write: text, or the lines of --output-format jsonl
 │   │   ├── bg_tracker.cpp/hpp  # Unified tracker for bg shells, async subagents & reactive watchers
 │   │   ├── background_work.hpp # Threads for work that nobody waits for right away
+│   │   ├── lock_unless.hpp    # Waits for a lock only as long as somebody waits for the result
 │   │   ├── replay.cpp/hpp      # Deterministic policy replay, JSONL cassettes & DryRunOverlay
 │   │   ├── json_compact.cpp/hpp# Out-of-line yyjson builders (keeps Unity binary small)
 │   │   ├── utf8.cpp/hpp        # Makes outside text valid UTF-8 and cuts it only between characters
