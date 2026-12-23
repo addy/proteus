@@ -640,7 +640,7 @@ TEST(hooks_that_fail_are_reported_once) {
              {answer(R"({"decision": "deny",})"), "didn't answer in valid JSON (its output, line 1, column 20: ", true},
              {answer(R"({"updatedInput": {"command": "ls"})"), "didn't answer in valid JSON", true},
              {answer(R"({"updatedInput": "ls -l"})"), "answered with an input for the tool that can't be read", true},
-             {answer(R"({"decision": "denied"})"), "answered with a decision that isn't allow, ask or deny.", true},
+             {answer(R"({"decision": "denied"})"), "answered with the decision \"denied\", which isn't allow, ask or deny.", true},
          }) {
         for (const bool strict : {false, true}) {
             std::string entry = c.entry;
@@ -710,7 +710,7 @@ TEST(plugins_that_fail_are_reported_once) {
              {"while (true) {}", "failed: It took longer than 400 ms."},
              {"await 0; while (true) {}", "failed: It took longer than 400 ms."},
              {"await new Promise(() => {});", "failed: It waits for something that never happens."},
-             {"return {decision: 'denied'};", "handler answered with a decision that isn't allow, ask or deny.", true},
+             {"return {decision: 'denied'};", "handler answered with the decision \"denied\", which isn't allow, ask or deny.", true},
              {"return {updatedInput: 'ls -l'};", "handler answered with an input for the tool that can't be read", true},
          }) {
         // It may be there to refuse the call, so only a plugin that says otherwise is left out.
@@ -1162,7 +1162,7 @@ TEST(rewritten_commands_run_or_nothing_does) {
     struct Case { std::string answer; bool nested, runs; };
     for (const Case& c : {
              Case{"{\"updatedInput\": " + input + "}", false, true}, {theirs, false, true}, {theirs, true, true}, {"{\"updatedInput\": " + input + "}", true, true},
-             {theirs.substr(0, theirs.size() - 1), true, false}, {"checking...\n" + theirs, true, false}, {"checking...\n" + theirs, false, false},
+             {theirs.substr(0, theirs.size() - 1), true, false}, {"checking...\n" + theirs, true, true}, {"checking...\n" + theirs, false, true}, {"checking... " + theirs, true, false},
              {R"({"hookSpecificOutput": {"updatedInput": "mkdir safe"}})", true, false}, {R"({"hookSpecificOutput": {"updatedInput": ["mkdir safe"]}})", true, false},
              {R"({"hookSpecificOutput": {"permissionDecision": "maybe"}})", true, false},
          }) {
@@ -1500,6 +1500,50 @@ TEST(plugins_of_a_project_are_on_their_own) {
     EXPECT_EQ(engine.invoke_plugin_command("hello", "you").value.value_or(""), std::string("theirs\nyou"));
     EXPECT_EQ(engine.invoke_plugin_command("where", "").value.value_or(""), std::string("mine"));
     EXPECT_EQ(engine.status_slots()["project"], std::string("ready"));
+}
+
+TEST(answers_are_found_or_refused) {
+    using enum proteus::HookEvent;
+    using enum proteus::HookAction;
+    const std::string log = "Checking sk-secret...\n", deny = R"({"decision": "deny", "reason": "a secret"})", hidden = "printed an answer in JSON that can't be read, because of the text around it";
+    const std::string no_object = "answered with JSON that isn't an object, from { to }", strict = R"("failClosed": true)", theirs = R"("onFailure": "block")";
+    struct Case {
+        proteus::HookEvent event;
+        std::string more, printed;  // a strict hook in Claude Code's format says so in its own way
+        proteus::HookAction action;
+        std::string reason, told, context{};
+    };
+    for (const Case& c : {
+             // Other text can come before an answer.
+             Case{PrePrompt, strict, log + deny, Deny, "a secret", ""}, {PrePrompt, theirs, log + deny, Deny, "a secret", ""}, {SubagentStart, theirs, log + deny, Deny, "a secret", ""},
+             {PreToolUse, "", log + R"({"decision": "allow"})", Allow, "", ""}, {PreToolUse, "", log + "  " + deny + "\n", Deny, "a secret", ""},
+             {PreToolUse, "", "{\"level\": \"info\"}\n" + deny, Deny, "a secret", ""}, {TurnEnd, "", log + R"({"decision": "block", "reason": "go on"})", Deny, "go on", ""},
+             {SessionStart, "", log + R"({"extraContext": "Use pnpm."})", Continue, "", "", "Use pnpm."},
+             // But nobody can tell where these begin and end.
+             {PreToolUse, "", "Checking sk-secret " + deny, Deny, hidden, hidden}, {PrePrompt, "", log + R"({"decision": "deny",})", Deny, hidden, hidden},
+             {PrePrompt, "", deny + "\nDone.", Deny, "didn't answer in valid JSON", "didn't answer in valid JSON"}, {PreToolUse, "", "{'decision': 'deny'}", Deny, "didn't answer in valid JSON", "didn't answer in valid JSON"},
+             {SubagentStart, "", "Checking " + deny, Deny, hidden, hidden}, {SubagentEnd, "", "Checking " + deny, Continue, "", ""},
+             // An answer without a decision
+             {PreToolUse, "", R"({"decision": "", "reason": ""})", Continue, "", ""}, {PreToolUse, strict, R"({"decision": ""})", Continue, "", ""}, {PrePrompt, "", R"({"hookSpecificOutput": {"permissionDecision": ""}})", Continue, "", ""},
+             {PreToolUse, "", R"({"decision": "none"})", Deny, "answered with the decision \"none\", which isn't allow, ask or deny.", "\"none\""},
+             {PreToolUse, "", R"({"decision": 1})", Deny, "answered with a decision that isn't allow, ask or deny.", "a decision that isn't"},
+             // A strict hook has to answer with an object.
+             {PrePrompt, strict, "All is well.", Deny, "didn't answer in JSON: All is well.", "didn't answer in JSON: All is well."}, {PreToolUse, strict, "\"deny\"", Deny, no_object, no_object},
+             {PreToolUse, strict, "true", Deny, no_object, no_object}, {PreToolUse, strict, "", Continue, "", ""}, {SessionStart, strict, "Use pnpm.", Continue, "", "", "Use pnpm."},
+             {PreToolUse, "", "\"deny\"", Continue, "", no_object}, {PreToolUse, "", "[" + deny + "]", Deny, hidden, hidden}, {PreToolUse, "", "[]", Continue, "", no_object},
+             // Text stays text.
+             {PrePrompt, "", "Settings:\n{\"port\": 80}\nOur decision: port 80.", Continue, "", "", "Settings:\n{\"port\": 80}\nOur decision: port 80."}, {PrePrompt, theirs, "All is well.", Continue, "", "", "All is well."},
+             {PreToolUse, "", "All is well.", Continue, "", ""}, {PreToolUse, "", "42", Continue, "", ""},
+         }) {
+        std::vector<std::string> told;
+        proteus::HookEngine engine;
+        engine.set_report_callback([&](const std::string& text) { told.push_back(text); });
+        add_hook(engine, {proteus::hook_event_name(c.event), {"--answer", "0", c.printed}, c.more == theirs, "", c.more});
+        const auto r = engine.fire(c.event, R"({"tool":"shell","input":{"command":"ls"}})", "shell");
+        const std::string what = std::string(proteus::hook_event_name(c.event)) + " " + c.more + " " + c.printed + ": " + r.reason + ", " + (told.empty() ? "" : told[0]);
+        CHECK_CASE(r.action == c.action && has(r.reason, c.reason) && r.extra_context == c.context, what);
+        CHECK_CASE(told.size() == (c.told.empty() ? 0 : 1) && has(told.empty() ? "" : told[0], c.told) && !has(told.empty() ? "" : told[0], "sk-secret"), what);
+    }
 }
 
 TEST(hooks_in_the_background_hold_up_nobody) {
