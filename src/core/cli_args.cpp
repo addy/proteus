@@ -1,11 +1,15 @@
 #include "core/cli_args.hpp"
 
 #include "core/utf8.hpp"
+#include "security/project_trust.hpp"
 #include "security/permissions.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace proteus {
 namespace {
@@ -92,11 +96,21 @@ Result<std::string> read_choice(std::string_view option, std::string_view value,
 Status check_tool_names(std::string_view option, const std::vector<std::string>& names, const std::set<std::string>& tools) {
     const std::vector<std::string> known(tools.begin(), tools.end());
     for (const std::string& name : names) {
-        if (tools.contains(name) || name.starts_with("mcp") || name.starts_with("promoted:") || name == "watch:auto_turn") continue;
+        if (tools.contains(name) || name.starts_with("mcp__") || name.starts_with("mcp:") || name.starts_with("promoted:") || name == "watch:auto_turn") continue;
         const std::string meant = did_you_mean(name, known);
         return Status::Err(std::string(option) + ": There is no tool " + cli_args_quote(name) + "." +
                            (meant.empty() ? " It can be " + list_words(known) + "." : meant));
     }
+    return Status::Ok();
+}
+
+Status check_file(std::string_view option, const std::string& path) {
+    if (path.empty()) return Status::Ok();
+    struct stat st {};
+    const auto cant_read = [&](const std::string& why) { return Status::Err(std::string(option) + ": Can't read " + printable_path(path) + ": " + why); };
+    if (stat(path.c_str(), &st) != 0) return cant_read(std::strerror(errno));
+    if (S_ISDIR(st.st_mode)) return cant_read("It is a folder.");
+    if (access(path.c_str(), R_OK) != 0) return cant_read(std::strerror(errno));
     return Status::Ok();
 }
 

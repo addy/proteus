@@ -681,6 +681,7 @@ TEST(print_names_each_refused_tool_and_the_reason) {
         const std::string prompt = prompt_in(body);
         if (prompt == "Make a file.") return chat_tools({{"c1", "shell", shell}, {"c2", "glob", R"({"pattern":"*.txt"})"}});
         if (prompt == "Write.") return chat_tools({{"c1", "write", R"({"path":"notes.txt","content":"x\n"})"}});
+        if (prompt == "Write and remove.") return chat_tools({{"c1", "write", R"({"path":"notes.txt","content":"x\n"})"}, {"c2", "shell", R"({"command":"rm missing.ts"})"}});
         const std::string script = "for (const f of [() => session.promoteTool({name: 'two', description: 'Two', code: 'export default () => 2;'}),"
                                    " () => tools.shell({command: 'touch made.txt'})]) { try { await f(); } catch (e) {} } return 1;";
         return chat_tools({{"c1", "code_exec", R"({"code":")" + script + R"("})"}, {"c2", "subagent", R"({"prompt":"Make a file."})"}});
@@ -718,9 +719,10 @@ TEST(print_names_each_refused_tool_and_the_reason) {
     CHECK_CASE(count_of(ran.err, refusal("verify_pipeline", rule)) == 1, ran.err);
 
     // A verification script that can't be read hasn't checked anything.
-    const Args unread = {"--yolo", "--verify-script", "missing.ts", "--print", "Write."};
+    const Args unread = {"--yolo", "--verify-script", "missing.ts", "--print", "Write and remove."};
     const auto write_again = [&](const Args& args) {
         (void)unlink((home.ws + "/notes.txt").c_str());  // the model can't replace a file that it hasn't read
+        write_file_str(home.ws + "/missing.ts", "export default () => ({pass: true});\n");
         return run(home, args);
     };
     ran = write_again(unread);

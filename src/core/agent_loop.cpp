@@ -2501,9 +2501,11 @@ std::set<std::string> AgentLoop::reserved_tool_names() const {
     return out;
 }
 
-std::set<std::string> AgentLoop::tool_names() const {
+std::set<std::string> AgentLoop::tool_names(const std::string& session_id) const {
     std::set<std::string> out = reserved_tool_names();
-    for (const auto& s : promoted_tools_.tool_specs(/*include_codemode_only=*/true)) out.insert(s.name);
+    PromotedToolRegistry saved;
+    if (overlay_) (void)saved.reload(*overlay_, store_, session_id, out, cfg_.workspace_dir);
+    for (const auto& s : saved.tool_specs(/*include_codemode_only=*/true)) out.insert(s.name);
     return out;
 }
 
