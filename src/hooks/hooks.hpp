@@ -127,7 +127,7 @@ public:
     Status load_hooks_json_explicit(const std::string& path);
 
     // How long plugins may compute: 10 seconds for an event, 30 for a tool or a command. The time in which they only
-    // wait for MCP servers doesn't count. `should_cancel` ends them early.
+    // wait for MCP servers doesn't count. `should_cancel` ends them early, also while they wait for another one.
     void set_time_limits(int event_ms, int tool_ms) {
         event_limit_ms_ = event_ms;
         tool_limit_ms_ = tool_ms;

@@ -1,5 +1,6 @@
 #include "hooks/hooks.hpp"
 
+#include "core/lock_unless.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
 #include "core/thread_stack.hpp"
@@ -743,6 +744,7 @@ Status HookEngine::ensure_js_runtime_locked() {
 }
 
 static constexpr int kHookCancelled = -2;  // the code of an error
+static Result<std::string> hook_cancelled() { return Result<std::string>::Err("Cancelled by user", kHookCancelled); }
 
 Result<std::string> HookEngine::call_js_locked(const char* function,
                                                const std::string& first,
@@ -771,7 +773,7 @@ Result<std::string> HookEngine::call_js_locked(const char* function,
     Answer res = pump_and_extract_promise(impl_->rt, ctx, prom);
     JS_FreeValue(ctx, prom);
 
-    if (!res.ok() && impl_->is_cancelled()) res = Answer::Err("Cancelled by user", kHookCancelled);
+    if (!res.ok() && impl_->is_cancelled()) res = hook_cancelled();
     else if (!res.ok() && impl_->clock.is_over()) res = Answer::Err("It took longer than " + duration_text(limit_ms));
     impl_->should_cancel = nullptr;
     return res;
@@ -1258,8 +1260,8 @@ HookOutcome HookEngine::fire(HookEvent ev,
 
     // 1. Run in-process QuickJS-NG plugin hooks (skip JS dispatch if no plugin listens to this event)
     if (for_plugins) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto res = call_js_locked("__proteus_fire", ev_name, cur_payload, event_limit_ms_, should_cancel);
+        const auto lk = lock_unless(mu_, should_cancel);
+        auto res = lk ? call_js_locked("__proteus_fire", ev_name, cur_payload, event_limit_ms_, should_cancel) : hook_cancelled();
         if (res.ok()) {
             apply_hook_decision_json(clean_json_text(std::move(*res.value)), combined);
             if (combined.action == HookAction::Deny) return combined;
@@ -1310,8 +1312,8 @@ bool HookEngine::has_plugin_tool(const std::string& name) const {
 ToolExecutionResult HookEngine::execute_plugin_tool(const std::string& name,
                                                     const std::string& args_json,
                                                     const std::function<bool()>& should_cancel) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto res = call_js_locked("__proteus_exec_tool", name, args_json, tool_limit_ms_, should_cancel);
+    const auto lk = lock_unless(mu_, should_cancel);
+    auto res = lk ? call_js_locked("__proteus_exec_tool", name, args_json, tool_limit_ms_, should_cancel) : hook_cancelled();
     if (!res.ok()) return {"Plugin tool error: " + res.error->message, true, "", "allow"};
     ToolExecutionResult out{std::move(*res.value), false, "", "allow"};
     out.images = std::move(impl_->images);
@@ -1334,7 +1336,8 @@ bool HookEngine::has_plugin_command(const std::string& name) const {
 Result<std::string> HookEngine::invoke_plugin_command(const std::string& name,
                                                       const std::string& arg_text,
                                                       const std::function<bool()>& should_cancel) {
-    std::lock_guard<std::mutex> lk(mu_);
+    const auto lk = lock_unless(mu_, should_cancel);
+    if (!lk) return hook_cancelled();
     if (impl_) impl_->last_ui_notify.clear();
     auto res = call_js_locked("__proteus_exec_cmd", name, arg_text, tool_limit_ms_, should_cancel);
     if (!res.ok()) return res;

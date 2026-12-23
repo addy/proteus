@@ -1,6 +1,7 @@
 #include "security/permissions.hpp"
 
 #include "core/json_compact.hpp"
+#include "core/lock_unless.hpp"
 #include "core/utf8.hpp"
 #include "security/delete_guard.hpp"
 #include "security/path_policy.hpp"
@@ -933,17 +934,9 @@ bool PermissionEngine::can_allow(const std::string& tool, std::optional<Approval
     return tool == "read" || tool == "glob" || tool == "grep" || (tool == "shell" && mode == ApprovalMode::Auto);
 }
 
-// Waits for a lock, but not longer than somebody waits for us.
-static std::unique_lock<std::mutex> perm_lock_unless(std::mutex& mu, const std::function<bool()>& withdrawn) {
-    std::unique_lock<std::mutex> lk(mu, std::defer_lock);
-    if (!withdrawn) lk.lock();
-    while (!lk.owns_lock() && !lk.try_lock() && !withdrawn()) usleep(25000);
-    return lk;
-}
-
 TerminalQuestion::TerminalQuestion(std::function<bool()> withdrawn, int input) : withdrawn_(std::move(withdrawn)) {
     static std::mutex one_at_a_time;
-    turn_ = perm_lock_unless(one_at_a_time, withdrawn_);
+    turn_ = lock_unless(one_at_a_time, withdrawn_);
     if (input < 0) input = own_input_ = open("/dev/tty", O_RDONLY | O_CLOEXEC);
     input_ = input < 0 ? STDIN_FILENO : input;
 }
@@ -1079,7 +1072,7 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
 
     // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
     // and re-evaluate rules after acquiring the lock so AllowSession/AllowAlways/Yolo answers apply immediately.
-    const auto ask_lk = perm_lock_unless(ask_mu_, req.withdrawn);
+    const auto ask_lk = lock_unless(ask_mu_, req.withdrawn);
     if (!ask_lk.owns_lock()) return PermissionDecision{false, "deny", "Nobody waits for the answer any more"};
     {
         bool re_locked_ask = false;
