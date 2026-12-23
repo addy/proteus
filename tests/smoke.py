@@ -588,6 +588,17 @@ if "Nightingale" in sys.stdin.read():
         assert "Nightingale" not in terminal.text(), terminal.text()
         terminal.press("\x1b[A\x1b[A")  # Up twice, because the first one brings back what was sent last
         terminal.wait_for("Say Nightingale.")
+    asked.clear()
+    watch = box.command("watch", "--every", "250ms", "--max-turns-auto", "1", "--prompt", "Read it.", "--yolo", "--hooks-config",
+                        box.path("hooks.json"), *start_mock_model(Model))
+    with Terminal(watch, box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_until(lambda: os.path.exists(box.path("started")), "the hook of watch")
+        terminal.press("\x03")
+        code = terminal.wait_for_exit()
+        assert code == 0, code
+    code, output = box.run("--continue", "--print", "Go on.", *start_mock_model(Model))
+    assert code == 0 and len(asked) == 2 and "Read it." in asked[1], (code, output, asked)
+    assert "Nightingale" not in asked[1] and "Its output isn't shown" in asked[1], asked[1]
 
 
 @check

@@ -1280,6 +1280,7 @@ int cmd_serve_mcp(int argc, char** argv) {
 static volatile sig_atomic_t g_watch_sig_cancel = 0;
 
 static void handle_watch_signal(int /*sig*/) {
+    proteus::end_soon();
     g_watch_sig_cancel = 1;
 }
 
