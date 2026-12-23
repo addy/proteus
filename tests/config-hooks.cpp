@@ -34,6 +34,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -1906,6 +1907,15 @@ TEST(a_hook_cannot_approve_commands_with_secret_files) {
     EXPECT_TRUE(report.ok() && report.value->steps.size() == 1);
     EXPECT_EQ(report.value->steps[0].replayed_decision, std::string("ask"));
 
+    // Which files a wildcard stands for depends on the shell, and a recording doesn't say which one it was.
+    for (const auto& [shell, command, decision] : {std::tuple{"pwsh", "Copy-Item *env x", "ask"}, {"bash", "cp *env x", "allow_hook"}}) {
+        rig.perms.set_default_shell(shell);
+        const proteus::CassetteEntry entry{"1", "", "shell", "{\"command\":" + json_quote(command) + "}", "allow_once", false, ""};
+        const auto again = proteus::replay_entries_policies({entry}, "test", rig.ws, &rig.perms, &rig.hooks);
+        EXPECT_TRUE(again.ok() && again.value->steps.size() == 1);
+        CHECK_CASE(again.value->steps[0].replayed_decision == decision, std::string(shell) + ", " + command + ": the replay says " + again.value->steps[0].replayed_decision);
+    }
+
     // Nothing else has changed.
     rig.perms.add_rule({proteus::PermissionEffect::Allow, "shell", "cp .env x", "config"});
     EXPECT_EQ(decide("cp .env x", "bash", ""), std::string("allow"));
@@ -1938,6 +1948,21 @@ TEST(a_hook_cannot_approve_commands_with_files_that_have_a_rule) {
             const auto report = proteus::replay_entries_policies({recorded}, "test", rig.ws, &rig.perms, &rig.hooks);
             EXPECT_TRUE(report.ok() && report.value->steps.size() == 1);
             CHECK_CASE(report.value->steps[0].replayed_decision == (approved ? "allow_hook" : "ask"), what + "the replay says " + report.value->steps[0].replayed_decision);
+        }
+    }
+
+    // Nor if it isn't certain which files a command names, but only where a rule closes some.
+    for (const bool with_rule : {true, false}) {
+        AgentRig rig("proteus_rule_unsure", "");
+        rig.perms.set_yolo(false);
+        rig.perms.set_non_interactive(true);
+        if (with_rule) rig.perms.add_rule({Deny, "read", "private/**", "config"});
+        write_file_str(rig.ws + "/notes.txt", "x");
+        for (const auto& [kind, command] : {std::pair{"zsh", "cp **/*.txt x"}, {"bash", "cd a; cd b; cd c; cd d; cd e; cd f; cd g; cp notes.txt x"}}) {
+            proteus::PermissionRequest request{"shell", command, "", ""};
+            request.shell = {.kind = kind, .workspace_dir = rig.ws};
+            const auto decision = rig.perms.check(request, &yes);
+            CHECK_CASE(decision.decision_label == (with_rule ? "deny" : "allow_hook"), std::string(command) + (with_rule ? " with" : " without") + " a rule: " + decision.decision_label);
         }
     }
 }
