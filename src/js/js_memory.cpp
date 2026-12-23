@@ -2,10 +2,12 @@
 
 #include "quickjs.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
+#include <string_view>
 #include <utility>
 
 namespace proteus {
@@ -126,10 +128,12 @@ bool memory_stops_script(JSRuntime* rt) { return js_memory_of(rt).stopped_script
 
 std::string explain_memory_error(JSRuntime* rt, const std::string& error) {
     JsMemory& memory = js_memory_of(rt);
-    if (!std::exchange(memory.stopped_script, false) && !error.starts_with("InternalError: out of memory")) return error;
-    const size_t stack = error.find('\n');
-    return std::string(memory.who_needs) + " more than " + std::to_string(memory.max_bytes >> 20) + " MiB of memory" +
-           (stack == std::string::npos ? "" : error.substr(stack));
+    const bool was_stopped = std::exchange(memory.stopped_script, false);
+    if (!was_stopped && !error.starts_with("InternalError: out of memory")) return error;
+    std::string lines = error.substr(std::min(error.find('\n'), error.size()));
+    // A script is stopped in a loop, and then QuickJS only knows the last call before the loop.
+    if (constexpr std::string_view at = "\n    at "; was_stopped && lines.starts_with(at)) lines.replace(0, at.size(), "\n    near ");
+    return std::string(memory.who_needs) + " more than " + std::to_string(memory.max_bytes >> 20) + " MiB of memory" + lines;
 }
 
 CompilerMemory::CompilerMemory(JSContext* ctx) : compilers_(js_memory_of(JS_GetRuntime(ctx)).compilers) { ++compilers_; }
