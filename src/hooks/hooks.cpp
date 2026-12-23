@@ -559,7 +559,7 @@ globalThis.__proteus_handlers = [];
 globalThis.__proteus_tools = {};
 globalThis.__proteus_commands = {};
 
-globalThis.__proteus_create_agent = function(pluginName) {
+globalThis.__proteus_create_agent = function(pluginName, file) {
   return {
     pluginName,
     on(eventName, fn, options) {
@@ -571,12 +571,15 @@ globalThis.__proteus_create_agent = function(pluginName) {
       if (!spec || !spec.name || typeof spec.execute !== "function") {
         throw new Error("registerTool requires {name, description, inputSchema, execute}");
       }
-      globalThis.__proteus_tools[spec.name] = spec.execute;
-      __plugin_register_tool(
-        String(spec.name),
+      const name = String(spec.name);
+      const accepted = __plugin_register_tool(
+        name,
         String(spec.description ?? ""),
-        JSON.stringify(spec.inputSchema ?? { type: "object", properties: {} })
+        JSON.stringify(spec.inputSchema ?? { type: "object", properties: {} }),
+        String(pluginName),
+        String(file)
       );
+      if (accepted) globalThis.__proteus_tools[name] = spec.execute;
     },
     registerCommand(name, description, fn) {
       if (!name || typeof fn !== "function") {
@@ -691,13 +694,21 @@ static JSValue js_plugin_get_env(JSContext* ctx, JSValueConst, int argc, JSValue
     return JS_NewString(ctx, v ? v : "");
 }
 
+// The name of the tool, its description and its schema, and the plugin with its file. Returns whether the tool is there.
 static JSValue js_plugin_register_tool(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     auto* impl = static_cast<HookEngine::Impl*>(JS_GetContextOpaque(ctx));
-    if (impl && argc >= 3) {
-        PluginTool tool{{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]), js_to_str(ctx, argv[2])}, impl->of_project};
-        hook_register(*impl, impl->registered->plugin_tools, std::move(tool), "tool");
+    if (!impl || argc < 5) return JS_FALSE;
+    PluginTool tool{{js_to_str(ctx, argv[0]), js_to_str(ctx, argv[1]), js_to_str(ctx, argv[2])}, impl->of_project};
+    if (const std::string why = why_name_is_taken(tool.name); !why.empty()) {
+        // The plugin goes on, because a hook that guards something may come after this.
+        const std::string plugin = js_to_str(ctx, argv[3]), file = js_to_str(ctx, argv[4]);
+        impl->engine->report_once("tool " + tool.name + " of " + file,
+                                  "Plugin '" + plugin + "' (" + printable_path(file) + "): A tool can't be named \"" + printable_line(tool.name) + "\". " + why +
+                                      ". This tool is left out, and the rest of the plugin works.");
+        return JS_FALSE;
     }
-    return JS_UNDEFINED;
+    hook_register(*impl, impl->registered->plugin_tools, std::move(tool), "tool");
+    return JS_TRUE;
 }
 
 static JSValue js_plugin_register_command(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -944,7 +955,7 @@ Status HookEngine::ensure_js_runtime_locked(bool of_project) {
     JS_SetPropertyStr(plugins->ctx, g, "__plugin_get_env",
                       JS_NewCFunction(plugins->ctx, js_plugin_get_env, "__plugin_get_env", 1));
     JS_SetPropertyStr(plugins->ctx, g, "__plugin_register_tool",
-                      JS_NewCFunction(plugins->ctx, js_plugin_register_tool, "__plugin_register_tool", 3));
+                      JS_NewCFunction(plugins->ctx, js_plugin_register_tool, "__plugin_register_tool", 5));
     JS_SetPropertyStr(plugins->ctx, g, "__plugin_register_command",
                       JS_NewCFunction(plugins->ctx, js_plugin_register_command, "__plugin_register_command", 3));
     JS_SetPropertyStr(plugins->ctx, g, "__plugin_log",
@@ -1023,7 +1034,7 @@ Status HookEngine::load_js_plugin_source(const std::string& plugin_name,
         "(() => {\n",
         "\n})();\n"
         "typeof globalThis.__proteus_default !== 'function' ? undefined : (async (start) => { await start; return ''; })("
-        "globalThis.__proteus_default(globalThis.__proteus_create_agent(" + json_quoted(plugin_name) + ")));\n",
+        "globalThis.__proteus_default(globalThis.__proteus_create_agent(" + json_quoted(plugin_name) + ", " + json_quoted(display_path) + ")));\n",
         "globalThis.__proteus_default"};
     JSValue v = eval_script(plugins->ctx, source_code, frame, display_path.c_str());
     resume_garbage_collection(plugins->rt);

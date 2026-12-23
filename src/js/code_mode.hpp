@@ -101,6 +101,11 @@ std::vector<ToolSpec> code_mode_tool_specs();
 // The names of all tools that Proteus has itself, also of those that not every session has.
 std::set<std::string> own_tool_names();
 
+// Why a plugin can't have a tool of this name, or "" if it can. Permission rules, hooks and the log would take the tool for
+// something of Proteus's own, such as "promoted:x" for a saved tool, which needs no question. Upper case or spaces around the
+// name make no difference.
+std::string why_name_is_taken(std::string_view tool);
+
 class CodeModeEngine {
 public:
     CodeModeEngine(Store* store,

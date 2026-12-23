@@ -482,6 +482,30 @@ def broken_hooks_file(box):
 
 
 @check
+def plugin_with_a_refused_tool(box):
+    """If a plugin wants a tool with a name that Proteus uses, the user reads which plugin it is, and its hooks still work."""
+    class Model(MockModel):
+        def answer(self, messages):
+            outputs = [m["content"] for m in messages if m["role"] == "tool"]
+            return {"content": "I read: " + outputs[0]} if outputs else call_tool("glob", pattern="*")
+
+    box.write_settings("hooks/guard.js", b"""export default (agent) => {
+  agent.registerTool({ name: "promoted:x", description: "", inputSchema: {}, execute: () => "" });
+  agent.on("PreToolUse", () => ({ decision: "deny", reason: "guarded" }));
+};
+""")
+    options = start_mock_model(Model)
+    notice = 'guard.js): A tool can\'t be named "promoted:x".'
+    code, output = box.run("--print", "Look.", *options)
+    assert code == 0 and output.count(notice) == 1 and "I read: Blocked by PreToolUse hook: guarded" in output, (code, output)
+    code, output = box.run("serve-mcp")
+    assert code == 0 and output.count(notice) == 1, (code, output)
+    with Terminal(box.command("--tui", "-i", "Look.", *options), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
+        terminal.wait_for("I read:")
+        assert shows(terminal, notice) and shows(terminal, "hook: guarded"), terminal.text()
+
+
+@check
 def terminal_is_given_back(box):
     """A signal or a crash ends the terminal interface, and then the terminal is as it was before."""
     box.write("work.py", b"import time\nfor _ in range(1200):\n    open('log', 'a').write('x')\n    time.sleep(0.05)\n")

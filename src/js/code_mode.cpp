@@ -812,6 +812,19 @@ std::set<std::string> own_tool_names() {
     return out;
 }
 
+std::string why_name_is_taken(std::string_view tool) {
+    const std::string name = to_lower(trim(tool));
+    for (const std::string start : {"mcp:", "mcp__", "mcp_sampling:", "promoted:", "tool:", "watch:"}) {
+        if (name.starts_with(start)) return "Proteus itself uses names that start with \"" + start + "\"";
+    }
+    static const std::set<std::string> own = [] {
+        std::set<std::string> names = own_tool_names();
+        names.insert({"verify_pipeline", "verify_script"});  // in the log and in rules
+        return names;
+    }();
+    return own.contains(name) ? "Proteus itself uses this name" : "";
+}
+
 CodeModeEngine::CodeModeEngine(Store* store,
                                McpManager* mcp,
                                CodeModeToolDispatcher dispatcher,

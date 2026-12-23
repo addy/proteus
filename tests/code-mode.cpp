@@ -1573,17 +1573,17 @@ TEST(plugins_that_need_too_much_memory_are_stopped) {
             for (let i = 0; i < args.count; i++) all.push({ i });
             return String(all.length);
           } });
-          agent.registerTool({ name: 'write', description: '', inputSchema: {}, execute: (args) => String('x'.repeat(args.count).length) });
+          agent.registerTool({ name: 'fill', description: '', inputSchema: {}, execute: (args) => String('x'.repeat(args.count).length) });
           agent.registerTool({ name: 'check', description: '', inputSchema: {}, execute: () => String(agent instanceof Function) });
         })js";
     for (const proteus::Layer layer : {proteus::Layer::User, proteus::Layer::Project}) {
         proteus::HookEngine hooks;
         EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", layer).ok());
         EXPECT_EQ(hooks.execute_plugin_tool("check", "{}").output, std::string("false"));
-        for (const char* tool : {"collect", "write"}) {
+        for (const char* tool : {"collect", "fill"}) {
             const auto refused = hooks.execute_plugin_tool(tool, *tool == 'c' ? R"({"count":6000000})" : R"({"count":1000000000})");
             CHECK_CASE(refused.is_error && refused.output == too_much_for_plugins(layer), refused.output);
-            const auto wrong = hooks.execute_plugin_tool("write", R"({"count":-1})");
+            const auto wrong = hooks.execute_plugin_tool("fill", R"({"count":-1})");
             CHECK_CASE(wrong.is_error && has(wrong.output, "RangeError"), "another error: " + wrong.output);
             const auto fine = hooks.execute_plugin_tool(tool, R"({"count":1000})");
             CHECK_CASE(!fine.is_error && fine.output == "1000", fine.output);
@@ -1600,7 +1600,7 @@ TEST(plugins_work_again_after_too_much_memory) {
             keep: ({ mb }) => { kept.push(new Uint8Array(mb * 1048576)); },
             forget_all: () => { kept.length = 0; },
             size: ({ text }) => text.length,
-            write: ({ mb }) => 'é'.repeat(mb * 1048576),
+            fill: ({ mb }) => 'é'.repeat(mb * 1048576),
             send: ({ mb }) => agent.mcp.call('nobody', 'send', { text: 'é'.repeat(mb * 1048576) }),
             litter: ({ count }) => {
               for (let i = 0; i < count; i++) {
@@ -1620,7 +1620,7 @@ TEST(plugins_work_again_after_too_much_memory) {
         // Afterwards, garbage is still collected.
         proteus::HookEngine hooks;
         EXPECT_TRUE(hooks.load_js_plugin_source("greedy", source, "greedy.js", layer).ok());
-        const std::string refused = call(hooks, "write", R"({"mb":1000})");
+        const std::string refused = call(hooks, "fill", R"({"mb":1000})");
         CHECK_CASE(refused.starts_with(too_much_for_plugins(layer)), "a block that is too large: " + refused.substr(0, 200));
         (void)call(hooks, "litter", R"({"count":1})");
         (void)call(hooks, "litter", R"({"count":300})");
@@ -1636,7 +1636,7 @@ TEST(plugins_work_again_after_too_much_memory) {
     for (int i = 0; i < 2; ++i) (void)call(hooks, "keep", R"({"mb":245})");
     const std::string text = "{\"text\":\"" + std::string(30 << 20, 'x') + "\"}";
     for (const auto& [what, tool, args] : {std::tuple{"the arguments for a server", "send", std::string(R"({"mb":7})")}, {"the arguments of a tool", "size", text},
-                                           {"the result of a tool", "write", R"({"mb":8})"}}) {
+                                           {"the result of a tool", "fill", R"({"mb":8})"}}) {
         const std::string output = call(hooks, tool, args);
         CHECK_CASE(output.starts_with(too_much_for_plugins(proteus::Layer::Project)), std::string(what) + ": " + output.substr(0, 200));
     }
