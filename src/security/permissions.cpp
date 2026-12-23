@@ -1085,7 +1085,10 @@ PermissionDecision PermissionEngine::check(const PermissionRequest& asked, const
     }
 
     const ScriptClock::Question question;
-    if (!req.withdrawn) req.withdrawn = question.withdrawn();
+    if (!req.withdrawn) {
+        req.withdrawn = question.withdrawn();
+        req.from_script = req.withdrawn != nullptr;
+    }
     if (!req.withdrawn && QuestionScope::current()) req.withdrawn = *QuestionScope::current();
 
     // Serialize interactive prompts across concurrent tool workers (e.g. Promise.all in code_exec)
