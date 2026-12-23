@@ -9,6 +9,7 @@
 #include "core/utf8.hpp"
 #include "llm/provider_auth.hpp"
 #include "core/json_compact.hpp"
+#include "security/file_rules.hpp"
 #include "tools/line_search.hpp"
 #include "tools/search.hpp"
 #include "tools/text_format.hpp"
@@ -1484,6 +1485,14 @@ static ToolExecutionResult run_read_tool(const ToolRuntime& rt, yyjson_val* args
     return finish_read(std::move(out));
 }
 
+// Whether an answer about another call may quote this file.
+static bool may_show_file(const ToolRuntime& rt, const std::string& path) { return !rt.permissions || rt.permissions->may_show(path, rt.workspace_dir); }
+
+static std::string closest_lines(const ToolRuntime& rt, const std::string& path, const std::string& content, const std::string& target) {
+    return may_show_file(rt, path) ? find_closest_match_hint(content, target)
+                                   : "The closest lines aren't shown, because a rule for `read` covers this file.";
+}
+
 static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* args) {
     std::string raw_path = json_get_str_alias(
         args, {"path", "file_path", "filePath", "filename", "file", "absolute_path"});
@@ -1570,7 +1579,7 @@ static ToolExecutionResult run_write_tool(const ToolRuntime& rt, yyjson_val* arg
 
     std::string msg = wrote("Wrote ");
     if (rt.syntax_checker && rt.enable_feedback) {
-        std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path);
+        std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path, may_show_file(rt, path));
         if (!note.empty()) {
             msg += "\n" + (rt.session_tag.empty() ? note
                                                   : wrap_harness_note(rt.session_tag, "note", note));
@@ -1729,7 +1738,7 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
             size_t first = orig_lf.find(t_lf);
             if (first == std::string::npos) {
                 std::string msg = prefix + "target string not found in " + raw_path;
-                std::string hint = find_closest_match_hint(orig_lf, t_lf);
+                std::string hint = closest_lines(rt, path, orig_lf, t_lf);
                 if (!hint.empty()) msg += "\n" + hint;
                 errors.push_back(std::move(msg));
                 continue;
@@ -1797,7 +1806,7 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         size_t first = orig_lf.find(target_lf);
         if (first == std::string::npos) {
             std::string msg = "Error: target string not found in " + raw_path + ".";
-            std::string hint = find_closest_match_hint(orig_lf, target_lf);
+            std::string hint = closest_lines(rt, path, orig_lf, target_lf);
             if (!hint.empty()) msg += "\n" + hint;
             msg += "\nNo edit was applied; the file is unchanged.";
             return {std::move(msg), true, "", "allow"};
@@ -1890,7 +1899,7 @@ static ToolExecutionResult run_edit_tool(const ToolRuntime& rt, yyjson_val* args
         raw_path + " (+" + std::to_string(added_lines) + "/-" + std::to_string(removed_lines) +
         " lines).";
     if (rt.syntax_checker && rt.enable_feedback) {
-        std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path);
+        std::string note = rt.syntax_checker->check_and_format_note(rt.workspace_dir, path, may_show_file(rt, path));
         if (!note.empty()) {
             msg += "\n" + (rt.session_tag.empty() ? note
                                                   : wrap_harness_note(rt.session_tag, "note", note));
@@ -2242,6 +2251,22 @@ ToolExecutionResult execute_builtin_tool(const ToolRuntime& rt,
             wreq.pattern = json_get_str_alias(args, {"pattern", "glob"});
             wreq.label = json_get_str(args, "label");
             wreq.workspace_dir = rt.workspace_dir;
+            if (wreq.kind == WatcherKind::FileChange && !wreq.target.empty() && rt.permissions) {
+                // It tells names, as glob does. So a rule for glob decides here as well, if there is one for this folder.
+                PermissionRequest names;
+                names.tool_name = "glob";
+                names.target = resolve_workspace_path(rt.workspace_dir, wreq.target);
+                names.summary = "Watch " + names.target;
+                resolve_file_request(names, rt.workspace_dir);
+                if (rt.permissions->file_rules("glob", names.target, false, rt.workspace_dir).path(names.file.requested) != FileRules::Access::Open) {
+                    if (const auto dec = rt.permissions->check(names); !dec.allowed) {
+                        decision_label = dec.decision_label;
+                        res = {"Permission denied: " + dec.reason, true, "", decision_label};
+                        goto done_builtin_tool;
+                    }
+                }
+                wreq.name_rules = name_rules(*rt.permissions, rt.workspace_dir);
+            }
             wreq.should_cancel = rt.should_cancel;
             wreq.use_regex = json_get_bool(args, "regex", true);
             wreq.ignore_case = json_get_bool(args, "ignore_case", false);

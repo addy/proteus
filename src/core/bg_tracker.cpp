@@ -827,7 +827,7 @@ Result<std::string> BackgroundTracker::add_watcher(const WatchRequest& req) {
             return Result<std::string>::Err("watch(kind='file') requires 'target' file or directory path");
         }
         const auto watch = std::make_shared<const FileWatch>(resolve_workspace_path(req.workspace_dir, req.target),
-                                                             req.pattern, req.workspace_dir, req.file_limits);
+                                                             req.pattern, req.workspace_dir, req.file_limits, req.name_rules);
         if (!watch->valid()) return Result<std::string>::Err("the pattern has too many alternatives in {}");
         const auto start = std::chrono::steady_clock::now();
         item->files = watch->look([&] { return stop_looking_ || (req.should_cancel && req.should_cancel()); });
@@ -1623,6 +1623,7 @@ void BackgroundTracker::monitor_loop() {
                         lock.unlock();
                         const auto start = std::chrono::steady_clock::now();
                         WatchedFiles fresh = watch->look([this] { return stop_looking_.load(); });
+                        const FileRules names = watch->rules();
                         if (after_look) after_look();
                         lock.lock();
                         if (stopping_ || fresh.cancelled()) break;
@@ -1638,7 +1639,8 @@ void BackgroundTracker::monitor_loop() {
                             next_wake = std::min(next_wake, now + cur.interval_ms);
                             continue;
                         }
-                        const FileChanges changes = cur.files.update(std::move(fresh));
+                        FileChanges changes = cur.files.update(std::move(fresh));
+                        watch->hide_names(changes, names);
                         cur.look_ms = ms_since(start);
                         ui_dirty = cur.rest_from(now) || ui_dirty;
 
@@ -1659,6 +1661,9 @@ void BackgroundTracker::monitor_loop() {
                             append_list("+", changes.created);
                             append_list("~", changes.modified);
                             append_list("-", changes.deleted);
+                            if (changes.unnamed > 0) {
+                                diff_msg += (diff_msg.empty() ? "" : "\n") + number_of(changes.unnamed, "file whose name a rule hides", "files whose names a rule hides");
+                            }
 
                             size_t total_chg = changes.count();
                             std::string headline = "File change detected (" + std::to_string(total_chg) +

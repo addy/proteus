@@ -574,6 +574,50 @@ static Result<std::pair<int, std::string>> run_git_capture(
 
 static std::mutex g_worktree_mu;
 
+// What a subagent has changed in its worktree, for the agent that started it: what git says, without what the rules hide.
+struct WorktreeChanges {
+    std::string status;
+    std::string diff;
+    size_t hidden = 0;  // files with a rule
+};
+
+static WorktreeChanges worktree_changes(const PermissionEngine* permissions, const std::string& folder, const std::string& workspace) {
+    WorktreeChanges out;
+    std::vector<std::string> closed;
+    std::vector<std::string> unnamed;
+    size_t length = 0;
+    const FileRules reading = permissions ? permissions->file_rules("read", folder, false, workspace) : FileRules();
+    const FileRules naming = permissions ? permissions->file_rules("glob", folder, false, workspace) : FileRules();
+    if (reading.any() || naming.any()) {
+        const auto all = run_git_capture(folder, {"status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"}, 15000, 16 << 20);
+        if (!all.ok() || all.value->first != 0) return out;
+        const std::string& list = all.value->second;
+        for (size_t at = 0, end = 0; at < list.size(); at = end + 1) {
+            end = std::min(list.find('\0', at), list.size());
+            if (end - at < 4) continue;
+            const std::string path = list.substr(at + 3, end - at - 3);  // after two letters and a space
+            const bool named = naming.file(path) == FileRules::Access::Open;
+            if (named && reading.file(path) == FileRules::Access::Open) continue;
+            closed.push_back(":(top,exclude,literal)" + path);
+            length += closed.back().size() + 3;
+            if (!named) unnamed.push_back(closed.back());
+        }
+        out.hidden = closed.size();
+        if (length > 20000) return out;  // too long for a command on Windows
+    }
+    const auto git = [&](std::vector<std::string> args, const std::vector<std::string>& without, int timeout_ms, size_t max_output) {
+        if (!without.empty()) {
+            args.insert(args.end(), {"--", ":/"});
+            args.insert(args.end(), without.begin(), without.end());
+        }
+        const auto res = run_git_capture(folder, args, timeout_ms, max_output);
+        return res.ok() && res.value->first == 0 ? trim(res.value->second) : "";
+    };
+    out.status = git({"status", "--short"}, unnamed, 15000, 262144);
+    out.diff = git({"diff"}, closed, 30000, 64 << 20);
+    return out;
+}
+
 struct WorktreeGuard {
     std::string repo_root;
     std::string wt_path;
@@ -2101,7 +2145,11 @@ std::vector<std::string> AgentLoop::instruction_paths() const {
 
 void AgentLoop::load_instructions() {
     if (!cfg_.enable_instructions || !overlay_) return;
-    auto files = overlay_->load_instruction_files(cfg_.workspace_dir);
+    // Nobody has to be asked for these. Proteus was started here, and the user has trusted the project.
+    const FileRules rules = permissions_ ? permissions_->file_rules("read", cfg_.workspace_dir, false, cfg_.workspace_dir) : FileRules();
+    auto files = overlay_->load_instruction_files(cfg_.workspace_dir, [&rules](const std::string& path) {
+        return rules.path(path) != FileRules::Access::Denied;
+    });
     std::lock_guard<std::mutex> lock(inst_mu_);
     loaded_instructions_ = std::move(files);
 }
@@ -3093,21 +3141,19 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
             }
 
             if (wt_guard.active) {
-                auto st_res = run_git_capture(wt_guard.wt_path, {"status", "--short"}, 15000);
-                auto diff_res = run_git_capture(wt_guard.wt_path, {"diff"}, 30000, 64 << 20);
-                std::string status_txt =
-                    (st_res.ok() && st_res.value->first == 0) ? trim(st_res.value->second) : "";
-                std::string diff_txt =
-                    (diff_res.ok() && diff_res.value->first == 0) ? trim(diff_res.value->second) : "";
-                if (!status_txt.empty() || !diff_txt.empty() || keep_worktree) {
+                const WorktreeChanges changes = worktree_changes(perms_ptr, wt_guard.wt_path, child_cfg.workspace_dir);
+                if (!changes.status.empty() || !changes.diff.empty() || changes.hidden > 0 || keep_worktree) {
                     std::string section;
-                    if (!status_txt.empty()) section += "Status:\n" + status_txt + "\n";
-                    if (!diff_txt.empty()) {
+                    if (!changes.status.empty()) section += "Status:\n" + changes.status + "\n";
+                    if (!changes.diff.empty()) {
                         if (!section.empty()) section += "\n";
-                        section += "Diff:\n" + diff_txt + "\n";
+                        section += "Diff:\n" + changes.diff + "\n";
                     }
                     if (section.size() > 16384) {
                         section = shape_large_output(section, spill_dir_copy, "worktree_diff", 16384);
+                    }
+                    if (changes.hidden > 0) {
+                        section += (section.empty() ? "" : "\n") + ("(not shown, because of a rule: " + number_of(changes.hidden, "file", "files")) + ")\n";
                     }
                     if (keep_worktree) {
                         if (!section.empty()) section += "\n";
@@ -3769,17 +3815,31 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         res.output = strip_spoofed_tags(res.output, session_tag_);
     }
 
-    // Lazy-load subdirectory AGENTS.md / CLAUDE.md once when a file tool first touches that dir.
-    if (cfg_.enable_instructions && overlay_ &&
+    // Lazy-load subdirectory AGENTS.md / CLAUDE.md once when a file tool first touches that dir. A call that was refused
+    // or failed hasn't touched it.
+    if (!res.is_error && cfg_.enable_instructions && overlay_ &&
         (tool_name == "read" || tool_name == "write" || tool_name == "edit" ||
          tool_name == "glob" || tool_name == "grep")) {
         std::string touched = extract_path_from_args(effective_args);
         if (!touched.empty()) {
+            const auto rules_for = [this](const char* tool) {
+                return permissions_ ? permissions_->file_rules(tool, cfg_.workspace_dir, false, cfg_.workspace_dir) : FileRules();
+            };
+            const FileRules rules = rules_for("read");
+            std::vector<std::string> to_ask;
             std::vector<OverlayFile> sub_insts;
             {
                 std::lock_guard<std::mutex> lock(inst_mu_);
                 sub_insts = overlay_->find_subdir_instruction_files(
-                    cfg_.workspace_dir, touched, loaded_instruction_dirs_);
+                    cfg_.workspace_dir, touched, loaded_instruction_dirs_, [&](const std::string& path) {
+                        const FileRules::Access access = rules.path(path);
+                        if (access == FileRules::Access::Ask && rules_for("glob").path(path) == FileRules::Access::Open) to_ask.push_back(path);
+                        return access == FileRules::Access::Open;
+                    });
+            }
+            for (const std::string& path : to_ask) {
+                res.output += "\n" + wrap_harness_note(session_tag_, "note", vp_rel_workspace_path(cfg_.workspace_dir, path) +
+                                                       " has instructions for this folder. A rule says to ask before it is read, so read it if you need it.");
             }
             for (const auto& inst : sub_insts) {
                 res.output += "\n" + wrap_harness_note(
@@ -5236,7 +5296,10 @@ Result<TurnSummary> AgentLoop::run_turn(const std::string& user_prompt,
 
         // Notify the model if any previously read files changed externally on disk.
         if (cfg_.enable_feedback && !tool_msg.tool_results.empty()) {
-            auto deltas = read_ledger_.detect_stale_read_deltas();
+            // A rule may be new, or the user has agreed to read a file once.
+            auto deltas = read_ledger_.detect_stale_read_deltas({}, 8192, [this](const std::string& path) {
+                return !permissions_ || permissions_->may_show(path, cfg_.workspace_dir);
+            });
             if (!deltas.empty()) {
                 std::string note = format_stale_read_deltas_note(deltas, session_tag_);
                 if (!note.empty()) {

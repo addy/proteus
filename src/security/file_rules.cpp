@@ -66,8 +66,9 @@ std::vector<std::string> names_of_file(const PermissionRequest& req, const std::
         const std::string requested = plain_path(req.file.requested);
         names.push_back(normalize_slashes(req.file.requested));
         names.push_back(requested);
-        if (path_within(workspace_dir, requested)) {
-            if (std::string rel = path_below(workspace_dir, requested); !rel.empty()) names.push_back(std::move(rel));
+        for (const std::string& folder : {workspace_dir, req.file.workspace_as_given}) {
+            if (folder.empty() || !path_within(folder, requested)) continue;
+            if (std::string rel = path_below(folder, requested); !rel.empty()) names.push_back(std::move(rel));
         }
     }
     for (size_t i = 0, n = names.size(); i < n; ++i) {
@@ -216,7 +217,7 @@ FileRules::Access FileRules::folder(std::string_view rel) const {
     return asks_always || (asks && !some_allowed) ? Access::Ask : Access::Open;
 }
 
-FileRules PermissionEngine::file_rules(const std::string& tool, const std::string& folder, bool agreed) const {
+FileRules PermissionEngine::file_rules(const std::string& tool, const std::string& folder, bool agreed, const std::string& of_workspace) const {
     // The rules that serve-mcp adds are for files that may hold secrets. Searches there leave them out on their own.
     const auto counts = [](const PermissionRule& rule) { return rule.scope != kServeMcpScope; };
     const auto about = [](const PermissionRule& rule, const std::string& name) { return rule.tool_pattern.empty() || glob_match(rule.tool_pattern, name); };
@@ -248,7 +249,7 @@ FileRules PermissionEngine::file_rules(const std::string& tool, const std::strin
     PermissionRequest request;
     request.tool_name = tool;
     request.target = folder;
-    resolve_file_request(request, workspace);
+    resolve_file_request(request, of_workspace.empty() ? workspace : of_workspace);
     request.file.secret = false;  // what may hold secrets is another question
     request.file.certain = true;
 
@@ -271,6 +272,14 @@ FileRules PermissionEngine::file_rules(const std::string& tool, const std::strin
     request.tool_name = tool;
     out.start_in(request, workspace);
     return out;
+}
+
+bool PermissionEngine::may_show(const std::string& path, const std::string& workspace) const {
+    return file_rules("read", path, false, workspace).path(path) == FileRules::Access::Open;
+}
+
+NameRules name_rules(const PermissionEngine& permissions, std::string workspace) {
+    return [&permissions, workspace = std::move(workspace)](const std::string& folder) { return permissions.file_rules("glob", folder, true, workspace); };
 }
 
 bool rule_matches_file(const FilePattern& pattern, const PermissionRequest& req, const std::string& workspace_dir, PermissionEffect effect) {

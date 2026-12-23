@@ -259,9 +259,11 @@ Proteus automatically discovers and injects instruction files in order:
 
 1. Global user file: `~/.proteus/AGENTS.md` (fallback: `CLAUDE.md`)
 2. Repository hierarchy: `AGENTS.md` / `CLAUDE.md` from the git root down to the current working directory
-3. Lazy subdirectory loading: deeper subdirectory instruction files load once when a file tool first touches that directory, and once more after the conversation was compacted
+3. Lazy subdirectory loading: deeper subdirectory instruction files load once when a file tool first touches that directory with a call that works, and once more after the conversation was compacted
 
 Limits: **32 KB per file**, **64 KB total**. Write the files in UTF-8; UTF-16 with a byte order mark (what `>` writes in Windows PowerShell 5) is converted. Symlinks escaping the repository root are skipped. Injections are wrapped in a random per-session nonce tag (`<proteus-note TAG>`). Pass `--no-instructions` to disable.
+
+A project's file with a `deny` [rule for `read`](TOOLS_AND_SAFETY.md#safety-controls) isn't loaded. An `ask` rule holds back only the files of subdirectories: the model is told that there is one, and you are asked if it reads it.
 
 The files are read again at each prompt. If one has changed, the model gets its new text with that prompt, also in a session that you continue later. The system prompt stays as it was until the conversation is compacted.
 

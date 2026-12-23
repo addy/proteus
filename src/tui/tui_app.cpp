@@ -3043,6 +3043,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
         wreq.target = path;
         wreq.pattern = glob_pat;
         wreq.workspace_dir = ctx_.agent ? ctx_.agent->config().workspace_dir : "";
+        if (ctx_.permissions) wreq.name_rules = name_rules(*ctx_.permissions, wreq.workspace_dir);
         wreq.repeat = true;
         wreq.max_triggers = 50;
         wreq.interval_ms = 500;

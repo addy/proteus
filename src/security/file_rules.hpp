@@ -2,6 +2,7 @@
 
 #include "security/permissions.hpp"
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -92,5 +93,9 @@ private:
     PermissionRequest folder_;
     std::string workspace_dir_;
 };
+
+// The rules for the names of the files in a folder, as they are whenever somebody calls it.
+using NameRules = std::function<FileRules(const std::string& folder)>;
+NameRules name_rules(const PermissionEngine& permissions, std::string workspace);
 
 }  // namespace proteus

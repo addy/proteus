@@ -23,6 +23,8 @@ struct FileWalkOptions {
     std::function<bool(const std::string& rel)> relevant;
     // Files and folders to pass over for a reason of the caller, who also has to report them.
     std::function<bool(const std::string& rel, bool is_folder)> skip;
+    // Whether the report may tell the name of an ignored folder.
+    std::function<bool(const std::string& rel)> may_name;
 };
 
 // How far a walk got, and what it left out.
@@ -31,7 +33,7 @@ struct FileWalkReport {
     End end = End::Complete;
     size_t files = 0;  // looked at, also those that weren't relevant
     size_t ignored_files = 0;
-    std::map<std::string, size_t> ignored_folders;  // how many there are of each name
+    std::map<std::string, size_t> ignored_folders;  // how many there are of each name, or of "" without one
     size_t links = 0;                               // symbolic links that weren't followed
     size_t unreadable_folders = 0;
     size_t unreadable_rules = 0;  // .gitignore files that are too large, or links

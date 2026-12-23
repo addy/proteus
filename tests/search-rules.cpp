@@ -3,6 +3,7 @@
 
 #include "core/process_util.hpp"
 #include "core/replay.hpp"
+#include "mcp/mcp_server.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
@@ -143,6 +144,12 @@ TEST(glob_leaves_out_what_a_rule_forbids_to_list) {
         const std::string none = keys.glob(pattern);
         CHECK_CASE(none == "(no matching files among 1)\n(not listed, a rule forbids it: 2 files)\n", std::string(pattern) + ": " + none);
     }
+    // What git ignores is only counted, too.
+    RuleWorkspace ignored({"a.txt", "hidden/b.txt", "other/c.txt"}, {rule(PermissionEffect::Deny, "glob", "**/hid*")});
+    ignored.put(".gitignore", "hidden/\nother/\n");
+    CHECK_CASE(has(ignored.glob(), "2 ignored folders (other)") && !has(ignored.glob(), "hidden"), ignored.glob());
+    ignored.put(".gitignore", "hidden/\n");
+    CHECK_CASE(has(ignored.glob("x*"), "1 ignored folder.") && !has(ignored.glob("x*"), "hidden"), ignored.glob("x*"));
     RuleWorkspace both({"a.txt", "b.secret", "sub/c.secret"},
                        {rule(PermissionEffect::Deny, "glob", "**/*.secret"), rule(PermissionEffect::Deny, "read", "**/*.secret")});
     CHECK_CASE(both.grep() == "a.txt:1: needle\n(not searched, a rule forbids it: 2 files)\n", "grep doesn't tell them either: " + both.grep());
@@ -560,6 +567,289 @@ TEST(locked_rules_for_files_hold_for_commands_in_every_mode) {
     EXPECT_TRUE(ws.perms.check(command(ws, "cat private/notes.txt")).allowed);
     EXPECT_EQ(ws.asked.size(), 1u);
     EXPECT_TRUE(!ws.perms.check(command(ws, "touch a.txt")).allowed);
+}
+
+// --- Other places that show files ---
+
+// A user who agrees to everything once, and an agent that asks.
+struct RuleAgent : AgentRig {
+    std::vector<proteus::PermissionRequest> asked;
+    proteus::UserApproval answer = proteus::UserApproval::AllowOnce;
+
+    RuleAgent(const std::string& base_url, const Rules& rules, const std::vector<std::pair<std::string, std::string>>& files) : AgentRig("proteus_rule_agent", base_url) {
+        ws = proteus::plain_path(ws);
+        cfg.workspace_dir = ws;
+        perms.load_defaults(ws);
+        perms.set_mode(ApprovalMode::Auto);
+        for (const auto& rule : rules) perms.add_rule(rule);
+        perms.set_ask_callback([this](const proteus::PermissionRequest& request) {
+            asked.push_back(request);
+            return proteus::ApprovalResult{answer, ""};
+        });
+        for (const auto& [name, content] : files) {
+            (void)proteus::ensure_parent_dirs(ws + "/" + name);
+            write_file_str(ws + "/" + name, content);
+        }
+    }
+};
+
+TEST(instructions_of_a_folder_follow_the_rules_for_reading_them) {
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"private/AGENTS.md", "Say plum."}, {"private/notes.txt", "needle\n"}, {"src/AGENTS.md", "Say pear."}, {"src/b.cpp", "needle\n"}};
+    const auto read = [](proteus::AgentLoop& agent, const std::string& path) {
+        return agent.dispatch_tool_governed("read", "{\"path\":" + json_quote(path) + "}").output;
+    };
+    {
+        RuleAgent rig("http://127.0.0.1:9", {rule(PermissionEffect::Deny, "read", "private/**")}, files);
+        auto agent = rig.agent();
+        const std::string refused = read(*agent, "private/notes.txt");
+        CHECK_CASE(has(refused, "Blocked by deny permission rule") && !has(refused, "plum") && !has(refused, "AGENTS.md"), refused);
+        const std::string open = read(*agent, "src/b.cpp");
+        CHECK_CASE(has(open, "needle") && has(open, "Say pear."), open);
+    }
+    {
+        // The user has agreed to one file, and not to the other one.
+        RuleAgent rig("http://127.0.0.1:9", {rule(PermissionEffect::Ask, "read", "private/**")}, files);
+        auto agent = rig.agent();
+        const std::string agreed = read(*agent, "private/notes.txt");
+        CHECK_CASE(rig.asked.size() == 1 && has(agreed, "needle") && !has(agreed, "plum"), agreed);
+        CHECK_CASE(has(agreed, "private/AGENTS.md has instructions for this folder. A rule says to ask before it is read"), agreed);
+        CHECK_CASE(has(read(*agent, "private/AGENTS.md"), "Say plum.") && rig.asked.size() == 2, "named, it can be read");
+    }
+    {
+        RuleAgent rig("http://127.0.0.1:9", {rule(PermissionEffect::Ask, "read", "private/**"), rule(PermissionEffect::Deny, "glob", "private/**")}, files);
+        auto agent = rig.agent();
+        const std::string agreed = read(*agent, "private/notes.txt");
+        CHECK_CASE(has(agreed, "needle") && !has(agreed, "AGENTS.md"), "a name that a rule hides: " + agreed);
+    }
+    {
+        // A refused call tells nothing, and the next one still gets what there is.
+        RuleAgent rig("http://127.0.0.1:9", {rule(PermissionEffect::Ask, "read", "private/**")}, files);
+        auto agent = rig.agent();
+        rig.answer = proteus::UserApproval::Deny;
+        const std::string refused = read(*agent, "private/notes.txt");
+        CHECK_CASE(has(refused, "Denied by user") && !has(refused, "AGENTS.md"), refused);
+        rig.answer = proteus::UserApproval::AllowOnce;
+        const std::string agreed = read(*agent, "private/notes.txt");
+        CHECK_CASE(has(agreed, "needle") && has(agreed, "private/AGENTS.md has instructions for this folder"), "after a refused call: " + agreed);
+    }
+    {
+        RuleAgent rig("http://127.0.0.1:9", {rule(PermissionEffect::Deny, "read", "src/b.cpp")}, files);
+        write_file_str(rig.ws + "/src/c.cpp", "needle\n");
+        auto agent = rig.agent();
+        const std::string refused = read(*agent, "src/b.cpp");
+        CHECK_CASE(has(refused, "Blocked by deny permission rule") && !has(refused, "pear"), refused);
+        const std::string open = read(*agent, "src/c.cpp");
+        CHECK_CASE(has(open, "needle") && has(open, "Say pear."), "another file in the folder: " + open);
+    }
+    // The ones that every session starts with.
+    for (const PermissionEffect effect : {PermissionEffect::Allow, PermissionEffect::Ask, PermissionEffect::Deny}) {
+        ScriptedServer server({chat_text("Done.")});
+        RuleAgent rig(server.url(), {rule(effect, "read", "**/AGENTS.md")}, {{"AGENTS.md", "Say plum."}});
+        auto agent = rig.agent();
+        (void)agent->run_turn("Go.", {});
+        CHECK_CASE(has(server.body(0), "Say plum.") == (effect != PermissionEffect::Deny), server.body(0));
+    }
+}
+
+TEST(changes_of_a_file_are_shown_only_if_it_may_be_read_without_a_question) {
+    struct Case {
+        Rules rules;
+        bool shown;
+    };
+    const std::vector<Case> cases = {
+        {{}, true},
+        {{rule(PermissionEffect::Ask, "read", "private/**")}, false},
+        {{rule(PermissionEffect::Ask, "read", "private/**"), rule(PermissionEffect::Allow, "read", "private/notes.txt")}, true},
+    };
+    for (const Case& c : cases) {
+        std::string folder;
+        size_t requests = 0;
+        ScriptedServer server([&](const std::string&, const std::string&) {
+            switch (++requests) {
+                case 1: return chat_tools({{"c1", "read", R"({"path":"private/notes.txt"})"}});
+                case 2:
+                    write_file_str(folder + "/private/notes.txt", "one\nplum\nthree\n");
+                    return chat_tools({{"c2", "read", R"({"path":"a.txt"})"}});
+                default: return chat_text("Done.");
+            }
+        });
+        RuleAgent rig(server.url(), c.rules, {{"private/notes.txt", "one\ntwo\nthree\n"}, {"a.txt", "needle\n"}});
+        folder = rig.ws;
+        auto agent = rig.agent();
+        (void)agent->run_turn("Go.", {});
+        const std::string told = server.body(2);
+        CHECK_CASE(has(told, "changed externally") || has(told, "exact external diff"), told);
+        CHECK_CASE(has(told, "+plum") == c.shown, (c.shown ? "not shown: " : "shown: ") + told);
+    }
+}
+
+TEST(answers_to_an_edit_show_only_what_may_be_read) {
+    for (const PermissionEffect effect : {PermissionEffect::Deny, PermissionEffect::Ask, PermissionEffect::Allow}) {
+        const bool open = effect == PermissionEffect::Allow;
+        RuleWorkspace ws({"a.txt"}, {rule(effect, "read", "private/**")});
+        ws.answer = proteus::UserApproval::AllowOnce;  // for the edit
+        proteus::SyntaxChecker checker;
+        ws.rt.syntax_checker = &checker;
+        ws.rt.enable_feedback = true;
+        ws.put("private/notes.txt", "one apple\ntwo pears and a plum\nthree\n");
+        ws.put("private/x.json", "{\"a\": 1}\n");
+        const auto edit = [&](const std::string& args) { return proteus::execute_builtin_tool(ws.rt, "edit", args).output; };
+        for (const char* args : {R"({"path":"private/notes.txt","target":"one apple\ntwo pears and a pear","replacement":"x"})",
+                                 R"({"path":"private/notes.txt","edits":[{"target":"one apple\ntwo pears and a pear","replacement":"x"}]})"}) {
+            const std::string answer = edit(args);
+            CHECK_CASE(has(answer, "target string not found in private/notes.txt") && has(answer, "plum") == open, answer);
+            CHECK_CASE(open || has(answer, "The closest lines aren't shown, because a rule for `read` covers this file."), answer);
+        }
+        for (const char* tool : {"edit", "write"}) {
+            const std::string answer = tool == std::string("edit") ? edit(R"({"path":"private/x.json","target":"1}","replacement":"1"})")
+                                                                   : proteus::execute_builtin_tool(ws.rt, tool, R"({"path":"private/y.json","content":"{\"a\": 1"})").output;
+            CHECK_CASE(has(answer, "Syntax check failed (json) on private/") && has(answer, "JSON parse error") == open, answer);
+        }
+    }
+}
+
+TEST(file_watchers_count_files_whose_names_a_rule_hides) {
+    RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "glob", "private/**"), rule(PermissionEffect::Deny, "read", "src/**")});
+    proteus::BackgroundTracker tracker;
+    ws.rt.bg_tracker = &tracker;
+    const auto call = [&](const char* tool, const std::string& args) { return proteus::execute_builtin_tool(ws.rt, tool, args).output; };
+    const auto start = [&](const std::string& path) {
+        const std::string told = call("watch", "{\"kind\":\"file\",\"interval_ms\":100,\"target\":" + json_quote(path) + "}");
+        const size_t id = told.find("w_");
+        CHECK_CASE(id != std::string::npos, told);
+        return told.substr(id, told.find_first_of(" \n", id) - id);
+    };
+    const auto after = [&](const std::string& id) {
+        return call("bg_wait", "{\"id\":\"" + id + "\",\"timeout_ms\":20000}") + call("bg_inspect", "{\"id\":\"" + id + "\"}");
+    };
+
+    std::string id = start(".");
+    ws.put("private/new.txt", "x");
+    std::string told = after(id);
+    CHECK_CASE(has(told, "1 path(s)") && has(told, "1 file whose name a rule hides") && !has(told, "new.txt"), told);
+
+    id = start(".");
+    ws.put("src/new.txt", "x");  // names aren't content, so a rule for read doesn't hide them
+    told = after(id);
+    CHECK_CASE(has(told, "+ src/new.txt") && !has(told, "hides"), told);
+
+    CHECK_CASE(has(call("watch", R"({"kind":"file","target":"private"})"), "Blocked by deny permission rule"), "the folder itself");
+    CHECK_CASE(has(call("watch", R"({"kind":"file","target":"private/notes.txt"})"), "Blocked by deny permission rule"), "a file in it");
+    EXPECT_TRUE(ws.asked.empty());
+
+    RuleWorkspace asks(kFiles, {rule(PermissionEffect::Ask, "glob", "private/**")});
+    proteus::BackgroundTracker second;  // its watcher uses the rules, so it has to end before them
+    ws.rt.bg_tracker = asks.rt.bg_tracker = &second;
+    asks.answer = proteus::UserApproval::AllowOnce;
+    told = proteus::execute_builtin_tool(asks.rt, "watch", R"({"kind":"file","interval_ms":100,"target":"private"})").output;
+    CHECK_CASE(asks.asked.size() == 1 && has(told, "Started watcher"), told);
+    const size_t at = told.find("w_");
+    asks.put("private/new.txt", "x");
+    told = after(told.substr(at, told.find_first_of(" \n", at) - at));
+    CHECK_CASE(has(told, "+ new.txt"), "the user has agreed to this folder: " + told);
+}
+
+TEST(resources_of_serve_mcp_follow_the_rules) {
+    RuleWorkspace ws({"a.txt"});
+    ws.put("AGENTS.md", "Say plum.");
+    ws.put(".proteus/skills/one/SKILL.md", "---\nname: one\ndescription: Picks plums\n---\nPick plums.\n");
+    ws.put(".proteus/skills/two/SKILL.md", "---\nname: two\ndescription: Picks pears\n---\nPick pears.\n");
+    proteus::OverlayFS overlay("", "", ws.path(".proteus"));
+    proteus::HttpClient http;
+    struct Case {
+        Rules rules;
+        ApprovalMode mode;
+        bool open;
+    };
+    const Rules asks = {rule(PermissionEffect::Ask, "read", "AGENTS.md"), rule(PermissionEffect::Ask, "read", "**/one/*")};
+    for (const Case& c : {Case{{}, ApprovalMode::Auto, true}, Case{asks, ApprovalMode::Auto, false}, Case{asks, ApprovalMode::Yolo, true},
+                          Case{{rule(PermissionEffect::Deny, "read", "AGENTS.md"), rule(PermissionEffect::Deny, "read", "**/one/*")}, ApprovalMode::Yolo, false}}) {
+        proteus::PermissionEngine perms;
+        perms.load_defaults(ws.dir);
+        perms.set_mode(c.mode);
+        perms.set_non_interactive(true);
+        proteus::apply_mcp_server_baseline_rules(perms, ws.dir, c.mode);
+        for (const auto& rule : c.rules) perms.add_rule(rule);
+        proteus::McpServerOptions options;
+        options.workspace_dir = ws.dir;
+        proteus::McpServer server(options, &overlay, &http, &perms, nullptr);
+        const auto ask = [&](const std::string& method, const std::string& params) {
+            return server.handle_message_json(R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}");
+        };
+        const std::string list = ask("resources/list", "{}");
+        CHECK_CASE(has(list, "Picks plums") == c.open && has(list, "Picks pears"), list);
+        CHECK_CASE(has(ask("resources/read", R"({"uri":"proteus://skill/one"})"), "Pick plums.") == c.open, "the skill");
+        CHECK_CASE(has(ask("resources/read", R"({"uri":"proteus://skill/two"})"), "Pick pears."), "the other skill");
+        CHECK_CASE(has(ask("resources/read", R"({"uri":"proteus://instructions"})"), "Say plum.") == c.open, "the instructions");
+    }
+}
+
+TEST(rules_hold_in_a_copy_of_the_workspace) {
+    // A subagent can work in a worktree somewhere else. The rules are still those of the workspace.
+    const std::string copy = proteus::plain_path(make_temp_dir("proteus_rules_copy"));
+    for (const char* target : {"private/**", "{ws}/private/**", "**/private/**"}) {
+        RuleWorkspace ws(kFiles, {rule(PermissionEffect::Deny, "read", target), rule(PermissionEffect::Deny, "glob", target)});
+        for (const std::string& name : kFiles) {
+            (void)proteus::ensure_parent_dirs(copy + "/" + name);
+            write_file_str(copy + "/" + name, "needle\n");
+        }
+        ws.rt.workspace_dir = copy;
+        const std::string found = ws.grep();
+        CHECK_CASE(has(found, "src/b.cpp:1:") && !has(found, "notes.txt") && has(found, "a rule forbids it"), std::string(target) + ": " + found);
+        const std::string listed = ws.glob();
+        CHECK_CASE(has(listed, "src/b.cpp") && !has(listed, "notes.txt"), std::string(target) + ": " + listed);
+        proteus::PermissionRequest request = command(ws, "cat private/notes.txt");
+        request.shell.workspace_dir = copy;
+        ws.asked.clear();
+        CHECK_CASE(!ws.perms.check(request).allowed && ws.asked.size() == 1, std::string(target) + ": the command runs");
+        CHECK_CASE(has(ws.asked.at(0).summary, "A rule forbids reading private/notes.txt"), std::string(target) + ": " + ws.asked.at(0).summary);
+        request.target = "cat a.txt";
+        CHECK_CASE(ws.perms.check(request).allowed, std::string(target) + ": another command asks");
+
+        RuleWorkspace locked(kFiles, {rule(PermissionEffect::Deny, "read", target, "locked")}, ApprovalMode::Yolo);
+        request.target = "cp private/notes.txt b.txt";
+        CHECK_CASE(!locked.perms.check(request).allowed && locked.asked.size() == 1, std::string(target) + ": the policy of a packed program");
+    }
+}
+
+TEST(a_subagent_reports_only_changes_that_may_be_read) {
+    const std::string repo = proteus::plain_path(make_temp_dir("proteus_rules_repo"));
+    for (const char* name : {"sub/a.txt", "sub/private/notes.txt"}) {
+        (void)proteus::ensure_parent_dirs(repo + "/" + name);
+        write_file_str(repo + "/" + name, "one\ntwo needles\nthree\n");
+    }
+    for (const std::vector<std::string>& git : {std::vector<std::string>{"git", "init"}, {"git", "add", "."},
+                                                {"git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "init"}}) {
+        proteus::ProgramStart start;
+        start.argv = git;
+        start.cwd = repo;
+        std::string out;
+        const auto end = proteus::run_program(std::move(start), 30000, [&](std::string_view text) { out += text; });
+        CHECK_CASE(end.ok() && end.value->exit_code == 0, out);
+    }
+    const auto edit = [](const char* id, const char* path) {
+        return std::array<std::string, 3>{id, "edit", std::string(R"({"path":")") + path + R"(","target":"one","replacement":"1"})"};
+    };
+    struct Case {
+        Rules rules;
+        bool content, name;
+    };
+    for (const Case& c : {Case{{}, true, true}, Case{{rule(PermissionEffect::Deny, "read", "private/**")}, false, true},
+                          Case{{rule(PermissionEffect::Deny, "read", "private/**"), rule(PermissionEffect::Deny, "glob", "private/**")}, false, false}}) {
+        ScriptedServer server({chat_tools({edit("c1", "a.txt"), edit("c2", "private/notes.txt")}), chat_text("child done")});
+        AgentRig rig("proteus_rules_rig", server.url());
+        rig.cfg.workspace_dir = repo + "/sub";
+        rig.perms.load_defaults(repo + "/sub");
+        for (const auto& rule : c.rules) rig.perms.add_rule(rule);
+        auto agent = rig.agent();
+        const std::string out = agent->dispatch_tool_governed("subagent", R"({"prompt":"change them","worktree":true})").output;
+        const std::string changes = out.substr(std::min(out.find("[Worktree Changes]"), out.size()));
+        CHECK_CASE(has(changes, "M sub/a.txt") && has(changes, "a/sub/a.txt"), out);
+        CHECK_CASE(has(changes, "a/sub/private/notes.txt") == c.content, out);
+        CHECK_CASE(has(changes, "sub/private/notes.txt") == c.name, out);
+        CHECK_CASE(has(changes, "(not shown, because of a rule: 1 file)") == !c.content, out);
+    }
 }
 
 }  // namespace

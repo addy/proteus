@@ -48,6 +48,7 @@ struct FileTarget {
     bool certain = true;      // false if a link on the way can't be followed
     std::string requested{};  // the path as it was asked for
     std::string workspace{};  // real path of the workspace the request belongs to
+    std::string workspace_as_given{};
 };
 
 struct PermissionRequest {
@@ -265,8 +266,12 @@ public:
 
     // What the rules say about the files in a folder that a search finds or a list shows (security/file_rules.hpp). `tool`
     // is grep if the content of the files shows, and glob if only their names do. After the user has `agreed` to a call for
-    // this folder, rules that wanted this question don't ask again.
-    FileRules file_rules(const std::string& tool, const std::string& folder, bool agreed = false) const;
+    // this folder, rules that wanted this question don't ask again. A subagent can have another `workspace`, a copy of this
+    // one. The rules count there as well, so say which one it is.
+    FileRules file_rules(const std::string& tool, const std::string& folder, bool agreed = false, const std::string& workspace = "") const;
+    // Whether `read` could show this file without a question, as far as rules for files go. For whatever shows a file that
+    // no call has named.
+    bool may_show(const std::string& path, const std::string& workspace = "") const;
 
     // Full check including yolo, interactive prompt (if Ask), and persistent/session rule recording.
     // `hook_question` is set when a hook wants a confirmation: then the user is asked even if a rule
@@ -289,6 +294,7 @@ private:
                        bool skip_defaults) const;
     PermissionRequest complete(const PermissionRequest& asked) const;
     std::string deletes_too_much(const PermissionRequest& req) const;
+    FileRules rules_for_command(const PermissionRequest& req) const;
     bool changes_nothing(const PermissionRequest& req) const;
     bool names_locked_file(const PermissionRequest& req) const;
     std::string named_file_with_rule(const PermissionRequest& req) const;
