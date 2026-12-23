@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <set>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -534,10 +535,11 @@ static bool names_network_path(std::string_view t, const Check& c) {
     return false;
 }
 
-static bool names_secret(std::string_view text, bool windows) {
+// Without names that only have ".env" in them, such as process.env.
+static bool is_secret_name(std::string_view text, bool windows) {
     std::string low = to_lower(text);
     static const char* kParts[] = {
-        ".env", ".ssh", ".aws", "/etc/shadow", "id_rsa", "id_ed25519", ".netrc",
+        ".ssh", ".aws", "/etc/shadow", "id_rsa", "id_ed25519", ".netrc",
         ".git-credentials", "credentials.json", "secrets.json",
     };
     for (const char* p : kParts) {
@@ -545,6 +547,10 @@ static bool names_secret(std::string_view text, bool windows) {
     }
     if (low.starts_with("/proc/") && low.ends_with("/environ")) return true;
     return is_sensitive_secret_path(windows ? windows_plain_name(low) : low);
+}
+
+static bool names_secret(std::string_view text, bool windows) {
+    return to_lower(text).find(".env") != std::string::npos || is_secret_name(text, windows);
 }
 
 // Matches *, ? and sets such as [a-z] the way shells do.
@@ -2232,6 +2238,87 @@ bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx) {
         return all;
     });
     return all;
+}
+
+namespace shcmd {
+
+// Looks for files with keys in a command, piece by piece.
+class SecretSearch {
+public:
+    explicit SecretSearch(const ShellContext& ctx) : c_(make_check(ctx)) {}
+
+    bool starts_in_secret_folder() const {
+        return c_.moved && (is_secret_name(below_workspace(c_.cwd, c_), c_.ctx.windows) || names_own_files(real_path(c_.cwd).path, c_));
+    }
+
+    // Whether a word is such a file or has its name behind a sign, as in --file=.env, @.env or host:.env.
+    bool finds_in(std::string_view word) {
+        if (is_secret(word)) return true;
+        for (const char sign : {'=', '@'}) {
+            const size_t at = word.find(sign);
+            if (at != kNpos && is_secret(word.substr(at + 1))) return true;
+        }
+        return any_piece(word, "=@:,", [&](std::string_view piece) { return is_secret(piece); });
+    }
+
+    // Looks at the text as it was written, without understanding it. So this also finds what a shell reads in another way,
+    // such as the file behind a <.
+    bool finds_in_text(std::string_view text) {
+        return any_piece(text, " \t\r\n<>|&;(){}", [&](std::string_view token) {
+            constexpr const char* kQuotes = "'\"`";
+            std::string plain, unescaped;
+            bool live = false;  // has a wildcard outside of quotes
+            char quote = 0;
+            for (const char ch : token) {
+                if (std::strchr(kQuotes, ch)) {
+                    quote = quote == ch ? 0 : quote ? quote : ch;
+                    continue;
+                }
+                live = live || (!quote && std::strchr("*?[", ch));
+                plain.push_back(ch);
+                if (ch != '\\' && ch != '^') unescaped.push_back(ch);
+            }
+            return finds_in(plain) || finds_in(unescaped) || (live && (glob_names_secret(plain, c_.ps) || goes_through_secret_folder(plain, c_.ps))) ||
+                   any_piece(token, kQuotes, [&](std::string_view piece) { return finds_in(piece); });
+        });
+    }
+
+private:
+    template <typename Test>
+    static bool any_piece(std::string_view text, const char* ends, const Test& test) {
+        for (size_t from = text.find_first_not_of(ends); from != kNpos; from = text.find_first_not_of(ends, from)) {
+            const size_t to = std::min(text.find_first_of(ends, from), text.size());
+            if (test(text.substr(from, to - from))) return true;
+            from = to;
+        }
+        return false;
+    }
+
+    bool is_secret(std::string_view path) {
+        if (path.empty() || path.size() > 4096 || !seen_.emplace(path).second) return false;
+        if (is_secret_name(path, c_.ctx.windows)) return true;
+        // Most words of a command aren't files. Only what there is can be a link.
+        const std::string& folder = c_.moved ? c_.cwd : c_.ctx.workspace_dir;
+        struct stat st {};
+        if (path.find_first_of("/\\~*?[") == kNpos && lstat(join_path(folder, path).c_str(), &st) != 0) return false;
+        return leads_to_secret(path, c_);
+    }
+
+    Check c_;
+    std::set<std::string> seen_;
+};
+
+}  // namespace shcmd
+
+bool may_name_secret(std::string_view cmd, const ShellContext& ctx) {
+    shcmd::SecretSearch search(ctx);
+    if (search.starts_in_secret_folder() || search.finds_in_text(cmd)) return true;
+    for (const ScannedCommand& command : scan_shell_commands(cmd, ctx, true)) {
+        for (const std::string& word : command.words) {
+            if (search.finds_in(word)) return true;
+        }
+    }
+    return false;
 }
 
 // The files that the commands in a text read with <. Text after << isn't a file.

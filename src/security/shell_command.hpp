@@ -58,6 +58,10 @@ bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx);
 // what looks like a path, so it finds neither what a program or a script opens on its own nor what is in a variable.
 bool names_closed_file(std::string_view cmd, const ShellContext& ctx);
 
+// Whether a command may open a file with keys, such as .env. Finds too much rather than too little, so use it only where a
+// match makes things stricter.
+bool may_name_secret(std::string_view cmd, const ShellContext& ctx);
+
 // What one part of a chain does, for comparing it with saved rules.
 struct ShellStep {
     std::vector<std::string> words;  // each in one spelling, however it was quoted
