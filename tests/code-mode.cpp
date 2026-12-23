@@ -694,7 +694,11 @@ TEST(calls_in_a_script_ask_like_others) {
          }) {
         if (!c.runs) continue;
         asked.clear();
+        const size_t rows_before = rig.store.list_tool_audit(agent->session_id(), 1000).value->size();
         const auto res = run_script(*agent, "await " + c.call + ";\nreturn 'done';");
+        const auto rows = rig.store.list_tool_audit(agent->session_id(), 1000);
+        const auto is_logged = [&](const proteus::ToolAuditRecord& row) { return !row.parent_call_id.empty() && (c.asks[0] ? std::string_view(c.asks).starts_with(row.tool_name) && row.decision == "deny" && row.is_error : !row.is_error); };
+        CHECK_CASE(std::any_of(rows.value->begin() + static_cast<long>(rows_before), rows.value->end(), is_logged), c.call + " is in the audit log");
         CHECK_CASE(asked == c.asks, c.call + " asks about: " + (asked.empty() ? "nothing" : asked) + ". " + res.output);
         CHECK_CASE(c.asks[0] ? res.is_error && has(res.output, "Denied by user") : res.output == "done", c.call + ": " + res.output);
     }
@@ -908,6 +912,45 @@ TEST(a_refused_script_is_in_the_audit_log) {
     const auto replay = proteus::replay_session_policies(rig.store, agent->session_id(), rig.ws, &rig.perms, nullptr);
     CHECK_CASE(replay.ok() && replay.value->total_steps == 2, "--replay goes through both");
     CHECK_CASE(replay.ok() && replay.value->steps.back().replayed_decision == "deny" && !replay.value->steps.back().decision_changed, "and knows the rule");
+}
+
+TEST(plugin_tools_and_subagents_are_in_the_audit_log) {
+    using proteus::PermissionEffect;
+    ScriptedServer server({chat_text("Found it.")});
+    AgentRig rig("proteus_audit_all", server.url());
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("mail", "export default (agent) => agent.registerTool({ name: 'send_mail', description: 'Sends', "
+                                                        "inputSchema: { type: 'object' }, execute: ({ to }) => { if (!to) throw new Error('To whom?'); return 'sent to ' + to; } });").ok());
+    const auto agent = rig.agent();
+    (void)agent->dispatch_tool_governed("send_mail", R"({"to":"me"})");
+    (void)agent->dispatch_tool_governed("send_mail", "{}");
+    (void)agent->dispatch_tool_governed("subagent", R"({"prompt":"Look"})");
+    rig.perms.set_yolo(false);
+    rig.perms.set_non_interactive(true);
+    (void)agent->dispatch_tool_governed("subagent", R"({"prompt":"Go"})");
+    const auto rows = rig.store.list_tool_audit(agent->session_id());
+    EXPECT_TRUE(rows.ok() && rows.value->size() == 4);
+    const auto is_row = [&](size_t i, const char* tool, const char* args, const char* decision, bool is_error, const char* result) {
+        const auto& row = (*rows.value)[i];
+        CHECK_CASE(row.tool_name == tool && row.args_json == args && row.decision == decision && row.is_error == is_error && has(row.result_summary, result),
+                   std::to_string(i) + ": " + row.tool_name + " " + row.args_json + " " + row.decision + " " + row.result_summary);
+    };
+    is_row(0, "send_mail", R"({"to":"me"})", "yolo", false, "sent to me");
+    is_row(1, "send_mail", "{}", "yolo", true, "To whom?");
+    is_row(2, "subagent", R"({"prompt":"Look"})", "yolo", false, "Found it.");
+    is_row(3, "subagent", R"({"prompt":"Go"})", "deny", true, "Permission denied");
+
+    // --replay knows the rules about them, also those that are only for what a question names.
+    const auto replayed = [&] {
+        const auto replay = proteus::replay_session_policies(rig.store, agent->session_id(), rig.ws, &rig.perms, &rig.hooks);
+        std::string all;
+        if (replay.ok()) for (const auto& step : replay.value->steps) all += (all.empty() ? "" : " ") + step.replayed_decision;
+        return all;
+    };
+    rig.perms.set_yolo(true);
+    CHECK_CASE(replayed() == "yolo yolo yolo yolo", replayed());
+    rig.perms.add_rule({PermissionEffect::Deny, "send_mail", "plugin", "test"});
+    rig.perms.add_rule({PermissionEffect::Allow, "subagent", "child-agent", "test"});
+    CHECK_CASE(replayed() == "deny deny allow allow", replayed());
 }
 
 // --- TypeScript and JavaScript ---

@@ -14,7 +14,7 @@
 | `proteus --show-skill <name>` | Print a skill's metadata and full markdown body |
 | `proteus --sessions` / `proteus sessions` | List saved sessions with ID, age, folder, model and title, those of this folder first |
 | `proteus sessions prune` | Delete sessions that haven't been used for 30 days. It shows them first and asks. See [Deleting Sessions](#deleting-sessions) |
-| `proteus --audit <session_id>` | Inspect tool calls and nested Code Mode calls for a session |
+| `proteus --audit <session_id>` | Inspect the tool calls of a session, with those in its scripts. `tool_search` and `update_steps` aren't in this log |
 | `proteus --probe-https <url>` | Verify TLS connectivity using `mbedTLS` + CA bundle |
 | `proteus models [provider]` | Fetch and list available models from a provider's `/models` endpoint |
 | `proteus auth <copilot\|server>` | Run interactive authentication (or `auth logout <copilot\|server>`) |

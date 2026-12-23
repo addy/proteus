@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -208,6 +209,16 @@ static std::string extract_promote_target(const std::string& workspace_dir,
     return scope + ":" + name;
 }
 
+// Every tool that isn't Proteus's own. The plugin itself may be missing, for example on another computer.
+static bool is_plugin_tool(const std::string& tool_name) {
+    static const std::set<std::string> own_tools = [] {
+        std::set<std::string> names = {"tool_search", "update_steps"};
+        for (const ToolSpec& spec : builtin_tool_specs()) names.insert(spec.name);
+        return names;
+    }();
+    return tool_name.find(':') == std::string::npos && tool_name != "verify_pipeline" && !own_tools.contains(tool_name);
+}
+
 static std::string evaluate_replay_permission(const std::string& workspace_dir,
                                               const std::string& tool_name,
                                               const std::string& args_json,
@@ -239,6 +250,13 @@ static std::string evaluate_replay_permission(const std::string& workspace_dir,
 
     if (tool_name == "code_exec") {
         PermissionRequest preq{"code_exec", "quickjs-ng", "Execute Code Mode script", args_json};
+        bool is_locked_ask = false;
+        PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
+        return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
+    }
+
+    if (tool_name == "subagent" || is_plugin_tool(tool_name)) {
+        PermissionRequest preq{tool_name, tool_name == "subagent" ? "child-agent" : "plugin", "Run " + tool_name, args_json};
         bool is_locked_ask = false;
         PermissionEffect eff = permissions->evaluate_with_meta(preq, &is_locked_ask);
         return effect_to_replay_decision(eff, preq, is_locked_ask, permissions, recorded);
