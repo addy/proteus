@@ -10,6 +10,7 @@
 #include "llm/retry.hpp"
 #include "mcp/mcp_client.hpp"
 #include "net/http_client.hpp"
+#include "security/path_policy.hpp"
 #include "security/permissions.hpp"
 #include "store/store.hpp"
 
@@ -104,7 +105,7 @@ bool trust_is_lock_file(const std::string& name, const std::string& full) {
 
 class TrustFolderReader {
 public:
-    explicit TrustFolderReader(const std::string& root) : root_(root) {}
+    explicit TrustFolderReader(const std::string& root);
 
     ProjectFolder read() {
         walk("", 0);
@@ -154,7 +155,14 @@ private:
         const std::string full = join_path(root_, rel);
         struct stat lst {};
         struct stat st {};
-        if (lstat(full.c_str(), &lst) != 0 || stat(full.c_str(), &st) != 0) return;
+        if (lstat(full.c_str(), &lst) != 0) return;
+        const bool there = stat(full.c_str(), &st) == 0;
+        // Whoever uses the folder has to hear that one of these can't be read. Any other link to nothing is only a leftover.
+        const std::string name = trust_fold(rel);
+        if ((name == "hooks.json" || name == "config.json" || name == "mcp.json") && !(there && S_ISREG(st.st_mode))) {
+            out_.hashes[rel] = "unreadable";
+        }
+        if (!there) return;
         if (S_ISDIR(st.st_mode)) {
             // Proteus reads its own folders through a link too. Any other link counts by its target, or
             // by the files behind it where the target can't be read, like that of a Windows junction.
@@ -173,11 +181,15 @@ private:
         }
     }
 
-    // A link names what it leads to, as a path in a script does. Returns the target, or nothing if this
-    // isn't a link or its target can't be read.
+    // A link names what it leads to, as a path in a script does. So does the last one, if it leads to other links.
+    // Returns the target, or nothing if this isn't a link or its target can't be read.
     std::string follow_link(const std::string& rel) {
+        const std::string full = join_path(root_, rel);
         char buf[4096];
-        const ssize_t n = readlink(join_path(root_, rel).c_str(), buf, sizeof(buf));
+        const ssize_t n = readlink(full.c_str(), buf, sizeof(buf));
+        if (n <= 0 && !is_junction(full)) return "";
+        const std::string end = real_path(join_path(real_root_, rel)).path;
+        if (path_within(real_root_, end)) add_names("", "/" + path_below(real_root_, end));
         if (n <= 0) return "";
         const std::string target(buf, static_cast<size_t>(n));
         add_names("", "/" + target);  // a part of a path, also when it is only a neighbour's name
@@ -306,6 +318,7 @@ private:
     }
 
     const std::string root_;
+    std::string real_root_;  // the same folder without links
     ProjectFolder out_;
     std::vector<std::string> texts_;      // that don't count so far
     std::vector<std::string> skills_;     // the same for what is in the skills folder
@@ -336,6 +349,8 @@ std::string trust_real_path(const std::string& path) {
     if (path.empty() || !realpath(path.c_str(), buf)) return "";
     return trust_with_drive(normalize_slashes(buf));
 }
+
+TrustFolderReader::TrustFolderReader(const std::string& root) : root_(root), real_root_(real_path(trust_real_path(root)).path) {}
 
 std::string trust_parent(const std::string& path) {
     size_t slash = path.rfind('/');
