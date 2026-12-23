@@ -648,14 +648,17 @@ public:
         close(srv_);
     }
     std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
-    void set_busy(bool busy) { busy_.store(busy); }  // then it reads nothing from new connections
+    void set_busy(bool busy) { busy_.store(busy); }  // then it reads nothing
 
 private:
     void serve(int c) {
         int64_t last = proteus::unix_now_ms();
         while (!stop_.load()) {
             struct pollfd pfd {c, POLLIN, 0};
-            if (poll(&pfd, 1, 20) <= 0) continue;
+            if (busy_.load() || poll(&pfd, 1, 20) <= 0 || busy_.load()) {
+                usleep(1000);
+                continue;
+            }
             const std::string raw = recv_http_request(c);
             const size_t head = raw.find("\r\n\r\n");
             if (head == std::string::npos) break;
