@@ -4,6 +4,7 @@
 #include "overlay/overlay.hpp"
 
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -358,6 +359,10 @@ public:
     // Polls stdin + wake pipe + SIGWINCH for up to timeout_ms, appending decoded events to `out`.
     // Returns true if woken by input, resize, or wake().
     bool poll_events(int timeout_ms, std::vector<InputEvent>& out);
+    // Events that somebody has got and that are for others. They come first at the next call.
+    void put_back(std::vector<InputEvent> events) {
+        buffered_events_.insert(buffered_events_.begin(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end()));
+    }
 
 private:
     std::string undo_text() const;

@@ -207,7 +207,8 @@ public:
     // "failClosed", or if it has answered something that can't be read and that may have been a refusal or a change. A
     // plugin that fails at PreToolUse refuses the call unless it says otherwise, because plugins share their memory, so it
     // may not be its own fault.
-    // A plugin that `should_cancel` has ended may not have decided yet, so what it was asked about must not happen then.
+    // `should_cancel` ends hooks at once. One that was ended may not have decided yet, so what it was asked about must not
+    // happen then.
     //
     // The answer is only Allow if a hook of the user wants that and has seen the input as it is now. It is about the
     // question that would come, and not about rules that deny.
@@ -249,7 +250,7 @@ private:
                                        int limit_ms,
                                        const std::function<bool()>& should_cancel);
     Result<std::string> materialize_zip_hook(const std::string& zip_path) const;
-    HookRun run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const;
+    HookRun run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json, const std::function<bool()>& should_cancel) const;
     // Reports what has gone wrong, and decides what follows from it. `hook` is the hook for messages, and `id` tells it
     // from all others. `strict` says why it refuses when it fails, or is empty if it doesn't, and `way_out` how to change that.
     HookOutcome outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict,

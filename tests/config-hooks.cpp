@@ -6,6 +6,7 @@
 #include "core/json_file.hpp"
 #include "core/process_util.hpp"
 #include "core/program.hpp"
+#include "core/win_process.hpp"
 #include "core/replay.hpp"
 #include "hooks/claude_code.hpp"
 #include "hooks/hooks.hpp"
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <csignal>
 #include <fcntl.h>
 #include <functional>
 #include <map>
@@ -1581,6 +1583,104 @@ TEST(a_hook_cannot_approve_commands_with_secret_files) {
     EXPECT_EQ(decide("cp .env x", "bash", ""), std::string("allow"));
     rig.perms.set_yolo(true);
     EXPECT_EQ(decide("cp .env y", "bash", ""), std::string("yolo"));
+}
+
+// Starts a program that keeps this one's output open, prints a text and ends.
+TEST_PROGRAM(leaves_running) {  // the text, the exit code, and the program
+    proteus::ProgramStart start;
+    start.argv.assign(args.begin() + 2, args.end());
+    start.out = STDOUT_FILENO;
+    start.own_group = true;
+    auto started = proteus::start_program(start);
+    if (!started.ok()) return 1;
+    started.value->outlive_us();
+    std::printf("%s", args[0].c_str());
+    proteus::require_native_exit_codes();
+    return std::atoi(args[1].c_str());
+}
+
+// Prints a text after some time. Until then it prints dots, if it should.
+TEST_PROGRAM(speaks_later) {  // milliseconds, the text, "dots"
+    std::signal(SIGPIPE, SIG_DFL);
+    const int64_t end = proteus::unix_now_ms() + std::atoi(args[0].c_str());
+    while (proteus::unix_now_ms() < end) {
+        if (args.size() > 2 && write(STDOUT_FILENO, " ", 1) < 0) return 0;
+        usleep(10000);
+    }
+    std::printf("%s", args[1].c_str());
+    return 0;
+}
+
+// A hook is done when it has ended, even if a program that it has started still has its output open.
+TEST(programs_that_a_hook_leaves_running_hold_up_nobody) {
+    using enum proteus::HookAction;
+    const std::string deny = R"({"decision": "deny", "reason": "guarded"})";
+    struct Case { std::string printed, code; Args program; proteus::HookAction action; std::string reason; };
+    for (const Case& c : {
+             Case{deny, "0", {"--speaks_later", "30000", ""}, Deny, "guarded"}, {deny, "0", {"--speaks_later", "30000", "", "dots"}, Deny, "guarded"},
+             {"", "2", {"--speaks_later", "30000", "", "dots"}, Deny, "Blocked by shell hook (exit 2)"}, {"", "0", {"--speaks_later", "30000", ""}, Continue, ""},
+             // The last program of a pipeline can take a moment longer.
+             {"", "0", {"--speaks_later", "200", deny}, Deny, "guarded"},
+         }) {
+        for (const std::string more : {R"("timeoutMs": 25000)", R"("timeoutMs": 25000, "failClosed": true)"}) {
+            Args args{"--leaves_running", c.printed, c.code};
+            for (const std::string& arg : self(c.program)) args.push_back(arg);
+            Hooks hooks({own_hook(args, more)});
+            const int64_t start = proteus::unix_now_ms();
+            const auto r = hooks.fire();
+            const int64_t took = proteus::unix_now_ms() - start;
+            const std::string what = c.printed + " " + c.program.back() + " " + more + " took " + std::to_string(took) + " ms: " + r.reason + hooks.told();
+            CHECK_CASE(r.action == c.action && has(r.reason, c.reason) && hooks.told().empty() && took < 20000, what);
+        }
+    }
+}
+
+// What a hook was asked about doesn't happen then. That isn't the hook's fault, so nobody is told about it.
+TEST(esc_ends_hooks_at_once) {
+    using enum proteus::HookAction;
+    int64_t from = 0;
+    const std::function<bool()> esc = [&] { return proteus::unix_now_ms() - from > 300; };
+    const Args slow{"--speaks_later", "60000", ""};
+    const auto quick = [&] { return proteus::unix_now_ms() - from < 30000; };
+    for (const bool strict : {false, true}) {
+        const std::string log = make_temp_dir("proteus_hook_esc") + "/log.txt";
+        Hooks hooks({own_hook(slow, std::string("\"timeoutMs\": 50000") + (strict ? ", \"failClosed\": true" : "")), own_hook({"--answer", "0", "", log})});
+        from = proteus::unix_now_ms();
+        const auto r = hooks.engine.fire(proteus::HookEvent::PreToolUse, R"({"tool":"shell","input":{"command":"ls"}})", "shell", esc);
+        CHECK_CASE(r.cut_off && r.action == (strict ? Deny : Continue) && quick() && hooks.told().empty(), r.reason + hooks.told());
+        CHECK_CASE(!file_exists(log), "the next hook doesn't start any more");
+    }
+
+    ScriptedServer server([](const std::string&, const std::string&) { return chat_text("ok"); });
+    AgentRig rig("proteus_hook_esc_agent", server.url());
+    auto agent = rig.agent();
+    for (const char* prompt : {"one", "two", "three", "four"}) EXPECT_TRUE(agent->run_turn(prompt, {}).ok());
+    for (const char* event : {"PreToolUse", "PreCompact", "SubagentStart", "PrePrompt", "SessionStart"}) add_hook(rig.hooks, {event, slow, false, "", "\"timeoutMs\": 50000"});
+    from = proteus::unix_now_ms();
+    const auto written = agent->dispatch_tool_governed("write", R"({"path":"a.txt","content":"x"})", "", esc);
+    CHECK_CASE(quick() && written.is_error && !file_exists(rig.ws + "/a.txt"), written.output);
+    from = proteus::unix_now_ms();
+    const auto compacted = agent->compact("", esc);
+    CHECK_CASE(quick() && !compacted.ok() && server.count() == 4 && agent->messages().size() == 8, "a compaction");
+    proteus::AgentCallbacks cbs;
+    cbs.should_cancel = esc;
+    from = proteus::unix_now_ms();
+    const auto turn = agent->run_turn("five", cbs);
+    CHECK_CASE(quick() && !turn.ok() && server.count() == 4, "a prompt");
+    // At the end of a session and at the start of the next one, it ends the hooks of one event.
+    const std::string before = agent->session_id();
+    add_hook(rig.hooks, {"SessionEnd", slow, false, "", "\"timeoutMs\": 50000"});
+    std::optional<proteus::HookEvent> event;
+    const auto opened = agent->init_session("", "", false, [&](proteus::HookEvent ev) {
+        if (event != ev) from = proteus::unix_now_ms();
+        event = ev;
+        return esc();
+    });
+    CHECK_CASE(quick() && opened.ok() && agent->session_id() != before && event == proteus::HookEvent::SessionStart, "another session");
+    // Without Esc, the hook would take all of its time at the end of this session.
+    from = proteus::unix_now_ms();
+    agent->close_session("other", [&](proteus::HookEvent) { return esc(); });
+    CHECK_CASE(quick(), "the last session");
 }
 
 TEST(hooks_in_the_background_hold_up_nobody) {

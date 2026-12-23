@@ -379,6 +379,8 @@ private:
     void note_unneeded_answer(const std::string& who, bool stopped);
 
     // Rendering helpers
+    void show_frame();
+    std::string wait_for_hooks(const std::function<void(const AgentLoop::EndsHooks&)>& run);
     void draw_header(CellBuffer& buf, Rect r);
     void draw_transcript(CellBuffer& buf, Rect r);
     void draw_sidebar(CellBuffer& buf, Rect r);
@@ -424,6 +426,8 @@ private:
     Theme theme_;
     TerminalSession term_;
     DiffRenderer renderer_;
+    CellBuffer frame_;
+    std::string hooks_status_;  // while the interface waits for hooks
 
     int last_cols_ = 100;
     int last_rows_ = 30;

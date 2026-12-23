@@ -215,11 +215,14 @@ public:
     // When create_if_missing is true and resume_session_id is provided, creates a session with that exact ID if absent.
     // A new session is in the database from the first message on. The session before that is closed. If it fails, that
     // one goes on. A resumed session doesn't get its own model here, see open_session().
+    // Hooks run meanwhile: at the end of the session before, and at the start of this one.
+    using EndsHooks = std::function<bool(HookEvent)>;  // whether the user wants those of this event to end
     Status init_session(const std::string& resume_session_id = "",
                         const std::string& parent_session_id = "",
-                        bool create_if_missing = false);
+                        bool create_if_missing = false,
+                        const EndsHooks& ends_hooks = nullptr);
     // `reason` is for hooks: "clear" or "resume" if another session follows.
-    void close_session(const std::string& reason = "other");
+    void close_session(const std::string& reason = "other", const EndsHooks& ends_hooks = nullptr);
 
     const AgentConfig& config() const { return cfg_; }
     // What the current model can do, with the limits that the user has set.
@@ -368,11 +371,13 @@ private:
     Result<PromotedToolDef> promote_tool_governed(const std::string& spec_json,
                                                   const std::string& session_id,
                                                   const std::string& parent_call_id,
+                                                  const std::function<bool()>& should_cancel,
                                                   Caller caller);
     Status delete_promoted_tool_governed(const std::string& name,
                                          const std::string& scope_str,
                                          const std::string& session_id,
                                          const std::string& parent_call_id,
+                                         const std::function<bool()>& should_cancel,
                                          Caller caller);
     // The parts of the system prompt, each with a name that stays the same when its text changes.
     std::vector<std::pair<std::string, std::string>> prompt_sections() const;

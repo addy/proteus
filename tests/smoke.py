@@ -580,6 +580,57 @@ time.sleep(float(sys.argv[2]))
 
 
 @check
+def hooks_that_take_long(box):
+    """Esc and Ctrl+C end hooks at once, and a program that a hook leaves running holds up nothing."""
+    box.write("hook.py", b"""import subprocess, sys, time
+open(sys.argv[1], "w").close()
+if sys.argv[2] == "leave":
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(50)"])
+else:
+    time.sleep(float(sys.argv[2]))
+""")
+
+    class Model(MockModel):
+        def answer(self, messages):
+            return call_tool("shell", command="echo hi > ran")
+
+    def start(**seconds: object) -> Terminal:
+        hooks = {event: [{"command": sys.executable, "args": ["hook.py", event, str(s)], "timeoutMs": 50000}] for event, s in seconds.items()}
+        box.write("hooks.json", json.dumps({"hooks": hooks}).encode())
+        options = ["--tui", "--yolo", "--hooks-config", box.path("hooks.json"), *start_mock_model(Model)]
+        return Terminal(box.command(*options), box.workspace, box.environment(), timeout=TIMEOUT)
+
+    def quickly(since: float) -> None:
+        took = time.monotonic() - since
+        assert took < 25, took
+
+    since = time.monotonic()
+    with start(SessionStart="leave", SessionEnd=50, PreToolUse=50) as terminal:
+        terminal.wait_for("Ask Proteus")
+        quickly(since)
+        terminal.press("/new\r")
+        terminal.wait_for("waiting for the SessionEnd hooks")
+        terminal.press("Typed meanwhile")
+        since = time.monotonic()
+        terminal.press("\x1b")
+        terminal.wait_for("The SessionEnd hooks were stopped")
+        terminal.wait_for("Typed meanwhile")
+        terminal.press("\r")
+        terminal.wait_until(lambda: os.path.exists(box.path("PreToolUse")), "the hook of the call")
+        terminal.press("\x1b")
+        terminal.wait_for("Ask Proteus")
+        quickly(since)
+        assert not os.path.exists(box.path("ran")), "the call didn't wait for its hook"
+    os.remove(box.path("SessionStart"))
+    with start(SessionStart=50) as terminal:
+        terminal.wait_until(lambda: os.path.exists(box.path("SessionStart")), "the hook")
+        since = time.monotonic()
+        terminal.press("\x03")
+        assert terminal.wait_for_exit() != 0
+        quickly(since)
+
+
+@check
 def kept_once_hooks_are_done(box):
     """A prompt or an output only joins the conversation once its hooks are done with it."""
     box.write("word.txt", b"Nightingale\n")
