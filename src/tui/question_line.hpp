@@ -31,11 +31,14 @@ public:
         const auto mine = std::make_shared<Question>(Question{request});
         bool opened = false;
         std::unique_lock<std::mutex> lk(mu_);
+        if (closed_) return std::nullopt;
+        const Asking asking(*this);
         line_.push_back(mine);
         for (;;) {
             lk.unlock();
-            const bool over = is_over();
+            const bool withdrawn = is_over();
             lk.lock();
+            const bool over = withdrawn || closed_;
             if (mine->answer) return std::move(mine->answer);
             const bool is_open = line_.front() == mine;
             if (over) std::erase(line_, mine);
@@ -67,10 +70,31 @@ public:
         return true;
     }
 
+    // Ends all questions without an answer, also those that would come later. Nobody uses the line any more after that.
+    void close() {
+        std::unique_lock<std::mutex> lk(mu_);
+        closed_ = true;
+        cv_.notify_all();
+        cv_.wait(lk, [this] { return asking_ == 0; });
+    }
+
 private:
+    // Counts a thread that waits for an answer. It begins and ends while the thread holds mu_.
+    struct Asking {
+        QuestionLine& line;
+        explicit Asking(QuestionLine& l) : line(l) { ++line.asking_; }
+        ~Asking() {
+            if (--line.asking_ == 0) line.cv_.notify_all();
+        }
+        Asking(const Asking&) = delete;
+        Asking& operator=(const Asking&) = delete;
+    };
+
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<Ptr> line_;
+    int asking_ = 0;
+    bool closed_ = false;
 };
 
 }  // namespace proteus::tui
