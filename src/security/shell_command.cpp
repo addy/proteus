@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <functional>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -701,23 +702,24 @@ static std::string full_path(std::string_view text, const Check& c) {
 // Whether this is a link to a secret file, or goes through one, under a name that doesn't show it, or one of
 // Proteus' own files. Without a workspace the command is only being displayed, on every frame, so nothing is
 // looked up then.
-static bool leads_to_secret(std::string_view text, const Check& c) {
-    if (c.ctx.workspace_dir.empty()) return false;
-    const std::string path = full_path(text, c);
-    if (path.empty()) return false;
+static bool path_leads_to_secret(const std::string& path, const Check& c) {
+    if (c.ctx.workspace_dir.empty() || path.empty()) return false;
     const std::string real = real_path(path).path;
     return names_own_files(real, c) ||
            (!same_path(real, plain_path(path)) &&
             names_secret(path_below(real_path(c.ctx.workspace_dir).path, real), c.ctx.windows));
 }
 
-// Whether a wildcard stands for something that is `closed`: `rest` is what comes below the folder. With more than
-// `budget` names, nobody looks.
-static bool expands_to_closed(const std::string& folder, std::string_view rest, const Check& c, int& budget) {
+static bool leads_to_secret(std::string_view text, const Check& c) { return path_leads_to_secret(full_path(text, c), c); }
+
+// Whether a wildcard stands for something that `counts`: `rest` is what comes below the folder. With more than
+// `budget` names, nobody looks, and they count.
+static bool expands_to(const std::string& folder, std::string_view rest, const Check& c, int& budget,
+                       const std::function<bool(const std::string&)>& counts) {
     const std::string_view pattern = next_name(rest);
     const auto go_on = [&](std::string_view name) {
         const std::string path = join_path(folder, name);
-        return rest.empty() ? c.ctx.closed(path) : expands_to_closed(path, rest, c, budget);
+        return rest.empty() ? counts(path) : expands_to(path, rest, c, budget, counts);
     };
     if (pattern.find_first_of("*?[") == kNpos) return go_on(pattern);
     if (pattern == "**" && dialect_of(c.ctx).zsh) return true;  // all folders below
@@ -736,14 +738,17 @@ static bool expands_to_closed(const std::string& folder, std::string_view rest, 
     return budget < 0 || std::any_of(names.begin(), names.end(), go_on);
 }
 
-static bool path_is_closed(const std::string& path, bool expands, const Check& c) {
-    if (c.ctx.closed(path)) return true;
+static bool any_expansion(const std::string& path, const Check& c, const std::function<bool(const std::string&)>& counts) {
     const std::string plain = normalize_slashes(path);
-    const size_t live = expands ? plain.find_first_of("*?[") : kNpos;
+    const size_t live = plain.find_first_of("*?[");
     const size_t slash = live == kNpos ? kNpos : plain.rfind('/', live);
     if (slash == kNpos) return false;
     int budget = 2000;
-    return expands_to_closed(plain.substr(0, slash + 1), std::string_view(plain).substr(slash + 1), c, budget);
+    return expands_to(plain.substr(0, slash + 1), std::string_view(plain).substr(slash + 1), c, budget, counts);
+}
+
+static bool path_is_closed(const std::string& path, bool expands, const Check& c) {
+    return c.ctx.closed(path) || (expands && any_expansion(path, c, c.ctx.closed));
 }
 
 // Whether a rule says that this file or folder may not be read without a question. If it isn't certain which
@@ -2245,23 +2250,27 @@ bool is_readonly_shell_command(std::string_view cmd, const ShellContext& ctx) {
 
 namespace shcmd {
 
-// Looks for files with keys in a command, piece by piece.
+// Looks for files with keys in a command, piece by piece. A name may start from any folder that the commands before it may
+// have gone to.
 class SecretSearch {
 public:
-    explicit SecretSearch(const ShellContext& ctx) : c_(make_check(ctx)) {}
+    SecretSearch(const ShellContext& ctx, const std::vector<ScannedCommand>& commands)
+        : c_(make_check(ctx)), places_(c_, c_.moved ? c_.cwd : normalize_slashes(ctx.workspace_dir)) {
+        for (const ScannedCommand& command : commands) places_.follow(command.words);
+        folders_ = places_.all();
+    }
+    SecretSearch(const SecretSearch&) = delete;  // places_ has a reference to c_
+    SecretSearch& operator=(const SecretSearch&) = delete;
 
     bool starts_in_secret_folder() const {
         return c_.moved && (is_secret_name(below_workspace(c_.cwd, c_), c_.ctx.windows) || names_own_files(real_path(c_.cwd).path, c_));
     }
+    // Then nobody knows what a name in the command leads to.
+    bool goes_anywhere() const { return places_.too_many(); }
 
-    // Whether a word is such a file or has its name behind a sign, as in --file=.env, @.env or host:.env.
-    bool finds_in(std::string_view word) {
-        if (is_secret(word)) return true;
-        for (const char sign : {'=', '@'}) {
-            const size_t at = word.find(sign);
-            if (at != kNpos && is_secret(word.substr(at + 1))) return true;
-        }
-        return any_piece(word, "=@:,", [&](std::string_view piece) { return is_secret(piece); });
+    bool finds_in(const std::vector<std::string>& words) {
+        folders_ = places_.of_names(words, places_.all());
+        return std::any_of(words.begin(), words.end(), [&](const std::string& word) { return finds_in_word(word); });
     }
 
     // Looks at the text as it was written, without understanding it. So this also finds what a shell reads in another way,
@@ -2281,8 +2290,8 @@ public:
                 plain.push_back(ch);
                 if (ch != '\\' && ch != '^') unescaped.push_back(ch);
             }
-            return finds_in(plain) || finds_in(unescaped) || (live && (glob_names_secret(plain, c_.ps) || goes_through_secret_folder(plain, c_.ps))) ||
-                   any_piece(token, kQuotes, [&](std::string_view piece) { return finds_in(piece); });
+            return finds_in_word(plain) || finds_in_word(unescaped) || (live && wildcard_finds(plain)) ||
+                   any_piece(token, kQuotes, [&](std::string_view piece) { return finds_in_word(piece); });
         });
     }
 
@@ -2297,31 +2306,66 @@ private:
         return false;
     }
 
-    bool is_secret(std::string_view path) {
-        if (path.empty() || path.size() > 4096 || !seen_.emplace(path).second) return false;
-        if (is_secret_name(path, c_.ctx.windows)) return true;
-        // Most words of a command aren't files. Only what there is can be a link.
-        const std::string& folder = c_.moved ? c_.cwd : c_.ctx.workspace_dir;
-        struct stat st {};
-        if (path.find_first_of("/\\~*?[") == kNpos && lstat(join_path(folder, path).c_str(), &st) != 0) return false;
-        return leads_to_secret(path, c_);
+    // Whether a word is such a file or has its name behind a sign, as in --file=.env, @.env or host:.env.
+    bool finds_in_word(std::string_view word) {
+        if (is_secret(word)) return true;
+        for (const char sign : {'=', '@'}) {
+            const size_t at = word.find(sign);
+            if (at != kNpos && is_secret(word.substr(at + 1))) return true;
+        }
+        return any_piece(word, "=@:,", [&](std::string_view piece) { return is_secret(piece); });
+    }
+
+    // The paths that a word can stand for.
+    std::vector<std::string> paths_of(std::string_view word) const {
+        if (is_absolute(word) || word.starts_with('~')) return {full_path(word, c_)};
+        std::vector<std::string> out;
+        for (const std::string& folder : folders_) out.push_back(join_path(folder, word));
+        return out;
+    }
+
+    bool is_secret(std::string_view word) {
+        if (word.empty() || word.size() > 4096) return false;
+        if (is_secret_name(word, c_.ctx.windows)) return true;
+        const bool only_a_name = word.find_first_of("/\\~*?[") == kNpos;
+        for (const std::string& path : paths_of(word)) {
+            if (!seen_.insert(path).second) continue;
+            // Most words of a command aren't files. Only what there is can be a link.
+            struct stat st {};
+            if (only_a_name && lstat(path.c_str(), &st) != 0) continue;
+            if (path_leads_to_secret(path, c_)) return true;
+        }
+        return false;
+    }
+
+    // What the shell puts in the place of a wildcard. One that stands for nearly everything isn't looked at, see
+    // glob_names_secret(), and neither are all folders below.
+    bool wildcard_finds(std::string_view word) {
+        if (glob_names_secret(word, c_.ps) || goes_through_secret_folder(word, c_.ps)) return true;
+        const std::string plain = normalize_slashes(std::string(word));
+        if (stands_for_nearly_all(std::string_view(plain).substr(plain.rfind('/') + 1)) || plain.find("**") != kNpos || c_.ctx.workspace_dir.empty()) return false;
+        for (const std::string& path : paths_of(word)) {
+            const auto counts = [&](const std::string& file) {
+                return is_secret_name(file.substr(file.rfind('/') + 1), c_.ctx.windows) || path_leads_to_secret(file, c_);
+            };
+            if (seen_.insert(path + "\n").second && any_expansion(path, c_, counts)) return true;
+        }
+        return false;
     }
 
     Check c_;
+    Places places_;
+    std::vector<std::string> folders_;  // where the names start that are looked at now
     std::set<std::string> seen_;
 };
 
 }  // namespace shcmd
 
 bool may_name_secret(std::string_view cmd, const ShellContext& ctx) {
-    shcmd::SecretSearch search(ctx);
-    if (search.starts_in_secret_folder() || search.finds_in_text(cmd)) return true;
-    for (const ScannedCommand& command : scan_shell_commands(cmd, ctx, true)) {
-        for (const std::string& word : command.words) {
-            if (search.finds_in(word)) return true;
-        }
-    }
-    return false;
+    const std::vector<ScannedCommand> commands = scan_shell_commands(cmd, ctx, true);
+    shcmd::SecretSearch search(ctx, commands);
+    if (search.starts_in_secret_folder() || search.goes_anywhere() || search.finds_in_text(cmd)) return true;
+    return std::any_of(commands.begin(), commands.end(), [&](const ScannedCommand& command) { return search.finds_in(command.words); });
 }
 
 // The files that the commands in a text read with <. Text after << isn't a file.
