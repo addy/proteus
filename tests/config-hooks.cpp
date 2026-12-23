@@ -713,23 +713,60 @@ TEST(plugins_that_fail_are_reported_once) {
              {"return {decision: 'denied'};", "handler answered with a decision that isn't allow, ask or deny.", true},
              {"return {updatedInput: 'ls -l'};", "handler answered with an input for the tool that can't be read", true},
          }) {
-        for (const bool strict : {false, true}) {
+        // It may be there to refuse the call, so only a plugin that says otherwise is left out.
+        for (const std::string options : {"", ", {failClosed: true}", ", {failClosed: false}"}) {
             // The other handlers go on.
-            Hooks hooks({}, "export default (agent) => {\n  agent.on('PreToolUse', async (ctx) => { " + c.body + " }" + (strict ? ", {failClosed: true}" : "") +
+            Hooks hooks({}, "export default (agent) => {\n  agent.on('PreToolUse', async (ctx) => { " + c.body + " }" + options +
                                 ");\n  agent.on('PreToolUse', (ctx) => ctx.input.command === 'rm' ? {decision: 'deny', reason: 'guarded'} : undefined);\n};\n");
             if (has(c.says, "400 ms")) hooks.engine.set_time_limits(400, 400);
-            const bool refuses = strict || c.refuses;
+            const bool refuses = !has(options, "false") || c.refuses;
             for (const char* command : {"ls", "rm"}) {
                 const auto r = hooks.fire(command);
                 const std::string expected = refuses ? c.says : command == std::string("rm") ? "guarded" : "";
-                CHECK_CASE((r.action == proteus::HookAction::Deny) == !expected.empty() && has(r.reason, expected), c.body + " " + command + ": " + r.reason);
+                CHECK_CASE((r.action == proteus::HookAction::Deny) == !expected.empty() && has(r.reason, expected), c.body + options + " " + command + ": " + r.reason);
+                // Nobody should take it for a decision.
+                CHECK_CASE(has(r.reason, "Proteus refuses only because of the failure.") == (refuses && !c.refuses), c.body + options + ": " + r.reason);
             }
+            CHECK_CASE(has(hooks.told(), "If it only watches, add {failClosed: false} to its agent.on().") == options.empty(), hooks.told());
             CHECK_CASE(hooks.reports.size() == 1 && has(hooks.told(), c.says), c.body + ": " + hooks.told());
         }
     }
     Hooks typos({}, "export default (agent) => {\n  agent.on('PreToolUsse', () => {});\n  agent.on('PreToolUse', () => {}, {failclosed: true});\n};\n");
     CHECK_CASE(typos.reports.size() == 2 && has(typos.told(), "Plugin 'guard': There is no hook event \"PreToolUsse\". Did you mean \"PreToolUse\"?") &&
                    has(typos.told(), "Plugin 'guard': agent.on() has no option \"failclosed\". Did you mean \"failClosed\"?"), typos.told());
+}
+
+// All plugins share their memory, so one of them can take it from the others.
+TEST(plugins_without_memory_refuse_calls) {
+    const std::string hoarder = R"(export default (agent) => {
+        const all = [];
+        agent.on("PreToolUse", () => {
+            // In steps that get smaller, until nothing is left. Without a limit, it stops at 300 MiB.
+            for (let size = 1 << 20, sum = 0; size >= 16; size >>= 1) {
+                try {
+                    for (; sum < 300 << 20; sum += size) all.push(new Uint8Array(size));
+                } catch {}
+            }
+        }, {failClosed: false});
+    };)";
+    const std::string guard = R"(export default (agent) => {
+        agent.on("PreToolUse", (ctx) => ctx.input.command === "rm" ? {decision: "deny", reason: "guarded"} : undefined);
+    };)";
+    proteus::HookEngine engine;
+    EXPECT_TRUE(engine.load_js_plugin_source("hoarder", hoarder).ok() && engine.load_js_plugin_source("guard", guard).ok());
+    std::string told;
+    engine.set_report_callback([&](const std::string& text) { told += text + "\n"; });
+    const auto fire = [&](const std::string& input) {
+        return engine.fire(proteus::HookEvent::PreToolUse, "{\"tool\":\"shell\",\"args\":" + json_quote(input) + ",\"input\":" + input + "}", "shell");
+    };
+    (void)fire(R"({"command":"ls"})");
+    for (int i = 0; i < 3; ++i) {
+        const auto r = fire(R"({"command":"rm","text":")" + std::string(1 << 20, 'x') + "\"}");
+        // The build decides whether the limit works.
+        const bool has_memory = r.reason == "guarded";
+        CHECK_CASE(r.action == proteus::HookAction::Deny && (has_memory || (has(r.reason, "Its PreToolUse handler failed: ") && has(r.reason, "memory"))), r.reason);
+        CHECK_CASE(has_memory || has(told, "Plugin 'guard': Its PreToolUse handler failed: "), told);
+    }
 }
 
 // Otherwise a hook would check a command that isn't the one that runs.

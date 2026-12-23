@@ -128,7 +128,7 @@ struct PluginHandler {
     std::string plugin;
     std::string event_name;  // as the plugin has written it
     HookEventName event{};
-    bool fail_closed = false;
+    std::optional<bool> fail_closed{};  // what the plugin has said about it
     Layer layer = Layer::Project;
 };
 
@@ -197,7 +197,9 @@ public:
 
     // Fires a lifecycle event across all matching JS plugins and shell hooks. Each one gets what the ones before it have
     // made of the input. Short-circuits immediately on Deny. A hook that fails refuses what it was asked about if it has
-    // "failClosed", or if it has answered something that can't be read and that may have been a refusal or a change.
+    // "failClosed", or if it has answered something that can't be read and that may have been a refusal or a change. A
+    // plugin that fails at PreToolUse refuses the call unless it says otherwise, because plugins share their memory, so it
+    // may not be its own fault.
     // A plugin that `should_cancel` has ended may not have decided yet, so what it was asked about must not happen then.
     //
     // The answer is only Allow if a hook of the user wants that and has seen the input as it is now. It is about the
@@ -239,8 +241,9 @@ private:
     Result<std::string> materialize_zip_hook(const std::string& zip_path) const;
     HookRun run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const;
     // Reports what has gone wrong, and decides what follows from it. `hook` is the hook for messages, and `id` tells it
-    // from all others. `strict` says why it refuses when it fails, or is empty if it doesn't.
-    HookOutcome outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict) const;
+    // from all others. `strict` says why it refuses when it fails, or is empty if it doesn't, and `way_out` how to change that.
+    HookOutcome outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict,
+                           const std::string& way_out = "") const;
 
     McpManager* mcp_ = nullptr;
     std::mutex mu_;  // the plugins' runtime, for as long as one of them runs
