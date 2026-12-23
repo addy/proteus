@@ -585,8 +585,8 @@ static JSValue js_plugin_register_hook(JSContext* ctx, JSValueConst, int argc, J
     yyjson_obj_foreach(options.root(), i, n, option, value) {
         const std::string typed = yyjson_get_str(option);
         // As in hooks.json, whatever isn't a clear "no" makes a hook strict.
-        if (typed == "failClosed") handler.fail_closed = !yyjson_is_false(value) && !yyjson_is_null(value);
-        else impl->engine->report(about + "agent.on() has no option \"" + printable_line(typed) + "\"." + did_you_mean(typed, {"failClosed"}));
+        if (typed != "failClosed") impl->engine->report(about + "agent.on() has no option \"" + printable_line(typed) + "\"." + did_you_mean(typed, {"failClosed"}));
+        else if (!yyjson_is_null(value)) handler.fail_closed = !yyjson_is_false(value);
     }
     std::lock_guard<std::mutex> lk(impl->registered->mu);
     impl->registered->handlers.push_back(std::move(handler));
@@ -971,7 +971,8 @@ void HookEngine::report(const std::string& text) const {
     else untold_.push_back(text);
 }
 
-HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict) const {
+HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string& hook, const std::string& id, const std::string& strict,
+                                   const std::string& way_out) const {
     if (run.outcome.cut_off && !strict.empty() && run.outcome.action != HookAction::Deny) {
         run.outcome.action = HookAction::Deny;
         run.outcome.reason = hook + " wasn't done when Proteus ended.";
@@ -991,11 +992,11 @@ HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string&
     }
     if (std::unique_lock<std::mutex> lk(report_mu_); reported_.insert(id).second) {
         lk.unlock();
-        report(what + so + ", and says this only once per session.");
+        report(what + so + ", and says this only once per session." + way_out);
     }
     if (refuses && run.outcome.action != HookAction::Deny) {
         run.outcome.action = HookAction::Deny;
-        run.outcome.reason = what;
+        run.outcome.reason = what + (may_have ? "" : " This isn't a decision of the hook. Proteus refuses only because of the failure.");
         // What a tool has done is done. But its output has not been checked, so the model doesn't get it.
         if (ev == HookEvent::PostToolUse) run.outcome.updated_output = "The output of this call is withheld.";
     }
@@ -1687,13 +1688,16 @@ HookOutcome HookEngine::fire(HookEvent ev,
             }
             HookRun run;
             if (res.ok()) hook_read_answer(ev, clean_json_text(std::move(*res.value)), run);
-            else run.failure = "failed: " + hook_words(res.error->message);
+            else if (const std::string why = hook_words(res.error->message); !why.empty()) run.failure = "failed: " + why;
+            else run.failure = "failed and gave no reason";
             if (run.outcome.action == HookAction::Deny && run.outcome.reason.empty()) run.outcome.reason = "Blocked by plugin " + handler.plugin;
             if (run.outcome.action == HookAction::Ask && run.outcome.reason.empty()) run.outcome.reason = "Confirmation requested by plugin " + handler.plugin;
             tell(handler.event_name, run.message);
             const std::string hook = "Plugin '" + handler.plugin + "': Its " + handler.event_name + " handler";
-            const std::string strict = handler.fail_closed ? "It has \"failClosed\"" : "";
-            if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), strict), handler.layer)) return combined;
+            const bool may_guard = ev == HookEvent::PreToolUse && !handler.fail_closed;
+            const std::string strict = may_guard ? "It may be there to refuse the call" : handler.fail_closed.value_or(false) ? "It has \"failClosed\"" : "";
+            const std::string way_out = may_guard ? " If it only watches, add {failClosed: false} to its agent.on()." : "";
+            if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), strict, way_out), handler.layer)) return combined;
         }
     }
 
