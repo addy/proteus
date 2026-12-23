@@ -1610,6 +1610,113 @@ TEST(hooks_can_end_a_turn) {
     }
 }
 
+// From then on, no call starts, not in a script either. Those that already run come to their end.
+TEST(nothing_starts_after_a_hook_has_ended_the_turn) {
+    const bool windows = proteus::process_is_windows_host();
+    const std::string slow = windows ? "New-Item started.txt | Out-Null; Start-Sleep 1; New-Item done.txt | Out-Null" : "echo > started.txt; sleep 1; echo > done.txt";
+    const std::string script = "const running = tools.shell({command: " + json_quote(slow) + R"(});
+        while (!(await tools.glob({pattern: "start*.txt"})).includes("started.txt")) {}
+        const many = [];
+        for (let i = 0; i < 60; ++i) many.push(tools.write({path: "many" + i + ".txt", content: "x"}).catch(() => 0));
+        try { await Promise.all(many); } catch {}
+        try { await tools.write({path: "late.txt", content: "x"}); } catch {}
+        try { await tools.shell({command: "echo x > late.txt"}); } catch {}
+        for (;;) {})";
+    const std::string why = "has ended the turn: The budget is used up.";
+    for (const std::string event : {"PreToolUse", "PostToolUse"}) {
+        for (const bool served : {false, true}) {
+            AgentRig rig("proteus_hook_ends_script", "");
+            if (windows) rig.cfg.shell = "powershell";
+            add_hook(rig.hooks, {event, {"--answer", "0", R"({"continue": false, "stopReason": "The budget is used up."})"}, false, "write"});
+            const std::string what = event + (served ? " in serve-mcp: " : ": "), args = "{\"code\":" + json_quote(script) + ",\"timeout\":60}";
+            const auto agent = rig.agent();
+            proteus::McpServerOptions options;
+            options.workspace_dir = rig.ws;
+            options.enable_shell = true;
+            options.shell = rig.cfg.shell;
+            proteus::McpServer server(options, &rig.overlay, &rig.http, &rig.perms, &rig.store, &rig.hooks);
+            const auto call = [&](const std::string& tool, const std::string& input) {
+                if (!served) {
+                    const auto r = agent->dispatch_tool_governed(tool, input);
+                    return (r.is_error ? "failed: " : "worked: ") + r.output;
+                }
+                const std::string reply = server.handle_message_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" + tool + "\",\"arguments\":" + input + "}}");
+                return (has(reply, "\"isError\":true") ? "failed: " : "worked: ") + reply;
+            };
+            const std::string output = call("code_exec", args);
+            CHECK_CASE(output.starts_with("failed: ") && has(output, event + " hook") && has(output, why), what + output);
+            CHECK_CASE(file_exists(rig.ws + "/done.txt"), what + "the command that was running didn't come to its end: " + output);
+            CHECK_CASE(!file_exists(rig.ws + "/late.txt"), what + "a call has started after the end: " + output);
+            int written = 0;
+            for (int i = 0; i < 60; ++i) written += file_exists(rig.ws + "/many" + std::to_string(i) + ".txt");
+            CHECK_CASE(event == "PreToolUse" ? written == 0 : written > 0 && written < 60, what + std::to_string(written) + " files");
+
+            // A turn of the agent is over then. For a server, the next call of its client is another matter.
+            const std::string next = call("glob", R"({"pattern":"done*"})");
+            CHECK_CASE(served ? next.starts_with("worked: ") && has(next, "done.txt") : next.starts_with("failed: ") && has(next, why) && has(next, "This call didn't run."), what + next);
+            if (served) CHECK_CASE(has(call("write", R"({"path":"one.txt","content":"x"})"), "The budget is used up."), what + "the client doesn't read about it");
+        }
+    }
+}
+
+// Somebody could still say yes to a call that must not run any more.
+TEST(questions_close_when_a_hook_ends_the_turn) {
+    using enum proteus::PermissionEffect;
+    for (const bool answers : {false, true}) {
+        AgentRig rig("proteus_hook_closes_question", "");
+        rig.perms.set_yolo(false);
+        for (const char* tool : {"write", "code_exec"}) rig.perms.add_rule({Allow, tool, "", "config"});
+        rig.perms.add_rule({Ask, "shell", "", "config"});
+        add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", R"({"continue": false, "stopReason": "Enough."})"}, false, "write"});
+        bool closed = false;
+        rig.perms.set_ask_callback([&](const proteus::PermissionRequest& request) {
+            write_file_str(rig.ws + "/asked.txt", "x");
+            for (int i = 0; i < 1000 && !closed; ++i) {
+                closed = request.withdrawn && request.withdrawn();
+                usleep(10000);
+            }
+            return proteus::ApprovalResult{answers ? proteus::UserApproval::AllowOnce : proteus::UserApproval::Deny, ""};
+        });
+        const auto r = rig.agent()->dispatch_tool_governed("code_exec", R"JSON({"code":"const asks = tools.shell({command: 'echo x > ran.txt'});\nwhile (!(await tools.glob({pattern: 'ask*.txt'})).includes('asked.txt')) {}\nawait tools.write({path: 'a.txt', content: 'x'});\nawait asks;"})JSON");
+        CHECK_CASE(closed && r.is_error && has(r.output, "has ended the turn: Enough."), std::string(closed ? "" : "the question stays, ") + r.output);
+        CHECK_CASE(file_exists(rig.ws + "/a.txt") && !file_exists(rig.ws + "/ran.txt"), "the command has run");
+    }
+}
+
+TEST(hooks_can_end_a_turn_at_any_call) {
+    const std::string stop = R"({"continue": false, "stopReason": "Enough."})";
+    // When a script saves a tool
+    for (const std::string event : {"PreToolUse", "PostToolUse"}) {
+        AgentRig rig("proteus_hook_stops_promotion", "");
+        add_hook(rig.hooks, {event, {"--answer", "0", stop}, false, "tool:promote"});
+        const auto agent = rig.agent();
+        const auto r = agent->dispatch_tool_governed("code_exec", R"JSON({"code":"try { await session.promoteTool({name: 'one', description: 'x', scope: 'session', code: 'export default () => 1;'}); } catch {}\nawait tools.write({path: 'late.txt', content: 'x'});"})JSON");
+        CHECK_CASE(r.is_error && has(r.output, "has ended the turn: Enough.") && !file_exists(rig.ws + "/late.txt"), event + ": " + r.output);
+    }
+    // At the start and the end of a subagent. The turn of the subagent is another one.
+    for (const auto& [event, requests] : {std::pair{"SubagentStart", size_t{1}}, {"SubagentEnd", size_t{2}}}) {
+        ScriptedServer server([](const std::string&, const std::string& body) {
+            if (has(body, "Look around") && !has(body, "call_1")) return chat_text("A report.");
+            return has(body, "call_1") ? chat_text("Done.") : chat_tools({{"call_1", "subagent", R"({"prompt":"Look around"})"}, {"call_2", "write", R"({"path":"late.txt","content":"x"})"}});
+        });
+        AgentRig rig("proteus_hook_stops_subagent", server.url());
+        add_hook(rig.hooks, {event, {"--answer", "0", stop}, false});
+        const auto problem = proteus::turn_problem(rig.agent()->run_turn("go", {}));
+        CHECK_CASE(problem.kind == "stopped_by_hook" && has(problem.message, "Enough.") && server.count() == requests && !file_exists(rig.ws + "/late.txt"),
+                   std::string(event) + ": " + problem.kind + " " + problem.message + ", " + std::to_string(server.count()) + " requests");
+    }
+    // While the work is checked
+    ScriptedServer server([](const std::string&, const std::string& body) {
+        return has(body, "call_1") ? chat_text("Done.") : chat_tools({{"call_1", "write", R"({"path":"a.txt","content":"x"})"}});
+    });
+    AgentRig rig("proteus_hook_stops_check", server.url());
+    rig.cfg.verify_script_path = "check.ts";
+    write_file_str(rig.ws + "/check.ts", "export default async () => { await tools.read({path: 'a.txt'}); return {pass: false, summary: 'Not yet.'}; };\n");
+    add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", stop}, false, "read"});
+    const auto problem = proteus::turn_problem(rig.agent()->run_turn("go", {}));
+    CHECK_CASE(problem.kind == "stopped_by_hook" && server.count() == 2, problem.kind + " " + problem.message + ", " + std::to_string(server.count()) + " requests");
+}
+
 TEST(hooks_can_prevent_a_compaction) {
     ScriptedServer server([](const std::string&, const std::string&) { return chat_text("ok"); });
     AgentRig rig("proteus_hook_compact", server.url());

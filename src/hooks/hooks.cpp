@@ -402,7 +402,10 @@ void hook_combine(HookOutcome& all, HookOutcome one) {
         all.updated_input = std::move(one.updated_input);
         if (all.action == HookAction::Allow) all.action = HookAction::Continue;  // that was about the input before
     }
-    if (one.stop) all.stop = std::move(one.stop);
+    if (one.stop) {
+        all.stop = std::move(one.stop);
+        all.stopped_by = std::move(one.stopped_by);
+    }
     if (one.updated_output) all.updated_output = std::move(one.updated_output);
     if (!one.extra_context.empty()) all.extra_context += (all.extra_context.empty() ? "" : "\n") + one.extra_context;
     if (!one.instructions.empty()) all.instructions += (all.instructions.empty() ? "" : "\n") + one.instructions;
@@ -1699,6 +1702,12 @@ std::string add_hook_facts(const std::string& payload, const std::vector<std::pa
     return "{" + added + rest;
 }
 
+std::string why_turn_ended(const HookOutcome& hooks) {
+    if (!hooks.stop) return "";
+    const std::string reason = trim(*hooks.stop);
+    return hooks.stopped_by + " has ended the turn" + (reason.empty() ? "." : ": " + reason);
+}
+
 std::optional<HookVerdict> verdict_of(const HookOutcome& before) {
     if (before.action == HookAction::Ask) return HookVerdict{false, before.reason};
     if (before.action == HookAction::Allow) return HookVerdict{true};
@@ -1770,7 +1779,8 @@ HookOutcome HookEngine::fire(HookEvent ev,
 
     std::string cur_payload = payload_json;
     // Returns whether that settles the matter. What has happened already goes to all hooks.
-    const auto add = [&](HookOutcome one, bool of_project) {
+    const auto add = [&](HookOutcome one, bool of_project, const std::string& hook) {
+        if (one.stop) one.stopped_by = hook;
         // What comes with a project can't approve anything.
         if (one.action == HookAction::Allow && of_project) one.action = HookAction::Continue;
         // What a hook fills in for the user counts only together with its own approval.
@@ -1849,7 +1859,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
         const bool may_guard = ev == HookEvent::PreToolUse && !handler.fail_closed;
         const std::string strict = may_guard ? "It may be there to refuse the call" : handler.fail_closed.value_or(false) ? "It has \"failClosed\"" : "";
         const std::string way_out = may_guard ? " If it only watches, add {failClosed: false} to its agent.on()." : "";
-        if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), strict, way_out), handler.of_project)) return combined;
+        if (add(outcome_of(std::move(run), ev, hook, "plugin " + std::to_string(number), strict, way_out), handler.of_project, hook)) return combined;
     }
 
     // 2. Run matching external shell JSON hooks
@@ -1901,7 +1911,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
             if (run.only_text && guards && strict.empty()) strict = "It may be there to refuse the call";
         }
         tell(event, run.message);
-        if (add(outcome_of(std::move(run), ev, hook, hook, strict), spec.layer == Layer::Project)) return combined;
+        if (add(outcome_of(std::move(run), ev, hook, hook, strict), spec.layer == Layer::Project, hook)) return combined;
     }
     return combined;
 }

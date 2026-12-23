@@ -403,12 +403,14 @@ private:
     FileRules file_rules(const std::string& tool) const;                     // for the files of the workspace
     void tell_refusal(const std::string& tool_name, std::string_view output) const;
     // Fires an event with what every hook gets to know: the model, the approval mode, and which subagent this is. `facts`
-    // are other texts for the input.
+    // are other texts for the input. Remembers it if a hook ends the turn.
     HookOutcome fire_hooks(HookEvent ev, const std::string& payload, const std::string& subject,
                            std::vector<std::pair<std::string, std::string>> facts = {},
                            const std::function<bool()>& should_cancel = nullptr) const;
-    void remember_stop(const HookOutcome& hooks);
-    std::optional<std::string> wanted_stop() const;
+    // Which hook has ended the turn with "continue": false, and why, or "". No call may start from then on.
+    std::string why_turn_ended() const;
+    void remember_stop(const HookOutcome& hooks) const;
+    void forget_stop();
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);
     ToolExecutionResult run_update_steps_tool(const std::string& args_json);
@@ -485,7 +487,11 @@ private:
     bool last_turn_cache_miss_ = false;
     std::string limits_asked_for_;  // the model whose limits the provider was last asked for
     mutable std::mutex stop_mu_;
-    std::optional<std::string> stop_;  // a hook of a tool wants the turn to end, and why
+    struct Stop {
+        std::string reason;
+        std::string text;  // with the hook
+    };
+    mutable std::optional<Stop> stop_;  // the first hook that has ended the turn
 };
 
 // The result of a command that the user ran, or nothing if the message is something else. It is between marks with the

@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace proteus {
@@ -150,6 +151,25 @@ private:
 bool os_sandbox_supported();
 const char* os_sandbox_label(bool enabled);
 Status apply_child_os_sandbox(const std::string& workspace_dir, bool read_only);
+
+// While this exists, this thread carries out calls of a turn that a hook can end. Then `why_over` says so, and before that it
+// is "". No other call may start from then on, and the question about one closes. The innermost one counts, because a
+// subagent has turns of its own.
+class TurnScope {
+public:
+    using WhyOver = std::function<std::string()>;
+
+    explicit TurnScope(const WhyOver* why_over) : before_(std::exchange(current_, why_over)) {}
+    ~TurnScope() { current_ = before_; }
+    TurnScope(const TurnScope&) = delete;
+    TurnScope& operator=(const TurnScope&) = delete;
+
+    static const WhyOver* current() { return current_; }  // null if there is none
+
+private:
+    static inline thread_local const WhyOver* current_ = nullptr;
+    const WhyOver* before_;
+};
 
 // While this exists, the questions of this thread are about something that `is_over` ends, and close then. One within
 // another changes nothing. The question of a script closes when the script is over: see ScriptClock::Question.
@@ -293,6 +313,7 @@ public:
     // If a hook wants a confirmation, the user is asked even if a rule allows the call, and that one answer
     // settles both. If a hook approves the call, there is no question, unless a rule asks or the call is about
     // a secret file. Deny rules always come first.
+    // See also TurnScope and QuestionScope.
     PermissionDecision check(const PermissionRequest& req, const HookVerdict* hook = nullptr);
 
     // What an answer "for this session" to this request does.
@@ -305,6 +326,7 @@ public:
 
 private:
     struct Call;
+    PermissionDecision decide(const PermissionRequest& asked, const HookVerdict* hook, const TurnScope::WhyOver* turn);
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;
     RuleAnswer<PermissionRule> rules_for_call(const PermissionRequest& req) const;
     bool shell_allowed(const std::vector<PermissionRule>& rules, const PermissionRequest& req,

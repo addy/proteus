@@ -24,6 +24,9 @@ struct CodeModeOptions {
     int timeout_ms = 30000;                        // 30s wall-clock cap
     size_t max_output_bytes = 49152;               // 48 KiB output cap
     std::function<bool()> should_cancel;           // optional cooperative cancel callback
+    // Which hook has ended the turn, as an error, or "". Then nothing new starts, calls that already run come to their end,
+    // and the script fails with that error.
+    std::function<std::string()> why_turn_ended;
     bool count_server_time = false;                // timeout_ms also covers the time that the script only waits for MCP servers
     std::string script_name = "<code_exec>";       // in the errors of the script
     // Why the script can't search the workspace with `glob` or `grep`, or "". Its SQL shows the same files.

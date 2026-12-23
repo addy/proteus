@@ -73,6 +73,7 @@ struct HookOutcome {
     std::string extra_context{};
     std::string instructions{};         // for the summary, from PreCompact hooks in Claude Code's format
     std::optional<std::string> stop{};  // the turn has to end, and why
+    std::string stopped_by{};           // the hook that wants this, as messages name it
     bool cut_off = false;               // a hook was stopped, so nobody knows what it would have done
 };
 
@@ -296,6 +297,9 @@ private:
 
 // Adds facts to the input for an event, which is a JSON object. Those without a value are left out.
 std::string add_hook_facts(const std::string& payload, const std::vector<std::pair<std::string, std::string>>& facts);
+
+// "guard.json, line 3, column 7: This PreToolUse hook has ended the turn: Budget used up", or "" if none wants that
+std::string why_turn_ended(const HookOutcome& hooks);
 
 // What the permission check has to know about the PreToolUse hooks of a call, if anything.
 std::optional<HookVerdict> verdict_of(const HookOutcome& before);

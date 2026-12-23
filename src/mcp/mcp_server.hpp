@@ -79,9 +79,16 @@ private:
     bool can_work(const std::string& name) const;
     // Whether the rules let `read` show a file that a resource consists of. Only files of the project have rules.
     bool may_show(Layer layer, const std::string& path) const;
+    // One call of the client. If it is a script, its calls belong to it.
+    struct ClientCall {
+        std::mutex mu;
+        std::string ended;  // which hook has ended it with "continue": false, and why, or "". Then no other call starts
+        std::string why_ended();
+    };
     ToolExecutionResult dispatch_tool(const std::string& name,
                                       const std::string& args_json,
-                                      const std::string& parent_call_id);
+                                      const std::string& parent_call_id,
+                                      ClientCall& request);
 
     McpServerOptions opts_;
     const OverlayFS* overlay_ = nullptr;
