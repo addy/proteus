@@ -110,6 +110,7 @@ uint8_t grapheme_cell_width(std::string_view grapheme);
 std::vector<GraphemeSlice> split_graphemes(std::string_view utf8);
 int display_width(std::string_view utf8);
 std::string truncate_display(std::string_view utf8, int max_cols, std::string_view ellipsis = "…");
+std::string_view display_end(std::string_view utf8, int max_cols);  // as much of the end as fits
 size_t prev_grapheme_offset(std::string_view utf8, size_t byte_pos);
 size_t next_grapheme_offset(std::string_view utf8, size_t byte_pos);
 

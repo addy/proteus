@@ -420,6 +420,16 @@ size_t next_grapheme_offset(std::string_view utf8, size_t byte_pos) {
     return std::min(utf8.size(), byte_pos + step);
 }
 
+std::string_view display_end(std::string_view utf8, int max_cols) {
+    size_t start = 0;
+    for (int too_wide = display_width(utf8) - max_cols; too_wide > 0 && start < utf8.size();) {
+        const size_t next = next_grapheme_offset(utf8, start);
+        too_wide -= grapheme_cell_width(utf8.substr(start, next - start));
+        start = next;
+    }
+    return utf8.substr(start);
+}
+
 // ---------------------------------------------------------------------------
 // CellBuffer
 // ---------------------------------------------------------------------------

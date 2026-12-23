@@ -2523,6 +2523,19 @@ TEST(forms_wait_until_the_user_stops_typing) {
     CHECK_CASE(!screen.app->has_modal() && screen.shows("fix the login page, please"), "the draft after the answer");
 }
 
+TEST(long_drafts_dont_hold_up_a_form) {
+    using proteus::tui::display_end;
+    EXPECT_TRUE(display_end("abc", 2) == "bc" && display_end("abc", 3) == "abc" && display_end("", 3).empty());
+    EXPECT_TRUE(display_end("東京x", 3) == "京x" && display_end("東京x", 2) == "x");  // these two are twice as wide
+
+    Screen screen;
+    screen.press(std::string(100000, 'x') + " in the last line");
+    AskedForm form(screen, "alpha");
+    const TimedCall frame([&] { return said(wait_until([&] { return screen.shows("(alpha)"); }) ? "shown" : "not shown"); });
+    CHECK_CASE(frame.output == "shown" && frame.ms < kAtOnceMs, frame.what());
+    CHECK_CASE(buffer_contains(screen.buf, "Draft: xxx") && buffer_contains(screen.buf, "xxx in the last line"), "the end of the draft");
+}
+
 TEST(forms_wait_for_the_approval_dialog) {
     Screen screen;
     proteus::PermissionRequest install{"shell", "make install", "Run shell command", "make install"};
