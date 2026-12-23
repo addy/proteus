@@ -974,8 +974,13 @@ TEST(plugin_tools_and_subagents_are_in_the_audit_log) {
     rig.perms.set_yolo(false);
     rig.perms.set_non_interactive(true);
     (void)agent->dispatch_tool_governed("subagent", R"({"prompt":"Go"})");
+    // A hook can refuse a subagent by what it is to do.
+    EXPECT_TRUE(rig.hooks.load_js_plugin_source("guard", "export default (agent) => agent.on('SubagentStart', (event) => "
+                                                         "JSON.stringify(event).includes('Break') ? { decision: 'deny', reason: 'Not that' } : {});").ok());
+    rig.perms.set_yolo(true);
+    (void)agent->dispatch_tool_governed("subagent", R"({"prompt":"Break it"})");
     const auto rows = rig.store.list_tool_audit(agent->session_id());
-    EXPECT_TRUE(rows.ok() && rows.value->size() == 4);
+    EXPECT_TRUE(rows.ok() && rows.value->size() == 5);
     const auto is_row = [&](size_t i, const char* tool, const char* args, const char* decision, bool is_error, const char* result) {
         const auto& row = (*rows.value)[i];
         CHECK_CASE(row.tool_name == tool && row.args_json == args && row.decision == decision && row.is_error == is_error && has(row.result_summary, result),
@@ -985,6 +990,7 @@ TEST(plugin_tools_and_subagents_are_in_the_audit_log) {
     is_row(1, "send_mail", "{}", "yolo", true, "To whom?");
     is_row(2, "subagent", R"({"prompt":"Look"})", "yolo", false, "Found it.");
     is_row(3, "subagent", R"({"prompt":"Go"})", "deny", true, "Permission denied");
+    is_row(4, "subagent", R"({"prompt":"Break it"})", "deny", true, "Not that");
 
     // --replay knows the rules about them, also those that are only for what a question names.
     const auto replayed = [&] {
@@ -994,10 +1000,10 @@ TEST(plugin_tools_and_subagents_are_in_the_audit_log) {
         return all;
     };
     rig.perms.set_yolo(true);
-    CHECK_CASE(replayed() == "yolo yolo yolo yolo", replayed());
+    CHECK_CASE(replayed() == "yolo yolo yolo yolo deny", replayed());
     rig.perms.add_rule({PermissionEffect::Deny, "send_mail", "plugin", "test"});
     rig.perms.add_rule({PermissionEffect::Allow, "subagent", "child-agent", "test"});
-    CHECK_CASE(replayed() == "deny deny allow allow", replayed());
+    CHECK_CASE(replayed() == "deny deny allow allow deny", replayed());
 }
 
 // --- TypeScript and JavaScript ---

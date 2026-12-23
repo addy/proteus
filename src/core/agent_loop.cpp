@@ -3474,7 +3474,10 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         if (permissions_) dec = permissions_->check({"subagent", "child-agent", "Spawn in-process subagent", effective_args}, hook_question);
         t0 = unix_now_ms();
         if (!dec.allowed) return logged({"Permission denied: " + dec.reason, true, "", dec.decision_label}, dec.decision_label);
-        return apply_post_hook(logged(run_subagent_tool(effective_args, should_cancel), dec.decision_label));
+        ToolExecutionResult res = run_subagent_tool(effective_args, should_cancel);
+        // A SubagentStart hook can still have refused it. Whoever cancels it hasn't decided about it.
+        const bool refused = res.decision_label == "deny" && !ends_soon() && !(should_cancel && should_cancel());
+        return apply_post_hook(logged(std::move(res), refused ? "deny" : dec.decision_label));
     }
 
     // 4. Plugin-registered JS tools

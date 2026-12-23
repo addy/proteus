@@ -478,6 +478,11 @@ Result<ReplayReport> replay_entries_policies(const std::vector<CassetteEntry>& e
             if (ho.updated_input.has_value()) {
                 effective_args = *ho.updated_input;
             }
+            if (e.tool_name == "subagent" && ho.action != HookAction::Deny) {
+                const HookOutcome start = hooks->fire(
+                    HookEvent::SubagentStart, replay_detail::make_replay_hook_payload(source_id, "subagent", effective_args, "", ""), "subagent");
+                if (start.action == HookAction::Deny) ho = start;
+            }
             if (ho.action == HookAction::Deny) {
                 hook_denied = true;
                 step.blocked_by_hook = true;
