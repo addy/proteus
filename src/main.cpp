@@ -594,6 +594,7 @@ int cmd_info(const proteus::OverlayFS& overlay,
                          m.transport == proteus::McpTransportKind::Stdio ? m.command.c_str()
                                                                          : m.url.c_str(),
                          m.disabled ? " (disabled)" : "");
+            for (const auto& line : proteus::describe_sources(m.from)) std::fprintf(stdout, "      %s\n", line.c_str());
         }
     }
 
@@ -2089,8 +2090,12 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     perms.set_default_shell(proteus::resolve_shell_spec(tool_shell.spec).kind);
 
     proteus::McpManager mcp(&http, &store, &perms);
-    if (auto st = mcp.load_configs(overlay, mcp_cfg_path, strict_mcp); !st.ok()) {
+    std::vector<std::string> mcp_mistakes;
+    if (auto st = mcp.load_configs(overlay, mcp_cfg_path, strict_mcp, &mcp_mistakes); !st.ok()) {
         return output.fail(1, "Error loading MCP config: " + st.error->message);
+    }
+    if (!no_mcp) {
+        for (const auto& mistake : mcp_mistakes) report(mistake);
     }
 
     proteus::HookEngine hooks(&mcp);
@@ -2109,13 +2114,11 @@ int run(int argc, char** argv, proteus::PrintOutput& output) {
     }
     if (!can_go_on(hooks_loaded)) return output.fail(1, hooks_loaded.error->message);
 
-    // Tokens that stay here although the project's files ask for them, and settings that aren't used. Without a
-    // word about it, a server would just look broken.
+    // Tokens that stay here although the project's files ask for them. Without a word about it, a server would
+    // just look broken.
     std::vector<std::string> held_back = cfg.notices;
     for (const auto& [_, server] : mcp.configs()) {
-        for (const std::string* notice : {&server.held_back, &server.notice}) {
-            if (!notice->empty() && !no_mcp) held_back.push_back(*notice);
-        }
+        if (!server.held_back.empty() && !no_mcp) held_back.push_back(server.held_back);
     }
     if (!notice_in_tui) {
         for (const auto& line : held_back) output.say("warning", "proteus: ", line);
