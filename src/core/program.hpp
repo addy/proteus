@@ -90,6 +90,9 @@ public:
     // These reach the whole group. A program that was started without `own_group` is alone in it.
     void ask_to_stop();  // SIGTERM. Windows has nothing like it, so nothing happens there
     void kill_all();
+    // Also reaches what a program without a group of its own has started. A program stays if the one that has started it is
+    // gone, or if it runs as another user.
+    void kill_with_children();
     bool anything_runs() const;
 
     // From now on, whatever still runs goes on when Proteus ends...
@@ -119,6 +122,10 @@ struct ProgramStart {
 
 // Starts a program with exactly these arguments, in exactly this folder, or says why it can't.
 Result<StartedProgram> start_program(const ProgramStart& start);
+
+// POSIX: each program that runs, and the one that has started it. Linux has that in /proc. Elsewhere, ps knows it. Empty if
+// that doesn't work.
+std::vector<std::pair<pid_t, pid_t>> programs_and_parents(bool ask_ps);
 
 // When SIGINT, SIGTERM or SIGHUP ends Proteus, `call` comes first. It runs in the signal handler, so it can only use
 // async-signal-safe functions.

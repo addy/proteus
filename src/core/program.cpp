@@ -602,33 +602,35 @@ std::string prog_proc_file(const std::string& path) {
     return out;
 }
 
+// Calls `each` for all programs that /proc has: with the number, the state, the parent, and the group.
+void prog_each(DIR* proc, const std::function<void(pid_t, char, int, int)>& each) {
+    while (const dirent* entry = readdir(proc)) {
+        const pid_t pid = std::atoi(entry->d_name);
+        if (pid <= 0) continue;
+        const std::string stat = prog_proc_file("/proc/" + std::to_string(pid) + "/stat");  // pid (name) state parent group
+        const size_t name_end = stat.rfind(") ");
+        char state = 0;
+        int parent = 0, group = 0;
+        if (name_end != std::string::npos && std::sscanf(stat.c_str() + name_end + 2, "%c %d %d", &state, &parent, &group) == 3) each(pid, state, parent, group);
+    }
+}
+
 // What still runs in a group, in a form that kill() takes: on Linux the programs, elsewhere the group.
 // `all` includes programs that ignore Ctrl+C. They were started with & or nohup, to go on.
 std::vector<pid_t> prog_left_in_group(pid_t group, bool all) {
     std::vector<pid_t> left;
     if (kill(-group, 0) != 0 && errno != EPERM) return left;
     DIR* proc = process_is_linux_host() ? opendir("/proc") : nullptr;
-    if (!proc) left.push_back(-group);
-    while (const dirent* entry = proc ? readdir(proc) : nullptr) {
-        const pid_t pid = std::atoi(entry->d_name);
-        if (pid <= 0) continue;
-        const std::string folder = "/proc/" + std::to_string(pid);
-        const std::string stat = prog_proc_file(folder + "/stat");  // pid (name) state parent group
-        const size_t name_end = stat.rfind(") ");
-        char state = 0;
-        int parent = 0, its_group = 0;
-        if (name_end == std::string::npos ||
-            std::sscanf(stat.c_str() + name_end + 2, "%c %d %d", &state, &parent, &its_group) != 3 ||
-            its_group != group || state == 'Z') {
-            continue;
-        }
-        const std::string status = all ? "" : prog_proc_file(folder + "/status");
+    if (!proc) return {-group};
+    prog_each(proc, [&](pid_t pid, char state, int, int its_group) {
+        if (its_group != group || state == 'Z') return;
+        const std::string status = all ? "" : prog_proc_file("/proc/" + std::to_string(pid) + "/status");
         const size_t ignored = status.find("\nSigIgn:");
         const bool ignores_it = ignored != std::string::npos &&
                                 (std::strtoull(status.c_str() + ignored + 8, nullptr, 16) >> (SIGINT - 1) & 1) != 0;
         if (all || pid == group || !ignores_it) left.push_back(pid);
-    }
-    if (proc) closedir(proc);
+    });
+    closedir(proc);
     return left;
 }
 
@@ -665,6 +667,65 @@ void StartedProgram::kill_all() {
     } else {
         (void)kill(own_group_ ? -pid_ : pid_, SIGKILL);
     }
+}
+
+// A program that is stopped starts nothing more. The numbers of its children stay theirs, too, because it can't take note of
+// their end. So every program is stopped before anybody looks for its children, and none of another program is ended.
+void StartedProgram::kill_with_children() {
+    if (pid_ <= 0 || own_group_ || process_is_windows_host()) return kill_all();
+    std::vector<pid_t> stopped = {pid_};
+    (void)kill(pid_, SIGSTOP);
+    for (size_t looked_at = 0; looked_at < stopped.size();) {
+        looked_at = stopped.size();
+        for (const auto& [pid, parent] : programs_and_parents(/*ask_ps=*/!process_is_linux_host())) {
+            const auto end = stopped.begin() + static_cast<ptrdiff_t>(looked_at);
+            if (std::find(stopped.begin(), end, parent) == end || std::find(stopped.begin(), stopped.end(), pid) != stopped.end()) continue;
+            (void)kill(pid, SIGSTOP);
+            stopped.push_back(pid);
+        }
+    }
+    for (const pid_t pid : stopped) (void)kill(pid, SIGKILL);
+}
+
+std::vector<std::pair<pid_t, pid_t>> programs_and_parents(bool ask_ps) {
+    std::vector<std::pair<pid_t, pid_t>> all;
+    if (!ask_ps) {
+        if (DIR* proc = opendir("/proc")) {
+            prog_each(proc, [&](pid_t pid, char, int parent, int) { all.emplace_back(pid, parent); });
+            closedir(proc);
+        }
+        return all;
+    }
+    // Not with run_program(), which starts nothing more once Proteus has to end.
+    int fds[2];
+    if (!open_pipe(fds)) return all;
+    ProgramStart ps;
+    ps.argv = {"/bin/ps", "-A", "-o", "pid=", "-o", "ppid="};
+    ps.out = fds[1];
+    ps.own_group = true;
+    auto started = start_program(ps);
+    close(fds[1]);
+    std::string text;
+    if (started.ok()) {
+        const int64_t until = unix_now_ms() + 1000;
+        char buf[4096];
+        while (true) {
+            struct pollfd ready {fds[0], POLLIN, 0};
+            const int64_t left = until - unix_now_ms();
+            if (left <= 0) break;
+            if (poll(&ready, 1, static_cast<int>(left)) <= 0) continue;
+            const ssize_t n = read(fds[0], buf, sizeof(buf));
+            if (n > 0) text.append(buf, static_cast<size_t>(n));
+            else if (n == 0 || errno != EINTR) break;
+        }
+        started.value->kill_all();
+        (void)prog_reap(started.value->pid(), nullptr, 0);
+    }
+    close(fds[0]);
+    const char* at = text.c_str();
+    int pid = 0, parent = 0, length = 0;
+    for (; std::sscanf(at, "%d %d%n", &pid, &parent, &length) == 2; at += length) all.emplace_back(pid, parent);
+    return all;
 }
 
 bool StartedProgram::anything_runs() const {
