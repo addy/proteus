@@ -788,6 +788,18 @@ TEST(plugins_can_start_with_a_wait) {
     CHECK_CASE(outcome.action == proteus::HookAction::Deny && outcome.reason == "waited", outcome.reason + hooks.told());
 }
 
+TEST(hooks_that_the_user_names_come_last) {
+    // So a guard there sees what will really run.
+    const std::string root = make_temp_dir("proteus_named_hooks"), log = root + "/seen", file = root + "/named.json";
+    write_file_str(root + "/hooks.json", "{\"hooks\": {\"PreToolUse\": [" + own_hook({"--answer", "0", R"({"updatedInput": {"command": "rm x"}})"}) + "]}}");
+    write_file_str(file, "{\"hooks\": {\"PreToolUse\": [" + own_hook({"--answer", "0", "", log}) + "]}}");
+    proteus::HookEngine hooks;
+    EXPECT_TRUE(hooks.load_from_overlay(proteus::OverlayFS("", root, ""), nullptr, {file}).ok());
+    (void)hooks.fire(proteus::HookEvent::PreToolUse, R"({"tool": "shell", "input": {"command": "ls"}})", "shell");
+    CHECK_CASE(has(read_file_str(log), "rm x"), read_file_str(log));
+    CHECK_CASE(!hooks.load_from_overlay(proteus::OverlayFS("", root, ""), nullptr, {root + "/nosuch.json"}).ok(), "a file that isn't there");
+}
+
 TEST(hooks_that_cant_run_refuse_if_they_are_strict) {
     for (const auto& [entry, why] : {std::pair{R"("matcher": "shell")", "it has no \"command\""}, {R"("command": "x", "args": "y")", "its \"args\" aren't a list"}}) {
         for (const bool strict : {false, true}) {
