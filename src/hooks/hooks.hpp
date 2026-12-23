@@ -151,7 +151,7 @@ struct RegisteredHooks {
     std::vector<PluginHandler> handlers;  // in the order in which they run
     std::vector<ShellHookSpec> shell_hooks;
     std::vector<LoadedPluginInfo> plugins;
-    std::string called_server;        // the MCP server that a plugin waits for right now
+    std::string called_servers[2];    // the MCP servers that a plugin of the user and one of the project wait for right now
     std::string output_folder;        // for images and other files from MCP servers
 };
 
@@ -179,6 +179,8 @@ public:
     // From now on, each hook that fails is reported again.
     void start_session();
     void report(const std::string& text) const;
+    // Only the first time in a session. `id` tells it from all others.
+    void report_once(const std::string& id, const std::string& text) const;
 
     // How long plugins may compute: 10 seconds for an event, 30 for a tool or a command. The time in which they only
     // wait for MCP servers doesn't count. `should_cancel` ends them early, also while they wait for another one.
@@ -242,8 +244,13 @@ public:
     bool has_tool_hooks() const;
 
 private:
-    // The plugins of a project have a runtime of their own. So they can't reach what belongs to those of the user.
-    Impl*& plugins_locked(bool of_project) { return of_project ? project_plugins_ : own_plugins_; }
+    // The plugins of a project have a runtime of their own. So they can't reach what belongs to those of the user, and neither
+    // of the two has to wait until the other is done.
+    struct Runtime {
+        std::mutex mu;  // for as long as one of its plugins runs
+        Impl* plugins = nullptr;
+    };
+    Runtime& runtime_of(bool of_project) { return of_project ? project_runtime_ : own_runtime_; }
     Status ensure_js_runtime_locked(bool of_project);
     // Calls a function in the runtime of these plugins with two texts, and returns its answer.
     Result<std::string> call_js_locked(Impl* plugins,
@@ -260,10 +267,8 @@ private:
                            const std::string& way_out = "") const;
 
     McpManager* mcp_ = nullptr;
-    std::mutex mu_;  // the plugins' runtimes, for as long as one of them runs
+    Runtime own_runtime_, project_runtime_;
     mutable std::mutex materialize_mu_;
-    Impl* own_plugins_ = nullptr;
-    Impl* project_plugins_ = nullptr;
     mutable RegisteredHooks registered_;
     int event_limit_ms_ = 10000;
     int tool_limit_ms_ = 30000;
