@@ -343,14 +343,15 @@ std::string trust_fingerprint(const ProjectFolder& folder) {
 
 // --- Which project it is ---
 
-// The real path with forward slashes, C:/dir on Windows, or empty when there is no such path.
+// The real path with forward slashes, C:/dir on Windows, or empty when there is no such path. A folder has one real path,
+// also if a junction leads to it, so that an answer counts for all its names and can be removed under each of them.
 std::string trust_real_path(const std::string& path) {
     char buf[4096];
     if (path.empty() || !realpath(path.c_str(), buf)) return "";
-    return trust_with_drive(normalize_slashes(buf));
+    return real_path(trust_with_drive(normalize_slashes(buf))).path;
 }
 
-TrustFolderReader::TrustFolderReader(const std::string& root) : root_(root), real_root_(real_path(trust_real_path(root)).path) {}
+TrustFolderReader::TrustFolderReader(const std::string& root) : root_(root), real_root_(trust_real_path(root)) {}
 
 std::string trust_parent(const std::string& path) {
     size_t slash = path.rfind('/');

@@ -2693,4 +2693,77 @@ TEST(an_answer_covers_only_what_was_shown) {
     EXPECT_TRUE(start(true).status == "trusted" && asked);
 }
 
+// On Windows, a link to a folder is a junction here, which looks like a normal folder to most programs.
+TEST(links_to_folders_count_as_what_they_lead_to) {
+    const std::string base = make_temp_dir("proteus_folder_links"), ws = base + "/work", project = ws + "/.proteus", outside = base + "/outside";
+    for (const std::string& folder : {project, outside, ws + "/sub", base + "/user"}) (void)proteus::ensure_dir_recursive(folder);
+    write_file_str(project + "/check.ts", "export default () => true;\n");
+    EXPECT_TRUE(make_folder_link(ws, base + "/alias") && make_folder_link(project, ws + "/joined") && make_folder_link(outside, ws + "/away") &&
+                make_folder_link(ws + "/sub", ws + "/near") && make_folder_link(outside, project + "/tools"));
+
+    // One answer counts for both names of a project.
+    int questions = 0;
+    const auto start = [&](const std::string& folder) {
+        proteus::OverlayFS overlay("", base + "/user", folder + "/.proteus");
+        overlay.withhold_project();
+        proteus::ProjectTrustOptions options;
+        options.ask = [&](const proteus::ProjectQuestion&) {
+            ++questions;
+            return proteus::ProjectAnswer::Trust;
+        };
+        return proteus::apply_project_trust(overlay, options).status;
+    };
+    for (const std::string& folder : {base + "/alias", ws}) CHECK_CASE(start(folder) == "trusted", folder);
+    CHECK_CASE(questions == 1, "questions: " + std::to_string(questions));
+
+    // A project's script runs only as it was when Proteus started, whatever name it has.
+    AgentRig rig("proteus_folder_links_rig", "");
+    rig.cfg.workspace_dir = ws;
+    rig.overlay = proteus::OverlayFS("", base + "/user", project);
+    rig.overlay.withhold_project();
+    proteus::ProjectTrustOptions this_run;
+    this_run.trust_for_this_run = true;
+    (void)proteus::apply_project_trust(rig.overlay, this_run);
+    const auto agent = rig.agent();
+    CHECK_CASE(agent->run_verify_pipeline({}, "", 1, 1, {}, "joined/check.ts").passed, "the script is as it was");
+    write_file_str(project + "/check.ts", "export default () => ({pass: true, summary: 'changed'});\n");
+    for (const char* script : {".proteus/check.ts", "joined/check.ts"}) {
+        const auto verdict = agent->run_verify_pipeline({}, "", 1, 1, {}, script);
+        CHECK_CASE(!verdict.passed && has(verdict.summary, "it is new or changed since Proteus started"), std::string(script) + ": " + verdict.summary);
+    }
+
+    // Nothing is written or deleted outside of the project.
+    proteus::PromotedToolRegistry tools;
+    proteus::PromotedToolDef tool;
+    tool.name = "two";
+    tool.description = "Two";
+    tool.source_ts = "export default () => 2;";
+    const proteus::OverlayFS overlay("", base + "/user", project);
+    const auto saved = tools.save_tool(tool, proteus::ToolPromoteScope::Project, false, overlay, nullptr, "", {}, ws);
+    CHECK_CASE(!saved.ok() && !file_exists(outside + "/two.ts"), "a saved tool");
+    write_file_str(outside + "/two.ts", "export default () => 2;");
+    const auto removed = tools.remove_tool("two", proteus::ToolPromoteScope::Project, overlay, nullptr, "", ws);
+    CHECK_CASE(!removed.ok() && file_exists(outside + "/two.ts"), "a deleted tool");
+
+    proteus::DryRunOverlay changes;
+    EXPECT_TRUE(changes.set_virtual_file(ws + "/new.txt", "", false, "text\n").ok());
+    const auto away = changes.save_patch_to_workspace(ws, "away/changes.patch");
+    CHECK_CASE(!away.ok() && !file_exists(outside + "/changes.patch"), "a patch");
+    const auto near = changes.save_patch_to_workspace(ws, "near/changes.patch");
+    CHECK_CASE(near.ok() && file_exists(ws + "/sub/changes.patch"), "a patch behind a link inside the project: " + (near.ok() ? "" : near.error->message));
+
+    // Git follows such a link, and may find another repository there, with settings of its own.
+    for (const std::string& folder : {ws + "/.git", base + "/other/.git", base + "/other/sub"}) (void)proteus::ensure_dir_recursive(folder);
+    EXPECT_TRUE(make_folder_link(base + "/other/sub", ws + "/other"));
+    proteus::ShellContext bash;
+    bash.kind = "bash";
+    bash.workspace_dir = ws;
+    for (const char* command : {"git -C near status", "cd near && git status", "git -C sub/.. status"}) {
+        CHECK_CASE(proteus::is_readonly_shell_command(command, bash), command);
+    }
+    for (const char* command : {"git -C other status", "cd other && git status", "git -C other/.. status", "cd other/.. && git status"}) {
+        CHECK_CASE(!proteus::is_readonly_shell_command(command, bash), std::string(command) + " needs an answer");
+    }
+}
+
 }  // namespace
