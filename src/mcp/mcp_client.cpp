@@ -2517,7 +2517,7 @@ std::map<std::string, McpManager::Summary> McpManager::summaries() const {
 std::vector<ToolSpec> McpManager::direct_tool_specs() {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<ToolSpec> out;
-    std::set<std::string> names;
+    std::set<std::string> own_names, sent_names;
     std::string server, tool;
     for (const auto& [sname, list] : cached_tools_) {
         auto cfg_it = configs_.find(sname);
@@ -2527,14 +2527,18 @@ std::vector<ToolSpec> McpManager::direct_tool_specs() {
         for (const auto& t : list) {
             ToolSpec spec;
             spec.name = make_qualified_tool_name(sname, t.name);
-            // A provider refuses a list with two tools of the same name. The model gets the one that a call finds.
-            if (!split_tool_name(spec.name, server, tool) || server != sname) continue;
-            if (!names.insert(provider_tool_name(spec.name)).second) continue;
+            if (!split_tool_name(spec.name, server, tool) || server != sname) continue;  // a call finds another one
+            own_names.insert(spec.name);
             spec.description = "[MCP:" + sname + "] " + t.description;
             spec.input_schema_json = t.input_schema_json;
             out.push_back(std::move(spec));
         }
     }
+    // A provider refuses a list with two tools of the same name. The model gets the one that a call finds.
+    std::erase_if(out, [&](const ToolSpec& spec) {
+        const std::string sent = provider_tool_name(spec.name);
+        return (sent != spec.name && own_names.count(sent) > 0) || !sent_names.insert(sent).second;
+    });
     return out;
 }
 
