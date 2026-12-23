@@ -907,6 +907,7 @@ def failing_hooks(box):
     with Terminal(box.command("--tui", "-i", "Look.", *options), box.workspace, box.environment(), timeout=TIMEOUT) as terminal:
         terminal.wait_for("Looked twice.")
         assert shows(terminal, before) and "no-such-guard" in terminal.text(), terminal.text()
+        terminal.wait_for("Ask Proteus")  # while the turn still runs, Ctrl+C only ends that
         terminal.press("\x03\x03")
         code = terminal.wait_for_exit()
         assert code == 0 and shows(terminal, after), (code, terminal.text())
