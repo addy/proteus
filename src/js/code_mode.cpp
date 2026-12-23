@@ -99,6 +99,7 @@ struct SandboxState {
     std::string script_name;
     int script_lines = 0;
     std::vector<FailedPromise> unhandled;  // nothing in the script has asked for their results so far
+    JSValue show = JS_UNDEFINED;           // __show, how the model sees a value
 };
 
 int qjs_interrupt_handler(JSContext* ctx, void* opaque) {
@@ -117,7 +118,8 @@ int qjs_interrupt_handler(JSContext* ctx, void* opaque) {
     return memory_stops_script(JS_GetRuntime(ctx)) ? 1 : 0;
 }
 
-std::string js_val_to_string(JSContext* ctx, JSValueConst val) {
+// `replacer` is the one of JSON.stringify().
+std::string js_val_to_string(JSContext* ctx, JSValueConst val, JSValueConst replacer = JS_UNDEFINED) {
     if (JS_IsUndefined(val)) return "undefined";
     if (JS_IsNull(val)) return "null";
     if (JS_IsString(val) || is_js_error(ctx, val)) {
@@ -126,7 +128,7 @@ std::string js_val_to_string(JSContext* ctx, JSValueConst val) {
         if (s) JS_FreeCString(ctx, s);
         return out;
     }
-    JSValue json = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+    JSValue json = JS_JSONStringify(ctx, val, replacer, JS_UNDEFINED);
     if (!JS_IsException(json) && JS_IsString(json)) {
         const char* s = JS_ToCString(ctx, json);
         std::string out = to_valid_utf8(s ? s : "");
@@ -208,7 +210,7 @@ JSValue js_host_log(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValue
 
     for (int i = 0; i < argc; ++i) {
         if (i > 0) st->logs.push_back(' ');
-        st->logs += js_val_to_string(ctx, argv[i]);
+        st->logs += js_val_to_string(ctx, argv[i], st->show);
     }
     st->logs.push_back('\n');
     if (st->logs.size() > st->max_output_bytes) {
@@ -671,7 +673,16 @@ JSValue js_session_delete_promoted_tool(JSContext* ctx, JSValueConst /*this_val*
     return parsed;
 }
 
+// Its result is the function __show.
 constexpr const char* kBootstrapJs = R"JS(
+// For JSON.stringify(), which would show these as {}
+const __show = ((Map, Set, Error) => (key, value) => {
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Map) return [...value.keys()].every((k) => typeof k === "string") ? Object.fromEntries(value) : [...value];
+  if (value instanceof Set) return [...value];
+  return value instanceof Error ? String(value) : value;
+})(Map, Set, Error);
+
 // Rows for console.table() in Markdown, because a model reads them
 const __table = (data, columns) => {
   if (Object(data) !== data) return data;
@@ -680,7 +691,7 @@ const __table = (data, columns) => {
   const names = columns ?? [...new Set(rows.flatMap(([, row]) => (isRow(row) ? Object.keys(row) : [])))];
   const others = rows.some(([, row]) => !isRow(row)) ? ["Values"] : [];
   const line = (cells) =>
-    "| " + cells.map((c) => (isRow(c) ? JSON.stringify(c) : String(c ?? "")).replace(/\s+/g, " ").replaceAll("|", "\\|")).join(" | ") + " |";
+    "| " + cells.map((c) => (isRow(c) ? JSON.stringify(c, __show) : String(c ?? "")).replace(/\s+/g, " ").replaceAll("|", "\\|")).join(" | ") + " |";
   return [
     line(["(index)", ...names, ...others]),
     line(["-", ...names, ...others].map(() => "---")),
@@ -779,6 +790,8 @@ globalThis.session = {
     }
   },
 };
+
+__show;
 )JS";
 
 }  // namespace
@@ -933,7 +946,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
         JS_FreeRuntime(rt);
         return {"Code Mode bootstrap error: " + err, true, 0, "", false, false};
     }
-    JS_FreeValue(ctx, boot);
+    state.show = boot;
 
     ScriptFrame frame{"(async () => {\n", "\n})()", ""};
     if (promoted_args_json) {
@@ -1139,7 +1152,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
                           (JS_HasException(ctx) ? js_exception_to_string(ctx, max_error_bytes) : "value is not JSON-serializable (e.g. function or symbol)"));
                 JS_FreeValue(ctx, j);
             } else if (!JS_IsUndefined(val)) {
-                shown = js_val_to_string(ctx, val);
+                shown = js_val_to_string(ctx, val, state.show);
             }
             JS_FreeValue(ctx, val);
             JSValue problem = JS_GetException(ctx);
@@ -1179,6 +1192,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
 
     cleanup_async_calls();
     JS_FreeValue(ctx, promise);
+    JS_FreeValue(ctx, state.show);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     return out;

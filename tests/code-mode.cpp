@@ -1162,8 +1162,8 @@ TEST(every_kind_of_error_has_a_text) {
         const std::string output = lines_only(run_alone(s.code).output);
         CHECK_CASE(output == s.result, std::string(s.code) + " -> " + output);
     }
-    const auto caught = run_alone("try { atob('?'); } catch (e) { console.log('failed:', e); }");
-    CHECK_CASE(!caught.is_error && caught.output.starts_with("failed: InvalidCharacterError: "), caught.output);
+    const auto caught = run_alone("try { atob('?'); } catch (e) { console.log('failed:', e); return { e }; }");
+    CHECK_CASE(!caught.is_error && caught.output.starts_with("failed: InvalidCharacterError: ") && has(caught.output, "{\"e\":\"InvalidCharacterError: "), caught.output);
 
     AgentRig rig("proteus_error_texts", kNoServer);
     EXPECT_TRUE(rig.hooks.load_js_plugin_source("decoder", "export default (agent) => agent.registerTool({ name: 'decode', description: 'Decodes', "
@@ -1182,6 +1182,13 @@ TEST(scripts_have_what_browsers_and_node_have) {
         // What the docs say is there, and what isn't
         {"return ['atob', 'btoa', 'performance', 'queueMicrotask', 'URLSearchParams'].every((name) => name in globalThis) &&\n"
          "  !['fetch', 'process', 'Buffer', 'Intl'].some((name) => name in globalThis) && performance.now() >= 0;", "true"},
+        // What JSON shows as {}, although the model wants to see it. JSON itself stays as it is.
+        {"return new Map([['a', 1], ['b', { c: new Set([2, 3]) }]]);", "{\"a\":1,\"b\":{\"c\":[2,3]}}"},
+        {"return { byId: new Map([[1, 'x'], [2, 'y']]), none: new Set() };", "{\"byId\":[[1,\"x\"],[2,\"y\"]],\"none\":[]}"},
+        {"console.log('found', new Set(['a']), new Map([['k', 1]]));\nconsole.table([{ a: new Set([1]) }]);", "found [\"a\"] {\"k\":1}\n| (index) | a |\n| --- | --- |\n| 0 | [1] |\n"},
+        {"return await Promise.allSettled([Promise.reject(new TypeError('no')), 1]);", "[{\"status\":\"rejected\",\"reason\":\"TypeError: no\"},{\"status\":\"fulfilled\",\"value\":1}]"},
+        {"return JSON.stringify([new Map([['a', 1]]), new Error('x')]);", "[{},{}]"},
+        {"globalThis.Map = globalThis.Set = globalThis.Error = null;\nreturn { a: [1, null] };", "{\"a\":[1,null]}"},
         // structuredClone
         {"const a = { list: [1, { b: 2 }], when: new Date(5), map: new Map([['k', new Set([1])]]), bytes: new Uint8Array([1, 2]), re: /x/gi };\na.self = a;\n"
          "const c = structuredClone(a);\nc.list[1].b = 3;\nreturn [a.list[1].b, c.list[1].b, c.when.getTime(), c.map.get('k').has(1), c.bytes[1], String(c.re), c.self === c].join();",
