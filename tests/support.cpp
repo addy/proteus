@@ -102,7 +102,12 @@ void run_test(const TestCase& t) {
     int before = g_failed_checks_before = g_failed_checks;
     g_running_test = t.name.data();
     g_skip_reasons.clear();
+    std::fflush(stdout);
     t.fn();
+    // On Windows, stdout and stderr each have a place of their own in the file of run_tests.py. The result goes behind
+    // whatever Proteus has said on stderr.
+    std::fflush(stdout);
+    (void)lseek(STDOUT_FILENO, 0, SEEK_END);
     if (g_failed_checks != before) {
         ++g_failed;
         std::fprintf(stderr, "  FAIL %s\n", t.name.data());
