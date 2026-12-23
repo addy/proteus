@@ -46,7 +46,12 @@ public:
 
     StrippedScript run(bool valid_javascript) {
         while (tok_.kind != TsKind::End) {
-            if (!statement()) next();
+            const auto before = static_cast<std::ptrdiff_t>(edits_.size());
+            if (statement()) continue;
+            next();
+            if (!valid_javascript) continue;
+            // It's right as JavaScript, but not as TypeScript. So what was read as "<A, B>" are two comparisons.
+            edits_.erase(std::remove_if(edits_.begin() + before, edits_.end(), [&](const Edit& e) { return at(e.start) == '<'; }), edits_.end());
         }
         return {result(valid_javascript), unsupported_, has_default_export_};
     }
@@ -701,22 +706,56 @@ private:
                 if (tok_.on_new_line || !starts_expression()) return true;
                 continue;
             }
-            if (!operand()) return false;
-            for (;;) {
-                if (is_one_of({"as", "satisfies"}) && !tok_.on_new_line) {
-                    if (!assertion()) return false;
-                } else if (!eat_operator(has_in)) {
-                    break;
-                } else if (!operand()) {
-                    return false;
-                }
-            }
+            if (!operation(has_in)) return false;
             if (eat("?")) {
                 if (!assignment(true, true) || !eat(":")) return false;
             } else if (!eat_assignment_operator()) {
                 return true;
             }
         }
+    }
+
+    // Operands with operators between them. "a + b as number * 2" is "(a + b) * 2", so without the type, what belongs to
+    // an "as" can need parentheses.
+    bool operation(bool has_in) {
+        size_t left = tok_.start;  // where it would start
+        int loosest = kTightest;   // the operator in it that binds the least
+        if (!operand()) return false;
+        for (;;) {
+            const size_t end = last_end_;
+            const bool has_type = is_one_of({"as", "satisfies"}) && !tok_.on_new_line;
+            if (has_type && !assertion()) return false;
+            join_greater();
+            const int strength = strength_of_operator(has_in);
+            if (has_type) {
+                if (strength <= loosest && !is("**")) continue;
+                cut(left, left, "(");
+                cut(end, end, ")");
+                loosest = kTightest;
+                continue;
+            }
+            if (strength == 0) return true;
+            next();
+            if (strength < kComparison) {
+                left = tok_.start;
+                loosest = kTightest;
+            } else {
+                loosest = std::min(loosest, strength);
+            }
+            if (!operand()) return false;
+        }
+    }
+
+    // How tight the operator here binds, or 0 if there is none. An "as" binds like a comparison.
+    static constexpr int kComparison = 2;
+    static constexpr int kTightest = 6;
+    int strength_of_operator(bool has_in) const {
+        if (!is_operator(has_in)) return 0;
+        if (is("**")) return kTightest;
+        if (is_one_of({"*", "/", "%"})) return 5;
+        if (is_one_of({"+", "-"})) return 4;
+        if (is_one_of({"<<", ">>", ">>>"})) return 3;
+        return is_one_of({"<", ">", "<=", ">=", "instanceof", "in"}) ? kComparison : 1;
     }
 
     // "x as T" and "x satisfies T"
@@ -744,13 +783,6 @@ private:
         return (has_in && is("in")) ||
                is_one_of({"instanceof", "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "&&", "||", "??",
                           "==", "!=", "===", "!==", "<", ">", "<=", ">="});
-    }
-
-    bool eat_operator(bool has_in) {
-        join_greater();
-        if (!is_operator(has_in)) return false;
-        next();
-        return true;
     }
 
     bool eat_assignment_operator() {
@@ -839,11 +871,12 @@ private:
         const size_t start = tok_.start;
         next();
         if (!(eat("const") || type()) || !eat(">")) return false;
-        // Nothing in the line of a "return" would mean that it returns nothing, so parentheses start there.
-        const bool breaks = has_line_break(start, tok_.start);
-        cut(start, last_end_, breaks ? "(" : "");
+        // Without the type, "{" could start a block, and the others a declaration. Nothing in the line of a "return" would
+        // mean that it returns nothing.
+        const bool needs_parentheses = is_one_of({"{", "function", "class"}) || is_async_function() || has_line_break(start, tok_.start);
+        cut(start, last_end_, needs_parentheses ? "(" : "");
         if (!operand()) return false;
-        if (breaks) cut(last_end_, last_end_, ")");
+        if (needs_parentheses) cut(last_end_, last_end_, ")");
         return true;
     }
 
@@ -896,17 +929,17 @@ private:
         }
     }
 
-    // The "<A, B>" of "f<A, B>(x)". If this isn't a comparison is decided by the token after it, as in TypeScript.
+    // The "<A, B>" of "f<A, B>(x)". If this isn't a comparison is decided by what comes after it, as in TypeScript.
     bool type_arguments_of_call() {
         const size_t start = tok_.start;
-        if (!type_arguments()) return false;
+        if (!type_arguments() || at(last_end_) == '=') return false;  // "a < b >= c"
         const bool is_call = is("(") || tok_.kind == TsKind::Template;
         if (!is_call) {
             if (is_one_of({"<", ">", "+", "-"})) return false;
             const bool ends = tok_.on_new_line || is_operator(true) || is_one_of({"as", "satisfies"});
             if (!ends && starts_expression()) return false;
         }
-        cut(start, last_end_, "", is_call);
+        cut(start, last_end_, "", is_call || tok_.on_new_line);
         return true;
     }
 
@@ -1072,18 +1105,23 @@ private:
         if (is("[")) return tuple_type();
         if (eat("(")) return type() && eat(")");
 
-        eat("typeof");
+        const bool is_of_value = eat("typeof");
+        bool is_built_in = false;  // so that the "<" of "x as number < 5" is a comparison
         if (eat("import")) {
             if (!is("(") || !brackets()) return false;
         } else {
-            if (!is_name(tok_) && !is_one_of({"this", "null", "void", "true", "false"})) return false;
+            is_built_in = !is_of_value && is_one_of({"any", "unknown", "number", "bigint", "boolean", "string", "symbol", "object", "never",
+                                                     "void", "undefined", "null", "this", "true", "false"});
+            if (!is_name(tok_) && !is_built_in && !is("this")) return false;
             next();
         }
         while (eat(".")) {
             if (tok_.kind != TsKind::Name) return false;
             next();
+            is_built_in = false;
         }
-        return tok_.on_new_line || !is_one_of({"<", "<<"}) || type_arguments();
+        const bool has_arguments = is("<") || (is("<<") && !is_of_value);
+        return is_built_in || tok_.on_new_line || !has_arguments || type_arguments();
     }
 
     // "[a: string, b?: number, ...string[]]"
