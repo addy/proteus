@@ -2824,6 +2824,11 @@ TEST(results_of_mcp_servers_say_what_they_are) {
         for (const auto& image : result.images) CHECK_CASE(path.ends_with(image.label) && base64_of(c.file) == image.base64_data, "the image of " + text);
     }
 
+    // A file can be empty.
+    std::string empty = call(resource("a:b", R"("mimeType":"application/json","blob":"")"), folder).output;
+    const std::string path = saved_as(empty);
+    CHECK_CASE(empty == "[File: application/json, 0 B, from a:b, saved as " + path + "]" && file_exists(path) && read_file_str(path).empty(), empty);
+
     // Without a folder, there is only the line.
     const auto unsaved = call(data("image", "image/png", png_image(640, 480)), "");
     CHECK_CASE(unsaved.output == "[Image: image/png, 640x480 px, 33 B]" && unsaved.images.empty(), unsaved.output);
