@@ -4,6 +4,7 @@
 #include "js/promoted_tools.hpp"
 #include "js/tool_search.hpp"
 #include "mcp/mcp_client.hpp"
+#include "security/file_rules.hpp"
 #include "store/store.hpp"
 #include "tools/tools.hpp"
 
@@ -27,6 +28,7 @@ struct CodeModeOptions {
     std::string script_name = "<code_exec>";       // in the errors of the script
     // Why the script can't search the workspace with `glob` or `grep`, or "". Its SQL shows the same files.
     std::function<std::string(const std::string& tool)> why_no_files;
+    std::function<FileRules(const std::string& tool)> file_rules;  // and what the rules say about single files there
     std::string ctx_json;                          // optional JSON injected as globalThis.ctx metadata
     bool capture_return_json = false;              // populate return_json with JSON-serialized return value
     bool export_default_fn = false;                // rewrite `export default` and invoke with `ctx`

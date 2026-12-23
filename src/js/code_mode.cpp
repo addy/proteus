@@ -860,7 +860,7 @@ CodeModeExecutionResult CodeModeEngine::execute_internal(const std::string& scri
     JS_SetMaxStackSize(rt, stack_for_script(opts.stack_limit_bytes));
 
     QueryEngine query_engine(store_, session_id, workspace_dir_);
-    query_engine.set_file_check(opts.why_no_files);
+    query_engine.set_file_check(opts.why_no_files, opts.file_rules);
 
     SandboxState state;
     state.store = store_;

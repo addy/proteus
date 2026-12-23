@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "security/file_rules.hpp"
 #include "store/store.hpp"
 #include "tools/feedback.hpp"
 
@@ -47,8 +48,11 @@ public:
     QueryEngine(Store* store, std::string session_id, std::string workspace_dir);
 
     // `repo_files` shows what `glob` would find in the workspace, and `repo_symbols` what `grep` would. `why_not` says why
-    // this tool can't be used there, or "".
-    void set_file_check(std::function<std::string(const std::string& tool)> why_not) { why_no_files_ = std::move(why_not); }
+    // this tool can't be used there, or "". Files that `rules` doesn't leave open for it are left out.
+    void set_file_check(std::function<std::string(const std::string& tool)> why_not, std::function<FileRules(const std::string& tool)> rules) {
+        why_no_files_ = std::move(why_not);
+        file_rules_ = std::move(rules);
+    }
 
     // Returns compact JSON metadata describing all queryable tables & columns.
     static std::string schema_description_json();
@@ -83,6 +87,8 @@ private:
                                  int64_t deadline_ms,
                                  bool& source_truncated);
 
+    // The files that the rules leave open for this tool.
+    Result<std::vector<RepoFileRow>> files_for(const std::string& tool, const QueryLimits& limits, int64_t deadline_ms, bool& out_truncated);
     Result<std::vector<RepoFileRow>> get_or_scan_repo_files(const QueryLimits& limits,
                                                             int64_t deadline_ms,
                                                             bool& out_truncated);
@@ -91,6 +97,7 @@ private:
     std::string session_id_;
     std::string workspace_dir_;
     std::function<std::string(const std::string& tool)> why_no_files_;
+    std::function<FileRules(const std::string& tool)> file_rules_;
 
     std::mutex cache_mu_;
     int64_t files_cached_at_ms_ = 0;
