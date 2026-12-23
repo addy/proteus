@@ -6,6 +6,7 @@
 #include "overlay/overlay.hpp"
 #include "store/store.hpp"
 
+#include <functional>
 #include <string>
 
 namespace proteus {
@@ -29,6 +30,8 @@ struct SessionRequest {
     bool newest = false;    // instead of an ID: the one that was used last in this folder
     bool scripted = false;  // nobody sees that it's another provider or a new session, so that is an error
     AgentLoop::EndsHooks ends_hooks = {};
+    // Asked about the session that is about to start, before anything has happened. An error leaves everything as it is.
+    std::function<Status(const std::string& session_id)> check = {};
 };
 
 // Opens a session. A saved one goes on with the provider, model and effort that it used last, unless the flags

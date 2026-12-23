@@ -2961,8 +2961,16 @@ TEST(tools_of_a_session_can_be_disabled) {
     CHECK_CASE(ran.code == 2 && has(ran.err, "There is no tool \"two\""), "a new session: " + ran.err);
     ran = home.run({"--print", "hi", "--continue", "--disable-tool", "two"});
     CHECK_CASE(ran.code == 0, "the same session: " + std::to_string(ran.code) + " " + ran.err);
+    // A wrong name is found before a hook runs.
+    const std::string log = home.base + "/hooks.txt";
+    write_file_str(home.user + "/hooks.json", TestHook{"SessionStart", {"--answer", "0", "", log}}.json());
     ran = home.run({"--print", "hi", "--continue", "--disable-tool", "tow"});
-    CHECK_CASE(ran.code == 2 && has(ran.err, "There is no tool \"tow\""), "a wrong name: " + ran.err);
+    CHECK_CASE(ran.code == 2 && has(ran.err, "There is no tool \"tow\"") && !file_exists(log), "a wrong name: " + ran.err + read_file_str(log));
+    // With the list, the user still chooses the session. Here is no terminal for it.
+    ran = home.run({"--tui", "--resume", "--disable-tool", "tow"});
+    CHECK_CASE(ran.code == 2 && has(ran.err, "There is no tool \"tow\"") && !file_exists(log), "a wrong name and the list: " + ran.err);
+    ran = home.run({"--tui", "--resume", "--disable-tool", "two"});
+    CHECK_CASE(!has(ran.err + ran.out, "There is no tool") && file_exists(log), "the list: " + ran.err + ran.out);
 }
 
 TEST(tools_of_plugins_can_be_disabled) {
