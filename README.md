@@ -90,7 +90,7 @@ Apple Silicon (`Darwin arm64`, 15 warm runs of `--version` via `make bench`):
 
 | Harness | Disk Footprint | Startup (Median) | Peak RSS |
 |---|---:|---:|---:|
-| **proteus** *(single-arch)* | **3.1–3.4 MB** | **9.6 ms** | **4.9 MB** |
+| **proteus** *(single-arch)* | **3.5–3.8 MB** | **9.6 ms** | **4.9 MB** |
 | **proteus** *(fat, direct loader)* | **7.1 MB** | **11.2 ms** | **4.9 MB** |
 | **proteus** *(fat, `make install`)* | **7.1 MB** | **15.5 ms** | **4.9 MB** |
 | codex *(native binary)* | 285.1 MB | 19.7 ms | 20.8 MB |
@@ -107,7 +107,7 @@ Requires `make`, `curl`/`tar`/`unzip`, and `python3`. `make fetch` downloads `co
 ```sh
 make fetch            # Fetch toolchain, C libraries, and Mozilla CA bundle
 make -j8 dev          # Fast single-arch dev build -> build/proteus-dev.com
-make test             # Run unit & integration suite (565 tests)
+make test             # Run unit & integration suite (567 tests)
 make -j8 release      # Fat x86_64 + aarch64 release -> build/proteus.com
 make -j8 release-host # Compact single-arch release -> build/proteus-host.com
 ```
