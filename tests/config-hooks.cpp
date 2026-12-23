@@ -1268,6 +1268,8 @@ TEST(tools_have_the_names_of_claude_code) {
              {"write", R"({"file_path":"a.txt","contents":"x"})", "Write", "{\"file_path\":" + file + ",\"content\":\"x\"}"},
              {"edit", R"({"path":"a.txt","target":"x","replacement":"y","replace_all":true})", "Edit", "{\"file_path\":" + file + ",\"old_string\":\"x\",\"new_string\":\"y\",\"replace_all\":true}"},
              {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y"}]})", "Edit", "{\"file_path\":" + file + ",\"old_string\":\"x\",\"new_string\":\"y\"}"},
+             {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y","replace_all":true,"path":"b.txt","file_path":"c.txt"}]})", "Edit",  // the tool edits a.txt
+              "{\"file_path\":" + file + ",\"old_string\":\"x\",\"new_string\":\"y\",\"replace_all\":true}"},
              {"edit", R"({"path":"a.txt","edits":[{"target":"x","replacement":"y"},{"old_string":"p","new_string":"q"}]})", "Edit",
               "{\"file_path\":" + file + ",\"edits\":[{\"old_string\":\"x\",\"new_string\":\"y\"},{\"old_string\":\"p\",\"new_string\":\"q\"}],\"old_string\":\"x\\np\",\"new_string\":\"y\\nq\"}"},
              {"glob", R"({"pattern":"*.cpp","path":"src"})", "Glob", R"({"pattern":"*.cpp","path":"src"})"},
@@ -1846,6 +1848,21 @@ TEST(hooks_can_end_a_turn_at_any_call) {
     add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", stop}, false, "read"});
     const auto problem = proteus::turn_problem(rig.agent()->run_turn("go", {}));
     CHECK_CASE(problem.kind == "stopped_by_hook" && server.count() == 2, problem.kind + " " + problem.message + ", " + std::to_string(server.count()) + " requests");
+}
+
+// That is about one turn. What the user starts afterwards runs.
+TEST(work_of_the_user_goes_on_after_a_hook_has_ended_a_turn) {
+    ScriptedServer server({chat_tools({{"call_1", "write", R"({"path":"a.txt","content":"x"})"}}), chat_text("Done.")});
+    AgentRig rig("proteus_hook_stop_is_over", server.url());
+    if (proteus::process_is_windows_host()) rig.cfg.shell = "cmd";
+    write_file_str(rig.ws + "/check.ts", "export default async () => ({ pass: String(await tools.read({path: 'a.txt'})).includes('x'), summary: 'Read.' });\n");
+    add_hook(rig.hooks, {"PostToolUse", {"--answer", "0", R"({"continue": false, "stopReason": "Enough."})"}, false, "write"});
+    const auto agent = rig.agent();
+    CHECK_CASE(proteus::turn_problem(agent->run_turn("go", {})).kind == "stopped_by_hook", "the turn");
+    const auto verdict = agent->verify_for_user("check.ts");
+    CHECK_CASE(verdict.ran && verdict.passed && !verdict.script_error, "/verify: " + verdict.summary);
+    const auto command = agent->run_users_command("echo fine");
+    CHECK_CASE(!command.is_error && has(command.output, "fine"), "a command: " + command.output);
 }
 
 // Between two requests, too. Then the second one isn't sent.

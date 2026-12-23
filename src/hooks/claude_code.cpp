@@ -204,7 +204,10 @@ static Call call_of(const Fields& facts) {
             const Fields only = fields_of(yyjson_arr_get_first(list));
             drop(ours, "edits");
             edits = nullptr;
-            for (const auto& [name, value] : only) put(ours, name, value);
+            // The tool looks at nothing else in there. So nothing else stands in for what it does look at, such as the path.
+            for (const char* name : {"target", "replacement", "replace_all"}) {
+                if (const std::string* value = find(only, name)) put(ours, name, *value);
+            }
         }
         size_t i = 0, n = 0;
         yyjson_val* edit = nullptr;
