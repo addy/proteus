@@ -28,6 +28,7 @@ struct SessionRequest {
     bool create = false;    // starts it if there is none with this ID
     bool newest = false;    // instead of an ID: the one that was used last in this folder
     bool scripted = false;  // nobody sees that it's another provider or a new session, so that is an error
+    AgentLoop::EndsHooks ends_hooks = {};
 };
 
 // Opens a session. A saved one goes on with the provider, model and effort that it used last, unless the flags

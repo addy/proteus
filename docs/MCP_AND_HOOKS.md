@@ -230,6 +230,8 @@ The answer is a JSON object on `stdout`, or what the handler returns. Other text
 - **`allow`** skips the question about this call, but only if the hook is your own: from your folder, from `--hooks-config`, or packed into the program. A project's hook can't approve anything. `deny` rules still refuse, and `ask` rules and [secret files](TOOLS_AND_SAFETY.md#safety-controls) still ask, also if a shell command names such a file. If another hook changes the call later, the approval no longer counts. `tool_audit` shows such a call as `allow_hook`.
 - **Plain text** that a program prints at `SessionStart`, `PrePrompt` or `PreCompact` is for the model, too, up to 10,000 bytes. A hook with `"failClosed"` has to answer in JSON, except at `SessionStart`.
 
+**`Esc`** ends hooks at once, both plugins and programs. A call, prompt, compaction or subagent that they were asked about doesn't go ahead then. At `PostToolUse` and `SubagentEnd`, they have 2 more seconds. If that isn't enough at `PostToolUse`, the output of the call is left out, and the model reads that instead. `Esc` also works while the TUI waits for the hooks of `/new` or of another session. The status bar says so then. Before the TUI is there, `Ctrl+C` ends Proteus with its hooks.
+
 ### 1. In-Process JS/TS Plugins (`hooks/*.ts`, `hooks/*.js`)
 
 Your plugins share a QuickJS-NG runtime, which is separate from `code_exec`. Those of a project have another one. So they can't reach what belongs to yours, and if both register a tool or a command with the same name, yours counts. In TypeScript, plugins can use [the same types as a script](TOOLS_AND_SAFETY.md#code-mode-tool_search--code_exec):
@@ -257,7 +259,7 @@ Plugins can:
 - Register custom slash commands and status-bar/sidebar slots.
 - Call the tools of MCP servers: `await agent.mcp.call("github", "get_issue", { number: 7 })`.
 
-A plugin may compute for 10 seconds when an event fires, and for 30 seconds in a tool or a command. The time in which it waits for an MCP server [doesn't count](#how-long-a-call-may-take). **Esc** ends a plugin at once. A call, prompt or subagent that its hook was asked about doesn't go ahead then. Only `PostToolUse` plugins have 2 more seconds, because they may want to change the output of the call. If that isn't enough, the output is left out, and the model reads that instead.
+A plugin may compute for 10 seconds when an event fires, and for 30 seconds in a tool or a command. The time in which it waits for an MCP server [doesn't count](#how-long-a-call-may-take).
 
 Your plugins can use 256 MiB of memory together, and those of a project another 256 MiB. A call that needs more ends with an error that says so.
 
@@ -280,6 +282,7 @@ Exit code `2` blocks the action using `stderr` as the reason. That works in ever
 - **Which shell:** the one that [`shell`](CONFIGURATION.md#shell-configuration-windows--posix) names in the settings. On Windows, the default `auto` means `powershell.exe` here, even if the model's commands run in `gash`. If your hooks are written for bash, set `"shell": "bash"`. On POSIX, hooks run in `/bin/sh` if `shell` isn't set.
 - **Which tools:** `"matcher"` has names with `*` for any text, and `|` between them. The names of Claude Code work, too, such as `Bash` for `shell`.
 - **Time limit:** `"timeoutMs"` (default `10000`). It covers everything from the start of the hook to its end, so a hook that doesn't read its input can't hold up Proteus. On Linux and macOS, programs that the hook has started go on when its time is up.
+- **Programs that go on:** a hook is done when it ends. If a program that it has started still has its output open then, Proteus reads that for one more second. So let such a program write somewhere else, as in `server >server.log 2>&1 &`.
 - **Strict hooks:** with `"failClosed": true`, a hook that fails refuses what it was asked about. See [When a Hook Fails](#when-a-hook-fails).
 - **When a signal ends Proteus:** if it ends the terminal interface or `proteus watch`, all hooks together have 2 seconds. A call, prompt or subagent that a hook was asked about doesn't go ahead then. If a `PostToolUse` hook isn't done in time, or the signal ends it as well, the output of the call is left out, and the model reads that instead.
 - **Shell-free direct execution:**

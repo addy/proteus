@@ -17,6 +17,7 @@
 #include <ctime>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <optional>
 #include <utility>
 
 namespace proteus::tui {
@@ -719,6 +720,104 @@ void TuiApp::notify_tool_end_for_test(const ToolCall& tc, const ToolExecutionRes
     drain_ui_events();
 }
 
+// Draws what has changed on the screen.
+void TuiApp::show_frame() {
+    frame_.resize(last_cols_, last_rows_);
+    render_frame(frame_, last_cols_, last_rows_);
+    std::string diff = renderer_.render(frame_);
+    std::string gfx;
+    if (kitty_logo_enabled_) {
+        if (kitty_want_logo_) {
+            if (!kitty_logo_transmitted_) {
+                gfx += kitty_encode_transmit_png(kKittyLogoImageId, kitty_logo_png_);
+                kitty_logo_transmitted_ = true;
+            }
+            bool rect_changed = !kitty_logo_placed_ ||
+                                kitty_placed_rect_.x != kitty_want_rect_.x ||
+                                kitty_placed_rect_.y != kitty_want_rect_.y ||
+                                kitty_placed_rect_.w != kitty_want_rect_.w ||
+                                kitty_placed_rect_.h != kitty_want_rect_.h;
+            if (rect_changed) {
+                if (kitty_logo_placed_) {
+                    gfx += kitty_encode_delete(kKittyLogoImageId, kKittyLogoPlacementId, false);
+                }
+                // Omit cols (0) so Kitty/Ghostty preserves exact 119:180 PNG aspect ratio at r=6.
+                gfx += kitty_encode_place(kKittyLogoImageId, kKittyLogoPlacementId,
+                                          kitty_want_rect_.x, kitty_want_rect_.y,
+                                          0, kitty_want_rect_.h);
+                kitty_logo_placed_ = true;
+                kitty_placed_rect_ = kitty_want_rect_;
+            }
+        } else if (kitty_logo_placed_) {
+            gfx += kitty_encode_delete(kKittyLogoImageId, kKittyLogoPlacementId, false);
+            kitty_logo_placed_ = false;
+            kitty_placed_rect_ = Rect{};
+        }
+    }
+    if (!diff.empty() || !gfx.empty()) {
+        if (!diff.empty() && !gfx.empty()) {
+            constexpr std::string_view kSyncEnd = "\x1b[?2026l";
+            if (diff.size() >= kSyncEnd.size() &&
+                diff.compare(diff.size() - kSyncEnd.size(), kSyncEnd.size(), kSyncEnd) == 0) {
+                diff.insert(diff.size() - kSyncEnd.size(), gfx);
+                term_.write_all(diff);
+            } else {
+                term_.write_all(diff + gfx);
+            }
+        } else if (!diff.empty()) {
+            term_.write_all(diff);
+        } else {
+            term_.write_all("\x1b[?2026h" + gfx + "\x1b[?2026l");
+        }
+    }
+    last_render_ms_ = unix_now_ms();
+    dirty_frame_ = false;
+}
+
+// Runs something that waits for hooks of the session. Nothing else happens on the screen until they are done, so after a
+// moment, the status bar says what it is. Esc and Ctrl+C end the hooks of one event. Other keys count afterwards.
+// Returns what to tell the user about that, or "".
+std::string TuiApp::wait_for_hooks(const std::function<void(const AgentLoop::EndsHooks&)>& run) {
+    constexpr int64_t kSoonMs = 300, kLookMs = 40;
+    const auto ui = std::this_thread::get_id();
+    std::optional<HookEvent> running;
+    std::vector<std::string> ended;
+    std::vector<InputEvent> later;
+    int64_t start = 0, looked = 0;
+    bool ends = false;
+    run([&](HookEvent ev) {
+        if (std::this_thread::get_id() != ui || !term_.active()) return false;
+        const int64_t now = unix_now_ms();
+        if (running != ev) {
+            running = ev;
+            start = looked = now;
+            ends = false;
+            hooks_status_.clear();
+        }
+        if (ends || now - looked < kLookMs) return ends;
+        looked = now;
+        std::vector<InputEvent> events;
+        (void)term_.poll_events(0, events);
+        for (InputEvent& event : events) {
+            const bool ctrl_c = event.key == KeyCode::Char && (event.mods & kModCtrl) && event.text == "c";
+            if (event.kind == InputEvent::Kind::Key && (event.key == KeyCode::Escape || ctrl_c)) ends = true;
+            else later.push_back(std::move(event));
+        }
+        if (ends) ended.push_back(hook_event_name(ev));
+        if (now - start > kSoonMs && hooks_status_.empty()) {
+            hooks_status_ = "waiting for the " + std::string(hook_event_name(ev)) + " hooks · Esc ends them";
+            show_frame();
+        }
+        return ends;
+    });
+    hooks_status_.clear();
+    dirty_frame_ = true;
+    term_.put_back(std::move(later));
+    std::string stopped;
+    for (const auto& name : ended) stopped += (stopped.empty() ? "The " : " and ") + name;
+    return stopped.empty() ? "" : stopped + " hooks were stopped before they were done.";
+}
+
 int TuiApp::run() {
     const char* pleroma_agent = std::getenv("PLEROMA_AGENT");
     bool in_pleroma = (pleroma_agent && *pleroma_agent);
@@ -823,7 +922,6 @@ int TuiApp::run() {
     }
 
     term_.query_size(last_cols_, last_rows_);
-    CellBuffer buf(last_cols_, last_rows_);
     renderer_.invalidate();
     running_ = true;
     dirty_frame_ = true;
@@ -922,56 +1020,7 @@ int TuiApp::run() {
         int64_t since_render = now_ms - last_render_ms_;
         bool should_render = dirty_frame_ && (had_non_delta || since_render >= 12 || last_render_ms_ == 0);
         if (should_render) {
-            buf.resize(last_cols_, last_rows_);
-            render_frame(buf, last_cols_, last_rows_);
-            std::string diff = renderer_.render(buf);
-            std::string gfx;
-            if (kitty_logo_enabled_) {
-                if (kitty_want_logo_) {
-                    if (!kitty_logo_transmitted_) {
-                        gfx += kitty_encode_transmit_png(kKittyLogoImageId, kitty_logo_png_);
-                        kitty_logo_transmitted_ = true;
-                    }
-                    bool rect_changed = !kitty_logo_placed_ ||
-                                        kitty_placed_rect_.x != kitty_want_rect_.x ||
-                                        kitty_placed_rect_.y != kitty_want_rect_.y ||
-                                        kitty_placed_rect_.w != kitty_want_rect_.w ||
-                                        kitty_placed_rect_.h != kitty_want_rect_.h;
-                    if (rect_changed) {
-                        if (kitty_logo_placed_) {
-                            gfx += kitty_encode_delete(kKittyLogoImageId, kKittyLogoPlacementId, false);
-                        }
-                        // Omit cols (0) so Kitty/Ghostty preserves exact 119:180 PNG aspect ratio at r=6.
-                        gfx += kitty_encode_place(kKittyLogoImageId, kKittyLogoPlacementId,
-                                                  kitty_want_rect_.x, kitty_want_rect_.y,
-                                                  0, kitty_want_rect_.h);
-                        kitty_logo_placed_ = true;
-                        kitty_placed_rect_ = kitty_want_rect_;
-                    }
-                } else if (kitty_logo_placed_) {
-                    gfx += kitty_encode_delete(kKittyLogoImageId, kKittyLogoPlacementId, false);
-                    kitty_logo_placed_ = false;
-                    kitty_placed_rect_ = Rect{};
-                }
-            }
-            if (!diff.empty() || !gfx.empty()) {
-                if (!diff.empty() && !gfx.empty()) {
-                    constexpr std::string_view kSyncEnd = "\x1b[?2026l";
-                    if (diff.size() >= kSyncEnd.size() &&
-                        diff.compare(diff.size() - kSyncEnd.size(), kSyncEnd.size(), kSyncEnd) == 0) {
-                        diff.insert(diff.size() - kSyncEnd.size(), gfx);
-                        term_.write_all(diff);
-                    } else {
-                        term_.write_all(diff + gfx);
-                    }
-                } else if (!diff.empty()) {
-                    term_.write_all(diff);
-                } else {
-                    term_.write_all("\x1b[?2026h" + gfx + "\x1b[?2026l");
-                }
-            }
-            last_render_ms_ = unix_now_ms();
-            dirty_frame_ = false;
+            show_frame();
         }
 
         std::vector<InputEvent> events;
@@ -2120,7 +2169,8 @@ void TuiApp::resume_session(const std::string& id) {
     const auto loaded = ctx_.overlay ? ctx_.overlay->load_config() : Result<AppConfig>::Err("");
     AppConfig cfg = loaded.ok() ? *loaded.value : AppConfig{};
     if (ctx_.overlay) (void)choose_defaults(cfg, *ctx_.overlay, session_flags_, *ctx_.store, true);  // sessions of 0.8.0 have no effort
-    const auto opened = open_session(*ctx_.agent, *ctx_.store, cfg, {.id = id}, session_flags_);
+    auto opened = Result<std::string>::Err("");
+    const std::string stopped = wait_for_hooks([&](const AgentLoop::EndsHooks& ends) { opened = open_session(*ctx_.agent, *ctx_.store, cfg, {.id = id, .ends_hooks = ends}, session_flags_); });
     if (!opened.ok()) {
         add_notice("Can't open the session: " + opened.error->message, true);
         return;
@@ -2133,6 +2183,7 @@ void TuiApp::resume_session(const std::string& id) {
     key_help_ = {};
     add_notice("Resumed session " + id + " with " + model_in_use());
     if (!opened.value->empty()) add_notice(*opened.value, true);
+    if (!stopped.empty()) add_notice(stopped, true);
     show_mistakes(cfg.mistakes);
     check_key();
 }
@@ -3221,7 +3272,8 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
             return;
         }
         if (ctx_.agent) {
-            auto st = ctx_.agent->init_session();
+            Status st;
+            const std::string stopped = wait_for_hooks([&](const AgentLoop::EndsHooks& ends) { st = ctx_.agent->init_session("", "", false, ends); });
             if (!st.ok()) {
                 add_notice("Failed to create new session: " + st.error->message, true);
             } else {
@@ -3235,6 +3287,7 @@ void TuiApp::execute_slash_command(const std::string& raw_cmd) {
                 sync_from_session();
                 key_help_ = {};
                 add_notice("Started new session " + ctx_.agent->session_id() + " with " + model_in_use());
+                if (!stopped.empty()) add_notice(stopped, true);
                 check_key();
             }
         }
@@ -7195,6 +7248,9 @@ void TuiApp::draw_status_bar(CellBuffer& buf, Rect r) {
         st_text = transient_status_;
     } else if (initial_prompt_waiting_mcp_) {
         st_text = transient_status_;
+        most_columns = 100;
+    } else if (!hooks_status_.empty()) {
+        st_text = hooks_status_;
         most_columns = 100;
     } else if (plugin_busy_.load()) {
         st_text = "/" + plugin_command_ + " · Esc ends it";

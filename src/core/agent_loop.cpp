@@ -1183,6 +1183,14 @@ Status AgentLoop::apply_dry_run_changes() {
 
 AgentLoop::~AgentLoop() { close_session(); }
 
+// For hooks that come after something has happened. When the user presses Esc, they still have a moment for their work.
+static std::function<bool()> a_moment_after(const std::function<bool()>& should_cancel) {
+    return [should_cancel, esc_ms = int64_t{0}]() mutable {
+        if (esc_ms == 0 && should_cancel && should_cancel()) esc_ms = unix_now_ms();
+        return esc_ms > 0 && unix_now_ms() - esc_ms > 2000;
+    };
+}
+
 HookOutcome AgentLoop::fire_hooks(HookEvent ev, const std::string& payload, const std::string& subject,
                                   std::vector<std::pair<std::string, std::string>> facts,
                                   const std::function<bool()>& should_cancel) const {
@@ -1270,7 +1278,8 @@ static std::string prefix_tools_to_json(const std::vector<ToolSpec>& tools) {
 
 Status AgentLoop::init_session(const std::string& resume_session_id,
                                const std::string& parent_session_id,
-                               bool create_if_missing) {
+                               bool create_if_missing,
+                               const EndsHooks& ends_hooks) {
     // What can fail comes first, so that the current session isn't lost if it does.
     SessionRecord session;  // a new one gets its row with the first message
     session.id = resume_session_id.empty() ? generate_id("ses") : resume_session_id;
@@ -1295,7 +1304,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
         }
     }
     const bool another = session_started_;
-    if (another) close_session(found ? "resume" : "clear");
+    if (another) close_session(found ? "resume" : "clear", ends_hooks);
     session_id_ = session.id;
     session_lock_ = std::move(lock);
     parent_session_id_ = session.parent_session_id;
@@ -1432,7 +1441,7 @@ Status AgentLoop::init_session(const std::string& resume_session_id,
     }
     const char* source = found ? "resume" : another ? "clear" : "startup";
     session_extra_context_ = fire_hooks(HookEvent::SessionStart, make_hook_payload(session_id_, "", "{}", "", false, "", cfg_.workspace_dir),
-                                        "SessionStart", {{"source", source}}).extra_context;
+                                        "SessionStart", {{"source", source}}, [&] { return ends_hooks && ends_hooks(HookEvent::SessionStart); }).extra_context;
     return Status::Ok();
 }
 
@@ -1453,9 +1462,10 @@ void AgentLoop::delete_spill_dir() {
     spill_dir_.clear();
 }
 
-void AgentLoop::close_session(const std::string& reason) {
+void AgentLoop::close_session(const std::string& reason, const EndsHooks& ends_hooks) {
     if (session_started_) {
-        (void)fire_hooks(HookEvent::SessionEnd, make_hook_payload(session_id_, "", "{}"), "SessionEnd", {{"reason", reason}});
+        (void)fire_hooks(HookEvent::SessionEnd, make_hook_payload(session_id_, "", "{}"), "SessionEnd", {{"reason", reason}},
+                         [&] { return ends_hooks && ends_hooks(HookEvent::SessionEnd); });
     }
     session_started_ = false;
     {
@@ -2506,6 +2516,7 @@ std::string AgentLoop::why_only_for_session(ToolPromoteScope scope, Caller calle
 Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec_json,
                                                            const std::string& session_id,
                                                            const std::string& parent_call_id,
+                                                           const std::function<bool()>& should_cancel,
                                                            Caller caller) {
     int64_t t0 = unix_now_ms();
     if (!overlay_) {
@@ -2612,7 +2623,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", effective_spec,
                                                 "", false, parent_call_id, cfg_.workspace_dir);
-        const auto ho = fire_hooks(HookEvent::PreToolUse, payload, "tool:promote", facts);
+        const auto ho = fire_hooks(HookEvent::PreToolUse, payload, "tool:promote", facts, should_cancel);
         verdict = verdict_of(ho);
         if (ho.updated_input.has_value()) {
             effective_spec = *ho.updated_input;
@@ -2627,7 +2638,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
             log_audit("deny", msg, true);
             return Result<PromotedToolDef>::Err(msg);
         }
-        if (ends_soon()) return Result<PromotedToolDef>::Err("Cancelled before the call");
+        if (ends_soon() || (should_cancel && should_cancel())) return Result<PromotedToolDef>::Err("Cancelled before the call");
     }
 
     if (const std::string why = why_only_for_session(scope, caller); !why.empty()) {
@@ -2676,7 +2687,7 @@ Result<PromotedToolDef> AgentLoop::promote_tool_governed(const std::string& spec
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", effective_spec,
                                                 summary, false, parent_call_id, cfg_.workspace_dir);
-        (void)fire_hooks(HookEvent::PostToolUse, payload, "tool:promote", facts);
+        (void)fire_hooks(HookEvent::PostToolUse, payload, "tool:promote", facts, a_moment_after(should_cancel));
     }
     return saved;
 }
@@ -2685,6 +2696,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
                                                 const std::string& scope_str,
                                                 const std::string& session_id,
                                                 const std::string& parent_call_id,
+                                                const std::function<bool()>& should_cancel,
                                                 Caller caller) {
     int64_t t0 = unix_now_ms();
     if (!overlay_) {
@@ -2733,7 +2745,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", args_json,
                                                 "", false, parent_call_id, cfg_.workspace_dir);
-        const auto ho = fire_hooks(HookEvent::PreToolUse, payload, "tool:promote", facts);
+        const auto ho = fire_hooks(HookEvent::PreToolUse, payload, "tool:promote", facts, should_cancel);
         verdict = verdict_of(ho);
         if (ho.updated_input.has_value()) {
             args_json = *ho.updated_input;
@@ -2775,7 +2787,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
             log_audit("deny", msg, true);
             return Status::Err(msg);
         }
-        if (ends_soon()) return Status::Err("Cancelled before the call");
+        if (ends_soon() || (should_cancel && should_cancel())) return Status::Err("Cancelled before the call");
     }
 
     if (const std::string why = why_only_for_session(scope, caller); !why.empty()) {
@@ -2821,7 +2833,7 @@ Status AgentLoop::delete_promoted_tool_governed(const std::string& name,
     if (hooks_) {
         std::string payload = make_hook_payload(session_id, "tool:promote", args_json,
                                                 summary, false, parent_call_id, cfg_.workspace_dir);
-        (void)fire_hooks(HookEvent::PostToolUse, payload, "tool:promote", facts);
+        (void)fire_hooks(HookEvent::PostToolUse, payload, "tool:promote", facts, a_moment_after(should_cancel));
     }
     return Status::Ok();
 }
@@ -3192,7 +3204,7 @@ ToolExecutionResult AgentLoop::run_subagent_tool(const std::string& args_json,
                 std::string payload = make_hook_payload(child_session_id, "subagent", args_json,
                                                         res.output, res.is_error);
                 payload = add_hook_facts(payload, {{"agent_id", sub_id}, {"agent_type", child_cfg.subagent_role}});
-                (void)hooks_ptr->fire(HookEvent::SubagentEnd, payload, "subagent");
+                (void)hooks_ptr->fire(HookEvent::SubagentEnd, payload, "subagent", a_moment_after(child_cbs.should_cancel));
             }
             return res;
         };
@@ -3380,13 +3392,8 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         if (hooks_) {
             std::string payload = make_hook_payload(session_id_, hook_name, effective_args,
                                                     res.output, res.is_error, parent_call_id, hook_cwd);
-            // Plugins may want to take something out of the output, so after Esc they still have a moment for that.
-            int64_t esc_ms = 0;
-            const auto stop = [&] {
-                if (esc_ms == 0 && should_cancel && should_cancel()) esc_ms = unix_now_ms();
-                return esc_ms > 0 && unix_now_ms() - esc_ms > 2000;
-            };
-            const auto after = fire_hooks(HookEvent::PostToolUse, payload, hook_name, facts, stop);
+            // Hooks may want to take something out of the output.
+            const auto after = fire_hooks(HookEvent::PostToolUse, payload, hook_name, facts, a_moment_after(should_cancel));
             remember_stop(after);
             res.output = output_after_hooks(std::move(res.output), before, after);
         }
@@ -3504,18 +3511,18 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             cfg_.workspace_dir);
         engine.set_promoted_tools(
             &promoted_tools_,
-            [this, caller, &only_read](const std::string& spec_json,
-                               const std::string& sid,
-                               const std::string& parent_id) {
+            [this, caller, &only_read, &should_cancel](const std::string& spec_json,
+                                                       const std::string& sid,
+                                                       const std::string& parent_id) {
                 only_read.store(false);
-                return promote_tool_governed(spec_json, sid, parent_id, caller);
+                return promote_tool_governed(spec_json, sid, parent_id, should_cancel, caller);
             },
-            [this, caller, &only_read](const std::string& name,
-                               const std::string& scope,
-                               const std::string& sid,
-                               const std::string& parent_id) {
+            [this, caller, &only_read, &should_cancel](const std::string& name,
+                                                       const std::string& scope,
+                                                       const std::string& sid,
+                                                       const std::string& parent_id) {
                 only_read.store(false);
-                return delete_promoted_tool_governed(name, scope, sid, parent_id, caller);
+                return delete_promoted_tool_governed(name, scope, sid, parent_id, should_cancel, caller);
             });
         auto cm = engine.execute(code, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
@@ -3766,16 +3773,16 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
             cfg_.workspace_dir);
         engine.set_promoted_tools(
             &promoted_tools_,
-            [this, caller](const std::string& spec_json,
-                           const std::string& sid,
-                           const std::string& parent_id) {
-                return promote_tool_governed(spec_json, sid, parent_id, caller);
+            [this, caller, &should_cancel](const std::string& spec_json,
+                                           const std::string& sid,
+                                           const std::string& parent_id) {
+                return promote_tool_governed(spec_json, sid, parent_id, should_cancel, caller);
             },
-            [this, caller](const std::string& name,
-                           const std::string& scope,
-                           const std::string& sid,
-                           const std::string& parent_id) {
-                return delete_promoted_tool_governed(name, scope, sid, parent_id, caller);
+            [this, caller, &should_cancel](const std::string& name,
+                                           const std::string& scope,
+                                           const std::string& sid,
+                                           const std::string& parent_id) {
+                return delete_promoted_tool_governed(name, scope, sid, parent_id, should_cancel, caller);
             });
         auto cm = engine.execute_promoted(*pdef.value, effective_args, session_id_, call_id, opts);
         ToolExecutionResult res{std::move(cm.output), cm.is_error, "", decision_label};
@@ -4043,6 +4050,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& wanted, const std::
         if (ho.action == HookAction::Deny) {
             return Res::Err("A PreCompact hook doesn't let Proteus compact the conversation" + (is_blank_text(ho.reason) ? "." : ": " + ho.reason));
         }
+        if (cancelled() || ends_soon()) return Res::Err("Cancelled by user");  // they may have had no time to refuse it
         if (!ho.instructions.empty()) focus += (focus.empty() ? "" : "\n") + ho.instructions;
         if (!ho.extra_context.empty()) note = "Keep to this:\n" + ho.extra_context;
     }
@@ -4112,7 +4120,7 @@ Result<CompactSummary> AgentLoop::compact(const std::string& wanted, const std::
 
     if (hooks_) {
         const auto ho = fire_hooks(HookEvent::SessionStart, make_hook_payload(session_id_, "", "{}", "", false, "", cfg_.workspace_dir),
-                                   "SessionStart", {{"source", "compact"}});
+                                   "SessionStart", {{"source", "compact"}}, should_cancel);
         // The system prompt still has what they said at the start of the session.
         if (session_extra_context_.find(ho.extra_context) == std::string::npos) note += (note.empty() ? "" : "\n\n") + ho.extra_context;
     }

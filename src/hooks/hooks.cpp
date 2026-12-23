@@ -1040,7 +1040,7 @@ HookOutcome HookEngine::outcome_of(HookRun run, HookEvent ev, const std::string&
                                    const std::string& way_out) const {
     if (run.outcome.cut_off && !strict.empty() && run.outcome.action != HookAction::Deny) {
         run.outcome.action = HookAction::Deny;
-        run.outcome.reason = hook + " wasn't done when Proteus ended.";
+        run.outcome.reason = hook + " was stopped before it was done.";
     }
     if (run.failure.empty()) return std::move(run.outcome);
     // At the end of a turn, a refusal means that the model has to go on, but it can't do anything about a broken hook.
@@ -1347,7 +1347,7 @@ std::string hook_context(const std::string& printed) {
 
 }  // namespace
 
-HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json) const {
+HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string& payload_json, const std::function<bool()>& should_cancel) const {
     // The time limit covers all of it: starting the hook, writing its input and waiting for its end.
     const int limit_ms = spec.timeout_ms > 0 ? spec.timeout_ms : 10000;
     const int64_t deadline = unix_now_ms() + limit_ms;
@@ -1453,105 +1453,52 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL, 0) | O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL, 0) | O_NONBLOCK);
 
-    bool timed_out = false;
-    bool out_open = true, err_open = true;
     std::string stdout_buf, stderr_buf;
-    char buf[2048];
-
-    int status = 0;
-    bool reaped = false;
-    bool wrapper_reaped_before_timeout = false;
-    while (out_open || err_open) {
-        int64_t rem = hook_time_left(deadline);
-        if (rem <= 0) {
-            timed_out = true;
-            break;
+    bool out_open = true, err_open = true;
+    // Reads what there is, and notices when nobody can write any more.
+    const auto read_all = [](int fd, std::string& into, bool& open) {
+        char buf[4096];
+        while (open) {
+            const ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) into.append(buf, static_cast<size_t>(n));
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+            else open = false;
         }
+    };
+    int status = 0;
+    bool reaped = false, timed_out = false, cancelled = false;
+    // Once the hook has ended, a program that it has started can still have its output open. That one may have the answer,
+    // as the last program of a pipeline does, or it may go on for hours. So it has a moment.
+    constexpr int64_t kMomentMs = 1000;
+    int64_t moment_ends = 0;
+    while (!reaped || out_open || err_open) {
+        if (!reaped) {
+            const pid_t ended = waitpid(pid, &status, WNOHANG);
+            reaped = ended == pid || (ended < 0 && errno != EINTR);
+            if (reaped) moment_ends = std::min(deadline, unix_now_ms() + kMomentMs);
+        }
+        read_all(out_pipe[0], stdout_buf, out_open);
+        read_all(err_pipe[0], stderr_buf, err_open);
+        const int64_t left = hook_time_left(reaped ? moment_ends : deadline);
+        // Exit code 2 has decided it already.
+        if (reaped && (left <= 0 || decode_wait_status(status) == 2)) break;
+        // When Proteus ends, everything is cancelled, but hooks still have a short time.
+        cancelled = !reaped && !ends_soon() && should_cancel && should_cancel();
+        timed_out = !reaped && left <= 0;
+        if (cancelled || timed_out) break;
         struct pollfd pfds[2]{};
         nfds_t nfds = 0;
-        int out_idx = -1, err_idx = -1;
-        if (out_open) { out_idx = nfds; pfds[nfds++] = {out_pipe[0], POLLIN, 0}; }
-        if (err_open) { err_idx = nfds; pfds[nfds++] = {err_pipe[0], POLLIN, 0}; }
-        int prc = poll(pfds, nfds, static_cast<int>(rem > 200 ? 200 : rem));
-        if (prc > 0) {
-            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-                ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-                if (n > 0) stdout_buf.append(buf, static_cast<size_t>(n));
-                else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-                    out_open = false;
-                else if (pfds[out_idx].revents & (POLLHUP | POLLERR | POLLNVAL))
-                    out_open = false;
-            }
-            if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-                ssize_t n = read(err_pipe[0], buf, sizeof(buf));
-                if (n > 0) stderr_buf.append(buf, static_cast<size_t>(n));
-                else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-                    err_open = false;
-                else if (pfds[err_idx].revents & (POLLHUP | POLLERR | POLLNVAL))
-                    err_open = false;
-            }
-        } else if (prc == 0 || (prc < 0 && errno != EINTR)) {
-            if (prc < 0) {
-                if (out_open) {
-                    ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-                    if (n > 0) stdout_buf.append(buf, static_cast<size_t>(n));
-                    else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-                        out_open = false;
-                }
-                if (err_open) {
-                    ssize_t n = read(err_pipe[0], buf, sizeof(buf));
-                    if (n > 0) stderr_buf.append(buf, static_cast<size_t>(n));
-                    else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-                        err_open = false;
-                }
-            }
-            if (!reaped && waitpid(pid, &status, WNOHANG) == pid) {
-                reaped = true;
-                wrapper_reaped_before_timeout = true;
-            }
-            // Drain any immediately available bytes without closing on EAGAIN: a helper
-            // child spawned by the hook wrapper may still hold the pipe open to emit its
-            // decision JSON before exiting (bounded by the overall hook deadline above).
-            if (reaped) {
-                while (out_open) {
-                    ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-                    if (n > 0) {
-                        stdout_buf.append(buf, static_cast<size_t>(n));
-                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                        out_open = false;
-                    } else {
-                        break;
-                    }
-                }
-                while (err_open) {
-                    ssize_t n = read(err_pipe[0], buf, sizeof(buf));
-                    if (n > 0) {
-                        stderr_buf.append(buf, static_cast<size_t>(n));
-                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                        err_open = false;
-                    } else {
-                        break;
-                    }
-                }
-                // Explicit exit-code-2 denial is already decided: don't wait on detached pipe holders.
-                if (decode_wait_status(status) == 2) {
-                    break;
-                }
-            }
-            if (prc < 0) usleep(10000);
-        }
+        if (out_open) pfds[nfds++] = {out_pipe[0], POLLIN, 0};
+        if (err_open) pfds[nfds++] = {err_pipe[0], POLLIN, 0};
+        const int wait_ms = static_cast<int>(std::min<int64_t>(left, 50));
+        if (nfds == 0) usleep(2000);
+        else if (poll(pfds, nfds, wait_ms) < 0) usleep(10000);
     }
 
     out_pipe.shut(0);
     err_pipe.shut(0);
-    while (!reaped && !timed_out) {
-        const pid_t ended = waitpid(pid, &status, WNOHANG);
-        reaped = wrapper_reaped_before_timeout = ended == pid || (ended < 0 && errno != EINTR);
-        timed_out = !reaped && hook_time_left(deadline) <= 0;
-        if (!reaped && !timed_out) usleep(2000);
-    }
-    if (timed_out && (is_win || !reaped)) started.value->kill_all();
     if (!reaped) {
+        started.value->kill_all();
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
     cleanup_script();
@@ -1563,7 +1510,7 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     // some end with a code of their own.
     const int number = exit_code - 128;
     const bool asked_to_end = number == SIGHUP || number == SIGINT || number == SIGQUIT || number == SIGTERM;
-    for (int i = 0; i < 100 && asked_to_end && !timed_out && !ends_soon(); ++i) usleep(5000);
+    for (int i = 0; i < 100 && asked_to_end && reaped && !ends_soon(); ++i) usleep(5000);
 
     HookRun run{.other_shell = other_shell};
     const HookEvent ev = spec.event;
@@ -1578,14 +1525,13 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
     } else if (spec.fail_closed && !spec.claude_code && hook_can_refuse(ev) && !printed.empty()) {
         run.failure = hook_is_json(printed) ? no_object : "didn't answer in JSON: " + hook_words(printed);
     } else if (ev == HookEvent::PrePrompt || ev == HookEvent::SessionStart || ev == HookEvent::PreCompact) {
-        if (exit_code == 0 && !timed_out) run.outcome.extra_context = hook_context(printed);
+        if (exit_code == 0 && reaped) run.outcome.extra_context = hook_context(printed);
     } else if (about_tools && (printed.starts_with('"') || printed.starts_with('[')) && hook_is_json(printed)) {
         run.failure = no_object;
     }
     // Python and others also end with 2 if there is no such script. The model would have to go on because of that.
     const bool no_script = ev == HookEvent::TurnEnd && printed.empty() && (errors.find("No such file") != std::string::npos || errors.find("can't open") != std::string::npos);
-    // Exit code 2 refuses, also if something that the hook has started keeps its output open until the time is up.
-    if (exit_code == 2 && (wrapper_reaped_before_timeout || !timed_out) && hook_can_refuse(ev) && !no_script) {
+    if (exit_code == 2 && reaped && hook_can_refuse(ev) && !no_script) {
         const std::string reason = run.outcome.action == HookAction::Deny ? run.outcome.reason : "";
         const std::string context = run.failure.empty() ? run.outcome.extra_context : "";
         run = {.outcome = {.action = HookAction::Deny,
@@ -1595,8 +1541,8 @@ HookRun HookEngine::run_shell_hook(const ShellHookSpec& spec, const std::string&
                .message = run.message};
         return run;
     }
-    // Proteus ends, which isn't the hook's mistake. But nobody knows what it would have done.
-    if (ends_soon() && (timed_out || exit_code != 0)) {
+    // The user has pressed Esc, or Proteus ends. That isn't the hook's mistake, but nobody knows what it would have done.
+    if (cancelled || (ends_soon() && (timed_out || exit_code != 0))) {
         run.outcome.cut_off = true;
         run.failure.clear();
         if (run.outcome.action == HookAction::Allow) run.outcome.action = HookAction::Continue;
@@ -1773,6 +1719,10 @@ HookOutcome HookEngine::fire(HookEvent ev,
     // settings, or from another file, is a hook of its own, because it could be there to replace one that guards something.
     std::set<std::vector<std::string>> done;
     for (const auto& spec : matching) {
+        if (!ends_soon() && should_cancel && should_cancel()) {
+            combined.cut_off = true;
+            break;
+        }
         std::string input;
         if (spec.claude_code) {
             auto theirs = claude_code_input(spec, cur_payload, match_subject, project_dir_);
@@ -1788,7 +1738,7 @@ HookOutcome HookEngine::fire(HookEvent ev,
         }
         const std::string& event = spec.event_name;
         const std::string hook = spec.place.empty() ? "The " + event + " hook \"" + hook_words(spec.command) + "\"" : spec.place + ": This " + event + " hook";
-        HookRun run = spec.problem.empty() ? run_shell_hook(spec, input) : HookRun{.failure = spec.problem};
+        HookRun run = spec.problem.empty() ? run_shell_hook(spec, input, should_cancel) : HookRun{.failure = spec.problem};
         std::string strict = spec.fail_closed ? spec.claude_code ? "It has \"onFailure\": \"block\"" : "It has \"failClosed\"" : "";
         if (spec.claude_code) {
             if (ev == HookEvent::PreToolUse && run.outcome.updated_input) {
