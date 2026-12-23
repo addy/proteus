@@ -838,6 +838,15 @@ Result<std::vector<RepoFileRow>> QueryEngine::get_or_scan_repo_files(const Query
     return Result<std::vector<RepoFileRow>>::Ok(std::move(scanned));
 }
 
+Result<std::vector<RepoFileRow>> QueryEngine::files_for(const std::string& tool, const QueryLimits& limits, int64_t deadline_ms, bool& out_truncated) {
+    auto files = get_or_scan_repo_files(limits, deadline_ms, out_truncated);
+    const FileRules rules = file_rules_ ? file_rules_(tool) : FileRules();
+    if (files.ok() && rules.any()) {
+        std::erase_if(*files.value, [&](const RepoFileRow& file) { return rules.file(file.path) != FileRules::Access::Open; });
+    }
+    return files;
+}
+
 Status QueryEngine::populate_repo_files(sqlite3* mem_db,
                                         const QueryLimits& limits,
                                         int64_t deadline_ms,
@@ -851,7 +860,7 @@ Status QueryEngine::populate_repo_files(sqlite3* mem_db,
     if (workspace_dir_.empty()) return Status::Ok();
 
     bool files_trunc = false;
-    auto files_res = get_or_scan_repo_files(limits, deadline_ms, files_trunc);
+    auto files_res = files_for("glob", limits, deadline_ms, files_trunc);
     if (!files_res.ok()) return Status::Err(files_res.error->message, files_res.error->code);
     if (files_trunc) source_truncated = true;
     const auto& files = *files_res.value;
@@ -899,7 +908,7 @@ Status QueryEngine::populate_repo_symbols(sqlite3* mem_db,
     if (workspace_dir_.empty()) return Status::Ok();
 
     bool files_trunc = false;
-    auto files_res = get_or_scan_repo_files(limits, deadline_ms, files_trunc);
+    auto files_res = files_for("grep", limits, deadline_ms, files_trunc);
     if (!files_res.ok()) return Status::Err(files_res.error->message, files_res.error->code);
     if (files_trunc) source_truncated = true;
     const auto& files = *files_res.value;

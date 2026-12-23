@@ -2146,7 +2146,7 @@ std::vector<std::string> AgentLoop::instruction_paths() const {
 void AgentLoop::load_instructions() {
     if (!cfg_.enable_instructions || !overlay_) return;
     // Nobody has to be asked for these. Proteus was started here, and the user has trusted the project.
-    const FileRules rules = permissions_ ? permissions_->file_rules("read", cfg_.workspace_dir, false, cfg_.workspace_dir) : FileRules();
+    const FileRules rules = file_rules("read");
     auto files = overlay_->load_instruction_files(cfg_.workspace_dir, [&rules](const std::string& path) {
         return rules.path(path) != FileRules::Access::Denied;
     });
@@ -3284,6 +3284,10 @@ std::string AgentLoop::why_no_files(const std::string& tool, Caller caller) cons
     return why.empty() ? why_no_search(permissions_, cfg_.workspace_dir, tool) : why;
 }
 
+FileRules AgentLoop::file_rules(const std::string& tool) const {
+    return permissions_ ? permissions_->file_rules(tool, cfg_.workspace_dir, false, cfg_.workspace_dir) : FileRules();
+}
+
 ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                                                   const std::string& args_json,
                                                   const std::string& parent_call_id,
@@ -3468,6 +3472,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         opts.timeout_ms = timeout_ms;
         opts.should_cancel = should_cancel;
         opts.why_no_files = [this, caller](const std::string& tool) { return why_no_files(tool, caller); };
+        opts.file_rules = [this](const std::string& tool) { return file_rules(tool); };
         std::atomic<bool> only_read{true};  // calls in Promise.all come from several threads
         ScriptImages images;
         CodeModeEngine engine(
@@ -3730,6 +3735,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
         opts.max_nested_depth = kMaxPromotedNestedDepth;
         opts.should_cancel = should_cancel;
         opts.why_no_files = [this, caller](const std::string& tool) { return why_no_files(tool, caller); };
+        opts.file_rules = [this](const std::string& tool) { return file_rules(tool); };
         ScriptImages images;
         CodeModeEngine engine(
             store_, mcp_,
@@ -3822,10 +3828,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
          tool_name == "glob" || tool_name == "grep")) {
         std::string touched = extract_path_from_args(effective_args);
         if (!touched.empty()) {
-            const auto rules_for = [this](const char* tool) {
-                return permissions_ ? permissions_->file_rules(tool, cfg_.workspace_dir, false, cfg_.workspace_dir) : FileRules();
-            };
-            const FileRules rules = rules_for("read");
+            const FileRules rules = file_rules("read");
             std::vector<std::string> to_ask;
             std::vector<OverlayFile> sub_insts;
             {
@@ -3833,7 +3836,7 @@ ToolExecutionResult AgentLoop::check_and_run_tool(const std::string& tool_name,
                 sub_insts = overlay_->find_subdir_instruction_files(
                     cfg_.workspace_dir, touched, loaded_instruction_dirs_, [&](const std::string& path) {
                         const FileRules::Access access = rules.path(path);
-                        if (access == FileRules::Access::Ask && rules_for("glob").path(path) == FileRules::Access::Open) to_ask.push_back(path);
+                        if (access == FileRules::Access::Ask && file_rules("glob").path(path) == FileRules::Access::Open) to_ask.push_back(path);
                         return access == FileRules::Access::Open;
                     });
             }
@@ -4240,6 +4243,7 @@ VerifyVerdict AgentLoop::run_verify_pipeline(const std::vector<std::string>& mod
     opts.count_server_time = true;
     opts.should_cancel = cbs.should_cancel;
     opts.why_no_files = [this](const std::string& tool) { return why_no_files(tool, Caller::VerifyScript); };
+    opts.file_rules = [this](const std::string& tool) { return file_rules(tool); };
     opts.ctx_json =
         vp_build_ctx_json(session_id_, cfg_.workspace_dir, rel_files, final_text, attempt, max_attempts);
     opts.capture_return_json = true;

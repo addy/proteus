@@ -385,6 +385,7 @@ private:
     // `hook_name` is the one that hooks and permission rules know, such as "mcp:docs:search".
     std::string why_unavailable(const std::string& tool_name, const std::string& hook_name, Caller caller) const;
     std::string why_no_files(const std::string& tool, Caller caller) const;  // see CodeModeOptions
+    FileRules file_rules(const std::string& tool) const;                     // for the files of the workspace
     void tell_refusal(const std::string& tool_name, std::string_view output) const;
     ToolExecutionResult run_subagent_tool(const std::string& args_json,
                                           const std::function<bool()>& should_cancel = nullptr);

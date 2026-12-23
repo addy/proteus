@@ -830,6 +830,29 @@ TEST(session_query_follows_the_rules_for_searching) {
         CHECK_CASE(!log.is_error, std::string(c.what) + ", tool_audit: " + log.output);
     }
 
+    // Rules for single files leave these out. A file that nobody may read still has a name.
+    const std::string all_files = "code.py,private/hidden.py", all_symbols = "def find_me():,def hidden():";
+    for (const auto& [effect, tool, locked, sees_file, sees_symbol] : {
+             std::tuple{PermissionEffect::Deny, "read", false, true, false},
+             {PermissionEffect::Ask, "read", true, true, false},
+             {PermissionEffect::Ask, "grep", false, true, false},
+             {PermissionEffect::Deny, "glob", true, false, true},
+             {PermissionEffect::Deny, "*", false, false, false},
+         }) {
+        AgentRig rig("proteus_query_file_rules", kNoServer);
+        write_file_str(rig.ws + "/code.py", "def find_me():\n    return 1\n");
+        (void)proteus::ensure_dir_recursive(rig.ws + "/private");
+        write_file_str(rig.ws + "/private/hidden.py", "def hidden():\n    return 2\n");
+        const proteus::PermissionRule rule{effect, tool, "private/**", "test"};
+        locked ? rig.perms.add_locked_rule(rule) : rig.perms.add_rule(rule);
+        rig.perms.set_mode(proteus::ApprovalMode::Auto);
+        const auto agent = rig.agent();
+        const std::string files = run_script(*agent, query("SELECT path AS found FROM repo_files WHERE path LIKE '%.py' ORDER BY path")).output;
+        const std::string symbols = run_script(*agent, query("SELECT signature AS found FROM repo_symbols ORDER BY path")).output;
+        CHECK_CASE(files == (sees_file ? all_files : file), std::string(tool) + ", repo_files: " + files);
+        CHECK_CASE(symbols == (sees_symbol ? all_symbols : symbol), std::string(tool) + ", repo_symbols: " + symbols);
+    }
+
     // serve-mcp has rules of its own.
     AgentRig rig("proteus_query_rules_mcp", kNoServer);
     write_file_str(rig.ws + "/code.py", "def find_me():\n    return 1\n");
