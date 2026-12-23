@@ -750,10 +750,12 @@ TEST(trust_counts_the_files_that_matter) {
     const Names texts = {"NOTES.md", "docs/plan.md", "docs/pl\xC3\xA4ne.md", "skills/s/SKILL.md",
                          "skills/s/run.sh", "skills/s/lib/a.sh", "skills/shared/lib.sh",
                          "skills/gr\xC3\xBCn/run.sh", ".DS_Store", "state.db", "state.db-wal", "state.db-locks",
-                         "state.db-login-0a.lock", ".git/config"};
+                         "state.db-login-0123456789abcdef.lock", ".git/config"};
     for (const Names& group : {always, texts}) {
         for (const auto& rel : group) put(rel, "x");
     }
+    put("state.db-locks", "");  // Proteus writes nothing more into them
+    put("state.db-login-0123456789abcdef.lock", "\n");
     put("prompts/system.md", "Use the skills in .proteus/skills/s and read docs/plan.md.");
     put("skills/s/SKILL.md", "Other skills can help too.");
     CHECK_CASE(counted() == always, "without a hook that leads to a text");

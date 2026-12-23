@@ -87,6 +87,19 @@ bool trust_is_text(const std::string& rel) {
     return base.ends_with(".md") && !low.starts_with("prompts/") && !low.starts_with("skills/");
 }
 
+// Next to its database, a running Proteus locks a file for its sessions (SessionLocks), which stays empty, and one for each
+// login that it renews (OAuthManager::lock_path()). That has a line break in it, because Windows needs something to lock.
+bool trust_is_lock_file(const std::string& name, const std::string& full) {
+    const std::string_view start = "state.db-login-", end = ".lock";
+    const bool for_a_login = name.size() == start.size() + 16 + end.size() && name.starts_with(start) && name.ends_with(end) &&
+                             name.find_first_not_of("0123456789abcdef", start.size()) == start.size() + 16;
+    struct stat st {};
+    if ((!for_a_login && name != "state.db-locks") || lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (!for_a_login || st.st_size != 1) return st.st_size == 0;
+    const auto content = OverlayFS::read_raw_file(full);
+    return !content.ok() || *content.value == "\n";  // Windows lets nobody read it while it is locked
+}
+
 class TrustFolderReader {
 public:
     explicit TrustFolderReader(const std::string& root) : root_(root) {}
@@ -122,8 +135,8 @@ private:
             // Version control, Proteus' own database, and skills, which count_named() adds when needed.
             const std::string top = dir.empty() ? trust_fold(name) : "";
             if (top == ".git" || top == "skills" || top == "state.db" || top == "state.db-wal" ||
-                top == "state.db-shm" || top == "state.db-journal" || top == "state.db-locks" ||
-                top.starts_with("state.db-login-")) {
+                top == "state.db-shm" || top == "state.db-journal" ||
+                (!top.empty() && trust_is_lock_file(top, join_path(root_, name)))) {
                 continue;
             }
             if (dir == "skills") {

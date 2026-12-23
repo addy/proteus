@@ -14,6 +14,7 @@
 #include "overlay/overlay.hpp"
 #include "security/path_policy.hpp"
 #include "security/permissions.hpp"
+#include "security/project_trust.hpp"
 #include "store/store.hpp"
 #include "tui/terminal.hpp"
 #include "tui/tui_app.hpp"
@@ -1399,6 +1400,8 @@ TEST(one_renewal_of_a_login_serves_all_calls) {
         for (const auto& program : programs) CHECK_CASE(program->call() == "hello", c.what);
         CHECK_CASE(server.renewals == 1 && server.refusals == 0, std::string(c.what) + ": " + server.what());
 
+        // The files that it leaves don't count for the trust in a project.
+        CHECK_CASE(proteus::read_project_folder(folder).hashes.empty(), std::string(c.what) + ": " + files_in(folder));
         // Nothing of the login stays when the user signs out.
         CHECK_CASE(has(files_in(folder), ".lock") == c.in_file, std::string(c.what) + ": " + files_in(folder));
         const auto removed = programs[0]->mcp.oauth().forget_login(http_server_config(server.server.url()).oauth_server());
@@ -1407,6 +1410,26 @@ TEST(one_renewal_of_a_login_serves_all_calls) {
             const std::string answer = program->call();
             CHECK_CASE(answer == "Error: " + kLoginNeeded, std::string(c.what) + ": " + answer);
         }
+    }
+}
+
+// A running Proteus can leave such files next to its database. Whatever else has their names is a file of the project.
+TEST(lock_files_count_for_trust_once_there_is_something_in_them) {
+    const std::string lock = "state.db-login-0123456789abcdef.lock";
+    struct Case {
+        std::string file;
+        const char* content;
+        bool counts;
+    };
+    for (const Case& c : {Case{"state.db-locks", "", false}, Case{lock, "", false}, Case{lock, "\n", false},
+                          Case{"state.db-locks", "echo hello", true}, Case{lock, "echo hello", true}, Case{lock, "1", true},
+                          Case{"state.db-locks/run.sh", "echo hello", true}, Case{lock + "/run.sh", "echo hello", true},
+                          Case{"state.db-login-run.sh", "echo hello", true}, Case{lock + ".sh", "", true},
+                          Case{"state.db-login-0123456789abcde.lock", "", true}, Case{"state.db-login-0123456789abcdeg.lock", "", true}}) {
+        const std::string folder = make_temp_dir("trust_locks"), path = folder + "/" + c.file;
+        EXPECT_TRUE(proteus::ensure_dir_recursive(path.substr(0, path.rfind('/'))).ok());
+        write_file_str(path, c.content);
+        CHECK_CASE((proteus::read_project_folder(folder).hashes.count(c.file) == 1) == c.counts, c.file + " with \"" + c.content + "\"");
     }
 }
 
