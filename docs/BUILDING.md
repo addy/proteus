@@ -88,7 +88,7 @@ Checks that are known to fail are listed in `EXPECTED_FAILURES`, each with the b
 
 ### Continuous Integration
 
-`.github/workflows/ci.yml` runs for every pull request and every push to `main`. It runs the tests on Linux, builds the release file once, and smoke-tests that same file on Linux (`x86_64` and `aarch64`), macOS (Apple Silicon and Intel) and Windows. Windows and an Intel Mac also run the test suite. A new push cancels the run of the older one.
+`.github/workflows/ci.yml` runs for every pull request and every push to `main`. It runs the tests on Linux, builds the release file once, and smoke-tests that same file on Linux (`x86_64` and `aarch64`) and Windows. Windows also runs the test suite. Nothing runs on macOS there, so try a change that concerns it on a Mac: `python3 tests/smoke.py build/proteus.com` takes about two minutes. A new push cancels the run of the older one.
 
 A `v*` tag starts `.github/workflows/release.yml`. It runs the same workflow and publishes the file that passed, after comparing its SHA-256.
 
