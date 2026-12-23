@@ -236,7 +236,8 @@ static std::vector<ApprovalRule> shell_rules(const PermissionRequest& req) {
     std::vector<ApprovalRule> out;
     for (const ShellStep& s : chain.steps) {
         if (s.changes_folder || (s.readonly && !all_read)) continue;
-        size_t n = identifying_words(s.words, req.shell.windows);
+        // Whoever agrees to a file with a rule doesn't mean the others, too.
+        size_t n = s.closed ? 0 : identifying_words(s.words, req.shell.windows);
         ApprovalRule r{0, req.tool_name, n > 0 ? Kind::Words : Kind::Command, s.words};
         if (n > 0) r.value.resize(n);
         bool known = false;
