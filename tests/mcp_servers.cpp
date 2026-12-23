@@ -2551,6 +2551,71 @@ TEST(forms_that_esc_has_ended_close_without_a_word) {
     over.store(true);
 }
 
+TEST(questions_end_with_what_they_are_for) {
+    // Questions close when the user stops the call that they are about. The time of a script doesn't end them.
+    NotesAgent notes;
+    notes.rig.perms.set_mode(proteus::ApprovalMode::Ask);
+    std::atomic<bool> esc{false};
+    std::string seen;
+    notes.rig.perms.set_ask_callback([&](const proteus::PermissionRequest& req) {
+        if (req.tool_name == "code_exec") return proteus::ApprovalResult{proteus::UserApproval::AllowOnce, ""};
+        usleep(1500000);
+        const bool open = req.withdrawn && !req.withdrawn();
+        esc.store(true);
+        seen += req.tool_name + (!open ? " has ended, " : req.withdrawn() ? " ends, " : " goes on, ");
+        esc.store(false);
+        return proteus::ApprovalResult{proteus::UserApproval::Deny, ""};
+    });
+    for (const auto& [tool, args] : {std::pair{"shell", R"({"command":"touch x"})"}, {"mcp_read_resource", R"({"server":"notes","uri":"a:b"})"},
+                                     {"code_exec", R"JSON({"timeout_ms":1000,"code":"await tools.shell({ command: 'touch y' })"})JSON"}}) {
+        (void)notes.agent->dispatch_tool_governed(tool, args, "", [&] { return esc.load(); });
+    }
+    CHECK_CASE(seen == "shell ends, mcp:notes:resource ends, shell ends, ", seen);
+}
+
+TEST(esc_leaves_the_questions_of_others_open) {
+    // They come from a subagent in the background, after Esc and before the screen hears that the turn has ended.
+    for (const std::string question : {"approval", "form"}) {
+        std::atomic<bool> over{false};
+        ScriptedServer model([&](const std::string&, const std::string&) {
+            (void)wait_until([&] { return over.load(); });
+            return chat_text("done");
+        });
+        NotesAgent notes(model.url());
+        Screen screen(nullptr, nullptr, notes.agent.get());
+        for (const char* key : {"go", "Enter", "Esc"}) screen.press(key);
+        proteus::PermissionRequest install{"shell", "make install", "Run shell command", "make install"};
+        install.withdrawn = [&] { return over.load(); };
+        proteus::UserApproval choice = proteus::UserApproval::Deny;
+        std::string action;
+        std::thread subagent([&] {
+            if (question == "approval") choice = screen.app->request_permission_blocking(install).choice;
+            else action = screen.app->request_elicitation_blocking({"alpha", "Which note?", "{}", install.withdrawn}).action;
+        });
+        usleep(300000);
+        CHECK_CASE(wait_until([&] { return screen.shows("Turn cancelled."); }), question + ": the end of the turn");
+        const bool is_open = wait_until([&] { return screen.shows(question == "form" ? "(alpha)" : "make install"); });
+        CHECK_CASE(is_open, question + ": it isn't on the screen");
+        if (!is_open) over.store(true);
+        screen.now += 5000;
+        if (question == "approval") screen.press("y");
+        else screen.press("s", proteus::tui::kModCtrl);
+        subagent.join();
+        CHECK_CASE(question == "approval" ? choice == proteus::UserApproval::AllowOnce : action == "accept", question + ": " + action);
+        over.store(true);
+    }
+    // Such a question can end, too, when the subagent is stopped.
+    Screen screen;
+    std::atomic<bool> stopped{false};
+    proteus::PermissionRequest install{"shell", "make install", "Run shell command", "make install"};
+    install.withdrawn = [&] { return stopped.load(); };
+    std::thread subagent([&] { (void)screen.app->request_permission_blocking(install); });
+    CHECK_CASE(wait_until([&] { return screen.shows("make install"); }), "the approval isn't on the screen");
+    stopped.store(true);
+    subagent.join();
+    CHECK_CASE(wait_until([&] { return screen.shows("The subagent doesn't wait for your answer any more."); }), "why the approval has closed");
+}
+
 TEST(forms_of_mcp_servers_wait_in_line) {
     Screen screen;
     AskedForm alpha(screen, "alpha");

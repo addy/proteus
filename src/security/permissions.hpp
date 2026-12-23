@@ -138,6 +138,26 @@ bool os_sandbox_supported();
 const char* os_sandbox_label(bool enabled);
 Status apply_child_os_sandbox(const std::string& workspace_dir, bool read_only);
 
+// While this exists, the questions of this thread are about something that `is_over` ends, and close then. One within
+// another changes nothing: a question from a script stays open when only the script's time is over.
+class QuestionScope {
+public:
+    using IsOver = std::function<bool()>;
+
+    explicit QuestionScope(const IsOver* is_over) : before_(current_) {
+        if (!current_) current_ = is_over;
+    }
+    ~QuestionScope() { current_ = before_; }
+    QuestionScope(const QuestionScope&) = delete;
+    QuestionScope& operator=(const QuestionScope&) = delete;
+
+    static const IsOver* current() { return current_; }  // for the other threads of a call
+
+private:
+    static inline thread_local const IsOver* current_ = nullptr;
+    const IsOver* before_;
+};
+
 class PermissionEngine {
 public:
     using AskCallback = std::function<ApprovalResult(const PermissionRequest&)>;
