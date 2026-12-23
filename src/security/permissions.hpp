@@ -38,6 +38,9 @@ struct PermissionRule {
     std::string scope;           // "default", "config", "session", "global"
 };
 
+// The scope of the rules that serve-mcp adds for files that may hold secrets.
+inline constexpr std::string_view kServeMcpScope = "serve_mcp_default";
+
 // For read, write, edit, glob and grep: what the path in the request turned out to be.
 struct FileTarget {
     bool resolved = false;    // the fields below are filled in, and `target` is the real path
@@ -159,6 +162,10 @@ private:
     const IsOver* before_;
 };
 
+class FileRules;
+template <class Rule>
+struct RuleAnswer;
+
 class PermissionEngine {
 public:
     using AskCallback = std::function<ApprovalResult(const PermissionRequest&)>;
@@ -255,6 +262,11 @@ public:
     // Whether check() would allow it without asking anybody.
     bool allows_at_once(const PermissionRequest& req) const;
 
+    // What the rules say about the files in a folder that a search finds or a list shows (security/file_rules.hpp). `tool`
+    // is grep if the content of the files shows, and glob if only their names do. After the user has `agreed` to a call for
+    // this folder, rules that wanted this question don't ask again.
+    FileRules file_rules(const std::string& tool, const std::string& folder, bool agreed = false) const;
+
     // Full check including yolo, interactive prompt (if Ask), and persistent/session rule recording.
     // `hook_question` is set when a hook wants a confirmation: then the user is asked even if a rule
     // allows the call, and that one answer settles both. Deny rules still come first.
@@ -269,7 +281,9 @@ public:
     static ApprovalResult read_cli_answer(TerminalQuestion& terminal);
 
 private:
+    struct Call;
     bool rule_matches(const PermissionRule& rule, const PermissionRequest& req) const;
+    RuleAnswer<PermissionRule> rules_for_call(const PermissionRequest& req) const;
     bool shell_allowed(const std::vector<PermissionRule>& rules, const PermissionRequest& req,
                        bool skip_defaults) const;
     PermissionRequest complete(const PermissionRequest& asked) const;

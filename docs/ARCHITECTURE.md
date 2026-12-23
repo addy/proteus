@@ -113,10 +113,12 @@ proteus/
 │   ├── security/
 │   │   ├── approval_rules.cpp/hpp # What "always" and "for this session" save
 │   │   ├── delete_guard.cpp/hpp # Refuses recursive deletes of what can't be replaced
+│   │   ├── file_rules.cpp/hpp  # Which files searches leave out because of a rule
 │   │   ├── github_tokens.cpp/hpp # Keeps GitHub and Copilot tokens at GitHub's hosts
 │   │   ├── path_policy.cpp/hpp # Secret files, real paths
 │   │   ├── permissions.cpp/hpp # Rule engine, auto/ask/yolo, env scrub, sandbox
 │   │   ├── project_trust.cpp/hpp # What a project's .proteus folder would do, saved answers (trust.json)
+│   │   ├── rule_order.hpp      # The order in which rules count
 │   │   ├── shell_command.cpp/hpp # Shell command parser, list of read-only programs and flags
 │   │   └── shell_scan.cpp/hpp # Finds every command in a command line, for deny and ask rules
 │   ├── mcp/
