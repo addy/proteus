@@ -10,6 +10,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -72,7 +74,7 @@ const List kReadsAllAndMore = {
     "find . -print0 | xargs -0 grep needle", "find -not -path './src/*' -type f -exec cat {} +", "find . -path './private/*' -exec cat {} +", "ls -R | xargs cat",
     "grep -r needle . > found.txt", "sudo grep -r needle .", "bash -c 'grep -r needle .'", "bash -c 'cat private/notes.txt'", "bash -c 'cd private && cat notes.txt'", "sh -c 'find . | xargs cat'", "for f in $(find . -type f); do cat \"$f\"; done", "echo \"$(grep -r needle .)\"",
     "(cd src && grep -r needle ..) > found.txt", "grep -r --unknown-flag needle .", "find . -type f | parallel cat",
-    "find . -name private -prune -o -exec grep -r needle {} +", "find . -maxdepth 1 -type f -o -exec grep -r needle {} +", "find . -maxdepth 1 | xargs grep -r needle", "find . -maxdepth 1 -exec grep -rn needle {} +", "ls | xargs grep -r needle", "for d in *; do grep -r needle \"$d\"; done", "D=.; grep -r needle $D", "rg --files --json needle",
+    "find . -name private -prune -o -exec grep -r needle {} +", "find . -maxdepth 1 -type f -o -exec grep -r needle {} +", "find . -maxdepth 1 | xargs grep -r needle", "find . -maxdepth 1 -exec grep -rn needle {} +", "ls | xargs grep -r needle", "for d in *; do grep -r needle \"$d\"; done", "D=.; grep -r needle $D", "cd nowhere; grep -r needle .", "cd $D; grep -r needle .", "rg --files --json needle",
 };
 const List kReadsOther = {
     "grep -r needle src", "grep needle a.txt src/b.cpp", "grep -r --exclude-dir=private needle .", "grep -r --exclude-dir private needle", "grep -r --exclude-dir='priv*' needle .",
@@ -116,10 +118,10 @@ TEST(commands_that_go_through_a_folder_with_a_rule_ask) {
 
 TEST(commands_that_list_names_go_by_the_rules_for_glob) {
     const List all = {"ls -R", "ls -R .", "find . -depth -name private -prune -o -print", "find . -mindepth 2 -name private -prune -o -print", "find .", "find . -type d", "find . -type f", "tree", "tree -L 2", "du", "du -a .", "echo */*", "stat */*", "rg --files", "rg --type-list --files", "ls *",
-                      "cd src && ls -R ..", "md5sum */*", "diff -r . src", "find . -name '*.txt'", "ls -R | head", "tree -I src"};
+                      "cd src && ls -R ..", "find . -type f ! -iname NOTES.TXT ! -name MORE.TXT", "cd nowhere; ls -R", "md5sum */*", "diff -r . src", "find . -name '*.txt'", "ls -R | head", "tree -I src"};
     // As the tool does, a command may tell that there is a folder with this name.
     const List other = {"ls", "ls -la .", "ls src", "ls -R src", "ls -d .", "echo *", "stat *", "cd src && ls ..", "find src", "find . -name '*.cpp'", "find . -maxdepth 1 -type f",
-                        "find . -type d -name src", "find . -name private -prune -o -print", "find . -not -path './private/*'", "tree src", "tree -I private", "ls -R -I private", "echo *.txt",
+                        "find . -type d -name src", "find . -name private -prune -o -print", "find . -not -path './private/*'", "find . -type f ! -iname NOTES.TXT ! -iname More.txt", "tree src", "tree -I private", "ls -R -I private", "echo *.txt",
                         "echo src/*", "stat a.txt", "du -s src", "cd src && ls -R", "cat a.txt", "ls *.txt"};
     with_rules("glob", kFiles, [&](RuleWorkspace& ws, const std::string& what) {
         check_asks(ws, all, what);
@@ -162,6 +164,27 @@ TEST(the_question_about_a_folder_names_the_first_file_and_its_rule) {
     ws.perms.add_rule(rule(PermissionEffect::Deny, "glob", "**/notes.txt"));
     const std::string hidden = ws.perms.check(command(ws, "grep -rn needle .")).reason;
     CHECK_CASE(has(hidden, "a rule forbids reading a file that this command shows: deny read **/notes.txt") && !has(hidden, "private"), hidden);
+}
+
+// While another question is open, the files can change.
+TEST(a_question_that_had_to_wait_names_a_file_that_is_still_there) {
+    RuleWorkspace ws({"a.key", "src/b.cpp"}, {rule(PermissionEffect::Ask, "read", "**/*.key")});
+    std::vector<std::string> questions;
+    std::thread second;
+    ws.perms.set_ask_callback([&](const proteus::PermissionRequest& request) {
+        questions.push_back(request.summary);
+        if (questions.size() == 1) {
+            second = std::thread([&] { (void)ws.perms.check(command(ws, "grep -rn needle .")); });
+            usleep(2500000);
+            ::unlink(ws.path("a.key").c_str());
+            ws.put("src/later.key");
+        }
+        return proteus::ApprovalResult{proteus::UserApproval::Deny, ""};
+    });
+    (void)ws.perms.check(command(ws, "grep -r needle ."));
+    second.join();
+    EXPECT_EQ(questions.size(), size_t(2));
+    CHECK_CASE(has(questions[0], "a.key") && has(questions[1], "src/later.key"), questions[0] + " / " + questions[1]);
 }
 
 TEST(a_file_that_appears_counts_for_the_next_command) {
@@ -213,7 +236,8 @@ TEST(git_commands_ask_about_the_files_that_they_show) {
 }
 
 TEST(git_commands_about_a_folder_of_a_commit_ask) {
-    const List kReads = {"git grep needle HEAD:src", "git grep needle HEAD:", "cd src && git grep needle HEAD:./", "git grep needle HEAD:src -- private", "git show HEAD:src/private/x.txt"};
+    const List kReads = {"git grep needle HEAD:src", "git grep needle HEAD:", "cd src && git grep needle HEAD:./", "git grep needle HEAD:src -- private", "git show HEAD:src/private/x.txt",
+                         "git show :src/private/x.txt", "git cat-file -p :src/private/x.txt", "cd src && git show :src/private/x.txt", "cd src && git show :./private/x.txt"};
     const List kOther = {"git grep needle HEAD:src/other", "git show HEAD:src", "git show HEAD:src/b.cpp"};
     const List kLists = {"cd src && git show HEAD:./private", "cd src && git ls-tree -r HEAD:./private", "cd src/other && git show HEAD:../private", "git ls-tree -r HEAD:src", "git show HEAD:src/private"};
     const List kListsOther = {"git show HEAD:src/other", "git ls-tree -r HEAD:src/other", "git show HEAD:src/b.cpp"};
@@ -518,6 +542,31 @@ TEST(commands_with_the_home_folder_ask_about_the_files_in_it) {
     }
 }
 
+// Such names are allowed everywhere but on Windows.
+TEST(files_with_names_like_a_word_of_git_have_rules_too) {
+    if (skip_on_windows("no colon in names of files")) return;
+    for (const bool locked : {false, true}) {
+        const std::string what = locked ? "locked" : "test";
+        RuleWorkspace ws({"a.txt", ":first draft.txt", ":!private/notes.txt"},
+                         {rule(PermissionEffect::Deny, "read", "**/*draft.txt", what.c_str()), rule(PermissionEffect::Deny, "read", "**/notes.txt", what.c_str())},
+                         locked ? ApprovalMode::Yolo : ApprovalMode::Auto);
+        check_asks(ws, {"cat ':!private/notes.txt'", "grep needle ':!private/notes.txt'", "head -1 < ':!private/notes.txt'", "bash -c \"cat ':!private/notes.txt'\""}, what, "bash", "");
+        ws.git({"init", "-q"});
+        ws.git({"add", "--", "a.txt", "./:first draft.txt"});
+        ws.git({"commit", "-q", "-m", "one"});
+        check_asks(ws, {"git show", "git log -p"}, what, "bash", "draft");
+        ws.put("a.txt", "changed\n");
+        check_runs(ws, {"git diff"}, what);
+        ws.put(":first draft.txt", "changed\n");
+        check_asks(ws, {"git diff", "git diff -- . ':!a.txt'"}, what, "bash", "draft");
+        check_runs(ws, {"git diff -- ':(exclude):first draft.txt'", "git diff --stat"}, what);
+        // The old name of a renamed file counts, too, and what comes after it is the next file.
+        ws.git({"mv", "./:first draft.txt", ":open.txt"});
+        check_asks(ws, {"git diff --cached -M"}, what, "bash", "draft");
+        check_runs(ws, {"git diff"}, what);
+    }
+}
+
 // Git gets the name of a folder if the shell puts one there.
 TEST(git_commands_with_words_that_the_shell_changes_ask) {
     for (const char* tool : {"read", "glob"}) {
@@ -792,6 +841,22 @@ TEST(commands_that_follow_links_ask_about_the_folder_behind_them) {
     // One that leads back into the folder shows nothing else.
     RuleWorkspace loop({"a.txt", "src/b.cpp"}, {rule(PermissionEffect::Deny, "read", "**/private/**")});
     if (make_folder_link(loop.dir, loop.path("src/up"))) check_runs(loop, {"grep -R needle .", "grep -R --exclude-dir=node_modules needle ."}, "a loop");
+}
+
+// The same files are there twice, and the rule is only about one of the names.
+TEST(a_link_gives_a_folder_a_second_name) {
+    for (const char* target : {"private/*.txt", "{ws}/private/*.txt", "**/private/*.txt", "private/deep/more.txt"}) {
+        RuleWorkspace ws({"a.txt", "public/secret.txt", "public/deep/more.txt"}, {rule(PermissionEffect::Deny, "read", target)});
+        if (!make_folder_link(ws.path("public"), ws.path("private"))) return;
+        check_asks(ws, {"grep -R needle .", "find -L . -exec cat {} +"}, target);
+        check_runs(ws, {"grep -r needle .", "grep -R --exclude-dir=private needle .", "grep -R needle public", "find -L ."}, target);
+    }
+    // Two links that lead into each other's folder are no reason to go around in circles.
+    RuleWorkspace both({"a.txt", "one/b.txt", "two/c.txt"}, {rule(PermissionEffect::Deny, "read", "**/private/*.txt")});
+    EXPECT_TRUE(make_folder_link(both.path("two"), both.path("one/to")) && make_folder_link(both.path("one"), both.path("two/to")));
+    check_runs(both, {"grep -R needle ."}, "two links");
+    both.put("two/private/x.txt");
+    check_asks(both, {"grep -R needle ."}, "two links");
 }
 
 // Whoever gets the name of a link opens what it leads to.

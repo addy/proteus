@@ -1094,7 +1094,7 @@ PermissionDecision PermissionEngine::decide(const PermissionRequest& asked, cons
     }
     if (hook && hook->allows && hook_can_approve(req, a_rule_asks)) return PermissionDecision{true, "allow_hook", ""};
 
-    const std::optional<ClosedFile> file = req.tool_name == "shell" ? file_with_rule(req) : std::nullopt;
+    std::optional<ClosedFile> file = req.tool_name == "shell" ? file_with_rule(req) : std::nullopt;
     if (non_interactive_ && !ask_cb_) {
         // The model reads this, so it doesn't get names that a rule for `glob` hides.
         const bool tell = file && file->content && rules_for_command(req, "glob").path(file->path) == FileRules::Access::Open;
@@ -1122,6 +1122,7 @@ PermissionDecision PermissionEngine::decide(const PermissionRequest& asked, cons
         // Somebody has answered another question first. The files can be different by now.
         req.shell.looked_up = nullptr;
         req = complete(req);
+        file = file_with_rule(req);
     }
     {
         bool re_locked_ask = false;
