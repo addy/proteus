@@ -28,8 +28,8 @@ bool memory_stops_script(JSRuntime* rt);
 // The text for a script that failed with `error`. If the limit is the reason, it says so.
 std::string explain_memory_error(JSRuntime* rt, const std::string& error);
 
-// While one of these exists, nothing is refused. Everything that compiles code needs one, because the compiler can't do without
-// a large block either.
+// While one of these exists, a block can always grow. Everything that compiles code needs one, because the compiler
+// can't do without that.
 class CompilerMemory {
 public:
     explicit CompilerMemory(JSContext* ctx);
