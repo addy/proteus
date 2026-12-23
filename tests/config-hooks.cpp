@@ -326,6 +326,15 @@ TEST(proteus_does_not_start_without_its_hooks) {
     ran = home.start({"trust"});
     CHECK_CASE(ran.code == 0 && has(ran.out, expected), "what the user agrees to: " + ran.out + ran.err);
     unlink((home.project + "/hooks.json").c_str());
+    EXPECT_TRUE(mkdir((home.project + "/hooks.json").c_str(), 0700) == 0);
+    ran = home.run({"--print", "hi", "--trust-project"});
+    CHECK_CASE(ran.code == 1 && has(ran.err, "Can't read") && has(ran.err, "hooks.json"), "a folder in a trusted project: " + ran.err);
+    rmdir((home.project + "/hooks.json").c_str());
+    if (make_symlink("nosuch.json", home.project + "/hooks.json")) {
+        ran = home.run({"--print", "hi", "--trust-project"});
+        CHECK_CASE(ran.code == 1 && has(ran.err, "Can't read") && has(ran.err, "hooks.json"), "a link to nothing in a trusted project: " + ran.err);
+        unlink((home.project + "/hooks.json").c_str());
+    }
 
     // So do those of an option.
     write_file_str(home.ws + "/own.json", broken.text);
@@ -2377,10 +2386,15 @@ TEST(links_to_files_lead_to_skills_too) {
         std::string what, command, link, target;
         std::vector<Names> more;  // that count besides hooks.json
     };
+    // One of the links leads to another link outside of .proteus.
+    const auto put_second_link = [](const std::string& project) {
+        return proteus::ensure_dir_recursive(project + "/tools") && make_symlink("../.proteus/skills/lint/run.sh", project + "/tools/a.sh");
+    };
     const std::string hook = "sh .proteus/hooks/check.sh";
     const std::vector<Case> cases = {
         {"a hook's script", hook, "hooks/check.sh", "../skills/lint/run.sh", {Names{"hooks/check.sh"}, lint}},
         {"a hook's script, with its whole path", hook, "hooks/check.sh", "@/skills/lint/run.sh", {Names{"hooks/check.sh"}, lint}},
+        {"a hook's script behind two links", hook, "hooks/check.sh", "../../tools/a.sh", {Names{"hooks/check.sh"}, lint}},
         {"hooks.json", "", "hooks.json", "skills/lint/hooks.json", {lint}},
         {"hooks.json, with its whole path", "", "hooks.json", "@/skills/lint/hooks.json", {lint}},
         {"the folder for hooks", hook, "hooks", "skills/lint/hooks", {Names{"hooks/check.sh"}, lint}},
@@ -2400,6 +2414,7 @@ TEST(links_to_files_lead_to_skills_too) {
             for (const auto& rel : skill) put(dir + "/" + rel, rel.ends_with(".json") ? "{}" : "x");
         }
         put(base + "/" + std::to_string(i) + "/outside.sh", "x");
+        EXPECT_TRUE(put_second_link(base + "/" + std::to_string(i)));
         if (!c.command.empty()) put(dir + "/hooks.json", R"({"hooks":{"SessionStart":[{"command":")" + c.command + R"("}]}})");
         const std::string link = dir + "/" + c.link;
         (void)proteus::ensure_dir_recursive(link.substr(0, link.rfind('/')));
