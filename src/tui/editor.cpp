@@ -21,6 +21,29 @@ namespace {
 
 constexpr size_t kEditorMaxBytes = 16u << 20;
 
+// If an editor in the background reaches for the terminal, the system stops all of its group. Proteus only waits for the
+// editor then, and has to go on, so that a signal can end it. A handler does that, because the editor would inherit SIG_IGN.
+class EditorCantStopUs {
+public:
+    EditorCantStopUs() {
+        struct sigaction nothing {};
+        nothing.sa_handler = [](int) {};
+        nothing.sa_flags = SA_RESTART;
+        (void)sigaction(SIGTTIN, &nothing, &read_);
+        (void)sigaction(SIGTTOU, &nothing, &write_);
+    }
+    ~EditorCantStopUs() {
+        if (ending_signal() != 0) return;  // Proteus ignores them then
+        (void)sigaction(SIGTTIN, &read_, nullptr);
+        (void)sigaction(SIGTTOU, &write_, nullptr);
+    }
+    EditorCantStopUs(const EditorCantStopUs&) = delete;
+    EditorCantStopUs& operator=(const EditorCantStopUs&) = delete;
+
+private:
+    struct sigaction read_ {}, write_ {};
+};
+
 // The words of a command on Windows. All of it can also be the path of one program.
 std::vector<std::string> editor_words(const std::string& command, const ProgramPlaces& places) {
     if (find_program(command, places).ok()) return {command};
@@ -156,6 +179,7 @@ Result<std::string> edit_text(const std::string& text, const std::string& comman
         start.out = STDOUT_FILENO;
         start.err = STDERR_FILENO;
     }
+    const EditorCantStopUs going_on;
     auto editor = start_program(start);
     if (!editor.ok()) {
         (void)std::remove(path.c_str());
